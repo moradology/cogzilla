@@ -608,6 +608,17 @@ impl CogStore {
         }
     }
 
+    /// Disable cross-request remote range coalescing (useful in tests that assert exact per-block
+    /// upstream request counts against `AimdLimiter`).
+    pub fn without_range_coalescing(mut self) -> Self {
+        self.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(
+            Duration::ZERO,
+            RANGE_GAP_THRESHOLD,
+            MAX_COALESCED_SPAN,
+        ));
+        self
+    }
+
     /// Run a heavy synchronous CPU closure on Tokio's blocking pool gated by `heavy_cpu_sem`
     /// (`num_cpus` permits) so large blocks, `/cog/statistics`, and giant bbox crops never stall
     /// Tokio's async I/O reactor threads or oversubscribe the blocking pool.

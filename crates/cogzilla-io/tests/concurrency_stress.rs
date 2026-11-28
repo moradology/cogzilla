@@ -591,7 +591,9 @@ async fn aimd_limiter_bounds_upstream_concurrency_and_adapts_on_503() {
 
     let max_cap = 6usize;
     let limiter = Arc::new(AimdLimiter::new(2, max_cap));
-    let store = Arc::new(CogStore::with_limits(64 * 1024 * 1024, 64, limiter.clone()));
+    let store = Arc::new(
+        CogStore::with_limits(64 * 1024 * 1024, 64, limiter.clone()).without_range_coalescing(),
+    );
     let url = format!("http://{addr}/aimd.tif");
     let cog = store.open_uri(&url).await.unwrap();
 
