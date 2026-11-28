@@ -2971,6 +2971,41 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         ds.write(u64_hi, 1)
     out["w100_u64_hi"] = p_w100_u64_hi
 
+    # Wave 103: Real-world datum-shifted CRSs (NAD27 EPSG:4267, NAD27 UTM 10N EPSG:26710, OSGB36 EPSG:4277)
+    p_w103_nad27 = synth_dir / "w103_nad27_4267.tif"
+    d103 = np.stack([
+        np.maximum(((xx9 * 2 + 10) % 255).astype(np.uint8), 1),
+        np.maximum(((yy9 * 2 + 20) % 255).astype(np.uint8), 1),
+        np.maximum(((xx9 + yy9 + 30) % 255).astype(np.uint8), 1),
+    ], axis=0)
+    d103[:, 50:70, 50:70] = 0
+    with rasterio.open(
+        p_w103_nad27, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
+        crs="EPSG:4267", transform=from_bounds(-122.5, 37.4, -121.9, 38.0, 128, 128),
+        tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=0,
+    ) as ds:
+        ds.write(d103)
+    out["w103_nad27_4267"] = p_w103_nad27
+
+    p_w103_nad27_utm = synth_dir / "w103_nad27_utm26710.tif"
+    b_26710 = rasterio.warp.transform_bounds("EPSG:4326", "EPSG:26710", -122.5, 37.4, -121.9, 38.0)
+    with rasterio.open(
+        p_w103_nad27_utm, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
+        crs="EPSG:26710", transform=from_bounds(*b_26710, 128, 128),
+        tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=0,
+    ) as ds:
+        ds.write(d103)
+    out["w103_nad27_utm26710"] = p_w103_nad27_utm
+
+    p_w103_osgb36 = synth_dir / "w103_osgb36_4277.tif"
+    with rasterio.open(
+        p_w103_osgb36, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
+        crs="EPSG:4277", transform=from_bounds(-0.5, 51.2, 0.0, 51.7, 128, 128),
+        tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=0,
+    ) as ds:
+        ds.write(d103)
+    out["w103_osgb36_4277"] = p_w103_osgb36
+
     return out
 
 
@@ -6297,6 +6332,193 @@ def run_wave29_http_protocol_checks(
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
+    # --- Wave 103: /healthz, /readyz, /metrics live counter, /admin/clear-cache + ETag mutation, 16-way singleflight, remote striped non-COG TIFF ---
+    lb = "W103 OPS /healthz & /readyz (200 ok + no-store)"
+    if wanted(lb):
+        rh = client.get(cw_base + "/healthz")
+        rr = client.get(cw_base + "/readyz")
+        ok = (
+            rh.status_code == 200 and rh.text.strip() == "ok"
+            and rr.status_code == 200 and rr.text.strip() == "ok"
+            and "no-store" in rr.headers.get("cache-control", "")
+        )
+        rec(lb, ok, f"healthz={rh.status_code} readyz={rr.status_code} cc={rr.headers.get('cache-control')}", "/readyz")
+
+    lb = "W103 OPS /metrics Prometheus format & live counter increment"
+    if wanted(lb):
+        def _parse_prom_counter(txt: str, name: str) -> float | None:
+            for ln in txt.splitlines():
+                if ln.startswith(name + " "):
+                    return float(ln.split()[1])
+            return None
+        m1 = client.get(cw_base + "/metrics")
+        c1 = _parse_prom_counter(m1.text, "cogzilla_tiles_served_total") if m1.status_code == 200 else None
+        # Fetch a fresh tile to guarantee increment
+        client.get(cw_base + f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w29_lzw_p2_u16'])}&rescale=0,55555")
+        m2 = client.get(cw_base + "/metrics")
+        c2 = _parse_prom_counter(m2.text, "cogzilla_tiles_served_total") if m2.status_code == 200 else None
+        ok = (
+            m1.status_code == 200 and m2.status_code == 200
+            and "text/plain" in m1.headers.get("content-type", "")
+            and "cogzilla_zarr_stores_opened_total" in m1.text
+            and c1 is not None and c2 is not None and c2 > c1
+        )
+        rec(lb, ok, f"tiles_served {c1} -> {c2}", "/metrics")
+
+    w103_http_labels = (
+        "W103 HTTP /admin/clear-cache + ETag mutation (v1 -> v2)",
+        "W103 HTTP 16-way concurrent singleflight coalescing (no herd)",
+        "W103 HTTP remote striped non-COG TIFF over Range",
+    )
+    if any(wanted(x) for x in w103_http_labels):
+        import concurrent.futures
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        import time as _time103
+        w103_dir = Path(s["w29_lzw_p2_u16"]).parent / "w103_http"
+        w103_dir.mkdir(parents=True, exist_ok=True)
+        # Build >64KB uncompressed tiled uint16 COGs v1 (111) and v2 (222) so Range GETs are genuinely exercised
+        v1_p, v2_p = w103_dir / "mut_v1.tif", w103_dir / "mut_v2.tif"
+        for p_out, val in [(v1_p, 111), (v2_p, 222)]:
+            with rasterio.open(
+                p_out, "w", driver="GTiff", width=256, height=256, count=1, dtype="uint16",
+                crs="EPSG:4326", transform=from_bounds(-122.5, 37.4, -121.9, 38.0, 256, 256),
+                tiled=True, blockxsize=128, blockysize=128, compress="NONE",
+            ) as ds:
+                ds.write(np.full((1, 256, 256), val, dtype=np.uint16))
+        v1_bytes, v2_bytes = v1_p.read_bytes(), v2_p.read_bytes()
+
+        # Build remote messy non-COG striped TIFF (no overviews, 16-row strips, interior nodata=0 hole)
+        strip_p = w103_dir / "remote_striped.tif"
+        st_arr = np.full((3, 128, 128), 180, dtype=np.uint8)
+        st_arr[:, 40:88, 40:88] = 0
+        with rasterio.open(
+            strip_p, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
+            crs="EPSG:4326", transform=from_bounds(-122.5, 37.4, -121.9, 38.0, 128, 128),
+            tiled=False, blockysize=16, compress="deflate", nodata=0,
+        ) as ds:
+            ds.write(st_arr)
+        strip_bytes = strip_p.read_bytes()
+
+        srv_state = {
+            "mut_bytes": v1_bytes,
+            "mut_etag": '"w103-v1"',
+            "sf_gets": 0,
+            "lock": threading.Lock(),
+        }
+
+        class _W103Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _resolve(self):
+                if self.path == "/mut.tif":
+                    return srv_state["mut_bytes"], srv_state["mut_etag"], 0.0
+                if self.path == "/sf.tif":
+                    return v1_bytes, '"w103-sf"', 0.03
+                if self.path == "/striped.tif":
+                    return strip_bytes, '"w103-striped"', 0.0
+                return None, None, 0.0
+
+            def do_HEAD(self):
+                data, etag, _ = self._resolve()
+                if data is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("ETag", etag)
+                self.end_headers()
+
+            def do_GET(self):
+                data, etag, delay = self._resolve()
+                if data is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if self.path == "/sf.tif":
+                    with srv_state["lock"]:
+                        srv_state["sf_gets"] += 1
+                    _time103.sleep(delay)
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    s_s, e_s = rng[6:].split("-", 1)
+                    st = int(s_s) if s_s else 0
+                    en = min(int(e_s) if e_s else len(data) - 1, len(data) - 1)
+                    chunk = data[st:en + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {st}-{en}/{len(data)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("ETag", etag)
+                    self.end_headers()
+                    self.wfile.write(data)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _W103Handler)
+        srv.daemon_threads = True
+        srv_port = srv.server_address[1]
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            lb = "W103 HTTP /admin/clear-cache + ETag mutation (v1 -> v2)"
+            if wanted(lb):
+                p = f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={qe(f'http://127.0.0.1:{srv_port}/mut.tif')}"
+                r1 = client.get(cw_base + p)
+                a1 = np.load(io.BytesIO(r1.content)) if r1.status_code == 200 else None
+                m1_val = float(np.median(a1[0][a1[1] > 0])) if a1 is not None else -1.0
+                # Mutate remote COG + ETag and purge caches via /admin/clear-cache
+                srv_state["mut_bytes"] = v2_bytes
+                srv_state["mut_etag"] = '"w103-v2"'
+                rc = client.post(cw_base + "/admin/clear-cache")
+                r2 = client.get(cw_base + p)
+                a2 = np.load(io.BytesIO(r2.content)) if r2.status_code == 200 else None
+                m2_val = float(np.median(a2[0][a2[1] > 0])) if a2 is not None else -1.0
+                ok = r1.status_code == 200 and rc.status_code == 200 and r2.status_code == 200 and abs(m1_val - 111.0) < 0.5 and abs(m2_val - 222.0) < 0.5
+                rec(lb, ok, f"clear={rc.status_code} v1={m1_val:.1f} -> v2={m2_val:.1f}", p)
+
+            lb = "W103 HTTP 16-way concurrent singleflight coalescing (no herd)"
+            if wanted(lb):
+                p = f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={qe(f'http://127.0.0.1:{srv_port}/sf.tif')}"
+                barrier = threading.Barrier(16)
+                def _fetch(_i: int):
+                    with httpx.Client(timeout=30.0) as c:
+                        barrier.wait(timeout=10.0)
+                        return c.get(cw_base + p)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                    resps = list(ex.map(_fetch, range(16)))
+                all_200 = all(r.status_code == 200 for r in resps)
+                all_same = all_200 and all(r.content == resps[0].content for r in resps)
+                gets = srv_state["sf_gets"]
+                # Singleflight must coalesce 16 concurrent callers to a handful of Range GETs (<< 16*2)
+                ok = all_200 and all_same and 1 <= gets <= 12
+                rec(lb, ok, f"all_200={all_200} all_same={all_same} upstream_gets={gets}/16_callers", p)
+
+            lb = "W103 HTTP remote striped non-COG TIFF over Range"
+            if wanted(lb):
+                p = f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={qe(f'http://127.0.0.1:{srv_port}/striped.tif')}"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    a = np.load(io.BytesIO(r.content))
+                    masked_px = int((a[3] == 0).sum())
+                    valid_px = int((a[3] == 255).sum())
+                    ok = a.shape == (4, 256, 256) and masked_px > 5000 and valid_px > 30000 and np.all(a[0][a[3] == 255] == 180)
+                    rec(lb, ok, f"shape={a.shape} valid={valid_px} masked={masked_px}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+        finally:
+            srv.shutdown()
+            t_srv.join(timeout=5)
+            srv.server_close()
+
     return ran
 
 
@@ -9290,6 +9512,19 @@ def main() -> int:
                 ("PARITY W100 INT64 >2^32 POST /statistics", "POST", f"/cog/statistics?url={q(s['w99_i64_hi'])}&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "post_stats"),
                 ("PARITY W100 INT64 >2^32 /preview 64 .npy", "GET", f"/cog/preview.npy?url={q(s['w99_i64_hi'])}&max_size=64", None, "npy"),
                 ("PARITY W100 INT64 expr b1*2 .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w34_i64'])}&expression={qe('b1*2')}", None, "npy"),
+                # --- Wave 103: Real-world datum-shifted CRSs (NAD27 EPSG:4267, NAD27 UTM 10N EPSG:26710, OSGB36 EPSG:4277) ---
+                ("PARITY W103 NAD27 (EPSG:4267) tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w103_nad27_4267'])}", None, "npy"),
+                ("PARITY W103 NAD27 (EPSG:4267) tile .png", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w103_nad27_4267'])}", None, "png"),
+                ("PARITY W103 NAD27 (EPSG:4267) /point", "GET", f"/cog/point/-122.15,37.75?url={q(s['w103_nad27_4267'])}", None, "point"),
+                ("PARITY W103 NAD27 (EPSG:4267) /statistics", "GET", f"/cog/statistics?url={q(s['w103_nad27_4267'])}", None, "stats"),
+                ("PARITY W103 NAD27 (EPSG:4267) /bbox .tif", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(s['w103_nad27_4267'])}", None, "geotiff"),
+                ("PARITY W103 NAD27 UTM10N (EPSG:26710) tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w103_nad27_utm26710'])}", None, "npy"),
+                ("PARITY W103 NAD27 UTM10N (EPSG:26710) tile .png", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w103_nad27_utm26710'])}", None, "png"),
+                ("PARITY W103 NAD27 UTM10N (EPSG:26710) /point", "GET", f"/cog/point/-122.15,37.75?url={q(s['w103_nad27_utm26710'])}", None, "point"),
+                ("PARITY W103 NAD27 UTM10N (EPSG:26710) /statistics", "GET", f"/cog/statistics?url={q(s['w103_nad27_utm26710'])}", None, "stats"),
+                ("PARITY W103 OSGB36 (EPSG:4277) tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/511/340.npy?url={q(s['w103_osgb36_4277'])}", None, "npy"),
+                ("PARITY W103 OSGB36 (EPSG:4277) /point", "GET", f"/cog/point/-0.20,51.45?url={q(s['w103_osgb36_4277'])}", None, "point"),
+                ("PARITY W103 OSGB36 (EPSG:4277) /statistics", "GET", f"/cog/statistics?url={q(s['w103_osgb36_4277'])}", None, "stats"),
             ]
 
             # --- 6. INTENTIONALLY BETTER contracts (docs/titiler-divergences.md) ---
