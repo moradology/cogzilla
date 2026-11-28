@@ -136,6 +136,9 @@ struct CachedZarrStore {
 
 struct ZarrHierarchyCache {
     map: DashMap<String, CachedZarrStore>,
+    /// Per-URL singleflight locks preventing 16 concurrent cold tiles from issuing 16× duplicate
+    /// HEAD + metadata GETs when opening a remote Zarr store.
+    inflight: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     budget: cogzilla_io::ByteBudget,
 }
 
@@ -143,6 +146,7 @@ impl ZarrHierarchyCache {
     fn new() -> Self {
         Self {
             map: DashMap::new(),
+            inflight: DashMap::new(),
             budget: cogzilla_io::ByteBudget::new(1024),
         }
     }
@@ -155,6 +159,19 @@ impl ZarrHierarchyCache {
     #[inline(always)]
     fn clear(&self) {
         self.map.clear();
+        self.inflight.clear();
+    }
+
+    fn acquire_lock(&self, url: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.inflight
+            .entry(url.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn release_lock(&self, url: &str, lock: &Arc<tokio::sync::Mutex<()>>) {
+        self.inflight
+            .remove_if(url, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
     }
 
     #[inline(always)]
@@ -208,10 +225,13 @@ struct ZarrChunkEntry {
     last_used: AtomicU64,
 }
 
-/// Bounded LRU remote Zarr chunk cache backed by [`ByteBudget`] (eliminates 100% cache-clear
-/// cliffs on overflow and stores zero-copy `Bytes`).
+/// Bounded LRU remote Zarr chunk & shard-range cache backed by [`ByteBudget`] with per-key
+/// singleflight deduplication (eliminates both 100% cache-clear cliffs on overflow and N×
+/// thundering herds on cold Zarr v2 chunks & Zarr v3 sharded ranges/sizes).
 struct ZarrRemoteChunkCache {
     map: DashMap<Arc<str>, ZarrChunkEntry, ahash::RandomState>,
+    inflight: DashMap<Arc<str>, Arc<tokio::sync::Mutex<()>>, ahash::RandomState>,
+    size_cache: DashMap<Arc<str>, Option<u64>, ahash::RandomState>,
     budget: ByteBudget,
 }
 
@@ -219,6 +239,8 @@ impl ZarrRemoteChunkCache {
     fn new(max_bytes: u64) -> Self {
         Self {
             map: DashMap::with_hasher(ahash::RandomState::new()),
+            inflight: DashMap::with_hasher(ahash::RandomState::new()),
+            size_cache: DashMap::with_hasher(ahash::RandomState::new()),
             budget: ByteBudget::new(max_bytes),
         }
     }
@@ -227,6 +249,81 @@ impl ZarrRemoteChunkCache {
         let entry = self.map.get(uri)?;
         self.budget.touch_hit(&entry.last_used);
         Some(entry.bytes.clone())
+    }
+
+    fn acquire_lock(&self, key: &Arc<str>) -> Arc<tokio::sync::Mutex<()>> {
+        self.inflight
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn release_lock(&self, key: &Arc<str>, lock: &Arc<tokio::sync::Mutex<()>>) {
+        self.inflight
+            .remove_if(key, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
+    }
+
+    /// Singleflight cache lookup or fetch for a remote Zarr chunk or byte-range key.
+    /// Cancel-safe: if the owning task is dropped mid-fetch, the per-key mutex releases
+    /// automatically and the next waiter takes over.
+    async fn get_or_fetch<F, Fut>(&self, key: &str, fetch: F) -> Result<Option<Vec<u8>>, ZarrError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<Bytes>, ZarrError>>,
+    {
+        if let Some(cached) = self.get(key) {
+            return Ok(Some(cached.to_vec()));
+        }
+        let arc_key: Arc<str> = Arc::from(key);
+        let lock = self.acquire_lock(&arc_key);
+        let _guard = lock.lock().await;
+        if let Some(cached) = self.get(key) {
+            drop(_guard);
+            self.release_lock(&arc_key, &lock);
+            return Ok(Some(cached.to_vec()));
+        }
+        let res = fetch().await;
+        let out = match res {
+            Ok(Some(bytes)) => {
+                let vec = bytes.to_vec();
+                self.put(arc_key.clone(), bytes);
+                Ok(Some(vec))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        };
+        drop(_guard);
+        self.release_lock(&arc_key, &lock);
+        out
+    }
+
+    /// Singleflight cached `HEAD` size lookup (used by Zarr v3 sharded stores to locate shard footers).
+    async fn get_or_fetch_size<F, Fut>(&self, uri: &str, fetch: F) -> Result<Option<u64>, ZarrError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<u64>, ZarrError>>,
+    {
+        if let Some(sz) = self.size_cache.get(uri) {
+            return Ok(*sz);
+        }
+        let arc_key: Arc<str> = Arc::from(format!("sz:{uri}"));
+        let lock = self.acquire_lock(&arc_key);
+        let _guard = lock.lock().await;
+        if let Some(sz) = self.size_cache.get(uri) {
+            drop(_guard);
+            self.release_lock(&arc_key, &lock);
+            return Ok(*sz);
+        }
+        let res = fetch().await;
+        if let Ok(sz) = &res {
+            if self.size_cache.len() >= 8192 {
+                self.size_cache.clear();
+            }
+            self.size_cache.insert(Arc::from(uri), *sz);
+        }
+        drop(_guard);
+        self.release_lock(&arc_key, &lock);
+        res
     }
 
     fn put(&self, uri: Arc<str>, bytes: Bytes) {
@@ -259,6 +356,7 @@ impl ZarrRemoteChunkCache {
         if removed > 0 {
             self.budget.sub(removed);
         }
+        self.size_cache.clear();
     }
 
     fn current_bytes(&self) -> u64 {
@@ -506,20 +604,17 @@ impl ZarrStore for ServerZarrStore {
                 let io = Arc::clone(io);
                 let key_owned = key.to_string();
                 Box::pin(async move {
-                    if let Some(cached) = zarr_remote_chunk_cache().get(&uri) {
-                        return Ok(Some(cached.to_vec()));
-                    }
-                    match io
-                        .fetch_uri_bytes(&uri, cogzilla_zarr::MAX_DECODED_CHUNK_BYTES)
+                    zarr_remote_chunk_cache()
+                        .get_or_fetch(&uri, || async {
+                            match io
+                                .fetch_uri_bytes(&uri, cogzilla_zarr::MAX_DECODED_CHUNK_BYTES)
+                                .await
+                            {
+                                Ok(bytes) => Ok(Some(bytes)),
+                                Err(err) => map_io_err(key_owned, err),
+                            }
+                        })
                         .await
-                    {
-                        Ok(bytes) => {
-                            let vec = bytes.to_vec();
-                            zarr_remote_chunk_cache().put(Arc::from(uri), bytes);
-                            Ok(Some(vec))
-                        }
-                        Err(err) => map_io_err(key_owned, err),
-                    }
                 })
             }
         }
@@ -541,10 +636,15 @@ impl ZarrStore for ServerZarrStore {
                     if start >= end {
                         return Ok(Some(Vec::new()));
                     }
-                    match io.fetch_uri_range(&uri, start, end).await {
-                        Ok(bytes) => Ok(Some(bytes.to_vec())),
-                        Err(err) => map_io_err(key_owned, err),
-                    }
+                    let cache_key = format!("{uri}#r:{start}-{end}");
+                    zarr_remote_chunk_cache()
+                        .get_or_fetch(&cache_key, || async {
+                            match io.fetch_uri_range(&uri, start, end).await {
+                                Ok(bytes) => Ok(Some(bytes)),
+                                Err(err) => map_io_err(key_owned, err),
+                            }
+                        })
+                        .await
                 })
             }
         }
@@ -558,10 +658,14 @@ impl ZarrStore for ServerZarrStore {
                 let io = Arc::clone(io);
                 let key_owned = key.to_string();
                 Box::pin(async move {
-                    match io.fetch_uri_size(&uri).await {
-                        Ok(size) => Ok(size),
-                        Err(err) => map_io_err(key_owned, err),
-                    }
+                    zarr_remote_chunk_cache()
+                        .get_or_fetch_size(&uri, || async {
+                            match io.fetch_uri_size(&uri).await {
+                                Ok(size) => Ok(size),
+                                Err(err) => map_io_err(key_owned, err),
+                            }
+                        })
+                        .await
                 })
             }
         }
@@ -954,6 +1058,22 @@ async fn open_store_and_hierarchy(
                 return Ok((store, Arc::clone(&entry.hierarchy), entry.validator.clone()));
             }
 
+            // Singleflight cold open / TTL revalidation per remote Zarr URL so concurrent viewport
+            // requests do 1 open instead of N duplicate HEAD + metadata GETs.
+            let open_lock = cache.acquire_lock(url);
+            let _guard = open_lock.lock().await;
+
+            if ttl > Duration::ZERO
+                && let Some(entry) = cache.map.get(url)
+                && entry.fetched_at.elapsed() < ttl
+            {
+                cache.touch(&entry);
+                let res = (store, Arc::clone(&entry.hierarchy), entry.validator.clone());
+                drop(_guard);
+                cache.release_lock(url, &open_lock);
+                return Ok(res);
+            }
+
             // Probe root metadata validator cheaply via shared CogStore HEAD (ETag / Last-Modified)
             let mut remote_validator = String::new();
             for meta_name in ["zarr.json", ".zmetadata"] {
@@ -969,10 +1089,21 @@ async fn open_store_and_hierarchy(
             {
                 entry.fetched_at = Instant::now();
                 cache.touch(&entry);
-                return Ok((store, Arc::clone(&entry.hierarchy), remote_validator));
+                let res = (store, Arc::clone(&entry.hierarchy), remote_validator);
+                drop(_guard);
+                cache.release_lock(url, &open_lock);
+                return Ok(res);
             }
 
-            let hierarchy = Arc::new(ZarrHierarchy::open(&store).await?);
+            let open_res = ZarrHierarchy::open(&store).await;
+            let hierarchy = match open_res {
+                Ok(h) => Arc::new(h),
+                Err(e) => {
+                    drop(_guard);
+                    cache.release_lock(url, &open_lock);
+                    return Err(e);
+                }
+            };
             ZARR_METRICS.stores_opened.fetch_add(1, Ordering::Relaxed);
             let validator = if remote_validator.is_empty() {
                 format!("http:gen:{}", ZARR_METRICS.stores_opened.load(Ordering::Relaxed))
@@ -990,6 +1121,8 @@ async fn open_store_and_hierarchy(
                 },
                 io.max_open_uris(),
             );
+            drop(_guard);
+            cache.release_lock(url, &open_lock);
             Ok((store, hierarchy, validator))
         }
     }
@@ -1964,6 +2097,36 @@ mod tests {
                 expected_substr
             );
         }
+    }
+
+    #[tokio::test]
+    async fn zarr_remote_chunk_cache_singleflights_16_concurrent_misses() {
+        let cache = Arc::new(ZarrRemoteChunkCache::new(1024 * 1024));
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let c = cache.clone();
+            let f = fetches.clone();
+            handles.push(tokio::spawn(async move {
+                c.get_or_fetch("https://example.invalid/store.zarr/elev/0.0", || async {
+                    f.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok(Some(Bytes::from_static(b"chunk-payload")))
+                })
+                .await
+                .unwrap()
+                .unwrap()
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap(), b"chunk-payload");
+        }
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "16 concurrent misses must coalesce into 1 upstream fetch"
+        );
+        assert_eq!(cache.inflight.len(), 0, "idle inflight lock must be pruned");
     }
 
     #[test]
