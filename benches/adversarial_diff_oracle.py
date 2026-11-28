@@ -5100,6 +5100,22 @@ def run_wave28_wms_and_mosaic_checks(
         "W43 MOSAIC expression + colormap_name=viridis .png",
         "W54 MOSAIC bidx=3,2,1 + pixel_selection=median + color_formula .png",
         "W54 MOSAIC POST /statistics donut coord_crs=EPSG:3857",
+        "W102 MOSAIC het-CRS+dtype pixel_selection=first .npy (+ X-Assets)",
+        "W102 MOSAIC het-CRS+dtype pixel_selection=highest .npy",
+        "W102 MOSAIC het-CRS+dtype pixel_selection=lowest .npy",
+        "W102 MOSAIC het-CRS+dtype pixel_selection=mean .npy",
+        "W102 MOSAIC het-CRS+dtype pixel_selection=median .npy",
+        "W102 MOSAIC het-CRS+dtype pixel_selection=stdev .npy",
+        "W102 MOSAIC het-CRS+dtype pixel_selection=count .npy",
+        "W102 MOSAIC het-CRS+dtype WorldCRS84Quad non-3857 TMS .npy",
+        "W102 MOSAIC het-CRS+dtype buffer=4 tile .npy",
+        "W102 MOSAIC het-CRS+dtype return_mask=false tile .npy",
+        "W102 MOSAIC het-CRS+dtype /bbox dst_crs=EPSG:32610 .tif",
+        "W102 MOSAIC het-CRS+dtype POST /feature shape_mask=false vs true .npy",
+        "W102 MOSAIC het-CRS+dtype POST /feature coord_crs=EPSG:32610 .tif",
+        "W102 MOSAIC scaled int16 unscale=true pixel_selection=mean .npy",
+        "W102 MOSAIC DEM algorithm=hillshade tile .png",
+        "W102 MOSAIC DEM algorithm=slope /bbox .tif",
     ]
     if not any(wanted(lb) for lb in labels):
         return 0
@@ -5773,6 +5789,350 @@ def run_wave28_wms_and_mosaic_checks(
                         gpu_diffs.append({"label": lb, "detail": d_st})
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
+
+    # --- Wave 102: MosaicJSON Deep Stress (heterogeneous 3-CRS/3-dtype stack, all pixel_selection, TMS, buffer, dst_crs, shape_mask, unscale, DEM algorithms) ---
+    w102_labels = [l for l in labels if l.startswith("W102 ")]
+    if any(wanted(l) for l in w102_labels):
+        from rasterio.warp import transform_bounds as _tb102
+        w102_dir = tmp_dir / "w102_mosaic"
+        w102_dir.mkdir(parents=True, exist_ok=True)
+        # Scene 1: EPSG:32610 (UTM 10N), uint16, value=100, central nodata=0 hole
+        utm_b = _tb102("EPSG:4326", "EPSG:32610", -122.55, 37.40, -121.95, 38.05)
+        s1_p = w102_dir / "s1_utm32610_u16.tif"
+        a1 = np.full((1, 128, 128), 100, dtype=np.uint16)
+        a1[:, 28:92, 28:92] = 0
+        with rasterio.open(
+            s1_p, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint16",
+            crs="EPSG:32610", transform=from_bounds(*utm_b, 128, 128),
+            tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=0,
+        ) as ds:
+            ds.write(a1)
+        # Scene 2: EPSG:4326 (WGS84), int16, value=200, shifted nodata=-9999 hole
+        s2_p = w102_dir / "s2_wgs4326_i16.tif"
+        a2 = np.full((1, 128, 128), 200, dtype=np.int16)
+        a2[:, 52:112, 52:112] = -9999
+        with rasterio.open(
+            s2_p, "w", driver="GTiff", width=128, height=128, count=1, dtype="int16",
+            crs="EPSG:4326", transform=from_bounds(-122.55, 37.40, -121.95, 38.05, 128, 128),
+            tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=-9999,
+        ) as ds:
+            ds.write(a2)
+        # Scene 3: EPSG:3857 (WebMercator), float32, value=300.5, full coverage
+        m3857_b = _tb102("EPSG:4326", "EPSG:3857", -122.55, 37.40, -121.95, 38.05)
+        s3_p = w102_dir / "s3_merc3857_f32.tif"
+        a3 = np.full((1, 128, 128), 300.5, dtype=np.float32)
+        with rasterio.open(
+            s3_p, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
+            crs="EPSG:3857", transform=from_bounds(*m3857_b, 128, 128),
+            tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=np.nan,
+        ) as ds:
+            ds.write(a3)
+        qks102 = sorted({
+            mercantile.quadkey(mercantile.tile(lo, la, 10))
+            for lo in (-122.5, -122.25, -122.0)
+            for la in (37.45, 37.75, 38.0)
+        })
+        mj_het = w102_dir / "het_crs_dtype.json"
+        mj_het.write_text(json.dumps({
+            "mosaicjson": "0.0.3", "minzoom": 7, "maxzoom": 14, "quadkey_zoom": 10,
+            "bounds": [-122.55, 37.40, -121.95, 38.05],
+            "tiles": {qk: [str(s1_p), str(s2_p), str(s3_p)] for qk in qks102},
+        }))
+
+        def _check_gpu_npy_w102(lb_name: str, path_u: str, cpu_bytes: bytes, method: str = "GET", payload=None) -> None:
+            if not gpu_base:
+                return
+            rg = client.post(gpu_base + path_u, json=payload) if method == "POST" else client.get(gpu_base + path_u)
+            if rg.status_code != 200:
+                gpu_diffs.append({"label": lb_name, "detail": f"GPU HTTP {rg.status_code}"})
+                return
+            ac = np.load(io.BytesIO(cpu_bytes))
+            ag = np.load(io.BytesIO(rg.content))
+            if ac.shape != ag.shape or ac.dtype != ag.dtype or not np.allclose(ac, ag, atol=1e-3, equal_nan=True):
+                gpu_diffs.append({"label": lb_name, "detail": f"shape={ac.shape}/{ag.shape} dtype={ac.dtype}/{ag.dtype}"})
+
+        # Tile 10/164/396 covers [-122.34375, 37.71859, -121.99219, 37.99616] -> hits all 3 overlap regions!
+        lb = "W102 MOSAIC het-CRS+dtype pixel_selection=first .npy (+ X-Assets)"
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.npy?url={q(mj_het)}&pixel_selection=first"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                low = np.finfo(a.dtype).min
+                v = a[0][a[1] > low]
+                n100 = int(np.isclose(v, 100.0, atol=0.5).sum())
+                n200 = int(np.isclose(v, 200.0, atol=0.5).sum())
+                n300 = int(np.isclose(v, 300.5, atol=0.5).sum())
+                x_assets = r.headers.get("x-assets", "")
+                ok = a.shape == (2, 256, 256) and n100 > 1000 and n200 > 1000 and n300 > 1000 and "s1_utm32610_u16.tif" in x_assets
+                rec(lb, ok, f"dtype={a.dtype} n100={n100} n200={n200} n300.5={n300} x_assets={len(x_assets.split(','))}", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
+
+        lb = "W102 MOSAIC het-CRS+dtype pixel_selection=highest .npy"
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.npy?url={q(mj_het)}&pixel_selection=highest"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                low = np.finfo(a.dtype).min
+                v = a[0][a[1] > low]
+                ok = len(v) > 50000 and np.allclose(v, 300.5, atol=0.1)
+                rec(lb, ok, f"valid={len(v)} min={float(v.min()):.2f} max={float(v.max()):.2f}", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W102 MOSAIC het-CRS+dtype pixel_selection=lowest .npy"
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.npy?url={q(mj_het)}&pixel_selection=lowest"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                low = np.finfo(a.dtype).min
+                v = a[0][a[1] > low]
+                n100 = int(np.isclose(v, 100.0, atol=0.5).sum())
+                n200 = int(np.isclose(v, 200.0, atol=0.5).sum())
+                n300 = int(np.isclose(v, 300.5, atol=0.5).sum())
+                ok = n100 > 1000 and n200 > 1000 and n300 > 1000
+                rec(lb, ok, f"n100={n100} n200={n200} n300.5={n300}", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W102 MOSAIC het-CRS+dtype pixel_selection=mean .npy"
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.npy?url={q(mj_het)}&pixel_selection=mean"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                low = np.finfo(a.dtype).min
+                v = a[0][a[1] > low]
+                # 3-scene mean=(100+200+300.5)/3=200.1667, 2-scene=(200+300.5)/2=250.25, 1-scene=300.5
+                m3 = int(np.isclose(v, 200.1667, atol=0.5).sum())
+                m2 = int(np.isclose(v, 250.25, atol=0.5).sum())
+                m1 = int(np.isclose(v, 300.5, atol=0.5).sum())
+                ok = m3 > 1000 and m2 > 1000 and m1 > 1000
+                rec(lb, ok, f"m3(200.17)={m3} m2(250.25)={m2} m1(300.5)={m1}", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W102 MOSAIC het-CRS+dtype pixel_selection=median .npy"
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.npy?url={q(mj_het)}&pixel_selection=median"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                low = np.finfo(a.dtype).min
+                v = a[0][a[1] > low]
+                m3 = int(np.isclose(v, 200.0, atol=0.5).sum())
+                m2 = int(np.isclose(v, 250.25, atol=0.5).sum())
+                m1 = int(np.isclose(v, 300.5, atol=0.5).sum())
+                ok = m3 > 1000 and m2 > 1000 and m1 > 1000
+                rec(lb, ok, f"med3(200)={m3} med2(250.25)={m2} med1(300.5)={m1}", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W102 MOSAIC het-CRS+dtype pixel_selection=stdev .npy"
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.npy?url={q(mj_het)}&pixel_selection=stdev"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                low = np.finfo(a.dtype).min
+                v = a[0][a[1] > low]
+                # std([100,200,300.5])=81.854, std([200,300.5])=50.25, std([300.5])=0.0
+                s3 = int(np.isclose(v, 81.854, atol=0.5).sum())
+                s2 = int(np.isclose(v, 50.25, atol=0.5).sum())
+                s1 = int(np.isclose(v, 0.0, atol=0.5).sum())
+                ok = s3 > 1000 and s2 > 1000 and s1 > 1000
+                rec(lb, ok, f"std3(81.85)={s3} std2(50.25)={s2} std1(0)={s1}", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W102 MOSAIC het-CRS+dtype pixel_selection=count .npy"
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.npy?url={q(mj_het)}&pixel_selection=count"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                low = np.finfo(a.dtype).min if np.issubdtype(a.dtype, np.floating) else 0
+                v = a[0][a[1] > low]
+                c3 = int((v == 3).sum())
+                c2 = int((v == 2).sum())
+                c1 = int((v == 1).sum())
+                ok = c3 > 1000 and c2 > 1000 and c1 > 1000
+                rec(lb, ok, f"dtype={a.dtype} c3={c3} c2={c2} c1={c1}", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W102 MOSAIC het-CRS+dtype WorldCRS84Quad non-3857 TMS .npy"
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WorldCRS84Quad/8/82/74.npy?url={q(mj_het)}&pixel_selection=mean"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                low = np.finfo(a.dtype).min
+                v = a[0][a[1] > low]
+                ccrs = r.headers.get("content-crs", "")
+                ok = a.shape == (2, 256, 256) and len(v) > 5000 and ccrs == "<http://www.opengis.net/def/crs/OGC/0/CRS84>"
+                rec(lb, ok, f"valid={len(v)} crs={ccrs}", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W102 MOSAIC het-CRS+dtype buffer=4 tile .npy"
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.npy?url={q(mj_het)}&pixel_selection=mean&buffer=4"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                ok = a.shape == (2, 264, 264)
+                rec(lb, ok, f"shape={a.shape}", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W102 MOSAIC het-CRS+dtype return_mask=false tile .npy"
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.npy?url={q(mj_het)}&pixel_selection=mean&return_mask=false"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                ok = a.shape == (1, 256, 256) and np.isfinite(a).sum() > 50000
+                rec(lb, ok, f"shape={a.shape} finite={int(np.isfinite(a).sum())}", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W102 MOSAIC het-CRS+dtype /bbox dst_crs=EPSG:32610 .tif"
+        if wanted(lb):
+            p = f"/mosaicjson/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(mj_het)}&dst_crs=EPSG:32610&pixel_selection=mean"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                ccrs = r.headers.get("content-crs", "")
+                x_assets = r.headers.get("x-assets", "")
+                with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
+                    a = ds.read()
+                    epsg = ds.crs.to_epsg() if ds.crs else None
+                ok = epsg == 32610 and a.shape == (2, 64, 64) and int((a[1] > 0).sum()) > 3900 and "EPSG/0/32610" in ccrs and bool(x_assets)
+                rec(lb, ok, f"epsg={epsg} valid={int((a[1]>0).sum())} crs={ccrs}", p)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W102 MOSAIC het-CRS+dtype POST /feature shape_mask=false vs true .npy"
+        if wanted(lb):
+            tri = {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.25, 37.95], [-122.45, 37.55]]]}}
+            pt = f"/mosaicjson/feature/64x64.npy?url={q(mj_het)}&pixel_selection=mean&shape_mask=true"
+            pf = f"/mosaicjson/feature/64x64.npy?url={q(mj_het)}&pixel_selection=mean&shape_mask=false"
+            rt, rf = client.post(cw_base + pt, json=tri), client.post(cw_base + pf, json=tri)
+            if rt.status_code == 200 and rf.status_code == 200:
+                at, af = np.load(io.BytesIO(rt.content)), np.load(io.BytesIO(rf.content))
+                low = np.finfo(at.dtype).min
+                vt, vf = int((at[1] > low).sum()), int((af[1] > low).sum())
+                ok = 1800 < vt < 2300 and vf == 4096
+                rec(lb, ok, f"masked={vt} unmasked={vf}", pf)
+                _check_gpu_npy_w102(lb, pf, rf.content, method="POST", payload=tri)
+            else:
+                rec(lb, False, f"HTTP {rt.status_code}/{rf.status_code}", pf)
+
+        lb = "W102 MOSAIC het-CRS+dtype POST /feature coord_crs=EPSG:32610 .tif"
+        if wanted(lb):
+            ux0, uy0, ux1, uy1 = _tb102("EPSG:4326", "EPSG:32610", -122.40, 37.60, -122.10, 37.90)
+            utm_box = {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[ux0, uy0], [ux1, uy0], [ux1, uy1], [ux0, uy1], [ux0, uy0]]]}}
+            p = f"/mosaicjson/feature/64x64.tif?url={q(mj_het)}&coord_crs=EPSG:32610&pixel_selection=mean"
+            r = client.post(cw_base + p, json=utm_box)
+            if r.status_code == 200:
+                with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
+                    epsg = ds.crs.to_epsg() if ds.crs else None
+                    berr = max(abs(a - b) for a, b in zip(ds.bounds, (ux0, uy0, ux1, uy1)))
+                ok = epsg == 32610 and berr < 1.0  # exact UTM bounds (no double-envelope inflation!)
+                rec(lb, ok, f"epsg={epsg} berr={berr:.4f}m", p)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        # Scaled int16 + DEM algorithm MosaicJSON
+        sc1_p = w102_dir / "sc1_i16.tif"
+        sc2_p = w102_dir / "sc2_i16.tif"
+        yy102, xx102 = np.mgrid[0:128, 0:128]
+        # sc1: raw=1000, scale=0.01, offset=10 -> unscaled=20.0; sc2: raw=2000, scale=0.02, offset=0 -> unscaled=40.0; mean=30.0
+        for sp, raw_arr, sc_val, off_val in [
+            (sc1_p, np.full((1, 128, 128), 1000, dtype=np.int16), 0.01, 10.0),
+            (sc2_p, np.full((1, 128, 128), 2000, dtype=np.int16), 0.02, 0.0),
+        ]:
+            with rasterio.open(
+                sp, "w", driver="GTiff", width=128, height=128, count=1, dtype="int16",
+                crs="EPSG:4326", transform=from_bounds(-122.55, 37.45, -121.95, 38.05, 128, 128),
+                tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=-32768,
+            ) as ds:
+                ds.write(raw_arr)
+                ds.scales = (sc_val,)
+                ds.offsets = (off_val,)
+        mj_sc = w102_dir / "scaled_i16.json"
+        mj_sc.write_text(json.dumps({
+            "mosaicjson": "0.0.3", "minzoom": 7, "maxzoom": 14, "quadkey_zoom": 10,
+            "bounds": [-122.55, 37.45, -121.95, 38.05],
+            "tiles": {qk: [str(sc1_p), str(sc2_p)] for qk in qks102},
+        }))
+
+        lb = "W102 MOSAIC scaled int16 unscale=true pixel_selection=mean .npy"
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.npy?url={q(mj_sc)}&unscale=true&pixel_selection=mean"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                low = np.finfo(a.dtype).min
+                v = a[0][a[1] > low]
+                ok = len(v) > 50000 and np.allclose(v, 30.0, atol=1e-2)
+                rec(lb, ok, f"valid={len(v)} min={float(v.min()):.3f} max={float(v.max()):.3f} (exp 30.0)", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        dem_p = w102_dir / "dem_ramp.tif"
+        dem_arr = (500.0 + xx102.astype(np.float32) * 12.0 + yy102.astype(np.float32) * 8.0)[None, :, :]
+        with rasterio.open(
+            dem_p, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
+            crs="EPSG:4326", transform=from_bounds(-122.55, 37.45, -121.95, 38.05, 128, 128),
+            tiled=True, blockxsize=64, blockysize=64, compress="deflate", nodata=np.nan,
+        ) as ds:
+            ds.write(dem_arr)
+        mj_dem = w102_dir / "dem_mosaic.json"
+        mj_dem.write_text(json.dumps({
+            "mosaicjson": "0.0.3", "minzoom": 7, "maxzoom": 14, "quadkey_zoom": 10,
+            "bounds": [-122.55, 37.45, -121.95, 38.05],
+            "tiles": {qk: [str(dem_p)] for qk in qks102},
+        }))
+
+        lb = "W102 MOSAIC DEM algorithm=hillshade tile .png"
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.png?url={q(mj_dem)}&algorithm=hillshade"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                im = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
+                ok = im.shape == (256, 256, 4) and int((im[:, :, 3] > 0).sum()) > 50000 and int(im[:, :, 0].max()) > 100
+                rec(lb, ok, f"shape={im.shape} valid={int((im[:,:,3]>0).sum())} max={int(im[:,:,0].max())}", p)
+                check_gpu_img(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W102 MOSAIC DEM algorithm=slope /bbox .tif"
+        if wanted(lb):
+            p = f"/mosaicjson/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(mj_dem)}&algorithm=slope"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
+                    a = ds.read()
+                valid = a[0][a[1] > 0] if a.shape[0] >= 2 else a[0].ravel()
+                ok = a.shape[1:] == (64, 64) and len(valid) > 3500 and float(valid.max()) > 0.0
+                rec(lb, ok, f"shape={a.shape} valid={len(valid)} max_slope={float(valid.max()):.3f}", p)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
 
     return ran
 
