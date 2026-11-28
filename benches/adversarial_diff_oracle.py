@@ -2921,6 +2921,44 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         ds.write(rgb96_gcp)
     out["w96_gcp_quad_rgb"] = p_w96_gcp_quad
 
+    # Wave 99: 3-band float16 (NBITS=16) with Predictor=3 (chunky 6 byte-planes & planar ZSTD) + int64 > 2^32 (exact 53-bit)
+    f16_3b = np.stack([
+        (10.5 + xx9 * 2.0 + yy9 * 0.25).astype(np.float16).astype(np.float32),
+        (25.25 + yy9 * 1.75 + xx9 * 0.5).astype(np.float16).astype(np.float32),
+        (5.0 + (xx9 + yy9) * 1.0).astype(np.float16).astype(np.float32),
+    ])
+    f16_3b[:, 75:95, 60:80] = -9999.0
+    p_w99_f16_c = synth_dir / "w99_f16_3b_p3_chunky.tif"
+    with rasterio.open(
+        p_w99_f16_c, "w", driver="GTiff", width=128, height=128, count=3, dtype="float32",
+        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
+        compress="deflate", predictor=3, nbits=16, nodata=-9999.0, interleave="pixel",
+    ) as ds:
+        ds.write(f16_3b)
+    out["w99_f16_3b_p3_chunky"] = p_w99_f16_c
+
+    p_w99_f16_p = synth_dir / "w99_f16_3b_p3_planar.tif"
+    with rasterio.open(
+        p_w99_f16_p, "w", driver="GTiff", width=128, height=128, count=3, dtype="float32",
+        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
+        compress="zstd", predictor=3, nbits=16, nodata=-9999.0, interleave="band",
+    ) as ds:
+        ds.write(f16_3b)
+    with rasterio.open(p_w99_f16_p) as ds:
+        assert ds.interleaving == rasterio.enums.Interleaving.band
+    out["w99_f16_3b_p3_planar"] = p_w99_f16_p
+
+    p_w99_i64_hi = synth_dir / "w99_i64_hi.tif"
+    i64_hi = (np.int64(-5_000_000_000) + xx9.astype(np.int64) * np.int64(100_000_001) + yy9.astype(np.int64) * np.int64(1_000_003))
+    i64_hi[75:95, 60:80] = np.int64(-9_000_000_000)
+    with rasterio.open(
+        p_w99_i64_hi, "w", driver="GTiff", width=128, height=128, count=1, dtype="int64",
+        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
+        compress="deflate", nodata=-9_000_000_000, BIGTIFF="YES",
+    ) as ds:
+        ds.write(i64_hi, 1)
+    out["w99_i64_hi"] = p_w99_i64_hi
+
     return out
 
 
@@ -8462,6 +8500,22 @@ def main() -> int:
                 ("PARITY W98 STAC u16 nodata=65535 override POST /statistics", "POST", f"/stac/statistics?url={q(s['w83_stac_u16_i16'])}&assets=u16&nodata=65535&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "post_stats"),
                 ("PARITY W98 STAC i16 nodata=0 override (unmasks -32768) tile .npy", "GET", f"/stac/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w83_stac_u16_i16'])}&assets=i16&nodata=0", None, "npy"),
                 ("PARITY W98 STAC i16 nodata=0 override /point (-32768 valid)", "GET", f"/stac/point/-122.22,37.67?url={q(s['w83_stac_u16_i16'])}&assets=i16&nodata=0", None, "point"),
+                # --- Wave 99: 3-band float16 Predictor=3 (chunky & planar ZSTD) + signed int64 > 2^32 (exact 53-bit) ---
+                ("PARITY W99 F16-3B P3 chunky tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w99_f16_3b_p3_chunky'])}", None, "npy"),
+                ("PARITY W99 F16-3B P3 chunky POST /statistics", "POST", f"/cog/statistics?url={q(s['w99_f16_3b_p3_chunky'])}&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "post_stats"),
+                ("PARITY W99 F16-3B P3 chunky tile .png (rescale 0..300)", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w99_f16_3b_p3_chunky'])}&rescale=0,300", None, "png"),
+                ("PARITY W99 F16-3B P3 chunky /bbox 64x64.npy", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w99_f16_3b_p3_chunky'])}", None, "npy"),
+                ("PARITY W99 F16-3B P3 chunky /point", "GET", f"/cog/point/-122.15,37.75?url={q(s['w99_f16_3b_p3_chunky'])}", None, "point"),
+                ("PARITY W99 F16-3B P3 chunky GET /statistics", "GET", f"/cog/statistics?url={q(s['w99_f16_3b_p3_chunky'])}", None, "stats"),
+                ("PARITY W99 F16-3B P3 planar ZSTD tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w99_f16_3b_p3_planar'])}", None, "npy"),
+                ("PARITY W99 F16-3B P3 planar ZSTD /bbox 64x64.npy", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w99_f16_3b_p3_planar'])}", None, "npy"),
+                ("PARITY W99 F16-3B P3 planar ZSTD /point", "GET", f"/cog/point/-122.15,37.75?url={q(s['w99_f16_3b_p3_planar'])}", None, "point"),
+                ("PARITY W99 INT64 >2^32 exact tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w99_i64_hi'])}", None, "npy"),
+                ("PARITY W99 INT64 >2^32 exact tile .tif", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w99_i64_hi'])}", None, "geotiff"),
+                ("PARITY W99 INT64 >2^32 exact /bbox 64x64.npy", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w99_i64_hi'])}", None, "npy"),
+                ("PARITY W99 INT64 >2^32 exact /bbox 64x64.tif", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(s['w99_i64_hi'])}", None, "geotiff"),
+                ("PARITY W99 INT64 >2^32 exact /point", "GET", f"/cog/point/-122.15,37.75?url={q(s['w99_i64_hi'])}", None, "point"),
+                ("PARITY W99 INT64 >2^32 exact GET /statistics", "GET", f"/cog/statistics?url={q(s['w99_i64_hi'])}", None, "stats"),
             ]
 
             # --- 6. INTENTIONALLY BETTER contracts (docs/titiler-divergences.md) ---
