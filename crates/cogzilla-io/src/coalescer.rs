@@ -6,9 +6,10 @@
 //! sit back-to-back in the blobstore.
 //!
 //! `RemoteRangeCoalescer` micro-batches remote block misses per `dataset_id` over a tiny window
-//! (`COGZILLA_RANGE_COALESCE_MS`, default `1 ms`, `0` disables), merges all concurrent requests'
-//! byte ranges through `coalesce_ranges`, executes the merged spans in parallel, and fans the
-//! exact sliced `Bytes` back to each caller's `oneshot` channel.
+//! (`COGZILLA_RANGE_COALESCE_MS`, default `0` = off; set `1` or `2` ms for single-node or
+//! consistent-hashed / HTTP/2-sticky HA clusters), merges all concurrent requests' byte ranges
+//! through `coalesce_ranges`, executes the merged spans in parallel, and fans the exact sliced
+//! `Bytes` back to each caller's `oneshot` channel.
 //!
 //! - Zero overhead on local files and cache hits (never called).
 //! - 100% cancel-safe: dropping a caller's future simply drops its `oneshot::Receiver`; other
@@ -25,7 +26,7 @@ use tokio::sync::{Notify, oneshot};
 use crate::backend::{CogSource, IoError, RemoteValidator, TileByteReq, coalesce_ranges};
 use crate::cache::{BlockKey, RawBlockCache};
 
-const DEFAULT_COALESCE_MS: u64 = 1;
+const DEFAULT_COALESCE_MS: u64 = 0;
 const FLUSH_ITEM_THRESHOLD: usize = 32;
 const FLUSH_BYTE_THRESHOLD: u64 = 2 * 1024 * 1024;
 

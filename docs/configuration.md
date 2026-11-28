@@ -44,6 +44,8 @@ S3 and HTTP behavior is set through the same environment variables GDAL and the 
 | `GDAL_HTTP_MAX_RETRY` (or `AWS_MAX_ATTEMPTS`) | Retries for transient failures. Default 3. |
 | `GDAL_HTTP_CONNECTTIMEOUT`, `GDAL_HTTP_TIMEOUT` | Connect timeout (default 10 s) and per-read timeout (default 30 s). Since 0.1.2. |
 | `COGZILLA_MAX_UPSTREAM_FETCHES` | Maximum concurrent S3/GCS/Azure/HTTP range requests (default 64). Backs off automatically on `429`/`503`/timeouts (AIMD, floor 4) and recovers on clean responses. |
+| `COGZILLA_RANGE_GAP_KB` | Maximum byte gap (in KiB) merged when coalescing nearby remote COG block ranges into a single Range GET (default `32`, max `1024`). `32 KiB` bridges COG tile leaders and tight row gaps with ~0–5% byte overhead; any unrequested IFD blocks bridged inside a coalesced span are stashed into the L2 compressed RAM cache automatically. Operators on fast in-region S3/GCS/Azure links may raise this to `64`–`256` to trade extra bytes for even fewer GETs on band-interleaved COGs. |
+| `COGZILLA_RANGE_COALESCE_MS` | Cross-request remote range coalescing window in milliseconds (default `0` = off, max `25`). Set to `1` or `2` on single-node servers or HA clusters with consistent hashing / HTTP/2 stickiness to merge concurrent TMS viewport misses for adjacent blocks into 2×–8× fewer blobstore GETs. Leave at `0` behind round-robin load balancers or on ultra-low-RTT (<5 ms) local object stores where sparse arrivals would pay the window wait without coalescing. |
 | `COGZILLA_ALLOWED_URL_PREFIXES` | Comma-separated prefixes that a `url=` (or STAC item, MosaicJSON document, mosaic scene, or `stac_api_url`) must start with, for example `https://copernicus-dem-30m.s3.amazonaws.com/,s3://my-bucket/public/`. Anything else, including local paths, gets `403`. `file:///path` and `file://localhost/path` are normalized to `/path` before matching. Unset by default, which allows every location the process can reach: **set it on any server exposed to the public internet.** Startup `--dataset` and `--scene` files are exempt. HTTP redirects are checked against the allowlist on every hop, so a redirect from an allowed host to a disallowed target is refused with `403`. |
 | `COGZILLA_ALLOWLIST_RESOLVE_SYMLINKS` | Set to `1` or `true` to canonicalize local paths (resolving symlinks) before checking `COGZILLA_ALLOWED_URL_PREFIXES`, refusing symlinks inside an allowed directory that point outside it (default off). |
 | `COGZILLA_CACHE_TTL_SECS` | Remote source cache revalidation TTL in seconds (default `5`; `0` revalidates on every request). Within the TTL, warm reads make zero upstream requests; once elapsed, origins with `ETag`/`Last-Modified` are conditionally revalidated (`If-None-Match`/`If-Modified-Since` → `304`) and validator-less origins expire. Local files are always validated via `stat(len, mtime, inode)` on open. |
@@ -82,3 +84,25 @@ The `/searches` and `/collections` routes need a [pgSTAC](https://github.com/sta
 The database role needs to read the `pgstac` schema and execute its functions. `POST /searches/register` and the `/collections/{id}` mosaic routes store a row in `pgstac.searches`, and pgSTAC's own search function updates that table's use counters on every tile, so a role without write access to it needs pgSTAC's read-only mode switched on. The lean lookup reads the `items` table directly and calls that search function once per search every cache period, not once per tile. Connections are opened with `max_parallel_workers_per_gather=0`: every query here is a short index lookup, and starting parallel workers costs more than the query.
 
 Operational endpoints: `GET /` for the landing page with demo maps, `GET /healthz` for liveness, `GET /readyz` for readiness (verifies pgSTAC connectivity when configured, returning `503` if unreachable), `GET /stats` for JSON counters (including GPU and pgSTAC pool/cache telemetry), `GET /metrics` for Prometheus exposition, `POST /admin/clear-cache` to synchronously flush open-URI, block, tile, GPU slab, STAC, MosaicJSON, and pgSTAC TTL caches, `POST /mosaic/register` for dynamic catalog / STAC-API search registration, and `GET /docs` with `GET /openapi.json` for the route list.
+
+### High availability & consistent hashing
+
+Behind a round-robin load balancer, `N` replicas of `cogzilla` each cache duplicate copies of the same COG blocks and split a single browser's 16-tile viewport across multiple pods. Routing requests with **consistent hashing on the `url` query parameter** turns `N` replicas into an **`N×` aggregate L1/L2 block cache**, preserves cross-request singleflight deduplication, and lets you safely enable `COGZILLA_RANGE_COALESCE_MS=1` (2×–8× fewer blobstore GETs on interactive TMS viewports).
+
+- **NGINX:**
+  ```nginx
+  upstream cogzilla_pool {
+      hash $arg_url consistent;
+      server cogzilla-0:8080 max_fails=2 fail_timeout=5s;
+      server cogzilla-1:8080 max_fails=2 fail_timeout=5s;
+      keepalive 128;
+  }
+  ```
+- **Kubernetes `ingress-nginx`:**
+  ```yaml
+  nginx.ingress.kubernetes.io/upstream-hash-by: "$arg_url"
+  ```
+- **Envoy / Istio (`DestinationRule`):** set `lb_policy: MAGLEV` (or `RING_HASH`) with `hash_policy: [{ query_parameter: { name: url } }]` (in Istio: `loadBalancer.consistentHash.httpQueryParameterName: url`).
+- **HAProxy:** `balance url_param url` with `hash-type consistent` and `option httpchk GET /healthz`.
+- **Single-file / global basemap skew:** if most traffic hits a single global COG rather than a multi-scene catalog, hash on a spatial super-tile key (e.g. `(url, z, floor(x/4), floor(y/4))`) or use `ingress-nginx`'s `upstream-hash-by-subset` so traffic spreads across pods while keeping 4×4 viewports local.
+- **AWS ALB:** ALB does not natively hash on query parameters; enable ALB cookie stickiness to keep each browser's HTTP/2 viewport on one pod, or place a lightweight NGINX/Envoy layer in front for full cluster-wide `url` cache sharding.
