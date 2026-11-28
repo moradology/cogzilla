@@ -2667,6 +2667,48 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         ds.offsets = (-10.0, -10.0, -10.0)
     out["w88_i16_3b_scaled"] = p_w88_i16_3b
 
+    # Wave 91: Associated (premultiplied) alpha (ExtraSamples=[1]) + 2-band uint8 Gray+Alpha continuous alpha
+    p_w91_assoc = synth_dir / "w91_assoc_alpha_u8.tif"
+    assoc_w91 = np.zeros((4, 128, 128), dtype=np.uint8)
+    # Opaque col < 60, premultiplied 50% translucent col >= 60 (RGB halved at alpha=128), transparent hole [75:95, 60:80]
+    assoc_w91[0, :, :60] = (40 + xx9[:, :60] * 2).clip(0, 255).astype(np.uint8)
+    assoc_w91[1, :, :60] = (60 + yy9[:, :60] * 1.2).clip(0, 255).astype(np.uint8)
+    assoc_w91[2, :, :60] = 90
+    assoc_w91[3, :, :60] = 255
+    assoc_w91[0, :, 60:] = 100
+    assoc_w91[1, :, 60:] = 50
+    assoc_w91[2, :, 60:] = 25
+    assoc_w91[3, :, 60:] = 128
+    assoc_w91[:, 75:95, 60:80] = 0
+    with rasterio.open(
+        p_w91_assoc, "w", driver="GTiff", width=128, height=128, count=4, dtype="uint8",
+        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
+        compress="deflate", photometric="RGB", alpha="PREMULTIPLIED",
+    ) as ds:
+        ds.write(assoc_w91)
+    with rasterio.open(p_w91_assoc) as ds:
+        assert ds.colorinterp[3] == rasterio.enums.ColorInterp.alpha, f"expected alpha band 4, got {ds.colorinterp}"
+    out["w91_assoc_alpha_u8"] = p_w91_assoc
+
+    p_w91_ga8 = synth_dir / "w91_gray_alpha_u8.tif"
+    ga8_w91 = np.stack([
+        (25 + xx9 * 1.4 + yy9 * 0.3).clip(0, 255).astype(np.uint8),
+        alpha81_u8,
+    ])
+    with rasterio.open(
+        p_w91_ga8, "w", driver="GTiff", width=128, height=128, count=2, dtype="uint8",
+        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
+        compress="deflate",
+    ) as ds:
+        ds.colorinterp = (
+            rasterio.enums.ColorInterp.gray,
+            rasterio.enums.ColorInterp.alpha,
+        )
+        ds.write(ga8_w91)
+    with rasterio.open(p_w91_ga8) as ds:
+        assert ds.colorinterp[1] == rasterio.enums.ColorInterp.alpha, f"expected alpha band 2, got {ds.colorinterp}"
+    out["w91_gray_alpha_u8"] = p_w91_ga8
+
     return out
 
 
@@ -8067,6 +8109,25 @@ def main() -> int:
                 ("PARITY W89 ALG /preview grayscale .png", "GET", f"/cog/preview.png?url={q(s['w43_rgb_nodata'])}&max_size=64&algorithm=grayscale&rescale=0,255", None, "png"),
                 ("PARITY W89 ALG POST /feature ceil unscale=true .npy", "POST", f"/cog/feature/64x64.npy?url={q(s['w88_i16_3b_scaled'])}&bidx=1&unscale=true&algorithm=ceil", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "npy"),
                 ("PARITY W89 ALG /bbox floor unscale=true .npy", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w88_i16_3b_scaled'])}&bidx=1&unscale=true&algorithm=floor", None, "npy"),
+                # --- Wave 91: Continuous uint16 alpha in GeoTIFF (Rust fix), AssociatedAlpha (ExtraSamples=1), & 2-band uint8 Gray+Alpha ---
+                ("PARITY W91 SEMITRANS-U16 tile .tif (continuous u16 alpha)", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w81_semitrans_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "geotiff"),
+                ("PARITY W91 SEMITRANS-U16 /bbox 64x64.tif (continuous u16 alpha)", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(s['w81_semitrans_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "geotiff"),
+                ("PARITY W91 SEMITRANS-U16 /preview 64 .tif (continuous u16 alpha)", "GET", f"/cog/preview.tif?url={q(s['w81_semitrans_rgba_u16'])}&max_size=64&bidx=1&bidx=2&bidx=3", None, "geotiff"),
+                ("PARITY W91 SEMITRANS-U16 tile .png (16-bit no-rescale)", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w81_semitrans_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "png"),
+                ("PARITY W91 ASSOC-ALPHA-U8 (ExtraSamples=1) tile .png", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w91_assoc_alpha_u8'])}&bidx=1&bidx=2&bidx=3", None, "png"),
+                ("PARITY W91 ASSOC-ALPHA-U8 (ExtraSamples=1) tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w91_assoc_alpha_u8'])}&bidx=1&bidx=2&bidx=3", None, "npy"),
+                ("PARITY W91 ASSOC-ALPHA-U8 (ExtraSamples=1) tile .tif", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w91_assoc_alpha_u8'])}&bidx=1&bidx=2&bidx=3", None, "geotiff"),
+                ("PARITY W91 ASSOC-ALPHA-U8 (ExtraSamples=1) /bbox 64x64.png", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.png?url={q(s['w91_assoc_alpha_u8'])}&bidx=1&bidx=2&bidx=3", None, "png"),
+                ("PARITY W91 ASSOC-ALPHA-U8 (ExtraSamples=1) /cog/point opaque", "GET", f"/cog/point/-122.40,37.75?url={q(s['w91_assoc_alpha_u8'])}", None, "point"),
+                ("BETTER W91 ASSOC-ALPHA-U8 /cog/point alpha=128 (cw [100,50,25], tt None)", "GET", f"/cog/point/-122.15,37.75?url={q(s['w91_assoc_alpha_u8'])}", None, "better_w91_semitrans_point"),
+                ("PARITY W91 GRAY-ALPHA-U8 continuous tile .png", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w91_gray_alpha_u8'])}&bidx=1", None, "png"),
+                ("PARITY W91 GRAY-ALPHA-U8 continuous tile .webp", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.webp?url={q(s['w91_gray_alpha_u8'])}&bidx=1", None, "png"),
+                ("PARITY W91 GRAY-ALPHA-U8 continuous tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w91_gray_alpha_u8'])}&bidx=1", None, "npy"),
+                ("PARITY W91 GRAY-ALPHA-U8 continuous tile .tif", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w91_gray_alpha_u8'])}&bidx=1", None, "geotiff"),
+                ("PARITY W91 GRAY-ALPHA-U8 continuous /bbox 64x64.png", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.png?url={q(s['w91_gray_alpha_u8'])}&bidx=1", None, "png"),
+                ("PARITY W91 GRAY-ALPHA-U8 continuous /bbox 64x64.tif", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(s['w91_gray_alpha_u8'])}&bidx=1", None, "geotiff"),
+                ("PARITY W91 GRAY-ALPHA-U8 continuous /cog/point opaque", "GET", f"/cog/point/-122.40,37.75?url={q(s['w91_gray_alpha_u8'])}", None, "point"),
+                ("BETTER W91 GRAY-ALPHA-U8 /cog/point alpha=128 (cw [159], tt None)", "GET", f"/cog/point/-122.15,37.75?url={q(s['w91_gray_alpha_u8'])}", None, "better_w91_semitrans_point"),
             ]
 
             # --- 6. INTENTIONALLY BETTER contracts (docs/titiler-divergences.md) ---
@@ -8925,6 +8986,13 @@ def main() -> int:
                         tt_drops = bt["valid_pixels"] == 7040 and abs(bt["max"] - 94.0) < 1e-3
                         ok = cw_ok and tt_drops
                         detail = f"cw valid={bc['valid_pixels']} ({bc['valid_percent']}%) max={bc['max']} vs tt valid={bt['valid_pixels']} ({bt['valid_percent']}%) max={bt['max']}"
+                    elif kind == "better_w91_semitrans_point":
+                        vc = r_cw.json().get("values", [])
+                        vt = r_tt.json().get("values", [])
+                        cw_ok = len(vc) >= 1 and all(v is not None and float(v) > 0.0 for v in vc)
+                        tt_drops = len(vt) == len(vc) and all(v is None for v in vt)
+                        ok = cw_ok and tt_drops
+                        detail = f"cw={vc} vs tt={vt}"
                     elif kind == "better_w81_semitrans_u16_png":
                         ac = np.array(Image.open(io.BytesIO(r_cw.content)).convert("RGBA"))
                         at = np.array(Image.open(io.BytesIO(r_tt.content)).convert("RGBA"))
