@@ -2972,6 +2972,27 @@ impl CogStore {
             self.metrics.clone(),
             self.upstream_limiter.clone(),
         )?;
+        let len = end.saturating_sub(start);
+        if self.range_coalescer.is_enabled() && len > 0 && len <= u32::MAX as u64 {
+            // High bit separates URI-hashed keys (e.g. Zarr v3 shard objects) from sequential
+            // `OpenedCog::id` values (`1, 2, 3...`).
+            let key = ahash::RandomState::with_seeds(
+                0x9e37_79b9_7f4a_7c15,
+                0xbf58_476d_1ce4_e5b9,
+                0x94d0_49bb_1331_11eb,
+                0x517c_c1b7_2722_0a95,
+            )
+            .hash_one(uri)
+                | (1u64 << 63);
+            let mut results = self
+                .range_coalescer
+                .fetch_ranges(key, source, None, &[(start, len as u32)], None)
+                .await;
+            return results
+                .pop()
+                .unwrap_or_else(|| Ok(bytes::Bytes::new()))
+                .map_err(IoError::Shared);
+        }
         source.fetch_range(start, end).await
     }
 
