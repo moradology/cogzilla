@@ -2855,6 +2855,72 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         ds.write(miw4, 1)
     out["w95_miniswhite_nbits4"] = p_w95_miw4
 
+    # Wave 96: Big-Endian BigTIFF (MM\x00+) with [2,4] overviews + internal 1-bit mask,
+    # Big-Endian BigTIFF continuous-alpha uint16 RGBA, and 2nd-order quadratic polynomial 3-band RGB GCPs
+    p_w96_be_bt = synth_dir / "w96_be_bigtiff_ovr_imask.tif"
+    rgb96 = np.stack([
+        (30 + xx94 * 0.42).clip(0, 255).astype(np.uint8),
+        (220 - yy94 * 0.35).clip(0, 255).astype(np.uint8),
+        (40 + (xx94 + yy94) * 0.2).clip(0, 255).astype(np.uint8),
+    ])
+    msk96 = np.full((512, 512), 255, dtype=np.uint8)
+    msk96[240:320, 200:280] = 0
+    with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=True):
+        with rasterio.open(
+            p_w96_be_bt, "w", driver="GTiff", width=512, height=512, count=3, dtype="uint8",
+            crs="EPSG:4326", transform=tf_w94, tiled=True, blockxsize=128, blockysize=128,
+            compress="deflate", BIGTIFF="YES", endianness="BIG",
+        ) as ds:
+            ds.write(rgb96)
+            ds.write_mask(msk96)
+            ds.build_overviews([2, 4], rasterio.enums.Resampling.average)
+    assert p_w96_be_bt.read_bytes()[:4] == b"MM\x00+", "w96_be_bigtiff_ovr_imask must be Big-Endian BigTIFF"
+    with rasterio.open(p_w96_be_bt) as ds:
+        assert ds.overviews(1) == [2, 4], f"expected [2,4] overviews, got {ds.overviews(1)}"
+    out["w96_be_bigtiff_ovr_imask"] = p_w96_be_bt
+
+    p_w96_be_rgba16 = synth_dir / "w96_be_bigtiff_rgba_u16.tif"
+    with rasterio.open(
+        p_w96_be_rgba16, "w", driver="GTiff", width=128, height=128, count=4, dtype="uint16",
+        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
+        compress="deflate", predictor=2, photometric="RGB", BIGTIFF="YES", endianness="BIG",
+    ) as ds:
+        ds.colorinterp = (
+            rasterio.enums.ColorInterp.red,
+            rasterio.enums.ColorInterp.green,
+            rasterio.enums.ColorInterp.blue,
+            rasterio.enums.ColorInterp.alpha,
+        )
+        ds.write(rgba16_w81)
+    assert p_w96_be_rgba16.read_bytes()[:4] == b"MM\x00+", "w96_be_bigtiff_rgba_u16 must be Big-Endian BigTIFF"
+    with rasterio.open(p_w96_be_rgba16) as ds:
+        assert ds.colorinterp[3] == rasterio.enums.ColorInterp.alpha
+    out["w96_be_bigtiff_rgba_u16"] = p_w96_be_rgba16
+
+    p_w96_gcp_quad = synth_dir / "w96_gcp_quad_rgb.tif"
+    gcps_w96 = []
+    gid96 = 1
+    for r in (0, 42, 85, 128):
+        for c_i in (0, 42, 85, 128):
+            u = (c_i - 64.0) / 64.0
+            v = (64.0 - r) / 64.0
+            lon = -122.25 + 0.25 * u + 0.025 * (v * v)
+            lat = 37.75 + 0.25 * v - 0.020 * (u * u)
+            gcps_w96.append(GroundControlPoint(row=r, col=c_i, x=lon, y=lat, id=str(gid96)))
+            gid96 += 1
+    rgb96_gcp = np.stack([
+        (30 + xx9 * 1.5).clip(0, 255).astype(np.uint8),
+        (50 + yy9 * 1.4).clip(0, 255).astype(np.uint8),
+        (20 + (xx9 + yy9) * 0.8).clip(0, 255).astype(np.uint8),
+    ])
+    with rasterio.open(
+        p_w96_gcp_quad, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
+        gcps=gcps_w96, crs="EPSG:4326", tiled=True, blockxsize=64, blockysize=64,
+        compress="deflate",
+    ) as ds:
+        ds.write(rgb96_gcp)
+    out["w96_gcp_quad_rgb"] = p_w96_gcp_quad
+
     return out
 
 
@@ -8347,6 +8413,21 @@ def main() -> int:
                 ("PARITY W95 NBITS4-RGB odd 129x127 strip-7 /bbox 64x64.npy", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w95_nbits4_odd_strip'])}", None, "npy"),
                 ("PARITY W95 MINISWHITE-NBITS4 tile .png", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w95_miniswhite_nbits4'])}", None, "png"),
                 ("PARITY W95 MINISWHITE-NBITS4 /bbox 64x64.png", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.png?url={q(s['w95_miniswhite_nbits4'])}", None, "png"),
+                # --- Wave 96: Big-Endian BigTIFF (MM+) pyramids + internal 1-bit mask + continuous u16 RGBA & quadratic RGB GCPs ---
+                ("PARITY W96 BE-BIGTIFF ovr+imask z=10 (base) .png", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w96_be_bigtiff_ovr_imask'])}", None, "png"),
+                ("PARITY W96 BE-BIGTIFF ovr+imask z=10 (base) .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w96_be_bigtiff_ovr_imask'])}", None, "npy"),
+                ("PARITY W96 BE-BIGTIFF ovr+imask z=9 (ovr0) .png", "GET", f"/cog/tiles/WebMercatorQuad/9/82/198.png?url={q(s['w96_be_bigtiff_ovr_imask'])}", None, "png"),
+                ("PARITY W96 BE-BIGTIFF ovr+imask z=9 (ovr0) .npy", "GET", f"/cog/tiles/WebMercatorQuad/9/82/198.npy?url={q(s['w96_be_bigtiff_ovr_imask'])}", None, "npy"),
+                ("PARITY W96 BE-BIGTIFF ovr+imask /bbox 64x64.png", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.png?url={q(s['w96_be_bigtiff_ovr_imask'])}", None, "png"),
+                ("PARITY W96 BE-BIGTIFF ovr+imask /point", "GET", f"/cog/point/-122.15,37.85?url={q(s['w96_be_bigtiff_ovr_imask'])}", None, "point"),
+                ("PARITY W96 BE-BIGTIFF ovr+imask GET /statistics", "GET", f"/cog/statistics?url={q(s['w96_be_bigtiff_ovr_imask'])}", None, "stats"),
+                ("PARITY W96 BE-BIGTIFF RGBA-U16 continuous tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w96_be_bigtiff_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "npy"),
+                ("PARITY W96 BE-BIGTIFF RGBA-U16 continuous tile .tif", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w96_be_bigtiff_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "geotiff"),
+                ("PARITY W96 BE-BIGTIFF RGBA-U16 continuous /bbox 64x64.tif", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(s['w96_be_bigtiff_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "geotiff"),
+                ("PARITY W96 BE-BIGTIFF RGBA-U16 continuous /preview 64 .tif", "GET", f"/cog/preview.tif?url={q(s['w96_be_bigtiff_rgba_u16'])}&max_size=64&bidx=1&bidx=2&bidx=3", None, "geotiff"),
+                ("PARITY W96 GCP-QUAD-RGB 16-pt curved tile .png", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w96_gcp_quad_rgb'])}", None, "png"),
+                ("PARITY W96 GCP-QUAD-RGB 16-pt curved /bbox 64x64.png", "GET", f"/cog/bbox/-122.40,37.60,-122.10,37.90/64x64.png?url={q(s['w96_gcp_quad_rgb'])}", None, "png"),
+                ("BETTER W96 GCP-QUAD-RGB 16-pt curved /point (cw exact [126,139,122], tt shifted)", "GET", f"/cog/point/-122.25,37.75?url={q(s['w96_gcp_quad_rgb'])}", None, "better_w96_gcp_quad_point"),
             ]
 
             # --- 6. INTENTIONALLY BETTER contracts (docs/titiler-divergences.md) ---
@@ -9232,6 +9313,14 @@ def main() -> int:
                         tt_drops = len(vt) == len(vc) and all(v is None for v in vt)
                         ok = cw_ok and tt_drops
                         detail = f"cw={vc} vs tt={vt}"
+                    elif kind == "better_w96_gcp_quad_point":
+                        vc = r_cw.json().get("values", [])
+                        vt = r_tt.json().get("values", [])
+                        exp = [126.0, 139.0, 122.0]
+                        cw_ok = len(vc) == 3 and all(v is not None and abs(float(v) - e) < 1e-4 for v, e in zip(vc, exp))
+                        tt_shifted = len(vt) == 3 and any(v is None or abs(float(v) - e) >= 1.0 for v, e in zip(vt, exp))
+                        ok = cw_ok and tt_shifted
+                        detail = f"cw={vc} (exp {exp}) vs tt={vt}"
                     elif kind == "better_w92_area_weighted":
                         bc = r_cw.json()["properties"]["statistics"]["b1"]
                         bt = r_tt.json()["properties"]["statistics"]["b1"]
