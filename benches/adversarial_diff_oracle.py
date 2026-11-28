@@ -8428,6 +8428,24 @@ def main() -> int:
                 ("PARITY W96 GCP-QUAD-RGB 16-pt curved tile .png", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w96_gcp_quad_rgb'])}", None, "png"),
                 ("PARITY W96 GCP-QUAD-RGB 16-pt curved /bbox 64x64.png", "GET", f"/cog/bbox/-122.40,37.60,-122.10,37.90/64x64.png?url={q(s['w96_gcp_quad_rgb'])}", None, "png"),
                 ("BETTER W96 GCP-QUAD-RGB 16-pt curved /point (cw exact [126,139,122], tt shifted)", "GET", f"/cog/point/-122.25,37.75?url={q(s['w96_gcp_quad_rgb'])}", None, "better_w96_gcp_quad_point"),
+                # --- Wave 97: buffer= on non-3857 TMSs, STAC raw tiles & continuous u16 RGBA + ?nodata= override on STAC & f64 >1e9 ---
+                ("PARITY W97 BUFFER=8 WorldCRS84Quad .npy (272x272)", "GET", f"/cog/tiles/WorldCRS84Quad/8/82/74.npy?url={q(s['w43_rgb_nodata'])}&buffer=8", None, "npy"),
+                ("PARITY W97 BUFFER=8 WorldCRS84Quad .tif (272x272)", "GET", f"/cog/tiles/WorldCRS84Quad/8/82/74.tif?url={q(s['w43_rgb_nodata'])}&buffer=8", None, "geotiff"),
+                ("PARITY W97 BUFFER=8 WorldCRS84Quad bilinear .png", "GET", f"/cog/tiles/WorldCRS84Quad/8/82/74.png?url={q(s['w43_rgb_nodata'])}&buffer=8&resampling=bilinear", None, "png"),
+                ("PARITY W97 BUFFER=4 WGS1984Quad .npy (264x264)", "GET", f"/cog/tiles/WGS1984Quad/8/82/74.npy?url={q(s['w43_rgb_nodata'])}&buffer=4", None, "npy"),
+                ("PARITY W97 BUFFER=4 UPSArcticWGS84Quad .npy (264x264)", "GET", f"/cog/tiles/UPSArcticWGS84Quad/2/1/2.npy?url={q(polar3413)}&buffer=4", None, "npy"),
+                ("PARITY W97 BUFFER=4 STAC u16+i16->i32 tile .npy", "GET", f"/stac/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w83_stac_u16_i16'])}&assets=u16&assets=i16&buffer=4", None, "npy"),
+                ("PARITY W97 BUFFER=4 STAC u16+i16->i32 tile .tif", "GET", f"/stac/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w83_stac_u16_i16'])}&assets=u16&assets=i16&buffer=4", None, "geotiff"),
+                ("PARITY W97 BUFFER=8 STAC ms|bidx=3,2,1 tile .png", "GET", f"/stac/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w36_stac5b'])}&assets={qe('ms|bidx=3,2,1')}&rescale=0,255&buffer=8", None, "png"),
+                ("PARITY W97 BUFFER=4 SEMITRANS-U16 continuous .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w81_semitrans_rgba_u16'])}&bidx=1&bidx=2&bidx=3&buffer=4", None, "npy"),
+                ("PARITY W97 BUFFER=4 SEMITRANS-U16 continuous .tif", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w81_semitrans_rgba_u16'])}&bidx=1&bidx=2&bidx=3&buffer=4", None, "geotiff"),
+                ("PARITY W97 STAC nodata=0 override tile .npy", "GET", f"/stac/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w83_stac_u16_i16'])}&assets=u16&nodata=0", None, "npy"),
+                ("PARITY W97 STAC nodata=0 override /bbox 64x64.npy", "GET", f"/stac/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w83_stac_u16_i16'])}&assets=u16&nodata=0", None, "npy"),
+                ("PARITY W97 STAC nodata=0 override /point (hole=0)", "GET", f"/stac/point/-122.22,37.67?url={q(s['w83_stac_u16_i16'])}&assets=u16&nodata=0", None, "point"),
+                ("PARITY W97 STAC nodata=0 override GET /statistics", "GET", f"/stac/statistics?url={q(s['w83_stac_u16_i16'])}&assets=u16&nodata=0", None, "stats"),
+                ("PARITY W97 STAC nodata=0 override POST /statistics", "POST", f"/stac/statistics?url={q(s['w83_stac_u16_i16'])}&assets=u16&nodata=0&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "post_stats"),
+                ("PARITY W97 F64 >1e9 nodata=nan tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w82_f64_a'])}&nodata=nan", None, "npy_f64_multi_exact"),
+                ("PARITY W97 F64 >1e9 nodata=nan tile .tif", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w82_f64_a'])}&nodata=nan", None, "geotiff_f64_multi_exact"),
             ]
 
             # --- 6. INTENTIONALLY BETTER contracts (docs/titiler-divergences.md) ---
