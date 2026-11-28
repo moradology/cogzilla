@@ -525,9 +525,10 @@ pub(crate) fn bytes_to_decoded_band(
                     }
                 }
                 SampleType::Float16 => {
+                    let nd_f16 = nd_f32.map(cogzilla_codec::quantize_f16_nodata);
                     for (d, c) in dst.iter_mut().zip(bytes[..total * 2].chunks_exact(2)) {
                         let v = f16_to_f32(u16::from_ne_bytes([c[0], c[1]]));
-                        *d = if nd_f32 == Some(v) { f32::NAN } else { v };
+                        *d = if nd_f16 == Some(v) { f32::NAN } else { v };
                     }
                 }
                 SampleType::Int8 => {
@@ -882,5 +883,22 @@ mod tests {
             0,
             "cap refusal must happen before any upstream GET"
         );
+    }
+
+    #[tokio::test]
+    async fn float16_fill_value_quantizes_to_binary16() {
+        // fill_value = -9999.0 quantizes to -10000.0 (0xF0E2) in IEEE-754 binary16.
+        let meta = make_2d_meta(4, 4, 4, 4, SampleType::Float16, Some(-9999.0));
+        let mut store = MemoryStore::new();
+        let mut bits = [0x4900u16; 16]; // 10.0 in binary16
+        bits[0] = 0xF0E2; // -10000.0 in binary16 (nearest f16 to -9999.0)
+        let bytes: Vec<u8> = bits.iter().flat_map(|v| v.to_le_bytes()).collect();
+        store.insert("f16/c/0/0", bytes);
+
+        let wb = read_chunk_window(&store, "f16", &meta, 0, 0, 4, 4).await.unwrap();
+        let refs = wb.block_refs();
+        let src = wb.as_band_source(&refs);
+        assert!(src.sample_checked(0, 0).is_nan(), "binary16 -10000.0 must match fill_value -9999.0");
+        assert_eq!(src.sample_checked(1, 0), 10.0);
     }
 }

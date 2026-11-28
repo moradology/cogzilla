@@ -173,7 +173,7 @@ fn single_expr_type(expr: &str, read: SampleType) -> SampleType {
     let plain = |e: &str| {
         !has_non_pow_float_literal(e) && !e.contains("minimum(") && !e.contains("maximum(")
     };
-    if read == SampleType::Float32 && plain(trimmed) {
+    if matches!(read, SampleType::Float16 | SampleType::Float32) && plain(trimmed) {
         SampleType::Float32
     } else if !whole(trimmed) {
         SampleType::Float64
@@ -186,6 +186,7 @@ fn single_expr_type(expr: &str, read: SampleType) -> SampleType {
             | SampleType::Uint12
             | SampleType::Uint16
             | SampleType::Int16 => SampleType::Int32,
+            SampleType::Int64 => SampleType::Int64,
             _ => SampleType::Float64,
         }
     }
@@ -455,6 +456,8 @@ mod tests {
         let kind = |e: &str, read| band_math_type(std::iter::once(&e.to_string()), read);
         assert_eq!(kind("b1*2", T::Uint16), T::Int32);
         assert_eq!(kind("b1+b2", T::Int16), T::Int32);
+        assert_eq!(kind("b1+b2", T::Float16), T::Float32);
+        assert_eq!(kind("b1*2", T::Int64), T::Int64);
         assert_eq!(kind("b1/2", T::Uint16), T::Float64);
         assert_eq!(kind("b1*0.5", T::Uint8), T::Float64);
         assert_eq!(kind("sqrt(b1)", T::Uint8), T::Float64);

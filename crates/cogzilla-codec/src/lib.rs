@@ -8,6 +8,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_tiff::{ByteOrder, Compression, IfdMeta, MaskIfdMeta, PlanarConfig, Predictor};
 use thiserror::Error;
 
+pub use predictor::quantize_f16_nodata;
 pub use slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
 
 /// Decode TIFF PackBits (compression code 32773) RLE stream into `dst`.

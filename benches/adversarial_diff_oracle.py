@@ -2959,6 +2959,18 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         ds.write(i64_hi, 1)
     out["w99_i64_hi"] = p_w99_i64_hi
 
+    # Wave 100: uint64 > 2^32 BigTIFF (exact 53-bit integer precision)
+    p_w100_u64_hi = synth_dir / "w100_u64_hi.tif"
+    u64_hi = (np.uint64(5_000_000_000) + xx9.astype(np.uint64) * np.uint64(100_000_001) + yy9.astype(np.uint64) * np.uint64(1_000_003))
+    u64_hi[75:95, 60:80] = np.uint64(0)
+    with rasterio.open(
+        p_w100_u64_hi, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint64",
+        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
+        compress="deflate", nodata=0, BIGTIFF="YES",
+    ) as ds:
+        ds.write(u64_hi, 1)
+    out["w100_u64_hi"] = p_w100_u64_hi
+
     return out
 
 
@@ -5990,6 +6002,16 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
         "W86 ZARR v3 CF int16 unscale=true tile viridis .png",
         "W86 ZARR v3 3D fill_value=NaN sel=time=0 vs 1 /bbox .npy",
         "W86 ZARR v3 3D fill_value=NaN sel=time=nearest/pad/backfill /point",
+        "W100 ZARR v3 float16 fill_value=-9999.0 /bbox .npy",
+        "W100 ZARR v3 float16 fill_value=-9999.0 /point (valid & hole)",
+        "W100 ZARR v3 float16 fill_value=-9999.0 GET /statistics",
+        "W100 ZARR v3 float16 fill_value=-9999.0 tile viridis .png",
+        "W100 ZARR v3 int64 >2^32 zstd /point exact",
+        "W100 ZARR v3 tile .tif (GeoTIFF EPSG:3857)",
+        "W100 ZARR v3 /bbox .tif (GeoTIFF EPSG:4326)",
+        "W100 ZARR v3 POST /feature triangle .npy (polygon masked)",
+        "W100 ZARR v3 tile algorithm=slope .png",
+        "W100 ZARR v3 HEAD tile + ETag + If-None-Match 304",
     ]
     if not any(wanted(lb) for lb in labels):
         return 0
@@ -6324,6 +6346,16 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
         "W86 ZARR v3 CF int16 unscale=true tile viridis .png",
         "W86 ZARR v3 3D fill_value=NaN sel=time=0 vs 1 /bbox .npy",
         "W86 ZARR v3 3D fill_value=NaN sel=time=nearest/pad/backfill /point",
+        "W100 ZARR v3 float16 fill_value=-9999.0 /bbox .npy",
+        "W100 ZARR v3 float16 fill_value=-9999.0 /point (valid & hole)",
+        "W100 ZARR v3 float16 fill_value=-9999.0 GET /statistics",
+        "W100 ZARR v3 float16 fill_value=-9999.0 tile viridis .png",
+        "W100 ZARR v3 int64 >2^32 zstd /point exact",
+        "W100 ZARR v3 tile .tif (GeoTIFF EPSG:3857)",
+        "W100 ZARR v3 /bbox .tif (GeoTIFF EPSG:4326)",
+        "W100 ZARR v3 POST /feature triangle .npy (polygon masked)",
+        "W100 ZARR v3 tile algorithm=slope .png",
+        "W100 ZARR v3 HEAD tile + ETag + If-None-Match 304",
     ]
     if any(wanted(l) for l in w44_labels):
         def _crc32c_w44(data: bytes) -> int:
@@ -7114,6 +7146,180 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                         ok_all = False
                     got_v.append(rs.json()["values"][0] if rs.status_code == 200 else f"HTTP{rs.status_code}")
                 rec(lb, ok_all, f"vals={got_v} exp=[100,200,200,200]", ps)
+
+        # --- Wave 100: Zarr v3 float16 quantized fill_value=-9999.0, int64 >2^32, GeoTIFF, POST /feature, slope, HEAD/ETag/304 ---
+        w100_f16_labels = (
+            "W100 ZARR v3 float16 fill_value=-9999.0 /bbox .npy",
+            "W100 ZARR v3 float16 fill_value=-9999.0 /point (valid & hole)",
+            "W100 ZARR v3 float16 fill_value=-9999.0 GET /statistics",
+            "W100 ZARR v3 float16 fill_value=-9999.0 tile viridis .png",
+            "W100 ZARR v3 tile .tif (GeoTIFF EPSG:3857)",
+            "W100 ZARR v3 /bbox .tif (GeoTIFF EPSG:4326)",
+            "W100 ZARR v3 POST /feature triangle .npy (polygon masked)",
+            "W100 ZARR v3 tile algorithm=slope .png",
+            "W100 ZARR v3 HEAD tile + ETag + If-None-Match 304",
+        )
+        if any(wanted(x) for x in w100_f16_labels):
+            z_f16 = w30_dir / "w100_v3_f16.zarr"
+            _mk_z3_coords_w86(z_f16)
+            yy100, xx100 = np.mgrid[0:64, 0:64]
+            d_f16 = (10.5 + xx100.astype(np.float32) * 2.0 + yy100.astype(np.float32) * 0.5).astype(np.float16)
+            d_f16[20:30, 20:30] = np.float16(-9999.0)  # stored as binary16 -10000.0
+            dd = z_f16 / "temp"
+            dd.mkdir(parents=True, exist_ok=True)
+            (dd / "zarr.json").write_text(json.dumps({
+                "zarr_format": 3, "node_type": "array",
+                "shape": [64, 64], "data_type": "float16",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 64]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": -9999.0,
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["lat", "lon"],
+                "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]},
+            }))
+            (dd / "c" / "0").mkdir(parents=True, exist_ok=True)
+            (dd / "c" / "0" / "0").write_bytes(np.ascontiguousarray(d_f16).tobytes())
+
+            lb = "W100 ZARR v3 float16 fill_value=-9999.0 /bbox .npy"
+            if wanted(lb):
+                p = f"/zarr/bbox/-122.5,37.5,-122.0,38.0/64x64.npy?url={q(z_f16)}&variable=temp"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    arr = np.load(io.BytesIO(r.content))
+                    low = np.finfo(arr.dtype).min
+                    valid = arr[1] > low
+                    exp_valid = d_f16 != np.float16(-9999.0)
+                    err = float(np.max(np.abs(arr[0][valid] - d_f16.astype(np.float32)[valid]))) if valid.any() else 999.0
+                    ok = int(valid.sum()) == int(exp_valid.sum()) and arr[1][25, 25] <= low and err < 1e-4
+                    rec(lb, ok, f"valid={int(valid.sum())}/{int(exp_valid.sum())} hole_masked={arr[1][25,25]<=low} max_err={err:.5f}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W100 ZARR v3 float16 fill_value=-9999.0 /point (valid & hole)"
+            if wanted(lb):
+                pv = f"/zarr/point/-122.496,37.996?url={q(z_f16)}&variable=temp"
+                ph = f"/zarr/point/-122.30,37.80?url={q(z_f16)}&variable=temp"
+                rv, rh = client.get(cw_base + pv), client.get(cw_base + ph)
+                ok = (
+                    rv.status_code == 200 and rh.status_code == 200
+                    and rv.json()["values"][0] is not None and abs(rv.json()["values"][0] - 10.5) < 1e-3
+                    and rh.json()["values"][0] is None
+                )
+                rec(lb, ok, f"valid={rv.json().get('values') if rv.status_code == 200 else rv.status_code} hole={rh.json().get('values') if rh.status_code == 200 else rh.status_code}", pv)
+
+            lb = "W100 ZARR v3 float16 fill_value=-9999.0 GET /statistics"
+            if wanted(lb):
+                p = f"/zarr/statistics?url={q(z_f16)}&variable=temp"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    b1 = r.json()["b1"]
+                    ok = b1["valid_pixels"] == 3996 and b1["masked_pixels"] == 100 and abs(b1["min"] - 10.5) < 1e-3
+                    rec(lb, ok, f"valid={b1['valid_pixels']} masked={b1['masked_pixels']} min={b1['min']:.2f}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W100 ZARR v3 float16 fill_value=-9999.0 tile viridis .png"
+            if wanted(lb):
+                p = f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={q(z_f16)}&variable=temp&rescale=10,170&colormap_name=viridis"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    im = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
+                    ok = im.shape == (256, 256, 4) and int((im[:, :, 3] > 0).sum()) > 10000 and int((im[:, :, 3] == 0).sum()) > 100
+                    rec(lb, ok, f"shape={im.shape} valid={int((im[:,:,3]>0).sum())} masked={int((im[:,:,3]==0).sum())}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W100 ZARR v3 tile .tif (GeoTIFF EPSG:3857)"
+            if wanted(lb):
+                p = f"/zarr/tiles/WebMercatorQuad/10/164/396.tif?url={q(z_f16)}&variable=temp"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
+                        a = ds.read()
+                        ok = ds.crs is not None and ds.crs.to_epsg() == 3857 and a.shape == (2, 256, 256) and int((a[1] > 0).sum()) > 10000
+                        rec(lb, ok, f"epsg={ds.crs.to_epsg() if ds.crs else None} shape={a.shape}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W100 ZARR v3 /bbox .tif (GeoTIFF EPSG:4326)"
+            if wanted(lb):
+                p = f"/zarr/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(z_f16)}&variable=temp"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
+                        a = ds.read()
+                        ok = ds.crs is not None and ds.crs.to_epsg() == 4326 and a.shape == (2, 64, 64) and int((a[1] > 0).sum()) > 3800
+                        rec(lb, ok, f"epsg={ds.crs.to_epsg() if ds.crs else None} shape={a.shape} valid={int((a[1]>0).sum())}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W100 ZARR v3 POST /feature triangle .npy (polygon masked)"
+            if wanted(lb):
+                tri = {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.25, 37.95], [-122.45, 37.55]]]}}
+                pt = f"/zarr/feature/64x64.npy?url={q(z_f16)}&variable=temp"
+                rt = client.post(cw_base + pt, json=tri)
+                if rt.status_code == 200:
+                    at = np.load(io.BytesIO(rt.content))
+                    low = np.finfo(at.dtype).min
+                    vt = int((at[1] > low).sum())
+                    ok = at.shape == (2, 64, 64) and 1800 < vt < 2300
+                    rec(lb, ok, f"shape={at.shape} valid={vt}", pt)
+                else:
+                    rec(lb, False, f"HTTP {rt.status_code}", pt)
+
+            lb = "W100 ZARR v3 tile algorithm=slope .png"
+            if wanted(lb):
+                p = f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={q(z_f16)}&variable=temp&algorithm=slope&rescale=0,90&colormap_name=viridis"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    im = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
+                    ok = im.shape == (256, 256, 4) and int((im[:, :, 3] > 0).sum()) > 10000
+                    rec(lb, ok, f"shape={im.shape} valid={int((im[:,:,3]>0).sum())}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W100 ZARR v3 HEAD tile + ETag + If-None-Match 304"
+            if wanted(lb):
+                p = f"/zarr/tiles/WorldCRS84Quad/8/82/74.png?url={q(z_f16)}&variable=temp&rescale=10,170&colormap_name=viridis"
+                rg = client.get(cw_base + p)
+                rh = client.head(cw_base + p)
+                etag = rg.headers.get("etag")
+                r304 = client.get(cw_base + p, headers={"If-None-Match": etag or ""})
+                ok = (
+                    rg.status_code == 200 and rh.status_code == 200 and r304.status_code == 304
+                    and len(rh.content) == 0 and len(r304.content) == 0
+                    and bool(etag) and etag == rh.headers.get("etag")
+                )
+                rec(lb, ok, f"head={rh.status_code} 304={r304.status_code} etag_eq={etag==rh.headers.get('etag')}", p)
+
+        lb = "W100 ZARR v3 int64 >2^32 zstd /point exact"
+        if wanted(lb):
+            z_i64 = w30_dir / "w100_v3_i64.zarr"
+            _mk_z3_coords_w86(z_i64)
+            yy100, xx100 = np.mgrid[0:64, 0:64]
+            d_i64 = (np.int64(5_000_000_000) + xx100.astype(np.int64) * np.int64(100_000_001) + yy100.astype(np.int64) * np.int64(1_000_003))
+            dd = z_i64 / "big"
+            dd.mkdir(parents=True, exist_ok=True)
+            (dd / "zarr.json").write_text(json.dumps({
+                "zarr_format": 3, "node_type": "array",
+                "shape": [64, 64], "data_type": "int64",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 64]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": -9_000_000_000,
+                "codecs": [
+                    {"name": "bytes", "configuration": {"endian": "little"}},
+                    {"name": "zstd", "configuration": {"level": 3}},
+                ],
+                "dimension_names": ["lat", "lon"],
+                "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]},
+            }))
+            (dd / "c" / "0").mkdir(parents=True, exist_ok=True)
+            (dd / "c" / "0" / "0").write_bytes(_zstd_enc_w86(np.ascontiguousarray(d_i64).tobytes()))
+            p = f"/zarr/point/-122.496,37.996?url={q(z_i64)}&variable=big"
+            r = client.get(cw_base + p)
+            v = r.json()["values"][0] if r.status_code == 200 else None
+            ok = r.status_code == 200 and v is not None and abs(float(v) - 5_000_000_000.0) < 1e-3
+            rec(lb, ok, f"val={v} exp=5000000000.0", p)
 
     return ran
 
@@ -8516,6 +8722,17 @@ def main() -> int:
                 ("PARITY W99 INT64 >2^32 exact /bbox 64x64.tif", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(s['w99_i64_hi'])}", None, "geotiff"),
                 ("PARITY W99 INT64 >2^32 exact /point", "GET", f"/cog/point/-122.15,37.75?url={q(s['w99_i64_hi'])}", None, "point"),
                 ("PARITY W99 INT64 >2^32 exact GET /statistics", "GET", f"/cog/statistics?url={q(s['w99_i64_hi'])}", None, "stats"),
+                # --- Wave 100: uint64 >2^32, deep float16 P3 & int64 >2^32 routes (crossing 1,400 checks!) ---
+                ("PARITY W100 UINT64 >2^32 /point exact", "GET", f"/cog/point/-122.15,37.75?url={q(s['w100_u64_hi'])}", None, "point"),
+                ("BETTER W100 UINT64 >2^32 tile .npy (cw exact u64, tt 500)", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w100_u64_hi'])}", None, "better_u64_npy"),
+                ("PARITY W100 F16-3B P3 chunky /preview 64 .npy", "GET", f"/cog/preview.npy?url={q(s['w99_f16_3b_p3_chunky'])}&max_size=64", None, "npy"),
+                ("PARITY W100 F16-3B P3 chunky POST /feature 64x64.npy", "POST", f"/cog/feature/64x64.npy?url={q(s['w99_f16_3b_p3_chunky'])}", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "npy"),
+                ("PARITY W100 F16-3B P3 chunky expr b1+b2 .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w99_f16_3b_p3_chunky'])}&expression={qe('b1+b2')}", None, "npy"),
+                ("PARITY W100 F16-3B P3 chunky bidx=3,2,1 tile .png", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w99_f16_3b_p3_chunky'])}&bidx=3&bidx=2&bidx=1&rescale=0,300", None, "png"),
+                ("PARITY W100 F16-3B P3 chunky buffer=4 tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w99_f16_3b_p3_chunky'])}&buffer=4", None, "npy"),
+                ("PARITY W100 INT64 >2^32 POST /statistics", "POST", f"/cog/statistics?url={q(s['w99_i64_hi'])}&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "post_stats"),
+                ("PARITY W100 INT64 >2^32 /preview 64 .npy", "GET", f"/cog/preview.npy?url={q(s['w99_i64_hi'])}&max_size=64", None, "npy"),
+                ("PARITY W100 INT64 expr b1*2 .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w34_i64'])}&expression={qe('b1*2')}", None, "npy"),
             ]
 
             # --- 6. INTENTIONALLY BETTER contracts (docs/titiler-divergences.md) ---
