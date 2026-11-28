@@ -137,8 +137,17 @@ use crate::limiter::AimdLimiter;
 use crate::s3::S3Config;
 
 const INITIAL_HEADER_FETCH_BYTES: u64 = 128 * 1024;
-const RANGE_GAP_THRESHOLD: u64 = 256 * 1024;
+const DEFAULT_RANGE_GAP_KB: u64 = 32;
 const MAX_COALESCED_SPAN: u64 = 4 * 1024 * 1024;
+
+fn range_gap_threshold_bytes() -> u64 {
+    std::env::var("COGZILLA_RANGE_GAP_KB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_RANGE_GAP_KB)
+        .min(1024)
+        .saturating_mul(1024)
+}
 
 /// Opportunistically stash any complete unrequested IFD blocks that fell inside a coalesced
 /// remote byte span `[span.start, span.end)` into `RawBlockCache` (L2).
@@ -594,7 +603,7 @@ impl CogStore {
             raw_cache,
             disk_cache: None,
             range_coalescer: Arc::new(crate::coalescer::RemoteRangeCoalescer::from_env(
-                RANGE_GAP_THRESHOLD,
+                range_gap_threshold_bytes(),
                 MAX_COALESCED_SPAN,
             )),
             upstream_limiter,
@@ -613,7 +622,7 @@ impl CogStore {
     pub fn without_range_coalescing(mut self) -> Self {
         self.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(
             Duration::ZERO,
-            RANGE_GAP_THRESHOLD,
+            range_gap_threshold_bytes(),
             MAX_COALESCED_SPAN,
         ));
         self
@@ -2071,8 +2080,11 @@ impl CogStore {
                             len,
                         })
                         .collect();
-                    let mut spans =
-                        coalesce_ranges(reqs, RANGE_GAP_THRESHOLD, MAX_COALESCED_SPAN);
+                    let mut spans = coalesce_ranges(
+                        reqs,
+                        range_gap_threshold_bytes(),
+                        MAX_COALESCED_SPAN,
+                    );
 
                     // Parallel decode set capped at `num_workers` in-flight so wide requests
                     // overlap download+decode without flooding Tokio's async workers.
@@ -2345,7 +2357,7 @@ impl CogStore {
                                             if !mreqs.is_empty() {
                                                 let mspans = coalesce_ranges(
                                                     mreqs,
-                                                    RANGE_GAP_THRESHOLD,
+                                                    range_gap_threshold_bytes(),
                                                     MAX_COALESCED_SPAN,
                                                 );
                                                 let mut mset = tokio::task::JoinSet::new();
@@ -2433,7 +2445,7 @@ impl CogStore {
                                         if !areqs.is_empty() {
                                             let aspans = coalesce_ranges(
                                                 areqs,
-                                                RANGE_GAP_THRESHOLD,
+                                                range_gap_threshold_bytes(),
                                                 MAX_COALESCED_SPAN,
                                             );
                                             let mut aset = tokio::task::JoinSet::new();
