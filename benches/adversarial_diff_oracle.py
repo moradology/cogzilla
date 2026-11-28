@@ -2709,6 +2709,19 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         assert ds.colorinterp[1] == rasterio.enums.ColorInterp.alpha, f"expected alpha band 2, got {ds.colorinterp}"
     out["w91_gray_alpha_u8"] = p_w91_ga8
 
+    # Wave 92: High-latitude (40N-60N) EPSG:4326 latitude-ramp COG for WGS84 ellipsoidal area_weighted=true vs false
+    p_w92_lat = synth_dir / "w92_lat_ramp_40_60.tif"
+    tf_w92 = from_bounds(0.0, 40.0, 20.0, 60.0, 128, 128)
+    lat_centers = (60.0 - (np.arange(128, dtype=np.float32) + 0.5) * (20.0 / 128.0))[:, None]
+    lat_grid = np.broadcast_to(lat_centers, (128, 128)).copy()
+    with rasterio.open(
+        p_w92_lat, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
+        crs="EPSG:4326", transform=tf_w92, tiled=True, blockxsize=64, blockysize=64,
+        compress="deflate", nodata=-9999.0,
+    ) as ds:
+        ds.write(lat_grid, 1)
+    out["w92_lat_ramp_40_60"] = p_w92_lat
+
     return out
 
 
@@ -8128,6 +8141,17 @@ def main() -> int:
                 ("PARITY W91 GRAY-ALPHA-U8 continuous /bbox 64x64.tif", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(s['w91_gray_alpha_u8'])}&bidx=1", None, "geotiff"),
                 ("PARITY W91 GRAY-ALPHA-U8 continuous /cog/point opaque", "GET", f"/cog/point/-122.40,37.75?url={q(s['w91_gray_alpha_u8'])}", None, "point"),
                 ("BETTER W91 GRAY-ALPHA-U8 /cog/point alpha=128 (cw [159], tt None)", "GET", f"/cog/point/-122.15,37.75?url={q(s['w91_gray_alpha_u8'])}", None, "better_w91_semitrans_point"),
+                # --- Wave 92: Deep Zonal Statistics (area_weighted, category_areas, LineString/MultiLineString/Point, POST /stac/statistics) ---
+                ("PARITY W92 ZONAL 40N-60N area_weighted=false (unweighted mean=50.0)", "POST", f"/cog/statistics?url={q(s['w92_lat_ramp_40_60'])}&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[2.0, 42.0], [18.0, 42.0], [18.0, 58.0], [2.0, 58.0], [2.0, 42.0]]]}}, "post_stats"),
+                ("BETTER W92 ZONAL 40N-60N area_weighted=true (cw WGS84 ~49.55, tt 50.0)", "POST", f"/cog/statistics?url={q(s['w92_lat_ramp_40_60'])}&area_weighted=true", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[2.0, 42.0], [18.0, 42.0], [18.0, 58.0], [2.0, 58.0], [2.0, 42.0]]]}}, "better_w92_area_weighted"),
+                ("PARITY W92 ZONAL categorical=true + category_areas sum == area", "POST", f"/cog/statistics?url={q(s['w23_cat_u8'])}&categorical=true&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "w92_cat_areas"),
+                ("PARITY W92 ZONAL LineString geodesic length & mean", "POST", f"/cog/statistics?url={q(s['w43_rgb_nodata'])}&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "LineString", "coordinates": [[-122.45, 37.65], [-122.05, 37.85]]}}, "w92_linestring"),
+                ("PARITY W92 ZONAL MultiLineString geodesic length & mean", "POST", f"/cog/statistics?url={q(s['w43_rgb_nodata'])}&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "MultiLineString", "coordinates": [[[-122.45, 37.60], [-122.05, 37.60]], [[-122.45, 37.90], [-122.05, 37.90]]]}}, "w92_multilinestring"),
+                ("BETTER W92 ZONAL Point single sample (cw 200 exact px, tt 500)", "POST", f"/cog/statistics?url={q(s['w43_rgb_nodata'])}", {"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [-122.25, 37.75]}}, "better_w92_point_zonal"),
+                ("PARITY W92 ZONAL unscale+expr+coord_crs=3857+p10,90+bins=5", "POST", f"/cog/statistics?url={q(s['w88_i16_3b_scaled'])}&unscale=true&expression={qe('b1+b2')}&coord_crs=EPSG:3857&p=10&p=90&histogram_bins=5&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-13631068.0, 4516025.0], [-13586540.0, 4516025.0], [-13586540.0, 4572425.0], [-13631068.0, 4572425.0], [-13631068.0, 4516025.0]]]}}, "post_stats"),
+                ("PARITY W92 STAC POST /statistics expr b1+b2 (u16+i16)", "POST", f"/stac/statistics?url={q(s['w83_stac_u16_i16'])}&assets=u16&assets=i16&expression={qe('b1+b2')}&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "post_stats"),
+                ("PARITY W92 STAC POST /statistics coord_crs=3857 p10,50,90 bins=5", "POST", f"/stac/statistics?url={q(s['w83_stac_u16_i16'])}&assets=u16&coord_crs=EPSG:3857&p=10&p=50&p=90&histogram_bins=5&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-13631068.0, 4516025.0], [-13586540.0, 4516025.0], [-13586540.0, 4572425.0], [-13631068.0, 4572425.0], [-13631068.0, 4516025.0]]]}}, "post_stats"),
+                ("PARITY W92 STAC POST /statistics FeatureCollection 2x", "POST", f"/stac/statistics?url={q(s['w83_stac_u16_i16'])}&assets=u16&assets=i16&area_weighted=false", {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"id": "west"}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.25, 37.55], [-122.25, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, {"type": "Feature", "properties": {"id": "east"}, "geometry": {"type": "Polygon", "coordinates": [[[-122.25, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.25, 37.95], [-122.25, 37.55]]]}}]}, "post_fc_stats_w23"),
             ]
 
             # --- 6. INTENTIONALLY BETTER contracts (docs/titiler-divergences.md) ---
@@ -8240,7 +8264,15 @@ def main() -> int:
                                 gok, gd = compare_geotiffs(r_cw.content, r_gpu.content, compare_pixels=True, masked=not is_unmasked, smooth=is_smooth)
                             elif kind in ("stats", "stats_w23"):
                                 gok, gd = compare_stats_strict(r_cw.json(), r_gpu.json())
-                            elif kind in ("post_stats", "better_linestring_stats"):
+                            elif kind in (
+                                "post_stats",
+                                "better_linestring_stats",
+                                "better_w92_area_weighted",
+                                "w92_cat_areas",
+                                "w92_linestring",
+                                "w92_multilinestring",
+                                "better_w92_point_zonal",
+                            ):
                                 gok, gd = compare_stats_strict(r_cw.json()["properties"]["statistics"], r_gpu.json()["properties"]["statistics"])
                             elif kind == "post_fc_stats_w23":
                                 fc_c, fc_g = r_cw.json()["features"], r_gpu.json()["features"]
@@ -8310,6 +8342,18 @@ def main() -> int:
                                 payload_ok = len(r_cw.json().get("values", [])) > 0
                         ok = r_cw.status_code == 200 and payload_ok and r_tt.status_code == exp_tt
                         detail = f"cw={r_cw.status_code}(valid={payload_ok}) tt={r_tt.status_code}"
+                    elif kind == "better_w92_point_zonal":
+                        if r_cw.status_code == 200 and r_tt.status_code == 500:
+                            b1 = r_cw.json()["properties"]["statistics"]["b1"]
+                            ok = (
+                                abs(float(b1["count"]) - 1.0) < 1e-6
+                                and b1["min"] == b1["max"] == b1["mean"]
+                                and b1.get("area") is None
+                                and b1.get("length") is None
+                            )
+                            detail = f"cw=200 count={b1['count']} val={b1['mean']} area={b1.get('area')} len={b1.get('length')} vs tt=500"
+                        else:
+                            ok, detail = False, f"cw={r_cw.status_code} tt={r_tt.status_code}"
                     elif kind == "better_w69_non_northup":
                         if "/point/" in path:
                             ok = (
@@ -8993,6 +9037,45 @@ def main() -> int:
                         tt_drops = len(vt) == len(vc) and all(v is None for v in vt)
                         ok = cw_ok and tt_drops
                         detail = f"cw={vc} vs tt={vt}"
+                    elif kind == "better_w92_area_weighted":
+                        bc = r_cw.json()["properties"]["statistics"]["b1"]
+                        bt = r_tt.json()["properties"]["statistics"]["b1"]
+                        mc, mt = float(bc["mean"]), float(bt["mean"])
+                        area = bc.get("area")
+                        # Exact WGS84 cos(lat)-weighted mean over [42, 58] deg is ~49.55 vs unweighted 50.0
+                        cw_ok = 49.40 <= mc <= 49.70 and area is not None and float(area) > 1e12
+                        tt_unweighted = abs(mt - 50.0) < 0.05 and bt.get("area") is None
+                        ok = cw_ok and tt_unweighted
+                        area_s = f"{float(area):.3e}m2" if area is not None else "None"
+                        detail = f"cw mean={mc:.4f} area={area_s} vs tt mean={mt:.4f} area={bt.get('area')}"
+                    elif kind == "w92_cat_areas":
+                        sc = r_cw.json()["properties"]["statistics"]
+                        st = r_tt.json()["properties"]["statistics"]
+                        ok, detail = compare_stats_strict(sc, st)
+                        b1 = sc["b1"]
+                        area = b1.get("area")
+                        cat_areas = b1.get("category_areas")
+                        if area is None or not isinstance(cat_areas, dict) or not cat_areas:
+                            ok = False
+                            detail += f" | missing area/category_areas: area={area} cat_areas={cat_areas}"
+                        else:
+                            s_ca = sum(float(v) for v in cat_areas.values())
+                            rel = abs(s_ca - float(area)) / max(1.0, float(area))
+                            if rel > 1e-3:
+                                ok = False
+                                detail += f" | cat_areas sum={s_ca:.3e} != area={float(area):.3e}"
+                            else:
+                                detail += f" | area={float(area):.3e}m2 cat_sum_err={rel:.2e}"
+                    elif kind in ("w92_linestring", "w92_multilinestring"):
+                        sc = r_cw.json()["properties"]["statistics"]
+                        st = r_tt.json()["properties"]["statistics"]
+                        b1c, b1t = sc["b1"], st["b1"]
+                        length = b1c.get("length")
+                        exp_lo, exp_hi = (40000.0, 44000.0) if kind == "w92_linestring" else (68000.0, 74000.0)
+                        len_ok = length is not None and exp_lo <= float(length) <= exp_hi and b1c.get("area") is None
+                        mean_ok = abs(float(b1c["mean"]) - float(b1t["mean"])) <= 5.0 and float(b1c["valid_pixels"]) > 0
+                        ok = len_ok and mean_ok
+                        detail = f"len={length}m area={b1c.get('area')} cw_mean={b1c['mean']:.2f} tt_mean={b1t['mean']:.2f}"
                     elif kind == "better_w81_semitrans_u16_png":
                         ac = np.array(Image.open(io.BytesIO(r_cw.content)).convert("RGBA"))
                         at = np.array(Image.open(io.BytesIO(r_tt.content)).convert("RGBA"))
