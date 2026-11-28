@@ -4776,6 +4776,16 @@ def run_wave28_wms_and_mosaic_checks(
         "W68 WMS 1.3.0 GetMap CRS=EPSG:32610 (projected UTM) vs GDAL",
         "W68 WMS 1.3.0 GetMap CRS=EPSG:4258 (ETRS89 lat,lon swap) vs GDAL",
         "W68 WMS 1.3.0 GetMap COLORMAP_NAME=viridis + RESCALE + UNSCALE=true",
+        "W90 WMS 1.3.0 GetMap expression=(b3-b1)/(b3+b1) + viridis",
+        "W90 WMS 1.3.0 GetMap bidx=3,2,1 + color_formula",
+        "W90 WMS 1.3.0 GetMap resampling=cubic",
+        "W90 WMS 1.3.0 GetMap algorithm=hillshade",
+        "W90 WMS 1.3.0 GetMap partial-OOB BBOX TRANSPARENT=TRUE",
+        "W90 WMS 1.3.0 GetMap partial-OOB BBOX TRANSPARENT=FALSE",
+        "W90 WMS 1.3.0 GetMap FORMAT=image/webp",
+        "W90 WMS 1.3.0 GetMap FORMAT=image/tiff",
+        "W90 WMS 1.3.0 GetCapabilities XML OnlineResource & CRSs",
+        "W90 WMS 1.3.0 GetMap missing BBOX -> 400",
         "W28 MOSAIC TileJSON WebMercatorQuad",
         "W28 MOSAIC WMTS Capabilities XML",
         "W28 MOSAIC POST /statistics FeatureCollection",
@@ -5087,6 +5097,170 @@ def run_wave28_wms_and_mosaic_checks(
                 rec(lb, False, f"ref /bbox HTTP {rb.status_code}", p)
         else:
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
+
+    # --- Wave 90: Deep OGC WMS 1.3.0 (expression, bidx+color_formula, cubic, hillshade, partial-OOB, WebP/GeoTIFF, GetCapabilities, missing BBOX) ---
+    lb = "W90 WMS 1.3.0 GetMap expression=(b3-b1)/(b3+b1) + viridis"
+    if wanted(lb):
+        p = (
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap"
+            f"&CRS=CRS:84&BBOX=-122.5,37.5,-122.0,38.0&WIDTH=128&HEIGHT=128&FORMAT=image/png"
+            f"&expression={qe('(b3-b1)/(b3+b1)')}&rescale=-1,1&colormap_name=viridis"
+        )
+        pb = f"/cog/bbox/-122.5,37.5,-122.0,38.0/128x128.png?url={q(cog_p)}&expression={qe('(b3-b1)/(b3+b1)')}&rescale=-1,1&colormap_name=viridis"
+        r, rb = client.get(cw_base + p), client.get(cw_base + pb)
+        if r.status_code == 200 and rb.status_code == 200:
+            got = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
+            ref = np.array(Image.open(io.BytesIO(rb.content)).convert("RGBA"))
+            mae = float(np.abs(got.astype(float) - ref.astype(float)).mean())
+            rec(lb, mae == 0.0 and int((got[:, :, 3] == 255).sum()) > 15000, f"MAE_vs_bbox={mae:.2f}", p)
+            check_gpu_img(lb, p, r.content)
+        else:
+            rec(lb, False, f"HTTP wms={r.status_code} bbox={rb.status_code}", p)
+
+    lb = "W90 WMS 1.3.0 GetMap bidx=3,2,1 + color_formula"
+    if wanted(lb):
+        cf_s = "Gamma RGB 1.5 Saturation 1.2"
+        p = (
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap"
+            f"&CRS=CRS:84&BBOX=-122.5,37.5,-122.0,38.0&WIDTH=128&HEIGHT=128&FORMAT=image/png"
+            f"&bidx=3&bidx=2&bidx=1&color_formula={qe(cf_s)}"
+        )
+        pb = f"/cog/bbox/-122.5,37.5,-122.0,38.0/128x128.png?url={q(cog_p)}&bidx=3&bidx=2&bidx=1&color_formula={qe(cf_s)}"
+        r, rb = client.get(cw_base + p), client.get(cw_base + pb)
+        if r.status_code == 200 and rb.status_code == 200:
+            got = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
+            ref = np.array(Image.open(io.BytesIO(rb.content)).convert("RGBA"))
+            mae = float(np.abs(got.astype(float) - ref.astype(float)).mean())
+            rec(lb, mae == 0.0 and float(got[:, :, :3].std()) > 10.0, f"MAE_vs_bbox={mae:.2f}", p)
+            check_gpu_img(lb, p, r.content)
+        else:
+            rec(lb, False, f"HTTP wms={r.status_code} bbox={rb.status_code}", p)
+
+    lb = "W90 WMS 1.3.0 GetMap resampling=cubic"
+    if wanted(lb):
+        p = (
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap"
+            f"&CRS=CRS:84&BBOX=-122.45,37.55,-122.05,37.95&WIDTH=64&HEIGHT=64&FORMAT=image/png&resampling=cubic"
+        )
+        pb = f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.png?url={q(cog_p)}&resampling=cubic"
+        r, rb = client.get(cw_base + p), client.get(cw_base + pb)
+        if r.status_code == 200 and rb.status_code == 200:
+            got = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
+            ref = np.array(Image.open(io.BytesIO(rb.content)).convert("RGBA"))
+            mae = float(np.abs(got.astype(float) - ref.astype(float)).mean())
+            rec(lb, mae == 0.0 and got.shape == (64, 64, 4), f"MAE_vs_bbox={mae:.2f} shape={got.shape}", p)
+            check_gpu_img(lb, p, r.content)
+        else:
+            rec(lb, False, f"HTTP wms={r.status_code} bbox={rb.status_code}", p)
+
+    lb = "W90 WMS 1.3.0 GetMap algorithm=hillshade"
+    if wanted(lb):
+        wms_dem = w28_dir / "w90_wms_dem.tif"
+        yy_d, xx_d = np.mgrid[0:128, 0:128].astype(np.float32)
+        dem_arr = (500.0 + 300.0 * np.sin(xx_d / 12.0) * np.cos(yy_d / 12.0)).astype(np.float32)
+        with rasterio.open(
+            wms_dem, "w", driver="GTiff", width=128, height=128, count=1, dtype="float32",
+            crs="EPSG:4326", transform=tf, tiled=True, blockxsize=64, blockysize=64, compress="deflate",
+        ) as ds:
+            ds.write(dem_arr, 1)
+        p = (
+            f"/cog/wms?url={q(wms_dem)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap"
+            f"&CRS=CRS:84&BBOX=-122.5,37.5,-122.0,38.0&WIDTH=128&HEIGHT=128&FORMAT=image/png&algorithm=hillshade"
+        )
+        pb = f"/cog/bbox/-122.5,37.5,-122.0,38.0/128x128.png?url={q(wms_dem)}&algorithm=hillshade"
+        r, rb = client.get(cw_base + p), client.get(cw_base + pb)
+        if r.status_code == 200 and rb.status_code == 200:
+            got = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
+            ref = np.array(Image.open(io.BytesIO(rb.content)).convert("RGBA"))
+            mae = float(np.abs(got.astype(float) - ref.astype(float)).mean())
+            rec(lb, mae == 0.0 and float(got[:, :, 0].std()) > 10.0, f"MAE_vs_bbox={mae:.2f} std={float(got[:,:,0].std()):.1f}", p)
+            check_gpu_img(lb, p, r.content)
+        else:
+            rec(lb, False, f"HTTP wms={r.status_code} bbox={rb.status_code}", p)
+
+    lb = "W90 WMS 1.3.0 GetMap partial-OOB BBOX TRANSPARENT=TRUE"
+    if wanted(lb):
+        # Raster covers [-122.5, 37.5, -122.0, 38.0]; request [-122.75, 37.5, -122.25, 38.0] -> left half OOB (alpha=0), right half valid (alpha=255)
+        p = (
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap"
+            f"&CRS=CRS:84&BBOX=-122.75,37.5,-122.25,38.0&WIDTH=128&HEIGHT=128&FORMAT=image/png&TRANSPARENT=TRUE"
+        )
+        r = client.get(cw_base + p)
+        if r.status_code == 200:
+            got = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
+            left_oob = int((got[:, :60, 3] == 0).sum())
+            right_valid = int((got[:, 68:, 3] == 255).sum())
+            rec(lb, left_oob == 128 * 60 and right_valid > 7000, f"left_oob_transparent={left_oob} right_valid={right_valid}", p)
+            check_gpu_img(lb, p, r.content)
+        else:
+            rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
+
+    lb = "W90 WMS 1.3.0 GetMap partial-OOB BBOX TRANSPARENT=FALSE"
+    if wanted(lb):
+        p = (
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap"
+            f"&CRS=CRS:84&BBOX=-122.75,37.5,-122.25,38.0&WIDTH=128&HEIGHT=128&FORMAT=image/png&TRANSPARENT=FALSE"
+        )
+        r = client.get(cw_base + p)
+        if r.status_code == 200:
+            im = Image.open(io.BytesIO(r.content))
+            rec(lb, im.mode == "RGB" and im.size == (128, 128), f"mode={im.mode} size={im.size}", p)
+            check_gpu_img(lb, p, r.content)
+        else:
+            rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
+
+    lb = "W90 WMS 1.3.0 GetMap FORMAT=image/webp"
+    if wanted(lb):
+        p = (
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap"
+            f"&CRS=CRS:84&BBOX=-122.5,37.5,-122.0,38.0&WIDTH=128&HEIGHT=128&FORMAT=image/webp&TRANSPARENT=TRUE"
+        )
+        r = client.get(cw_base + p)
+        if r.status_code == 200:
+            got = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
+            ct = r.headers.get("content-type", "")
+            rec(lb, "image/webp" in ct and got.shape == (128, 128, 4) and int((got[:, :, 3] == 255).sum()) > 15000, f"ct={ct} shape={got.shape}", p)
+            check_gpu_img(lb, p, r.content)
+        else:
+            rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
+
+    lb = "W90 WMS 1.3.0 GetMap FORMAT=image/tiff"
+    if wanted(lb):
+        p = (
+            f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap"
+            f"&CRS=EPSG:4326&BBOX=37.5,-122.5,38.0,-122.0&WIDTH=128&HEIGHT=128&FORMAT=image/tiff"
+        )
+        r = client.get(cw_base + p)
+        if r.status_code == 200:
+            with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
+                epsg = ds.crs.to_epsg() if ds.crs else None
+                berr = max(abs(a - b) for a, b in zip(ds.bounds, (-122.5, 37.5, -122.0, 38.0)))
+                arr = ds.read()
+            rec(lb, epsg == 4326 and berr < 1e-5 and arr.shape[1:] == (128, 128), f"epsg={epsg} berr={berr:.6f} shape={arr.shape}", p)
+        else:
+            rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
+
+    lb = "W90 WMS 1.3.0 GetCapabilities XML OnlineResource & CRSs"
+    if wanted(lb):
+        p = f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetCapabilities"
+        r = client.get(cw_base + p)
+        if r.status_code == 200:
+            root = ET.fromstring(r.content)
+            txt = r.text
+            ok_c = (
+                root.tag.endswith("WMS_Capabilities")
+                and "EPSG:3857" in txt and "CRS:84" in txt and "EPSG:4326" in txt
+                and "/cog/wms?url=" in txt
+            )
+            rec(lb, ok_c, f"root={root.tag.split('}')[-1]} len={len(txt)}", p)
+        else:
+            rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
+
+    lb = "W90 WMS 1.3.0 GetMap missing BBOX -> 400"
+    if wanted(lb):
+        p = f"/cog/wms?url={q(cog_p)}&SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&CRS=CRS:84&WIDTH=64&HEIGHT=64&FORMAT=image/png"
+        r = client.get(cw_base + p)
+        rec(lb, r.status_code == 400, f"status={r.status_code}", p)
 
     lb = "W28 MOSAIC TileJSON WebMercatorQuad"
     if wanted(lb):
