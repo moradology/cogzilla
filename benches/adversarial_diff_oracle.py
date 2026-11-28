@@ -2722,6 +2722,56 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         ds.write(lat_grid, 1)
     out["w92_lat_ramp_40_60"] = p_w92_lat
 
+    # Wave 94: 4-level multi-overview (512x512 + [2, 4, 8]) scaled int16 COG & continuous-alpha uint16 RGBA COG
+    # 0.5 deg / 512 = 0.000977 deg/px -> z=10 full-res, z=9 ovr0 (256), z=8 ovr1 (128), z=7 ovr2 (64)
+    tf_w94 = from_bounds(-122.5, 37.5, -122.0, 38.0, 512, 512)
+    yy94, xx94 = np.mgrid[0:512, 0:512]
+    p_w94_i16 = synth_dir / "w94_ovr_i16_scaled.tif"
+    arr_w94_i16 = (200 + xx94.astype(np.int32) * 5 + yy94.astype(np.int32) * 4).astype(np.int16)
+    arr_w94_i16[240:320, 200:280] = -32768
+    with rasterio.open(
+        p_w94_i16, "w", driver="GTiff", width=512, height=512, count=1, dtype="int16",
+        crs="EPSG:4326", transform=tf_w94, tiled=True, blockxsize=128, blockysize=128,
+        compress="deflate", nodata=-32768,
+    ) as ds:
+        ds.write(arr_w94_i16, 1)
+        ds.scales = (0.01,)
+        ds.offsets = (-10.0,)
+        ds.build_overviews([2, 4, 8], rasterio.enums.Resampling.average)
+    with rasterio.open(p_w94_i16) as ds:
+        assert ds.overviews(1) == [2, 4, 8], f"expected [2,4,8] overviews, got {ds.overviews(1)}"
+    out["w94_ovr_i16_scaled"] = p_w94_i16
+
+    p_w94_rgba16 = synth_dir / "w94_ovr_rgba_u16.tif"
+    alpha94_u16 = np.full((512, 512), 65535, dtype=np.uint16)
+    for c_i in range(220, 360):
+        alpha94_u16[:, c_i] = int(round(5000 + (c_i - 220) * (55000.0 / 139.0)))
+    alpha94_u16[:, 360:] = 32768
+    alpha94_u16[240:320, 200:280] = 0
+    rgba94_u16 = np.stack([
+        (500 + xx94 * 10).astype(np.uint16),
+        (800 + yy94 * 9).astype(np.uint16),
+        (300 + (xx94 + yy94) * 5).astype(np.uint16),
+        alpha94_u16,
+    ])
+    with rasterio.open(
+        p_w94_rgba16, "w", driver="GTiff", width=512, height=512, count=4, dtype="uint16",
+        crs="EPSG:4326", transform=tf_w94, tiled=True, blockxsize=128, blockysize=128,
+        compress="deflate", predictor=2, photometric="RGB",
+    ) as ds:
+        ds.colorinterp = (
+            rasterio.enums.ColorInterp.red,
+            rasterio.enums.ColorInterp.green,
+            rasterio.enums.ColorInterp.blue,
+            rasterio.enums.ColorInterp.alpha,
+        )
+        ds.write(rgba94_u16)
+        ds.build_overviews([2, 4, 8], rasterio.enums.Resampling.average)
+    with rasterio.open(p_w94_rgba16) as ds:
+        assert ds.overviews(1) == [2, 4, 8], f"expected [2,4,8] overviews, got {ds.overviews(1)}"
+        assert ds.colorinterp[3] == rasterio.enums.ColorInterp.alpha, f"expected alpha band 4, got {ds.colorinterp}"
+    out["w94_ovr_rgba_u16"] = p_w94_rgba16
+
     return out
 
 
@@ -8174,6 +8224,27 @@ def main() -> int:
                 ("PARITY W93 STAC 2-asset NDVI unscale GET /statistics", "GET", f"/stac/statistics?url={q(s['w67_stac_scaled'])}&assets=red&assets=nir&expression={qe('(b2-b1)/(b2+b1)')}&unscale=true", None, "stats"),
                 ("PARITY W93 STAC 2-asset NDVI unscale POST /statistics", "POST", f"/stac/statistics?url={q(s['w67_stac_scaled'])}&assets=red&assets=nir&expression={qe('(b2-b1)/(b2+b1)')}&unscale=true&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "post_stats"),
                 ("BETTER W93 STAC asset_as_band=true named NDVI (cw 200, tt 400)", "GET", f"/stac/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w67_stac_scaled'])}&assets=red&assets=nir&asset_as_band=true&expression={qe('(nir-red)/(nir+red)')}&unscale=true", None, "better_cw200_tt400"),
+                # --- Wave 94: Multi-overview (512x512 + [2,4,8]) unscale + resampling/reproject combos & continuous u16 alpha overviews ---
+                ("PARITY W94 OVR-I16 z=10 (full-res) unscale nearest .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w94_ovr_i16_scaled'])}&unscale=true&resampling=nearest", None, "npy"),
+                ("PARITY W94 OVR-I16 z=10 (full-res) unscale bilinear .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w94_ovr_i16_scaled'])}&unscale=true&resampling=bilinear", None, "npy"),
+                ("PARITY W94 OVR-I16 z=10 (full-res) unscale cubic .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w94_ovr_i16_scaled'])}&unscale=true&resampling=cubic", None, "npy"),
+                ("PARITY W94 OVR-I16 z=10 (full-res) unscale reproject=bilinear .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w94_ovr_i16_scaled'])}&unscale=true&reproject=bilinear", None, "npy"),
+                ("PARITY W94 OVR-I16 z=9 (ovr0) unscale nearest .npy", "GET", f"/cog/tiles/WebMercatorQuad/9/82/198.npy?url={q(s['w94_ovr_i16_scaled'])}&unscale=true&resampling=nearest", None, "npy"),
+                ("PARITY W94 OVR-I16 z=9 (ovr0) unscale bilinear .npy", "GET", f"/cog/tiles/WebMercatorQuad/9/82/198.npy?url={q(s['w94_ovr_i16_scaled'])}&unscale=true&resampling=bilinear", None, "npy"),
+                ("PARITY W94 OVR-I16 z=9 (ovr0) unscale reproject=cubic .npy", "GET", f"/cog/tiles/WebMercatorQuad/9/82/198.npy?url={q(s['w94_ovr_i16_scaled'])}&unscale=true&reproject=cubic", None, "npy"),
+                ("PARITY W94 OVR-I16 z=8 (ovr1) unscale bilinear .npy", "GET", f"/cog/tiles/WebMercatorQuad/8/41/99.npy?url={q(s['w94_ovr_i16_scaled'])}&unscale=true&resampling=bilinear", None, "npy"),
+                ("PARITY W94 OVR-I16 z=8 (ovr1) unscale viridis .png", "GET", f"/cog/tiles/WebMercatorQuad/8/41/99.png?url={q(s['w94_ovr_i16_scaled'])}&unscale=true&resampling=bilinear&rescale=-10,40&colormap_name=viridis", None, "png"),
+                ("PARITY W94 OVR-I16 z=7 (ovr2) unscale bilinear .npy", "GET", f"/cog/tiles/WebMercatorQuad/7/20/49.npy?url={q(s['w94_ovr_i16_scaled'])}&unscale=true&resampling=bilinear", None, "npy"),
+                ("PARITY W94 OVR-I16 /bbox 64x64 unscale bilinear .npy", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w94_ovr_i16_scaled'])}&unscale=true&resampling=bilinear", None, "npy"),
+                ("PARITY W94 OVR-I16 /preview 64 unscale .npy", "GET", f"/cog/preview.npy?url={q(s['w94_ovr_i16_scaled'])}&max_size=64&unscale=true", None, "npy"),
+                ("PARITY W94 OVR-I16 GET /statistics unscale max_size=64", "GET", f"/cog/statistics?url={q(s['w94_ovr_i16_scaled'])}&unscale=true&max_size=64", None, "stats"),
+                ("PARITY W94 OVR-I16 GET /statistics unscale max_size=512", "GET", f"/cog/statistics?url={q(s['w94_ovr_i16_scaled'])}&unscale=true&max_size=512", None, "stats"),
+                ("PARITY W94 OVR-RGBA-U16 z=10 (full-res) continuous .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w94_ovr_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "npy"),
+                ("PARITY W94 OVR-RGBA-U16 z=10 (full-res) continuous .tif", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w94_ovr_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "geotiff"),
+                ("PARITY W94 OVR-RGBA-U16 z=9 (ovr0) continuous .npy", "GET", f"/cog/tiles/WebMercatorQuad/9/82/198.npy?url={q(s['w94_ovr_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "npy"),
+                ("PARITY W94 OVR-RGBA-U16 z=9 (ovr0) continuous .tif", "GET", f"/cog/tiles/WebMercatorQuad/9/82/198.tif?url={q(s['w94_ovr_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "geotiff"),
+                ("PARITY W94 OVR-RGBA-U16 z=8 (ovr1) continuous .npy", "GET", f"/cog/tiles/WebMercatorQuad/8/41/99.npy?url={q(s['w94_ovr_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "npy"),
+                ("PARITY W94 OVR-RGBA-U16 z=8 (ovr1) continuous .tif", "GET", f"/cog/tiles/WebMercatorQuad/8/41/99.tif?url={q(s['w94_ovr_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "geotiff"),
             ]
 
             # --- 6. INTENTIONALLY BETTER contracts (docs/titiler-divergences.md) ---
