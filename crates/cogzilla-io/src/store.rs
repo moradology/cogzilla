@@ -137,8 +137,77 @@ use crate::limiter::AimdLimiter;
 use crate::s3::S3Config;
 
 const INITIAL_HEADER_FETCH_BYTES: u64 = 128 * 1024;
-const RANGE_GAP_THRESHOLD: u64 = 32 * 1024;
+const DEFAULT_RANGE_GAP_KB: u64 = 32;
 const MAX_COALESCED_SPAN: u64 = 4 * 1024 * 1024;
+
+fn range_gap_threshold_bytes() -> u64 {
+    std::env::var("COGZILLA_RANGE_GAP_KB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_RANGE_GAP_KB)
+        .min(1024)
+        .saturating_mul(1024)
+}
+
+/// Opportunistically stash any complete unrequested IFD blocks that fell inside a coalesced
+/// remote byte span `[span.start, span.end)` into `RawBlockCache` (L2).
+///
+/// Copies each gap block's exact compressed bytes into a tight `Bytes` (never pinning the full
+/// coalesced span buffer) so subsequent pan/zoom tiles hit RAM in ~0.2 ms with zero extra
+/// blobstore GETs and zero extra decode CPU.
+fn stash_gap_blocks_in_span(
+    raw_cache: &crate::cache::RawBlockCache,
+    dataset_id: u64,
+    ifd_idx: u16,
+    ifd: &IfdMeta,
+    span: &crate::backend::CoalescedSpan,
+    data: &bytes::Bytes,
+    requested_offsets: &[u64],
+) {
+    // Only scan when the coalesced span actually bridged a gap between items.
+    let requested_bytes: u64 = span.items.iter().map(|i| i.len as u64).sum();
+    if span.end.saturating_sub(span.start) <= requested_bytes {
+        return;
+    }
+    // Skip very large IFDs (>16,384 blocks) to keep per-span scan strictly bounded in microseconds.
+    let n_blocks = ifd.tile_offsets.len().min(ifd.tile_byte_counts.len());
+    if n_blocks > 16_384 {
+        return;
+    }
+    let decoded_block_bytes = (ifd.tile_width as usize)
+        .saturating_mul(ifd.tile_height as usize)
+        .saturating_mul(ifd.samples_per_pixel.max(1) as usize)
+        .saturating_mul(ifd.sample_type.bytes_per_sample().max(1));
+    for tidx in 0..n_blocks {
+        let off = ifd.tile_offsets[tidx];
+        let len = ifd.tile_byte_counts[tidx];
+        if len == 0 || off < span.start {
+            continue;
+        }
+        let end = off.saturating_add(len as u64);
+        if end > span.end {
+            continue;
+        }
+        if requested_offsets.contains(&off) {
+            continue;
+        }
+        let rel_start = (off - span.start) as usize;
+        let rel_end = rel_start + len as usize;
+        if rel_end <= data.len() {
+            let bkey = BlockKey {
+                dataset_id,
+                ifd_idx,
+                tile_idx: tidx as u32,
+            };
+            // Tight copy so we never pin the entire coalesced span buffer in L2.
+            raw_cache.put(
+                bkey,
+                bytes::Bytes::copy_from_slice(&data[rel_start..rel_end]),
+                decoded_block_bytes,
+            );
+        }
+    }
+}
 const DEFAULT_MAX_OPEN_URIS: usize = 4096;
 /// Default remote cache revalidation TTL in seconds (`COGZILLA_CACHE_TTL_SECS`).
 const DEFAULT_REMOTE_CACHE_TTL_SECS: u64 = 5;
@@ -355,6 +424,7 @@ pub struct CogStore {
     pub cache: Arc<SingleflightBlockCache>,
     pub raw_cache: Arc<crate::cache::RawBlockCache>,
     pub disk_cache: Option<Arc<DiskBlockCache>>,
+    range_coalescer: Arc<crate::coalescer::RemoteRangeCoalescer>,
     pub upstream_limiter: Arc<AimdLimiter>,
     /// Bounds concurrent heavy CPU offloads (`spawn_blocking` for >2 MiB blocks, large stats/bbox)
     /// to `num_cpus` so pathological workloads never oversubscribe OS threads or starve Tokio I/O.
@@ -532,6 +602,10 @@ impl CogStore {
             )),
             raw_cache,
             disk_cache: None,
+            range_coalescer: Arc::new(crate::coalescer::RemoteRangeCoalescer::from_env(
+                range_gap_threshold_bytes(),
+                MAX_COALESCED_SPAN,
+            )),
             upstream_limiter,
             heavy_cpu_sem: Arc::new(tokio::sync::Semaphore::new(heavy_permits)),
             client,
@@ -541,6 +615,17 @@ impl CogStore {
             remote_cache_ttl,
             invalidation_epoch: AtomicU64::new(0),
         }
+    }
+
+    /// Disable cross-request remote range coalescing (useful in tests that assert exact per-block
+    /// upstream request counts against `AimdLimiter`).
+    pub fn without_range_coalescing(mut self) -> Self {
+        self.range_coalescer = Arc::new(crate::coalescer::RemoteRangeCoalescer::new(
+            Duration::ZERO,
+            range_gap_threshold_bytes(),
+            MAX_COALESCED_SPAN,
+        ));
+        self
     }
 
     /// Run a heavy synchronous CPU closure on Tokio's blocking pool gated by `heavy_cpu_sem`
@@ -1021,16 +1106,19 @@ impl CogStore {
                                         let cend = base.saturating_add(data.len() as u64);
                                         *base <= offset && offset <= cend && end > cend
                                     });
+                                    // Exponentially double the extension window (64 -> 128 -> 256 -> 512 -> 1024 KiB)
+                                    // so large-IFD COGs (e.g. 32k-50k px rasters with 250-500 KiB offset tables)
+                                    // open in 1-2 sequential RTTs instead of 6-10.
+                                    let seek_window =
+                                        (MIN_SEEK_WINDOW << header_fetches.min(5)).min(1024 * 1024);
                                     let (fetch_start, fetch_end) = if let Some(idx) = extend_idx {
                                         let cend = chunks[idx]
                                             .0
                                             .saturating_add(chunks[idx].1.len() as u64);
-                                        let want_end = end
-                                            .max(cend.saturating_add(MIN_SEEK_WINDOW));
+                                        let want_end = end.max(cend.saturating_add(seek_window));
                                         (cend, want_end)
                                     } else {
-                                        let want_end = end
-                                            .max(offset.saturating_add(MIN_SEEK_WINDOW));
+                                        let want_end = end.max(offset.saturating_add(seek_window));
                                         (offset, want_end)
                                     };
                                     let fetch_len = fetch_end.saturating_sub(fetch_start);
@@ -1854,7 +1942,135 @@ impl CogStore {
                         }
                 }
 
-                if !owned.is_empty() {
+                if !owned.is_empty() && no_sidecar_mask && self.range_coalescer.is_enabled() {
+                    let remote_val = cog.remote_validator().cloned();
+                    let ranges: Vec<(u64, u32)> =
+                        owned.iter().map(|&(_, _, off, len)| (off, len)).collect();
+                    let gap_stash = (ifd.tile_offsets.len() <= 16_384).then(|| {
+                        crate::coalescer::GapStashTarget {
+                            raw_cache: self.raw_cache.clone(),
+                            dataset_id: cog.id,
+                            ifd_idx: ifd_idx as u16,
+                            decoded_block_bytes: (ifd.tile_width as usize)
+                                .saturating_mul(ifd.tile_height as usize)
+                                .saturating_mul(ifd.samples_per_pixel.max(1) as usize)
+                                .saturating_mul(ifd.sample_type.bytes_per_sample().max(1)),
+                            tile_offsets: Arc::from(&ifd.tile_offsets[..]),
+                            tile_byte_counts: Arc::from(&ifd.tile_byte_counts[..]),
+                        }
+                    });
+                    let fetched = self
+                        .range_coalescer
+                        .fetch_ranges(
+                            cog.id,
+                            cog.source.clone(),
+                            remote_val,
+                            &ranges,
+                            gap_stash,
+                        )
+                        .await;
+
+                    let byte_order = cog.index.byte_order;
+                    let nodata = cog.index.nodata_f64;
+                    let mut fetch_err: Option<IoError> = None;
+                    for ((orig_slot, guard_opt, _, _), slice_res) in
+                        owned.into_iter().zip(fetched)
+                    {
+                        match slice_res {
+                            Ok(slice) => {
+                                let rows = tile_indices
+                                    .get(orig_slot)
+                                    .and_then(|o| *o)
+                                    .map(|tidx| ifd.block_height(tidx))
+                                    .unwrap_or(ifd.tile_height);
+                                let decode_res: Result<DecodedTile, IoError> = if heavy_block {
+                                    let _permit = self.heavy_cpu_sem.acquire().await.map_err(|e| {
+                                        IoError::Fs(std::io::Error::other(format!(
+                                            "heavy CPU semaphore closed: {e}"
+                                        )))
+                                    })?;
+                                    let m = clone_for_decode(ifd);
+                                    let s_clone = slice.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        decode_tile_rows_for_mode::<APPLY_MASK>(
+                                            &s_clone, &m, byte_order, nodata, rows,
+                                        )
+                                    })
+                                    .await
+                                    .map_err(|e| {
+                                        IoError::Fs(std::io::Error::other(format!(
+                                            "heavy remote decode task failed: {e}"
+                                        )))
+                                    })?
+                                    .map_err(IoError::from)
+                                } else {
+                                    decode_tile_rows_for_mode::<APPLY_MASK>(
+                                        &slice, ifd, byte_order, nodata, rows,
+                                    )
+                                    .map_err(IoError::from)
+                                };
+                                match decode_res {
+                                    Ok(decoded) => {
+                                        if let Some(Some(tidx)) = tile_indices.get(orig_slot) {
+                                            let decoded_bytes: usize = decoded
+                                                .bands
+                                                .iter()
+                                                .map(|b| b.data.byte_len())
+                                                .sum();
+                                            self.raw_cache.put(
+                                                BlockKey {
+                                                    dataset_id: cog.id,
+                                                    ifd_idx: ifd_idx as u16,
+                                                    tile_idx: *tidx,
+                                                },
+                                                slice.clone(),
+                                                decoded_bytes,
+                                            );
+                                            if let Some(dc) = &self.disk_cache
+                                                && let Some(dc_uri) = cog.disk_cache_uri()
+                                            {
+                                                dc.put_async(
+                                                    &dc_uri,
+                                                    ifd_idx as u16,
+                                                    *tidx,
+                                                    slice,
+                                                );
+                                            }
+                                        }
+                                        let arc = Arc::new(decoded);
+                                        if let Some(g) = guard_opt {
+                                            g.complete(arc.clone());
+                                        }
+                                        results[orig_slot] = Some(arc);
+                                    }
+                                    Err(e) => {
+                                        let shared = Arc::new(e);
+                                        if let Some(g) = guard_opt {
+                                            g.fail(shared.clone());
+                                        }
+                                        if fetch_err.is_none() {
+                                            fetch_err = Some(IoError::Shared(shared));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(shared) => {
+                                if matches!(shared.root(), IoError::SourceChanged { .. }) {
+                                    self.invalidate_uri(&cog.uri, Some(cog.source_id));
+                                }
+                                if let Some(g) = guard_opt {
+                                    g.fail(shared.clone());
+                                }
+                                if fetch_err.is_none() {
+                                    fetch_err = Some(IoError::Shared(shared));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = fetch_err {
+                        return Err(e);
+                    }
+                } else if !owned.is_empty() {
                     let reqs: Vec<TileByteReq> = owned
                         .iter()
                         .enumerate()
@@ -1864,8 +2080,11 @@ impl CogStore {
                             len,
                         })
                         .collect();
-                    let mut spans =
-                        coalesce_ranges(reqs, RANGE_GAP_THRESHOLD, MAX_COALESCED_SPAN);
+                    let mut spans = coalesce_ranges(
+                        reqs,
+                        range_gap_threshold_bytes(),
+                        MAX_COALESCED_SPAN,
+                    );
 
                     // Parallel decode set capped at `num_workers` in-flight so wide requests
                     // overlap download+decode without flooding Tokio's async workers.
@@ -1935,6 +2154,19 @@ impl CogStore {
                         };
                         match span_res {
                             Ok((span, data)) => {
+                                if no_sidecar_mask && span.items.len() >= 2 {
+                                    let req_offs: Vec<u64> =
+                                        span.items.iter().map(|i| i.offset).collect();
+                                    stash_gap_blocks_in_span(
+                                        &self.raw_cache,
+                                        cog.id,
+                                        ifd_idx as u16,
+                                        ifd,
+                                        &span,
+                                        &data,
+                                        &req_offs,
+                                    );
+                                }
                                 let has_more_fetches = !join_set.is_empty();
                                 let can_parallel = no_sidecar_mask
                                     && (heavy_block
@@ -2125,7 +2357,7 @@ impl CogStore {
                                             if !mreqs.is_empty() {
                                                 let mspans = coalesce_ranges(
                                                     mreqs,
-                                                    RANGE_GAP_THRESHOLD,
+                                                    range_gap_threshold_bytes(),
                                                     MAX_COALESCED_SPAN,
                                                 );
                                                 let mut mset = tokio::task::JoinSet::new();
@@ -2213,7 +2445,7 @@ impl CogStore {
                                         if !areqs.is_empty() {
                                             let aspans = coalesce_ranges(
                                                 areqs,
-                                                RANGE_GAP_THRESHOLD,
+                                                range_gap_threshold_bytes(),
                                                 MAX_COALESCED_SPAN,
                                             );
                                             let mut aset = tokio::task::JoinSet::new();
