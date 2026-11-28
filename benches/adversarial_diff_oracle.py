@@ -2772,6 +2772,89 @@ def build_synthetic_fixtures(synth_dir: Path) -> dict[str, Path]:
         assert ds.colorinterp[3] == rasterio.enums.ColorInterp.alpha, f"expected alpha band 4, got {ds.colorinterp}"
     out["w94_ovr_rgba_u16"] = p_w94_rgba16
 
+    # Wave 95: Multi-band packed NBITS=12 (chunky, planar, odd-width 129x127 striped),
+    # multi-band packed NBITS=4 (chunky, odd-width 129x127 striped), and MinIsWhite NBITS=4
+    p_w95_nb12_c = synth_dir / "w95_nbits12_rgb_chunky.tif"
+    nb12_rgb = np.stack([
+        (100 + xx9 * 25 + yy9 * 5).astype(np.uint16),
+        (200 + yy9 * 24 + xx9 * 4).astype(np.uint16),
+        (300 + (xx9 + yy9) * 14).astype(np.uint16),
+    ])
+    nb12_rgb[:, 75:95, 60:80] = 4095
+    with rasterio.open(
+        p_w95_nb12_c, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint16",
+        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
+        compress="deflate", nbits=12, nodata=4095, interleave="pixel",
+    ) as ds:
+        ds.write(nb12_rgb)
+    out["w95_nbits12_rgb_chunky"] = p_w95_nb12_c
+
+    p_w95_nb12_p = synth_dir / "w95_nbits12_rgb_planar.tif"
+    with rasterio.open(
+        p_w95_nb12_p, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint16",
+        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
+        compress="lzw", nbits=12, nodata=4095, interleave="band",
+    ) as ds:
+        ds.write(nb12_rgb)
+    with rasterio.open(p_w95_nb12_p) as ds:
+        assert ds.interleaving == rasterio.enums.Interleaving.band
+    out["w95_nbits12_rgb_planar"] = p_w95_nb12_p
+
+    tf_w95_odd = from_bounds(-122.6, 37.4, -121.9, 38.1, 129, 127)
+    yy95o, xx95o = np.mgrid[0:127, 0:129]
+    nb12_odd = np.stack([
+        (100 + xx95o * 25 + yy95o * 5).astype(np.uint16),
+        (200 + yy95o * 24 + xx95o * 4).astype(np.uint16),
+        (300 + (xx95o + yy95o) * 14).astype(np.uint16),
+    ])
+    p_w95_nb12_odd = synth_dir / "w95_nbits12_odd_strip.tif"
+    with rasterio.open(
+        p_w95_nb12_odd, "w", driver="GTiff", width=129, height=127, count=3, dtype="uint16",
+        crs="EPSG:4326", transform=tf_w95_odd, tiled=False, blockysize=7,
+        compress="deflate", nbits=12, interleave="pixel",
+    ) as ds:
+        ds.write(nb12_odd)
+    out["w95_nbits12_odd_strip"] = p_w95_nb12_odd
+
+    p_w95_nb4_c = synth_dir / "w95_nbits4_rgb_chunky.tif"
+    nb4_rgb = np.stack([
+        ((xx9 // 9) % 15).astype(np.uint8),
+        ((yy9 // 9) % 15).astype(np.uint8),
+        (((xx9 + yy9) // 18) % 15).astype(np.uint8),
+    ])
+    nb4_rgb[:, 75:95, 60:80] = 15
+    with rasterio.open(
+        p_w95_nb4_c, "w", driver="GTiff", width=128, height=128, count=3, dtype="uint8",
+        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
+        compress="deflate", nbits=4, nodata=15, interleave="pixel",
+    ) as ds:
+        ds.write(nb4_rgb)
+    out["w95_nbits4_rgb_chunky"] = p_w95_nb4_c
+
+    p_w95_nb4_odd = synth_dir / "w95_nbits4_odd_strip.tif"
+    nb4_odd = np.stack([
+        ((xx95o // 9) % 15).astype(np.uint8),
+        ((yy95o // 9) % 15).astype(np.uint8),
+        (((xx95o + yy95o) // 18) % 15).astype(np.uint8),
+    ])
+    with rasterio.open(
+        p_w95_nb4_odd, "w", driver="GTiff", width=129, height=127, count=3, dtype="uint8",
+        crs="EPSG:4326", transform=tf_w95_odd, tiled=False, blockysize=7,
+        compress="deflate", nbits=4, interleave="pixel",
+    ) as ds:
+        ds.write(nb4_odd)
+    out["w95_nbits4_odd_strip"] = p_w95_nb4_odd
+
+    p_w95_miw4 = synth_dir / "w95_miniswhite_nbits4.tif"
+    miw4 = (((xx9 // 8) + (yy9 // 16)) % 16).astype(np.uint8)
+    with rasterio.open(
+        p_w95_miw4, "w", driver="GTiff", width=128, height=128, count=1, dtype="uint8",
+        crs="EPSG:4326", transform=tf_w67, tiled=True, blockxsize=64, blockysize=64,
+        compress="deflate", nbits=4, photometric="MINISWHITE",
+    ) as ds:
+        ds.write(miw4, 1)
+    out["w95_miniswhite_nbits4"] = p_w95_miw4
+
     return out
 
 
@@ -8245,6 +8328,25 @@ def main() -> int:
                 ("PARITY W94 OVR-RGBA-U16 z=9 (ovr0) continuous .tif", "GET", f"/cog/tiles/WebMercatorQuad/9/82/198.tif?url={q(s['w94_ovr_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "geotiff"),
                 ("PARITY W94 OVR-RGBA-U16 z=8 (ovr1) continuous .npy", "GET", f"/cog/tiles/WebMercatorQuad/8/41/99.npy?url={q(s['w94_ovr_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "npy"),
                 ("PARITY W94 OVR-RGBA-U16 z=8 (ovr1) continuous .tif", "GET", f"/cog/tiles/WebMercatorQuad/8/41/99.tif?url={q(s['w94_ovr_rgba_u16'])}&bidx=1&bidx=2&bidx=3", None, "geotiff"),
+                # --- Wave 95: Multi-band packed NBITS=12 & NBITS=4 (chunky, planar, odd-width 129x127 striped) & MinIsWhite 4-bit ---
+                ("PARITY W95 NBITS12-RGB chunky tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w95_nbits12_rgb_chunky'])}", None, "npy"),
+                ("PARITY W95 NBITS12-RGB chunky tile .tif", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w95_nbits12_rgb_chunky'])}", None, "geotiff"),
+                ("PARITY W95 NBITS12-RGB chunky tile .png (rescale 0..4095)", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w95_nbits12_rgb_chunky'])}&rescale=0,4095", None, "png"),
+                ("PARITY W95 NBITS12-RGB chunky /bbox 64x64.npy", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w95_nbits12_rgb_chunky'])}", None, "npy"),
+                ("PARITY W95 NBITS12-RGB chunky /point", "GET", f"/cog/point/-122.15,37.75?url={q(s['w95_nbits12_rgb_chunky'])}", None, "point"),
+                ("PARITY W95 NBITS12-RGB chunky GET /statistics", "GET", f"/cog/statistics?url={q(s['w95_nbits12_rgb_chunky'])}", None, "stats"),
+                ("PARITY W95 NBITS12-RGB planar LZW tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w95_nbits12_rgb_planar'])}", None, "npy"),
+                ("PARITY W95 NBITS12-RGB planar LZW /bbox 64x64.npy", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w95_nbits12_rgb_planar'])}", None, "npy"),
+                ("PARITY W95 NBITS12-RGB odd 129x127 strip-7 tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w95_nbits12_odd_strip'])}", None, "npy"),
+                ("PARITY W95 NBITS12-RGB odd 129x127 strip-7 /bbox 64x64.npy", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w95_nbits12_odd_strip'])}", None, "npy"),
+                ("PARITY W95 NBITS4-RGB chunky tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w95_nbits4_rgb_chunky'])}", None, "npy"),
+                ("PARITY W95 NBITS4-RGB chunky tile .png (rescale 0..15)", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w95_nbits4_rgb_chunky'])}&rescale=0,15", None, "png"),
+                ("PARITY W95 NBITS4-RGB chunky /point", "GET", f"/cog/point/-122.15,37.75?url={q(s['w95_nbits4_rgb_chunky'])}", None, "point"),
+                ("PARITY W95 NBITS4-RGB chunky GET /statistics", "GET", f"/cog/statistics?url={q(s['w95_nbits4_rgb_chunky'])}", None, "stats"),
+                ("PARITY W95 NBITS4-RGB odd 129x127 strip-7 tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w95_nbits4_odd_strip'])}", None, "npy"),
+                ("PARITY W95 NBITS4-RGB odd 129x127 strip-7 /bbox 64x64.npy", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w95_nbits4_odd_strip'])}", None, "npy"),
+                ("PARITY W95 MINISWHITE-NBITS4 tile .png", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w95_miniswhite_nbits4'])}", None, "png"),
+                ("PARITY W95 MINISWHITE-NBITS4 /bbox 64x64.png", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.png?url={q(s['w95_miniswhite_nbits4'])}", None, "png"),
             ]
 
             # --- 6. INTENTIONALLY BETTER contracts (docs/titiler-divergences.md) ---
