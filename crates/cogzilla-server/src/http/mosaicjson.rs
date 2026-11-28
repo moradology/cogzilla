@@ -263,7 +263,13 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
             let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
             let (dst_crs, dst_epsg) = resolve_bbox_dst_crs(&pq)
                 .unwrap_or((cogzilla_proj::CrsModel::Geographic, 4326));
-            let out_bbox = reproject_wgs84_bounds(bbox, &dst_crs)?;
+            let out_bbox = if pq.coord_crs_epsg == Some(dst_epsg) {
+                mask.raw_bbox
+            } else if let Some(b) = mask.bbox_in_crs(&dst_crs) {
+                b
+            } else {
+                reproject_wgs84_bounds(bbox, &dst_crs)?
+            };
             let (def_w, def_h) = aspect_preserving_dims(out_bbox, pq.max_size);
             let (out_w, out_h) = resolve_query_dims(def_w, def_h, pq.width, pq.height);
             let mask_opt = pq.shape_mask.then_some(&mask);
@@ -297,7 +303,13 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
             let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
             let (dst_crs, dst_epsg) = resolve_bbox_dst_crs(&pq)
                 .unwrap_or((cogzilla_proj::CrsModel::Geographic, 4326));
-            let out_bbox = reproject_wgs84_bounds(bbox, &dst_crs)?;
+            let out_bbox = if pq.coord_crs_epsg == Some(dst_epsg) {
+                mask.raw_bbox
+            } else if let Some(b) = mask.bbox_in_crs(&dst_crs) {
+                b
+            } else {
+                reproject_wgs84_bounds(bbox, &dst_crs)?
+            };
             let mask_opt = pq.shape_mask.then_some(&mask);
             let (data, used) = render_mosaic_bbox_composite(
                 &engine, &urls, out_bbox, &dst_crs, out_w, out_h, mask_opt, &pq, fmt, ct, dst_epsg,
@@ -1025,6 +1037,32 @@ if method == Method::GET && segs.first() == Some(&"mosaicjson") {
                 (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys))
             {
                 attach_tile_geo_headers(&mut resp, tms, z, x, y, sc, &pq);
+                if resp.status() == StatusCode::OK
+                    && let Some(u) = pq.urls.first().map(String::as_str)
+                    && let Some(mj) = engine.mosaicjson_cache.get(u)
+                {
+                    let query_ts = match sc {
+                        Some(s) if (1..=4).contains(&s) => s * 256,
+                        _ => pq.tile_size,
+                    };
+                    let tile_assets = if tms == "WebMercatorQuad" {
+                        let b = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, query_ts);
+                        mj.query_bbox_3857(b[0], b[1], b[2], b[3])
+                    } else if let Some(tms_def) = crate::tms::lookup_tms(tms)
+                        && let Some(tb) = tms_def.tile_bounds(z, x, y, pq.buffer, query_ts)
+                        && let Ok(dst_crs) = tms_def.crs_model()
+                        && let Ok(wgs) = bbox_to_wgs84(tb, Some(&dst_crs))
+                    {
+                        query_mosaicjson_wgs84_bbox(&mj, wgs)
+                    } else {
+                        Vec::new()
+                    };
+                    let ok_assets: Vec<String> = tile_assets
+                        .into_iter()
+                        .filter(|a| !failed.contains(a))
+                        .collect();
+                    attach_x_assets(&mut resp, &ok_assets);
+                }
             }
             return resp;
         }
