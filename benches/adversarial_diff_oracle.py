@@ -8446,6 +8446,22 @@ def main() -> int:
                 ("PARITY W97 STAC nodata=0 override POST /statistics", "POST", f"/stac/statistics?url={q(s['w83_stac_u16_i16'])}&assets=u16&nodata=0&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "post_stats"),
                 ("PARITY W97 F64 >1e9 nodata=nan tile .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w82_f64_a'])}&nodata=nan", None, "npy_f64_multi_exact"),
                 ("PARITY W97 F64 >1e9 nodata=nan tile .tif", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.tif?url={q(s['w82_f64_a'])}&nodata=nan", None, "geotiff_f64_multi_exact"),
+                # --- Wave 98: Non-3857 dst_crs= GeoTIFFs (32610, 5070, 3035, 3413) & true header-overriding ?nodata= on STAC ---
+                ("PARITY W98 GEOTIFF /bbox dst_crs=EPSG:32610 (RGB)", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(s['w43_rgb_nodata'])}&dst_crs=EPSG:32610", None, "geotiff"),
+                ("PARITY W98 GEOTIFF POST /feature dst_crs=EPSG:32610 (RGB)", "POST", f"/cog/feature/64x64.tif?url={q(s['w43_rgb_nodata'])}&dst_crs=EPSG:32610", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "geotiff"),
+                ("PARITY W98 GEOTIFF /bbox dst_crs=EPSG:5070 (f32 Albers)", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(s['w37_cog'])}&dst_crs=EPSG:5070", None, "geotiff"),
+                ("PARITY W98 GEOTIFF /bbox native EPSG:5070->5070", "GET", f"/cog/bbox/-98.0,38.0,-97.0,39.0/64x64.tif?url={q(s['w11_albers_5070'])}&dst_crs=EPSG:5070", None, "geotiff"),
+                ("PARITY W98 GEOTIFF /bbox native EPSG:3035->3035 (LAEA)", "GET", f"/cog/bbox/6.5,48.6,8.0,49.6/64x64.tif?url={q(s['laea_3035'])}&dst_crs=EPSG:3035", None, "geotiff"),
+                ("PARITY W98 GEOTIFF /bbox native EPSG:3413->3413 (Arctic)", "GET", f"/cog/bbox/-64.0,76.0,-58.0,77.2/64x64.tif?url={q(polar3413)}&dst_crs=EPSG:3413", None, "geotiff"),
+                ("PARITY W98 GEOTIFF STAC /bbox u16+i16->i32 dst_crs=32610", "GET", f"/stac/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(s['w83_stac_u16_i16'])}&assets=u16&assets=i16&dst_crs=EPSG:32610", None, "geotiff"),
+                ("PARITY W98 GEOTIFF STAC POST /feature dst_crs=32610", "POST", f"/stac/feature/64x64.tif?url={q(s['w36_stac5b'])}&assets={qe('ms|bidx=3,2,1')}&dst_crs=EPSG:32610", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "geotiff"),
+                ("PARITY W98 STAC u16 nodata=65535 override (unmasks 0) tile .npy", "GET", f"/stac/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w83_stac_u16_i16'])}&assets=u16&nodata=65535", None, "npy"),
+                ("PARITY W98 STAC u16 nodata=65535 override /bbox 64x64.npy", "GET", f"/stac/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w83_stac_u16_i16'])}&assets=u16&nodata=65535", None, "npy"),
+                ("PARITY W98 STAC u16 nodata=65535 override /point (0 valid)", "GET", f"/stac/point/-122.22,37.67?url={q(s['w83_stac_u16_i16'])}&assets=u16&nodata=65535", None, "point"),
+                ("PARITY W98 STAC u16 nodata=65535 override GET /statistics", "GET", f"/stac/statistics?url={q(s['w83_stac_u16_i16'])}&assets=u16&nodata=65535", None, "stats"),
+                ("PARITY W98 STAC u16 nodata=65535 override POST /statistics", "POST", f"/stac/statistics?url={q(s['w83_stac_u16_i16'])}&assets=u16&nodata=65535&area_weighted=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "post_stats"),
+                ("PARITY W98 STAC i16 nodata=0 override (unmasks -32768) tile .npy", "GET", f"/stac/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w83_stac_u16_i16'])}&assets=i16&nodata=0", None, "npy"),
+                ("PARITY W98 STAC i16 nodata=0 override /point (-32768 valid)", "GET", f"/stac/point/-122.22,37.67?url={q(s['w83_stac_u16_i16'])}&assets=i16&nodata=0", None, "point"),
             ]
 
             # --- 6. INTENTIONALLY BETTER contracts (docs/titiler-divergences.md) ---
