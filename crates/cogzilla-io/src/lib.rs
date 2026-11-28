@@ -18,7 +18,7 @@ pub use backend::{
     io_error_from_reqwest, redact_http_url,
 };
 pub use budget::{ByteBudget, EvictTarget};
-pub use cache::{BlockKey, SingleflightBlockCache};
+pub use cache::{BlockKey, RawBlockCache, SingleflightBlockCache};
 pub use cloud::{
     AzureConfig, AzureTarget, GcsConfig, GcsTokenCache, fetch_azure_object_capped,
     fetch_azure_range, fetch_gcs_object_capped, fetch_gcs_range, parse_azure_uri, parse_gcs_uri,

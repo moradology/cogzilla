@@ -713,6 +713,7 @@ async fn disk_cache_serves_ram_misses_with_zero_remote_requests() {
     let reqs_after_first = reqs.load(Ordering::Relaxed);
     // Clear RAM completely!
     store.cache.clear();
+    store.raw_cache.clear();
 
     // Re-fetch the exact same 3 blocks -> must be served 100% from disk with 0 HTTP requests!
     let second = store.get_blocks(&cog, 0, &[Some(0), Some(1), Some(2)]).await.unwrap();

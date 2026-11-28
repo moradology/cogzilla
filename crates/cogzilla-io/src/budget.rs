@@ -71,10 +71,22 @@ impl ByteBudget {
         self.current.load(Ordering::Acquire)
     }
 
-    /// Advance and return a monotonically increasing recency stamp.
+    /// Advance and return a monotonically increasing recency stamp (used on inserts/misses).
     #[inline(always)]
     pub fn touch(&self) -> u64 {
         self.clock.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Zero-write hot-hit stamp update: only writes to `entry_stamp` if the global clock has
+    /// advanced since the entry was last stamped (i.e. after a new insert or eviction). Under
+    /// steady-state warm hits across 10-48 cores, this performs zero atomic RMWs and zero
+    /// cache-line invalidations.
+    #[inline(always)]
+    pub fn touch_hit(&self, entry_stamp: &AtomicU64) {
+        let cur = self.clock.load(Ordering::Relaxed);
+        if entry_stamp.load(Ordering::Relaxed) != cur {
+            entry_stamp.store(cur, Ordering::Relaxed);
+        }
     }
 
     /// Reserve `bytes` in the budget and return the updated total.
@@ -152,7 +164,18 @@ impl ByteBudget {
                     if candidates.is_empty() {
                         break;
                     }
-                    candidates.sort_unstable_by_key(|(stamp, _)| *stamp);
+                    // Advance clock before sweeping so any concurrent hit during eviction stamps
+                    // a strictly newer value than the snapshot and survives Pass 1.
+                    self.clock.fetch_add(1, Ordering::Relaxed);
+                    // For large caches (>256 entries), partition the oldest quarter in O(N)
+                    // instead of sorting the entire map in O(N log N).
+                    if candidates.len() > 256 {
+                        let k = (candidates.len() / 4).max(64).min(candidates.len() - 1);
+                        candidates.select_nth_unstable_by_key(k, |(stamp, _)| *stamp);
+                        candidates[..=k].sort_unstable_by_key(|(stamp, _)| *stamp);
+                    } else {
+                        candidates.sort_unstable_by_key(|(stamp, _)| *stamp);
+                    }
 
                     let mut dropped = 0u64;
                     let mut skipped: Vec<T::Key> = Vec::new();

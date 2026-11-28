@@ -49,8 +49,8 @@ struct InFlightSlot {
 }
 
 struct InFlightGuard<'a> {
-    inflight: &'a DashMap<String, Arc<InFlightSlot>, ahash::RandomState>,
-    key: String,
+    inflight: &'a DashMap<Arc<str>, Arc<InFlightSlot>, ahash::RandomState>,
+    key: Arc<str>,
     slot: Arc<InFlightSlot>,
     completed: bool,
 }
@@ -87,8 +87,8 @@ impl Drop for InFlightGuard<'_> {
 /// - **Opt-in (`max_bytes > 0`):** Also retains recently encoded tiles in a bounded LRU map so
 ///   repeated identical tile requests return in ~1 µs without resampling or re-encoding.
 pub struct TileCache {
-    ready: DashMap<String, ReadyEntry, ahash::RandomState>,
-    inflight: DashMap<String, Arc<InFlightSlot>, ahash::RandomState>,
+    ready: DashMap<Arc<str>, ReadyEntry, ahash::RandomState>,
+    inflight: DashMap<Arc<str>, Arc<InFlightSlot>, ahash::RandomState>,
     budget: ByteBudget,
     clear_epoch: AtomicU64,
     pub hits: AtomicU64,
@@ -134,7 +134,7 @@ impl TileCache {
         self.budget.touch()
     }
 
-    fn insert_ready(&self, key: String, tile: CachedTile) {
+    fn insert_ready(&self, key: Arc<str>, tile: CachedTile) {
         if self.budget.max_bytes() == 0 {
             return;
         }
@@ -174,7 +174,7 @@ impl TileCache {
             return None;
         }
         let entry = self.ready.get(key)?;
-        entry.last_used.store(self.tick(), Ordering::Relaxed);
+        self.budget.touch_hit(&entry.last_used);
         self.hits.fetch_add(1, Ordering::Relaxed);
         Some(entry.tile.clone())
     }
@@ -190,7 +190,7 @@ impl TileCache {
             content_type,
             etag: None,
         };
-        self.insert_ready(key, tile);
+        self.insert_ready(Arc::from(key), tile);
     }
 
     /// Execute `render_fn` with request-level singleflight deduplication and optional LRU caching.
@@ -203,13 +203,15 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
     {
-        // 1. Fast path: encoded tile micro-cache hit
+        // 1. Fast path: encoded tile micro-cache hit (zero Arc allocation on hit!)
         if self.max_bytes() > 0
-            && let Some(entry) = self.ready.get(&key) {
-                entry.last_used.store(self.tick(), Ordering::Relaxed);
+            && let Some(entry) = self.ready.get(key.as_str()) {
+                self.budget.touch_hit(&entry.last_used);
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 return Ok(entry.tile.clone());
             }
+
+        let key: Arc<str> = Arc::from(key);
 
         // 2. Singleflight loop: either join an in-flight render or become the owner
         let mut render_opt = Some(render_fn);
@@ -217,7 +219,7 @@ impl TileCache {
             // Re-check ready cache in case a previous owner just completed
             if self.max_bytes() > 0
                 && let Some(entry) = self.ready.get(&key) {
-                    entry.last_used.store(self.tick(), Ordering::Relaxed);
+                    self.budget.touch_hit(&entry.last_used);
                     self.hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(entry.tile.clone());
                 }
@@ -302,23 +304,23 @@ impl TileCache {
 }
 
 impl EvictTarget for TileCache {
-    type Key = String;
+    type Key = Arc<str>;
 
-    fn candidates(&self) -> Vec<(u64, String)> {
+    fn candidates(&self) -> Vec<(u64, Arc<str>)> {
         self.ready
             .iter()
             .map(|r| (r.last_used.load(Ordering::Relaxed), r.key().clone()))
             .collect()
     }
 
-    fn remove_if_cold(&self, key: &String, expected_stamp: u64) -> Option<u64> {
+    fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
         let (_, entry) = self
             .ready
             .remove_if(key, |_, e| e.last_used.load(Ordering::Relaxed) == expected_stamp)?;
         Some(entry.byte_len as u64)
     }
 
-    fn remove_now(&self, key: &String) -> Option<u64> {
+    fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
         let (_, entry) = self.ready.remove(key)?;
         Some(entry.byte_len as u64)
     }

@@ -5412,6 +5412,7 @@ where
     if method == Method::POST && path == "/admin/clear-cache" {
         engine.store.clear_open_uris();
         engine.store.cache.clear();
+        engine.store.raw_cache.clear();
         engine.tile_cache.clear();
         engine.clear_gpu_caches();
         engine.stac_cache.clear();
