@@ -3,6 +3,7 @@ pub mod backend;
 pub mod budget;
 pub mod cache;
 pub mod cloud;
+pub mod coalescer;
 pub mod disk_cache;
 pub mod limiter;
 pub mod retry;
