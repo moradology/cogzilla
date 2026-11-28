@@ -7877,6 +7877,22 @@ def main() -> int:
                 ("PARITY W88 ALG 3-band i16 max unscale=true .npy", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(s['w88_i16_3b_scaled'])}&algorithm=max&unscale=true", None, "npy"),
                 ("PARITY W88 ALG 3-band i16 mean unscale=true /bbox .npy", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w88_i16_3b_scaled'])}&algorithm=mean&unscale=true", None, "npy"),
                 ("PARITY W88 ALG 3-band i16 std unscale=true viridis .png", "GET", f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(s['w88_i16_3b_scaled'])}&algorithm=std&unscale=true&rescale=0,1000&colormap_name=viridis", None, "png"),
+                # --- Wave 89: POST /feature shape_mask=false vs true (triangle, donut, MultiPolygon, STAC) & non-tile algorithms ---
+                ("PARITY W89 FEATURE triangle shape_mask=true .png", "POST", f"/cog/feature/64x64.png?url={q(s['w43_rgb_nodata'])}&shape_mask=true", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.25, 37.95], [-122.45, 37.55]]]}}, "png"),
+                ("BETTER W89 FEATURE triangle shape_mask=false .png (cw 100% bbox, tt 52%)", "POST", f"/cog/feature/64x64.png?url={q(s['w43_rgb_nodata'])}&shape_mask=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.25, 37.95], [-122.45, 37.55]]]}}, "better_w89_shape_mask_false"),
+                ("BETTER W89 FEATURE triangle shape_mask=false .npy (cw 100% bbox, tt 52%)", "POST", f"/cog/feature/64x64.npy?url={q(s['w43_rgb_nodata'])}&shape_mask=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.25, 37.95], [-122.45, 37.55]]]}}, "better_w89_shape_mask_false"),
+                ("BETTER W89 FEATURE triangle shape_mask=false .tif (cw 100% bbox, tt 52%)", "POST", f"/cog/feature/64x64.tif?url={q(s['w43_rgb_nodata'])}&shape_mask=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.25, 37.95], [-122.45, 37.55]]]}}, "better_w89_shape_mask_false"),
+                ("PARITY W89 FEATURE donut shape_mask=true .png", "POST", f"/cog/feature/64x64.png?url={q(s['w43_rgb_nodata'])}&shape_mask=true", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]], [[-122.347, 37.653], [-122.153, 37.653], [-122.153, 37.847], [-122.347, 37.847], [-122.347, 37.653]]]}}, "png"),
+                ("BETTER W89 FEATURE donut shape_mask=false .png (cw 100% bbox, tt 75%)", "POST", f"/cog/feature/64x64.png?url={q(s['w43_rgb_nodata'])}&shape_mask=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]], [[-122.347, 37.653], [-122.153, 37.653], [-122.153, 37.847], [-122.347, 37.847], [-122.347, 37.653]]]}}, "better_w89_shape_mask_false"),
+                ("PARITY W89 FEATURE multipolygon shape_mask=true .png", "POST", f"/cog/feature/64x64.png?url={q(s['w43_rgb_nodata'])}&shape_mask=true", {"type": "Feature", "properties": {}, "geometry": {"type": "MultiPolygon", "coordinates": [[[[-122.45, 37.55], [-122.30, 37.55], [-122.30, 37.70], [-122.45, 37.70], [-122.45, 37.55]]], [[[-122.20, 37.80], [-122.05, 37.80], [-122.05, 37.95], [-122.20, 37.95], [-122.20, 37.80]]]]}}, "png"),
+                ("BETTER W89 FEATURE multipolygon shape_mask=false .png (cw 100% bbox, tt 28%)", "POST", f"/cog/feature/64x64.png?url={q(s['w43_rgb_nodata'])}&shape_mask=false", {"type": "Feature", "properties": {}, "geometry": {"type": "MultiPolygon", "coordinates": [[[[-122.45, 37.55], [-122.30, 37.55], [-122.30, 37.70], [-122.45, 37.70], [-122.45, 37.55]]], [[[-122.20, 37.80], [-122.05, 37.80], [-122.05, 37.95], [-122.20, 37.95], [-122.20, 37.80]]]]}}, "better_w89_shape_mask_false"),
+                ("BETTER W89 STAC FEATURE triangle shape_mask=false .npy (cw 100% bbox, tt 52%)", "POST", f"/stac/feature/64x64.npy?url={q(s['w36_stac5b'])}&assets={qe('ms|bidx=1')}&shape_mask=false", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.25, 37.95], [-122.45, 37.55]]]}}, "better_w89_shape_mask_false"),
+                ("PARITY W89 STAC FEATURE donut shape_mask=true .png", "POST", f"/stac/feature/64x64.png?url={q(s['w36_stac5b'])}&assets={qe('ms|bidx=1')}&rescale=0,255&colormap_name=viridis&shape_mask=true", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]], [[-122.347, 37.653], [-122.153, 37.653], [-122.153, 37.847], [-122.347, 37.847], [-122.347, 37.653]]]}}, "png"),
+                ("PARITY W89 ALG /bbox contours .png", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.png?url={q(s['w19_dem_f32'])}&algorithm=contours", None, "png"),
+                ("PARITY W89 ALG /bbox normalizedIndex .npy", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w19_nir_red'])}&algorithm=normalizedIndex", None, "npy"),
+                ("PARITY W89 ALG /preview grayscale .png", "GET", f"/cog/preview.png?url={q(s['w43_rgb_nodata'])}&max_size=64&algorithm=grayscale&rescale=0,255", None, "png"),
+                ("PARITY W89 ALG POST /feature ceil unscale=true .npy", "POST", f"/cog/feature/64x64.npy?url={q(s['w88_i16_3b_scaled'])}&bidx=1&unscale=true&algorithm=ceil", {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]]}}, "npy"),
+                ("PARITY W89 ALG /bbox floor unscale=true .npy", "GET", f"/cog/bbox/-122.45,37.55,-122.05,37.95/64x64.npy?url={q(s['w88_i16_3b_scaled'])}&bidx=1&unscale=true&algorithm=floor", None, "npy"),
             ]
 
             # --- 6. INTENTIONALLY BETTER contracts (docs/titiler-divergences.md) ---
@@ -8676,6 +8692,29 @@ def main() -> int:
                             hc, ht = jc["b1"]["histogram"], jt["b1"]["histogram"]
                             ok = len(hc[0]) == 5 and len(ht[0]) == 5 and max(abs(a - b) for a, b in zip(hc[1], ht[1])) < 1e-4
                             detail += f" bins={len(hc[0])} edges=[{hc[1][0]}..{hc[1][-1]}]"
+                    elif kind == "better_w89_shape_mask_false":
+                        if ".png" in path:
+                            ac = np.array(Image.open(io.BytesIO(r_cw.content)).convert("RGBA"))
+                            at = np.array(Image.open(io.BytesIO(r_tt.content)).convert("RGBA"))
+                            mc, mt = ac[:, :, 3] > 0, at[:, :, 3] > 0
+                            both = mc & mt
+                            mae = float(np.abs(ac[both, :3].astype(float) - at[both, :3].astype(float)).mean()) if both.any() else 999.0
+                        elif ".npy" in path:
+                            ac, at = np.load(io.BytesIO(r_cw.content)), np.load(io.BytesIO(r_tt.content))
+                            low = np.finfo(ac.dtype).min if ac.dtype.kind == "f" else np.iinfo(ac.dtype).min
+                            mc, mt = ac[-1] > low, at[-1] > low
+                            both = mc & mt
+                            mae = float(np.abs(ac[:-1, both].astype(float) - at[:-1, both].astype(float)).mean()) if both.any() else 999.0
+                        else:
+                            with rasterio.MemoryFile(r_cw.content) as mfc, mfc.open() as dc, rasterio.MemoryFile(r_tt.content) as mft, mft.open() as dt:
+                                ac, at = dc.read(), dt.read()
+                            mc, mt = ac[-1] > 0, at[-1] > 0
+                            both = mc & mt
+                            mae = float(np.abs(ac[:-1, both].astype(float) - at[:-1, both].astype(float)).mean()) if both.any() else 999.0
+                        cw_pct = float(mc.mean()) * 100.0
+                        tt_pct = float(mt.mean()) * 100.0
+                        ok = cw_pct == 100.0 and tt_pct < 80.0 and mae < 0.01
+                        detail = f"cw_valid={cw_pct:.2f}% vs tt_valid={tt_pct:.2f}% shared_MAE={mae:.3f}"
                     elif kind == "better_w87_collar_tile_png":
                         imc = Image.open(io.BytesIO(r_cw.content))
                         imt = Image.open(io.BytesIO(r_tt.content))
