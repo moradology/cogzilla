@@ -493,11 +493,53 @@ pub(crate) fn retype_f32_geotiff_with(
                 }
             }};
         }
+        macro_rules! put_continuous_mask {
+            ($t:ty, $cast:expr, $mask_cast:expr) => {{
+                let cast = $cast;
+                let mask_cast = $mask_cast;
+                for i in 0..total_samples {
+                    let v = read_sample(i);
+                    let x: $t = if !is_mask(i) {
+                        let mask_sample = (mask && v.is_nan()).then(|| read_sample(mask_index_of(i)));
+                        cast(prepare(cogzilla_kernel::retype_value_with_mask(v, mask_sample, nodata_fill)))
+                    } else {
+                        mask_cast(v)
+                    };
+                    buf.put_slice(&x.to_le_bytes());
+                }
+            }};
+        }
         use cogzilla_raster::SampleType as T;
         match kind {
-            T::Bool | T::Uint1 | T::Uint4 | T::Uint8 => put!(u8, |v: f64| v as u8),
+            T::Bool | T::Uint1 | T::Uint4 => put!(u8, |v: f64| v as u8),
+            T::Uint8 => put_continuous_mask!(
+                u8,
+                |v: f64| v as u8,
+                |v: f64| {
+                    if !v.is_finite() || v <= 0.0 {
+                        0u8
+                    } else if v >= 255.0 {
+                        255u8
+                    } else {
+                        v.round() as u8
+                    }
+                }
+            ),
             T::Int8 => put!(i8, |v: f64| v as i8),
-            T::Uint12 | T::Uint16 => put!(u16, |v: f64| v as u16),
+            T::Uint12 => put!(u16, |v: f64| v as u16),
+            T::Uint16 => put_continuous_mask!(
+                u16,
+                |v: f64| v as u16,
+                |v: f64| {
+                    if !v.is_finite() || v <= 0.0 {
+                        0u16
+                    } else if v >= 255.0 {
+                        u16::MAX
+                    } else {
+                        (v * (f64::from(u16::MAX) / 255.0)).round() as u16
+                    }
+                }
+            ),
             T::Int16 => put!(i16, |v: f64| v as i16),
             T::Uint32 => put!(u32, |v: f64| v as u32),
             T::Int32 => put!(i32, |v: f64| v as i32),
@@ -671,6 +713,21 @@ pub fn encode_geotiff_f32(
     epsg: u16,
     return_mask: bool,
 ) -> Bytes {
+    encode_geotiff_f32_with_alpha_mask(width, height, raw_f32_chw, None, bbox, epsg, return_mask)
+}
+
+/// Like [`encode_geotiff_f32`], but when `alpha_mask` is `Some(alpha)` (values in `0.0..=255.0`,
+/// length >= `width * height`), writes those continuous alpha values into the appended mask band
+/// instead of a binary `255.0` / `0.0` mask.
+pub fn encode_geotiff_f32_with_alpha_mask(
+    width: u32,
+    height: u32,
+    raw_f32_chw: &[u8],
+    alpha_mask: Option<&[f32]>,
+    bbox: [f64; 4],
+    epsg: u16,
+    return_mask: bool,
+) -> Bytes {
     let width = width.clamp(1, 4096);
     let height = height.clamp(1, 4096);
     let n_px = (width as usize) * (height as usize);
@@ -703,6 +760,7 @@ pub fn encode_geotiff_f32(
         bbox,
         epsg,
     };
+    let alpha_plane = alpha_mask.filter(|a| a.len() >= n_px);
     write_geotiff(&spec, |buf| {
         // Pixel data: interleave CHW f32 planes into Chunky f32 (plus optional validity mask band)
         if spp == 1 && !return_mask {
@@ -738,11 +796,67 @@ pub fn encode_geotiff_f32(
                     }
                 }
                 if return_mask {
-                    buf.put_slice(if any_valid { &valid_le } else { &zero_le });
+                    if let Some(alpha) = alpha_plane {
+                        let a = alpha[px];
+                        let m = if any_valid && a.is_finite() && a > 0.0 {
+                            a.clamp(0.0, 255.0)
+                        } else {
+                            0.0
+                        };
+                        buf.put_f32_le(m);
+                    } else {
+                        buf.put_slice(if any_valid { &valid_le } else { &zero_le });
+                    }
                 }
             }
         }
     })
+}
+
+/// Encode a CHW `f32` `.npy` array whose last plane is a continuous `0..=255` alpha mask
+/// (as produced by `wrap_raw_f32_as_npy_with_alpha_mask` when `return_mask == true`) into a
+/// Classic Float32 GeoTIFF preserving that continuous mask band.
+pub(crate) fn encode_geotiff_from_f32_npy(
+    npy: &[u8],
+    bbox: [f64; 4],
+    epsg: u16,
+    return_mask: bool,
+) -> Option<Bytes> {
+    let (shape, start) = cogzilla_kernel::f32_npy_shape(npy)?;
+    let [planes, height, width] = shape[..] else {
+        return None;
+    };
+    let n_px = height.checked_mul(width)?;
+    let body = npy.get(start..)?;
+    if planes == 0 || body.len() != planes.checked_mul(n_px)?.checked_mul(4)? {
+        return None;
+    }
+    if return_mask && planes >= 2 {
+        let data_bytes = (planes - 1) * n_px * 4;
+        let raw_data = &body[..data_bytes];
+        let alpha_plane: Vec<f32> = body[data_bytes..]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Some(encode_geotiff_f32_with_alpha_mask(
+            width as u32,
+            height as u32,
+            raw_data,
+            Some(&alpha_plane),
+            bbox,
+            epsg,
+            true,
+        ))
+    } else {
+        Some(encode_geotiff_f32(
+            width as u32,
+            height as u32,
+            body,
+            bbox,
+            epsg,
+            return_mask,
+        ))
+    }
 }
 
 
@@ -1639,5 +1753,46 @@ mod retype_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn retype_f32_geotiff_preserves_continuous_u8_and_u16_alpha() {
+        let bbox = [0.0, 0.0, 6.0, 1.0];
+        let u16_alphas: [u16; 6] = [0, 1, 16384, 32768, 65534, 65535];
+        let f32_alpha: Vec<f32> = u16_alphas
+            .iter()
+            .map(|&a| f32::from(a) * (255.0 / 65535.0))
+            .collect();
+        let data_band: [f32; 6] = [f32::NAN, 1000.0, 2000.0, 3000.0, 4000.0, 5000.0];
+        let hdr = cogzilla_kernel::encode_npy_f32_header(2, 1, 6);
+        let mut npy_in = Vec::with_capacity(hdr.len() + 12 * 4);
+        npy_in.extend_from_slice(&hdr);
+        for v in data_band.iter().chain(f32_alpha.iter()) {
+            npy_in.extend_from_slice(&v.to_le_bytes());
+        }
+        let f32_tif =
+            encode_geotiff_from_f32_npy(&npy_in, bbox, 4326, true).expect("encode from f32 npy");
+        let u16_tif = retype_f32_geotiff(&f32_tif, T::Uint16, true).expect("retype u16");
+        let u16_body = &u16_tif[u16_tif.len() - 6 * 2 * 2..];
+        let u16_samples: Vec<u16> = u16_body
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let got_u16_alpha: Vec<u16> = u16_samples.iter().skip(1).step_by(2).copied().collect();
+        assert_eq!(got_u16_alpha, u16_alphas, "uint16 GeoTIFF must preserve continuous 0..=65535 alpha");
+
+        let u8_alphas: [u8; 6] = [0, 1, 64, 128, 254, 255];
+        let f32_alpha_u8: Vec<f32> = u8_alphas.iter().map(|&a| f32::from(a)).collect();
+        let mut npy_u8 = Vec::with_capacity(hdr.len() + 12 * 4);
+        npy_u8.extend_from_slice(&hdr);
+        for v in [f32::NAN, 10.0, 20.0, 30.0, 40.0, 50.0].iter().chain(f32_alpha_u8.iter()) {
+            npy_u8.extend_from_slice(&v.to_le_bytes());
+        }
+        let f32_tif_u8 =
+            encode_geotiff_from_f32_npy(&npy_u8, bbox, 4326, true).expect("encode u8 from f32 npy");
+        let u8_tif = retype_f32_geotiff(&f32_tif_u8, T::Uint8, true).expect("retype u8");
+        let u8_body = &u8_tif[u8_tif.len() - 6 * 2..];
+        let got_u8_alpha: Vec<u8> = u8_body.iter().skip(1).step_by(2).copied().collect();
+        assert_eq!(got_u8_alpha, u8_alphas, "uint8 GeoTIFF must preserve continuous 0..=255 alpha");
     }
 }

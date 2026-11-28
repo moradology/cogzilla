@@ -695,6 +695,17 @@ fn geotiff_render_format(
     if wants_f32_geotiff(ct, pq, source_cog, bands, sample_type) {
         if can_exact_f64 {
             OutputFormat::RawF64
+        } else if pq.return_mask
+            && source_cog.is_some_and(|c| {
+                let full = c.index.full_res();
+                cogzilla_codec::alpha_channel_index(
+                    full.samples_per_pixel as usize,
+                    &full.extra_samples,
+                )
+                .is_some()
+            })
+        {
+            OutputFormat::Npy
         } else {
             OutputFormat::RawF32
         }
@@ -777,6 +788,13 @@ fn wrap_geotiff_fmt(
                 epsg,
                 return_mask,
             )
+        } else if matches!(fmt, OutputFormat::Npy) {
+            if let Some(tif) =
+                crate::geotiff::encode_geotiff_from_f32_npy(&data, bbox, epsg, return_mask)
+            {
+                return tif;
+            }
+            encode_geotiff_f32(w, h, &data, bbox, epsg, return_mask)
         } else if matches!(fmt, OutputFormat::RawF32) {
             encode_geotiff_f32(w, h, &data, bbox, epsg, return_mask)
         } else {
@@ -3961,7 +3979,7 @@ async fn render_mosaic_bbox_composite(
                 raw_buf.extend_from_slice(&v.to_le_bytes());
             }
             let raw = raw_buf.freeze();
-            if matches!(final_fmt, OutputFormat::Npy) {
+            if matches!(final_fmt, OutputFormat::Npy) && ct != GEOTIFF_CONTENT_TYPE {
                 return Ok((
                     cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
                         raw,
