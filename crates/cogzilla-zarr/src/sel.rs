@@ -370,8 +370,24 @@ const NOLEAP_MONTH_STARTS: [i64; 13] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 
 const ALLLEAP_MONTH_STARTS: [i64; 13] = [0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366];
 
 fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrError> {
+    if !(1..=12).contains(&m) {
+        return Err(ZarrError::InvalidSel {
+            detail: format!("month {m} invalid in {cal:?} calendar"),
+        });
+    }
     match cal {
         CfCalendar::Standard | CfCalendar::ProlepticGregorian => {
+            let is_leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+            let max_d = match m {
+                2 => if is_leap { 29 } else { 28 },
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            };
+            if d == 0 || d > max_d {
+                return Err(ZarrError::InvalidSel {
+                    detail: format!("day {d} invalid for {y:04}-{m:02} in {cal:?} calendar"),
+                });
+            }
             // Howard Hinnant's exact civil-to-days algorithm (days since 1970-01-01).
             let y_adj = (y as i64) - if m <= 2 { 1 } else { 0 };
             let era = y_adj.div_euclid(400);
@@ -382,13 +398,25 @@ fn date_to_days(y: i32, m: u32, d: u32, cal: CfCalendar) -> Result<i64, ZarrErro
             Ok(era * 146_097 + (doe as i64) - 719_468)
         }
         CfCalendar::NoLeap => {
+            let max_d = (NOLEAP_MONTH_STARTS[m as usize] - NOLEAP_MONTH_STARTS[(m - 1) as usize]) as u32;
+            if d == 0 || d > max_d {
+                return Err(ZarrError::InvalidSel {
+                    detail: format!("day {d} invalid for {y:04}-{m:02} in noleap calendar"),
+                });
+            }
             Ok((y as i64) * 365 + NOLEAP_MONTH_STARTS[(m - 1) as usize] + (d as i64 - 1))
         }
         CfCalendar::AllLeap => {
+            let max_d = (ALLLEAP_MONTH_STARTS[m as usize] - ALLLEAP_MONTH_STARTS[(m - 1) as usize]) as u32;
+            if d == 0 || d > max_d {
+                return Err(ZarrError::InvalidSel {
+                    detail: format!("day {d} invalid for {y:04}-{m:02} in all_leap calendar"),
+                });
+            }
             Ok((y as i64) * 366 + ALLLEAP_MONTH_STARTS[(m - 1) as usize] + (d as i64 - 1))
         }
         CfCalendar::Days360 => {
-            if d > 30 {
+            if d == 0 || d > 30 {
                 return Err(ZarrError::InvalidSel {
                     detail: format!("day {d} invalid in 360_day calendar"),
                 });
@@ -521,5 +549,51 @@ mod tests {
         let oor = parse_sel_params(&["time=nearest::2001-01-01".into()]).unwrap();
         let err = resolve_sel_indices(&oor[0], &coords, Some(&cf_noleap)).unwrap_err();
         assert!(matches!(err, ZarrError::SelOutOfRange { .. }), "{err}");
+    }
+
+    #[test]
+    fn cf_calendars_reject_invalid_days_of_month() {
+        let cf_noleap = CfTimeUnits::from_meta(&time_meta("days since 2000-01-01", Some("noleap")))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            cf_noleap.encode_iso("2000-02-29"),
+            Err(ZarrError::InvalidSel { .. })
+        ));
+        assert!(matches!(
+            cf_noleap.encode_iso("2000-04-31"),
+            Err(ZarrError::InvalidSel { .. })
+        ));
+
+        let cf_std = CfTimeUnits::from_meta(&time_meta("days since 2000-01-01", Some("standard")))
+            .unwrap()
+            .unwrap();
+        assert!(cf_std.encode_iso("2000-02-29").is_ok());
+        assert!(matches!(
+            cf_std.encode_iso("2001-02-29"),
+            Err(ZarrError::InvalidSel { .. })
+        ));
+        assert!(matches!(
+            cf_std.encode_iso("2000-04-31"),
+            Err(ZarrError::InvalidSel { .. })
+        ));
+
+        let cf_all = CfTimeUnits::from_meta(&time_meta("days since 2001-01-01", Some("all_leap")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cf_all.encode_iso("2001-02-29").unwrap(), 59.0);
+        assert!(matches!(
+            cf_all.encode_iso("2001-02-30"),
+            Err(ZarrError::InvalidSel { .. })
+        ));
+
+        let cf_360 = CfTimeUnits::from_meta(&time_meta("days since 2000-01-01", Some("360_day")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(cf_360.encode_iso("2000-02-30").unwrap(), 59.0);
+        assert!(matches!(
+            cf_360.encode_iso("2000-02-31"),
+            Err(ZarrError::InvalidSel { .. })
+        ));
     }
 }

@@ -6603,6 +6603,21 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
         "W101 ZARR v3 /tiles WebMercatorQuad Content-Crs & Content-Bbox",
         "W101 ZARR v3 /tiles WorldCRS84Quad Content-Crs (CRS84) & Content-Bbox",
         "W101 ZARR v3 GeoZarr multiscales pyramid auto-level selection (z10 vs z5)",
+        "W104 ZARR v3 CF calendar=360_day /info?show_times=true (2000-02-30)",
+        "W104 ZARR v3 CF calendar=360_day sel=time=2000-02-30 /point",
+        "W104 ZARR v3 CF calendar=360_day invalid date 2000-02-31 -> 400",
+        "W104 ZARR v3 CF calendar=noleap sel=time=2000-03-01 & 2000-02-29 -> 400",
+        "W104 ZARR v3 CF calendar=all_leap sel=time=2001-02-29 /point",
+        "W104 ZARR v3 projected UTM 10N (CF grid_mapping) /info & /bounds",
+        "W104 ZARR v3 projected UTM 10N /tiles WebMercatorQuad .npy",
+        "W104 ZARR v3 projected UTM 10N /point (WGS84 & coord_crs=EPSG:32610)",
+        "W104 ZARR v3 missing grid_mapping variable -> 400",
+        "W104 ZARR /info.geojson (Feature + WGS84 polygon)",
+        "W104 ZARR /dataset/dict & /dataset/dimensions",
+        "W104 ZARR /dataset/coordinates/time (decode_times=true vs false)",
+        "W104 ZARR OGC /tiles & /tiles/WebMercatorQuad",
+        "W104 ZARR /WebMercatorQuad/tilejson.json & /map.html",
+        "W104 ZARR /WebMercatorQuad/WMTSCapabilities.xml",
     ]
     if not any(wanted(lb) for lb in labels):
         return 0
@@ -6956,6 +6971,21 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
         "W101 ZARR v3 /tiles WebMercatorQuad Content-Crs & Content-Bbox",
         "W101 ZARR v3 /tiles WorldCRS84Quad Content-Crs (CRS84) & Content-Bbox",
         "W101 ZARR v3 GeoZarr multiscales pyramid auto-level selection (z10 vs z5)",
+        "W104 ZARR v3 CF calendar=360_day /info?show_times=true (2000-02-30)",
+        "W104 ZARR v3 CF calendar=360_day sel=time=2000-02-30 /point",
+        "W104 ZARR v3 CF calendar=360_day invalid date 2000-02-31 -> 400",
+        "W104 ZARR v3 CF calendar=noleap sel=time=2000-03-01 & 2000-02-29 -> 400",
+        "W104 ZARR v3 CF calendar=all_leap sel=time=2001-02-29 /point",
+        "W104 ZARR v3 projected UTM 10N (CF grid_mapping) /info & /bounds",
+        "W104 ZARR v3 projected UTM 10N /tiles WebMercatorQuad .npy",
+        "W104 ZARR v3 projected UTM 10N /point (WGS84 & coord_crs=EPSG:32610)",
+        "W104 ZARR v3 missing grid_mapping variable -> 400",
+        "W104 ZARR /info.geojson (Feature + WGS84 polygon)",
+        "W104 ZARR /dataset/dict & /dataset/dimensions",
+        "W104 ZARR /dataset/coordinates/time (decode_times=true vs false)",
+        "W104 ZARR OGC /tiles & /tiles/WebMercatorQuad",
+        "W104 ZARR /WebMercatorQuad/tilejson.json & /map.html",
+        "W104 ZARR /WebMercatorQuad/WMTSCapabilities.xml",
     ]
     if any(wanted(l) for l in w44_labels):
         def _crc32c_w44(data: bytes) -> int:
@@ -8070,6 +8100,269 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 rec(lb, ok, f"z10_med={float(np.median(v_hi)) if len(v_hi) else None} z5_med={float(np.median(v_lo)) if len(v_lo) else None}", p_hi)
             else:
                 rec(lb, False, f"HTTP z10={r_hi.status_code} z5={r_lo.status_code}", p_hi)
+
+        # --- Wave 104: Zarr CF calendars (360_day, noleap, all_leap), projected UTM 10N (CF grid_mapping), & full Zarr introspection/OGC routes ---
+        w104_labels = [l for l in w44_labels if l.startswith("W104 ")]
+        if any(wanted(l) for l in w104_labels):
+            def _mk_z3_cf_cal(z_root: Path, cal_name: str, units_str: str, t_vals: list[float], slice_vals: list[float]) -> None:
+                _mk_z3_coords_w86(z_root)
+                nt = len(t_vals)
+                td = z_root / "time"
+                td.mkdir(parents=True, exist_ok=True)
+                (td / "zarr.json").write_text(json.dumps({
+                    "zarr_format": 3, "node_type": "array",
+                    "shape": [nt], "data_type": "float64",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [nt]}},
+                    "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                    "fill_value": "NaN",
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "dimension_names": ["time"],
+                    "attributes": {"_ARRAY_DIMENSIONS": ["time"], "units": units_str, "calendar": cal_name},
+                }))
+                (td / "c").mkdir(parents=True, exist_ok=True)
+                (td / "c" / "0").write_bytes(np.array(t_vals, dtype=np.float64).tobytes())
+                vd = z_root / "tas"
+                vd.mkdir(parents=True, exist_ok=True)
+                (vd / "zarr.json").write_text(json.dumps({
+                    "zarr_format": 3, "node_type": "array",
+                    "shape": [nt, 64, 64], "data_type": "float32",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 64, 64]}},
+                    "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                    "fill_value": "NaN",
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "dimension_names": ["time", "lat", "lon"],
+                    "attributes": {"_ARRAY_DIMENSIONS": ["time", "lat", "lon"]},
+                }))
+                for ti, sv in enumerate(slice_vals):
+                    (vd / "c" / str(ti) / "0").mkdir(parents=True, exist_ok=True)
+                    (vd / "c" / str(ti) / "0" / "0").write_bytes(np.full((64, 64), sv, dtype=np.float32).tobytes())
+
+            z_360 = w30_dir / "w104_360day.zarr"
+            _mk_z3_cf_cal(z_360, "360_day", "days since 2000-01-01", [0.0, 59.0, 60.0], [100.0, 200.0, 300.0])
+
+            lb = "W104 ZARR v3 CF calendar=360_day /info?show_times=true (2000-02-30)"
+            if wanted(lb):
+                p = f"/zarr/info?url={q(z_360)}&variable=tas&show_times=true"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    times = r.json().get("times", [])
+                    ok = len(times) == 3 and times[0].startswith("2000-01-01") and times[1].startswith("2000-02-30") and times[2].startswith("2000-03-01")
+                    rec(lb, ok, f"times={times}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W104 ZARR v3 CF calendar=360_day sel=time=2000-02-30 /point"
+            if wanted(lb):
+                p = f"/zarr/point/-122.25,37.75?url={q(z_360)}&variable=tas&sel={qe('time=2000-02-30')}"
+                r = client.get(cw_base + p)
+                v = r.json()["values"][0] if r.status_code == 200 else None
+                rec(lb, r.status_code == 200 and v == 200.0, f"val={v} exp=200.0", p)
+
+            lb = "W104 ZARR v3 CF calendar=360_day invalid date 2000-02-31 -> 400"
+            if wanted(lb):
+                p = f"/zarr/point/-122.25,37.75?url={q(z_360)}&variable=tas&sel={qe('time=2000-02-31')}"
+                r = client.get(cw_base + p)
+                rec(lb, r.status_code == 400, f"status={r.status_code}", p)
+
+            lb = "W104 ZARR v3 CF calendar=noleap sel=time=2000-03-01 & 2000-02-29 -> 400"
+            if wanted(lb):
+                z_nl = w30_dir / "w104_noleap.zarr"
+                _mk_z3_cf_cal(z_nl, "noleap", "days since 2000-01-01", [0.0, 58.0, 59.0], [100.0, 200.0, 300.0])
+                p_ok = f"/zarr/point/-122.25,37.75?url={q(z_nl)}&variable=tas&sel={qe('time=2000-03-01')}"
+                p_bad = f"/zarr/point/-122.25,37.75?url={q(z_nl)}&variable=tas&sel={qe('time=2000-02-29')}"
+                r_ok, r_bad = client.get(cw_base + p_ok), client.get(cw_base + p_bad)
+                v_ok = r_ok.json()["values"][0] if r_ok.status_code == 200 else None
+                rec(lb, r_ok.status_code == 200 and v_ok == 300.0 and r_bad.status_code == 400, f"mar1={v_ok} feb29_status={r_bad.status_code}", p_ok)
+
+            lb = "W104 ZARR v3 CF calendar=all_leap sel=time=2001-02-29 /point"
+            if wanted(lb):
+                z_al = w30_dir / "w104_all_leap.zarr"
+                _mk_z3_cf_cal(z_al, "all_leap", "days since 2001-01-01", [0.0, 59.0], [100.0, 400.0])
+                p = f"/zarr/point/-122.25,37.75?url={q(z_al)}&variable=tas&sel={qe('time=2001-02-29')}"
+                r = client.get(cw_base + p)
+                v = r.json()["values"][0] if r.status_code == 200 else None
+                rec(lb, r.status_code == 200 and v == 400.0, f"val={v} exp=400.0", p)
+
+            # Projected UTM 10N Zarr v3 via CF grid_mapping (transverse_mercator)
+            z_utm = w30_dir / "w104_utm32610.zarr"
+            z_utm.mkdir(parents=True, exist_ok=True)
+            (z_utm / "zarr.json").write_text(json.dumps({"zarr_format": 3, "node_type": "group", "attributes": {}}))
+            ux0, uy0, ux1, uy1 = rasterio.warp.transform_bounds("EPSG:4326", "EPSG:32610", -122.5, 37.4, -121.9, 38.0)
+            dx_u, dy_u = (ux1 - ux0) / 64.0, (uy1 - uy0) / 64.0
+            xs_u = np.linspace(ux0 + dx_u / 2.0, ux1 - dx_u / 2.0, 64, dtype=np.float64)
+            ys_u = np.linspace(uy1 - dy_u / 2.0, uy0 + dy_u / 2.0, 64, dtype=np.float64)
+            for cname, carr in [("x", xs_u), ("y", ys_u)]:
+                cd = z_utm / cname
+                cd.mkdir(parents=True, exist_ok=True)
+                (cd / "zarr.json").write_text(json.dumps({
+                    "zarr_format": 3, "node_type": "array",
+                    "shape": [64], "data_type": "float64",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64]}},
+                    "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                    "fill_value": "NaN",
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "dimension_names": [cname],
+                    "attributes": {"_ARRAY_DIMENSIONS": [cname]},
+                }))
+                (cd / "c").mkdir(parents=True, exist_ok=True)
+                (cd / "c" / "0").write_bytes(carr.tobytes())
+            sr_d = z_utm / "spatial_ref"
+            sr_d.mkdir(parents=True, exist_ok=True)
+            (sr_d / "zarr.json").write_text(json.dumps({
+                "zarr_format": 3, "node_type": "array",
+                "shape": [1], "data_type": "int32",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": 0,
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "attributes": {
+                    "grid_mapping_name": "transverse_mercator",
+                    "longitude_of_central_meridian": -123.0,
+                    "latitude_of_projection_origin": 0.0,
+                    "scale_factor_at_central_meridian": 0.9996,
+                    "false_easting": 500000.0,
+                    "false_northing": 0.0,
+                    "semi_major_axis": 6378137.0,
+                    "inverse_flattening": 298.257223563,
+                },
+            }))
+            (sr_d / "c").mkdir(parents=True, exist_ok=True)
+            (sr_d / "c" / "0").write_bytes(np.array([0], dtype=np.int32).tobytes())
+            yy104, xx104 = np.mgrid[0:64, 0:64]
+            utm_data = (100.0 + xx104.astype(np.float32) * 2.0 + yy104.astype(np.float32) * 3.0)
+            vd_u = z_utm / "elev"
+            vd_u.mkdir(parents=True, exist_ok=True)
+            (vd_u / "zarr.json").write_text(json.dumps({
+                "zarr_format": 3, "node_type": "array",
+                "shape": [64, 64], "data_type": "float32",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 64]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["y", "x"],
+                "attributes": {"_ARRAY_DIMENSIONS": ["y", "x"], "grid_mapping": "spatial_ref"},
+            }))
+            (vd_u / "c" / "0").mkdir(parents=True, exist_ok=True)
+            (vd_u / "c" / "0" / "0").write_bytes(utm_data.tobytes())
+
+            lb = "W104 ZARR v3 projected UTM 10N (CF grid_mapping) /info & /bounds"
+            if wanted(lb):
+                pi = f"/zarr/info?url={q(z_utm)}&variable=elev"
+                pb = f"/zarr/bounds?url={q(z_utm)}&variable=elev"
+                ri, rb = client.get(cw_base + pi), client.get(cw_base + pb)
+                if ri.status_code == 200 and rb.status_code == 200:
+                    ji, jb = ri.json(), rb.json()
+                    wb = jb.get("bounds", [])
+                    nb = ji.get("bounds", [])
+                    ok = (
+                        len(nb) == 4 and nb[0] > 400_000 and nb[1] > 4_000_000
+                        and len(wb) == 4 and -123.0 < wb[0] < wb[2] < -121.0 and 37.0 < wb[1] < wb[3] < 38.5
+                    )
+                    rec(lb, ok, f"native_x0={nb[0]:.0f} wgs84={[round(x, 2) for x in wb]}", pi)
+                else:
+                    rec(lb, False, f"HTTP info={ri.status_code} bounds={rb.status_code}", pi)
+
+            lb = "W104 ZARR v3 projected UTM 10N /tiles WebMercatorQuad .npy"
+            if wanted(lb):
+                p = f"/zarr/tiles/WebMercatorQuad/10/164/396.npy?url={q(z_utm)}&variable=elev"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    a = np.load(io.BytesIO(r.content))
+                    low = np.finfo(a.dtype).min
+                    v = a[0][a[1] > low]
+                    ok = a.shape == (2, 256, 256) and len(v) > 50000 and 100.0 <= float(v.min()) < float(v.max()) <= 420.0
+                    rec(lb, ok, f"valid={len(v)} range=[{float(v.min()):.1f}..{float(v.max()):.1f}]", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W104 ZARR v3 projected UTM 10N /point (WGS84 & coord_crs=EPSG:32610)"
+            if wanted(lb):
+                px_u, py_u = rasterio.warp.transform("EPSG:4326", "EPSG:32610", [-122.20], [37.70])
+                p_wgs = f"/zarr/point/-122.20,37.70?url={q(z_utm)}&variable=elev"
+                p_utm = f"/zarr/point/{px_u[0]:.3f},{py_u[0]:.3f}?url={q(z_utm)}&variable=elev&coord_crs=EPSG:32610"
+                rw, ru = client.get(cw_base + p_wgs), client.get(cw_base + p_utm)
+                vw = rw.json()["values"][0] if rw.status_code == 200 else None
+                vu = ru.json()["values"][0] if ru.status_code == 200 else None
+                rec(lb, rw.status_code == 200 and ru.status_code == 200 and vw is not None and vw == vu, f"wgs={vw} utm={vu}", p_wgs)
+
+            lb = "W104 ZARR v3 missing grid_mapping variable -> 400"
+            if wanted(lb):
+                z_badgm = w30_dir / "w104_bad_gm.zarr"
+                _mk_z3_coords_w86(z_badgm)
+                vd_b = z_badgm / "v"
+                vd_b.mkdir(parents=True, exist_ok=True)
+                (vd_b / "zarr.json").write_text(json.dumps({
+                    "zarr_format": 3, "node_type": "array",
+                    "shape": [64, 64], "data_type": "float32",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 64]}},
+                    "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                    "fill_value": "NaN",
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "dimension_names": ["lat", "lon"],
+                    "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"], "grid_mapping": "nonexistent_crs"},
+                }))
+                p = f"/zarr/info?url={q(z_badgm)}&variable=v"
+                r = client.get(cw_base + p)
+                rec(lb, r.status_code == 400, f"status={r.status_code}", p)
+
+            # All 6 unprobed Zarr introspection & OGC metadata routes
+            lb = "W104 ZARR /info.geojson (Feature + WGS84 polygon)"
+            if wanted(lb):
+                p = f"/zarr/info.geojson?url={q(z_360)}&variable=tas"
+                r = client.get(cw_base + p)
+                j = r.json() if r.status_code == 200 else {}
+                ok = r.status_code == 200 and j.get("type") == "Feature" and j.get("geometry", {}).get("type") == "Polygon" and j.get("properties", {}).get("variable") == "tas"
+                rec(lb, ok, f"type={j.get('type')} var={j.get('properties', {}).get('variable')}", p)
+
+            lb = "W104 ZARR /dataset/dict & /dataset/dimensions"
+            if wanted(lb):
+                pd = f"/zarr/dataset/dict?url={q(z_360)}"
+                pdim = f"/zarr/dataset/dimensions?url={q(z_360)}"
+                rd, rdim = client.get(cw_base + pd), client.get(cw_base + pdim)
+                jd = rd.json() if rd.status_code == 200 else {}
+                jdim = rdim.json() if rdim.status_code == 200 else {}
+                ok = rd.status_code == 200 and rdim.status_code == 200 and "tas" in jd.get("data_vars", {}) and "time" in jd.get("coords", {}) and jdim.get("time") == 3 and jdim.get("lat") == 64
+                rec(lb, ok, f"data_vars={list(jd.get('data_vars', {}).keys())} dims={jdim}", pd)
+
+            lb = "W104 ZARR /dataset/coordinates/time (decode_times=true vs false)"
+            if wanted(lb):
+                pt = f"/zarr/dataset/coordinates/time?url={q(z_360)}&decode_times=true"
+                pf = f"/zarr/dataset/coordinates/time?url={q(z_360)}&decode_times=false"
+                rt, rf = client.get(cw_base + pt), client.get(cw_base + pf)
+                vt = rt.json().get("data", []) if rt.status_code == 200 else []
+                vf = rf.json().get("data", []) if rf.status_code == 200 else []
+                ok = rt.status_code == 200 and rf.status_code == 200 and len(vt) == 3 and str(vt[1]).startswith("2000-02-30") and vf == [0.0, 59.0, 60.0]
+                rec(lb, ok, f"decoded={vt} raw={vf}", pt)
+
+            lb = "W104 ZARR OGC /tiles & /tiles/WebMercatorQuad"
+            if wanted(lb):
+                pl = f"/zarr/tiles?url={q(z_360)}&variable=tas"
+                po = f"/zarr/tiles/WebMercatorQuad?url={q(z_360)}&variable=tas"
+                rl, ro = client.get(cw_base + pl), client.get(cw_base + po)
+                jl = rl.json() if rl.status_code == 200 else {}
+                jo = ro.json() if ro.status_code == 200 else {}
+                ok = rl.status_code == 200 and ro.status_code == 200 and len(jl.get("tilesets", [])) >= 1 and "WebMercatorQuad" in jo.get("tileMatrixSetURI", "")
+                rec(lb, ok, f"tilesets={len(jl.get('tilesets', []))} uri={jo.get('tileMatrixSetURI')}", pl)
+
+            lb = "W104 ZARR /WebMercatorQuad/tilejson.json & /map.html"
+            if wanted(lb):
+                ptj = f"/zarr/WebMercatorQuad/tilejson.json?url={q(z_360)}&variable=tas"
+                pmh = f"/zarr/WebMercatorQuad/map.html?url={q(z_360)}&variable=tas"
+                rtj, rmh = client.get(cw_base + ptj), client.get(cw_base + pmh)
+                jtj = rtj.json() if rtj.status_code == 200 else {}
+                ok = rtj.status_code == 200 and rmh.status_code == 200 and jtj.get("tilejson") == "3.0.0" and "/zarr/tiles/WebMercatorQuad/" in jtj.get("tiles", [""])[0] and "<html" in rmh.text.lower()
+                rec(lb, ok, f"tilejson={jtj.get('tilejson')} html_len={len(rmh.text)}", ptj)
+
+            lb = "W104 ZARR /WebMercatorQuad/WMTSCapabilities.xml"
+            if wanted(lb):
+                p = f"/zarr/WebMercatorQuad/WMTSCapabilities.xml?url={q(z_360)}&variable=tas"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    root = ET.fromstring(r.content)
+                    ok = root.tag.endswith("Capabilities") and "WebMercatorQuad" in r.text
+                    rec(lb, ok, f"root={root.tag.split('}')[-1]} len={len(r.text)}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
 
         lb = "W100 ZARR v3 int64 >2^32 zstd /point exact"
         if wanted(lb):
