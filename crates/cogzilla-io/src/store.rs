@@ -353,6 +353,7 @@ pub struct CogStore {
     nodata_views: DashMap<(u64, u32), Arc<OpenedCog>, ahash::RandomState>,
     uri_budget: crate::budget::ByteBudget,
     pub cache: Arc<SingleflightBlockCache>,
+    pub raw_cache: Arc<crate::cache::RawBlockCache>,
     pub disk_cache: Option<Arc<DiskBlockCache>>,
     pub upstream_limiter: Arc<AimdLimiter>,
     /// Bounds concurrent heavy CPU offloads (`spawn_blocking` for >2 MiB blocks, large stats/bbox)
@@ -518,13 +519,18 @@ impl CogStore {
             },
             _ => Duration::from_secs(DEFAULT_REMOTE_CACHE_TTL_SECS),
         };
+        let raw_cache = Arc::new(crate::cache::RawBlockCache::new(cache_max_bytes / 2));
         Self {
             next_id: AtomicU64::new(1),
             datasets_by_name: DashMap::with_hasher(ahash::RandomState::new()),
             datasets_by_uri: DashMap::with_hasher(ahash::RandomState::new()),
             nodata_views: DashMap::with_hasher(ahash::RandomState::new()),
             uri_budget: crate::budget::ByteBudget::new(max_open_uris.max(1) as u64),
-            cache: Arc::new(SingleflightBlockCache::new(cache_max_bytes)),
+            cache: Arc::new(SingleflightBlockCache::new_with_peer(
+                cache_max_bytes,
+                Some(raw_cache.clone()),
+            )),
+            raw_cache,
             disk_cache: None,
             upstream_limiter,
             heavy_cpu_sem: Arc::new(tokio::sync::Semaphore::new(heavy_permits)),
@@ -1704,6 +1710,41 @@ impl CogStore {
                     }
                 }
             } else {
+                // Tier-1.5 compressed-in-RAM block cache lookup for remote sources (L1 decoded miss -> L2 compressed hit).
+                // Decodes locally in ~0.2ms with zero network or disk I/O and promotes back into L1.
+                if no_sidecar_mask && !owned.is_empty() {
+                    let prev_owned = std::mem::take(&mut owned);
+                    for item in prev_owned {
+                        let (orig_slot, guard_opt, _offset, count) = item;
+                        if let Some(Some(tidx)) = tile_indices.get(orig_slot) {
+                            let bkey = BlockKey {
+                                dataset_id: cog.id,
+                                ifd_idx: ifd_idx as u16,
+                                tile_idx: *tidx,
+                            };
+                            if let Some(compressed) = self.raw_cache.get(&bkey)
+                                && compressed.len() == count as usize
+                            {
+                                let rows = ifd.block_height(*tidx);
+                                if let Ok(decoded) = decode_tile_rows_for_mode::<APPLY_MASK>(
+                                    &compressed,
+                                    ifd,
+                                    cog.index.byte_order,
+                                    cog.index.nodata_f64,
+                                    rows,
+                                ) {
+                                    let arc = Arc::new(decoded);
+                                    if let Some(guard) = guard_opt {
+                                        guard.complete(arc.clone());
+                                    }
+                                    results[orig_slot] = Some(arc);
+                                    continue;
+                                }
+                            }
+                        }
+                        owned.push((orig_slot, guard_opt, _offset, count));
+                    }
+                }
                 // Tier-2 compressed-block disk cache lookup for remote sources (RAM miss -> disk hit).
                 // Synchronously probe the in-memory index first so 100% cold misses do 0 JoinSet/spawn_blocking hops!
                 if no_sidecar_mask
@@ -1936,6 +1977,22 @@ impl CogStore {
                                             continue;
                                         }
                                         let slice = data.slice(rel_start..rel_end);
+                                        let raw_put = if no_sidecar_mask {
+                                            tile_indices.get(orig_slot).and_then(|o| *o).map(
+                                                |tidx| {
+                                                    (
+                                                        self.raw_cache.clone(),
+                                                        BlockKey {
+                                                            dataset_id: cog.id,
+                                                            ifd_idx: ifd_idx as u16,
+                                                            tile_idx: tidx,
+                                                        },
+                                                    )
+                                                },
+                                            )
+                                        } else {
+                                            None
+                                        };
                                         let disk_put = self.disk_cache.as_ref().and_then(|dc| {
                                             let dc_uri = cog.disk_cache_uri()?.into_owned();
                                             tile_indices
@@ -1956,9 +2013,12 @@ impl CogStore {
                                             None
                                         };
                                         decode_set.spawn(async move {
-                                            let slice_for_disk = disk_put
-                                                .as_ref()
-                                                .map(|_| slice.clone());
+                                            let slice_for_cache =
+                                                if disk_put.is_some() || raw_put.is_some() {
+                                                    Some(slice.clone())
+                                                } else {
+                                                    None
+                                                };
                                             let decode_res: Result<DecodedTile, IoError> = async {
                                                 if let Some(sem) = sem {
                                                     let _permit =
@@ -2001,12 +2061,20 @@ impl CogStore {
                                                     return Err(IoError::Shared(shared));
                                                 }
                                             };
-                                            // Persist to tier-2 disk cache only AFTER decode succeeds
-                                            // so corrupt upstream payloads never poison disk.
-                                            if let (Some((dc, uri, ifd_u16, tidx)), Some(bytes)) =
-                                                (disk_put, slice_for_disk)
-                                            {
-                                                dc.put_async(&uri, ifd_u16, tidx, bytes);
+                                            // Persist to L2 compressed RAM & tier-2 disk cache only AFTER decode succeeds
+                                            // so corrupt upstream payloads never poison caches.
+                                            if let Some(bytes) = slice_for_cache {
+                                                if let Some((rc, bkey)) = raw_put {
+                                                    let decoded_bytes: usize = decoded
+                                                        .bands
+                                                        .iter()
+                                                        .map(|b| b.data.byte_len())
+                                                        .sum();
+                                                    rc.put(bkey, bytes.clone(), decoded_bytes);
+                                                }
+                                                if let Some((dc, uri, ifd_u16, tidx)) = disk_put {
+                                                    dc.put_async(&uri, ifd_u16, tidx, bytes);
+                                                }
                                             }
                                             let arc = Arc::new(decoded);
                                             if let Some(g) = guard {
@@ -2239,17 +2307,35 @@ impl CogStore {
                                         ) {
                                             Ok(mut decoded) => {
                                                 if no_sidecar_mask
-                                                    && let Some(dc) = &self.disk_cache
-                                                    && let Some(dc_uri) = cog.disk_cache_uri()
                                                     && let Some(Some(tidx)) =
                                                         tile_indices.get(*orig_slot)
                                                 {
-                                                    dc.put_async(
-                                                        &dc_uri,
-                                                        ifd_idx as u16,
-                                                        *tidx,
-                                                        data.slice(rel_start..rel_end),
+                                                    let slice_bytes =
+                                                        data.slice(rel_start..rel_end);
+                                                    let decoded_bytes: usize = decoded
+                                                        .bands
+                                                        .iter()
+                                                        .map(|b| b.data.byte_len())
+                                                        .sum();
+                                                    self.raw_cache.put(
+                                                        BlockKey {
+                                                            dataset_id: cog.id,
+                                                            ifd_idx: ifd_idx as u16,
+                                                            tile_idx: *tidx,
+                                                        },
+                                                        slice_bytes.clone(),
+                                                        decoded_bytes,
                                                     );
+                                                    if let Some(dc) = &self.disk_cache
+                                                        && let Some(dc_uri) = cog.disk_cache_uri()
+                                                    {
+                                                        dc.put_async(
+                                                            &dc_uri,
+                                                            ifd_idx as u16,
+                                                            *tidx,
+                                                            slice_bytes,
+                                                        );
+                                                    }
                                                 }
                                                 if sparse_transparent_by_slot[idx_in_span] {
                                                     mark_tile_all_nodata(&mut decoded);

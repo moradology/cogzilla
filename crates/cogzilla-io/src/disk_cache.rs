@@ -16,7 +16,6 @@ const HEADER_LEN: usize = 8;
 const WRITE_QUEUE_CAP: usize = 256;
 
 struct DiskEntry {
-    path: PathBuf,
     bytes: u64,
     last_used: AtomicU64,
 }
@@ -135,7 +134,7 @@ impl DiskBlockCache {
         let Ok(top) = fs::read_dir(&self.dir) else {
             return;
         };
-        let mut found: Vec<(u64, [u8; 16], PathBuf, u64)> = Vec::new();
+        let mut found: Vec<(u64, [u8; 16], u64)> = Vec::new();
         for sub in top.flatten() {
             let sub_path = sub.path();
             if !sub_path.is_dir() {
@@ -171,19 +170,18 @@ impl DiskBlockCache {
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
-                    found.push((mtime, key, p, sz));
+                    found.push((mtime, key, sz));
                 }
             }
         }
         // Assign monotonically increasing logical stamps in mtime order so LRU survives restart
-        found.sort_unstable_by_key(|(mtime, _, _, _)| *mtime);
+        found.sort_unstable_by_key(|(mtime, _, _)| *mtime);
         let mut total = 0u64;
-        for (_, key, path, sz) in found {
+        for (_, key, sz) in found {
             let stamp = self.tick();
             self.entries.insert(
                 key,
                 DiskEntry {
-                    path,
                     bytes: sz,
                     last_used: AtomicU64::new(stamp),
                 },
@@ -203,8 +201,8 @@ impl DiskBlockCache {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
-        entry.last_used.store(self.tick(), Ordering::Relaxed);
-        Some((key, entry.path.clone()))
+        self.budget.touch_hit(&entry.last_used);
+        Some((key, self.entry_path(key)))
     }
 
     /// Synchronous read + CRC32 verification for a pre-looked-up disk entry (call from
@@ -348,7 +346,6 @@ impl DiskBlockCache {
             .insert(
                 key,
                 DiskEntry {
-                    path,
                     bytes: new_sz,
                     last_used: AtomicU64::new(self.tick()),
                 },
@@ -373,7 +370,7 @@ impl DiskBlockCache {
 
     fn remove_entry(&self, key: [u8; 16]) {
         if let Some((_, entry)) = self.entries.remove(&key) {
-            let _ = fs::remove_file(&entry.path);
+            let _ = fs::remove_file(self.entry_path(key));
             self.budget.sub(entry.bytes);
         }
     }
@@ -405,14 +402,14 @@ impl EvictTarget for DiskBlockCache {
         let (_, entry) = self
             .entries
             .remove_if(key, |_, e| e.last_used.load(Ordering::Relaxed) == expected_stamp)?;
-        let _ = fs::remove_file(&entry.path);
+        let _ = fs::remove_file(self.entry_path(*key));
         self.evictions.fetch_add(1, Ordering::Relaxed);
         Some(entry.bytes)
     }
 
     fn remove_now(&self, key: &[u8; 16]) -> Option<u64> {
         let (_, entry) = self.entries.remove(key)?;
-        let _ = fs::remove_file(&entry.path);
+        let _ = fs::remove_file(self.entry_path(*key));
         self.evictions.fetch_add(1, Ordering::Relaxed);
         Some(entry.bytes)
     }
@@ -421,6 +418,11 @@ impl EvictTarget for DiskBlockCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_entry_is_compact_without_heap_pathbuf() {
+        assert_eq!(std::mem::size_of::<DiskEntry>(), 16);
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(

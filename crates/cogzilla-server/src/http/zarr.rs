@@ -12,6 +12,7 @@ use cogzilla_kernel::{
     ColormapName, OutputFormat, ResampleMode, SingleBandStyle, encode_npy_typed,
     render_single_band, sample_general,
 };
+use cogzilla_io::{ByteBudget, EvictTarget};
 use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
 use cogzilla_raster::SampleType;
 use cogzilla_zarr::hierarchy::BoxFuture;
@@ -108,7 +109,7 @@ pub(crate) fn append_zarr_metrics(out: &mut String) {
     let _ = writeln!(
         out,
         "cogzilla_zarr_remote_chunk_cache_bytes {}",
-        ZARR_REMOTE_CHUNK_CACHE_BYTES.load(Ordering::Relaxed)
+        zarr_remote_chunk_cache().current_bytes()
     );
 }
 
@@ -121,7 +122,7 @@ pub(crate) fn zarr_stats_json() -> Value {
         "bytes_decoded": ZARR_METRICS.bytes_decoded.load(Ordering::Relaxed),
         "cap_refusals": ZARR_METRICS.cap_refusals.load(Ordering::Relaxed),
         "hierarchy_cache_entries": zarr_hierarchy_cache().len(),
-        "remote_chunk_cache_bytes": ZARR_REMOTE_CHUNK_CACHE_BYTES.load(Ordering::Relaxed),
+        "remote_chunk_cache_bytes": zarr_remote_chunk_cache().current_bytes(),
     })
 }
 
@@ -200,20 +201,101 @@ fn zarr_hierarchy_cache() -> &'static ZarrHierarchyCache {
     CACHE.get_or_init(ZarrHierarchyCache::new)
 }
 
-const MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES: usize = 128 * 1024 * 1024;
-static ZARR_REMOTE_CHUNK_CACHE_BYTES: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+const MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 
-fn zarr_remote_chunk_cache() -> &'static DashMap<String, Vec<u8>> {
-    static CACHE: OnceLock<DashMap<String, Vec<u8>>> = OnceLock::new();
-    CACHE.get_or_init(DashMap::new)
+struct ZarrChunkEntry {
+    bytes: Bytes,
+    last_used: AtomicU64,
+}
+
+/// Bounded LRU remote Zarr chunk cache backed by [`ByteBudget`] (eliminates 100% cache-clear
+/// cliffs on overflow and stores zero-copy `Bytes`).
+struct ZarrRemoteChunkCache {
+    map: DashMap<Arc<str>, ZarrChunkEntry, ahash::RandomState>,
+    budget: ByteBudget,
+}
+
+impl ZarrRemoteChunkCache {
+    fn new(max_bytes: u64) -> Self {
+        Self {
+            map: DashMap::with_hasher(ahash::RandomState::new()),
+            budget: ByteBudget::new(max_bytes),
+        }
+    }
+
+    fn get(&self, uri: &str) -> Option<Bytes> {
+        let entry = self.map.get(uri)?;
+        self.budget.touch_hit(&entry.last_used);
+        Some(entry.bytes.clone())
+    }
+
+    fn put(&self, uri: Arc<str>, bytes: Bytes) {
+        let len = bytes.len() as u64;
+        if len == 0 || len > 16 * 1024 * 1024 || len > self.budget.max_bytes() {
+            return;
+        }
+        let mut now = self.budget.add(len);
+        let stamp = self.budget.touch();
+        if let Some(old) = self.map.insert(
+            uri,
+            ZarrChunkEntry {
+                bytes,
+                last_used: AtomicU64::new(stamp),
+            },
+        ) {
+            now = self.budget.sub(old.bytes.len() as u64);
+        }
+        if now > self.budget.max_bytes() {
+            self.budget.evict_to_budget(self);
+        }
+    }
+
+    fn clear(&self) {
+        let mut removed = 0u64;
+        self.map.retain(|_, entry| {
+            removed = removed.saturating_add(entry.bytes.len() as u64);
+            false
+        });
+        if removed > 0 {
+            self.budget.sub(removed);
+        }
+    }
+
+    fn current_bytes(&self) -> u64 {
+        self.budget.current_bytes_acquire()
+    }
+}
+
+impl EvictTarget for ZarrRemoteChunkCache {
+    type Key = Arc<str>;
+
+    fn candidates(&self) -> Vec<(u64, Arc<str>)> {
+        self.map
+            .iter()
+            .map(|e| (e.value().last_used.load(Ordering::Relaxed), e.key().clone()))
+            .collect()
+    }
+
+    fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
+        self.map
+            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
+            .map(|(_, v)| v.bytes.len() as u64)
+    }
+
+    fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
+        self.map.remove(key).map(|(_, v)| v.bytes.len() as u64)
+    }
+}
+
+fn zarr_remote_chunk_cache() -> &'static ZarrRemoteChunkCache {
+    static CACHE: OnceLock<ZarrRemoteChunkCache> = OnceLock::new();
+    CACHE.get_or_init(|| ZarrRemoteChunkCache::new(MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES))
 }
 
 /// Flush all cached Zarr store hierarchies and remote chunks (called by `POST /admin/clear-cache`, #387).
 pub(crate) fn clear_zarr_cache() {
     zarr_hierarchy_cache().clear();
     zarr_remote_chunk_cache().clear();
-    ZARR_REMOTE_CHUNK_CACHE_BYTES.store(0, Ordering::Relaxed);
 }
 
 fn zarr_cache_control_header() -> &'static HeaderValue {
@@ -425,7 +507,7 @@ impl ZarrStore for ServerZarrStore {
                 let key_owned = key.to_string();
                 Box::pin(async move {
                     if let Some(cached) = zarr_remote_chunk_cache().get(&uri) {
-                        return Ok(Some(cached.value().clone()));
+                        return Ok(Some(cached.to_vec()));
                     }
                     match io
                         .fetch_uri_bytes(&uri, cogzilla_zarr::MAX_DECODED_CHUNK_BYTES)
@@ -433,18 +515,7 @@ impl ZarrStore for ServerZarrStore {
                     {
                         Ok(bytes) => {
                             let vec = bytes.to_vec();
-                            let len = vec.len();
-                            if len <= 16 * 1024 * 1024 {
-                                let cache = zarr_remote_chunk_cache();
-                                let prev = ZARR_REMOTE_CHUNK_CACHE_BYTES.load(Ordering::Relaxed);
-                                if prev.saturating_add(len) > MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES {
-                                    cache.clear();
-                                    ZARR_REMOTE_CHUNK_CACHE_BYTES.store(0, Ordering::Relaxed);
-                                }
-                                if cache.insert(uri, vec.clone()).is_none() {
-                                    ZARR_REMOTE_CHUNK_CACHE_BYTES.fetch_add(len, Ordering::Relaxed);
-                                }
-                            }
+                            zarr_remote_chunk_cache().put(Arc::from(uri), bytes);
                             Ok(Some(vec))
                         }
                         Err(err) => map_io_err(key_owned, err),

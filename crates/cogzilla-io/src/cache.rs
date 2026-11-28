@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use bytes::Bytes;
 use cogzilla_codec::DecodedTile;
 use dashmap::DashMap;
 use tokio::sync::Notify;
@@ -74,6 +75,8 @@ fn tile_bytes(tile: &DecodedTile) -> usize {
 pub struct SingleflightBlockCache {
     map: DashMap<BlockKey, CacheEntry, ahash::RandomState>,
     budget: ByteBudget,
+    /// Optional peer L2 compressed-block cache sharing the same total `--cache-mb` RAM budget.
+    peer_raw: Option<Arc<RawBlockCache>>,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
     pub coalesced_waiters: AtomicU64,
@@ -89,12 +92,29 @@ pub enum LookupResult {
 
 impl SingleflightBlockCache {
     pub fn new(max_bytes: usize) -> Self {
+        Self::new_with_peer(max_bytes, None)
+    }
+
+    pub fn new_with_peer(max_bytes: usize, peer_raw: Option<Arc<RawBlockCache>>) -> Self {
         Self {
             map: DashMap::with_capacity_and_hasher(2048, ahash::RandomState::new()),
             budget: ByteBudget::new(max_bytes as u64),
+            peer_raw,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             coalesced_waiters: AtomicU64::new(0),
+        }
+    }
+
+    #[inline(always)]
+    fn effective_limit(&self) -> u64 {
+        let max = self.budget.max_bytes();
+        match &self.peer_raw {
+            Some(peer) => {
+                let peer_bytes = peer.current_bytes() as u64;
+                max.saturating_sub(peer_bytes).max(max / 2)
+            }
+            None => max,
         }
     }
 
@@ -110,7 +130,7 @@ impl SingleflightBlockCache {
         self.map.get(key).map(|entry| match entry.value() {
             CacheEntry::Ready { tile, last_used } => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                last_used.store(self.tick(), Ordering::Relaxed);
+                self.budget.touch_hit(last_used);
                 Ok(tile.clone())
             }
             CacheEntry::InFlight(f) => Err(f.clone()),
@@ -122,7 +142,7 @@ impl SingleflightBlockCache {
         if let Some(entry) = self.map.get(key)
             && let CacheEntry::Ready { tile, last_used } = entry.value() {
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                last_used.store(self.tick(), Ordering::Relaxed);
+                self.budget.touch_hit(last_used);
                 return Some(tile.clone());
             }
         None
@@ -139,7 +159,7 @@ impl SingleflightBlockCache {
             Entry::Occupied(occ) => match occ.get() {
                 CacheEntry::Ready { tile, last_used } => {
                     self.hits.fetch_add(1, Ordering::Relaxed);
-                    last_used.store(self.tick(), Ordering::Relaxed);
+                    self.budget.touch_hit(last_used);
                     LookupResult::Hit(tile.clone())
                 }
                 CacheEntry::InFlight(flight) => {
@@ -178,8 +198,9 @@ impl SingleflightBlockCache {
         if old_bytes > 0 {
             now_bytes = self.budget.sub(old_bytes);
         }
-        if now_bytes > self.budget.max_bytes() {
-            self.budget.evict_to_budget(self);
+        let limit = self.effective_limit();
+        if now_bytes > limit {
+            self.budget.evict_to_limit(self, limit);
         }
     }
 
@@ -326,6 +347,110 @@ impl Drop for InFlightGuard {
     }
 }
 
+struct RawEntry {
+    bytes: Bytes,
+    last_used: AtomicU64,
+}
+
+/// Tier-1.5 compressed-in-RAM block cache for remote COGs (DEFLATE/ZSTD/LZW/JPEG/WebP).
+///
+/// Retains the raw compressed tile bytes already fetched from HTTP/S3/GCS/Azure whenever they
+/// compress at least 2x smaller than the decoded slab. When L1 decoded slabs evict under memory
+/// pressure, L2 serves the compressed block in ~0.2ms of local CPU instead of a 10-150ms remote
+/// Range request, multiplying effective RAM cache capacity 2-10x within the same `--cache-mb`.
+pub struct RawBlockCache {
+    map: DashMap<BlockKey, RawEntry, ahash::RandomState>,
+    budget: ByteBudget,
+    pub hits: AtomicU64,
+    pub misses: AtomicU64,
+}
+
+impl RawBlockCache {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            map: DashMap::with_hasher(ahash::RandomState::new()),
+            budget: ByteBudget::new(max_bytes as u64),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    #[inline(always)]
+    pub fn get(&self, key: &BlockKey) -> Option<Bytes> {
+        if self.budget.max_bytes() == 0 {
+            return None;
+        }
+        if let Some(entry) = self.map.get(key) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            self.budget.touch_hit(&entry.last_used);
+            return Some(entry.bytes.clone());
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    /// Store raw compressed block bytes if compression ratio is >= 2x and size fits within budget.
+    pub fn put(&self, key: BlockKey, bytes: Bytes, decoded_bytes: usize) {
+        let max = self.budget.max_bytes();
+        if max == 0 || bytes.is_empty() {
+            return;
+        }
+        let len = bytes.len();
+        // Only cache genuinely compressed blocks (>= 2x savings vs decoded slab) and cap single entry.
+        if len.saturating_mul(2) > decoded_bytes || (len as u64) > (max / 4).max(1) {
+            return;
+        }
+        let new_bytes = len as u64;
+        let mut now_bytes = self.budget.add(new_bytes);
+        let entry = RawEntry {
+            bytes,
+            last_used: AtomicU64::new(self.budget.touch()),
+        };
+        if let Some(old) = self.map.insert(key, entry) {
+            now_bytes = self.budget.sub(old.bytes.len() as u64);
+        }
+        if now_bytes > max {
+            self.budget.evict_to_budget(self);
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut removed = 0u64;
+        self.map.retain(|_, entry| {
+            removed = removed.saturating_add(entry.bytes.len() as u64);
+            false
+        });
+        if removed > 0 {
+            self.budget.sub(removed);
+        }
+    }
+
+    pub fn current_bytes(&self) -> usize {
+        self.budget.current_bytes_acquire() as usize
+    }
+}
+
+impl EvictTarget for RawBlockCache {
+    type Key = BlockKey;
+
+    fn candidates(&self) -> Vec<(u64, BlockKey)> {
+        self.map
+            .iter()
+            .map(|item| (item.value().last_used.load(Ordering::Relaxed), *item.key()))
+            .collect()
+    }
+
+    fn remove_if_cold(&self, key: &BlockKey, expected_stamp: u64) -> Option<u64> {
+        self.map
+            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
+            .map(|(_, v)| v.bytes.len() as u64)
+    }
+
+    fn remove_now(&self, key: &BlockKey) -> Option<u64> {
+        self.map.remove(key).map(|(_, v)| v.bytes.len() as u64)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,6 +465,20 @@ mod tests {
             ifd_idx: 0,
             tile_idx: i,
         }
+    }
+
+    #[test]
+    fn raw_block_cache_caches_compressed_and_skips_incompressible() {
+        let rc = RawBlockCache::new(1024);
+        let k_comp = key(1);
+        let k_raw = key(2);
+        // 100 bytes compressed vs 1000 bytes decoded (10x ratio) -> cached
+        rc.put(k_comp, Bytes::from(vec![7u8; 100]), 1000);
+        assert_eq!(rc.get(&k_comp).map(|b| b.len()), Some(100));
+        // 600 bytes vs 1000 bytes decoded (<2x ratio) -> skipped
+        rc.put(k_raw, Bytes::from(vec![9u8; 600]), 1000);
+        assert!(rc.get(&k_raw).is_none());
+        assert_eq!(rc.current_bytes(), 100);
     }
 
     fn block() -> Arc<DecodedTile> {
