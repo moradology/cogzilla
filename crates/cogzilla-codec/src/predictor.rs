@@ -2744,7 +2744,7 @@ fn f16_to_f32(bits: u16) -> f32 {
 /// Used to quantize `GDAL_NODATA` values (e.g. `-9999.0` -> `-10000.0`) so they match the
 /// binary16 samples actually stored in `Float16` TIFF tiles, matching GDAL's nodata matching.
 #[inline(always)]
-fn quantize_f16_nodata(v: f32) -> f32 {
+pub fn quantize_f16_nodata(v: f32) -> f32 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp32 = ((bits >> 23) & 0xFF) as i32;
