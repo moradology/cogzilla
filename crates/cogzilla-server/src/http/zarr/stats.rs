@@ -290,7 +290,24 @@ pub(super) async fn handle_post_feature(
     let band_idx = resolve_band_index(&store, &group, &sel_var, q).await?;
 
     let (out_w, out_h) = dims.unwrap_or((256, 256));
-    let dst_crs = CrsModel::Geographic;
+    let dst_epsg = q.dst_crs.or(q.coord_crs).unwrap_or(4326);
+    let dst_crs = CrsModel::from_epsg(dst_epsg).map_err(|e| ZarrError::UnsupportedCrs {
+        crs: format!("EPSG:{dst_epsg}"),
+        detail: e.to_string(),
+    })?;
+    let dst_bounds = if q.coord_crs == Some(dst_epsg) {
+        mask.raw_bbox
+    } else if dst_crs.is_wgs84_degrees() {
+        wgs_bbox
+    } else if let Some(b) = mask.bbox_in_crs(&dst_crs) {
+        b
+    } else {
+        super::super::geo::reproject_wgs84_bounds(wgs_bbox, &dst_crs).map_err(|e| {
+            ZarrError::InvalidSelection {
+                detail: e.to_string(),
+            }
+        })?
+    };
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
     let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
@@ -299,9 +316,12 @@ pub(super) async fn handle_post_feature(
         detail: "singular affine transform".into(),
     })?;
 
-    let [min_x, min_y, max_x, max_y] = wgs_bbox;
+    let [min_x, min_y, max_x, max_y] = dst_bounds;
     let step_x = (max_x - min_x) / (out_w as f64);
     let step_y = (max_y - min_y) / (out_h as f64);
+    let same_3857 =
+        matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
+    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
     let n_px = (out_w as usize) * (out_h as usize);
     let mut u_coords = vec![f32::NAN; n_px];
     let mut v_coords = vec![f32::NAN; n_px];
@@ -314,11 +334,19 @@ pub(super) async fn handle_post_feature(
     let fh = ifd_h as f32;
 
     for py in 0..out_h as usize {
-        let lat = max_y - (py as f64 + 0.5) * step_y;
+        let dy = max_y - (py as f64 + 0.5) * step_y;
         let row_off = py * (out_w as usize);
         for px in 0..out_w as usize {
-            let lon = min_x + (px as f64 + 0.5) * step_x;
-            let (sx, sy) = geo.crs.model.from_lonlat_deg(lon, lat);
+            let dx = min_x + (px as f64 + 0.5) * step_x;
+            let (sx, sy) = if same_3857 || same_geo {
+                (dx, dy)
+            } else {
+                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
+                if !lon.is_finite() || !lat.is_finite() {
+                    continue;
+                }
+                geo.crs.model.from_lonlat_deg(lon, lat)
+            };
             if sx.is_finite() && sy.is_finite() {
                 let (col, row) = crs_to_pixel.forward(sx, sy);
                 let uu = (col - 0.5) as f32;
@@ -372,20 +400,27 @@ pub(super) async fn handle_post_feature(
     }
 
     let mode = q.resample_mode();
-    let poly_mask = mask.rasterize_all_touched(out_w as usize, out_h as usize, wgs_bbox, &dst_crs);
+    let poly_mask = if q.shape_mask {
+        Some(mask.rasterize_all_touched(out_w as usize, out_h as usize, dst_bounds, &dst_crs))
+    } else {
+        None
+    };
     let mut plane = vec![f32::NAN; n_px];
     for i in 0..n_px {
-        if poly_mask[i] && u_coords[i].is_finite() && v_coords[i].is_finite() {
+        let keep = poly_mask.as_ref().is_none_or(|pm| pm[i]);
+        if keep && u_coords[i].is_finite() && v_coords[i].is_finite() {
             plane[i] = sample_general(&src, u_coords[i], v_coords[i], mode);
         }
     }
 
     let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
-    let encoded = encode_zarr_plane(&plane, out_w, out_h, wgs_bbox, 4326, q, fmt);
-    Ok(Response::builder()
+    let encoded = encode_zarr_plane(&plane, out_w, out_h, dst_bounds, dst_epsg, q, fmt);
+    let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, HeaderValue::from_static(content_type))
         .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
         .body(Full::new(encoded))
-        .unwrap())
+        .unwrap();
+    super::super::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
+    Ok(resp)
 }

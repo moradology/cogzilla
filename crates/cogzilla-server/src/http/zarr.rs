@@ -600,6 +600,8 @@ struct ZarrQuery {
     tilesize: Option<u32>,
     format: Option<String>,
     coord_crs: Option<u16>,
+    dst_crs: Option<u16>,
+    shape_mask: bool,
 }
 
 impl ZarrQuery {
@@ -624,6 +626,8 @@ impl ZarrQuery {
             tilesize: zp.tilesize,
             format: common.format_param,
             coord_crs: zp.coord_crs_raw_epsg,
+            dst_crs: zp.dst_crs_raw_epsg.or_else(|| common.dst_crs.map(|(_, epsg)| epsg)),
+            shape_mask: common.shape_mask,
         }
     }
 
@@ -1359,7 +1363,12 @@ async fn handle_tile(
 
     engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
     match rendered {
-        Ok(cached) => Ok(binary_ok_from_cached_tile(cached, if_none_match)),
+        Ok(cached) => {
+            let mut resp = binary_ok_from_cached_tile(cached, if_none_match);
+            let is_crs84 = tms_id == "WorldCRS84Quad";
+            super::attach_geo_headers(&mut resp, tile_bounds, Some(tms.epsg), is_crs84);
+            Ok(resp)
+        }
         Err(e) => Ok(super::error_to_http_response(&e)),
     }
 }
@@ -1513,7 +1522,9 @@ async fn render_zarr_rect(
         fmt,
     )
     .await?;
-    Ok(binary_ok_with_etag(body, content_type, etag_key, if_none_match))
+    let mut resp = binary_ok_with_etag(body, content_type, etag_key, if_none_match);
+    super::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
+    Ok(resp)
 }
 
 fn f32_plane_to_le_bytes(plane: &[f32]) -> Vec<u8> {
@@ -1721,6 +1732,21 @@ async fn handle_preview(
     .await
 }
 
+fn reproject_bbox_between_crs(
+    bbox: [f64; 4],
+    src_crs: &CrsModel,
+    dst_crs: &CrsModel,
+) -> Result<[f64; 4], ZarrError> {
+    let wgs_bbox = super::geo::bbox_to_wgs84(bbox, Some(src_crs)).map_err(|e| {
+        ZarrError::InvalidSelection {
+            detail: e.to_string(),
+        }
+    })?;
+    super::geo::reproject_wgs84_bounds(wgs_bbox, dst_crs).map_err(|e| ZarrError::InvalidSelection {
+        detail: e.to_string(),
+    })
+}
+
 async fn handle_bbox(
     io: &Arc<cogzilla_io::CogStore>,
     q: &ZarrQuery,
@@ -1740,12 +1766,12 @@ async fn handle_bbox(
         });
     }
     let (mut minx, miny, mut maxx, maxy) = (parts[0], parts[1], parts[2], parts[3]);
-    let dst_epsg = q.coord_crs.unwrap_or(4326);
-    let dst_crs = CrsModel::from_epsg(dst_epsg).map_err(|e| ZarrError::UnsupportedCrs {
-        crs: format!("EPSG:{dst_epsg}"),
+    let coord_epsg = q.coord_crs.unwrap_or(4326);
+    let coord_crs = CrsModel::from_epsg(coord_epsg).map_err(|e| ZarrError::UnsupportedCrs {
+        crs: format!("EPSG:{coord_epsg}"),
         detail: e.to_string(),
     })?;
-    if dst_crs.is_geographic() && minx > maxx {
+    if coord_crs.is_geographic() && minx > maxx {
         maxx += 360.0;
     }
     if minx >= maxx || miny >= maxy {
@@ -1754,6 +1780,21 @@ async fn handle_bbox(
         });
     }
     let _ = &mut minx;
+
+    let dst_epsg = q.dst_crs.unwrap_or(coord_epsg);
+    let dst_crs = if dst_epsg == coord_epsg {
+        coord_crs.clone()
+    } else {
+        CrsModel::from_epsg(dst_epsg).map_err(|e| ZarrError::UnsupportedCrs {
+            crs: format!("EPSG:{dst_epsg}"),
+            detail: e.to_string(),
+        })?
+    };
+    let dst_bounds = if dst_epsg == coord_epsg {
+        [minx, miny, maxx, maxy]
+    } else {
+        reproject_bbox_between_crs([minx, miny, maxx, maxy], &coord_crs, &dst_crs)?
+    };
 
     let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
@@ -1770,7 +1811,7 @@ async fn handle_bbox(
         &geo,
         band_idx,
         &dst_crs,
-        [minx, miny, maxx, maxy],
+        dst_bounds,
         dst_epsg,
         out_w,
         out_h,
@@ -2020,5 +2061,47 @@ mod tests {
         assert!(cache.map.contains_key("store_a"), "recently touched entry must survive");
         assert!(cache.map.contains_key("store_c"));
         assert!(cache.map.contains_key("store_d"));
+    }
+
+    #[test]
+    fn zarr_query_parses_dst_crs_and_shape_mask() {
+        let parsed = super::super::query::parse_zarr_request(
+            "url=file:///tmp/x.zarr&coord_crs=EPSG:4326&dst_crs=EPSG:3857&shape_mask=false",
+        );
+        let super::super::query::FamilyParams::Zarr(zp) = parsed.family else {
+            unreachable!()
+        };
+        let q = ZarrQuery::from_parts(parsed.common, zp);
+        assert_eq!(q.coord_crs, Some(4326));
+        assert_eq!(q.dst_crs, Some(3857));
+        assert!(!q.shape_mask);
+
+        // Unsupported dst_crs preserves raw EPSG code so handlers return 400 instead of silently falling back.
+        let bad = super::super::query::parse_zarr_request("dst_crs=EPSG:9999");
+        let super::super::query::FamilyParams::Zarr(zp_bad) = bad.family else {
+            unreachable!()
+        };
+        let q_bad = ZarrQuery::from_parts(bad.common, zp_bad);
+        assert_eq!(q_bad.dst_crs, Some(9999));
+        assert!(q_bad.shape_mask, "shape_mask defaults to true");
+    }
+
+    #[test]
+    fn reproject_bbox_between_crs_handles_4326_to_3857_and_back() {
+        let wgs = [-122.5, 37.5, -122.0, 38.0];
+        let m = reproject_bbox_between_crs(wgs, &CrsModel::Geographic, &CrsModel::Epsg3857)
+            .expect("4326 -> 3857");
+        assert!(m[0] < m[2] && m[1] < m[3]);
+        assert!((m[0] - (-13636637.0)).abs() < 2000.0);
+        let back = reproject_bbox_between_crs(m, &CrsModel::Epsg3857, &CrsModel::Geographic)
+            .expect("3857 -> 4326");
+        for i in 0..4 {
+            assert!(
+                (back[i] - wgs[i]).abs() < 1e-4,
+                "roundtrip mismatch at {i}: {} vs {}",
+                back[i],
+                wgs[i]
+            );
+        }
     }
 }
