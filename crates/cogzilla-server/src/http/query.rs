@@ -38,6 +38,8 @@ pub(super) struct ZarrParams {
     pub(super) tilesize: Option<u32>,
     /// Raw EPSG code from `coord_crs` when supplied, so unsupported codes (e.g. EPSG:9999) trigger 400.
     pub(super) coord_crs_raw_epsg: Option<u16>,
+    /// Raw EPSG code from `dst_crs` when supplied, so unsupported codes (e.g. EPSG:9999) trigger 400.
+    pub(super) dst_crs_raw_epsg: Option<u16>,
 }
 
 impl Default for ZarrParams {
@@ -52,6 +54,7 @@ impl Default for ZarrParams {
             resample: ResampleMode::Nearest,
             tilesize: None,
             coord_crs_raw_epsg: None,
+            dst_crs_raw_epsg: None,
         }
     }
 }
@@ -171,6 +174,21 @@ pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
                         .unwrap_or(trimmed);
                     if let Ok(code) = digits.trim().parse::<u16>() {
                         zp.coord_crs_raw_epsg = Some(code);
+                    }
+                }
+            }
+            "dst_crs" => {
+                let dec = percent_decode(v);
+                if let Ok((_, epsg)) = parse_coord_crs_with_epsg(&dec) {
+                    zp.dst_crs_raw_epsg = Some(epsg);
+                } else {
+                    let trimmed = dec.trim();
+                    let digits = trimmed
+                        .strip_prefix("EPSG:")
+                        .or_else(|| trimmed.strip_prefix("epsg:"))
+                        .unwrap_or(trimmed);
+                    if let Ok(code) = digits.trim().parse::<u16>() {
+                        zp.dst_crs_raw_epsg = Some(code);
                     }
                 }
             }

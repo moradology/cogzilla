@@ -6012,6 +6012,15 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
         "W100 ZARR v3 POST /feature triangle .npy (polygon masked)",
         "W100 ZARR v3 tile algorithm=slope .png",
         "W100 ZARR v3 HEAD tile + ETag + If-None-Match 304",
+        "W101 ZARR v3 /bbox .tif dst_crs=EPSG:3857 (GeoTIFF + Content-Crs)",
+        "W101 ZARR v3 /bbox .tif dst_crs=EPSG:32610 (UTM 10N GeoTIFF)",
+        "W101 ZARR v3 /bbox coord_crs=EPSG:3857 dst_crs=EPSG:4326 .tif",
+        "W101 ZARR v3 /bbox dst_crs=EPSG:9999 -> 400",
+        "W101 ZARR v3 POST /feature shape_mask=false vs true .npy",
+        "W101 ZARR v3 POST /feature dst_crs=EPSG:3857 .tif (+ Content-Crs)",
+        "W101 ZARR v3 /tiles WebMercatorQuad Content-Crs & Content-Bbox",
+        "W101 ZARR v3 /tiles WorldCRS84Quad Content-Crs (CRS84) & Content-Bbox",
+        "W101 ZARR v3 GeoZarr multiscales pyramid auto-level selection (z10 vs z5)",
     ]
     if not any(wanted(lb) for lb in labels):
         return 0
@@ -6356,6 +6365,15 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
         "W100 ZARR v3 POST /feature triangle .npy (polygon masked)",
         "W100 ZARR v3 tile algorithm=slope .png",
         "W100 ZARR v3 HEAD tile + ETag + If-None-Match 304",
+        "W101 ZARR v3 /bbox .tif dst_crs=EPSG:3857 (GeoTIFF + Content-Crs)",
+        "W101 ZARR v3 /bbox .tif dst_crs=EPSG:32610 (UTM 10N GeoTIFF)",
+        "W101 ZARR v3 /bbox coord_crs=EPSG:3857 dst_crs=EPSG:4326 .tif",
+        "W101 ZARR v3 /bbox dst_crs=EPSG:9999 -> 400",
+        "W101 ZARR v3 POST /feature shape_mask=false vs true .npy",
+        "W101 ZARR v3 POST /feature dst_crs=EPSG:3857 .tif (+ Content-Crs)",
+        "W101 ZARR v3 /tiles WebMercatorQuad Content-Crs & Content-Bbox",
+        "W101 ZARR v3 /tiles WorldCRS84Quad Content-Crs (CRS84) & Content-Bbox",
+        "W101 ZARR v3 GeoZarr multiscales pyramid auto-level selection (z10 vs z5)",
     ]
     if any(wanted(l) for l in w44_labels):
         def _crc32c_w44(data: bytes) -> int:
@@ -7158,6 +7176,14 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
             "W100 ZARR v3 POST /feature triangle .npy (polygon masked)",
             "W100 ZARR v3 tile algorithm=slope .png",
             "W100 ZARR v3 HEAD tile + ETag + If-None-Match 304",
+            "W101 ZARR v3 /bbox .tif dst_crs=EPSG:3857 (GeoTIFF + Content-Crs)",
+            "W101 ZARR v3 /bbox .tif dst_crs=EPSG:32610 (UTM 10N GeoTIFF)",
+            "W101 ZARR v3 /bbox coord_crs=EPSG:3857 dst_crs=EPSG:4326 .tif",
+            "W101 ZARR v3 /bbox dst_crs=EPSG:9999 -> 400",
+            "W101 ZARR v3 POST /feature shape_mask=false vs true .npy",
+            "W101 ZARR v3 POST /feature dst_crs=EPSG:3857 .tif (+ Content-Crs)",
+            "W101 ZARR v3 /tiles WebMercatorQuad Content-Crs & Content-Bbox",
+            "W101 ZARR v3 /tiles WorldCRS84Quad Content-Crs (CRS84) & Content-Bbox",
         )
         if any(wanted(x) for x in w100_f16_labels):
             z_f16 = w30_dir / "w100_v3_f16.zarr"
@@ -7291,6 +7317,177 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                     and bool(etag) and etag == rh.headers.get("etag")
                 )
                 rec(lb, ok, f"head={rh.status_code} 304={r304.status_code} etag_eq={etag==rh.headers.get('etag')}", p)
+
+            # --- Wave 101: Zarr dst_crs (/bbox & /feature), shape_mask=false, Content-Crs/Content-Bbox ---
+            lb = "W101 ZARR v3 /bbox .tif dst_crs=EPSG:3857 (GeoTIFF + Content-Crs)"
+            if wanted(lb):
+                p = f"/zarr/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(z_f16)}&variable=temp&dst_crs=EPSG:3857"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    ccrs = r.headers.get("content-crs", "")
+                    cbbox = r.headers.get("content-bbox", "")
+                    with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
+                        a = ds.read()
+                        ok = (
+                            ds.crs is not None and ds.crs.to_epsg() == 3857
+                            and a.shape == (2, 64, 64) and int((a[1] > 0).sum()) > 3700
+                            and "EPSG/0/3857" in ccrs and len(cbbox.split(",")) == 4
+                        )
+                        rec(lb, ok, f"epsg={ds.crs.to_epsg() if ds.crs else None} valid={int((a[1]>0).sum())} crs={ccrs}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W101 ZARR v3 /bbox .tif dst_crs=EPSG:32610 (UTM 10N GeoTIFF)"
+            if wanted(lb):
+                p = f"/zarr/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(z_f16)}&variable=temp&dst_crs=EPSG:32610"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
+                        a = ds.read()
+                        ok = ds.crs is not None and ds.crs.to_epsg() == 32610 and a.shape == (2, 64, 64) and int((a[1] > 0).sum()) > 3600
+                        rec(lb, ok, f"epsg={ds.crs.to_epsg() if ds.crs else None} valid={int((a[1]>0).sum())}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W101 ZARR v3 /bbox coord_crs=EPSG:3857 dst_crs=EPSG:4326 .tif"
+            if wanted(lb):
+                p = f"/zarr/bbox/-13631071,4516025,-13586544,4572420/64x64.tif?url={q(z_f16)}&variable=temp&coord_crs=EPSG:3857&dst_crs=EPSG:4326"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
+                        a = ds.read()
+                        ok = ds.crs is not None and ds.crs.to_epsg() == 4326 and a.shape == (2, 64, 64) and int((a[1] > 0).sum()) > 3600
+                        rec(lb, ok, f"epsg={ds.crs.to_epsg() if ds.crs else None} valid={int((a[1]>0).sum())}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W101 ZARR v3 /bbox dst_crs=EPSG:9999 -> 400"
+            if wanted(lb):
+                p = f"/zarr/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={q(z_f16)}&variable=temp&dst_crs=EPSG:9999"
+                r = client.get(cw_base + p)
+                rec(lb, r.status_code == 400, f"status={r.status_code}", p)
+
+            lb = "W101 ZARR v3 POST /feature shape_mask=false vs true .npy"
+            if wanted(lb):
+                tri = {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.25, 37.95], [-122.45, 37.55]]]}}
+                p_t = f"/zarr/feature/64x64.npy?url={q(z_f16)}&variable=temp&shape_mask=true"
+                p_f = f"/zarr/feature/64x64.npy?url={q(z_f16)}&variable=temp&shape_mask=false"
+                rt = client.post(cw_base + p_t, json=tri)
+                rf = client.post(cw_base + p_f, json=tri)
+                if rt.status_code == 200 and rf.status_code == 200:
+                    at = np.load(io.BytesIO(rt.content))
+                    af = np.load(io.BytesIO(rf.content))
+                    low = np.finfo(at.dtype).min
+                    vt = int((at[1] > low).sum())
+                    vf = int((af[1] > low).sum())
+                    ok = 1800 < vt < 2300 and vf > 3800 and vf > vt + 1500
+                    rec(lb, ok, f"masked_valid={vt} unmasked_valid={vf}", p_f)
+                else:
+                    rec(lb, False, f"HTTP {rt.status_code}/{rf.status_code}", p_f)
+
+            lb = "W101 ZARR v3 POST /feature dst_crs=EPSG:3857 .tif (+ Content-Crs)"
+            if wanted(lb):
+                tri = {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.45, 37.55], [-122.05, 37.55], [-122.25, 37.95], [-122.45, 37.55]]]}}
+                p = f"/zarr/feature/64x64.tif?url={q(z_f16)}&variable=temp&dst_crs=EPSG:3857"
+                r = client.post(cw_base + p, json=tri)
+                if r.status_code == 200:
+                    ccrs = r.headers.get("content-crs", "")
+                    cbbox = r.headers.get("content-bbox", "")
+                    with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
+                        a = ds.read()
+                        vt = int((a[1] > 0).sum())
+                        ok = (
+                            ds.crs is not None and ds.crs.to_epsg() == 3857
+                            and a.shape == (2, 64, 64) and 1700 < vt < 2400
+                            and "EPSG/0/3857" in ccrs and len(cbbox.split(",")) == 4
+                        )
+                        rec(lb, ok, f"epsg={ds.crs.to_epsg() if ds.crs else None} valid={vt} crs={ccrs}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W101 ZARR v3 /tiles WebMercatorQuad Content-Crs & Content-Bbox"
+            if wanted(lb):
+                p = f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={q(z_f16)}&variable=temp&rescale=10,170&colormap_name=viridis"
+                r = client.get(cw_base + p)
+                ccrs = r.headers.get("content-crs", "")
+                cbbox = r.headers.get("content-bbox", "")
+                parts = [float(x) for x in cbbox.split(",")] if cbbox else []
+                ok = r.status_code == 200 and ccrs == "<http://www.opengis.net/def/crs/EPSG/0/3857>" and len(parts) == 4 and parts[0] < parts[2] and parts[1] < parts[3]
+                rec(lb, ok, f"crs={ccrs} bbox={cbbox}", p)
+
+            lb = "W101 ZARR v3 /tiles WorldCRS84Quad Content-Crs (CRS84) & Content-Bbox"
+            if wanted(lb):
+                p = f"/zarr/tiles/WorldCRS84Quad/8/82/74.png?url={q(z_f16)}&variable=temp&rescale=10,170&colormap_name=viridis"
+                r = client.get(cw_base + p)
+                ccrs = r.headers.get("content-crs", "")
+                cbbox = r.headers.get("content-bbox", "")
+                parts = [float(x) for x in cbbox.split(",")] if cbbox else []
+                ok = r.status_code == 200 and ccrs == "<http://www.opengis.net/def/crs/OGC/0/CRS84>" and len(parts) == 4 and parts[0] < parts[2] and parts[1] < parts[3]
+                rec(lb, ok, f"crs={ccrs} bbox={cbbox}", p)
+
+        lb = "W101 ZARR v3 GeoZarr multiscales pyramid auto-level selection (z10 vs z5)"
+        if wanted(lb):
+            z_ms = w30_dir / "w101_v3_multiscales.zarr"
+            z_ms.mkdir(parents=True, exist_ok=True)
+            (z_ms / "zarr.json").write_text(json.dumps({
+                "zarr_format": 3, "node_type": "group",
+                "attributes": {
+                    "multiscales": [{
+                        "name": "temp",
+                        "datasets": [{"path": "lvl0"}, {"path": "lvl1"}],
+                    }]
+                },
+            }))
+            for lvl_name, n, val in [("lvl0", 128, 100.0), ("lvl1", 32, 200.0)]:
+                lg = z_ms / lvl_name
+                lg.mkdir(parents=True, exist_ok=True)
+                (lg / "zarr.json").write_text(json.dumps({"zarr_format": 3, "node_type": "group", "attributes": {}}))
+                dx = 1.0 / n
+                lons = np.linspace(-123.0 + dx / 2, -122.0 - dx / 2, n, dtype=np.float64)
+                lats = np.linspace(38.0 - dx / 2, 37.0 + dx / 2, n, dtype=np.float64)
+                for cname, carr in [("lon", lons), ("lat", lats)]:
+                    cd = lg / cname
+                    cd.mkdir(parents=True, exist_ok=True)
+                    (cd / "zarr.json").write_text(json.dumps({
+                        "zarr_format": 3, "node_type": "array",
+                        "shape": [n], "data_type": "float64",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [n]}},
+                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                        "fill_value": "NaN",
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "dimension_names": [cname],
+                        "attributes": {"_ARRAY_DIMENSIONS": [cname]},
+                    }))
+                    (cd / "c").mkdir(parents=True, exist_ok=True)
+                    (cd / "c" / "0").write_bytes(carr.tobytes())
+                vd = lg / "temp"
+                vd.mkdir(parents=True, exist_ok=True)
+                (vd / "zarr.json").write_text(json.dumps({
+                    "zarr_format": 3, "node_type": "array",
+                    "shape": [n, n], "data_type": "float32",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [n, n]}},
+                    "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                    "fill_value": "NaN",
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "dimension_names": ["lat", "lon"],
+                    "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]},
+                }))
+                (vd / "c" / "0").mkdir(parents=True, exist_ok=True)
+                (vd / "c" / "0" / "0").write_bytes(np.full((n, n), val, dtype=np.float32).tobytes())
+            p_hi = f"/zarr/tiles/WebMercatorQuad/10/163/396.npy?url={q(z_ms)}&variable=temp"
+            p_lo = f"/zarr/tiles/WebMercatorQuad/5/5/12.npy?url={q(z_ms)}&variable=temp"
+            r_hi = client.get(cw_base + p_hi)
+            r_lo = client.get(cw_base + p_lo)
+            if r_hi.status_code == 200 and r_lo.status_code == 200:
+                a_hi = np.load(io.BytesIO(r_hi.content))
+                a_lo = np.load(io.BytesIO(r_lo.content))
+                low = np.finfo(a_hi.dtype).min
+                v_hi = a_hi[0][a_hi[1] > low]
+                v_lo = a_lo[0][a_lo[1] > low]
+                ok = len(v_hi) > 1000 and len(v_lo) > 10 and abs(float(np.median(v_hi)) - 100.0) < 1e-3 and abs(float(np.median(v_lo)) - 200.0) < 1e-3
+                rec(lb, ok, f"z10_med={float(np.median(v_hi)) if len(v_hi) else None} z5_med={float(np.median(v_lo)) if len(v_lo) else None}", p_hi)
+            else:
+                rec(lb, False, f"HTTP z10={r_hi.status_code} z5={r_lo.status_code}", p_hi)
 
         lb = "W100 ZARR v3 int64 >2^32 zstd /point exact"
         if wanted(lb):
