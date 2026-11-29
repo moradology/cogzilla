@@ -41,6 +41,8 @@ zstd-sys = "2"
 libwebp-sys = "0.11"
 mozjpeg = { version = "0.10", default-features = false, features = ["nasm_simd", "parallel"] }
 zune-jpeg = "0.4"
+pco = "1.1"
+half = "2"
 lerc-core = "=0.5.2"
 lerc-reader = { version = "=0.5.2", default-features = false }
 jxl-oxide = { version = "0.12.6", default-features = false }

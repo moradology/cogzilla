@@ -2048,5 +2048,43 @@ mod tests {
         .err()
         .expect("widening inner codec should exceed 100-byte ZarrCaps");
         assert!(matches!(err, ZarrError::CapExceeded { computed: 128, cap: 100, .. }), "{err}");
+
+        // Sharded V3 inner chunks combining numcodecs.delta(i64 <- i32) + numcodecs.pcodec + zstd
+        let delta_pco_json = br#"{
+            "shape":[4,4],
+            "data_type":"int64",
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4,4]}},
+            "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
+            "fill_value":0,
+            "codecs":[{
+                "name":"sharding_indexed",
+                "configuration":{
+                    "chunk_shape":[2,2],
+                    "codecs":[
+                        {"name":"numcodecs.delta","configuration":{"dtype":"int64","astype":"int32"}},
+                        {"name":"numcodecs.pcodec","configuration":{"level":4}},
+                        {"name":"zstd","configuration":{"level":0,"checksum":false}}
+                    ],
+                    "index_codecs":[{"name":"bytes","configuration":{"endian":"little"}},{"name":"crc32c"}],
+                    "index_location":"end"
+                }
+            }],
+            "zarr_format":3
+        }"#;
+        let dp_meta = ArrayMeta::from_v3(delta_pco_json).unwrap();
+        let dp_shard = base64::engine::general_purpose::STANDARD
+            .decode("KLUv/SAkIQEAcGNvIQMAAgEEAQMDAAAAMgAIILy+EABgNDwSAEBZcxcAIQAAKLUv/SAkIQEAcGNvIQMAAgEEAQMDAAAAMgAIILy+EABgNDwSAEA6aR0AIQAAKLUv/SAkIQEAcGNvIQMAAgEEAQMDAAAAMgAIILy+EABgNDwSAIDR8BgAIQAAKLUv/SAkIQEAcGNvIQMAAgEEAQMDAAAAMgAIILy+EABgNDwSAICy5h4AIQAAAAAAAAAAAAAtAAAAAAAAAFoAAAAAAAAALQAAAAAAAAAtAAAAAAAAAC0AAAAAAAAAhwAAAAAAAAAtAAAAAAAAANPKylQ=")
+            .unwrap();
+        let mut dp_store = MemoryStore::new();
+        dp_store.insert("dp/c/0/0", dp_shard);
+        let dp_wb = read_chunk_window(&dp_store, "dp", &dp_meta, 0, 0, 4, 4).await.unwrap();
+        let dp_refs = dp_wb.block_refs();
+        let dp_src = dp_wb.as_band_source(&dp_refs);
+        for y in 0..4i32 {
+            for x in 0..4i32 {
+                let expected = 1_000_000_000_i64 + ((y * 4 + x) as i64) * 100_000_000;
+                assert_eq!(dp_src.sample_f64_checked(x, y), expected as f64);
+            }
+        }
     }
 }

@@ -1,6 +1,9 @@
 //! Scientific Zarr filters and numerical codecs (`bitround`, `quantize`, `fixedscaleoffset`,
 //! `delta`, `astype`, and `pcodec`).
 
+use half::f16;
+use pco::data_types::{Number, NumberType};
+use pco::standalone::{DecompressorItem, FileDecompressor};
 use serde_json::Value;
 
 use crate::codecs::MAX_DECODED_CHUNK_BYTES;
@@ -667,4 +670,212 @@ pub(crate) fn decode_astype(
         write_scalar_ne(&mut out, out_dtype, v);
     }
     Ok(out)
+}
+
+/// Validate that `dtype` is supported by `pcodec` (`u16/u32/u64/i16/i32/i64/f16/f32/f64`).
+pub(crate) fn validate_pcodec_dtype(dtype: SampleType, chunk_key: &str) -> Result<(), ZarrError> {
+    if pco_number_type(dtype).is_none() {
+        return Err(codec_err(
+            "pcodec",
+            chunk_key,
+            format!("unsupported pcodec sample type {}", dtype.numpy_name()),
+        ));
+    }
+    Ok(())
+}
+
+fn pco_number_type(dtype: SampleType) -> Option<NumberType> {
+    match dtype {
+        SampleType::Uint16 => Some(NumberType::U16),
+        SampleType::Uint32 => Some(NumberType::U32),
+        SampleType::Uint64 => Some(NumberType::U64),
+        SampleType::Int16 => Some(NumberType::I16),
+        SampleType::Int32 => Some(NumberType::I32),
+        SampleType::Int64 => Some(NumberType::I64),
+        SampleType::Float16 => Some(NumberType::F16),
+        SampleType::Float32 => Some(NumberType::F32),
+        SampleType::Float64 => Some(NumberType::F64),
+        _ => None,
+    }
+}
+
+fn decode_pco_typed<T, F>(
+    src: &[u8],
+    expected_num_type: NumberType,
+    expected_elems: usize,
+    elem_bytes: usize,
+    chunk_key: &str,
+    write_ne: F,
+) -> Result<Vec<u8>, ZarrError>
+where
+    T: Number,
+    F: Fn(&mut Vec<u8>, T),
+{
+    let max_bytes = expected_elems
+        .checked_mul(elem_bytes)
+        .ok_or_else(|| ZarrError::ChunkTooLarge {
+            chunk_key: chunk_key.to_string(),
+            bytes: usize::MAX,
+            cap: MAX_DECODED_CHUNK_BYTES,
+        })?;
+    if max_bytes > MAX_DECODED_CHUNK_BYTES {
+        return Err(ZarrError::ChunkTooLarge {
+            chunk_key: chunk_key.to_string(),
+            bytes: max_bytes,
+            cap: MAX_DECODED_CHUNK_BYTES,
+        });
+    }
+
+    let (fd, mut cursor) =
+        FileDecompressor::new(src).map_err(|e| codec_err("pcodec", chunk_key, e.to_string()))?;
+    if let Some(uniform) = fd.uniform_type()
+        && uniform != expected_num_type
+    {
+        return Err(codec_err(
+            "pcodec",
+            chunk_key,
+            format!("pcodec uniform type {uniform:?} does not match expected {expected_num_type:?}"),
+        ));
+    }
+
+    let mut total_elems = 0usize;
+    let mut chunk_buf: Vec<T> = Vec::new();
+    let mut out_bytes: Vec<u8> = Vec::new();
+
+    loop {
+        match fd
+            .chunk_decompressor::<T, _>(cursor)
+            .map_err(|e| codec_err("pcodec", chunk_key, e.to_string()))?
+        {
+            DecompressorItem::EndOfData(_) => break,
+            DecompressorItem::Chunk(mut cd) => {
+                let n = cd.n();
+                let new_total = total_elems.checked_add(n).ok_or_else(|| {
+                    codec_err("pcodec", chunk_key, "pcodec element count overflow")
+                })?;
+                if new_total > expected_elems {
+                    return Err(codec_err(
+                        "pcodec",
+                        chunk_key,
+                        format!(
+                            "pcodec stream declares at least {new_total} elements, exceeding expected {expected_elems}"
+                        ),
+                    ));
+                }
+                let new_bytes = new_total.checked_mul(elem_bytes).ok_or_else(|| {
+                    ZarrError::ChunkTooLarge {
+                        chunk_key: chunk_key.to_string(),
+                        bytes: usize::MAX,
+                        cap: MAX_DECODED_CHUNK_BYTES,
+                    }
+                })?;
+                if new_bytes > MAX_DECODED_CHUNK_BYTES {
+                    return Err(ZarrError::ChunkTooLarge {
+                        chunk_key: chunk_key.to_string(),
+                        bytes: new_bytes,
+                        cap: MAX_DECODED_CHUNK_BYTES,
+                    });
+                }
+
+                chunk_buf.resize(n, T::default());
+                let progress = cd
+                    .read(&mut chunk_buf)
+                    .map_err(|e| codec_err("pcodec", chunk_key, e.to_string()))?;
+                if !progress.finished || progress.n_processed != n {
+                    return Err(codec_err(
+                        "pcodec",
+                        chunk_key,
+                        format!(
+                            "incomplete pcodec chunk decode: processed {} of {n}",
+                            progress.n_processed
+                        ),
+                    ));
+                }
+                if out_bytes.is_empty() && expected_elems > 0 {
+                    out_bytes.reserve_exact(max_bytes);
+                }
+                for &val in &chunk_buf {
+                    write_ne(&mut out_bytes, val);
+                }
+                total_elems = new_total;
+                cursor = cd.into_src();
+            }
+        }
+    }
+
+    if total_elems != expected_elems {
+        return Err(codec_err(
+            "pcodec",
+            chunk_key,
+            format!("pcodec decoded {total_elems} elements, expected {expected_elems}"),
+        ));
+    }
+    Ok(out_bytes)
+}
+
+/// Decode a standalone `pcodec` (`pco`) payload into native-endian sample bytes, verifying chunk
+/// element counts against `expected_elems` and `MAX_DECODED_CHUNK_BYTES` before allocating.
+pub(crate) fn decode_pcodec(
+    src: &[u8],
+    dtype: SampleType,
+    expected_elems: usize,
+    chunk_key: &str,
+) -> Result<Vec<u8>, ZarrError> {
+    let num_type = pco_number_type(dtype).ok_or_else(|| {
+        codec_err(
+            "pcodec",
+            chunk_key,
+            format!("unsupported pcodec sample type {}", dtype.numpy_name()),
+        )
+    })?;
+    let elem_bytes = dtype.bytes_per_sample();
+
+    match dtype {
+        SampleType::Uint16 => {
+            decode_pco_typed::<u16, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+                o.extend_from_slice(&v.to_ne_bytes());
+            })
+        }
+        SampleType::Uint32 => {
+            decode_pco_typed::<u32, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+                o.extend_from_slice(&v.to_ne_bytes());
+            })
+        }
+        SampleType::Uint64 => {
+            decode_pco_typed::<u64, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+                o.extend_from_slice(&v.to_ne_bytes());
+            })
+        }
+        SampleType::Int16 => {
+            decode_pco_typed::<i16, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+                o.extend_from_slice(&v.to_ne_bytes());
+            })
+        }
+        SampleType::Int32 => {
+            decode_pco_typed::<i32, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+                o.extend_from_slice(&v.to_ne_bytes());
+            })
+        }
+        SampleType::Int64 => {
+            decode_pco_typed::<i64, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+                o.extend_from_slice(&v.to_ne_bytes());
+            })
+        }
+        SampleType::Float16 => {
+            decode_pco_typed::<f16, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+                o.extend_from_slice(&v.to_bits().to_ne_bytes());
+            })
+        }
+        SampleType::Float32 => {
+            decode_pco_typed::<f32, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+                o.extend_from_slice(&v.to_ne_bytes());
+            })
+        }
+        SampleType::Float64 => {
+            decode_pco_typed::<f64, _>(src, num_type, expected_elems, elem_bytes, chunk_key, |o, v| {
+                o.extend_from_slice(&v.to_ne_bytes());
+            })
+        }
+        _ => unreachable!(),
+    }
 }
