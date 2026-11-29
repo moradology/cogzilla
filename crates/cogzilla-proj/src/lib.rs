@@ -16,7 +16,7 @@ pub use geodesic::{
 pub use plan::{CoordPlan, GRID_DIM};
 pub use epsg::{EpsgDef, lookup as lookup_epsg};
 pub use ellipsoid::{
-    AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular,
+    AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular, GeoMetricRow,
     HelmertTransform, LambertAzimuthalEqualArea, LambertConformalConic, Mercator,
     ObliqueStereographic, PolarStereographic, Sinusoidal, SwissObliqueMercator, TransverseMercator,
 };

@@ -258,6 +258,43 @@ impl Affine2D {
     pub fn is_axis_aligned(&self) -> bool {
         self.b == 0.0 && self.d == 0.0
     }
+
+    /// Orthonormal 2x2 rotation mapping pixel-grid vector components `(u_px, v_px)`
+    /// (where `+u_px` is along `+col` and `+v_px` is grid-up, i.e., `-row` for top-down
+    /// rasters and `+row` for bottom-up rasters) into source CRS `(X, Y)` coordinates:
+    /// `u_crs = m[0][0] * u_px + m[0][1] * v_px`, `v_crs = m[1][0] * u_px + m[1][1] * v_px`.
+    /// Returns identity `[[1, 0], [0, 1]]` whenever `b == 0 && d == 0`.
+    #[inline]
+    pub fn pixel_axes_rotation(&self) -> [[f64; 2]; 2] {
+        if self.is_axis_aligned() {
+            return [[1.0, 0.0], [0.0, 1.0]];
+        }
+        let det = self.a * self.e - self.b * self.d;
+        let ex_len = self.a.hypot(self.d);
+        if !det.is_finite() || !ex_len.is_finite() || ex_len < 1e-18 {
+            return [[1.0, 0.0], [0.0, 1.0]];
+        }
+        let (nx_raw, ny_raw) = if det < 0.0 {
+            (-self.b, -self.e)
+        } else {
+            (self.b, self.e)
+        };
+        let n_len = nx_raw.hypot(ny_raw);
+        if !n_len.is_finite() || n_len < 1e-18 {
+            return [[1.0, 0.0], [0.0, 1.0]];
+        }
+        let alpha_e = self.d.atan2(self.a);
+        let alpha_n = ny_raw.atan2(nx_raw) - std::f64::consts::FRAC_PI_2;
+        let cx = alpha_e.cos() + alpha_n.cos();
+        let cy = alpha_e.sin() + alpha_n.sin();
+        let angle = if cx.hypot(cy) > 1e-9 {
+            cy.atan2(cx)
+        } else {
+            alpha_e
+        };
+        let (s, c) = angle.sin_cos();
+        [[c, -s], [s, c]]
+    }
 }
 
 /// Complete TiTiler-compatible band statistics computed on the GPU.
@@ -601,5 +638,17 @@ mod tests {
         for (i, sel) in GpuPixelSelection::ALL.into_iter().enumerate() {
             assert_eq!(sel.as_u32(), i as u32);
         }
+    }
+
+    #[test]
+    fn affine_pixel_axes_rotation_handles_axis_aligned_and_rotated_rasters() {
+        let std_aff = Affine2D { a: 10.0, b: 0.0, c: 0.0, d: 0.0, e: -10.0, f: 100.0 };
+        assert_eq!(std_aff.pixel_axes_rotation(), [[1.0, 0.0], [0.0, 1.0]]);
+        // Rotated 90 deg CCW: +col points North (0, +10), -row points West (-10, 0) => b = +10, e = 0
+        let rot90 = Affine2D { a: 0.0, b: 10.0, c: 0.0, d: 10.0, e: 0.0, f: 0.0 };
+        let r = rot90.pixel_axes_rotation();
+        // (u_px=1, v_px=0) -> (u_crs=0, v_crs=1); (u_px=0, v_px=1) -> (u_crs=-1, v_crs=0)
+        assert!(r[0][0].abs() < 1e-12 && (r[0][1] + 1.0).abs() < 1e-12);
+        assert!((r[1][0] - 1.0).abs() < 1e-12 && r[1][1].abs() < 1e-12);
     }
 }

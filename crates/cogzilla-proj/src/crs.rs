@@ -862,6 +862,173 @@ impl CrsModel {
         (norm_lon, lat)
     }
 
+    /// Meridian convergence angle `gamma` (radians) at source CRS coordinate `(sx, sy)` such
+    /// that local True East in CRS is `(cos(gamma), sin(gamma))` and True North is
+    /// `(-sin(gamma), cos(gamma))`.
+    ///
+    /// Uses closed-form expressions for cylindrical/geographic CRSes (`0.0`),
+    /// [`LambertConformalConic`], and [`PolarStereographic`], and a central-difference
+    /// `(lon, lat)` Jacobian fallback for all remaining projections.
+    pub fn meridian_convergence_rad(&self, sx: f64, sy: f64) -> Option<f64> {
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        match self {
+            Self::Epsg3857
+            | Self::WorldMercator
+            | Self::Geographic
+            | Self::Equirectangular(_)
+            | Self::Mercator(_)
+            | Self::CylindricalEqualArea(_) => Some(0.0),
+            Self::LambertConformalConic(lcc) => {
+                let (lon_deg, lat_deg) = self.to_lonlat_deg(sx, sy);
+                if !lon_deg.is_finite() || !lat_deg.is_finite() {
+                    return None;
+                }
+                let mut dlon = lon_deg.to_radians() - lcc.lon0;
+                while dlon > std::f64::consts::PI {
+                    dlon -= std::f64::consts::TAU;
+                }
+                while dlon < -std::f64::consts::PI {
+                    dlon += std::f64::consts::TAU;
+                }
+                Some(lcc.n * dlon)
+            }
+            Self::PolarStereographic(ps) => {
+                let (lon_deg, lat_deg) = self.to_lonlat_deg(sx, sy);
+                if !lon_deg.is_finite() || !lat_deg.is_finite() {
+                    return None;
+                }
+                let mut dlon = lon_deg.to_radians() - ps.lon0;
+                while dlon > std::f64::consts::PI {
+                    dlon -= std::f64::consts::TAU;
+                }
+                while dlon < -std::f64::consts::PI {
+                    dlon += std::f64::consts::TAU;
+                }
+                Some(if ps.south { -dlon } else { dlon })
+            }
+            Self::DatumShifted { inner, .. }
+                if matches!(
+                    inner.unshifted(),
+                    Self::Epsg3857
+                        | Self::WorldMercator
+                        | Self::Geographic
+                        | Self::Equirectangular(_)
+                        | Self::Mercator(_)
+                        | Self::CylindricalEqualArea(_)
+                        | Self::LambertConformalConic(_)
+                        | Self::PolarStereographic(_)
+                ) =>
+            {
+                inner.meridian_convergence_rad(sx, sy)
+            }
+            _ => {
+                let (lon, lat) = self.to_lonlat_deg(sx, sy);
+                if !lon.is_finite() || !lat.is_finite() {
+                    return None;
+                }
+                let lat_c = lat.clamp(-89.99, 89.99);
+                let cos_lat = lat_c.to_radians().cos().abs().max(0.01);
+                let dlon = (1e-4 / cos_lat).min(0.05);
+                let dlat = 1e-4;
+                let (xe1, ye1) = self.from_lonlat_deg(lon + dlon, lat_c);
+                let (xe0, ye0) = self.from_lonlat_deg(lon - dlon, lat_c);
+                let (xn1, yn1) = self.from_lonlat_deg(lon, (lat_c + dlat).min(89.999));
+                let (xn0, yn0) = self.from_lonlat_deg(lon, (lat_c - dlat).max(-89.999));
+                let ex = xe1 - xe0;
+                let ey = ye1 - ye0;
+                let nx = xn1 - xn0;
+                let ny = yn1 - yn0;
+                if !ex.is_finite()
+                    || !ey.is_finite()
+                    || !nx.is_finite()
+                    || !ny.is_finite()
+                    || ex.hypot(ey) <= 1e-12
+                    || nx.hypot(ny) <= 1e-12
+                {
+                    return None;
+                }
+                let alpha_e = ey.atan2(ex);
+                let alpha_n = ny.atan2(nx) - std::f64::consts::FRAC_PI_2;
+                let cx = alpha_e.cos() + alpha_n.cos();
+                let cy = alpha_e.sin() + alpha_n.sin();
+                if cx.hypot(cy) > 1e-9 {
+                    Some(cy.atan2(cx))
+                } else {
+                    Some(alpha_e)
+                }
+            }
+        }
+    }
+
+    /// Orthonormal 2x2 rotation matrix mapping source CRS vector `(u_crs, v_crs)` into
+    /// Earth `(u_east, v_north)` at `(sx, sy)`:
+    /// `u_east = m[0][0] * u_crs + m[0][1] * v_crs`
+    /// `v_north = m[1][0] * u_crs + m[1][1] * v_crs`
+    #[inline]
+    pub fn local_east_north_frame(&self, sx: f64, sy: f64) -> Option<[[f64; 2]; 2]> {
+        let gamma = self.meridian_convergence_rad(sx, sy)?;
+        let (s, c) = gamma.sin_cos();
+        Some([[c, s], [-s, c]])
+    }
+
+    /// Per-row physical ground-meter metric rows `(inv_dx_m, inv_dy_m, tan_lat_over_r)` across
+    /// a `width x height` destination grid covering `bounds = [min_x, min_y, max_x, max_y]` in
+    /// this CRS (north-up row order `row = 0` at `max_y`).
+    pub fn geo_metric_rows(
+        &self,
+        bounds: [f64; 4],
+        width: usize,
+        height: usize,
+    ) -> Vec<crate::ellipsoid::GeoMetricRow> {
+        let w = width.max(1) as f64;
+        let h = height.max(1) as f64;
+        let dx = ((bounds[2] - bounds[0]) / w).abs().max(1e-12);
+        let dy = ((bounds[3] - bounds[1]) / h).abs().max(1e-12);
+        if self.is_geographic() {
+            let max_y = bounds[3];
+            return (0..height)
+                .map(|py| {
+                    let lat = max_y - (py as f64 + 0.5) * dy;
+                    crate::ellipsoid::GeoMetricRow::geographic(Ellipsoid::WGS84, lat, dx, dy)
+                })
+                .collect();
+        }
+        if self.is_web_mercator() {
+            let max_y = bounds[3];
+            return (0..height)
+                .map(|py| {
+                    let my = max_y - (py as f64 + 0.5) * dy;
+                    crate::ellipsoid::GeoMetricRow::web_mercator(Ellipsoid::WGS84, my, dx, dy)
+                })
+                .collect();
+        }
+        let unit = self.linear_unit_metres();
+        let row = crate::ellipsoid::GeoMetricRow::projected(dx * unit, dy * unit);
+        vec![row; height]
+    }
+
+    /// Midpoint physical ground-meter pixel spacing `(dx_m, dy_m)` for scalar operators (e.g.
+    /// surface curvature) over `bounds = [min_x, min_y, max_x, max_y]`.
+    pub fn geo_metric_midpoint_dxy(&self, bounds: [f64; 4], width: usize, height: usize) -> (f64, f64) {
+        let w = width.max(1) as f64;
+        let h = height.max(1) as f64;
+        let dx = ((bounds[2] - bounds[0]) / w).abs().max(1e-12);
+        let dy = ((bounds[3] - bounds[1]) / h).abs().max(1e-12);
+        if self.is_geographic() {
+            let row = crate::ellipsoid::GeoMetricRow::geographic(
+                Ellipsoid::WGS84,
+                0.5 * (bounds[1] + bounds[3]),
+                dx,
+                dy,
+            );
+            return (1.0 / row.inv_dx_m, 1.0 / row.inv_dy_m);
+        }
+        let unit = self.linear_unit_metres();
+        (dx * unit, dy * unit)
+    }
+
     /// Returns `Some(min_lon)` when this is a Geographic CRS whose raster extent uses `0..360`
     /// longitudes (including pixel-centered NOAA GFS / ECMWF ERA5 grids with `-dx/2` western
     /// overhang), so longitudes `< min_lon` should be wrapped by `+360.0` while longitudes in

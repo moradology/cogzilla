@@ -45,6 +45,7 @@ fn push_sel_spec(out: &mut Vec<String>, spec: &str) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ZarrParams {
     pub(super) variable: Option<String>,
+    pub(super) variables: Vec<String>,
     pub(super) group: Option<String>,
     pub(super) sel: Vec<String>,
     pub(super) snapshot: Option<String>,
@@ -72,6 +73,7 @@ impl Default for ZarrParams {
     fn default() -> Self {
         Self {
             variable: None,
+            variables: Vec::new(),
             group: None,
             sel: Vec::new(),
             snapshot: None,
@@ -209,6 +211,14 @@ pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
         let key = query_key(k);
         match key.as_ref() {
             "variable" => zp.variable = Some(percent_decode(v)),
+            "variables" => {
+                for part in percent_decode(v).split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        zp.variables.push(trimmed.to_string());
+                    }
+                }
+            }
             "group" => zp.group = Some(percent_decode(v)),
             "sel" => zp.sel.push(percent_decode(v)),
             "snapshot" => zp.snapshot = Some(percent_decode(v)),

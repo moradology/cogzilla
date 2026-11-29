@@ -23,7 +23,7 @@ use cogzilla_zarr::{
     normalize_temporal_slices, parse_sel_params, read_chunk_window_with_slices_and_caps,
     read_coord_1d, read_coord_1d_values, read_temporal_window_with_caps, resolve_geo,
     resolve_sel_indices, resolve_sel_indices_values, resolve_sel_range_indices, resolve_trend_unit,
-    select_variable,
+    select_variable, select_variables,
 };
 use dashmap::DashMap;
 use http_body_util::Full;
@@ -1191,6 +1191,7 @@ impl ZarrStore for ServerZarrStore {
 struct ZarrQuery {
     url: Option<String>,
     variable: Option<String>,
+    variables: Vec<String>,
     group: Option<String>,
     sel: Vec<String>,
     snapshot: Option<String>,
@@ -1261,9 +1262,17 @@ impl ZarrQuery {
         let has_key = |names: &[&str]| common.keys.iter().any(|k| names.contains(&k.as_str()));
         let stats_opts = super::build_stats_options(&common, false).map_err(|e| e.to_string());
         let area_weighted = common.area_weighted;
+        let variable = zp.variable.or_else(|| {
+            if zp.variables.len() == 1 {
+                Some(zp.variables[0].clone())
+            } else {
+                None
+            }
+        });
         Self {
             url: common.urls.last().cloned(),
-            variable: zp.variable,
+            variable,
+            variables: zp.variables,
             group: zp.group,
             sel: zp.sel,
             snapshot: zp.snapshot,
@@ -1375,6 +1384,11 @@ impl ZarrRenderSpec {
         if !q.buffer.is_finite() || q.buffer < 0.0 || q.buffer > 256.0 {
             return Err(ZarrError::InvalidSelection {
                 detail: format!("buffer {} out of range [0, 256]", q.buffer),
+            });
+        }
+        if q.variables.len() > 1 && q.algorithm.is_none() {
+            return Err(ZarrError::InvalidSelection {
+                detail: "multiple ?variables= require a multi-variable algorithm (e.g. divergence, vorticity, shear_strain, wind_png, wind_barbs, quiver)".into(),
             });
         }
         if let Some(ref bad) = q.algorithm_params_unread {
@@ -1629,7 +1643,13 @@ fn binary_ok_from_cached_tile(
     let etag_hdr = tile
         .etag
         .unwrap_or_else(|| crate::tile_cache::compute_tile_etag(None, &tile.bytes));
-    binary_ok_with_etag_hdr(tile.bytes, tile.content_type, etag_hdr, if_none_match)
+    let mut resp = binary_ok_with_etag_hdr(tile.bytes, tile.content_type, etag_hdr, if_none_match);
+    if let Some(headers) = tile.extra_headers {
+        for (name, value) in headers {
+            resp.headers_mut().insert(name, value);
+        }
+    }
+    resp
 }
 
 pub(super) fn zarr_err_to_engine_err(err: ZarrError) -> crate::engine::EngineError {
@@ -2298,6 +2318,76 @@ impl ZarrBandSelection {
             Self::Temporal(_) => None,
         }
     }
+}
+
+/// Select two matching spatial `(U, V)` variables from `?variables=u&variables=v`
+/// (or `?variables=u,v`), verifying identical spatial dimensions, CRS, and affine geotransform.
+#[cfg_attr(not(test), allow(dead_code))]
+async fn select_zarr_variable_pair<'a>(
+    store: &ServerZarrStore,
+    hierarchy: &'a ZarrHierarchy,
+    group_path: Option<&str>,
+    q: &ZarrQuery,
+) -> Result<
+    (
+        cogzilla_zarr::SelectedVariable<'a>,
+        cogzilla_zarr::SelectedVariable<'a>,
+        ZarrGeo,
+        ZarrBandSelection,
+        ZarrBandSelection,
+    ),
+    ZarrError,
+> {
+    if q.variables.len() != 2 {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "vector field algorithms require 2 variables (?variables=u&variables=v), got {}",
+                q.variables.len()
+            ),
+        });
+    }
+    let vars = select_variables(hierarchy, group_path, &q.variables)?;
+    let mut it = vars.into_iter();
+    let u_var = it.next().unwrap();
+    let v_var = it.next().unwrap();
+    let u_w = u_var.meta.shape[u_var.dims.x_axis];
+    let u_h = u_var.meta.shape[u_var.dims.y_axis];
+    let v_w = v_var.meta.shape[v_var.dims.x_axis];
+    let v_h = v_var.meta.shape[v_var.dims.y_axis];
+    if u_w != v_w || u_h != v_h {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "variables '{}' ({u_w}x{u_h}) and '{}' ({v_w}x{v_h}) have mismatched spatial shapes",
+                u_var.name, v_var.name
+            ),
+        });
+    }
+    let group = hierarchy.group(group_path)?;
+    let u_geo = resolve_geo(store, &group, u_var.meta).await?;
+    let v_geo = resolve_geo(store, &group, v_var.meta).await?;
+    let eps_affine = |a: &cogzilla_raster::Affine2D, b: &cogzilla_raster::Affine2D| {
+        let scale = a.a.abs().max(a.e.abs()).max(1.0);
+        (a.a - b.a).abs() <= 1e-6 * scale
+            && (a.b - b.b).abs() <= 1e-6 * scale
+            && (a.c - b.c).abs() <= 1e-6 * a.c.abs().max(1.0)
+            && (a.d - b.d).abs() <= 1e-6 * scale
+            && (a.e - b.e).abs() <= 1e-6 * scale
+            && (a.f - b.f).abs() <= 1e-6 * a.f.abs().max(1.0)
+    };
+    if u_geo.crs.epsg != v_geo.crs.epsg
+        || (u_geo.crs.epsg.is_none() && u_geo.crs.description != v_geo.crs.description)
+        || !eps_affine(&u_geo.affine, &v_geo.affine)
+    {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "variables '{}' and '{}' have mismatched CRS or geotransform",
+                u_var.name, v_var.name
+            ),
+        });
+    }
+    let u_sel = resolve_zarr_selection(store, hierarchy, &group, &u_var, q).await?;
+    let v_sel = resolve_zarr_selection(store, hierarchy, &group, &v_var, q).await?;
+    Ok((u_var, v_var, u_geo, u_sel, v_sel))
 }
 
 async fn coord_range_hint(
@@ -6552,5 +6642,97 @@ mod tests {
         }
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn select_zarr_variable_pair_accepts_matching_and_rejects_mismatched_grids() {
+        let dir = std::env::temp_dir().join("cogzilla_zarr_var_pair_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("u10")).unwrap();
+        std::fs::create_dir_all(dir.join("v10")).unwrap();
+        std::fs::create_dir_all(dir.join("bad_v")).unwrap();
+        std::fs::create_dir_all(dir.join("lat")).unwrap();
+        std::fs::create_dir_all(dir.join("lon")).unwrap();
+        std::fs::create_dir_all(dir.join("lat_bad")).unwrap();
+        std::fs::create_dir_all(dir.join("lon_bad")).unwrap();
+
+        std::fs::write(dir.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        std::fs::write(dir.join(".zattrs"), "{}").unwrap();
+
+        let write_1d = |name: &str, vals: &[f64], axis: &str| {
+            let mut bytes = Vec::with_capacity(vals.len() * 8);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(
+                dir.join(name).join(".zarray"),
+                format!(
+                    r#"{{"chunks":[{}],"compressor":null,"dtype":"<f8","fill_value":null,"filters":null,"order":"C","shape":[{}],"zarr_format":2}}"#,
+                    vals.len(),
+                    vals.len()
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(name).join(".zattrs"),
+                format!(r#"{{"_ARRAY_DIMENSIONS":["{axis}"]}}"#),
+            )
+            .unwrap();
+            std::fs::write(dir.join(name).join("0"), bytes).unwrap();
+        };
+        write_1d("lon", &[-10.0, 0.0, 10.0, 20.0], "lon");
+        write_1d("lat", &[50.0, 40.0, 30.0], "lat");
+        write_1d("lon_bad", &[-10.0, 0.0, 10.0], "lon_bad");
+        write_1d("lat_bad", &[50.0, 40.0], "lat_bad");
+
+        let write_2d = |name: &str, h: usize, w: usize, dims: [&str; 2]| {
+            std::fs::write(
+                dir.join(name).join(".zarray"),
+                format!(
+                    r#"{{"chunks":[{h},{w}],"compressor":null,"dtype":"<f4","fill_value":null,"filters":null,"order":"C","shape":[{h},{w}],"zarr_format":2}}"#
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(name).join(".zattrs"),
+                format!(r#"{{"_ARRAY_DIMENSIONS":["{}","{}"]}}"#, dims[0], dims[1]),
+            )
+            .unwrap();
+            std::fs::write(dir.join(name).join("0.0"), vec![0u8; h * w * 4]).unwrap();
+        };
+        write_2d("u10", 3, 4, ["lat", "lon"]);
+        write_2d("v10", 3, 4, ["lat", "lon"]);
+        write_2d("bad_v", 2, 3, ["lat_bad", "lon_bad"]);
+
+        let io = Arc::new(cogzilla_io::CogStore::new(0));
+        let url_str = dir.to_string_lossy().to_string();
+        let fp = super::super::query::parse_zarr_request(&format!(
+            "url={url_str}&variables=u10&variables=v10"
+        ));
+        let super::super::query::FamilyParams::Zarr(zp) = fp.family else {
+            unreachable!()
+        };
+        let q = ZarrQuery::from_parts(fp.common, *zp);
+        let (store, hierarchy, _) = open_store_and_hierarchy(&io, &q).await.unwrap();
+        let (u, v, _, _, _) = select_zarr_variable_pair(&store, &hierarchy, None, &q)
+            .await
+            .unwrap();
+        assert_eq!(u.name, "u10");
+        assert_eq!(v.name, "v10");
+
+        let fp_bad = super::super::query::parse_zarr_request(&format!(
+            "url={url_str}&variables=u10,bad_v"
+        ));
+        let super::super::query::FamilyParams::Zarr(zp_bad) = fp_bad.family else {
+            unreachable!()
+        };
+        let q_bad = ZarrQuery::from_parts(fp_bad.common, *zp_bad);
+        let err = select_zarr_variable_pair(&store, &hierarchy, None, &q_bad)
+            .await
+            .err()
+            .expect("mismatched grids must fail");
+        assert!(matches!(err, ZarrError::InvalidSelection { .. }), "got {err:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

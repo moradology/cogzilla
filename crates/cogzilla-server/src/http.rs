@@ -6996,7 +6996,19 @@ fn to_http_response_cached(
 ) -> Resp {
     match res {
         Ok(tile) => {
-            binary_or_plain_response(engine, tile.bytes, tile.content_type, tile.etag, if_none_match)
+            let mut resp = binary_or_plain_response(
+                engine,
+                tile.bytes,
+                tile.content_type,
+                tile.etag,
+                if_none_match,
+            );
+            if let Some(headers) = tile.extra_headers {
+                for (name, value) in headers {
+                    resp.headers_mut().insert(name, value);
+                }
+            }
+            resp
         }
         Err(EngineError::Shared(inner)) => error_to_http_response(&inner),
         Err(e) => error_to_http_response(&e),

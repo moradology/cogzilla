@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use cogzilla_io::{ByteBudget, EvictTarget};
 use dashmap::DashMap;
-use hyper::header::HeaderValue;
+use hyper::header::{HeaderName, HeaderValue};
 use tokio::sync::Notify;
 
 use crate::engine::EngineError;
@@ -35,6 +35,7 @@ pub struct CachedTile {
     pub bytes: Bytes,
     pub content_type: &'static str,
     pub etag: Option<HeaderValue>,
+    pub extra_headers: Option<Box<[(HeaderName, HeaderValue)]>>,
 }
 
 struct ReadyEntry {
@@ -189,6 +190,7 @@ impl TileCache {
             bytes,
             content_type,
             etag: None,
+            extra_headers: None,
         };
         self.insert_ready(Arc::from(key), tile);
     }
@@ -203,9 +205,9 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
     {
-        self.get_or_render_with_etag(key, || async move {
+        self.get_or_render_with_etag_and_headers(key, || async move {
             let (bytes, ct) = render_fn().await?;
-            Ok((bytes, ct, None))
+            Ok((bytes, ct, None, None))
         })
         .await
     }
@@ -221,6 +223,35 @@ impl TileCache {
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
+    {
+        self.get_or_render_with_etag_and_headers(key, || async move {
+            let (bytes, ct, etag_extra) = render_fn().await?;
+            Ok((bytes, ct, etag_extra, None))
+        })
+        .await
+    }
+
+    /// Like [`Self::get_or_render_with_etag`], plus optional extra HTTP response headers
+    /// (such as `X-Vector-Range` for `wind_png`) stored on [`CachedTile`] so warm cache hits
+    /// preserve them without re-rendering.
+    pub async fn get_or_render_with_etag_and_headers<F, Fut>(
+        &self,
+        key: String,
+        render_fn: F,
+    ) -> Result<CachedTile, EngineError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<
+            Output = Result<
+                (
+                    Bytes,
+                    &'static str,
+                    Option<String>,
+                    Option<Box<[(HeaderName, HeaderValue)]>>,
+                ),
+                EngineError,
+            >,
+        >,
     {
         // 1. Fast path: encoded tile micro-cache hit (zero Arc allocation on hit!)
         if self.max_bytes() > 0
@@ -265,7 +296,7 @@ impl TileCache {
                         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
                         let f = render_opt.take().expect("render_fn called once");
                         return match f().await {
-                            Ok((bytes, content_type, etag_extra)) => {
+                            Ok((bytes, content_type, etag_extra, extra_headers)) => {
                                 let is_binary = content_type.starts_with("image/")
                                     || content_type == "application/octet-stream"
                                     || content_type == "application/x-binary"
@@ -278,6 +309,7 @@ impl TileCache {
                                     bytes,
                                     content_type,
                                     etag,
+                                    extra_headers,
                                 };
                                 // Wake all singleflight waiters immediately BEFORE any LRU eviction scan.
                                 guard.complete(Ok(tile.clone()));
@@ -518,6 +550,39 @@ mod tests {
             "current_bytes {} exceeded cap {}",
             herd.current_bytes(),
             herd_cap
+        );
+    }
+
+    #[tokio::test]
+    async fn extra_headers_survive_warm_tile_cache_hits() {
+        let cache = TileCache::new(64 * 1024);
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_c = calls.clone();
+        let hdr_name = HeaderName::from_static("x-vector-range");
+        let hdr_val = HeaderValue::from_static("-25.0,25.0,-25.0,25.0");
+        let t1 = cache
+            .get_or_render_with_etag_and_headers("wind_k".into(), || async move {
+                calls_c.fetch_add(1, Ordering::Relaxed);
+                Ok((
+                    Bytes::from_static(b"PNG"),
+                    "image/png",
+                    Some("-25,25".into()),
+                    Some(vec![(hdr_name.clone(), hdr_val.clone())].into_boxed_slice()),
+                ))
+            })
+            .await
+            .unwrap();
+        let t2 = cache
+            .get_or_render_with_etag_and_headers("wind_k".into(), || async move {
+                panic!("warm cache hit must not re-render");
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(t1.etag, t2.etag);
+        assert_eq!(
+            t2.extra_headers.as_deref(),
+            Some(&[(HeaderName::from_static("x-vector-range"), HeaderValue::from_static("-25.0,25.0,-25.0,25.0"))][..])
         );
     }
 }

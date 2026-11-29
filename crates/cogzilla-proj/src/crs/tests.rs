@@ -678,3 +678,59 @@ fn west_antimeridian_neg190_geographic_raster_wraps_eastern_hemisphere_tiles() {
     .expect("z=4/15/8 (+157.5..+180) must intersect [-190, -170] geographic COG");
     assert!(matches!(plan, CoordPlan::Separable1D { .. }));
 }
+
+#[test]
+fn local_east_north_frame_rotates_polar_stereographic_lcc_and_utm_accurately() {
+    // 1. North Polar Stereographic EPSG:3413 (lon0 = -45°)
+    let ps_north = CrsModel::from_epsg(3413).unwrap();
+    for lon in [-135.0_f64, -45.0, 45.0, 135.0] {
+        let (sx, sy) = ps_north.from_lonlat_deg(lon, 75.0);
+        let m = ps_north.local_east_north_frame(sx, sy).unwrap();
+        // Verify orthonormal det=+1 and matches finite-difference eastward vector in CRS
+        let (xe1, ye1) = ps_north.from_lonlat_deg(lon + 0.001, 75.0);
+        let (xe0, ye0) = ps_north.from_lonlat_deg(lon - 0.001, 75.0);
+        let len = (xe1 - xe0).hypot(ye1 - ye0);
+        let u_crs = (xe1 - xe0) / len;
+        let v_crs = (ye1 - ye0) / len;
+        let u_east = m[0][0] * u_crs + m[0][1] * v_crs;
+        let v_north = m[1][0] * u_crs + m[1][1] * v_crs;
+        assert!((u_east - 1.0).abs() < 1e-6, "lon={lon}: u_east={u_east}");
+        assert!(v_north.abs() < 1e-6, "lon={lon}: v_north={v_north}");
+    }
+
+    // 2. South Polar Stereographic EPSG:3031 (lon0 = 0°)
+    let ps_south = CrsModel::from_epsg(3031).unwrap();
+    for lon in [-90.0_f64, 0.0, 90.0, 180.0] {
+        let (sx, sy) = ps_south.from_lonlat_deg(lon, -75.0);
+        let m = ps_south.local_east_north_frame(sx, sy).unwrap();
+        let (xe1, ye1) = ps_south.from_lonlat_deg(lon + 0.001, -75.0);
+        let (xe0, ye0) = ps_south.from_lonlat_deg(lon - 0.001, -75.0);
+        let len = (xe1 - xe0).hypot(ye1 - ye0);
+        let u_crs = (xe1 - xe0) / len;
+        let v_crs = (ye1 - ye0) / len;
+        let u_east = m[0][0] * u_crs + m[0][1] * v_crs;
+        let v_north = m[1][0] * u_crs + m[1][1] * v_crs;
+        assert!((u_east - 1.0).abs() < 1e-6, "SH lon={lon}: u_east={u_east}");
+        assert!(v_north.abs() < 1e-6, "SH lon={lon}: v_north={v_north}");
+    }
+
+    // 3. Lambert Conformal Conic (EPSG:2154 Lambert-93)
+    let lcc = CrsModel::from_epsg(2154).unwrap();
+    let (sx, sy) = lcc.from_lonlat_deg(8.0, 47.0);
+    let m_lcc = lcc.local_east_north_frame(sx, sy).unwrap();
+    let (xe1, ye1) = lcc.from_lonlat_deg(8.001, 47.0);
+    let (xe0, ye0) = lcc.from_lonlat_deg(7.999, 47.0);
+    let len = (xe1 - xe0).hypot(ye1 - ye0);
+    let u_east = m_lcc[0][0] * (xe1 - xe0) / len + m_lcc[0][1] * (ye1 - ye0) / len;
+    let v_north = m_lcc[1][0] * (xe1 - xe0) / len + m_lcc[1][1] * (ye1 - ye0) / len;
+    assert!((u_east - 1.0).abs() < 1e-6);
+    assert!(v_north.abs() < 1e-6);
+
+    // 4. Transverse Mercator fallback (EPSG:32610 UTM 10N, central meridian -123°)
+    let utm = CrsModel::from_epsg(32610).unwrap();
+    let (ux, uy) = utm.from_lonlat_deg(-120.0, 45.0);
+    let gamma_utm = utm.meridian_convergence_rad(ux, uy).unwrap();
+    // Classic spherical approximation: gamma ≈ (lon - lon0) * sin(lat)
+    let approx = (3.0_f64.to_radians()) * (45.0_f64.to_radians()).sin();
+    assert!((gamma_utm - approx).abs() < 5e-4, "gamma_utm={gamma_utm}, approx={approx}");
+}

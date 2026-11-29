@@ -63,6 +63,71 @@ impl Ellipsoid {
     }
 }
 
+/// Per-row physical metric scaling `(inv_dx_m, inv_dy_m, tan_lat_over_r)` for differential
+/// operators (surface curvature, vector divergence/vorticity/shear) on geographic, Web Mercator,
+/// or projected grids.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeoMetricRow {
+    /// Reciprocal East-West ground pixel spacing in `m^-1`.
+    pub inv_dx_m: f64,
+    /// Reciprocal North-South ground pixel spacing in `m^-1`.
+    pub inv_dy_m: f64,
+    /// Spherical/ellipsoidal metric convergence term `tan(lat) / R_M(lat)` in `m^-1`
+    /// (`0.0` for flat projected grids).
+    pub tan_lat_over_r: f64,
+}
+
+impl GeoMetricRow {
+    /// Projected/Cartesian grid row with ground meter pixel spacing `(dx_m, dy_m)`.
+    #[inline]
+    pub fn projected(dx_m: f64, dy_m: f64) -> Self {
+        Self {
+            inv_dx_m: 1.0 / dx_m.abs().max(1e-12),
+            inv_dy_m: 1.0 / dy_m.abs().max(1e-12),
+            tan_lat_over_r: 0.0,
+        }
+    }
+
+    /// Geographic (`EPSG:4326` / CRS84) row at geodetic latitude `lat_deg` with degree
+    /// pixel spacing `(dlon_deg, dlat_deg)` on `ellip` (typically `Ellipsoid::WGS84`).
+    #[inline]
+    pub fn geographic(ellip: Ellipsoid, lat_deg: f64, dlon_deg: f64, dlat_deg: f64) -> Self {
+        let clamped_deg = lat_deg.clamp(-89.9, 89.9);
+        let (m_lon, m_lat) = ellip.meters_per_degree(clamped_deg);
+        let r_m = m_lat * (180.0 / std::f64::consts::PI);
+        let dx_m = (dlon_deg.abs() * m_lon).max(1e-6);
+        let dy_m = (dlat_deg.abs() * m_lat).max(1e-6);
+        let tan_lat_over_r = clamped_deg.to_radians().tan() / r_m.max(1.0);
+        Self {
+            inv_dx_m: 1.0 / dx_m,
+            inv_dy_m: 1.0 / dy_m,
+            tan_lat_over_r,
+        }
+    }
+
+    /// Web Mercator (`EPSG:3857`) row at Mercator northing `my_m` with Mercator pixel step
+    /// `(dx_merc, dy_merc)` converted to local WGS84 ground meters and spherical convergence.
+    #[inline]
+    pub fn web_mercator(ellip: Ellipsoid, my_m: f64, dx_merc: f64, dy_merc: f64) -> Self {
+        let (_, lat_rad) = crate::mercator::mercator_to_lonlat_rad(0.0, my_m);
+        let clamped_deg = lat_rad.to_degrees().clamp(-89.9, 89.9);
+        let phi = clamped_deg.to_radians();
+        let (sin_phi, cos_phi) = phi.sin_cos();
+        let denom_sq = (1.0 - ellip.e2 * sin_phi * sin_phi).max(1e-12);
+        let denom = denom_sq.sqrt();
+        let scale_x = cos_phi / denom;
+        let scale_y = (1.0 - ellip.e2) * cos_phi / (denom_sq * denom);
+        let r_m = ellip.a * (1.0 - ellip.e2) / (denom_sq * denom);
+        let dx_m = (dx_merc.abs() * scale_x).max(1e-6);
+        let dy_m = (dy_merc.abs() * scale_y).max(1e-6);
+        Self {
+            inv_dx_m: 1.0 / dx_m,
+            inv_dy_m: 1.0 / dy_m,
+            tan_lat_over_r: phi.tan() / r_m.max(1.0),
+        }
+    }
+}
+
 /// Wrap a longitude difference into `[-pi, pi]`, so a projection whose central
 /// meridian is near the antimeridian still sees nearby points as nearby.
 #[inline(always)]
