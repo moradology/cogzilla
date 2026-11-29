@@ -454,9 +454,9 @@ impl StacSource {
     }
 
     /// Load all STAC items (`1..=4`) concurrently via `JoinSet`, preserving deterministic epoch order (`t1..=tN`).
-    pub async fn load_epochs(self, engine: &TileEngine) -> Result<Vec<Arc<StacItem>>, EngineError> {
+    pub async fn load_epochs(&self, engine: &TileEngine) -> Result<Vec<Arc<StacItem>>, EngineError> {
         match self {
-            StacSource::Item(item) => Ok(vec![item]),
+            StacSource::Item(item) => Ok(vec![item.clone()]),
             StacSource::Urls(urls) => {
                 if urls.is_empty() {
                     return Err(EngineError::BadRequest("missing ?url=".into()));
@@ -472,19 +472,31 @@ impl StacSource {
                     return Ok(vec![item]);
                 }
                 let n = urls.len();
+                let mut ordered: Vec<Option<Arc<StacItem>>> = vec![None; n];
                 let mut js = tokio::task::JoinSet::new();
-                for (idx, u) in urls.into_iter().enumerate() {
-                    let cache = engine.stac_cache.clone();
+                for (idx, u) in urls.iter().enumerate() {
+                    cogzilla_io::check_uri_allowed(u)?;
+                    if let Some(hit) = engine.stac_cache.get(u) {
+                        ordered[idx] = Some(hit.clone());
+                        continue;
+                    }
+                    let u_c = u.clone();
                     let store = engine.store.clone();
                     js.spawn(async move {
-                        let item = load_stac_item(&cache, &store, &u).await?;
-                        Ok::<_, EngineError>((idx, item))
+                        let raw_bytes = store.fetch_uri_bytes(&u_c, MAX_STAC_JSON_BYTES).await?;
+                        let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
+                            .map_err(|e| EngineError::BadRequest(format!("invalid STAC JSON: {e}")))?;
+                        let item = Arc::new(stac_item_from_json(&val, &u_c));
+                        Ok::<_, EngineError>((idx, u_c, item))
                     });
                 }
-                let mut ordered: Vec<Option<Arc<StacItem>>> = vec![None; n];
                 while let Some(res) = js.join_next().await {
-                    let (idx, item) =
+                    let (idx, u_c, item) =
                         res.map_err(|e| EngineError::BadRequest(format!("join error: {e}")))??;
+                    if engine.stac_cache.len() >= 1024 {
+                        engine.stac_cache.clear();
+                    }
+                    engine.stac_cache.insert(u_c, item.clone());
                     ordered[idx] = Some(item);
                 }
                 Ok(ordered.into_iter().map(|o| o.unwrap()).collect())
@@ -1566,6 +1578,35 @@ pub(crate) async fn open_multi_epoch_assets(
     } else {
         Ok(ResolvedAssets::Mixed(resolved_vec))
     }
+}
+
+/// Compute the 1-based epoch index of each post-expansion slot returned by [`finalize_multi_epoch_expr`].
+pub(crate) fn multi_epoch_slot_epochs(
+    plan: &MultiEpochPlan,
+    pre_expansion_assets: &[StacRasterAsset],
+    asset_as_band: bool,
+) -> Vec<usize> {
+    let all_single_band = plan.selections.iter().zip(pre_expansion_assets).all(|(sel, asset)| {
+        match &sel.explicit_bidx {
+            Some(b) => b.as_slice() == [1],
+            None => asset_as_band || asset.band_count() <= 1,
+        }
+    });
+    if all_single_band {
+        return plan.selections.iter().map(|s| s.epoch_1based).collect();
+    }
+    let mut out = Vec::new();
+    for (sel, asset) in plan.selections.iter().zip(pre_expansion_assets) {
+        let count = match &sel.explicit_bidx {
+            Some(b) => b.len(),
+            None if asset_as_band => 1,
+            None => asset.band_count().max(1) as usize,
+        };
+        for _ in 0..count {
+            out.push(sel.epoch_1based);
+        }
+    }
+    out
 }
 
 /// Finalize slot expansion and exact `b1..bN` expression rewriting once all multi-epoch

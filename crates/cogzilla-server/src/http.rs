@@ -1402,6 +1402,81 @@ async fn cog_array_in_its_type(
     apply_array_asked(Some(asked), &cogs, None, data)
 }
 
+/// Multi-epoch / single-item wrapper around [`stac_array_in_its_type`].
+async fn stac_items_array_in_its_type(
+    engine: &TileEngine,
+    asked: Option<ArrayAsked>,
+    items: &[Arc<crate::stac::StacItem>],
+    data: Bytes,
+) -> Bytes {
+    if items.len() <= 1 {
+        if let Some(item) = items.first() {
+            return stac_array_in_its_type(engine, asked, item, data).await;
+        }
+        return data;
+    }
+    let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
+        return data;
+    };
+    let (pq_ref, expression, nodata) = match &asked {
+        ArrayAsked::Typed(_, _, expression, _, _, _, pq) => (pq.as_ref(), expression.clone(), None),
+        ArrayAsked::Shown(pq) => (pq.as_ref(), pq.expr_raw.clone(), pq.nodata),
+    };
+    let Ok(plan) = crate::stac::plan_multi_epoch_stac(
+        items,
+        &pq_ref.asset_entries,
+        &pq_ref.asset_bidx_by_name,
+        expression.as_deref(),
+        &pq_ref.bidx,
+    ) else {
+        return data;
+    };
+    let Ok(resolved) = crate::stac::open_multi_epoch_assets(
+        engine,
+        items,
+        &plan,
+        pq_ref.zarr_variable.as_deref(),
+        pq_ref.zarr_group.as_deref(),
+        &pq_ref.zarr_sel,
+        pq_ref.zarr_decode_times,
+        nodata,
+        true,
+    )
+    .await
+    else {
+        return data;
+    };
+    let Ok((exp_assets, slot_bands, rewritten_expr, _)) = crate::stac::finalize_multi_epoch_expr(
+        items,
+        &plan,
+        resolved.as_polymorphic(),
+        expression.as_deref(),
+        pq_ref.asset_as_band,
+    ) else {
+        return data;
+    };
+    let asked = match asked {
+        ArrayAsked::Shown(mut pq) if pq.has_percentile_rescale() => {
+            if let Some(ref rw) = rewritten_expr {
+                pq.expr_raw = Some(rw.clone());
+            }
+            if exp_assets
+                .iter()
+                .all(|a| matches!(a, crate::stac::StacRasterAsset::Cog(_)))
+            {
+                let cogs: Vec<Arc<cogzilla_io::OpenedCog>> =
+                    exp_assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
+                resolve_shown_array_asked(engine, ArrayAsked::Shown(pq), &cogs, slot_bands.as_deref())
+                    .await
+            } else {
+                ArrayAsked::Shown(pq)
+            }
+        }
+        other => other,
+    };
+    apply_array_asked(Some(asked), &exp_assets, rewritten_expr.as_deref(), data)
+}
+
 /// A `/stac` answer in the type TiTiler writes its array in, from the types of the item's
 /// assets that were read and the band math as it was rewritten over them. As
 /// [`cog_array_in_its_type`].
@@ -1534,8 +1609,12 @@ async fn stac_tile_in_its_type(
     if asked.is_none() || !may_be_f32_array(&data) {
         return Ok((data, ct, etag_extra));
     }
-    match source.load(engine).await {
-        Ok(item) => Ok((stac_array_in_its_type(engine, asked, &item, data).await, ct, etag_extra)),
+    match source.load_epochs(engine).await {
+        Ok(items) => Ok((
+            stac_items_array_in_its_type(engine, asked, &items, data).await,
+            ct,
+            etag_extra,
+        )),
         Err(_) => Ok((data, ct, etag_extra)),
     }
 }
