@@ -337,6 +337,14 @@ const DEMOS = [
     view: RAINIER, tags: ['dem', 'hillshade', 'rainier', 'copernicus'],
   },
   {
+    id: 'shaded-relief-rainier', cat: 'terrain',
+    name: 'Mt. Rainier Shaded Relief', desc: 'Fused hypsometric + OKLab multidirectional hillshade',
+    urls: [DEM_RAINIER],
+    params: 'algorithm=shaded_relief&rescale=0,4400&z_factor=1.5&blend_intensity=0.6&multidirectional=true&reproject=cubic',
+    compareBaseline: { label: 'Hillshade only', urls: [DEM_RAINIER], params: 'algorithm=hillshade&azimuth=315&altitude=45&z_factor=1.5&reproject=cubic' },
+    view: RAINIER, tags: ['dem', 'shaded_relief', 'hypsometric', 'rainier', 'copernicus'],
+  },
+  {
     id: 'terrain-3d-rainier', cat: 'terrain',
     name: 'Mt. Rainier 3D Terrain', desc: 'Terrarium elevation tiles drive the 3D mesh',
     urls: [DEM_RAINIER],

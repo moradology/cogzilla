@@ -18,6 +18,14 @@ pub enum DemAlgorithm {
         altitude_deg: f32,
         z_factor: f32,
     },
+    /// Fused hypsometric colormapped elevation with OKLab lightness hillshade modulation (3-band RGBA8).
+    ShadedRelief {
+        azimuth_deg: f32,
+        altitude_deg: f32,
+        z_factor: f32,
+        blend_intensity: f32,
+        multidirectional: bool,
+    },
     /// Terrain slope in degrees `[0.0, 90.0]`, over the grid's pixel size in its own units.
     Slope { z_factor: f32 },
     /// Compass aspect in degrees `[0.0, 360.0)` clockwise from North (`0=N, 90=E, 180=S, 270=W`).
@@ -47,8 +55,28 @@ impl DemAlgorithm {
             Self::Terrarium => Some(3),
             Self::TerrainRgb => Some(4),
             Self::MultidirectionalHillshade { .. } => Some(5),
+            Self::ShadedRelief { .. } => Some(6),
             Self::Contours { .. } => None,
         }
+    }
+
+    /// Number of value channels produced (`3` for RGB-encoded/colorized algorithms, `1` for scalars).
+    #[inline(always)]
+    pub const fn output_channels(self) -> usize {
+        match self {
+            Self::Terrarium | Self::TerrainRgb | Self::Contours { .. } | Self::ShadedRelief { .. } => 3,
+            Self::Hillshade { .. }
+            | Self::MultidirectionalHillshade { .. }
+            | Self::Slope { .. }
+            | Self::Aspect => 1,
+        }
+    }
+
+    /// True when the algorithm outputs direct colorized RGB/RGBA bytes rather than scalar data
+    /// (requires true-color RGBA8 rather than 256-entry palette indexing and skips 1-band stats).
+    #[inline(always)]
+    pub const fn is_colorized_rgba(self) -> bool {
+        self.output_channels() == 3
     }
 
     /// True for direct 24-bit RGB elevation encodings (`Terrarium`, `TerrainRgb`) that run

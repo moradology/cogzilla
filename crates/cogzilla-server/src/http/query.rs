@@ -312,11 +312,15 @@ pub(crate) struct ParsedQuery {
     pub(super) azimuth: f32,
     pub(super) altitude: Option<f32>,
     pub(super) z_factor: f32,
+    pub(super) blend_intensity: f32,
+    pub(super) multidirectional: bool,
     pub(crate) threshold: f32,
     pub(super) contour_increment: f32,
     pub(super) contour_thickness: u32,
     pub(super) contour_minz: f32,
     pub(super) contour_maxz: f32,
+    pub(super) minz_opt: Option<f32>,
+    pub(super) maxz_opt: Option<f32>,
     pub(crate) cast_dtype: Option<String>,
     /// `algorithm_params` as given, when it is a JSON object.
     pub(super) algorithm_params: Option<serde_json::Map<String, serde_json::Value>>,
@@ -651,11 +655,15 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         azimuth: 315.0,
         altitude: None,
         z_factor: 1.0,
+        blend_intensity: 0.6,
+        multidirectional: false,
         threshold: 127.0,
         contour_increment: 35.0,
         contour_thickness: 1,
         contour_minz: -12000.0,
         contour_maxz: 8000.0,
+        minz_opt: None,
+        maxz_opt: None,
         cast_dtype: None,
         algorithm_params: None,
         algorithm_error: None,
@@ -835,12 +843,20 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                         }
                         if let Some(x) = number("minz") {
                             pq.contour_minz = x as f32;
+                            pq.minz_opt = Some(x as f32);
                         }
                         if let Some(b) = number("buffer").filter(|b| (0.0..=99.0).contains(b)) {
                             pq.alg_buffer = Some(b as f32);
                         }
                         if let Some(x) = number("maxz") {
                             pq.contour_maxz = x as f32;
+                            pq.maxz_opt = Some(x as f32);
+                        }
+                        if let Some(b) = number("blend_intensity") {
+                            pq.blend_intensity = (b as f32).clamp(0.0, 1.0);
+                        }
+                        if let Some(m) = algorithm_params::boolean(&obj, "multidirectional") {
+                            pq.multidirectional = m;
                         }
                         pq.algorithm_params = Some(obj);
                     }
@@ -877,6 +893,19 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                     bad("expected a finite number");
                 }
             }
+            "blend_intensity" => {
+                if let Ok(b) = v.parse::<f32>()
+                    && b.is_finite()
+                {
+                    pq.blend_intensity = b.clamp(0.0, 1.0);
+                } else {
+                    bad("expected a finite number");
+                }
+            }
+            "multidirectional" => match parse_bool_encoded(v) {
+                Some(b) => pq.multidirectional = b,
+                None => bad("expected boolean"),
+            },
             "bidx" | "indexes" => {
                 for part in percent_decode(v).split(',') {
                     match parse_u16_like(part) {

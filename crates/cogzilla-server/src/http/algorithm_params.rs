@@ -30,9 +30,43 @@ fn bound(x: f64) -> String {
     if x.fract() == 0.0 && x.abs() < 1e15 { format!("{}", x as i64) } else { format!("{x}") }
 }
 
+fn parse_bool_value(v: &Value) -> Result<bool, (String, &'static str)> {
+    match v {
+        Value::Bool(b) => Ok(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                match i {
+                    0 => Ok(false),
+                    1 => Ok(true),
+                    _ => Err(("Input should be a valid boolean, unable to interpret input".into(), "bool_parsing")),
+                }
+            } else if let Some(f) = n.as_f64() {
+                if f == 0.0 {
+                    Ok(false)
+                } else if f == 1.0 {
+                    Ok(true)
+                } else {
+                    Err(("Input should be a valid boolean, unable to interpret input".into(), "bool_parsing"))
+                }
+            } else {
+                Err(("Input should be a valid boolean".into(), "bool_type"))
+            }
+        }
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "t" | "y" | "yes" | "on" => Ok(true),
+            "false" | "0" | "f" | "n" | "no" | "off" => Ok(false),
+            _ => Err(("Input should be a valid boolean, unable to interpret input".into(), "bool_parsing")),
+        },
+        _ => Err(("Input should be a valid boolean".into(), "bool_type")),
+    }
+}
+
 /// The number a field holds, as pydantic's lax mode reads it, or what it says instead: the
 /// message and its error type.
 fn lax(kind: ParamKind, v: &Value) -> Result<Option<f64>, (String, &'static str)> {
+    if matches!(kind, ParamKind::Bool) {
+        return parse_bool_value(v).map(|b| Some(f64::from(u8::from(b))));
+    }
     let int = matches!(kind, ParamKind::Int);
     let number = match v {
         Value::Null if matches!(kind, ParamKind::OptionalFloat) => return Ok(None),
@@ -90,6 +124,10 @@ pub(crate) fn number(params: &serde_json::Map<String, Value>, key: &str) -> Opti
     lax(ParamKind::Float, params.get(key)?).ok().flatten()
 }
 
+pub(crate) fn boolean(params: &serde_json::Map<String, Value>, key: &str) -> Option<bool> {
+    parse_bool_value(params.get(key)?).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,12 +158,18 @@ mod tests {
         assert!(run("terrarium", r#"{"nodata_height":100000}"#).is_err());
         assert!(run("terrainrgb", r#"{"interval":2}"#).is_err());
         assert!(run("hillshade", r#"{"azimuth":45.5}"#).unwrap_err().contains("int_from_float"));
+        assert!(run("shaded_relief", r#"{"multidirectional":"maybe"}"#).unwrap_err().contains("bool_parsing"));
+        assert!(run("shaded_relief", r#"{"multidirectional":[1]}"#).unwrap_err().contains("bool_type"));
+        assert!(run("shaded_relief", r#"{"blend_intensity":1.5}"#).unwrap_err().contains("less_than_equal"));
     }
 
     #[test]
     fn what_pydantic_takes_and_passes_over() {
         for ok in [r#"{"azimuth":"45"}"#, r#"{"azimuth":45.0}"#, r#"{"azimuth":true}"#, r#"{"foo":1}"#, r#"{"angle_altitude":-90}"#] {
             assert!(run("hillshade", ok).is_ok(), "{ok}");
+        }
+        for ok in [r#"{"multidirectional":true,"blend_intensity":0.8}"#, r#"{"multidirectional":"1"}"#, r#"{"multidirectional":"false"}"#] {
+            assert!(run("shaded_relief", ok).is_ok(), "{ok}");
         }
         assert!(run("terrarium", r#"{"nodata_height":null}"#).is_ok());
         // An algorithm without parameters takes whatever it is given.

@@ -925,6 +925,10 @@ struct ZarrQuery {
     azimuth: f32,
     altitude: Option<f32>,
     z_factor: f32,
+    blend_intensity: f32,
+    multidirectional: bool,
+    minz_opt: Option<f32>,
+    maxz_opt: Option<f32>,
     threshold: f32,
     contour_increment: f32,
     contour_thickness: u32,
@@ -972,6 +976,10 @@ impl ZarrQuery {
             azimuth: common.azimuth,
             altitude: common.altitude,
             z_factor: common.z_factor,
+            blend_intensity: common.blend_intensity,
+            multidirectional: common.multidirectional,
+            minz_opt: common.minz_opt,
+            maxz_opt: common.maxz_opt,
             threshold: common.threshold,
             contour_increment: common.contour_increment,
             contour_thickness: common.contour_thickness,
@@ -1010,6 +1018,7 @@ impl ZarrQuery {
 
 enum ZarrAlg {
     DemStencil { alg: DemAlgorithm, default_rescale: (f32, f32), default_gray: bool },
+    ShadedRelief { alg: DemAlgorithm, default_rescale: (f32, f32) },
     TerrainRgb(DemAlgorithm),
     Ceil,
     Floor,
@@ -1077,6 +1086,16 @@ impl ZarrRenderSpec {
                         },
                         default_rescale: (0.0, 255.0),
                         default_gray: true,
+                    },
+                    AlgorithmId::ShadedRelief => ZarrAlg::ShadedRelief {
+                        alg: DemAlgorithm::ShadedRelief {
+                            azimuth_deg: q.azimuth,
+                            altitude_deg: q.altitude.unwrap_or(45.0),
+                            z_factor: q.z_factor,
+                            blend_intensity: q.blend_intensity,
+                            multidirectional: q.multidirectional,
+                        },
+                        default_rescale: (q.minz_opt.unwrap_or(0.0), q.maxz_opt.unwrap_or(4000.0)),
                     },
                     AlgorithmId::Slope => ZarrAlg::DemStencil {
                         alg: DemAlgorithm::Slope { z_factor: q.z_factor },
@@ -2129,6 +2148,66 @@ fn encode_zarr_plane(
     // 2. Optional algorithm transform.
     let w = out_w as usize;
     let h = out_h as usize;
+    if let Some(ZarrAlg::ShadedRelief { alg, default_rescale }) = spec.alg {
+        let (rmin, rmax) = q.rescale.unwrap_or(default_rescale);
+        let inv_range = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
+        let cmap = if q.colormap_explicit {
+            q.colormap()
+        } else {
+            ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
+        };
+        let lut_rgb = &cmap.lut().rgb;
+        let mut rgba = vec![0u8; w * h * 4];
+        for row in 0..h {
+            for col in 0..w {
+                let idx = row * w + col;
+                let zc = base_plane[idx];
+                let n = if row > 0 { base_plane[(row - 1) * w + col] } else { f32::NAN };
+                let s = if row + 1 < h { base_plane[(row + 1) * w + col] } else { f32::NAN };
+                let west = if col > 0 { base_plane[row * w + (col - 1)] } else { f32::NAN };
+                let east = if col + 1 < w { base_plane[row * w + (col + 1)] } else { f32::NAN };
+                let px = cogzilla_kernel::eval_shaded_relief_pixel(
+                    n,
+                    west,
+                    zc,
+                    east,
+                    s,
+                    rmin,
+                    inv_range,
+                    lut_rgb,
+                    spec.custom_cmap.as_ref(),
+                    alg,
+                );
+                rgba[idx * 4..idx * 4 + 4].copy_from_slice(&px);
+            }
+        }
+        if let Some(ref cf) = spec.color_formula {
+            cf.apply_buffer_in_place(&mut rgba, 4);
+        }
+        return match fmt {
+            OutputFormat::Npy => {
+                let npix = w * h;
+                let mut planes = vec![f32::NAN; npix * 3];
+                for i in 0..npix {
+                    if rgba[i * 4 + 3] > 0 {
+                        planes[i] = f32::from(rgba[i * 4]);
+                        planes[npix + i] = f32::from(rgba[i * 4 + 1]);
+                        planes[2 * npix + i] = f32::from(rgba[i * 4 + 2]);
+                    }
+                }
+                encode_npy_typed(&planes, 3, h, w, SampleType::Uint8, None, q.return_mask)
+            }
+            OutputFormat::RawF32 => crate::geotiff::encode_geotiff_rgba(
+                out_w,
+                out_h,
+                &rgba,
+                dst_bounds,
+                dst_epsg,
+                q.return_mask,
+            ),
+            _ => encode_rgba_output(w, h, &rgba, fmt, q.return_mask),
+        };
+    }
     let (derived_plane, default_rescale, default_gray): (Option<Vec<f32>>, (f32, f32), bool) =
         match spec.alg {
             Some(ZarrAlg::DemStencil {
@@ -2974,6 +3053,16 @@ mod tests {
         let spec_mhs = ZarrRenderSpec::from_query(&q_mhs).unwrap();
         let png_mhs = encode_zarr_plane(&ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, &q_mhs, &spec_mhs, OutputFormat::Png);
         assert_ne!(png_raw, png_mhs, "multidirectional_hillshade PNG must differ from raw PNG");
+
+        let q_sr = parse_q("url=/tmp/a.zarr&algorithm=shaded_relief&rescale=0,2&multidirectional=true&blend_intensity=0.7");
+        let spec_sr = ZarrRenderSpec::from_query(&q_sr).unwrap();
+        let png_sr = encode_zarr_plane(&ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, &q_sr, &spec_sr, OutputFormat::Png);
+        assert!(matches!(png_sr[25], 2 | 6));
+        assert_ne!(png_sr, png_raw, "shaded_relief PNG must differ from raw PNG");
+        let npy_sr = encode_zarr_plane(&ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, &q_sr, &spec_sr, OutputFormat::Npy);
+        let npy_sr_hdr = std::str::from_utf8(&npy_sr[10..npy_sr.iter().position(|&b| b == b'\n').unwrap() + 1]).unwrap();
+        assert!(npy_sr_hdr.contains("'descr': '|u1'"), "shaded_relief NPY must be uint8, got {npy_sr_hdr}");
+        assert!(npy_sr_hdr.contains("'shape': (4, 3, 3)"), "shaded_relief NPY must be (4, H, W), got {npy_sr_hdr}");
 
         // 5. Rescaled custom JSON colormap must scale [rmin, rmax] -> [0, 255] (inv_range = 255 / denom),
         // producing the exact same PNG as direct lookup on [0.0, 255.0].
