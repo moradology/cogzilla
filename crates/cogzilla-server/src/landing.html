@@ -92,8 +92,16 @@
   }
   #profile-header b { color: var(--accent); }
   #profile-svg { display: block; width: 100%; height: 92px; }
-  h1 { margin: 0; font-size: 20px; letter-spacing: -0.01em; display: flex; align-items: baseline; gap: 8px; }
-  h1 small { font-size: 12px; font-weight: 400; color: var(--muted); }
+  h1 { margin: 0; font-size: 20px; letter-spacing: -0.01em; display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+  h1 small { font-size: 12px; font-weight: 400; color: var(--muted); font-family: ui-monospace, Menlo, monospace; }
+  h1 small a { color: inherit; text-decoration: none; border-bottom: 1px dotted var(--line); }
+  h1 small a:hover { color: var(--accent); border-color: var(--accent); }
+  #update-pill {
+    margin-left: auto; padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--accent); background: rgba(95, 208, 138, 0.14);
+    color: var(--accent); font-size: 11px; font-weight: 600; cursor: pointer;
+  }
+  #update-pill[hidden] { display: none; }
   .tag { margin: 4px 0 12px; color: var(--muted); font-size: 13px; }
   h2 {
     margin: 16px 0 7px; font-size: 11px; font-weight: 600; color: var(--muted);
@@ -193,7 +201,7 @@
 </head>
 <body>
 <aside>
-  <h1>cogzilla <small>v{{VERSION}}</small></h1>
+  <h1>cogzilla <small>v{{VERSION}}<span id="build-sha"></span></small><button id="update-pill" type="button" hidden></button></h1>
   <p class="tag">Every tile on this map is read from a public cloud bucket and rendered by this server when the map asks for it.</p>
 
   <div class="toolbar">
@@ -271,6 +279,7 @@
 
 <script>
 const BASE_PATH = {{BASE_PATH_JS}};
+const BUILD_SHA = {{GIT_SHA_JS}};
 
 // Public cloud-native EO, DEM, SAR, and Zarr datasets (anonymous S3 / GCS / HTTPS access).
 const DEM_RAINIER    = 'https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N46_00_W122_00_DEM/Copernicus_DSM_COG_10_N46_00_W122_00_DEM.tif';
@@ -889,6 +898,16 @@ const DEMOS = [
 
 const $ = (id) => document.getElementById(id);
 const status = (msg) => { $('status').textContent = msg || ''; };
+if (BUILD_SHA) {
+  const a = document.createElement('a');
+  a.href = 'https://github.com/moradology/cogzilla/commit/' + encodeURIComponent(BUILD_SHA);
+  a.target = '_blank';
+  a.rel = 'noopener';
+  a.title = 'Live server build commit on GitHub';
+  a.textContent = BUILD_SHA;
+  $('build-sha').append(' · ', a);
+}
+$('update-pill').addEventListener('click', () => location.reload());
 
 const CAPS = {
   algos: new Set(),
@@ -1727,6 +1746,11 @@ async function pollServer() {
     $('s-hit').textContent = lookups ? Math.round((100 * s.cache_hits) / lookups) + '%' : '–';
     $('s-fetched').textContent = bytes(s.remote_bytes_fetched);
     $('s-cache').textContent = bytes(s.cache_bytes);
+    if (s.git_sha && BUILD_SHA && s.git_sha !== BUILD_SHA) {
+      const pill = $('update-pill');
+      pill.textContent = `New build ${s.git_sha} · reload`;
+      pill.hidden = false;
+    }
   } catch (_) { /* server restarting; keep the last values */ }
 }
 pollServer();

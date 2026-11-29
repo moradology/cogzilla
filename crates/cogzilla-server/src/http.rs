@@ -27,6 +27,17 @@ pub(crate) mod array_type;
 #[cfg(test)]
 mod asset_query_pins;
 mod metrics;
+
+/// Short 7-character git commit SHA baked into container builds (`COGZILLA_GIT_SHA`), when set.
+fn build_git_sha() -> Option<String> {
+    let raw = std::env::var("COGZILLA_GIT_SHA").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.len() >= 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed[..7].to_ascii_lowercase())
+    } else {
+        None
+    }
+}
 mod mosaicjson;
 mod paint;
 mod pmtiles;
@@ -6161,10 +6172,14 @@ where
         let base_path_js = serde_json::to_string(&forwarded_prefix)
             .unwrap_or_else(|_| "\"\"".to_string())
             .replace("</", "<\\/");
+        let git_sha_js = serde_json::to_string(&build_git_sha().unwrap_or_default())
+            .unwrap_or_else(|_| "\"\"".to_string())
+            .replace("</", "<\\/");
         let html = include_str!("landing.html")
             .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
             .replace("{{BASE_PATH}}", &forwarded_prefix)
-            .replace("{{BASE_PATH_JS}}", &base_path_js);
+            .replace("{{BASE_PATH_JS}}", &base_path_js)
+            .replace("{{GIT_SHA_JS}}", &git_sha_js);
         let mut resp = plain_resp(StatusCode::OK, Bytes::from(html), "text/html; charset=utf-8");
         if path == "/" {
             resp.headers_mut()
