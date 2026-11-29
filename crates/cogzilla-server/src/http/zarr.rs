@@ -1209,6 +1209,8 @@ struct ZarrQuery {
     unscale: bool,
     return_mask: bool,
     max_size: Option<u32>,
+    max_size_zero: bool,
+    webp_quality: Option<f32>,
     width: Option<u32>,
     height: Option<u32>,
     bbox_param: Option<[f64; 4]>,
@@ -1283,6 +1285,8 @@ impl ZarrQuery {
             return_mask: common.return_mask,
             max_size: has_key(&["max_size"])
                 .then_some(if common.max_size_zero { 0 } else { common.max_size }),
+            max_size_zero: common.max_size_zero,
+            webp_quality: common.webp_quality,
             width: common.width,
             height: common.height,
             bbox_param: common.bbox_param,
@@ -1805,6 +1809,16 @@ where
             handle_post_profile(io, &q, raw_query, post_body.unwrap_or_default()).await
         }
         (_, ["profile"]) => {
+            return super::method_not_allowed_resp("POST");
+        }
+        (Method::POST, ["viewshed"]) => {
+            handle_post_viewshed(engine, &q, raw_query, None, post_body.unwrap_or_default()).await
+        }
+        (Method::POST, [seg]) if seg.starts_with("viewshed.") => {
+            let ext = seg.strip_prefix("viewshed.");
+            handle_post_viewshed(engine, &q, raw_query, ext, post_body.unwrap_or_default()).await
+        }
+        (_, [seg]) if *seg == "viewshed" || seg.starts_with("viewshed.") => {
             return super::method_not_allowed_resp("POST");
         }
         (Method::POST, ["feature"]) => {
@@ -3275,6 +3289,184 @@ fn zarr_contour_spec(q: &ZarrQuery) -> Result<crate::stats::contours::ContourExt
     })
 }
 
+fn apply_zarr_scalar_plane_expr(plane: Vec<f32>, render_spec: &ZarrRenderSpec) -> Vec<f32> {
+    if let Some(prog) = render_spec.expr.as_ref() {
+        plane
+            .into_iter()
+            .map(|v| if v.is_finite() { prog.eval(&[v]) } else { f32::NAN })
+            .collect()
+    } else {
+        plane
+    }
+}
+
+async fn handle_post_viewshed(
+    engine: &Arc<TileEngine>,
+    q: &ZarrQuery,
+    raw_query: &str,
+    path_ext: Option<&str>,
+    body_bytes: Bytes,
+) -> Result<Response<Full<Bytes>>, ZarrError> {
+    if q.algorithm.is_some() {
+        return Err(ZarrError::InvalidSelection {
+            detail: "parameter 'algorithm' is not supported on viewshed routes".into(),
+        });
+    }
+    let coord_crs_model = match q.coord_crs {
+        Some(code) => Some(CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
+            crs: format!("EPSG:{code}"),
+            detail: e.to_string(),
+        })?),
+        None => None,
+    };
+    let dst_crs_opt = match q.dst_crs {
+        Some(code) => Some((
+            CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
+                crs: format!("EPSG:{code}"),
+                detail: e.to_string(),
+            })?,
+            code,
+        )),
+        None => None,
+    };
+    let map_err = |e: crate::engine::EngineError| match e {
+        crate::engine::EngineError::NotFound(k) => ZarrError::NotFound { key: k },
+        other => ZarrError::InvalidSelection {
+            detail: other.to_string(),
+        },
+    };
+    let req = crate::stats::viewshed::parse_viewshed_request(
+        &body_bytes,
+        raw_query,
+        path_ext,
+        q.format.as_deref(),
+        coord_crs_model.as_ref(),
+        q.max_size.unwrap_or(crate::stats::viewshed::DEFAULT_VIEWSHED_MAX_SIZE),
+        q.max_size.is_some(),
+        q.max_size_zero,
+        q.width,
+        q.height,
+    )
+    .map_err(map_err)?;
+
+    let (store, hierarchy, _validator) = open_store_and_hierarchy(&engine.store, q).await?;
+    let eff_group = if q.group.is_none()
+        && let Ok(root_g) = hierarchy.group(None)
+        && let Ok(Some(pyr)) = MultiscalePyramid::discover(&hierarchy, &root_g, q.variable.as_deref())
+    {
+        Some(pyr.levels[0].group_path.clone())
+    } else {
+        q.group.clone()
+    };
+    let mut sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())?;
+    let mut group = hierarchy.group(eff_group.as_deref())?;
+    let mut geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let mut selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
+
+    let base_w = sel_var.meta.shape[sel_var.dims.x_axis].min(u32::MAX as u64) as u32;
+    let base_h = sel_var.meta.shape[sel_var.dims.y_axis].min(u32::MAX as u64) as u32;
+
+    // Check observer lies inside Zarr dataset pixel bounds before building the viewshed grid.
+    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
+        dim: geo.x_dim.clone(),
+        index: 0,
+        detail: "singular affine transform".into(),
+    })?;
+    let (ox_crs, oy_crs) = geo.crs.model.from_lonlat_deg(req.obs_lon, req.obs_lat);
+    let (opx, opy) = crs_to_pixel.forward(ox_crs, oy_crs);
+    if !opx.is_finite()
+        || !opy.is_finite()
+        || opx < 0.0
+        || opx > base_w as f64
+        || opy < 0.0
+        || opy > base_h as f64
+    {
+        return Err(ZarrError::NotFound {
+            key: "observer lies outside Zarr dataset bounds".into(),
+        });
+    }
+
+    let grid = crate::stats::viewshed::ViewshedGridSpec::build(&req);
+
+    // Automatic MultiscalePyramid level selection matching grid ground pixel spacing.
+    if let Some(lvl) = crate::stats::profile::select_zarr_profile_level(
+        &hierarchy,
+        eff_group.as_deref(),
+        Some(&sel_var.name),
+        &sel_var.store_prefix,
+        &geo,
+        base_w,
+        base_h,
+        grid.step_m,
+    ) && let Ok(lvl_var) =
+        select_variable(&hierarchy, Some(&lvl.group_path), Some(&lvl.variable))
+        && let Ok(lvl_group) = hierarchy.group(Some(&lvl.group_path))
+        && let Ok(lvl_geo) = resolve_geo(&store, &lvl_group, lvl_var.meta).await
+        && let Ok(lvl_sel) = resolve_zarr_selection(&store, &hierarchy, &lvl_group, &lvl_var, q).await
+    {
+        sel_var = lvl_var;
+        group = lvl_group;
+        geo = lvl_geo;
+        selection = lvl_sel;
+    }
+    let _ = &group;
+
+    let mode = if q.resample_explicit {
+        q.resample_mode()
+    } else {
+        ResampleMode::Bilinear
+    };
+    let (plane, render_spec, _halo) = render_zarr_rect_scalar_plane(
+        &store,
+        &sel_var,
+        &geo,
+        &selection,
+        &grid.laea_crs,
+        grid.laea_bbox,
+        grid.width as u32,
+        grid.height as u32,
+        q,
+        Some(mode),
+    )
+    .await?;
+    let dem = apply_zarr_scalar_plane_expr(plane, &render_spec);
+    let custom_cmap = match q.custom_colormap_json.as_deref() {
+        Some(raw) => Some(
+            CustomColormap::from_json_str_with_type(
+                raw,
+                q.rescale.is_some(),
+                q.colormap_type_linear,
+            )
+            .map_err(|e| ZarrError::InvalidSelection { detail: e })?,
+        ),
+        None => None,
+    };
+    let rescale_bounds = q.rescale.and_then(|r| r.as_numeric());
+    let (bytes, ct, bbox, epsg) = crate::stats::viewshed::execute_viewshed_and_encode(
+        engine,
+        &dem,
+        &req,
+        &grid,
+        dst_crs_opt.as_ref(),
+        q.colormap,
+        q.colormap_explicit,
+        custom_cmap.as_ref(),
+        rescale_bounds,
+        q.webp_quality,
+        q.return_mask,
+    )
+    .map_err(map_err)?;
+
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, HeaderValue::from_static(ct))
+        .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
+        .body(Full::new(bytes))
+        .unwrap();
+    super::attach_geo_headers(&mut resp, bbox, epsg, false);
+    Ok(resp)
+}
+
 async fn handle_get_contours(
     io: &Arc<cogzilla_io::CogStore>,
     q: &ZarrQuery,
@@ -3389,20 +3581,8 @@ async fn handle_get_contours(
     )
     .await?;
 
-    let vals: Vec<f64> = if let Some(prog) = render_spec.expr.as_ref() {
-        plane
-            .into_iter()
-            .map(|v| {
-                if v.is_finite() {
-                    prog.eval(&[v]) as f64
-                } else {
-                    f64::NAN
-                }
-            })
-            .collect()
-    } else {
-        plane.into_iter().map(f64::from).collect()
-    };
+    let plane = apply_zarr_scalar_plane_expr(plane, &render_spec);
+    let vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
 
     let grid = cogzilla_raster::ContourGrid::from_pixel_centers(
         dst_bounds,

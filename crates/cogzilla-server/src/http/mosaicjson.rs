@@ -182,6 +182,17 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
             analytics::handle_mosaic_profile(&engine, &pq, raw_query, &body_bytes).await
         }
         .await,
+        ["mosaicjson", v] if *v == "viewshed" || v.starts_with("viewshed.") => async {
+            let ext = v.strip_prefix("viewshed.");
+            let body_bytes = read_limited_body(req.into_body()).await?;
+            let ((bytes, ct, bbox, epsg), used) =
+                viewshed::handle_mosaicjson_viewshed(&engine, &pq, raw_query, ext, &body_bytes)
+                    .await?;
+            x_assets = used;
+            geo_meta = Some((bbox, epsg, false));
+            Ok((bytes, ct))
+        }
+        .await,
         ["mosaicjson", feat_ext]
             if *feat_ext == "feature" || feat_ext.starts_with("feature.") =>
         async {
@@ -280,6 +291,7 @@ if method == Method::GET
         segs,
         ["mosaicjson", "validate" | "statistics" | "feature" | "points" | "profile", ..]
     )
+    && !segs.get(1).is_some_and(|s| *s == "viewshed" || s.starts_with("viewshed."))
 {
     let mj_url = pq.urls.first().cloned();
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
@@ -1012,6 +1024,33 @@ if method == Method::GET
 //   GET /mosaic/{name}/tiles/{tileMatrixSetId}/{z}/{x}/{y}[@scale][.{ext}]
 //   GET /mosaic/{name}/tiles/{z}/{x}/{y}[@scale][.{ext}]
 // ------------------------------------------------------------------------
+if segs.first() == Some(&"mosaic")
+    && segs.get(1).is_some_and(|s| *s == "viewshed" || s.starts_with("viewshed."))
+    && segs.len() == 2
+{
+    if method != Method::POST {
+        return method_not_allowed_resp("POST");
+    }
+    let ext = segs[1].strip_prefix("viewshed.");
+    let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
+    let mut x_assets: Vec<String> = Vec::new();
+    let res: Result<(Bytes, &'static str), EngineError> = async {
+        let body_bytes = read_limited_body(req.into_body()).await?;
+        let ((bytes, ct, bbox, epsg), used) =
+            viewshed::handle_mosaic_viewshed(&engine, &pq, raw_query, ext, &body_bytes).await?;
+        x_assets = used;
+        geo_meta = Some((bbox, epsg, false));
+        Ok((bytes, ct))
+    }
+    .await;
+    let mut resp = to_http_response(&engine, res, if_none_match);
+    if let Some((bbox, epsg, is_crs84)) = geo_meta {
+        attach_geo_headers(&mut resp, bbox, epsg, is_crs84);
+    }
+    attach_x_assets(&mut resp, &x_assets);
+    return resp;
+}
+
 if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == Some(&"tiles") {
     let coords = match segs {
         ["mosaic", "tiles", "WebMercatorQuad", zs, xs, ys]
@@ -1220,7 +1259,9 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == So
     let allow = if matches!(
         segs,
         ["mosaicjson", "validate" | "feature" | "points" | "profile", ..]
-    ) {
+    ) || (segs.first() == Some(&"mosaicjson")
+        && segs.get(1).is_some_and(|s| *s == "viewshed" || s.starts_with("viewshed.")))
+    {
         "POST"
     } else if matches!(segs, ["mosaicjson", "statistics"]) {
         "GET, POST, HEAD"

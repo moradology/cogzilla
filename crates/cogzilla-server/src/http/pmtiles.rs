@@ -1196,10 +1196,11 @@ pub(super) async fn handle<B>(
     sub: &[&str],
     pq: ParsedQuery,
     pp: PmTilesParams,
-    _req: hyper::Request<B>,
+    req: hyper::Request<B>,
 ) -> super::Resp
 where
     B: hyper::body::Body,
+    B::Error: std::fmt::Display,
 {
     let super::RequestCtx {
         engine,
@@ -1209,6 +1210,32 @@ where
         forwarded_prefix: _,
         if_none_match,
     } = ctx;
+    let is_viewshed = matches!(sub, [seg] if *seg == "viewshed" || seg.starts_with("viewshed."));
+    if is_viewshed {
+        if method != Method::POST {
+            return super::method_not_allowed_resp("POST");
+        }
+        if let Some(ref err_msg) = pp.encoding_error {
+            return pmtiles_error_to_response(&PmTilesRouteError::BadRequest(err_msg.clone()));
+        }
+        let url = pq.urls.last().map(String::as_str).unwrap_or("");
+        let ext = sub[0].strip_prefix("viewshed.");
+        let res = async {
+            let body_bytes = super::read_limited_body(req.into_body())
+                .await
+                .map_err(pmtiles_err_from_engine)?;
+            handle_pmtiles_viewshed(engine, url, &pq, &pp, raw_query, ext, &body_bytes).await
+        }
+        .await;
+        return match res {
+            Ok((bytes, ct, bbox, epsg)) => {
+                let mut resp = plain_resp(StatusCode::OK, bytes, ct);
+                super::attach_geo_headers(&mut resp, bbox, epsg, false);
+                resp
+            }
+            Err(e) => pmtiles_error_to_response(&e),
+        };
+    }
     if method != Method::GET {
         return super::method_not_allowed_resp("GET, HEAD");
     }
@@ -1582,6 +1609,228 @@ async fn handle_point(
     });
     apply_point_filters(&mut pt, pq.expr_raw.as_deref(), &pq.bidx)?;
     Ok(json_ok(&pt, "application/json"))
+}
+
+fn pmtiles_err_from_engine(err: EngineError) -> PmTilesRouteError {
+    match err {
+        EngineError::NoContent => PmTilesRouteError::NoContent,
+        EngineError::NotFound(m) => PmTilesRouteError::NotFound(m),
+        EngineError::BadGateway(m) => PmTilesRouteError::BadGateway(m),
+        EngineError::Io(e) => PmTilesRouteError::Io(e),
+        other => PmTilesRouteError::BadRequest(other.to_string()),
+    }
+}
+
+/// Select the coarsest PMTiles zoom level in `[min_zoom, max_zoom]` whose ground resolution at
+/// `obs_lat` matches `target_step_m` (unless overridden by `?z=`).
+fn select_pmtiles_viewshed_zoom(
+    header: &PmTilesHeader,
+    obs_lat: f64,
+    target_step_m: f64,
+    explicit_z: Option<u8>,
+) -> Result<u8, PmTilesRouteError> {
+    if let Some(zv) = explicit_z {
+        if zv < header.min_zoom || zv > header.max_zoom {
+            return Err(PmTilesRouteError::NotFound(format!(
+                "zoom z={zv} outside PMTiles zoom range {}..={}",
+                header.min_zoom, header.max_zoom
+            )));
+        }
+        return Ok(zv);
+    }
+    let cos_lat = obs_lat.to_radians().cos().abs().max(0.05);
+    let eq_px_z0 = (2.0 * std::f64::consts::PI * cogzilla_proj::WGS84_A * cos_lat) / 256.0;
+    for z in header.min_zoom..=header.max_zoom {
+        let m_per_px = eq_px_z0 / ((1u64 << u32::from(z)) as f64);
+        if m_per_px <= target_step_m {
+            return Ok(z);
+        }
+    }
+    Ok(header.max_zoom)
+}
+
+/// `POST /pmtiles/viewshed[.{ext}]`
+async fn handle_pmtiles_viewshed(
+    engine: &Arc<TileEngine>,
+    url: &str,
+    pq: &ParsedQuery,
+    pp: &PmTilesParams,
+    raw_query: &str,
+    path_ext: Option<&str>,
+    body_bytes: &[u8],
+) -> Result<(Bytes, &'static str, [f64; 4], Option<u16>), PmTilesRouteError> {
+    let req = super::viewshed::parse_viewshed_from_query(pq, raw_query, path_ext, body_bytes)
+        .map_err(pmtiles_err_from_engine)?;
+    if req.obs_lat.abs() > 85.051_128_78 {
+        return Err(PmTilesRouteError::NotFound(format!(
+            "observer ({}, {}) is outside WebMercator bounds",
+            req.obs_lon, req.obs_lat
+        )));
+    }
+    let archive = open_with_retry_once(&engine.store, url).await?;
+    let meta = archive.metadata().await?;
+    let encoding = pp.terrain_encoding.or(meta.terrain_encoding).ok_or_else(|| {
+        PmTilesRouteError::BadRequest(
+            "PMTiles archive has no terrain encoding (metadata 'encoding' or ?terrain_encoding=terrarium|terrainrgb required for /pmtiles/viewshed)".into(),
+        )
+    })?;
+    if !archive.header.point_within_bounds(req.obs_lon, req.obs_lat) {
+        return Err(PmTilesRouteError::NotFound(format!(
+            "observer ({}, {}) is outside PMTiles archive bounds",
+            req.obs_lon, req.obs_lat
+        )));
+    }
+
+    let grid = crate::stats::viewshed::ViewshedGridSpec::build(&req);
+    let z = select_pmtiles_viewshed_zoom(&archive.header, req.obs_lat, grid.step_m, pp.z)?;
+    let n_tiles_axis = 1u64 << u32::from(z);
+    let n_f = n_tiles_axis as f64;
+
+    let [w, s, e, n] = grid.wgs84_circle_bbox;
+    let s_clamped = s.clamp(-85.051_128_78, 85.051_128_78);
+    let n_clamped = n.clamp(-85.051_128_78, 85.051_128_78);
+    let crosses_180 = w > e;
+    let lon_e_unwrapped = if crosses_180 { e + 360.0 } else { e };
+
+    let (mx_w, my_s) = lonlat_deg_to_mercator(w, s_clamped);
+    let (mx_e_raw, my_n) = lonlat_deg_to_mercator(e, n_clamped);
+    let fx_min = ((mx_w + cogzilla_proj::ORIGIN_SHIFT) / (2.0 * cogzilla_proj::ORIGIN_SHIFT)) * n_f;
+    let fx_max = if crosses_180 {
+        let span_frac = (lon_e_unwrapped - w) / 360.0;
+        fx_min + span_frac * n_f
+    } else {
+        ((mx_e_raw + cogzilla_proj::ORIGIN_SHIFT) / (2.0 * cogzilla_proj::ORIGIN_SHIFT)) * n_f
+    };
+    let fy_min = ((cogzilla_proj::ORIGIN_SHIFT - my_n) / (2.0 * cogzilla_proj::ORIGIN_SHIFT)) * n_f;
+    let fy_max = ((cogzilla_proj::ORIGIN_SHIFT - my_s) / (2.0 * cogzilla_proj::ORIGIN_SHIFT)) * n_f;
+
+    let tx_start = fx_min.floor() as i64;
+    let tx_end = (fx_max.floor() as i64).max(tx_start);
+    let ty_start = (fy_min.floor() as i64).clamp(0, (n_tiles_axis as i64) - 1);
+    let ty_end = (fy_max.floor() as i64)
+        .clamp(ty_start, (n_tiles_axis as i64) - 1);
+
+    let nx = (tx_end - tx_start + 1) as usize;
+    let ny = (ty_end - ty_start + 1) as usize;
+    let total_tiles = nx.saturating_mul(ny);
+    let max_blocks = crate::config::Config::global().max_batch_blocks;
+    if max_blocks > 0 && total_tiles > max_blocks {
+        return Err(PmTilesRouteError::BadRequest(format!(
+            "PMTiles viewshed request intersects {total_tiles} tiles at z={z}, exceeding COGZILLA_MAX_BATCH_BLOCKS ({max_blocks})"
+        )));
+    }
+
+    let (obs_mx, obs_my) = lonlat_deg_to_mercator(req.obs_lon, req.obs_lat);
+    let obs_fx = ((obs_mx + cogzilla_proj::ORIGIN_SHIFT) / (2.0 * cogzilla_proj::ORIGIN_SHIFT)) * n_f;
+    let obs_fy = ((cogzilla_proj::ORIGIN_SHIFT - obs_my) / (2.0 * cogzilla_proj::ORIGIN_SHIFT)) * n_f;
+    let obs_tx = (obs_fx.floor() as i64).rem_euclid(n_tiles_axis as i64) as u32;
+    let obs_ty = (obs_fy.floor() as i64).clamp(0, (n_tiles_axis as i64) - 1) as u32;
+
+    let mut tile_coords = Vec::with_capacity(total_tiles);
+    for dy in 0..ny {
+        let ty = (ty_start + dy as i64) as u32;
+        for dx in 0..nx {
+            let tx = (tx_start + dx as i64).rem_euclid(n_tiles_axis as i64) as u32;
+            tile_coords.push((dx, dy, tx, ty));
+        }
+    }
+
+    let decoded = join_all(tile_coords.iter().map(|&(dx, dy, tx, ty)| {
+        let arc_ref = &archive;
+        async move {
+            let band = fetch_and_decode_elevation(arc_ref, z, tx, ty, encoding).await?;
+            Ok::<_, PmTilesRouteError>((dx, dy, tx, ty, band))
+        }
+    }))
+    .await;
+
+    let mut tile_px_w = 256usize;
+    let mut tile_px_h = 256usize;
+    let mut bands = Vec::with_capacity(total_tiles);
+    let mut obs_tile_present = false;
+    for item in decoded {
+        let (dx, dy, tx, ty, band_opt) = item?;
+        if let Some(ref b) = band_opt {
+            tile_px_w = b.width.max(1) as usize;
+            tile_px_h = b.height.max(1) as usize;
+            if tx == obs_tx && ty == obs_ty {
+                obs_tile_present = true;
+            }
+        }
+        bands.push((dx, dy, band_opt));
+    }
+
+    if !obs_tile_present && req.observer_elevation_m.is_none() {
+        PMTILES_METRICS.tile_holes.fetch_add(1, Ordering::Relaxed);
+        return Err(PmTilesRouteError::NoContent);
+    }
+
+    let mosaic_w = nx * tile_px_w;
+    let mosaic_h = ny * tile_px_h;
+    let block_refs: Vec<Option<&DecodedBand>> =
+        bands.iter().map(|(_, _, b)| b.as_deref()).collect();
+    let mut band_src = cogzilla_kernel::BandSource::new(
+        mosaic_w as u32,
+        mosaic_h as u32,
+        tile_px_w as u32,
+        tile_px_h as u32,
+        0,
+        0,
+        nx as u32,
+        ny as u32,
+        &block_refs,
+    );
+    band_src.nodata_override = pq.nodata;
+    let rs = if pq
+        .keys
+        .iter()
+        .any(|k| matches!(k.as_str(), "resample" | "resampling"))
+    {
+        pq.resample
+    } else {
+        ResampleMode::Bilinear
+    };
+
+    let mut dem = vec![f32::NAN; grid.width * grid.height];
+    let step_x = (grid.laea_bbox[2] - grid.laea_bbox[0]) / (grid.width as f64);
+    let step_y = (grid.laea_bbox[3] - grid.laea_bbox[1]) / (grid.height as f64);
+    for row in 0..grid.height {
+        let ly = grid.laea_bbox[3] - (row as f64 + 0.5) * step_y;
+        for col in 0..grid.width {
+            let lx = grid.laea_bbox[0] + (col as f64 + 0.5) * step_x;
+            let (lon, lat) = grid.laea_crs.to_lonlat_deg(lx, ly);
+            if !lon.is_finite() || !lat.is_finite() || lat.abs() > 85.051_128_78 {
+                continue;
+            }
+            let (mx, my) = lonlat_deg_to_mercator(lon, lat);
+            let mut fx = ((mx + cogzilla_proj::ORIGIN_SHIFT) / (2.0 * cogzilla_proj::ORIGIN_SHIFT)) * n_f;
+            if crosses_180 && (fx as i64) < tx_start {
+                fx += n_f;
+            }
+            let fy = ((cogzilla_proj::ORIGIN_SHIFT - my) / (2.0 * cogzilla_proj::ORIGIN_SHIFT)) * n_f;
+            let u = ((fx - (tx_start as f64)) * (tile_px_w as f64) - 0.5) as f32;
+            let v = ((fy - (ty_start as f64)) * (tile_px_h as f64) - 0.5) as f32;
+            if u >= -0.5 && u <= mosaic_w as f32 && v >= -0.5 && v <= mosaic_h as f32 {
+                dem[row * grid.width + col] = cogzilla_kernel::sample_general(&band_src, u, v, rs);
+            }
+        }
+    }
+
+    let custom_cmap = super::viewshed::viewshed_custom_cmap(pq).map_err(pmtiles_err_from_engine)?;
+    crate::stats::viewshed::execute_viewshed_and_encode(
+        engine,
+        &dem,
+        &req,
+        &grid,
+        pq.dst_crs.as_ref(),
+        pq.colormap,
+        pq.colormap_explicit,
+        custom_cmap.as_ref(),
+        super::viewshed::viewshed_rescale_bounds(pq),
+        pq.webp_quality,
+        pq.return_mask,
+    )
+    .map_err(pmtiles_err_from_engine)
 }
 
 // ============================================================================

@@ -132,7 +132,7 @@ pub(super) fn dataset_native_crs_and_bounds(
 /// Transform a WGS84 `[min_lon, min_lat, max_lon, max_lat]` bbox into `dst` CRS by densifying
 /// along the 4 edges plus an interior lattice so curved/limited-domain projections (e.g. UTM,
 /// NZTM, LAEA on global COGs) preserve their full projected envelope.
-pub(super) fn reproject_wgs84_bounds(
+pub(crate) fn reproject_wgs84_bounds(
     wgs84: [f64; 4],
     dst: &cogzilla_proj::CrsModel,
 ) -> Result<[f64; 4], EngineError> {
@@ -202,7 +202,7 @@ pub(super) fn reproject_wgs84_bounds(
 
 /// Validate a target rendering bbox and unwrap antimeridian-crossing geographic bboxes (`w > e`)
 /// into `[w, s, e + 360, n]` so aspect ratio, `ModelPixelScale`, and pixel stepping are positive.
-pub(super) fn normalize_render_bbox(
+pub(crate) fn normalize_render_bbox(
     mut bbox: [f64; 4],
     dst_crs: &cogzilla_proj::CrsModel,
 ) -> Result<[f64; 4], EngineError> {

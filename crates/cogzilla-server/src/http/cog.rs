@@ -899,6 +899,15 @@ where
             analytics::handle_cog_profile(&engine, &pq, raw_query, &body_bytes).await
         }
         .await,
+        (Method::POST, [v]) if *v == "viewshed" || v.starts_with("viewshed.") => async {
+            let ext = v.strip_prefix("viewshed.");
+            let body_bytes = read_limited_body(req.into_body()).await?;
+            let (bytes, ct, bbox, epsg) =
+                viewshed::handle_cog_viewshed(&engine, &pq, raw_query, ext, &body_bytes).await?;
+            geo_meta = Some((bbox, epsg, false));
+            Ok((bytes, ct))
+        }
+        .await,
         // GET /cog/contours (GeoJSON MultiLineString vector isolines)
         (Method::GET, ["contours"]) => contours::handle_cog_contours(&engine, &pq).await,
 
@@ -1439,6 +1448,9 @@ where
             Err(EngineError::MethodNotAllowed("POST"))
         }
         (_, ["feature", _]) | (_, ["points"]) | (_, ["profile"]) => {
+            Err(EngineError::MethodNotAllowed("POST"))
+        }
+        (_, [v]) if *v == "viewshed" || v.starts_with("viewshed.") => {
             Err(EngineError::MethodNotAllowed("POST"))
         }
         (_, ["info"] | ["info.geojson"] | ["bounds"] | ["validate"] | ["stac"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["wms"] | ["viewer"] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {

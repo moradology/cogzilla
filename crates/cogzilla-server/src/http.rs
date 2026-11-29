@@ -52,6 +52,7 @@ pub(crate) mod query;
 mod server;
 mod stac;
 mod statistics;
+mod viewshed;
 mod wms;
 pub(crate) mod zarr;
 #[cfg(feature = "pgstac")]
@@ -465,6 +466,8 @@ fn route_supports_pixel_selection(segs: &[&str]) -> bool {
         ["mosaicjson", "statistics"] => true,
         ["mosaicjson", "points"] => true,
         ["mosaicjson", "profile"] => true,
+        ["mosaicjson", s] if *s == "viewshed" || s.starts_with("viewshed.") => true,
+        ["mosaic", s] if *s == "viewshed" || s.starts_with("viewshed.") => true,
         ["mosaicjson", "viewer"] => true,
         ["mosaicjson", _, "tilejson.json" | "map.html" | "WMTSCapabilities.xml"]
         | ["mosaicjson", "tilejson.json" | "map.html" | "WMTSCapabilities.xml"] => true,
@@ -536,7 +539,7 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
     // Only match route sub-endpoints on `/cog/...`, `/stac/...`, and `/mosaicjson/...` so
     // dataset/catalog names like `/tiles/statistics/0/0/0.png` are never misclassified.
     let route = |name: &str| {
-        matches!(segs[0], "cog" | "stac" | "mosaicjson")
+        matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic")
             && segs
                 .get(1)
                 .is_some_and(|s| *s == name || s.starts_with(&format!("{name}.")))
@@ -552,16 +555,16 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
         && let Some(k) = has(&["orientation"]) {
             return Err(format!("parameter '{k}' is only supported on /colorMaps routes"));
         }
-    if !(route("preview") || route("bbox") || route("feature") || route("contours") || is_ogc_map || route("wms") || route("statistics") || family == "colorMaps")
+    if !(route("preview") || route("bbox") || route("feature") || route("contours") || route("viewshed") || is_ogc_map || route("wms") || route("statistics") || family == "colorMaps")
         && let Some(k) = has(&["width", "height"]) {
             return Err(format!(
-                "parameter '{k}' is only supported on preview, bbox, feature, contours, map, wms, statistics, and colorMaps routes"
+                "parameter '{k}' is only supported on preview, bbox, feature, contours, viewshed, map, wms, statistics, and colorMaps routes"
             ));
         }
-    if !(route("preview") || route("bbox") || route("feature") || route("contours") || is_geojson_tile || is_ogc_map || route("statistics"))
+    if !(route("preview") || route("bbox") || route("feature") || route("contours") || route("viewshed") || is_geojson_tile || is_ogc_map || route("statistics"))
         && let Some(k) = has(&["dst_crs"]) {
             return Err(format!(
-                "parameter '{k}' is only supported on preview, bbox, feature, contours, map, and statistics routes"
+                "parameter '{k}' is only supported on preview, bbox, feature, contours, viewshed, map, and statistics routes"
             ));
         }
     if !(route("bounds") || route("info") || route("contours") || is_ogc_map || route("wms") || is_tileset_meta)
@@ -586,9 +589,9 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
     } else if let Some(k) = has(&["p", "histogram_bins", "histogram_range", "categorical", "c"]) {
         return Err(format!("parameter '{k}' is only supported on statistics routes"));
     }
-    if route("point") || route("points") || route("profile") {
+    if route("point") || route("points") || route("profile") || route("viewshed") {
         if let Some(k) = has(&["algorithm"]) {
-            return Err(format!("parameter '{k}' is not supported on point/profile routes"));
+            return Err(format!("parameter '{k}' is not supported on point/profile/viewshed routes"));
         }
     } else if !(route("bbox") || route("feature") || route("statistics") || route("contours") || (segs[0] == "mosaicjson" && route("assets")))
         && let Some(k) = has(&["coord_crs"]) {

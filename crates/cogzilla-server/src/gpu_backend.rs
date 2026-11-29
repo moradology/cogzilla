@@ -167,6 +167,15 @@ impl GpuBackend {
     pub fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::Relaxed)
     }
+
+    /// Optional GPU polar WGSL viewshed acceleration (wired in Stage 4).
+    pub fn try_viewshed_polar(
+        &self,
+        _dem: &[f32],
+        _params: &cogzilla_raster::ViewshedParams,
+    ) -> Option<cogzilla_raster::ViewshedOutput> {
+        None
+    }
 }
 
 struct InFlightGuard<'a>(&'a AtomicUsize);

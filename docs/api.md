@@ -13,19 +13,19 @@
     - 4-band: `bsi` (`((b1+b2)-(b3+b4))/((b1+b2)+(b3+b4))` over `[SWIR, RED, NIR, BLUE]`, `-1,1`)
   - Highlight-preserving Lupton RGB: `algorithm=lupton_rgb` (aliases `lupton`, `asinh_rgb`, `asinh`) with `algorithm_params={"q": 8.0, "stretch": 0.5, "minimum": 0.0}` (`minimum` accepts a scalar or `[r, g, b]` triple) stretches unclipped linear `f32` channels prior to `uint8` quantization and optional `color_formula` post-processing.
 - Metadata & OGC: `GET /conformance`, `/cog/info`, `/cog/info.geojson`, `/cog/bounds`, `/cog/validate`, `/cog/{tms}/tilejson.json`, `/cog/{tms}/WMTSCapabilities.xml`, `/cog/tiles`, `/cog/tiles/{tms}`, `/cog/{tms}/map.html`, `/cog/map`.
-- Point and statistics: `GET /cog/point/{lon},{lat}` (with `coord_crs`), `POST /cog/points` (Morton-ordered batch multi-point sampling up to `COGZILLA_MAX_BATCH_POINTS`, supporting `nearest`/`bilinear`/`cubic`, `coord_crs`, `bidx`, and `;`-separated `expression`), `POST /cog/profile` (WGS84 geodesic elevation/spectral transect along `LineString`/`MultiLineString` with `samples=`, `step_m=`, `mode=native`, automatic overview selection, default `bilinear`), `GET|POST /cog/statistics` (POST clips to a GeoJSON `Feature`, `FeatureCollection`, or geometry), `GET /cog/contours` (pure-Rust marching-squares GeoJSON `MultiLineString` isolines over optional `bbox=` or full bounds, plus `GET /cog/tiles/{tms}/{z}/{x}/{y}.geojson?algorithm=contours`).
+- Point and statistics: `GET /cog/point/{lon},{lat}` (with `coord_crs`), `POST /cog/points` (Morton-ordered batch multi-point sampling up to `COGZILLA_MAX_BATCH_POINTS`, supporting `nearest`/`bilinear`/`cubic`, `coord_crs`, `bidx`, and `;`-separated `expression`), `POST /cog/profile` (WGS84 geodesic elevation/spectral transect along `LineString`/`MultiLineString` with `samples=`, `step_m=`, `mode=native`, optional curvature-corrected LoS & 1st Fresnel Zone clearance via `observer_height_m=`, `target_height_m=`, `refraction_k=`, `frequency_mhz=`, automatic overview selection, default `bilinear`), `POST /cog/viewshed[.{png|webp|tif|npy|geojson}]` (real-time 360° geodesic viewshed with `observer`, `observer_height_m`, `target_height_m`, `max_radius_m` <= 200 km, `azimuth_range`, `refraction_k` default `0.13`, `mode=binary|agl_deficit|horizon_angle`), `GET|POST /cog/statistics` (POST clips to a GeoJSON `Feature`, `FeatureCollection`, or geometry), `GET /cog/contours` (pure-Rust marching-squares GeoJSON `MultiLineString` isolines over optional `bbox=` or full bounds, plus `GET /cog/tiles/{tms}/{z}/{x}/{y}.geojson?algorithm=contours`).
 - Crops: `GET /cog/preview[/{w}x{h}][.{ext}]`, `GET /cog/bbox/{minx},{miny},{maxx},{maxy}[/{w}x{h}][.{ext}]`, `POST /cog/feature[/{w}x{h}][.{ext}]` (supports `?width=`, `?height=`, `?max_size=0` for full native resolution, `?coord_crs=`, `?dst_crs=`, `?crs=`).
 
 **`/stac/*`** (TiTiler's `MultiBaseTilerFactory` with `STACReader`)
 
-- `GET /stac/assets`, `/stac/bounds`, `/stac/info`, `/stac/info.geojson`, `/stac/asset_statistics`, `/stac/tiles`, `/stac/tiles/{tms}`, `/stac/tiles/{tms}/{z}/{x}/{y}[@{scale}x][.{ext}]`, `/stac/{tms}/tilejson.json`, `/stac/{tms}/WMTSCapabilities.xml`, `/stac/{tms}/map.html`, `/stac/map`, `/stac/contours`, `/stac/point/{lon},{lat}`, `/stac/preview[/{w}x{h}][.{ext}]`, `/stac/bbox/...`; `GET|POST /stac/statistics`; `POST /stac/points`; `POST /stac/profile`; `POST /stac/feature[/{w}x{h}][.{ext}]`.
+- `GET /stac/assets`, `/stac/bounds`, `/stac/info`, `/stac/info.geojson`, `/stac/asset_statistics`, `/stac/tiles`, `/stac/tiles/{tms}`, `/stac/tiles/{tms}/{z}/{x}/{y}[@{scale}x][.{ext}]`, `/stac/{tms}/tilejson.json`, `/stac/{tms}/WMTSCapabilities.xml`, `/stac/{tms}/map.html`, `/stac/map`, `/stac/contours`, `/stac/point/{lon},{lat}`, `/stac/preview[/{w}x{h}][.{ext}]`, `/stac/bbox/...`; `GET|POST /stac/statistics`; `POST /stac/points`; `POST /stac/profile`; `POST /stac/viewshed[.{ext}]`; `POST /stac/feature[/{w}x{h}][.{ext}]`.
 - Supports per-asset `?asset_bidx=name|1,2,3`, mixed-resolution & mixed-CRS multi-asset compositing (e.g. Sentinel-2 10 m + 20 m bands), and `X-Assets` response headers.
 - The STAC item can be a local path, an HTTP(S) URL or an `s3://` URI. Its JSON is cached, and assets named with `?assets=red&assets=green&assets=blue` are opened concurrently.
 - Expressions can use band positions, `(b1-b2)/(b1+b2)`, or asset names, `(red-green)/(red+green)` or `{asset}_b{k}`.
 
 **`/mosaicjson/*`**, **`/algorithms`**, **`/colorMaps`**, and **`/tileMatrixSets`**
 
-- `GET /mosaicjson/{info,info.geojson,bounds,assets,statistics,point/{lon},{lat},bbox/{bbox}[/{w}x{h}][.{ext}],tiles/{tms}/{z}/{x}/{y}[@scale][.{ext}],{tms}/tilejson.json,{tms}/WMTSCapabilities.xml,{tms}/map.html}` and `POST /mosaicjson/{validate,statistics,points,profile,feature[/{w}x{h}][.{ext}]}`.
+- `GET /mosaicjson/{info,info.geojson,bounds,assets,statistics,point/{lon},{lat},bbox/{bbox}[/{w}x{h}][.{ext}],tiles/{tms}/{z}/{x}/{y}[@scale][.{ext}],{tms}/tilejson.json,{tms}/WMTSCapabilities.xml,{tms}/map.html}` and `POST /mosaicjson/{validate,statistics,points,profile,viewshed[.{ext}],feature[/{w}x{h}][.{ext}]}` (plus `POST /mosaic/viewshed[.{ext}]`).
 - `GET /algorithms`, `GET /algorithms/{algorithmId}`: TiTiler `AlgorithmFactory` metadata for all 28 supported algorithms (`hillshade`, `multidirectional_hillshade`, `shaded_relief`, `slope`, `aspect`, `curvature`, `tri`, `roughness`, `tpi`, `contours`, `terrarium`, `terrainrgb`, `lee`, `gamma_map`, `lupton_rgb`, `normalizedIndex`, `cast`, `ceil`, `floor`, `min`, `max`, `median`, `mean`, `std`, `var`, `sum`, `grayscale`, `bitonal`).
 - `GET /colorMaps`, `GET /colorMaps/{colorMapId}`: all 211 lookup tables match `rio-tiler` bit-for-bit, and `?f=png` returns a 256×20 colorbar.
 - `GET /tileMatrixSets`, `GET /tileMatrixSets/{tileMatrixSetId}`: all 13 `morecantile` OGC TileMatrixSet 2.0 JSON definitions.
@@ -242,7 +242,7 @@ Native Zarr v2 and v3 serving (consolidated `.zmetadata` / inline `consolidated_
   - `GET /zarr/{tileMatrixSetId}/tilejson.json`, `GET /zarr/{tileMatrixSetId}/map.html`, `GET /zarr/{tileMatrixSetId}/WMTSCapabilities.xml`
   - `GET /zarr/point/{lon},{lat}`, `POST /zarr/points`, `POST /zarr/profile`, `GET /zarr/preview[/{w}x{h}][.{format}]`, `GET /zarr/bbox/{minx},{miny},{maxx},{maxy}[/{w}x{h}][.{format}]`
 - **Statistics & features:**
-  - `GET /zarr/statistics`, `POST /zarr/statistics` (exact analytical coverage-weighted & ellipsoidal area-weighted zonal stats), `GET /zarr/contours` (marching-squares GeoJSON isolines + `.geojson` tiles when `algorithm=contours`), `POST /zarr/feature[/{w}x{h}][.{format}]`
+  - `GET /zarr/statistics`, `POST /zarr/statistics` (exact analytical coverage-weighted & ellipsoidal area-weighted zonal stats), `GET /zarr/contours` (marching-squares GeoJSON isolines + `.geojson` tiles when `algorithm=contours`), `POST /zarr/viewshed[.{ext}]`, `POST /zarr/feature[/{w}x{h}][.{format}]`
 
 ### Zarr-specific query parameters
 
@@ -278,9 +278,10 @@ Cloud-native PMTiles v3 raster and terrain archive serving over local files, HTT
   - `GET /pmtiles/tilejson.json`, `GET /pmtiles/{tileMatrixSetId}/tilejson.json`
   - `GET /pmtiles/WMTSCapabilities.xml`, `GET /pmtiles/{tileMatrixSetId}/WMTSCapabilities.xml`
   - `GET /pmtiles/map.html`, `GET /pmtiles/{tileMatrixSetId}/map.html`
-- **Tiles & point queries:**
+- **Tiles, point & viewshed queries:**
   - `GET /pmtiles/tiles/{z}/{x}/{y}[@{scale}x][.{ext}]` and `GET /pmtiles/tiles/{tileMatrixSetId}/{z}/{x}/{y}[@{scale}x][.{ext}]` (`WebMercatorQuad`)
   - `GET /pmtiles/point/{lon},{lat}` (samples Terrain elevation in meters or RGB raster pixel values)
+  - `POST /pmtiles/viewshed[.{png|webp|tif|npy|geojson}]` (360° geodesic viewshed over Terrain PMTiles with auto-zoom selection and `204` on observer tile holes)
 
 ### Behavior & query parameters
 

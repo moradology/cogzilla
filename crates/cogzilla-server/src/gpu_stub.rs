@@ -521,4 +521,13 @@ impl GpuBackend {
     ) -> Option<Bytes> {
         None
     }
+
+    #[inline(always)]
+    pub fn try_viewshed_polar(
+        &self,
+        _dem: &[f32],
+        _params: &cogzilla_raster::ViewshedParams,
+    ) -> Option<cogzilla_raster::ViewshedOutput> {
+        None
+    }
 }

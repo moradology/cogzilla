@@ -587,6 +587,33 @@ fn add_family_routes(
                 "get": op(tag, &format!("Marching-squares vector GeoJSON MultiLineString contours on {tag}"), cp, "application/geo+json")
             }),
         );
+
+        let mut vp = extra_family();
+        vp.extend(common_band_render_params());
+        vp.push(q_str("coord_crs", false, "CRS of observer coordinate (default WGS84)"));
+        vp.push(q_str("dst_crs", false, "Output raster/GeoJSON coordinate CRS"));
+        vp.push(q_int("max_size", "Maximum viewshed grid dimension (default 1024, clamped <= 4096)"));
+        vp.push(q_int("width", "Explicit viewshed grid width (>= 3)"));
+        vp.push(q_int("height", "Explicit viewshed grid height (>= 3)"));
+        vp.push(q_str("observer_height_m", false, "Observer height above ground in metres (default 2.0)"));
+        vp.push(q_str("target_height_m", false, "Target height above ground in metres (default 0.0)"));
+        vp.push(q_str("max_radius_m", false, "Maximum geodesic viewshed radius in metres (default 50000, hard cap 200000)"));
+        vp.push(q_str("refraction_k", false, "Atmospheric refraction coefficient k (default 0.13; effective curvature 1 - k)"));
+        vp.push(q_str("mode", false, "Viewshed output mode: binary (default), agl_deficit (min_agl), or horizon_angle"));
+        paths.insert(
+            format!("{prefix}/viewshed"),
+            json!({
+                "post": post_op(tag, &format!("Real-time 360° geodesic viewshed on {tag}"), vp.clone(), "#/components/schemas/GeoJSONFeature", "image/png")
+            }),
+        );
+        let mut vp_fmt = vp;
+        vp_fmt.push(path_param("format", "string", "Viewshed output format (png, webp, tif, npy, geojson)"));
+        paths.insert(
+            format!("{prefix}/viewshed.{{format}}"),
+            json!({
+                "post": post_op(tag, &format!("Real-time 360° geodesic viewshed in explicit output format on {tag}"), vp_fmt, "#/components/schemas/GeoJSONFeature", "image/png")
+            }),
+        );
     }
 }
 
@@ -722,13 +749,13 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         );
     }
 
-    // Point query (elevation or raster RGB)
+    // Point query (elevation or raster RGB) & Viewshed
     {
         let mut p = vec![
             path_param("lon", "number", "Longitude or X coordinate"),
             path_param("lat", "number", "Latitude or Y coordinate"),
-            url_p,
-            enc_p,
+            url_p.clone(),
+            enc_p.clone(),
         ];
         p.push(q_int("z", "Tile zoom level override (defaults to archive max_zoom)"));
         p.push(q_arr("bidx", "integer", false, "1-based band indexes"));
@@ -738,6 +765,22 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         paths.insert(
             "/pmtiles/point/{lon},{lat}".into(),
             json!({ "get": op(tag, "Sample elevation or raster pixel values at lon,lat from PMTiles", p, "application/json") }),
+        );
+
+        let mut vp = vec![url_p, enc_p];
+        vp.extend(common_band_render_params());
+        vp.push(q_str("coord_crs", false, "CRS of observer coordinate (default WGS84)"));
+        vp.push(q_str("dst_crs", false, "Output raster/GeoJSON coordinate CRS"));
+        vp.push(q_int("max_size", "Maximum viewshed grid dimension (default 1024, clamped <= 4096)"));
+        vp.push(q_int("z", "Optional PMTiles zoom level override"));
+        paths.insert(
+            "/pmtiles/viewshed".into(),
+            json!({ "post": post_op(tag, "Real-time 360° geodesic viewshed over Terrain PMTiles", vp.clone(), "#/components/schemas/GeoJSONFeature", "image/png") }),
+        );
+        vp.push(path_param("format", "string", "Viewshed output format (png, webp, tif, npy, geojson)"));
+        paths.insert(
+            "/pmtiles/viewshed.{format}".into(),
+            json!({ "post": post_op(tag, "Real-time 360° geodesic viewshed over Terrain PMTiles in explicit format", vp, "#/components/schemas/GeoJSONFeature", "image/png") }),
         );
     }
 }
