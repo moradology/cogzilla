@@ -1999,3 +1999,277 @@ fn render_rgb_cubic<const N: usize>(
     }
 }
 
+/// Parameters for Lupton (2004) intensity-coupled `asinh` highlight-preserving RGB stretch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LuptonParams {
+    /// Non-linearity softening parameter (`Q`, default `8.0`).
+    pub q: f32,
+    /// Linear normalization scale (`stretch`, default `0.5`).
+    pub stretch: f32,
+    /// Per-channel black-level pedestal subtracted before stretching (default `[0.0; 3]`).
+    pub minimum: [f32; 3],
+}
+
+impl Default for LuptonParams {
+    fn default() -> Self {
+        Self {
+            q: 8.0,
+            stretch: 0.5,
+            minimum: [0.0; 3],
+        }
+    }
+}
+
+/// Evaluate Lupton (2004) `asinh` RGB stretch on unclipped linear `(r, g, b)` floats.
+///
+/// Scales `(R - m_r, G - m_g, B - m_b)` by a single intensity-coupled factor
+/// `asinh(Q * I / stretch) / (Q * I)` where `I = (R' + G' + B') / 3`, then divides all three
+/// channels by `max(R_out, G_out, B_out)` when `max > 1.0` so bright clouds/sand preserve true
+/// chromaticity instead of clipping independently. Output is rounded `[0.0..=255.0]`.
+#[inline(always)]
+pub fn lupton_rgb_f32(r: f32, g: f32, b: f32, params: &LuptonParams) -> [f32; 3] {
+    let rl = (r - params.minimum[0]).max(0.0);
+    let gl = (g - params.minimum[1]).max(0.0);
+    let bl = (b - params.minimum[2]).max(0.0);
+    let intensity = (rl + gl + bl) * (1.0 / 3.0);
+    if intensity <= 0.0 || intensity.is_nan() {
+        return [0.0, 0.0, 0.0];
+    }
+    let q = params.q.max(1e-6);
+    let stretch = params.stretch.max(1e-6);
+    let qi = q * intensity;
+    let scale = (qi / stretch).asinh() / qi;
+    let mut rf = rl * scale;
+    let mut gf = gl * scale;
+    let mut bf = bl * scale;
+    let max_c = rf.max(gf).max(bf);
+    if max_c > 1.0 {
+        let inv_m = 1.0 / max_c;
+        rf *= inv_m;
+        gf *= inv_m;
+        bf *= inv_m;
+    }
+    [
+        (rf * 255.0).clamp(0.0, 255.0).round(),
+        (gf * 255.0).clamp(0.0, 255.0).round(),
+        (bf * 255.0).clamp(0.0, 255.0).round(),
+    ]
+}
+
+/// Convenience `u8` wrapper around [`lupton_rgb_f32`].
+#[inline(always)]
+pub fn lupton_rgb_u8(r: f32, g: f32, b: f32, params: &LuptonParams) -> [u8; 3] {
+    let [rf, gf, bf] = lupton_rgb_f32(r, g, b, params);
+    [rf as u8, gf as u8, bf as u8]
+}
+
+/// Fused 3-band Lupton `asinh` RGB tile kernel operating directly on unclipped `f32` samples.
+pub fn render_lupton_rgb<const N: usize>(
+    plan: &CoordPlan<N>,
+    srcs: &[BandSource<'_>; 3],
+    params: &LuptonParams,
+    resample: ResampleMode,
+    format: OutputFormat,
+) -> Bytes {
+    if srcs[0].all_nodata && srcs[1].all_nodata && srcs[2].all_nodata {
+        return empty_tile_bytes(N as u32, format, 3);
+    }
+    let fill = [
+        srcs[0].nodata_fill(),
+        srcs[1].nodata_fill(),
+        srcs[2].nodata_fill(),
+    ];
+    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
+    let clean = plan.all_in_bounds()
+        && srcs[0].is_clean_inbounds(c0, c1, r0, r1)
+        && srcs[1].is_clean_inbounds(c0, c1, r0, r1)
+        && srcs[2].is_clean_inbounds(c0, c1, r0, r1);
+    let (scale_x, scale_y) = coord_plan_scale(plan);
+    let widen = resample != ResampleMode::Nearest && super::plan_widened_scale(plan, resample).is_some();
+    let wide = widen.then(|| {
+        [
+            super::WidenedSampler::new(resample, scale_x, scale_y),
+            super::WidenedSampler::new(resample, scale_x, scale_y),
+            super::WidenedSampler::new(resample, scale_x, scale_y),
+        ]
+    });
+
+    let sample_rgb = |u: f32, v: f32| -> (f32, f32, f32) {
+        match (resample, clean) {
+            (
+                ResampleMode::Bilinear
+                | ResampleMode::Cubic
+                | ResampleMode::CubicSpline
+                | ResampleMode::Lanczos,
+                _,
+            ) if widen => match &wide {
+                Some(w) => (
+                    w[0].sample(&srcs[0], u, v),
+                    w[1].sample(&srcs[1], u, v),
+                    w[2].sample(&srcs[2], u, v),
+                ),
+                None => (f32::NAN, f32::NAN, f32::NAN),
+            },
+            (ResampleMode::Cubic, _) => (
+                sample_cubic(&srcs[0], u, v),
+                sample_cubic(&srcs[1], u, v),
+                sample_cubic(&srcs[2], u, v),
+            ),
+            (ResampleMode::Bilinear, true) => (
+                sample_bilinear::<true>(&srcs[0], u, v),
+                sample_bilinear::<true>(&srcs[1], u, v),
+                sample_bilinear::<true>(&srcs[2], u, v),
+            ),
+            (ResampleMode::Bilinear, false) => (
+                sample_bilinear::<false>(&srcs[0], u, v),
+                sample_bilinear::<false>(&srcs[1], u, v),
+                sample_bilinear::<false>(&srcs[2], u, v),
+            ),
+            (ResampleMode::Nearest, true) => (
+                sample_nearest::<true>(&srcs[0], u, v),
+                sample_nearest::<true>(&srcs[1], u, v),
+                sample_nearest::<true>(&srcs[2], u, v),
+            ),
+            (ResampleMode::Nearest, false) => (
+                sample_nearest::<false>(&srcs[0], u, v),
+                sample_nearest::<false>(&srcs[1], u, v),
+                sample_nearest::<false>(&srcs[2], u, v),
+            ),
+            (other, _) => (
+                sample_general_unwidened(&srcs[0], u, v, scale_x, scale_y, other),
+                sample_general_unwidened(&srcs[1], u, v, scale_x, scale_y, other),
+                sample_general_unwidened(&srcs[2], u, v, scale_x, scale_y, other),
+            ),
+        }
+    };
+
+    match format {
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
+            let plane_bytes = N * N * 4;
+            let mut out = vec![0u8; plane_bytes * 3];
+            let (r_plane, rest) = out.split_at_mut(plane_bytes);
+            let (g_plane, b_plane) = rest.split_at_mut(plane_bytes);
+            for py in 0..N {
+                let row_off = py * N;
+                for_each_pixel_in_row(plan, py, |px, u, v| {
+                    let (r, g, b) = sample_rgb(u, v);
+                    let off = (row_off + px) * 4;
+                    if !r.is_finite() && !g.is_finite() && !b.is_finite() {
+                        r_plane[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+                        g_plane[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+                        b_plane[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+                    } else {
+                        let [rf, gf, bf] = lupton_rgb_f32(
+                            if r.is_finite() { r } else { fill[0] },
+                            if g.is_finite() { g } else { fill[1] },
+                            if b.is_finite() { b } else { fill[2] },
+                            params,
+                        );
+                        r_plane[off..off + 4].copy_from_slice(&rf.to_le_bytes());
+                        g_plane[off..off + 4].copy_from_slice(&gf.to_le_bytes());
+                        b_plane[off..off + 4].copy_from_slice(&bf.to_le_bytes());
+                    }
+                });
+            }
+            Bytes::from(out)
+        }
+        OutputFormat::Png => SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let sc = &mut *guard;
+            let stride = 1 + N * 4;
+            let total = N * stride;
+            if sc.img_buf.len() < total {
+                sc.img_buf.resize(total, 0);
+            }
+            if sc.row_buf.len() < N * 4 {
+                sc.row_buf.resize(N * 4, 0);
+            }
+            for py in 0..N {
+                let row = &mut sc.row_buf[..N * 4];
+                for_each_pixel_in_row(plan, py, |px, u, v| {
+                    let (r, g, b) = sample_rgb(u, v);
+                    let off = px * 4;
+                    if !r.is_finite() && !g.is_finite() && !b.is_finite() {
+                        row[off..off + 4].fill(0);
+                    } else {
+                        let [ru, gu, bu] = lupton_rgb_u8(
+                            if r.is_finite() { r } else { fill[0] },
+                            if g.is_finite() { g } else { fill[1] },
+                            if b.is_finite() { b } else { fill[2] },
+                            params,
+                        );
+                        row[off] = ru;
+                        row[off + 1] = gu;
+                        row[off + 2] = bu;
+                        row[off + 3] = 255;
+                    }
+                });
+                filter_sub_rgba_row(row, &mut sc.img_buf[py * stride..(py + 1) * stride]);
+            }
+            encode_filtered_png(N as u32, N as u32, 6, &sc.img_buf[..total])
+        }),
+        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+            SCRATCH.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let sc = &mut *guard;
+                let total = N * N * 4;
+                if sc.img_buf.len() < total {
+                    sc.img_buf.resize(total, 0);
+                }
+                let buf = &mut sc.img_buf[..total];
+                for py in 0..N {
+                    for_each_pixel_in_row(plan, py, |px, u, v| {
+                        let (r, g, b) = sample_rgb(u, v);
+                        let off = (py * N + px) * 4;
+                        if !r.is_finite() && !g.is_finite() && !b.is_finite() {
+                            buf[off..off + 4].fill(0);
+                        } else {
+                            let [ru, gu, bu] = lupton_rgb_u8(
+                                if r.is_finite() { r } else { fill[0] },
+                                if g.is_finite() { g } else { fill[1] },
+                                if b.is_finite() { b } else { fill[2] },
+                                params,
+                            );
+                            buf[off] = ru;
+                            buf[off + 1] = gu;
+                            buf[off + 2] = bu;
+                            buf[off + 3] = 255;
+                        }
+                    });
+                }
+                match format {
+                    OutputFormat::Jpeg { quality: jq } => encode_jpeg_rgba(N as u32, N as u32, buf, jq),
+                    OutputFormat::Webp { quality } => encode_webp_rgba(N as u32, N as u32, buf, quality),
+                    OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
+                    _ => unreachable!(),
+                }
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lupton_preserves_hue_ratios_without_bright_channel_clipping() {
+        let p = LuptonParams {
+            q: 8.0,
+            stretch: 2000.0,
+            minimum: [100.0, 100.0, 100.0],
+        };
+        let bright = lupton_rgb_f32(15_100.0, 10_100.0, 5_100.0, &p);
+        assert!(bright[0] > bright[1] && bright[1] > bright[2], "bright={bright:?}");
+        let ratio_rg = bright[0] / bright[1];
+        assert!((ratio_rg - 1.5).abs() < 0.03, "expected 3:2 ratio, got {ratio_rg} ({bright:?})");
+        let ratio_rb = bright[0] / bright[2];
+        assert!((ratio_rb - 3.0).abs() < 0.06, "expected 3:1 ratio, got {ratio_rb} ({bright:?})");
+
+        let dark = lupton_rgb_f32(300.0, 200.0, 150.0, &p);
+        assert!(dark[0] >= 10.0 && dark[0] > dark[1] && dark[1] > dark[2], "dark={dark:?}");
+
+        assert_eq!(lupton_rgb_u8(50.0, 100.0, 20.0, &p), [0, 0, 0]);
+    }
+}
+

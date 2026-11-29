@@ -2028,15 +2028,18 @@ async fn render_bbox_core(
             }
             BandRequest::Single { band_1based, .. }
             | BandRequest::Terrain { band_1based, .. }
-            | BandRequest::Dem { band_1based, .. }
-            | BandRequest::Spectral1 { band_1based, .. } => check_band(*band_1based)?,
-            BandRequest::SarRgb { bands_1based, .. }
-            | BandRequest::Spectral2 { bands_1based, .. } => {
+            | BandRequest::Dem { band_1based, .. } => check_band(*band_1based)?,
+            BandRequest::Spectral { expr, bands_1based, .. } => {
+                for &b in &bands_1based[..expr.required_bands()] {
+                    check_band(b)?;
+                }
+            }
+            BandRequest::SarRgb { bands_1based, .. } => {
                 check_band(bands_1based[0])?;
                 check_band(bands_1based[1])?;
             }
             BandRequest::Rgb { bands_1based, .. }
-            | BandRequest::Spectral3 { bands_1based, .. } => {
+            | BandRequest::LuptonRgb { bands_1based, .. } => {
                 check_band(bands_1based[0])?;
                 check_band(bands_1based[1])?;
                 check_band(bands_1based[2])?;
@@ -2736,15 +2739,9 @@ async fn render_bbox_core(
                             )
                             .and_then(GpuBboxResult::into_stats)
                         }
-                        BandRequest::Spectral1 {
-                            expr, band_1based, ..
-                        } => dispatch_spectral_stats(*expr, std::slice::from_ref(band_1based)),
-                        BandRequest::Spectral2 {
+                        BandRequest::Spectral {
                             expr, bands_1based, ..
-                        } => dispatch_spectral_stats(*expr, bands_1based),
-                        BandRequest::Spectral3 {
-                            expr, bands_1based, ..
-                        } => dispatch_spectral_stats(*expr, bands_1based),
+                        } => dispatch_spectral_stats(*expr, &bands_1based[..expr.required_bands()]),
                         _ => None,
                     };
                     if let Some(gs) = gpu_stats {
@@ -2840,15 +2837,9 @@ async fn render_bbox_core(
                         )
                         .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
                     }
-                    BandRequest::Spectral1 {
-                        expr, band_1based, ..
-                    } => dispatch_spectral_f32(*expr, std::slice::from_ref(band_1based)),
-                    BandRequest::Spectral2 {
+                    BandRequest::Spectral {
                         expr, bands_1based, ..
-                    } => dispatch_spectral_f32(*expr, bands_1based),
-                    BandRequest::Spectral3 {
-                        expr, bands_1based, ..
-                    } => dispatch_spectral_f32(*expr, bands_1based),
+                    } => dispatch_spectral_f32(*expr, &bands_1based[..expr.required_bands()]),
                     BandRequest::Rgb { bands_1based, .. } => {
                         let r0 = get_band_refs(bands_1based[0], 0);
                         let r1 = get_band_refs(bands_1based[1], 1);
@@ -3085,35 +3076,34 @@ async fn render_bbox_core(
                         });
                     }
                 }
-                BandRequest::Spectral1 {
-                    expr, band_1based, ..
-                } => {
-                    let refs = get_band_refs(*band_1based, 0);
-                    let src = make_src!(&refs);
-                    coord_map.for_each_uv(w, h, |_, u, v| {
-                        out.put_slice(&expr.eval1(sample(&src, u, v)).to_le_bytes());
-                    });
-                }
-                BandRequest::Spectral2 {
+                BandRequest::Spectral {
                     expr, bands_1based, ..
                 } => {
-                    let r0 = get_band_refs(bands_1based[0], 0);
-                    let r1 = get_band_refs(bands_1based[1], 1);
-                    let s0 = make_src!(&r0);
-                    let s1 = make_src!(&r1);
+                    let nb = expr.required_bands();
+                    let ref_vecs: Vec<_> = bands_1based[..nb]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, &b)| get_band_refs(b, slot))
+                        .collect();
+                    let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                    let mut vals = [0.0f32; 4];
                     coord_map.for_each_uv(w, h, |_, u, v| {
-                        let a = sample(&s0, u, v);
-                        let b = sample(&s1, u, v);
-                        let val = if a.is_nan() || b.is_nan() {
-                            f32::NAN
-                        } else {
-                            expr.eval2(a, b)
-                        };
-                        out.put_slice(&val.to_le_bytes());
+                        let mut nan = false;
+                        for (slot, s) in srcs.iter().enumerate() {
+                            let val = sample(s, u, v);
+                            if val.is_nan() {
+                                nan = true;
+                                break;
+                            }
+                            vals[slot] = val;
+                        }
+                        let out_v = if nan { f32::NAN } else { expr.eval_slice(&vals[..nb]) };
+                        out.put_slice(&out_v.to_le_bytes());
                     });
                 }
-                BandRequest::Spectral3 {
-                    expr, bands_1based, ..
+                BandRequest::LuptonRgb {
+                    bands_1based,
+                    params,
                 } => {
                     let r0 = get_band_refs(bands_1based[0], 0);
                     let r1 = get_band_refs(bands_1based[1], 1);
@@ -3121,17 +3111,31 @@ async fn render_bbox_core(
                     let s0 = make_src!(&r0);
                     let s1 = make_src!(&r1);
                     let s2 = make_src!(&r2);
+                    let mut g_plane = Vec::with_capacity(w * h * 4);
+                    let mut b_plane = Vec::with_capacity(w * h * 4);
+                    out.reserve(w * h * 8);
                     coord_map.for_each_uv(w, h, |_, u, v| {
-                        let a = sample(&s0, u, v);
-                        let b = sample(&s1, u, v);
-                        let c = sample(&s2, u, v);
-                        let val = if a.is_nan() || b.is_nan() || c.is_nan() {
-                            f32::NAN
+                        let r = sample(&s0, u, v);
+                        let g = sample(&s1, u, v);
+                        let b = sample(&s2, u, v);
+                        if !r.is_finite() && !g.is_finite() && !b.is_finite() {
+                            out.put_slice(&f32::NAN.to_le_bytes());
+                            g_plane.extend_from_slice(&f32::NAN.to_le_bytes());
+                            b_plane.extend_from_slice(&f32::NAN.to_le_bytes());
                         } else {
-                            expr.eval3(a, b, c)
-                        };
-                        out.put_slice(&val.to_le_bytes());
+                            let [rf, gf, bf] = cogzilla_kernel::lupton_rgb_f32(
+                                if r.is_finite() { r } else { s0.nodata_fill() },
+                                if g.is_finite() { g } else { s1.nodata_fill() },
+                                if b.is_finite() { b } else { s2.nodata_fill() },
+                                params,
+                            );
+                            out.put_slice(&rf.to_le_bytes());
+                            g_plane.extend_from_slice(&gf.to_le_bytes());
+                            b_plane.extend_from_slice(&bf.to_le_bytes());
+                        }
                     });
+                    out.put_slice(&g_plane);
+                    out.put_slice(&b_plane);
                 }
                 BandRequest::Rgb { bands_1based, .. } => {
                     let r0 = get_band_refs(bands_1based[0], 0);
@@ -3245,9 +3249,7 @@ async fn render_bbox_core(
                 bands,
                 BandRequest::Single { .. }
                     | BandRequest::CustomExpr { .. }
-                    | BandRequest::Spectral1 { .. }
-                    | BandRequest::Spectral2 { .. }
-                    | BandRequest::Spectral3 { .. }
+                    | BandRequest::Spectral { .. }
                     | BandRequest::Speckle { .. }
             ) || matches!(bands, BandRequest::Dem { algorithm, .. } if !algorithm.is_colorized_rgba()))
         {
@@ -3588,29 +3590,41 @@ async fn render_bbox_core(
                     )
                     .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
                 }
-                BandRequest::Spectral1 {
+                BandRequest::LuptonRgb {
+                    bands_1based,
+                    params,
+                } if custom_lut.is_none() => {
+                    let r0 = get_band_refs(bands_1based[0], 0);
+                    let r1 = get_band_refs(bands_1based[1], 1);
+                    let r2 = get_band_refs(bands_1based[2], 2);
+                    let srcs = [make_src!(&r0), make_src!(&r1), make_src!(&r2)];
+                    gpu.try_render_bbox(
+                        coords,
+                        &crate::gpu_backend::GpuBboxBands::Rgb {
+                            cache_key: mb_key(bands_1based, &srcs),
+                            srcs: &srcs,
+                        },
+                        &crate::gpu_backend::GpuBboxOutput::StyledLuptonRgb {
+                            params,
+                            resample,
+                            format,
+                            color_formula,
+                            return_mask,
+                        },
+                    )
+                    .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                }
+                BandRequest::Spectral {
                     expr,
-                    band_1based,
+                    bands_1based,
                     rescale,
                     colormap,
                 } => dispatch_spectral_rgba(
                     *expr,
-                    std::slice::from_ref(band_1based),
+                    &bands_1based[..expr.required_bands()],
                     *rescale,
                     *colormap,
                 ),
-                BandRequest::Spectral2 {
-                    expr,
-                    bands_1based,
-                    rescale,
-                    colormap,
-                } => dispatch_spectral_rgba(*expr, bands_1based, *rescale, *colormap),
-                BandRequest::Spectral3 {
-                    expr,
-                    bands_1based,
-                    rescale,
-                    colormap,
-                } => dispatch_spectral_rgba(*expr, bands_1based, *rescale, *colormap),
                 _ => None,
             };
             if let Some(bytes) = gpu_out {
@@ -3873,59 +3887,46 @@ async fn render_bbox_core(
                     &mut rgba,
                 );
             }
-            BandRequest::Spectral1 {
-                expr,
-                band_1based,
-                rescale,
-                colormap,
-            } => {
-                let refs = get_band_refs(*band_1based, 0);
-                let src = make_src!(&refs);
-                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
-                coord_map.for_each_uv(w, h, |i, u, v| {
-                    let val = expr.eval1(sample(&src, u, v));
-                    if !val.is_nan() {
-                        let [r, g, b, a] = map_color(val, rescale.0, inv, *colormap);
-                        rgba[i * 4] = r;
-                        rgba[i * 4 + 1] = g;
-                        rgba[i * 4 + 2] = b;
-                        rgba[i * 4 + 3] = a;
-                    }
-                });
-            }
-            BandRequest::Spectral2 {
+            BandRequest::Spectral {
                 expr,
                 bands_1based,
                 rescale,
                 colormap,
             } => {
-                let r0 = get_band_refs(bands_1based[0], 0);
-                let r1 = get_band_refs(bands_1based[1], 1);
-                let s0 = make_src!(&r0);
-                let s1 = make_src!(&r1);
+                let nb = expr.required_bands();
+                let ref_vecs: Vec<_> = bands_1based[..nb]
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &b)| get_band_refs(b, slot))
+                    .collect();
+                let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+                let mut vals = [0.0f32; 4];
                 coord_map.for_each_uv(w, h, |i, u, v| {
-                    let a = sample(&s0, u, v);
-                    let b = sample(&s1, u, v);
-                    let val = if a.is_nan() || b.is_nan() {
-                        f32::NAN
-                    } else {
-                        expr.eval2(a, b)
-                    };
-                    if !val.is_nan() {
-                        let [r, g, b, al] = map_color(val, rescale.0, inv, *colormap);
-                        rgba[i * 4] = r;
-                        rgba[i * 4 + 1] = g;
-                        rgba[i * 4 + 2] = b;
-                        rgba[i * 4 + 3] = al;
+                    let mut nan = false;
+                    for (slot, s) in srcs.iter().enumerate() {
+                        let val = sample(s, u, v);
+                        if val.is_nan() {
+                            nan = true;
+                            break;
+                        }
+                        vals[slot] = val;
+                    }
+                    if !nan {
+                        let out_v = expr.eval_slice(&vals[..nb]);
+                        if !out_v.is_nan() {
+                            let [r, g, b, al] = map_color(out_v, rescale.0, inv, *colormap);
+                            rgba[i * 4] = r;
+                            rgba[i * 4 + 1] = g;
+                            rgba[i * 4 + 2] = b;
+                            rgba[i * 4 + 3] = al;
+                        }
                     }
                 });
             }
-            BandRequest::Spectral3 {
-                expr,
+            BandRequest::LuptonRgb {
                 bands_1based,
-                rescale,
-                colormap,
+                params,
             } => {
                 let r0 = get_band_refs(bands_1based[0], 0);
                 let r1 = get_band_refs(bands_1based[1], 1);
@@ -3933,22 +3934,22 @@ async fn render_bbox_core(
                 let s0 = make_src!(&r0);
                 let s1 = make_src!(&r1);
                 let s2 = make_src!(&r2);
-                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+                let fill = [s0.nodata_fill(), s1.nodata_fill(), s2.nodata_fill()];
                 coord_map.for_each_uv(w, h, |i, u, v| {
-                    let a = sample(&s0, u, v);
-                    let b = sample(&s1, u, v);
-                    let c = sample(&s2, u, v);
-                    let val = if a.is_nan() || b.is_nan() || c.is_nan() {
-                        f32::NAN
-                    } else {
-                        expr.eval3(a, b, c)
-                    };
-                    if !val.is_nan() {
-                        let [r, g, b, al] = map_color(val, rescale.0, inv, *colormap);
-                        rgba[i * 4] = r;
-                        rgba[i * 4 + 1] = g;
-                        rgba[i * 4 + 2] = b;
-                        rgba[i * 4 + 3] = al;
+                    let r = sample(&s0, u, v);
+                    let g = sample(&s1, u, v);
+                    let b = sample(&s2, u, v);
+                    if r.is_finite() || g.is_finite() || b.is_finite() {
+                        let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(
+                            if r.is_finite() { r } else { fill[0] },
+                            if g.is_finite() { g } else { fill[1] },
+                            if b.is_finite() { b } else { fill[2] },
+                            params,
+                        );
+                        rgba[i * 4] = ru;
+                        rgba[i * 4 + 1] = gu;
+                        rgba[i * 4 + 2] = bu;
+                        rgba[i * 4 + 3] = 255;
                     }
                 });
             }

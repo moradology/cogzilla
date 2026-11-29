@@ -6,9 +6,9 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{
-    BandSource, OutputFormat, RgbStyle, SingleBandStyle, empty_tile_bytes, render_bandmath1,
-    render_bandmath2, render_bandmath3, render_dem_algorithm, render_expr_vm, render_rgb_bands,
-    render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
+    BandSource, OutputFormat, RgbStyle, SingleBandStyle, empty_tile_bytes, render_bandmath,
+    render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands, render_sar_rgb,
+    render_single_band, render_speckle_tile, render_terrain_tile,
 };
 use cogzilla_proj::{CoordPlan, tile_bounds_3857};
 
@@ -498,13 +498,18 @@ impl TileEngine {
                     render_dem_algorithm::<N>(&plan, &src, *algorithm, pixel_size_m, &style)
                 }).await)
             }
-            BandRequest::Spectral1 {
+            BandRequest::Spectral {
                 expr,
-                band_1based,
+                bands_1based,
                 rescale,
                 colormap,
             } => {
-                let src = make_src(*band_1based)?;
+                let nb = expr.required_bands();
+                let active = &bands_1based[..nb];
+                let srcs: Vec<BandSource<'_>> = active
+                    .iter()
+                    .map(|&b| make_src(b))
+                    .collect::<Result<_, _>>()?;
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -513,14 +518,15 @@ impl TileEngine {
                     format: req.format,
                 };
                 if let Some(gpu) = &self.gpu {
-                    let cid = cogs[band_1based.saturating_sub(1) as usize].id;
+                    let sid = scene_cog_id(active);
+                    let seq_bands: Vec<u16> = (1..=nb as u16).collect();
                     if let Some(bytes) = gpu
                         .try_render_spectral::<N>(
-                            cid,
+                            sid,
                             ifd_idx,
-                            &[1],
+                            &seq_bands,
                             &plan,
-                            std::slice::from_ref(&src),
+                            &srcs,
                             *expr,
                             &style,
                         )
@@ -531,8 +537,42 @@ impl TileEngine {
                     }
                 }
                 Ok(run_cpu_render(N, style.resample, || {
-                    render_bandmath1::<N>(&plan, &src, *expr, &style)
-                }).await)
+                    render_bandmath::<N>(&plan, &srcs, *expr, &style)
+                })
+                .await)
+            }
+            BandRequest::LuptonRgb {
+                bands_1based,
+                params,
+            } => {
+                let srcs = [
+                    make_src(bands_1based[0])?,
+                    make_src(bands_1based[1])?,
+                    make_src(bands_1based[2])?,
+                ];
+                if let Some(gpu) = &self.gpu {
+                    let sid = scene_cog_id(bands_1based);
+                    if let Some(bytes) = gpu
+                        .try_render_lupton_rgb::<N>(
+                            sid,
+                            ifd_idx,
+                            [1, 2, 3],
+                            &plan,
+                            &srcs,
+                            params,
+                            req.resample,
+                            req.format,
+                        )
+                        .await
+                    {
+                        self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                        return Ok(bytes);
+                    }
+                }
+                Ok(run_cpu_render(N, req.resample, || {
+                    render_lupton_rgb::<N>(&plan, &srcs, params, req.resample, req.format)
+                })
+                .await)
             }
             BandRequest::SarRgb {
                 bands_1based,
@@ -558,74 +598,6 @@ impl TileEngine {
                 }
                 Ok(run_cpu_render(N, style.resample, || {
                     render_sar_rgb::<N>(&plan, &srcs, &style)
-                }).await)
-            }
-            BandRequest::Spectral2 {
-                expr,
-                bands_1based,
-                rescale,
-                colormap,
-            } => {
-                let srcs = [make_src(bands_1based[0])?, make_src(bands_1based[1])?];
-                let style = SingleBandStyle {
-                    rescale_min: rescale.0,
-                    rescale_max: rescale.1,
-                    colormap: *colormap,
-                    resample: req.resample,
-                    format: req.format,
-                };
-                if let Some(gpu) = &self.gpu {
-                    let sid = scene_cog_id(bands_1based);
-                    if let Some(bytes) = gpu
-                        .try_render_spectral::<N>(sid, ifd_idx, &[1, 2], &plan, &srcs, *expr, &style)
-                        .await
-                    {
-                        self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        return Ok(bytes);
-                    }
-                }
-                Ok(run_cpu_render(N, style.resample, || {
-                    render_bandmath2::<N>(&plan, &srcs, *expr, &style)
-                }).await)
-            }
-            BandRequest::Spectral3 {
-                expr,
-                bands_1based,
-                rescale,
-                colormap,
-            } => {
-                let srcs = [
-                    make_src(bands_1based[0])?,
-                    make_src(bands_1based[1])?,
-                    make_src(bands_1based[2])?,
-                ];
-                let style = SingleBandStyle {
-                    rescale_min: rescale.0,
-                    rescale_max: rescale.1,
-                    colormap: *colormap,
-                    resample: req.resample,
-                    format: req.format,
-                };
-                if let Some(gpu) = &self.gpu {
-                    let sid = scene_cog_id(bands_1based);
-                    if let Some(bytes) = gpu
-                        .try_render_spectral::<N>(
-                            sid,
-                            ifd_idx,
-                            &[1, 2, 3],
-                            &plan,
-                            &srcs,
-                            *expr,
-                            &style,
-                        )
-                        .await
-                    {
-                        self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        return Ok(bytes);
-                    }
-                }
-                Ok(run_cpu_render(N, style.resample, || {
-                    render_bandmath3::<N>(&plan, &srcs, *expr, &style)
                 }).await)
             }
             BandRequest::Rgb {

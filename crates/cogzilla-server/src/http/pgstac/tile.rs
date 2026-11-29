@@ -639,7 +639,7 @@ pub(super) async fn tile(
             let band_math = pq.expr_raw.as_ref().filter(|_| {
                 matches!(
                     treq.bands,
-                    BandRequest::Spectral1 { .. } | BandRequest::Spectral2 { .. } | BandRequest::Spectral3 { .. } | BandRequest::CustomExpr { .. }
+                    BandRequest::Spectral { .. } | BandRequest::CustomExpr { .. }
                 )
             });
             if matches!(treq.format, OutputFormat::Npy)

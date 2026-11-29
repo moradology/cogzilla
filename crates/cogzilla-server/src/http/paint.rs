@@ -52,6 +52,7 @@ pub(super) fn formula_levels(formula: &ColorFormula) -> [u8; 256] {
 pub(super) enum Paint {
     Gray { min: f32, max: f32, colormap: ColormapName },
     Rgb { min: [f32; 3], max: [f32; 3] },
+    Lupton(cogzilla_kernel::LuptonParams),
 }
 
 impl Paint {
@@ -59,9 +60,7 @@ impl Paint {
     pub(super) fn of(bands: &BandRequest) -> Option<Self> {
         Some(match bands {
             BandRequest::Single { rescale, colormap, .. }
-            | BandRequest::Spectral1 { rescale, colormap, .. }
-            | BandRequest::Spectral2 { rescale, colormap, .. }
-            | BandRequest::Spectral3 { rescale, colormap, .. }
+            | BandRequest::Spectral { rescale, colormap, .. }
             | BandRequest::CustomExpr { rescale, colormap, .. } => Self::Gray { min: rescale.0, max: rescale.1, colormap: *colormap },
             BandRequest::Dem { algorithm, rescale, colormap, .. } => {
                 if algorithm.is_colorized_rgba() {
@@ -71,6 +70,7 @@ impl Paint {
             }
             BandRequest::Rgb { rescale_min, rescale_max, .. }
             | BandRequest::SarRgb { rescale_min, rescale_max, .. } => Self::Rgb { min: *rescale_min, max: *rescale_max },
+            BandRequest::LuptonRgb { params, .. } => Self::Lupton(*params),
             BandRequest::Speckle {
                 post,
                 bands_1based,
@@ -128,11 +128,33 @@ impl Paint {
                     })
                     .collect()
             }
+            (Self::Lupton(params), 3) => {
+                let (red, rest) = selected.values.split_at(pixels);
+                let (green, blue) = rest.split_at(pixels);
+                red.iter()
+                    .zip(green)
+                    .zip(blue)
+                    .map(|((r, g), b)| {
+                        if r.is_nan() && g.is_nan() && b.is_nan() {
+                            NOTHING
+                        } else {
+                            let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(
+                                if r.is_nan() { 0.0 } else { *r },
+                                if g.is_nan() { 0.0 } else { *g },
+                                if b.is_nan() { 0.0 } else { *b },
+                                params,
+                            );
+                            [ru, gu, bu, 255]
+                        }
+                    })
+                    .collect()
+            }
             _ => {
                 // One band: the request's colour map, or grey for the count of an RGB request.
                 let (min, max, colormap) = match self {
                     Self::Gray { min, max, colormap } => (*min, *max, *colormap),
                     Self::Rgb { min, max } => (min[0], max[0], ColormapName::Grayscale),
+                    Self::Lupton(_) => (0.0, 255.0, ColormapName::Grayscale),
                 };
                 let values = selected.values.iter().take(pixels);
                 if colormap == ColormapName::Grayscale {
@@ -339,10 +361,29 @@ mod tests {
                     px[3] = 255;
                 }
             }
+            (Paint::Lupton(params), 3) => {
+                for (i, px) in out.chunks_exact_mut(4).enumerate() {
+                    let v = [selected.values[i], selected.values[pixels + i], selected.values[2 * pixels + i]];
+                    if v.iter().all(|v| v.is_nan()) {
+                        continue;
+                    }
+                    let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(
+                        if v[0].is_nan() { 0.0 } else { v[0] },
+                        if v[1].is_nan() { 0.0 } else { v[1] },
+                        if v[2].is_nan() { 0.0 } else { v[2] },
+                        params,
+                    );
+                    px[0] = ru;
+                    px[1] = gu;
+                    px[2] = bu;
+                    px[3] = 255;
+                }
+            }
             _ => {
                 let (min, max, colormap) = match paint {
                     Paint::Gray { min, max, colormap } => (*min, *max, *colormap),
                     Paint::Rgb { min, max } => (min[0], max[0], ColormapName::Grayscale),
+                    Paint::Lupton(_) => (0.0, 255.0, ColormapName::Grayscale),
                 };
                 let lut = (colormap != ColormapName::Grayscale).then(|| colormap.lut());
                 for (px, v) in out.chunks_exact_mut(4).zip(&selected.values) {

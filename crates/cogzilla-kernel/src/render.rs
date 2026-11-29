@@ -43,7 +43,7 @@ use self::widened::{
     AxisTapTable, lanczos3_lut, plan_separable_conv_scale, widened_plane_separable_into_with_tables,
     widened_rgb_separable_stream_clean,
 };
-pub use self::rgb::render_rgb_bands;
+pub use self::rgb::{LuptonParams, lupton_rgb_f32, lupton_rgb_u8, render_lupton_rgb, render_rgb_bands};
 pub use self::single_band::render_single_band;
 pub use self::widened::{
     WidenedSampler, gdal_kernel_scale, kernel_widens, plan_widened_scale,
@@ -52,7 +52,8 @@ pub use self::widened::{
 };
 use self::expr::{render_eval_fn, render_plane_single};
 pub use self::expr::{
-    render_bandmath1, render_bandmath2, render_bandmath3, render_expr_vm, render_sar_rgb,
+    render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3, render_bandmath4,
+    render_expr_vm, render_sar_rgb,
 };
 
 /// A palette for a colour-mapped tile that may have empty pixels, and the colour-map entry

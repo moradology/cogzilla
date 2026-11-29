@@ -439,6 +439,47 @@ pub fn render_bandmath3<const N: usize>(
     })
 }
 
+/// Fused 4-band spectral index kernel (BSI).
+pub fn render_bandmath4<const N: usize>(
+    plan: &CoordPlan<N>,
+    srcs: &[BandSource<'_>; 4],
+    expr: SpectralExpr,
+    style: &SingleBandStyle,
+) -> Bytes {
+    render_nband_eval(
+        plan,
+        [&srcs[0], &srcs[1], &srcs[2], &srcs[3]],
+        style,
+        |[a, b, c, d]| expr.eval4(a, b, c, d),
+    )
+}
+
+/// Dispatch any built-in single-output `SpectralExpr` (1..=4 bands) through the fused kernel.
+pub fn render_bandmath<const N: usize>(
+    plan: &CoordPlan<N>,
+    srcs: &[BandSource<'_>],
+    expr: SpectralExpr,
+    style: &SingleBandStyle,
+) -> Bytes {
+    match expr.required_bands() {
+        1 => render_bandmath1(plan, &srcs[0], expr, style),
+        2 => render_nband_eval(plan, [&srcs[0], &srcs[1]], style, |[a, b]| expr.eval2(a, b)),
+        3 => render_nband_eval(
+            plan,
+            [&srcs[0], &srcs[1], &srcs[2]],
+            style,
+            |[a, b, c]| expr.eval3(a, b, c),
+        ),
+        4 => render_nband_eval(
+            plan,
+            [&srcs[0], &srcs[1], &srcs[2], &srcs[3]],
+            style,
+            |[a, b, c, d]| expr.eval4(a, b, c, d),
+        ),
+        _ => empty_tile_bytes(N as u32, style.format, 1),
+    }
+}
+
 /// Evaluate an arbitrary compiled TiTiler `?expression=` bytecode program across any number of
 /// bands using the scanline-vectorized [`ExprProgram::eval_row`] engine.
 pub fn render_expr_vm<const N: usize>(

@@ -222,13 +222,18 @@ pub(crate) async fn render_mixed_grid_bbox(
         }
         BandRequest::Single { band_1based, .. }
         | BandRequest::Terrain { band_1based, .. }
-        | BandRequest::Dem { band_1based, .. }
-        | BandRequest::Spectral1 { band_1based, .. } => push_b(*band_1based)?,
-        BandRequest::SarRgb { bands_1based, .. } | BandRequest::Spectral2 { bands_1based, .. } => {
+        | BandRequest::Dem { band_1based, .. } => push_b(*band_1based)?,
+        BandRequest::Spectral { expr, bands_1based, .. } => {
+            for &b in &bands_1based[..expr.required_bands()] {
+                push_b(b)?;
+            }
+        }
+        BandRequest::SarRgb { bands_1based, .. } => {
             push_b(bands_1based[0])?;
             push_b(bands_1based[1])?;
         }
-        BandRequest::Rgb { bands_1based, .. } | BandRequest::Spectral3 { bands_1based, .. } => {
+        BandRequest::Rgb { bands_1based, .. }
+        | BandRequest::LuptonRgb { bands_1based, .. } => {
             push_b(bands_1based[0])?;
             push_b(bands_1based[1])?;
             push_b(bands_1based[2])?;
@@ -637,34 +642,57 @@ pub(crate) async fn render_mixed_grid_bbox(
                 }
                 3
             }
-            BandRequest::Spectral1 {
-                band_1based, expr, ..
-            } => {
-                for &v in get_plane(*band_1based) {
-                    out.put_slice(&expr.eval1(v).to_le_bytes());
-                }
-                1
-            }
-            BandRequest::Spectral2 {
+            BandRequest::Spectral {
                 bands_1based, expr, ..
             } => {
-                let p0 = get_plane(bands_1based[0]);
-                let p1 = get_plane(bands_1based[1]);
+                let nb = expr.required_bands();
+                let planes: Vec<&[f32]> = bands_1based[..nb].iter().map(|&b| get_plane(b)).collect();
+                let mut vals = [0.0f32; 4];
                 for i in 0..npix {
-                    out.put_slice(&expr.eval2(p0[i], p1[i]).to_le_bytes());
+                    let mut nan = false;
+                    for j in 0..nb {
+                        let v = planes[j][i];
+                        if v.is_nan() {
+                            nan = true;
+                            break;
+                        }
+                        vals[j] = v;
+                    }
+                    let out_v = if nan { f32::NAN } else { expr.eval_slice(&vals[..nb]) };
+                    out.put_slice(&out_v.to_le_bytes());
                 }
                 1
             }
-            BandRequest::Spectral3 {
-                bands_1based, expr, ..
+            BandRequest::LuptonRgb {
+                bands_1based,
+                params,
             } => {
                 let p0 = get_plane(bands_1based[0]);
                 let p1 = get_plane(bands_1based[1]);
                 let p2 = get_plane(bands_1based[2]);
+                let mut g_p = Vec::with_capacity(npix * 4);
+                let mut b_p = Vec::with_capacity(npix * 4);
                 for i in 0..npix {
-                    out.put_slice(&expr.eval3(p0[i], p1[i], p2[i]).to_le_bytes());
+                    let (r, g, b) = (p0[i], p1[i], p2[i]);
+                    if !r.is_finite() && !g.is_finite() && !b.is_finite() {
+                        out.put_slice(&f32::NAN.to_le_bytes());
+                        g_p.extend_from_slice(&f32::NAN.to_le_bytes());
+                        b_p.extend_from_slice(&f32::NAN.to_le_bytes());
+                    } else {
+                        let [rf, gf, bf] = cogzilla_kernel::lupton_rgb_f32(
+                            if r.is_finite() { r } else { 0.0 },
+                            if g.is_finite() { g } else { 0.0 },
+                            if b.is_finite() { b } else { 0.0 },
+                            params,
+                        );
+                        out.put_slice(&rf.to_le_bytes());
+                        g_p.extend_from_slice(&gf.to_le_bytes());
+                        b_p.extend_from_slice(&bf.to_le_bytes());
+                    }
                 }
-                1
+                out.put_slice(&g_p);
+                out.put_slice(&b_p);
+                3
             }
             BandRequest::SarRgb { bands_1based, .. } => {
                 let p0 = get_plane(bands_1based[0]);
@@ -777,9 +805,7 @@ pub(crate) async fn render_mixed_grid_bbox(
             BandRequest::Single { .. }
                 | BandRequest::Dem { .. }
                 | BandRequest::CustomExpr { .. }
-                | BandRequest::Spectral1 { .. }
-                | BandRequest::Spectral2 { .. }
-                | BandRequest::Spectral3 { .. }
+                | BandRequest::Spectral { .. }
                 | BandRequest::Speckle { .. }
         )
     {
@@ -867,50 +893,54 @@ pub(crate) async fn render_mixed_grid_bbox(
                 }
             }
         }
-        BandRequest::Spectral1 {
-            band_1based,
-            expr,
-            rescale,
-            colormap,
-        } => {
-            let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
-            for (i, &v) in get_plane(*band_1based).iter().enumerate() {
-                let out_v = expr.eval1(v);
-                if !out_v.is_nan() {
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&map_color(out_v, rescale.0, inv, *colormap));
-                }
-            }
-        }
-        BandRequest::Spectral2 {
+        BandRequest::Spectral {
             bands_1based,
             expr,
             rescale,
             colormap,
         } => {
-            let p0 = get_plane(bands_1based[0]);
-            let p1 = get_plane(bands_1based[1]);
+            let nb = expr.required_bands();
+            let planes: Vec<&[f32]> = bands_1based[..nb].iter().map(|&b| get_plane(b)).collect();
             let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+            let mut vals = [0.0f32; 4];
             for i in 0..npix {
-                let out_v = expr.eval2(p0[i], p1[i]);
-                if !out_v.is_nan() {
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&map_color(out_v, rescale.0, inv, *colormap));
+                let mut nan = false;
+                for j in 0..nb {
+                    let v = planes[j][i];
+                    if v.is_nan() {
+                        nan = true;
+                        break;
+                    }
+                    vals[j] = v;
+                }
+                if !nan {
+                    let out_v = expr.eval_slice(&vals[..nb]);
+                    if !out_v.is_nan() {
+                        rgba[i * 4..i * 4 + 4].copy_from_slice(&map_color(out_v, rescale.0, inv, *colormap));
+                    }
                 }
             }
         }
-        BandRequest::Spectral3 {
+        BandRequest::LuptonRgb {
             bands_1based,
-            expr,
-            rescale,
-            colormap,
+            params,
         } => {
             let p0 = get_plane(bands_1based[0]);
             let p1 = get_plane(bands_1based[1]);
             let p2 = get_plane(bands_1based[2]);
-            let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
             for i in 0..npix {
-                let out_v = expr.eval3(p0[i], p1[i], p2[i]);
-                if !out_v.is_nan() {
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&map_color(out_v, rescale.0, inv, *colormap));
+                let (r, g, b) = (p0[i], p1[i], p2[i]);
+                if r.is_finite() || g.is_finite() || b.is_finite() {
+                    let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(
+                        if r.is_finite() { r } else { 0.0 },
+                        if g.is_finite() { g } else { 0.0 },
+                        if b.is_finite() { b } else { 0.0 },
+                        params,
+                    );
+                    rgba[i * 4] = ru;
+                    rgba[i * 4 + 1] = gu;
+                    rgba[i * 4 + 2] = bu;
+                    rgba[i * 4 + 3] = 255;
                 }
             }
         }

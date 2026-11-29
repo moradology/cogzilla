@@ -28,7 +28,7 @@ use cogzilla_kernel::png_fast::{
 };
 use cogzilla_kernel::{
     BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram,
-    OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
+    LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
     encode_rgba_tile,
 };
 use cogzilla_proj::CoordPlan;
@@ -648,6 +648,14 @@ pub enum GpuBboxOutput<'a> {
     /// Styled RGB / SAR-RGB / Expr-RGB output with optional color formula.
     StyledRgb {
         style: &'a RgbStyle,
+        color_formula: Option<&'a ColorFormula>,
+        return_mask: bool,
+    },
+    /// Styled Lupton `asinh` RGB stretch with optional post-stretch `ColorFormula`.
+    StyledLuptonRgb {
+        params: &'a LuptonParams,
+        resample: ResampleMode,
+        format: OutputFormat,
         color_formula: Option<&'a ColorFormula>,
         return_mask: bool,
     },
@@ -1628,6 +1636,27 @@ impl GpuBackend {
                 .try_render_bbox_rgb(*cache_key, coords, srcs, style, *color_formula, *return_mask)
                 .map(GpuBboxResult::Bytes),
             (
+                GpuBboxBands::Rgb { cache_key, srcs },
+                GpuBboxOutput::StyledLuptonRgb {
+                    params,
+                    resample,
+                    format,
+                    color_formula,
+                    return_mask,
+                },
+            ) => self
+                .try_render_bbox_lupton_rgb(
+                    *cache_key,
+                    coords,
+                    srcs,
+                    params,
+                    *resample,
+                    *format,
+                    *color_formula,
+                    *return_mask,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
                 GpuBboxBands::SarRgb { cache_key, srcs },
                 GpuBboxOutput::StyledRgb {
                     style,
@@ -2320,9 +2349,36 @@ impl GpuBackend {
         let cache_key = Self::multiband_key(cog_id, ifd_idx, &bands_1based, srcs);
         let (active, _guard) = self.enter_in_flight();
         let (job, dst_w, dst_h) =
-            self.prepare_bbox_rgb(cache_key, coords, srcs, style, None, active)?;
+            self.prepare_bbox_rgb(cache_key, coords, srcs, style, None, None, active)?;
         self.submit_rgba_async(job, dst_w, dst_h, style.format, true)
             .await
+    }
+
+    /// Attempt GPU-accelerated 3-band Lupton `asinh` RGB tile rendering.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_render_lupton_rgb<const N: usize>(
+        &self,
+        cog_id: u64,
+        ifd_idx: usize,
+        bands_1based: [u16; 3],
+        plan: &CoordPlan<N>,
+        srcs: &[BandSource<'_>; 3],
+        params: &LuptonParams,
+        resample: ResampleMode,
+        format: OutputFormat,
+    ) -> Option<Bytes> {
+        let coords = BboxCoordSource::from_coord_plan(plan);
+        let cache_key = Self::multiband_key(cog_id, ifd_idx, &bands_1based, srcs);
+        let style = RgbStyle {
+            rescale_min: params.minimum,
+            rescale_max: [0.0; 3],
+            resample,
+            format,
+        };
+        let (active, _guard) = self.enter_in_flight();
+        let (job, dst_w, dst_h) =
+            self.prepare_bbox_rgb(cache_key, coords, srcs, &style, Some(params), None, active)?;
+        self.submit_rgba_async(job, dst_w, dst_h, format, true).await
     }
 
     /// Multi-band `ExprProgram` GPU render with an explicit 256-entry RGB LUT.
@@ -2373,6 +2429,7 @@ impl GpuBackend {
         coords: BboxCoordSource<'_>,
         srcs: &[BandSource<'_>; 3],
         style: &RgbStyle,
+        lupton: Option<&LuptonParams>,
         color_formula: Option<&ColorFormula>,
         active: usize,
     ) -> Option<(CoalescedJob, usize, usize)> {
@@ -2392,19 +2449,24 @@ impl GpuBackend {
             active,
         )?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let (rescale_min, rescale_max, lupton_pair) = match lupton {
+            Some(lp) => (lp.minimum, [0.0; 3], Some([lp.q, lp.stretch])),
+            None => (style.rescale_min, style.rescale_max, None),
+        };
         Some((
             CoalescedJob::Rgb {
                 slab,
                 plan,
                 mode: gpu_mode,
-                rescale_min: style.rescale_min,
-                rescale_max: style.rescale_max,
+                rescale_min,
+                rescale_max,
                 nodata_fill: [
                     srcs[0].nodata_fill(),
                     srcs[1].nodata_fill(),
                     srcs[2].nodata_fill(),
                 ],
                 formula: gpu_formula,
+                lupton: lupton_pair,
             },
             dst_w,
             dst_h,
@@ -2426,8 +2488,39 @@ impl GpuBackend {
     ) -> Option<Bytes> {
         let (active, _guard) = self.enter_in_flight();
         let (job, dst_w, dst_h) =
-            self.prepare_bbox_rgb(cache_key, coords, srcs, style, color_formula, active)?;
+            self.prepare_bbox_rgb(cache_key, coords, srcs, style, None, color_formula, active)?;
         self.submit_rgba(job, dst_w, dst_h, style.format, return_mask)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_lupton_rgb(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>; 3],
+        params: &LuptonParams,
+        resample: ResampleMode,
+        format: OutputFormat,
+        color_formula: Option<&ColorFormula>,
+        return_mask: bool,
+    ) -> Option<Bytes> {
+        let style = RgbStyle {
+            rescale_min: params.minimum,
+            rescale_max: [0.0; 3],
+            resample,
+            format,
+        };
+        let (active, _guard) = self.enter_in_flight();
+        let (job, dst_w, dst_h) = self.prepare_bbox_rgb(
+            cache_key,
+            coords,
+            srcs,
+            &style,
+            Some(params),
+            color_formula,
+            active,
+        )?;
+        self.submit_rgba(job, dst_w, dst_h, format, return_mask)
     }
 
     fn mosaic_policy_op(method: GpuPixelSelection, num_scenes: usize) -> GpuOp {
@@ -4486,20 +4579,23 @@ mod tests {
         let b0 = mk_band(1500.0, 400.0);
         let b1 = mk_band(700.0, 200.0);
         let b2 = mk_band(400.0, 120.0);
+        let b3 = mk_band(250.0, 90.0);
         let bl0 = [Some(&b0)];
         let bl1 = [Some(&b1)];
         let bl2 = [Some(&b2)];
+        let bl3 = [Some(&b3)];
         let all_srcs = [
             BandSource::new(w, h, w, h, 0, 0, 1, 1, &bl0),
             BandSource::new(w, h, w, h, 0, 0, 1, 1, &bl1),
             BandSource::new(w, h, w, h, 0, 0, 1, 1, &bl2),
+            BandSource::new(w, h, w, h, 0, 0, 1, 1, &bl3),
         ];
 
         let n = 512usize;
         let u_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
         let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
 
-        // Check Db (1-band), NormalizedDiff / Savi / Ratio / Diff (2-band), and Evi (3-band)
+        // Check Db (1-band), 2-band presets, Evi (3-band), and Bsi (4-band)
         for expr in [
             SpectralExpr::Db,
             SpectralExpr::NormalizedDiff,
@@ -4507,6 +4603,10 @@ mod tests {
             SpectralExpr::Ratio,
             SpectralExpr::Diff,
             SpectralExpr::Evi,
+            SpectralExpr::Evi2,
+            SpectralExpr::Msavi,
+            SpectralExpr::Rvi,
+            SpectralExpr::Bsi,
         ] {
             let srcs = &all_srcs[..expr.required_bands()];
             let bands_1based: Vec<u16> = (1..=srcs.len() as u16).collect();
@@ -4527,27 +4627,13 @@ mod tests {
                     for px in (8..n - 8).step_by(29) {
                         let off = (py * n + px) * 4;
                         let gv = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
-                        let c0 = cogzilla_kernel::sample_general_scaled(
-                            &all_srcs[0], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
-                        );
-                        let cv = match expr.required_bands() {
-                            1 => expr.eval1(c0),
-                            2 => {
-                                let c1 = cogzilla_kernel::sample_general_scaled(
-                                    &all_srcs[1], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
-                                );
-                                expr.eval2(c0, c1)
-                            }
-                            _ => {
-                                let c1 = cogzilla_kernel::sample_general_scaled(
-                                    &all_srcs[1], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
-                                );
-                                let c2 = cogzilla_kernel::sample_general_scaled(
-                                    &all_srcs[2], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
-                                );
-                                expr.eval3(c0, c1, c2)
-                            }
-                        };
+                        let mut vals = [0.0f32; 4];
+                        for (b_i, slot) in vals[..expr.required_bands()].iter_mut().enumerate() {
+                            *slot = cogzilla_kernel::sample_general_scaled(
+                                &all_srcs[b_i], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                            );
+                        }
+                        let cv = expr.eval_slice(&vals[..expr.required_bands()]);
                         if cv.is_finite() {
                             max_err = max_err.max((gv - cv).abs());
                         }
@@ -4563,6 +4649,100 @@ mod tests {
                     "SpectralExpr::{expr:?} max err {max_err} >= {tol}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn lupton_rgb_matches_cpu() {
+        let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+            eprintln!("skipping GPU Lupton RGB test (no adapter)");
+            return;
+        };
+        let w = 256u32;
+        let h = 256u32;
+        let mk_band = |scale: f32, bias: f32| -> DecodedBand {
+            let mut vals = vec![0u16; (w * h) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    // Spans 300 (dark water) to >15000 (bright glint/cloud) across the tile.
+                    let t = (x as f32 / w as f32).powi(2);
+                    vals[(y * w + x) as usize] =
+                        (bias + scale * (200.0 + 15_000.0 * t + 300.0 * (y as f32 * 0.05).sin())).clamp(0.0, 65000.0) as u16;
+                }
+            }
+            DecodedBand {
+                width: w,
+                height: h,
+                data: BandData::U16 {
+                    data: vals.into_boxed_slice(),
+                    nodata: None,
+                },
+                stats: BlockStats {
+                    all_nodata: false,
+                    no_nodata: true,
+                    min: 0.0,
+                    max: 65000.0,
+                },
+            }
+        };
+        let r = mk_band(1.0, 100.0);
+        let g = mk_band(0.66, 80.0);
+        let b = mk_band(0.33, 50.0);
+        let br = [Some(&r)];
+        let bg = [Some(&g)];
+        let bb = [Some(&b)];
+        let srcs = [
+            BandSource::new(w, h, w, h, 0, 0, 1, 1, &br),
+            BandSource::new(w, h, w, h, 0, 0, 1, 1, &bg),
+            BandSource::new(w, h, w, h, 0, 0, 1, 1, &bb),
+        ];
+        let params = LuptonParams {
+            q: 8.0,
+            stretch: 2000.0,
+            minimum: [100.0, 80.0, 50.0],
+        };
+        let n = 256usize;
+        let u_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
+        let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
+        let cf = ColorFormula::parse("Saturation 1.25").unwrap();
+        let key = GpuBackend::multiband_key(889, 0, &[1, 2, 3], &srcs);
+        if let Some(gpu_rgba) = gpu.try_render_bbox_lupton_rgb(
+            key,
+            BboxCoordSource::Separable {
+                u: &u_coords,
+                v: &v_coords,
+            },
+            &srcs,
+            &params,
+            ResampleMode::Bilinear,
+            OutputFormat::RawRgba,
+            Some(&cf),
+            true,
+        ) {
+            assert_eq!(gpu_rgba.len(), n * n * 4);
+            let mut max_diff = 0i32;
+            for py in 0..n {
+                for px in 0..n {
+                    let cr = cogzilla_kernel::sample_general_scaled(
+                        &srcs[0], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Bilinear,
+                    );
+                    let cg = cogzilla_kernel::sample_general_scaled(
+                        &srcs[1], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Bilinear,
+                    );
+                    let cb = cogzilla_kernel::sample_general_scaled(
+                        &srcs[2], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Bilinear,
+                    );
+                    let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_u8(cr, cg, cb, &params);
+                    let mut cpu_px = [ru, gu, bu, 255];
+                    cf.apply_buffer_in_place(&mut cpu_px, 4);
+                    let off = (py * n + px) * 4;
+                    for c in 0..3 {
+                        max_diff = max_diff.max((cpu_px[c] as i32 - gpu_rgba[off + c] as i32).abs());
+                    }
+                    assert_eq!(gpu_rgba[off + 3], 255);
+                }
+            }
+            assert!(max_diff <= 1, "GPU vs CPU Lupton RGB max_diff={max_diff} > 1");
         }
     }
 

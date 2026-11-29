@@ -99,7 +99,34 @@ pub(crate) fn check(name: &str, params: &serde_json::Map<String, Value>) -> Resu
     let Some(title) = def.pydantic_name else { return Ok(()) };
     let mut errors = Vec::new();
     for ParamDef { name: key, kind, min: lo, max: hi, .. } in def.params {
-        let Some(v) = params.get(*key) else { continue };
+        let v = params.get(*key).or_else(|| match *key {
+            "q" => params.get("Q"),
+            "minimum" => params.get("min"),
+            _ => None,
+        });
+        let Some(v) = v else { continue };
+        if matches!(kind, ParamKind::FloatOrFloat3)
+            && let Value::Array(arr) = v
+        {
+            if arr.len() != 3 {
+                let (value, ty) = python(v);
+                errors.push(format!("{key}\n  Input should be a number or a 3-element array [type=list_type, input_value={value}, input_type={ty}]"));
+                continue;
+            }
+            for item in arr {
+                let refused = match lax(ParamKind::Float, item) {
+                    Err(refused) => Some(refused),
+                    Ok(Some(n)) if n < *lo => Some((format!("Input should be greater than or equal to {}", bound(*lo)), "greater_than_equal")),
+                    Ok(Some(n)) if n > *hi => Some((format!("Input should be less than or equal to {}", bound(*hi)), "less_than_equal")),
+                    Ok(_) => None,
+                };
+                if let Some((msg, err_kind)) = refused {
+                    let (value, ty) = python(item);
+                    errors.push(format!("{key}\n  {msg} [type={err_kind}, input_value={value}, input_type={ty}]"));
+                }
+            }
+            continue;
+        }
         let refused = match *kind {
             ParamKind::Enum(variants) => match v {
                 Value::String(s) if variants.contains(&s.as_str()) => None,
@@ -154,6 +181,22 @@ pub(crate) fn boolean(params: &serde_json::Map<String, Value>, key: &str) -> Opt
 /// A string parameter value when present as a JSON string.
 pub(crate) fn string<'a>(params: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
     params.get(key)?.as_str()
+}
+
+/// Read `[f32; 3]` from either a scalar number `[v; 3]` or a 3-element JSON array.
+pub(crate) fn float3(params: &serde_json::Map<String, Value>, key: &str) -> Option<[f32; 3]> {
+    let v = params.get(key)?;
+    if let Value::Array(arr) = v
+        && arr.len() == 3
+    {
+        return Some([
+            lax(ParamKind::Float, &arr[0]).ok().flatten()? as f32,
+            lax(ParamKind::Float, &arr[1]).ok().flatten()? as f32,
+            lax(ParamKind::Float, &arr[2]).ok().flatten()? as f32,
+        ]);
+    }
+    let s = lax(ParamKind::Float, v).ok().flatten()? as f32;
+    Some([s; 3])
 }
 
 #[cfg(test)]

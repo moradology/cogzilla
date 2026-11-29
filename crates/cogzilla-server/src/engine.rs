@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use cogzilla_io::{CogStore, IoError, OpenedCog};
 use cogzilla_kernel::{
-    BandSource, ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode, RgbStyle,
-    SingleBandStyle, SpeckleAlgorithm, SpectralExpr, empty_tile_bytes, render_bandmath1,
-    render_bandmath2, render_bandmath3, render_dem_algorithm, render_expr_vm, render_rgb_bands,
-    render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
+    BandSource, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat, ResampleMode,
+    RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr, empty_tile_bytes, render_bandmath,
+    render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands, render_sar_rgb,
+    render_single_band, render_speckle_tile, render_terrain_tile,
 };
 use cogzilla_proj::{
     CoordPlan, CrsModel, ProjError, TileCoord, tile_bounds_3857,
@@ -65,9 +65,9 @@ pub enum BandRequest {
         rescale_min: [f32; 3],
         rescale_max: [f32; 3],
     },
-    Spectral1 {
+    Spectral {
         expr: SpectralExpr,
-        band_1based: u16,
+        bands_1based: [u16; 4],
         rescale: (f32, f32),
         colormap: ColormapName,
     },
@@ -76,17 +76,9 @@ pub enum BandRequest {
         rescale_min: [f32; 3],
         rescale_max: [f32; 3],
     },
-    Spectral2 {
-        expr: SpectralExpr,
-        bands_1based: [u16; 2],
-        rescale: (f32, f32),
-        colormap: ColormapName,
-    },
-    Spectral3 {
-        expr: SpectralExpr,
+    LuptonRgb {
         bands_1based: [u16; 3],
-        rescale: (f32, f32),
-        colormap: ColormapName,
+        params: LuptonParams,
     },
     CustomExpr {
         prog: ExprProgram,
@@ -139,6 +131,7 @@ impl BandRequest {
         match self {
             Self::Rgb { .. }
             | Self::SarRgb { .. }
+            | Self::LuptonRgb { .. }
             | Self::Terrain { .. }
             | Self::CustomExprRgb { .. } => 3,
             Self::Dem { algorithm, .. } => algorithm.output_channels(),
@@ -280,9 +273,7 @@ pub(crate) fn needs_source_unscale(bands: &BandRequest, format: OutputFormat) ->
 fn draws_one_grey_band(bands: &BandRequest) -> bool {
     match bands {
         BandRequest::Single { colormap: ColormapName::Grayscale, .. }
-        | BandRequest::Spectral1 { colormap: ColormapName::Grayscale, .. }
-        | BandRequest::Spectral2 { colormap: ColormapName::Grayscale, .. }
-        | BandRequest::Spectral3 { colormap: ColormapName::Grayscale, .. }
+        | BandRequest::Spectral { colormap: ColormapName::Grayscale, .. }
         | BandRequest::CustomExpr { colormap: ColormapName::Grayscale, .. }
         | BandRequest::Dem { colormap: ColormapName::Grayscale, .. } => true,
         BandRequest::Speckle {
@@ -1497,47 +1488,24 @@ impl TileEngine {
                     render_dem_algorithm::<N>(&plan, &src, *algorithm, pixel_size_m, &style)
                 }).await)
             }
-            BandRequest::Spectral1 {
+            BandRequest::Spectral {
                 expr,
-                band_1based,
+                bands_1based,
                 rescale,
                 colormap,
             } => {
-                let band0 = band_1based.saturating_sub(1);
-                if band0 >= ifd.samples_per_pixel {
-                    return Err(EngineError::BadRequest(format!(
-                        "band {} out of range (dataset has {} bands)",
-                        band_1based, ifd.samples_per_pixel
-                    )));
-                }
-                let mut indices = Vec::with_capacity(grid_len);
-                for ty in ty0..=ty1 {
-                    for tx in tx0..=tx1 {
-                        indices.push(Some(ifd.tile_index(tx, ty, band0) as u32));
+                let nb = expr.required_bands();
+                let active_1based = &bands_1based[..nb];
+                let b0: Vec<u16> = active_1based.iter().map(|b| b.saturating_sub(1)).collect();
+                for &b in &b0 {
+                    if b >= ifd.samples_per_pixel {
+                        return Err(EngineError::BadRequest(format!(
+                            "band {} out of range (dataset has {} bands)",
+                            b + 1,
+                            ifd.samples_per_pixel
+                        )));
                     }
                 }
-                let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
-                let band_in_decoded = match ifd.planar_config {
-                    PlanarConfig::Chunky => band0 as usize,
-                    PlanarConfig::Planar => 0,
-                };
-                let block_refs: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles
-                    .iter()
-                    .map(|opt| opt.as_ref().and_then(|t| t.bands.get(band_in_decoded)))
-                    .collect();
-                let (sc, off) = if req.unscale {
-                    (
-                        cog.index.scales.get(band0 as usize).copied().unwrap_or(1.0),
-                        cog.index.offsets.get(band0 as usize).copied().unwrap_or(0.0),
-                    )
-                } else {
-                    (1.0, 0.0)
-                };
-                let src = BandSource::new(
-                    ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0, grid_w,
-                    grid_h, &block_refs,
-                )
-                .with_scale_offset(sc, off);
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -1545,25 +1513,229 @@ impl TileEngine {
                     resample: req.resample,
                     format: req.format,
                 };
-                if let Some(gpu) = &self.gpu
-                    && let Some(bytes) = gpu
-                        .try_render_spectral::<N>(
-                            cog.id,
-                            ifd_idx,
-                            &[*band_1based],
-                            &plan,
-                            std::slice::from_ref(&src),
-                            *expr,
-                            &style,
+                let so = |b: u16| -> (f32, f32) {
+                    if req.unscale {
+                        (
+                            cog.index.scales.get(b as usize).copied().unwrap_or(1.0),
+                            cog.index.offsets.get(b as usize).copied().unwrap_or(0.0),
                         )
-                        .await
-                    {
-                        self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                        return Ok(bytes);
+                    } else {
+                        (1.0, 0.0)
                     }
-                Ok(run_cpu_render(N, style.resample, || {
-                    render_bandmath1::<N>(&plan, &src, *expr, &style)
-                }).await)
+                };
+                match ifd.planar_config {
+                    PlanarConfig::Chunky => {
+                        let mut indices = Vec::with_capacity(grid_len);
+                        for ty in ty0..=ty1 {
+                            for tx in tx0..=tx1 {
+                                indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
+                            }
+                        }
+                        let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
+                        let refs: Vec<Vec<Option<&cogzilla_codec::DecodedBand>>> = b0
+                            .iter()
+                            .map(|&band| tiles.iter().map(|o| o.as_ref().and_then(|t| t.bands.get(band as usize))).collect())
+                            .collect();
+                        let srcs: Vec<BandSource<'_>> = b0
+                            .iter()
+                            .zip(&refs)
+                            .map(|(&band, r)| {
+                                let (sc, off) = so(band);
+                                BandSource::new(
+                                    ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0,
+                                    grid_w, grid_h, r,
+                                )
+                                .with_scale_offset(sc, off)
+                            })
+                            .collect();
+                        if let Some(gpu) = &self.gpu
+                            && let Some(bytes) = gpu
+                                .try_render_spectral::<N>(
+                                    cog.id,
+                                    ifd_idx,
+                                    active_1based,
+                                    &plan,
+                                    &srcs,
+                                    *expr,
+                                    &style,
+                                )
+                                .await
+                            {
+                                self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                                return Ok(bytes);
+                            }
+                        Ok(run_cpu_render(N, style.resample, || {
+                            render_bandmath::<N>(&plan, &srcs, *expr, &style)
+                        })
+                        .await)
+                    }
+                    PlanarConfig::Planar => {
+                        let mut indices = Vec::with_capacity(grid_len * nb);
+                        for &band in &b0 {
+                            for ty in ty0..=ty1 {
+                                for tx in tx0..=tx1 {
+                                    indices.push(Some(ifd.tile_index(tx, ty, band) as u32));
+                                }
+                            }
+                        }
+                        let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
+                        let refs: Vec<Vec<Option<&cogzilla_codec::DecodedBand>>> = (0..nb)
+                            .map(|slot| {
+                                tiles[slot * grid_len..(slot + 1) * grid_len]
+                                    .iter()
+                                    .map(|o| o.as_ref().and_then(|t| t.bands.first()))
+                                    .collect()
+                            })
+                            .collect();
+                        let srcs: Vec<BandSource<'_>> = b0
+                            .iter()
+                            .zip(&refs)
+                            .map(|(&band, r)| {
+                                let (sc, off) = so(band);
+                                BandSource::new(
+                                    ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0,
+                                    grid_w, grid_h, r,
+                                )
+                                .with_scale_offset(sc, off)
+                            })
+                            .collect();
+                        if let Some(gpu) = &self.gpu
+                            && let Some(bytes) = gpu
+                                .try_render_spectral::<N>(
+                                    cog.id,
+                                    ifd_idx,
+                                    active_1based,
+                                    &plan,
+                                    &srcs,
+                                    *expr,
+                                    &style,
+                                )
+                                .await
+                            {
+                                self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                                return Ok(bytes);
+                            }
+                        Ok(run_cpu_render(N, style.resample, || {
+                            render_bandmath::<N>(&plan, &srcs, *expr, &style)
+                        })
+                        .await)
+                    }
+                }
+            }
+            BandRequest::LuptonRgb {
+                bands_1based,
+                params,
+            } => {
+                let b0 = [
+                    bands_1based[0].saturating_sub(1),
+                    bands_1based[1].saturating_sub(1),
+                    bands_1based[2].saturating_sub(1),
+                ];
+                for &b in &b0 {
+                    if b >= ifd.samples_per_pixel {
+                        return Err(EngineError::BadRequest(format!(
+                            "band {} out of range (dataset has {} bands)",
+                            b + 1,
+                            ifd.samples_per_pixel
+                        )));
+                    }
+                }
+                let so = |b: u16| -> (f32, f32) {
+                    if req.unscale {
+                        (
+                            cog.index.scales.get(b as usize).copied().unwrap_or(1.0),
+                            cog.index.offsets.get(b as usize).copied().unwrap_or(0.0),
+                        )
+                    } else {
+                        (1.0, 0.0)
+                    }
+                };
+                match ifd.planar_config {
+                    PlanarConfig::Chunky => {
+                        let mut indices = Vec::with_capacity(grid_len);
+                        for ty in ty0..=ty1 {
+                            for tx in tx0..=tx1 {
+                                indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
+                            }
+                        }
+                        let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
+                        let r_refs: Vec<_> = tiles.iter().map(|o| o.as_ref().and_then(|t| t.bands.get(b0[0] as usize))).collect();
+                        let g_refs: Vec<_> = tiles.iter().map(|o| o.as_ref().and_then(|t| t.bands.get(b0[1] as usize))).collect();
+                        let b_refs: Vec<_> = tiles.iter().map(|o| o.as_ref().and_then(|t| t.bands.get(b0[2] as usize))).collect();
+                        let (s0, o0) = so(b0[0]);
+                        let (s1, o1) = so(b0[1]);
+                        let (s2, o2) = so(b0[2]);
+                        let srcs = [
+                            BandSource::new(ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0, grid_w, grid_h, &r_refs).with_scale_offset(s0, o0),
+                            BandSource::new(ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0, grid_w, grid_h, &g_refs).with_scale_offset(s1, o1),
+                            BandSource::new(ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0, grid_w, grid_h, &b_refs).with_scale_offset(s2, o2),
+                        ];
+                        if let Some(gpu) = &self.gpu
+                            && let Some(bytes) = gpu
+                                .try_render_lupton_rgb::<N>(
+                                    cog.id,
+                                    ifd_idx,
+                                    *bands_1based,
+                                    &plan,
+                                    &srcs,
+                                    params,
+                                    req.resample,
+                                    req.format,
+                                )
+                                .await
+                        {
+                            self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            return Ok(bytes);
+                        }
+                        Ok(run_cpu_render(N, req.resample, || {
+                            render_lupton_rgb::<N>(&plan, &srcs, params, req.resample, req.format)
+                        })
+                        .await)
+                    }
+                    PlanarConfig::Planar => {
+                        let mut indices = Vec::with_capacity(grid_len * 3);
+                        for &band in &b0 {
+                            for ty in ty0..=ty1 {
+                                for tx in tx0..=tx1 {
+                                    indices.push(Some(ifd.tile_index(tx, ty, band) as u32));
+                                }
+                            }
+                        }
+                        let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
+                        let r_refs: Vec<_> = tiles[0..grid_len].iter().map(|o| o.as_ref().and_then(|t| t.bands.first())).collect();
+                        let g_refs: Vec<_> = tiles[grid_len..2 * grid_len].iter().map(|o| o.as_ref().and_then(|t| t.bands.first())).collect();
+                        let b_refs: Vec<_> = tiles[2 * grid_len..3 * grid_len].iter().map(|o| o.as_ref().and_then(|t| t.bands.first())).collect();
+                        let (s0, o0) = so(b0[0]);
+                        let (s1, o1) = so(b0[1]);
+                        let (s2, o2) = so(b0[2]);
+                        let srcs = [
+                            BandSource::new(ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0, grid_w, grid_h, &r_refs).with_scale_offset(s0, o0),
+                            BandSource::new(ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0, grid_w, grid_h, &g_refs).with_scale_offset(s1, o1),
+                            BandSource::new(ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0, grid_w, grid_h, &b_refs).with_scale_offset(s2, o2),
+                        ];
+                        if let Some(gpu) = &self.gpu
+                            && let Some(bytes) = gpu
+                                .try_render_lupton_rgb::<N>(
+                                    cog.id,
+                                    ifd_idx,
+                                    *bands_1based,
+                                    &plan,
+                                    &srcs,
+                                    params,
+                                    req.resample,
+                                    req.format,
+                                )
+                                .await
+                        {
+                            self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            return Ok(bytes);
+                        }
+                        Ok(run_cpu_render(N, req.resample, || {
+                            render_lupton_rgb::<N>(&plan, &srcs, params, req.resample, req.format)
+                        })
+                        .await)
+                    }
+                }
             }
             BandRequest::SarRgb {
                 bands_1based,
@@ -1869,319 +2041,6 @@ impl TileEngine {
                         Ok(run_cpu_render(N, style.resample, || {
                             render_rgb_bands::<N>(&plan, &srcs, &style)
                         }).await)
-                    }
-                }
-            }
-            BandRequest::Spectral2 {
-                expr,
-                bands_1based,
-                rescale,
-                colormap,
-            } => {
-                let b0 = [
-                    bands_1based[0].saturating_sub(1),
-                    bands_1based[1].saturating_sub(1),
-                ];
-                for &b in &b0 {
-                    if b >= ifd.samples_per_pixel {
-                        return Err(EngineError::BadRequest(format!(
-                            "band {} out of range (dataset has {} bands)",
-                            b + 1,
-                            ifd.samples_per_pixel
-                        )));
-                    }
-                }
-                let style = SingleBandStyle {
-                    rescale_min: rescale.0,
-                    rescale_max: rescale.1,
-                    colormap: *colormap,
-                    resample: req.resample,
-                    format: req.format,
-                };
-                let so = |b: u16| -> (f32, f32) {
-                    if req.unscale {
-                        (
-                            cog.index.scales.get(b as usize).copied().unwrap_or(1.0),
-                            cog.index.offsets.get(b as usize).copied().unwrap_or(0.0),
-                        )
-                    } else {
-                        (1.0, 0.0)
-                    }
-                };
-                match ifd.planar_config {
-                    PlanarConfig::Chunky => {
-                        let mut indices = Vec::with_capacity(grid_len);
-                        for ty in ty0..=ty1 {
-                            for tx in tx0..=tx1 {
-                                indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
-                            }
-                        }
-                        let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
-                        let a_refs: Vec<_> = tiles
-                            .iter()
-                            .map(|o| o.as_ref().and_then(|t| t.bands.get(b0[0] as usize)))
-                            .collect();
-                        let b_refs: Vec<_> = tiles
-                            .iter()
-                            .map(|o| o.as_ref().and_then(|t| t.bands.get(b0[1] as usize)))
-                            .collect();
-                        let (s0, o0) = so(b0[0]);
-                        let (s1, o1) = so(b0[1]);
-                        let srcs = [
-                            BandSource::new(
-                                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0,
-                                grid_w, grid_h, &a_refs,
-                            )
-                            .with_scale_offset(s0, o0),
-                            BandSource::new(
-                                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0,
-                                grid_w, grid_h, &b_refs,
-                            )
-                            .with_scale_offset(s1, o1),
-                        ];
-                        if let Some(gpu) = &self.gpu
-                            && let Some(bytes) = gpu
-                                .try_render_spectral::<N>(
-                                    cog.id,
-                                    ifd_idx,
-                                    bands_1based,
-                                    &plan,
-                                    &srcs,
-                                    *expr,
-                                    &style,
-                                )
-                                .await
-                            {
-                                self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                                return Ok(bytes);
-                            }
-                        Ok(run_cpu_render(N, style.resample, || {
-                    render_bandmath2::<N>(&plan, &srcs, *expr, &style)
-                }).await)
-                    }
-                    PlanarConfig::Planar => {
-                        let mut indices = Vec::with_capacity(grid_len * 2);
-                        for &band in &b0 {
-                            for ty in ty0..=ty1 {
-                                for tx in tx0..=tx1 {
-                                    indices.push(Some(ifd.tile_index(tx, ty, band) as u32));
-                                }
-                            }
-                        }
-                        let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
-                        let a_refs: Vec<_> = tiles[0..grid_len]
-                            .iter()
-                            .map(|o| o.as_ref().and_then(|t| t.bands.first()))
-                            .collect();
-                        let b_refs: Vec<_> = tiles[grid_len..2 * grid_len]
-                            .iter()
-                            .map(|o| o.as_ref().and_then(|t| t.bands.first()))
-                            .collect();
-                        let (s0, o0) = so(b0[0]);
-                        let (s1, o1) = so(b0[1]);
-                        let srcs = [
-                            BandSource::new(
-                                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0,
-                                grid_w, grid_h, &a_refs,
-                            )
-                            .with_scale_offset(s0, o0),
-                            BandSource::new(
-                                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0,
-                                grid_w, grid_h, &b_refs,
-                            )
-                            .with_scale_offset(s1, o1),
-                        ];
-                        if let Some(gpu) = &self.gpu
-                            && let Some(bytes) = gpu
-                                .try_render_spectral::<N>(
-                                    cog.id,
-                                    ifd_idx,
-                                    bands_1based,
-                                    &plan,
-                                    &srcs,
-                                    *expr,
-                                    &style,
-                                )
-                                .await
-                            {
-                                self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                                return Ok(bytes);
-                            }
-                        Ok(run_cpu_render(N, style.resample, || {
-                    render_bandmath2::<N>(&plan, &srcs, *expr, &style)
-                }).await)
-                    }
-                }
-            }
-            BandRequest::Spectral3 {
-                expr,
-                bands_1based,
-                rescale,
-                colormap,
-            } => {
-                let b0 = [
-                    bands_1based[0].saturating_sub(1),
-                    bands_1based[1].saturating_sub(1),
-                    bands_1based[2].saturating_sub(1),
-                ];
-                for &b in &b0 {
-                    if b >= ifd.samples_per_pixel {
-                        return Err(EngineError::BadRequest(format!(
-                            "band {} out of range (dataset has {} bands)",
-                            b + 1,
-                            ifd.samples_per_pixel
-                        )));
-                    }
-                }
-                let style = SingleBandStyle {
-                    rescale_min: rescale.0,
-                    rescale_max: rescale.1,
-                    colormap: *colormap,
-                    resample: req.resample,
-                    format: req.format,
-                };
-                match ifd.planar_config {
-                    PlanarConfig::Chunky => {
-                        let mut indices = Vec::with_capacity(grid_len);
-                        for ty in ty0..=ty1 {
-                            for tx in tx0..=tx1 {
-                                indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
-                            }
-                        }
-                        let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
-                        let r_refs: Vec<_> = tiles
-                            .iter()
-                            .map(|o| o.as_ref().and_then(|t| t.bands.get(b0[0] as usize)))
-                            .collect();
-                        let g_refs: Vec<_> = tiles
-                            .iter()
-                            .map(|o| o.as_ref().and_then(|t| t.bands.get(b0[1] as usize)))
-                            .collect();
-                        let b_refs: Vec<_> = tiles
-                            .iter()
-                            .map(|o| o.as_ref().and_then(|t| t.bands.get(b0[2] as usize)))
-                            .collect();
-                        let so = |b: u16| -> (f32, f32) {
-                            if req.unscale {
-                                (
-                                    cog.index.scales.get(b as usize).copied().unwrap_or(1.0),
-                                    cog.index.offsets.get(b as usize).copied().unwrap_or(0.0),
-                                )
-                            } else {
-                                (1.0, 0.0)
-                            }
-                        };
-                        let (s0, o0) = so(b0[0]);
-                        let (s1, o1) = so(b0[1]);
-                        let (s2, o2) = so(b0[2]);
-                        let srcs = [
-                            BandSource::new(
-                                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0,
-                                grid_w, grid_h, &r_refs,
-                            )
-                            .with_scale_offset(s0, o0),
-                            BandSource::new(
-                                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0,
-                                grid_w, grid_h, &g_refs,
-                            )
-                            .with_scale_offset(s1, o1),
-                            BandSource::new(
-                                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0,
-                                grid_w, grid_h, &b_refs,
-                            )
-                            .with_scale_offset(s2, o2),
-                        ];
-                        if let Some(gpu) = &self.gpu
-                            && let Some(bytes) = gpu
-                                .try_render_spectral::<N>(
-                                    cog.id,
-                                    ifd_idx,
-                                    bands_1based,
-                                    &plan,
-                                    &srcs,
-                                    *expr,
-                                    &style,
-                                )
-                                .await
-                            {
-                                self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                                return Ok(bytes);
-                            }
-                        Ok(run_cpu_render(N, style.resample, || {
-                    render_bandmath3::<N>(&plan, &srcs, *expr, &style)
-                }).await)
-                    }
-                    PlanarConfig::Planar => {
-                        let mut indices = Vec::with_capacity(grid_len * 3);
-                        for &band in &b0 {
-                            for ty in ty0..=ty1 {
-                                for tx in tx0..=tx1 {
-                                    indices.push(Some(ifd.tile_index(tx, ty, band) as u32));
-                                }
-                            }
-                        }
-                        let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
-                        let r_refs: Vec<_> = tiles[0..grid_len]
-                            .iter()
-                            .map(|o| o.as_ref().and_then(|t| t.bands.first()))
-                            .collect();
-                        let g_refs: Vec<_> = tiles[grid_len..2 * grid_len]
-                            .iter()
-                            .map(|o| o.as_ref().and_then(|t| t.bands.first()))
-                            .collect();
-                        let b_refs: Vec<_> = tiles[2 * grid_len..3 * grid_len]
-                            .iter()
-                            .map(|o| o.as_ref().and_then(|t| t.bands.first()))
-                            .collect();
-                        let so = |b: u16| -> (f32, f32) {
-                            if req.unscale {
-                                (
-                                    cog.index.scales.get(b as usize).copied().unwrap_or(1.0),
-                                    cog.index.offsets.get(b as usize).copied().unwrap_or(0.0),
-                                )
-                            } else {
-                                (1.0, 0.0)
-                            }
-                        };
-                        let (s0, o0) = so(b0[0]);
-                        let (s1, o1) = so(b0[1]);
-                        let (s2, o2) = so(b0[2]);
-                        let srcs = [
-                            BandSource::new(
-                                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0,
-                                grid_w, grid_h, &r_refs,
-                            )
-                            .with_scale_offset(s0, o0),
-                            BandSource::new(
-                                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0,
-                                grid_w, grid_h, &g_refs,
-                            )
-                            .with_scale_offset(s1, o1),
-                            BandSource::new(
-                                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0,
-                                grid_w, grid_h, &b_refs,
-                            )
-                            .with_scale_offset(s2, o2),
-                        ];
-                        if let Some(gpu) = &self.gpu
-                            && let Some(bytes) = gpu
-                                .try_render_spectral::<N>(
-                                    cog.id,
-                                    ifd_idx,
-                                    bands_1based,
-                                    &plan,
-                                    &srcs,
-                                    *expr,
-                                    &style,
-                                )
-                                .await
-                            {
-                                self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                                return Ok(bytes);
-                            }
-                        Ok(run_cpu_render(N, style.resample, || {
-                    render_bandmath3::<N>(&plan, &srcs, *expr, &style)
-                }).await)
                     }
                 }
             }

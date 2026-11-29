@@ -488,7 +488,6 @@ async fn zarr_tile_cache_coalesces_concurrent_requests() {
         coalesced > 0 && misses < 32,
         "expected concurrent /zarr/tiles burst to coalesce via get_or_render (misses={misses}, coalesced={coalesced})"
     );
-
     // #724: SAR speckle filters (lee, gamma_map) compose cleanly on /zarr/* routes too.
     let lee_uri = format!(
         "/zarr/tiles/WebMercatorQuad/10/163/395.png?url={zarr_url}&algorithm=lee&algorithm_params=%7B%22window%22%3A5%2C%22looks%22%3A4%7D&rescale=100,900&colormap_name=viridis"
@@ -503,6 +502,15 @@ async fn zarr_tile_cache_coalesces_concurrent_requests() {
     let (st_gm, _, body_gm) = get_bytes(&engine, &gm_uri, None).await;
     assert_eq!(st_gm, StatusCode::OK);
     assert_eq!(&body_gm[0..4], b"\x89PNG");
+
+    let (st_db, _, b_db) = get_bytes(
+        &engine,
+        &format!("/zarr/preview.png?url={zarr_url}&expression=db&max_size=32"),
+        None,
+    )
+    .await;
+    assert_eq!(st_db, StatusCode::OK);
+    assert_eq!(&b_db[0..4], b"\x89PNG");
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) {

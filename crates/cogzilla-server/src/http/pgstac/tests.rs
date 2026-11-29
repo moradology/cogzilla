@@ -1587,6 +1587,7 @@ fn every_advertised_algorithm_is_applied_on_both_route_stacks() {
                 req,
                 BandRequest::Dem { .. }
                     | BandRequest::Terrain { .. }
+                    | BandRequest::LuptonRgb { .. }
                     | BandRequest::CustomExpr { .. }
                     | BandRequest::CustomExprRgb { .. }
                     | BandRequest::Speckle { .. }

@@ -9,7 +9,7 @@ struct ExprParams {
     num_instrs: u32,
     /// 0 = Bilinear, 1 = Cubic, 2 = Lanczos3
     resample_mode: u32,
-    /// Bit 0: apply RGB LUT, Bit 1: apply LCH saturation
+    /// Bit 0: apply RGB LUT, Bit 1: apply LCH saturation, Bit 2: Lupton asinh stretch
     formula_flags: u32,
     /// 0 = Separable1D, 1 = Grid2D (17x17 bilinear), 2 = Exact2D (dst_w * dst_h)
     coord_mode: u32,
@@ -303,9 +303,43 @@ fn apply_lch_sat(r: u32, g: u32, b: u32, sat: f32) -> vec3<u32> {
 }
 
 fn pack_rgb_formula(vr: f32, vg: f32, vb: f32) -> u32 {
-    var r = u32(clamp((vr - params.rgb_min.x) * params.rgb_inv_255.x, 0.0, 255.0));
-    var g = u32(clamp((vg - params.rgb_min.y) * params.rgb_inv_255.y, 0.0, 255.0));
-    var b = u32(clamp((vb - params.rgb_min.z) * params.rgb_inv_255.z, 0.0, 255.0));
+    var r: u32;
+    var g: u32;
+    var b: u32;
+    if ((params.formula_flags & 4u) != 0u) {
+        let rl = max(vr - params.rgb_min.x, 0.0);
+        let gl = max(vg - params.rgb_min.y, 0.0);
+        let bl = max(vb - params.rgb_min.z, 0.0);
+        let q = max(params.rgb_inv_255.x, 1e-6);
+        let stretch = max(params.rgb_inv_255.y, 1e-6);
+        let i_val = (rl + gl + bl) * (1.0 / 3.0);
+        var rf = 0.0;
+        var gf = 0.0;
+        var bf = 0.0;
+        if (i_val > 0.0) {
+            let qi = q * i_val;
+            let x = qi / stretch;
+            let ax = select(log(2.0 * x), log(x + sqrt(x * x + 1.0)), x < 1e12);
+            let s = ax / qi;
+            rf = rl * s;
+            gf = gl * s;
+            bf = bl * s;
+            let m = max(rf, max(gf, bf));
+            if (m > 1.0) {
+                let inv_m = 1.0 / m;
+                rf *= inv_m;
+                gf *= inv_m;
+                bf *= inv_m;
+            }
+        }
+        r = u32(clamp(round(rf * 255.0), 0.0, 255.0));
+        g = u32(clamp(round(gf * 255.0), 0.0, 255.0));
+        b = u32(clamp(round(bf * 255.0), 0.0, 255.0));
+    } else {
+        r = u32(clamp((vr - params.rgb_min.x) * params.rgb_inv_255.x, 0.0, 255.0));
+        g = u32(clamp((vg - params.rgb_min.y) * params.rgb_inv_255.y, 0.0, 255.0));
+        b = u32(clamp((vb - params.rgb_min.z) * params.rgb_inv_255.z, 0.0, 255.0));
+    }
 
     if ((params.formula_flags & 1u) != 0u) {
         r = lut_u32[r] & 0xffu;
