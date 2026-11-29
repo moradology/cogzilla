@@ -116,7 +116,7 @@ impl AzimuthFilter {
         let Some([s, e]) = range else {
             return Ok(Self::Full);
         };
-        if !s.is_finite() || !e.is_finite() || s < 0.0 || s > 360.0 || e < 0.0 || e > 360.0 {
+        if !(0.0..=360.0).contains(&s) || !(0.0..=360.0).contains(&e) {
             return Err(ViewshedError::InvalidConfig(format!(
                 "azimuth_range [{s}, {e}] must contain finite degrees in [0, 360]"
             )));

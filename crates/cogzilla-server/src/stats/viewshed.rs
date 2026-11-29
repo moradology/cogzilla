@@ -842,9 +842,7 @@ fn encode_viewshed_geojson(
             let first = coords[0];
             *coords.last_mut().unwrap() = first;
             let area = ring_signed_area(&coords);
-            if ring_idx == 0 && area < 0.0 {
-                coords.reverse();
-            } else if ring_idx > 0 && area > 0.0 {
+            if (ring_idx == 0 && area < 0.0) || (ring_idx > 0 && area > 0.0) {
                 coords.reverse();
             }
             out_rings.push(coords);

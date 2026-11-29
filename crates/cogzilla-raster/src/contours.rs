@@ -577,7 +577,7 @@ pub fn contours_to_multipolygon(
                 }
             }
         }
-        if depth % 2 == 0 {
+        if depth.is_multiple_of(2) {
             let poly_idx = polygons.len();
             ring_poly_idx[i] = Some(poly_idx);
             polygons.push(Vec::new());
