@@ -922,7 +922,7 @@ pub async fn fetch_s3_object_limited(
     range_header: Option<&str>,
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
 ) -> Result<bytes::Bytes, IoError> {
-    fetch_s3_inner(
+    Ok(fetch_s3_inner(
         client,
         bucket,
         key,
@@ -933,7 +933,8 @@ pub async fn fetch_s3_object_limited(
         limiter,
         None,
     )
-    .await
+    .await?
+    .0)
 }
 
 /// Same as [`fetch_s3_object_limited`], with a hard streaming byte cap (`max_bytes`) to prevent OOM
@@ -951,13 +952,42 @@ pub async fn fetch_s3_object_capped(
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
     metrics: Option<&crate::backend::IoMetrics>,
 ) -> Result<bytes::Bytes, IoError> {
-    fetch_s3_inner(
+    Ok(fetch_s3_inner(
         client,
         bucket,
         key,
         cfg,
         dynamic_creds,
         range_header,
+        Some(max_bytes),
+        limiter,
+        metrics,
+    )
+    .await?
+    .0)
+}
+
+/// Fetch a suffix byte range (`Range: bytes=-N`) from S3 and return `(bytes, total_size)` where
+/// `total_size` is parsed from `Content-Range` (on `206`) or the body length (on `200`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_s3_suffix_with_size(
+    client: &reqwest::Client,
+    bucket: &str,
+    key: &str,
+    cfg: &S3Config,
+    dynamic_creds: Option<&Arc<DynamicCredsCache>>,
+    range_header: &str,
+    max_bytes: usize,
+    limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
+    metrics: Option<&crate::backend::IoMetrics>,
+) -> Result<(bytes::Bytes, Option<u64>), IoError> {
+    fetch_s3_inner(
+        client,
+        bucket,
+        key,
+        cfg,
+        dynamic_creds,
+        Some(range_header),
         Some(max_bytes),
         limiter,
         metrics,
@@ -976,7 +1006,7 @@ async fn fetch_s3_inner(
     max_bytes: Option<usize>,
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
     metrics: Option<&crate::backend::IoMetrics>,
-) -> Result<bytes::Bytes, IoError> {
+) -> Result<(bytes::Bytes, Option<u64>), IoError> {
     let mut region = bucket_region_cache()
         .get(bucket)
         .map(|r| r.clone())
@@ -1071,7 +1101,7 @@ async fn fetch_s3_inner(
         // and sent bytes from offset 0, which would silently corrupt tile/IFD parsing.
         if status == 200
             && let Some(rng) = range_header
-            && (!rng.starts_with("bytes=0-")
+            && ((!rng.starts_with("bytes=0-") && !rng.starts_with("bytes=-"))
                 || max_bytes.is_some_and(|cap| {
                     resp.content_length().is_some_and(|cl| cl > cap as u64)
                 }))
@@ -1090,6 +1120,11 @@ async fn fetch_s3_inner(
             });
         }
         if status == 200 || status == 206 {
+            let content_range_total = if status == 206 {
+                crate::backend::parse_content_range_total(&resp)
+            } else {
+                None
+            };
             // The body can still fail after a good status line (connection reset mid-transfer).
             let body_res = if let Some(cap) = max_bytes {
                 crate::cloud::read_response_capped(resp, cap).await
@@ -1105,7 +1140,12 @@ async fn fetch_s3_inner(
                         m.remote_bytes_fetched
                             .fetch_add(body.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     }
-                    return Ok(body);
+                    let total_size = if status == 206 {
+                        content_range_total
+                    } else {
+                        Some(body.len() as u64)
+                    };
+                    return Ok((body, total_size));
                 }
                 Err(IoError::ResponseTooLarge { .. }) if status == 200 && range_header.is_some() => {
                     return Err(IoError::RangeNotSupported {

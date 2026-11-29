@@ -2996,6 +2996,33 @@ impl CogStore {
         source.fetch_range(start, end).await
     }
 
+    /// Fetch the last `suffix_bytes` of a URI AND its total byte size in a single round-trip
+    /// using HTTP `Range: bytes=-{suffix_bytes}` + `Content-Range` (eliminating a separate `HEAD`
+    /// RTT for Zarr v3 `sharding_indexed` footers on HTTP(S) and S3).
+    ///
+    /// Returns `Ok(None)` when the backend/origin does not support suffix ranges or omits the
+    /// total size in `Content-Range`, allowing callers to fall back to `fetch_uri_size` +
+    /// `fetch_uri_range`.
+    pub async fn fetch_uri_suffix_with_size(
+        &self,
+        uri: &str,
+        suffix_bytes: u64,
+    ) -> Result<Option<(bytes::Bytes, u64)>, IoError> {
+        crate::allowlist::check_uri_allowed(uri)?;
+        let source = CogSource::open_remote_limited(
+            uri,
+            if is_cloud_scheme(uri) {
+                self.cloud_client.clone()
+            } else {
+                self.client.clone()
+            },
+            self.s3_cfg.clone(),
+            self.metrics.clone(),
+            self.upstream_limiter.clone(),
+        )?;
+        source.fetch_suffix_with_size(suffix_bytes).await
+    }
+
     /// Cheaply probe an HTTP(S) URI via `HEAD` using the shared pooled client to extract a
     /// freshness validator (`ETag` / `Last-Modified` / `Content-Length`). Returns `None` for
     /// non-HTTP schemes or if the origin does not support `HEAD`.

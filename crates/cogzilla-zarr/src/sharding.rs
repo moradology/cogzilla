@@ -244,27 +244,24 @@ impl ShardIndexCache {
         }
 
         let index_bytes = cfg.index_encoded_bytes(shard_key)?;
-        let raw_opt = match cfg.index_location {
-            IndexLocation::Start => store.get_range(shard_key, 0, index_bytes).await?,
+        let (raw_opt, known_total_size) = match cfg.index_location {
+            IndexLocation::Start => (store.get_range(shard_key, 0, index_bytes).await?, None),
             IndexLocation::End => {
-                let Some(total_size) = store.size(shard_key).await? else {
-                    if let Ok(mut guard) = self.indices.write() {
-                        guard.insert(shard_key.to_string(), None);
+                match store.get_suffix_with_size(shard_key, index_bytes).await? {
+                    Some((raw, total_size)) => {
+                        if total_size < index_bytes {
+                            return Err(ZarrError::Codec {
+                                codec: "sharding_indexed".into(),
+                                chunk_key: shard_key.into(),
+                                detail: format!(
+                                    "shard size {total_size} smaller than index size {index_bytes}"
+                                ),
+                            });
+                        }
+                        (Some(raw), Some(total_size))
                     }
-                    return Ok(None);
-                };
-                if total_size < index_bytes {
-                    return Err(ZarrError::Codec {
-                        codec: "sharding_indexed".into(),
-                        chunk_key: shard_key.into(),
-                        detail: format!(
-                            "shard size {total_size} smaller than index size {index_bytes}"
-                        ),
-                    });
+                    None => (None, None),
                 }
-                store
-                    .get_range(shard_key, total_size - index_bytes, total_size)
-                    .await?
             }
         };
 
@@ -277,7 +274,11 @@ impl ShardIndexCache {
 
         let parsed = Arc::new(ShardIndex::parse(cfg, &raw, shard_key)?);
         // Bounds-check every inner chunk range against the shard object size before caching (#386).
-        if let Some(total_size) = store.size(shard_key).await? {
+        let total_size_opt = match known_total_size {
+            Some(sz) => Some(sz),
+            None => store.size(shard_key).await?,
+        };
+        if let Some(total_size) = total_size_opt {
             for (i, entry) in parsed.entries.iter().enumerate() {
                 if let Some((off, len)) = entry {
                     let end = off.checked_add(*len).ok_or_else(|| ZarrError::Codec {

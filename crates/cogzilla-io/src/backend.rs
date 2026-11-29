@@ -80,6 +80,9 @@ pub struct RangeResponse {
     pub bytes: Bytes,
     pub etag: Option<String>,
     pub last_modified: Option<String>,
+    /// Total object size in bytes parsed from `Content-Range: bytes start-end/<total>` (on `206`)
+    /// or body length (on `200`), when known.
+    pub total_size: Option<u64>,
 }
 
 /// Convert a `reqwest::Error` into `IoError`, surfacing any nested `IoError::Forbidden` thrown
@@ -354,6 +357,7 @@ impl CogSource {
                 bytes: Bytes::new(),
                 etag: None,
                 last_modified: None,
+                total_size: None,
             });
         }
         match self {
@@ -364,6 +368,7 @@ impl CogSource {
                     bytes: Bytes::copy_from_slice(&mmap[s..e]),
                     etag: None,
                     last_modified: None,
+                    total_size: Some(mmap.len() as u64),
                 })
             }
             Self::RemoteS3 {
@@ -393,6 +398,7 @@ impl CogSource {
                     bytes: data,
                     etag: None,
                     last_modified: None,
+                    total_size: None,
                 })
             }
             Self::RemoteHttp {
@@ -451,6 +457,7 @@ impl CogSource {
                     bytes,
                     etag: None,
                     last_modified: None,
+                    total_size: None,
                 })
             }
             Self::RemoteAzure {
@@ -466,8 +473,106 @@ impl CogSource {
                     bytes,
                     etag: None,
                     last_modified: None,
+                    total_size: None,
                 })
             }
+        }
+    }
+
+    /// Fetch the last `suffix_bytes` of this source AND its total byte size in a single round-trip
+    /// using HTTP `Range: bytes=-{suffix_bytes}` + `Content-Range` (supported by HTTP(S) and S3).
+    ///
+    /// Returns `Ok(None)` when the backend does not support suffix ranges, the origin rejects
+    /// suffix ranges (`416` / `RangeNotSupported`), or `Content-Range` omits the total size, so
+    /// callers can transparently fall back to `size()` + `fetch_range()`.
+    pub async fn fetch_suffix_with_size(
+        &self,
+        suffix_bytes: u64,
+    ) -> Result<Option<(Bytes, u64)>, IoError> {
+        if suffix_bytes == 0 || suffix_bytes > 64 * 1024 * 1024 {
+            return Ok(None);
+        }
+        match self {
+            Self::LocalMmap { mmap } => {
+                let total = mmap.len() as u64;
+                let n = (suffix_bytes as usize).min(mmap.len());
+                Ok(Some((Bytes::copy_from_slice(&mmap[mmap.len() - n..]), total)))
+            }
+            Self::RemoteHttp {
+                url,
+                client,
+                max_retries,
+                metrics,
+                limiter,
+            } => {
+                let range_hdr = format!("bytes=-{suffix_bytes}");
+                let redacted = redact_http_url(url);
+                let res = crate::retry::execute_get_with_retry(
+                    || Ok((client.get(url).header("Range", &range_hdr), redacted.clone())),
+                    crate::retry::FetchSpec {
+                        range: None,
+                        max_bytes: Some(suffix_bytes as usize),
+                        validator: None,
+                        max_retries: *max_retries,
+                    },
+                    limiter,
+                    metrics,
+                )
+                .await;
+                match res {
+                    Ok(rr) => Ok(rr.total_size.map(|tot| {
+                        let tail = if rr.bytes.len() as u64 > suffix_bytes {
+                            rr.bytes.slice((rr.bytes.len() - suffix_bytes as usize)..)
+                        } else {
+                            rr.bytes
+                        };
+                        (tail, tot)
+                    })),
+                    Err(IoError::HttpStatus { status: 416, .. })
+                    | Err(IoError::RangeNotSupported { .. })
+                    | Err(IoError::ResponseTooLarge { .. }) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+            Self::RemoteS3 {
+                bucket,
+                key,
+                client,
+                s3_cfg,
+                dynamic_creds,
+                metrics,
+                limiter,
+            } => {
+                let range_hdr = format!("bytes=-{suffix_bytes}");
+                let res = crate::s3::fetch_s3_suffix_with_size(
+                    client,
+                    bucket,
+                    key,
+                    s3_cfg,
+                    Some(dynamic_creds),
+                    &range_hdr,
+                    suffix_bytes as usize,
+                    Some(limiter),
+                    Some(metrics),
+                )
+                .await;
+                match res {
+                    Ok((bytes, Some(tot))) => {
+                        let tail = if bytes.len() as u64 > suffix_bytes {
+                            bytes.slice((bytes.len() - suffix_bytes as usize)..)
+                        } else {
+                            bytes
+                        };
+                        Ok(Some((tail, tot)))
+                    }
+                    Ok((_, None))
+                    | Err(IoError::HttpStatus { status: 416, .. })
+                    | Err(IoError::RangeNotSupported { .. })
+                    | Err(IoError::ResponseTooLarge { .. }) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+            Self::RemoteGcs { .. } | Self::RemoteAzure { .. } => Ok(None),
         }
     }
 
@@ -638,6 +743,17 @@ pub(crate) fn parse_range_header_start(range_header: &str) -> Option<u64> {
     start_str.parse::<u64>().ok()
 }
 
+/// Extract the total object length from `Content-Range: bytes <start>-<end>/<total>`.
+/// Returns `None` when the header is missing, malformed, or uses unknown length `/*`.
+pub(crate) fn parse_content_range_total(resp: &reqwest::Response) -> Option<u64> {
+    let cr = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?.trim();
+    if !cr.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes ")) {
+        return None;
+    }
+    let (_, total_str) = cr.rsplit_once('/')?;
+    total_str.trim().parse::<u64>().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{parse_range_header_start, redact_http_url, validate_content_range_headers};
@@ -692,5 +808,74 @@ mod tests {
         .is_fatal());
         assert!(!IoError::InvalidUri("ftp://example/a.tif".into()).is_fatal());
         assert!(!IoError::Fs(std::io::Error::new(std::io::ErrorKind::NotFound, "nope")).is_fatal());
+    }
+
+    #[tokio::test]
+    async fn fetch_suffix_with_size_handles_206_200_416_and_404() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap();
+                let resp = match path {
+                    "/partial" => {
+                        assert!(req.to_ascii_lowercase().contains("range: bytes=-4"));
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-9/10\r\nContent-Length: 4\r\n\r\n6789"
+                    }
+                    "/full200" => "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nABCD",
+                    "/unsatisfiable" => {
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\nContent-Length: 0\r\n\r\n"
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let store = crate::CogStore::new(1024 * 1024);
+        let (b206, sz206) = store
+            .fetch_uri_suffix_with_size(&format!("http://{addr}/partial"), 4)
+            .await
+            .unwrap()
+            .expect("206 suffix should return (bytes, total_size)");
+        assert_eq!(&b206[..], b"6789");
+        assert_eq!(sz206, 10);
+
+        let (b200, sz200) = store
+            .fetch_uri_suffix_with_size(&format!("http://{addr}/full200"), 4)
+            .await
+            .unwrap()
+            .expect("200 within cap should return (bytes, total_size)");
+        assert_eq!(&b200[..], b"ABCD");
+        assert_eq!(sz200, 4);
+
+        let r416 = store
+            .fetch_uri_suffix_with_size(&format!("http://{addr}/unsatisfiable"), 4)
+            .await
+            .unwrap();
+        assert!(r416.is_none(), "416 should signal transparent fallback");
+
+        let r404 = store
+            .fetch_uri_suffix_with_size(&format!("http://{addr}/missing"), 4)
+            .await;
+        assert!(matches!(
+            r404,
+            Err(super::IoError::HttpStatus { status: 404, .. })
+        ));
+
+        server.await.unwrap();
     }
 }
