@@ -1732,6 +1732,13 @@ impl CogStore {
             let no_sidecar_mask = !APPLY_MASK || (ifd.mask_ifd.is_none() && alpha_plane.is_none());
 
             if is_local {
+                // Walk local mmap page faults in ascending file byte-offset order rather than
+                // caller order (e.g. Morton-sorted sparse point batches or non-row-major TIFFs)
+                // so OS kernel readahead and cold disk/NFS/FUSE mounts see forward-only access.
+                // `orig_slot` preserves the caller's output slot order; `owned.len() <= 512`.
+                if owned.len() > 1 {
+                    owned.sort_unstable_by_key(|&(_, _, offset, _)| offset);
+                }
                 if heavy_block && no_sidecar_mask {
                     let decode_meta = Arc::new(clone_for_decode(ifd));
                     let byte_order = cog.index.byte_order;
