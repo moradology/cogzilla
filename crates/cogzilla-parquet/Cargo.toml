@@ -10,5 +10,8 @@ serde_json.workspace = true
 snap.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+cogzilla-codec = { path = "../cogzilla-codec", features = ["c-codecs"] }
+
 [lints]
 workspace = true

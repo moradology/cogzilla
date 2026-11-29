@@ -53,6 +53,7 @@ js-sys.workspace = true
 web-sys.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+cogzilla-codec = { path = "../cogzilla-codec", features = ["c-codecs"] }
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
