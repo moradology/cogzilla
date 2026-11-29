@@ -21,6 +21,7 @@ pub enum AlgorithmId {
     ShadedRelief,
     Slope,
     Aspect,
+    Curvature,
     Terrarium,
     TerrainRgb,
     NormalizedIndex,
@@ -65,6 +66,8 @@ pub enum ParamKind {
     FloatSchemaInt,
     /// Optional floating-point number (`number | null`).
     OptionalFloat,
+    /// Discrete string enum in both validation (`literal_error`) and JSON schema (`"type": "string", "enum": [...]`).
+    Enum(&'static [&'static str]),
 }
 
 /// Default value advertised in `/algorithms/{id}` JSON schema.
@@ -73,6 +76,7 @@ pub enum ParamDefault {
     Int(i64),
     Float(f64),
     Bool(bool),
+    Str(&'static str),
     Null,
 }
 
@@ -233,6 +237,15 @@ impl AlgorithmDef {
                     obj.insert("title".into(), Value::String(p.title.into()));
                     obj.insert("type".into(), Value::String("number".into()));
                 }
+                ParamKind::Enum(variants) => {
+                    obj.insert("default".into(), default_to_json(p.default));
+                    if let Some(desc) = p.description {
+                        obj.insert("description".into(), Value::String(desc.into()));
+                    }
+                    obj.insert("enum".into(), json!(variants));
+                    obj.insert("title".into(), Value::String(p.title.into()));
+                    obj.insert("type".into(), Value::String("string".into()));
+                }
             }
             parameters.insert(p.name.into(), Value::Object(obj));
         }
@@ -260,6 +273,7 @@ fn default_to_json(d: ParamDefault) -> Value {
         ParamDefault::Int(i) => json!(i),
         ParamDefault::Float(f) => json!(f),
         ParamDefault::Bool(b) => json!(b),
+        ParamDefault::Str(s) => Value::String(s.into()),
         ParamDefault::Null => Value::Null,
     }
 }
@@ -468,6 +482,38 @@ const ASPECT_PARAMS: &[ParamDef] = &[
         default: ParamDefault::Int(3),
         min: 0.0,
         max: 99.0,
+    },
+    ParamDef {
+        name: "z_exaggeration",
+        title: "Z Exaggeration",
+        description: None,
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(1.0),
+        min: 1e-6,
+        max: 1_000_000.0,
+    },
+];
+
+const CURVATURE_KINDS: &[&str] = &["mean", "profile", "planform", "tangential", "gaussian"];
+
+const CURVATURE_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "buffer",
+        title: "Buffer",
+        description: Some("Buffer size for edge effects"),
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(3),
+        min: 0.0,
+        max: 99.0,
+    },
+    ParamDef {
+        name: "kind",
+        title: "Kind",
+        description: Some("Curvature measure: mean, profile, planform, tangential, or gaussian"),
+        kind: ParamKind::Enum(CURVATURE_KINDS),
+        default: ParamDefault::Str("mean"),
+        min: 0.0,
+        max: 0.0,
     },
     ParamDef {
         name: "z_exaggeration",
@@ -931,6 +977,22 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         kind: AlgorithmKind::Windowed,
         params: SPECKLE_PARAMS,
     },
+    AlgorithmDef {
+        id: AlgorithmId::Curvature,
+        name: "curvature",
+        aliases: &[],
+        title: "Surface Curvature",
+        pydantic_name: Some("Curvature"),
+        description: "Calculate differential-geometry surface curvature (mean, profile, planform, tangential, gaussian) in m^-1.",
+        input_bands: Some(1),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: Some(-1.0),
+        out_max: Some(1.0),
+        dem_margin: Some(3.0),
+        kind: AlgorithmKind::Dem,
+        params: CURVATURE_PARAMS,
+    },
 ];
 
 /// Canonical list of advertised algorithm names, derived from [`ALGORITHMS`].
@@ -958,6 +1020,7 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[20].name,
     ALGORITHMS[21].name,
     ALGORITHMS[22].name,
+    ALGORITHMS[23].name,
 ];
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).
@@ -1045,11 +1108,19 @@ mod tests {
         let ni = get_algorithm_json("normalizedIndex").unwrap();
         assert_eq!(ni["title"], "Normalized Difference Index");
         assert_eq!(get_algorithm_json("normalizedindex").unwrap(), ni);
-
         let lee = get_algorithm_json("lee").unwrap();
         assert_eq!(lee["title"], "Lee Speckle Filter");
         assert_eq!(lee["outputs"]["dtype"], "float32");
         assert_eq!(lee["parameters"]["window"]["default"], 7);
         assert_eq!(lee["parameters"]["to_db"]["type"], "boolean");
+
+        let curv = get_algorithm_json("curvature").unwrap();
+        assert_eq!(curv["outputs"]["dtype"], "float32");
+        assert_eq!(curv["parameters"]["kind"]["type"], "string");
+        assert_eq!(curv["parameters"]["kind"]["default"], "mean");
+        assert_eq!(
+            curv["parameters"]["kind"]["enum"],
+            json!(["mean", "profile", "planform", "tangential", "gaussian"])
+        );
     }
 }

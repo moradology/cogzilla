@@ -1091,6 +1091,94 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
             assert_eq!(sr_stats.status(), 400);
         }
 
+        // Curvature algorithm suite (#721): schema, pydantic enum validation, all 5 kinds,
+        // float32 .npy/.tif, diverging rdbu_r .png, and EPSG:4326 vs WebMercator m^-1 scaling.
+        {
+            let curv_meta = get_json(&client, format!("{base}/algorithms/curvature")).await;
+            assert_eq!(curv_meta["outputs"]["dtype"], "float32");
+            assert_eq!(
+                curv_meta["parameters"]["kind"]["enum"],
+                serde_json::json!(["mean", "profile", "planform", "tangential", "gaussian"])
+            );
+
+            let bad_kind = client
+                .get(format!(
+                    "{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&algorithm=curvature&algorithm_params=%7B%22kind%22%3A%22bad%22%7D"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad_kind.status(), 400);
+            let bad_txt = bad_kind.text().await.unwrap();
+            assert!(bad_txt.contains("literal_error"), "expected literal_error, got: {bad_txt}");
+
+            for kind in ["mean", "profile", "planform", "tangential", "gaussian"] {
+                let png_r = client
+                    .get(format!(
+                        "{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&algorithm=curvature&algorithm_params=%7B%22kind%22%3A%22{kind}%22%7D"
+                    ))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(png_r.status(), 200, "curvature kind={kind} .png failed");
+                let png_b = png_r.bytes().await.unwrap();
+                assert_eq!(&png_b[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+                let npy_r = client
+                    .get(format!(
+                        "{base}/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={merc_url}&algorithm=curvature&algorithm_params=%7B%22kind%22%3A%22{kind}%22%7D"
+                    ))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(npy_r.status(), 200, "curvature kind={kind} .npy failed");
+                let npy_b = npy_r.bytes().await.unwrap();
+                let hdr_end = npy_b.iter().position(|&b| b == b'\n').unwrap() + 1;
+                let hdr = std::str::from_utf8(&npy_b[10..hdr_end]).unwrap();
+                assert!(hdr.contains("'descr': '<f4'"), "expected <f4 NPY header for {kind}: {hdr}");
+            }
+
+            let tif_r = client
+                .get(format!(
+                    "{base}/cog/tiles/WebMercatorQuad/12/655/1583.tif?url={merc_url}&algorithm=curvature"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(tif_r.status(), 200);
+            let tif_b = tif_r.bytes().await.unwrap();
+            assert!(tif_b.len() > 100);
+
+            let merc_st = get_json(
+                &client,
+                format!("{base}/cog/statistics?url={merc_url}&algorithm=curvature"),
+            )
+            .await;
+            let merc_min = merc_st["b1"]["min"].as_f64().unwrap();
+            let merc_max = merc_st["b1"]["max"].as_f64().unwrap();
+            assert!(merc_min.abs() < 1.0 && merc_max.abs() < 1.0, "merc curvature out of m^-1 range: {merc_st}");
+
+            let geo_path = fixture("geo4326_4k_deflate_p3.tif");
+            if geo_path.exists() {
+                let geo_url = geo_path.canonicalize().unwrap().to_string_lossy().to_string();
+                let geo_st = get_json(
+                    &client,
+                    format!("{base}/cog/statistics?url={geo_url}&algorithm=curvature"),
+                )
+                .await;
+                let geo_min = geo_st["b1"]["min"].as_f64().unwrap();
+                let geo_max = geo_st["b1"]["max"].as_f64().unwrap();
+                // Without WGS84 ground-metre conversion, EPSG:4326 degree steps (~0.0003 deg)
+                // inflate curvature by ~1e7x; physical m^-1 stays O(1e-2..1e-1).
+                assert!(
+                    geo_min.abs() < 5.0 && geo_max.abs() < 5.0 && (geo_max - geo_min) > 1e-5,
+                    "expected physical m^-1 on EPSG:4326 statistics, got: {geo_st}"
+                );
+                eprintln!("CURVATURE_DEMO_MERC_STATS={merc_st}");
+                eprintln!("CURVATURE_DEMO_4326_STATS={geo_st}");
+            }
+        }
+
         // Verify TiTiler-compatible JSON ?algorithm_params={"azimuth":180,"angle_altitude":30}
         {
             let r_default = client

@@ -220,20 +220,20 @@ fn dem_stencil_matches_analytical_flat_and_45deg_east_ramp() {
     let inv_dx = 1.0 / 10.0f32;
 
     // Flat plane z = 500m -> slope = 0 deg, TiTiler's hillshade(alt=45) = 255 * (sin(45 deg) + 1) / 2 ~= 217.7, as a byte 217
-    let flat = |alg| eval_dem_stencil(500.0, 500.0, 500.0, 500.0, 500.0, inv_dx, inv_dx, alg);
+    let flat = |alg| eval_dem_stencil(DemStencil3x3::cross(500.0, 500.0, 500.0, 500.0, 500.0), inv_dx, inv_dx, alg);
     let flat_slope = flat(DemAlgorithm::Slope { z_factor: 1.0 });
     assert!(flat_slope.abs() < 1e-4, "expected 0 deg slope, got {flat_slope}");
     let flat_hs = flat(DemAlgorithm::Hillshade { azimuth_deg: 315.0, altitude_deg: 45.0, z_factor: 1.0 });
     assert_eq!(flat_hs, 217.0, "expected 217.66 written as a byte");
 
     // 45-degree east-facing ramp: z drops by dx (=10m) each step East -> dz/dx = -1, dz/dy = 0
-    let ramp = |alg| eval_dem_stencil(100.0, 110.0, 100.0, 90.0, 100.0, inv_dx, inv_dx, alg);
+    let ramp = |alg| eval_dem_stencil(DemStencil3x3::cross(100.0, 110.0, 100.0, 90.0, 100.0), inv_dx, inv_dx, alg);
     let ramp_slope = ramp(DemAlgorithm::Slope { z_factor: 1.0 });
     assert!((ramp_slope - 45.0).abs() < 1e-3, "expected 45 deg slope, got {ramp_slope}");
     let ramp_aspect = ramp(DemAlgorithm::Aspect);
     assert!((ramp_aspect - 90.0).abs() < 1e-3, "expected 90 deg (East) aspect, got {ramp_aspect}");
     // A missing neighbour is numpy's one-sided difference, over one pixel.
-    let edge = eval_dem_stencil(100.0, f32::NAN, 100.0, 90.0, 100.0, inv_dx, inv_dx, DemAlgorithm::Slope { z_factor: 1.0 });
+    let edge = eval_dem_stencil(DemStencil3x3::cross(100.0, f32::NAN, 100.0, 90.0, 100.0), inv_dx, inv_dx, DemAlgorithm::Slope { z_factor: 1.0 });
     assert!((edge - 45.0).abs() < 1e-3, "expected 45 deg slope from one side, got {edge}");
 }
 
@@ -266,7 +266,12 @@ fn hillshade_is_titilers() {
                 z_factor: zx as f32,
             };
             let f = |r: usize, c: usize| z[r][c] as f32;
-            let got = eval_dem_stencil(f(0, 1), f(1, 0), f(1, 1), f(1, 2), f(2, 1), 1.0, 1.0, alg);
+            let got = eval_dem_stencil(
+                DemStencil3x3::cross(f(0, 1), f(1, 0), f(1, 1), f(1, 2), f(2, 1)),
+                1.0,
+                1.0,
+                alg,
+            );
             // Written as a byte, as TiTiler's `astype("uint8")`.
             assert!(got == got.trunc() && (got as f64 - want.trunc()).abs() < 1e-9, "{z:?} {azimuth} {altitude} {zx}: {got} vs {want}");
         }
@@ -427,7 +432,7 @@ fn simd_cubic_and_hillshade_match_scalar() {
     for px in 0..256 {
         let c = px + 1;
         let s = eval_dem_stencil(
-            r0[c], r1[c - 1], r1[c], r1[c + 1], r2[c],
+            DemStencil3x3::cross(r0[c], r1[c - 1], r1[c], r1[c + 1], r2[c]),
             1.0,
             1.0,
             DemAlgorithm::Hillshade {
@@ -485,7 +490,7 @@ fn dem_anisotropic_spacing_matches_exact_slope() {
     // Pixels 5 units wide and 10 high.
     // A 45° East-facing ramp rises 5 m per East pixel (dz/dx = 1.0, dz/dy = 0.0).
     let slope = eval_dem_stencil(
-        5.0, 0.0, 5.0, 10.0, 5.0,
+        DemStencil3x3::cross(5.0, 0.0, 5.0, 10.0, 5.0),
         1.0 / 5.0,
         1.0 / 10.0,
         DemAlgorithm::Slope { z_factor: 1.0 },
@@ -497,7 +502,9 @@ fn dem_anisotropic_spacing_matches_exact_slope() {
 fn multidirectional_hillshade_flat_contrast_and_seamless() {
     // 1. Flat ground at altitude=30° must produce sin(30°)*127.5 + 127.5 = 191.25 -> 191.0 (no 0/0 NaN).
     let flat = eval_dem_stencil(
-        500.0, 500.0, 500.0, 500.0, 500.0, 1.0, 1.0,
+        DemStencil3x3::cross(500.0, 500.0, 500.0, 500.0, 500.0),
+        1.0,
+        1.0,
         DemAlgorithm::MultidirectionalHillshade { altitude_deg: 30.0, z_factor: 1.0 },
     );
     assert_eq!(flat, 191.0, "flat terrain at 30° altitude should yield 191, got {flat}");
@@ -514,11 +521,13 @@ fn multidirectional_hillshade_flat_contrast_and_seamless() {
     }
     let sample_at = |grid_buf: &[f32], r: usize, c: usize, alg: DemAlgorithm| {
         eval_dem_stencil(
-            grid_buf[(r - 1) * 32 + c],
-            grid_buf[r * 32 + c - 1],
-            grid_buf[r * 32 + c],
-            grid_buf[r * 32 + c + 1],
-            grid_buf[(r + 1) * 32 + c],
+            DemStencil3x3::cross(
+                grid_buf[(r - 1) * 32 + c],
+                grid_buf[r * 32 + c - 1],
+                grid_buf[r * 32 + c],
+                grid_buf[r * 32 + c + 1],
+                grid_buf[(r + 1) * 32 + c],
+            ),
             1.0,
             1.0,
             alg,
@@ -546,7 +555,12 @@ fn multidirectional_hillshade_flat_contrast_and_seamless() {
         let a = (deg as f64).to_radians();
         let gx = -a.sin() as f32;
         let gy = a.cos() as f32;
-        let got = eval_dem_stencil(100.0 - gy, 100.0 - gx, 100.0, 100.0 + gx, 100.0 + gy, 1.0, 1.0, multi);
+        let got = eval_dem_stencil(
+            DemStencil3x3::cross(100.0 - gy, 100.0 - gx, 100.0, 100.0 + gx, 100.0 + gy),
+            1.0,
+            1.0,
+            multi,
+        );
         let slope = std::f64::consts::FRAC_PI_2 - (gx as f64 * gx as f64 + gy as f64 * gy as f64).sqrt().atan();
         let mut explicit = 0.0f64;
         for &theta_deg in &[225.0f64, 270.0, 315.0, 360.0] {
@@ -708,6 +722,190 @@ fn shaded_relief_oklab_neutral_flat_3plane_npy_and_seamless() {
                 "right tile boundary mismatch at py={py} ch={ch}"
             );
         }
+    }
+}
+
+#[test]
+fn curvature_matches_analytical_paraboloid_hemisphere_and_coastline() {
+    use super::super::DemAlgorithm;
+    // 1. Oblique quadratic surface z(x, y) = a*x^2 + c*x*y + b*y^2 with anisotropic spacing
+    // dx = 10 m, dy = 15 m evaluated away from origin at (x0, y0) = (25.0, -30.0) so p != 0,
+    // q != 0, and mixed derivative z_xy != 0 (catches row/col sign inversions and H=(kp+kt)/2!).
+    let dx = 10.0_f64;
+    let dy = 15.0_f64;
+    let a = 2.0e-4_f64;
+    let b = -1.0e-4_f64;
+    let c = 1.5e-4_f64;
+    let x0 = 25.0_f64;
+    let y0 = -30.0_f64;
+    let z = |ix: i32, iy: i32| -> f32 {
+        let x = x0 + (ix as f64) * dx;
+        let y = y0 + (iy as f64) * dy;
+        (a * x * x + c * x * y + b * y * y) as f32
+    };
+    // Row 0 is North (y0 + dy), Row 2 is South (y0 - dy); col -1 is West, col +1 is East.
+    let stencil = DemStencil3x3::new(
+        z(-1, 1), z(0, 1), z(1, 1),
+        z(-1, 0), z(0, 0), z(1, 0),
+        z(-1, -1), z(0, -1), z(1, -1),
+    );
+    let p = 2.0 * a * x0 + c * y0;
+    let q = c * x0 + 2.0 * b * y0;
+    let zxx = 2.0 * a;
+    let zyy = 2.0 * b;
+    let zxy = c;
+    let s2 = p * p + q * q;
+    let w1 = 1.0 + s2;
+    let want_mean = ((1.0 + q * q) * zxx - 2.0 * p * q * zxy + (1.0 + p * p) * zyy)
+        / (2.0 * w1 * w1.sqrt());
+    let want_prof = (p * p * zxx + 2.0 * p * q * zxy + q * q * zyy) / (s2 * w1 * w1.sqrt());
+    let want_plan = (q * q * zxx - 2.0 * p * q * zxy + p * p * zyy) / (s2 * s2.sqrt());
+    let want_tang = (q * q * zxx - 2.0 * p * q * zxy + p * p * zyy) / (s2 * w1.sqrt());
+    let want_gaus = (zxx * zyy - zxy * zxy) / (w1 * w1);
+
+    let inv_dx = (1.0 / dx) as f32;
+    let inv_dy = (1.0 / dy) as f32;
+    for (kind, want) in [
+        (CurvatureKind::Mean, want_mean),
+        (CurvatureKind::Profile, want_prof),
+        (CurvatureKind::Planform, want_plan),
+        (CurvatureKind::Tangential, want_tang),
+        (CurvatureKind::Gaussian, want_gaus),
+    ] {
+        let got = eval_dem_stencil(
+            stencil,
+            inv_dx,
+            inv_dy,
+            DemAlgorithm::Curvature { kind, z_factor: 1.0 },
+        ) as f64;
+        assert!(
+            (got - want).abs() < 1e-6,
+            "{kind:?}: got={got}, want={want}"
+        );
+    }
+    // Mean curvature identity: H == (kappa_p + kappa_t) / 2.
+    assert!((want_mean - 0.5 * (want_prof + want_tang)).abs() < 1e-12);
+
+    // 2. Sphere z = sqrt(R^2 - x^2 - y^2) has constant H = -1/R, K = +1/R^2 at vertex & off-axis.
+    let r = 1000.0_f64;
+    let h = 15.0_f64;
+    let sphere_at = |x: f64, y: f64| -> DemStencil3x3 {
+        let val = |ox: f64, oy: f64| -> f32 {
+            (r * r - (x + ox) * (x + ox) - (y + oy) * (y + oy)).sqrt() as f32
+        };
+        DemStencil3x3::new(
+            val(-h, h), val(0.0, h), val(h, h),
+            val(-h, 0.0), val(0.0, 0.0), val(h, 0.0),
+            val(-h, -h), val(0.0, -h), val(h, -h),
+        )
+    };
+    let inv_h = (1.0 / h) as f32;
+    // At apex (0, 0), p = q = 0: Mean and Gaussian MUST remain exact (never zeroed!), while
+    // Profile / Planform / Tangential return 0.0 smoothly.
+    let apex = sphere_at(0.0, 0.0);
+    let apex_mean = eval_dem_stencil(apex, inv_h, inv_h, DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }) as f64;
+    let apex_gaus = eval_dem_stencil(apex, inv_h, inv_h, DemAlgorithm::Curvature { kind: CurvatureKind::Gaussian, z_factor: 1.0 }) as f64;
+    let apex_prof = eval_dem_stencil(apex, inv_h, inv_h, DemAlgorithm::Curvature { kind: CurvatureKind::Profile, z_factor: 1.0 });
+    assert!((apex_mean + 1.0 / r).abs() < 1e-5, "apex mean={apex_mean}");
+    assert!((apex_gaus - 1.0 / (r * r)).abs() < 1e-8, "apex gaussian={apex_gaus}");
+    assert_eq!(apex_prof, 0.0);
+
+    // Off-axis (300, -400) where p, q != 0: kappa_p = H = -1/R, K = 1/R^2.
+    let off = sphere_at(300.0, -400.0);
+    for kind in [CurvatureKind::Mean, CurvatureKind::Profile, CurvatureKind::Tangential] {
+        let got = eval_dem_stencil(off, inv_h, inv_h, DemAlgorithm::Curvature { kind, z_factor: 1.0 }) as f64;
+        assert!((got + 1.0 / r).abs() < 2e-5, "off-axis sphere {kind:?}={got}");
+    }
+    let off_gaus = eval_dem_stencil(off, inv_h, inv_h, DemAlgorithm::Curvature { kind: CurvatureKind::Gaussian, z_factor: 1.0 }) as f64;
+    assert!((off_gaus - 1.0 / (r * r)).abs() < 1e-8, "off-axis sphere K={off_gaus}");
+
+    // 3. Coastline / missing corner produces finite values with 0.0 mixed/axis 2nd derivs.
+    let coast = DemStencil3x3::new(f32::NAN, 102.0, 103.0, 99.0, 100.0, 101.0, 97.0, 98.0, 99.0);
+    for kind in [
+        CurvatureKind::Mean,
+        CurvatureKind::Profile,
+        CurvatureKind::Planform,
+        CurvatureKind::Tangential,
+        CurvatureKind::Gaussian,
+    ] {
+        let got = eval_dem_stencil(coast, 0.1, 0.1, DemAlgorithm::Curvature { kind, z_factor: 1.0 });
+        assert!(got.is_finite(), "coastline curvature {kind:?} returned {got}");
+    }
+}
+
+#[test]
+fn curvature_adjacent_tiles_have_zero_boundary_seam() {
+    let tw = 64u32;
+    let th = 64u32;
+    let mut slab = AlignedF32Slab::filled((tw * th) as usize, 0.0);
+    for r in 0..th {
+        for c in 0..tw {
+            let x = c as f64 * 10.0;
+            let y = (th as f64 - 1.0 - r as f64) * 10.0;
+            slab.as_mut_slice()[(r * tw + c) as usize] =
+                (0.0001 * x * x + 0.00008 * x * y - 0.00005 * y * y) as f32;
+        }
+    }
+    let band = DecodedBand {
+        width: tw,
+        height: th,
+        data: BandData::F32(slab),
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: -100.0,
+            max: 100.0,
+        },
+    };
+    let blks = [Some(&band)];
+    let src = BandSource::new(tw, th, tw, th, 0, 0, 1, 1, &blks);
+    let make_plan = |u0: f32, v0: f32| -> CoordPlan<32> {
+        let mut u = [0.0f32; 32];
+        let mut v = [0.0f32; 32];
+        for i in 0..32 {
+            u[i] = u0 + (i as f32) * 0.25;
+            v[i] = v0 + (i as f32) * 0.25;
+        }
+        CoordPlan::Separable1D {
+            u: Box::new(u),
+            v: Box::new(v),
+            src_min_col: 2,
+            src_max_col: 50,
+            src_min_row: 2,
+            src_max_row: 50,
+            all_in_bounds: true,
+        }
+    };
+    let style = SingleBandStyle {
+        rescale_min: -0.05,
+        rescale_max: 0.05,
+        colormap: ColormapName::from_str_opt("rdbu_r").unwrap(),
+        resample: ResampleMode::Bilinear,
+        format: OutputFormat::RawF32,
+    };
+    let alg = DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 };
+    // Adjacent tiles joined at fractional column u = 18.0 (left px=31 at 17.75, right px=0 at 18.0)
+    // plus an overlapping reference tile whose interior covers u = 18.0 at interior index 16.
+    let left_raw = render_dem_algorithm(&make_plan(10.0, 10.0), &src, alg, 2.5, &style);
+    let right_raw = render_dem_algorithm(&make_plan(18.0, 10.0), &src, alg, 2.5, &style);
+    let overlap_raw = render_dem_algorithm(&make_plan(14.0, 10.0), &src, alg, 2.5, &style);
+    let read_f32 = |buf: &[u8], r: usize, c: usize| -> f32 {
+        let off = (r * 32 + c) * 4;
+        f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+    for py in 1..31 {
+        let right_edge = read_f32(&right_raw, py, 0);
+        let overlap_interior = read_f32(&overlap_raw, py, 16);
+        assert!(
+            (right_edge - overlap_interior).abs() < 1e-6,
+            "curvature right-tile border vs interior seam at py={py}: {right_edge} vs {overlap_interior}"
+        );
+        let left_edge = read_f32(&left_raw, py, 31);
+        let left_overlap = read_f32(&overlap_raw, py, 15);
+        assert!(
+            (left_edge - left_overlap).abs() < 1e-6,
+            "curvature left-tile border vs interior seam at py={py}: {left_edge} vs {left_overlap}"
+        );
     }
 }
 

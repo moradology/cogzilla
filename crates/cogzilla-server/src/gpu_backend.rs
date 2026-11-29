@@ -4306,6 +4306,51 @@ mod tests {
                 1.0,
             ),
             (DemAlgorithm::Aspect, 30.0, 45.0, 5e-2),
+            (
+                DemAlgorithm::Curvature {
+                    kind: cogzilla_kernel::CurvatureKind::Mean,
+                    z_factor: 1.0,
+                },
+                30.0,
+                45.0,
+                1e-5,
+            ),
+            (
+                DemAlgorithm::Curvature {
+                    kind: cogzilla_kernel::CurvatureKind::Profile,
+                    z_factor: 1.5,
+                },
+                30.0,
+                45.0,
+                1e-5,
+            ),
+            (
+                DemAlgorithm::Curvature {
+                    kind: cogzilla_kernel::CurvatureKind::Planform,
+                    z_factor: 1.0,
+                },
+                30.0,
+                45.0,
+                1e-5,
+            ),
+            (
+                DemAlgorithm::Curvature {
+                    kind: cogzilla_kernel::CurvatureKind::Tangential,
+                    z_factor: 1.0,
+                },
+                30.0,
+                45.0,
+                1e-5,
+            ),
+            (
+                DemAlgorithm::Curvature {
+                    kind: cogzilla_kernel::CurvatureKind::Gaussian,
+                    z_factor: 1.0,
+                },
+                30.0,
+                45.0,
+                1e-6,
+            ),
         ];
         for &(alg, dx, dy, tol) in dem_cases {
             if let Some(raw) = gpu.try_render_bbox_dem_f32(
@@ -4339,11 +4384,17 @@ mod tests {
                         let off = (py * n + px) * 4;
                         let gv = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
                         let cv = cogzilla_kernel::eval_dem_stencil(
-                            sample(px, py - 1),
-                            sample(px - 1, py),
-                            sample(px, py),
-                            sample(px + 1, py),
-                            sample(px, py + 1),
+                            cogzilla_kernel::DemStencil3x3::new(
+                                sample(px - 1, py - 1),
+                                sample(px, py - 1),
+                                sample(px + 1, py - 1),
+                                sample(px - 1, py),
+                                sample(px, py),
+                                sample(px + 1, py),
+                                sample(px - 1, py + 1),
+                                sample(px, py + 1),
+                                sample(px + 1, py + 1),
+                            ),
                             1.0 / dx,
                             1.0 / dy,
                             alg,

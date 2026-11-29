@@ -6,7 +6,7 @@ struct TerrainParams {
     dst_h: u32,
     /// Resample mode: 0 = Bilinear, 1 = Cubic, 2 = Lanczos3
     resample_mode: u32,
-    /// Algorithm: 0 = Hillshade, 1 = Slope, 2 = Aspect, 3 = Terrarium, 4 = TerrainRgb, 5 = MultidirectionalHillshade, 6 = ShadedRelief
+    /// Algorithm: 0 = Hillshade, 1 = Slope, 2 = Aspect, 3 = Terrarium, 4 = TerrainRgb, 5 = MultidirectionalHillshade, 6 = ShadedRelief, 7 = Curvature
     alg_mode: u32,
     /// Coordinate mode: 0 = Separable1D, 1 = Grid2D (17x17), 2 = Exact2D (dst_w * dst_h)
     coord_mode: u32,
@@ -249,6 +249,56 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
         // Aspect-free closed form w_i = 1 - p_i^2 / r^2 avoids 0/0 NaN on flat terrain.
         let dot = eval_multidir_dot(gx, gy);
         return trunc(clamp(dot * 127.5 + 127.5, 0.0, 255.0));
+    } else if (params.alg_mode == 7u) {
+        // Surface curvature (m^-1); sub-mode in _pad1: 0=mean, 1=profile, 2=planform, 3=tangential, 4=gaussian.
+        let nw = shared_elev[(cy - 1u) * 18u + cx - 1u];
+        let ne = shared_elev[(cy - 1u) * 18u + cx + 1u];
+        let sw = shared_elev[(cy + 1u) * 18u + cx - 1u];
+        let se = shared_elev[(cy + 1u) * 18u + cx + 1u];
+
+        let zf = params.z_factor;
+        let idx = params.inv_dx;
+        let idy = params.inv_dy;
+        let p = zf * dz_dx;
+        let q = -zf * dz_dy;
+        var z_xx = 0.0;
+        if (is_finite_f32(w) && is_finite_f32(e)) {
+            z_xx = zf * ((e - z_c) + (w - z_c)) * idx * idx;
+        }
+        var z_yy = 0.0;
+        if (is_finite_f32(n) && is_finite_f32(s)) {
+            z_yy = zf * ((n - z_c) + (s - z_c)) * idy * idy;
+        }
+        var z_xy = 0.0;
+        if (is_finite_f32(nw) && is_finite_f32(ne) && is_finite_f32(sw) && is_finite_f32(se)) {
+            z_xy = zf * 0.25 * ((ne - nw) - (se - sw)) * idx * idy;
+        }
+        if (!is_finite_f32(z_xx) || !is_finite_f32(z_yy) || !is_finite_f32(z_xy) || !is_finite_f32(p) || !is_finite_f32(q)) {
+            return nan_f32();
+        }
+        let s2 = p * p + q * q;
+        let w1 = 1.0 + s2;
+        let sub = u32(round(params._pad1));
+        if (sub == 0u) {
+            return ((1.0 + q * q) * z_xx - 2.0 * p * q * z_xy + (1.0 + p * p) * z_yy) / (2.0 * w1 * sqrt(w1));
+        } else if (sub == 1u) {
+            if (s2 < 1e-18) {
+                return 0.0;
+            }
+            return (p * p * z_xx + 2.0 * p * q * z_xy + q * q * z_yy) / (s2 * w1 * sqrt(w1));
+        } else if (sub == 2u) {
+            if (s2 < 1e-18) {
+                return 0.0;
+            }
+            return (q * q * z_xx - 2.0 * p * q * z_xy + p * p * z_yy) / (s2 * sqrt(s2));
+        } else if (sub == 3u) {
+            if (s2 < 1e-18) {
+                return 0.0;
+            }
+            return (q * q * z_xx - 2.0 * p * q * z_xy + p * p * z_yy) / (s2 * sqrt(w1));
+        } else {
+            return (z_xx * z_yy - z_xy * z_xy) / (w1 * w1);
+        }
     } else {
         return nan_f32();
     }

@@ -335,6 +335,7 @@ pub(crate) struct ParsedQuery {
     pub(super) z_factor: f32,
     pub(super) blend_intensity: f32,
     pub(super) multidirectional: bool,
+    pub(super) curvature_kind: cogzilla_raster::CurvatureKind,
     pub(crate) threshold: f32,
     pub(super) contour_increment: f32,
     pub(super) contour_thickness: u32,
@@ -682,6 +683,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         z_factor: 1.0,
         blend_intensity: 0.6,
         multidirectional: false,
+        curvature_kind: cogzilla_raster::CurvatureKind::Mean,
         threshold: 127.0,
         contour_increment: 35.0,
         contour_thickness: 1,
@@ -900,6 +902,11 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                         if let Some(db) = algorithm_params::boolean(&obj, "to_db") {
                             pq.speckle_to_db = db;
                         }
+                        if let Some(k) = algorithm_params::string(&obj, "kind")
+                            && let Some(kind) = cogzilla_raster::CurvatureKind::from_str_opt(k)
+                        {
+                            pq.curvature_kind = kind;
+                        }
                         pq.algorithm_params = Some(obj);
                     }
                     // Not a mapping: TiTiler fails with a 500 there, and a 400 says why here.
@@ -948,6 +955,13 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                 Some(b) => pq.multidirectional = b,
                 None => bad("expected boolean"),
             },
+            "kind" => {
+                let dec = percent_decode(v).to_ascii_lowercase();
+                match cogzilla_raster::CurvatureKind::from_str_opt(&dec) {
+                    Some(kind) => pq.curvature_kind = kind,
+                    None => bad("expected one of mean, profile, planform, tangential, gaussian"),
+                }
+            }
             "bidx" | "indexes" => {
                 for part in percent_decode(v).split(',') {
                     match parse_u16_like(part) {

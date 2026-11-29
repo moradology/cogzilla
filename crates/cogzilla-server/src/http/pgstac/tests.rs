@@ -1500,7 +1500,9 @@ fn algorithms_on_a_mosaic_s_bands() {
         .unwrap();
     assert_eq!(m_names, ["multidirectional_hillshade"]);
     let m_stencil = cogzilla_kernel::eval_dem_stencil(
-        110.0, 95.0, 105.0, 118.0, 100.0, 1.0, 1.0,
+        cogzilla_kernel::DemStencil3x3::cross(110.0, 95.0, 105.0, 118.0, 100.0),
+        1.0,
+        1.0,
         cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { altitude_deg: 30.0, z_factor: 1.5 },
     );
     assert_eq!(m_out[0][4], f64::from(m_stencil));
@@ -1525,6 +1527,36 @@ fn algorithms_on_a_mosaic_s_bands() {
     assert_eq!(BandAlgorithm::parse("terrainrgb", Some(r#"{"interval":1}"#)), Ok(Some(BandAlgorithm::TerrainRgb { interval: 1.0, baseval: -10000.0 })));
     assert_eq!(BandAlgorithm::parse("terrain-rgb", None), Ok(Some(BandAlgorithm::TerrainRgb { interval: 0.1, baseval: -10000.0 })));
     assert_eq!(BandAlgorithm::parse("mapbox", None), Ok(Some(BandAlgorithm::TerrainRgb { interval: 0.1, baseval: -10000.0 })));
+    // `curvature`: enum validation + oblique saddle z = 1e-3 * x * y (H = 0, K = -1e-6).
+    assert!(matches!(
+        BandAlgorithm::parse("curvature", Some(r#"{"kind":"profile"}"#)),
+        Ok(Some(BandAlgorithm::Curvature { kind: cogzilla_raster::CurvatureKind::Profile, buffer: 3, .. }))
+    ));
+    assert!(BandAlgorithm::parse("curvature", Some(r#"{"kind":"bogus"}"#)).unwrap_err().contains("literal_error"));
+    let saddle: Vec<f64> = (0..9)
+        .map(|i| {
+            let x = ((i % 3) as f64 - 1.0) * 10.0;
+            let y = (1.0 - (i / 3) as f64) * 10.0;
+            1e-3 * x * y
+        })
+        .collect();
+    let (h_vals, h_names) = BandAlgorithm::Curvature {
+        kind: cogzilla_raster::CurvatureKind::Mean,
+        buffer: 0,
+        z: 1.0,
+    }
+    .apply(vec![saddle.clone()], false, 3, (10.0, 10.0))
+    .unwrap();
+    assert_eq!(h_names, ["curvature"]);
+    assert!(h_vals[0][4].abs() < 1e-9, "saddle mean curvature expected 0, got {}", h_vals[0][4]);
+    let (k_vals, _) = BandAlgorithm::Curvature {
+        kind: cogzilla_raster::CurvatureKind::Gaussian,
+        buffer: 0,
+        z: 1.0,
+    }
+    .apply(vec![saddle], false, 3, (10.0, 10.0))
+    .unwrap();
+    assert!((k_vals[0][4] + 1e-6).abs() < 1e-9, "saddle gaussian curvature expected -1e-6, got {}", k_vals[0][4]);
     // numpy's gradient: one-sided on the edges, centred inside.
     let (down, across) = gradient(&[0.0, 1.0, 4.0, 2.0, 4.0, 8.0], 3, 2).unwrap();
     assert_eq!(down, [2.0, 3.0, 4.0, 2.0, 3.0, 4.0]);

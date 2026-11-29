@@ -1138,6 +1138,9 @@ impl WorkerState {
                             )
                         }
                         DemAlgorithm::Slope { z_factor } => (0.0, 0.0, 1.0, z_factor, 0.0, 0.0),
+                        DemAlgorithm::Curvature { kind, z_factor } => {
+                            (0.0, 0.0, 1.0, z_factor, kind.gpu_submode() as f32, 0.0)
+                        }
                         DemAlgorithm::Aspect
                         | DemAlgorithm::Terrarium
                         | DemAlgorithm::TerrainRgb
@@ -3066,6 +3069,14 @@ mod tests {
                     multidirectional: false,
                 },
                 Some(6),
+            ),
+            (
+                "Curvature",
+                DemAlgorithm::Curvature {
+                    kind: cogzilla_raster::CurvatureKind::Mean,
+                    z_factor: 1.0,
+                },
+                Some(7),
             ),
             (
                 "Contours",

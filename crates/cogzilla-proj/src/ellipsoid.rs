@@ -44,6 +44,23 @@ impl Ellipsoid {
             e2,
         }
     }
+
+    /// Approximate `(meters_per_deg_lon, meters_per_deg_lat)` on this ellipsoid at `lat_deg`.
+    ///
+    /// Uses the local prime-vertical and meridional radii of curvature so geographic degree
+    /// pixel steps convert cleanly to ground metres for physically scaled terrain derivatives.
+    /// Clamped away from exact poles (`±89.9°`) so longitudinal scaling stays strictly positive.
+    #[inline]
+    pub fn meters_per_degree(self, lat_deg: f64) -> (f64, f64) {
+        let lat_rad = lat_deg.clamp(-89.9, 89.9).to_radians();
+        let (sin_lat, cos_lat) = lat_rad.sin_cos();
+        let denom_sq = (1.0 - self.e2 * sin_lat * sin_lat).max(1e-12);
+        let denom = denom_sq.sqrt();
+        let rad_per_deg = std::f64::consts::PI / 180.0;
+        let m_lon = rad_per_deg * self.a * cos_lat / denom;
+        let m_lat = rad_per_deg * self.a * (1.0 - self.e2) / (denom_sq * denom);
+        (m_lon, m_lat)
+    }
 }
 
 /// Wrap a longitude difference into `[-pi, pi]`, so a projection whose central
@@ -1721,5 +1738,21 @@ mod tests {
         let (mlo, mla) = m2.inverse(mx, my);
         assert!((mlo.to_degrees() - 145.0).abs() < 1e-10);
         assert!((mla.to_degrees() + 37.8).abs() < 1e-10);
+    }
+
+    #[test]
+    fn wgs84_meters_per_degree_matches_geodetic_radii() {
+        let (lon0, lat0) = Ellipsoid::WGS84.meters_per_degree(0.0);
+        assert!((lon0 - 111_319.490_793).abs() < 1e-3, "lon0={lon0}");
+        assert!((lat0 - 110_574.275_822).abs() < 1e-3, "lat0={lat0}");
+
+        let (lon45, lat45) = Ellipsoid::WGS84.meters_per_degree(45.0);
+        assert!((lon45 - 78_846.835_094).abs() < 1e-3, "lon45={lon45}");
+        assert!((lat45 - 111_131.777_414).abs() < 1e-3, "lat45={lat45}");
+
+        // Pole clamp keeps longitudinal scale strictly positive and finite.
+        let (lon90, lat90) = Ellipsoid::WGS84.meters_per_degree(90.0);
+        assert!(lon90.is_finite() && lon90 > 100.0);
+        assert!(lat90.is_finite() && lat90 > 111_000.0);
     }
 }

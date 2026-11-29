@@ -32,6 +32,6 @@ pub use policy::{
 };
 pub use resample::GpuSlab;
 pub use stats::{GpuBandStats, GpuStatsReducer, decode_stats_readback};
-pub use cogzilla_raster::DemAlgorithm;
+pub use cogzilla_raster::{CurvatureKind, DemAlgorithm};
 pub use weighted_stats::{GpuWeightedBandStats, GpuWeightedStatsReducer};
 pub use wgpu;
