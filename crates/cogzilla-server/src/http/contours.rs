@@ -35,7 +35,7 @@ pub(super) fn contour_spec_from_query(pq: &ParsedQuery) -> Result<ContourExtract
     )
 }
 
-fn contour_resample(pq: &ParsedQuery) -> ResampleMode {
+pub(super) fn contour_resample(pq: &ParsedQuery) -> ResampleMode {
     if pq
         .keys
         .iter()
@@ -47,7 +47,7 @@ fn contour_resample(pq: &ParsedQuery) -> ResampleMode {
     }
 }
 
-fn contour_max_size(pq: &ParsedQuery) -> u32 {
+pub(super) fn contour_max_size(pq: &ParsedQuery) -> u32 {
     if pq.max_size_zero {
         4096
     } else if pq.keys.iter().any(|k| k == "max_size") {
@@ -57,7 +57,7 @@ fn contour_max_size(pq: &ParsedQuery) -> u32 {
     }
 }
 
-fn validate_contour_dims(
+pub(super) fn validate_contour_dims(
     pq: &ParsedQuery,
     w: u32,
     h: u32,

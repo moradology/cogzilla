@@ -402,7 +402,7 @@ pub(super) async fn handle_cog_profile(
     Ok((Bytes::from(body.to_string()), "application/json"))
 }
 
-fn select_matrix_bands(
+pub(super) fn select_matrix_bands(
     matrix: SampledPointMatrix,
     bidx: &[u16],
 ) -> Result<SampledPointMatrix, EngineError> {

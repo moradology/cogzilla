@@ -562,6 +562,8 @@ pub fn sample_point_value(
         CopcMode::Dtm => {
             let mut sum_wv = 0.0f64;
             let mut sum_w = 0.0f64;
+            let mut exact_sum = 0.0f64;
+            let mut exact_cnt = 0u64;
             for pts in chunks {
                 for pt in *pts {
                     if !opts.return_filter.matches(pt) || !primary_mask.matches(pt.classification) {
@@ -570,15 +572,23 @@ pub fn sample_point_value(
                     let d2 = (pt.x - qx).powi(2) + (pt.y - qy).powi(2);
                     if d2 <= r2 && pt.z_m.is_finite() {
                         if d2 < 1e-12 {
-                            return pt.z_m;
+                            exact_sum += pt.z_m;
+                            exact_cnt += 1;
+                        } else if exact_cnt == 0 {
+                            let w = 1.0 / d2;
+                            sum_wv += w * pt.z_m;
+                            sum_w += w;
                         }
-                        let w = 1.0 / d2;
-                        sum_wv += w * pt.z_m;
-                        sum_w += w;
                     }
                 }
             }
-            if sum_w > 0.0 { sum_wv / sum_w } else { f64::NAN }
+            if exact_cnt > 0 {
+                exact_sum / (exact_cnt as f64)
+            } else if sum_w > 0.0 {
+                sum_wv / sum_w
+            } else {
+                f64::NAN
+            }
         }
         CopcMode::Chm => {
             let mut dsm_best = f64::NEG_INFINITY;
@@ -620,6 +630,8 @@ pub fn sample_point_value(
         CopcMode::Intensity => {
             let mut sum_wv = 0.0f64;
             let mut sum_w = 0.0f64;
+            let mut exact_sum = 0.0f64;
+            let mut exact_cnt = 0u64;
             let mut max_v = f64::NEG_INFINITY;
             let mut found = false;
             for pts in chunks {
@@ -636,8 +648,9 @@ pub fn sample_point_value(
                                 found = true;
                             }
                         } else if d2 < 1e-12 {
-                            return v;
-                        } else {
+                            exact_sum += v;
+                            exact_cnt += 1;
+                        } else if exact_cnt == 0 {
                             let w = 1.0 / d2;
                             sum_wv += w * v;
                             sum_w += w;
@@ -647,6 +660,8 @@ pub fn sample_point_value(
             }
             if opts.intensity_max {
                 if found { max_v } else { f64::NAN }
+            } else if exact_cnt > 0 {
+                exact_sum / (exact_cnt as f64)
             } else if sum_w > 0.0 {
                 sum_wv / sum_w
             } else {

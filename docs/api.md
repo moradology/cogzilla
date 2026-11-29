@@ -298,3 +298,43 @@ GET http://localhost:8080/pmtiles/info?url=s3://bucket/rainier-terrarium.pmtiles
 GET http://localhost:8080/pmtiles/tiles/WebMercatorQuad/11/331/722.png?url=s3://bucket/rainier-terrarium.pmtiles&algorithm=hillshade&azimuth=315&altitude=45&z_factor=1.5
 GET http://localhost:8080/pmtiles/point/-121.7603,46.8529?url=s3://bucket/rainier-terrarium.pmtiles
 ```
+
+## COPC LiDAR (`/copc/*`)
+
+Cloud-native Cloud-Optimized Point Cloud (`COPC v1.0`, `.copc.laz`) LiDAR serving over local files, HTTP/HTTPS range requests, S3 (`s3://`), GCS (`gs://`), and Azure Blob (`az://`, `abfs://`). Opens files in 1 speculative 128 KiB range GET (capturing LAS 1.4 header, COPC `info` VLR `1`, LAZ `22204`, OGC WKT `2112`, and inline root octree hierarchy `1000`, with 1-GET EVLR fallback), parses compound horizontal+vertical WKT (`COMPD_CS` / `COMPOUNDCRS`) to normalize Z units (`metre`, `foot`, `US survey foot`) to metres, enforces pre-flight `COGZILLA_COPC_MAX_POINTS_PER_REQ` and `COGZILLA_COPC_MAX_CHUNKS_PER_REQ` before fetching LAZ chunks, and splats halo-padded `0..=d` octree point subsets into `cogzilla_kernel::BandSource` for `cogzilla-kernel` / `cogzilla-gpu` rendering.
+
+### Routes
+
+- **Metadata & discovery:**
+  - `GET /copc/info`, `GET /copc/info.geojson`, `GET /copc/bounds`
+  - `GET /copc/tiles`, `GET /copc/tiles/{tileMatrixSetId}`
+  - `GET /copc/tilejson.json`, `GET /copc/{tileMatrixSetId}/tilejson.json`
+  - `GET /copc/WMTSCapabilities.xml`, `GET /copc/{tileMatrixSetId}/WMTSCapabilities.xml`
+  - `GET /copc/map.html`, `GET /copc/{tileMatrixSetId}/map.html`
+- **Tile & raster endpoints:**
+  - `GET /copc/tiles/{z}/{x}/{y}[@{scale}x][.{ext}]` and `GET /copc/tiles/{tileMatrixSetId}/{z}/{x}/{y}[@{scale}x][.{ext}]`
+  - `GET /copc/preview[.{ext}]`, `GET /copc/preview/{width}x{height}.{ext}`
+  - `GET /copc/bbox/{minx},{miny},{maxx},{maxy}.{ext}`, `GET /copc/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{ext}`
+- **Analytics & vector endpoints:**
+  - `GET /copc/point/{lon},{lat}`, `POST /copc/points`
+  - `POST /copc/profile` (geodesic transect selecting octree depth `d` from `avg_step_m()`)
+  - `GET|POST /copc/statistics` (supports GeoJSON zones, `?zones_url=` FlatGeobuf, and `Accept: application/x-ndjson`)
+  - `GET /copc/contours` and `GET /copc/tiles/[{tileMatrixSetId}/]{z}/{x}/{y}.geojson?algorithm=contours`
+
+### Query parameters
+
+| Parameter | Behavior |
+| :--- | :--- |
+| `mode` | `dsm` (default, max-Z), `dtm` (ground returns, default `classes=2`, min-Z + IDW void fill), `chm` (`max(0, dsm - dtm)`), `intensity` (`mean`/`max`), or `density` (points/m²). |
+| `classes` | Comma-separated LAS 1.4 classification filter (e.g. `?classes=2,6`). |
+| `return_filter` | `all` (default), `first`, `last`, or `ground`. |
+| `max_fill_px` | Small-radius IDW (`w = 1 / r²`) gap-fill radius (`0..=16`; exterior voids beyond `max_fill_px` stay `NaN`). |
+| `algorithm` | Full `cogzilla-kernel` / `cogzilla-gpu` DEM & terrain suite (`hillshade`, `multidirectional_hillshade`, `shaded_relief`, `slope`, `aspect`, `terrarium`, `terrainrgb`, `contours`). |
+
+Example requests:
+
+```text
+GET http://localhost:8080/copc/info?url=s3://bucket/3dep-site.copc.laz
+GET http://localhost:8080/copc/tiles/WebMercatorQuad/16/10485/25331.png?url=s3://bucket/3dep-site.copc.laz&mode=chm&colormap_name=viridis&rescale=0,35
+GET http://localhost:8080/copc/tiles/WebMercatorQuad/16/10485/25331.png?url=s3://bucket/3dep-site.copc.laz&mode=dtm&algorithm=hillshade&azimuth=315&altitude=45
+```

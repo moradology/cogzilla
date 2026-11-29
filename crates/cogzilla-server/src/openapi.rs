@@ -945,6 +945,73 @@ fn add_copc_routes(paths: &mut Map<String, Value>) {
             json!({ "get": op(tag, "Render sized COPC bounding-box crop", bwh, "image/png") }),
         );
     }
+
+    // Analytics: point, points, profile, statistics, contours
+    {
+        let mut p = vec![
+            path_param("lon", "number", "Longitude or X coordinate"),
+            path_param("lat", "number", "Latitude or Y coordinate"),
+        ];
+        p.extend(copc_extra());
+        p.push(q_int("z", "Target octree depth override"));
+        p.push(q_str("expression", false, "Band math expression"));
+        p.push(q_str("nodata", false, "Override nodata sentinel"));
+        paths.insert(
+            "/copc/point/{lon},{lat}".into(),
+            json!({ "get": op(tag, "Sample COPC elevation, CHM, intensity or density at lon,lat", p, "application/json") }),
+        );
+    }
+    {
+        let mut pts_p = copc_extra();
+        pts_p.push(q_str("expression", false, "Band math expression"));
+        pts_p.push(q_str("nodata", false, "Override nodata sentinel"));
+        paths.insert(
+            "/copc/points".into(),
+            json!({ "post": post_op(tag, "Batch multi-point sampling on COPC (up to COGZILLA_MAX_BATCH_POINTS)", pts_p.clone(), "#/components/schemas/GeoJSONFeature", "application/json") }),
+        );
+
+        let mut prof_p = pts_p;
+        prof_p.push(q_int("samples", "Uniform geodesic sample count (2..=4096, default 256)"));
+        prof_p.push(q_str("step_m", false, "Fixed geodesic sample interval in metres"));
+        prof_p.push(q_str("surface", false, "Surface mode override when mode=native is passed"));
+        paths.insert(
+            "/copc/profile".into(),
+            json!({ "post": post_op(tag, "Geodesic elevation/CHM/intensity transect along LineString or MultiLineString on COPC", prof_p, "#/components/schemas/GeoJSONFeature", "application/json") }),
+        );
+    }
+    {
+        let mut sp = copc_extra();
+        sp.extend(common_band_render_params());
+        sp.extend(stats_params());
+        sp.push(q_bool("area_weighted", false, "Weight statistics by exact WGS84 pixel ground area (default true)"));
+        sp.push(q_str("zones_url", false, "Cloud-native FlatGeobuf (.fgb) vector zones URL"));
+        sp.push(q_str("id_field", false, "Zone property attribute promoted to feature id"));
+        sp.push(q_bool("return_geometry", false, "Include feature geometries in statistics responses"));
+        sp.push(q_str("f", false, "Response format override ('ndjson' for application/x-ndjson)"));
+        paths.insert(
+            "/copc/statistics".into(),
+            json!({
+                "get": op(tag, "COPC raster statistics (supports ?zones_url= & Accept: application/x-ndjson)", sp.clone(), "application/json"),
+                "post": post_op(tag, "Polygon-clipped COPC statistics (GeoJSON body or ?zones_url=)", sp, "#/components/schemas/GeoJSONFeature", "application/geo+json")
+            }),
+        );
+    }
+    {
+        let mut cp_q = copc_extra();
+        cp_q.extend(common_band_render_params());
+        cp_q.push(q_str("bbox", false, "Optional bounding box minx,miny,maxx,maxy"));
+        cp_q.push(q_str("dst_crs", false, "Output GeoJSON coordinate CRS (default EPSG:4326)"));
+        cp_q.push(q_int("max_size", "Maximum contour sampling grid dimension (default 512)"));
+        cp_q.push(q_int("width", "Explicit contour grid width (>= 2)"));
+        cp_q.push(q_int("height", "Explicit contour grid height (>= 2)"));
+        cp_q.push(q_str("increment", false, "Contour elevation interval (> 0)"));
+        cp_q.push(q_str("minz", false, "Minimum contour elevation"));
+        cp_q.push(q_str("maxz", false, "Maximum contour elevation"));
+        paths.insert(
+            "/copc/contours".into(),
+            json!({ "get": op(tag, "Marching-squares vector GeoJSON MultiLineString contours on COPC", cp_q, "application/geo+json") }),
+        );
+    }
 }
 
 pub fn build_openapi_spec() -> Value {

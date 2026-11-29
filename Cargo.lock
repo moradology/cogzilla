@@ -593,6 +593,7 @@ dependencies = [
  "bytes",
  "clap",
  "cogzilla-codec",
+ "cogzilla-copc",
  "cogzilla-gpu",
  "cogzilla-io",
  "cogzilla-kernel",
