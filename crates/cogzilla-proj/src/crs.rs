@@ -3,9 +3,10 @@ use cogzilla_tiff::GeoKeys;
 use thiserror::Error;
 
 use crate::ellipsoid::{
-    AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular,
-    HelmertTransform, LambertAzimuthalEqualArea, LambertConformalConic, Mercator,
-    ObliqueStereographic, PolarStereographic, Sinusoidal, SwissObliqueMercator, TransverseMercator,
+    AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular, Geostationary,
+    HelmertTransform, HotineObliqueMercator, Krovak, LambertAzimuthalEqualArea,
+    LambertConformalConic, Mercator, ObliqueStereographic, PolarStereographic, RotatedPole,
+    Sinusoidal, SwissObliqueMercator, TransverseMercator,
 };
 pub use crate::plan::{CoordPlan, GRID_DIM};
 use crate::mercator::{
@@ -43,6 +44,10 @@ pub enum CrsModel {
     Mercator(Mercator),
     ObliqueStereographic(ObliqueStereographic),
     SwissObliqueMercator(SwissObliqueMercator),
+    Geostationary(Geostationary),
+    HotineObliqueMercator(HotineObliqueMercator),
+    RotatedPole(RotatedPole),
+    Krovak(Krovak),
     /// Any CRS defined on a non-WGS84 datum, bridged to WGS84 via a 7-parameter Helmert shift.
     DatumShifted {
         inner: Box<CrsModel>,
@@ -138,6 +143,46 @@ fn well_known_special_projected_epsg(code: u16) -> Option<CrsModel> {
                 helmert: HelmertTransform::NAD27_TO_WGS84,
             })
         }
+        // S-JTSK / Krovak East North (Greenwich & Ferro)
+        5514 | 5221 => Some(CrsModel::DatumShifted {
+            inner: Box::new(CrsModel::Krovak(Krovak::sjtsk(true))),
+            helmert: HelmertTransform::SJTSK_TO_WGS84,
+        }),
+        // S-JTSK / Krovak South-West (Greenwich & Ferro)
+        5513 | 2065 => Some(CrsModel::DatumShifted {
+            inner: Box::new(CrsModel::Krovak(Krovak::sjtsk(false))),
+            helmert: HelmertTransform::SJTSK_TO_WGS84,
+        }),
+        // Kertau (RSO) / RSO Malaya (m) (Everest 1830 RSO 1969 + Kertau Helmert)
+        3168 => Some(CrsModel::DatumShifted {
+            inner: Box::new(CrsModel::HotineObliqueMercator(HotineObliqueMercator::new(
+                Ellipsoid::EVEREST_1830_RSO,
+                4.0,
+                102.25,
+                323.025_790_5,
+                323.130_102_361_111_1,
+                0.999_84,
+                804_670.24,
+                0.0,
+                true,
+            ))),
+            helmert: HelmertTransform::KERTAU_TO_WGS84,
+        }),
+        // Tananarive (Paris) / Laborde Grid approximation (Intl 1924 + Paris PM + Tananarive Helmert)
+        29702 => Some(CrsModel::DatumShifted {
+            inner: Box::new(CrsModel::HotineObliqueMercator(HotineObliqueMercator::new(
+                Ellipsoid::INTL_1924,
+                -18.9,
+                44.1 + (2.0 + 20.0 / 60.0 + 14.025 / 3600.0),
+                18.9,
+                18.9,
+                0.9995,
+                400_000.0,
+                800_000.0,
+                false,
+            ))),
+            helmert: HelmertTransform::TANANARIVE_TO_WGS84,
+        }),
         _ => None,
     }
 }
@@ -247,8 +292,11 @@ impl CrsModel {
             Self::Mercator(p) => p.unit,
             Self::ObliqueStereographic(p) => p.unit,
             Self::SwissObliqueMercator(p) => p.unit,
+            Self::Geostationary(p) => p.unit,
+            Self::HotineObliqueMercator(p) => p.unit,
+            Self::Krovak(p) => p.unit,
             Self::DatumShifted { inner, .. } => inner.linear_unit_metres(),
-            Self::Epsg3857 | Self::WorldMercator | Self::Geographic => 1.0,
+            Self::Epsg3857 | Self::WorldMercator | Self::Geographic | Self::RotatedPole(_) => 1.0,
         }
     }
 
@@ -268,9 +316,29 @@ impl CrsModel {
         if matches!(gk.geog_angular_units, Some(u) if u != 9102) {
             return Err(unsupported("angular units other than degrees"));
         }
-        if !matches!(gk.prime_meridian, None | Some(8901 | 32767))
-            || matches!(gk.prime_meridian_long, Some(lon) if !lon.is_finite() || lon.abs() > 1e-9)
-        {
+        let pm_ok = match gk.projected_cs_type {
+            Some(2065 | 5221) => {
+                matches!(gk.prime_meridian, None | Some(8901 | 8909 | 32767))
+                    && !matches!(
+                        gk.prime_meridian_long,
+                        Some(lon) if !lon.is_finite()
+                            || (lon.abs() > 1e-9 && (lon + 17.666_666_666_666_668).abs() > 1e-4)
+                    )
+            }
+            Some(29702) => {
+                matches!(gk.prime_meridian, None | Some(8901 | 8903 | 32767))
+                    && !matches!(
+                        gk.prime_meridian_long,
+                        Some(lon) if !lon.is_finite()
+                            || (lon.abs() > 1e-9 && (lon - 2.337_229_17).abs() > 1e-4)
+                    )
+            }
+            _ => {
+                matches!(gk.prime_meridian, None | Some(8901 | 32767))
+                    && !matches!(gk.prime_meridian_long, Some(lon) if !lon.is_finite() || lon.abs() > 1e-9)
+            }
+        };
+        if !pm_ok {
             return Err(unsupported("prime meridian other than Greenwich"));
         }
 
@@ -605,6 +673,45 @@ impl CrsModel {
                     p.unit = unit;
                     Ok(Self::Equirectangular(p))
                 }
+                // CT_ObliqueMercator (3 / 9812 Variant A, 9815 Variant B)
+                3 | 9812 | 9815 => {
+                    let lat0 = require_lat(
+                        gk.center_lat
+                            .or(gk.nat_origin_lat)
+                            .ok_or_else(|| missing("latitude of center"))?,
+                        true,
+                        "latitude of center",
+                    )?;
+                    let lonc = require_finite(
+                        gk.center_long
+                            .or(gk.nat_origin_long)
+                            .ok_or_else(|| missing("longitude of center"))?,
+                        "longitude of center",
+                    )?;
+                    let alpha = require_finite(
+                        gk.azimuth_angle.ok_or_else(|| missing("azimuth angle"))?,
+                        "azimuth angle",
+                    )?;
+                    let gamma = require_finite(
+                        gk.rectified_grid_angle.unwrap_or(alpha),
+                        "rectified grid angle",
+                    )?;
+                    let k0 = require_scale(
+                        gk.scale_at_center
+                            .or(gk.scale_at_nat_origin)
+                            .unwrap_or(1.0),
+                    )?;
+                    let no_uoff = match ct {
+                        9812 => true,
+                        9815 => false,
+                        _ => gk.center_easting.is_none() && gk.center_northing.is_none(),
+                    };
+                    let mut p = HotineObliqueMercator::new(
+                        ellip, lat0, lonc, alpha, gamma, k0, fe, fn_m, no_uoff,
+                    );
+                    p.unit = unit;
+                    Ok(Self::HotineObliqueMercator(p))
+                }
                 _ => Err(unsupported("projection method is not implemented")),
             };
         }
@@ -724,6 +831,22 @@ impl CrsModel {
                 let (lon, lat) = mercator_to_lonlat_rad(mx, my);
                 p.forward(lon, lat)
             }
+            Self::Geostationary(p) => {
+                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
+                p.forward(lon, lat)
+            }
+            Self::HotineObliqueMercator(p) => {
+                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
+                p.forward(lon, lat)
+            }
+            Self::RotatedPole(p) => {
+                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
+                p.forward(lon, lat)
+            }
+            Self::Krovak(p) => {
+                let (lon, lat) = mercator_to_lonlat_rad(mx, my);
+                p.forward(lon, lat)
+            }
             Self::DatumShifted { inner, helmert } => {
                 let (lon, lat) = mercator_to_lonlat_deg(mx, my);
                 let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon, lat);
@@ -787,6 +910,10 @@ impl CrsModel {
             Self::Mercator(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
             Self::ObliqueStereographic(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
             Self::SwissObliqueMercator(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
+            Self::Geostationary(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
+            Self::HotineObliqueMercator(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
+            Self::RotatedPole(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
+            Self::Krovak(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
             Self::DatumShifted { inner, helmert } => {
                 let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon_deg, lat_deg);
                 inner.from_lonlat_deg(dlon, dlat)
@@ -846,6 +973,22 @@ impl CrsModel {
                 (lon.to_degrees(), lat.to_degrees())
             }
             Self::SwissObliqueMercator(p) => {
+                let (lon, lat) = p.inverse(x, y);
+                (lon.to_degrees(), lat.to_degrees())
+            }
+            Self::Geostationary(p) => {
+                let (lon, lat) = p.inverse(x, y);
+                (lon.to_degrees(), lat.to_degrees())
+            }
+            Self::HotineObliqueMercator(p) => {
+                let (lon, lat) = p.inverse(x, y);
+                (lon.to_degrees(), lat.to_degrees())
+            }
+            Self::RotatedPole(p) => {
+                let (lon, lat) = p.inverse(x, y);
+                (lon.to_degrees(), lat.to_degrees())
+            }
+            Self::Krovak(p) => {
                 let (lon, lat) = p.inverse(x, y);
                 (lon.to_degrees(), lat.to_degrees())
             }

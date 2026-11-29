@@ -2,8 +2,9 @@
 
 use crate::crs::CrsModel;
 use crate::ellipsoid::{
-    AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, LambertAzimuthalEqualArea,
-    LambertConformalConic, PolarStereographic, Sinusoidal, TransverseMercator,
+    AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, HotineObliqueMercator,
+    LambertAzimuthalEqualArea, LambertConformalConic, PolarStereographic, Sinusoidal,
+    TransverseMercator,
 };
 use crate::epsg_table::EPSG_TABLE;
 
@@ -30,6 +31,10 @@ pub enum Method {
     Cea,
     /// `[lon0, x0, y0]`
     EqualEarth,
+    /// Hotine Oblique Mercator Variant A (`+no_uoff`): `[lat0, lonc, alpha, gamma, k0, x0, y0]`
+    OmercA,
+    /// Hotine Oblique Mercator Variant B (center origin): `[lat0, lonc, alpha, gamma, k0, x0, y0]`
+    OmercB,
 }
 
 /// One projected CRS. Angles are degrees; `x0`/`y0` are in the CRS's own units.
@@ -42,7 +47,7 @@ pub struct EpsgDef {
     /// Semi-major axis and inverse flattening (0 for a sphere).
     pub a: f64,
     pub rf: f64,
-    pub p: [f64; 6],
+    pub p: [f64; 7],
 }
 
 /// Metres per unit for a table unit id.
@@ -110,6 +115,14 @@ impl EpsgDef {
                 let mut m = EqualEarth::new(ellip, p[0], p[1], p[2]);
                 m.unit = unit;
                 CrsModel::EqualEarth(m)
+            }
+            Method::OmercA | Method::OmercB => {
+                let no_uoff = matches!(self.method, Method::OmercA);
+                let mut m = HotineObliqueMercator::new(
+                    ellip, p[0], p[1], p[2], p[3], p[4], p[5], p[6], no_uoff,
+                );
+                m.unit = unit;
+                CrsModel::HotineObliqueMercator(m)
             }
         }
     }

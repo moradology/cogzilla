@@ -678,3 +678,31 @@ fn west_antimeridian_neg190_geographic_raster_wraps_eastern_hemisphere_tiles() {
     .expect("z=4/15/8 (+157.5..+180) must intersect [-190, -170] geographic COG");
     assert!(matches!(plan, CoordPlan::Separable1D { .. }));
 }
+
+#[test]
+fn ferro_and_paris_prime_meridians_are_scoped_to_corresponding_epsg() {
+    // EPSG:5221 / 2065 (S-JTSK Ferro) accept Ferro PM (8909 / -17°40')
+    let gk_ferro = keys(|k| {
+        k.projected_cs_type = Some(5221);
+        k.prime_meridian = Some(8909);
+        k.prime_meridian_long = Some(-17.666_666_666_666_668);
+    });
+    let crs_5221 = CrsModel::from_geo_keys(&gk_ferro).expect("5221 with Ferro PM must be accepted");
+    let (e, n) = crs_5221.from_lonlat_deg(14.42, 50.08);
+    assert!((e + 743_017.93).abs() < 0.05 && (n + 1_043_830.86).abs() < 0.05);
+
+    // EPSG:4326 with Ferro PM (8909) must still be refused
+    let gk_4326_ferro = keys(|k| {
+        k.model_type = Some(2);
+        k.geographic_type = Some(4326);
+        k.prime_meridian = Some(8909);
+    });
+    assert!(CrsModel::from_geo_keys(&gk_4326_ferro).is_err());
+
+    // EPSG:29702 (Tananarive Paris) accepts Paris PM (8903)
+    let gk_paris = keys(|k| {
+        k.projected_cs_type = Some(29702);
+        k.prime_meridian = Some(8903);
+    });
+    assert!(CrsModel::from_geo_keys(&gk_paris).is_ok());
+}
