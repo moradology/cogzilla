@@ -908,6 +908,32 @@ pub(crate) async fn render_mixed_raster_bbox(
                 let p0 = get_plane(bands_1based[0]);
                 let p1 = get_plane(bands_1based[1]);
                 let p2 = get_plane(bands_1based[2]);
+                if let Some(gpu) = engine.gpu.as_deref()
+                    && let Some(raw) = gpu.try_eval_lupton_rgb_planes(
+                        [p0, p1, p2],
+                        w,
+                        h,
+                        params,
+                        OutputFormat::RawF32,
+                        None,
+                        return_mask,
+                    )
+                {
+                    engine
+                        .stats
+                        .gpu_dispatches
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if format == OutputFormat::Npy {
+                        return Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
+                            raw,
+                            3,
+                            h as u32,
+                            w as u32,
+                            return_mask,
+                        ));
+                    }
+                    return Ok(raw);
+                }
                 let mut g_p = Vec::with_capacity(npix * 4);
                 let mut b_p = Vec::with_capacity(npix * 4);
                 for i in 0..npix {
@@ -1176,6 +1202,24 @@ pub(crate) async fn render_mixed_raster_bbox(
             let p0 = get_plane(bands_1based[0]);
             let p1 = get_plane(bands_1based[1]);
             let p2 = get_plane(bands_1based[2]);
+            if custom_lut.is_none()
+                && let Some(gpu) = engine.gpu.as_deref()
+                && let Some(bytes) = gpu.try_eval_lupton_rgb_planes(
+                    [p0, p1, p2],
+                    w,
+                    h,
+                    params,
+                    format,
+                    color_formula,
+                    return_mask,
+                )
+            {
+                engine
+                    .stats
+                    .gpu_dispatches
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(bytes);
+            }
             for i in 0..npix {
                 let (r, g, b) = (p0[i], p1[i], p2[i]);
                 if r.is_finite() || g.is_finite() || b.is_finite() {

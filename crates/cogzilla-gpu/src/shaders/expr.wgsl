@@ -240,66 +240,37 @@ fn expr_eval_indexed_u8(@builtin(global_invocation_id) gid: vec3<u32>) {
     dst_words[py * words_per_row + word_x] = packed;
 }
 
-// ---- CIE LCH (D65) Saturation matching cogzilla-kernel::color_formula ----
-
-fn srgb_to_lin(u: f32) -> f32 {
-    if (u <= 0.04045) {
-        return u * (1.0 / 12.92);
+fn eval_lupton_rgb(vr: f32, vg: f32, vb: f32) -> vec3<f32> {
+    let rl = max(vr - params.rgb_min.x, 0.0);
+    let gl = max(vg - params.rgb_min.y, 0.0);
+    let bl = max(vb - params.rgb_min.z, 0.0);
+    let q = max(params.rgb_inv_255.x, 1e-6);
+    let stretch = max(params.rgb_inv_255.y, 1e-6);
+    let i_val = (rl + gl + bl) * (1.0 / 3.0);
+    var rf = 0.0;
+    var gf = 0.0;
+    var bf = 0.0;
+    if (i_val > 0.0) {
+        let qi = q * i_val;
+        let x = qi / stretch;
+        let ax = select(log(2.0 * x), log(x + sqrt(x * x + 1.0)), x < 1e12);
+        let s = ax / qi;
+        rf = rl * s;
+        gf = gl * s;
+        bf = bl * s;
+        let m = max(rf, max(gf, bf));
+        if (m > 1.0) {
+            let inv_m = 1.0 / m;
+            rf *= inv_m;
+            gf *= inv_m;
+            bf *= inv_m;
+        }
     }
-    return pow((u + 0.055) * (1.0 / 1.055), 2.4);
-}
-
-fn lin_to_srgb_u32(u: f32) -> u32 {
-    let c = clamp(u, 0.0, 1.0);
-    var s: f32;
-    if (c <= 0.0031308) {
-        s = c * 12.92;
-    } else {
-        s = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
-    }
-    return u32(clamp(round(s * 255.0), 0.0, 255.0));
-}
-
-fn lab_f(t: f32) -> f32 {
-    if (t > 0.0088564516) {
-        return pow(t, 1.0 / 3.0);
-    }
-    return 7.787037 * t + (16.0 / 116.0);
-}
-
-fn lab_f_inv(t: f32) -> f32 {
-    if (t > 0.20689655) {
-        return t * t * t;
-    }
-    return (t - (16.0 / 116.0)) * (1.0 / 7.787037);
-}
-
-fn apply_lch_sat(r: u32, g: u32, b: u32, sat: f32) -> vec3<u32> {
-    let rl = srgb_to_lin(f32(r) * (1.0 / 255.0));
-    let gl = srgb_to_lin(f32(g) * (1.0 / 255.0));
-    let bl = srgb_to_lin(f32(b) * (1.0 / 255.0));
-
-    let x = 0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl;
-    let y = 0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl;
-    let z = 0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl;
-
-    let fx = lab_f(x * (1.0 / 0.95047));
-    let fy = lab_f(y);
-    let fz = lab_f(z * (1.0 / 1.08883));
-    let a = 500.0 * (fx - fy) * sat;
-    let b_lab = 200.0 * (fy - fz) * sat;
-
-    let fx2 = fy + a * (1.0 / 500.0);
-    let fz2 = fy - b_lab * (1.0 / 200.0);
-    let x2 = 0.95047 * lab_f_inv(fx2);
-    let y2 = lab_f_inv(fy);
-    let z2 = 1.08883 * lab_f_inv(fz2);
-
-    let rl2 = 3.2404542 * x2 - 1.5371385 * y2 - 0.4985314 * z2;
-    let gl2 = -0.9692660 * x2 + 1.8760108 * y2 + 0.0415560 * z2;
-    let bl2 = 0.0556434 * x2 - 0.2040259 * y2 + 1.0572252 * z2;
-
-    return vec3<u32>(lin_to_srgb_u32(rl2), lin_to_srgb_u32(gl2), lin_to_srgb_u32(bl2));
+    return vec3<f32>(
+        clamp(round(rf * 255.0), 0.0, 255.0),
+        clamp(round(gf * 255.0), 0.0, 255.0),
+        clamp(round(bf * 255.0), 0.0, 255.0),
+    );
 }
 
 fn pack_rgb_formula(vr: f32, vg: f32, vb: f32) -> u32 {
@@ -307,34 +278,10 @@ fn pack_rgb_formula(vr: f32, vg: f32, vb: f32) -> u32 {
     var g: u32;
     var b: u32;
     if ((params.formula_flags & 4u) != 0u) {
-        let rl = max(vr - params.rgb_min.x, 0.0);
-        let gl = max(vg - params.rgb_min.y, 0.0);
-        let bl = max(vb - params.rgb_min.z, 0.0);
-        let q = max(params.rgb_inv_255.x, 1e-6);
-        let stretch = max(params.rgb_inv_255.y, 1e-6);
-        let i_val = (rl + gl + bl) * (1.0 / 3.0);
-        var rf = 0.0;
-        var gf = 0.0;
-        var bf = 0.0;
-        if (i_val > 0.0) {
-            let qi = q * i_val;
-            let x = qi / stretch;
-            let ax = select(log(2.0 * x), log(x + sqrt(x * x + 1.0)), x < 1e12);
-            let s = ax / qi;
-            rf = rl * s;
-            gf = gl * s;
-            bf = bl * s;
-            let m = max(rf, max(gf, bf));
-            if (m > 1.0) {
-                let inv_m = 1.0 / m;
-                rf *= inv_m;
-                gf *= inv_m;
-                bf *= inv_m;
-            }
-        }
-        r = u32(clamp(round(rf * 255.0), 0.0, 255.0));
-        g = u32(clamp(round(gf * 255.0), 0.0, 255.0));
-        b = u32(clamp(round(bf * 255.0), 0.0, 255.0));
+        let lup = eval_lupton_rgb(vr, vg, vb);
+        r = u32(lup.x);
+        g = u32(lup.y);
+        b = u32(lup.z);
     } else {
         r = u32(clamp((vr - params.rgb_min.x) * params.rgb_inv_255.x, 0.0, 255.0));
         g = u32(clamp((vg - params.rgb_min.y) * params.rgb_inv_255.y, 0.0, 255.0));
@@ -504,4 +451,74 @@ fn expr_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     dst_words[pix] = bitcast<u32>(vr);
     dst_words[plane_pix + pix] = bitcast<u32>(vg);
     dst_words[2u * plane_pix + pix] = bitcast<u32>(vb);
+}
+
+/// Planar `(3, dst_h, dst_w)` Float32 evaluation for Lupton `asinh` RGB stretch `.npy` / `.f32`.
+@compute @workgroup_size(16, 16, 1)
+fn lupton_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+    let uv = eval_uv(px, py);
+    let plane_pix = params.dst_w * params.dst_h;
+    let pix = py * params.dst_w + px;
+    let vr = sample_band(0u, uv.x, uv.y);
+    let vg = sample_band(1u, uv.x, uv.y);
+    let vb = sample_band(2u, uv.x, uv.y);
+    let r_ok = is_finite_f32(vr);
+    let g_ok = is_finite_f32(vg);
+    let b_ok = is_finite_f32(vb);
+    if (!r_ok && !g_ok && !b_ok) {
+        let nan_bits = bitcast<u32>(nan_f32());
+        dst_words[pix] = nan_bits;
+        dst_words[plane_pix + pix] = nan_bits;
+        dst_words[2u * plane_pix + pix] = nan_bits;
+        return;
+    }
+    let r_val = select(params.rgb_nodata_fill.x, vr, r_ok);
+    let g_val = select(params.rgb_nodata_fill.y, vg, g_ok);
+    let b_val = select(params.rgb_nodata_fill.z, vb, b_ok);
+    let lup = eval_lupton_rgb(r_val, g_val, b_val);
+    dst_words[pix] = bitcast<u32>(lup.x);
+    dst_words[plane_pix + pix] = bitcast<u32>(lup.y);
+    dst_words[2u * plane_pix + pix] = bitcast<u32>(lup.z);
+}
+
+/// 1:1 source-pixel ExprVM evaluation -> intermediate `GpuSlab` (`dst_words` of size `src_w * src_h`),
+/// matching `cogzilla_kernel::band_math_blocks` (NaN if any band is NaN, else `band_math_nan_to_num`).
+@compute @workgroup_size(16, 16, 1)
+fn expr_eval_slab_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.src_w || py >= params.src_h) {
+        return;
+    }
+    var bvals: array<f32, 8>;
+    let nb = min(params.num_bands, 8u);
+    var missing = false;
+    for (var b: u32 = 0u; b < nb; b = b + 1u) {
+        let v = bands_slab[b * params.band_stride + py * params.src_stride + px];
+        if (is_nan_f32(v)) {
+            missing = true;
+        }
+        bvals[b] = v;
+    }
+    var out_val: f32;
+    if (missing) {
+        out_val = nan_f32();
+    } else {
+        let v = eval_expr_vm_range(&bvals, 0u, params.num_instrs);
+        if (is_finite_f32(v)) {
+            out_val = v;
+        } else if (is_nan_f32(v)) {
+            out_val = 0.0;
+        } else if (v > 0.0) {
+            out_val = 3.402823466e+38;
+        } else {
+            out_val = -3.402823466e+38;
+        }
+    }
+    dst_words[py * params.src_w + px] = bitcast<u32>(out_val);
 }

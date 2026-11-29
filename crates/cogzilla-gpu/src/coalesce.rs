@@ -63,6 +63,10 @@ struct TerrainParams {
     _pad1: f32,
     _pad2: f32,
     _pad3: f32,
+    formula_flags: u32,
+    saturation: f32,
+    _pad4: u32,
+    _pad5: u32,
 }
 
 #[repr(C)]
@@ -240,6 +244,23 @@ pub enum CoalescedJob {
         rescale_min: f32,
         rescale_max: f32,
         lut_u32: [u32; 256],
+        formula: Option<GpuColorFormula>,
+        output: CoalescedOutput,
+    },
+    /// VRAM-only 2-pass `ExprVM -> Terrain/DEM` chaining (`expr_eval_slab_f32` into `JobSlot`
+    /// scratch -> `terrain.wgsl` without host readback/re-upload).
+    TerrainFromExpr {
+        slab: Arc<GpuMultiBandSlab>,
+        plan: OwnedCoordPlan,
+        mode: GpuColormapMode,
+        instrs: Vec<GpuInstr>,
+        alg: DemAlgorithm,
+        pixel_size_x_m: f32,
+        pixel_size_y_m: f32,
+        rescale_min: f32,
+        rescale_max: f32,
+        lut_u32: [u32; 256],
+        formula: Option<GpuColorFormula>,
         output: CoalescedOutput,
     },
     Expr {
@@ -262,6 +283,7 @@ pub enum CoalescedJob {
         formula: GpuColorFormula,
         /// Optional Lupton `asinh` stretch `[q, stretch]` (using `rescale_min` as per-channel `minimum`).
         lupton: Option<[f32; 2]>,
+        output: CoalescedOutput,
     },
     SarRgb {
         slab: Arc<GpuMultiBandSlab>,
@@ -328,16 +350,39 @@ impl CoalescedJob {
                 }
             }
         };
+        let terrain_out_bytes = |w: u64, h: u64, alg: DemAlgorithm, out: CoalescedOutput| -> u64 {
+            match out {
+                CoalescedOutput::RawF32 if alg.output_channels() == 3 => {
+                    3u64.saturating_mul(w).saturating_mul(h).saturating_mul(4)
+                }
+                _ => out_bytes_for(w, h, out),
+            }
+        };
         match self {
             CoalescedJob::Colormap { plan, output, .. }
-            | CoalescedJob::Terrain { plan, output, .. }
             | CoalescedJob::Expr { plan, output, .. } => {
                 let (w, h) = plan_dims(plan);
                 let b = out_bytes_for(w, h, *output);
                 (b, b)
             }
-            CoalescedJob::Rgb { plan, .. }
-            | CoalescedJob::SarRgb { plan, .. }
+            CoalescedJob::Terrain { plan, alg, output, .. } => {
+                let (w, h) = plan_dims(plan);
+                let b = terrain_out_bytes(w, h, *alg, *output);
+                (b, b)
+            }
+            CoalescedJob::TerrainFromExpr { slab, plan, alg, output, .. } => {
+                let (w, h) = plan_dims(plan);
+                let out_b = terrain_out_bytes(w, h, *alg, *output);
+                let scratch_b = (slab.width as u64).saturating_mul(slab.height as u64).saturating_mul(4);
+                (out_b, out_b.max(scratch_b))
+            }
+            CoalescedJob::Rgb { plan, output, .. } => {
+                let (w, h) = plan_dims(plan);
+                let channels = if *output == CoalescedOutput::RawF32 { 3u64 } else { 1u64 };
+                let b = channels.saturating_mul(w).saturating_mul(h).saturating_mul(4);
+                (b, b)
+            }
+            CoalescedJob::SarRgb { plan, .. }
             | CoalescedJob::ExprRgb { plan, .. } => {
                 let (w, h) = plan_dims(plan);
                 let b = w.saturating_mul(h).saturating_mul(4);
@@ -364,6 +409,7 @@ impl CoalescedJob {
                 let (w, h) = match inner.as_ref() {
                     CoalescedJob::Colormap { plan, .. }
                     | CoalescedJob::Terrain { plan, .. }
+                    | CoalescedJob::TerrainFromExpr { plan, .. }
                     | CoalescedJob::Expr { plan, .. }
                     | CoalescedJob::Rgb { plan, .. }
                     | CoalescedJob::SarRgb { plan, .. }
@@ -479,6 +525,8 @@ struct JobSlot {
     v_cap: usize,
     out_buf: wgpu::Buffer,
     out_words_cap: usize,
+    scratch_slab_buf: Option<wgpu::Buffer>,
+    scratch_slab_words_cap: usize,
     jpeg_params_buf: wgpu::Buffer,
     jpeg_inv_q_buf: wgpu::Buffer,
     jpeg_out_buf: Option<wgpu::Buffer>,
@@ -515,7 +563,8 @@ impl JobSlot {
         });
         let lut_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cogzilla-coal-lut"),
-            size: (256 * std::mem::size_of::<u32>()) as u64,
+            // 512 entries: [0..256] colormap LUT, [256..512] optional ColorFormula RGB LUT.
+            size: (512 * std::mem::size_of::<u32>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -548,6 +597,8 @@ impl JobSlot {
             v_cap: init_coord,
             out_buf,
             out_words_cap: init_words,
+            scratch_slab_buf: None,
+            scratch_slab_words_cap: 0,
             jpeg_params_buf,
             jpeg_inv_q_buf,
             jpeg_out_buf: None,
@@ -604,6 +655,21 @@ impl JobSlot {
         self.stats_slot
             .get_or_insert_with(|| StatsSlotBuffers::new(device))
     }
+
+    fn ensure_scratch_slab(&mut self, device: &wgpu::Device, words: usize) {
+        let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
+        if words > self.scratch_slab_words_cap || self.scratch_slab_buf.is_none() {
+            self.scratch_slab_words_cap = words.next_power_of_two().min(max_words.max(words));
+            self.scratch_slab_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-scratch-slab"),
+                size: (self.scratch_slab_words_cap.max(1) * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -615,11 +681,15 @@ enum PipeKind {
     TrIndexed,
     TrF32,
     TrRgb,
+    TrRgbF32,
     TrShadedRelief,
+    TrShadedReliefF32,
     ExprRgba8,
     ExprIndexed,
     ExprF32,
+    ExprSlabF32,
     RgbFormula,
+    LuptonRgbF32,
     SarRgbFormula,
     ExprRgbFormula,
     MbResampleF32,
@@ -634,6 +704,7 @@ struct PreparedJob {
     out_words: usize,
     staging_byte_off: u64,
     output: CoalescedOutput,
+    pre_passes: Vec<(u32, u32, PipeKind, wgpu::BindGroup)>,
     wg_x: u32,
     wg_y: u32,
     wg_z: u32,
@@ -686,11 +757,15 @@ struct WorkerState {
     tr_indexed: wgpu::ComputePipeline,
     tr_f32: wgpu::ComputePipeline,
     tr_rgb: wgpu::ComputePipeline,
+    tr_rgb_f32: wgpu::ComputePipeline,
     tr_shaded_relief: wgpu::ComputePipeline,
+    tr_shaded_relief_f32: wgpu::ComputePipeline,
     expr_rgba8: wgpu::ComputePipeline,
     expr_indexed: wgpu::ComputePipeline,
     expr_f32: wgpu::ComputePipeline,
+    expr_slab_f32: wgpu::ComputePipeline,
     rgb_formula: wgpu::ComputePipeline,
+    lupton_rgb_f32: wgpu::ComputePipeline,
     sar_rgb_formula: wgpu::ComputePipeline,
     expr_rgb_formula: wgpu::ComputePipeline,
     mb_resample_f32: wgpu::ComputePipeline,
@@ -761,7 +836,9 @@ impl WorkerState {
         let tr_indexed = mk_pipe("coal-tr-idx", &tr_shader, "dem_horn_indexed_u8");
         let tr_f32 = mk_pipe("coal-tr-f32", &tr_shader, "dem_horn_f32");
         let tr_rgb = mk_pipe("coal-tr-rgb", &tr_shader, "dem_terrain_rgb");
+        let tr_rgb_f32 = mk_pipe("coal-tr-rgb-f32", &tr_shader, "dem_terrain_rgb_f32");
         let tr_shaded_relief = mk_pipe("coal-tr-shaded-relief", &tr_shader, "dem_shaded_relief_rgba8");
+        let tr_shaded_relief_f32 = mk_pipe("coal-tr-shaded-relief-f32", &tr_shader, "dem_shaded_relief_f32");
 
         // 7-binding layout for expr.wgsl:
         // 0: uniform ExprParams, 1: multi-band slab, 2: u, 3: v, 4: instrs, 5: lut, 6: dst_words
@@ -795,7 +872,9 @@ impl WorkerState {
         let expr_rgba8 = mk_expr_pipe("coal-expr-rgba8", "expr_eval_rgba8");
         let expr_indexed = mk_expr_pipe("coal-expr-idx", "expr_eval_indexed_u8");
         let expr_f32 = mk_expr_pipe("coal-expr-f32", "expr_eval_f32");
+        let expr_slab_f32 = mk_expr_pipe("coal-expr-slab-f32", "expr_eval_slab_f32");
         let rgb_formula = mk_expr_pipe("coal-rgb-formula", "rgb_color_formula_rgba8");
+        let lupton_rgb_f32 = mk_expr_pipe("coal-lupton-rgb-f32", "lupton_rgb_f32");
         let sar_rgb_formula = mk_expr_pipe("coal-sar-rgb-formula", "sar_rgb_color_formula_rgba8");
         let expr_rgb_formula = mk_expr_pipe("coal-expr-rgb-formula", "expr_rgb_color_formula_rgba8");
         let mb_resample_f32 = mk_expr_pipe("coal-mb-f32", "multiband_resample_f32");
@@ -880,11 +959,15 @@ impl WorkerState {
             tr_indexed,
             tr_f32,
             tr_rgb,
+            tr_rgb_f32,
             tr_shaded_relief,
+            tr_shaded_relief_f32,
             expr_rgba8,
             expr_indexed,
             expr_f32,
+            expr_slab_f32,
             rgb_formula,
+            lupton_rgb_f32,
             sar_rgb_formula,
             expr_rgb_formula,
             mb_resample_f32,
@@ -1053,6 +1136,7 @@ impl WorkerState {
                         wg_x,
                         wg_y,
                         wg_z: 1,
+                        pre_passes: Vec::new(),
                         pipe_kind,
                         bind_group,
                         jpeg_pass: None,
@@ -1060,18 +1144,81 @@ impl WorkerState {
                         reply,
                     });
                 }
-                CoalescedJob::Terrain {
-                    slab,
-                    plan,
-                    mode,
-                    alg,
-                    pixel_size_x_m,
-                    pixel_size_y_m,
-                    rescale_min,
-                    rescale_max,
-                    lut_u32,
-                    output,
-                } => {
+                job @ (CoalescedJob::Terrain { .. } | CoalescedJob::TerrainFromExpr { .. }) => {
+                    enum TerrainSrc {
+                        Direct(Arc<GpuSlab>),
+                        FromExpr {
+                            slab: Arc<GpuMultiBandSlab>,
+                            instrs: Vec<GpuInstr>,
+                        },
+                    }
+                    let (
+                        terrain_src,
+                        plan,
+                        mode,
+                        alg,
+                        pixel_size_x_m,
+                        pixel_size_y_m,
+                        rescale_min,
+                        rescale_max,
+                        lut_u32,
+                        formula,
+                        output,
+                    ) = match job {
+                        CoalescedJob::Terrain {
+                            slab,
+                            plan,
+                            mode,
+                            alg,
+                            pixel_size_x_m,
+                            pixel_size_y_m,
+                            rescale_min,
+                            rescale_max,
+                            lut_u32,
+                            formula,
+                            output,
+                        } => (
+                            TerrainSrc::Direct(slab),
+                            plan,
+                            mode,
+                            alg,
+                            pixel_size_x_m,
+                            pixel_size_y_m,
+                            rescale_min,
+                            rescale_max,
+                            lut_u32,
+                            formula,
+                            output,
+                        ),
+                        CoalescedJob::TerrainFromExpr {
+                            slab,
+                            plan,
+                            mode,
+                            instrs,
+                            alg,
+                            pixel_size_x_m,
+                            pixel_size_y_m,
+                            rescale_min,
+                            rescale_max,
+                            lut_u32,
+                            formula,
+                            output,
+                        } => (
+                            TerrainSrc::FromExpr { slab, instrs },
+                            plan,
+                            mode,
+                            alg,
+                            pixel_size_x_m,
+                            pixel_size_y_m,
+                            rescale_min,
+                            rescale_max,
+                            lut_u32,
+                            formula,
+                            output,
+                        ),
+                        _ => unreachable!(),
+                    };
+
                     let (dst_w, dst_h, coord_mode, u_slice, v_slice) = match plan.dims_mode_slices()
                     {
                         Ok(t) => t,
@@ -1092,6 +1239,24 @@ impl WorkerState {
                         )));
                         continue;
                     };
+                    let (src_w, src_h, src_stride, valid_expr) = match &terrain_src {
+                        TerrainSrc::Direct(s) => (s.width, s.height, s.stride, true),
+                        TerrainSrc::FromExpr { slab, instrs } => (
+                            slab.width,
+                            slab.height,
+                            slab.width,
+                            slab.num_bands > 0
+                                && slab.num_bands <= 8
+                                && !instrs.is_empty()
+                                && instrs.len() <= 256,
+                        ),
+                    };
+                    if !valid_expr {
+                        reply(Err(GpuError::InvalidDimensions(
+                            "terrain_from_expr requires 1..=8 bands and 1..=256 instrs".into(),
+                        )));
+                        continue;
+                    }
                     let (sun_e, sun_n, sun_u, z_factor, pad1, pad2) = match alg {
                         DemAlgorithm::Hillshade {
                             azimuth_deg,
@@ -1148,16 +1313,22 @@ impl WorkerState {
                         | DemAlgorithm::Tpi { normalize, .. } => {
                             (0.0, 0.0, 1.0, 1.0, if normalize { 1.0 } else { 0.0 }, 0.0)
                         }
+                        DemAlgorithm::Contours {
+                            increment,
+                            thickness,
+                            ..
+                        } => (0.0, 0.0, 1.0, 1.0, increment, thickness as f32),
                         DemAlgorithm::Aspect
                         | DemAlgorithm::Terrarium
-                        | DemAlgorithm::TerrainRgb
-                        | DemAlgorithm::Contours { .. } => (0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
+                        | DemAlgorithm::TerrainRgb => (0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
                     };
-                    let is_terrain_rgb = alg.is_terrain_rgb_encoding();
+                    let is_pointwise = alg.is_pointwise_terrain();
                     let is_shaded_relief = matches!(alg, DemAlgorithm::ShadedRelief { .. });
-                    if (is_terrain_rgb || is_shaded_relief) && output != CoalescedOutput::Rgba8 {
+                    if (is_pointwise || is_shaded_relief)
+                        && !matches!(output, CoalescedOutput::Rgba8 | CoalescedOutput::RawF32)
+                    {
                         reply(Err(GpuError::InvalidDimensions(
-                            "colorized terrain encoding requires CoalescedOutput::Rgba8".into(),
+                            "colorized terrain encoding requires Rgba8 or RawF32".into(),
                         )));
                         continue;
                     }
@@ -1166,16 +1337,129 @@ impl WorkerState {
                         CoalescedOutput::Rgba8 | CoalescedOutput::RawF32 => dst_w,
                         CoalescedOutput::IndexedU8 => dst_w.div_ceil(4),
                     };
-                    let out_words = words_per_row * dst_h;
+                    let out_channels = if eff_output == CoalescedOutput::RawF32
+                        && alg.output_channels() == 3
+                    {
+                        3
+                    } else {
+                        1
+                    };
+                    let out_words = words_per_row * dst_h * out_channels;
                     let slot = &mut frame.slots[slot_idx];
                     slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words);
 
+                    let mut pre_passes = Vec::new();
+                    let slab_buf_ref: &wgpu::Buffer = match &terrain_src {
+                        TerrainSrc::Direct(s) => &s.buffer,
+                        TerrainSrc::FromExpr { slab, instrs } => {
+                            let scratch_words = (slab.width as usize) * (slab.height as usize);
+                            slot.ensure_scratch_slab(&self.device, scratch_words);
+                            let ep = ExprParams {
+                                src_w: slab.width,
+                                src_h: slab.height,
+                                src_stride: slab.stride,
+                                band_stride: slab.band_stride,
+                                dst_w: slab.width,
+                                dst_h: slab.height,
+                                num_bands: slab.num_bands,
+                                num_instrs: instrs.len() as u32,
+                                resample_mode: 0,
+                                formula_flags: 0,
+                                coord_mode: 0,
+                                _pad1: 0,
+                                rescale_min: 0.0,
+                                inv_range_255: 1.0,
+                                inv_range_254: 1.0,
+                                saturation: 1.0,
+                                rgb_min: [0.0; 4],
+                                rgb_inv_255: [1.0; 4],
+                                rgb_nodata_fill: [0.0; 4],
+                            };
+                            self.queue.write_buffer(
+                                &slot.expr_params_buf,
+                                0,
+                                bytemuck::bytes_of(&ep),
+                            );
+                            self.queue.write_buffer(
+                                &slot.instr_buf,
+                                0,
+                                bytemuck::cast_slice(instrs),
+                            );
+                            let scratch_buf = slot.scratch_slab_buf.as_ref().unwrap();
+                            let expr_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("cogzilla-coal-expr-slab-bg"),
+                                layout: &self.expr_bgl,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: slot.expr_params_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: slab.buffer.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: slot.u_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 3,
+                                        resource: slot.v_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 4,
+                                        resource: slot.instr_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 5,
+                                        resource: slot.lut_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 6,
+                                        resource: scratch_buf.as_entire_binding(),
+                                    },
+                                ],
+                            });
+                            pre_passes.push((
+                                slab.width.div_ceil(16),
+                                slab.height.div_ceil(16),
+                                PipeKind::ExprSlabF32,
+                                expr_bg,
+                            ));
+                            slot.scratch_slab_buf.as_ref().unwrap()
+                        }
+                    };
+
+                    let (eff_min, eff_max) = match alg {
+                        DemAlgorithm::Contours { minz, maxz, .. } => (minz, maxz),
+                        _ => (rescale_min, rescale_max),
+                    };
                     let (inv_range_255, inv_range_254) =
-                        crate::wgpu_util::safe_inv_ranges(rescale_min, rescale_max);
+                        crate::wgpu_util::safe_inv_ranges(eff_min, eff_max);
+
+                    let mut formula_flags = 0u32;
+                    let mut saturation = 1.0f32;
+                    if eff_output == CoalescedOutput::Rgba8
+                        && let Some(ref cf) = formula
+                    {
+                        if let Some(ref rgb_lut) = cf.rgb_lut {
+                            formula_flags |= 1;
+                            self.queue.write_buffer(
+                                &slot.lut_buf,
+                                (256 * std::mem::size_of::<u32>()) as u64,
+                                bytemuck::cast_slice(rgb_lut),
+                            );
+                        }
+                        if let Some(s) = cf.saturation {
+                            formula_flags |= 2;
+                            saturation = s;
+                        }
+                    }
+
                     let params = TerrainParams {
-                        src_w: slab.width,
-                        src_h: slab.height,
-                        src_stride: slab.stride,
+                        src_w,
+                        src_h,
+                        src_stride,
                         dst_w: dst_w as u32,
                         dst_h: dst_h as u32,
                         resample_mode: mode.as_u32(),
@@ -1187,18 +1471,25 @@ impl WorkerState {
                         sun_e,
                         sun_n,
                         sun_u,
-                        rescale_min,
+                        rescale_min: eff_min,
                         inv_range_255,
                         inv_range_254,
                         _pad1: pad1,
                         _pad2: pad2,
                         _pad3: 0.0,
+                        formula_flags,
+                        saturation,
+                        _pad4: 0,
+                        _pad5: 0,
                     };
                     self.queue
                         .write_buffer(&slot.tr_params_buf, 0, bytemuck::bytes_of(&params));
                     self.queue.write_buffer(&slot.u_buf, 0, u_slice);
                     self.queue.write_buffer(&slot.v_buf, 0, v_slice);
-                    if !is_terrain_rgb && eff_output == CoalescedOutput::Rgba8 {
+                    if is_shaded_relief
+                        || alg.is_contours()
+                        || (!is_pointwise && eff_output == CoalescedOutput::Rgba8)
+                    {
                         self.queue
                             .write_buffer(&slot.lut_buf, 0, bytemuck::cast_slice(&lut_u32));
                     }
@@ -1213,7 +1504,7 @@ impl WorkerState {
                             },
                             wgpu::BindGroupEntry {
                                 binding: 1,
-                                resource: slab.buffer.as_entire_binding(),
+                                resource: slab_buf_ref.as_entire_binding(),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 2,
@@ -1234,10 +1525,16 @@ impl WorkerState {
                         ],
                     });
 
-                    let pipe_kind = if is_terrain_rgb {
-                        PipeKind::TrRgb
+                    let pipe_kind = if is_pointwise {
+                        match eff_output {
+                            CoalescedOutput::RawF32 => PipeKind::TrRgbF32,
+                            _ => PipeKind::TrRgb,
+                        }
                     } else if is_shaded_relief {
-                        PipeKind::TrShadedRelief
+                        match eff_output {
+                            CoalescedOutput::RawF32 => PipeKind::TrShadedReliefF32,
+                            _ => PipeKind::TrShadedRelief,
+                        }
                     } else {
                         match eff_output {
                             CoalescedOutput::Rgba8 => PipeKind::TrRgba8,
@@ -1255,6 +1552,7 @@ impl WorkerState {
                         out_words,
                         staging_byte_off,
                         output: eff_output,
+                        pre_passes,
                         wg_x: (dst_w as u32).div_ceil(16),
                         wg_y: (dst_h as u32).div_ceil(16),
                         wg_z: 1,
@@ -1386,6 +1684,7 @@ impl WorkerState {
                         wg_x,
                         wg_y: (dst_h as u32).div_ceil(16),
                         wg_z: 1,
+                        pre_passes: Vec::new(),
                         pipe_kind,
                         bind_group,
                         jpeg_pass: None,
@@ -1394,7 +1693,7 @@ impl WorkerState {
                     });
                 }
                 job @ (CoalescedJob::Rgb { .. } | CoalescedJob::SarRgb { .. }) => {
-                    let (is_sar, slab, plan, mode, rescale_min, rescale_max, nodata_fill, formula, lupton) = match job {
+                    let (is_sar, slab, plan, mode, rescale_min, rescale_max, nodata_fill, formula, lupton, output) = match job {
                         CoalescedJob::Rgb {
                             slab,
                             plan,
@@ -1404,7 +1703,8 @@ impl WorkerState {
                             nodata_fill,
                             formula,
                             lupton,
-                        } => (false, slab, plan, mode, rescale_min, rescale_max, nodata_fill, formula, lupton),
+                            output,
+                        } => (false, slab, plan, mode, rescale_min, rescale_max, nodata_fill, formula, lupton, output),
                         CoalescedJob::SarRgb {
                             slab,
                             plan,
@@ -1412,7 +1712,7 @@ impl WorkerState {
                             rescale_min,
                             rescale_max,
                             formula,
-                        } => (true, slab, plan, mode, rescale_min, rescale_max, [0.0; 3], formula, None),
+                        } => (true, slab, plan, mode, rescale_min, rescale_max, [0.0; 3], formula, None, CoalescedOutput::Rgba8),
                         _ => unreachable!(),
                     };
                     let (dst_w, dst_h, coord_mode, u_slice, v_slice) = match plan.dims_mode_slices()
@@ -1430,7 +1730,19 @@ impl WorkerState {
                         )));
                         continue;
                     }
-                    let out_words = dst_w * dst_h;
+                    if output == CoalescedOutput::IndexedU8
+                        || (output == CoalescedOutput::RawF32 && (is_sar || lupton.is_none()))
+                    {
+                        reply(Err(GpuError::InvalidDimensions(
+                            "Rgb RawF32 requires lupton params; IndexedU8 unsupported".into(),
+                        )));
+                        continue;
+                    }
+                    let out_words = if output == CoalescedOutput::RawF32 {
+                        dst_w * dst_h * 3
+                    } else {
+                        dst_w * dst_h
+                    };
                     let slot = &mut frame.slots[slot_idx];
                     slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words);
 
@@ -1531,12 +1843,15 @@ impl WorkerState {
                         words_per_row: dst_w,
                         out_words,
                         staging_byte_off,
-                        output: CoalescedOutput::Rgba8,
+                        output,
+                        pre_passes: Vec::new(),
                         wg_x: (dst_w as u32).div_ceil(16),
                         wg_y: (dst_h as u32).div_ceil(16),
                         wg_z: 1,
                         pipe_kind: if is_sar {
                             PipeKind::SarRgbFormula
+                        } else if output == CoalescedOutput::RawF32 {
+                            PipeKind::LuptonRgbF32
                         } else {
                             PipeKind::RgbFormula
                         },
@@ -1678,6 +1993,7 @@ impl WorkerState {
                         out_words,
                         staging_byte_off,
                         output: CoalescedOutput::Rgba8,
+                        pre_passes: Vec::new(),
                         wg_x: (dst_w as u32).div_ceil(16),
                         wg_y: (dst_h as u32).div_ceil(16),
                         wg_z: 1,
@@ -1778,6 +2094,7 @@ impl WorkerState {
                         out_words,
                         staging_byte_off,
                         output: CoalescedOutput::RawF32,
+                        pre_passes: Vec::new(),
                         wg_x: (dst_w as u32).div_ceil(16),
                         wg_y: (dst_h as u32).div_ceil(16),
                         wg_z: slab.num_bands,
@@ -1896,6 +2213,7 @@ impl WorkerState {
                         out_words,
                         staging_byte_off,
                         output: CoalescedOutput::RawF32,
+                        pre_passes: Vec::new(),
                         wg_x: (dst_w as u32).div_ceil(16),
                         wg_y: (dst_h as u32).div_ceil(16),
                         wg_z: 1,
@@ -2075,31 +2393,51 @@ impl WorkerState {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("cogzilla-coal-enc"),
             });
+        let pipe_for = |kind: PipeKind| -> &wgpu::ComputePipeline {
+            match kind {
+                PipeKind::CmRgba8 => &self.cm_rgba8,
+                PipeKind::CmIndexed => &self.cm_indexed,
+                PipeKind::CmF32 => &self.cm_f32,
+                PipeKind::TrRgba8 => &self.tr_rgba8,
+                PipeKind::TrIndexed => &self.tr_indexed,
+                PipeKind::TrF32 => &self.tr_f32,
+                PipeKind::TrRgb => &self.tr_rgb,
+                PipeKind::TrRgbF32 => &self.tr_rgb_f32,
+                PipeKind::TrShadedRelief => &self.tr_shaded_relief,
+                PipeKind::TrShadedReliefF32 => &self.tr_shaded_relief_f32,
+                PipeKind::ExprRgba8 => &self.expr_rgba8,
+                PipeKind::ExprIndexed => &self.expr_indexed,
+                PipeKind::ExprF32 => &self.expr_f32,
+                PipeKind::ExprSlabF32 => &self.expr_slab_f32,
+                PipeKind::RgbFormula => &self.rgb_formula,
+                PipeKind::LuptonRgbF32 => &self.lupton_rgb_f32,
+                PipeKind::SarRgbFormula => &self.sar_rgb_formula,
+                PipeKind::ExprRgbFormula => &self.expr_rgb_formula,
+                PipeKind::MbResampleF32 => &self.mb_resample_f32,
+                PipeKind::ExprRgbF32 => &self.expr_rgb_f32,
+            }
+        };
+        let max_pre = prepared.iter().map(|j| j.pre_passes.len()).max().unwrap_or(0);
+        for pass_idx in 0..max_pre {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("cogzilla-coal-pre-pass"),
+                timestamp_writes: None,
+            });
+            for job in &prepared {
+                if let Some((wx, wy, kind, bg)) = job.pre_passes.get(pass_idx) {
+                    pass.set_pipeline(pipe_for(*kind));
+                    pass.set_bind_group(0, bg, &[]);
+                    pass.dispatch_workgroups(*wx, *wy, 1);
+                }
+            }
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("cogzilla-coal-pass"),
                 timestamp_writes: None,
             });
             for job in &prepared {
-                let pipe = match job.pipe_kind {
-                    PipeKind::CmRgba8 => &self.cm_rgba8,
-                    PipeKind::CmIndexed => &self.cm_indexed,
-                    PipeKind::CmF32 => &self.cm_f32,
-                    PipeKind::TrRgba8 => &self.tr_rgba8,
-                    PipeKind::TrIndexed => &self.tr_indexed,
-                    PipeKind::TrF32 => &self.tr_f32,
-                    PipeKind::TrRgb => &self.tr_rgb,
-                    PipeKind::TrShadedRelief => &self.tr_shaded_relief,
-                    PipeKind::ExprRgba8 => &self.expr_rgba8,
-                    PipeKind::ExprIndexed => &self.expr_indexed,
-                    PipeKind::ExprF32 => &self.expr_f32,
-                    PipeKind::RgbFormula => &self.rgb_formula,
-                    PipeKind::SarRgbFormula => &self.sar_rgb_formula,
-                    PipeKind::ExprRgbFormula => &self.expr_rgb_formula,
-                    PipeKind::MbResampleF32 => &self.mb_resample_f32,
-                    PipeKind::ExprRgbF32 => &self.expr_rgb_f32,
-                };
-                pass.set_pipeline(pipe);
+                pass.set_pipeline(pipe_for(job.pipe_kind));
                 pass.set_bind_group(0, &job.bind_group, &[]);
                 pass.dispatch_workgroups(job.wg_x, job.wg_y, job.wg_z);
             }
@@ -2753,6 +3091,7 @@ mod tests {
                 rescale_min: 0.0,
                 rescale_max: 255.0,
                 lut_u32,
+                formula: None,
                 output: CoalescedOutput::Rgba8,
             })
             .unwrap();
@@ -2802,6 +3141,7 @@ mod tests {
                         rescale_min: 0.0,
                         rescale_max: 255.0,
                         lut_u32,
+                        formula: None,
                         output: CoalescedOutput::Rgba8,
                     },
                 };
@@ -2912,6 +3252,7 @@ mod tests {
                 rescale_min: 0.0,
                 rescale_max: 255.0,
                 lut_u32,
+                formula: None,
                 output: CoalescedOutput::Rgba8,
             })
             .unwrap();
@@ -2937,6 +3278,7 @@ mod tests {
                 nodata_fill: [0.0; 3],
                 formula: formula.clone(),
                 lupton: None,
+                output: CoalescedOutput::Rgba8,
             })
             .unwrap();
         let ref_sar = serial
@@ -2990,6 +3332,7 @@ mod tests {
                         rescale_min: 0.0,
                         rescale_max: 255.0,
                         lut_u32,
+                        formula: None,
                         output: CoalescedOutput::Rgba8,
                     },
                     2 => CoalescedJob::Expr {
@@ -3011,6 +3354,7 @@ mod tests {
                         nodata_fill: [0.0; 3],
                         formula: form,
                         lupton: None,
+                        output: CoalescedOutput::Rgba8,
                     },
                     _ => CoalescedJob::SarRgb {
                         slab: s2,
@@ -3106,7 +3450,7 @@ mod tests {
                     minz: 0.0,
                     maxz: 1000.0,
                 },
-                None,
+                Some(11),
             ),
         ];
         let mut rust_modes = std::collections::BTreeSet::new();

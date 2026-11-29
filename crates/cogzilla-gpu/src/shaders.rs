@@ -25,6 +25,8 @@ pub(crate) const BATCH_TILE_WGSL: &str = concat!(
 pub(crate) const TERRAIN_WGSL: &str = concat!(
     include_str!("shaders/common_math.wgsl"),
     "\n",
+    include_str!("shaders/common_color.wgsl"),
+    "\n",
     include_str!("shaders/terrain.wgsl"),
     "\n",
     include_str!("shaders/common_extent.wgsl"),
@@ -36,6 +38,8 @@ pub(crate) const TERRAIN_WGSL: &str = concat!(
 
 pub(crate) const EXPR_WGSL: &str = concat!(
     include_str!("shaders/common_math.wgsl"),
+    "\n",
+    include_str!("shaders/common_color.wgsl"),
     "\n",
     include_str!("shaders/common_expr_vm.wgsl"),
     "\n",

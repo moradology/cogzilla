@@ -115,11 +115,25 @@ pub enum GpuBboxBands<'a> {
         dx_m: f32,
         dy_m: f32,
     },
+    DemFromExpr {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+        prog: &'a ExprProgram,
+        algorithm: DemAlgorithm,
+        dx_m: f32,
+        dy_m: f32,
+    },
     Terrain {
         cog_id: u64,
         ifd_idx: usize,
         band0: u16,
         src: &'a BandSource<'a>,
+        algorithm: DemAlgorithm,
+    },
+    TerrainFromExpr {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+        prog: &'a ExprProgram,
         algorithm: DemAlgorithm,
     },
     Spectral {
@@ -159,6 +173,16 @@ pub enum GpuBboxOutput<'a> {
         rgb_lut: &'a [[u8; 3]; 256],
         return_mask: bool,
     },
+    StyledShadedRelief {
+        style: &'a SingleBandStyle,
+        rgb_lut: &'a [[u8; 3]; 256],
+        color_formula: Option<&'a ColorFormula>,
+        return_mask: bool,
+    },
+    ShadedReliefF32 {
+        style: &'a SingleBandStyle,
+        rgb_lut: &'a [[u8; 3]; 256],
+    },
     StyledRgb {
         style: &'a RgbStyle,
         color_formula: Option<&'a ColorFormula>,
@@ -170,6 +194,10 @@ pub enum GpuBboxOutput<'a> {
         format: OutputFormat,
         color_formula: Option<&'a ColorFormula>,
         return_mask: bool,
+    },
+    LuptonF32 {
+        params: &'a LuptonParams,
+        resample: ResampleMode,
     },
     StyledTerrain {
         resample: ResampleMode,
@@ -440,6 +468,21 @@ impl GpuBackend {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_render_dem_from_expr<const N: usize>(
+        &self,
+        _cache_key: Option<MultiBandSlabKey>,
+        _plan: &CoordPlan<N>,
+        _srcs: &[BandSource<'_>],
+        _prog: &ExprProgram,
+        _alg: DemAlgorithm,
+        _pixel_size_m: f32,
+        _style: &SingleBandStyle,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
     pub async fn try_render_terrain<const N: usize>(
         &self,
         _source_id: Option<(u64, usize, u16)>,
@@ -450,6 +493,36 @@ impl GpuBackend {
         _algorithm: DemAlgorithm,
         _resample: ResampleMode,
         _format: OutputFormat,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_render_terrain_from_expr<const N: usize>(
+        &self,
+        _cache_key: Option<MultiBandSlabKey>,
+        _plan: &CoordPlan<N>,
+        _srcs: &[BandSource<'_>],
+        _prog: &ExprProgram,
+        _algorithm: DemAlgorithm,
+        _resample: ResampleMode,
+        _format: OutputFormat,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_eval_lupton_rgb_planes(
+        &self,
+        _planes: [&[f32]; 3],
+        _w: usize,
+        _h: usize,
+        _params: &LuptonParams,
+        _format: OutputFormat,
+        _color_formula: Option<&ColorFormula>,
+        _return_mask: bool,
     ) -> Option<Bytes> {
         None
     }

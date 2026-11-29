@@ -119,7 +119,7 @@ pub enum DemAlgorithm {
 
 impl DemAlgorithm {
     /// The `alg_mode` written into `terrain.wgsl`'s uniform params, or `None` when the
-    /// algorithm runs on CPU only (`Contours`, `Tpi { radius > 1 }`).
+    /// algorithm runs on CPU only (`Tpi { radius > 1 }`).
     #[inline(always)]
     pub const fn gpu_mode(self) -> Option<u32> {
         match self {
@@ -138,7 +138,8 @@ impl DemAlgorithm {
                 radius_m: None,
                 ..
             } => Some(10),
-            Self::Tpi { .. } | Self::Contours { .. } => None,
+            Self::Contours { .. } => Some(11),
+            Self::Tpi { .. } => None,
         }
     }
 
@@ -234,5 +235,18 @@ impl DemAlgorithm {
     #[inline(always)]
     pub const fn is_terrain_rgb_encoding(self) -> bool {
         matches!(self, Self::Terrarium | Self::TerrainRgb)
+    }
+
+    /// True for `Contours` elevation band rendering.
+    #[inline(always)]
+    pub const fn is_contours(self) -> bool {
+        matches!(self, Self::Contours { .. })
+    }
+
+    /// True for point-wise RGB terrain encodings (`Terrarium`, `TerrainRgb`, `Contours`)
+    /// evaluated via `dem_terrain_rgb` / `dem_terrain_rgb_f32` without a 3x3 stencil halo.
+    #[inline(always)]
+    pub const fn is_pointwise_terrain(self) -> bool {
+        matches!(self, Self::Terrarium | Self::TerrainRgb | Self::Contours { .. })
     }
 }

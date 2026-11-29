@@ -2486,24 +2486,38 @@ async fn render_bbox_core(
                 }
             });
 
-        // A terrain algorithm over band math reads it block by block as one band (on the CPU):
-        // each band with the request's nodata and its own scale and offset first.
-        let dem_math_blocks = match bands {
+        // A terrain algorithm over band math reads it block by block as one band (lazily on CPU
+        // fallback only; when GPU is active, `DemFromExpr` / `TerrainFromExpr` evaluates it in VRAM).
+        let dem_math_cell: std::cell::OnceCell<Vec<Option<cogzilla_codec::DecodedBand>>> =
+            std::cell::OnceCell::new();
+        let dem_math_prog: Option<&cogzilla_kernel::ExprProgram> = match bands {
             BandRequest::Dem { math: Some(prog), .. } | BandRequest::Terrain { math: Some(prog), .. } => {
-                let reads: Vec<_> = prog.used_bands.iter().map(|&b| get_band_refs(b, 0)).collect();
-                let inputs: Vec<_> = reads
-                    .iter()
-                    .map(|(refs, (sc, off))| (&refs[..], nodata_override, (*sc != 1.0 || *off != 0.0).then_some((*sc, *off))))
-                    .collect();
-                Some(cogzilla_kernel::band_math_blocks(prog, &inputs))
+                Some(prog)
             }
             _ => None,
         };
-        let dem_math_refs: Option<Vec<Option<&cogzilla_codec::DecodedBand>>> =
-            dem_math_blocks.as_ref().map(|blocks| blocks.iter().map(Option::as_ref).collect());
+        let get_dem_math_refs = || -> Option<Vec<Option<&cogzilla_codec::DecodedBand>>> {
+            let prog = dem_math_prog?;
+            let blocks = dem_math_cell.get_or_init(|| {
+                let reads: Vec<_> = prog.used_bands.iter().map(|&b| get_band_refs(b, 0)).collect();
+                let inputs: Vec<_> = reads
+                    .iter()
+                    .map(|(refs, (sc, off))| {
+                        (
+                            &refs[..],
+                            nodata_override,
+                            (*sc != 1.0 || *off != 0.0).then_some((*sc, *off)),
+                        )
+                    })
+                    .collect();
+                cogzilla_kernel::band_math_blocks(prog, &inputs)
+            });
+            Some(blocks.iter().map(Option::as_ref).collect())
+        };
         macro_rules! dem_src {
-            ($refs:expr) => {{
-                match &dem_math_refs {
+            ($refs:expr, $storage:ident) => {{
+                $storage = get_dem_math_refs();
+                match &$storage {
                     Some(blocks) => BandSource::new(
                         ifd_width,
                         ifd_height,
@@ -2736,27 +2750,55 @@ async fn render_bbox_core(
                         BandRequest::Dem {
                             band_1based,
                             algorithm,
-                            math: None,
+                            math,
                             ..
                         } => {
-                            let refs = get_band_refs(*band_1based, 0);
-                            let src = make_src!(&refs);
                             let (dx_m, dy_m) = dem_dxy(*algorithm);
-                            let (cid, b0) = single_band_key(*band_1based);
-                            gpu.try_render_bbox(
-                                coords,
-                                &GpuBboxBands::Dem {
-                                    cog_id: cid,
-                                    ifd_idx,
-                                    band0: b0,
-                                    src: &src,
-                                    algorithm: *algorithm,
-                                    dx_m,
-                                    dy_m,
-                                },
-                                &stats_out,
-                            )
-                            .and_then(GpuBboxResult::into_stats)
+                            let resolved_alg =
+                                algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
+                            match math {
+                                None => {
+                                    let refs = get_band_refs(*band_1based, 0);
+                                    let src = make_src!(&refs);
+                                    let (cid, b0) = single_band_key(*band_1based);
+                                    gpu.try_render_bbox(
+                                        coords,
+                                        &GpuBboxBands::Dem {
+                                            cog_id: cid,
+                                            ifd_idx,
+                                            band0: b0,
+                                            src: &src,
+                                            algorithm: resolved_alg,
+                                            dx_m,
+                                            dy_m,
+                                        },
+                                        &stats_out,
+                                    )
+                                    .and_then(GpuBboxResult::into_stats)
+                                }
+                                Some(prog) => {
+                                    let ref_vecs: Vec<_> = prog
+                                        .used_bands
+                                        .iter()
+                                        .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                        .collect();
+                                    let srcs: Vec<_> =
+                                        ref_vecs.iter().map(|r| make_src!(r)).collect();
+                                    gpu.try_render_bbox(
+                                        coords,
+                                        &GpuBboxBands::DemFromExpr {
+                                            cache_key: mb_key(&prog.used_bands, &srcs),
+                                            srcs: &srcs,
+                                            prog,
+                                            algorithm: resolved_alg,
+                                            dx_m,
+                                            dy_m,
+                                        },
+                                        &stats_out,
+                                    )
+                                    .and_then(GpuBboxResult::into_stats)
+                                }
+                            }
                         }
                         BandRequest::Spectral {
                             expr, bands_1based, ..
@@ -2816,28 +2858,163 @@ async fn render_bbox_core(
                     BandRequest::Dem {
                         band_1based,
                         algorithm,
-                        math: None,
-                        ..
+                        rescale,
+                        colormap,
+                        math,
                     } => {
-                        let refs = get_band_refs(*band_1based, 0);
-                        let src = make_src!(&refs);
                         let (dx_m, dy_m) = dem_dxy(*algorithm);
-                        let (cid, b0) = single_band_key(*band_1based);
-                        gpu.try_render_bbox(
-                            coords,
-                            &crate::gpu_backend::GpuBboxBands::Dem {
-                                cog_id: cid,
-                                ifd_idx,
-                                band0: b0,
-                                src: &src,
-                                algorithm: *algorithm,
-                                dx_m,
-                                dy_m,
-                            },
-                            &f32_out,
-                        )
-                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                        let resolved_alg =
+                            algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
+                        if resolved_alg.is_colorized_rgba() {
+                            crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
+                                *colormap,
+                                custom_lut,
+                                None,
+                            )
+                            .and_then(|rgb_lut| {
+                                let style = cogzilla_kernel::SingleBandStyle {
+                                    rescale_min: rescale.0,
+                                    rescale_max: rescale.1,
+                                    colormap: *colormap,
+                                    resample,
+                                    format,
+                                };
+                                let sr_out = crate::gpu_backend::GpuBboxOutput::ShadedReliefF32 {
+                                    style: &style,
+                                    rgb_lut: &rgb_lut,
+                                };
+                                match math {
+                                    None => {
+                                        let refs = get_band_refs(*band_1based, 0);
+                                        let src = make_src!(&refs);
+                                        let (cid, b0) = single_band_key(*band_1based);
+                                        gpu.try_render_bbox(
+                                            coords,
+                                            &crate::gpu_backend::GpuBboxBands::Dem {
+                                                cog_id: cid,
+                                                ifd_idx,
+                                                band0: b0,
+                                                src: &src,
+                                                algorithm: resolved_alg,
+                                                dx_m,
+                                                dy_m,
+                                            },
+                                            &sr_out,
+                                        )
+                                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                                    }
+                                    Some(prog) => {
+                                        let ref_vecs: Vec<_> = prog
+                                            .used_bands
+                                            .iter()
+                                            .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                            .collect();
+                                        let srcs: Vec<_> =
+                                            ref_vecs.iter().map(|r| make_src!(r)).collect();
+                                        gpu.try_render_bbox(
+                                            coords,
+                                            &crate::gpu_backend::GpuBboxBands::DemFromExpr {
+                                                cache_key: mb_key(&prog.used_bands, &srcs),
+                                                srcs: &srcs,
+                                                prog,
+                                                algorithm: resolved_alg,
+                                                dx_m,
+                                                dy_m,
+                                            },
+                                            &sr_out,
+                                        )
+                                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                                    }
+                                }
+                            })
+                        } else {
+                            match math {
+                                None => {
+                                    let refs = get_band_refs(*band_1based, 0);
+                                    let src = make_src!(&refs);
+                                    let (cid, b0) = single_band_key(*band_1based);
+                                    gpu.try_render_bbox(
+                                        coords,
+                                        &crate::gpu_backend::GpuBboxBands::Dem {
+                                            cog_id: cid,
+                                            ifd_idx,
+                                            band0: b0,
+                                            src: &src,
+                                            algorithm: resolved_alg,
+                                            dx_m,
+                                            dy_m,
+                                        },
+                                        &f32_out,
+                                    )
+                                    .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                                }
+                                Some(prog) => {
+                                    let ref_vecs: Vec<_> = prog
+                                        .used_bands
+                                        .iter()
+                                        .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                        .collect();
+                                    let srcs: Vec<_> =
+                                        ref_vecs.iter().map(|r| make_src!(r)).collect();
+                                    gpu.try_render_bbox(
+                                        coords,
+                                        &crate::gpu_backend::GpuBboxBands::DemFromExpr {
+                                            cache_key: mb_key(&prog.used_bands, &srcs),
+                                            srcs: &srcs,
+                                            prog,
+                                            algorithm: resolved_alg,
+                                            dx_m,
+                                            dy_m,
+                                        },
+                                        &f32_out,
+                                    )
+                                    .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                                }
+                            }
+                        }
                     }
+                    BandRequest::Terrain {
+                        band_1based,
+                        algorithm,
+                        math,
+                    } if custom_lut.is_none() && color_formula.is_none() => match math {
+                        None => {
+                            let refs = get_band_refs(*band_1based, 0);
+                            let src = make_src!(&refs);
+                            let (cid, b0) = single_band_key(*band_1based);
+                            gpu.try_render_bbox(
+                                coords,
+                                &crate::gpu_backend::GpuBboxBands::Terrain {
+                                    cog_id: cid,
+                                    ifd_idx,
+                                    band0: b0,
+                                    src: &src,
+                                    algorithm: *algorithm,
+                                },
+                                &f32_out,
+                            )
+                            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                        }
+                        Some(prog) => {
+                            let ref_vecs: Vec<_> = prog
+                                .used_bands
+                                .iter()
+                                .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                .collect();
+                            let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                            gpu.try_render_bbox(
+                                coords,
+                                &crate::gpu_backend::GpuBboxBands::TerrainFromExpr {
+                                    cache_key: mb_key(&prog.used_bands, &srcs),
+                                    srcs: &srcs,
+                                    prog,
+                                    algorithm: *algorithm,
+                                },
+                                &f32_out,
+                            )
+                            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                        }
+                    },
                     BandRequest::CustomExpr { prog, .. } => {
                         let ref_vecs: Vec<_> = prog
                             .used_bands
@@ -2871,6 +3048,24 @@ async fn render_bbox_core(
                                 srcs: &srcs,
                             },
                             &f32_out,
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                    }
+                    BandRequest::LuptonRgb {
+                        bands_1based,
+                        params,
+                    } if custom_lut.is_none() => {
+                        let r0 = get_band_refs(bands_1based[0], 0);
+                        let r1 = get_band_refs(bands_1based[1], 1);
+                        let r2 = get_band_refs(bands_1based[2], 2);
+                        let srcs = [make_src!(&r0), make_src!(&r1), make_src!(&r2)];
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::Rgb {
+                                cache_key: mb_key(bands_1based, &srcs),
+                                srcs: &srcs,
+                            },
+                            &crate::gpu_backend::GpuBboxOutput::LuptonF32 { params, resample },
                         )
                         .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
                     }
@@ -2958,7 +3153,8 @@ async fn render_bbox_core(
                     ..
                 } => {
                     let refs = get_band_refs(*band_1based, 0);
-                    let src = dem_src!(&refs);
+                    let dem_refs_storage;
+                    let src = dem_src!(&refs, dem_refs_storage);
                     if algorithm.is_colorized_rgba() {
                         let ring = sample_halo_ring(&src, &coord_map, 1);
                         let rw = w + 2;
@@ -3052,7 +3248,8 @@ async fn render_bbox_core(
                     ..
                 } => {
                     let refs = get_band_refs(*band_1based, 0);
-                    let src = dem_src!(&refs);
+                    let dem_refs_storage;
+                    let src = dem_src!(&refs, dem_refs_storage);
                     let mut g_plane = Vec::with_capacity(w * h * 4);
                     let mut b_plane = Vec::with_capacity(w * h * 4);
                     coord_map.for_each_uv(w, h, |_, u, v| {
@@ -3457,21 +3654,22 @@ async fn render_bbox_core(
                     algorithm,
                     rescale,
                     colormap,
-                    math: None,
-                } => if algorithm.is_colorized_rgba()
-                    && (custom_lut.is_some() || color_formula.is_some())
-                {
-                    None
-                } else {
+                    math,
+                } => {
+                    let (dx_m, dy_m) = dem_dxy(*algorithm);
+                    let resolved_alg =
+                        algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
+                    let lut_cf = if resolved_alg.is_colorized_rgba() {
+                        None
+                    } else {
+                        color_formula
+                    };
                     crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
                         *colormap,
                         custom_lut,
-                        color_formula,
+                        lut_cf,
                     )
                     .and_then(|rgb_lut| {
-                        let refs = get_band_refs(*band_1based, 0);
-                        let src = make_src!(&refs);
-                        let (dx_m, dy_m) = dem_dxy(*algorithm);
                         let style = cogzilla_kernel::SingleBandStyle {
                             rescale_min: rescale.0,
                             rescale_max: rescale.1,
@@ -3479,52 +3677,114 @@ async fn render_bbox_core(
                             resample,
                             format,
                         };
-                        let (cid, b0) = single_band_key(*band_1based);
-                        gpu.try_render_bbox(
-                            coords,
-                            &crate::gpu_backend::GpuBboxBands::Dem {
-                                cog_id: cid,
-                                ifd_idx,
-                                band0: b0,
-                                src: &src,
-                                algorithm: *algorithm,
-                                dx_m,
-                                dy_m,
-                            },
-                            &crate::gpu_backend::GpuBboxOutput::StyledLut {
+                        let out_spec = if resolved_alg.is_colorized_rgba() {
+                            crate::gpu_backend::GpuBboxOutput::StyledShadedRelief {
+                                style: &style,
+                                rgb_lut: &rgb_lut,
+                                color_formula,
+                                return_mask,
+                            }
+                        } else {
+                            crate::gpu_backend::GpuBboxOutput::StyledLut {
                                 style: &style,
                                 rgb_lut: &rgb_lut,
                                 return_mask,
-                            },
-                        )
-                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                            }
+                        };
+                        match math {
+                            None => {
+                                let refs = get_band_refs(*band_1based, 0);
+                                let src = make_src!(&refs);
+                                let (cid, b0) = single_band_key(*band_1based);
+                                gpu.try_render_bbox(
+                                    coords,
+                                    &crate::gpu_backend::GpuBboxBands::Dem {
+                                        cog_id: cid,
+                                        ifd_idx,
+                                        band0: b0,
+                                        src: &src,
+                                        algorithm: resolved_alg,
+                                        dx_m,
+                                        dy_m,
+                                    },
+                                    &out_spec,
+                                )
+                                .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                            }
+                            Some(prog) => {
+                                let ref_vecs: Vec<_> = prog
+                                    .used_bands
+                                    .iter()
+                                    .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                    .collect();
+                                let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                                gpu.try_render_bbox(
+                                    coords,
+                                    &crate::gpu_backend::GpuBboxBands::DemFromExpr {
+                                        cache_key: mb_key(&prog.used_bands, &srcs),
+                                        srcs: &srcs,
+                                        prog,
+                                        algorithm: resolved_alg,
+                                        dx_m,
+                                        dy_m,
+                                    },
+                                    &out_spec,
+                                )
+                                .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                            }
+                        }
                     })
                 }
                 BandRequest::Terrain {
                     band_1based,
                     algorithm,
-                    math: None,
-                } if custom_lut.is_none() && color_formula.is_none() => {
-                    let refs = get_band_refs(*band_1based, 0);
-                    let src = make_src!(&refs);
-                    let (cid, b0) = single_band_key(*band_1based);
-                    gpu.try_render_bbox(
-                        coords,
-                        &crate::gpu_backend::GpuBboxBands::Terrain {
-                            cog_id: cid,
-                            ifd_idx,
-                            band0: b0,
-                            src: &src,
-                            algorithm: *algorithm,
-                        },
-                        &crate::gpu_backend::GpuBboxOutput::StyledTerrain {
-                            resample,
-                            format,
-                            return_mask,
-                        },
-                    )
-                    .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
-                }
+                    math,
+                } if custom_lut.is_none() && color_formula.is_none() => match math {
+                    None => {
+                        let refs = get_band_refs(*band_1based, 0);
+                        let src = make_src!(&refs);
+                        let (cid, b0) = single_band_key(*band_1based);
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::Terrain {
+                                cog_id: cid,
+                                ifd_idx,
+                                band0: b0,
+                                src: &src,
+                                algorithm: *algorithm,
+                            },
+                            &crate::gpu_backend::GpuBboxOutput::StyledTerrain {
+                                resample,
+                                format,
+                                return_mask,
+                            },
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                    }
+                    Some(prog) => {
+                        let ref_vecs: Vec<_> = prog
+                            .used_bands
+                            .iter()
+                            .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                            .collect();
+                        let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::TerrainFromExpr {
+                                cache_key: mb_key(&prog.used_bands, &srcs),
+                                srcs: &srcs,
+                                prog,
+                                algorithm: *algorithm,
+                            },
+                            &crate::gpu_backend::GpuBboxOutput::StyledTerrain {
+                                resample,
+                                format,
+                                return_mask,
+                            },
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                    }
+                },
                 BandRequest::CustomExpr {
                     prog,
                     rescale,
@@ -3748,7 +4008,8 @@ async fn render_bbox_core(
                 ..
             } => {
                 let refs = get_band_refs(*band_1based, 0);
-                let src = dem_src!(&refs);
+                let dem_refs_storage;
+                let src = dem_src!(&refs, dem_refs_storage);
                 coord_map.for_each_uv(w, h, |i, u, v| {
                     let val = sample(&src, u, v);
                     if !val.is_nan() {
@@ -3768,7 +4029,8 @@ async fn render_bbox_core(
                 ..
             } => {
                 let refs = get_band_refs(*band_1based, 0);
-                let src = dem_src!(&refs);
+                let dem_refs_storage;
+                let src = dem_src!(&refs, dem_refs_storage);
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
                 if algorithm.is_colorized_rgba() {
                     let ring = sample_halo_ring(&src, &coord_map, 1);

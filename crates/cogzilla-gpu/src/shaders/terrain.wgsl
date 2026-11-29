@@ -23,6 +23,10 @@ struct TerrainParams {
     _pad1: f32,
     _pad2: f32,
     _pad3: f32,
+    formula_flags: u32,
+    saturation: f32,
+    _pad4: u32,
+    _pad5: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: TerrainParams;
@@ -397,27 +401,12 @@ fn load_shared_tile(wg_id: vec3<u32>, lid: vec3<u32>) {
     workgroupBarrier();
 }
 
-/// Fused resample + 18x18 shared-memory Horn 3x3 + hypsometric colormap + OKLab shading -> RGBA8.
-@compute @workgroup_size(16, 16, 1)
-fn dem_shaded_relief_rgba8(
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(global_invocation_id) gid: vec3<u32>,
-) {
-    load_shared_tile(wg_id, lid);
-
-    let px = gid.x;
-    let py = gid.y;
-    if (px >= params.dst_w || py >= params.dst_h) {
-        return;
-    }
-
-    let cx = lid.x + 1u;
-    let cy = lid.y + 1u;
+fn eval_shaded_relief_rgba8(lx: u32, ly: u32, apply_formula: bool) -> u32 {
+    let cx = lx + 1u;
+    let cy = ly + 1u;
     let z_c = shared_elev[cy * 18u + cx];
     if (!is_finite_f32(z_c)) {
-        dst_words[py * params.dst_w + px] = 0u;
-        return;
+        return 0u;
     }
 
     let scaled = clamp((z_c - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
@@ -438,7 +427,71 @@ fn dem_shaded_relief_rgba8(
         let ny = params.z_factor * gy;
         dot = (nx * params.sun_e + ny * params.sun_n + params.sun_u) / sqrt(nx * nx + ny * ny + 1.0);
     }
-    dst_words[py * params.dst_w + px] = oklab_modulate_rgba8(base_rgba, dot, params.sun_u, params._pad1);
+    let modulated = oklab_modulate_rgba8(base_rgba, dot, params.sun_u, params._pad1);
+    if (!apply_formula || (params.formula_flags & 3u) == 0u) {
+        return modulated;
+    }
+    var r = modulated & 0xffu;
+    var g = (modulated >> 8u) & 0xffu;
+    var b = (modulated >> 16u) & 0xffu;
+    if ((params.formula_flags & 1u) != 0u) {
+        r = cmap_lut[256u + r] & 0xffu;
+        g = (cmap_lut[256u + g] >> 8u) & 0xffu;
+        b = (cmap_lut[256u + b] >> 16u) & 0xffu;
+    }
+    if ((params.formula_flags & 2u) != 0u) {
+        let sat_rgb = apply_lch_sat(r, g, b, params.saturation);
+        r = sat_rgb.x;
+        g = sat_rgb.y;
+        b = sat_rgb.z;
+    }
+    return r | (g << 8u) | (b << 16u) | 0xff000000u;
+}
+
+/// Fused resample + 18x18 shared-memory Horn 3x3 + hypsometric colormap + OKLab shading + ColorFormula -> RGBA8.
+@compute @workgroup_size(16, 16, 1)
+fn dem_shaded_relief_rgba8(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    load_shared_tile(wg_id, lid);
+
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+    dst_words[py * params.dst_w + px] = eval_shaded_relief_rgba8(lid.x, lid.y, true);
+}
+
+/// Fused resample + 18x18 shared-memory Horn 3x3 + hypsometric colormap + OKLab shading -> 3 planar f32 RGB bands.
+@compute @workgroup_size(16, 16, 1)
+fn dem_shaded_relief_f32(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    load_shared_tile(wg_id, lid);
+
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+    let plane_pix = params.dst_w * params.dst_h;
+    let pix = py * params.dst_w + px;
+    let word = eval_shaded_relief_rgba8(lid.x, lid.y, false);
+    if ((word & 0xff000000u) == 0u) {
+        let nan_bits = bitcast<u32>(nan_f32());
+        dst_words[pix] = nan_bits;
+        dst_words[plane_pix + pix] = nan_bits;
+        dst_words[2u * plane_pix + pix] = nan_bits;
+    } else {
+        dst_words[pix] = bitcast<u32>(f32(word & 0xffu));
+        dst_words[plane_pix + pix] = bitcast<u32>(f32((word >> 8u) & 0xffu));
+        dst_words[2u * plane_pix + pix] = bitcast<u32>(f32((word >> 16u) & 0xffu));
+    }
 }
 
 /// Fused resample + 18x18 shared-memory Horn 3x3 (Hillshade / Slope / Aspect) -> RGBA8.
@@ -522,7 +575,44 @@ fn dem_horn_indexed_u8(
     }
 }
 
-/// Fused resample -> Terrarium RGB (alg_mode == 3) or Mapbox Terrain-RGB (alg_mode == 4) packed RGBA8.
+fn eval_terrain_rgb_u32(elev: f32) -> u32 {
+    if (params.alg_mode == 3u) {
+        // Terrarium: v = clamp(elev + 32768.0, 0.0, 65535.99609375)
+        let v = clamp(elev + 32768.0, 0.0, 65535.996);
+        let vf = floor(v);
+        let r = u32(floor(v / 256.0)) & 0xffu;
+        let g = u32(vf) & 0xffu;
+        let b = u32(clamp(floor((v - vf) * 256.0), 0.0, 255.0)) & 0xffu;
+        return r | (g << 8u) | (b << 16u) | (0xffu << 24u);
+    } else if (params.alg_mode == 4u) {
+        // Mapbox Terrain-RGB: enc = round((elev + 10000.0) * 10.0)
+        let enc = u32(clamp(round((elev + 10000.0) * 10.0), 0.0, 16777215.0));
+        let r = (enc >> 16u) & 0xffu;
+        let g = (enc >> 8u) & 0xffu;
+        let b = enc & 0xffu;
+        return r | (g << 8u) | (b << 16u) | (0xffu << 24u);
+    } else if (params.alg_mode == 11u) {
+        // Contours: black contour lines at multiples of increment (_pad1) with thickness (_pad2)
+        // over Terrain colormap [minz = rescale_min, maxz].
+        let inc = params._pad1;
+        let thick = params._pad2;
+        if (inc > 0.0 && thick > 0.0) {
+            var rem = elev - inc * floor(elev / inc);
+            if (rem < 0.0) {
+                rem += inc;
+            }
+            if (rem < thick) {
+                return 0xff000000u;
+            }
+        }
+        let scaled = clamp((elev - params.rescale_min) * params.inv_range_254 + 1.0, 1.0, 255.0);
+        return cmap_lut[u32(scaled)];
+    } else {
+        return 0u;
+    }
+}
+
+/// Fused resample -> Terrarium RGB (alg_mode == 3), Mapbox Terrain-RGB (alg_mode == 4), or Contours (alg_mode == 11) packed RGBA8.
 @compute @workgroup_size(16, 16, 1)
 fn dem_terrain_rgb(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px = gid.x;
@@ -538,23 +628,31 @@ fn dem_terrain_rgb(@builtin(global_invocation_id) gid: vec3<u32>) {
         dst_words[out_idx] = 0u;
         return;
     }
+    dst_words[out_idx] = eval_terrain_rgb_u32(elev);
+}
 
-    if (params.alg_mode == 3u) {
-        // Terrarium: v = clamp(elev + 32768.0, 0.0, 65535.99609375)
-        let v = clamp(elev + 32768.0, 0.0, 65535.996);
-        let vf = floor(v);
-        let r = u32(floor(v / 256.0)) & 0xffu;
-        let g = u32(vf) & 0xffu;
-        let b = u32(clamp(floor((v - vf) * 256.0), 0.0, 255.0)) & 0xffu;
-        dst_words[out_idx] = r | (g << 8u) | (b << 16u) | (0xffu << 24u);
-    } else if (params.alg_mode == 4u) {
-        // Mapbox Terrain-RGB: enc = round((elev + 10000.0) * 10.0)
-        let enc = u32(clamp(round((elev + 10000.0) * 10.0), 0.0, 16777215.0));
-        let r = (enc >> 16u) & 0xffu;
-        let g = (enc >> 8u) & 0xffu;
-        let b = enc & 0xffu;
-        dst_words[out_idx] = r | (g << 8u) | (b << 16u) | (0xffu << 24u);
-    } else {
-        dst_words[out_idx] = 0u;
+/// Fused resample -> Terrarium / Terrain-RGB / Contours as 3 planar f32 RGB bands.
+@compute @workgroup_size(16, 16, 1)
+fn dem_terrain_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
     }
+
+    let uv = eval_uv(px, py);
+    let elev = sample_elev(uv.x, uv.y);
+    let plane_pix = params.dst_w * params.dst_h;
+    let pix = py * params.dst_w + px;
+    if (!is_finite_f32(elev)) {
+        let nan_bits = bitcast<u32>(nan_f32());
+        dst_words[pix] = nan_bits;
+        dst_words[plane_pix + pix] = nan_bits;
+        dst_words[2u * plane_pix + pix] = nan_bits;
+        return;
+    }
+    let word = eval_terrain_rgb_u32(elev);
+    dst_words[pix] = bitcast<u32>(f32(word & 0xffu));
+    dst_words[plane_pix + pix] = bitcast<u32>(f32((word >> 8u) & 0xffu));
+    dst_words[2u * plane_pix + pix] = bitcast<u32>(f32((word >> 16u) & 0xffu));
 }
