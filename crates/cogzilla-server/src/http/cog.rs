@@ -2068,7 +2068,7 @@ pub(crate) async fn render_cog_batch_for_bake(
     let rendered = engine.render_tiles_batch(&ctx.cogs[0], &reqs).await;
     let dim = ctx.template_treq.tile_size as usize;
     let mut out = Vec::with_capacity(coords.len());
-    let mut r_iter = surviving.into_iter().zip(rendered.into_iter()).peekable();
+    let mut r_iter = surviving.into_iter().zip(rendered).peekable();
 
     for &(tid, z, x, y) in coords {
         if let Some(((stid, _, _, _), _res)) = r_iter.peek()

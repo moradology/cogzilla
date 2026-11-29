@@ -25,6 +25,10 @@ use crate::http::cog::{
 use crate::http::mosaicjson::{
     MosaicBakeContext, prepare_mosaic_bake, render_mosaic_tile_for_bake,
 };
+use crate::http::stac::{
+    StacBakeContext, prepare_stac_bake, render_stac_tile_for_bake, stac_tile_intersects,
+};
+use crate::http::zarr::{ZarrBakeContext, prepare_zarr_bake, render_zarr_tile_for_bake};
 
 /// CLI arguments for `cogzilla-server bake`.
 #[derive(Args, Clone, Debug)]
@@ -674,6 +678,8 @@ impl Iterator for HilbertQuadtreePlanner {
 enum BakeSource {
     Cog(Arc<CogBakeContext>),
     Mosaic(Arc<MosaicBakeContext>),
+    Stac(Arc<StacBakeContext>),
+    Zarr(Arc<ZarrBakeContext>),
 }
 
 impl BakeSource {
@@ -681,6 +687,8 @@ impl BakeSource {
         match self {
             Self::Cog(c) => c.bounds_wgs84,
             Self::Mosaic(m) => m.bounds_wgs84,
+            Self::Stac(s) => s.bounds_wgs84,
+            Self::Zarr(z) => z.bounds_wgs84,
         }
     }
 
@@ -688,6 +696,8 @@ impl BakeSource {
         match self {
             Self::Cog(c) => c.auto_zoom_range,
             Self::Mosaic(m) => m.auto_zoom_range,
+            Self::Stac(s) => s.auto_zoom_range,
+            Self::Zarr(z) => z.auto_zoom_range,
         }
     }
 
@@ -701,6 +711,28 @@ impl BakeSource {
                 .unwrap_or("cogzilla-cog")
                 .to_string(),
             Self::Mosaic(_) => "cogzilla-mosaic".to_string(),
+            Self::Stac(s) => s
+                .item_id
+                .clone()
+                .or_else(|| {
+                    args.stac
+                        .as_deref()
+                        .and_then(|u| std::path::Path::new(u).file_name())
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "cogzilla-stac".to_string()),
+            Self::Zarr(_) => args
+                .variable
+                .clone()
+                .or_else(|| {
+                    args.zarr
+                        .as_deref()
+                        .and_then(|u| std::path::Path::new(u).file_name())
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "cogzilla-zarr".to_string()),
         }
     }
 }
@@ -920,16 +952,19 @@ pub async fn run_bake(args: BakeArgs) -> Result<BakeReport, EngineError> {
         let pq = crate::http::query::parse_query(Some(&raw_query));
         let ctx = prepare_cog_bake(&engine, pq, ext).await?;
         BakeSource::Cog(Arc::new(ctx))
-    } else if let Some(ref mosaic_spec) = args.mosaic.as_ref().or(args.mosaic_url.as_ref()) {
+    } else if let Some(mosaic_spec) = args.mosaic.as_ref().or(args.mosaic_url.as_ref()) {
         let (mname, catalog) = open_mosaic_catalog(&engine, mosaic_spec).await?;
         mosaic_name = mname;
         let pq = crate::http::query::parse_query(Some(&raw_query));
         let ctx = prepare_mosaic_bake(&engine, catalog, pq, ext).await?;
         BakeSource::Mosaic(Arc::new(ctx))
-    } else if args.stac.is_some() || args.zarr.is_some() {
-        return Err(EngineError::BadRequest(
-            "STAC and Zarr bake wiring is pending in next commit".into(),
-        ));
+    } else if args.stac.is_some() {
+        let pq = crate::http::query::parse_query(Some(&raw_query));
+        let ctx = prepare_stac_bake(&engine, pq, ext).await?;
+        BakeSource::Stac(Arc::new(ctx))
+    } else if args.zarr.is_some() {
+        let ctx = prepare_zarr_bake(&engine, &raw_query, ext).await?;
+        BakeSource::Zarr(Arc::new(ctx))
     } else {
         unreachable!("validated single source")
     };
@@ -943,7 +978,8 @@ pub async fn run_bake(args: BakeArgs) -> Result<BakeReport, EngineError> {
     for (_, z, x, y) in &mut count_planner {
         let keep = match &source {
             BakeSource::Cog(c) => cog_tile_intersects(&engine, c, z, x, y)?,
-            BakeSource::Mosaic(_) => true,
+            BakeSource::Stac(s) => stac_tile_intersects(&engine, s, z, x, y).await?,
+            BakeSource::Mosaic(_) | BakeSource::Zarr(_) => true,
         };
         if keep {
             candidate_tiles += 1;
@@ -1083,6 +1119,20 @@ pub async fn run_bake(args: BakeArgs) -> Result<BakeReport, EngineError> {
                         let ctx = Arc::clone(ctx);
                         join_set.spawn(async move {
                             let res = render_mosaic_tile_for_bake(&eng, &ctx, z, x, y).await;
+                            (tid, z, x, y, res)
+                        });
+                    }
+                    BakeSource::Stac(ctx) => {
+                        let ctx = Arc::clone(ctx);
+                        join_set.spawn(async move {
+                            let res = render_stac_tile_for_bake(&eng, &ctx, z, x, y).await;
+                            (tid, z, x, y, res)
+                        });
+                    }
+                    BakeSource::Zarr(ctx) => {
+                        let ctx = Arc::clone(ctx);
+                        join_set.spawn(async move {
+                            let res = render_zarr_tile_for_bake(&ctx, z, x, y).await;
                             (tid, z, x, y, res)
                         });
                     }

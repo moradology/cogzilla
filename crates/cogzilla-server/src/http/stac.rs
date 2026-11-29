@@ -3008,3 +3008,430 @@ where
         ))
     }
 }
+
+enum StacBakeAssets {
+    AllCog {
+        cogs: Vec<Arc<cogzilla_io::OpenedCog>>,
+        slot_bands: Option<Vec<u16>>,
+        needs_general: bool,
+        custom_lut: Option<CustomColormap>,
+        color_formula: Option<ColorFormula>,
+    },
+    Mixed {
+        assets: Vec<StacRasterAsset>,
+        slot_bands: Option<Vec<u16>>,
+        custom_lut: Option<CustomColormap>,
+        color_formula: Option<ColorFormula>,
+    },
+}
+
+/// Prepared in-process context for baking a STAC Item (COG or polymorphic Zarr assets) into PMTiles.
+pub(crate) struct StacBakeContext {
+    assets: StacBakeAssets,
+    pq: ParsedQuery,
+    template_treq: TileRequest,
+    pub(crate) target_format: OutputFormat,
+    pub(crate) bounds_wgs84: [f64; 4],
+    pub(crate) auto_zoom_range: (u8, u8),
+    pub(crate) preserve_colour: bool,
+    pub(crate) item_id: Option<String>,
+}
+
+/// Open a STAC Item, resolve polymorphic assets and `auto` / percentile rescale once upfront,
+/// and compute WGS84 bounds and zoom range for `cogzilla-server bake`.
+pub(crate) async fn prepare_stac_bake(
+    engine: &TileEngine,
+    pq: ParsedQuery,
+    target_ext: &str,
+) -> Result<StacBakeContext, EngineError> {
+    if !pq.errors.is_empty() {
+        return Err(EngineError::BadRequest(pq.errors.join("; ")));
+    }
+    let stac_url = pq
+        .urls
+        .first()
+        .cloned()
+        .ok_or_else(|| EngineError::BadRequest("missing STAC item URL/path".into()))?;
+    let item = StacSource::Url(Some(stac_url)).load(engine).await?;
+    let item_id = (!item.id.trim().is_empty()).then(|| item.id.clone());
+    let (names, resolved, rewritten_expr) = resolve_stac_poly(
+        engine,
+        &item,
+        &pq,
+        pq.expr_raw.as_deref(),
+        pq.nodata,
+        true,
+    )
+    .await?;
+
+    match resolved {
+        ResolvedAssets::AllCog(cogs) => {
+            let mut pq_stac = pq;
+            let (cogs, slot_bands) =
+                expand_stac_asset_bidx(&mut pq_stac, &names, cogs, rewritten_expr, true)?;
+            let db = if cogs.len() > 1 {
+                cogs.len() as u16
+            } else {
+                cogs[0].index.full_res().samples_per_pixel
+            };
+            let st = widest_sample_type(&cogs);
+            let (mut treq, _ct, _auto_etag) = build_resolved_tile_request_for_tms(
+                engine,
+                TileCoord { z: 0, x: 0, y: 0 },
+                None,
+                Some(target_ext),
+                &mut pq_stac,
+                &cogs,
+                slot_bands.as_deref(),
+                db,
+                st,
+                "WebMercatorQuad",
+                true,
+            )
+            .await?;
+            let grid_cog = target_grid_cog(&cogs, &treq.bands);
+            if !Arc::ptr_eq(grid_cog, &cogs[0]) {
+                treq.resample = resolve_resample(Some(engine), &pq_stac, Some(grid_cog), 3857);
+            }
+            if pq_stac.unscale {
+                apply_unscale_cogs(&mut treq.bands, &cogs, slot_bands.as_deref());
+            }
+            let target_format = treq.format;
+            let color_formula = pq_stac.parse_color_formula()?;
+            let custom_lut = resolve_custom_lut(&pq_stac, &cogs[0], &treq.bands)?;
+            let needs_general = slot_bands.is_some()
+                || pq_stac.buffer > 0.0
+                || pq_stac.nodata.is_some()
+                || pq_stac.custom_colormap_json.is_some()
+                || (!pq_stac.return_mask
+                    && cogs
+                        .iter()
+                        .any(|c| cogzilla_io::ifd_has_alpha_or_mask(c.index.full_res())))
+                || (pq_stac.color_formula.is_some()
+                    && !matches!(
+                        treq.bands,
+                        BandRequest::Rgb { .. }
+                            | BandRequest::SarRgb { .. }
+                            | BandRequest::LuptonRgb { .. }
+                            | BandRequest::CustomExprRgb { .. }
+                            | BandRequest::Terrain { .. }
+                            | BandRequest::Pansharpen { .. }
+                    ))
+                || matches!(
+                    treq.bands,
+                    BandRequest::CustomExprRgb { .. }
+                        | BandRequest::CustomExprMulti { .. }
+                        | BandRequest::MultiBand { .. }
+                        | BandRequest::Pansharpen { .. }
+                )
+                || (treq.tile_size != 256 && treq.tile_size != 512)
+                || has_embedded_palette(&pq_stac, &cogs[0], &treq.bands)
+                || !crate::engine::cogs_share_base_grid(&cogs);
+
+            let mut min_lon = f64::INFINITY;
+            let mut min_lat = f64::INFINITY;
+            let mut max_lon = f64::NEG_INFINITY;
+            let mut max_lat = f64::NEG_INFINITY;
+            for c in &cogs {
+                let crs = engine.get_or_build_crs(c)?;
+                let full = c.index.full_res();
+                let [w, s, e, n] = crs.wgs84_bounds(
+                    &full.pixel_to_crs,
+                    full.gcp_poly.as_deref(),
+                    full.width,
+                    full.height,
+                );
+                if w.is_finite() && s.is_finite() && e.is_finite() && n.is_finite() {
+                    min_lon = min_lon.min(w);
+                    min_lat = min_lat.min(s);
+                    max_lon = max_lon.max(e);
+                    max_lat = max_lat.max(n);
+                }
+            }
+            let bounds_wgs84 = if min_lon.is_finite() && min_lon < max_lon && min_lat < max_lat {
+                [min_lon, min_lat, max_lon, max_lat]
+            } else {
+                item.bbox
+                    .unwrap_or([-180.0, -85.051_128_78, 180.0, 85.051_128_78])
+            };
+            let auto_zoom_range = if let Some(tms_def) = crate::tms::lookup_tms("WebMercatorQuad")
+                && let Ok(crs) = engine.get_or_build_crs(&cogs[0])
+            {
+                let full = cogs[0].index.full_res();
+                let coarsest = cogs[0].index.ifds.last().unwrap_or(full);
+                let ov = (full.width as f64 / coarsest.width.max(1) as f64)
+                    .max(full.height as f64 / coarsest.height.max(1) as f64);
+                let (dmin, dmax) =
+                    tms_def.zoom_range_for_cog(&crs, &full.pixel_to_crs, full.width, full.height, ov);
+                resolve_zoom_range(dmin, dmax, pq_stac.minzoom, pq_stac.maxzoom)
+            } else {
+                (0, 12)
+            };
+            let preserve_colour = super::cog::bands_preserve_colour(&treq.bands);
+
+            Ok(StacBakeContext {
+                assets: StacBakeAssets::AllCog {
+                    cogs,
+                    slot_bands,
+                    needs_general,
+                    custom_lut,
+                    color_formula,
+                },
+                pq: pq_stac,
+                template_treq: treq,
+                target_format,
+                bounds_wgs84,
+                auto_zoom_range,
+                preserve_colour,
+                item_id,
+            })
+        }
+        ResolvedAssets::Mixed(assets) => {
+            let mut pq_stac = pq;
+            let (assets, slot_bands) =
+                expand_stac_asset_bidx(&mut pq_stac, &names, assets, rewritten_expr, true)?;
+            let first_cog = assets[0].as_cog().map(|c| c.as_ref());
+            let db = if assets.len() > 1 {
+                assets.len() as u16
+            } else {
+                assets[0].band_count()
+            };
+            let st = widest_sample_type(&assets);
+            let (mut treq, _ct) = build_tile_request_for_tms(
+                Some(engine),
+                TileCoord { z: 0, x: 0, y: 0 },
+                None,
+                Some(target_ext),
+                &pq_stac,
+                db,
+                st,
+                "WebMercatorQuad",
+                first_cog,
+                true,
+            )?;
+            if pq_stac.unscale {
+                apply_unscale_cogs(&mut treq.bands, &assets, slot_bands.as_deref());
+            }
+            let target_format = treq.format;
+            let color_formula = pq_stac.parse_color_formula()?;
+            let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &treq.bands)?;
+
+            let mut min_lon = f64::INFINITY;
+            let mut min_lat = f64::INFINITY;
+            let mut max_lon = f64::NEG_INFINITY;
+            let mut max_lat = f64::NEG_INFINITY;
+            for a in &assets {
+                if let Ok([w, s, e, n]) = a.wgs84_bounds(engine)
+                    && w.is_finite()
+                    && s.is_finite()
+                    && e.is_finite()
+                    && n.is_finite()
+                {
+                    min_lon = min_lon.min(w);
+                    min_lat = min_lat.min(s);
+                    max_lon = max_lon.max(e);
+                    max_lat = max_lat.max(n);
+                }
+            }
+            let bounds_wgs84 = if min_lon.is_finite() && min_lon < max_lon && min_lat < max_lat {
+                [min_lon, min_lat, max_lon, max_lat]
+            } else {
+                item.bbox
+                    .unwrap_or([-180.0, -85.051_128_78, 180.0, 85.051_128_78])
+            };
+            let auto_zoom_range = if let Some(tms_def) = crate::tms::lookup_tms("WebMercatorQuad")
+                && let Ok((crs, p2c, w, h, _, ov, _, _)) = asset_crs_and_bounds(engine, &assets[0])
+            {
+                let (dmin, dmax) = tms_def.zoom_range_for_cog(&crs, &p2c, w, h, ov);
+                resolve_zoom_range(dmin, dmax, pq_stac.minzoom, pq_stac.maxzoom)
+            } else {
+                (0, 12)
+            };
+            let preserve_colour = super::cog::bands_preserve_colour(&treq.bands);
+
+            Ok(StacBakeContext {
+                assets: StacBakeAssets::Mixed {
+                    assets,
+                    slot_bands,
+                    custom_lut,
+                    color_formula,
+                },
+                pq: pq_stac,
+                template_treq: treq,
+                target_format,
+                bounds_wgs84,
+                auto_zoom_range,
+                preserve_colour,
+                item_id,
+            })
+        }
+    }
+}
+
+/// Check if tile `(z, x, y)` intersects any asset in `ctx`.
+pub(crate) async fn stac_tile_intersects(
+    engine: &TileEngine,
+    ctx: &StacBakeContext,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Result<bool, EngineError> {
+    let coord = TileCoord { z, x, y };
+    match &ctx.assets {
+        StacBakeAssets::AllCog { cogs, .. } => {
+            for c in cogs {
+                if tile_intersects_cog(
+                    engine,
+                    c,
+                    "WebMercatorQuad",
+                    coord,
+                    ctx.pq.buffer,
+                    ctx.template_treq.tile_size,
+                )? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        StacBakeAssets::Mixed { assets, .. } => {
+            let bbox = web_mercator_buffered_3857_bbox(
+                z,
+                x,
+                y,
+                ctx.pq.buffer,
+                ctx.template_treq.tile_size,
+            );
+            for a in assets {
+                if asset_intersects_tile(
+                    engine,
+                    a,
+                    "WebMercatorQuad",
+                    coord,
+                    ctx.pq.buffer,
+                    ctx.template_treq.tile_size,
+                    &cogzilla_proj::CrsModel::Epsg3857,
+                    bbox,
+                )
+                .await?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Render one STAC Item tile `(z, x, y)` in-process, returning `Ok(None)` for out-of-bounds
+/// or all-transparent/nodata tiles so they remain sparse PMTiles holes.
+pub(crate) async fn render_stac_tile_for_bake(
+    engine: &TileEngine,
+    ctx: &StacBakeContext,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Result<Option<Bytes>, EngineError> {
+    if !stac_tile_intersects(engine, ctx, z, x, y).await? {
+        return Ok(None);
+    }
+    let mut treq = ctx.template_treq.clone();
+    treq.tile = TileCoord { z, x, y };
+    let out_dim = (treq.tile_size as f32 + 2.0 * ctx.pq.buffer).round() as u32;
+    let bbox_3857 = web_mercator_buffered_3857_bbox(z, x, y, ctx.pq.buffer, treq.tile_size);
+
+    let raw = match &ctx.assets {
+        StacBakeAssets::AllCog {
+            cogs,
+            slot_bands,
+            needs_general,
+            custom_lut,
+            color_formula,
+        } => {
+            if cogs.len() == 1
+                && !*needs_general
+                && color_formula.is_none()
+                && matches!(
+                    ctx.target_format,
+                    OutputFormat::Jpeg { .. } | OutputFormat::Webp { .. }
+                )
+            {
+                treq.format = ctx.target_format;
+                match engine
+                    .try_zero_decode_passthrough_for_bake(&cogs[0], &treq)
+                    .await?
+                {
+                    crate::engine::PassthroughOutcome::Hit(bytes) => return Ok(Some(bytes)),
+                    crate::engine::PassthroughOutcome::Empty => return Ok(None),
+                    crate::engine::PassthroughOutcome::Miss => {}
+                }
+            }
+            treq.format = OutputFormat::RawRgba;
+            if *needs_general {
+                render_stac_bbox_opt(
+                    engine,
+                    cogs,
+                    slot_bands.as_deref(),
+                    bbox_3857,
+                    &cogzilla_proj::CrsModel::Epsg3857,
+                    false,
+                    out_dim,
+                    out_dim,
+                    None,
+                    &treq.bands,
+                    treq.resample,
+                    OutputFormat::RawRgba,
+                    ctx.pq.nodata,
+                    custom_lut.as_ref(),
+                    color_formula.as_ref(),
+                    ctx.pq.return_mask,
+                    ctx.pq.unscale,
+                )
+                .await?
+            } else {
+                let raw = engine.render_multi_cog_tile(cogs, &treq).await?;
+                if let Some(cf) = color_formula {
+                    let mut buf = raw.to_vec();
+                    cf.apply_buffer_in_place(&mut buf, 4);
+                    Bytes::from(buf)
+                } else {
+                    raw
+                }
+            }
+        }
+        StacBakeAssets::Mixed {
+            assets,
+            slot_bands,
+            custom_lut,
+            color_formula,
+        } => {
+            render_stac_raster_bbox_opt(
+                engine,
+                assets,
+                slot_bands.as_deref(),
+                bbox_3857,
+                &cogzilla_proj::CrsModel::Epsg3857,
+                false,
+                out_dim,
+                out_dim,
+                None,
+                &treq.bands,
+                treq.resample,
+                OutputFormat::RawRgba,
+                ctx.pq.nodata,
+                custom_lut.as_ref(),
+                color_formula.as_ref(),
+                ctx.pq.return_mask,
+                ctx.pq.unscale,
+            )
+            .await?
+        }
+    };
+
+    Ok(crate::bake::encode_rgba_for_bake(
+        out_dim as usize,
+        &raw,
+        ctx.target_format,
+        ctx.pq.return_mask,
+        ctx.preserve_colour,
+    ))
+}

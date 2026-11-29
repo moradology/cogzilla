@@ -4689,6 +4689,275 @@ pub(crate) async fn compute_zarr_polygon_stats(
     .map_err(zarr_err_to_engine_err)
 }
 
+/// Prepared in-process context for baking a Zarr / Virtual Zarr / Icechunk store into PMTiles.
+pub(crate) struct ZarrBakeContext {
+    store: ServerZarrStore,
+    hierarchy: Arc<ZarrHierarchy>,
+    q: ZarrQuery,
+    pub(crate) target_format: OutputFormat,
+    pub(crate) bounds_wgs84: [f64; 4],
+    pub(crate) auto_zoom_range: (u8, u8),
+    pub(crate) preserve_colour: bool,
+    base_geo: ZarrGeo,
+    pyramid: Option<MultiscalePyramid>,
+    caps: ZarrCaps,
+}
+
+/// Open a Zarr store, resolve `auto` / percentile rescale once upfront, and compute geographic
+/// bounds and zoom range for `cogzilla-server bake`.
+pub(crate) async fn prepare_zarr_bake(
+    engine: &TileEngine,
+    raw_query: &str,
+    target_ext: &str,
+) -> Result<ZarrBakeContext, crate::engine::EngineError> {
+    let parsed = super::query::parse_zarr_request(raw_query);
+    if !parsed.common.errors.is_empty() {
+        return Err(crate::engine::EngineError::BadRequest(parsed.common.errors.join("; ")));
+    }
+    let super::query::FamilyParams::Zarr(zp) = parsed.family else {
+        unreachable!("parse_zarr_request always returns FamilyParams::Zarr")
+    };
+    let mut q = ZarrQuery::from_parts(parsed.common, *zp);
+    let _spec = ZarrRenderSpec::from_query(&q).map_err(zarr_err_to_engine_err)?;
+    let (target_format, _ct) = parse_output_format(Some(target_ext), q.format.as_deref());
+
+    let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, &q)
+        .await
+        .map_err(zarr_err_to_engine_err)?;
+    let pyramid = if q.group.is_none()
+        && let Ok(root_g) = hierarchy.group(None)
+    {
+        MultiscalePyramid::discover(&hierarchy, &root_g, q.variable.as_deref())
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let base_group_path = pyramid
+        .as_ref()
+        .map(|p| p.levels[0].group_path.clone())
+        .or_else(|| q.group.clone());
+    let base_sel_var = select_variable(&hierarchy, base_group_path.as_deref(), q.variable.as_deref())
+        .map_err(zarr_err_to_engine_err)?;
+    let base_group = hierarchy
+        .group(base_group_path.as_deref())
+        .map_err(zarr_err_to_engine_err)?;
+    let base_geo = resolve_geo(&store, &base_group, base_sel_var.meta)
+        .await
+        .map_err(zarr_err_to_engine_err)?;
+    let base_selection = resolve_zarr_selection(&store, &hierarchy, &base_group, &base_sel_var, &q)
+        .await
+        .map_err(zarr_err_to_engine_err)?;
+
+    match &base_selection {
+        ZarrBandSelection::Single(_) => {
+            crate::stats::auto_rescale::resolve_zarr_rescale(
+                engine,
+                &store,
+                &hierarchy,
+                &base_sel_var,
+                base_group_path.as_deref(),
+                q.variable.as_deref(),
+                base_selection.single_band_idx(),
+                &mut q.rescale,
+                q.expression.as_deref(),
+                q.algorithm.as_deref(),
+                q.threshold,
+                q.unscale,
+                q.nodata,
+                &validator,
+            )
+            .await
+            .map_err(zarr_err_to_engine_err)?;
+        }
+        ZarrBandSelection::Temporal(_) => {
+            if q.rescale.as_ref().is_some_and(|r| r.is_percentile()) {
+                return Err(crate::engine::EngineError::BadRequest(
+                    "rescale=auto / percentile rescale is not supported with temporal_op".into(),
+                ));
+            }
+        }
+    }
+
+    let w = base_sel_var.meta.shape[base_sel_var.dims.x_axis] as u32;
+    let h = base_sel_var.meta.shape[base_sel_var.dims.y_axis] as u32;
+    let bounds_wgs84 = base_geo.crs.model.wgs84_bounds(&base_geo.affine, None, w, h);
+    let bounds_wgs84 = if bounds_wgs84.iter().all(|v| v.is_finite())
+        && bounds_wgs84[0] < bounds_wgs84[2]
+        && bounds_wgs84[1] < bounds_wgs84[3]
+    {
+        bounds_wgs84
+    } else {
+        [-180.0, -85.051_128_78, 180.0, 85.051_128_78]
+    };
+
+    let auto_zoom_range = if let Some(tms_def) = crate::tms::lookup_tms("WebMercatorQuad") {
+        let ov = if let Some(ref pyr) = pyramid
+            && pyr.levels.len() > 1
+            && let Some(coarsest_lvl) = pyr.levels.last()
+            && let Ok(cg) = hierarchy.group(Some(&coarsest_lvl.group_path))
+            && let Some(cmeta) = cg.array(&coarsest_lvl.variable)
+        {
+            let cw = cmeta.shape[base_sel_var.dims.x_axis].max(1) as f64;
+            let ch = cmeta.shape[base_sel_var.dims.y_axis].max(1) as f64;
+            (w as f64 / cw).max(h as f64 / ch)
+        } else {
+            1.0
+        };
+        tms_def.zoom_range_for_cog(&base_geo.crs.model, &base_geo.affine, w, h, ov)
+    } else {
+        (0, 12)
+    };
+
+    let preserve_colour = q
+        .algorithm
+        .as_deref()
+        .and_then(cogzilla_pmtiles::parse_terrain_encoding_str)
+        .is_some();
+
+    Ok(ZarrBakeContext {
+        store,
+        hierarchy,
+        q,
+        target_format,
+        bounds_wgs84,
+        auto_zoom_range,
+        preserve_colour,
+        base_geo,
+        pyramid,
+        caps: ZarrCaps::from_env(),
+    })
+}
+
+/// Render one Zarr tile `(z, x, y)` in-process, returning `Ok(None)` for out-of-bounds or
+/// all-transparent/nodata tiles so they remain sparse PMTiles holes.
+pub(crate) async fn render_zarr_tile_for_bake(
+    ctx: &ZarrBakeContext,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Result<Option<Bytes>, crate::engine::EngineError> {
+    let tms = require_tms("WebMercatorQuad").map_err(zarr_err_to_engine_err)?;
+    let tile_size = ctx.q.tilesize.unwrap_or(256);
+    let out_dim = (tile_size as f32 + 2.0 * ctx.q.buffer).round() as u32;
+    let Some(tile_bounds) = tms.tile_bounds(z, x, y, ctx.q.buffer, tile_size) else {
+        return Ok(None);
+    };
+    let dst_crs = tms.crs_model().map_err(|e| {
+        crate::engine::EngineError::BadRequest(format!("unsupported WebMercatorQuad CRS: {e}"))
+    })?;
+
+    let effective_group = if let Some(ref pyr) = ctx.pyramid {
+        let base_res = ctx
+            .base_geo
+            .affine
+            .a
+            .abs()
+            .min(ctx.base_geo.affine.e.abs())
+            .max(1e-9);
+        let req_downsample = multiscale_downsample_factor(
+            &dst_crs,
+            tile_bounds,
+            out_dim,
+            &ctx.base_geo.crs.model,
+            base_res,
+        );
+        Some(pyr.select_for_downsample(req_downsample).group_path.clone())
+    } else {
+        ctx.q.group.clone()
+    };
+
+    let sel_var = select_variable(&ctx.hierarchy, effective_group.as_deref(), ctx.q.variable.as_deref())
+        .map_err(zarr_err_to_engine_err)?;
+    let group = ctx
+        .hierarchy
+        .group(effective_group.as_deref())
+        .map_err(zarr_err_to_engine_err)?;
+    let geo = resolve_geo(&ctx.store, &group, sel_var.meta)
+        .await
+        .map_err(zarr_err_to_engine_err)?;
+    let selection = resolve_zarr_selection(&ctx.store, &ctx.hierarchy, &group, &sel_var, &ctx.q)
+        .await
+        .map_err(zarr_err_to_engine_err)?;
+
+    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
+    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
+    let crs_to_pixel = geo.affine.invert().ok_or_else(|| {
+        crate::engine::EngineError::BadRequest("singular Zarr affine transform".into())
+    })?;
+
+    let (rmin, rmax) = ctx.q.numeric_rescale().unwrap_or((0.0, 255.0));
+    let style = SingleBandStyle {
+        rescale_min: rmin,
+        rescale_max: rmax,
+        colormap: ctx.q.colormap(),
+        resample: ctx.q.resample_mode(),
+        format: OutputFormat::RawRgba,
+    };
+
+    let raw = if tile_size == 256 && !ctx.q.needs_general_render() {
+        let Some(plan) = CoordPlan::<256>::build(
+            &geo.crs.model,
+            &crs_to_pixel,
+            None,
+            ifd_w,
+            ifd_h,
+            TileCoord { z, x, y },
+        ) else {
+            return Ok(None);
+        };
+        let (c0, c1, r0, r1) = plan.src_pixel_bounds();
+        let pad = 2u32;
+        let wx0 = (c0.max(0) as u32).saturating_sub(pad);
+        let wy0 = (r0.max(0) as u32).saturating_sub(pad);
+        let wx1 = ((c1.max(0) as u32) + 1 + pad).min(ifd_w);
+        let wy1 = ((r1.max(0) as u32) + 1 + pad).min(ifd_h);
+
+        let wb = read_zarr_window_for_query(
+            &ctx.store,
+            &sel_var,
+            &selection,
+            wx0,
+            wy0,
+            wx1,
+            wy1,
+            16,
+            &ctx.caps,
+            &ctx.q,
+        )
+        .await
+        .map_err(zarr_err_to_engine_err)?;
+        let refs = wb.block_refs();
+        let src = configure_band_source(&wb, &refs, &ctx.q, &selection);
+        render_single_band::<256>(&plan, &src, &style)
+    } else {
+        render_zarr_rect_bytes(
+            &ctx.store,
+            &sel_var,
+            &geo,
+            &selection,
+            &dst_crs,
+            tile_bounds,
+            tms.epsg,
+            out_dim,
+            out_dim,
+            &ctx.q,
+            OutputFormat::RawRgba,
+        )
+        .await
+        .map_err(zarr_err_to_engine_err)?
+    };
+
+    Ok(crate::bake::encode_rgba_for_bake(
+        out_dim as usize,
+        &raw,
+        ctx.target_format,
+        ctx.q.return_mask,
+        ctx.preserve_colour,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
