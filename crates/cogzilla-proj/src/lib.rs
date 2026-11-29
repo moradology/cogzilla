@@ -7,8 +7,10 @@ pub mod epsg_table;
 pub mod geodesic;
 pub mod mercator;
 pub mod plan;
+pub mod wkt;
 
 pub use crs::{CrsModel, ProjError};
+pub use wkt::{ParsedWktCrs, extract_horizontal_epsg_from_wkt, parse_wkt_crs};
 pub use geodesic::{
     GeodesicDirect, GeodesicInverse, WGS84_A, WGS84_B, WGS84_E2, WGS84_F, geodesic_direct,
     geodesic_inverse, unwrap_lon_near,

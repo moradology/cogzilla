@@ -8,6 +8,7 @@ use crate::ellipsoid::{
     ObliqueStereographic, PolarStereographic, Sinusoidal, SwissObliqueMercator, TransverseMercator,
 };
 pub use crate::plan::{CoordPlan, GRID_DIM};
+pub use crate::wkt::{ParsedWktCrs, extract_horizontal_epsg_from_wkt, parse_wkt_crs};
 use crate::mercator::{
     ORIGIN_SHIFT, TileCoord, lonlat_deg_to_mercator, mercator_to_lonlat_deg,
     mercator_to_lonlat_rad, tile_bounds_3857,

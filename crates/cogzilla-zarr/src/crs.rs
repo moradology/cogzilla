@@ -313,33 +313,10 @@ fn parse_epsg_str(s: &str) -> Option<u16> {
     rest.trim().parse::<u16>().ok()
 }
 
-/// Deliberate shortcut (#368): scrape the trailing outer `AUTHORITY["EPSG","<code>"]` (WKT1) or
-/// `ID["EPSG",<code>]` (WKT2) from a `spatial_ref` / `crs_wkt` string without a full WKT parser.
-///
-/// The outer CRS authority sits at the end of a WKT string, so scanning from the right finds the
-/// top-level CRS code rather than an inner datum/ellipsoid/unit authority.
+/// Extract the top-level horizontal EPSG code from a WKT1/WKT2 string (splitting compound
+/// `COMPD_CS` / `COMPOUNDCRS` nodes via `cogzilla_proj::wkt`).
 pub fn extract_epsg_from_wkt(wkt: &str) -> Option<u16> {
-    // Only consider the trailing segment after the last nested block closes, or the final
-    // AUTHORITY/ID occurrence in the WKT string.
-    let upper = wkt.to_ascii_uppercase();
-    for needle in ["AUTHORITY[\"EPSG\",\"", "ID[\"EPSG\","] {
-        if let Some(pos) = upper.rfind(needle) {
-            let after = &wkt[pos + needle.len()..];
-            let digits: String = after
-                .trim_start_matches(['"', ' '])
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(code) = digits.parse::<u16>() {
-                // Reject inner-only unit/ellipsoid/datum codes (9001=metre, 7030=WGS84 ellip,
-                // 6326=WGS84 datum, 8901=Greenwich, 9122=degree) if they happen to be last.
-                if !matches!(code, 6326 | 7030 | 8901 | 9001 | 9002 | 9003 | 9102 | 9122) {
-                    return Some(code);
-                }
-            }
-        }
-    }
-    None
+    cogzilla_proj::extract_horizontal_epsg_from_wkt(wkt)
 }
 
 fn parse_cf_ellipsoid(attrs: &BTreeMap<String, Value>) -> Ellipsoid {

@@ -261,16 +261,11 @@ fn resolve_fgb_meta_crs(
         }
     }
     if let Some(wkt) = meta.wkt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(code) = extract_epsg_from_wkt(wkt) {
-            let model = CrsModel::from_epsg(code).map_err(|e| {
-                EngineError::BadRequest(format!(
-                    "unsupported FlatGeobuf WKT CRS EPSG:{code}: {e}"
-                ))
-            })?;
-            return Ok(if model.is_wgs84_degrees() {
+        if let Ok(parsed) = cogzilla_proj::parse_wkt_crs(wkt) {
+            return Ok(if parsed.model.is_wgs84_degrees() {
                 None
             } else {
-                Some(model)
+                Some(parsed.model)
             });
         }
         return Err(EngineError::BadRequest(
@@ -278,24 +273,6 @@ fn resolve_fgb_meta_crs(
         ));
     }
     Ok(None)
-}
-
-fn extract_epsg_from_wkt(wkt: &str) -> Option<u16> {
-    // Check outer CRS `ID["EPSG",<code>]` (WKT2) or `AUTHORITY["EPSG","<code>"]` (WKT1) from tail.
-    for pat in [r#"ID["EPSG","#, r#"AUTHORITY["EPSG","#] {
-        if let Some(pos) = wkt.rfind(pat) {
-            let rest = &wkt[pos + pat.len()..];
-            let digits: String = rest
-                .trim_start_matches(|c: char| c == '"' || c.is_ascii_whitespace())
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(code) = digits.parse::<u16>() {
-                return Some(code);
-            }
-        }
-    }
-    None
 }
 
 struct ProcessedZone {
