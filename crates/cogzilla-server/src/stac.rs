@@ -766,6 +766,77 @@ impl cogzilla_tiler::zarr_seam::ZarrAssetHandle for ServerZarrStub {
     {
         Box::pin(async { Ok(cogzilla_tiler::DatasetStatistics::new()) })
     }
+
+    fn native_grid(&self) -> Option<([f64; 4], cogzilla_proj::CrsModel)> {
+        Some((self.0.geo.bounds, self.0.geo.crs.model.clone()))
+    }
+
+    fn footprint(
+        &self,
+        bbox: [f64; 4],
+        crs: &cogzilla_proj::CrsModel,
+        w: u32,
+        h: u32,
+        poly_mask: Option<&cogzilla_zonal::PolygonMask>,
+    ) -> Option<Vec<bool>> {
+        Some(crate::http::zarr::sample_zarr_footprint(
+            &self.0, bbox, crs, w, h, poly_mask,
+        ))
+    }
+
+    fn read_native_preview<'a>(
+        &'a self,
+        geobox: &'a cogzilla_tms::GeoBox,
+        opts: &'a cogzilla_tiler::ReadOpts,
+    ) -> cogzilla_tiler::BoxZarrFuture<'a, Result<cogzilla_tiler::RasterBuffer, cogzilla_tiler::TilerError>>
+    {
+        let zarr = Arc::clone(&self.0);
+        let geobox = geobox.clone();
+        let opts = opts.clone();
+        Box::pin(async move {
+            let plane = crate::http::zarr::sample_zarr_plane(
+                &zarr,
+                geobox.bounds(),
+                &geobox.crs,
+                geobox.width,
+                geobox.height,
+                None,
+                opts.resample,
+                opts.nodata_override.map(|v| v as f32),
+                opts.unscale,
+                true,
+            )
+            .await
+            .map_err(engine_err_to_tiler)?;
+            let n = plane.len();
+            let mut alpha = vec![255u8; n];
+            let mut all_valid = true;
+            for (i, &v) in plane.iter().enumerate() {
+                if !v.is_finite() {
+                    alpha[i] = 0;
+                    all_valid = false;
+                }
+            }
+            Ok(cogzilla_tiler::RasterBuffer {
+                geobox,
+                storage: cogzilla_tiler::RasterStorage::ContiguousChw {
+                    bands: 1,
+                    data: cogzilla_tiler::RasterPlanes::from_f32_planes(&[plane.as_slice()]),
+                },
+                mask: if all_valid {
+                    cogzilla_tiler::RasterMask::AllValid
+                } else {
+                    cogzilla_tiler::RasterMask::AlphaU8(alpha)
+                },
+                band_meta: vec![cogzilla_tiler::BandMeta {
+                    name: zarr.variable.clone(),
+                    source_sample_type: zarr.dtype,
+                    nodata: zarr.meta.fill_value,
+                    ..Default::default()
+                }],
+            })
+        })
+    }
 }
 
 pub(crate) fn inspect_temporal_window_expr(

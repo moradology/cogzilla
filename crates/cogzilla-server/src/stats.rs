@@ -19,7 +19,6 @@ pub use self::bbox::{
     render_native_preview, render_native_preview_stats, render_wgs84_bbox,
     render_wgs84_bbox_stats, render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho,
 };
-pub(crate) use self::bbox::{render_bbox_impl_with_ortho, resolve_cog_grid_for_bbox};
 mod compute;
 mod metadata;
 pub mod point_batch;
