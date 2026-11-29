@@ -8,6 +8,7 @@ license.workspace = true
 cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-tiff = { path = "../cogzilla-tiff" }
 cogzilla-codec = { path = "../cogzilla-codec" }
+cogzilla-proj = { path = "../cogzilla-proj" }
 thiserror.workspace = true
 bytes.workspace = true
 memmap2.workspace = true

@@ -733,6 +733,47 @@ impl CogStore {
         self.datasets_by_uri.len()
     }
 
+    pub(crate) fn wrap_gtg_opened_cog(
+        &self,
+        uri: String,
+        index: CogIndex,
+        source: CogSource,
+        validator: Option<crate::backend::RemoteValidator>,
+    ) -> Result<Arc<OpenedCog>, IoError> {
+        let freshness = match &source {
+            CogSource::LocalMmap { .. } => {
+                let meta = std::fs::metadata(&uri)?;
+                SourceFreshness::Local {
+                    path: std::path::PathBuf::from(&uri),
+                    len: meta.len(),
+                    mtime: meta.modified().ok(),
+                    inode: file_inode(&meta),
+                }
+            }
+            CogSource::RemoteHttp { .. } => SourceFreshness::Remote {
+                validator: validator.unwrap_or(crate::backend::RemoteValidator {
+                    etag: None,
+                    last_modified: None,
+                }),
+                opened_at: std::time::Instant::now(),
+                last_checked_ms: AtomicU64::new(0),
+                revalidate_lock: tokio::sync::Mutex::new(()),
+            },
+            _ => SourceFreshness::Cloud,
+        };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let sparse_fill = default_sparse_fill(&index);
+        Ok(Arc::new(OpenedCog {
+            id,
+            source_id: id,
+            sparse_fill,
+            uri,
+            index,
+            source,
+            freshness,
+        }))
+    }
+
     pub fn register_local(
         &self,
         name: impl Into<String>,

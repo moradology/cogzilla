@@ -6,10 +6,16 @@ pub mod cloud;
 pub mod coalescer;
 pub mod disk_cache;
 pub mod limiter;
+pub mod proj_grids;
 pub mod retry;
 pub mod s3;
 pub mod store;
 pub mod zones;
+
+pub use proj_grids::{
+    PROJ_DATA_ENV, PROJ_NETWORK_ENV, PROJ_STRICT_GRIDS_ENV, ProjGridCatalog, ProjGridConfig,
+    TRUSTED_PROJ_CDN_PREFIX, url_matches_trusted_cdn_prefix,
+};
 
 pub use allowlist::{
     ALLOWED_URL_PREFIXES_ENV, ALLOWLIST_RESOLVE_SYMLINKS_ENV, allowlist_enabled, check_uri_allowed,

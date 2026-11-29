@@ -460,6 +460,7 @@ dependencies = [
  "ahash",
  "bytes",
  "cogzilla-codec",
+ "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
  "crc32fast",
