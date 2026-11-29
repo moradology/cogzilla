@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 
 use bytes::Bytes;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
 unsafe extern "C" fn vec_webp_writer(
     data: *const u8,
     data_size: usize,
@@ -20,7 +20,7 @@ unsafe extern "C" fn vec_webp_writer(
 /// Low-level `libwebp` encoder using fast tile-serving presets (`method = 1` for lossy,
 /// `method = 0, quality = 0` for lossless — ~5.5× faster lossless encoding with zero fidelity loss)
 /// and a direct `Vec<u8> -> Bytes` writer that eliminates `WebPMemoryWriter` + `copy_from_slice`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
 fn encode_webp_impl(width: u32, height: u32, data: &[u8], has_alpha: bool, quality: Option<f32>) -> Bytes {
     let bpp: usize = if has_alpha { 4 } else { 3 };
     let expected = (width as usize)
@@ -96,9 +96,36 @@ fn encode_webp_impl(width: u32, height: u32, data: &[u8], has_alpha: bool, quali
     }
 }
 
-#[cfg(target_arch = "wasm32")]
-fn encode_webp_impl(_width: u32, _height: u32, _data: &[u8], _has_alpha: bool, _quality: Option<f32>) -> Bytes {
-    Bytes::new()
+/// Pure-Rust lossless VP8L WebP encoder via `image-webp` when `c-codecs` is disabled or on `wasm32`.
+#[cfg(not(all(feature = "c-codecs", not(target_arch = "wasm32"))))]
+fn encode_webp_impl(
+    width: u32,
+    height: u32,
+    data: &[u8],
+    has_alpha: bool,
+    _quality: Option<f32>,
+) -> Bytes {
+    let bpp: usize = if has_alpha { 4 } else { 3 };
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(bpp))
+    else {
+        return Bytes::new();
+    };
+    if width == 0 || height == 0 || data.len() < expected {
+        return Bytes::new();
+    }
+    let color = if has_alpha {
+        image_webp::ColorType::Rgba8
+    } else {
+        image_webp::ColorType::Rgb8
+    };
+    let mut out = Vec::with_capacity(16 * 1024);
+    let enc = image_webp::WebPEncoder::new(&mut out);
+    if enc.encode(&data[..expected], width, height, color).is_err() {
+        return Bytes::new();
+    }
+    Bytes::from(out)
 }
 
 /// Encode an RGB8 buffer to WebP via native C `libwebp` (fast `method = 1` preset).
@@ -158,12 +185,8 @@ mod tests {
             assert!(bytes.len() > 16);
             assert_eq!(&bytes[0..4], b"RIFF");
             assert_eq!(&bytes[8..12], b"WEBP");
-            let (mut w, mut h) = (0i32, 0i32);
-            let ok = unsafe {
-                libwebp_sys::WebPGetInfo(bytes.as_ptr(), bytes.len(), &mut w, &mut h) != 0
-            };
-            assert!(ok);
-            assert_eq!((w, h), (expected_w, expected_h));
+            let decoded = cogzilla_codec::decode_webp_image(&bytes).expect("valid webp image");
+            assert_eq!((decoded.width, decoded.height), (expected_w, expected_h));
         }
     }
 }

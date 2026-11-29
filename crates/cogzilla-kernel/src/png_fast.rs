@@ -2,14 +2,14 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use bytes::{BufMut, Bytes, BytesMut};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
 use libdeflater::{CompressionLvl, Compressor};
 
 const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const PNG_IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
 
 struct ThreadPngEncoder {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
     compressor: Compressor,
     zlib_buf: Vec<u8>,
 }
@@ -17,14 +17,14 @@ struct ThreadPngEncoder {
 impl ThreadPngEncoder {
     fn new() -> Self {
         Self {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
             compressor: Compressor::new(CompressionLvl::new(1).expect("valid level 1")),
             zlib_buf: Vec::with_capacity(512 * 512 * 4 + 1024),
         }
     }
 
     fn compress_zlib(&mut self, input: &[u8]) -> usize {
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
         {
             let bound = self.compressor.zlib_compress_bound(input.len());
             if self.zlib_buf.len() < bound {
@@ -34,7 +34,7 @@ impl ThreadPngEncoder {
                 .zlib_compress(input, &mut self.zlib_buf[..bound])
                 .expect("libdeflate zlib compress")
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(all(feature = "c-codecs", not(target_arch = "wasm32"))))]
         {
             use std::io::Write;
             self.zlib_buf.clear();
@@ -300,7 +300,12 @@ mod depth_tests {
         assert_eq!(&png[at + 4..at + 8], b"IDAT");
         let len = u32::from_be_bytes([png[at], png[at + 1], png[at + 2], png[at + 3]]) as usize;
         let mut out = vec![0u8; rows.len()];
-        let n = libdeflater::Decompressor::new().zlib_decompress(&png[at + 8..at + 8 + len], &mut out).expect("a zlib stream");
+        let n = cogzilla_codec::inflate_into(
+            &png[at + 8..at + 8 + len],
+            &mut out,
+            cogzilla_codec::DeflateWrapper::Zlib,
+        )
+        .expect("a zlib stream");
         assert_eq!(&out[..n], &rows);
     }
 }

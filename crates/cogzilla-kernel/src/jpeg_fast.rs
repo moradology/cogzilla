@@ -2,16 +2,16 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use bytes::Bytes;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "mozjpeg", not(target_arch = "wasm32")))]
 use mozjpeg::{ColorSpace, Compress};
 
 thread_local! {
     static JPEG_RGB_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "mozjpeg", not(target_arch = "wasm32")))]
     static JPEG_OUT_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "mozjpeg", not(target_arch = "wasm32")))]
 fn encode_mozjpeg(width: u32, height: u32, color: ColorSpace, pixels: &[u8], quality: u8) -> Bytes {
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 {
@@ -45,14 +45,36 @@ fn encode_mozjpeg(width: u32, height: u32, color: ColorSpace, pixels: &[u8], qua
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(feature = "mozjpeg", not(target_arch = "wasm32"))))]
+fn encode_jpeg_pure_rust(
+    width: u32,
+    height: u32,
+    color: jpeg_encoder::ColorType,
+    pixels: &[u8],
+    quality: u8,
+) -> Bytes {
+    let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else {
+        return Bytes::new();
+    };
+    if w == 0 || h == 0 {
+        return Bytes::new();
+    }
+    let mut out = Vec::with_capacity((pixels.len() / 6).max(4 * 1024));
+    let enc = jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100));
+    if enc.encode(pixels, w, h, color).is_err() {
+        return Bytes::new();
+    }
+    Bytes::from(out)
+}
+
+#[cfg(all(feature = "mozjpeg", not(target_arch = "wasm32")))]
 fn encode_jpeg_rgb_raw(width: u32, height: u32, rgb: &[u8], quality: u8) -> Bytes {
     encode_mozjpeg(width, height, ColorSpace::JCS_RGB, rgb, quality)
 }
 
-#[cfg(target_arch = "wasm32")]
-fn encode_jpeg_rgb_raw(_width: u32, _height: u32, _rgb: &[u8], _quality: u8) -> Bytes {
-    Bytes::new()
+#[cfg(not(all(feature = "mozjpeg", not(target_arch = "wasm32"))))]
+fn encode_jpeg_rgb_raw(width: u32, height: u32, rgb: &[u8], quality: u8) -> Bytes {
+    encode_jpeg_pure_rust(width, height, jpeg_encoder::ColorType::Rgb, rgb, quality)
 }
 
 /// Encode an RGB8 buffer to JPEG via SIMD `mozjpeg` (baseline fastest).
@@ -81,15 +103,15 @@ pub fn encode_jpeg_rgb(width: u32, height: u32, rgb: &[u8], quality: u8) -> Byte
     encode_jpeg_rgb_raw(width, height, rgb, quality)
 }
 
-/// Encode a 1-channel Grayscale (`Luma`) buffer to JPEG via SIMD `mozjpeg` (baseline fastest).
-#[cfg(not(target_arch = "wasm32"))]
+/// Encode a 1-channel Grayscale (`Luma`) buffer to JPEG (SIMD `mozjpeg` or pure-Rust `jpeg-encoder`).
+#[cfg(all(feature = "mozjpeg", not(target_arch = "wasm32")))]
 pub fn encode_jpeg_gray(width: u32, height: u32, gray: &[u8], quality: u8) -> Bytes {
     encode_mozjpeg(width, height, ColorSpace::JCS_GRAYSCALE, gray, quality)
 }
 
-#[cfg(target_arch = "wasm32")]
-pub fn encode_jpeg_gray(_width: u32, _height: u32, _gray: &[u8], _quality: u8) -> Bytes {
-    Bytes::new()
+#[cfg(not(all(feature = "mozjpeg", not(target_arch = "wasm32"))))]
+pub fn encode_jpeg_gray(width: u32, height: u32, gray: &[u8], quality: u8) -> Bytes {
+    encode_jpeg_pure_rust(width, height, jpeg_encoder::ColorType::Luma, gray, quality)
 }
 
 /// Encode an RGBA8 buffer to JPEG (stripping alpha onto black background, matching TiTiler).

@@ -4,6 +4,7 @@ pub mod colormap;
 pub mod colormap_catalog;
 pub mod expr_focal;
 pub mod expr_vm;
+pub mod geotiff;
 pub mod jpeg_fast;
 pub mod png_fast;
 pub mod render;
