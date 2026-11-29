@@ -2028,7 +2028,14 @@ async fn render_pmtiles_decoded(
     let needs_dem_halo = pq.algorithm.as_deref().is_some_and(|a| {
         crate::algorithms::lookup_algorithm(a).is_some_and(|d| d.dem_margin.is_some())
     });
-    let needs_neighbors = needs_dem_halo || pq.resample != ResampleMode::Nearest || pq.buffer > 0.0;
+    let needs_expr_halo = pq.expr_raw.as_deref().is_some_and(|raw| {
+        raw.split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|part| ExprProgram::compile(part).is_ok_and(|p| p.halo_pixels() > 0))
+    });
+    let needs_neighbors =
+        needs_dem_halo || needs_expr_halo || pq.resample != ResampleMode::Nearest || pq.buffer > 0.0;
 
     if use_terrain_decode {
         let encoding = terrain_encoding.expect("terrain encoding checked");

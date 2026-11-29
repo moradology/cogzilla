@@ -396,6 +396,7 @@ pub(crate) struct ParsedQuery {
     pub(super) return_geometry: bool,
     pub(super) zones_url: Option<String>,
     pub(super) id_field: Option<String>,
+    pub(super) columns: Option<Vec<String>>,
     pub(super) shape_mask: bool,
     pub(super) buffer: f32,
     pub(super) alg_buffer: Option<f32>,
@@ -784,6 +785,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         return_geometry: true,
         zones_url: None,
         id_field: None,
+        columns: None,
         shape_mask: true,
         buffer: 0.0,
         alg_buffer: None,
@@ -1295,6 +1297,16 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                 let dec = percent_decode(v);
                 if !dec.trim().is_empty() {
                     pq.id_field = Some(dec.trim().to_string());
+                }
+            }
+            "columns" => {
+                let dec = percent_decode(v);
+                let cols = pq.columns.get_or_insert_with(Vec::new);
+                for item in dec.split(',') {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty() && !cols.iter().any(|c| c == trimmed) {
+                        cols.push(trimmed.to_string());
+                    }
                 }
             }
             "shape_mask" => match parse_bool_encoded(v) {

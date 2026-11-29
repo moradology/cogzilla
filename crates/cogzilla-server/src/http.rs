@@ -27,6 +27,17 @@ pub(crate) mod array_type;
 #[cfg(test)]
 mod asset_query_pins;
 mod metrics;
+
+/// Short 7-character git commit SHA baked into container builds (`COGZILLA_GIT_SHA`), when set.
+fn build_git_sha() -> Option<String> {
+    let raw = std::env::var("COGZILLA_GIT_SHA").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.len() >= 7 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed[..7].to_ascii_lowercase())
+    } else {
+        None
+    }
+}
 mod mosaicjson;
 mod paint;
 mod pmtiles;
@@ -1911,6 +1922,13 @@ fn build_band_request(
                         "a terrain algorithm's expression must read a band: '{first}'"
                     )));
                 }
+                if prog.halo_pixels() > 0 {
+                    return Err(EngineError::BadRequest(format!(
+                        "spatial operator '{}' in expression cannot be combined with terrain/DEM algorithm '{}'",
+                        prog.first_spatial_op_name().unwrap_or("focal"),
+                        def.name
+                    )));
+                }
                 Some(prog)
             }
             None => None,
@@ -3188,11 +3206,11 @@ fn compile_expr_or_preset(
         } else {
             (1..=n as u16).collect()
         };
-        return Ok(ExprProgram {
-            ops: ops.to_vec(),
+        return Ok(ExprProgram::from_pointwise_ops(
+            ops.to_vec(),
             used_bands,
-            max_depth: 8,
-        });
+            8,
+        ));
     }
     ExprProgram::compile_with_limit(text, max_ops).map_err(EngineError::BadRequest)
 }
@@ -3257,6 +3275,14 @@ fn build_stats_options_with_bands(
     {
         let parts: Vec<(String, String)> = expression_parts(raw).map(|p| (p.to_string(), p.to_string())).collect();
         let (compiled, hist) = compile_stats_parts(pq, parts, read)?;
+        for (_, prog) in &compiled {
+            if prog.halo_pixels() > 0 {
+                return Err(EngineError::BadRequest(format!(
+                    "spatial operator '{}' requires a 2D raster neighborhood and is not supported on statistics routes",
+                    prog.first_spatial_op_name().unwrap_or("focal")
+                )));
+            }
+        }
         if !compiled.is_empty() {
             opts.expressions = Some(compiled);
         }
@@ -3324,6 +3350,12 @@ fn apply_point_filters(
         let mut out_names = Vec::with_capacity(parts.len());
         for expr in parts {
             let prog = compile_expr_or_preset(expr, ExprProgram::MAX_OPS, &[])?;
+            if prog.halo_pixels() > 0 {
+                return Err(EngineError::BadRequest(format!(
+                    "spatial operator '{}' requires a 2D neighborhood and cannot be evaluated on point queries",
+                    prog.first_spatial_op_name().unwrap_or("focal")
+                )));
+            }
             let mut slot_vals = Vec::with_capacity(prog.used_bands.len());
             for &b in &prog.used_bands {
                 if b == 0 || (b as usize) > n_bands {
@@ -6301,10 +6333,14 @@ where
         let base_path_js = serde_json::to_string(&forwarded_prefix)
             .unwrap_or_else(|_| "\"\"".to_string())
             .replace("</", "<\\/");
+        let git_sha_js = serde_json::to_string(&build_git_sha().unwrap_or_default())
+            .unwrap_or_else(|_| "\"\"".to_string())
+            .replace("</", "<\\/");
         let html = include_str!("landing.html")
             .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
             .replace("{{BASE_PATH}}", &forwarded_prefix)
-            .replace("{{BASE_PATH_JS}}", &base_path_js);
+            .replace("{{BASE_PATH_JS}}", &base_path_js)
+            .replace("{{GIT_SHA_JS}}", &git_sha_js);
         let mut resp = plain_resp(StatusCode::OK, Bytes::from(html), "text/html; charset=utf-8");
         if path == "/" {
             resp.headers_mut()

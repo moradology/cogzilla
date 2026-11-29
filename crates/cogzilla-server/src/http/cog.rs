@@ -1711,13 +1711,16 @@ where
         let eng_c = Arc::clone(engine);
         let cogs_c = cogs.clone();
         let pq_c = Arc::new(pq.clone());
-        return super::statistics::execute_fgb_zones_statistics(
+        return super::statistics::execute_zones_statistics(
             engine,
             zones_url,
             pq.id_field.as_deref(),
+            pq.columns.as_deref(),
             pq.return_geometry,
             pq.coord_crs.as_ref(),
             ds_bounds,
+            pq.bbox_param,
+            pq.bbox_crs.as_ref().map(|(c, _)| c),
             ndjson,
             move |mask, bbox| {
                 let eng = Arc::clone(&eng_c);

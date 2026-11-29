@@ -1348,13 +1348,16 @@ where
     };
 
     if let Some(zones_url) = pq.zones_url.as_deref() {
-        return super::statistics::execute_fgb_zones_statistics(
+        return super::statistics::execute_zones_statistics(
             engine,
             zones_url,
             pq.id_field.as_deref(),
+            pq.columns.as_deref(),
             pq.return_geometry,
             pq.coord_crs.as_ref(),
             Some(mj.bounds),
+            pq.bbox_param,
+            pq.bbox_crs.as_ref().map(|(c, _)| c),
             ndjson,
             move |mask, bbox| compute_for_mask(mask, bbox),
         )

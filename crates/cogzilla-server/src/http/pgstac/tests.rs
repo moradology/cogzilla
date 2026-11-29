@@ -1825,3 +1825,22 @@ fn in_raster_type_clamps_packed_overshoot_to_storable_range() {
     assert_eq!(unscaled[0], vec![-12.3, 5120.7]);
 }
 
+#[test]
+fn pgstac_spatial_expressions_reject_point_and_route_away_from_planes_preferred() {
+    for op in ["focal_max(b1, 2)", "focal_min(b1, 2)", "focal_mean(b1, 2)", "focal_std(b1, 2)", "dx(b1)", "dy(b1)", "grad(b1)"] {
+        let Err(err) = super::super::point_expr::Program::parse(op, 2) else {
+            panic!("expected point_expr error for {op}");
+        };
+        let fn_name = op.split('(').next().unwrap();
+        assert!(
+            err.contains(fn_name),
+            "expected point_expr error to name '{fn_name}', got: {err}"
+        );
+    }
+    let q_str = "assets=b04&assets=scl&expression=where(focal_max(in(b2,3,8,9),4),nan,b1)";
+    let pq = super::super::parse_query(Some(q_str));
+    let q = check_mosaic_query(&pq, &query_pairs(q_str)).unwrap();
+    assert!(!wants_planes(&pq, &q));
+    assert!(!planes_read_all(&pq, &q));
+}
+

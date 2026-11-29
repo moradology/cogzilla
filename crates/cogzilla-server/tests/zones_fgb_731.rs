@@ -448,12 +448,34 @@ async fn fgb_rtree_prunes_10k_zones_matches_post_stats_and_streams_ndjson() {
     .await;
     assert_eq!(id_st, StatusCode::BAD_REQUEST, "{id_err}");
 
-    // 5c. .parquet / .geoparquet -> 501 Not Implemented
+    // 5c. Native GeoArrow-encoded .parquet -> 501 Not Implemented (WKB GeoParquet is tested in zones_geoparquet_784.rs)
+    let (ga_bytes, _) = cogzilla_io::zones_parquet::test_parquet_builder::build_geoparquet(
+        &[vec![cogzilla_io::zones_parquet::test_parquet_builder::RowSpec {
+            wkb: vec![],
+            bbox: None,
+            props: BTreeMap::new(),
+        }]],
+        &[],
+        &cogzilla_io::zones_parquet::test_parquet_builder::GeoParquetBuildConfig {
+            geom_col: "geometry",
+            geo_json: Some(
+                r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"geoarrow.polygon","geometry_types":["Polygon"]}}}"#
+                    .to_string(),
+            ),
+            include_bbox_cols: false,
+            codec: cogzilla_parquet::CompressionCodec::Uncompressed,
+            use_dict_v2_for_geom: false,
+            pad_between_row_groups: 0,
+        },
+    );
+    let ga_tmp = std::env::temp_dir().join(format!("geoarrow_731_{}.parquet", std::process::id()));
+    std::fs::write(&ga_tmp, &ga_bytes).unwrap();
     let (pq_st, pq_err) = get_json(
         &engine,
-        &format!("/cog/statistics?url={b4}&zones_url=https://example.com/zones.parquet"),
+        &format!("/cog/statistics?url={b4}&zones_url={}", ga_tmp.display()),
     )
     .await;
+    let _ = std::fs::remove_file(&ga_tmp);
     assert_eq!(pq_st, StatusCode::NOT_IMPLEMENTED, "{pq_err}");
 
     // 5d. Upstream 403 -> 403 Forbidden

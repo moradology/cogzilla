@@ -10133,3 +10133,116 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn cog_tiles_bbox_point_support_omerc_and_krovak_5514() {
+    let tmp = std::env::temp_dir().join(format!("cogzilla_792_cog_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let w = 64u32;
+    let h = 64u32;
+    let data: Vec<f32> = (0..(w * h)).map(|i| (i as f32) + 1.0).collect();
+
+    // 1. EPSG:26931 (NAD83 / Alaska Zone 1 omerc Variant A), Juneau area
+    let crs_26931 = cogzilla_proj::CrsModel::from_epsg(26931).unwrap();
+    let (jx, jy) = crs_26931.from_lonlat_deg(-134.42, 58.30);
+    let px_om = 500.0;
+    let ox_om = jx - 32.0 * px_om;
+    let oy_om = jy + 32.0 * px_om;
+    let p_26931 = tmp.join("alaska_26931.tif");
+    write_synthetic_f32_projected_geotiff(&p_26931, w, h, 26931, ox_om, oy_om, px_om, &data);
+
+    // 2. EPSG:5514 (S-JTSK / Krovak East North), Prague area
+    let crs_5514 = cogzilla_proj::CrsModel::from_epsg(5514).unwrap();
+    let (px_kr_x, px_kr_y) = crs_5514.from_lonlat_deg(14.42, 50.08);
+    let px_kr = 500.0;
+    let ox_kr = px_kr_x - 32.0 * px_kr;
+    let oy_kr = px_kr_y + 32.0 * px_kr;
+    let p_5514 = tmp.join("prague_5514.tif");
+    write_synthetic_f32_projected_geotiff(&p_5514, w, h, 5514, ox_kr, oy_kr, px_kr, &data);
+
+    let engine = Arc::new(TileEngine::new(32 * 1024 * 1024));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let engine_srv = engine.clone();
+    tokio::spawn(async move {
+        let _ = serve_listener(engine_srv, listener).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    for (epsg, path, lon_c, lat_c, expected_val) in [
+        (26931u16, &p_26931, -134.42_f64, 58.30_f64, (32 * w + 32 + 1) as f32),
+        (5514u16, &p_5514, 14.42_f64, 50.08_f64, (32 * w + 32 + 1) as f32),
+    ] {
+        let u = path.to_string_lossy().to_string();
+
+        // /cog/bounds (WGS84) & /cog/info
+        let r_info = client
+            .get(format!("{base}/cog/info?url={u}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_info.status(), 200, "EPSG:{epsg} /cog/info");
+        let r_bounds = client
+            .get(format!("{base}/cog/bounds?url={u}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bounds.status(), 200, "EPSG:{epsg} /cog/bounds");
+        let info: serde_json::Value =
+            serde_json::from_slice(&r_bounds.bytes().await.unwrap()).unwrap();
+        let bounds = info["bounds"].as_array().unwrap();
+        assert!(bounds[0].as_f64().unwrap() < lon_c && bounds[2].as_f64().unwrap() > lon_c);
+        assert!(bounds[1].as_f64().unwrap() < lat_c && bounds[3].as_f64().unwrap() > lat_c);
+
+        // /cog/point
+        let r_pt = client
+            .get(format!("{base}/cog/point/{lon_c},{lat_c}?url={u}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_pt.status(), 200, "EPSG:{epsg} /cog/point");
+        let pt: serde_json::Value =
+            serde_json::from_slice(&r_pt.bytes().await.unwrap()).unwrap();
+        let got_pt = pt["values"][0].as_f64().unwrap() as f32;
+        assert!(
+            (got_pt - expected_val).abs() < 1e-3,
+            "EPSG:{epsg} point got {got_pt}, expected {expected_val}"
+        );
+
+        // /cog/bbox
+        let bbox_str = format!("{:.5},{:.5},{:.5},{:.5}", lon_c - 0.05, lat_c - 0.05, lon_c + 0.05, lat_c + 0.05);
+        let r_bbox = client
+            .get(format!("{base}/cog/bbox/{bbox_str}/32x32.npy?url={u}&return_mask=false"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bbox.status(), 200, "EPSG:{epsg} /cog/bbox");
+        let bbox_vals = decode_npy_f32(&r_bbox.bytes().await.unwrap());
+        assert_eq!(bbox_vals.len(), 32 * 32);
+        assert!(bbox_vals.iter().all(|v| v.is_finite() && *v > 0.0));
+
+        // /cog/tiles/WebMercatorQuad
+        let z = 10u32;
+        let n = (1u64 << z) as f64;
+        let tx = (((lon_c + 180.0) / 360.0) * n).floor() as u32;
+        let lr = lat_c.to_radians();
+        let ty = (((1.0 - (lr.tan() + 1.0 / lr.cos()).ln() / std::f64::consts::PI) / 2.0) * n)
+            .floor() as u32;
+        let r_tile = client
+            .get(format!(
+                "{base}/cog/tiles/WebMercatorQuad/{z}/{tx}/{ty}.npy?url={u}&return_mask=false"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_tile.status(), 200, "EPSG:{epsg} /cog/tiles");
+        let tile_vals = decode_npy_f32(&r_tile.bytes().await.unwrap());
+        assert_eq!(tile_vals.len(), 256 * 256);
+        assert!(tile_vals.iter().any(|v| v.is_finite() && *v > 0.0));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
