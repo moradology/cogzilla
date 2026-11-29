@@ -1021,3 +1021,629 @@ async fn zarr_nd_and_string_coords_http_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+fn write_chunked_360_zarr_v3_store(root: &Path) {
+    let w = 16usize;
+    let h = 16usize;
+    let n_steps = 360usize;
+    let chunk_t = 120usize;
+    let chunk_y = 8usize;
+    let chunk_x = 8usize;
+    std::fs::create_dir_all(root).unwrap();
+    let mut cons_map = serde_json::Map::new();
+
+    let mut write_1d = |name: &str, vals: &[f64], attrs: serde_json::Value| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("c")).unwrap();
+        let meta = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [vals.len()],
+            "data_type": "float64",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [vals.len()] } },
+            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+            "fill_value": "NaN",
+            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+            "attributes": attrs
+        });
+        std::fs::write(dir.join("zarr.json"), meta.to_string()).unwrap();
+        cons_map.insert(name.to_string(), meta);
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join("c/0"), bytes).unwrap();
+    };
+
+    let xs: Vec<f64> = (0..w).map(|c| c as f64 + 0.5).collect();
+    let ys: Vec<f64> = (0..h).map(|r| (h - 1 - r) as f64 + 0.5).collect();
+    let times: Vec<f64> = (0..n_steps).map(|m| m as f64).collect();
+
+    write_1d(
+        "x",
+        &xs,
+        serde_json::json!({ "standard_name": "longitude", "units": "degrees_east" }),
+    );
+    write_1d(
+        "y",
+        &ys,
+        serde_json::json!({ "standard_name": "latitude", "units": "degrees_north" }),
+    );
+    write_1d(
+        "time",
+        &times,
+        serde_json::json!({
+            "standard_name": "time",
+            "units": "days since 2020-01-01",
+            "calendar": "360_day"
+        }),
+    );
+
+    let tas_dir = root.join("tas");
+    std::fs::create_dir_all(&tas_dir).unwrap();
+    let tas_meta = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [n_steps, h, w],
+        "data_type": "float64",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [chunk_t, chunk_y, chunk_x] } },
+        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+        "fill_value": "NaN",
+        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+        "dimension_names": ["time", "y", "x"],
+        "attributes": { "units": "degC" }
+    });
+    std::fs::write(tas_dir.join("zarr.json"), tas_meta.to_string()).unwrap();
+    cons_map.insert("tas".to_string(), tas_meta);
+
+    let root_meta = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "group",
+        "attributes": { "Conventions": "CF-1.8" },
+        "consolidated_metadata": {
+            "kind": "inline",
+            "must_understand": false,
+            "metadata": cons_map
+        }
+    });
+    std::fs::write(root.join("zarr.json"), root_meta.to_string()).unwrap();
+
+    for tz in 0..3usize {
+        for ty in 0..2usize {
+            for tx in 0..2usize {
+                let mut chunk = Vec::with_capacity(chunk_t * chunk_y * chunk_x);
+                for lz in 0..chunk_t {
+                    let t = tz * chunk_t + lz;
+                    for ly in 0..chunk_y {
+                        let gy = ty * chunk_y + ly;
+                        for lx in 0..chunk_x {
+                            let gx = tx * chunk_x + lx;
+                            let val = 10.0
+                                + 0.05 * (t as f64)
+                                + 0.3 * (gx as f64)
+                                + 0.2 * (gy as f64)
+                                + 2.0 * (2.0 * std::f64::consts::PI * (t as f64) / 360.0).sin();
+                            chunk.push(val);
+                        }
+                    }
+                }
+                let dir = tas_dir.join(format!("c/{tz}/{ty}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                let bytes: Vec<u8> = chunk.iter().flat_map(|v| v.to_le_bytes()).collect();
+                std::fs::write(dir.join(format!("{tx}")), bytes).unwrap();
+            }
+        }
+    }
+}
+
+async fn spawn_counting_zarr_http_server(
+    root: PathBuf,
+    chunk_gets: Arc<std::sync::atomic::AtomicUsize>,
+) -> std::net::SocketAddr {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let root = root.clone();
+            let chunk_gets = Arc::clone(&chunk_gets);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_str.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let _method = parts.next().unwrap_or("GET");
+                    let raw_path = parts.next().unwrap_or("/");
+                    // Strip `/run_<id>/` prefix so each test call uses a cold remote cache namespace
+                    let path_no_q = raw_path.split('?').next().unwrap_or("/");
+                    let trimmed = path_no_q.trim_start_matches('/');
+                    let rel = if let Some((_, rest)) = trimmed.split_once('/')
+                        && trimmed.starts_with("run_")
+                    {
+                        rest
+                    } else {
+                        trimmed
+                    };
+                    if rel.starts_with("tas/c/") {
+                        chunk_gets.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let file_path = root.join(rel);
+                    let (status, body) = match std::fs::read(&file_path) {
+                        Ok(bytes) => ("200 OK", bytes),
+                        Err(_) => ("404 Not Found", Vec::new()),
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                        body.len()
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_err()
+                        || (!body.is_empty() && sock.write_all(&body).await.is_err())
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Issue #797: chunk-amortized `GET /zarr/timeseries/{lon},{lat}` & `POST /zarr/timeseries`
+/// (JSON + streaming NDJSON) match per-slice `GET /zarr/point` and `POST /zarr/statistics` to
+/// `< 1e-6` while fetching each unique `(tz, ty, tx)` 3-D chunk exactly once.
+#[tokio::test]
+async fn issue_797_zarr_timeseries_chunk_amortized_parity_and_ndjson() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = std::env::temp_dir().join(format!("cogzilla_797_ts_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let cube_dir = tmp.join("cube360.zarr");
+    write_chunked_360_zarr_v3_store(&cube_dir);
+
+    let chunk_gets = Arc::new(AtomicUsize::new(0));
+    let addr = spawn_counting_zarr_http_server(cube_dir.clone(), Arc::clone(&chunk_gets)).await;
+    let engine = test_engine();
+
+    // 1. GET /zarr/timeseries/2.5,12.5 (JSON) -> 360 timesteps across 3 time chunks -> ONLY 3 GETs!
+    let url1 = format!("http://{addr}/run_1");
+    chunk_gets.store(0, Ordering::SeqCst);
+    let (st_pt_ts, pt_ts) = get_json(
+        &engine,
+        &format!("/zarr/timeseries/2.5,12.5?url={url1}&variable=tas"),
+    )
+    .await;
+    assert_eq!(st_pt_ts, StatusCode::OK, "point timeseries failed: {pt_ts}");
+    assert_eq!(
+        chunk_gets.load(Ordering::SeqCst),
+        3,
+        "GET /zarr/timeseries must read each 3-D chunk once (3 GETs, not 360)"
+    );
+    let series = pt_ts["series"].as_array().unwrap();
+    assert_eq!(series.len(), 360);
+
+    // Parity against single-slice GET /zarr/point at multiple slices across all 3 tz chunks.
+    let local_url = cube_dir.to_string_lossy().to_string();
+    for (idx, iso_date) in [
+        (0usize, "2020-01-01T00:00:00"),
+        (125, "2020-05-06T00:00:00"),
+        (359, "2020-12-30T00:00:00"),
+    ] {
+        let (st_ref, ref_pt) = get_json(
+            &engine,
+            &format!("/zarr/point/2.5,12.5?url={local_url}&variable=tas&sel=time={iso_date}"),
+        )
+        .await;
+        assert_eq!(st_ref, StatusCode::OK);
+        let v_ts = series[idx]["value"].as_f64().unwrap();
+        let v_ref = ref_pt["values"][0].as_f64().unwrap();
+        assert!(
+            (v_ts - v_ref).abs() < 1e-6,
+            "idx={idx}: ts={v_ts} vs point={v_ref}"
+        );
+        assert_eq!(series[idx]["time"], iso_date);
+    }
+
+    // 2. GET /zarr/timeseries/2.5,12.5?f=ndjson streams 360 valid NDJSON lines with 3 GETs!
+    let url2 = format!("http://{addr}/run_2");
+    chunk_gets.store(0, Ordering::SeqCst);
+    let nd_get_req = Request::builder()
+        .method("GET")
+        .uri(format!("/zarr/timeseries/2.5,12.5?url={url2}&variable=tas&f=ndjson"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let nd_get_resp = handle_request(Arc::clone(&engine), nd_get_req).await.unwrap();
+    assert_eq!(nd_get_resp.status(), StatusCode::OK);
+    let ct_nd = nd_get_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    assert!(
+        ct_nd.as_deref().is_some_and(|s| s.contains("ndjson")),
+        "got content-type {ct_nd:?}"
+    );
+    let nd_bytes = nd_get_resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(chunk_gets.load(Ordering::SeqCst), 3);
+    let nd_str = String::from_utf8(nd_bytes.to_vec()).unwrap();
+    let lines: Vec<Value> = nd_str
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 360);
+    assert!((lines[0]["value"].as_f64().unwrap() - series[0]["value"].as_f64().unwrap()).abs() < 1e-12);
+    assert!((lines[359]["value"].as_f64().unwrap() - series[359]["value"].as_f64().unwrap()).abs() < 1e-12);
+
+    // 3. POST /zarr/timeseries Polygon spanning 1 spatial chunk ([1..7, 9..15] -> chunk tx=0, ty=0)
+    //    reads ONLY 3 chunks total and matches POST /zarr/statistics < 1e-6!
+    let poly = serde_json::json!({
+        "type": "Feature",
+        "properties": {"id": "basin-1"},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[1.2, 9.2], [6.8, 9.2], [6.8, 14.8], [1.2, 14.8], [1.2, 9.2]]]
+        }
+    });
+    let url3 = format!("http://{addr}/run_3");
+    chunk_gets.store(0, Ordering::SeqCst);
+    let ts_req = Request::builder()
+        .method("POST")
+        .uri(format!("/zarr/timeseries?url={url3}&variable=tas"))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(poly.to_string())))
+        .unwrap();
+    let ts_resp = handle_request(Arc::clone(&engine), ts_req).await.unwrap();
+    assert_eq!(ts_resp.status(), StatusCode::OK);
+    let ts_body: Value =
+        serde_json::from_slice(&ts_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        chunk_gets.load(Ordering::SeqCst),
+        3,
+        "POST /zarr/timeseries single-chunk polygon must issue 3 GETs, not 360"
+    );
+    let zone_series = ts_body["properties"]["timeseries"].as_array().unwrap();
+    assert_eq!(zone_series.len(), 360);
+
+    for (idx, iso_date) in [
+        (0usize, "2020-01-01T00:00:00"),
+        (180, "2020-07-01T00:00:00"),
+        (359, "2020-12-30T00:00:00"),
+    ] {
+        let stat_req = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/zarr/statistics?url={local_url}&variable=tas&sel=time={iso_date}"
+            ))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(poly.to_string())))
+            .unwrap();
+        let stat_resp = handle_request(Arc::clone(&engine), stat_req).await.unwrap();
+        assert_eq!(stat_resp.status(), StatusCode::OK);
+        let stat_json: Value = serde_json::from_slice(
+            &stat_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let ref_b1 = &stat_json["properties"]["statistics"]["b1"];
+        let ts_b1 = &zone_series[idx]["statistics"]["b1"];
+        for field in ["min", "max", "mean", "std", "sum", "count", "area"] {
+            let a = ts_b1[field].as_f64().unwrap();
+            let b = ref_b1[field].as_f64().unwrap();
+            let tol = match field {
+                "area" => 1.0,
+                "sum" => 1e-6 * b.abs().max(1.0),
+                _ => 1e-6,
+            };
+            assert!(
+                (a - b).abs() < tol,
+                "idx={idx} field={field}: ts={a} vs stats={b}"
+            );
+        }
+    }
+
+    // 4. POST /zarr/timeseries with Accept: application/x-ndjson and sel=time=start..end range
+    let url4 = format!("http://{addr}/run_4");
+    chunk_gets.store(0, Ordering::SeqCst);
+    let nd_req = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/zarr/timeseries?url={url4}&variable=tas&sel=time=2020-01-01..2020-04-30"
+        ))
+        .header("content-type", "application/json")
+        .header("accept", "application/x-ndjson")
+        .body(Full::new(Bytes::from(poly.to_string())))
+        .unwrap();
+    let nd_resp = handle_request(Arc::clone(&engine), nd_req).await.unwrap();
+    assert_eq!(nd_resp.status(), StatusCode::OK);
+    assert!(
+        nd_resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("ndjson")
+    );
+    let nd_body = String::from_utf8(
+        nd_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    let nd_lines: Vec<Value> = nd_body
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(nd_lines.len(), 120); // days 0..119 all in tz=0 -> 1 chunk GET!
+    assert_eq!(chunk_gets.load(Ordering::SeqCst), 1);
+
+    // 5. POST /zarr/timeseries MultiPoint with resampling=bilinear matches POST /zarr/points
+    let pts_body = serde_json::json!({
+        "type": "MultiPoint",
+        "coordinates": [[2.25, 12.75], [12.3, 3.4]]
+    });
+    let ts_pts_req = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/zarr/timeseries?url={local_url}&variable=tas&sel=time=2020-01-01..2020-01-05&resampling=bilinear"
+        ))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(pts_body.to_string())))
+        .unwrap();
+    let ts_pts_resp = handle_request(Arc::clone(&engine), ts_pts_req).await.unwrap();
+    assert_eq!(ts_pts_resp.status(), StatusCode::OK);
+    let ts_pts_json: Value = serde_json::from_slice(
+        &ts_pts_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let ref_pts_req = Request::builder()
+        .method("POST")
+        .uri(format!(
+            "/zarr/points?url={local_url}&variable=tas&sel=time=2020-01-03T00:00:00&resampling=bilinear"
+        ))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(pts_body.to_string())))
+        .unwrap();
+    let ref_pts_resp = handle_request(Arc::clone(&engine), ref_pts_req).await.unwrap();
+    assert_eq!(ref_pts_resp.status(), StatusCode::OK);
+    let ref_pts_json: Value = serde_json::from_slice(
+        &ref_pts_resp.into_body().collect().await.unwrap().to_bytes(),
+    )
+    .unwrap();
+    let ts_day2 = &ts_pts_json["series"][2]["values"];
+    for p_idx in 0..2 {
+        let a = ts_day2[p_idx].as_f64().unwrap();
+        let b = ref_pts_json["values"][p_idx][0].as_f64().unwrap();
+        assert!((a - b).abs() < 1e-10, "point[{p_idx}]: {a} vs {b}");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Issue #797: harmonic regression (`harmonic_amp`, `harmonic_phase`, `deseasonalized_anomaly`),
+/// bounded `theil_sen` (outlier resistance + `T > 256` 400 cap), and explicit `?threshold=`
+/// reducers (`count_above`, `count_below`, `degree_days`).
+#[tokio::test]
+async fn issue_797_zarr_harmonics_theil_sen_and_thresholds() {
+    let tmp = std::env::temp_dir().join(format!("cogzilla_797_ops_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let cube_dir = tmp.join("ops.zarr");
+    std::fs::create_dir_all(&cube_dir).unwrap();
+
+    let w = 8usize;
+    let h = 8usize;
+    let n_steps = 36usize;
+    let chunk_t = 12usize;
+    let root_meta = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "group",
+        "attributes": { "Conventions": "CF-1.8" }
+    });
+    std::fs::write(cube_dir.join("zarr.json"), root_meta.to_string()).unwrap();
+
+    let write_1d = |name: &str, vals: &[f64], attrs: serde_json::Value| {
+        let dir = cube_dir.join(name);
+        std::fs::create_dir_all(dir.join("c")).unwrap();
+        let meta = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [vals.len()],
+            "data_type": "float64",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [vals.len()] } },
+            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+            "fill_value": "NaN",
+            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+            "attributes": attrs
+        });
+        std::fs::write(dir.join("zarr.json"), meta.to_string()).unwrap();
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join("c/0"), bytes).unwrap();
+    };
+    let xs: Vec<f64> = (0..w).map(|c| c as f64 + 0.5).collect();
+    let ys: Vec<f64> = (0..h).map(|r| (h - 1 - r) as f64 + 0.5).collect();
+    let times: Vec<f64> = (0..n_steps).map(|m| (m as f64) * 30.0).collect();
+    write_1d("x", &xs, serde_json::json!({"standard_name": "longitude"}));
+    write_1d("y", &ys, serde_json::json!({"standard_name": "latitude"}));
+    write_1d(
+        "time",
+        &times,
+        serde_json::json!({
+            "standard_name": "time",
+            "units": "days since 2020-01-01",
+            "calendar": "360_day"
+        }),
+    );
+
+    let tas_dir = cube_dir.join("tas");
+    std::fs::create_dir_all(&tas_dir).unwrap();
+    let tas_meta = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [n_steps, h, w],
+        "data_type": "float64",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [chunk_t, h, w] } },
+        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+        "fill_value": "NaN",
+        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+        "dimension_names": ["time", "y", "x"],
+        "attributes": { "units": "degC" }
+    });
+    std::fs::write(tas_dir.join("zarr.json"), tas_meta.to_string()).unwrap();
+
+    // Col 0..2: pure harmonic y(t) = 15 + 4.5 * cos(w*t - 1.1) with winter NaN gaps (m % 12 in 1..=3)
+    // Col 2..4: harmonic y(t) = 15 + 4.0 * cos(w*t - (-2.0)) with zero shock at last step
+    // Col 4..6: linear 10 + 0.5 * t_yr with 20% gross outliers (+500 at m in {2, 7, 13, 19, 25, 31, 34})
+    // Col 6..8: deterministic threshold test values (15 + 5*cos, etc.)
+    let amp_exp = 4.5_f64;
+    let phase_exp = 1.1_f64;
+    for tz in 0..3usize {
+        let mut chunk = Vec::with_capacity(chunk_t * h * w);
+        for lz in 0..chunk_t {
+            let m = tz * chunk_t + lz;
+            let t_yr = (m as f64) / 12.0;
+            let wt = 2.0 * std::f64::consts::PI * t_yr;
+            for _r in 0..h {
+                for c in 0..w {
+                    let val = if c < 2 {
+                        if matches!(m % 12, 1..=3) {
+                            f64::NAN
+                        } else {
+                            15.0 + amp_exp * (wt - phase_exp).cos()
+                        }
+                    } else if c < 4 {
+                        15.0 + 4.0 * (wt - (-2.0)).cos()
+                    } else if c < 6 {
+                        let base = 10.0 + 0.5 * t_yr;
+                        if matches!(m, 2 | 7 | 13 | 19 | 25 | 31 | 34) {
+                            base + 500.0
+                        } else {
+                            base
+                        }
+                    } else {
+                        20.0 + (m % 5) as f64 * 5.0 // 20, 25, 30, 35, 40 repeating
+                    };
+                    chunk.push(val);
+                }
+            }
+        }
+        let c_dir = tas_dir.join(format!("c/{tz}/0"));
+        std::fs::create_dir_all(&c_dir).unwrap();
+        let bytes: Vec<u8> = chunk.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(c_dir.join("0"), bytes).unwrap();
+    }
+
+    let url = cube_dir.to_string_lossy().to_string();
+    let engine = test_engine();
+    let sel = "sel=time=2020-01-01..2022-12-01";
+
+    // 1. Harmonic amp, phase, deseasonalized_anomaly at (1.5, 4.5) (col 1 with winter gaps)
+    let (st_ha, ha) = get_json(
+        &engine,
+        &format!("/zarr/point/1.5,4.5?url={url}&variable=tas&{sel}&temporal_op=harmonic_amp"),
+    )
+    .await;
+    assert_eq!(st_ha, StatusCode::OK, "harmonic_amp failed: {ha}");
+    assert!((ha["values"][0].as_f64().unwrap() - amp_exp).abs() < 1e-6);
+
+    let (st_hp, hp) = get_json(
+        &engine,
+        &format!("/zarr/point/1.5,4.5?url={url}&variable=tas&{sel}&temporal_op=harmonic_phase"),
+    )
+    .await;
+    assert_eq!(st_hp, StatusCode::OK);
+    assert!((hp["values"][0].as_f64().unwrap() - phase_exp).abs() < 1e-6);
+
+    let (st_hp_neg, hp_neg) = get_json(
+        &engine,
+        &format!("/zarr/point/3.5,4.5?url={url}&variable=tas&{sel}&temporal_op=harmonic_phase"),
+    )
+    .await;
+    assert_eq!(st_hp_neg, StatusCode::OK);
+    assert!((hp_neg["values"][0].as_f64().unwrap() - (-2.0)).abs() < 1e-6);
+
+    let (st_da, da) = get_json(
+        &engine,
+        &format!("/zarr/point/1.5,4.5?url={url}&variable=tas&{sel}&temporal_op=deseasonalized_anomaly"),
+    )
+    .await;
+    assert_eq!(st_da, StatusCode::OK);
+    assert!(da["values"][0].as_f64().unwrap().abs() < 1e-6);
+
+    // Refuses decode_times=false for harmonic ops
+    let (st_no_cf, _) = get_json(
+        &engine,
+        &format!("/zarr/point/1.5,4.5?url={url}&variable=tas&decode_times=false&temporal_op=harmonic_amp"),
+    )
+    .await;
+    assert_eq!(st_no_cf, StatusCode::BAD_REQUEST);
+
+    // 2. Theil-Sen vs OLS at (5.5, 4.5) with ~20% gross outliers
+    let (st_ts, ts_pt) = get_json(
+        &engine,
+        &format!("/zarr/point/5.5,4.5?url={url}&variable=tas&{sel}&temporal_op=theil_sen"),
+    )
+    .await;
+    assert_eq!(st_ts, StatusCode::OK);
+    let ts_slope = ts_pt["values"][0].as_f64().unwrap();
+    assert!((ts_slope - 0.5).abs() < 1e-6, "theil_sen={ts_slope}");
+
+    let (st_ols, ols_pt) = get_json(
+        &engine,
+        &format!("/zarr/point/5.5,4.5?url={url}&variable=tas&{sel}&temporal_op=trend_slope"),
+    )
+    .await;
+    assert_eq!(st_ols, StatusCode::OK);
+    let ols_slope = ols_pt["values"][0].as_f64().unwrap();
+    assert!((ols_slope - 0.5).abs() > 1.0, "OLS should be corrupted: {ols_slope}");
+
+    // 3. Theil-Sen refuses > 256 slices with 400 before fetching chunks
+    let cap_dir = tmp.join("ts_cap.zarr");
+    write_temporal_zarr_v3_store(&cap_dir, 260, 1, false);
+    let cap_url = cap_dir.to_string_lossy().to_string();
+    let (st_ts_cap, ts_cap_body) = get_json(
+        &engine,
+        &format!("/zarr/point/12.5,8.5?url={cap_url}&variable=tas&temporal_op=theil_sen"),
+    )
+    .await;
+    assert_eq!(st_ts_cap, StatusCode::BAD_REQUEST, "{ts_cap_body}");
+
+    // 4. Threshold reducers: missing ?threshold= must return 400 (never inherit bitonal 127.0!)
+    for op in ["count_above", "count_below", "degree_days"] {
+        let (st_missing, _) = get_json(
+            &engine,
+            &format!("/zarr/point/7.5,4.5?url={url}&variable=tas&{sel}&temporal_op={op}"),
+        )
+        .await;
+        assert_eq!(st_missing, StatusCode::BAD_REQUEST, "{op} must reject missing threshold");
+    }
+
+    // Col 6..8 sequence over 36 steps: 20,25,30,35,40 repeating (7 full cycles of 5 + 1 extra '20').
+    // Above 30.0: 35 and 40 appear 7 times each -> 14.
+    // Below 30.0: 20 appears 8 times, 25 appears 7 times -> 15.
+    // Degree days above 30.0: 7 * ((35-30) + (40-30)) = 7 * 15 = 105.0.
+    let (st_ca, ca) = get_json(
+        &engine,
+        &format!("/zarr/point/7.5,4.5?url={url}&variable=tas&{sel}&temporal_op=count_above&threshold=30"),
+    )
+    .await;
+    assert_eq!(st_ca, StatusCode::OK);
+    assert_eq!(ca["values"][0].as_f64().unwrap(), 14.0);
+
+    let (st_cb, cb) = get_json(
+        &engine,
+        &format!("/zarr/point/7.5,4.5?url={url}&variable=tas&{sel}&temporal_op=count_below&threshold=30"),
+    )
+    .await;
+    assert_eq!(st_cb, StatusCode::OK);
+    assert_eq!(cb["values"][0].as_f64().unwrap(), 15.0);
+
+    let (st_dd, dd) = get_json(
+        &engine,
+        &format!("/zarr/point/7.5,4.5?url={url}&variable=tas&{sel}&temporal_op=degree_days&threshold=30"),
+    )
+    .await;
+    assert_eq!(st_dd, StatusCode::OK);
+    assert_eq!(dd["values"][0].as_f64().unwrap(), 105.0);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

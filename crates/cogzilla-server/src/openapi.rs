@@ -108,6 +108,18 @@ fn post_op(tag: &str, summary: &str, params: Vec<Value>, body_schema_ref: &str, 
     })
 }
 
+fn zarr_extra_params() -> Vec<Value> {
+    vec![
+        q_str("variable", false, "Zarr array variable name"),
+        q_str("group", false, "Zarr group subtree path"),
+        q_arr("sel", "string", false, "Repeatable xarray-style coordinate selector (dim=val, dim=method::val, or dim=start..end)"),
+        q_bool("decode_times", false, "Decode CF time coordinates to ISO-8601 (default true)"),
+        q_str("temporal_op", false, "Streaming temporal reducer across selected time slices (mean, std, min, max, trend_slope, anomaly, zscore, harmonic_amp, harmonic_phase, deseasonalized_anomaly, theil_sen, count_above, count_below, degree_days)"),
+        q_str("trend_unit", false, "Time denominator for trend_slope / harmonic reducers (year, day, step)"),
+        q_num("threshold", "Explicit finite threshold required by count_above, count_below, and degree_days"),
+    ]
+}
+
 fn common_band_render_params() -> Vec<Value> {
     vec![
         q_arr("bidx", "integer", false, "1-based band indexes"),
@@ -211,6 +223,9 @@ fn add_family_routes(
         if caps.mosaic {
             v.push(q_str("pixel_selection", false, "Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, lastbandlow, lastbandhigh, count, iqr, medoid, quality_high, quality_low, p10..p90, p<N>, percentile_<N>)"));
             v.push(q_str("quality_expr", false, "Scalar band-math quality score expression evaluated per scene for pixel_selection=quality_high or quality_low"));
+        }
+        if prefix == "/zarr" {
+            v.extend(zarr_extra_params());
         }
         v
     };
@@ -1000,6 +1015,40 @@ pub fn build_openapi_spec() -> Value {
             q_str("group", false, "Group subtree path"),
             q_bool("decode_times", false, "Decode CF time coordinates to ISO-8601 (default true)"),
         ], "application/json") }),
+    );
+    paths.insert(
+        "/zarr/timeseries/{lon},{lat}".into(),
+        json!({ "get": op("Zarr", "Chunk-amortized point time-series extraction (JSON or streaming ?f=ndjson)", vec![
+            path_param("lon", "number", "Point X / longitude coordinate"),
+            path_param("lat", "number", "Point Y / latitude coordinate"),
+            q_str("url", true, "Zarr store URL"),
+            q_str("variable", false, "Zarr array variable name"),
+            q_str("group", false, "Group subtree path"),
+            q_arr("sel", "string", false, "Repeatable xarray-style selector (including sel=time=start..end and non-time dimension pinning)"),
+            q_bool("decode_times", false, "Decode CF time coordinates to ISO-8601 (default true)"),
+            q_str("coord_crs", false, "CRS of input coordinates (e.g. EPSG:3857)"),
+            q_str("resampling", false, "Point resampling method (nearest, bilinear, cubic)"),
+            q_str("nodata", false, "Override internal nodata value"),
+            q_bool("unscale", false, "Apply dataset internal scale/offset"),
+            q_str("f", false, "Response format (json or ndjson)"),
+        ], "application/json") }),
+    );
+    paths.insert(
+        "/zarr/timeseries".into(),
+        json!({ "post": post_op("Zarr", "Chunk-amortized batch point or analytical zonal time-series extraction (JSON or streaming ?f=ndjson)", vec![
+            q_str("url", true, "Zarr store URL"),
+            q_str("variable", false, "Zarr array variable name"),
+            q_str("group", false, "Group subtree path"),
+            q_arr("sel", "string", false, "Repeatable xarray-style selector (including sel=time=start..end and non-time dimension pinning)"),
+            q_bool("decode_times", false, "Decode CF time coordinates to ISO-8601 (default true)"),
+            q_str("coord_crs", false, "CRS of input coordinates (e.g. EPSG:3857)"),
+            q_bool("area_weighted", false, "Weight zonal statistics by WGS84 ellipsoidal pixel area (default true)"),
+            q_str("resampling", false, "Point resampling method for Point/MultiPoint bodies (nearest, bilinear, cubic)"),
+            q_str("nodata", false, "Override internal nodata value"),
+            q_bool("unscale", false, "Apply dataset internal scale/offset"),
+            q_bool("return_geometry", false, "Include GeoJSON geometry in zonal JSON response (default true)"),
+            q_str("f", false, "Response format (json or ndjson)"),
+        ], "#/components/schemas/GeoJSONFeature", "application/json") }),
     );
 
     // PMTiles family (/pmtiles/*): cloud-native Raster & Terrain PMTiles v3

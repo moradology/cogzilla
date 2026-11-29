@@ -241,19 +241,20 @@ Native Zarr v2 and v3 serving (consolidated `.zmetadata` / inline `consolidated_
   - `GET /zarr/tiles`, `GET /zarr/tiles/{tileMatrixSetId}`, `GET /zarr/tiles/{tileMatrixSetId}/{z}/{x}/{y}[@scale][.{format}]` (all 13 TileMatrixSets + implicit `WebMercatorQuad`)
   - `GET /zarr/{tileMatrixSetId}/tilejson.json`, `GET /zarr/{tileMatrixSetId}/map.html`, `GET /zarr/{tileMatrixSetId}/WMTSCapabilities.xml`
   - `GET /zarr/point/{lon},{lat}`, `POST /zarr/points`, `POST /zarr/profile`, `GET /zarr/preview[/{w}x{h}][.{format}]`, `GET /zarr/bbox/{minx},{miny},{maxx},{maxy}[/{w}x{h}][.{format}]`
-- **Statistics & features:**
-  - `GET /zarr/statistics`, `POST /zarr/statistics` (exact analytical coverage-weighted & ellipsoidal area-weighted zonal stats), `GET /zarr/contours` (marching-squares GeoJSON isolines + `.geojson` tiles when `algorithm=contours`), `POST /zarr/feature[/{w}x{h}][.{format}]`
+- **Statistics, timeseries & features:**
+  - `GET /zarr/statistics`, `POST /zarr/statistics` (exact analytical coverage-weighted & ellipsoidal area-weighted zonal stats), `GET /zarr/timeseries/{lon},{lat}`, `POST /zarr/timeseries` (chunk-amortized point & analytical zonal time-series in JSON or streaming `?f=ndjson` / `Accept: application/x-ndjson`), `GET /zarr/contours` (marching-squares GeoJSON isolines + `.geojson` tiles when `algorithm=contours`), `POST /zarr/feature[/{w}x{h}][.{format}]`
 
 ### Zarr-specific query parameters
 
 | Parameter | Purpose |
 | :--- | :--- |
-| `variable` | Select one 2-D or 3-D array in the store (auto-selected when the group has a single data variable). |
+| `variable` | Select one 2-D, 3-D, or `?sel=`-pinned N-D array in the store (auto-selected when the group has a single data variable). |
 | `variables` | Select multiple variables on multi-band routes. |
 | `group` | Scope to a nested subgroup path (e.g. `group=0`). |
-| `sel` | Repeatable xarray-style coordinate selector: `sel=time=2000-03-01`, `sel=time=nearest::2000-03-15` (`nearest`, `pad`/`ffill`, `backfill`/`bfill`), or inclusive slice ranges `sel=time=2015-01-01..2025-12-31` when paired with `temporal_op`. Out-of-range values return `400` with the available range. |
-| `temporal_op` | Stream-reduce a 3-D cube across the selected time range in single-pass O(W×H) `f64` Welford memory: `mean`, `std` (`ddof=0`), `min`, `max`, `trend_slope` (per-pixel OLS linear slope), `anomaly` (`last - mean`), or `zscore` (`(last - mean) / std`; `n < 2` or zero variance -> `NaN`). Works across `/zarr/tiles`, `/zarr/bbox`, `/zarr/preview`, `/zarr/point`, `/zarr/statistics`, and `/zarr/feature`. |
-| `trend_unit` | Slope time denominator for `temporal_op=trend_slope`: `year` (calendar-aware `365.2425`/`365`/`366`/`360` days/year; default for CF time axes), `day`, or `step` (default for unitless axes). |
+| `sel` | Repeatable xarray-style coordinate selector: `sel=time=2000-03-01`, `sel=time=nearest::2000-03-15` (`nearest`, `pad`/`ffill`, `backfill`/`bfill`), or inclusive slice ranges `sel=time=2015-01-01..2025-12-31` when paired with `temporal_op` or `/zarr/timeseries`. Out-of-range values return `400` with the available range. |
+| `temporal_op` | Stream-reduce a 3-D or `?sel=`-pinned N-D cube across the selected time range in single-pass O(W×H) `f64` memory: `mean`, `std` (`ddof=0`), `min`, `max`, `trend_slope` (per-pixel OLS linear slope), `anomaly` (`last - mean`), `zscore` (`(last - mean) / std`; `n < 2` or zero variance -> `NaN`), harmonic regression (`harmonic_amp`, `harmonic_phase` $\in [-\pi, \pi]$, `deseasonalized_anomaly`; requires CF time metadata), bounded non-parametric slope (`theil_sen`, $T \le 256$), and threshold climate indices (`count_above`, `count_below`, `degree_days`; require explicit finite `?threshold=`). Works across `/zarr/tiles`, `/zarr/bbox`, `/zarr/preview`, `/zarr/point`, `/zarr/statistics`, and `/zarr/feature`. |
+| `trend_unit` | Slope / harmonic time denominator for `trend_slope`, `theil_sen`, and harmonic reducers: `year` (calendar-aware `365.2425`/`365`/`366`/`360` days/year; default for CF time axes), `day`, or `step` (default for unitless axes; not valid for harmonic reducers). |
+| `threshold` | Explicit finite numeric threshold required by `temporal_op=count_above`, `count_below`, and `degree_days`. |
 | `decode_times` | Decode CF time coordinates (`<unit> since <epoch>`, supporting `standard`/`gregorian`/`proleptic_gregorian`/`noleap`/`365_day`/`all_leap`/`366_day`/`360_day`) to ISO-8601 (default `true`). |
 | `show_times` | Include decoded time coordinate values on `/zarr/info` (default `false`). |
 | `reproject` / `resampling` | Resampling kernel (`nearest`, `bilinear`, `cubic`, `cubic_spline`, `lanczos`, `average`, `mode`, `max`, `min`, `med`). |
