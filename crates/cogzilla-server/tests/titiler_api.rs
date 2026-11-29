@@ -8567,6 +8567,75 @@ async fn qa_bitmask_bitwise_shifts_and_in_end_to_end() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+fn write_synthetic_u16_3band_4326_geotiff(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    bounds: [f64; 4],
+    rgb: [u16; 3],
+) {
+    let mut pixels = Vec::<u16>::with_capacity((width * height * 3) as usize);
+    for _ in 0..(width * height) {
+        pixels.extend_from_slice(&rgb);
+    }
+    let mut buf = Vec::<u8>::new();
+    buf.extend_from_slice(b"II");
+    buf.extend_from_slice(&42u16.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+
+    let num_entries: u16 = 14;
+    let ifd_size = 2 + (num_entries as usize) * 12 + 4;
+    let bps_off = (8 + ifd_size) as u32;
+    let scale_off = bps_off + 6;
+    let tiepoint_off = scale_off + 24;
+    let geokey_off = tiepoint_off + 48;
+    let pixel_off = geokey_off + 24;
+    let pixel_bytes = (pixels.len() * 2) as u32;
+
+    let push_entry = |b: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+        b.extend_from_slice(&tag.to_le_bytes());
+        b.extend_from_slice(&ty.to_le_bytes());
+        b.extend_from_slice(&count.to_le_bytes());
+        b.extend_from_slice(&val.to_le_bytes());
+    };
+
+    buf.extend_from_slice(&num_entries.to_le_bytes());
+    push_entry(&mut buf, 256, 4, 1, width);
+    push_entry(&mut buf, 257, 4, 1, height);
+    push_entry(&mut buf, 258, 3, 3, bps_off);
+    push_entry(&mut buf, 259, 3, 1, 1);
+    push_entry(&mut buf, 262, 3, 1, 1);
+    push_entry(&mut buf, 273, 4, 1, pixel_off);
+    push_entry(&mut buf, 277, 3, 1, 3);
+    push_entry(&mut buf, 278, 4, 1, height);
+    push_entry(&mut buf, 279, 4, 1, pixel_bytes);
+    push_entry(&mut buf, 284, 3, 1, 1);
+    push_entry(&mut buf, 33550, 12, 3, scale_off);
+    push_entry(&mut buf, 33922, 12, 6, tiepoint_off);
+    push_entry(&mut buf, 34735, 3, 12, geokey_off);
+    push_entry(&mut buf, 42113, 2, 2, u32::from_le_bytes([b'0', 0, 0, 0]));
+    buf.extend_from_slice(&0u32.to_le_bytes());
+
+    for _ in 0..3 {
+        buf.extend_from_slice(&16u16.to_le_bytes());
+    }
+    let sx = (bounds[2] - bounds[0]) / width as f64;
+    let sy = (bounds[3] - bounds[1]) / height as f64;
+    for v in [sx, sy, 0.0f64] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [0.0f64, 0.0, 0.0, bounds[0], bounds[3], 0.0] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for &p in &pixels {
+        buf.extend_from_slice(&p.to_le_bytes());
+    }
+    std::fs::write(path, &buf).unwrap();
+}
+
 /// Issue #727: multi-band `medoid` eliminates RGB spectral chimeras (100% tuple membership,
 /// GPU==CPU parity), plus streaming O(1)-memory `max_ndvi` & `quality_high`/`quality_low` + `?quality_expr=`.
 #[tokio::test]
