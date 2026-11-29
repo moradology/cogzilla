@@ -352,13 +352,22 @@ impl ZarrHierarchy {
             .get("metadata")
             .and_then(Value::as_object)
             .ok_or(ZarrError::MissingField { field: "metadata" })?;
+        Self::from_v2_meta_entries(meta_map.iter().map(|(k, v)| (k.as_str(), v)))
+    }
 
+    /// Build a consolidated v2 [`ZarrHierarchy`] from `(path_key, json_value)` metadata entries
+    /// (`.zgroup`, `.zarray`, `.zattrs`). Shared by `.zmetadata` and virtual Zarr stores
+    /// (Kerchunk JSON/Parquet).
+    pub fn from_v2_meta_entries<'a, I>(entries: I) -> Result<Self, ZarrError>
+    where
+        I: IntoIterator<Item = (&'a str, &'a Value)>,
+    {
         // Group `.zgroup`, `.zarray`, and `.zattrs` entries by their node path.
         let mut zgroups: BTreeSet<String> = BTreeSet::new();
         let mut zarrays: BTreeMap<String, &Value> = BTreeMap::new();
         let mut zattrs: BTreeMap<String, &Value> = BTreeMap::new();
 
-        for (key, val) in meta_map {
+        for (key, val) in entries {
             let trimmed = key.trim_start_matches('/');
             if trimmed == ".zgroup" {
                 zgroups.insert(String::new());

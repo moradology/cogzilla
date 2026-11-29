@@ -10,6 +10,7 @@ cogzilla-kernel = { path = "../cogzilla-kernel" }
 cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-raster = { path = "../cogzilla-raster" }
 thiserror.workspace = true
+base64.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 futures-util.workspace = true

@@ -36,6 +36,7 @@ pub mod codecs;
 pub mod crs;
 pub mod geo;
 pub mod hierarchy;
+pub mod kerchunk;
 pub mod multiscales;
 pub mod reader;
 pub mod sel;
@@ -56,6 +57,7 @@ pub use virtual_store::{
 pub use crs::{ZarrCrs, resolve_crs};
 pub use geo::{ZarrGeo, read_coord_1d, resolve_geo};
 pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode, ZarrStore};
+pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};
 pub use multiscales::{MultiscaleLevel, MultiscalePyramid};
 pub use reader::{
     ChunkWindow, DEFAULT_MAX_CHUNKS_PER_REQUEST, DEFAULT_MAX_DECODED_WINDOW_BYTES, ZarrCaps,
