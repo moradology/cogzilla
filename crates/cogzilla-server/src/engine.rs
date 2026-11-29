@@ -621,6 +621,15 @@ impl TileEngine {
         self.gpu.as_deref()
     }
 
+    /// Force `PolicyOverride::Always` on this engine's GPU backend when exclusively owned.
+    pub fn force_gpu_always(&mut self) {
+        if let Some(gpu_arc) = self.gpu.as_mut()
+            && let Some(gpu) = Arc::get_mut(gpu_arc)
+        {
+            gpu.set_policy_always();
+        }
+    }
+
     /// Build a `TileEngine` from `EngineBootConfig`, opening the optional tier-2
     /// compressed-block disk cache if `disk_cache_mb > 0`.
     pub fn boot(cfg: EngineBootConfig) -> Arc<Self> {

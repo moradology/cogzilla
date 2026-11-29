@@ -473,9 +473,12 @@ fn compute_statistics_cpu(
                         .try_render_bbox(
                             coords,
                             &crate::gpu_backend::GpuBboxBands::Single {
-                                cog_id: cog.id,
-                                ifd_idx,
-                                band0: b as u16,
+                                cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(
+                                    cog.id,
+                                    ifd_idx,
+                                    b as u16,
+                                    &src,
+                                ),
                                 src: &src,
                             },
                             &crate::gpu_backend::GpuBboxOutput::Stats {
