@@ -26,7 +26,7 @@ pub enum ProjError {
 }
 
 /// Closed-form source CRS model built once per COG from its GeoTIFF GeoKeys.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CrsModel {
     Epsg3857,
     /// WGS84 Ellipsoidal World Mercator (`EPSG:3395`).

@@ -14,6 +14,7 @@ cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-tiff = { path = "../cogzilla-tiff" }
 cogzilla-codec = { path = "../cogzilla-codec" }
 cogzilla-proj = { path = "../cogzilla-proj" }
+cogzilla-tms = { path = "../cogzilla-tms" }
 cogzilla-kernel = { path = "../cogzilla-kernel" }
 cogzilla-io = { path = "../cogzilla-io" }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
