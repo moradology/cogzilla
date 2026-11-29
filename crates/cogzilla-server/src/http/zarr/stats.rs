@@ -360,7 +360,7 @@ pub(super) async fn handle_post_profile(
         },
     };
 
-    let (prof, resample, ds_m) = super::super::analytics::prepare_zarr_profile(
+    let (params, prof, ds_m) = super::super::analytics::prepare_zarr_profile(
         raw_query,
         q.resample,
         q.resample_explicit,
@@ -417,7 +417,7 @@ pub(super) async fn handle_post_profile(
         &eff_geo,
         eff_band,
         &prof,
-        resample,
+        &params,
         q.unscale,
         q.nodata,
         q.expression.as_deref(),

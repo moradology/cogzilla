@@ -559,6 +559,10 @@ fn add_family_routes(
         prof_p.push(q_int("samples", "Uniform geodesic sample count (2..=4096, default 256)"));
         prof_p.push(q_str("step_m", false, "Fixed geodesic sample interval in metres (capped at 10,000 samples; always includes final endpoint)"));
         prof_p.push(q_str("mode", false, "Set to 'native' to emit exact native grid cell intersections along the transect"));
+        prof_p.push(q_str("observer_height_m", false, "Optional observer height above ground (metres) to enable Earth-curvature & refraction-corrected Line-of-Sight evaluation"));
+        prof_p.push(q_str("target_height_m", false, "Optional target height above ground (metres) for Line-of-Sight evaluation"));
+        prof_p.push(q_str("refraction_k", false, "Atmospheric refraction coefficient k (default 0.13; effective curvature factor 1 - k = 0.87)"));
+        prof_p.push(q_str("frequency_mhz", false, "Optional RF carrier frequency in MHz to compute 1st Fresnel Zone radius and 60% clearance"));
         paths.insert(
             format!("{prefix}/profile"),
             json!({

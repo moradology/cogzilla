@@ -39,6 +39,21 @@ pub enum ProfileSampling {
 pub struct ProfileParams {
     pub sampling: ProfileSampling,
     pub resample: ResampleMode,
+    pub observer_height_m: Option<f64>,
+    pub target_height_m: Option<f64>,
+    pub refraction_k: Option<f64>,
+    pub frequency_mhz: Option<f64>,
+}
+
+impl ProfileParams {
+    /// True iff any LoS or 1st Fresnel Zone parameter was requested.
+    #[inline]
+    pub fn has_los_params(&self) -> bool {
+        self.observer_height_m.is_some()
+            || self.target_height_m.is_some()
+            || self.refraction_k.is_some()
+            || self.frequency_mhz.is_some()
+    }
 }
 
 /// Discretized WGS84 transect ready for batch raster sampling.
@@ -102,6 +117,10 @@ pub fn parse_profile_params(
     let mut samples: Option<usize> = None;
     let mut step_m: Option<f64> = None;
     let mut mode_native = false;
+    let mut observer_height_m: Option<f64> = None;
+    let mut target_height_m: Option<f64> = None;
+    let mut refraction_k: Option<f64> = None;
+    let mut frequency_mhz: Option<f64> = None;
 
     for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
         let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
@@ -143,6 +162,58 @@ pub fn parse_profile_params(
                     )));
                 }
             }
+            "observer_height_m" => {
+                let h: f64 = v.trim().parse().map_err(|_| {
+                    EngineError::BadRequest(
+                        "invalid query parameter 'observer_height_m': expected finite number >= 0".into(),
+                    )
+                })?;
+                if !h.is_finite() || h < 0.0 {
+                    return Err(EngineError::BadRequest(format!(
+                        "invalid query parameter 'observer_height_m': {h} must be finite and >= 0"
+                    )));
+                }
+                observer_height_m = Some(h);
+            }
+            "target_height_m" => {
+                let h: f64 = v.trim().parse().map_err(|_| {
+                    EngineError::BadRequest(
+                        "invalid query parameter 'target_height_m': expected finite number >= 0".into(),
+                    )
+                })?;
+                if !h.is_finite() || h < 0.0 {
+                    return Err(EngineError::BadRequest(format!(
+                        "invalid query parameter 'target_height_m': {h} must be finite and >= 0"
+                    )));
+                }
+                target_height_m = Some(h);
+            }
+            "refraction_k" => {
+                let rk: f64 = v.trim().parse().map_err(|_| {
+                    EngineError::BadRequest(
+                        "invalid query parameter 'refraction_k': expected finite number".into(),
+                    )
+                })?;
+                if !rk.is_finite() || !(-5.0..=5.0).contains(&rk) {
+                    return Err(EngineError::BadRequest(format!(
+                        "invalid query parameter 'refraction_k': {rk} must be finite within [-5, 5]"
+                    )));
+                }
+                refraction_k = Some(rk);
+            }
+            "frequency_mhz" => {
+                let f: f64 = v.trim().parse().map_err(|_| {
+                    EngineError::BadRequest(
+                        "invalid query parameter 'frequency_mhz': expected positive finite number (MHz)".into(),
+                    )
+                })?;
+                if !f.is_finite() || f <= 0.0 {
+                    return Err(EngineError::BadRequest(format!(
+                        "invalid query parameter 'frequency_mhz': {f} must be finite and > 0"
+                    )));
+                }
+                frequency_mhz = Some(f);
+            }
             _ => {}
         }
     }
@@ -173,7 +244,14 @@ pub fn parse_profile_params(
         ResampleMode::Bilinear
     };
 
-    Ok(ProfileParams { sampling, resample })
+    Ok(ProfileParams {
+        sampling,
+        resample,
+        observer_height_m,
+        target_height_m,
+        refraction_k,
+        frequency_mhz,
+    })
 }
 
 fn extract_line_ring(val: &Value, ctx: &str) -> Result<Vec<[f64; 2]>, EngineError> {

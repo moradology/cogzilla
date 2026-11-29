@@ -17,9 +17,9 @@ use crate::stats::point_batch::{
     SampledPointMatrix, normalize_batch_coords, sample_cog_points_at_ifd, sample_zarr_points,
 };
 use crate::stats::profile::{
-    DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileSampling, discretize_geodesic_profile,
-    discretize_native_profile, normalize_profile_parts, parse_profile_body, parse_profile_params,
-    select_cog_profile_ifd,
+    DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileParams, ProfileSampling,
+    discretize_geodesic_profile, discretize_native_profile, normalize_profile_parts,
+    parse_profile_body, parse_profile_params, select_cog_profile_ifd,
 };
 
 use super::pixel_selection::{Fold, Selection};
@@ -219,6 +219,7 @@ pub(super) fn build_points_response_json(
 pub(super) fn build_profile_response_json(
     prof: &DiscretizedProfile,
     matrix: &SampledPointMatrix,
+    params: &ProfileParams,
 ) -> Result<serde_json::Value, EngineError> {
     if prof.lonlat_pts.is_empty() || matrix.in_bounds_points == 0 {
         return Err(EngineError::NotFound(
@@ -241,7 +242,120 @@ pub(super) fn build_profile_response_json(
     if let Some(ref breaks) = prof.part_breaks {
         obj["part_breaks"] = serde_json::json!(breaks);
     }
+    if params.has_los_params() {
+        attach_profile_los_fresnel(&mut obj, prof, matrix, params)?;
+    }
     Ok(obj)
+}
+
+fn attach_profile_los_fresnel(
+    obj: &mut serde_json::Value,
+    prof: &DiscretizedProfile,
+    matrix: &SampledPointMatrix,
+    params: &ProfileParams,
+) -> Result<(), EngineError> {
+    if matrix.band_names.len() != 1 {
+        return Err(EngineError::BadRequest(format!(
+            "profile LoS evaluation requires a single elevation band or scalar expression (got {} bands; pass ?bidx=1 or ?expression=)",
+            matrix.band_names.len()
+        )));
+    }
+    let n = prof.distances_m.len();
+    let elevs: Vec<f64> = matrix
+        .rows
+        .iter()
+        .map(|r| r.first().copied().unwrap_or(f64::NAN))
+        .collect();
+
+    let part_ranges: Vec<(usize, usize)> = match prof.part_breaks.as_deref() {
+        Some(breaks) if !breaks.is_empty() => {
+            let mut ranges = Vec::with_capacity(breaks.len());
+            for i in 0..breaks.len() {
+                let start = breaks[i];
+                let end = breaks.get(i + 1).copied().unwrap_or(n);
+                if end > start {
+                    ranges.push((start, end));
+                }
+            }
+            ranges
+        }
+        _ => vec![(0, n)],
+    };
+
+    let obs_h = params.observer_height_m.unwrap_or(0.0);
+    let tgt_h = params.target_height_m.unwrap_or(0.0);
+    let rk = params
+        .refraction_k
+        .unwrap_or(cogzilla_raster::DEFAULT_REFRACTION_K);
+    let freq = params.frequency_mhz;
+
+    let mut all_visible: Vec<Option<bool>> = Vec::with_capacity(n);
+    let mut all_los_elev: Vec<f64> = Vec::with_capacity(n);
+    let mut all_clearance: Vec<Option<f64>> = Vec::with_capacity(n);
+    let mut all_f1: Option<Vec<f64>> = freq.map(|_| Vec::with_capacity(n));
+    let mut all_ratio: Option<Vec<Option<f64>>> = freq.map(|_| Vec::with_capacity(n));
+
+    let mut global_los_visible = true;
+    let mut global_min_clr: Option<f64> = None;
+    let mut global_min_ratio: Option<f64> = None;
+    let mut global_60pct = freq.map(|_| true);
+
+    for (start, end) in part_ranges {
+        let mid_lat =
+            0.5 * (prof.lonlat_pts[start].1 + prof.lonlat_pts[end - 1].1);
+        let r_local = cogzilla_proj::Ellipsoid::WGS84.gaussian_radius_m(mid_lat);
+        let res = cogzilla_raster::eval_profile_los_fresnel(
+            &prof.distances_m[start..end],
+            &elevs[start..end],
+            obs_h,
+            tgt_h,
+            r_local,
+            rk,
+            freq,
+        )
+        .map_err(EngineError::BadRequest)?;
+
+        global_los_visible &= res.los_visible;
+        if let Some(mc) = res.min_clearance_m {
+            global_min_clr = Some(match global_min_clr {
+                Some(cur) => cur.min(mc),
+                None => mc,
+            });
+        }
+        all_visible.extend(res.visible);
+        all_los_elev.extend(res.los_elev_m);
+        all_clearance.extend(res.clearance_m);
+
+        if let (Some(dst_f1), Some(src_f1)) = (all_f1.as_mut(), res.fresnel_radius_m) {
+            dst_f1.extend(src_f1);
+        }
+        if let (Some(dst_r), Some(src_r)) = (all_ratio.as_mut(), res.fresnel_clearance_ratio) {
+            dst_r.extend(src_r);
+        }
+        if let Some(mr) = res.min_fresnel_clearance_ratio {
+            global_min_ratio = Some(match global_min_ratio {
+                Some(cur) => cur.min(mr),
+                None => mr,
+            });
+        }
+        if let (Some(g60), Some(p60)) = (global_60pct.as_mut(), res.fresnel_60pct_clear) {
+            *g60 &= p60;
+        }
+    }
+
+    obj["los_visible"] = serde_json::json!(global_los_visible);
+    obj["visible"] = serde_json::json!(all_visible);
+    obj["los_elev_m"] = serde_json::json!(all_los_elev);
+    obj["clearance_m"] = serde_json::json!(all_clearance);
+    obj["min_clearance_m"] = serde_json::json!(global_min_clr);
+
+    if let (Some(f1), Some(ratios), Some(clear60)) = (all_f1, all_ratio, global_60pct) {
+        obj["fresnel_radius_m"] = serde_json::json!(f1);
+        obj["fresnel_clearance_ratio"] = serde_json::json!(ratios);
+        obj["min_fresnel_clearance_ratio"] = serde_json::json!(global_min_ratio);
+        obj["fresnel_60pct_clear"] = serde_json::json!(clear60);
+    }
+    Ok(())
 }
 
 async fn sample_cog_matrix(
@@ -398,7 +512,7 @@ pub(super) async fn handle_cog_profile(
     };
     let pts = Arc::new(prof.lonlat_pts.clone());
     let matrix = sample_cog_matrix(engine, pq, cogs, pts, params.resample, ds_m).await?;
-    let body = build_profile_response_json(&prof, &matrix)?;
+    let body = build_profile_response_json(&prof, &matrix, &params)?;
     Ok((Bytes::from(body.to_string()), "application/json"))
 }
 
@@ -741,7 +855,7 @@ pub(super) async fn handle_stac_profile(
         ds_m,
     )
     .await?;
-    let body = build_profile_response_json(&prof, &matrix)?;
+    let body = build_profile_response_json(&prof, &matrix, &params)?;
     Ok((Bytes::from(body.to_string()), "application/json"))
 }
 
@@ -1044,7 +1158,7 @@ pub(super) async fn handle_mosaic_profile(
         ds_m,
     )
     .await?;
-    let body = build_profile_response_json(&prof, &matrix)?;
+    let body = build_profile_response_json(&prof, &matrix, &params)?;
     Ok((Bytes::from(body.to_string()), "application/json"))
 }
 
@@ -1100,7 +1214,7 @@ pub(super) fn prepare_zarr_profile(
     base_w: u32,
     base_h: u32,
     body_bytes: &[u8],
-) -> Result<(DiscretizedProfile, ResampleMode, Option<f64>), EngineError> {
+) -> Result<(ProfileParams, DiscretizedProfile, Option<f64>), EngineError> {
     let params = parse_profile_params(raw_query, parsed_resample, resample_explicit)?;
     let (raw_parts, is_multi, body_crs) = parse_profile_body(body_bytes)?;
     let eff_crs = coord_crs.or(body_crs.as_ref());
@@ -1117,7 +1231,7 @@ pub(super) fn prepare_zarr_profile(
                 base_h,
                 MAX_PROFILE_OUTPUT_SAMPLES,
             )?;
-            Ok((prof, params.resample, None))
+            Ok((params, prof, None))
         }
         sampling => {
             let prof = discretize_geodesic_profile(
@@ -1127,7 +1241,7 @@ pub(super) fn prepare_zarr_profile(
                 MAX_PROFILE_OUTPUT_SAMPLES,
             )?;
             let ds_m = prof.avg_step_m();
-            Ok((prof, params.resample, Some(ds_m)))
+            Ok((params, prof, Some(ds_m)))
         }
     }
 }
@@ -1143,7 +1257,7 @@ pub(super) async fn finish_zarr_profile(
     geo: &ZarrGeo,
     band_idx: Option<u64>,
     prof: &DiscretizedProfile,
-    resample: ResampleMode,
+    params: &ProfileParams,
     unscale: bool,
     nodata: Option<f32>,
     expression: Option<&str>,
@@ -1158,7 +1272,7 @@ pub(super) async fn finish_zarr_profile(
         geo,
         band_idx,
         &prof.lonlat_pts,
-        resample,
+        params.resample,
         unscale,
         nodata,
         cfg.max_batch_blocks,
@@ -1166,5 +1280,5 @@ pub(super) async fn finish_zarr_profile(
     .await
     .map_err(super::zarr::zarr_err_to_engine_err)?;
     let mat = apply_batch_expression(mat, expression)?;
-    build_profile_response_json(prof, &mat)
+    build_profile_response_json(prof, &mat, params)
 }

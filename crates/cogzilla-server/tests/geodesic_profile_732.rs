@@ -651,3 +651,187 @@ async fn stac_mosaicjson_zarr_multilinestring_404_and_405_contracts() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn profile_los_and_fresnel_clearance_across_all_families() {
+    let engine = test_engine();
+    let tmp = std::env::temp_dir().join(format!(
+        "cogzilla_los_fresnel_{}_{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Flat datum DEM at 100 m spanning [-122.3, -122.0] x [46.9, 47.1] with a 60 m ridge at lon=-122.15
+    let dem_tif = tmp.join("ridge_dem.tif");
+    write_f32_cog_with_optional_ovr(
+        &dem_tif,
+        128,
+        64,
+        64,
+        64,
+        -122.3,
+        47.1,
+        0.3 / 128.0,
+        |gx, _| {
+            if (62..=66).contains(&gx) {
+                160.0
+            } else {
+                100.0
+            }
+        },
+        None,
+    );
+    let cog_url = dem_tif.to_string_lossy().to_string();
+    let line_body = json!({
+        "type": "LineString",
+        "coordinates": [[-122.28, 47.0], [-122.02, 47.0]]
+    });
+
+    // 1. Without LoS params -> no LoS fields emitted (byte-identical contract)
+    let (st_plain, r_plain) = post_json(
+        &engine,
+        &format!("/cog/profile?url={cog_url}&samples=33"),
+        &line_body,
+    )
+    .await;
+    assert_eq!(st_plain, StatusCode::OK);
+    assert!(r_plain.get("los_visible").is_none());
+    assert!(r_plain.get("los_elev_m").is_none());
+    assert!(r_plain.get("fresnel_radius_m").is_none());
+
+    // 2. With 20 m towers -> blocked by 60 m ridge (los_visible=false), 75 m towers -> clear (los_visible=true)
+    let (st_blk, r_blk) = post_json(
+        &engine,
+        &format!("/cog/profile?url={cog_url}&samples=33&observer_height_m=20&target_height_m=20&frequency_mhz=2400"),
+        &line_body,
+    )
+    .await;
+    assert_eq!(st_blk, StatusCode::OK, "blk={r_blk}");
+    assert_eq!(r_blk["los_visible"].as_bool(), Some(false));
+    assert_eq!(r_blk["fresnel_60pct_clear"].as_bool(), Some(false));
+    assert_eq!(r_blk["visible"].as_array().unwrap().len(), 33);
+    assert_eq!(r_blk["los_elev_m"].as_array().unwrap().len(), 33);
+    assert_eq!(r_blk["clearance_m"].as_array().unwrap().len(), 33);
+    assert_eq!(r_blk["fresnel_radius_m"].as_array().unwrap().len(), 33);
+
+    // Clear link with 90 m towers over 60 m ridge: verify closed-form midpoint curvature & F1 to < 1e-3 m
+    let (st_clr, r_clr) = post_json(
+        &engine,
+        &format!("/cog/profile?url={cog_url}&samples=33&observer_height_m=90&target_height_m=90&refraction_k=0.13&frequency_mhz=2400"),
+        &line_body,
+    )
+    .await;
+    assert_eq!(st_clr, StatusCode::OK, "clr={r_clr}");
+    assert_eq!(r_clr["los_visible"].as_bool(), Some(true));
+    assert_eq!(r_clr["fresnel_60pct_clear"].as_bool(), Some(true));
+    let total_d = r_clr["length_m"].as_f64().unwrap();
+    let mid_d = r_clr["distances_m"][16].as_f64().unwrap();
+    let d1 = mid_d;
+    let d2 = total_d - d1;
+    let r_local = cogzilla_proj::Ellipsoid::WGS84.gaussian_radius_m(47.0);
+    let expected_los_mid = 190.0 - (d1 * d2 * 0.87) / (2.0 * r_local);
+    let actual_los_mid = r_clr["los_elev_m"][16].as_f64().unwrap();
+    assert!(
+        (actual_los_mid - expected_los_mid).abs() < 1e-3,
+        "actual={actual_los_mid} vs expected={expected_los_mid}"
+    );
+    let lam = cogzilla_raster::SPEED_OF_LIGHT_MPS / 2.4e9;
+    let expected_f1_mid = (lam * d1 * d2 / total_d).sqrt();
+    let actual_f1_mid = r_clr["fresnel_radius_m"][16].as_f64().unwrap();
+    assert!(
+        (actual_f1_mid - expected_f1_mid).abs() < 1e-3,
+        "f1 actual={actual_f1_mid} vs expected={expected_f1_mid}"
+    );
+
+    // 3. MosaicJSON / STAC / Zarr parity check
+    let mj_path = tmp.join("dem.mosaic.json");
+    let mut mj_tiles = serde_json::Map::new();
+    for tx in 81..=83u32 {
+        for ty in 179..=182u32 {
+            mj_tiles.insert(tile_to_quadkey(9, tx, ty), json!([cog_url.clone()]));
+        }
+    }
+    std::fs::write(
+        &mj_path,
+        json!({
+            "mosaicjson": "0.0.3",
+            "minzoom": 6,
+            "maxzoom": 12,
+            "quadkey_zoom": 9,
+            "bounds": [-122.3, 46.9, -122.0, 47.1],
+            "tiles": Value::Object(mj_tiles)
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mj_url = mj_path.to_string_lossy().to_string();
+    let (st_mj, r_mj) = post_json(
+        &engine,
+        &format!("/mosaicjson/profile?url={mj_url}&samples=33&observer_height_m=90&target_height_m=90&frequency_mhz=2400"),
+        &line_body,
+    )
+    .await;
+    assert_eq!(st_mj, StatusCode::OK, "mj={r_mj}");
+    assert_eq!(r_mj["los_visible"].as_bool(), Some(true));
+    assert!((r_mj["fresnel_radius_m"][16].as_f64().unwrap() - expected_f1_mid).abs() < 1e-3);
+
+    // STAC item wrapping dem_tif
+    let stac_path = tmp.join("dem_item.json");
+    std::fs::write(
+        &stac_path,
+        json!({
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": "dem-item",
+            "bbox": [-122.3, 46.9, -122.0, 47.1],
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[-122.3, 46.9], [-122.0, 46.9], [-122.0, 47.1], [-122.3, 47.1], [-122.3, 46.9]]]
+            },
+            "properties": { "datetime": "2024-01-01T00:00:00Z" },
+            "assets": {
+                "dem": { "href": cog_url, "type": "image/tiff; application=geotiff" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let stac_url = stac_path.to_string_lossy().to_string();
+    let (st_stac, r_stac) = post_json(
+        &engine,
+        &format!("/stac/profile?url={stac_url}&assets=dem&samples=33&observer_height_m=90&target_height_m=90&frequency_mhz=2400"),
+        &line_body,
+    )
+    .await;
+    assert_eq!(st_stac, StatusCode::OK, "stac={r_stac}");
+    assert_eq!(r_stac["los_visible"].as_bool(), Some(true));
+
+    // Zarr v3 store matching same bounds & flat 100 m elevation
+    let zarr_dir = tmp.join("dem.zarr");
+    write_multiscale_zarr_v3(&zarr_dir, -122.3, 47.1, 0.3 / 64.0);
+    let z_url = zarr_dir.to_string_lossy().to_string();
+    let (st_z, r_z) = post_json(
+        &engine,
+        &format!("/zarr/profile?url={z_url}&variable=temp&samples=33&observer_height_m=20&target_height_m=20&frequency_mhz=2400"),
+        &line_body,
+    )
+    .await;
+    assert_eq!(st_z, StatusCode::OK, "zarr={r_z}");
+    assert_eq!(r_z["los_visible"].as_bool(), Some(true));
+    assert!((r_z["fresnel_radius_m"][16].as_f64().unwrap() - expected_f1_mid).abs() < 1e-3);
+
+    // Invalid frequency_mhz <= 0 -> 400
+    let (st_bad_f, _) = post_json(
+        &engine,
+        &format!("/cog/profile?url={cog_url}&frequency_mhz=0"),
+        &line_body,
+    )
+    .await;
+    assert_eq!(st_bad_f, StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
