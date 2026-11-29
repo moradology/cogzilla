@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>cogzilla-wasm — 100% Serverless Browser COG Renderer</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<style>
+  :root {
+    --bg: #14171c; --panel: #1c2027; --line: #2c323c;
+    --text: #e6e9ee; --muted: #98a1b0; --accent: #5fd08a;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+  aside {
+    width: 340px; flex: none; overflow-y: auto; padding: 16px 15px 20px;
+    border-right: 1px solid var(--line); background: var(--panel);
+  }
+  #mapwrap { flex: 1; position: relative; }
+  #map { position: absolute; inset: 0; }
+  h1 { margin: 0; font-size: 19px; display: flex; align-items: baseline; gap: 8px; }
+  h1 small { font-size: 11px; color: var(--accent); font-family: ui-monospace, monospace; }
+  .tag { margin: 6px 0 14px; color: var(--muted); font-size: 12.5px; }
+  .demo {
+    width: 100%; text-align: left; padding: 8px 10px; margin-bottom: 6px;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+    color: var(--text); cursor: pointer; display: block;
+  }
+  .demo:hover { border-color: var(--muted); }
+  .demo[aria-pressed="true"] { border-color: var(--accent); background: rgba(95,208,138,0.12); }
+  .demo b { display: block; font-size: 13px; }
+  .demo span { font-size: 11.5px; color: var(--muted); }
+  #hud {
+    position: absolute; top: 12px; left: 12px; z-index: 5;
+    display: flex; gap: 14px; padding: 8px 13px;
+    background: rgba(20,23,28,0.92); border: 1px solid var(--line); border-radius: 8px;
+    font-size: 12px;
+  }
+  #hud b { display: block; font-size: 16px; font-variant-numeric: tabular-nums; }
+  #hud span { color: var(--muted); font-size: 10.5px; }
+  #dropzone {
+    margin-top: 12px; padding: 10px; border: 1px dashed var(--line); border-radius: 6px;
+    text-align: center; font-size: 12px; color: var(--muted);
+  }
+  #dropzone.over { border-color: var(--accent); color: var(--accent); }
+  #status { margin-top: 10px; font-size: 12px; color: #f0a35e; min-height: 18px; }
+</style>
+</head>
+<body>
+<aside>
+  <h1>cogzilla <small>WASM · serverless</small></h1>
+  <p class="tag">Zero backend server. Every tile is range-fetched directly from S3 and decoded, reprojected, and rendered in WebAssembly right in your browser.</p>
+  <div id="demos"></div>
+  <div id="dropzone">Drop any local <code>.tif</code> GeoTIFF here to view locally (zero upload)</div>
+  <div id="status">Loading WebAssembly module…</div>
+</aside>
+<div id="mapwrap">
+  <div id="map"></div>
+  <div id="hud">
+    <div><b id="s-tiles">0</b><span>tiles rendered</span></div>
+    <div><b id="s-hit">–</b><span>block cache hit</span></div>
+    <div><b id="s-bytes">0 B</b><span>fetched from S3</span></div>
+  </div>
+</div>
+
+<script type="module">
+import init, { open_cog, render_tile, cache_stats, register_local_cog } from './pkg/cogzilla_wasm.js';
+
+const DEM_RAINIER = 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w122/USGS_13_n47w122.tif';
+const DEM_CANYON  = 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n37w113/USGS_13_n37w113.tif';
+const S2_SEA      = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/T/ET/2024/9/S2B_10TET_20240921_0_L2A';
+const S2_CO       = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/EE/2024/9/S2A_13TEE_20240929_0_L2A';
+const S1_SEA_VV   = 'https://sentinel-s1-rtc-indigo.s3.us-west-2.amazonaws.com/tiles/RTC/1/IW/10/T/ET/2020/S1B_20200111_10TET_ASC/Gamma0_VV.tif';
+
+const RAINIER = { center: [-121.76, 46.853], zoom: 11 };
+const CANYON  = { center: [-112.14, 36.10], zoom: 11.5 };
+const PUGET   = { center: [-122.33, 47.56], zoom: 10.5 };
+
+const DEMOS = [
+  { id: 'hillshade', name: 'Mt. Rainier Hillshade', desc: 'Copernicus 30 m DEM, cubic relief in WASM', url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' }, view: RAINIER },
+  { id: 'shaded-relief', name: 'Mt. Rainier Shaded Relief', desc: 'Hypsometric + OKLab multidirectional hillshade', url: DEM_RAINIER, opts: { algorithm: 'shaded_relief', rescale: [0, 4400], reproject: 'cubic' }, view: RAINIER },
+  { id: 'terrain-3d', name: 'Mt. Rainier 3D Terrain', desc: 'Terrarium 3D mesh + hillshade in WASM', url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' }, terrain: true, view: { ...RAINIER, zoom: 11.5, pitch: 62, bearing: 20 } },
+  { id: 'tri', name: 'Terrain Ruggedness (TRI)', desc: 'Scale-normalized 3×3 Riley index', url: DEM_RAINIER, opts: { algorithm: 'tri', normalize: true, rescale: [0, 2.5], colormap_name: 'inferno', reproject: 'cubic' }, view: RAINIER },
+  { id: 'tpi', name: 'Topographic Position (TPI)', desc: '600 m world-space ridge & valley prominence', url: DEM_RAINIER, opts: { algorithm: 'tpi', radius_m: 600, normalize: true, rescale: [-0.18, 0.18], colormap_name: 'rdbu_r', reproject: 'cubic' }, view: RAINIER },
+  { id: 'canyon-contours', name: 'Grand Canyon Contours', desc: 'On-the-fly 100 m topographic isolines', url: DEM_CANYON, opts: { algorithm: 'contours', interval: 100, reproject: 'cubic' }, view: CANYON },
+  { id: 's2-sea', name: 'Puget Sound True Color (S2)', desc: 'Sentinel-2 L2A TCI directly from AWS S3', url: S2_SEA + '/TCI.tif', opts: { reproject: 'bilinear' }, view: PUGET },
+  { id: 's2-ndvi', name: 'Colorado NDVI (2-COG Math)', desc: 'Cross-COG (B08 − B04)/(B08 + B04) in WASM', url: S2_CO + '/B08.tif', opts: { extra_urls: [S2_CO + '/B04.tif'], expression: 'ndvi', rescale: [-0.2, 0.8], colormap_name: 'rdylgn', reproject: 'bilinear' } },
+  { id: 'sar-lee', name: 'Sentinel-1 Lee Speckle Filter', desc: '7×7 MMSE radar despeckling in WASM', url: S1_SEA_VV, opts: { algorithm: 'lee', window: 7, looks: 1, to_db: true, rescale: [-20, 0], colormap_name: 'gray', reproject: 'bilinear' }, view: { center: [-122.33, 47.61], zoom: 12 } },
+];
+
+const $ = (id) => document.getElementById(id);
+const status = (m) => { $('status').textContent = m || ''; };
+const fmtBytes = (n) => {
+  const u = ['B', 'KB', 'MB', 'GB'];
+  let i = 0; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(n < 10 && i > 0 ? 1 : 0) + ' ' + u[i];
+};
+
+const activeConfigs = new Map();
+let cfgCounter = 0;
+
+await init();
+status('');
+
+maplibregl.addProtocol('cogzilla', async (params) => {
+  // cogzilla://{cfgId}/{z}/{x}/{y}
+  const parts = params.url.replace('cogzilla://', '').split('/');
+  const cfg = activeConfigs.get(parts[0]);
+  if (!cfg) throw new Error('unknown config');
+  const z = Number(parts[1]), x = Number(parts[2]), y = Number(parts[3]);
+  const u8 = await render_tile(cfg.url, z, x, y, cfg.optsJson);
+  return { data: u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) };
+});
+
+const map = new maplibregl.Map({
+  container: 'map',
+  style: {
+    version: 8,
+    sources: { osm: { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256, attribution: '© OpenStreetMap' } },
+    layers: [{ id: 'osm', type: 'raster', source: 'osm' }],
+  },
+  center: RAINIER.center,
+  zoom: RAINIER.zoom,
+  maxPitch: 80,
+});
+map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }));
+
+let activeId = null;
+async function showDemo(d) {
+  activeId = d.id;
+  document.querySelectorAll('.demo').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.id === d.id)));
+  status(`Opening ${d.name}…`);
+  try {
+    const meta = await open_cog(d.url);
+    status('');
+    map.setTerrain(null);
+    if (map.getLayer('cog')) map.removeLayer('cog');
+    if (map.getSource('cog')) map.removeSource('cog');
+    if (map.getSource('dem')) map.removeSource('dem');
+
+    if (d.view) {
+      map.jumpTo({ pitch: 0, bearing: 0, ...d.view });
+    } else if (meta.bounds) {
+      map.fitBounds([[meta.bounds[0], meta.bounds[1]], [meta.bounds[2], meta.bounds[3]]], { padding: 40, pitch: 0, bearing: 0, animate: false });
+    }
+
+    const id = 'c' + (++cfgCounter);
+    activeConfigs.set(id, { url: d.url, optsJson: JSON.stringify(d.opts || {}) });
+    map.addSource('cog', {
+      type: 'raster',
+      tiles: [`cogzilla://${id}/{z}/{x}/{y}`],
+      tileSize: 256,
+      bounds: meta.bounds,
+      minzoom: meta.minzoom || 0,
+      maxzoom: Math.max(meta.maxzoom || 14, 14),
+    });
+    map.addLayer({ id: 'cog', type: 'raster', source: 'cog' });
+
+    if (d.terrain) {
+      const demId = 'd' + (++cfgCounter);
+      activeConfigs.set(demId, { url: d.url, optsJson: JSON.stringify({ algorithm: 'terrarium' }) });
+      map.addSource('dem', {
+        type: 'raster-dem',
+        tiles: [`cogzilla://${demId}/{z}/{x}/{y}`],
+        tileSize: 256,
+        encoding: 'terrarium',
+        bounds: meta.bounds,
+        minzoom: Math.max(meta.minzoom || 8, 8),
+        maxzoom: 12,
+      });
+      map.setTerrain({ source: 'dem', exaggeration: 1.5 });
+    }
+  } catch (err) {
+    status('Error: ' + String(err));
+  }
+}
+
+const list = $('demos');
+for (const d of DEMOS) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'demo';
+  btn.dataset.id = d.id;
+  btn.innerHTML = `<b>${d.name}</b><span>${d.desc}</span>`;
+  btn.addEventListener('click', () => showDemo(d));
+  list.append(btn);
+}
+
+// Local GeoTIFF drag-and-drop
+const dz = $('dropzone');
+dz.addEventListener('dragover', (e) => { e.preventDefault(); dz.classList.add('over'); });
+dz.addEventListener('dragleave', () => dz.classList.remove('over'));
+dz.addEventListener('drop', async (e) => {
+  e.preventDefault();
+  dz.classList.remove('over');
+  const file = e.dataTransfer.files[0];
+  if (!file) return;
+  status(`Reading ${file.name}…`);
+  const buf = new Uint8Array(await file.arrayBuffer());
+  const vurl = 'local://' + file.name;
+  register_local_cog(vurl, buf);
+  await showDemo({ id: vurl, name: file.name, url: vurl, opts: { reproject: 'bilinear' } });
+});
+
+setInterval(() => {
+  const s = cache_stats();
+  $('s-tiles').textContent = s.tiles_rendered.toLocaleString();
+  const total = s.cache_hits + s.cache_misses;
+  $('s-hit').textContent = total ? Math.round((100 * s.cache_hits) / total) + '%' : '–';
+  $('s-bytes').textContent = fmtBytes(s.remote_bytes_fetched);
+}, 500);
+
+map.once('load', () => showDemo(DEMOS[0]));
+</script>
+</body>
+</html>

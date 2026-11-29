@@ -14,6 +14,7 @@ members = [
     "crates/cogzilla-pgstac",
     "crates/cogzilla-server",
     "crates/cogzilla-lambda",
+    "crates/cogzilla-wasm",
     "benches/cogmark",
 ]
 
@@ -70,6 +71,13 @@ deadpool-postgres = "0.14"
 tokio-postgres-rustls = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+ruzstd = { version = "0.7", default-features = false, features = ["std"] }
+image-webp = "0.2"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Window", "WorkerGlobalScope", "Headers", "Request", "RequestInit", "RequestMode", "Response"] }
 
 [profile.release]
 opt-level = 3
