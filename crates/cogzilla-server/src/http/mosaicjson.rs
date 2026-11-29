@@ -1181,6 +1181,14 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == So
                             3857,
                             pq.return_mask,
                         );
+                        let b = mosaic_array_in_its_type(
+                            &engine,
+                            array_asked(&pq, segs.last()),
+                            &pq.urls,
+                            pq.pixel_selection,
+                            b,
+                        )
+                        .await;
                         Ok((b, ct))
                     })
                     .await;
@@ -1188,6 +1196,15 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == So
                 let failed = failed_assets.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 attach_x_failed_assets(&mut resp, &failed);
                 attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, &pq);
+                if resp.status() == StatusCode::OK {
+                    let ok_assets: Vec<String> = pq
+                        .urls
+                        .iter()
+                        .filter(|a| !failed.contains(a))
+                        .cloned()
+                        .collect();
+                    attach_x_assets(&mut resp, &ok_assets);
+                }
                 return resp;
             }
         }
