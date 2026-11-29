@@ -30,6 +30,10 @@ pub(super) struct ZarrParams {
     pub(super) sel: Vec<String>,
     pub(super) decode_times: bool,
     pub(super) show_times: bool,
+    /// Optional `?temporal_op=` reduction across a time slice range (`mean`, `std`, `min`, `max`, `trend_slope`, `anomaly`, `zscore`).
+    pub(super) temporal_op: Option<String>,
+    /// Optional `?trend_unit=` denominator (`year`, `day`, `step`) for `temporal_op=trend_slope`.
+    pub(super) trend_unit: Option<String>,
     /// Last-wins 0-based `bidx` (`u64`, supporting >65535 time steps such as hourly ERA5).
     pub(super) bidx: Option<u64>,
     /// Last-wins resampling mode across `resample`/`resampling`/`reproject` (preserving explicit `nearest`).
@@ -50,6 +54,8 @@ impl Default for ZarrParams {
             sel: Vec::new(),
             decode_times: true,
             show_times: false,
+            temporal_op: None,
+            trend_unit: None,
             bidx: None,
             resample: ResampleMode::Nearest,
             tilesize: None,
@@ -140,6 +146,20 @@ pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
             "show_times" => {
                 if let Some(b) = parse_bool_encoded(v) {
                     zp.show_times = b;
+                }
+            }
+            "temporal_op" => {
+                let dec = percent_decode(v);
+                let trimmed = dec.trim();
+                if !trimmed.is_empty() {
+                    zp.temporal_op = Some(trimmed.to_string());
+                }
+            }
+            "trend_unit" => {
+                let dec = percent_decode(v);
+                let trimmed = dec.trim();
+                if !trimmed.is_empty() {
+                    zp.trend_unit = Some(trimmed.to_string());
                 }
             }
             "bidx" | "indexes" => {

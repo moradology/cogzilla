@@ -5,13 +5,16 @@
 //! chunks (when `fill_value` is present) to `None` so the kernel's sparse all-nodata fast path
 //! applies unchanged, and hands the result straight to [`cogzilla_kernel::BandSource::new`].
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 use cogzilla_kernel::BandSource;
 use futures_util::stream::{self, StreamExt};
 
+use crate::select::ArrangedDims;
 use crate::sharding::{ShardIndexCache, ShardingConfig, read_sharded_inner_chunk};
+use crate::temporal::{TemporalOp, TemporalSlice, TileWelford, decode_sample_f64};
 use crate::{ArrayMeta, SampleType, ZarrError, ZarrStore, decode_chunk_bytes};
 
 /// Default concurrency limit for chunk fetches inside a single window read.
@@ -84,13 +87,44 @@ impl ChunkWindow {
         x1: u32,
         y1: u32,
     ) -> Result<Self, ZarrError> {
+        Self::from_pixel_window_with_dims(meta, None, x0, y0, x1, y1)
+    }
+
+    /// Compute the covering chunk grid respecting [`ArrangedDims`] spatial axis ordering.
+    pub fn from_pixel_window_dims(
+        meta: &ArrayMeta,
+        dims: &ArrangedDims,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    ) -> Result<Self, ZarrError> {
+        Self::from_pixel_window_with_dims(meta, Some(dims), x0, y0, x1, y1)
+    }
+
+    fn from_pixel_window_with_dims(
+        meta: &ArrayMeta,
+        dims: Option<&ArrangedDims>,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    ) -> Result<Self, ZarrError> {
         meta.require_renderable_rank()?;
         let sharding = ShardingConfig::from_meta(meta)?;
         let effective_chunk_shape = sharding
             .as_ref()
             .map(|s| s.inner_chunk_shape.as_slice())
             .unwrap_or(&meta.chunk_shape);
-        let (h_u64, w_u64, ch_u64, cw_u64) = spatial_dims(meta, effective_chunk_shape)?;
+        let (h_u64, w_u64, ch_u64, cw_u64) = match dims {
+            Some(d) => (
+                meta.shape[d.y_axis],
+                meta.shape[d.x_axis],
+                effective_chunk_shape[d.y_axis],
+                effective_chunk_shape[d.x_axis],
+            ),
+            None => spatial_dims(meta, effective_chunk_shape)?,
+        };
         let ifd_w = u32::try_from(w_u64).map_err(|_| ZarrError::InvalidSelection {
             detail: format!("array width {w_u64} exceeds u32"),
         })?;
@@ -149,7 +183,18 @@ impl ChunkWindow {
 
     /// Enforce fan-out and total decoded-byte caps from metadata BEFORE issuing any upstream GET (#386).
     pub fn check_caps(&self, meta: &ArrayMeta, caps: &ZarrCaps) -> Result<(), ZarrError> {
-        let count = self.chunk_count();
+        self.check_caps_for_time_chunks(meta, caps, 1)
+    }
+
+    /// Enforce fan-out and total decoded-byte caps across `num_time_chunks` unique temporal
+    /// chunk groups before issuing any upstream GET (#386, #729).
+    pub fn check_caps_for_time_chunks(
+        &self,
+        meta: &ArrayMeta,
+        caps: &ZarrCaps,
+        num_time_chunks: usize,
+    ) -> Result<(), ZarrError> {
+        let count = self.chunk_count().saturating_mul(num_time_chunks);
         if count > caps.max_chunks_per_request {
             return Err(ZarrError::CapExceeded {
                 kind: "covering chunk count",
@@ -575,6 +620,245 @@ async fn read_chunk_coords_for_band_with_caps(
     Ok(blocks)
 }
 
+async fn fetch_and_decode_nd_chunk(
+    store: &dyn ZarrStore,
+    prefix: &str,
+    meta: &ArrayMeta,
+    sharding: Option<&ShardingConfig>,
+    index_cache: &ShardIndexCache,
+    idx: &[u64],
+    has_fill: bool,
+) -> Result<Option<Vec<u8>>, ZarrError> {
+    if let Some(scfg) = sharding {
+        return read_sharded_inner_chunk(store, prefix, meta, scfg, index_cache, idx).await;
+    }
+    let rel_key = meta.chunk_key(idx);
+    let full_key = if prefix.is_empty() {
+        rel_key
+    } else {
+        format!("{prefix}/{rel_key}")
+    };
+    let Some(raw) = store.get(&full_key).await? else {
+        if has_fill {
+            return Ok(None);
+        }
+        return Err(ZarrError::MissingChunk {
+            chunk_key: full_key,
+        });
+    };
+    decode_chunk_bytes(meta, &raw, &full_key).map(Some)
+}
+
+/// Stream-reduce a 3-D Zarr temporal window in `O(W * H)` pixel memory via single-pass
+/// `f64` Welford, fetching and decoding each unique `(tz, ty, tx)` chunk at most once after
+/// validating `caps` up front (#729).
+#[allow(clippy::too_many_arguments)]
+pub async fn read_temporal_window_with_caps(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    dims: &ArrangedDims,
+    op: TemporalOp,
+    slices: &[TemporalSlice],
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+    nodata_override: Option<f64>,
+    unscale: bool,
+) -> Result<ZarrWindowBlocks, ZarrError> {
+    if meta.rank() != 3 {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("temporal_op requires a 3-D array, got {}D", meta.rank()),
+        });
+    }
+    let ea = dims.extra_axis.ok_or_else(|| ZarrError::InvalidSelection {
+        detail: "3-D array has no extra/temporal axis".into(),
+    })?;
+    let ya = dims.y_axis;
+    let xa = dims.x_axis;
+
+    let window = ChunkWindow::from_pixel_window_dims(meta, dims, x0, y0, x1, y1)?;
+    let sharding = ShardingConfig::from_meta(meta)?.map(Arc::new);
+    let effective_chunk_shape: &[u64] = sharding
+        .as_ref()
+        .map(|s| s.inner_chunk_shape.as_slice())
+        .unwrap_or(&meta.chunk_shape);
+    let depth = meta.shape[ea];
+    let ce = effective_chunk_shape[ea];
+    if ce == 0 {
+        return Err(ZarrError::InvalidSelection {
+            detail: "3D array has temporal chunk size 0".into(),
+        });
+    }
+
+    if slices.is_empty() {
+        return Err(ZarrError::InvalidSelection {
+            detail: "temporal reduction matched zero slices".into(),
+        });
+    }
+    let mut tz_groups: BTreeMap<u64, Vec<(usize, f64, bool)>> = BTreeMap::new();
+    for s in slices {
+        let idx_u64 = s.slice_idx as u64;
+        if idx_u64 >= depth {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("temporal slice index {} out of range for depth {depth}", s.slice_idx),
+            });
+        }
+        let tz = idx_u64 / ce;
+        let lz = (idx_u64 % ce) as usize;
+        tz_groups.entry(tz).or_default().push((lz, s.t_val, s.is_last));
+    }
+
+    // Check aggregate fan-out + decoded bytes over all unique (tz, ty, tx) chunks BEFORE fetching!
+    window.check_caps_for_time_chunks(meta, caps, tz_groups.len())?;
+    if window.chunk_count() == 0 {
+        return Ok(ZarrWindowBlocks {
+            window,
+            blocks: Vec::new(),
+            scale_offset: None,
+        });
+    }
+
+    let c0 = effective_chunk_shape[0] as usize;
+    let c1 = effective_chunk_shape[1] as usize;
+    let c2 = effective_chunk_shape[2] as usize;
+    let chunk_elems = c0
+        .checked_mul(c1)
+        .and_then(|v| v.checked_mul(c2))
+        .ok_or_else(|| ZarrError::InvalidSelection {
+            detail: "3D chunk element count overflow".into(),
+        })?;
+    let expected_bytes = chunk_elems * meta.dtype.bytes_per_sample();
+    let strides = [c1 * c2, c2, 1usize];
+
+    let nodata = nodata_override.or_else(|| meta.effective_nodata());
+    let nd_f16 = (meta.dtype == SampleType::Float16)
+        .then(|| nodata.map(|v| cogzilla_codec::quantize_f16_nodata(v as f32)))
+        .flatten();
+    let scale_offset_f64 = if unscale {
+        let scale = meta
+            .attributes
+            .get("scale_factor")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(1.0);
+        let offset = meta
+            .attributes
+            .get("add_offset")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        if scale != 1.0 || offset != 0.0 {
+            Some((scale, offset))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let tw = window.tile_w as usize;
+    let th = window.tile_h as usize;
+    let mut accumulators = Vec::with_capacity(window.chunk_count());
+    let mut slot_dims = Vec::with_capacity(window.chunk_count());
+    for gy in 0..window.grid_h {
+        let ty = window.ty0 + gy;
+        for gx in 0..window.grid_w {
+            let tx = window.tx0 + gx;
+            let (vw, vh) = window.valid_chunk_dims(tx, ty);
+            accumulators.push(TileWelford::new(op, tw, th, vw as usize, vh as usize));
+            slot_dims.push((tx, ty, vw as usize, vh as usize));
+        }
+    }
+
+    let has_fill = meta.fill_value.is_some();
+    let prefix = array_prefix.trim_matches('/');
+    let concurrency = max_concurrency.max(1);
+    let index_cache = Arc::new(ShardIndexCache::new());
+
+    // Build jobs ordered by `tz` so `.buffered(concurrency)` downloads/decodes up to
+    // `concurrency` chunks in parallel while yielding chunks in deterministic chronological order.
+    let tz_list: Vec<(u64, Vec<(usize, f64, bool)>)> = tz_groups.into_iter().collect();
+    let mut jobs = Vec::with_capacity(tz_list.len() * slot_dims.len());
+    for (tz_pos, (tz, _)) in tz_list.iter().enumerate() {
+        for (slot, &(tx, ty, _, _)) in slot_dims.iter().enumerate() {
+            let mut idx = [0u64; 3];
+            idx[ea] = *tz;
+            idx[ya] = ty as u64;
+            idx[xa] = tx as u64;
+            jobs.push((tz_pos, slot, idx));
+        }
+    }
+
+    let mut chunk_stream = stream::iter(jobs)
+        .map(|(tz_pos, slot, idx)| {
+            let sharding = sharding.clone();
+            let index_cache = Arc::clone(&index_cache);
+            async move {
+                let decoded = fetch_and_decode_nd_chunk(
+                    store,
+                    prefix,
+                    meta,
+                    sharding.as_deref(),
+                    &index_cache,
+                    &idx,
+                    has_fill,
+                )
+                .await?;
+                Ok::<_, ZarrError>((tz_pos, slot, decoded))
+            }
+        })
+        .buffered(concurrency);
+
+    let se = strides[ea];
+    let sy = strides[ya];
+    let sx = strides[xa];
+    while let Some(res) = chunk_stream.next().await {
+        let (tz_pos, slot, Some(bytes)) = res? else {
+            continue;
+        };
+        if bytes.len() < expected_bytes {
+            return Err(ZarrError::Codec {
+                codec: "chunk".into(),
+                chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
+                detail: format!(
+                    "decoded 3D chunk len {} < expected {expected_bytes}",
+                    bytes.len()
+                ),
+            });
+        }
+        let (_, _, vw, vh) = slot_dims[slot];
+        let acc = &mut accumulators[slot];
+        for &(lz, t_val, is_last) in &tz_list[tz_pos].1 {
+            let z_base = lz * se;
+            for r in 0..vh {
+                let zy_base = z_base + r * sy;
+                let px_row = r * tw;
+                for c in 0..vw {
+                    let y = decode_sample_f64(
+                        &bytes,
+                        zy_base + c * sx,
+                        meta.dtype,
+                        nodata,
+                        nd_f16,
+                        scale_offset_f64,
+                    );
+                    acc.update_pixel(px_row + c, y, t_val, is_last);
+                }
+            }
+        }
+    }
+
+    let blocks = accumulators.into_iter().map(TileWelford::finalize).collect();
+    Ok(ZarrWindowBlocks {
+        window,
+        blocks,
+        // Both `scale_offset` and `nodata` were already applied per sample during folding.
+        scale_offset: None,
+    })
+}
+
 fn spatial_dims(meta: &ArrayMeta, chunk_shape: &[u64]) -> Result<(u64, u64, u64, u64), ZarrError> {
     match meta.rank() {
         2 => Ok((meta.shape[0], meta.shape[1], chunk_shape[0], chunk_shape[1])),
@@ -869,7 +1153,7 @@ fn compute_stats_f32(data: &[f32], stride: usize, vw: usize, vh: usize) -> Block
     }
 }
 
-fn compute_stats_f64(data: &[f64], stride: usize, vw: usize, vh: usize) -> BlockStats {
+pub(crate) fn compute_stats_f64(data: &[f64], stride: usize, vw: usize, vh: usize) -> BlockStats {
     let mut all_nodata = true;
     let mut no_nodata = true;
     let mut min = f64::INFINITY;
@@ -1053,5 +1337,145 @@ mod tests {
         let src = wb.as_band_source(&refs);
         assert!(src.sample_checked(0, 0).is_nan(), "binary16 -10000.0 must match fill_value -9999.0");
         assert_eq!(src.sample_checked(1, 0), 10.0);
+    }
+
+    #[tokio::test]
+    async fn temporal_window_fetches_unique_chunks_once_handles_scale_and_enforces_caps() {
+        use crate::temporal::{TrendUnit, normalize_temporal_slices};
+        use crate::{CfCalendar, CfTimeUnits};
+
+        // 36 monthly slices chunked as [12, 4, 4] -> exactly 3 unique chunks total!
+        let mut attrs = std::collections::BTreeMap::new();
+        attrs.insert("scale_factor".into(), serde_json::json!(0.1));
+        attrs.insert("add_offset".into(), serde_json::json!(273.15));
+        let meta = ArrayMeta {
+            version: crate::ZarrVersion::V3,
+            shape: vec![36, 4, 4],
+            chunk_shape: vec![12, 4, 4],
+            dtype: SampleType::Float64,
+            endianness: crate::Endianness::Little,
+            fill_value: Some(f64::NAN),
+            codecs: vec![],
+            chunk_key: crate::ChunkKeyEncoding::Default { separator: '/' },
+            dimension_names: Some(vec![Some("time".into()), Some("y".into()), Some("x".into())]),
+            attributes: attrs,
+            order_f: false,
+        };
+        let dims = ArrangedDims {
+            y_axis: 1,
+            x_axis: 2,
+            extra_axis: Some(0),
+            y_name: Some("y".into()),
+            x_name: Some("x".into()),
+            extra_name: Some("time".into()),
+        };
+
+        let mut store = MemoryStore::new();
+        for tz in 0..3usize {
+            let mut vals = Vec::with_capacity(12 * 4 * 4);
+            for lz in 0..12usize {
+                let m = tz * 12 + lz;
+                let t_yr = (m as f64) / 12.0;
+                for r in 0..4usize {
+                    for c in 0..4usize {
+                        // Raw value unscaled by scale_factor=0.1, add_offset=273.15:
+                        // physical y = 10.0 + 0.25 * t_yr (+ 1.5 * sin(2*pi*m/12) orthogonal over exact whole years!)
+                        let phys = if r == 0 && c == 0 && matches!(m % 12, 0 | 1 | 11) {
+                            f64::NAN
+                        } else {
+                            // Orthogonal 1-yr harmonic on (r==1) vs pure linear on others
+                            let seasonal = if r == 1 {
+                                1.5 * (2.0 * std::f64::consts::PI * (m as f64) / 12.0).sin()
+                            } else {
+                                0.0
+                            };
+                            10.0 + 0.25 * t_yr + seasonal
+                        };
+                        let raw = if phys.is_nan() {
+                            f64::NAN
+                        } else {
+                            (phys - 273.15) / 0.1
+                        };
+                        vals.push(raw);
+                    }
+                }
+            }
+            let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            store.insert(format!("var/c/{tz}/0/0"), bytes);
+        }
+
+        let cf = CfTimeUnits {
+            step_seconds: 86400.0,
+            ref_days: 0,
+            ref_sec_of_day: 0,
+            calendar: CfCalendar::Days360,
+        };
+        let raw_slices: Vec<(usize, f64)> = (0..36).map(|m| (m, (m as f64) * 30.0)).collect();
+        let slices = normalize_temporal_slices(&raw_slices, TrendUnit::Year, Some(&cf)).unwrap();
+
+        // 1. Cap enforcement stops BEFORE any GET!
+        let small_caps = ZarrCaps {
+            max_chunks_per_request: 2,
+            max_decoded_window_bytes: 1024 * 1024,
+        };
+        let err = read_temporal_window_with_caps(
+            &store,
+            "var",
+            &meta,
+            &dims,
+            TemporalOp::TrendSlope,
+            &slices,
+            0,
+            0,
+            4,
+            4,
+            4,
+            &small_caps,
+            None,
+            true,
+        )
+        .await
+        .err()
+        .expect("3 time chunks exceed cap=2");
+        assert!(matches!(err, ZarrError::CapExceeded { computed: 3, cap: 2, .. }));
+        assert_eq!(store.get_count(), 0, "cap refusal must not fetch chunks");
+
+        // 2. Full 36-step temporal reduction reads ONLY 3 unique chunks total and yields F64 slope!
+        let wb = read_temporal_window_with_caps(
+            &store,
+            "var",
+            &meta,
+            &dims,
+            TemporalOp::TrendSlope,
+            &slices,
+            0,
+            0,
+            4,
+            4,
+            4,
+            &ZarrCaps::default(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(store.get_count(), 3, "must read each (tz, ty, tx) chunk exactly once");
+        assert!(wb.scale_offset.is_none(), "scale_offset must not be reapplied downstream");
+        let refs = wb.block_refs();
+        let src = wb.as_band_source(&refs);
+        // Pixel (2, 0): pure linear 0.25/yr; pixel (0, 0) has winter NaN gaps; pixel (0, 1) has sinusoid.
+        assert!((src.sample_f64_checked(2, 0) - 0.25).abs() < 1e-12);
+        assert!((src.sample_f64_checked(0, 0) - 0.25).abs() < 1e-12);
+        // Harmonic at full integer years has slight residual covariance with t -> exact analytical slope match check:
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        let tm = 35.0 / 24.0;
+        for m in 0..36 {
+            let t = (m as f64) / 12.0;
+            let y = 10.0 + 0.25 * t + 1.5 * (2.0 * std::f64::consts::PI * (m as f64) / 12.0).sin();
+            num += (t - tm) * y;
+            den += (t - tm) * (t - tm);
+        }
+        assert!((src.sample_f64_checked(0, 1) - (num / den)).abs() < 1e-12);
     }
 }

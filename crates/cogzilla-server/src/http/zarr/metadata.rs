@@ -36,9 +36,17 @@ pub(super) async fn handle_info(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, 
         (sel_var.meta.shape[0] as u32, sel_var.meta.shape[1] as u32, 1u32)
     } else {
         let mut c = sel_var.meta.shape[sel_var.dims.extra_axis.unwrap_or(0)] as u32;
-        if !q.sel.is_empty() {
+        if let Some(op_raw) = q.temporal_op.as_deref() {
+            cogzilla_zarr::TemporalOp::parse(op_raw)?;
+            c = 1;
+        } else if !q.sel.is_empty() {
             let specs = parse_sel_params(&q.sel)?;
             for spec in &specs {
+                if spec.values.iter().any(|v| v.contains("..")) {
+                    return Err(ZarrError::InvalidSel {
+                        detail: "sel range syntax '..' requires ?temporal_op=...".into(),
+                    });
+                }
                 if sel_var.dims.extra_name.as_deref() == Some(spec.dim.as_str())
                     && let Some(coord_meta) = group.array(&spec.dim)
                 {

@@ -18,10 +18,11 @@ use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
 use cogzilla_raster::SampleType;
 use cogzilla_zarr::hierarchy::BoxFuture;
 use cogzilla_zarr::{
-    CfTimeUnits, FsStore, MultiscalePyramid,
-    ZarrCaps, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore, parse_sel_params,
-    read_chunk_window_for_band_with_caps, read_coord_1d, resolve_geo, resolve_sel_indices,
-    select_variable,
+    CfTimeUnits, FsStore, MultiscalePyramid, TemporalOp, TemporalSlice,
+    ZarrCaps, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore, ZarrWindowBlocks,
+    normalize_temporal_slices, parse_sel_params, read_chunk_window_for_band_with_caps,
+    read_coord_1d, read_temporal_window_with_caps, resolve_geo, resolve_sel_indices,
+    resolve_sel_range_indices, resolve_trend_unit, select_variable,
 };
 use dashmap::DashMap;
 use http_body_util::Full;
@@ -1016,6 +1017,8 @@ struct ZarrQuery {
     bidx: Option<u64>,
     decode_times: bool,
     show_times: bool,
+    temporal_op: Option<String>,
+    trend_unit: Option<String>,
     rescale: Option<super::query::RescaleSpec>,
     colormap: ColormapName,
     resample: ResampleMode,
@@ -1069,6 +1072,8 @@ impl ZarrQuery {
             bidx: zp.bidx,
             decode_times: zp.decode_times,
             show_times: zp.show_times,
+            temporal_op: zp.temporal_op,
+            trend_unit: zp.trend_unit,
             rescale: common.rescale.last().copied(),
             colormap: common.colormap,
             resample: zp.resample,
@@ -1691,33 +1696,223 @@ async fn open_store_and_hierarchy(
 // Raster route family (#373) — all pixels flow through BandSource + cogzilla-kernel
 // ============================================================================
 
-async fn resolve_band_index(
+struct TemporalPlan {
+    op: TemporalOp,
+    slices: Vec<TemporalSlice>,
+}
+
+enum ZarrBandSelection {
+    Single(Option<u64>),
+    Temporal(TemporalPlan),
+}
+
+impl ZarrBandSelection {
+    fn is_temporal(&self) -> bool {
+        matches!(self, Self::Temporal(_))
+    }
+}
+
+async fn resolve_zarr_selection(
     store: &ServerZarrStore,
+    hierarchy: &ZarrHierarchy,
     group: &cogzilla_zarr::GroupView<'_>,
     sel_var: &cogzilla_zarr::SelectedVariable<'_>,
     q: &ZarrQuery,
-) -> Result<Option<u64>, ZarrError> {
-    if sel_var.meta.rank() == 2 {
-        return Ok(None);
-    }
-    if !q.sel.is_empty() {
-        let specs = parse_sel_params(&q.sel)?;
-        for spec in &specs {
-            if sel_var.dims.extra_name.as_deref() == Some(spec.dim.as_str())
-                && let Some(coord_meta) = group.array(&spec.dim)
-            {
-                let vals = read_coord_1d(store, &group.child_prefix(&spec.dim), coord_meta).await?;
-                let cf = if q.decode_times {
-                    CfTimeUnits::from_meta(coord_meta)?
-                } else {
-                    None
-                };
-                let idxs = resolve_sel_indices(spec, &vals, cf.as_ref())?;
-                return Ok(idxs.first().map(|&i| i as u64));
+) -> Result<ZarrBandSelection, ZarrError> {
+    let parsed_op = q
+        .temporal_op
+        .as_deref()
+        .map(TemporalOp::parse)
+        .transpose()?;
+    let parsed_unit = q
+        .trend_unit
+        .as_deref()
+        .map(cogzilla_zarr::TrendUnit::parse)
+        .transpose()?;
+
+    let Some(op) = parsed_op else {
+        if parsed_unit.is_some() {
+            return Err(ZarrError::InvalidSelection {
+                detail: "parameter 'trend_unit' requires ?temporal_op=...".into(),
+            });
+        }
+        if sel_var.meta.rank() == 2 {
+            return Ok(ZarrBandSelection::Single(None));
+        }
+        if !q.sel.is_empty() {
+            let specs = parse_sel_params(&q.sel)?;
+            for spec in &specs {
+                if spec.values.iter().any(|v| v.contains("..")) {
+                    return Err(ZarrError::InvalidSel {
+                        detail: "sel range syntax '..' requires ?temporal_op=...".into(),
+                    });
+                }
+                if sel_var.dims.extra_name.as_deref() == Some(spec.dim.as_str()) {
+                    let (coord_meta, coord_prefix) = if let Some(cm) = group.array(&spec.dim) {
+                        (Some(cm), group.child_prefix(&spec.dim))
+                    } else if let Ok(root_g) = hierarchy.group(None)
+                        && let Some(cm) = root_g.array(&spec.dim)
+                    {
+                        (Some(cm), root_g.child_prefix(&spec.dim))
+                    } else {
+                        (None, String::new())
+                    };
+                    if let Some(cm) = coord_meta {
+                        let vals = read_coord_1d(store, &coord_prefix, cm).await?;
+                        let cf = if q.decode_times {
+                            CfTimeUnits::from_meta(cm)?
+                        } else {
+                            None
+                        };
+                        let idxs = resolve_sel_indices(spec, &vals, cf.as_ref())?;
+                        return Ok(ZarrBandSelection::Single(
+                            idxs.first().map(|&i| i as u64),
+                        ));
+                    }
+                }
             }
         }
+        return Ok(ZarrBandSelection::Single(Some(q.bidx.unwrap_or(0))));
+    };
+
+    if sel_var.meta.rank() != 3 || sel_var.dims.extra_axis.is_none() {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "temporal_op={} requires a 3-D array with a temporal/extra dimension",
+                op.as_str()
+            ),
+        });
     }
-    Ok(Some(q.bidx.unwrap_or(0)))
+    let extra_axis = sel_var.dims.extra_axis.unwrap();
+    let depth = sel_var.meta.shape[extra_axis] as usize;
+    if depth == 0 {
+        return Err(ZarrError::InvalidSelection {
+            detail: "3-D temporal dimension has length 0".into(),
+        });
+    }
+
+    let specs = if q.sel.is_empty() {
+        Vec::new()
+    } else {
+        parse_sel_params(&q.sel)?
+    };
+    let matching_spec = specs.iter().find(|spec| {
+        sel_var.dims.extra_name.as_deref() == Some(spec.dim.as_str())
+            || (sel_var.dims.extra_name.is_none() && specs.len() == 1)
+    });
+
+    let (coord_meta, coord_prefix) = match sel_var.dims.extra_name.as_deref() {
+        Some(name) => {
+            if let Some(cm) = group.array(name) {
+                (Some(cm), group.child_prefix(name))
+            } else if let Ok(root_g) = hierarchy.group(None)
+                && let Some(cm) = root_g.array(name)
+            {
+                (Some(cm), root_g.child_prefix(name))
+            } else {
+                (None, String::new())
+            }
+        }
+        None => (None, String::new()),
+    };
+
+    let (coords, cf_time) = if let Some(cm) = coord_meta {
+        let vals = read_coord_1d(store, &coord_prefix, cm).await?;
+        let cf = if q.decode_times {
+            CfTimeUnits::from_meta(cm)?
+        } else {
+            None
+        };
+        (vals, cf)
+    } else {
+        ((0..depth).map(|i| i as f64).collect(), None)
+    };
+
+    let raw_slices: Vec<(usize, f64)> = if let Some(spec) = matching_spec {
+        if spec.values.iter().any(|v| v.contains("..")) {
+            resolve_sel_range_indices(spec, &coords, cf_time.as_ref())?
+        } else {
+            let idxs = resolve_sel_indices(spec, &coords, cf_time.as_ref())?;
+            idxs.into_iter().map(|i| (i, coords[i])).collect()
+        }
+    } else {
+        coords.iter().copied().enumerate().collect()
+    };
+
+    let unit = resolve_trend_unit(parsed_unit, cf_time.as_ref())?;
+    let slices = normalize_temporal_slices(&raw_slices, unit, cf_time.as_ref())?;
+    Ok(ZarrBandSelection::Temporal(TemporalPlan { op, slices }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_zarr_window_for_query(
+    store: &ServerZarrStore,
+    sel_var: &cogzilla_zarr::SelectedVariable<'_>,
+    selection: &ZarrBandSelection,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+    q: &ZarrQuery,
+) -> Result<ZarrWindowBlocks, ZarrError> {
+    let wb = match selection {
+        ZarrBandSelection::Single(band_idx) => {
+            read_chunk_window_for_band_with_caps(
+                store,
+                &sel_var.store_prefix,
+                sel_var.meta,
+                *band_idx,
+                x0,
+                y0,
+                x1,
+                y1,
+                max_concurrency,
+                caps,
+            )
+            .await?
+        }
+        ZarrBandSelection::Temporal(plan) => {
+            read_temporal_window_with_caps(
+                store,
+                &sel_var.store_prefix,
+                sel_var.meta,
+                &sel_var.dims,
+                plan.op,
+                &plan.slices,
+                x0,
+                y0,
+                x1,
+                y1,
+                max_concurrency,
+                caps,
+                q.nodata.map(f64::from),
+                q.unscale,
+            )
+            .await?
+        }
+    };
+    record_window_metrics(&wb);
+    Ok(wb)
+}
+
+fn configure_band_source<'a>(
+    wb: &'a ZarrWindowBlocks,
+    refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
+    q: &ZarrQuery,
+    selection: &ZarrBandSelection,
+) -> cogzilla_kernel::BandSource<'a> {
+    let mut src = wb.as_band_source(refs);
+    if !q.unscale || selection.is_temporal() {
+        src.scale_offset = None;
+    }
+    if !selection.is_temporal()
+        && let Some(nd) = q.nodata
+    {
+        src = src.with_nodata_override(Some(nd));
+    }
+    src
 }
 
 /// Build an exact `CoordPlan<N>` from any TMS bounds `[minx, miny, maxx, maxy]` in `dst_crs` into
@@ -1929,7 +2124,7 @@ async fn handle_tile(
     let sel_var = select_variable(&hierarchy, effective_group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(effective_group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
-    let band_idx = resolve_band_index(&store, &group, &sel_var, q).await?;
+    let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
@@ -1950,24 +2145,36 @@ async fn handle_tile(
         .tile_cache
         .get_or_render_with_etag(cache_key, || async {
             let mut q_res = q.clone();
-            let auto_etag = crate::stats::auto_rescale::resolve_zarr_rescale(
-                engine,
-                &store,
-                &hierarchy,
-                &sel_var,
-                q.group.as_deref(),
-                q.variable.as_deref(),
-                band_idx,
-                &mut q_res.rescale,
-                q.expression.as_deref(),
-                q.algorithm.as_deref(),
-                q.threshold,
-                q.unscale,
-                q.nodata,
-                &validator,
-            )
-            .await
-            .map_err(zarr_err_to_engine_err)?;
+            let auto_etag = match &selection {
+                ZarrBandSelection::Single(band_idx) => {
+                    crate::stats::auto_rescale::resolve_zarr_rescale(
+                        engine,
+                        &store,
+                        &hierarchy,
+                        &sel_var,
+                        q.group.as_deref(),
+                        q.variable.as_deref(),
+                        *band_idx,
+                        &mut q_res.rescale,
+                        q.expression.as_deref(),
+                        q.algorithm.as_deref(),
+                        q.threshold,
+                        q.unscale,
+                        q.nodata,
+                        &validator,
+                    )
+                    .await
+                    .map_err(zarr_err_to_engine_err)?
+                }
+                ZarrBandSelection::Temporal(_) => {
+                    if q.rescale.as_ref().is_some_and(|r| r.is_percentile()) {
+                        return Err(zarr_err_to_engine_err(ZarrError::InvalidSelection {
+                            detail: "rescale=auto / percentile rescale is not supported with temporal_op".into(),
+                        }));
+                    }
+                    None
+                }
+            };
             let q = &q_res;
             let (rmin, rmax) = q.numeric_rescale().unwrap_or((0.0, 255.0));
             let style = SingleBandStyle {
@@ -2002,28 +2209,22 @@ async fn handle_tile(
                 let wx1 = ((c1.max(0) as u32) + 1 + pad).min(ifd_w);
                 let wy1 = ((r1.max(0) as u32) + 1 + pad).min(ifd_h);
 
-                let wb = read_chunk_window_for_band_with_caps(
+                let wb = read_zarr_window_for_query(
                     &store,
-                    &sel_var.store_prefix,
-                    sel_var.meta,
-                    band_idx,
+                    &sel_var,
+                    &selection,
                     wx0,
                     wy0,
                     wx1,
                     wy1,
                     16,
                     &caps,
+                    q,
                 )
                 .await
                 .map_err(zarr_err_to_engine_err)?;
                 let refs = wb.block_refs();
-                let mut src = wb.as_band_source(&refs);
-                if !q.unscale {
-                    src.scale_offset = None;
-                }
-                if let Some(nd) = q.nodata {
-                    src = src.with_nodata_override(Some(nd));
-                }
+                let src = configure_band_source(&wb, &refs, q, &selection);
                 match fmt {
                     OutputFormat::RawF32 => {
                         let raw = render_single_band::<256>(
@@ -2059,7 +2260,7 @@ async fn handle_tile(
                     &store,
                     &sel_var,
                     &geo,
-                    band_idx,
+                    &selection,
                     &dst_crs,
                     tile_bounds,
                     tms.epsg,
@@ -2092,7 +2293,7 @@ async fn render_zarr_rect_bytes(
     store: &ServerZarrStore,
     sel_var: &cogzilla_zarr::SelectedVariable<'_>,
     geo: &ZarrGeo,
-    band_idx: Option<u64>,
+    selection: &ZarrBandSelection,
     dst_crs: &CrsModel,
     dst_bounds: [f64; 4],
     dst_epsg: u16,
@@ -2171,27 +2372,21 @@ async fn render_zarr_rect_bytes(
     let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
 
     let caps = ZarrCaps::from_env();
-    let wb = read_chunk_window_for_band_with_caps(
+    let wb = read_zarr_window_for_query(
         store,
-        &sel_var.store_prefix,
-        sel_var.meta,
-        band_idx,
+        sel_var,
+        selection,
         wx0,
         wy0,
         wx1,
         wy1,
         16,
         &caps,
+        q,
     )
     .await?;
     let refs = wb.block_refs();
-    let mut src = wb.as_band_source(&refs);
-    if !q.unscale {
-        src.scale_offset = None;
-    }
-    if let Some(nd) = q.nodata {
-        src = src.with_nodata_override(Some(nd));
-    }
+    let src = configure_band_source(&wb, &refs, q, selection);
 
     let mode = q.resample_mode();
     let mut plane = vec![f32::NAN; n_px];
@@ -2211,7 +2406,7 @@ async fn render_zarr_rect(
     store: &ServerZarrStore,
     sel_var: &cogzilla_zarr::SelectedVariable<'_>,
     geo: &ZarrGeo,
-    band_idx: Option<u64>,
+    selection: &ZarrBandSelection,
     dst_crs: &CrsModel,
     dst_bounds: [f64; 4],
     dst_epsg: u16,
@@ -2227,7 +2422,7 @@ async fn render_zarr_rect(
         store,
         sel_var,
         geo,
-        band_idx,
+        selection,
         dst_crs,
         dst_bounds,
         dst_epsg,
@@ -2545,7 +2740,7 @@ async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &s
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
-    let band_idx = resolve_band_index(&store, &group, &sel_var, q).await?;
+    let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
     let (mut sx, sy) = if let Some(epsg) = q.coord_crs {
         let src_crs = CrsModel::from_epsg(epsg).map_err(|e| ZarrError::UnsupportedCrs {
@@ -2584,29 +2779,23 @@ async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &s
     }
 
     let caps = ZarrCaps::from_env();
-    let wb = read_chunk_window_for_band_with_caps(
+    let wb = read_zarr_window_for_query(
         &store,
-        &sel_var.store_prefix,
-        sel_var.meta,
-        band_idx,
+        &sel_var,
+        &selection,
         col as u32,
         row as u32,
         (col as u32) + 1,
         (row as u32) + 1,
         1,
         &caps,
+        q,
     )
     .await?;
     let refs = wb.block_refs();
-    let mut src = wb.as_band_source(&refs);
-    if !q.unscale {
-        src.scale_offset = None;
-    }
-    if let Some(nd) = q.nodata {
-        src = src.with_nodata_override(Some(nd));
-    }
+    let src = configure_band_source(&wb, &refs, q, &selection);
 
-    let val_json = if sel_var.meta.dtype.needs_f64() {
+    let val_json = if sel_var.meta.dtype.needs_f64() || selection.is_temporal() {
         let v = src.sample_f64_checked(col, row);
         if v.is_nan() { Value::Null } else { json!(v) }
     } else {
@@ -2635,25 +2824,37 @@ async fn handle_preview(
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
-    let band_idx = resolve_band_index(&store, &group, &sel_var, q).await?;
+    let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
-    let auto_etag = crate::stats::auto_rescale::resolve_zarr_rescale(
-        engine,
-        &store,
-        &hierarchy,
-        &sel_var,
-        q.group.as_deref(),
-        q.variable.as_deref(),
-        band_idx,
-        &mut q_res.rescale,
-        q.expression.as_deref(),
-        q.algorithm.as_deref(),
-        q.threshold,
-        q.unscale,
-        q.nodata,
-        &validator,
-    )
-    .await?;
+    let auto_etag = match &selection {
+        ZarrBandSelection::Single(band_idx) => {
+            crate::stats::auto_rescale::resolve_zarr_rescale(
+                engine,
+                &store,
+                &hierarchy,
+                &sel_var,
+                q.group.as_deref(),
+                q.variable.as_deref(),
+                *band_idx,
+                &mut q_res.rescale,
+                q.expression.as_deref(),
+                q.algorithm.as_deref(),
+                q.threshold,
+                q.unscale,
+                q.nodata,
+                &validator,
+            )
+            .await?
+        }
+        ZarrBandSelection::Temporal(_) => {
+            if q.rescale.as_ref().is_some_and(|r| r.is_percentile()) {
+                return Err(ZarrError::InvalidSelection {
+                    detail: "rescale=auto / percentile rescale is not supported with temporal_op".into(),
+                });
+            }
+            None
+        }
+    };
     let q = &q_res;
 
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
@@ -2683,7 +2884,7 @@ async fn handle_preview(
         &store,
         &sel_var,
         &geo,
-        band_idx,
+        &selection,
         &geo.crs.model,
         geo.bounds,
         geo.crs.epsg.unwrap_or(4326),
@@ -2768,25 +2969,37 @@ async fn handle_bbox(
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
-    let band_idx = resolve_band_index(&store, &group, &sel_var, q).await?;
+    let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
-    let auto_etag = crate::stats::auto_rescale::resolve_zarr_rescale(
-        engine,
-        &store,
-        &hierarchy,
-        &sel_var,
-        q.group.as_deref(),
-        q.variable.as_deref(),
-        band_idx,
-        &mut q_res.rescale,
-        q.expression.as_deref(),
-        q.algorithm.as_deref(),
-        q.threshold,
-        q.unscale,
-        q.nodata,
-        &validator,
-    )
-    .await?;
+    let auto_etag = match &selection {
+        ZarrBandSelection::Single(band_idx) => {
+            crate::stats::auto_rescale::resolve_zarr_rescale(
+                engine,
+                &store,
+                &hierarchy,
+                &sel_var,
+                q.group.as_deref(),
+                q.variable.as_deref(),
+                *band_idx,
+                &mut q_res.rescale,
+                q.expression.as_deref(),
+                q.algorithm.as_deref(),
+                q.threshold,
+                q.unscale,
+                q.nodata,
+                &validator,
+            )
+            .await?
+        }
+        ZarrBandSelection::Temporal(_) => {
+            if q.rescale.as_ref().is_some_and(|r| r.is_percentile()) {
+                return Err(ZarrError::InvalidSelection {
+                    detail: "rescale=auto / percentile rescale is not supported with temporal_op".into(),
+                });
+            }
+            None
+        }
+    };
     let q = &q_res;
 
     let (out_w, out_h) = dims.unwrap_or((256, 256));
@@ -2799,7 +3012,7 @@ async fn handle_bbox(
         &store,
         &sel_var,
         &geo,
-        band_idx,
+        &selection,
         &dst_crs,
         dst_bounds,
         dst_epsg,
