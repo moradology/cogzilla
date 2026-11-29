@@ -71,6 +71,11 @@ pub(crate) const WEIGHTED_STATS_WGSL: &str = concat!(
     "\n",
     include_str!("shaders/weighted_stats.wgsl"),
 );
+pub(crate) const VIEWSHED_WGSL: &str = concat!(
+    include_str!("shaders/common_math.wgsl"),
+    "\n",
+    include_str!("shaders/viewshed.wgsl"),
+);
 
 #[cfg(test)]
 mod tests {

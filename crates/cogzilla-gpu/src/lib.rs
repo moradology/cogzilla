@@ -12,6 +12,7 @@ pub mod policy;
 pub mod resample;
 pub(crate) mod shaders;
 pub mod stats;
+pub mod viewshed;
 pub mod weighted_stats;
 pub(crate) mod wgpu_util;
 
@@ -33,5 +34,6 @@ pub use policy::{
 pub use resample::GpuSlab;
 pub use stats::{GpuBandStats, GpuStatsReducer, decode_stats_readback};
 pub use cogzilla_raster::{CurvatureKind, DemAlgorithm};
+pub use viewshed::GpuViewshedRunner;
 pub use weighted_stats::{GpuWeightedBandStats, GpuWeightedStatsReducer};
 pub use wgpu;

@@ -18,7 +18,7 @@ use cogzilla_gpu::{
     CoalescedJob, CoalescedOutput, DispatchPolicy, DispatchRequest, GpuCoalescer,
     GpuColorFormula, GpuColormapMode, GpuContext, GpuJpegEncoder,
     GpuMosaicCompositor, GpuMultiBandCache, GpuOp, GpuPixelOutput, GpuSlab,
-    GpuSlabCache, GpuStatsReducer, GpuTileBatcher, GpuWeightedStatsReducer,
+    GpuSlabCache, GpuStatsReducer, GpuTileBatcher, GpuViewshedRunner, GpuWeightedStatsReducer,
     MosaicCompositeResult as GpuMosaicResult, MosaicOutput, MosaicUpload, MultiBandSlabKey,
     OwnedCoordPlan, PolicyOverride, SlabKey, TileCoordSlice, pack_rgb_lut,
 };
@@ -158,6 +158,7 @@ pub struct GpuBackend {
     jpeg: Mutex<GpuJpegEncoder>,
     stats: Mutex<GpuStatsReducer>,
     weighted_stats: Mutex<GpuWeightedStatsReducer>,
+    viewshed: Mutex<GpuViewshedRunner>,
     in_flight: AtomicUsize,
 }
 
@@ -168,13 +169,36 @@ impl GpuBackend {
         self.in_flight.load(Ordering::Relaxed)
     }
 
-    /// Optional GPU polar WGSL viewshed acceleration (wired in Stage 4).
+    /// Optional GPU polar WGSL viewshed acceleration gated by [`DispatchPolicy`].
     pub fn try_viewshed_polar(
         &self,
-        _dem: &[f32],
-        _params: &cogzilla_raster::ViewshedParams,
+        dem: &[f32],
+        params: &cogzilla_raster::ViewshedParams,
     ) -> Option<cogzilla_raster::ViewshedOutput> {
-        None
+        let n_cells = params.width.checked_mul(params.height)?;
+        if params.obs_col >= params.width || params.obs_row >= params.height {
+            return None;
+        }
+        if params.observer_elevation_m.is_none() {
+            let obs_z = dem.get(params.obs_row * params.width + params.obs_col)?;
+            if !obs_z.is_finite() {
+                return None;
+            }
+        }
+        let decision = self.policy.decide(&DispatchRequest {
+            op: GpuOp::ViewshedPolar,
+            dst_pixels: n_cells,
+            upload_bytes: n_cells * 4,
+            readback_bytes: n_cells * 8,
+            batch_size: 1,
+            in_flight: self.in_flight(),
+        });
+        if !decision.use_gpu {
+            return None;
+        }
+        let _guard = InFlightGuard(&self.in_flight);
+        let mut runner = self.viewshed.lock().ok()?;
+        runner.compute(dem, params).ok()
     }
 }
 
@@ -768,6 +792,7 @@ impl GpuBackend {
         let jpeg = Mutex::new(GpuJpegEncoder::new(&ctx));
         let stats = Mutex::new(GpuStatsReducer::new(&ctx));
         let weighted_stats = Mutex::new(GpuWeightedStatsReducer::new(&ctx));
+        let viewshed = Mutex::new(GpuViewshedRunner::new(&ctx));
         Some(Arc::new(Self {
             ctx,
             policy,
@@ -779,6 +804,7 @@ impl GpuBackend {
             jpeg,
             stats,
             weighted_stats,
+            viewshed,
             in_flight: AtomicUsize::new(0),
         }))
     }
