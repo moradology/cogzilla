@@ -234,13 +234,16 @@ where
                     def.name
                 )));
             }
-            let is_dem_alg = dem_def.is_some_and(|d| d.kind == crate::algorithms::AlgorithmKind::Dem);
+            let is_dem_alg = dem_def.is_some_and(|d| {
+                d.kind == crate::algorithms::AlgorithmKind::Dem
+                    || d.id == crate::algorithms::AlgorithmId::LuptonRgb
+            });
             let is_spatial_alg = dem_def.is_some_and(|d| {
                 matches!(
                     d.kind,
                     crate::algorithms::AlgorithmKind::Dem
                         | crate::algorithms::AlgorithmKind::Windowed
-                )
+                ) || d.id == crate::algorithms::AlgorithmId::LuptonRgb
             });
             if is_spatial_alg {
                 // Band math reads the stack the image routes read: asset names rewritten and
@@ -276,9 +279,7 @@ where
                     BandRequest::Single { .. }
                         | BandRequest::Dem { .. }
                         | BandRequest::CustomExpr { .. }
-                        | BandRequest::Spectral1 { .. }
-                        | BandRequest::Spectral2 { .. }
-                        | BandRequest::Spectral3 { .. }
+                        | BandRequest::Spectral { .. }
                         | BandRequest::Speckle { .. }
                 ) {
                     let stat = render_native_preview_stats(
@@ -507,13 +508,16 @@ where
                     def.name
                 )));
             }
-            let is_dem_alg = dem_def.is_some_and(|d| d.kind == crate::algorithms::AlgorithmKind::Dem);
+            let is_dem_alg = dem_def.is_some_and(|d| {
+                d.kind == crate::algorithms::AlgorithmKind::Dem
+                    || d.id == crate::algorithms::AlgorithmId::LuptonRgb
+            });
             let is_spatial_alg = dem_def.is_some_and(|d| {
                 matches!(
                     d.kind,
                     crate::algorithms::AlgorithmKind::Dem
                         | crate::algorithms::AlgorithmKind::Windowed
-                )
+                ) || d.id == crate::algorithms::AlgorithmId::LuptonRgb
             });
             let mut post_hist = None;
             // Band math reads the assets stacked band by band, as the GET statistics do.
@@ -621,9 +625,7 @@ where
                                 BandRequest::Single { .. }
                                     | BandRequest::Dem { .. }
                                     | BandRequest::CustomExpr { .. }
-                                    | BandRequest::Spectral1 { .. }
-                                    | BandRequest::Spectral2 { .. }
-                                    | BandRequest::Spectral3 { .. }
+                                    | BandRequest::Spectral { .. }
                                     | BandRequest::Speckle { .. }
                             ) {
                                 let stat = render_wgs84_bbox_stats(
@@ -1275,6 +1277,7 @@ where
                                 treq.bands,
                                 BandRequest::Rgb { .. }
                                     | BandRequest::SarRgb { .. }
+                                    | BandRequest::LuptonRgb { .. }
                                     | BandRequest::CustomExprRgb { .. }
                                     | BandRequest::Terrain { .. }
                             ))

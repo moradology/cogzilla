@@ -9144,3 +9144,464 @@ async fn sar_speckle_lee_and_gamma_map_opera_rtc_and_stac_sar_rgb() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+
+#[tokio::test]
+async fn lupton_rgb_highlight_preservation_and_spectral_presets() {
+    let tmp = std::env::temp_dir().join(format!("cogzilla_lupton_spec_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let bounds = [-122.5f64, 37.5, -122.0, 38.0];
+    let write_u16_tif = |path: &std::path::Path, w: u32, h: u32, nb: u16, photometric: u16, data: &[u16]| {
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        let n_entries = 13u16;
+        let ifd_end = 8 + 2 + (n_entries as u32) * 12 + 4;
+        let bps_off = ifd_end;
+        let bps_bytes = if nb > 2 { (nb as u32) * 2 } else { 0 };
+        let scale_off = bps_off + bps_bytes;
+        let tiepoint_off = scale_off + 24;
+        let geokey_off = tiepoint_off + 48;
+        let data_off = geokey_off + 24;
+        let byte_len = (data.len() * 2) as u32;
+
+        buf.extend_from_slice(&n_entries.to_le_bytes());
+        let push = |b: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+            b.extend_from_slice(&tag.to_le_bytes());
+            b.extend_from_slice(&ty.to_le_bytes());
+            b.extend_from_slice(&count.to_le_bytes());
+            b.extend_from_slice(&val.to_le_bytes());
+        };
+        push(&mut buf, 256, 4, 1, w);
+        push(&mut buf, 257, 4, 1, h);
+        let bps_val = if nb == 1 {
+            16u32
+        } else if nb == 2 {
+            16u32 | (16u32 << 16)
+        } else {
+            bps_off
+        };
+        push(&mut buf, 258, 3, u32::from(nb), bps_val);
+        push(&mut buf, 259, 3, 1, 1);
+        push(&mut buf, 262, 3, 1, u32::from(photometric));
+        push(&mut buf, 273, 4, 1, data_off);
+        push(&mut buf, 277, 3, 1, u32::from(nb));
+        push(&mut buf, 278, 4, 1, h);
+        push(&mut buf, 279, 4, 1, byte_len);
+        push(&mut buf, 284, 3, 1, 1);
+        push(&mut buf, 33550, 12, 3, scale_off);
+        push(&mut buf, 33922, 12, 6, tiepoint_off);
+        push(&mut buf, 34735, 3, 12, geokey_off);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+
+        if nb > 2 {
+            for _ in 0..nb {
+                buf.extend_from_slice(&16u16.to_le_bytes());
+            }
+        }
+        let sx = (bounds[2] - bounds[0]) / f64::from(w);
+        let sy = (bounds[3] - bounds[1]) / f64::from(h);
+        for v in [sx, sy, 0.0f64] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0.0f64, 0.0, 0.0, bounds[0], bounds[3], 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for &px in data {
+            buf.extend_from_slice(&px.to_le_bytes());
+        }
+        std::fs::write(path, buf).unwrap();
+    };
+
+    // 1. High-dynamic-range 3-band uint16 RGB scene: dark water -> vegetation -> bright cloud glint (3:2:1).
+    let (w, h) = (96u32, 64u32);
+    let mut hdr_rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        let wave = ((y % 8) as u16) * 20;
+        for x in 0..w {
+            let (r, g, b) = if x < 32 {
+                (300 + wave, 220 + wave / 2, 160 + wave / 2) // dark water (~0.02..0.03)
+            } else if x < 64 {
+                (1200 + wave * 3, 2100 + wave * 4, 900 + wave * 2) // land/veg
+            } else {
+                // Bright warm cloud/glint above typical rescale_max=3000 with exact 3:2:1 net ratio above min=100
+                (15_100, 10_100, 5_100)
+            };
+            hdr_rgb.extend_from_slice(&[r, g, b]);
+        }
+    }
+    let hdr_path = tmp.join("hdr_rgb.tif");
+    write_u16_tif(&hdr_path, w, h, 3, 2, &hdr_rgb);
+
+    // 2. 4-band uint16 scene for BSI ([SWIR, RED, NIR, BLUE]), EVI2, MSAVI, RVI, MNDWI, NDMI, NDBI, GNDVI, NDRE, RFDI.
+    let mut ms4 = Vec::with_capacity((w * h * 4) as usize);
+    for _y in 0..h {
+        for x in 0..w {
+            let (b1, b2, b3, b4) = if x < 48 {
+                (4500u16, 3200u16, 1800u16, 1400u16) // bare soil / built-up / VV>VH
+            } else {
+                (1200u16, 1100u16, 6200u16, 800u16) // dense vegetation / wet
+            };
+            ms4.extend_from_slice(&[b1, b2, b3, b4]);
+        }
+    }
+    let ms4_path = tmp.join("ms4.tif");
+    write_u16_tif(&ms4_path, w, h, 4, 1, &ms4);
+
+    let one_path = tmp.join("one.tif");
+    write_u16_tif(&one_path, 16, 16, 1, 1, &vec![500u16; 256]);
+
+    let engine = Arc::new(TileEngine::new(64 * 1024 * 1024));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_listener(engine, listener).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Verify /algorithms/lupton_rgb metadata + 400 validations.
+    let meta_r = client.get(format!("{base}/algorithms/lupton_rgb")).send().await.unwrap();
+    assert_eq!(meta_r.status(), 200);
+    let meta: serde_json::Value = serde_json::from_slice(&meta_r.bytes().await.unwrap()).unwrap();
+    assert_eq!(meta["outputs"]["nbands"], 3);
+    assert_eq!(meta["outputs"]["dtype"], "uint8");
+
+    let bad_q = client
+        .get(format!(
+            "{base}/cog/preview.png?url={}&algorithm=lupton_rgb&algorithm_params=%7B%22q%22%3A-1%7D",
+            hdr_path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_q.status(), 400);
+
+    let bad_1band = client
+        .get(format!(
+            "{base}/cog/preview.png?url={}&algorithm=lupton_rgb",
+            one_path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_1band.status(), 400);
+
+    let bad_bsi_3band = client
+        .get(format!(
+            "{base}/cog/preview.png?url={}&expression=bsi",
+            hdr_path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_bsi_3band.status(), 400);
+
+    // Compare clipped linear rescale=0,3000 vs Lupton asinh RGB on HDR bright cloud & dark water.
+    let parse_u8_npy = |npy: &[u8]| -> (String, Vec<u8>) {
+        assert_eq!(&npy[..6], b"\x93NUMPY");
+        let hlen = u16::from_le_bytes(npy[8..10].try_into().unwrap()) as usize;
+        let hdr = std::str::from_utf8(&npy[10..10 + hlen]).unwrap().to_string();
+        (hdr, npy[10 + hlen..].to_vec())
+    };
+    let lin_npy_r = client
+        .get(format!(
+            "{base}/cog/preview.npy?url={}&bidx=1&bidx=2&bidx=3&rescale=0,3000&max_size=0&resampling=nearest",
+            hdr_path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lin_npy_r.status(), 200);
+    let (lin_hdr, lin_u8) = parse_u8_npy(&lin_npy_r.bytes().await.unwrap());
+    assert!(lin_hdr.contains("'|u1'"), "expected uint8 npy, got {lin_hdr}");
+
+    let lup_npy_r = client
+        .get(format!(
+            "{base}/cog/preview.npy?url={}&algorithm=lupton_rgb&algorithm_params=%7B%22q%22%3A8%2C%22stretch%22%3A2000%2C%22minimum%22%3A%5B100%2C100%2C100%5D%7D&max_size=0&resampling=nearest",
+            hdr_path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lup_npy_r.status(), 200);
+    let (lup_hdr, lup_u8) = parse_u8_npy(&lup_npy_r.bytes().await.unwrap());
+    assert!(lup_hdr.contains("'|u1'") && lup_hdr.contains("(4, 64, 96)"), "got {lup_hdr}");
+
+    let npix = (w * h) as usize;
+    let bright_idx = 32 * (w as usize) + 80; // bright cloud pixel [15100, 10100, 5100]
+    let dark_idx = 32 * (w as usize) + 10; // dark water pixel
+    let lin_bright = [lin_u8[bright_idx], lin_u8[npix + bright_idx], lin_u8[2 * npix + bright_idx]];
+    let lup_bright = [lup_u8[bright_idx], lup_u8[npix + bright_idx], lup_u8[2 * npix + bright_idx]];
+    let lup_dark = [lup_u8[dark_idx], lup_u8[npix + dark_idx], lup_u8[2 * npix + dark_idx]];
+    // Linear rescale clips all three channels of bright highlight to [255, 255, 255] white!
+    assert_eq!(lin_bright, [255, 255, 255]);
+    // Lupton keeps bright highlight unsaturated with ~3:2:1 hue intact & dark water clearly resolved!
+    assert!(lup_bright[0] > lup_bright[1] && lup_bright[1] > lup_bright[2]);
+    let rg = f32::from(lup_bright[0]) / f32::from(lup_bright[1]);
+    let rb = f32::from(lup_bright[0]) / f32::from(lup_bright[2]);
+    assert!((rg - 1.5).abs() < 0.04, "R/G ratio shifted: {rg} ({lup_bright:?})");
+    assert!((rb - 3.0).abs() < 0.08, "R/B ratio shifted: {rb} ({lup_bright:?})");
+    assert!(lup_dark[0] >= 12 && lup_dark[0] > lup_dark[1], "dark water crushed: {lup_dark:?}");
+
+    // Test Lupton + ColorFormula composition & PNG output on real Landsat C2 STAC fixture
+    // (or a self-contained synthetic 3-asset STAC item when benches/fixtures is absent in CI).
+    let landsat_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../benches/fixtures/landsat_c2_stac.json");
+    let landsat_stac = if landsat_fixture.exists() {
+        landsat_fixture
+    } else {
+        let r_path = tmp.join("stac_red.tif");
+        let g_path = tmp.join("stac_green.tif");
+        let b_path = tmp.join("stac_blue.tif");
+        write_u16_tif(&r_path, w, h, 1, 1, &vec![14_000u16; npix]);
+        write_u16_tif(&g_path, w, h, 1, 1, &vec![11_000u16; npix]);
+        write_u16_tif(&b_path, w, h, 1, 1, &vec![8_500u16; npix]);
+        let stac_path = tmp.join("synthetic_landsat_stac.json");
+        let item = serde_json::json!({
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": "synthetic-landsat",
+            "bbox": [-122.0, 46.0, -121.0, 47.0],
+            "geometry": null,
+            "properties": {"datetime": "2025-01-01T00:00:00Z"},
+            "links": [],
+            "assets": {
+                "red": {"href": r_path.display().to_string(), "type": "image/tiff"},
+                "green": {"href": g_path.display().to_string(), "type": "image/tiff"},
+                "blue": {"href": b_path.display().to_string(), "type": "image/tiff"}
+            }
+        });
+        std::fs::write(&stac_path, item.to_string()).unwrap();
+        stac_path
+    };
+    let stac_lin = client
+        .get(format!(
+            "{base}/stac/preview.png?url={}&assets=red&assets=green&assets=blue&rescale=7500,14500&max_size=256",
+            landsat_stac.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stac_lin.status(), 200);
+    let stac_lin_bytes = stac_lin.bytes().await.unwrap();
+    assert_eq!(&stac_lin_bytes[..4], b"\x89PNG");
+
+    let stac_lup = client
+        .get(format!(
+            "{base}/stac/preview.png?url={}&assets=red&assets=green&assets=blue&algorithm=lupton_rgb&algorithm_params=%7B%22q%22%3A8%2C%22stretch%22%3A6500%2C%22minimum%22%3A7000%7D&color_formula=Saturation%201.15&max_size=256",
+            landsat_stac.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stac_lup.status(), 200);
+    let stac_lup_bytes = stac_lup.bytes().await.unwrap();
+    assert_eq!(&stac_lup_bytes[..4], b"\x89PNG");
+
+    let hdr_lin_png = client
+        .get(format!(
+            "{base}/cog/preview.png?url={}&bidx=1&bidx=2&bidx=3&rescale=0,3000&max_size=256&resampling=nearest",
+            hdr_path.display()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let hdr_lup_png = client
+        .get(format!(
+            "{base}/cog/preview.png?url={}&algorithm=lupton_rgb&algorithm_params=%7B%22q%22%3A8%2C%22stretch%22%3A2000%2C%22minimum%22%3A%5B100%2C100%2C100%5D%7D&max_size=256&resampling=nearest",
+            hdr_path.display()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+
+    // Verify Landsat STAC statistics & slippy tile with algorithm=lupton_rgb.
+    let stac_stats = client
+        .get(format!(
+            "{base}/stac/statistics?url={}&assets=red&assets=green&assets=blue&algorithm=lupton_rgb&algorithm_params=%7B%22q%22%3A8%2C%22stretch%22%3A6500%2C%22minimum%22%3A7000%7D&max_size=128",
+            landsat_stac.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stac_stats.status(), 200);
+    let stac_stats_json: serde_json::Value =
+        serde_json::from_slice(&stac_stats.bytes().await.unwrap()).unwrap();
+    assert!(stac_stats_json.get("b1").is_some() && stac_stats_json.get("b3").is_some());
+
+    // Verify all new SpectralExpr presets match explicit expression= to < 1e-5 on .npy.
+    let parse_f_npy_b1 = |npy: &[u8]| -> Vec<f32> {
+        let hlen = u16::from_le_bytes(npy[8..10].try_into().unwrap()) as usize;
+        let hdr = std::str::from_utf8(&npy[10..10 + hlen]).unwrap();
+        let body = &npy[10 + hlen..];
+        if hdr.contains("'<f8'") {
+            body[..npix * 8]
+                .chunks_exact(8)
+                .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32)
+                .collect()
+        } else {
+            assert!(hdr.contains("'<f4'"), "expected f32 or f64 npy, got {hdr}");
+            body[..npix * 4]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        }
+    };
+    let cases = [
+        ("mndwi", "bidx=1&bidx=2", "(b1-b2)/(b1+b2)"),
+        ("Mndwi", "bidx=1&bidx=2", "(b1-b2)/(b1+b2)"),
+        ("ndmi", "bidx=1&bidx=2", "(b1-b2)/(b1+b2)"),
+        ("ndbi", "bidx=1&bidx=2", "(b1-b2)/(b1+b2)"),
+        ("gndvi", "bidx=1&bidx=2", "(b1-b2)/(b1+b2)"),
+        ("ndre", "bidx=1&bidx=2", "(b1-b2)/(b1+b2)"),
+        ("rfdi", "bidx=1&bidx=2", "(b1-b2)/(b1+b2)"),
+        ("EVI2", "bidx=3&bidx=2", "2.5*(b3-b2)/(b3+2.4*b2+1)"),
+        (
+            "msavi",
+            "bidx=3&bidx=2",
+            "0.5*(2*b3+1-sqrt((2*b3+1)*(2*b3+1)-8*(b3-b2)))",
+        ),
+        ("rvi", "bidx=1&bidx=2", "4*b2/(b1+b2)"),
+        ("BSI", "bidx=1&bidx=2&bidx=3&bidx=4", "((b1+b2)-(b3+b4))/((b1+b2)+(b3+b4))"),
+    ];
+    for (preset, bidx_q, explicit) in cases {
+        let enc_exp = explicit.replace('+', "%2B");
+        let p_resp = client
+            .get(format!(
+                "{base}/cog/preview.npy?url={}&{bidx_q}&expression={preset}&max_size=0&resampling=nearest",
+                ms4_path.display()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(p_resp.status(), 200, "preset {preset} failed");
+        let e_resp = client
+            .get(format!(
+                "{base}/cog/preview.npy?url={}&expression={enc_exp}&max_size=0&resampling=nearest",
+                ms4_path.display()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(e_resp.status(), 200, "explicit {explicit} failed");
+        let pv = parse_f_npy_b1(&p_resp.bytes().await.unwrap());
+        let ev = parse_f_npy_b1(&e_resp.bytes().await.unwrap());
+        let max_diff = pv
+            .iter()
+            .zip(&ev)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff < 1e-5, "{preset} vs {explicit}: max_diff={max_diff}");
+    }
+
+    // Verify OPERA RTC-S1 real COGs (or synthetic VV/VH COGs in CI) with expression=rvi & expression=rfdi via /stac/statistics.
+    let vv_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benches/fixtures/opera_rtc_s1_VV.tif");
+    let vh_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benches/fixtures/opera_rtc_s1_VH.tif");
+    let (vv, vh) = if vv_fixture.exists() && vh_fixture.exists() {
+        (vv_fixture, vh_fixture)
+    } else {
+        let vv_syn = tmp.join("sar_vv.tif");
+        let vh_syn = tmp.join("sar_vh.tif");
+        write_u16_tif(&vv_syn, w, h, 1, 1, &vec![3000u16; npix]);
+        write_u16_tif(&vh_syn, w, h, 1, 1, &vec![1000u16; npix]);
+        (vv_syn, vh_syn)
+    };
+    let info_vv: serde_json::Value = serde_json::from_slice(
+        &client
+            .get(format!("{base}/cog/bounds?url={}", vv.display()))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let sar_bounds = &info_vv["bounds"];
+    let sar_stac = tmp.join("sar_stac.json");
+    let sar_item = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "opera-sar",
+        "bbox": sar_bounds,
+        "geometry": null,
+        "properties": {"datetime": "2025-01-01T00:00:00Z"},
+        "links": [],
+        "assets": {
+            "vv": {"href": vv.display().to_string(), "type": "image/tiff"},
+            "vh": {"href": vh.display().to_string(), "type": "image/tiff"}
+        }
+    });
+    std::fs::write(&sar_stac, sar_item.to_string()).unwrap();
+    let rvi_stats: serde_json::Value = serde_json::from_slice(
+        &client
+            .get(format!(
+                "{base}/stac/statistics?url={}&assets=vv&assets=vh&expression=rvi&max_size=128",
+                sar_stac.display()
+            ))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let rfdi_stats: serde_json::Value = serde_json::from_slice(
+        &client
+            .get(format!(
+                "{base}/stac/statistics?url={}&assets=vv&assets=vh&expression=rfdi&max_size=128",
+                sar_stac.display()
+            ))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(rvi_stats["b1"]["mean"].as_f64().unwrap() > 0.0);
+    assert!(rfdi_stats["b1"]["mean"].as_f64().unwrap() > 0.0);
+
+    // Optional visual artifact dump for PR #725 panel generation.
+    if let Ok(dir) = std::env::var("COGZILLA_WRITE_DEMO_DIR") {
+        let out_dir = std::path::Path::new(&dir);
+        std::fs::create_dir_all(out_dir).unwrap();
+        let opera_rvi = client
+            .get(format!(
+                "{base}/stac/preview.png?url={}&assets=vv&assets=vh&expression=rvi&rescale=0.68,0.78&colormap_name=viridis&max_size=256",
+                sar_stac.display()
+            ))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        std::fs::write(out_dir.join("landsat_linear.png"), &stac_lin_bytes).unwrap();
+        std::fs::write(out_dir.join("landsat_lupton.png"), &stac_lup_bytes).unwrap();
+        std::fs::write(out_dir.join("opera_rvi.png"), &opera_rvi).unwrap();
+        std::fs::write(out_dir.join("hdr_linear.png"), &hdr_lin_png).unwrap();
+        std::fs::write(out_dir.join("hdr_lupton.png"), &hdr_lup_png).unwrap();
+    }
+
+    eprintln!(
+        "DEMO_725_HDR_LINEAR={:?}\nDEMO_725_HDR_LUPTON_BRIGHT={:?}\nDEMO_725_HDR_LUPTON_DARK={:?}\nDEMO_725_LANDSAT_LUPTON_B1={}\nDEMO_725_OPERA_RVI={}\nDEMO_725_OPERA_RFDI={}",
+        lin_bright, lup_bright, lup_dark, stac_stats_json["b1"], rvi_stats["b1"], rfdi_stats["b1"]
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

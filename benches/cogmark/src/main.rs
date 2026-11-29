@@ -346,9 +346,9 @@ async fn main() {
                 TileRequest {
                     tile: TileCoord { z: 12, x: 652, y: 1583 },
                     tile_size: 256,
-                    bands: BandRequest::Spectral2 {
+                    bands: BandRequest::Spectral {
                         expr: SpectralExpr::NormalizedDiff,
-                        bands_1based: [1, 2],
+                        bands_1based: [1, 2, 3, 4],
                         rescale: (-0.5, 0.5),
                         colormap: ColormapName::Ndvi,
                     },
@@ -566,9 +566,9 @@ async fn main() {
         let req_ndvi = TileRequest {
             tile: TileCoord { z: 12, x: 652, y: 1583 },
             tile_size: 256,
-            bands: BandRequest::Spectral2 {
+            bands: BandRequest::Spectral {
                 expr: SpectralExpr::NormalizedDiff,
-                bands_1based: [1, 2],
+                bands_1based: [1, 2, 3, 4],
                 rescale: (-0.5, 0.5),
                 colormap: ColormapName::Ndvi,
             },

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_kernel::{
     BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram,
-    OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
+    LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
 };
 use cogzilla_proj::CoordPlan;
 
@@ -161,6 +161,13 @@ pub enum GpuBboxOutput<'a> {
     },
     StyledRgb {
         style: &'a RgbStyle,
+        color_formula: Option<&'a ColorFormula>,
+        return_mask: bool,
+    },
+    StyledLuptonRgb {
+        params: &'a LuptonParams,
+        resample: ResampleMode,
+        format: OutputFormat,
         color_formula: Option<&'a ColorFormula>,
         return_mask: bool,
     },
@@ -483,6 +490,21 @@ impl GpuBackend {
         _plan: &CoordPlan<N>,
         _srcs: &[BandSource<'_>; 3],
         _style: &RgbStyle,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
+    pub async fn try_render_lupton_rgb<const N: usize>(
+        &self,
+        _cog_id: u64,
+        _ifd_idx: usize,
+        _bands_1based: [u16; 3],
+        _plan: &CoordPlan<N>,
+        _srcs: &[BandSource<'_>; 3],
+        _params: &LuptonParams,
+        _resample: ResampleMode,
+        _format: OutputFormat,
     ) -> Option<Bytes> {
         None
     }

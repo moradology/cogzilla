@@ -40,18 +40,43 @@ pub enum SpectralExpr {
     /// Enhanced Vegetation Index (3 bands: NIR, RED, BLUE):
     /// `2.5 * (NIR - RED) / (NIR + 6.0 * RED - 7.5 * BLUE + 1.0)`
     Evi,
+    /// Two-Band Enhanced Vegetation Index (2 bands: NIR, RED):
+    /// `2.5 * (NIR - RED) / (NIR + 2.4 * RED + 1.0)`
+    Evi2,
+    /// Modified Soil-Adjusted Vegetation Index (2 bands: NIR, RED):
+    /// `0.5 * (2*NIR + 1 - sqrt((2*NIR + 1)^2 - 8*(NIR - RED)))`
+    Msavi,
+    /// Radar Vegetation Index (2 bands: VV, VH): `4 * VH / (VV + VH)`
+    Rvi,
+    /// Bare Soil Index (4 bands: SWIR, RED, NIR, BLUE):
+    /// `((SWIR + RED) - (NIR + BLUE)) / ((SWIR + RED) + (NIR + BLUE))`
+    Bsi,
 }
 
 impl SpectralExpr {
     pub fn from_str_opt(s: &str) -> Option<Self> {
-        match s {
+        let b = s.as_bytes();
+        if b.len() > 16 {
+            return None;
+        }
+        let mut buf = [0u8; 16];
+        for (dst, &src) in buf.iter_mut().zip(b) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let lower = std::str::from_utf8(&buf[..b.len()]).ok()?;
+        match lower {
             "db" | "sar_db" | "decibel" => Some(Self::Db),
             "sar_rgb" | "sarrgb" | "dualpol" => Some(Self::SarRgb),
-            "ndvi" | "ndwi" | "nbr" | "ndsi" | "nd" | "normdiff" => Some(Self::NormalizedDiff),
+            "ndvi" | "ndwi" | "mndwi" | "ndmi" | "ndbi" | "gndvi" | "ndre" | "rfdi" | "nbr"
+            | "ndsi" | "nd" | "normdiff" => Some(Self::NormalizedDiff),
             "savi" => Some(Self::Savi),
             "ratio" => Some(Self::Ratio),
             "diff" => Some(Self::Diff),
             "evi" => Some(Self::Evi),
+            "evi2" => Some(Self::Evi2),
+            "msavi" | "msavi2" => Some(Self::Msavi),
+            "rvi" => Some(Self::Rvi),
+            "bsi" => Some(Self::Bsi),
             _ => None,
         }
     }
@@ -61,7 +86,31 @@ impl SpectralExpr {
         match self {
             Self::Db => 1,
             Self::Evi => 3,
+            Self::Bsi => 4,
             _ => 2,
+        }
+    }
+
+    /// Default visualization rescale `(min, max)` when `?rescale=` is omitted.
+    #[inline(always)]
+    pub const fn default_rescale(self) -> (f32, f32) {
+        match self {
+            Self::Db => (-25.0, 0.0),
+            Self::Evi | Self::Evi2 | Self::Msavi => (-0.2, 0.8),
+            Self::Rvi => (0.0, 2.0),
+            _ => (-1.0, 1.0),
+        }
+    }
+
+    /// Evaluate any single-output preset over `b[..self.required_bands()]`.
+    #[inline(always)]
+    pub fn eval_slice(self, b: &[f32]) -> f32 {
+        match self.required_bands() {
+            1 => self.eval1(b[0]),
+            2 => self.eval2(b[0], b[1]),
+            3 => self.eval3(b[0], b[1], b[2]),
+            4 => self.eval4(b[0], b[1], b[2], b[3]),
+            _ => f32::NAN,
         }
     }
 
@@ -100,6 +149,31 @@ impl SpectralExpr {
                 }
             }
             Self::Diff => a - b,
+            Self::Evi2 => {
+                let d = a + 2.4 * b + 1.0;
+                if d.abs() < 1e-6 {
+                    f32::NAN
+                } else {
+                    2.5 * (a - b) / d
+                }
+            }
+            Self::Msavi => {
+                let t = 2.0 * a + 1.0;
+                let disc = t * t - 8.0 * (a - b);
+                if disc < 0.0 || disc.is_nan() {
+                    f32::NAN
+                } else {
+                    0.5 * (t - disc.sqrt())
+                }
+            }
+            Self::Rvi => {
+                let d = a + b;
+                if d.abs() < 1e-6 {
+                    f32::NAN
+                } else {
+                    4.0 * b / d
+                }
+            }
             _ => f32::NAN,
         }
     }
@@ -111,6 +185,18 @@ impl SpectralExpr {
             f32::NAN
         } else {
             2.5 * (nir - red) / d
+        }
+    }
+
+    #[inline(always)]
+    pub fn eval4(self, swir: f32, red: f32, nir: f32, blue: f32) -> f32 {
+        let sr = swir + red;
+        let nb = nir + blue;
+        let d = sr + nb;
+        if d.abs() < 1e-6 {
+            f32::NAN
+        } else {
+            (sr - nb) / d
         }
     }
 
@@ -163,6 +249,75 @@ impl SpectralExpr {
             Op::Add,
             Op::Div,
         ];
+        static EVI2_OPS: [Op; 13] = [
+            Op::PushConst(2.5),
+            Op::LoadBand(0),
+            Op::LoadBand(1),
+            Op::Sub,
+            Op::Mul,
+            Op::LoadBand(0),
+            Op::PushConst(2.4),
+            Op::LoadBand(1),
+            Op::Mul,
+            Op::Add,
+            Op::PushConst(1.0),
+            Op::Add,
+            Op::Div,
+        ];
+        static MSAVI_OPS: [Op; 26] = [
+            Op::PushConst(0.5),
+            Op::PushConst(2.0),
+            Op::LoadBand(0),
+            Op::Mul,
+            Op::PushConst(1.0),
+            Op::Add,
+            Op::PushConst(2.0),
+            Op::LoadBand(0),
+            Op::Mul,
+            Op::PushConst(1.0),
+            Op::Add,
+            Op::PushConst(2.0),
+            Op::LoadBand(0),
+            Op::Mul,
+            Op::PushConst(1.0),
+            Op::Add,
+            Op::Mul,
+            Op::PushConst(8.0),
+            Op::LoadBand(0),
+            Op::LoadBand(1),
+            Op::Sub,
+            Op::Mul,
+            Op::Sub,
+            Op::Sqrt,
+            Op::Sub,
+            Op::Mul,
+        ];
+        static RVI_OPS: [Op; 7] = [
+            Op::PushConst(4.0),
+            Op::LoadBand(1),
+            Op::Mul,
+            Op::LoadBand(0),
+            Op::LoadBand(1),
+            Op::Add,
+            Op::Div,
+        ];
+        static BSI_OPS: [Op; 15] = [
+            Op::LoadBand(0),
+            Op::LoadBand(1),
+            Op::Add,
+            Op::LoadBand(2),
+            Op::LoadBand(3),
+            Op::Add,
+            Op::Sub,
+            Op::LoadBand(0),
+            Op::LoadBand(1),
+            Op::Add,
+            Op::LoadBand(2),
+            Op::LoadBand(3),
+            Op::Add,
+            Op::Add,
+            Op::Div,
+        ];
         match self {
             Self::Db => Some(&DB_OPS),
             Self::NormalizedDiff => Some(&ND_OPS),
@@ -170,6 +325,10 @@ impl SpectralExpr {
             Self::Ratio => Some(&RATIO_OPS),
             Self::Diff => Some(&DIFF_OPS),
             Self::Evi => Some(&EVI_OPS),
+            Self::Evi2 => Some(&EVI2_OPS),
+            Self::Msavi => Some(&MSAVI_OPS),
+            Self::Rvi => Some(&RVI_OPS),
+            Self::Bsi => Some(&BSI_OPS),
             Self::SarRgb => None,
         }
     }
@@ -199,12 +358,36 @@ mod tests {
     }
 
     #[test]
+    fn spectral_expr_aliases_case_insensitive_and_rescale() {
+        for (name, expect, n, res) in [
+            ("NDVI", SpectralExpr::NormalizedDiff, 2, (-1.0, 1.0)),
+            ("Mndwi", SpectralExpr::NormalizedDiff, 2, (-1.0, 1.0)),
+            ("ndmi", SpectralExpr::NormalizedDiff, 2, (-1.0, 1.0)),
+            ("NDBI", SpectralExpr::NormalizedDiff, 2, (-1.0, 1.0)),
+            ("gndvi", SpectralExpr::NormalizedDiff, 2, (-1.0, 1.0)),
+            ("NDRE", SpectralExpr::NormalizedDiff, 2, (-1.0, 1.0)),
+            ("rfdi", SpectralExpr::NormalizedDiff, 2, (-1.0, 1.0)),
+            ("EVI2", SpectralExpr::Evi2, 2, (-0.2, 0.8)),
+            ("msavi", SpectralExpr::Msavi, 2, (-0.2, 0.8)),
+            ("RVI", SpectralExpr::Rvi, 2, (0.0, 2.0)),
+            ("bsi", SpectralExpr::Bsi, 4, (-1.0, 1.0)),
+        ] {
+            let parsed = SpectralExpr::from_str_opt(name).expect(name);
+            assert_eq!(parsed, expect, "{name}");
+            assert_eq!(parsed.required_bands(), n, "{name}");
+            assert_eq!(parsed.default_rescale(), res, "{name}");
+        }
+        assert!(SpectralExpr::from_str_opt("unknown_preset_name").is_none());
+    }
+
+    #[test]
     fn spectral_expr_to_ops_matches_eval() {
         use crate::expr_vm::ExprProgram;
         let samples = [
-            (0.8f32, 0.2f32, 0.1f32),
-            (0.15, 0.45, 0.05),
-            (1.2, 0.0, 0.3),
+            (0.8f32, 0.2f32, 0.1f32, 0.35f32),
+            (0.15, 0.45, 0.05, 0.25),
+            (1.2, 0.0, 0.3, 0.4),
+            (0.5, -0.3, 0.2, 0.1), // tests MSAVI negative discriminant -> NaN
         ];
         for expr in [
             SpectralExpr::Db,
@@ -213,6 +396,10 @@ mod tests {
             SpectralExpr::Ratio,
             SpectralExpr::Diff,
             SpectralExpr::Evi,
+            SpectralExpr::Evi2,
+            SpectralExpr::Msavi,
+            SpectralExpr::Rvi,
+            SpectralExpr::Bsi,
         ] {
             let ops = expr.to_ops().expect("single-output spectral expr has ops");
             let n = expr.required_bands();
@@ -221,20 +408,15 @@ mod tests {
                 used_bands: (1..=n as u16).collect(),
                 max_depth: 8,
             };
-            for &(a, b, c) in &samples {
-                let got = prog.eval(&[a, b, c][..n]);
-                let want = match n {
-                    1 => expr.eval1(a),
-                    2 => expr.eval2(a, b),
-                    3 => expr.eval3(a, b, c),
-                    _ => unreachable!(),
-                };
+            for &(a, b, c, d) in &samples {
+                let got = prog.eval(&[a, b, c, d][..n]);
+                let want = expr.eval_slice(&[a, b, c, d][..n]);
                 if want.is_nan() {
-                    assert!(got.is_nan(), "{expr:?}: expected NaN, got {got}");
+                    assert!(got.is_nan(), "{expr:?} ({a},{b},{c},{d}): expected NaN, got {got}");
                 } else {
                     assert!(
                         (got - want).abs() < 1e-5,
-                        "{expr:?} ({a},{b},{c}): to_ops={got} vs eval={want}"
+                        "{expr:?} ({a},{b},{c},{d}): to_ops={got} vs eval={want}"
                     );
                 }
             }

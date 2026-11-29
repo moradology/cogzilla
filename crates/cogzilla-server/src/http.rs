@@ -672,10 +672,9 @@ fn wants_f32_geotiff(
         | BandRequest::CustomExprMulti { .. }
         | BandRequest::MultiBand { .. }
         | BandRequest::Speckle { .. }
-        | BandRequest::Spectral1 { .. }
-        | BandRequest::Spectral2 { .. }
-        | BandRequest::Spectral3 { .. }
+        | BandRequest::Spectral { .. }
         | BandRequest::SarRgb { .. } => true,
+        BandRequest::LuptonRgb { .. } => false,
     }
 }
 
@@ -1792,6 +1791,41 @@ fn build_band_request(
                     colormap: pq.colormap,
                 });
             }
+            AlgorithmId::LuptonRgb => {
+                let bands: [u16; 3] = if pq.bidx.is_empty() {
+                    if default_bands < 3 {
+                        return Err(EngineError::BadRequest(format!(
+                            "lupton_rgb requires 3 bands (dataset provides {default_bands})"
+                        )));
+                    }
+                    [1, 2, 3]
+                } else if pq.bidx.len() < 3 {
+                    return Err(EngineError::BadRequest(format!(
+                        "lupton_rgb requires 3 bands, got {}",
+                        pq.bidx.len()
+                    )));
+                } else {
+                    [pq.bidx[0], pq.bidx[1], pq.bidx[2]]
+                };
+                let empty_map = serde_json::Map::new();
+                let params_map = pq.algorithm_params.as_ref().unwrap_or(&empty_map);
+                let q = self::algorithm_params::number(params_map, "q")
+                    .or_else(|| self::algorithm_params::number(params_map, "Q"))
+                    .unwrap_or(8.0) as f32;
+                let stretch =
+                    self::algorithm_params::number(params_map, "stretch").unwrap_or(0.5) as f32;
+                let minimum = self::algorithm_params::float3(params_map, "minimum")
+                    .or_else(|| self::algorithm_params::float3(params_map, "min"))
+                    .unwrap_or([0.0; 3]);
+                return Ok(BandRequest::LuptonRgb {
+                    bands_1based: bands,
+                    params: cogzilla_kernel::LuptonParams {
+                        q,
+                        stretch,
+                        minimum,
+                    },
+                });
+            }
             AlgorithmId::NormalizedIndex
             | AlgorithmId::Cast
             | AlgorithmId::Ceil
@@ -1853,70 +1887,57 @@ fn build_band_request(
     }
     if let Some(raw_expr) = &pq.expr_raw {
         if let Some(preset) = SpectralExpr::from_str_opt(raw_expr) {
-            return Ok(match preset {
-                SpectralExpr::Db => {
-                    let rescale = rescale_vals.first().copied().unwrap_or((-25.0, 0.0));
-                    let b = pq.bidx.first().copied().unwrap_or(1);
-                    BandRequest::Spectral1 {
-                        expr: preset,
-                        band_1based: b,
-                        rescale,
-                        colormap: pq.colormap,
+            if preset == SpectralExpr::SarRgb {
+                let bs = if pq.bidx.len() >= 2 {
+                    [pq.bidx[0], pq.bidx[1]]
+                } else {
+                    [1, 2]
+                };
+                let (rmin, rmax) = match rescale_vals.len() {
+                    0 => ([-20.0, -25.0, 0.0], [0.0, -5.0, 15.0]),
+                    1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
+                    3 => (
+                        [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
+                        [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
+                    ),
+                    n => {
+                        return Err(EngineError::BadRequest(format!(
+                            "expected 1 or 3 rescale pairs for 3-band SAR RGB output, got {n}"
+                        )));
                     }
-                }
-                SpectralExpr::SarRgb => {
-                    let bs = if pq.bidx.len() >= 2 {
-                        [pq.bidx[0], pq.bidx[1]]
-                    } else {
-                        [1, 2]
-                    };
-                    let (rmin, rmax) = match rescale_vals.len() {
-                        0 => ([-20.0, -25.0, 0.0], [0.0, -5.0, 15.0]),
-                        1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
-                        3 => (
-                            [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
-                            [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
-                        ),
-                        n => {
-                            return Err(EngineError::BadRequest(format!(
-                                "expected 1 or 3 rescale pairs for 3-band SAR RGB output, got {n}"
-                            )));
-                        }
-                    };
-                    BandRequest::SarRgb {
-                        bands_1based: bs,
-                        rescale_min: rmin,
-                        rescale_max: rmax,
-                    }
-                }
-                SpectralExpr::Evi => {
-                    let rescale = rescale_vals.first().copied().unwrap_or((-0.2, 0.8));
-                    let bs = if pq.bidx.len() >= 3 {
-                        [pq.bidx[0], pq.bidx[1], pq.bidx[2]]
-                    } else {
-                        [1, 2, 3]
-                    };
-                    BandRequest::Spectral3 {
-                        expr: preset,
-                        bands_1based: bs,
-                        rescale,
-                        colormap: pq.colormap,
-                    }
-                }
-                _ => {
-                    let rescale = rescale_vals.first().copied().unwrap_or((-1.0, 1.0));
-                    let bs = if pq.bidx.len() >= 2 {
-                        [pq.bidx[0], pq.bidx[1]]
-                    } else {
-                        [1, 2]
-                    };
-                    BandRequest::Spectral2 {
-                        expr: preset,
-                        bands_1based: bs,
-                        rescale,
-                        colormap: pq.colormap,
-                    }
-                }
+                };
+                return Ok(BandRequest::SarRgb {
+                    bands_1based: bs,
+                    rescale_min: rmin,
+                    rescale_max: rmax,
+                });
+            }
+            let n = preset.required_bands();
+            if (!pq.bidx.is_empty() && pq.bidx.len() < n)
+                || (pq.bidx.is_empty() && (default_bands as usize) < n)
+            {
+                let have = if pq.bidx.is_empty() {
+                    default_bands as usize
+                } else {
+                    pq.bidx.len()
+                };
+                return Err(EngineError::BadRequest(format!(
+                    "spectral expression '{raw_expr}' requires {n} bands, got {have}"
+                )));
+            }
+            let mut bs = [1u16; 4];
+            for (i, slot) in bs.iter_mut().take(n).enumerate() {
+                *slot = pq.bidx.get(i).copied().unwrap_or((i + 1) as u16);
+            }
+            let rescale = rescale_vals
+                .first()
+                .copied()
+                .unwrap_or_else(|| preset.default_rescale());
+            return Ok(BandRequest::Spectral {
+                expr: preset,
+                bands_1based: bs,
+                rescale,
+                colormap: pq.colormap,
             });
         }
         // Arbitrary TiTiler expression -> compile to bytecode VM!
@@ -2701,6 +2722,29 @@ fn reads_type(cogs: &[Arc<cogzilla_io::OpenedCog>]) -> cogzilla_raster::SampleTy
 ///
 /// Also gives the histogram's edge type when an algorithm was worked over the band math: that
 /// of the algorithm's output (float32 for `normalizedIndex`), not one read from the text.
+fn compile_expr_or_preset(
+    text: &str,
+    max_ops: usize,
+    bidx: &[u16],
+) -> Result<ExprProgram, EngineError> {
+    if let Some(preset) = SpectralExpr::from_str_opt(text.trim())
+        && let Some(ops) = preset.to_ops()
+    {
+        let n = preset.required_bands();
+        let used_bands = if bidx.len() >= n {
+            bidx[..n].to_vec()
+        } else {
+            (1..=n as u16).collect()
+        };
+        return Ok(ExprProgram {
+            ops: ops.to_vec(),
+            used_bands,
+            max_depth: 8,
+        });
+    }
+    ExprProgram::compile_with_limit(text, max_ops).map_err(EngineError::BadRequest)
+}
+
 fn compile_stats_parts(
     pq: &ParsedQuery,
     parts: Vec<(String, String)>,
@@ -2720,7 +2764,7 @@ fn compile_stats_parts(
     };
     let compiled = parts
         .into_iter()
-        .map(|(desc, text)| Ok((desc, ExprProgram::compile_with_limit(&text, max_ops).map_err(EngineError::BadRequest)?)))
+        .map(|(desc, text)| Ok((desc, compile_expr_or_preset(&text, max_ops, &pq.bidx)?)))
         .collect::<Result<Vec<_>, EngineError>>()?;
     Ok((compiled, hist))
 }
@@ -2827,7 +2871,7 @@ fn apply_point_filters(
         let mut out_vals = Vec::with_capacity(parts.len());
         let mut out_names = Vec::with_capacity(parts.len());
         for expr in parts {
-            let prog = ExprProgram::compile(expr).map_err(EngineError::BadRequest)?;
+            let prog = compile_expr_or_preset(expr, ExprProgram::MAX_OPS, &[])?;
             let mut slot_vals = Vec::with_capacity(prog.used_bands.len());
             for &b in &prog.used_bands {
                 if b == 0 || (b as usize) > n_bands {
@@ -3131,7 +3175,7 @@ fn paint_selected(
     // The request's own ranges and colour map where it has them for this many bands;
     // otherwise bytes as they are.
     let paint = match (Paint::of(bands), bands) {
-        (Some(paint @ Paint::Rgb { .. }), _) if three => paint,
+        (Some(paint @ (Paint::Rgb { .. } | Paint::Lupton(_))), _) if three => paint,
         (Some(paint @ Paint::Gray { .. }), _) if !three => paint,
         (_, BandRequest::CustomExprRgb { rescale_min, rescale_max, .. }) if three => {
             Paint::Rgb { min: *rescale_min, max: *rescale_max }
@@ -3198,6 +3242,7 @@ async fn render_mosaic_tile_styled(
                 treq.bands,
                 BandRequest::Rgb { .. }
                     | BandRequest::SarRgb { .. }
+                    | BandRequest::LuptonRgb { .. }
                     | BandRequest::CustomExprRgb { .. }
                     | BandRequest::Terrain { .. }
             ))
@@ -6006,6 +6051,7 @@ where
                                         treq.bands,
                                         BandRequest::Rgb { .. }
                                             | BandRequest::SarRgb { .. }
+                                            | BandRequest::LuptonRgb { .. }
                                             | BandRequest::CustomExprRgb { .. }
                                             | BandRequest::Terrain { .. }
                                     ))

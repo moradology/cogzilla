@@ -40,6 +40,7 @@ pub enum AlgorithmId {
     Contours,
     Lee,
     GammaMap,
+    LuptonRgb,
 }
 
 /// Dispatch family for an algorithm: neighbourhood/terrain DEM kernel, spatial windowed
@@ -68,6 +69,8 @@ pub enum ParamKind {
     OptionalFloat,
     /// Discrete string enum in both validation (`literal_error`) and JSON schema (`"type": "string", "enum": [...]`).
     Enum(&'static [&'static str]),
+    /// Single float or 3-element float array (`minimum` in Lupton RGB).
+    FloatOrFloat3,
 }
 
 /// Default value advertised in `/algorithms/{id}` JSON schema.
@@ -227,7 +230,7 @@ impl AlgorithmDef {
                     obj.insert("title".into(), Value::String(p.title.into()));
                     obj.insert("type".into(), Value::String("boolean".into()));
                 }
-                ParamKind::Float => {
+                ParamKind::Float | ParamKind::FloatOrFloat3 => {
                     obj.insert("default".into(), default_to_json(p.default));
                     if let Some(desc) = p.description {
                         obj.insert("description".into(), Value::String(desc.into()));
@@ -604,6 +607,36 @@ const CONTOURS_PARAMS: &[ParamDef] = &[
         default: ParamDefault::Int(8_000),
         min: -99_999.0,
         max: 99_999.0,
+    },
+];
+
+const LUPTON_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "q",
+        title: "Q",
+        description: Some("Non-linearity softening parameter"),
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(8.0),
+        min: 0.01,
+        max: 1_000.0,
+    },
+    ParamDef {
+        name: "stretch",
+        title: "Stretch",
+        description: Some("Linear normalization scale"),
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(0.5),
+        min: 1e-4,
+        max: 1e6,
+    },
+    ParamDef {
+        name: "minimum",
+        title: "Minimum",
+        description: Some("Per-channel or scalar black-level pedestal"),
+        kind: ParamKind::FloatOrFloat3,
+        default: ParamDefault::Float(0.0),
+        min: -1e6,
+        max: 1e6,
     },
 ];
 
@@ -993,6 +1026,22 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         kind: AlgorithmKind::Dem,
         params: CURVATURE_PARAMS,
     },
+    AlgorithmDef {
+        id: AlgorithmId::LuptonRgb,
+        name: "lupton_rgb",
+        aliases: &["lupton", "asinh_rgb", "asinh"],
+        title: "Lupton Asinh RGB Stretch",
+        pydantic_name: Some("LuptonRGB"),
+        description: "Highlight-preserving intensity-coupled asinh RGB stretch (Lupton et al. 2004).",
+        input_bands: Some(3),
+        out_bands: Some(3),
+        out_dtype: OutputDtype::Fixed(SampleType::Uint8),
+        out_min: Some(0.0),
+        out_max: Some(255.0),
+        dem_margin: None,
+        kind: AlgorithmKind::BandMath,
+        params: LUPTON_PARAMS,
+    },
 ];
 
 /// Canonical list of advertised algorithm names, derived from [`ALGORITHMS`].
@@ -1021,6 +1070,7 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[21].name,
     ALGORITHMS[22].name,
     ALGORITHMS[23].name,
+    ALGORITHMS[24].name,
 ];
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).

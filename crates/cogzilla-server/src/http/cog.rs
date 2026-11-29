@@ -117,7 +117,7 @@ where
                     d.kind,
                     crate::algorithms::AlgorithmKind::Dem
                         | crate::algorithms::AlgorithmKind::Windowed
-                )
+                ) || d.id == crate::algorithms::AlgorithmId::LuptonRgb
             });
             if is_dem_alg {
                 let crs = engine.get_or_build_crs(&cogs[0])?;
@@ -138,9 +138,7 @@ where
                         BandRequest::Single { .. }
                             | BandRequest::Dem { .. }
                             | BandRequest::CustomExpr { .. }
-                            | BandRequest::Spectral1 { .. }
-                            | BandRequest::Spectral2 { .. }
-                            | BandRequest::Spectral3 { .. }
+                            | BandRequest::Spectral { .. }
                             | BandRequest::Speckle { .. }
                     )
                 {
@@ -485,6 +483,7 @@ where
                                 treq.bands,
                                 BandRequest::Rgb { .. }
                                     | BandRequest::SarRgb { .. }
+                                    | BandRequest::LuptonRgb { .. }
                                     | BandRequest::CustomExprRgb { .. }
                                     | BandRequest::Terrain { .. }
                             ))

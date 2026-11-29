@@ -260,6 +260,8 @@ pub enum CoalescedJob {
         rescale_max: [f32; 3],
         nodata_fill: [f32; 3],
         formula: GpuColorFormula,
+        /// Optional Lupton `asinh` stretch `[q, stretch]` (using `rescale_min` as per-channel `minimum`).
+        lupton: Option<[f32; 2]>,
     },
     SarRgb {
         slab: Arc<GpuMultiBandSlab>,
@@ -1387,7 +1389,7 @@ impl WorkerState {
                     });
                 }
                 job @ (CoalescedJob::Rgb { .. } | CoalescedJob::SarRgb { .. }) => {
-                    let (is_sar, slab, plan, mode, rescale_min, rescale_max, nodata_fill, formula) = match job {
+                    let (is_sar, slab, plan, mode, rescale_min, rescale_max, nodata_fill, formula, lupton) = match job {
                         CoalescedJob::Rgb {
                             slab,
                             plan,
@@ -1396,7 +1398,8 @@ impl WorkerState {
                             rescale_max,
                             nodata_fill,
                             formula,
-                        } => (false, slab, plan, mode, rescale_min, rescale_max, nodata_fill, formula),
+                            lupton,
+                        } => (false, slab, plan, mode, rescale_min, rescale_max, nodata_fill, formula, lupton),
                         CoalescedJob::SarRgb {
                             slab,
                             plan,
@@ -1404,7 +1407,7 @@ impl WorkerState {
                             rescale_min,
                             rescale_max,
                             formula,
-                        } => (true, slab, plan, mode, rescale_min, rescale_max, [0.0; 3], formula),
+                        } => (true, slab, plan, mode, rescale_min, rescale_max, [0.0; 3], formula, None),
                         _ => unreachable!(),
                     };
                     let (dst_w, dst_h, coord_mode, u_slice, v_slice) = match plan.dims_mode_slices()
@@ -1442,6 +1445,17 @@ impl WorkerState {
                     } else {
                         1.0
                     };
+                    let rgb_inv_255 = if let Some([q, stretch]) = lupton {
+                        flags |= 4;
+                        [q, stretch, 0.0, 0.0]
+                    } else {
+                        [
+                            inv(rescale_min[0], rescale_max[0]),
+                            inv(rescale_min[1], rescale_max[1]),
+                            inv(rescale_min[2], rescale_max[2]),
+                            0.0,
+                        ]
+                    };
                     let params = ExprParams {
                         src_w: slab.width,
                         src_h: slab.height,
@@ -1460,12 +1474,7 @@ impl WorkerState {
                         inv_range_254: 1.0,
                         saturation: sat,
                         rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
-                        rgb_inv_255: [
-                            inv(rescale_min[0], rescale_max[0]),
-                            inv(rescale_min[1], rescale_max[1]),
-                            inv(rescale_min[2], rescale_max[2]),
-                            0.0,
-                        ],
+                        rgb_inv_255,
                         rgb_nodata_fill: [nodata_fill[0], nodata_fill[1], nodata_fill[2], 0.0],
                     };
                     self.queue
@@ -2922,6 +2931,7 @@ mod tests {
                 rescale_max: [2.0, 2.0, 2.0],
                 nodata_fill: [0.0; 3],
                 formula: formula.clone(),
+                lupton: None,
             })
             .unwrap();
         let ref_sar = serial
@@ -2995,6 +3005,7 @@ mod tests {
                         rescale_max: [2.0, 2.0, 2.0],
                         nodata_fill: [0.0; 3],
                         formula: form,
+                        lupton: None,
                     },
                     _ => CoalescedJob::SarRgb {
                         slab: s2,

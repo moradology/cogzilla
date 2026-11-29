@@ -2956,9 +2956,7 @@ impl MapAfterFormula {
     fn take(formula: &cogzilla_kernel::ColorFormula, bands: &mut BandRequest) -> Option<Self> {
         let colormap = match bands {
             BandRequest::Single { colormap, .. }
-            | BandRequest::Spectral1 { colormap, .. }
-            | BandRequest::Spectral2 { colormap, .. }
-            | BandRequest::Spectral3 { colormap, .. }
+            | BandRequest::Spectral { colormap, .. }
             | BandRequest::CustomExpr { colormap, .. } => colormap,
             BandRequest::Dem { algorithm, colormap, .. } if !algorithm.is_colorized_rgba() => colormap,
             BandRequest::Speckle {
@@ -2999,9 +2997,7 @@ fn one_grey_band(bands: &BandRequest) -> bool {
     matches!(
         bands,
         BandRequest::Single { colormap: ColormapName::Grayscale, .. }
-            | BandRequest::Spectral1 { colormap: ColormapName::Grayscale, .. }
-            | BandRequest::Spectral2 { colormap: ColormapName::Grayscale, .. }
-            | BandRequest::Spectral3 { colormap: ColormapName::Grayscale, .. }
+            | BandRequest::Spectral { colormap: ColormapName::Grayscale, .. }
             | BandRequest::CustomExpr { colormap: ColormapName::Grayscale, .. }
             | BandRequest::Speckle {
                 post: None,
@@ -4698,6 +4694,8 @@ enum BandAlgorithm {
     Contours { increment: f64, thickness: f64, minz: f64, maxz: f64 },
     /// Windowed SAR multiplicative speckle filter (`lee`, `gamma_map`) on buffered grid.
     Speckle(cogzilla_kernel::SpeckleAlgorithm),
+    /// Lupton (2004) intensity-coupled `asinh` highlight-preserving 3-band RGB stretch.
+    LuptonRgb { q: f32, stretch: f32, minimum: [f32; 3] },
 }
 
 impl BandAlgorithm {
@@ -4779,6 +4777,16 @@ impl BandAlgorithm {
                 minz: number("minz", -12000.0),
                 maxz: number("maxz", 8000.0),
             },
+            AlgorithmId::LuptonRgb => {
+                let q = super::algorithm_params::number(params, "q")
+                    .or_else(|| super::algorithm_params::number(params, "Q"))
+                    .unwrap_or(8.0) as f32;
+                let stretch = number("stretch", 0.5) as f32;
+                let minimum = super::algorithm_params::float3(params, "minimum")
+                    .or_else(|| super::algorithm_params::float3(params, "min"))
+                    .unwrap_or([0.0; 3]);
+                Self::LuptonRgb { q, stretch, minimum }
+            }
             // Handled out-of-band as `(b2 - b1) / (b2 + b1)` band math when `expression` is absent.
             AlgorithmId::NormalizedIndex => return Ok(None),
             AlgorithmId::Lee => {
@@ -5146,6 +5154,36 @@ impl BandAlgorithm {
                     })
                     .collect();
                 Ok((out, Vec::new()))
+            }
+            Self::LuptonRgb { q, stretch, minimum } => {
+                if n < 3 {
+                    return Err(format!("Cannot apply `lupton_rgb` algorithm on image with {n} bands (requires 3)."));
+                }
+                let p = cogzilla_kernel::LuptonParams {
+                    q: *q,
+                    stretch: *stretch,
+                    minimum: *minimum,
+                };
+                let mut out: Vec<Vec<f64>> = (0..3).map(|_| Vec::with_capacity(len)).collect();
+                for i in 0..len {
+                    let (r, g, b) = (bands[0][i], bands[1][i], bands[2][i]);
+                    if r.is_nan() && g.is_nan() && b.is_nan() {
+                        for band in &mut out {
+                            band.push(f64::NAN);
+                        }
+                    } else {
+                        let [ru, gu, bu] = cogzilla_kernel::lupton_rgb_f32(
+                            if r.is_nan() { 0.0 } else { r as f32 },
+                            if g.is_nan() { 0.0 } else { g as f32 },
+                            if b.is_nan() { 0.0 } else { b as f32 },
+                            &p,
+                        );
+                        out[0].push(f64::from(ru));
+                        out[1].push(f64::from(gu));
+                        out[2].push(f64::from(bu));
+                    }
+                }
+                Ok((out, ["lupton_r", "lupton_g", "lupton_b"].map(String::from).to_vec()))
             }
         }
     }

@@ -1287,17 +1287,26 @@ impl ZarrRenderSpec {
         }
         let expr = match q.expression.as_deref() {
             Some(s) => {
-                let normalized = if s.eq_ignore_ascii_case("db")
-                    || s.eq_ignore_ascii_case("sar_db")
-                    || s.eq_ignore_ascii_case("decibel")
-                {
-                    "db(b1)"
+                let prog = if let Some(preset) = cogzilla_kernel::SpectralExpr::from_str_opt(s) {
+                    let req_bands = preset.required_bands();
+                    if req_bands != 1 {
+                        return Err(ZarrError::InvalidSelection {
+                            detail: format!("Zarr single-band expression '{s}' requires {req_bands} bands (only b1 supported)"),
+                        });
+                    }
+                    let ops = preset.to_ops().ok_or_else(|| ZarrError::InvalidSelection {
+                        detail: format!("expression '{s}' is not single-output"),
+                    })?;
+                    ExprProgram {
+                        ops: ops.to_vec(),
+                        used_bands: vec![1],
+                        max_depth: 8,
+                    }
                 } else {
-                    s
+                    ExprProgram::compile(s).map_err(|e| ZarrError::InvalidSelection {
+                        detail: format!("invalid expression '{s}': {e}"),
+                    })?
                 };
-                let prog = ExprProgram::compile(normalized).map_err(|e| ZarrError::InvalidSelection {
-                    detail: format!("invalid expression '{s}': {e}"),
-                })?;
                 if prog.used_bands.iter().any(|&b| b > 1) {
                     return Err(ZarrError::InvalidSelection {
                         detail: format!("Zarr single-band expression '{s}' only supports band b1"),

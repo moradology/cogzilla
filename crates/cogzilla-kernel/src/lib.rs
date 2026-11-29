@@ -14,15 +14,16 @@ pub use color_formula::ColorFormula;
 pub use colormap::{ColormapLut, ColormapName, CustomColormap};
 pub use expr_vm::ExprProgram;
 pub use render::{
-    CurvatureKind, DemAlgorithm, DemStencil3x3, OutputFormat, ResampleMode, RgbStyle,
+    CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams, OutputFormat, ResampleMode, RgbStyle,
     SingleBandStyle, SpeckleAlgorithm, apply_speckle_post_planes, coord_plan_scale,
     exact_coord_scale, grid_coord_scale, separable_coord_scale, empty_tile_bytes,
     encode_npy_f32_header, encode_npy_header, encode_npy_typed, encode_npy_typed_f64,
     f32_npy_shape, is_valid_mask_sample, retype_f32_npy, retype_f32_npy_with,
     retype_value_with_mask, encode_grey_rgba_tile, encode_rgba_tile, encode_terrain_pixel,
     encode_terrain_rgb, encode_terrarium_rgb, dem_gradient, eval_dem_stencil,
-    eval_shaded_relief_pixel, npy_descr, oklab_modulate_rgb, render_bandmath1, render_bandmath2,
-    render_bandmath3, render_dem_algorithm, render_expr_vm, render_rgb_bands, render_sar_rgb,
+    eval_shaded_relief_pixel, lupton_rgb_f32, lupton_rgb_u8, npy_descr, oklab_modulate_rgb,
+    render_bandmath, render_bandmath1, render_bandmath2, render_bandmath3, render_bandmath4,
+    render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands, render_sar_rgb,
     render_single_band, render_speckle_tile, render_terrain_tile, safe_rescale_denom, sample_cubic,
     kernel_widens, sample_f64_general, sample_f64_kernel_widened, sample_general,
     sample_general_scaled, sample_general_unwidened, sample_kernel_widened, speckle_filter_plane,
