@@ -16,7 +16,7 @@ use hyper::header::{
 };
 use hyper::{Method, Request, Response, StatusCode};
 
-mod algorithm_math;
+pub(crate) mod algorithm_math;
 mod cog;
 mod algorithm_params;
 mod pgstac;
@@ -31,14 +31,14 @@ pub(crate) mod pixel_selection;
 mod cql2_text;
 pub(crate) mod geo;
 mod point_expr;
-mod query;
+pub(crate) mod query;
 mod server;
 mod stac;
 mod wms;
-mod zarr;
+pub(crate) mod zarr;
 mod zonal;
 
-use query::{ParsedQuery, parse_bool_encoded as parse_bool_param};
+use query::{ParsedQuery, RescaleSpec, parse_bool_encoded as parse_bool_param};
 #[cfg(test)]
 use query::parse_query;
 
@@ -976,7 +976,11 @@ fn shown_array(pq: &ParsedQuery, first: Option<&cogzilla_io::OpenedCog>, data: &
         values.to_vec()
     };
     let request = if bands == 1 && pq.expr_raw.is_none() && pq.asset_exprs.is_empty() {
-        let rescale = pq.rescale.first().copied().unwrap_or((0.0, 255.0));
+        let rescale = pq
+            .first_numeric_rescale()
+            .ok()
+            .flatten()
+            .unwrap_or((0.0, 255.0));
         BandRequest::Single { band_1based: 1, rescale, colormap: pq.colormap }
     } else {
         BandRequest::MultiBand { bands_1based: (1..=bands as u16).collect() }
@@ -1002,8 +1006,14 @@ fn shown_array(pq: &ParsedQuery, first: Option<&cogzilla_io::OpenedCog>, data: &
         let mut out = Vec::with_capacity(hdr.len() + out_planes * pixels);
         out.extend_from_slice(&hdr);
         let mut valid = if mask { vec![0u8; pixels] } else { Vec::new() };
+        let r0 = pq.first_numeric_rescale().ok().flatten();
         for b in 0..bands {
-            let (min, max) = pq.rescale.get(b).or(pq.rescale.first()).copied().unwrap_or((0.0, 255.0));
+            let (min, max) = pq
+                .numeric_rescale_at(b)
+                .ok()
+                .flatten()
+                .or(r0)
+                .unwrap_or((0.0, 255.0));
             let plane = &values[b * pixels..(b + 1) * pixels];
             for (p, &v) in plane.iter().enumerate() {
                 if v.is_finite() {
@@ -1078,6 +1088,37 @@ fn apply_array_asked(
     }
 }
 
+async fn resolve_shown_array_asked(
+    engine: &TileEngine,
+    asked: ArrayAsked,
+    cogs: &[Arc<cogzilla_io::OpenedCog>],
+    slot_bands: Option<&[u16]>,
+) -> ArrayAsked {
+    let ArrayAsked::Shown(mut pq) = asked else {
+        return asked;
+    };
+    if pq.has_percentile_rescale() && !cogs.is_empty() {
+        let db = if cogs.len() > 1 {
+            cogs.len() as u16
+        } else {
+            data_band_count(cogs[0].index.full_res())
+        };
+        let st = widest_sample_type(cogs);
+        let _ = crate::stats::auto_rescale::resolve_cog_rescale(
+            engine,
+            &mut pq,
+            cogs,
+            slot_bands,
+            db,
+            st,
+            OutputFormat::Npy,
+            "application/x-npy",
+        )
+        .await;
+    }
+    ArrayAsked::Shown(pq)
+}
+
 /// A `/cog` answer in the type TiTiler writes its array in: the rasters at `urls` are
 /// opened again (they are cached) for their types. Anything but a float32 array, and an
 /// array whose rasters cannot be opened, is left as it is.
@@ -1090,9 +1131,14 @@ async fn cog_array_in_its_type(
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
         return data;
     };
-    let Ok(cogs) = open_query_urls(engine, urls, None).await else {
+    let nodata = match &asked {
+        ArrayAsked::Shown(pq) => pq.nodata,
+        _ => None,
+    };
+    let Ok(cogs) = open_query_urls(engine, urls, nodata).await else {
         return data;
     };
+    let asked = resolve_shown_array_asked(engine, asked, &cogs, None).await;
     apply_array_asked(Some(asked), &cogs, None, data)
 }
 
@@ -1108,12 +1154,12 @@ async fn stac_array_in_its_type(
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
         return data;
     };
-    let (assets, expression) = match &asked {
-        ArrayAsked::Typed(_, assets, expression, _, _, _) => (assets.clone(), expression.clone()),
-        ArrayAsked::Shown(pq) => (pq.assets.clone(), pq.expr_raw.clone()),
+    let (assets, expression, nodata) = match &asked {
+        ArrayAsked::Typed(_, assets, expression, _, _, _) => (assets.clone(), expression.clone(), None),
+        ArrayAsked::Shown(pq) => (pq.assets.clone(), pq.expr_raw.clone(), pq.nodata),
     };
     let Ok((names, cogs, expression)) =
-        resolve_stac_assets(engine, item, &assets, expression.as_deref(), None).await
+        resolve_stac_assets(engine, item, &assets, expression.as_deref(), nodata).await
     else {
         return data;
     };
@@ -1133,6 +1179,14 @@ async fn stac_array_in_its_type(
                 })
                 .collect();
             ArrayAsked::Typed(rule, entries, expr, mask, Some((own, request)), query_nodata)
+        }
+        ArrayAsked::Shown(mut pq) if pq.has_percentile_rescale() => {
+            let expanded = expand_stac_asset_bidx(&mut pq, &names, cogs.clone(), expression.clone(), true);
+            if let Ok((exp_cogs, slot_bands)) = expanded {
+                let resolved = resolve_shown_array_asked(engine, ArrayAsked::Shown(pq), &exp_cogs, slot_bands.as_deref()).await;
+                return apply_array_asked(Some(resolved), &exp_cogs, expression.as_deref(), data);
+            }
+            ArrayAsked::Shown(pq)
         }
         asked => asked,
     };
@@ -1183,10 +1237,10 @@ async fn cog_tile_in_its_type(
     engine: &TileEngine,
     asked: Option<ArrayAsked>,
     urls: &[String],
-    rendered: impl std::future::Future<Output = Result<(Bytes, &'static str), EngineError>>,
-) -> Result<(Bytes, &'static str), EngineError> {
-    let (data, ct) = rendered.await?;
-    Ok((cog_array_in_its_type(engine, asked, urls, data).await, ct))
+    rendered: impl std::future::Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
+) -> Result<(Bytes, &'static str, Option<String>), EngineError> {
+    let (data, ct, etag_extra) = rendered.await?;
+    Ok((cog_array_in_its_type(engine, asked, urls, data).await, ct, etag_extra))
 }
 
 /// A rendered `/stac` tile, its array in its type: what the tile cache keeps. The item is
@@ -1195,15 +1249,15 @@ async fn stac_tile_in_its_type(
     engine: &TileEngine,
     asked: Option<ArrayAsked>,
     source: StacSource,
-    rendered: impl std::future::Future<Output = Result<(Bytes, &'static str), EngineError>>,
-) -> Result<(Bytes, &'static str), EngineError> {
-    let (data, ct) = rendered.await?;
+    rendered: impl std::future::Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
+) -> Result<(Bytes, &'static str, Option<String>), EngineError> {
+    let (data, ct, etag_extra) = rendered.await?;
     if asked.is_none() || !may_be_f32_array(&data) {
-        return Ok((data, ct));
+        return Ok((data, ct, etag_extra));
     }
     match source.load(engine).await {
-        Ok(item) => Ok((stac_array_in_its_type(engine, asked, &item, data).await, ct)),
-        Err(_) => Ok((data, ct)),
+        Ok(item) => Ok((stac_array_in_its_type(engine, asked, &item, data).await, ct, etag_extra)),
+        Err(_) => Ok((data, ct, etag_extra)),
     }
 }
 
@@ -1420,14 +1474,14 @@ fn resolve_bbox_query_dims(
 }
 
 /// Default rescale range matching TiTiler's `dtype_ranges` when `?rescale=` is omitted.
-fn default_rescale_for_dtype(st: cogzilla_raster::SampleType, single: bool) -> (f32, f32) {
+pub(crate) fn default_rescale_for_dtype(st: cogzilla_raster::SampleType, single: bool) -> (f32, f32) {
     st.reported_range().unwrap_or(if single { (0.0, 1000.0) } else { (0.0, 1.0) })
 }
 
 /// The band math of a request whose `algorithm` works over its `expression`'s outputs
 /// ([`algorithm_math::over_results`]), with the algorithm's own default range for a picture
 /// when none was asked; `None` when there is no such pair.
-fn algorithm_over_expression(pq: &ParsedQuery, read: Option<cogzilla_raster::SampleType>) -> Result<Option<ParsedQuery>, EngineError> {
+pub(crate) fn algorithm_over_expression(pq: &ParsedQuery, read: Option<cogzilla_raster::SampleType>) -> Result<Option<ParsedQuery>, EngineError> {
     let (Some(alg), Some(expr)) = (pq.algorithm.as_deref(), pq.expr_raw.as_deref()) else {
         return Ok(None);
     };
@@ -1458,7 +1512,7 @@ fn algorithm_over_expression(pq: &ParsedQuery, read: Option<cogzilla_raster::Sam
     if composed.rescale.is_empty()
         && let Some(range) = range
     {
-        composed.rescale = vec![range];
+        composed.rescale = vec![RescaleSpec::Numeric(range.0, range.1)];
     }
     Ok(Some(composed))
 }
@@ -1484,6 +1538,7 @@ fn build_band_request(
     if let Some(composed) = algorithm_over_expression(pq, Some(sample_type))? {
         return build_band_request(&composed, default_bands, sample_type);
     }
+    let rescale_vals = pq.numeric_rescales()?;
     if let Some(def) = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm) {
         use crate::algorithms::AlgorithmId;
         let band_1based = pq.bidx.first().copied().unwrap_or(1);
@@ -1527,7 +1582,7 @@ fn build_band_request(
                 });
             }
             AlgorithmId::Hillshade => {
-                let rescale = pq.rescale.first().copied().unwrap_or((0.0, 255.0));
+                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 255.0));
                 let colormap = if pq.colormap_explicit {
                     pq.colormap
                 } else {
@@ -1546,7 +1601,7 @@ fn build_band_request(
                 });
             }
             AlgorithmId::MultidirectionalHillshade => {
-                let rescale = pq.rescale.first().copied().unwrap_or((0.0, 255.0));
+                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 255.0));
                 let colormap = if pq.colormap_explicit {
                     pq.colormap
                 } else {
@@ -1564,7 +1619,7 @@ fn build_band_request(
                 });
             }
             AlgorithmId::Slope => {
-                let rescale = pq.rescale.first().copied().unwrap_or((0.0, 90.0));
+                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 90.0));
                 return Ok(BandRequest::Dem {
                     band_1based,
                     algorithm: DemAlgorithm::Slope {
@@ -1576,7 +1631,7 @@ fn build_band_request(
                 });
             }
             AlgorithmId::Aspect => {
-                let rescale = pq.rescale.first().copied().unwrap_or((0.0, 360.0));
+                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 360.0));
                 return Ok(BandRequest::Dem {
                     band_1based,
                     algorithm: DemAlgorithm::Aspect,
@@ -1626,9 +1681,9 @@ fn build_band_request(
                         Ok((ExprProgram::compile(&expr).map_err(EngineError::BadRequest)?, range.unwrap_or(source_range)))
                     };
                     let ((p0, dr), (p1, _), (p2, _)) = (one(bands[0])?, one(bands[1])?, one(bands[2])?);
-                    let r0 = pq.rescale.first().copied().unwrap_or(dr);
-                    let r1 = pq.rescale.get(1).copied().unwrap_or(r0);
-                    let r2 = pq.rescale.get(2).copied().unwrap_or(r0);
+                    let r0 = rescale_vals.first().copied().unwrap_or(dr);
+                    let r1 = rescale_vals.get(1).copied().unwrap_or(r0);
+                    let r2 = rescale_vals.get(2).copied().unwrap_or(r0);
                     return Ok(BandRequest::CustomExprRgb {
                         progs: [p0, p1, p2],
                         rescale_min: [r0.0, r1.0, r2.0],
@@ -1647,7 +1702,7 @@ fn build_band_request(
                     _ => source_range,
                 };
                 let prog = ExprProgram::compile(&expr_str).map_err(EngineError::BadRequest)?;
-                let rescale = pq.rescale.first().copied().unwrap_or(default_rescale);
+                let rescale = rescale_vals.first().copied().unwrap_or(default_rescale);
                 return Ok(BandRequest::CustomExpr {
                     prog,
                     rescale,
@@ -1660,7 +1715,7 @@ fn build_band_request(
         if let Some(preset) = SpectralExpr::from_str_opt(raw_expr) {
             return Ok(match preset {
                 SpectralExpr::Db => {
-                    let rescale = pq.rescale.first().copied().unwrap_or((-25.0, 0.0));
+                    let rescale = rescale_vals.first().copied().unwrap_or((-25.0, 0.0));
                     let b = pq.bidx.first().copied().unwrap_or(1);
                     BandRequest::Spectral1 {
                         expr: preset,
@@ -1675,12 +1730,12 @@ fn build_band_request(
                     } else {
                         [1, 2]
                     };
-                    let (rmin, rmax) = match pq.rescale.len() {
+                    let (rmin, rmax) = match rescale_vals.len() {
                         0 => ([-20.0, -25.0, 0.0], [0.0, -5.0, 15.0]),
-                        1 => ([pq.rescale[0].0; 3], [pq.rescale[0].1; 3]),
+                        1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
                         3 => (
-                            [pq.rescale[0].0, pq.rescale[1].0, pq.rescale[2].0],
-                            [pq.rescale[0].1, pq.rescale[1].1, pq.rescale[2].1],
+                            [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
+                            [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
                         ),
                         n => {
                             return Err(EngineError::BadRequest(format!(
@@ -1695,7 +1750,7 @@ fn build_band_request(
                     }
                 }
                 SpectralExpr::Evi => {
-                    let rescale = pq.rescale.first().copied().unwrap_or((-0.2, 0.8));
+                    let rescale = rescale_vals.first().copied().unwrap_or((-0.2, 0.8));
                     let bs = if pq.bidx.len() >= 3 {
                         [pq.bidx[0], pq.bidx[1], pq.bidx[2]]
                     } else {
@@ -1709,7 +1764,7 @@ fn build_band_request(
                     }
                 }
                 _ => {
-                    let rescale = pq.rescale.first().copied().unwrap_or((-1.0, 1.0));
+                    let rescale = rescale_vals.first().copied().unwrap_or((-1.0, 1.0));
                     let bs = if pq.bidx.len() >= 2 {
                         [pq.bidx[0], pq.bidx[1]]
                     } else {
@@ -1743,15 +1798,15 @@ fn build_band_request(
             }
             let compile = |p: &str| ExprProgram::compile_with_limit(p, pq.expr_op_budget).map_err(EngineError::BadRequest);
             let (p0, p1, p2) = (compile(parts[0])?, compile(parts[1])?, compile(parts[2])?);
-            let (rmin, rmax) = match pq.rescale.len() {
+            let (rmin, rmax) = match rescale_vals.len() {
                 0 => {
                     let (lo, hi) = default_rescale_for_dtype(sample_type, false);
                     ([lo; 3], [hi; 3])
                 }
-                1 => ([pq.rescale[0].0; 3], [pq.rescale[0].1; 3]),
+                1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
                 3 => (
-                    [pq.rescale[0].0, pq.rescale[1].0, pq.rescale[2].0],
-                    [pq.rescale[0].1, pq.rescale[1].1, pq.rescale[2].1],
+                    [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
+                    [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
                 ),
                 n => {
                     return Err(EngineError::BadRequest(format!(
@@ -1782,14 +1837,14 @@ fn build_band_request(
             }
             return Ok(BandRequest::CustomExprMulti { progs });
         }
-        if pq.rescale.len() > 1 {
+        if rescale_vals.len() > 1 {
             return Err(EngineError::BadRequest(format!(
                 "rescale count ({}) does not match band count (1); expected 1 rescale range",
-                pq.rescale.len()
+                rescale_vals.len()
             )));
         }
         let prog = ExprProgram::compile_with_limit(parts[0], pq.expr_op_budget).map_err(EngineError::BadRequest)?;
-        let rescale = pq.rescale.first().copied().unwrap_or((-1.0, 1.0));
+        let rescale = rescale_vals.first().copied().unwrap_or((-1.0, 1.0));
         return Ok(BandRequest::CustomExpr {
             prog,
             rescale,
@@ -1820,15 +1875,15 @@ fn build_band_request(
         } else {
             [1, 2, 3]
         };
-        let (rmin, rmax) = match pq.rescale.len() {
+        let (rmin, rmax) = match rescale_vals.len() {
             0 => {
                 let (lo, hi) = default_rescale_for_dtype(sample_type, false);
                 ([lo; 3], [hi; 3])
             }
-            1 => ([pq.rescale[0].0; 3], [pq.rescale[0].1; 3]),
+            1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
             3 => (
-                [pq.rescale[0].0, pq.rescale[1].0, pq.rescale[2].0],
-                [pq.rescale[0].1, pq.rescale[1].1, pq.rescale[2].1],
+                [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
+                [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
             ),
             n => {
                 return Err(EngineError::BadRequest(format!(
@@ -1842,15 +1897,15 @@ fn build_band_request(
             rescale_max: rmax,
         })
     } else {
-        if pq.rescale.len() > 1 {
+        if rescale_vals.len() > 1 {
             return Err(EngineError::BadRequest(format!(
                 "expected 1 rescale pair for single-band output, got {}",
-                pq.rescale.len()
+                rescale_vals.len()
             )));
         }
         let b = pq.bidx.first().copied().unwrap_or(1);
         let default_range = default_rescale_for_dtype(sample_type, true);
-        let rescale = pq.rescale.first().copied().unwrap_or(default_range);
+        let rescale = rescale_vals.first().copied().unwrap_or(default_range);
         Ok(BandRequest::Single {
             band_1based: b,
             rescale,
@@ -2247,6 +2302,77 @@ fn keep_algorithm_bands(
         return BandRequest::MultiBand { bands_1based };
     }
     bands
+}
+
+/// Resolve any `RescaleSpec::Percentile` parameters via `engine.auto_rescale_cache` and construct
+/// the typed output [`BandRequest`] for `/cog`, `/stac`, and `/wms`.
+#[allow(clippy::too_many_arguments)]
+async fn build_resolved_band_request_for_output(
+    engine: &TileEngine,
+    pq: &mut ParsedQuery,
+    cogs: &[Arc<cogzilla_io::OpenedCog>],
+    slot_bands: Option<&[u16]>,
+    default_bands: u16,
+    sample_type: cogzilla_raster::SampleType,
+    fmt: OutputFormat,
+    ct: &str,
+) -> Result<BandRequest, EngineError> {
+    let _ = crate::stats::auto_rescale::resolve_cog_rescale(
+        engine, pq, cogs, slot_bands, default_bands, sample_type, fmt, ct,
+    )
+    .await?;
+    build_band_request_for_output(pq, default_bands, sample_type, fmt, ct)
+}
+
+/// Resolve any `RescaleSpec::Percentile` parameters via `engine.auto_rescale_cache` and construct
+/// `(TileRequest, content_type, optional_etag_salt)` for tile routes.
+#[allow(clippy::too_many_arguments)]
+async fn build_resolved_tile_request_for_tms(
+    engine: &TileEngine,
+    tile: TileCoord,
+    scale_opt: Option<u32>,
+    ext_opt: Option<&str>,
+    pq: &mut ParsedQuery,
+    cogs: &[Arc<cogzilla_io::OpenedCog>],
+    slot_bands: Option<&[u16]>,
+    default_bands: u16,
+    sample_type: cogzilla_raster::SampleType,
+    tms_id: &str,
+    typed_arrays: bool,
+) -> Result<(TileRequest, &'static str, Option<String>), EngineError> {
+    let eff_ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+    let (format, content_type) = parse_ext_format(eff_ext, pq.webp_quality, pq.jpeg_quality)?;
+    let source_cog = cogs.first().map(Arc::as_ref);
+    let eff_default_bands = match source_cog {
+        Some(c) if default_bands == c.index.full_res().samples_per_pixel => {
+            data_band_count(c.index.full_res())
+        }
+        _ => default_bands,
+    };
+    let etag_extra = crate::stats::auto_rescale::resolve_cog_rescale(
+        engine,
+        pq,
+        cogs,
+        slot_bands,
+        eff_default_bands,
+        sample_type,
+        format,
+        content_type,
+    )
+    .await?;
+    let (treq, ct) = build_tile_request_for_tms(
+        Some(engine),
+        tile,
+        scale_opt,
+        ext_opt,
+        pq,
+        default_bands,
+        sample_type,
+        tms_id,
+        source_cog,
+        typed_arrays,
+    )?;
+    Ok((treq, ct, etag_extra))
 }
 
 /// The bands of a request on a route that writes arrays in their type (`/cog`, `/stac`,
@@ -2875,13 +3001,13 @@ fn paint_selected(
             Paint::Rgb { min: *rescale_min, max: *rescale_max }
         }
         (_, BandRequest::MultiBand { .. }) if three && !pq.rescale.is_empty() => {
-            let r0 = pq.rescale[0];
-            let r1 = pq.rescale.get(1).copied().unwrap_or(r0);
-            let r2 = pq.rescale.get(2).copied().unwrap_or(r0);
+            let r0 = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
+            let r1 = pq.numeric_rescale_at(1)?.unwrap_or(r0);
+            let r2 = pq.numeric_rescale_at(2)?.unwrap_or(r0);
             Paint::Rgb { min: [r0.0, r1.0, r2.0], max: [r0.1, r1.1, r2.1] }
         }
         (_, BandRequest::MultiBand { .. }) if !three && !pq.rescale.is_empty() => {
-            let (min, max) = pq.rescale[0];
+            let (min, max) = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
             Paint::Gray { min, max, colormap: pq.colormap }
         }
         _ if three => Paint::Rgb { min: [0.0; 3], max: [255.0; 3] },
@@ -5439,6 +5565,7 @@ where
         engine.store.cache.clear();
         engine.store.raw_cache.clear();
         engine.tile_cache.clear();
+        engine.auto_rescale_cache.clear();
         engine.clear_gpu_caches();
         engine.stac_cache.clear();
         engine.mosaicjson_cache.clear();
@@ -5649,7 +5776,7 @@ where
                 } else {
                     let cached = engine
                         .tile_cache
-                        .get_or_render(cache_key, || async {
+                        .get_or_render_with_etag(cache_key, || async {
                             let cogs: Vec<Arc<cogzilla_io::OpenedCog>> =
                                 if let Some(scene) = engine.get_scene(ds) {
                                     scene
@@ -5664,12 +5791,32 @@ where
                                 cogs[0].index.full_res().samples_per_pixel
                             };
                             let st = widest_sample_type(&cogs);
+                            let mut pq_tile = pq.clone();
+                            let auto_etag = if pq_tile.has_percentile_rescale() {
+                                let ext_eff = ext.or(pq_tile.format_param.as_deref()).unwrap_or("png");
+                                let (fmt_probe, ct_probe) =
+                                    parse_ext_format(ext_eff, pq_tile.webp_quality, pq_tile.jpeg_quality)?;
+                                crate::stats::auto_rescale::resolve_cog_rescale(
+                                    &engine,
+                                    &mut pq_tile,
+                                    &cogs,
+                                    None,
+                                    db,
+                                    st,
+                                    fmt_probe,
+                                    ct_probe,
+                                )
+                                .await?
+                            } else {
+                                None
+                            };
+                            let pq = &pq_tile;
                             let (mut treq, ct) = build_tile_request(
                                 Some(&engine),
                                 TileCoord { z, x, y },
                                 sc,
                                 ext,
-                                &pq,
+                                pq,
                                 db,
                                 st,
                                 false,
@@ -5698,10 +5845,10 @@ where
                 | BandRequest::CustomExprMulti { .. }
                 | BandRequest::MultiBand { .. }
         ) && !matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64))
-                                || has_embedded_palette(&pq, &cogs[0], &treq.bands)
+                                || has_embedded_palette(pq, &cogs[0], &treq.bands)
                                 || !crate::engine::cogs_share_base_grid(&cogs);
                             if needs_general_path {
-                                let custom_lut = resolve_custom_lut(&pq, &cogs[0], &treq.bands)?;
+                                let custom_lut = resolve_custom_lut(pq, &cogs[0], &treq.bands)?;
                                 let cf = pq.parse_color_formula()?;
                                 let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
                                 let bbox_3857 = web_mercator_buffered_3857_bbox(
@@ -5737,7 +5884,7 @@ where
                                     3857,
                                     pq.return_mask,
                                 );
-                                Ok((data, ct))
+                                Ok((data, ct, auto_etag))
                             } else if (pq.color_formula.is_some() || !pq.return_mask)
                                 && !matches!(treq.format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64)
                             {
@@ -5764,7 +5911,7 @@ where
                                     3857,
                                     pq.return_mask,
                                 );
-                                Ok((data, ct))
+                                Ok((data, ct, auto_etag))
                             } else {
                                 let (min_x, min_y, max_x, max_y) = tile_bounds_3857(treq.tile);
                                 let b = engine.render_multi_cog_tile(&cogs, &treq).await?;
@@ -5778,7 +5925,7 @@ where
                                     3857,
                                     pq.return_mask,
                                 );
-                                Ok((b, ct))
+                                Ok((b, ct, auto_etag))
                             }
                         })
                         .await;

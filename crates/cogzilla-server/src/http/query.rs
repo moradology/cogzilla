@@ -208,6 +208,29 @@ pub(super) enum HistogramBinsSpec {
     Edges(Vec<f64>),
 }
 
+/// Parsed `rescale=` range specification: literal `[min, max]` bounds or a percentile stretch
+/// resolved lazily against dataset overview statistics (`auto` = `p2,p98`, or `p<lo>,p<hi>`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum RescaleSpec {
+    Numeric(f32, f32),
+    Percentile(f32, f32),
+}
+
+impl RescaleSpec {
+    #[inline]
+    pub(crate) fn is_percentile(&self) -> bool {
+        matches!(self, Self::Percentile(_, _))
+    }
+
+    #[inline]
+    pub(crate) fn as_numeric(&self) -> Option<(f32, f32)> {
+        match *self {
+            Self::Numeric(lo, hi) => Some((lo, hi)),
+            Self::Percentile(_, _) => None,
+        }
+    }
+}
+
 /// One asset as the query names it, in `ParsedQuery::assets`' order: its own band math (the
 /// last `|expression=` of its `assets=` entry) and its own bands (the last `|bidx=` or
 /// `|indexes=` of it). `listed` when it came from `assets=`, not from `asset_bidx` alone.
@@ -220,7 +243,7 @@ pub(super) struct AssetEntry {
 }
 
 #[derive(Clone)]
-pub(super) struct ParsedQuery {
+pub(crate) struct ParsedQuery {
     pub(super) urls: Vec<String>,
     pub(super) assets: Vec<String>,
     pub(super) asset_bidx: Vec<(String, Vec<u16>)>,
@@ -240,10 +263,10 @@ pub(super) struct ParsedQuery {
     pub(super) band_math_type: Option<cogzilla_raster::SampleType>,
     /// The ops the band math may compile to: more than an expression as written only where
     /// an algorithm was worked over its outputs (`algorithm_math::over_results`).
-    pub(super) expr_op_budget: usize,
+    pub(crate) expr_op_budget: usize,
     pub(super) asset_as_band: bool,
-    pub(super) bidx: Vec<u16>,
-    pub(super) rescale: Vec<(f32, f32)>,
+    pub(crate) bidx: Vec<u16>,
+    pub(crate) rescale: Vec<RescaleSpec>,
     pub(super) colormap: ColormapName,
     pub(super) custom_colormap_json: Option<String>,
     pub(super) color_formula: Option<String>,
@@ -265,9 +288,9 @@ pub(super) struct ParsedQuery {
     pub(super) area_weighted: bool,
     pub(super) webp_quality: Option<f32>,
     pub(super) jpeg_quality: u8,
-    pub(super) expr_raw: Option<String>,
-    pub(super) nodata: Option<f32>,
-    pub(super) unscale: bool,
+    pub(crate) expr_raw: Option<String>,
+    pub(crate) nodata: Option<f32>,
+    pub(crate) unscale: bool,
     pub(super) strict: bool,
     pub(super) return_mask: bool,
     pub(super) shape_mask: bool,
@@ -285,16 +308,16 @@ pub(super) struct ParsedQuery {
     pub(super) maxzoom: Option<u8>,
     pub(super) tile_format: Option<String>,
     pub(super) tile_scale: Option<u32>,
-    pub(super) algorithm: Option<String>,
+    pub(crate) algorithm: Option<String>,
     pub(super) azimuth: f32,
     pub(super) altitude: Option<f32>,
     pub(super) z_factor: f32,
-    pub(super) threshold: f32,
+    pub(crate) threshold: f32,
     pub(super) contour_increment: f32,
     pub(super) contour_thickness: u32,
     pub(super) contour_minz: f32,
     pub(super) contour_maxz: f32,
-    pub(super) cast_dtype: Option<String>,
+    pub(crate) cast_dtype: Option<String>,
     /// `algorithm_params` as given, when it is a JSON object.
     pub(super) algorithm_params: Option<serde_json::Map<String, serde_json::Value>>,
     /// What TiTiler's model of the algorithm says of its parameters, which it answers `400`.
@@ -328,6 +351,51 @@ impl ParsedQuery {
             .map(ColorFormula::parse)
             .transpose()
             .map_err(EngineError::BadRequest)
+    }
+
+    #[inline]
+    pub(crate) fn has_percentile_rescale(&self) -> bool {
+        self.rescale.iter().any(RescaleSpec::is_percentile)
+    }
+
+    #[inline]
+    pub(super) fn first_numeric_rescale(&self) -> Result<Option<(f32, f32)>, EngineError> {
+        match self.rescale.first() {
+            None => Ok(None),
+            Some(RescaleSpec::Numeric(mn, mx)) => Ok(Some((*mn, *mx))),
+            Some(RescaleSpec::Percentile(_, _)) => Err(EngineError::BadRequest(
+                "rescale=auto / percentile rescale is not supported on this route; supply numeric min,max"
+                    .into(),
+            )),
+        }
+    }
+
+    #[inline]
+    pub(super) fn numeric_rescale_at(&self, idx: usize) -> Result<Option<(f32, f32)>, EngineError> {
+        match self.rescale.get(idx) {
+            None => Ok(None),
+            Some(RescaleSpec::Numeric(mn, mx)) => Ok(Some((*mn, *mx))),
+            Some(RescaleSpec::Percentile(_, _)) => Err(EngineError::BadRequest(
+                "rescale=auto / percentile rescale is not supported on this route; supply numeric min,max"
+                    .into(),
+            )),
+        }
+    }
+
+    pub(super) fn numeric_rescales(&self) -> Result<Vec<(f32, f32)>, EngineError> {
+        let mut out = Vec::with_capacity(self.rescale.len());
+        for r in &self.rescale {
+            match *r {
+                RescaleSpec::Numeric(mn, mx) => out.push((mn, mx)),
+                RescaleSpec::Percentile(_, _) => {
+                    return Err(EngineError::BadRequest(
+                        "rescale=auto / percentile rescale is not supported on this route; supply numeric min,max"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -821,15 +889,40 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
             "rescale" => {
                 let decoded = percent_decode(v);
                 for group in decoded.split(';') {
-                    let cleaned = group.trim().trim_matches(|c| c == '[' || c == ']');
-                    match cleaned
-                        .split_once(',')
-                        .map(|(a, b)| (a.trim().parse::<f32>(), b.trim().parse::<f32>()))
-                    {
-                        Some((Ok(mn), Ok(mx))) if mn.is_finite() && mx.is_finite() => {
-                            pq.rescale.push((mn, mx));
+                    let cleaned = group.trim().trim_matches(|c| c == '[' || c == ']').trim();
+                    if cleaned.eq_ignore_ascii_case("auto") {
+                        pq.rescale.push(RescaleSpec::Percentile(2.0, 98.0));
+                        continue;
+                    }
+                    let Some((a, b)) = cleaned.split_once(',') else {
+                        bad("expected finite min,max, 'auto', or p<lo>,p<hi>");
+                        continue;
+                    };
+                    let (a, b) = (a.trim(), b.trim());
+                    if let (Some(pa), Some(pb)) = (
+                        a.strip_prefix('p').or_else(|| a.strip_prefix('P')),
+                        b.strip_prefix('p').or_else(|| b.strip_prefix('P')),
+                    ) {
+                        match (pa.parse::<f32>(), pb.parse::<f32>()) {
+                            (Ok(lo), Ok(hi))
+                                if lo.is_finite()
+                                    && hi.is_finite()
+                                    && (0.0..=100.0).contains(&lo)
+                                    && (0.0..=100.0).contains(&hi) =>
+                            {
+                                pq.rescale.push(RescaleSpec::Percentile(lo, hi));
+                            }
+                            _ => bad("percentile rescale p<lo>,p<hi> values must be in 0..=100"),
                         }
-                        _ => bad("expected finite min,max"),
+                    } else if a.starts_with(['p', 'P']) || b.starts_with(['p', 'P']) {
+                        bad("percentile rescale requires both bounds as p<lo>,p<hi>");
+                    } else {
+                        match (a.parse::<f32>(), b.parse::<f32>()) {
+                            (Ok(mn), Ok(mx)) if mn.is_finite() && mx.is_finite() => {
+                                pq.rescale.push(RescaleSpec::Numeric(mn, mx));
+                            }
+                            _ => bad("expected finite min,max"),
+                        }
                     }
                 }
             }
@@ -1299,7 +1392,7 @@ mod tests {
         // All 12 common fields must match `parse_query` identically.
         assert_eq!(zarr.common.urls, base.urls);
         assert_eq!(zarr.common.bidx, vec![2]);
-        assert_eq!(zarr.common.rescale, vec![(250.0, 310.0)]);
+        assert_eq!(zarr.common.rescale, vec![RescaleSpec::Numeric(250.0, 310.0)]);
         assert_eq!(zarr.common.colormap, base.colormap);
         assert_eq!(zarr.common.resample, ResampleMode::Bilinear);
         assert_eq!(zarr.common.nodata, Some(-9999.0));
@@ -1344,7 +1437,23 @@ mod tests {
         let req = parse_zarr_request("bidx=1&bidx=70001&rescale=0,100&rescale=250,310");
         let FamilyParams::Zarr(zb) = req.family else { unreachable!() };
         assert_eq!(zb.bidx, Some(70_000));
-        assert_eq!(req.common.rescale.last().copied(), Some((250.0, 310.0)));
+        assert_eq!(req.common.rescale.last().copied(), Some(RescaleSpec::Numeric(250.0, 310.0)));
+
+        // Auto / percentile rescale tokens parse cleanly into RescaleSpec::Percentile and validate bounds.
+        let p_auto = parse_query(Some("rescale=auto"));
+        assert!(p_auto.errors.is_empty());
+        assert_eq!(p_auto.rescale, vec![RescaleSpec::Percentile(2.0, 98.0)]);
+
+        let p_frac = parse_query(Some("rescale=p0.5,p99.5;p98,p2"));
+        assert!(p_frac.errors.is_empty());
+        assert_eq!(
+            p_frac.rescale,
+            vec![RescaleSpec::Percentile(0.5, 99.5), RescaleSpec::Percentile(98.0, 2.0)]
+        );
+
+        for bad_qs in ["rescale=p-1,p98", "rescale=p2,p101", "rescale=p2,100", "rescale=pNaN,p98"] {
+            assert!(!parse_query(Some(bad_qs)).errors.is_empty(), "expected error for {bad_qs}");
+        }
     }
 
     #[test]

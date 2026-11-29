@@ -7,10 +7,10 @@ use crate::engine::{EngineError, TileEngine};
 use crate::stats::render_crs_bbox;
 
 use super::{
-    ParsedQuery, apply_unscale_cogs, build_band_request_for_output, data_band_count,
-    geotiff_render_format, open_query_urls, parse_bbox4, parse_bool_param,
-    parse_coord_crs_with_epsg, parse_ext_format, percent_decode, query_key, resolve_custom_lut,
-    resolve_input_bbox, resolve_resample, widest_sample_type, wrap_geotiff_fmt,
+    ParsedQuery, apply_unscale_cogs, data_band_count, geotiff_render_format, open_query_urls,
+    parse_bbox4, parse_bool_param, parse_coord_crs_with_epsg, parse_ext_format, percent_decode,
+    query_key, resolve_custom_lut, resolve_input_bbox, resolve_resample, widest_sample_type,
+    wrap_geotiff_fmt,
 };
 
 /// Strip WMS protocol parameters (case-insensitively) from a query string so `OnlineResource`
@@ -251,7 +251,12 @@ pub(super) async fn handle_cog_wms(
             let full = cogs[0].index.full_res();
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(pq, db, st, fmt, ct)?;
+            let mut pq_wms = pq.clone();
+            let mut bands = super::build_resolved_band_request_for_output(
+                engine, &mut pq_wms, &cogs, None, db, st, fmt, ct,
+            )
+            .await?;
+            let pq = &pq_wms;
             let fmt = geotiff_render_format(fmt, ct, pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);

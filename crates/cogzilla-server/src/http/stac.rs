@@ -1010,7 +1010,7 @@ where
             let (fmt, ct) = parse_ext_format(ext, pq_stac.webp_quality, pq_stac.jpeg_quality)?;
             let st = widest_sample_type(&cogs);
             let mut bands =
-                build_band_request_for_output(&pq_stac, db, st, fmt, ct)?;
+                build_resolved_band_request_for_output(&engine, &mut pq_stac, &cogs, slot_bands.as_deref(), db, st, fmt, ct).await?;
             let fmt = render_output_format(
                 fmt,
                 ct,
@@ -1138,7 +1138,7 @@ where
             let stac_tile_source = stac_source.clone();
             let cached = engine
                 .tile_cache
-                .get_or_render(cache_key, || stac_tile_in_its_type(&engine, stac_array.clone(), stac_tile_source, async {
+                .get_or_render_with_etag(cache_key, || stac_tile_in_its_type(&engine, stac_array.clone(), stac_tile_source, async {
                     let item = stac_source.load(&engine).await?;
                     let (names, cogs, rewritten_expr) = resolve_stac_assets(
                         &engine,
@@ -1163,18 +1163,20 @@ where
                         cogs[0].index.full_res().samples_per_pixel
                     };
                     let st = widest_sample_type(&cogs);
-                    let (mut treq, ct) = build_tile_request_for_tms(
-                        Some(&engine),
+                    let (mut treq, ct, auto_etag) = build_resolved_tile_request_for_tms(
+                        &engine,
                         TileCoord { z, x, y },
                         sc,
                         ext,
-                        &pq_stac,
+                        &mut pq_stac,
+                        &cogs,
+                        slot_bands.as_deref(),
                         db,
                         st,
                         tms,
-                        Some(&cogs[0]),
                         true,
-                    )?;
+                    )
+                    .await?;
                     // titiler-pgstac's item routes name the media type after the extension
                     // and, without one, choose the format from the pixels.
                     let item_route = stac_prefix != "stac";
@@ -1331,11 +1333,13 @@ where
                             && data.chunks_exact(4).any(|p| p[3] != 255)
                         {
                             let (w, h) = (out_dim as usize, out_dim as usize);
-                            return Ok((encode_rgba_output(w, h, &data, OutputFormat::Png, false), "image/png"));
+                            return Ok((encode_rgba_output(w, h, &data, OutputFormat::Png, false), "image/png", auto_etag));
                         }
-                        Ok(finalize_image_output(data, ct, treq.format, auto_fmt, out_dim, out_dim, bbox, epsg, pq_stac.jpeg_quality, pq_stac.return_mask))
+                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, out_dim, out_dim, bbox, epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+                        Ok((out_bytes, out_ct, auto_etag))
                     } else if item_auto_format {
-                        pgstac::item_tile_auto_format(&engine, &cogs, treq, &pq_stac).await
+                        let (out_bytes, out_ct) = pgstac::item_tile_auto_format(&engine, &cogs, treq, &pq_stac).await?;
+                        Ok((out_bytes, out_ct, auto_etag))
                     } else if (pq_stac.color_formula.is_some() || !pq_stac.return_mask)
                         && !matches!(treq.format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64)
                     {
@@ -1353,7 +1357,8 @@ where
                             } else {
                                 raw
                             };
-                            Ok(encode_auto_image(dim, dim, &buf, pq_stac.jpeg_quality, pq_stac.return_mask))
+                            let (out_bytes, out_ct) = encode_auto_image(dim, dim, &buf, pq_stac.jpeg_quality, pq_stac.return_mask);
+                            Ok((out_bytes, out_ct, auto_etag))
                         } else {
                             let data = if let Some(cf) = cf {
                                 let mut buf = raw.to_vec();
@@ -1363,12 +1368,13 @@ where
                                 encode_rgba_output(dim, dim, &raw, orig_format, pq_stac.return_mask)
                             };
                             let data = wrap_geotiff_fmt(data, ct, orig_format, treq.tile_size, treq.tile_size, bbox, 3857, pq_stac.return_mask);
-                            Ok((data, ct))
+                            Ok((data, ct, auto_etag))
                         }
                     } else {
                         let data = engine.render_multi_cog_tile(&cogs, &treq).await?;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
-                        Ok(finalize_image_output(data, ct, treq.format, auto_fmt, treq.tile_size, treq.tile_size, bbox, 3857, pq_stac.jpeg_quality, pq_stac.return_mask))
+                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, treq.tile_size, treq.tile_size, bbox, 3857, pq_stac.jpeg_quality, pq_stac.return_mask);
+                        Ok((out_bytes, out_ct, auto_etag))
                     }
                 }))
                 .await;
@@ -1636,7 +1642,7 @@ where
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
             let (fmt, ct) = parse_ext_format(ext, pq_stac.webp_quality, pq_stac.jpeg_quality)?;
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq_stac, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq_stac, &cogs, slot_bands.as_deref(), db, st, fmt, ct).await?;
             let fmt = if auto_fmt {
                 OutputFormat::RawRgba
             } else {
@@ -1723,7 +1729,7 @@ where
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
             let (fmt, ct) = parse_ext_format(ext, pq_stac.webp_quality, pq_stac.jpeg_quality)?;
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq_stac, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq_stac, &cogs, slot_bands.as_deref(), db, st, fmt, ct).await?;
             let fmt = render_output_format(
                 fmt,
                 ct,
@@ -1805,7 +1811,7 @@ where
                 pq_stac.jpeg_quality,
             )?;
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq_stac, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq_stac, &cogs, slot_bands.as_deref(), db, st, fmt, ct).await?;
             let fmt = if auto_fmt {
                 OutputFormat::RawRgba
             } else {
@@ -1893,7 +1899,7 @@ where
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
             let (fmt, ct) = parse_ext_format(ext, pq_stac.webp_quality, pq_stac.jpeg_quality)?;
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq_stac, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq_stac, &cogs, slot_bands.as_deref(), db, st, fmt, ct).await?;
             let fmt = render_output_format(
                 fmt,
                 ct,
@@ -1976,7 +1982,7 @@ where
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
             let (fmt, ct) = parse_ext_format(ext, pq_stac.webp_quality, pq_stac.jpeg_quality)?;
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq_stac, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq_stac, &cogs, slot_bands.as_deref(), db, st, fmt, ct).await?;
             let fmt = render_output_format(
                 fmt,
                 ct,
@@ -2035,7 +2041,7 @@ where
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
             let (fmt, ct) = parse_ext_format(ext, pq_stac.webp_quality, pq_stac.jpeg_quality)?;
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq_stac, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq_stac, &cogs, slot_bands.as_deref(), db, st, fmt, ct).await?;
             let fmt = if auto_fmt {
                 OutputFormat::RawRgba
             } else {

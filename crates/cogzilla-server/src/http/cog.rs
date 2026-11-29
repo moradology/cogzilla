@@ -6,7 +6,7 @@ pub(super) async fn handle<B>(
     ctx: RequestCtx<'_>,
     method: Method,
     sub: &[&str],
-    pq: ParsedQuery,
+    mut pq: ParsedQuery,
     req: Request<B>,
 ) -> Resp
 where
@@ -385,9 +385,11 @@ where
                 return error_to_http_response(&EngineError::Io(e));
             }
             engine.sync_tile_cache_epoch();
+            let pq_orig = &pq;
             let cached = engine
                 .tile_cache
-                .get_or_render(cache_key, || cog_tile_in_its_type(&engine, cog_array.clone(), &cog_urls, async {
+                .get_or_render_with_etag(cache_key, || cog_tile_in_its_type(&engine, cog_array.clone(), &cog_urls, async {
+                    let mut pq = pq_orig.clone();
                     let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
                     let (Some(z), Some(x), Some((y, sc, ext))) = (
                         parse_u8_like(zs),
@@ -402,18 +404,20 @@ where
                         cogs[0].index.full_res().samples_per_pixel
                     };
                     let st = widest_sample_type(&cogs);
-                    let (mut treq, ct) = build_tile_request_for_tms(
-                        Some(&engine),
+                    let (mut treq, ct, auto_etag) = build_resolved_tile_request_for_tms(
+                        &engine,
                         TileCoord { z, x, y },
                         sc,
                         ext,
-                        &pq,
+                        &mut pq,
+                        &cogs,
+                        None,
                         db,
                         st,
                         tms,
-                        Some(&cogs[0]),
                         true,
-                    )?;
+                    )
+                    .await?;
                     if pq.unscale {
                         apply_unscale_cogs(&mut treq.bands, &cogs, None);
                     }
@@ -550,7 +554,8 @@ where
                             .await?;
                             (d, bbox_3857, 3857u16)
                         };
-                        Ok(finalize_image_output(data, ct, treq.format, auto_fmt, out_dim, out_dim, bbox, epsg, pq.jpeg_quality, pq.return_mask))
+                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, out_dim, out_dim, bbox, epsg, pq.jpeg_quality, pq.return_mask);
+                        Ok((out_bytes, out_ct, auto_etag))
                     } else if (pq.color_formula.is_some() || !pq.return_mask)
                         && !matches!(treq.format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64)
                     {
@@ -568,7 +573,8 @@ where
                             } else {
                                 raw
                             };
-                            Ok(encode_auto_image(dim, dim, &buf, pq.jpeg_quality, pq.return_mask))
+                            let (out_bytes, out_ct) = encode_auto_image(dim, dim, &buf, pq.jpeg_quality, pq.return_mask);
+                            Ok((out_bytes, out_ct, auto_etag))
                         } else {
                             let data = if let Some(cf) = cf {
                                 let mut buf = raw.to_vec();
@@ -578,12 +584,13 @@ where
                                 encode_rgba_output(dim, dim, &raw, orig_format, pq.return_mask)
                             };
                             let data = wrap_geotiff_fmt(data, ct, orig_format, treq.tile_size, treq.tile_size, bbox, 3857, pq.return_mask);
-                            Ok((data, ct))
+                            Ok((data, ct, auto_etag))
                         }
                     } else {
                         let data = engine.render_multi_cog_tile(&cogs, &treq).await?;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
-                        Ok(finalize_image_output(data, ct, treq.format, auto_fmt, treq.tile_size, treq.tile_size, bbox, 3857, pq.jpeg_quality, pq.return_mask))
+                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, treq.tile_size, treq.tile_size, bbox, 3857, pq.jpeg_quality, pq.return_mask);
+                        Ok((out_bytes, out_ct, auto_etag))
                     }
                 }))
                 .await;
@@ -946,7 +953,7 @@ where
             };
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
             let fmt = render_output_format(fmt, ct, &pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);
@@ -1148,7 +1155,7 @@ where
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
             let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
             let fmt = if auto_fmt {
                 OutputFormat::RawRgba
             } else {
@@ -1249,7 +1256,7 @@ where
             let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
             let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
             let fmt = render_output_format(fmt, ct, &pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);
@@ -1334,7 +1341,7 @@ where
                 pq.jpeg_quality,
             )?;
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
             let fmt = if auto_fmt {
                 OutputFormat::RawRgba
             } else {
@@ -1411,7 +1418,7 @@ where
             let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
             let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
             let fmt = render_output_format(fmt, ct, &pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);
@@ -1486,7 +1493,7 @@ where
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
             let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
             let fmt = if auto_fmt {
                 OutputFormat::RawRgba
             } else {
@@ -1543,7 +1550,7 @@ where
             let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
             let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
             let fmt = render_output_format(fmt, ct, &pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);

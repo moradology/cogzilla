@@ -215,6 +215,9 @@
   <form id="custom">
     <input type="text" id="custom-url" placeholder="https://… or s3://… .tif, .json, or .zarr" aria-label="COG or Zarr URL" />
     <input type="text" id="custom-params" placeholder="optional: variable=temperature_2m&amp;rescale=-25,40&amp;colormap_name=rdylbu_r" aria-label="Extra query parameters" />
+    <label style="display:flex;align-items:center;gap:6px;margin-bottom:8px;font-size:12px;color:var(--muted);cursor:pointer;">
+      <input type="checkbox" id="custom-auto" /> Auto-stretch (<code>rescale=auto</code>, p2–p98)
+    </label>
     <button class="go" type="submit">Open on map</button>
   </form>
   <p id="status" role="status"></p>
@@ -1567,7 +1570,9 @@ $('custom').addEventListener('submit', (ev) => {
   ev.preventDefault();
   const url = $('custom-url').value.trim();
   if (!url) return status('Enter the URL of a Cloud Optimized GeoTIFF, STAC Item, or Zarr store.');
-  const params = $('custom-params').value.trim().replace(/^[?&]+/, '');
+  const rawParams = $('custom-params').value.trim().replace(/^[?&]+/, '');
+  const useAuto = $('custom-auto').checked && !/(?:^|&)rescale=/i.test(rawParams);
+  const params = useAuto ? (rawParams ? `${rawParams}&rescale=auto` : 'rescale=auto') : rawParams;
   const isZarr = /\.zarr(?:\/|$|\?)/i.test(url) || /(?:^|&)variable=/.test(params);
   const isStac = !isZarr && /(?:^|&)assets=/.test(params);
   show({ name: 'Custom layer', urls: [url], params, kind: isZarr ? 'zarr' : isStac ? 'stac' : undefined }, null);

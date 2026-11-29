@@ -203,6 +203,25 @@ impl TileCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<(Bytes, &'static str), EngineError>>,
     {
+        self.get_or_render_with_etag(key, || async move {
+            let (bytes, ct) = render_fn().await?;
+            Ok((bytes, ct, None))
+        })
+        .await
+    }
+
+    /// Like [`Self::get_or_render`], but lets `render_fn` supply an optional extra salt (e.g.
+    /// resolved `rescale=auto` bounds + dataset validator) folded into the stored `ETag` while
+    /// keeping warm [`TileCache`] lookups keyed strictly on `key`.
+    pub async fn get_or_render_with_etag<F, Fut>(
+        &self,
+        key: String,
+        render_fn: F,
+    ) -> Result<CachedTile, EngineError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
+    {
         // 1. Fast path: encoded tile micro-cache hit (zero Arc allocation on hit!)
         if self.max_bytes() > 0
             && let Some(entry) = self.ready.get(key.as_str()) {
@@ -246,12 +265,15 @@ impl TileCache {
                         let start_epoch = self.clear_epoch.load(Ordering::Acquire);
                         let f = render_opt.take().expect("render_fn called once");
                         return match f().await {
-                            Ok((bytes, content_type)) => {
+                            Ok((bytes, content_type, etag_extra)) => {
                                 let is_binary = content_type.starts_with("image/")
                                     || content_type == "application/octet-stream"
                                     || content_type == "application/x-binary"
                                     || content_type == "application/x-npy";
-                                let etag = is_binary.then(|| compute_tile_etag(Some(&key), &bytes));
+                                let etag = is_binary.then(|| match etag_extra {
+                                    Some(extra) => compute_tile_etag(Some(&format!("{key}|{extra}")), &bytes),
+                                    None => compute_tile_etag(Some(&key), &bytes),
+                                });
                                 let tile = CachedTile {
                                     bytes,
                                     content_type,

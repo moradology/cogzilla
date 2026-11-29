@@ -22,6 +22,12 @@ where
         if_none_match,
     } = ctx;
     let engine = Arc::clone(engine);
+    if pq.has_percentile_rescale() {
+        return error_to_http_response(&EngineError::BadRequest(
+            "rescale=auto / percentile rescale is not supported on multi-scene /mosaicjson or /mosaic routes; supply numeric min,max"
+                .into(),
+        ));
+    }
 // ------------------------------------------------------------------------
 // Dynamic registration of spatial catalogs (MosaicJSON, STAC FeatureCollection,
 // JSON array, or live STAC-API POST /search):

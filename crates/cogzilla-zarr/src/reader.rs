@@ -305,12 +305,153 @@ pub async fn read_chunk_window_for_band_with_caps(
             scale_offset,
         });
     }
+    let mut coords = Vec::with_capacity(window.chunk_count());
+    for gy in 0..window.grid_h {
+        let ty = window.ty0 + gy;
+        for gx in 0..window.grid_w {
+            coords.push((window.tx0 + gx, ty));
+        }
+    }
+    let blocks = read_chunk_coords_for_band_with_caps(
+        store,
+        array_prefix,
+        meta,
+        band_idx,
+        window.ifd_w,
+        window.ifd_h,
+        window.tile_w,
+        window.tile_h,
+        &coords,
+        max_concurrency,
+        caps,
+    )
+    .await?;
+    Ok(ZarrWindowBlocks {
+        window,
+        blocks,
+        scale_offset,
+    })
+}
 
+/// Decoded strided chunk sample across an array (at most `max_chunks`, e.g. 16), used for
+/// overview/multiscale-free percentile estimation (#730).
+pub struct ZarrSampledBlocks {
+    pub tile_w: u32,
+    pub blocks: Vec<Option<DecodedBand>>,
+    pub scale_offset: Option<(f32, f32)>,
+}
+
+/// Sample at most `max_chunks` (clamped to `1..=64`) evenly strided chunks across the entire
+/// 2-D spatial extent of a Zarr array, honoring `ZarrCaps` before fetching.
+pub async fn read_strided_chunk_sample_for_band_with_caps(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    band_idx: Option<u64>,
+    max_chunks: usize,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+) -> Result<ZarrSampledBlocks, ZarrError> {
+    let probe = ChunkWindow::from_pixel_window(meta, 0, 0, 1, 1)?;
+    let chunks_across = probe.ifd_w.div_ceil(probe.tile_w);
+    let chunks_down = probe.ifd_h.div_ceil(probe.tile_h);
+    let cap = max_chunks.clamp(1, 64);
+    let total = (chunks_across as usize).saturating_mul(chunks_down as usize);
+    let mut coords = Vec::with_capacity(total.min(cap));
+    if total <= cap {
+        for ty in 0..chunks_down {
+            for tx in 0..chunks_across {
+                coords.push((tx, ty));
+            }
+        }
+    } else {
+        let pick_axis = |len: u32, count: usize| -> Vec<u32> {
+            if count <= 1 {
+                return vec![len / 2];
+            }
+            let max_idx = (len - 1) as usize;
+            (0..count).map(|i| ((i * max_idx) / (count - 1)) as u32).collect()
+        };
+        let ratio = (chunks_across as f64) / (chunks_down as f64);
+        let mut ny = ((cap as f64 / ratio).sqrt().round() as usize)
+            .clamp(1, (chunks_down as usize).min(cap));
+        let nx = (cap / ny).clamp(1, chunks_across as usize);
+        if nx * ny < cap && (ny as u32) < chunks_down {
+            ny = (cap / nx).clamp(1, chunks_down as usize);
+        }
+        let xs = pick_axis(chunks_across, nx);
+        let ys = pick_axis(chunks_down, ny);
+        for &ty in &ys {
+            for &tx in &xs {
+                coords.push((tx, ty));
+            }
+        }
+    }
+    let blocks = if coords.is_empty() {
+        Vec::new()
+    } else {
+        read_chunk_coords_for_band_with_caps(
+            store,
+            array_prefix,
+            meta,
+            band_idx,
+            probe.ifd_w,
+            probe.ifd_h,
+            probe.tile_w,
+            probe.tile_h,
+            &coords,
+            max_concurrency,
+            caps,
+        )
+        .await?
+    };
+    Ok(ZarrSampledBlocks {
+        tile_w: probe.tile_w,
+        blocks,
+        scale_offset: meta.scale_offset(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_chunk_coords_for_band_with_caps(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    band_idx: Option<u64>,
+    ifd_w: u32,
+    ifd_h: u32,
+    tile_w: u32,
+    tile_h: u32,
+    coords: &[(u32, u32)],
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
+    let count = coords.len();
+    if count > caps.max_chunks_per_request {
+        return Err(ZarrError::CapExceeded {
+            kind: "covering chunk count",
+            computed: count,
+            cap: caps.max_chunks_per_request,
+        });
+    }
     let sharding = ShardingConfig::from_meta(meta)?.map(Arc::new);
     let effective_chunk_shape: &[u64] = sharding
         .as_ref()
         .map(|s| s.inner_chunk_shape.as_slice())
         .unwrap_or(&meta.chunk_shape);
+    let chunk_elems = effective_chunk_shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
+        .unwrap_or(usize::MAX);
+    let chunk_bytes = chunk_elems.saturating_mul(meta.dtype.bytes_per_sample());
+    let window_bytes = count.saturating_mul(chunk_bytes);
+    if window_bytes > caps.max_decoded_window_bytes {
+        return Err(ZarrError::CapExceeded {
+            kind: "decoded window bytes",
+            computed: window_bytes,
+            cap: caps.max_decoded_window_bytes,
+        });
+    }
 
     let rank = meta.rank();
     let (tz, lz) = if rank == 3 {
@@ -345,15 +486,11 @@ pub async fn read_chunk_window_for_band_with_caps(
     let concurrency = max_concurrency.max(1);
     let index_cache = Arc::new(ShardIndexCache::new());
 
-    // Build ordered list of (slot_idx, tx, ty)
-    let mut jobs = Vec::with_capacity(window.chunk_count());
-    for gy in 0..window.grid_h {
-        let ty = window.ty0 + gy;
-        for gx in 0..window.grid_w {
-            let tx = window.tx0 + gx;
-            jobs.push(((gy * window.grid_w + gx) as usize, tx, ty));
-        }
-    }
+    let jobs: Vec<(usize, u32, u32)> = coords
+        .iter()
+        .enumerate()
+        .map(|(slot, &(tx, ty))| (slot, tx, ty))
+        .collect();
 
     let results: Vec<Result<(usize, Option<DecodedBand>), ZarrError>> = stream::iter(jobs)
         .map(|(slot, tx, ty)| {
@@ -391,13 +528,14 @@ pub async fn read_chunk_window_for_band_with_caps(
                     return Ok((slot, None));
                 };
                 let plane_bytes =
-                    extract_2d_plane(meta, window.tile_h as usize, window.tile_w as usize, &decoded_bytes, lz)?;
-                let (valid_w, valid_h) = window.valid_chunk_dims(tx, ty);
+                    extract_2d_plane(meta, tile_h as usize, tile_w as usize, &decoded_bytes, lz)?;
+                let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
+                let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
                 let band = bytes_to_decoded_band(
                     plane_bytes,
                     meta.dtype,
-                    window.tile_w,
-                    window.tile_h,
+                    tile_w,
+                    tile_h,
                     valid_w,
                     valid_h,
                     nodata,
@@ -409,17 +547,13 @@ pub async fn read_chunk_window_for_band_with_caps(
         .collect()
         .await;
 
-    let mut blocks: Vec<Option<DecodedBand>> = (0..window.chunk_count()).map(|_| None).collect();
+    let mut blocks: Vec<Option<DecodedBand>> = (0..count).map(|_| None).collect();
     for res in results {
         let (slot, band_opt) = res?;
         blocks[slot] = band_opt;
     }
 
-    Ok(ZarrWindowBlocks {
-        window,
-        blocks,
-        scale_offset,
-    })
+    Ok(blocks)
 }
 
 fn spatial_dims(meta: &ArrayMeta, chunk_shape: &[u64]) -> Result<(u64, u64, u64, u64), ZarrError> {

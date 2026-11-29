@@ -12,7 +12,9 @@ use cogzilla_kernel::{
 use cogzilla_tiff::PlanarConfig;
 
 use crate::engine::{BandRequest, EngineError, TileEngine};
+pub mod auto_rescale;
 pub mod histogram;
+pub use self::auto_rescale::AutoRescaleCache;
 pub use self::histogram::HistDtype;
 
 mod band_stats;
