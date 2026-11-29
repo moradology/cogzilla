@@ -636,6 +636,7 @@ dependencies = [
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
+ "cogzilla-zarr",
  "js-sys",
  "serde",
  "serde_json",

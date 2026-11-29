@@ -564,7 +564,7 @@ mod tests {
         assert_eq!(DemAlgorithm::Roughness { normalize: false }.gpu_mode(), Some(9));
         assert_eq!(DemAlgorithm::Roughness { normalize: true }.gpu_submode(), 1);
         assert_eq!(DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }.gpu_mode(), Some(10));
-        assert_eq!(DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false }.gpu_mode(), Some(12));
+        assert_eq!(DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false }.gpu_mode(), Some(15));
         assert_eq!(DemAlgorithm::Tpi { radius: 64, radius_m: None, normalize: false }.gpu_mode(), None);
         assert_eq!(
             DemAlgorithm::Tpi { radius: 1, radius_m: Some(600.0), normalize: true }
@@ -673,7 +673,7 @@ mod tests {
         assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.is_colorized_rgba());
         assert_eq!(
             DemAlgorithm::Contours { increment: 10.0, thickness: 1, minz: 0.0, maxz: 100.0 }.gpu_mode(),
-            Some(11)
+            Some(14)
         );
 
         assert!(DemAlgorithm::Terrarium.is_terrain_rgb_encoding());
