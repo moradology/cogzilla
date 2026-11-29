@@ -5006,6 +5006,10 @@ impl BandAlgorithm {
                     z_factor: *z as f32,
                     blend_intensity: *blend_intensity as f32,
                     multidirectional: *multidirectional,
+                    cast_shadows: false,
+                    ambient_svf: 0.0,
+                    shadow_radius: 32,
+                    penumbra_deg: 0.53,
                 };
                 let plane = &bands[0];
                 let at_opt = |r: isize, c: isize| -> f32 {

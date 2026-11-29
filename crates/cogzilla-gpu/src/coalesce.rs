@@ -1122,6 +1122,7 @@ impl WorkerState {
                             z_factor,
                             blend_intensity,
                             multidirectional,
+                            ..
                         } => {
                             let alt = altitude_deg.to_radians();
                             let (se, sn) = if multidirectional {
@@ -1151,7 +1152,10 @@ impl WorkerState {
                         DemAlgorithm::Aspect
                         | DemAlgorithm::Terrarium
                         | DemAlgorithm::TerrainRgb
-                        | DemAlgorithm::Contours { .. } => (0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
+                        | DemAlgorithm::Contours { .. }
+                        | DemAlgorithm::Svf { .. }
+                        | DemAlgorithm::Openness { .. }
+                        | DemAlgorithm::Shadows { .. } => (0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
                     };
                     let is_terrain_rgb = alg.is_terrain_rgb_encoding();
                     let is_shaded_relief = matches!(alg, DemAlgorithm::ShadedRelief { .. });
@@ -3083,6 +3087,10 @@ mod tests {
                     z_factor: 1.0,
                     blend_intensity: 0.6,
                     multidirectional: false,
+                    cast_shadows: false,
+                    ambient_svf: 0.0,
+                    shadow_radius: 32,
+                    penumbra_deg: 0.53,
                 },
                 Some(6),
             ),

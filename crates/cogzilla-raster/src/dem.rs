@@ -59,6 +59,46 @@ impl CurvatureKind {
     }
 }
 
+/// Topographic Openness measure evaluated across horizon rays (Yokoyama et al. 2002).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpennessKind {
+    /// Mean zenith horizon angle `90° - max(atan(dz/d))` (`[0°, 180°]`; ridges > 90°, valleys < 90°).
+    #[default]
+    Positive,
+    /// Mean nadir horizon angle `90° + min(atan(dz/d))` (`[0°, 180°]`; valleys > 90°, ridges < 90°).
+    Negative,
+}
+
+impl OpennessKind {
+    /// Canonical lowercase name accepted by query parameters and `algorithm_params`.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Positive => "positive",
+            Self::Negative => "negative",
+        }
+    }
+
+    /// Parse an openness kind string (`"positive"` or `"negative"`).
+    #[inline]
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "positive" => Some(Self::Positive),
+            "negative" => Some(Self::Negative),
+            _ => None,
+        }
+    }
+
+    /// Sub-mode integer written into `TerrainParams._pad1` for `alg_mode == 12`.
+    #[inline(always)]
+    pub const fn gpu_submode(self) -> u32 {
+        match self {
+            Self::Positive => 0,
+            Self::Negative => 1,
+        }
+    }
+}
+
 /// On-the-fly DEM derivative algorithms and RGB elevation encodings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DemAlgorithm {
@@ -73,13 +113,18 @@ pub enum DemAlgorithm {
         altitude_deg: f32,
         z_factor: f32,
     },
-    /// Fused hypsometric colormapped elevation with OKLab lightness hillshade modulation (3-band RGBA8).
+    /// Fused hypsometric colormapped elevation with OKLab lightness hillshade modulation (3-band RGBA8),
+    /// optionally fused with ray-marched cast shadows and Sky-View Factor ambient occlusion.
     ShadedRelief {
         azimuth_deg: f32,
         altitude_deg: f32,
         z_factor: f32,
         blend_intensity: f32,
         multidirectional: bool,
+        cast_shadows: bool,
+        ambient_svf: f32,
+        shadow_radius: u8,
+        penumbra_deg: f32,
     },
     /// Terrain slope in degrees `[0.0, 90.0]`, over the grid's pixel size in its own units.
     Slope { z_factor: f32 },
@@ -103,6 +148,27 @@ pub enum DemAlgorithm {
         radius: u8,
         radius_m: Option<f32>,
         normalize: bool,
+    },
+    /// Zaksek, Ostir & Kokalj (2011) horizontal-plane Sky-View Factor in `[0.0, 1.0]`.
+    Svf {
+        radius: u8,
+        directions: u8,
+        z_factor: f32,
+    },
+    /// Yokoyama, Shirasawa & Pike (2002) positive or negative topographic openness in `[0.0°, 180.0°]`.
+    Openness {
+        kind: OpennessKind,
+        radius: u8,
+        directions: u8,
+        z_factor: f32,
+    },
+    /// Directional ray-marched solar cast shadows & self-shadowing in `[0.0, 1.0]` (`0=umbra, 1=sunlit`).
+    Shadows {
+        azimuth_deg: f32,
+        altitude_deg: f32,
+        radius: u8,
+        z_factor: f32,
+        penumbra_deg: f32,
     },
     /// Elevation contour lines at multiples of `increment` overlaid on `[minz, maxz]`.
     Contours {
@@ -138,6 +204,9 @@ impl DemAlgorithm {
                 radius_m: None,
                 ..
             } => Some(10),
+            Self::Svf { .. } => Some(11),
+            Self::Openness { .. } => Some(12),
+            Self::Shadows { .. } => Some(13),
             Self::Tpi { .. } | Self::Contours { .. } => None,
         }
     }
@@ -172,15 +241,36 @@ impl DemAlgorithm {
     }
 
     /// Output-pixel neighbourhood halo radius required around the destination grid (`0` for
-    /// point-wise RGB encodings, `1` for 3x3 stencils, `radius` for multi-scale TPI).
+    /// point-wise RGB encodings, `1` for 3x3 stencils, `radius` for multi-scale TPI and
+    /// horizon ray-marching algorithms).
     #[inline(always)]
     pub const fn halo_pixels(self) -> u32 {
         match self {
             Self::Terrarium | Self::TerrainRgb | Self::Contours { .. } => 0,
             Self::Tpi { radius, .. } => radius as u32,
+            Self::Svf { radius, .. }
+            | Self::Openness { radius, .. }
+            | Self::Shadows { radius, .. } => radius as u32,
+            Self::ShadedRelief {
+                cast_shadows,
+                ambient_svf,
+                shadow_radius,
+                ..
+            } => {
+                if cast_shadows || ambient_svf > 0.0 {
+                    if shadow_radius < 8 {
+                        8
+                    } else if shadow_radius > 64 {
+                        64
+                    } else {
+                        shadow_radius as u32
+                    }
+                } else {
+                    1
+                }
+            }
             Self::Hillshade { .. }
             | Self::MultidirectionalHillshade { .. }
-            | Self::ShadedRelief { .. }
             | Self::Slope { .. }
             | Self::Aspect
             | Self::Curvature { .. }
@@ -207,7 +297,10 @@ impl DemAlgorithm {
             | Self::Curvature { .. }
             | Self::Tri { .. }
             | Self::Roughness { .. }
-            | Self::Tpi { .. } => 1,
+            | Self::Tpi { .. }
+            | Self::Svf { .. }
+            | Self::Openness { .. }
+            | Self::Shadows { .. } => 1,
         }
     }
 
@@ -223,18 +316,53 @@ impl DemAlgorithm {
     pub const fn gpu_submode(self) -> u32 {
         match self {
             Self::Curvature { kind, .. } => kind.gpu_submode(),
+            Self::Openness { kind, .. } => kind.gpu_submode(),
             Self::Tri { normalize }
             | Self::Roughness { normalize }
             | Self::Tpi { normalize, .. } => normalize as u32,
             _ => 0,
         }
     }
+
     /// True when the algorithm operates in physical ground metres (requiring `cos(lat)` scaling on
     /// `EPSG:3857` Web Mercator tiles and ellipsoidal `meters_per_degree` on `EPSG:4326` grids),
     /// rather than raw CRS units (such as TiTiler-parity `Slope` and `Aspect`).
     #[inline(always)]
     pub const fn uses_ground_meters(self) -> bool {
-        matches!(self, Self::Curvature { .. })
+        match self {
+            Self::Curvature { .. }
+            | Self::Svf { .. }
+            | Self::Openness { .. }
+            | Self::Shadows { .. } => true,
+            Self::ShadedRelief {
+                cast_shadows,
+                ambient_svf,
+                ..
+            } => cast_shadows || ambient_svf > 0.0,
+            _ => false,
+        }
+    }
+
+    /// True for standalone horizon ray-marching algorithms (`Svf`, `Openness`, `Shadows`).
+    #[inline(always)]
+    pub const fn is_horizon(self) -> bool {
+        matches!(
+            self,
+            Self::Svf { .. } | Self::Openness { .. } | Self::Shadows { .. }
+        )
+    }
+
+    /// True when `ShadedRelief` enables horizon cast shadows or ambient SVF occlusion.
+    #[inline(always)]
+    pub const fn uses_horizon_lighting(self) -> bool {
+        match self {
+            Self::ShadedRelief {
+                cast_shadows,
+                ambient_svf,
+                ..
+            } => cast_shadows || ambient_svf > 0.0,
+            _ => false,
+        }
     }
 
     /// True for direct 24-bit RGB elevation encodings (`Terrarium`, `TerrainRgb`) that run

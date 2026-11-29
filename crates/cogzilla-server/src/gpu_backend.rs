@@ -5649,6 +5649,10 @@ mod tests {
                 z_factor: 1.5,
                 blend_intensity: 0.6,
                 multidirectional: multi,
+                cast_shadows: false,
+                ambient_svf: 0.0,
+                shadow_radius: 32,
+                penumbra_deg: 0.53,
             };
             let gpu_rgba = gpu
                 .try_render_dem::<N>(Some((77, 0, 0)), 0, 0, &plan, &src, alg, 30.0, &style)
