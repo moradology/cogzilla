@@ -1929,7 +1929,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
             assert!(tms_one["wellKnownScaleSet"].as_str().is_some_and(|s| s.contains("GoogleMapsCompatible")));
 
             let conf = get_json(&client, format!("{base}/conformance")).await;
-            assert_eq!(conf["conformsTo"].as_array().unwrap().len(), 23);
+            assert_eq!(conf["conformsTo"].as_array().unwrap().len(), 30);
 
             let mna1 = client.post(format!("{base}/cog/info?url={sat_url}")).send().await.unwrap();
             assert_eq!(mna1.status(), 405);

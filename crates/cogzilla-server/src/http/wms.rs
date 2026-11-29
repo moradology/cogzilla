@@ -257,7 +257,7 @@ fn peek_wms_version_and_exceptions(raw_query: &str) -> (bool, WmsExceptions) {
     let is_130 = match ver.as_deref() {
         Some(v) if v.starts_with("1.1") => false,
         Some(_) => true,
-        None => !(!has_crs && has_srs),
+        None => has_crs || !has_srs,
     };
     (is_130, exc_mode)
 }
@@ -345,6 +345,7 @@ pub(crate) struct WmsParams {
     pub(crate) y_raw: Option<String>,
     pub(crate) info_format_raw: Option<String>,
     pub(crate) query_layers: Option<String>,
+    #[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
     pub(crate) layers: Option<String>,
     pub(crate) feature_count: usize,
     pub(crate) time: Option<String>,

@@ -35,6 +35,24 @@ where
     if method == Method::GET && sub == ["wms"] {
         return super::wms::handle_cog_wms_resp(&engine, host, raw_query, &pq, if_none_match).await;
     }
+    if method == Method::GET
+        && matches!(
+            sub,
+            ["coverage"] | ["coverage", "domainset" | "rangetype" | "schema"]
+        )
+    {
+        let accept = req.headers().get("accept").and_then(|v| v.to_str().ok());
+        return super::coverages::handle_cog_coverage(
+            &engine,
+            &sub[1..],
+            host,
+            raw_query,
+            &pq,
+            accept,
+            if_none_match,
+        )
+        .await;
+    }
     let res: Result<(Bytes, &'static str), EngineError> = match (method.clone(), sub) {
         // 1. GET /cog/info
         (Method::GET, ["info"]) => async {
@@ -1391,7 +1409,7 @@ where
         (_, ["feature", _]) | (_, ["points"]) | (_, ["profile"]) => {
             Err(EngineError::MethodNotAllowed("POST"))
         }
-        (_, ["info"] | ["info.geojson"] | ["bounds"] | ["validate"] | ["stac"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["wms"] | ["viewer"] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
+        (_, ["info"] | ["info.geojson"] | ["bounds"] | ["validate"] | ["stac"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["wms"] | ["coverage"] | ["coverage", "domainset" | "rangetype" | "schema"] | ["viewer"] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
             Err(EngineError::MethodNotAllowed("GET, HEAD"))
         }
 

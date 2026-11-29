@@ -20,6 +20,7 @@ pub(crate) mod algorithm_math;
 mod analytics;
 mod cog;
 mod contours;
+mod coverages;
 mod algorithm_params;
 #[cfg(feature = "pgstac")]
 mod pgstac;
@@ -575,7 +576,7 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
                 "parameter '{k}' is only supported on preview, bbox, feature, contours, map, and statistics routes"
             ));
         }
-    if !(route("bounds") || route("info") || route("contours") || is_ogc_map || is_wms || is_tileset_meta)
+    if !(route("bounds") || route("info") || route("contours") || route("coverage") || is_ogc_map || is_wms || is_tileset_meta)
         && let Some(k) = has(&["crs"]) {
             return Err(format!(
                 "parameter '{k}' is only supported on bounds, info, contours, tiles, map, and wms routes"
@@ -4295,7 +4296,7 @@ fn stac_stats_band_math<A: StacAssetLike>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn render_stac_raster_bbox_opt(
+pub(super) async fn render_stac_raster_bbox_opt(
     engine: &TileEngine,
     assets: &[crate::stac::StacRasterAsset],
     slot_bands: Option<&[u16]>,
@@ -5209,7 +5210,7 @@ fn web_mercator_buffered_3857_bbox(z: u8, x: u32, y: u32, buffer: f32, tile_size
     [min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y]
 }
 
-fn resolve_custom_lut_opt(
+pub(super) fn resolve_custom_lut_opt(
     pq: &ParsedQuery,
     cog: Option<&cogzilla_io::OpenedCog>,
     bands: &BandRequest,
@@ -6137,6 +6138,13 @@ where
                 "http://www.opengis.net/spec/ogcapi-maps-1/1.0/conf/png",
                 "http://www.opengis.net/spec/ogcapi-maps-1/1.0/conf/jpeg",
                 "http://www.opengis.net/spec/ogcapi-maps-1/1.0/conf/tiff",
+                "http://www.opengis.net/spec/ogcapi-coverages-1/1.0/conf/core",
+                "http://www.opengis.net/spec/ogcapi-coverages-1/1.0/conf/scaling",
+                "http://www.opengis.net/spec/ogcapi-coverages-1/1.0/conf/subsetting",
+                "http://www.opengis.net/spec/ogcapi-coverages-1/1.0/conf/fieldselection",
+                "http://www.opengis.net/spec/ogcapi-coverages-1/1.0/conf/crs",
+                "http://www.opengis.net/spec/ogcapi-coverages-1/1.0/conf/geotiff",
+                "http://www.opengis.net/spec/ogcapi-coverages-1/1.0/conf/coveragejson",
                 "http://www.opengis.net/spec/tms/2.0/conf/tilematrixset",
                 "http://www.opengis.net/spec/tms/2.0/conf/json-tilematrixset",
                 "http://www.opengis.net/spec/tms/2.0/conf/tilematrixsetlimits"

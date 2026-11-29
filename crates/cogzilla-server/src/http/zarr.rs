@@ -1734,6 +1734,40 @@ where
     if sub == ["wms"] {
         return super::method_not_allowed_resp("GET, HEAD");
     }
+    if dispatch_method == Method::GET
+        && matches!(
+            sub,
+            ["coverage"] | ["coverage", "domainset" | "rangetype" | "schema"]
+        )
+    {
+        let mut resp = handle_zarr_coverage(
+            engine,
+            &sub[1..],
+            host,
+            raw_query,
+            &q,
+            accept_hdr.as_deref(),
+            if_none_match,
+        )
+        .await;
+        if is_head {
+            use hyper::body::Body as _;
+            if let Some(len) = resp.body().size_hint().exact()
+                && !resp.headers().contains_key(hyper::header::CONTENT_LENGTH)
+            {
+                resp.headers_mut()
+                    .insert(hyper::header::CONTENT_LENGTH, HeaderValue::from(len));
+            }
+            *resp.body_mut() = super::RespBody::empty();
+        }
+        return resp;
+    }
+    if matches!(
+        sub,
+        ["coverage"] | ["coverage", "domainset" | "rangetype" | "schema"]
+    ) {
+        return super::method_not_allowed_resp("GET, HEAD");
+    }
     let result = match (dispatch_method, sub) {
         // Metadata & introspection family (#372)
         (Method::GET, ["info"]) => handle_info(io, &q, false).await,
@@ -5172,6 +5206,632 @@ async fn handle_zarr_wms_inner(
             WmsExceptionCode::OperationNotSupported,
             format!("unsupported WMS REQUEST '{other}' (use GetCapabilities, GetMap, or GetFeatureInfo)"),
         )),
+    }
+}
+
+fn zarr_subset_matches_ext(req_axis_lower: &str, ext: &metadata::ZarrDimensionExtent) -> bool {
+    if req_axis_lower == ext.name.to_ascii_lowercase() {
+        return true;
+    }
+    if ext.is_time && matches!(req_axis_lower, "time" | "t" | "valid_time") {
+        return true;
+    }
+    if ext.is_elevation
+        && matches!(
+            req_axis_lower,
+            "elevation" | "elev" | "z" | "level" | "pressure" | "depth"
+        )
+    {
+        return true;
+    }
+    false
+}
+
+fn build_zarr_domain_extra_axes(extents: &[metadata::ZarrDimensionExtent]) -> Vec<super::coverages::DomainExtraAxis> {
+    extents
+        .iter()
+        .map(|ext| {
+            let uom = ext
+                .units
+                .clone()
+                .unwrap_or_else(|| if ext.is_time { "ISO8601".into() } else { "1".into() });
+            let (coordinates, lower_bound, upper_bound): (Vec<serde_json::Value>, serde_json::Value, serde_json::Value) =
+                if let Some(ref iso) = ext.iso_values
+                    && !iso.is_empty()
+                {
+                    let lo = serde_json::json!(iso.first().unwrap());
+                    let hi = serde_json::json!(iso.last().unwrap());
+                    let coords = if iso.len() <= 1024 {
+                        iso.iter().map(|s| serde_json::json!(s)).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (coords, lo, hi)
+                } else if !ext.numeric_values.is_empty() {
+                    let lo = serde_json::json!(ext.numeric_values.first().unwrap());
+                    let hi = serde_json::json!(ext.numeric_values.last().unwrap());
+                    let coords = if ext.numeric_values.len() <= 1024 {
+                        ext.numeric_values.iter().map(|v| serde_json::json!(v)).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (coords, lo, hi)
+                } else if let Some(ref strs) = ext.string_values
+                    && !strs.is_empty()
+                {
+                    let lo = serde_json::json!(strs.first().unwrap());
+                    let hi = serde_json::json!(strs.last().unwrap());
+                    let coords = if strs.len() <= 1024 {
+                        strs.iter().map(|s| serde_json::json!(s)).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (coords, lo, hi)
+                } else {
+                    (Vec::new(), serde_json::json!(0), serde_json::json!(ext.len.saturating_sub(1)))
+                };
+            super::coverages::DomainExtraAxis {
+                label: ext.name.clone(),
+                len: ext.len,
+                uom,
+                is_time: ext.is_time,
+                coordinates,
+                lower_bound,
+                upper_bound,
+            }
+        })
+        .collect()
+}
+
+async fn resolve_zarr_coverage_axis_slices(
+    store: &ServerZarrStore,
+    group: &cogzilla_zarr::GroupView<'_>,
+    ext: &metadata::ZarrDimensionExtent,
+    subset_range: Option<&super::coverages::SubsetRange>,
+    sel_fallback: Option<&cogzilla_zarr::SelDimSpec>,
+    decode_times: bool,
+) -> Result<Vec<(u64, serde_json::Value)>, crate::engine::EngineError> {
+    use super::coverages::SubsetRange;
+    use cogzilla_zarr::{SelDimSpec, SelMethod, resolve_sel_range_indices};
+    const MAX_SLICE_AXIS: u64 = 256;
+
+    let coord_meta = group.array(&ext.name).filter(|m| m.rank() == 1 && m.shape[0] == ext.len);
+    let cf_time = if let Some(cm) = coord_meta
+        && decode_times
+        && !cm.is_string()
+    {
+        CfTimeUnits::from_meta(cm).map_err(zarr_err_to_engine_err)?
+    } else {
+        None
+    };
+
+    if let Some(range) = subset_range {
+        if let Some(cm) = coord_meta {
+            let vals = read_coord_1d_values(store, &group.child_prefix(&ext.name), cm)
+                .await
+                .map_err(zarr_err_to_engine_err)?;
+            match vals {
+                CoordValues::String(strs) => {
+                    let mut out = Vec::new();
+                    match range {
+                        SubsetRange::Point(target) => {
+                            if let Some((idx, s)) = strs.iter().enumerate().find(|(_, s)| *s == target) {
+                                out.push((idx as u64, serde_json::json!(s)));
+                            } else {
+                                return Err(crate::engine::EngineError::BadRequest(format!(
+                                    "subset value '{target}' not found on dimension '{}'",
+                                    ext.name
+                                )));
+                            }
+                        }
+                        SubsetRange::Interval(low, high) => {
+                            for (idx, s) in strs.iter().enumerate() {
+                                if low.as_deref().is_none_or(|lo| s.as_str() >= lo)
+                                    && high.as_deref().is_none_or(|hi| s.as_str() <= hi)
+                                {
+                                    out.push((idx as u64, serde_json::json!(s)));
+                                }
+                            }
+                            if out.is_empty() {
+                                return Err(crate::engine::EngineError::BadRequest(format!(
+                                    "subset interval matched 0 slices on dimension '{}'",
+                                    ext.name
+                                )));
+                            }
+                        }
+                    }
+                    return Ok(out);
+                }
+                CoordValues::Numeric(nums) => {
+                    let matched = match range {
+                        SubsetRange::Point(val) => {
+                            let spec = SelDimSpec {
+                                dim: ext.name.clone(),
+                                method: SelMethod::Exact,
+                                values: vec![val.clone()],
+                            };
+                            let idxs = resolve_sel_indices(&spec, &nums, cf_time.as_ref())
+                                .map_err(zarr_err_to_engine_err)?;
+                            idxs.into_iter().map(|i| (i, nums[i])).collect::<Vec<_>>()
+                        }
+                        SubsetRange::Interval(low, high) => {
+                            let range_spec = format!(
+                                "{}..{}",
+                                low.as_deref().unwrap_or(""),
+                                high.as_deref().unwrap_or("")
+                            );
+                            let spec = SelDimSpec {
+                                dim: ext.name.clone(),
+                                method: SelMethod::Exact,
+                                values: vec![range_spec],
+                            };
+                            resolve_sel_range_indices(&spec, &nums, cf_time.as_ref())
+                                .map_err(zarr_err_to_engine_err)?
+                        }
+                    };
+                    if (matched.len() as u64) > MAX_SLICE_AXIS {
+                        return Err(crate::engine::EngineError::BadRequest(format!(
+                            "subset matched {} slices on dimension '{}' (max {MAX_SLICE_AXIS})",
+                            matched.len(),
+                            ext.name
+                        )));
+                    }
+                    return Ok(matched
+                        .into_iter()
+                        .map(|(idx, val)| {
+                            let jv = if let Some(ref cf) = cf_time {
+                                serde_json::json!(cf.decode_to_iso(val))
+                            } else {
+                                serde_json::json!(val)
+                            };
+                            (idx as u64, jv)
+                        })
+                        .collect());
+                }
+            }
+        }
+        // Index-only dimension without coordinate array
+        let mut out = Vec::new();
+        match range {
+            SubsetRange::Point(val) => {
+                let idx = val.parse::<u64>().map_err(|_| {
+                    crate::engine::EngineError::BadRequest(format!(
+                        "invalid index '{val}' for dimension '{}'",
+                        ext.name
+                    ))
+                })?;
+                if idx >= ext.len {
+                    return Err(crate::engine::EngineError::BadRequest(format!(
+                        "index {idx} out of range 0..{} for dimension '{}'",
+                        ext.len, ext.name
+                    )));
+                }
+                out.push((idx, serde_json::json!(idx)));
+            }
+            SubsetRange::Interval(low, high) => {
+                let i0 = match low {
+                    Some(s) => s.parse::<u64>().map_err(|_| {
+                        crate::engine::EngineError::BadRequest(format!(
+                            "invalid index bound '{s}' for dimension '{}'",
+                            ext.name
+                        ))
+                    })?,
+                    None => 0,
+                };
+                let i1 = match high {
+                    Some(s) => s.parse::<u64>().map_err(|_| {
+                        crate::engine::EngineError::BadRequest(format!(
+                            "invalid index bound '{s}' for dimension '{}'",
+                            ext.name
+                        ))
+                    })?,
+                    None => ext.len.saturating_sub(1),
+                };
+                if i0 > i1 || i1 >= ext.len {
+                    return Err(crate::engine::EngineError::BadRequest(format!(
+                        "index interval {i0}..={i1} out of bounds for dimension '{}' (len {})",
+                        ext.name, ext.len
+                    )));
+                }
+                if i1 - i0 + 1 > MAX_SLICE_AXIS {
+                    return Err(crate::engine::EngineError::BadRequest(format!(
+                        "subset spans {} slices on dimension '{}' (max {MAX_SLICE_AXIS})",
+                        i1 - i0 + 1,
+                        ext.name
+                    )));
+                }
+                for i in i0..=i1 {
+                    out.push((i, serde_json::json!(i)));
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    if let Some(spec) = sel_fallback {
+        let idx = if let Some(cm) = coord_meta {
+            let vals = read_coord_1d(store, &group.child_prefix(&ext.name), cm)
+                .await
+                .map_err(zarr_err_to_engine_err)?;
+            let idxs = resolve_sel_indices(spec, &vals, cf_time.as_ref())
+                .map_err(zarr_err_to_engine_err)?;
+            idxs[0] as u64
+        } else {
+            let v = spec.values.first().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            if v >= ext.len {
+                return Err(crate::engine::EngineError::BadRequest(format!(
+                    "sel index {v} out of bounds for dimension '{}'",
+                    ext.name
+                )));
+            }
+            v
+        };
+        let coord_v = if let Some(ref iso) = ext.iso_values
+            && let Some(s) = iso.get(idx as usize)
+        {
+            serde_json::json!(s)
+        } else if let Some(v) = ext.numeric_values.get(idx as usize) {
+            serde_json::json!(v)
+        } else if let Some(ref strs) = ext.string_values
+            && let Some(s) = strs.get(idx as usize)
+        {
+            serde_json::json!(s)
+        } else {
+            serde_json::json!(idx)
+        };
+        return Ok(vec![(idx, coord_v)]);
+    }
+
+    if ext.len > MAX_SLICE_AXIS {
+        return Err(crate::engine::EngineError::BadRequest(format!(
+            "dimension '{}' has {} slices (max {MAX_SLICE_AXIS}); supply ?subset={}(...)",
+            ext.name, ext.len, ext.name
+        )));
+    }
+    let mut out = Vec::with_capacity(ext.len as usize);
+    for idx in 0..ext.len {
+        let coord_v = if let Some(ref iso) = ext.iso_values
+            && let Some(s) = iso.get(idx as usize)
+        {
+            serde_json::json!(s)
+        } else if let Some(v) = ext.numeric_values.get(idx as usize) {
+            serde_json::json!(v)
+        } else if let Some(ref strs) = ext.string_values
+            && let Some(s) = strs.get(idx as usize)
+        {
+            serde_json::json!(s)
+        } else {
+            serde_json::json!(idx)
+        };
+        out.push((idx, coord_v));
+    }
+    Ok(out)
+}
+
+async fn handle_zarr_coverage(
+    engine: &Arc<TileEngine>,
+    sub: &[&str],
+    _host: &str,
+    raw_query: &str,
+    q: &ZarrQuery,
+    accept_hdr: Option<&str>,
+    if_none_match: Option<&str>,
+) -> super::Resp {
+    use super::coverages::{
+        CoverageFieldDesc, CoverageFormat, CoverageJsonExtraAxis, CoveragesParams,
+        build_coveragejson_bytes, build_domainset_json, build_rangetype_json, build_schema_json,
+        coverage_crs_uri, resolve_coverage_spatial_grid,
+    };
+
+    let res: Result<(Bytes, &'static str, Option<([f64; 4], Option<u16>, bool)>), crate::engine::EngineError> =
+        async {
+            let params = CoveragesParams::parse(raw_query, accept_hdr)?;
+            let (store, hierarchy, _validator) =
+                open_store_and_hierarchy(&engine.store, q)
+                    .await
+                    .map_err(zarr_err_to_engine_err)?;
+            let eff_group = if q.group.is_none()
+                && let Ok(root_g) = hierarchy.group(None)
+                && let Ok(Some(pyr)) =
+                    MultiscalePyramid::discover(&hierarchy, &root_g, q.variable.as_deref())
+            {
+                Some(pyr.levels[0].group_path.clone())
+            } else {
+                q.group.clone()
+            };
+            let var_names: Vec<String> = if !params.properties.is_empty() {
+                params.properties.clone()
+            } else if let Some(ref v) = q.variable {
+                vec![v.clone()]
+            } else {
+                let sv = select_variable(&hierarchy, eff_group.as_deref(), None)
+                    .map_err(zarr_err_to_engine_err)?;
+                vec![sv.name]
+            };
+
+            let sel_var0 = select_variable(&hierarchy, eff_group.as_deref(), Some(&var_names[0]))
+                .map_err(zarr_err_to_engine_err)?;
+            let group = hierarchy
+                .group(eff_group.as_deref())
+                .map_err(zarr_err_to_engine_err)?;
+            let geo = resolve_geo(&store, &group, sel_var0.meta)
+                .await
+                .map_err(zarr_err_to_engine_err)?;
+
+            let nat_w = sel_var0.meta.shape[sel_var0.dims.x_axis] as u32;
+            let nat_h = sel_var0.meta.shape[sel_var0.dims.y_axis] as u32;
+            let grid = resolve_coverage_spatial_grid(
+                &geo.crs.model,
+                geo.crs.epsg,
+                geo.bounds,
+                nat_w,
+                nat_h,
+                &params,
+            )?;
+            let uri = coverage_crs_uri(grid.out_epsg, grid.is_crs84);
+
+            let extents = metadata::zarr_dimension_extents(
+                &store,
+                &hierarchy,
+                &group,
+                &sel_var0,
+                q.decode_times,
+            )
+            .await
+            .map_err(zarr_err_to_engine_err)?;
+
+            let mut fields = Vec::with_capacity(var_names.len());
+            for vname in &var_names {
+                let sv = select_variable(&hierarchy, eff_group.as_deref(), Some(vname))
+                    .map_err(zarr_err_to_engine_err)?;
+                if sv.meta.shape[sv.dims.x_axis] as u32 != nat_w
+                    || sv.meta.shape[sv.dims.y_axis] as u32 != nat_h
+                {
+                    return Err(crate::engine::EngineError::BadRequest(format!(
+                        "coverage property '{vname}' has incompatible grid shape"
+                    )));
+                }
+                let desc = sv
+                    .meta
+                    .attributes
+                    .get("long_name")
+                    .or_else(|| sv.meta.attributes.get("standard_name"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&sv.name)
+                    .to_string();
+                let uom = sv
+                    .meta
+                    .attributes
+                    .get("units")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string);
+                let sample_type = if q.unscale || q.temporal_op.is_some() {
+                    SampleType::Float32
+                } else {
+                    sv.meta.dtype
+                };
+                fields.push(CoverageFieldDesc {
+                    name: sv.name,
+                    description: desc,
+                    sample_type,
+                    nodata: q.nodata.map(f64::from).or(sv.meta.fill_value),
+                    uom,
+                });
+            }
+
+            match sub {
+                ["domainset"] => {
+                    let extra_axes = build_zarr_domain_extra_axes(&extents);
+                    let doc = build_domainset_json(
+                        &uri,
+                        &grid.out_crs,
+                        grid.is_crs84,
+                        grid.out_bbox,
+                        grid.out_w,
+                        grid.out_h,
+                        &extra_axes,
+                    );
+                    Ok((Bytes::from(doc.to_string()), "application/json", None))
+                }
+                ["rangetype"] => {
+                    let doc = build_rangetype_json(&fields);
+                    Ok((Bytes::from(doc.to_string()), "application/json", None))
+                }
+                ["schema"] => {
+                    let doc = build_schema_json("Zarr Coverage Schema", &fields);
+                    Ok((Bytes::from(doc.to_string()), "application/json", None))
+                }
+                [] => {
+                    for (req_ax, _) in &params.subsets.extra {
+                        if !extents.iter().any(|ext| zarr_subset_matches_ext(req_ax, ext)) {
+                            let avail: Vec<&str> = extents.iter().map(|e| e.name.as_str()).collect();
+                            return Err(crate::engine::EngineError::BadRequest(format!(
+                                "unknown subset axis '{req_ax}' (available non-spatial axes: {})",
+                                if avail.is_empty() {
+                                    "none".to_string()
+                                } else {
+                                    avail.join(", ")
+                                }
+                            )));
+                        }
+                    }
+
+                    let sel_specs = parse_sel_params(&q.sel).map_err(zarr_err_to_engine_err)?;
+                    let mut axis_slices: Vec<(usize, &metadata::ZarrDimensionExtent, Vec<(u64, serde_json::Value)>)> =
+                        Vec::with_capacity(extents.len());
+                    for ext in &extents {
+                        let sub_range = params
+                            .subsets
+                            .extra
+                            .iter()
+                            .rev()
+                            .find(|(ax, _)| zarr_subset_matches_ext(ax, ext))
+                            .map(|(_, r)| r);
+                        let sel_spec = sel_specs.iter().rev().find(|s| s.dim == ext.name);
+                        let picked = resolve_zarr_coverage_axis_slices(
+                            &store,
+                            &group,
+                            ext,
+                            sub_range,
+                            sel_spec,
+                            q.decode_times,
+                        )
+                        .await?;
+                        axis_slices.push((ext.axis, ext, picked));
+                    }
+
+                    // Cartesian product of non-spatial slices (slowest dimension first)
+                    let mut combos: Vec<Vec<(usize, u64)>> = vec![Vec::new()];
+                    for (ax_idx, _ext, vals) in &axis_slices {
+                        let mut next = Vec::with_capacity(combos.len().saturating_mul(vals.len()));
+                        for base_tuple in &combos {
+                            for (slice_i, _) in vals {
+                                let mut t = base_tuple.clone();
+                                t.push((*ax_idx, *slice_i));
+                                next.push(t);
+                            }
+                        }
+                        combos = next;
+                    }
+
+                    let caps = ZarrCaps::from_env();
+                    let pixels = (grid.out_w as usize) * (grid.out_h as usize);
+                    let total_planes = combos.len().saturating_mul(var_names.len());
+                    let est_bytes = total_planes.saturating_mul(pixels).saturating_mul(4);
+                    if est_bytes > caps.max_decoded_window_bytes {
+                        return Err(crate::engine::EngineError::BadRequest(format!(
+                            "coverage request exceeds Zarr window budget ({est_bytes} > {} bytes); narrow ?subset= or apply ?scale-factor=",
+                            caps.max_decoded_window_bytes
+                        )));
+                    }
+
+                    let mut var_planes_f64: Vec<Vec<f64>> = Vec::with_capacity(var_names.len());
+                    for vname in &var_names {
+                        let sv = select_variable(&hierarchy, eff_group.as_deref(), Some(vname))
+                            .map_err(zarr_err_to_engine_err)?;
+                        let mut all_vals = Vec::with_capacity(combos.len() * pixels);
+                        for slice_tuple in &combos {
+                            let selection = ZarrBandSelection::Single(slice_tuple.clone());
+                            let (plane, _spec, halo) = render_zarr_rect_scalar_plane(
+                                &store,
+                                &sv,
+                                &geo,
+                                &selection,
+                                &grid.out_crs,
+                                grid.out_bbox,
+                                grid.out_w,
+                                grid.out_h,
+                                q,
+                                None,
+                            )
+                            .await
+                            .map_err(zarr_err_to_engine_err)?;
+                            let gw = (grid.out_w as usize) + 2 * halo;
+                            for py in 0..(grid.out_h as usize) {
+                                let row = &plane[(py + halo) * gw + halo..(py + halo) * gw + halo + (grid.out_w as usize)];
+                                all_vals.extend(row.iter().map(|&v| f64::from(v)));
+                            }
+                        }
+                        var_planes_f64.push(all_vals);
+                    }
+
+                    match params.format {
+                        CoverageFormat::CoverageJson => {
+                            let cov_extra: Vec<CoverageJsonExtraAxis> = axis_slices
+                                .iter()
+                                .map(|(_, ext, vals)| CoverageJsonExtraAxis {
+                                    key: if ext.is_time {
+                                        "t".to_string()
+                                    } else if ext.is_elevation {
+                                        "z".to_string()
+                                    } else {
+                                        ext.name.clone()
+                                    },
+                                    is_time: ext.is_time,
+                                    is_elevation: ext.is_elevation,
+                                    uom: ext.units.clone(),
+                                    values: vals.iter().map(|(_, v)| v.clone()).collect(),
+                                })
+                                .collect();
+                            let body = build_coveragejson_bytes(
+                                &uri,
+                                &grid.out_crs,
+                                grid.is_crs84,
+                                grid.out_bbox,
+                                grid.out_w,
+                                grid.out_h,
+                                &cov_extra,
+                                &fields,
+                                &var_planes_f64,
+                            )?;
+                            Ok((
+                                body,
+                                CoverageFormat::CoverageJson.content_type(),
+                                Some((grid.out_bbox, grid.out_epsg, grid.is_crs84)),
+                            ))
+                        }
+                        CoverageFormat::Npy => {
+                            let mut shape = Vec::with_capacity(3 + axis_slices.len());
+                            if var_planes_f64.len() > 1 || axis_slices.is_empty() {
+                                shape.push(var_planes_f64.len());
+                            }
+                            for (_, _, vals) in &axis_slices {
+                                shape.push(vals.len());
+                            }
+                            shape.push(grid.out_h as usize);
+                            shape.push(grid.out_w as usize);
+                            let hdr = cogzilla_kernel::encode_npy_header("<f4", &shape);
+                            let total_elems: usize = shape.iter().product();
+                            let mut out = Vec::with_capacity(hdr.len() + total_elems * 4);
+                            out.extend_from_slice(&hdr);
+                            for vals in &var_planes_f64 {
+                                for &v in vals {
+                                    out.extend_from_slice(&(v as f32).to_le_bytes());
+                                }
+                            }
+                            Ok((
+                                Bytes::from(out),
+                                CoverageFormat::Npy.content_type(),
+                                Some((grid.out_bbox, grid.out_epsg, grid.is_crs84)),
+                            ))
+                        }
+                        CoverageFormat::GeoTiff => {
+                            let flat: Vec<f64> = var_planes_f64.into_iter().flatten().collect();
+                            let tif = crate::geotiff::write_geotiff_typed_f64(
+                                &flat,
+                                total_planes.max(1),
+                                grid.out_w,
+                                grid.out_h,
+                                SampleType::Float32,
+                                grid.out_bbox,
+                                grid.out_epsg.unwrap_or(0),
+                                q.return_mask,
+                            );
+                            Ok((
+                                tif,
+                                CoverageFormat::GeoTiff.content_type(),
+                                Some((grid.out_bbox, grid.out_epsg, grid.is_crs84)),
+                            ))
+                        }
+                    }
+                }
+                _ => Err(crate::engine::EngineError::NotFound(format!(
+                    "/zarr/coverage/{}",
+                    sub.join("/")
+                ))),
+            }
+        }
+        .await;
+
+    match res {
+        Ok((bytes, ct, geo_meta)) => {
+            let mut resp = super::to_http_response(engine, Ok((bytes, ct)), if_none_match);
+            if let Some((bbox, epsg, is_crs84)) = geo_meta {
+                super::attach_geo_headers(&mut resp, bbox, epsg, is_crs84);
+            }
+            resp
+        }
+        Err(e) => super::error_to_http_response(&e),
     }
 }
 

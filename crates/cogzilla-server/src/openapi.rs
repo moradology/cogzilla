@@ -361,19 +361,68 @@ fn add_family_routes(
             format!("{prefix}/{{tileMatrixSetId}}/WMTSCapabilities.xml"),
             json!({ "get": op(tag, &format!("{tag} OGC WMTS Capabilities"), wp, "application/xml") }),
         );
-        if prefix == "/cog" {
+        {
             let mut wms_q = extra_family();
             wms_q.extend(common_band_render_params());
-            wms_q.push(q_str("REQUEST", true, "WMS request type (GetCapabilities or GetMap)"));
+            wms_q.push(q_str("SERVICE", false, "WMS service name (WMS)"));
+            wms_q.push(q_str("REQUEST", true, "WMS request type (GetCapabilities, GetMap, or GetFeatureInfo)"));
             wms_q.push(q_str("VERSION", false, "WMS version (1.3.0 or 1.1.1)"));
-            wms_q.push(q_str("CRS", false, "CRS for GetMap (e.g. EPSG:3857, CRS:84, EPSG:4326)"));
-            wms_q.push(q_str("BBOX", false, "Bounding box minx,miny,maxx,maxy"));
+            wms_q.push(q_str("CRS", false, "CRS for WMS 1.3.0 (e.g. EPSG:3857, CRS:84, EPSG:4326)"));
+            wms_q.push(q_str("SRS", false, "SRS for WMS 1.1.1"));
+            wms_q.push(q_str("BBOX", false, "Bounding box min1,min2,max1,max2 (axis order follows WMS VERSION + CRS)"));
             wms_q.push(q_int("WIDTH", "Output image width (1..4096)"));
             wms_q.push(q_int("HEIGHT", "Output image height (1..4096)"));
             wms_q.push(q_str("FORMAT", false, "Output format (image/png, image/jpeg, image/webp, image/tiff)"));
+            wms_q.push(q_bool("TRANSPARENT", false, "Transparent background when TRUE; composited over BGCOLOR when FALSE"));
+            wms_q.push(q_str("BGCOLOR", false, "Opaque background color 0xRRGGBB when TRANSPARENT=FALSE (default 0xFFFFFF)"));
+            wms_q.push(q_str("EXCEPTIONS", false, "Exception format (XML, application/vnd.ogc.se_xml, application/json, BLANK)"));
+            wms_q.push(q_str("TIME", false, "Temporal dimension value or ISO8601 interval (current, start/end)"));
+            wms_q.push(q_str("ELEVATION", false, "Vertical/elevation dimension value or interval"));
+            wms_q.push(q_int("I", "GetFeatureInfo column pixel index (WMS 1.3.0)"));
+            wms_q.push(q_int("J", "GetFeatureInfo row pixel index (WMS 1.3.0)"));
+            wms_q.push(q_int("X", "GetFeatureInfo column pixel index (WMS 1.1.1)"));
+            wms_q.push(q_int("Y", "GetFeatureInfo row pixel index (WMS 1.1.1)"));
+            wms_q.push(q_str("INFO_FORMAT", false, "GetFeatureInfo output format (application/json, application/geo+json, text/plain)"));
+            wms_q.push(q_str("QUERY_LAYERS", false, "Comma-separated layer list for GetFeatureInfo"));
+            wms_q.push(q_int("FEATURE_COUNT", "Maximum GetFeatureInfo features to return"));
             paths.insert(
-                "/cog/wms".to_string(),
-                json!({ "get": op(tag, "COG OGC WMS 1.1.1 / 1.3.0 (GetCapabilities & GetMap)", wms_q, "image/png") }),
+                format!("{prefix}/wms"),
+                json!({ "get": op(tag, &format!("{tag} OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)"), wms_q, "image/png") }),
+            );
+        }
+        if !caps.mosaic {
+            let mut cov_q = extra_family();
+            cov_q.extend(common_band_render_params());
+            cov_q.push(q_arr("subset", "string", false, "OGC subset clauses, e.g. Lat(10:20),Lon(30:40),time(\"2020-01-01\":\"2020-02-01\")"));
+            cov_q.push(q_str("subset-crs", false, "CRS of spatial subset coordinates"));
+            cov_q.push(q_str("crs", false, "Output coverage CRS"));
+            cov_q.push(q_arr("properties", "string", false, "Comma-separated field/band/variable subset"));
+            cov_q.push(q_num("scale-factor", "Uniform downsample divisor (> 0)"));
+            cov_q.push(q_arr("scale-axes", "string", false, "Per-axis scale factors, e.g. X(2),Y(2)"));
+            cov_q.push(q_arr("scale-size", "string", false, "Explicit output sizes, e.g. X(256),Y(256)"));
+            cov_q.push(q_str("f", false, "Output encoding (geotiff/tif, npy, covjson/json)"));
+            let meta_q = {
+                let mut m = extra_family();
+                m.push(q_str("crs", false, "Target CRS for domainset bounds"));
+                m.push(q_arr("subset", "string", false, "Optional domain subset"));
+                m.push(q_arr("properties", "string", false, "Field/variable selection"));
+                m
+            };
+            paths.insert(
+                format!("{prefix}/coverage"),
+                json!({ "get": op(tag, &format!("{tag} OGC API - Coverages 1.0 extraction (GeoTIFF, NPY, CoverageJSON)"), cov_q, "image/tiff; application=geotiff") }),
+            );
+            paths.insert(
+                format!("{prefix}/coverage/domainset"),
+                json!({ "get": op(tag, &format!("{tag} OGC API - Coverages 1.0 DomainSet"), meta_q.clone(), "application/json") }),
+            );
+            paths.insert(
+                format!("{prefix}/coverage/rangetype"),
+                json!({ "get": op(tag, &format!("{tag} OGC API - Coverages 1.0 RangeType"), meta_q.clone(), "application/json") }),
+            );
+            paths.insert(
+                format!("{prefix}/coverage/schema"),
+                json!({ "get": op(tag, &format!("{tag} OGC API - Coverages 1.0 Schema"), meta_q, "application/json") }),
             );
         }
     }
@@ -943,6 +992,20 @@ pub fn build_openapi_spec() -> Value {
         ], "application/json") }),
     );
 
+    paths.insert(
+        "/mosaic/{name}/wms".into(),
+        json!({ "get": op("MosaicJSON", "Named mosaic catalog OGC WMS 1.1.1 / 1.3.0 (GetCapabilities, GetMap & GetFeatureInfo)", vec![
+            path_param("name", "string", "Registered mosaic catalog name"),
+            q_str("REQUEST", true, "WMS request type (GetCapabilities, GetMap, or GetFeatureInfo)"),
+            q_str("VERSION", false, "WMS version (1.3.0 or 1.1.1)"),
+            q_str("CRS", false, "CRS for GetMap / GetFeatureInfo"),
+            q_str("BBOX", false, "Bounding box"),
+            q_int("WIDTH", "Output image width (1..4096)"),
+            q_int("HEIGHT", "Output image height (1..4096)"),
+            q_str("FORMAT", false, "Output image format"),
+        ], "image/png") }),
+    );
+
     // Zarr family + Zarr-specific introspection & validation routes
     add_family_routes(
         &mut paths,
@@ -1080,12 +1143,26 @@ mod tests {
             "/cog/feature",
             "/cog/map",
             "/cog/stac",
+            "/cog/wms",
+            "/cog/coverage",
+            "/cog/coverage/domainset",
+            "/cog/coverage/rangetype",
+            "/cog/coverage/schema",
             "/cog/WMTSCapabilities.xml",
+            "/stac/wms",
+            "/stac/coverage",
             "/stac/renders",
             "/stac/renders/{render_id}",
             "/mosaicjson/",
             "/mosaicjson/validate",
+            "/mosaicjson/wms",
+            "/mosaic/{name}/wms",
             "/mosaicjson/WMTSCapabilities.xml",
+            "/zarr/wms",
+            "/zarr/coverage",
+            "/zarr/coverage/domainset",
+            "/zarr/coverage/rangetype",
+            "/zarr/coverage/schema",
             "/tileMatrixSets/{tileMatrixSetId}",
         ] {
             assert!(paths.contains_key(required), "missing path {required}");

@@ -330,6 +330,27 @@ where
         )
         .await;
     }
+    if stac_prefix == "stac"
+        && method == Method::GET
+        && matches!(
+            sub,
+            ["coverage"] | ["coverage", "domainset" | "rangetype" | "schema"]
+        )
+    {
+        let accept = req.headers().get("accept").and_then(|v| v.to_str().ok());
+        return super::coverages::handle_stac_coverage(
+            &engine,
+            &stac_source,
+            &sub[1..],
+            stac_prefix,
+            host,
+            raw_query,
+            &pq,
+            accept,
+            if_none_match,
+        )
+        .await;
+    }
     let res: Result<(Bytes, &'static str), EngineError> = match (method.clone(), sub) {
         // GET /stac/assets?url=item.json
         (Method::GET, ["assets"]) => async {
@@ -2217,7 +2238,7 @@ where
         (_, ["feature", _]) | (_, ["points"]) | (_, ["profile"]) => {
             Err(EngineError::MethodNotAllowed("POST"))
         }
-        (_, ["info"] | ["info.geojson"] | ["bounds"] | ["assets"] | ["asset_statistics"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["viewer"] | ["renders"] | ["renders", _] | ["wms"] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
+        (_, ["info"] | ["info.geojson"] | ["bounds"] | ["assets"] | ["asset_statistics"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["viewer"] | ["renders"] | ["renders", _] | ["wms"] | ["coverage"] | ["coverage", "domainset" | "rangetype" | "schema"] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
             Err(EngineError::MethodNotAllowed("GET, HEAD"))
         }
 

@@ -28,7 +28,6 @@ pub(super) fn wgs84_bounds_for_geo(geo: &cogzilla_zarr::ZarrGeo, width: u32, hei
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub(in crate::http) struct ZarrDimensionExtent {
     pub(in crate::http) name: String,
     pub(in crate::http) axis: usize,
@@ -117,7 +116,7 @@ pub(in crate::http) async fn zarr_dimension_extents(
                 dname.to_ascii_lowercase().as_str(),
                 "elevation" | "z" | "lev" | "level" | "depth" | "height" | "pressure" | "plev" | "vertical"
             ) || axis_attr.as_deref() == Some("Z")
-                || meta.attributes.get("positive").is_some()
+                || meta.attributes.contains_key("positive")
                 || matches!(
                     std_name.as_deref(),
                     Some("height" | "altitude" | "depth" | "air_pressure" | "geopotential_height")
