@@ -451,6 +451,7 @@ fn route_supports_pixel_selection(segs: &[&str]) -> bool {
         ["mosaicjson", "feature", ..] => true,
         ["mosaicjson", "statistics"] => true,
         ["mosaicjson", "points"] => true,
+        ["mosaicjson", "profile"] => true,
         ["mosaicjson", "viewer"] => true,
         ["mosaicjson", _, "tilejson.json" | "map.html" | "WMTSCapabilities.xml"]
         | ["mosaicjson", "tilejson.json" | "map.html" | "WMTSCapabilities.xml"] => true,
@@ -570,9 +571,9 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
     } else if let Some(k) = has(&["p", "histogram_bins", "histogram_range", "categorical", "c"]) {
         return Err(format!("parameter '{k}' is only supported on statistics routes"));
     }
-    if route("point") {
+    if route("point") || route("points") || route("profile") {
         if let Some(k) = has(&["algorithm"]) {
-            return Err(format!("parameter '{k}' is not supported on point routes"));
+            return Err(format!("parameter '{k}' is not supported on point/profile routes"));
         }
     } else if !(route("bbox") || route("feature") || route("statistics") || (segs[0] == "mosaicjson" && route("assets")))
         && let Some(k) = has(&["coord_crs"]) {

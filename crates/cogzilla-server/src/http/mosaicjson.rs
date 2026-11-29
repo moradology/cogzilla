@@ -177,6 +177,11 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
             analytics::handle_mosaic_points(&engine, &pq, &body_bytes).await
         }
         .await,
+        ["mosaicjson", "profile"] => async {
+            let body_bytes = read_limited_body(req.into_body()).await?;
+            analytics::handle_mosaic_profile(&engine, &pq, raw_query, &body_bytes).await
+        }
+        .await,
         ["mosaicjson", feat_ext]
             if *feat_ext == "feature" || feat_ext.starts_with("feature.") =>
         async {
@@ -273,7 +278,7 @@ if method == Method::GET
     && segs.first() == Some(&"mosaicjson")
     && !matches!(
         segs,
-        ["mosaicjson", "validate" | "statistics" | "feature" | "points", ..]
+        ["mosaicjson", "validate" | "statistics" | "feature" | "points" | "profile", ..]
     )
 {
     let mj_url = pq.urls.first().cloned();
@@ -1212,7 +1217,10 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == So
         ),
     };
 }
-    let allow = if matches!(segs, ["mosaicjson", "validate" | "feature" | "points", ..]) {
+    let allow = if matches!(
+        segs,
+        ["mosaicjson", "validate" | "feature" | "points" | "profile", ..]
+    ) {
         "POST"
     } else if matches!(segs, ["mosaicjson", "statistics"]) {
         "GET, POST, HEAD"

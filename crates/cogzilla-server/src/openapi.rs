@@ -551,7 +551,18 @@ fn add_family_routes(
         paths.insert(
             format!("{prefix}/points"),
             json!({
-                "post": post_op(tag, &format!("Morton-ordered batch multi-point sampling on {tag} (up to COGZILLA_MAX_BATCH_POINTS coordinates)"), pts_p, "#/components/schemas/GeoJSONFeature", "application/json")
+                "post": post_op(tag, &format!("Morton-ordered batch multi-point sampling on {tag} (up to COGZILLA_MAX_BATCH_POINTS coordinates)"), pts_p.clone(), "#/components/schemas/GeoJSONFeature", "application/json")
+            }),
+        );
+
+        let mut prof_p = pts_p;
+        prof_p.push(q_int("samples", "Uniform geodesic sample count (2..=4096, default 256)"));
+        prof_p.push(q_str("step_m", false, "Fixed geodesic sample interval in metres (capped at 10,000 samples; always includes final endpoint)"));
+        prof_p.push(q_str("mode", false, "Set to 'native' to emit exact native grid cell intersections along the transect"));
+        paths.insert(
+            format!("{prefix}/profile"),
+            json!({
+                "post": post_op(tag, &format!("Geodesic elevation/band transect profile along LineString or MultiLineString on {tag}"), prof_p, "#/components/schemas/GeoJSONFeature", "application/json")
             }),
         );
     }
