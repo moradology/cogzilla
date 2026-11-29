@@ -101,6 +101,7 @@ Change the base URL. The `/cog`, `/stac`, `/mosaicjson`, `/zarr`, `/algorithms`,
 | [API](docs/api.md) | Every route and parameter, pgSTAC support, example requests, and live demo links |
 | [Intentional divergences from TiTiler](docs/titiler-divergences.md) | Where `cogzilla` deliberately improves on or diverges from TiTiler 2.4.1 / GDAL |
 | [Running and configuring](docs/configuration.md) | Flags, cache sizing, GPU/AIMD tuning, cloud credentials, pgSTAC, and operational endpoints |
+| [HA Docker Compose + NGINX](examples/ha-nginx/README.md) | Two-node cluster with consistent-hash routing on `?url=` and automatic failover |
 | [AWS Lambda](deploy/lambda/README.md) | One-command deploy script, SAM template, and Terraform snippet |
 | [Benchmarks](docs/benchmarks.md) | Where each number comes from and what it does not show |
 | [GPU benchmarks](docs/gpu-benchmarks.md) | Metal/Vulkan GPU continuous batching and sustained map-server soak benchmarks |
