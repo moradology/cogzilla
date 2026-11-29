@@ -23,8 +23,8 @@ use crate::zonal::{
 
 use super::{
     ServerZarrStore, ZarrBandSelection, ZarrQuery, ZarrRenderSpec, configure_band_source,
-    encode_zarr_plane, open_store_and_hierarchy, parse_output_format, read_zarr_window_for_query,
-    resolve_zarr_selection, zarr_err_to_engine_err,
+    encode_zarr_plane_typed, open_store_and_hierarchy, parse_output_format,
+    read_zarr_window_for_query, resolve_zarr_selection, zarr_err_to_engine_err,
 };
 
 #[derive(Clone)]
@@ -805,7 +805,18 @@ pub(super) async fn handle_post_feature(
     }
 
     let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
-    let encoded = encode_zarr_plane(&plane, out_w, out_h, dst_bounds, dst_epsg, q, &spec, fmt);
+    let encoded = encode_zarr_plane_typed(
+        &plane,
+        out_w,
+        out_h,
+        dst_bounds,
+        dst_epsg,
+        q,
+        &spec,
+        fmt,
+        sel_var.meta.dtype,
+        matches!(selection, ZarrBandSelection::Temporal(_)),
+    );
     let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, HeaderValue::from_static(content_type))

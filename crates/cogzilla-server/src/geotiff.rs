@@ -820,6 +820,7 @@ fn with_tile_scratch<R>(f: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> R) -> R {
 }
 
 /// Write an uncompressed Classic GeoTIFF described by `spec` (preserves legacy byte-exact default).
+#[cfg(test)]
 pub(crate) fn write_geotiff(
     spec: &GeoTiffSpec<'_>,
     write_pixels: impl FnOnce(&mut BytesMut),
@@ -1031,6 +1032,7 @@ const fn row_stride_hint(_spec: &GeoTiffSpec<'_>) -> usize {
 /// Write a tiled COG (optionally with multiple `level_dims` overview IFDs and BigTIFF) where
 /// `fill_tile(level, tx, ty, band, tile_buf)` populates the valid pixels of each tile directly
 /// into the reusable `tile_buf` (pre-padded with nodata/zero).
+#[cfg(test)]
 pub(crate) fn write_geotiff_tiled_with_options<F>(
     spec: &GeoTiffSpec<'_>,
     options: GeoTiffWriteOptions,
@@ -1511,6 +1513,7 @@ pub(crate) fn retype_f32_geotiff(tif: &[u8], kind: cogzilla_raster::SampleType, 
 /// [`retype_f32_geotiff`], each sample (not the mask) passed through `prepare` before it is
 /// cast, as `cogzilla_kernel::retype_f32_npy_with` does. `nodata_fill` is substituted for
 /// per-band `NaN`s on pixels whose dataset mask is valid (#636).
+#[cfg(test)]
 pub(crate) fn retype_f32_geotiff_with(
     tif: &[u8],
     kind: cogzilla_raster::SampleType,
@@ -1713,6 +1716,7 @@ pub(crate) fn retype_f32_geotiff_with_options(
 
 /// Write a band-major CHW `f64` array directly as an uncompressed GeoTIFF in `kind`
 /// (preserving exact `uint32`/`int32`/`int64` up to ±2^53 and 17-digit `float64` without `f32` quantization).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_geotiff_typed_f64(
     values: &[f64],
@@ -2136,6 +2140,7 @@ pub(crate) fn encode_geotiff_f32_with_alpha_mask_options(
 
 /// Encode a CHW `.npy` payload (any of the 10 numeric NumPy dtypes including `|u8`/`<u8`/`<i8`)
 /// as a GeoTIFF using [`GeoTiffWriteOptions`], automatically upgrading to BigTIFF past 4 GiB.
+#[cfg(any(test, feature = "pgstac"))]
 pub(crate) fn encode_geotiff_from_npy_with_options(
     npy: &[u8],
     bounds: [f64; 4],
@@ -2213,6 +2218,7 @@ pub(crate) fn encode_geotiff_from_npy_with_options(
 /// Encode a CHW `f32` `.npy` array whose last plane is a continuous `0..=255` alpha mask
 /// (as produced by `wrap_raw_f32_as_npy_with_alpha_mask` when `return_mask == true`) into a
 /// Float32 GeoTIFF preserving that continuous mask band.
+#[cfg(test)]
 pub(crate) fn encode_geotiff_from_f32_npy(
     npy: &[u8],
     bbox: [f64; 4],
@@ -3320,14 +3326,14 @@ mod cog_compressed_tests {
             GeoTiffSample::U64 => ((idx as u64).wrapping_mul(1_000_000_007) % (1u64 << 50)) as f64,
             GeoTiffSample::I64 => (((idx as i64).wrapping_mul(1_000_000_007) % (1i64 << 49)) - (1i64 << 48)) as f64,
             GeoTiffSample::F32 => {
-                if idx % 19 == 0 {
+                if idx.is_multiple_of(19) {
                     f64::NAN
                 } else {
                     f64::from((idx as f32) * 0.25 - 42.5)
                 }
             }
             GeoTiffSample::F64 => {
-                if idx % 23 == 0 {
+                if idx.is_multiple_of(23) {
                     f64::NAN
                 } else {
                     (idx as f64) * 0.125 - 1234.75
@@ -3382,7 +3388,12 @@ mod cog_compressed_tests {
                             continue;
                         }
                         for tile_size in [None, Some(32u32)] {
-                            let bands: u16 = if (s_idx + (layout as usize)) % 2 == 0 { 3 } else { 2 };
+                            let bands: u16 =
+                                if (s_idx + (layout as usize)).is_multiple_of(2) {
+                                    3
+                                } else {
+                                    2
+                                };
                             let extra: &[u16] = if bands == 3 { &[0, 0] } else { &[2] };
                             let (bbox, epsg) = epsg_cases[s_idx % epsg_cases.len()];
                             let nodata = if sample.is_float() {

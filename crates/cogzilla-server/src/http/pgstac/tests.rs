@@ -1112,8 +1112,9 @@ fn item_pictures_with_options_on_assets_go_to_the_search_routes() {
 
 #[test]
 fn an_array_asked_for_as_a_geotiff_is_one() {
+    let opts = crate::geotiff::GeoTiffWriteOptions::default();
     let npy = npy_array(&[1.0, f32::NAN, 3.0, 4.0], 2, 2, 1, SampleType::Uint16, true, None);
-    let (tiff, kind) = as_geotiff((npy.clone(), "application/x-binary"), true, [8.0, 45.0, 9.0, 46.0], 4326, true);
+    let (tiff, kind) = as_geotiff((npy.clone(), "application/x-binary"), true, [8.0, 45.0, 9.0, 46.0], 4326, true, opts);
     assert_eq!(kind, super::super::GEOTIFF_CONTENT_TYPE);
     assert_eq!(&tiff[..4], b"II*\0");
     // Two bands and the mask, in strips of the array's own bytes.
@@ -1121,10 +1122,10 @@ fn an_array_asked_for_as_a_geotiff_is_one() {
     let entries = u16::from_le_bytes([tiff[8], tiff[9]]);
     assert_eq!(entries, 15);
     // Anything else is left as it was made.
-    let (same, kind) = as_geotiff((npy.clone(), "application/x-binary"), false, [8.0, 45.0, 9.0, 46.0], 4326, true);
+    let (same, kind) = as_geotiff((npy.clone(), "application/x-binary"), false, [8.0, 45.0, 9.0, 46.0], 4326, true, opts);
     assert_eq!((same, kind), (npy, "application/x-binary"));
     let png = Bytes::from_static(b"\x89PNG....");
-    assert_eq!(as_geotiff((png.clone(), "image/png"), true, [0.0, 0.0, 1.0, 1.0], 3857, true).0, png);
+    assert_eq!(as_geotiff((png.clone(), "image/png"), true, [0.0, 0.0, 1.0, 1.0], 3857, true, opts).0, png);
 }
 
 #[test]

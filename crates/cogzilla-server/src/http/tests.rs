@@ -219,7 +219,17 @@ fn unrescaled_uint16_png_emits_16_bit_png_and_clamps_overshoot() {
     for v in [-1.0f32, 123.6, 70000.0, f32::NAN] {
         raw.extend_from_slice(&v.to_le_bytes());
     }
-    let png = wrap_geotiff_fmt(Bytes::from(raw), "image/png", OutputFormat::RawF32, 4, 1, [0.0; 4], 4326, true);
+    let png = wrap_geotiff_fmt(
+        Bytes::from(raw),
+        "image/png",
+        OutputFormat::RawF32,
+        4,
+        1,
+        [0.0; 4],
+        4326,
+        true,
+        crate::geotiff::GeoTiffWriteOptions::default(),
+    );
     assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
     // IHDR: byte 24 is bit depth (16), byte 25 is colour type (4 = Greyscale+Alpha).
     assert_eq!(png[24], 16, "expected 16-bit PNG");

@@ -32,7 +32,10 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::engine::TileEngine;
-use crate::geotiff::encode_geotiff_f32;
+use crate::geotiff::{
+    GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
+    write_geotiff_typed_f32_chw_with_options,
+};
 use crate::stats::encode_rgba_output;
 use super::html::append_vary_accept;
 use super::{parse_u8_like, parse_u32_like, parse_y_scale_ext, percent_decode};
@@ -1254,6 +1257,8 @@ struct ZarrQuery {
     zones_url: Option<String>,
     id_field: Option<String>,
     return_geometry: bool,
+    tiff_options: GeoTiffWriteOptions,
+    tiff_error: Option<String>,
 }
 
 impl ZarrQuery {
@@ -1261,6 +1266,12 @@ impl ZarrQuery {
         let has_key = |names: &[&str]| common.keys.iter().any(|k| names.contains(&k.as_str()));
         let stats_opts = super::build_stats_options(&common, false).map_err(|e| e.to_string());
         let area_weighted = common.area_weighted;
+        let tiff_options = common.geotiff_write_options();
+        let tiff_error = common
+            .errors
+            .iter()
+            .find(|e| e.starts_with("invalid tiff_"))
+            .cloned();
         Self {
             url: common.urls.last().cloned(),
             variable: zp.variable,
@@ -1328,6 +1339,8 @@ impl ZarrQuery {
             zones_url: common.zones_url,
             id_field: common.id_field,
             return_geometry: common.return_geometry,
+            tiff_options,
+            tiff_error,
         }
     }
 
@@ -1383,6 +1396,9 @@ impl ZarrRenderSpec {
             });
         }
         if let Some(ref msg) = q.algorithm_error {
+            return Err(ZarrError::InvalidSelection { detail: msg.clone() });
+        }
+        if let Some(ref msg) = q.tiff_error {
             return Err(ZarrError::InvalidSelection { detail: msg.clone() });
         }
         let expr = match q.expression.as_deref() {
@@ -2994,7 +3010,12 @@ async fn handle_tile(
                 resample: q.resample_mode(),
                 format: fmt,
             };
-            let body = if tile_size == 256 && !q.needs_general_render() {
+            let styled_tif = fmt == OutputFormat::RawF32
+                && (q.rescale.is_some()
+                    || q.colormap_explicit
+                    || q.custom_colormap_json.is_some()
+                    || q.color_formula.is_some());
+            let body = if tile_size == 256 && !q.needs_general_render() && !styled_tif {
                 let plan = if tms_id == "WebMercatorQuad" {
                     CoordPlan::<256>::build(
                         &geo.crs.model,
@@ -3045,7 +3066,13 @@ async fn handle_tile(
                                 ..style
                             },
                         );
-                        encode_geotiff_f32(256, 256, &raw, tile_bounds, tms.epsg, q.return_mask)
+                        let kind = resolve_zarr_tif_dtype(
+                            sel_var.meta.dtype,
+                            q,
+                            None,
+                            matches!(selection, ZarrBandSelection::Temporal(_)),
+                        );
+                        encode_zarr_raw_tif(&raw, 256, 256, tile_bounds, tms.epsg, q, kind)
                     }
                     OutputFormat::Npy => {
                         let raw = render_single_band::<256>(
@@ -3256,7 +3283,19 @@ async fn render_zarr_rect_bytes(
         None,
     )
     .await?;
-    Ok(encode_zarr_plane_with_halo(&plane, out_w, out_h, halo, dst_bounds, dst_epsg, q, &spec, fmt))
+    Ok(encode_zarr_plane_with_halo_typed(
+        &plane,
+        out_w,
+        out_h,
+        halo,
+        dst_bounds,
+        dst_epsg,
+        q,
+        &spec,
+        fmt,
+        sel_var.meta.dtype,
+        matches!(selection, ZarrBandSelection::Temporal(_)),
+    ))
 }
 
 fn zarr_contour_spec(q: &ZarrQuery) -> Result<crate::stats::contours::ContourExtractSpec, ZarrError> {
@@ -3477,6 +3516,83 @@ fn encode_zarr_npy(plane: &[f32], out_w: u32, out_h: u32, return_mask: bool) -> 
     )
 }
 
+fn resolve_zarr_tif_dtype(
+    src_dtype: SampleType,
+    q: &ZarrQuery,
+    spec: Option<&ZarrRenderSpec>,
+    is_temporal: bool,
+) -> SampleType {
+    if q.unscale || is_temporal {
+        return SampleType::Float32;
+    }
+    if let Some(alg) = spec.and_then(|s| s.alg.as_ref()) {
+        return match alg {
+            ZarrAlg::Bitonal { .. } | ZarrAlg::Ceil | ZarrAlg::Floor => SampleType::Uint8,
+            _ => SampleType::Float32,
+        };
+    }
+    if let Some(ref expr) = q.expression {
+        let parts: Vec<String> = expr.split(';').map(str::to_string).collect();
+        return super::array_type::band_math_type(parts.iter(), src_dtype);
+    }
+    src_dtype
+}
+
+fn encode_zarr_raw_tif(
+    raw_f32_chw: &[u8],
+    out_w: u32,
+    out_h: u32,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    q: &ZarrQuery,
+    kind: SampleType,
+) -> Bytes {
+    if matches!(kind, SampleType::Float32) {
+        return encode_geotiff_f32_with_options(
+            out_w,
+            out_h,
+            raw_f32_chw,
+            dst_bounds,
+            dst_epsg,
+            q.return_mask,
+            q.tiff_options,
+        );
+    }
+    let resampled = q.resample_mode() != ResampleMode::Nearest;
+    let is_cast_like = matches!(q.algorithm.as_deref(), Some("ceil" | "floor" | "bitonal"));
+    let round_fn = if is_cast_like {
+        None
+    } else if !q.unscale && resampled && kind.storable_range().is_some() {
+        Some(super::array_type::round_into(kind))
+    } else {
+        None
+    };
+    let nodata_fill =
+        if kind.storable_range().is_some() && q.expression.is_none() && q.algorithm.is_none() {
+            q.nodata.map(f64::from)
+        } else {
+            None
+        };
+    write_geotiff_typed_f32_chw_with_options(
+        raw_f32_chw,
+        out_w,
+        out_h,
+        kind,
+        None,
+        dst_bounds,
+        dst_epsg,
+        q.return_mask,
+        nodata_fill,
+        |v| match round_fn {
+            Some(r) => super::array_type::astype(kind, r(v)),
+            None if is_cast_like => super::array_type::astype(kind, v),
+            None => v,
+        },
+        q.tiff_options,
+    )
+}
+
+#[cfg(test)]
 fn encode_zarr_plane(
     plane: &[f32],
     out_w: u32,
@@ -3487,11 +3603,51 @@ fn encode_zarr_plane(
     spec: &ZarrRenderSpec,
     fmt: OutputFormat,
 ) -> Bytes {
-    encode_zarr_plane_with_halo(plane, out_w, out_h, 0, dst_bounds, dst_epsg, q, spec, fmt)
+    encode_zarr_plane_with_halo_typed(
+        plane,
+        out_w,
+        out_h,
+        0,
+        dst_bounds,
+        dst_epsg,
+        q,
+        spec,
+        fmt,
+        SampleType::Float32,
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_zarr_plane_with_halo(
+fn encode_zarr_plane_typed(
+    plane: &[f32],
+    out_w: u32,
+    out_h: u32,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    q: &ZarrQuery,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+    src_dtype: SampleType,
+    is_temporal: bool,
+) -> Bytes {
+    encode_zarr_plane_with_halo_typed(
+        plane,
+        out_w,
+        out_h,
+        0,
+        dst_bounds,
+        dst_epsg,
+        q,
+        spec,
+        fmt,
+        src_dtype,
+        is_temporal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_zarr_plane_with_halo_typed(
     plane: &[f32],
     out_w: u32,
     out_h: u32,
@@ -3501,6 +3657,8 @@ fn encode_zarr_plane_with_halo(
     q: &ZarrQuery,
     spec: &ZarrRenderSpec,
     fmt: OutputFormat,
+    src_dtype: SampleType,
+    is_temporal: bool,
 ) -> Bytes {
     let w = out_w as usize;
     let h = out_h as usize;
@@ -3598,13 +3756,14 @@ fn encode_zarr_plane_with_halo(
                 }
                 encode_npy_typed(&planes, 3, h, w, SampleType::Uint8, None, q.return_mask)
             }
-            OutputFormat::RawF32 => crate::geotiff::encode_geotiff_rgba(
+            OutputFormat::RawF32 => encode_geotiff_rgba_with_options(
                 out_w,
                 out_h,
                 &rgba,
                 dst_bounds,
                 dst_epsg,
                 q.return_mask,
+                q.tiff_options,
             ),
             _ => encode_rgba_output(w, h, &rgba, fmt, q.return_mask),
         };
@@ -3752,23 +3911,30 @@ fn encode_zarr_plane_with_halo(
                     q.return_mask,
                 )
             }
-            OutputFormat::RawF32 => crate::geotiff::encode_geotiff_rgba(
+            OutputFormat::RawF32 => encode_geotiff_rgba_with_options(
                 out_w,
                 out_h,
                 &rgba,
                 dst_bounds,
                 dst_epsg,
                 q.return_mask,
+                q.tiff_options,
             ),
             _ => encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, q.return_mask),
         };
     }
 
+    let styled_tif = fmt == OutputFormat::RawF32
+        && (q.rescale.is_some()
+            || q.colormap_explicit
+            || spec.custom_cmap.is_some()
+            || spec.color_formula.is_some());
     match fmt {
         OutputFormat::Npy => encode_zarr_npy(final_plane, out_w, out_h, q.return_mask),
-        OutputFormat::RawF32 => {
+        OutputFormat::RawF32 if !styled_tif => {
             let raw = f32_plane_to_le_bytes(final_plane);
-            encode_geotiff_f32(out_w, out_h, &raw, dst_bounds, dst_epsg, q.return_mask)
+            let kind = resolve_zarr_tif_dtype(src_dtype, q, Some(spec), is_temporal);
+            encode_zarr_raw_tif(&raw, out_w, out_h, dst_bounds, dst_epsg, q, kind)
         }
         _ => {
             let mut rgba = vec![0u8; final_plane.len() * 4];
@@ -3811,7 +3977,19 @@ fn encode_zarr_plane_with_halo(
             if let Some(ref cf) = spec.color_formula {
                 cf.apply_buffer_in_place(&mut rgba, 4);
             }
-            encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, q.return_mask)
+            if fmt == OutputFormat::RawF32 {
+                encode_geotiff_rgba_with_options(
+                    out_w,
+                    out_h,
+                    &rgba,
+                    dst_bounds,
+                    dst_epsg,
+                    q.return_mask,
+                    q.tiff_options,
+                )
+            } else {
+                encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, q.return_mask)
+            }
         }
     }
 }

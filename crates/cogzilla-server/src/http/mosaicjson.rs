@@ -945,6 +945,12 @@ if method == Method::GET
                             3857,
                             pq.jpeg_quality,
                             pq.return_mask,
+                            geotiff_stage_options(
+                                &pq,
+                                fmt,
+                                ct,
+                                matches!(array_asked(&pq, segs.last()), Some(ArrayAsked::Typed(..))),
+                            ),
                         );
                         let data = mosaic_array_in_its_type(
                             &engine,
@@ -1128,6 +1134,12 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == So
                             buf_bbox,
                             3857,
                             pq.return_mask,
+                            geotiff_stage_options(
+                                &pq,
+                                fmt,
+                                ct,
+                                matches!(array_asked(&pq, segs.last()), Some(ArrayAsked::Typed(..))),
+                            ),
                         );
                         let b = mosaic_array_in_its_type(
                             &engine,
@@ -1614,6 +1626,7 @@ async fn render_scene_catalog_tile(
                     buf_bbox,
                     3857,
                     pq.return_mask,
+                    pq.geotiff_write_options(),
                 );
                 Ok((b, ct))
             } else {
@@ -1670,6 +1683,7 @@ async fn render_scene_catalog_tile(
                     buf_bbox,
                     3857,
                     pq.return_mask,
+                    pq.geotiff_write_options(),
                 );
                 Ok((b, ct))
             }
