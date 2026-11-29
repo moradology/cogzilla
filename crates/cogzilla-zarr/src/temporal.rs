@@ -11,47 +11,15 @@ use crate::reader::compute_stats_f64;
 use crate::sel::CfTimeUnits;
 use crate::{SampleType, ZarrError};
 
-/// Temporal reduction operation applied across a selected coordinate slice range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TemporalOp {
-    Mean,
-    Std,
-    Min,
-    Max,
-    TrendSlope,
-    Anomaly,
-    Zscore,
-}
+pub use cogzilla_raster::TemporalOp;
 
-impl TemporalOp {
-    pub fn parse(raw: &str) -> Result<Self, ZarrError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "mean" => Ok(Self::Mean),
-            "std" | "stdev" => Ok(Self::Std),
-            "min" => Ok(Self::Min),
-            "max" => Ok(Self::Max),
-            "trend_slope" => Ok(Self::TrendSlope),
-            "anomaly" => Ok(Self::Anomaly),
-            "zscore" => Ok(Self::Zscore),
-            other => Err(ZarrError::InvalidSelection {
-                detail: format!(
-                    "unsupported temporal_op {other:?} (expected mean, std, min, max, trend_slope, anomaly, or zscore)"
-                ),
-            }),
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Mean => "mean",
-            Self::Std => "std",
-            Self::Min => "min",
-            Self::Max => "max",
-            Self::TrendSlope => "trend_slope",
-            Self::Anomaly => "anomaly",
-            Self::Zscore => "zscore",
-        }
-    }
+/// Parse a `temporal_op` query parameter into [`TemporalOp`], returning a [`ZarrError`] on unknown ops.
+pub fn parse_temporal_op(raw: &str) -> Result<TemporalOp, ZarrError> {
+    TemporalOp::from_str_opt(raw).ok_or_else(|| ZarrError::InvalidSelection {
+        detail: format!(
+            "unsupported temporal_op {raw:?} (expected mean, std, min, max, trend_slope, anomaly, or zscore)"
+        ),
+    })
 }
 
 /// Time axis unit used as the denominator for `trend_slope` regression (`units / <trend_unit>`).

@@ -10,8 +10,9 @@ pub mod jpeg;
 pub mod mosaic;
 pub mod policy;
 pub mod resample;
-pub(crate) mod shaders;
+pub mod shaders;
 pub mod stats;
+pub mod temporal;
 pub mod weighted_stats;
 pub(crate) mod wgpu_util;
 
@@ -35,7 +36,8 @@ pub use policy::{
 pub use resample::GpuSlab;
 pub use stats::{GpuBandStats, GpuStatsReducer, decode_stats_readback};
 pub use cogzilla_raster::{
-    CurvatureKind, DemAlgorithm, PansharpenMethod, PansharpenParams, SpeckleAlgorithm,
+    CurvatureKind, DemAlgorithm, PansharpenMethod, PansharpenParams, SpeckleAlgorithm, TemporalOp,
 };
+pub use temporal::{GpuTemporalGrid, GpuTemporalReducer};
 pub use weighted_stats::{GpuWeightedBandStats, GpuWeightedStatsReducer};
 pub use wgpu;

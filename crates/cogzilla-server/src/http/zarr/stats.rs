@@ -120,6 +120,7 @@ pub(super) async fn handle_statistics(
         let owned_var = Arc::new(OwnedSelectedVariable::from_selected(&sel_var));
         let sel_c = Arc::clone(&selection);
         let q_owned = q.clone();
+        let gpu_c = engine.gpu.clone();
         return super::super::statistics::execute_fgb_zones_statistics(
             engine,
             zones_url,
@@ -134,6 +135,7 @@ pub(super) async fn handle_statistics(
                 let geo_c = geo.clone();
                 let sel_i = Arc::clone(&sel_c);
                 let q_c = q_owned.clone();
+                let gpu_i = gpu_c.clone();
                 async move {
                     let sv = var_c.as_selected();
                     let st = compute_zarr_mask_stats(
@@ -144,6 +146,7 @@ pub(super) async fn handle_statistics(
                         &mask,
                         &q_c,
                         true,
+                        gpu_i.as_deref().and_then(|g| g.temporal_cube_gpu()),
                     )
                     .await
                     .map_err(zarr_err_to_engine_err)?;
@@ -167,6 +170,7 @@ pub(super) async fn handle_statistics(
             16,
             &caps,
             q,
+            engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
         )
         .await
         .map_err(zarr_err_to_engine_err)?;
@@ -205,6 +209,7 @@ pub(super) async fn handle_statistics(
         let owned_var = Arc::new(OwnedSelectedVariable::from_selected(&sel_var));
         let sel_c = Arc::clone(&selection);
         let q_owned = q.clone();
+        let gpu_c = engine.gpu.clone();
         super::super::run_feature_collection_stats(
             &mut geojson,
             coord_crs_model.as_ref(),
@@ -214,6 +219,7 @@ pub(super) async fn handle_statistics(
                 let geo_c = geo.clone();
                 let sel_i = Arc::clone(&sel_c);
                 let q_c = q_owned.clone();
+                let gpu_i = gpu_c.clone();
                 async move {
                     let sv = var_c.as_selected();
                     let st = compute_zarr_mask_stats(
@@ -224,6 +230,7 @@ pub(super) async fn handle_statistics(
                         &mask,
                         &q_c,
                         true,
+                        gpu_i.as_deref().and_then(|g| g.temporal_cube_gpu()),
                     )
                     .await
                     .map_err(zarr_err_to_engine_err)?;
@@ -249,6 +256,7 @@ pub(super) async fn handle_statistics(
         &mask,
         q,
         false,
+        engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
     )
     .await
     .map_err(zarr_err_to_engine_err)?;
@@ -457,7 +465,7 @@ pub(super) async fn compute_zarr_mask_stats_for_asset(
     q.unscale = unscale;
     q.nodata = nodata;
     q.stats_opts = Ok(opts.clone());
-    compute_zarr_mask_stats(store, &sel_var, geo, &selection, mask, &q, false).await
+    compute_zarr_mask_stats(store, &sel_var, geo, &selection, mask, &q, false, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -469,6 +477,7 @@ async fn compute_zarr_mask_stats(
     mask: &PolygonMask,
     q: &ZarrQuery,
     empty_if_outside: bool,
+    gpu: Option<&dyn cogzilla_zarr::TemporalCubeGpu>,
 ) -> Result<Value, ZarrError> {
     let var_name = sel_var.name.as_str();
     let x_axis = sel_var.dims.x_axis;
@@ -589,6 +598,7 @@ async fn compute_zarr_mask_stats(
         16,
         &caps,
         q,
+        gpu,
     )
     .await?;
 
@@ -785,6 +795,7 @@ pub(super) async fn handle_post_feature(
         16,
         &caps,
         q,
+        engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
     )
     .await?;
     let refs = wb.block_refs();

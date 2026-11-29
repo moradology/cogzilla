@@ -18,12 +18,12 @@ use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
 use cogzilla_raster::SampleType;
 use cogzilla_zarr::hierarchy::BoxFuture;
 use cogzilla_zarr::{
-    CfTimeUnits, CoordValues, FsStore, IcechunkRef, IcechunkStore, MultiscalePyramid, TemporalOp,
-    TemporalSlice, ZarrCaps, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore, ZarrWindowBlocks,
-    normalize_temporal_slices, parse_sel_params, read_chunk_window_with_slices_and_caps,
-    read_coord_1d, read_coord_1d_values, read_temporal_window_with_caps, resolve_geo,
-    resolve_sel_indices, resolve_sel_indices_values, resolve_sel_range_indices, resolve_trend_unit,
-    select_variable,
+    CfTimeUnits, CoordValues, FsStore, IcechunkRef, IcechunkStore, MultiscalePyramid,
+    TemporalCubeGpu, TemporalOp, TemporalSlice, ZarrCaps, ZarrError, ZarrGeo, ZarrHierarchy,
+    ZarrStore, ZarrWindowBlocks, normalize_temporal_slices, parse_sel_params, parse_temporal_op,
+    read_chunk_window_with_slices_and_caps, read_coord_1d, read_coord_1d_values,
+    read_temporal_window_with_caps_and_gpu, resolve_geo, resolve_sel_indices,
+    resolve_sel_indices_values, resolve_sel_range_indices, resolve_trend_unit, select_variable,
 };
 use dashmap::DashMap;
 use http_body_util::Full;
@@ -1792,7 +1792,7 @@ where
             Err(e) => Err(e),
         },
         (Method::GET, ["contours"]) => {
-            handle_get_contours(io, &q, raw_query, if_none_match).await
+            handle_get_contours(engine, &q, raw_query, if_none_match).await
         }
         // POST batch points (#733) & feature route (#374)
         (Method::POST, ["points"]) => {
@@ -2494,7 +2494,7 @@ async fn resolve_zarr_selection(
     let parsed_op = q
         .temporal_op
         .as_deref()
-        .map(TemporalOp::parse)
+        .map(parse_temporal_op)
         .transpose()?;
     let parsed_unit = q
         .trend_unit
@@ -2593,6 +2593,7 @@ async fn read_zarr_window_for_query(
     max_concurrency: usize,
     caps: &ZarrCaps,
     q: &ZarrQuery,
+    gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
     let wb = match selection {
         ZarrBandSelection::Single(pinned) => {
@@ -2612,7 +2613,7 @@ async fn read_zarr_window_for_query(
             .await?
         }
         ZarrBandSelection::Temporal(plan) => {
-            read_temporal_window_with_caps(
+            read_temporal_window_with_caps_and_gpu(
                 store,
                 &sel_var.store_prefix,
                 sel_var.meta,
@@ -2627,6 +2628,7 @@ async fn read_zarr_window_for_query(
                 caps,
                 q.nodata.map(f64::from),
                 q.unscale,
+                gpu,
             )
             .await?
         }
@@ -2885,6 +2887,7 @@ async fn handle_tile(
         } else {
             ResampleMode::Bilinear
         };
+        let gpu = engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu());
         let rendered = engine
             .tile_cache
             .get_or_render(cache_key, || async {
@@ -2899,6 +2902,7 @@ async fn handle_tile(
                     n_plus_1,
                     q,
                     Some(mode),
+                    gpu,
                 )
                 .await
                 .map_err(zarr_err_to_engine_err)?;
@@ -3019,6 +3023,7 @@ async fn handle_tile(
                 let wx1 = ((c1.max(0) as u32) + 1 + pad).min(ifd_w);
                 let wy1 = ((r1.max(0) as u32) + 1 + pad).min(ifd_h);
 
+                let gpu = engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu());
                 let wb = read_zarr_window_for_query(
                     &store,
                     &sel_var,
@@ -3030,6 +3035,7 @@ async fn handle_tile(
                     16,
                     &caps,
                     q,
+                    gpu,
                 )
                 .await
                 .map_err(zarr_err_to_engine_err)?;
@@ -3066,6 +3072,7 @@ async fn handle_tile(
                 }
             } else {
                 // General tile size, buffered tile, or expression/algorithm/colormap/color_formula
+                let gpu = engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu());
                 render_zarr_rect_bytes(
                     &store,
                     &sel_var,
@@ -3078,6 +3085,7 @@ async fn handle_tile(
                     out_dim,
                     q,
                     fmt,
+                    gpu,
                 )
                 .await
                 .map_err(zarr_err_to_engine_err)?
@@ -3116,6 +3124,7 @@ async fn render_zarr_rect_scalar_plane(
     out_h: u32,
     q: &ZarrQuery,
     mode_override: Option<ResampleMode>,
+    gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
     let spec = ZarrRenderSpec::from_query(q)?;
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
@@ -3211,6 +3220,7 @@ async fn render_zarr_rect_scalar_plane(
         16,
         &caps,
         q,
+        gpu,
     )
     .await?;
     let refs = wb.block_refs();
@@ -3242,6 +3252,7 @@ async fn render_zarr_rect_bytes(
     out_h: u32,
     q: &ZarrQuery,
     fmt: OutputFormat,
+    gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<Bytes, ZarrError> {
     let (plane, spec, halo) = render_zarr_rect_scalar_plane(
         store,
@@ -3254,6 +3265,7 @@ async fn render_zarr_rect_bytes(
         out_h,
         q,
         None,
+        gpu,
     )
     .await?;
     Ok(encode_zarr_plane_with_halo(&plane, out_w, out_h, halo, dst_bounds, dst_epsg, q, &spec, fmt))
@@ -3276,13 +3288,13 @@ fn zarr_contour_spec(q: &ZarrQuery) -> Result<crate::stats::contours::ContourExt
 }
 
 async fn handle_get_contours(
-    io: &Arc<cogzilla_io::CogStore>,
+    engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     raw_query: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let spec = zarr_contour_spec(q)?;
-    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     let eff_group = if q.group.is_none()
         && let Ok(root_g) = hierarchy.group(None)
         && let Ok(Some(pyr)) = MultiscalePyramid::discover(&hierarchy, &root_g, q.variable.as_deref())
@@ -3386,6 +3398,7 @@ async fn handle_get_contours(
         out_h,
         q,
         Some(mode),
+        engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
     )
     .await?;
 
@@ -3437,6 +3450,7 @@ async fn render_zarr_rect(
     content_type: &'static str,
     etag_key: &str,
     if_none_match: Option<&str>,
+    gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let body = render_zarr_rect_bytes(
         store,
@@ -3450,6 +3464,7 @@ async fn render_zarr_rect(
         out_h,
         q,
         fmt,
+        gpu,
     )
     .await?;
     let mut resp = binary_ok_with_etag(body, content_type, etag_key, if_none_match);
@@ -3881,6 +3896,7 @@ async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &s
         1,
         &caps,
         q,
+        None,
     )
     .await?;
     let refs = wb.block_refs();
@@ -3986,6 +4002,7 @@ async fn handle_preview(
         content_type,
         &etag_key,
         if_none_match,
+        engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
     )
     .await
 }
@@ -4114,6 +4131,7 @@ async fn handle_bbox(
         content_type,
         &etag_key,
         if_none_match,
+        engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
     )
     .await
 }

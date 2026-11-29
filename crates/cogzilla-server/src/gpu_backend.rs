@@ -18,9 +18,10 @@ use cogzilla_gpu::{
     CoalescedJob, CoalescedOutput, DispatchPolicy, DispatchRequest, GpuCoalescer,
     GpuColorFormula, GpuColormapMode, GpuContext, GpuJpegEncoder,
     GpuMosaicCompositor, GpuMultiBandCache, GpuOp, GpuPixelOutput, GpuSlab,
-    GpuSlabCache, GpuSpecklePost, GpuStatsReducer, GpuTileBatcher, GpuWeightedStatsReducer,
-    MosaicCompositeResult as GpuMosaicResult, MosaicOutput, MosaicUpload, MultiBandSlabKey,
-    OwnedCoordPlan, PolicyOverride, SlabKey, TileCoordSlice, pack_rgb_lut,
+    GpuSlabCache, GpuSpecklePost, GpuStatsReducer, GpuTemporalGrid, GpuTemporalReducer,
+    GpuTileBatcher, GpuWeightedStatsReducer, MosaicCompositeResult as GpuMosaicResult,
+    MosaicOutput, MosaicUpload, MultiBandSlabKey, OwnedCoordPlan, PolicyOverride, SlabKey,
+    TileCoordSlice, pack_rgb_lut,
 };
 use cogzilla_kernel::expr_vm::Op;
 use cogzilla_kernel::png_fast::{
@@ -158,6 +159,7 @@ pub struct GpuBackend {
     jpeg: Mutex<GpuJpegEncoder>,
     stats: Mutex<GpuStatsReducer>,
     weighted_stats: Mutex<GpuWeightedStatsReducer>,
+    temporal: Arc<Mutex<GpuTemporalReducer>>,
     in_flight: AtomicUsize,
 }
 
@@ -832,6 +834,7 @@ impl GpuBackend {
         let jpeg = Mutex::new(GpuJpegEncoder::new(&ctx));
         let stats = Mutex::new(GpuStatsReducer::new(&ctx));
         let weighted_stats = Mutex::new(GpuWeightedStatsReducer::new(&ctx));
+        let temporal = Arc::new(Mutex::new(GpuTemporalReducer::new(&ctx)));
         Some(Arc::new(Self {
             ctx,
             policy,
@@ -843,6 +846,7 @@ impl GpuBackend {
             jpeg,
             stats,
             weighted_stats,
+            temporal,
             in_flight: AtomicUsize::new(0),
         }))
     }
@@ -5277,6 +5281,151 @@ impl GpuBackend {
         Some(Bytes::from(raw))
     }
 
+    /// Return this backend as a [`cogzilla_zarr::TemporalCubeGpu`] hook for streaming Zarr
+    /// 3D temporal reductions.
+    #[inline(always)]
+    pub fn temporal_cube_gpu(&self) -> Option<&dyn cogzilla_zarr::TemporalCubeGpu> {
+        Some(self)
+    }
+
+    /// 1-submit GPU Welford temporal cube reduction (`TemporalOp::{Mean,Std,Min,Max,TrendSlope,Anomaly,Zscore}`).
+    pub fn try_reduce_temporal_cube(
+        &self,
+        op: cogzilla_zarr::TemporalOp,
+        slices: &[&[f32]],
+        t_vals: &[f32],
+        is_last: &[bool],
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<f32>> {
+        let npix = (width as usize).checked_mul(height as usize)?;
+        let total_samples = npix.checked_mul(slices.len())?;
+        if npix == 0 || slices.is_empty() {
+            return None;
+        }
+        let req = DispatchRequest {
+            op: GpuOp::TemporalWelford,
+            dst_pixels: total_samples,
+            upload_bytes: total_samples * 4,
+            readback_bytes: npix * 4,
+            batch_size: 1,
+            in_flight: self.in_flight(),
+        };
+        if !self.policy.decide(&req).use_gpu {
+            return None;
+        }
+        let (_active, _guard) = self.enter_in_flight();
+        let mut reducer = self.temporal.lock().ok()?;
+        reducer
+            .reduce_cube(op, slices, t_vals, is_last, width, height)
+            .ok()
+    }
+}
+
+struct ServerTemporalGpuSession {
+    reducer: Arc<Mutex<GpuTemporalReducer>>,
+    grid: GpuTemporalGrid,
+}
+
+impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession {
+    fn push_slot_batch(
+        &mut self,
+        state_base: u32,
+        state_row_stride: u32,
+        vw: u32,
+        vh: u32,
+        slices_f32: &[f32],
+        t_vals: &[f32],
+        is_last: &[bool],
+        merge: bool,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .reducer
+            .lock()
+            .map_err(|_| "temporal GPU mutex poisoned".to_string())?;
+        guard
+            .push_grid_batch(
+                &self.grid,
+                state_base,
+                state_row_stride,
+                vw,
+                vh,
+                slices_f32,
+                t_vals,
+                is_last,
+                merge,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn finish_grid(
+        self: Box<Self>,
+        op: cogzilla_zarr::TemporalOp,
+        tw: u32,
+    ) -> Result<Vec<f32>, String> {
+        let mut guard = self
+            .reducer
+            .lock()
+            .map_err(|_| "temporal GPU mutex poisoned".to_string())?;
+        guard
+            .finish_grid_buf(&self.grid, op, tw)
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
+    fn should_use_gpu(
+        &self,
+        _op: cogzilla_zarr::TemporalOp,
+        num_slices: usize,
+        slot_count: usize,
+        tw: usize,
+        th: usize,
+    ) -> bool {
+        let Some(slot_plane) = tw.checked_mul(th) else {
+            return false;
+        };
+        let Some(total_pixels) = slot_count.checked_mul(slot_plane) else {
+            return false;
+        };
+        let Some(total_samples) = total_pixels.checked_mul(num_slices) else {
+            return false;
+        };
+        if total_samples == 0 {
+            return false;
+        }
+        let Ok(guard) = self.temporal.lock() else {
+            return false;
+        };
+        if total_pixels > guard.max_grid_state_elems() {
+            return false;
+        }
+        drop(guard);
+        let req = DispatchRequest {
+            op: GpuOp::TemporalWelford,
+            dst_pixels: total_samples,
+            upload_bytes: total_samples.saturating_mul(4),
+            readback_bytes: total_pixels.saturating_mul(4),
+            batch_size: 1,
+            in_flight: self.in_flight(),
+        };
+        self.policy.decide(&req).use_gpu
+    }
+
+    fn start_session(
+        &self,
+        total_state_elems: usize,
+    ) -> Result<Box<dyn cogzilla_zarr::TemporalGpuSession>, String> {
+        let guard = self
+            .temporal
+            .lock()
+            .map_err(|_| "temporal GPU mutex poisoned".to_string())?;
+        let grid = guard.create_grid(total_state_elems).map_err(|e| e.to_string())?;
+        Ok(Box::new(ServerTemporalGpuSession {
+            reducer: Arc::clone(&self.temporal),
+            grid,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -8272,6 +8421,158 @@ mod tests {
             assert!(
                 max_rgba_diff <= 1,
                 "Pansharpen {params:?} RGBA8+ColorFormula max diff {max_rgba_diff} > 1"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
+        let Some(gpu) = GpuBackend::try_init_always(16 * 1024 * 1024) else {
+            return;
+        };
+        let t_len = 32usize;
+        let h = 20usize;
+        let w = 20usize;
+        let ch_t = 8usize;
+        let ch_y = 12usize;
+        let ch_x = 12usize;
+
+        let mut store = cogzilla_zarr::MemoryStore::new();
+        for tz in 0..(t_len / ch_t) {
+            for ty in 0..h.div_ceil(ch_y) {
+                for tx in 0..w.div_ceil(ch_x) {
+                    // Leave chunk (ty=1, tx=1) completely unwritten in tz=1 to test sparse gaps,
+                    // and populate full chunk grid otherwise with ~300 K values & winter NaNs.
+                    if tz == 1 && ty == 1 && tx == 1 {
+                        continue;
+                    }
+                    let mut buf = vec![f32::NAN; ch_t * ch_y * ch_x];
+                    for lz in 0..ch_t {
+                        let t_idx = tz * ch_t + lz;
+                        // Descending physical timestamps: newest at tz=0, lz=0
+                        let t = ((t_len - 1 - t_idx) as f32) / 12.0;
+                        for r in 0..ch_y {
+                            let gy = ty * ch_y + r;
+                            if gy >= h {
+                                continue;
+                            }
+                            for c in 0..ch_x {
+                                let gx = tx * ch_x + c;
+                                if gx >= w {
+                                    continue;
+                                }
+                                let off = (lz * ch_y + r) * ch_x + c;
+                                // Mix 300 K trend + gap at t_idx == 13 + NaN last step at gx == 0
+                                if t_idx == 13 || (gx == 0 && t_idx == 0) {
+                                    buf[off] = f32::NAN;
+                                } else {
+                                    buf[off] = 300.0 + 0.35 * t + 0.2 * ((gx + gy) as f32).sin();
+                                }
+                            }
+                        }
+                    }
+                    let bytes: Vec<u8> = buf.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    store.insert(format!("temp/c/{tz}/{ty}/{tx}"), bytes);
+                }
+            }
+        }
+
+        let meta = cogzilla_zarr::ArrayMeta {
+            version: cogzilla_zarr::ZarrVersion::V3,
+            shape: vec![t_len as u64, h as u64, w as u64],
+            chunk_shape: vec![ch_t as u64, ch_y as u64, ch_x as u64],
+            dtype: cogzilla_raster::SampleType::Float32,
+            string_dtype: None,
+            endianness: cogzilla_zarr::Endianness::Little,
+            fill_value: Some(f64::NAN),
+            codecs: vec![],
+            chunk_key: cogzilla_zarr::ChunkKeyEncoding::Default { separator: '/' },
+            dimension_names: Some(vec![Some("time".into()), Some("y".into()), Some("x".into())]),
+            attributes: Default::default(),
+            order_f: false,
+        };
+        let dims = cogzilla_zarr::arrange_dims(&meta).unwrap();
+        let raw_coords: Vec<(usize, f64)> =
+            (0..t_len).map(|i| (i, (t_len - 1 - i) as f64)).collect();
+        let slices = cogzilla_zarr::normalize_temporal_slices(
+            &raw_coords,
+            cogzilla_zarr::TrendUnit::Step,
+            None,
+        )
+        .unwrap();
+        let caps = cogzilla_zarr::ZarrCaps::default();
+        let gpu_hook = gpu.temporal_cube_gpu().expect("temporal_cube_gpu");
+
+        for op in [
+            cogzilla_zarr::TemporalOp::Mean,
+            cogzilla_zarr::TemporalOp::Std,
+            cogzilla_zarr::TemporalOp::Min,
+            cogzilla_zarr::TemporalOp::Max,
+            cogzilla_zarr::TemporalOp::TrendSlope,
+            cogzilla_zarr::TemporalOp::Anomaly,
+            cogzilla_zarr::TemporalOp::Zscore,
+        ] {
+            let cpu_wb = cogzilla_zarr::read_temporal_window_with_caps(
+                &store,
+                "temp",
+                &meta,
+                &dims,
+                op,
+                &slices,
+                0,
+                0,
+                w as u32,
+                h as u32,
+                4,
+                &caps,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            let gpu_wb = cogzilla_zarr::read_temporal_window_with_caps_and_gpu(
+                &store,
+                "temp",
+                &meta,
+                &dims,
+                op,
+                &slices,
+                0,
+                0,
+                w as u32,
+                h as u32,
+                4,
+                &caps,
+                None,
+                false,
+                Some(gpu_hook),
+            )
+            .await
+            .unwrap();
+
+            let cpu_refs = cpu_wb.block_refs();
+            let gpu_refs = gpu_wb.block_refs();
+            let cpu_src = cpu_wb.as_band_source(&cpu_refs);
+            let gpu_src = gpu_wb.as_band_source(&gpu_refs);
+
+            let mut max_rel = 0.0f64;
+            for r in 0..h as i32 {
+                for c in 0..w as i32 {
+                    let cv = f64::from(cpu_src.sample_checked(c, r));
+                    let gv = f64::from(gpu_src.sample_checked(c, r));
+                    assert_eq!(
+                        gv.is_finite(),
+                        cv.is_finite(),
+                        "Zarr streaming {op:?} at ({c},{r}): finite mismatch (gpu={gv}, cpu={cv})"
+                    );
+                    if cv.is_finite() {
+                        max_rel = max_rel.max((gv - cv).abs() / cv.abs().max(1.0));
+                    }
+                }
+            }
+            assert!(
+                max_rel <= 1e-5,
+                "Zarr streaming {op:?} max rel err {max_rel} > 1e-5"
             );
         }
     }
