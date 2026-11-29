@@ -24,7 +24,7 @@ pub use hilbert::{tile_id_to_zxy, zoom_base_tile_id, zxy_to_tile_id};
 pub use metadata::{
     MAX_METADATA_BYTES, PmTilesMetadata, parse_terrain_encoding_str, terrain_encoding_name,
 };
-pub use writer::PmTilesBuilder;
+pub use writer::{PmTilesBuilder, StreamingPmTilesWriter, StreamingWriterStats};
 
 /// Errors produced when parsing, validating, or building a PMTiles v3 archive.
 #[derive(Debug, Error)]
@@ -45,6 +45,8 @@ pub enum PmTilesError {
     InvalidTileCoord(String),
     #[error("PMTiles payload exceeds limit ({actual} > {limit})")]
     SizeCapExceeded { limit: usize, actual: usize },
+    #[error("PMTiles I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 #[cfg(test)]

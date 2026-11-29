@@ -21,6 +21,33 @@ pub struct DirEntry {
     pub run_length: u64,
 }
 
+/// Internal row view shared by [`DirEntry`] (32 B) and streaming [`DirRun`] (24 B) encoders.
+pub(crate) trait DirRow {
+    fn tile_id(&self) -> u64;
+    fn offset(&self) -> u64;
+    fn length(&self) -> u64;
+    fn run_length(&self) -> u64;
+}
+
+impl DirRow for DirEntry {
+    #[inline]
+    fn tile_id(&self) -> u64 {
+        self.tile_id
+    }
+    #[inline]
+    fn offset(&self) -> u64 {
+        self.offset
+    }
+    #[inline]
+    fn length(&self) -> u64 {
+        self.length
+    }
+    #[inline]
+    fn run_length(&self) -> u64 {
+        self.run_length
+    }
+}
+
 /// Result of looking up `tile_id` inside one directory table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DirLookup {
@@ -204,36 +231,57 @@ pub fn encode_directory(
     entries: &[DirEntry],
     compression: Compression,
 ) -> Result<Vec<u8>, PmTilesError> {
-    let raw = encode_uncompressed_directory(entries)?;
+    encode_directory_rows(entries, compression)
+}
+
+/// Encode sorted [`DirRow`] rows into the PMTiles v3 binary directory format and compress.
+pub(crate) fn encode_directory_rows<T: DirRow>(
+    entries: &[T],
+    compression: Compression,
+) -> Result<Vec<u8>, PmTilesError> {
+    let raw = encode_uncompressed_directory_rows(entries)?;
     compress_pmtiles_bytes(&raw, compression)
 }
 
 /// Encode sorted [`DirEntry`] rows into an uncompressed PMTiles v3 binary directory buffer.
 pub fn encode_uncompressed_directory(entries: &[DirEntry]) -> Result<Vec<u8>, PmTilesError> {
+    encode_uncompressed_directory_rows(entries)
+}
+
+/// Encode sorted [`DirRow`] rows into an uncompressed PMTiles v3 binary directory buffer.
+pub(crate) fn encode_uncompressed_directory_rows<T: DirRow>(
+    entries: &[T],
+) -> Result<Vec<u8>, PmTilesError> {
     let mut out = Vec::with_capacity(entries.len() * 6 + 8);
     write_varint(&mut out, entries.len() as u64);
 
     let mut last_id = 0u64;
     for e in entries {
-        if e.tile_id < last_id {
+        let tid = e.tile_id();
+        if tid < last_id {
             return Err(PmTilesError::InvalidDirectory(
                 "directory entries must be sorted by ascending tile_id".into(),
             ));
         }
-        write_varint(&mut out, e.tile_id - last_id);
-        last_id = e.tile_id;
+        write_varint(&mut out, tid - last_id);
+        last_id = tid;
     }
     for e in entries {
-        write_varint(&mut out, e.run_length);
+        write_varint(&mut out, e.run_length());
     }
     for e in entries {
-        write_varint(&mut out, e.length);
+        write_varint(&mut out, e.length());
     }
     for (i, e) in entries.iter().enumerate() {
-        if i > 0 && e.offset == entries[i - 1].offset.saturating_add(entries[i - 1].length) {
+        if i > 0
+            && e.offset()
+                == entries[i - 1]
+                    .offset()
+                    .saturating_add(entries[i - 1].length())
+        {
             write_varint(&mut out, 0);
         } else {
-            let encoded = e.offset.checked_add(1).ok_or_else(|| {
+            let encoded = e.offset().checked_add(1).ok_or_else(|| {
                 PmTilesError::InvalidDirectory("entry offset + 1 overflow".into())
             })?;
             write_varint(&mut out, encoded);
