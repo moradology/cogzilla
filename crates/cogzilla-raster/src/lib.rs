@@ -9,12 +9,14 @@
 pub mod contours;
 pub mod coverage;
 pub mod dem;
+pub mod pansharpen;
 pub mod speckle;
 pub use contours::{
     ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, march_contours,
 };
 pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb};
 pub use dem::{CurvatureKind, DemAlgorithm};
+pub use pansharpen::{PansharpenMethod, PansharpenParams};
 pub use speckle::SpeckleAlgorithm;
 
 /// Pixel sample type shared by TIFF/COG, Zarr, kernel, codec, and server layers.

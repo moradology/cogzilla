@@ -13,8 +13,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_kernel::{
     BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram,
-    LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm,
-    SpectralExpr,
+    LuptonParams, OutputFormat, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle,
+    SpeckleAlgorithm, SpectralExpr,
 };
 use cogzilla_proj::CoordPlan;
 
@@ -171,6 +171,14 @@ pub enum GpuBboxBands<'a> {
         algorithm: SpeckleAlgorithm,
         post: Option<SpectralExpr>,
     },
+    Pansharpen {
+        ms_cache_key: Option<MultiBandSlabKey>,
+        ms_srcs: &'a [BandSource<'a>],
+        pan_cog_id: u64,
+        pan_ifd_idx: usize,
+        pan_band0: u16,
+        pan_src: &'a BandSource<'a>,
+    },
 }
 
 /// Stub matching `gpu_backend::GpuBboxOutput`.
@@ -205,6 +213,21 @@ pub enum GpuBboxOutput<'a> {
     LuptonF32 {
         params: &'a LuptonParams,
         resample: ResampleMode,
+    },
+    StyledPansharpen {
+        params: &'a PansharpenParams,
+        ms_resample: ResampleMode,
+        pan_resample: ResampleMode,
+        rescale_min: [f32; 3],
+        rescale_max: [f32; 3],
+        format: OutputFormat,
+        color_formula: Option<&'a ColorFormula>,
+        return_mask: bool,
+    },
+    PansharpenF32 {
+        params: &'a PansharpenParams,
+        ms_resample: ResampleMode,
+        pan_resample: ResampleMode,
     },
     StyledTerrain {
         resample: ResampleMode,
@@ -598,6 +621,30 @@ impl GpuBackend {
         _plan: &CoordPlan<N>,
         _srcs: &[BandSource<'_>; 2],
         _style: &RgbStyle,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_render_pansharpen_dual(
+        &self,
+        _ms_cache_key: Option<MultiBandSlabKey>,
+        _ms_coords: BboxCoordSource<'_>,
+        _ms_srcs: &[BandSource<'_>],
+        _pan_cog_id: u64,
+        _pan_ifd_idx: usize,
+        _pan_band0: u16,
+        _pan_coords: BboxCoordSource<'_>,
+        _pan_src: &BandSource<'_>,
+        _params: &PansharpenParams,
+        _ms_resample: ResampleMode,
+        _pan_resample: ResampleMode,
+        _rescale_min: [f32; 3],
+        _rescale_max: [f32; 3],
+        _format: OutputFormat,
+        _color_formula: Option<&ColorFormula>,
+        _return_mask: bool,
     ) -> Option<Bytes> {
         None
     }

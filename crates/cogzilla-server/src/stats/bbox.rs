@@ -514,7 +514,7 @@ enum BboxRenderOutput {
 /// broadcasting to 2D (`2 × w × h` floats = 128 MB) avoids 128 MB CPU allocations, 16.7M-pixel
 /// broadcast loops, and 128 MB PCIe `Exact2D` uploads on `/cog/preview`, `/cog/bbox`, `/cog/crop`,
 /// `WorldCRS84Quad`, and `WebMercatorQuad` renders — on both GPU and CPU-only deployments.
-enum BboxCoordMap {
+pub(crate) enum BboxCoordMap {
     Separable { u_cols: Vec<f32>, v_rows: Vec<f32> },
     Grid2D { grid_u: [f32; 289], grid_v: [f32; 289] },
     SeparableMasked { u_cols: Vec<f32>, v_rows: Vec<f32>, mask_bits: Vec<u32> },
@@ -692,7 +692,7 @@ impl BboxCoordMap {
         }
     }
 
-    fn as_gpu_source(&self, w: usize, h: usize) -> crate::gpu_backend::BboxCoordSource<'_> {
+    pub(crate) fn as_gpu_source(&self, w: usize, h: usize) -> crate::gpu_backend::BboxCoordSource<'_> {
         match self {
             Self::Separable { u_cols, v_rows } => {
                 crate::gpu_backend::BboxCoordSource::Separable {
@@ -947,6 +947,111 @@ pub(crate) async fn render_bbox_impl(
     }
 }
 
+struct BboxGridGeom {
+    coord_map: BboxCoordMap,
+    footprint_sx: f32,
+    footprint_sy: f32,
+    widen_kernel: bool,
+    tx0: u32,
+    tx1: u32,
+    ty0: u32,
+    ty1: u32,
+    grid_w: u32,
+    grid_h: u32,
+}
+
+fn select_ifd_for_bbox(
+    engine: &TileEngine,
+    primary: &OpenedCog,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    w: usize,
+    h: usize,
+) -> Result<(cogzilla_proj::CrsModel, usize, f64, f64, f64, f64), EngineError> {
+    let crs = if native_preview && !primary.index.is_georeferenced {
+        cogzilla_proj::CrsModel::Geographic
+    } else {
+        engine.get_or_build_crs(primary)?
+    };
+
+    let cx = 0.5 * (bbox[0] + bbox[2]);
+    let cy = 0.5 * (bbox[1] + bbox[3]);
+    let dlx = (bbox[2] - bbox[0]) / (w as f64);
+    let dly = (bbox[3] - bbox[1]) / (h as f64);
+
+    let (ifd_idx, target_rx, target_ry) = if native_preview {
+        let full = primary.index.full_res();
+        let rx0 = full.pixel_to_crs.a.hypot(full.pixel_to_crs.d);
+        let ry0 = full.pixel_to_crs.b.hypot(full.pixel_to_crs.e);
+        let target_rx = rx0 * (full.width as f64) / (w as f64);
+        let target_ry = ry0 * (full.height as f64) / (h as f64);
+        (primary.index.select_ifd(target_rx, target_ry), target_rx, target_ry)
+    } else {
+        let to_src_crs = |x: f64, y: f64| -> (f64, f64) {
+            match dst_crs {
+                cogzilla_proj::CrsModel::Epsg3857 => crs.from_3857(x, y),
+                cogzilla_proj::CrsModel::Geographic => {
+                    let lon = if x > 180.0 { x - 360.0 } else { x };
+                    crs.from_lonlat_deg(lon, y)
+                }
+                other => {
+                    let (lon, lat) = other.to_lonlat_deg(x, y);
+                    if lon.is_finite() && lat.is_finite() {
+                        crs.from_lonlat_deg(lon, lat)
+                    } else {
+                        (f64::NAN, f64::NAN)
+                    }
+                }
+            }
+        };
+
+        // Estimate target CRS resolution to pick optimal overview IFD.
+        // Probe bbox center first; if out of CRS domain (e.g. WorldCRS84Quad z=0/1 on a UTM COG >75°
+        // from center), fall back to the raster's own center clamped into bbox, then 4 quadrant probes.
+        let probe_res = |px: f64, py: f64| -> (f64, f64) {
+            let (s0x, s0y) = to_src_crs(px, py);
+            let (s1x, s1y) = to_src_crs(px + dlx, py);
+            let (s2x, s2y) = to_src_crs(px, py + dly);
+            let rx = ((s1x - s0x).powi(2) + (s1y - s0y).powi(2)).sqrt();
+            let ry = ((s2x - s0x).powi(2) + (s2y - s0y).powi(2)).sqrt();
+            (rx, ry)
+        };
+        let (mut target_rx, mut target_ry) = probe_res(cx, cy);
+        if !target_rx.is_finite() || !target_ry.is_finite() {
+            let full = primary.index.full_res();
+            let rb = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
+            let (mut rcx_raw, rcy_raw) =
+                dst_crs.from_lonlat_deg(0.5 * (rb[0] + rb[2]), 0.5 * (rb[1] + rb[3]));
+            if dst_crs.is_geographic()
+                && rcx_raw < bbox[0]
+                && rcx_raw + 360.0 <= bbox[2]
+            {
+                rcx_raw += 360.0;
+            }
+            let rcx = rcx_raw.clamp(bbox[0], bbox[2]);
+            let rcy = rcy_raw.clamp(bbox[1], bbox[3]);
+            let probes = [
+                (rcx, rcy),
+                (bbox[0] + 0.25 * (bbox[2] - bbox[0]), bbox[1] + 0.25 * (bbox[3] - bbox[1])),
+                (bbox[0] + 0.75 * (bbox[2] - bbox[0]), bbox[1] + 0.25 * (bbox[3] - bbox[1])),
+                (bbox[0] + 0.25 * (bbox[2] - bbox[0]), bbox[1] + 0.75 * (bbox[3] - bbox[1])),
+                (bbox[0] + 0.75 * (bbox[2] - bbox[0]), bbox[1] + 0.75 * (bbox[3] - bbox[1])),
+            ];
+            for (px, py) in probes {
+                let (rx, ry) = probe_res(px, py);
+                if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
+                    target_rx = rx;
+                    target_ry = ry;
+                    break;
+                }
+            }
+        }
+        (primary.index.select_ifd(target_rx, target_ry), target_rx, target_ry)
+    };
+    Ok((crs, ifd_idx, dlx, dly, target_rx, target_ry))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn render_bbox_core(
     engine: &TileEngine,
@@ -1121,86 +1226,8 @@ async fn render_bbox_core(
     let w = width.clamp(1, 4096) as usize;
     let h = height.clamp(1, 4096) as usize;
     let primary = &cogs[0];
-    let crs = if native_preview && !primary.index.is_georeferenced {
-        cogzilla_proj::CrsModel::Geographic
-    } else {
-        engine.get_or_build_crs(primary)?
-    };
-
-    let cx = 0.5 * (bbox[0] + bbox[2]);
-    let cy = 0.5 * (bbox[1] + bbox[3]);
-    let dlx = (bbox[2] - bbox[0]) / (w as f64);
-    let dly = (bbox[3] - bbox[1]) / (h as f64);
-
-    let (ifd_idx, target_rx, target_ry) = if native_preview {
-        let full = primary.index.full_res();
-        let rx0 = full.pixel_to_crs.a.hypot(full.pixel_to_crs.d);
-        let ry0 = full.pixel_to_crs.b.hypot(full.pixel_to_crs.e);
-        let target_rx = rx0 * (full.width as f64) / (w as f64);
-        let target_ry = ry0 * (full.height as f64) / (h as f64);
-        (primary.index.select_ifd(target_rx, target_ry), target_rx, target_ry)
-    } else {
-        let to_src_crs = |x: f64, y: f64| -> (f64, f64) {
-            match dst_crs {
-                cogzilla_proj::CrsModel::Epsg3857 => crs.from_3857(x, y),
-                cogzilla_proj::CrsModel::Geographic => {
-                    let lon = if x > 180.0 { x - 360.0 } else { x };
-                    crs.from_lonlat_deg(lon, y)
-                }
-                other => {
-                    let (lon, lat) = other.to_lonlat_deg(x, y);
-                    if lon.is_finite() && lat.is_finite() {
-                        crs.from_lonlat_deg(lon, lat)
-                    } else {
-                        (f64::NAN, f64::NAN)
-                    }
-                }
-            }
-        };
-
-        // Estimate target CRS resolution to pick optimal overview IFD.
-        // Probe bbox center first; if out of CRS domain (e.g. WorldCRS84Quad z=0/1 on a UTM COG >75°
-        // from center), fall back to the raster's own center clamped into bbox, then 4 quadrant probes.
-        let probe_res = |px: f64, py: f64| -> (f64, f64) {
-            let (s0x, s0y) = to_src_crs(px, py);
-            let (s1x, s1y) = to_src_crs(px + dlx, py);
-            let (s2x, s2y) = to_src_crs(px, py + dly);
-            let rx = ((s1x - s0x).powi(2) + (s1y - s0y).powi(2)).sqrt();
-            let ry = ((s2x - s0x).powi(2) + (s2y - s0y).powi(2)).sqrt();
-            (rx, ry)
-        };
-        let (mut target_rx, mut target_ry) = probe_res(cx, cy);
-        if !target_rx.is_finite() || !target_ry.is_finite() {
-            let full = primary.index.full_res();
-            let rb = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
-            let (mut rcx_raw, rcy_raw) =
-                dst_crs.from_lonlat_deg(0.5 * (rb[0] + rb[2]), 0.5 * (rb[1] + rb[3]));
-            if dst_crs.is_geographic()
-                && rcx_raw < bbox[0]
-                && rcx_raw + 360.0 <= bbox[2]
-            {
-                rcx_raw += 360.0;
-            }
-            let rcx = rcx_raw.clamp(bbox[0], bbox[2]);
-            let rcy = rcy_raw.clamp(bbox[1], bbox[3]);
-            let probes = [
-                (rcx, rcy),
-                (bbox[0] + 0.25 * (bbox[2] - bbox[0]), bbox[1] + 0.25 * (bbox[3] - bbox[1])),
-                (bbox[0] + 0.75 * (bbox[2] - bbox[0]), bbox[1] + 0.25 * (bbox[3] - bbox[1])),
-                (bbox[0] + 0.25 * (bbox[2] - bbox[0]), bbox[1] + 0.75 * (bbox[3] - bbox[1])),
-                (bbox[0] + 0.75 * (bbox[2] - bbox[0]), bbox[1] + 0.75 * (bbox[3] - bbox[1])),
-            ];
-            for (px, py) in probes {
-                let (rx, ry) = probe_res(px, py);
-                if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
-                    target_rx = rx;
-                    target_ry = ry;
-                    break;
-                }
-            }
-        }
-        (primary.index.select_ifd(target_rx, target_ry), target_rx, target_ry)
-    };
+    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
+        select_ifd_for_bbox(engine, primary, bbox, dst_crs, native_preview, w, h)?;
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))?;
     }
@@ -1227,6 +1254,71 @@ async fn render_bbox_core(
         .await
         .map(BboxRenderOutput::Bytes);
     }
+    let geom = build_bbox_grid_geom(
+        engine,
+        primary,
+        &crs,
+        ifd_idx,
+        bbox,
+        dst_crs,
+        native_preview,
+        w,
+        h,
+        dlx,
+        dly,
+        target_rx,
+        target_ry,
+        poly_mask,
+        resample,
+        bands.halo_out_px(),
+    )
+    .await?;
+    render_bbox_with_geom(
+        engine,
+        cogs,
+        bbox,
+        dst_crs,
+        native_preview,
+        w,
+        h,
+        poly_mask,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        fused_stats,
+        crs,
+        ifd_idx,
+        dlx,
+        dly,
+        geom,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_bbox_grid_geom(
+    engine: &TileEngine,
+    primary: &OpenedCog,
+    crs: &cogzilla_proj::CrsModel,
+    ifd_idx: usize,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    w: usize,
+    h: usize,
+    dlx: f64,
+    dly: f64,
+    target_rx: f64,
+    target_ry: f64,
+    poly_mask: Option<&PolygonMask>,
+    resample: ResampleMode,
+    halo_out_px: usize,
+) -> Result<BboxGridGeom, EngineError> {
     let ifd = &primary.index.ifds[ifd_idx];
 
     // Precompute source pixel coordinates `(u, v)`.
@@ -1880,7 +1972,7 @@ async fn render_bbox_core(
     // overlaps still overlap the dataset and should render an empty (all-nodata) 200 image.
     let empty_but_overlapping = if !min_u.is_finite() {
         let full = primary.index.full_res();
-        if !crate::http::tile_box_intersects_cog(&crs, full, dst_crs, bbox) {
+        if !crate::http::tile_box_intersects_cog(crs, full, dst_crs, bbox) {
             let rb = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
             return Err(EngineError::NotFound(format!(
                 "request is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
@@ -1926,7 +2018,6 @@ async fn render_bbox_core(
     );
     let max_c = (ifd.width as i32 - 1).max(0);
     let max_r = (ifd.height as i32 - 1).max(0);
-    let halo_out_px = bands.halo_out_px();
     // GDAL-style widened kernel when the request shrinks the overview (bilinear/cubic/
     // cubicspline/lanczos): the support grows to `radius * scale` source pixels.
     let widen_kernel = resample != ResampleMode::Nearest
@@ -1993,6 +2084,308 @@ async fn render_bbox_core(
     let ty0 = (r0 / ifd.tile_height).min(ty1);
     let grid_w = tx1 - tx0 + 1;
     let grid_h = ty1 - ty0 + 1;
+    Ok(BboxGridGeom {
+        coord_map,
+        footprint_sx,
+        footprint_sy,
+        widen_kernel,
+        tx0,
+        tx1,
+        ty0,
+        ty1,
+        grid_w,
+        grid_h,
+    })
+}
+
+pub(crate) struct ResolvedCogGrid {
+    pub(crate) primary_id: u64,
+    pub(crate) gpu_ifd_idx: usize,
+    pub(crate) ifd_width: u32,
+    pub(crate) ifd_height: u32,
+    pub(crate) ifd_tile_width: u32,
+    pub(crate) ifd_tile_height: u32,
+    pub(crate) tx0: u32,
+    pub(crate) ty0: u32,
+    pub(crate) grid_w: u32,
+    pub(crate) grid_h: u32,
+    pub(crate) coord_map: BboxCoordMap,
+    pub(crate) widen_kernel: bool,
+    pub(crate) cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
+    pub(crate) band_scale_offsets: Vec<(f32, f32)>,
+    pub(crate) is_single_planar: bool,
+    pub(crate) planar_bands: Vec<u16>,
+    pub(crate) single_cog: bool,
+    pub(crate) src_bands_1based: Vec<u16>,
+}
+
+impl ResolvedCogGrid {
+    pub(crate) fn band_source_refs(
+        &self,
+        slot: usize,
+        nodata_override: Option<f32>,
+        apply_unscale: bool,
+    ) -> (Vec<Option<&cogzilla_codec::DecodedBand>>, f32, f32) {
+        let b1 = self.src_bands_1based[slot];
+        let b0 = b1.saturating_sub(1) as usize;
+        let so = if !apply_unscale {
+            (1.0, 0.0)
+        } else {
+            let so_idx = if self.single_cog { b0 } else { slot };
+            self.band_scale_offsets
+                .get(so_idx)
+                .copied()
+                .unwrap_or((1.0, 0.0))
+        };
+        let grid_len = (self.grid_w * self.grid_h) as usize;
+        let refs = if !self.single_cog {
+            let extract_idx = if self.cog_tiles[slot]
+                .iter()
+                .flatten()
+                .any(|t| t.bands.len() <= b0)
+            {
+                0
+            } else {
+                b0
+            };
+            self.cog_tiles[slot]
+                .iter()
+                .map(|o| o.as_ref().and_then(|t| t.bands.get(extract_idx)))
+                .collect()
+        } else if self.is_single_planar {
+            let b0_u16 = b1.saturating_sub(1);
+            if let Some(pos) = self.planar_bands.iter().position(|&b| b == b0_u16) {
+                let start = pos * grid_len;
+                let end = (start + grid_len).min(self.cog_tiles[0].len());
+                self.cog_tiles[0][start..end]
+                    .iter()
+                    .map(|o| o.as_ref().and_then(|t| t.bands.first()))
+                    .collect()
+            } else {
+                vec![None; grid_len]
+            }
+        } else {
+            self.cog_tiles[0]
+                .iter()
+                .map(|o| o.as_ref().and_then(|t| t.bands.get(b0)))
+                .collect()
+        };
+        let _ = nodata_override;
+        (refs, so.0, so.1)
+    }
+}
+
+/// Resolve coordinate grid + overview IFD + tile blocks for 1 COG (multi-band) or N aligned COGs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_cog_grid_for_bbox(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    src_bands_1based: &[u16],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    w: usize,
+    h: usize,
+    poly_mask: Option<&PolygonMask>,
+    resample: ResampleMode,
+    return_mask: bool,
+) -> Result<Option<ResolvedCogGrid>, EngineError> {
+    if cogs.is_empty() {
+        return Ok(None);
+    }
+    let primary = &cogs[0];
+    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
+        select_ifd_for_bbox(engine, primary, bbox, dst_crs, false, w, h)?;
+    if cogs.len() > 1 && crate::engine::validate_multi_cog_grid(cogs, ifd_idx).is_err() {
+        return Ok(None);
+    }
+    let geom = build_bbox_grid_geom(
+        engine,
+        primary,
+        &crs,
+        ifd_idx,
+        bbox,
+        dst_crs,
+        false,
+        w,
+        h,
+        dlx,
+        dly,
+        target_rx,
+        target_ry,
+        poly_mask,
+        resample,
+        0,
+    )
+    .await?;
+    let ifd = &primary.index.ifds[ifd_idx];
+    let grid_len = (geom.grid_w * geom.grid_h) as usize;
+    let is_single_planar =
+        cogs.len() == 1 && ifd.planar_config == cogzilla_tiff::PlanarConfig::Planar;
+    let mut planar_bands: Vec<u16> = Vec::new();
+    let cog_tiles = if cogs.len() == 1 {
+        let max_bands = ifd.samples_per_pixel;
+        for &b1 in src_bands_1based {
+            let b0 = b1.saturating_sub(1);
+            if b1 == 0 || b0 >= max_bands {
+                return Err(EngineError::BadRequest(format!(
+                    "band {b1} out of range (dataset has {max_bands} bands)"
+                )));
+            }
+            if is_single_planar && !planar_bands.contains(&b0) {
+                planar_bands.push(b0);
+            }
+        }
+        let mut indices = if is_single_planar {
+            Vec::with_capacity(grid_len * planar_bands.len().max(1))
+        } else {
+            Vec::with_capacity(grid_len)
+        };
+        if is_single_planar {
+            for &band in &planar_bands {
+                for ty in geom.ty0..=geom.ty1 {
+                    for tx in geom.tx0..=geom.tx1 {
+                        indices.push(Some(ifd.tile_index(tx, ty, band) as u32));
+                    }
+                }
+            }
+        } else {
+            for ty in geom.ty0..=geom.ty1 {
+                for tx in geom.tx0..=geom.tx1 {
+                    indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
+                }
+            }
+        }
+        vec![fetch_blocks_for_mask_mode(&engine.store, &cogs[0], ifd_idx, &indices, return_mask).await?]
+    } else {
+        let mut js = tokio::task::JoinSet::new();
+        for (slot, c) in cogs.iter().enumerate() {
+            let b1 = src_bands_1based[slot];
+            let c_ifd = &c.index.ifds[ifd_idx];
+            let b0 = b1.saturating_sub(1);
+            if b1 == 0 || b0 >= c_ifd.samples_per_pixel {
+                return Err(EngineError::BadRequest(format!(
+                    "band {b1} out of range (dataset has {} bands)",
+                    c_ifd.samples_per_pixel
+                )));
+            }
+            let plane = if c_ifd.planar_config == PlanarConfig::Planar {
+                b0
+            } else {
+                0
+            };
+            let mut indices = Vec::with_capacity(grid_len);
+            for ty in geom.ty0..=geom.ty1 {
+                for tx in geom.tx0..=geom.tx1 {
+                    indices.push(Some(c_ifd.tile_index(tx, ty, plane) as u32));
+                }
+            }
+            let store = engine.store.clone();
+            let cog = c.clone();
+            js.spawn(async move {
+                let blocks = fetch_blocks_for_mask_mode(&store, &cog, ifd_idx, &indices, return_mask).await?;
+                Ok::<_, cogzilla_io::IoError>((slot, blocks))
+            });
+        }
+        let mut out: Vec<Option<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>> =
+            vec![None; cogs.len()];
+        while let Some(res) = js.join_next().await {
+            let (slot, blocks) = res.map_err(|e| {
+                EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other(format!(
+                    "multi-cog bbox fetch task failed: {e}"
+                ))))
+            })??;
+            out[slot] = Some(blocks);
+        }
+        out.into_iter().map(|o| o.unwrap()).collect()
+    };
+    let gpu_ifd_idx = if !return_mask && cogzilla_io::ifd_has_alpha_or_mask(ifd) {
+        ifd_idx | 0x8000
+    } else {
+        ifd_idx
+    };
+    let band_scale_offsets: Vec<(f32, f32)> = if cogs.len() > 1 {
+        cogs.iter()
+            .enumerate()
+            .map(|(slot, c)| {
+                let idx = src_bands_1based[slot].saturating_sub(1) as usize;
+                (
+                    c.index.scales.get(idx).copied().unwrap_or(1.0),
+                    c.index.offsets.get(idx).copied().unwrap_or(0.0),
+                )
+            })
+            .collect()
+    } else {
+        let n = primary.index.scales.len().max(primary.index.offsets.len());
+        (0..n)
+            .map(|i| {
+                (
+                    primary.index.scales.get(i).copied().unwrap_or(1.0),
+                    primary.index.offsets.get(i).copied().unwrap_or(0.0),
+                )
+            })
+            .collect()
+    };
+    Ok(Some(ResolvedCogGrid {
+        primary_id: primary.id,
+        gpu_ifd_idx,
+        ifd_width: ifd.width,
+        ifd_height: ifd.height,
+        ifd_tile_width: ifd.tile_width,
+        ifd_tile_height: ifd.tile_height,
+        tx0: geom.tx0,
+        ty0: geom.ty0,
+        grid_w: geom.grid_w,
+        grid_h: geom.grid_h,
+        coord_map: geom.coord_map,
+        widen_kernel: geom.widen_kernel,
+        cog_tiles,
+        band_scale_offsets,
+        is_single_planar,
+        planar_bands,
+        single_cog: cogs.len() == 1,
+        src_bands_1based: src_bands_1based.to_vec(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_bbox_with_geom(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    w: usize,
+    h: usize,
+    _poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    fused_stats: Option<(&StatsOptions, &str)>,
+    crs: cogzilla_proj::CrsModel,
+    ifd_idx: usize,
+    dlx: f64,
+    dly: f64,
+    geom: BboxGridGeom,
+) -> Result<BboxRenderOutput, EngineError> {
+    let BboxGridGeom {
+        coord_map,
+        footprint_sx,
+        footprint_sy,
+        widen_kernel,
+        tx0,
+        tx1,
+        ty0,
+        ty1,
+        grid_w,
+        grid_h,
+    } = geom;
+    let primary = &cogs[0];
+    let ifd = &primary.index.ifds[ifd_idx];
 
     let grid_len = (grid_w * grid_h) as usize;
     let is_single_planar =
@@ -3171,6 +3564,42 @@ async fn render_bbox_core(
                         )
                         .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
                     }
+                    BandRequest::Pansharpen {
+                        bands_1based,
+                        band_count,
+                        params,
+                        ms_resample,
+                        ..
+                    } => {
+                        let count = usize::from(*band_count);
+                        let ms_count = count.saturating_sub(1);
+                        let ms_refs: Vec<_> = bands_1based[..ms_count]
+                            .iter()
+                            .enumerate()
+                            .map(|(slot, &b)| get_band_refs(b, slot))
+                            .collect();
+                        let ms_srcs: Vec<_> = ms_refs.iter().map(|r| make_src!(r)).collect();
+                        let pan_refs = get_band_refs(bands_1based[count - 1], count - 1);
+                        let pan_src = make_src!(&pan_refs);
+                        let (pan_cid, pan_b0) = single_band_key(bands_1based[count - 1]);
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::Pansharpen {
+                                ms_cache_key: mb_key(&bands_1based[..ms_count], &ms_srcs),
+                                ms_srcs: &ms_srcs,
+                                pan_cog_id: pan_cid,
+                                pan_ifd_idx: gpu_ifd_idx,
+                                pan_band0: pan_b0,
+                                pan_src: &pan_src,
+                            },
+                            &crate::gpu_backend::GpuBboxOutput::PansharpenF32 {
+                                params,
+                                ms_resample: *ms_resample,
+                                pan_resample: resample,
+                            },
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                    }
                     _ => None,
                 };
                 if let Some(raw) = gpu_raw {
@@ -4089,6 +4518,48 @@ async fn render_bbox_core(
                     } else {
                         None
                     }
+                }
+                BandRequest::Pansharpen {
+                    bands_1based,
+                    band_count,
+                    params,
+                    ms_resample,
+                    rescale_min,
+                    rescale_max,
+                } if custom_lut.is_none() => {
+                    let count = usize::from(*band_count);
+                    let ms_count = count.saturating_sub(1);
+                    let ms_refs: Vec<_> = bands_1based[..ms_count]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, &b)| get_band_refs(b, slot))
+                        .collect();
+                    let ms_srcs: Vec<_> = ms_refs.iter().map(|r| make_src!(r)).collect();
+                    let pan_refs = get_band_refs(bands_1based[count - 1], count - 1);
+                    let pan_src = make_src!(&pan_refs);
+                    let (pan_cid, pan_b0) = single_band_key(bands_1based[count - 1]);
+                    gpu.try_render_bbox(
+                        coords,
+                        &crate::gpu_backend::GpuBboxBands::Pansharpen {
+                            ms_cache_key: mb_key(&bands_1based[..ms_count], &ms_srcs),
+                            ms_srcs: &ms_srcs,
+                            pan_cog_id: pan_cid,
+                            pan_ifd_idx: gpu_ifd_idx,
+                            pan_band0: pan_b0,
+                            pan_src: &pan_src,
+                        },
+                        &crate::gpu_backend::GpuBboxOutput::StyledPansharpen {
+                            params,
+                            ms_resample: *ms_resample,
+                            pan_resample: resample,
+                            rescale_min: *rescale_min,
+                            rescale_max: *rescale_max,
+                            format,
+                            color_formula,
+                            return_mask,
+                        },
+                    )
+                    .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
                 }
                 _ => None,
             };

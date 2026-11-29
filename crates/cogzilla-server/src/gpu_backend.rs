@@ -28,8 +28,8 @@ use cogzilla_kernel::png_fast::{
 };
 use cogzilla_kernel::{
     BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram,
-    LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm,
-    SpectralExpr, encode_rgba_tile,
+    LuptonParams, OutputFormat, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle,
+    SpeckleAlgorithm, SpectralExpr, encode_rgba_tile,
 };
 use cogzilla_proj::CoordPlan;
 
@@ -666,6 +666,14 @@ pub enum GpuBboxBands<'a> {
         algorithm: SpeckleAlgorithm,
         post: Option<SpectralExpr>,
     },
+    Pansharpen {
+        ms_cache_key: Option<MultiBandSlabKey>,
+        ms_srcs: &'a [BandSource<'a>],
+        pan_cog_id: u64,
+        pan_ifd_idx: usize,
+        pan_band0: u16,
+        pan_src: &'a BandSource<'a>,
+    },
 }
 
 /// Desired output mode for [`GpuBackend::try_render_bbox`].
@@ -706,6 +714,23 @@ pub enum GpuBboxOutput<'a> {
     LuptonF32 {
         params: &'a LuptonParams,
         resample: ResampleMode,
+    },
+    /// Styled dual-`CoordPlan` pansharpening (`Brovey`, `Ihs`, `Weighted`) with optional `ColorFormula`.
+    StyledPansharpen {
+        params: &'a PansharpenParams,
+        ms_resample: ResampleMode,
+        pan_resample: ResampleMode,
+        rescale_min: [f32; 3],
+        rescale_max: [f32; 3],
+        format: OutputFormat,
+        color_formula: Option<&'a ColorFormula>,
+        return_mask: bool,
+    },
+    /// Raw 3-plane `f32` dual-`CoordPlan` pansharpening for `.npy` / `.f32` / statistics.
+    PansharpenF32 {
+        params: &'a PansharpenParams,
+        ms_resample: ResampleMode,
+        pan_resample: ResampleMode,
     },
     /// Styled Terrain (Terrarium / TerrainRGB / Contours) output.
     StyledTerrain {
@@ -2095,6 +2120,79 @@ impl GpuBackend {
                     percentiles,
                 )
                 .map(GpuBboxResult::Stats),
+            (
+                GpuBboxBands::Pansharpen {
+                    ms_cache_key,
+                    ms_srcs,
+                    pan_cog_id,
+                    pan_ifd_idx,
+                    pan_band0,
+                    pan_src,
+                },
+                GpuBboxOutput::StyledPansharpen {
+                    params,
+                    ms_resample,
+                    pan_resample,
+                    rescale_min,
+                    rescale_max,
+                    format,
+                    color_formula,
+                    return_mask,
+                },
+            ) => self
+                .try_render_pansharpen_dual(
+                    *ms_cache_key,
+                    coords,
+                    ms_srcs,
+                    *pan_cog_id,
+                    *pan_ifd_idx,
+                    *pan_band0,
+                    coords,
+                    pan_src,
+                    params,
+                    *ms_resample,
+                    *pan_resample,
+                    *rescale_min,
+                    *rescale_max,
+                    *format,
+                    *color_formula,
+                    *return_mask,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::Pansharpen {
+                    ms_cache_key,
+                    ms_srcs,
+                    pan_cog_id,
+                    pan_ifd_idx,
+                    pan_band0,
+                    pan_src,
+                },
+                GpuBboxOutput::PansharpenF32 {
+                    params,
+                    ms_resample,
+                    pan_resample,
+                },
+            ) => self
+                .try_render_pansharpen_dual(
+                    *ms_cache_key,
+                    coords,
+                    ms_srcs,
+                    *pan_cog_id,
+                    *pan_ifd_idx,
+                    *pan_band0,
+                    coords,
+                    pan_src,
+                    params,
+                    *ms_resample,
+                    *pan_resample,
+                    [0.0; 3],
+                    [1.0; 3],
+                    OutputFormat::RawF32,
+                    None,
+                    false,
+                )
+                .map(GpuBboxResult::Bytes),
             // Unfilled combinations fall back cleanly to the CPU path.
             _ => None,
         }
@@ -3774,6 +3872,114 @@ impl GpuBackend {
             })
             .ok()?;
         Some(Bytes::from(raw))
+    }
+
+    /// Dual-`CoordPlan` GPU pansharpening across `(ms_coords, ms_srcs)` (`3..=4` bands) and
+    /// independent `(pan_coords, pan_src)` (`1` PAN band), supporting visual (`Rgba8`/`Jpeg`) and
+    /// 3-plane planar `RawF32` / `.npy` outputs in a single `CommandEncoder`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_render_pansharpen_dual(
+        &self,
+        ms_cache_key: Option<MultiBandSlabKey>,
+        ms_coords: BboxCoordSource<'_>,
+        ms_srcs: &[BandSource<'_>],
+        pan_cog_id: u64,
+        pan_ifd_idx: usize,
+        pan_band0: u16,
+        pan_coords: BboxCoordSource<'_>,
+        pan_src: &BandSource<'_>,
+        params: &PansharpenParams,
+        ms_resample: ResampleMode,
+        pan_resample: ResampleMode,
+        rescale_min: [f32; 3],
+        rescale_max: [f32; 3],
+        format: OutputFormat,
+        color_formula: Option<&ColorFormula>,
+        return_mask: bool,
+    ) -> Option<Bytes> {
+        let expected_ms = if params.has_nir { 4 } else { 3 };
+        if ms_srcs.len() != expected_ms {
+            return None;
+        }
+        let ms_mode = map_resample_on(ms_resample, &ms_coords)?;
+        let pan_mode = map_resample_on(pan_resample, &pan_coords)?;
+        let (dst_w, dst_h, ms_coord_bytes) = ms_coords.dims_and_upload_bytes()?;
+        let (pan_w, pan_h, pan_coord_bytes) = pan_coords.dims_and_upload_bytes()?;
+        if dst_w == 0 || dst_h == 0 || dst_w != pan_w || dst_h != pan_h {
+            return None;
+        }
+        let is_float = matches!(format, OutputFormat::RawF32 | OutputFormat::Npy);
+        if !is_float && !is_rgba_format(format) {
+            return None;
+        }
+        let gpu_formula = if is_float {
+            GpuColorFormula {
+                rgb_lut: None,
+                saturation: None,
+            }
+        } else {
+            Self::translate_color_formula(color_formula)?
+        };
+
+        let (active, _guard) = self.enter_in_flight();
+        let warm_ms = ms_cache_key.and_then(|k| self.multi_slab_cache.get(&k));
+        let pan_key = source_slab_key(pan_cog_id, pan_ifd_idx, pan_band0, pan_src);
+        let warm_pan = pan_key.and_then(|k| self.slab_cache.get(&k));
+        let ms_upload: usize = if warm_ms.is_some() {
+            0
+        } else {
+            ms_srcs
+                .iter()
+                .map(|s| Self::estimate_upload_bytes(&None, s))
+                .sum()
+        };
+        let pan_upload = Self::estimate_upload_bytes(&warm_pan, pan_src);
+        let readback_bytes = if is_float {
+            dst_w * dst_h * 12
+        } else if self.fused_jpeg_quality(dst_w, dst_h, format).is_some() {
+            dst_w.div_ceil(16) * dst_h.div_ceil(16) * 192 * 4
+        } else {
+            dst_w * dst_h * 4
+        };
+        let decision = self.policy.decide(&DispatchRequest {
+            op: GpuOp::Pansharpen,
+            dst_pixels: dst_w * dst_h,
+            upload_bytes: ms_upload + pan_upload + ms_coord_bytes + pan_coord_bytes,
+            readback_bytes,
+            batch_size: active.min(32),
+            in_flight: (active - 1) / 32,
+        });
+        if !decision.use_gpu {
+            return None;
+        }
+
+        let (ms_slab, ms_bc, ms_br) = self.resolve_multiband_slab(ms_cache_key, warm_ms, ms_srcs)?;
+        let (pan_slab, pan_bc, pan_br) = self.resolve_source_slab(pan_key, warm_pan, pan_src)?;
+        let ms_plan = to_owned_plan(ms_coords, ms_bc as f32, ms_br as f32);
+        let pan_plan = to_owned_plan(pan_coords, pan_bc as f32, pan_br as f32);
+        let job = CoalescedJob::Pansharpen {
+            ms_slab,
+            ms_plan: Box::new(ms_plan),
+            ms_mode,
+            pan_slab,
+            pan_plan: Box::new(pan_plan),
+            pan_mode,
+            params: *params,
+            rescale_min,
+            rescale_max,
+            formula: gpu_formula,
+            output: if is_float {
+                CoalescedOutput::RawF32
+            } else {
+                CoalescedOutput::Rgba8
+            },
+        };
+        if is_float {
+            let raw = self.coalescer.submit(job).ok()?;
+            Some(Bytes::from(raw))
+        } else {
+            self.submit_rgba(job, dst_w, dst_h, format, return_mask)
+        }
     }
 
 
@@ -6018,7 +6224,8 @@ mod tests {
             }
         }
         // Multi-scale TPI (radius = 2..=32) now executes via 2-pass separable shared-memory WGSL on GPU.
-        let tpi16_gpu = gpu
+        let gpu_forced = GpuBackend::try_init_always(64 * 1024 * 1024).unwrap();
+        let tpi16_gpu = gpu_forced
             .try_render_bbox_dem_f32(
                 500,
                 0,
@@ -7792,5 +7999,280 @@ mod tests {
             }
         }
         assert!(max_nd_err <= 1e-4, "Speckle+NormalizedDiff max err {max_nd_err} > 1e-4");
+    }
+
+    #[test]
+    fn commit3_pansharpen_dual_coord_parity() {
+        let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+            return;
+        };
+        const MS_N: usize = 64;
+        const PAN_N: usize = 128;
+        let mk_plane = |n: usize, fill: &dyn Fn(usize, usize) -> f32| -> DecodedBand {
+            let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(n * n);
+            for y in 0..n {
+                for x in 0..n {
+                    slab.as_mut_slice()[y * n + x] = fill(x, y);
+                }
+            }
+            DecodedBand {
+                width: n as u32,
+                height: n as u32,
+                data: BandData::F32(slab),
+                stats: BlockStats {
+                    all_nodata: false,
+                    no_nodata: false,
+                    min: 0.0,
+                    max: 25000.0,
+                },
+            }
+        };
+        let b_r = mk_plane(MS_N, &|x, y| 3500.0 + 120.0 * (x as f32) + 80.0 * (y as f32));
+        let b_g = mk_plane(MS_N, &|x, y| 3000.0 + 90.0 * (x as f32) + 110.0 * (y as f32));
+        let b_b = mk_plane(MS_N, &|x, y| 2400.0 + 70.0 * (x as f32) + 60.0 * (y as f32));
+        let b_nir = mk_plane(MS_N, &|x, y| {
+            if x == 20 && y == 20 {
+                f32::NAN
+            } else {
+                5200.0 + 140.0 * (x as f32) - 40.0 * (y as f32)
+            }
+        });
+        let b_pan = mk_plane(PAN_N, &|x, y| {
+            if x == 70 && y == 70 {
+                f32::NAN
+            } else {
+                3000.0 + 55.0 * (x as f32) + 45.0 * (y as f32) + 300.0 * ((x as f32) * 0.4).sin()
+            }
+        });
+
+        let g_r = [Some(&b_r)];
+        let g_g = [Some(&b_g)];
+        let g_b = [Some(&b_b)];
+        let g_nir = [Some(&b_nir)];
+        let g_pan = [Some(&b_pan)];
+        let ms_srcs4 = [
+            BandSource::new(MS_N as u32, MS_N as u32, MS_N as u32, MS_N as u32, 0, 0, 1, 1, &g_r),
+            BandSource::new(MS_N as u32, MS_N as u32, MS_N as u32, MS_N as u32, 0, 0, 1, 1, &g_g),
+            BandSource::new(MS_N as u32, MS_N as u32, MS_N as u32, MS_N as u32, 0, 0, 1, 1, &g_b),
+            BandSource::new(MS_N as u32, MS_N as u32, MS_N as u32, MS_N as u32, 0, 0, 1, 1, &g_nir),
+        ];
+        let pan_src =
+            BandSource::new(PAN_N as u32, PAN_N as u32, PAN_N as u32, PAN_N as u32, 0, 0, 1, 1, &g_pan);
+
+        let dst_w = 128usize;
+        let dst_h = 128usize;
+        let ms_u: Vec<f32> = (0..dst_w)
+            .map(|i| 1.5 + (i as f32) * ((MS_N as f32 - 3.5) / (dst_w as f32 - 1.0)))
+            .collect();
+        let ms_v: Vec<f32> = ms_u.clone();
+        let pan_u: Vec<f32> = (0..dst_w)
+            .map(|i| 1.0 + (i as f32) * ((PAN_N as f32 - 3.0) / (dst_w as f32 - 1.0)))
+            .collect();
+        let pan_v: Vec<f32> = pan_u.clone();
+        let ms_coords = BboxCoordSource::Separable { u: &ms_u, v: &ms_v };
+        let pan_coords = BboxCoordSource::Separable { u: &pan_u, v: &pan_v };
+
+        let bilinear_sample = |src: &BandSource<'_>, u: f32, v: f32| -> f32 {
+            let x0 = u.floor() as i32;
+            let y0 = v.floor() as i32;
+            let fx = u - (x0 as f32);
+            let fy = v - (y0 as f32);
+            let v00 = src.sample_checked(x0, y0);
+            let v10 = src.sample_checked(x0 + 1, y0);
+            let v01 = src.sample_checked(x0, y0 + 1);
+            let v11 = src.sample_checked(x0 + 1, y0 + 1);
+            if v00.is_nan() || v10.is_nan() || v01.is_nan() || v11.is_nan() {
+                let w_lim = src.ifd_w;
+                let h_lim = src.ifd_h;
+                let mut sum = 0.0f32;
+                let mut wsum = 0.0f32;
+                let mut wtot = 0.0f32;
+                for (rx, ry, val, wt) in [
+                    (x0, y0, v00, (1.0 - fx) * (1.0 - fy)),
+                    (x0 + 1, y0, v10, fx * (1.0 - fy)),
+                    (x0, y0 + 1, v01, (1.0 - fx) * fy),
+                    (x0 + 1, y0 + 1, v11, fx * fy),
+                ] {
+                    if rx >= 0 && rx < w_lim && ry >= 0 && ry < h_lim {
+                        wtot += wt;
+                        if !val.is_nan() {
+                            sum += val * wt;
+                            wsum += wt;
+                        }
+                    }
+                }
+                if wsum >= 0.5 * wtot && wsum > 1e-6 { sum / wsum } else { f32::NAN }
+            } else {
+                (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy)
+                    + (v01 * (1.0 - fx) + v11 * fx) * fy
+            }
+        };
+
+        let cases = [
+            (
+                cogzilla_kernel::PansharpenParams::from_weights(
+                    cogzilla_kernel::PansharpenMethod::Brovey,
+                    None,
+                    false,
+                )
+                .unwrap(),
+                ResampleMode::Bilinear,
+                ResampleMode::Bilinear,
+            ),
+            (
+                cogzilla_kernel::PansharpenParams::from_weights(
+                    cogzilla_kernel::PansharpenMethod::Ihs,
+                    None,
+                    false,
+                )
+                .unwrap(),
+                ResampleMode::Cubic,
+                ResampleMode::Bilinear,
+            ),
+            (
+                cogzilla_kernel::PansharpenParams::from_weights(
+                    cogzilla_kernel::PansharpenMethod::Weighted,
+                    Some(&[0.4, 0.4, 0.4, -0.2]),
+                    true,
+                )
+                .unwrap(),
+                ResampleMode::Cubic,
+                ResampleMode::Bilinear,
+            ),
+        ];
+
+        for (params, ms_resamp, pan_resamp) in cases {
+            let ms_slice = if params.has_nir { &ms_srcs4[..4] } else { &ms_srcs4[..3] };
+            let gpu_f32 = gpu
+                .try_render_pansharpen_dual(
+                    None,
+                    ms_coords,
+                    ms_slice,
+                    701,
+                    0,
+                    0,
+                    pan_coords,
+                    &pan_src,
+                    &params,
+                    ms_resamp,
+                    pan_resamp,
+                    [0.0; 3],
+                    [20000.0; 3],
+                    OutputFormat::RawF32,
+                    None,
+                    true,
+                )
+                .expect("GPU must run dual-CoordPlan Pansharpen RawF32");
+            let npix = dst_w * dst_h;
+            assert_eq!(gpu_f32.len(), npix * 12);
+            let mut max_rel = 0.0f32;
+            let mut cpu_nan_count = 0usize;
+            for py in 0..dst_h {
+                for px in 0..dst_w {
+                    let i = py * dst_w + px;
+                    let (mu, mv) = (ms_u[px], ms_v[py]);
+                    let (pu, pv) = (pan_u[px], pan_v[py]);
+                    let sample_ms = |s: &BandSource<'_>| -> f32 {
+                        if ms_resamp == ResampleMode::Cubic {
+                            sample_cubic(s, mu, mv)
+                        } else {
+                            bilinear_sample(s, mu, mv)
+                        }
+                    };
+                    let r = sample_ms(&ms_srcs4[0]);
+                    let g = sample_ms(&ms_srcs4[1]);
+                    let b = sample_ms(&ms_srcs4[2]);
+                    let nir = params.has_nir.then(|| sample_ms(&ms_srcs4[3]));
+                    let pan = bilinear_sample(&pan_src, pu, pv);
+                    let [cr, cg, cb] = cogzilla_kernel::pansharpen_pixel(r, g, b, nir, pan, &params);
+                    for (plane_idx, cv) in [cr, cg, cb].into_iter().enumerate() {
+                        let off = (plane_idx * npix + i) * 4;
+                        let gv = f32::from_le_bytes(gpu_f32[off..off + 4].try_into().unwrap());
+                        assert_eq!(gv.is_finite(), cv.is_finite());
+                        if !cv.is_finite() {
+                            if plane_idx == 0 {
+                                cpu_nan_count += 1;
+                            }
+                        } else {
+                            let rel = (gv - cv).abs() / cv.abs().max(1.0);
+                            max_rel = max_rel.max(rel);
+                        }
+                    }
+                }
+            }
+            assert!(cpu_nan_count > 0, "expected conjunctive NaN mask hits");
+            assert!(max_rel <= 1e-4, "Pansharpen {params:?} f32 max rel err {max_rel} > 1e-4");
+
+            // Also verify styled RGBA8 + ColorFormula parity (<= 1 ULP).
+            let cf = ColorFormula::parse("gamma RGB 1.15 saturation 1.25").unwrap();
+            let rmin = [1000.0f32; 3];
+            let rmax = [20000.0f32; 3];
+            let gpu_rgba = gpu
+                .try_render_pansharpen_dual(
+                    None,
+                    ms_coords,
+                    ms_slice,
+                    701,
+                    0,
+                    0,
+                    pan_coords,
+                    &pan_src,
+                    &params,
+                    ms_resamp,
+                    pan_resamp,
+                    rmin,
+                    rmax,
+                    OutputFormat::RawRgba,
+                    Some(&cf),
+                    true,
+                )
+                .expect("GPU must run dual-CoordPlan Pansharpen RawRgba");
+            let inv = [
+                255.0 / (rmax[0] - rmin[0]),
+                255.0 / (rmax[1] - rmin[1]),
+                255.0 / (rmax[2] - rmin[2]),
+            ];
+            let mut max_rgba_diff = 0u8;
+            for py in 0..dst_h {
+                for px in 0..dst_w {
+                    let i = py * dst_w + px;
+                    let (mu, mv) = (ms_u[px], ms_v[py]);
+                    let (pu, pv) = (pan_u[px], pan_v[py]);
+                    let sample_ms = |s: &BandSource<'_>| -> f32 {
+                        if ms_resamp == ResampleMode::Cubic {
+                            sample_cubic(s, mu, mv)
+                        } else {
+                            bilinear_sample(s, mu, mv)
+                        }
+                    };
+                    let [cr, cg, cb] = cogzilla_kernel::pansharpen_pixel(
+                        sample_ms(&ms_srcs4[0]),
+                        sample_ms(&ms_srcs4[1]),
+                        sample_ms(&ms_srcs4[2]),
+                        params.has_nir.then(|| sample_ms(&ms_srcs4[3])),
+                        bilinear_sample(&pan_src, pu, pv),
+                        &params,
+                    );
+                    let expected = if cr.is_nan() || cg.is_nan() || cb.is_nan() {
+                        [0, 0, 0, 0]
+                    } else {
+                        let ru = ((cr - rmin[0]) * inv[0]).clamp(0.0, 255.0) as u8;
+                        let gu = ((cg - rmin[1]) * inv[1]).clamp(0.0, 255.0) as u8;
+                        let bu = ((cb - rmin[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                        let (rf, gf, bf) = cf.apply_rgb(ru, gu, bu);
+                        [rf, gf, bf, 255]
+                    };
+                    let got = &gpu_rgba[i * 4..i * 4 + 4];
+                    assert_eq!(got[3], expected[3]);
+                    for c in 0..3 {
+                        max_rgba_diff = max_rgba_diff.max(got[c].abs_diff(expected[c]));
+                    }
+                }
+            }
+            assert!(
+                max_rgba_diff <= 1,
+                "Pansharpen {params:?} RGBA8+ColorFormula max diff {max_rgba_diff} > 1"
+            );
+        }
     }
 }

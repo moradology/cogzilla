@@ -21,7 +21,7 @@ use crate::colormap::{GpuColormapMode, GpuPixelOutput};
 use crate::context::{GpuContext, GpuError};
 use crate::expr::{GpuColorFormula, GpuInstr, GpuMultiBandSlab};
 use crate::resample::GpuSlab;
-use cogzilla_raster::{DemAlgorithm, SpeckleAlgorithm};
+use cogzilla_raster::{DemAlgorithm, PansharpenParams, SpeckleAlgorithm};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -112,6 +112,24 @@ struct SpeckleParams {
     rescale_min: f32,
     inv_range_255: f32,
     inv_range_254: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct PanParams {
+    pan_src_w: u32,
+    pan_src_h: u32,
+    pan_src_stride: u32,
+    dst_w: u32,
+    dst_h: u32,
+    pan_resample_mode: u32,
+    pan_coord_mode: u32,
+    method: u32,
+    has_nir: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    weights: [f32; 4],
 }
 
 /// Optional post-speckle composition run on the linear-power filtered planes inside `CoalescedJob::Speckle`.
@@ -358,6 +376,21 @@ pub enum CoalescedJob {
         formula: GpuColorFormula,
         output: CoalescedOutput,
     },
+    /// Dual-`CoordPlan` mixed-resolution pansharpening (`Brovey`, `Ihs`, `Weighted`) over `3..=4`
+    /// MS bands (`ms_slab`) + `1` PAN band (`pan_slab`).
+    Pansharpen {
+        ms_slab: Arc<GpuMultiBandSlab>,
+        ms_plan: Box<OwnedCoordPlan>,
+        ms_mode: GpuColormapMode,
+        pan_slab: Arc<GpuSlab>,
+        pan_plan: Box<OwnedCoordPlan>,
+        pan_mode: GpuColormapMode,
+        params: PansharpenParams,
+        rescale_min: [f32; 3],
+        rescale_max: [f32; 3],
+        formula: GpuColorFormula,
+        output: CoalescedOutput,
+    },
     /// Chains `jpeg_dct.wgsl` directly onto an RGBA8-producing inner job inside the same
     /// `CommandEncoder` (zero RGBA8 readback, zero RGBA8 re-upload), returning packed
     /// quantized `i16` MCU coefficients ready for `crate::jpeg::huffman_encode_coeffs`.
@@ -484,6 +517,18 @@ impl CoalescedJob {
                 let scratch_b = nb.saturating_mul(w).saturating_mul(h).saturating_mul(4);
                 (out_b, out_b.max(scratch_b))
             }
+            CoalescedJob::Pansharpen {
+                pan_plan, output, ..
+            } => {
+                let (w, h) = plan_dims(pan_plan);
+                let channels = if *output == CoalescedOutput::RawF32 {
+                    3u64
+                } else {
+                    1u64
+                };
+                let b = channels.saturating_mul(w).saturating_mul(h).saturating_mul(4);
+                (b, b)
+            }
             CoalescedJob::WithJpeg { inner, .. } => {
                 let (_, inner_slot) = inner.estimated_staging_and_slot_bytes();
                 let (w, h) = match inner.as_ref() {
@@ -497,6 +542,7 @@ impl CoalescedJob {
                     | CoalescedJob::MultiBandF32 { plan, .. }
                     | CoalescedJob::ExprRgbF32 { plan, .. }
                     | CoalescedJob::Speckle { plan, .. } => plan_dims(plan),
+                    CoalescedJob::Pansharpen { pan_plan, .. } => plan_dims(pan_plan),
                     _ => (0, 0),
                 };
                 let jpeg_bytes = w
@@ -608,6 +654,11 @@ struct JobSlot {
     u_cap: usize,
     v_buf: wgpu::Buffer,
     v_cap: usize,
+    pan_params_buf: wgpu::Buffer,
+    pan_u_buf: wgpu::Buffer,
+    pan_u_cap: usize,
+    pan_v_buf: wgpu::Buffer,
+    pan_v_cap: usize,
     out_buf: wgpu::Buffer,
     out_words_cap: usize,
     scratch_slab_buf: Option<wgpu::Buffer>,
@@ -674,6 +725,14 @@ impl JobSlot {
         let init_coord = 512usize;
         let u_buf = Self::alloc_coord(device, init_coord);
         let v_buf = Self::alloc_coord(device, init_coord);
+        let pan_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cogzilla-coal-pan-params"),
+            size: std::mem::size_of::<PanParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let pan_u_buf = Self::alloc_coord(device, init_coord);
+        let pan_v_buf = Self::alloc_coord(device, init_coord);
         let init_words = 256 * 256;
         let out_buf = Self::alloc_out(device, init_words);
         let jpeg_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -702,6 +761,11 @@ impl JobSlot {
             u_cap: init_coord,
             v_buf,
             v_cap: init_coord,
+            pan_params_buf,
+            pan_u_buf,
+            pan_u_cap: init_coord,
+            pan_v_buf,
+            pan_v_cap: init_coord,
             out_buf,
             out_words_cap: init_words,
             scratch_slab_buf: None,
@@ -745,6 +809,22 @@ impl JobSlot {
         if out_words > self.out_words_cap {
             self.out_words_cap = out_words.next_power_of_two().min(max_words.max(out_words));
             self.out_buf = Self::alloc_out(device, self.out_words_cap);
+        }
+    }
+
+    fn ensure_pan_caps(&mut self, device: &wgpu::Device, pan_u_len: usize, pan_v_len: usize) {
+        let max_words = (device.limits().max_storage_buffer_binding_size / 4) as usize;
+        if pan_u_len > self.pan_u_cap {
+            self.pan_u_cap = pan_u_len
+                .next_power_of_two()
+                .min(max_words.max(pan_u_len));
+            self.pan_u_buf = Self::alloc_coord(device, self.pan_u_cap);
+        }
+        if pan_v_len > self.pan_v_cap {
+            self.pan_v_cap = pan_v_len
+                .next_power_of_two()
+                .min(max_words.max(pan_v_len));
+            self.pan_v_buf = Self::alloc_coord(device, self.pan_v_cap);
         }
     }
 
@@ -822,6 +902,8 @@ enum PipeKind {
     ExprRgbFormula,
     MbResampleF32,
     ExprRgbF32,
+    PansharpenRgba8,
+    PansharpenF32,
 }
 
 struct PreparedJob {
@@ -838,6 +920,7 @@ struct PreparedJob {
     wg_z: u32,
     pipe_kind: PipeKind,
     bind_group: wgpu::BindGroup,
+    pan_bind_group: Option<wgpu::BindGroup>,
     jpeg_pass: Option<(u32, u32, wgpu::BindGroup)>,
     stats_pass: Option<(u32, wgpu::BindGroup)>,
     reply: ReplyFn,
@@ -877,6 +960,7 @@ struct WorkerState {
     bgl: wgpu::BindGroupLayout,
     tr_bgl: wgpu::BindGroupLayout,
     expr_bgl: wgpu::BindGroupLayout,
+    pan_bgl: wgpu::BindGroupLayout,
     jpeg_bgl: wgpu::BindGroupLayout,
     stats_bgl: wgpu::BindGroupLayout,
     cm_rgba8: wgpu::ComputePipeline,
@@ -907,6 +991,8 @@ struct WorkerState {
     expr_rgb_formula: wgpu::ComputePipeline,
     mb_resample_f32: wgpu::ComputePipeline,
     expr_rgb_f32: wgpu::ComputePipeline,
+    pansharpen_rgba8: wgpu::ComputePipeline,
+    pansharpen_f32: wgpu::ComputePipeline,
     jpeg_fdct: wgpu::ComputePipeline,
     stats_pass1: wgpu::ComputePipeline,
     stats_finalize1: wgpu::ComputePipeline,
@@ -1049,6 +1135,25 @@ impl WorkerState {
         let mb_resample_f32 = mk_expr_pipe("coal-mb-f32", "multiband_resample_f32");
         let expr_rgb_f32 = mk_expr_pipe("coal-expr-rgb-f32", "expr_rgb_f32");
 
+        // 4-binding @group(1) layout for dual-CoordPlan pansharpening:
+        // 0: uniform PanParams, 1: pan_slab, 2: pan_u_coords, 3: pan_v_coords
+        let pan_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cogzilla-coal-pan-bgl"),
+            entries: &[
+                bgl_uniform(0),
+                bgl_storage_ro(1),
+                bgl_storage_ro(2),
+                bgl_storage_ro(3),
+            ],
+        });
+        let pansharpen_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cogzilla-coal-pansharpen-pl"),
+            bind_group_layouts: &[&expr_bgl, &pan_bgl],
+            push_constant_ranges: &[],
+        });
+        let pansharpen_rgba8 = mk_pipe("coal-pansharpen-rgba8", &pansharpen_pl, &expr_shader, "pansharpen_rgba8");
+        let pansharpen_f32 = mk_pipe("coal-pansharpen-f32", &pansharpen_pl, &expr_shader, "pansharpen_f32");
+
         let jpeg_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-coal-jpeg-wgsl"),
             source: wgpu::ShaderSource::Wgsl(crate::shaders::JPEG_DCT_WGSL.into()),
@@ -1120,6 +1225,7 @@ impl WorkerState {
             bgl,
             tr_bgl,
             expr_bgl,
+            pan_bgl,
             jpeg_bgl,
             stats_bgl,
             cm_rgba8,
@@ -1150,6 +1256,8 @@ impl WorkerState {
             expr_rgb_formula,
             mb_resample_f32,
             expr_rgb_f32,
+            pansharpen_rgba8,
+            pansharpen_f32,
             jpeg_fdct,
             stats_pass1,
             stats_finalize1,
@@ -1317,6 +1425,7 @@ impl WorkerState {
                         pre_passes: Vec::new(),
                         pipe_kind,
                         bind_group,
+                        pan_bind_group: None,
                         jpeg_pass: None,
                         stats_pass: None,
                         reply,
@@ -1825,6 +1934,7 @@ impl WorkerState {
                         wg_z: 1,
                         pipe_kind,
                         bind_group,
+                        pan_bind_group: None,
                         jpeg_pass: None,
                         stats_pass: None,
                         reply,
@@ -1954,6 +2064,7 @@ impl WorkerState {
                         pre_passes: Vec::new(),
                         pipe_kind,
                         bind_group,
+                        pan_bind_group: None,
                         jpeg_pass: None,
                         stats_pass: None,
                         reply,
@@ -2123,6 +2234,7 @@ impl WorkerState {
                             PipeKind::RgbFormula
                         },
                         bind_group,
+                        pan_bind_group: None,
                         jpeg_pass: None,
                         stats_pass: None,
                         reply,
@@ -2266,6 +2378,7 @@ impl WorkerState {
                         wg_z: 1,
                         pipe_kind: PipeKind::ExprRgbFormula,
                         bind_group,
+                        pan_bind_group: None,
                         jpeg_pass: None,
                         stats_pass: None,
                         reply,
@@ -2367,6 +2480,7 @@ impl WorkerState {
                         wg_z: slab.num_bands,
                         pipe_kind: PipeKind::MbResampleF32,
                         bind_group,
+                        pan_bind_group: None,
                         jpeg_pass: None,
                         stats_pass: None,
                         reply,
@@ -2486,6 +2600,7 @@ impl WorkerState {
                         wg_z: 1,
                         pipe_kind: PipeKind::ExprRgbF32,
                         bind_group,
+                        pan_bind_group: None,
                         jpeg_pass: None,
                         stats_pass: None,
                         reply,
@@ -2634,6 +2749,7 @@ impl WorkerState {
                             wg_z,
                             pipe_kind,
                             bind_group,
+                            pan_bind_group: None,
                             jpeg_pass: None,
                             stats_pass: None,
                             reply,
@@ -2805,11 +2921,218 @@ impl WorkerState {
                             wg_z: 1,
                             pipe_kind,
                             bind_group,
+                            pan_bind_group: None,
                             jpeg_pass: None,
                             stats_pass: None,
                             reply,
                         });
                     }
+                }
+                CoalescedJob::Pansharpen {
+                    ms_slab,
+                    ms_plan,
+                    ms_mode,
+                    pan_slab,
+                    pan_plan,
+                    pan_mode,
+                    params,
+                    rescale_min,
+                    rescale_max,
+                    formula,
+                    output,
+                } => {
+                    let (ms_w, ms_h, ms_coord_mode, ms_u_slice, ms_v_slice) =
+                        match ms_plan.dims_mode_slices() {
+                            Ok(t) => t,
+                            Err(e) => {
+                                reply(Err(e));
+                                continue;
+                            }
+                        };
+                    let (dst_w, dst_h, pan_coord_mode, pan_u_slice, pan_v_slice) =
+                        match pan_plan.dims_mode_slices() {
+                            Ok(t) => t,
+                            Err(e) => {
+                                reply(Err(e));
+                                continue;
+                            }
+                        };
+                    let expected_ms_bands = if params.has_nir { 4u32 } else { 3u32 };
+                    if dst_w == 0
+                        || dst_h == 0
+                        || ms_w != dst_w
+                        || ms_h != dst_h
+                        || ms_slab.num_bands < expected_ms_bands
+                        || output == CoalescedOutput::IndexedU8
+                    {
+                        reply(Err(GpuError::InvalidDimensions(
+                            "pansharpen job requires matching non-zero MS/PAN dims, 3/4 MS bands, and Rgba8 or RawF32 output"
+                                .into(),
+                        )));
+                        continue;
+                    }
+                    let out_channels = if output == CoalescedOutput::RawF32 { 3 } else { 1 };
+                    let out_words = dst_w * dst_h * out_channels;
+                    let slot = &mut frame.slots[slot_idx];
+                    slot.ensure_caps(
+                        &self.device,
+                        ms_u_slice.len() / 4,
+                        ms_v_slice.len() / 4,
+                        out_words,
+                    );
+                    slot.ensure_pan_caps(&self.device, pan_u_slice.len() / 4, pan_v_slice.len() / 4);
+
+                    let inv = |min: f32, max: f32| {
+                        let d = max - min;
+                        255.0 / if d.is_finite() && d.abs() > 1e-20 { d } else { 1.0 }
+                    };
+                    let mut flags = 0u32;
+                    let mut saturation = 1.0f32;
+                    if output == CoalescedOutput::Rgba8 {
+                        if let Some(lut) = &formula.rgb_lut {
+                            flags |= 1;
+                            self.queue
+                                .write_buffer(&slot.lut_buf, 0, bytemuck::cast_slice(lut));
+                        }
+                        if let Some(s) = formula.saturation {
+                            flags |= 2;
+                            saturation = s;
+                        }
+                    }
+
+                    let ep = ExprParams {
+                        src_w: ms_slab.width,
+                        src_h: ms_slab.height,
+                        src_stride: ms_slab.stride,
+                        band_stride: ms_slab.band_stride,
+                        dst_w: dst_w as u32,
+                        dst_h: dst_h as u32,
+                        num_bands: expected_ms_bands,
+                        num_instrs: 0,
+                        resample_mode: ms_mode.as_u32(),
+                        formula_flags: flags,
+                        coord_mode: ms_coord_mode,
+                        _pad1: 0,
+                        rescale_min: 0.0,
+                        inv_range_255: 1.0,
+                        inv_range_254: 1.0,
+                        saturation,
+                        rgb_min: [rescale_min[0], rescale_min[1], rescale_min[2], 0.0],
+                        rgb_inv_255: [
+                            inv(rescale_min[0], rescale_max[0]),
+                            inv(rescale_min[1], rescale_max[1]),
+                            inv(rescale_min[2], rescale_max[2]),
+                            0.0,
+                        ],
+                        rgb_nodata_fill: [0.0; 4],
+                    };
+                    let pp = PanParams {
+                        pan_src_w: pan_slab.width,
+                        pan_src_h: pan_slab.height,
+                        pan_src_stride: pan_slab.stride,
+                        dst_w: dst_w as u32,
+                        dst_h: dst_h as u32,
+                        pan_resample_mode: pan_mode.as_u32(),
+                        pan_coord_mode,
+                        method: params.method.gpu_mode(),
+                        has_nir: u32::from(params.has_nir),
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                        weights: params.weights,
+                    };
+                    self.queue
+                        .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&ep));
+                    self.queue.write_buffer(&slot.u_buf, 0, ms_u_slice);
+                    self.queue.write_buffer(&slot.v_buf, 0, ms_v_slice);
+                    self.queue
+                        .write_buffer(&slot.pan_params_buf, 0, bytemuck::bytes_of(&pp));
+                    self.queue.write_buffer(&slot.pan_u_buf, 0, pan_u_slice);
+                    self.queue.write_buffer(&slot.pan_v_buf, 0, pan_v_slice);
+
+                    let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("coal-pansharpen-ms-bg"),
+                        layout: &self.expr_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: slot.expr_params_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: ms_slab.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: slot.u_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: slot.v_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: slot.instr_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: slot.lut_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: slot.out_buf.as_entire_binding(),
+                            },
+                        ],
+                    });
+                    let pan_bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("coal-pansharpen-pan-bg"),
+                        layout: &self.pan_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: slot.pan_params_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: pan_slab.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: slot.pan_u_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: slot.pan_v_buf.as_entire_binding(),
+                            },
+                        ],
+                    });
+
+                    let pipe_kind = if output == CoalescedOutput::RawF32 {
+                        PipeKind::PansharpenF32
+                    } else {
+                        PipeKind::PansharpenRgba8
+                    };
+                    let staging_byte_off = (total_staging_words * 4) as u64;
+                    total_staging_words += out_words;
+                    prepared.push(PreparedJob {
+                        slot_idx,
+                        dst_w,
+                        dst_h,
+                        words_per_row: dst_w,
+                        out_words,
+                        staging_byte_off,
+                        output,
+                        pre_passes: Vec::new(),
+                        wg_x: (dst_w as u32).div_ceil(16),
+                        wg_y: (dst_h as u32).div_ceil(16),
+                        wg_z: 1,
+                        pipe_kind,
+                        bind_group,
+                        pan_bind_group: Some(pan_bind_group),
+                        jpeg_pass: None,
+                        stats_pass: None,
+                        reply,
+                    });
                 }
                 CoalescedJob::WithJpeg { .. } | CoalescedJob::WithStats { .. } => {
                     reply(Err(GpuError::InvalidDimensions(
@@ -3010,6 +3333,8 @@ impl WorkerState {
                 PipeKind::ExprRgbFormula => &self.expr_rgb_formula,
                 PipeKind::MbResampleF32 => &self.mb_resample_f32,
                 PipeKind::ExprRgbF32 => &self.expr_rgb_f32,
+                PipeKind::PansharpenRgba8 => &self.pansharpen_rgba8,
+                PipeKind::PansharpenF32 => &self.pansharpen_f32,
             }
         };
         let max_pre = prepared.iter().map(|j| j.pre_passes.len()).max().unwrap_or(0);
@@ -3034,6 +3359,9 @@ impl WorkerState {
             for job in &prepared {
                 pass.set_pipeline(pipe_for(job.pipe_kind));
                 pass.set_bind_group(0, &job.bind_group, &[]);
+                if let Some(ref pbg) = job.pan_bind_group {
+                    pass.set_bind_group(1, pbg, &[]);
+                }
                 pass.dispatch_workgroups(job.wg_x, job.wg_y, job.wg_z);
             }
         }

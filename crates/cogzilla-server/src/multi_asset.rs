@@ -8,7 +8,9 @@ use cogzilla_kernel::{
 
 use crate::engine::{BandRequest, EngineError, TileEngine};
 use crate::stac::StacRasterAsset;
-use crate::stats::{PolygonMask, encode_rgba_output, render_bbox_impl};
+use crate::stats::{
+    PolygonMask, encode_rgba_output, render_bbox_impl, resolve_cog_grid_for_bbox,
+};
 
 /// Sample one slot (`Cog` or `Zarr`) into a `(w * h)` `f32` plane in `(eff_bbox, eff_crs)`.
 #[allow(clippy::too_many_arguments)]
@@ -1377,6 +1379,190 @@ pub(crate) async fn render_mixed_raster_bbox(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn try_render_pansharpen_gpu(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    asset_bands: Option<&[u16]>,
+    eff_bbox: [f64; 4],
+    eff_crs: &cogzilla_proj::CrsModel,
+    w: usize,
+    h: usize,
+    poly_mask: Option<&PolygonMask>,
+    bands_1based: &[u16; 5],
+    band_count: u8,
+    params: &cogzilla_kernel::PansharpenParams,
+    ms_resample: ResampleMode,
+    pan_resample: ResampleMode,
+    rescale_min: [f32; 3],
+    rescale_max: [f32; 3],
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+) -> Result<Option<Bytes>, EngineError> {
+    let Some(gpu) = engine.gpu.as_deref() else {
+        return Ok(None);
+    };
+    let is_float = matches!(format, OutputFormat::RawF32 | OutputFormat::Npy);
+    if !is_float
+        && !matches!(
+            format,
+            OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba
+        )
+    {
+        return Ok(None);
+    }
+
+    let count = usize::from(band_count);
+    let ms_count = count.saturating_sub(1);
+    let ms_slot_cogs: Vec<Arc<OpenedCog>> = bands_1based[..ms_count]
+        .iter()
+        .map(|&b1| cogs[(b1 - 1) as usize].clone())
+        .collect();
+    let ms_src_bands: Vec<u16> = bands_1based[..ms_count]
+        .iter()
+        .map(|&b1| {
+            asset_bands
+                .and_then(|ab| ab.get((b1 - 1) as usize).copied())
+                .unwrap_or(1)
+        })
+        .collect();
+    let all_ms_same_cog = ms_slot_cogs
+        .iter()
+        .all(|c| Arc::ptr_eq(c, &ms_slot_cogs[0]));
+    let ms_cogs: Vec<Arc<OpenedCog>> = if all_ms_same_cog {
+        vec![ms_slot_cogs[0].clone()]
+    } else if crate::engine::cogs_share_base_grid(&ms_slot_cogs) {
+        ms_slot_cogs
+    } else {
+        return Ok(None);
+    };
+
+    let pan_b1 = bands_1based[count - 1];
+    let pan_cogs = [cogs[(pan_b1 - 1) as usize].clone()];
+    let pan_src_band = [asset_bands
+        .and_then(|ab| ab.get((pan_b1 - 1) as usize).copied())
+        .unwrap_or(1)];
+
+    let (ms_grid_opt, pan_grid_opt) = tokio::try_join!(
+        resolve_cog_grid_for_bbox(
+            engine,
+            &ms_cogs,
+            &ms_src_bands,
+            eff_bbox,
+            eff_crs,
+            w,
+            h,
+            poly_mask,
+            ms_resample,
+            return_mask,
+        ),
+        resolve_cog_grid_for_bbox(
+            engine,
+            &pan_cogs,
+            &pan_src_band,
+            eff_bbox,
+            eff_crs,
+            w,
+            h,
+            poly_mask,
+            pan_resample,
+            return_mask,
+        ),
+    )?;
+    let (Some(ms_grid), Some(pan_grid)) = (ms_grid_opt, pan_grid_opt) else {
+        return Ok(None);
+    };
+    if ms_grid.widen_kernel || pan_grid.widen_kernel {
+        return Ok(None);
+    }
+
+    let ms_refs: Vec<_> = (0..ms_count)
+        .map(|slot| ms_grid.band_source_refs(slot, nodata_override, unscale))
+        .collect();
+    let ms_srcs: Vec<cogzilla_kernel::BandSource<'_>> = ms_refs
+        .iter()
+        .map(|(refs, sc, off)| {
+            cogzilla_kernel::BandSource::new(
+                ms_grid.ifd_width,
+                ms_grid.ifd_height,
+                ms_grid.ifd_tile_width,
+                ms_grid.ifd_tile_height,
+                ms_grid.tx0,
+                ms_grid.ty0,
+                ms_grid.grid_w,
+                ms_grid.grid_h,
+                refs,
+            )
+            .with_nodata_override(nodata_override)
+            .with_scale_offset(*sc, *off)
+        })
+        .collect();
+    let (pan_refs, pan_sc, pan_off) = pan_grid.band_source_refs(0, nodata_override, unscale);
+    let pan_src = cogzilla_kernel::BandSource::new(
+        pan_grid.ifd_width,
+        pan_grid.ifd_height,
+        pan_grid.ifd_tile_width,
+        pan_grid.ifd_tile_height,
+        pan_grid.tx0,
+        pan_grid.ty0,
+        pan_grid.grid_w,
+        pan_grid.grid_h,
+        &pan_refs,
+    )
+    .with_nodata_override(nodata_override)
+    .with_scale_offset(pan_sc, pan_off);
+
+    let ms_cache_key = if ms_grid.single_cog {
+        crate::gpu_backend::GpuBackend::multiband_key(
+            ms_grid.primary_id,
+            ms_grid.gpu_ifd_idx,
+            &ms_src_bands,
+            &ms_srcs,
+        )
+    } else {
+        None
+    };
+
+    let Some(bytes) = gpu.try_render_pansharpen_dual(
+        ms_cache_key,
+        ms_grid.coord_map.as_gpu_source(w, h),
+        &ms_srcs,
+        pan_grid.primary_id,
+        pan_grid.gpu_ifd_idx,
+        pan_src_band[0].saturating_sub(1),
+        pan_grid.coord_map.as_gpu_source(w, h),
+        &pan_src,
+        params,
+        ms_resample,
+        pan_resample,
+        rescale_min,
+        rescale_max,
+        format,
+        color_formula,
+        return_mask,
+    ) else {
+        return Ok(None);
+    };
+
+    engine
+        .stats
+        .gpu_dispatches
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if format == OutputFormat::Npy {
+        return Ok(Some(cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
+            bytes,
+            3,
+            h as u32,
+            w as u32,
+            return_mask,
+        )));
+    }
+    Ok(Some(bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn render_pansharpen_strips(
     engine: &TileEngine,
     cogs: &[Arc<OpenedCog>],
@@ -1399,6 +1585,32 @@ async fn render_pansharpen_strips(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
+    if let Some(bytes) = try_render_pansharpen_gpu(
+        engine,
+        cogs,
+        asset_bands,
+        eff_bbox,
+        eff_crs,
+        w,
+        h,
+        poly_mask,
+        bands_1based,
+        band_count,
+        params,
+        ms_resample,
+        pan_resample,
+        rescale_min,
+        rescale_max,
+        format,
+        nodata_override,
+        color_formula,
+        return_mask,
+        unscale,
+    )
+    .await?
+    {
+        return Ok(bytes);
+    }
     let count = usize::from(band_count);
     let strip_h = if w.saturating_mul(h) > 512 * 512 { 256 } else { h };
     let dly = (eff_bbox[3] - eff_bbox[1]) / (h as f64);
