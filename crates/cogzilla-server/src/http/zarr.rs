@@ -4777,11 +4777,11 @@ mod tests {
             ),
             (
                 ZarrError::UnsupportedCrs {
-                    crs: "geostationary".into(),
+                    crs: "polyconic".into(),
                     detail: "not modelled".into(),
                 },
                 StatusCode::BAD_REQUEST,
-                "geostationary",
+                "polyconic",
             ),
             (
                 ZarrError::UnsupportedCodec {
@@ -6552,5 +6552,267 @@ mod tests {
         }
 
         srv.abort();
+    }
+
+    fn write_test_zarr_v3(
+        dir: &std::path::Path,
+        gm_attrs: Value,
+        x_vals: &[f64],
+        y_vals: &[f64],
+        x_units: Option<&str>,
+        y_units: Option<&str>,
+        data: &[f32],
+    ) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir.join("gm")).unwrap();
+        std::fs::create_dir_all(dir.join("x/c")).unwrap();
+        std::fs::create_dir_all(dir.join("y/c")).unwrap();
+        std::fs::create_dir_all(dir.join("band/c/0")).unwrap();
+
+        let root = serde_json::json!({"zarr_format": 3, "node_type": "group", "attributes": {}});
+        std::fs::write(dir.join("zarr.json"), serde_json::to_vec(&root).unwrap()).unwrap();
+
+        let gm_meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [],
+            "data_type": "int32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": 0,
+            "attributes": gm_attrs
+        });
+        std::fs::write(dir.join("gm/zarr.json"), serde_json::to_vec(&gm_meta).unwrap()).unwrap();
+
+        let mut x_attrs = serde_json::Map::new();
+        x_attrs.insert("axis".into(), serde_json::json!("X"));
+        if let Some(u) = x_units {
+            x_attrs.insert("units".into(), serde_json::json!(u));
+        }
+        let x_meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [x_vals.len()],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [x_vals.len()]}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": 0.0,
+            "dimension_names": ["x"],
+            "attributes": x_attrs
+        });
+        std::fs::write(dir.join("x/zarr.json"), serde_json::to_vec(&x_meta).unwrap()).unwrap();
+        let x_bytes: Vec<u8> = x_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join("x/c/0"), x_bytes).unwrap();
+
+        let mut y_attrs = serde_json::Map::new();
+        y_attrs.insert("axis".into(), serde_json::json!("Y"));
+        if let Some(u) = y_units {
+            y_attrs.insert("units".into(), serde_json::json!(u));
+        }
+        let y_meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [y_vals.len()],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [y_vals.len()]}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": 0.0,
+            "dimension_names": ["y"],
+            "attributes": y_attrs
+        });
+        std::fs::write(dir.join("y/zarr.json"), serde_json::to_vec(&y_meta).unwrap()).unwrap();
+        let y_bytes: Vec<u8> = y_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join("y/c/0"), y_bytes).unwrap();
+
+        let b_meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [y_vals.len(), x_vals.len()],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [y_vals.len(), x_vals.len()]}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": "NaN",
+            "dimension_names": ["y", "x"],
+            "attributes": {"grid_mapping": "gm"}
+        });
+        std::fs::write(dir.join("band/zarr.json"), serde_json::to_vec(&b_meta).unwrap()).unwrap();
+        let b_bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join("band/c/0/0"), b_bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn zarr_info_point_tiles_support_geos_rad_m_omerc_rotated_pole_and_krovak() {
+        use http_body_util::BodyExt;
+        let base_tmp = std::env::temp_dir().join(format!("cogzilla_792_zarr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let engine = Arc::new(TileEngine::new(32 * 1024 * 1024));
+
+        // 1. GOES-16 full-disk geostationary in radians (sweep="x")
+        let n = 64usize;
+        let span = 0.151_872 * 2.0;
+        let dx = span / (n as f64);
+        let x_rad: Vec<f64> = (0..n).map(|i| -0.151_872 + (i as f64 + 0.5) * dx).collect();
+        let y_rad: Vec<f64> = (0..n).map(|i| 0.151_872 - (i as f64 + 0.5) * dx).collect();
+        let d_geos: Vec<f32> = (0..(n * n)).map(|i| (i as f32) + 10.0).collect();
+        let dir_geos_rad = base_tmp.join("geos_rad.zarr");
+        write_test_zarr_v3(
+            &dir_geos_rad,
+            serde_json::json!({
+                "grid_mapping_name": "geostationary",
+                "perspective_point_height": 35_786_023.0,
+                "longitude_of_projection_origin": -75.0,
+                "sweep_angle_axis": "x",
+                "semi_major_axis": 6_378_137.0,
+                "inverse_flattening": 298.257_222_101
+            }),
+            &x_rad,
+            &y_rad,
+            Some("rad"),
+            Some("rad"),
+            &d_geos,
+        );
+        let u_rad = dir_geos_rad.display().to_string();
+        let r_info = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/info?url={u_rad}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_info.status(), StatusCode::OK);
+        let info: Value = serde_json::from_slice(&r_info.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let wb = info["wgs84_bounds"].as_array().unwrap();
+        assert!(wb[0].as_f64().unwrap() < -150.0 && wb[2].as_f64().unwrap() > 0.0, "wgs84_bounds={wb:?}");
+
+        let r_pt = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/-75.0,0.0?url={u_rad}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt.status(), StatusCode::OK);
+
+        // Horizon-straddling tile (z=4/8/7: lon 0..22.5E, lat 0..21.9N) renders cleanly with Earth+space mask
+        let r_tile = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/tiles/WebMercatorQuad/4/8/7.npy?url={u_rad}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_tile.status(), StatusCode::OK);
+        let npy = r_tile.into_body().collect().await.unwrap().to_bytes();
+        let hdr = npy.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let payload = &npy[hdr..];
+        let vals: Vec<f32> = payload.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        // Shape is [2, 256, 256]: band 0 = data, band 1 = mask (f32::MAX valid, f32::MIN space)
+        let mask_plane = &vals[256 * 256..];
+        let n_valid = mask_plane.iter().filter(|&&m| m > 0.0).count();
+        assert!(n_valid > 0 && n_valid < 256 * 256, "expected Earth+space mix, got n_valid={n_valid}");
+
+        // 2. Geostationary in metres (sweep="y")
+        let x_m: Vec<f64> = x_rad.iter().map(|v| v * 35_785_831.0).collect();
+        let y_m: Vec<f64> = y_rad.iter().map(|v| v * 35_785_831.0).collect();
+        let dir_geos_m = base_tmp.join("geos_m.zarr");
+        write_test_zarr_v3(
+            &dir_geos_m,
+            serde_json::json!({
+                "grid_mapping_name": "geostationary",
+                "perspective_point_height": 35_785_831.0,
+                "longitude_of_projection_origin": 0.0,
+                "sweep_angle_axis": "y"
+            }),
+            &x_m,
+            &y_m,
+            Some("m"),
+            Some("m"),
+            &d_geos,
+        );
+        let u_m = dir_geos_m.display().to_string();
+        let r_pt_m = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/0.0,0.0?url={u_m}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt_m.status(), StatusCode::OK);
+
+        // 3. Rotated pole with 0..360 rlon [331.75..363.25] covering Central Europe (10E, 50N)
+        let rlon: Vec<f64> = (0..n).map(|i| 331.75 + i as f64 * 0.5).collect();
+        let rlat: Vec<f64> = (0..n).map(|i| 15.0 - i as f64 * 0.5).collect();
+        let dir_rot = base_tmp.join("rotated.zarr");
+        write_test_zarr_v3(
+            &dir_rot,
+            serde_json::json!({
+                "grid_mapping_name": "rotated_latitude_longitude",
+                "grid_north_pole_latitude": 39.25,
+                "grid_north_pole_longitude": -162.0,
+                "north_pole_grid_longitude": 0.0
+            }),
+            &rlon,
+            &rlat,
+            Some("degrees"),
+            Some("degrees"),
+            &d_geos,
+        );
+        let u_rot = dir_rot.display().to_string();
+        let r_pt_rot = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/10.0,50.0?url={u_rot}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt_rot.status(), StatusCode::OK);
+        let r_tile_rot = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/tiles/WebMercatorQuad/5/16/10.png?url={u_rot}&variable=band&rescale=0,5000")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_tile_rot.status(), StatusCode::OK);
+
+        // 4. Oblique Mercator (CF "oblique_mercator")
+        let crs_om = cogzilla_proj::CrsModel::from_epsg(26931).unwrap();
+        let (jx, jy) = crs_om.from_lonlat_deg(-134.42, 58.30);
+        let x_om: Vec<f64> = (0..n).map(|i| jx - 16_000.0 + (i as f64 + 0.5) * 500.0).collect();
+        let y_om: Vec<f64> = (0..n).map(|i| jy + 16_000.0 - (i as f64 + 0.5) * 500.0).collect();
+        let dir_om = base_tmp.join("omerc.zarr");
+        write_test_zarr_v3(
+            &dir_om,
+            serde_json::json!({
+                "grid_mapping_name": "oblique_mercator",
+                "latitude_of_projection_origin": 57.0,
+                "longitude_of_projection_origin": -133.666_666_666_667,
+                "azimuth_of_central_line": 323.130_102_361_111,
+                "rectified_grid_angle": 323.130_102_361_111,
+                "scale_factor_at_projection_origin": 0.9999,
+                "false_easting": 5_000_000.0,
+                "false_northing": -5_000_000.0,
+                "no_uoff": true,
+                "semi_major_axis": 6_378_137.0,
+                "inverse_flattening": 298.257_222_101
+            }),
+            &x_om,
+            &y_om,
+            Some("m"),
+            Some("m"),
+            &d_geos,
+        );
+        let u_om = dir_om.display().to_string();
+        let r_pt_om = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/-134.42,58.30?url={u_om}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt_om.status(), StatusCode::OK);
+
+        // 5. Krovak (CF "krovak" with EPSG:5514 WKT) over Prague (14.42E, 50.08N)
+        let crs_kr = cogzilla_proj::CrsModel::from_epsg(5514).unwrap();
+        let (kx, ky) = crs_kr.from_lonlat_deg(14.42, 50.08);
+        let x_kr: Vec<f64> = (0..n).map(|i| kx - 16_000.0 + (i as f64 + 0.5) * 500.0).collect();
+        let y_kr: Vec<f64> = (0..n).map(|i| ky + 16_000.0 - (i as f64 + 0.5) * 500.0).collect();
+        let dir_kr = base_tmp.join("krovak.zarr");
+        write_test_zarr_v3(
+            &dir_kr,
+            serde_json::json!({
+                "grid_mapping_name": "krovak",
+                "crs_wkt": "PROJCRS[\"S-JTSK / Krovak East North\",ID[\"EPSG\",5514]]"
+            }),
+            &x_kr,
+            &y_kr,
+            Some("m"),
+            Some("m"),
+            &d_geos,
+        );
+        let u_kr = dir_kr.display().to_string();
+        let r_pt_kr = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/14.42,50.08?url={u_kr}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt_kr.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

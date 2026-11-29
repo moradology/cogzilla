@@ -1,6 +1,7 @@
 //! Unit tests for `cogzilla_proj::crs` and `cogzilla_proj::plan`.
 
 use super::*;
+use crate::SweepAxis;
 
 #[test]
 fn adaptive_low_zoom_matches_exact_projection_within_0_1_px() {
@@ -705,4 +706,91 @@ fn ferro_and_paris_prime_meridians_are_scoped_to_corresponding_epsg() {
         k.prime_meridian = Some(8903);
     });
     assert!(CrsModel::from_geo_keys(&gk_paris).is_ok());
+}
+
+#[test]
+fn geostationary_full_disk_bounds_and_coord_plan_limb_behavior() {
+    // GOES-16 ABI full disk in radians: [-0.151872..+0.151872] over 5424x5424
+    let mut goes = Geostationary::new(
+        Ellipsoid::GRS80,
+        35_786_023.0,
+        -75.0,
+        SweepAxis::X,
+        0.0,
+        0.0,
+    );
+    goes.unit = 35_786_023.0;
+    let crs = CrsModel::Geostationary(goes);
+    let span = 0.151_872 * 2.0;
+    let p2c = Affine2D {
+        a: span / 5424.0,
+        b: 0.0,
+        c: -0.151_872,
+        d: 0.0,
+        e: -span / 5424.0,
+        f: 0.151_872,
+    };
+    let c2p = p2c.invert().unwrap();
+    let [w, s, e, n] = crs.wgs84_bounds(&p2c, None, 5424, 5424);
+    assert!(w < -150.0 && e > 0.0, "GOES-16 full-disk lon bounds clipped: [{w}, {e}]");
+    assert!(s < -80.0 && n > 80.0, "GOES-16 full-disk lat bounds clipped: [{s}, {n}]");
+
+    // Himawari-8 full disk (lon0=140.7E) crosses +-180 antimeridian
+    let hima = CrsModel::Geostationary(Geostationary::new(
+        Ellipsoid::WGS84,
+        35_785_863.0,
+        140.7,
+        SweepAxis::Y,
+        0.0,
+        0.0,
+    ));
+    let h_span = 5_500_000.0 * 2.0;
+    let h_p2c = Affine2D {
+        a: h_span / 5500.0,
+        b: 0.0,
+        c: -5_500_000.0,
+        d: 0.0,
+        e: -h_span / 5500.0,
+        f: 5_500_000.0,
+    };
+    let [hw, hs, he, hn] = hima.wgs84_bounds(&h_p2c, None, 5500, 5500);
+    assert_eq!((hw, he), (-180.0, 180.0));
+    assert!(hs < -80.0 && hn > 80.0);
+
+    // Horizon-straddling tile at z=9 near limb (~0E, 0N is ~75E from -75W -> near limb at ~6.3E)
+    // z=9, x=265 (lon ~ +6.3..+7.0), y=255 (lat ~ 0..+0.7): straddles GOES-16 limb!
+    let limb_plan = CoordPlan::<256>::build(
+        &crs,
+        &c2p,
+        None,
+        5424,
+        5424,
+        TileCoord { z: 9, x: 265, y: 255 },
+    )
+    .expect("limb-straddling tile must produce Exact2D plan");
+    match limb_plan {
+        CoordPlan::Exact2D { u, v, .. } => {
+            let finite_count = u.iter().zip(v.iter()).filter(|(uu, vv)| uu.is_finite() && vv.is_finite()).count();
+            let nan_count = u.len() - finite_count;
+            assert!(finite_count > 0 && nan_count > 0, "expected mix of Earth and space pixels: finite={finite_count}, nan={nan_count}");
+        }
+        _ => panic!("limb-straddling tile must fall back to Exact2D"),
+    }
+
+    // Interior CONUS tile at z=10 (x=280 ~ -81.5W, y=385 ~ 39.6N) stays on Grid2D fast path!
+    let conus_plan = CoordPlan::<256>::build(
+        &crs,
+        &c2p,
+        None,
+        5424,
+        5424,
+        TileCoord { z: 10, x: 280, y: 385 },
+    )
+    .expect("CONUS interior tile must intersect GOES-16");
+    assert!(matches!(conus_plan, CoordPlan::Grid2D { .. }));
+
+    // Far-hemisphere tile (Tokyo ~139.7E, 35.7N: z=5, x=28, y=12) returns None cleanly
+    assert!(
+        CoordPlan::<256>::build(&crs, &c2p, None, 5424, 5424, TileCoord { z: 5, x: 28, y: 12 }).is_none()
+    );
 }

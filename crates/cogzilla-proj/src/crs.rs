@@ -239,7 +239,7 @@ impl CrsModel {
 
     /// Unwrap any outer `DatumShifted` wrapper to inspect the underlying projection model.
     #[inline]
-    pub(crate) fn unshifted(&self) -> &Self {
+    pub fn unshifted(&self) -> &Self {
         match self {
             Self::DatumShifted { inner, .. } => inner.unshifted(),
             other => other,
@@ -1010,7 +1010,7 @@ impl CrsModel {
     /// overhang), so longitudes `< min_lon` should be wrapped by `+360.0` while longitudes in
     /// `[min_lon, 0.0)` remain directly in column 0.
     pub fn geographic_0_360_min_lon(&self, pixel_to_crs: &Affine2D, width: u32) -> Option<f64> {
-        if !self.is_geographic() {
+        if !self.is_geographic() && !matches!(self.unshifted(), Self::RotatedPole(_)) {
             return None;
         }
         let (x0, _) = pixel_to_crs.forward(0.0, 0.0);
@@ -1025,7 +1025,7 @@ impl CrsModel {
     /// west-antimeridian longitudes (e.g. `[-190, -170]`), so longitudes `> max_lon` (e.g. `+175°E`)
     /// should be wrapped by `-360.0` into the raster's domain.
     pub fn geographic_neg_180_max_lon(&self, pixel_to_crs: &Affine2D, width: u32) -> Option<f64> {
-        if !self.is_geographic() {
+        if !self.is_geographic() && !matches!(self.unshifted(), Self::RotatedPole(_)) {
             return None;
         }
         let (x0, _) = pixel_to_crs.forward(0.0, 0.0);
@@ -1116,7 +1116,11 @@ impl CrsModel {
         let mut max_lon = f64::NEG_INFINITY;
         let mut max_lat = f64::NEG_INFINITY;
         let mut crosses_antimeridian = false;
-        let steps = 8;
+        let steps = if matches!(self.unshifted(), Self::Geostationary(_)) {
+            32
+        } else {
+            8
+        };
 
         let sample_pt = |col: f64, row: f64| -> Option<(f64, f64)> {
             let (sx, sy) = pixel_to_crs.forward(col, row);
@@ -1153,6 +1157,64 @@ impl CrsModel {
         visit_edge(&bot);
         visit_edge(&left);
         visit_edge(&right);
+
+        // Full-disk Geostationary rasters have all 4 corners in deep space and borders tangent
+        // to the limb; sample along the inscribed horizon limb and sub-satellite crosshairs.
+        if let Self::Geostationary(geos) = self.unshifted()
+            && let Some(crs_to_pixel) = pixel_to_crs.invert()
+        {
+            let max_r = geos.max_limb_angle_rad() * 1.05;
+            let scale = geos.h / geos.unit;
+            let mut limb_pts = Vec::with_capacity(73);
+            for i in 0..=72 {
+                let ang = (i as f64) * std::f64::consts::TAU / 72.0;
+                let (sin_a, cos_a) = ang.sin_cos();
+                let mut lo = 0.0_f64;
+                let mut hi = max_r;
+                for _ in 0..24 {
+                    let mid = 0.5 * (lo + hi);
+                    let sx = geos.false_easting + mid * cos_a * scale;
+                    let sy = geos.false_northing + mid * sin_a * scale;
+                    let (lon, _) = geos.inverse(sx, sy);
+                    if lon.is_finite() {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let r = lo * (1.0 - 1e-4);
+                let sx = geos.false_easting + r * cos_a * scale;
+                let sy = geos.false_northing + r * sin_a * scale;
+                let (col, row) = crs_to_pixel.forward(sx, sy);
+                if col >= 0.0 && col <= w && row >= 0.0 && row <= h {
+                    limb_pts.push((col, row));
+                }
+            }
+            visit_edge(&limb_pts);
+
+            let r_lim = geos.max_limb_angle_rad();
+            let mut cross_h = Vec::with_capacity(65);
+            let mut cross_v = Vec::with_capacity(65);
+            for i in 0..=64 {
+                let t = -r_lim + (2.0 * r_lim) * (i as f64 / 64.0);
+                let (ch_c, ch_r) = crs_to_pixel.forward(
+                    geos.false_easting + t * scale,
+                    geos.false_northing,
+                );
+                if ch_c >= 0.0 && ch_c <= w && ch_r >= 0.0 && ch_r <= h {
+                    cross_h.push((ch_c, ch_r));
+                }
+                let (cv_c, cv_r) = crs_to_pixel.forward(
+                    geos.false_easting,
+                    geos.false_northing + t * scale,
+                );
+                if cv_c >= 0.0 && cv_c <= w && cv_r >= 0.0 && cv_r <= h {
+                    cross_v.push((cv_c, cv_r));
+                }
+            }
+            visit_edge(&cross_h);
+            visit_edge(&cross_v);
+        }
 
         if crosses_antimeridian {
             min_lon = -180.0;
@@ -1205,7 +1267,7 @@ impl CrsModel {
         if !min_lon.is_finite() || !min_lat.is_finite() {
             return [-180.0, -85.05112878, 180.0, 85.05112878];
         }
-        if self.is_geographic_0_360(pixel_to_crs, width) {
+        if self.is_geographic() && self.is_geographic_0_360(pixel_to_crs, width) {
             if max_lon - min_lon >= 359.0 {
                 return [-180.0, min_lat, 180.0, max_lat];
             } else if min_lon >= 180.0 {
