@@ -96,11 +96,14 @@ fn main() {
     let bs = BandSource::new(src_w, src_h, src_w, src_h, 0, 0, 1, 1, &blocks);
 
     let key = SlabKey {
+        domain: SlabKey::DOMAIN_COG,
         dataset_id: 42,
         ifd_idx: 0,
         band: 0,
         tx: 0,
         ty: 0,
+        grid_w: 1,
+        grid_h: 1,
     };
     let gpu_slab = cache
         .get_or_upload(key, &src, src_w, src_h, src_w, &ctx.device)

@@ -10,8 +10,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use bytes::Bytes;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemAlgorithm, DemStencil3x3, ExprProgram,
-    OutputFormat, ResampleMode, SingleBandStyle, encode_npy_typed, encode_terrain_pixel,
-    eval_dem_stencil, eval_tpi_windowed, render_single_band, sample_general,
+    OutputFormat, ResampleMode, SingleBandStyle, encode_npy_typed, encode_npy_typed_f64,
+    encode_terrain_pixel, eval_dem_stencil, eval_tpi_windowed, render_single_band,
+    sample_f64_general, sample_general,
 };
 use cogzilla_io::{ByteBudget, EvictTarget};
 use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
@@ -19,10 +20,11 @@ use cogzilla_raster::SampleType;
 use cogzilla_zarr::hierarchy::BoxFuture;
 use cogzilla_zarr::{
     CfTimeUnits, CoordValues, FsStore, IcechunkRef, IcechunkStore, MAX_THEIL_SEN_SLICES,
-    MultiscalePyramid, TemporalOp, TemporalParams, TemporalSlice, ZarrCaps, ZarrError, ZarrGeo,
-    ZarrHierarchy, ZarrStore, ZarrWindowBlocks, harmonic_angular_freq, normalize_temporal_slices,
-    parse_sel_params, read_chunk_window_with_slices_and_caps, read_coord_1d_values,
-    read_temporal_window_nd_with_caps, resolve_geo, resolve_sel_indices,
+    MultiscalePyramid, TemporalCubeGpu, TemporalOp, TemporalParams, TemporalSlice, ZarrCaps,
+    ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore, ZarrWindowBlocks, harmonic_angular_freq,
+    normalize_temporal_slices, parse_sel_params, parse_temporal_op,
+    read_chunk_window_with_slices_and_caps, read_coord_1d_values,
+    read_temporal_window_nd_with_caps_and_gpu, resolve_geo, resolve_sel_indices,
     resolve_sel_indices_values, resolve_sel_range_indices, resolve_trend_unit, select_variable,
 };
 use dashmap::DashMap;
@@ -32,7 +34,10 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::engine::TileEngine;
-use crate::geotiff::encode_geotiff_f32;
+use crate::geotiff::{
+    GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
+    write_geotiff_typed_f32_chw_with_options,
+};
 use crate::stats::encode_rgba_output;
 use super::html::append_vary_accept;
 use super::{parse_u8_like, parse_u32_like, parse_y_scale_ext, percent_decode};
@@ -1244,6 +1249,7 @@ struct ZarrQuery {
     algorithm_error: Option<String>,
     algorithm_params_unread: Option<String>,
     azimuth: f32,
+    azimuth_param: Option<f32>,
     altitude: Option<f32>,
     z_factor: f32,
     blend_intensity: f32,
@@ -1251,9 +1257,15 @@ struct ZarrQuery {
     minz_opt: Option<f32>,
     maxz_opt: Option<f32>,
     curvature_kind: cogzilla_raster::CurvatureKind,
-    tpi_radius: u8,
+    openness_kind: cogzilla_raster::OpennessKind,
+    radius: Option<u8>,
     tpi_radius_m: Option<f32>,
     dem_normalize: bool,
+    directions: u8,
+    penumbra_deg: f32,
+    cast_shadows: bool,
+    ambient_svf: f32,
+    shadow_radius: u8,
     threshold: f32,
     contour_increment: f32,
     contour_thickness: u32,
@@ -1273,7 +1285,10 @@ struct ZarrQuery {
     buffer: f32,
     zones_url: Option<String>,
     id_field: Option<String>,
+    columns: Option<Vec<String>>,
     return_geometry: bool,
+    tiff_options: GeoTiffWriteOptions,
+    tiff_error: Option<String>,
 }
 
 impl ZarrQuery {
@@ -1281,6 +1296,12 @@ impl ZarrQuery {
         let has_key = |names: &[&str]| common.keys.iter().any(|k| names.contains(&k.as_str()));
         let stats_opts = super::build_stats_options(&common, false).map_err(|e| e.to_string());
         let area_weighted = common.area_weighted;
+        let tiff_options = common.geotiff_write_options();
+        let tiff_error = common
+            .errors
+            .iter()
+            .find(|e| e.starts_with("invalid tiff_"))
+            .cloned();
         Self {
             url: common.urls.last().cloned(),
             variable: zp.variable,
@@ -1319,6 +1340,7 @@ impl ZarrQuery {
             algorithm_error: common.algorithm_error,
             algorithm_params_unread: common.algorithm_params_unread,
             azimuth: common.azimuth,
+            azimuth_param: common.azimuth_param,
             altitude: common.altitude,
             z_factor: common.z_factor,
             blend_intensity: common.blend_intensity,
@@ -1326,9 +1348,15 @@ impl ZarrQuery {
             minz_opt: common.minz_opt,
             maxz_opt: common.maxz_opt,
             curvature_kind: common.curvature_kind,
-            tpi_radius: common.tpi_radius,
+            openness_kind: common.openness_kind,
+            radius: common.radius,
             tpi_radius_m: common.tpi_radius_m,
             dem_normalize: common.dem_normalize,
+            directions: common.directions,
+            penumbra_deg: common.penumbra_deg,
+            cast_shadows: common.cast_shadows,
+            ambient_svf: common.ambient_svf,
+            shadow_radius: common.shadow_radius,
             threshold: common.threshold,
             contour_increment: common.contour_increment,
             contour_thickness: common.contour_thickness,
@@ -1348,7 +1376,10 @@ impl ZarrQuery {
             buffer: common.buffer,
             zones_url: common.zones_url,
             id_field: common.id_field,
+            columns: common.columns,
             return_geometry: common.return_geometry,
+            tiff_options,
+            tiff_error,
         }
     }
 
@@ -1406,6 +1437,9 @@ impl ZarrRenderSpec {
         if let Some(ref msg) = q.algorithm_error {
             return Err(ZarrError::InvalidSelection { detail: msg.clone() });
         }
+        if let Some(ref msg) = q.tiff_error {
+            return Err(ZarrError::InvalidSelection { detail: msg.clone() });
+        }
         let expr = match q.expression.as_deref() {
             Some(s) => {
                 let prog = if let Some(preset) = cogzilla_kernel::SpectralExpr::from_str_opt(s) {
@@ -1418,11 +1452,7 @@ impl ZarrRenderSpec {
                     let ops = preset.to_ops().ok_or_else(|| ZarrError::InvalidSelection {
                         detail: format!("expression '{s}' is not single-output"),
                     })?;
-                    ExprProgram {
-                        ops: ops.to_vec(),
-                        used_bands: vec![1],
-                        max_depth: 8,
-                    }
+                    ExprProgram::from_pointwise_ops(ops.to_vec(), vec![1], 8)
                 } else {
                     ExprProgram::compile(s).map_err(|e| ZarrError::InvalidSelection {
                         detail: format!("invalid expression '{s}': {e}"),
@@ -1474,6 +1504,10 @@ impl ZarrRenderSpec {
                             z_factor: q.z_factor,
                             blend_intensity: q.blend_intensity,
                             multidirectional: q.multidirectional,
+                            cast_shadows: q.cast_shadows,
+                            ambient_svf: q.ambient_svf,
+                            shadow_radius: q.shadow_radius,
+                            penumbra_deg: q.penumbra_deg,
                         },
                         default_rescale: (q.minz_opt.unwrap_or(0.0), q.maxz_opt.unwrap_or(4000.0)),
                     },
@@ -1513,7 +1547,7 @@ impl ZarrRenderSpec {
                     },
                     AlgorithmId::Tpi => ZarrAlg::DemStencil {
                         alg: DemAlgorithm::Tpi {
-                            radius: q.tpi_radius.clamp(1, 32),
+                            radius: q.radius.unwrap_or(1).clamp(1, 32),
                             radius_m: q.tpi_radius_m,
                             normalize: q.dem_normalize,
                         },
@@ -1521,6 +1555,36 @@ impl ZarrRenderSpec {
                         default_cmap: Some(
                             ColormapName::from_str_opt("rdbu_r").unwrap_or(ColormapName::Viridis),
                         ),
+                    },
+                    AlgorithmId::Svf => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Svf {
+                            radius: q.radius.unwrap_or(32).clamp(8, 64),
+                            directions: q.directions.clamp(4, 32),
+                            z_factor: q.z_factor,
+                        },
+                        default_rescale: (0.0, 1.0),
+                        default_cmap: None,
+                    },
+                    AlgorithmId::Openness => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Openness {
+                            kind: q.openness_kind,
+                            radius: q.radius.unwrap_or(32).clamp(8, 64),
+                            directions: q.directions.clamp(4, 32),
+                            z_factor: q.z_factor,
+                        },
+                        default_rescale: (45.0, 135.0),
+                        default_cmap: None,
+                    },
+                    AlgorithmId::Shadows => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Shadows {
+                            azimuth_deg: q.azimuth_param.unwrap_or(q.azimuth),
+                            altitude_deg: q.altitude.unwrap_or(25.0).clamp(0.0, 90.0),
+                            radius: q.radius.unwrap_or(32).clamp(8, 64),
+                            z_factor: q.z_factor,
+                            penumbra_deg: q.penumbra_deg,
+                        },
+                        default_rescale: (0.0, 1.0),
+                        default_cmap: None,
                     },
                     AlgorithmId::Terrarium => ZarrAlg::TerrainRgb(DemAlgorithm::Terrarium),
                     AlgorithmId::TerrainRgb => ZarrAlg::TerrainRgb(DemAlgorithm::TerrainRgb),
@@ -1562,6 +1626,17 @@ impl ZarrRenderSpec {
             }
             None => None,
         };
+        if let Some(ref prog) = expr
+            && prog.halo_pixels() > 0
+            && matches!(alg, Some(ZarrAlg::Speckle(_)))
+        {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "spatial operator '{}' cannot be combined with speckle filtering on Zarr",
+                    prog.first_spatial_op_name().unwrap_or("focal")
+                ),
+            });
+        }
         let custom_cmap = match q.custom_colormap_json.as_deref() {
             Some(j) => Some(
                 CustomColormap::from_json_str_with_type(
@@ -1856,7 +1931,7 @@ where
             Err(e) => Err(e),
         },
         (Method::GET, ["contours"]) => {
-            handle_get_contours(io, &q, raw_query, if_none_match).await
+            handle_get_contours(engine, &q, raw_query, if_none_match).await
         }
         // POST batch points (#733) & feature route (#374)
         (Method::POST, ["points"]) => {
@@ -2853,7 +2928,7 @@ async fn resolve_zarr_selection(
     let parsed_op = q
         .temporal_op
         .as_deref()
-        .map(TemporalOp::parse)
+        .map(parse_temporal_op)
         .transpose()?;
     let parsed_unit = q
         .trend_unit
@@ -2908,6 +2983,7 @@ async fn read_zarr_window_for_query(
     max_concurrency: usize,
     caps: &ZarrCaps,
     q: &ZarrQuery,
+    gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
     let wb = match selection {
         ZarrBandSelection::Single(pinned) => {
@@ -2927,7 +3003,7 @@ async fn read_zarr_window_for_query(
             .await?
         }
         ZarrBandSelection::Temporal(plan) => {
-            read_temporal_window_nd_with_caps(
+            read_temporal_window_nd_with_caps_and_gpu(
                 store,
                 &sel_var.store_prefix,
                 sel_var.meta,
@@ -2943,8 +3019,9 @@ async fn read_zarr_window_for_query(
                 y1,
                 max_concurrency,
                 caps,
-                q.nodata.map(f64::from),
+                effective_zarr_nodata(sel_var.meta.dtype, q.nodata).map(f64::from),
                 q.unscale,
+                gpu,
             )
             .await?
         }
@@ -2953,9 +3030,78 @@ async fn read_zarr_window_for_query(
     Ok(wb)
 }
 
+fn effective_zarr_nodata(dtype: SampleType, nodata: Option<f32>) -> Option<f32> {
+    nodata.map(|nd| {
+        if dtype == SampleType::Float16 && !nd.is_nan() {
+            cogzilla_codec::quantize_f16_nodata(nd)
+        } else {
+            nd
+        }
+    })
+}
+
+fn zarr_wide_f64_dtype(
+    meta: &cogzilla_zarr::ArrayMeta,
+    q: &ZarrQuery,
+    selection: &ZarrBandSelection,
+) -> Option<SampleType> {
+    if meta.dtype.needs_f64()
+        && !selection.is_temporal()
+        && q.expression.is_none()
+        && q.algorithm.is_none()
+        && q.color_formula.is_none()
+        && q.custom_colormap_json.is_none()
+    {
+        Some(if q.unscale && meta.scale_offset().is_some() {
+            SampleType::Float64
+        } else {
+            meta.dtype
+        })
+    } else {
+        None
+    }
+}
+
+fn encode_zarr_f64_plane(
+    vals: &[f64],
+    out_w: u32,
+    out_h: u32,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    out_dtype: SampleType,
+    return_mask: bool,
+    tiff_options: crate::geotiff::GeoTiffWriteOptions,
+    fmt: OutputFormat,
+) -> Bytes {
+    match fmt {
+        OutputFormat::Npy => encode_npy_typed_f64(
+            vals,
+            1,
+            out_h as usize,
+            out_w as usize,
+            out_dtype,
+            None,
+            return_mask,
+        ),
+        OutputFormat::RawF32 => crate::geotiff::write_geotiff_typed_f64_with_options(
+            vals,
+            1,
+            out_w,
+            out_h,
+            out_dtype,
+            dst_bounds,
+            dst_epsg,
+            return_mask,
+            tiff_options,
+        ),
+        _ => unreachable!("encode_zarr_f64_plane only supports Npy and RawF32 GeoTIFF"),
+    }
+}
+
 fn configure_band_source<'a>(
     wb: &'a ZarrWindowBlocks,
     refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
+    dtype: SampleType,
     q: &ZarrQuery,
     selection: &ZarrBandSelection,
 ) -> cogzilla_kernel::BandSource<'a> {
@@ -2964,62 +3110,443 @@ fn configure_band_source<'a>(
         src.scale_offset = None;
     }
     if !selection.is_temporal()
-        && let Some(nd) = q.nodata
+        && let Some(nd) = effective_zarr_nodata(dtype, q.nodata)
     {
         src = src.with_nodata_override(Some(nd));
     }
     src
 }
 
-/// Build an exact `CoordPlan<N>` from any TMS bounds `[minx, miny, maxx, maxy]` in `dst_crs` into
-/// the Zarr array's pixel grid (`geo.crs.model` + `geo.affine`).
-fn build_general_tile_plan<const N: usize>(
+fn crs_is_separable_axis(crs: &CrsModel) -> bool {
+    matches!(
+        crs,
+        CrsModel::Geographic
+            | CrsModel::Epsg3857
+            | CrsModel::WorldMercator
+            | CrsModel::CylindricalEqualArea(_)
+    )
+}
+
+fn crs_models_exact_same(
     dst_crs: &CrsModel,
+    dst_epsg: Option<u16>,
+    src_crs: &CrsModel,
+    src_epsg: Option<u16>,
+) -> bool {
+    std::ptr::eq(dst_crs, src_crs)
+        || (dst_epsg.is_some() && dst_epsg == src_epsg)
+        || (matches!(dst_crs, CrsModel::Epsg3857) && matches!(src_crs, CrsModel::Epsg3857))
+        || (dst_crs.is_wgs84_degrees() && src_crs.is_wgs84_degrees())
+}
+
+enum ZarrRectCoords {
+    Separable {
+        u_cols: Vec<f32>,
+        v_rows: Vec<f32>,
+    },
+    SeparableMasked {
+        u_cols: Vec<f32>,
+        v_rows: Vec<f32>,
+        mask_bits: Vec<u32>,
+    },
+    Exact2D {
+        u_map: Vec<f32>,
+        v_map: Vec<f32>,
+    },
+}
+
+impl ZarrRectCoords {
+    fn sample_plane_cpu(
+        &self,
+        src: &cogzilla_kernel::BandSource<'_>,
+        grid_w: usize,
+        grid_h: usize,
+        mode: ResampleMode,
+    ) -> Vec<f32> {
+        let n_px = grid_w * grid_h;
+        let mut plane = vec![f32::NAN; n_px];
+        match self {
+            Self::Separable { u_cols, v_rows } => {
+                for py in 0..grid_h {
+                    let v = v_rows[py];
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    let row_off = py * grid_w;
+                    for px in 0..grid_w {
+                        let u = u_cols[px];
+                        if u.is_finite() {
+                            plane[row_off + px] = sample_general(src, u, v, mode);
+                        }
+                    }
+                }
+            }
+            Self::SeparableMasked {
+                u_cols,
+                v_rows,
+                mask_bits,
+            } => {
+                for py in 0..grid_h {
+                    let v = v_rows[py];
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    let row_off = py * grid_w;
+                    for px in 0..grid_w {
+                        let idx = row_off + px;
+                        if (mask_bits[idx >> 5] >> (idx & 31)) & 1 == 0 {
+                            continue;
+                        }
+                        let u = u_cols[px];
+                        if u.is_finite() {
+                            plane[idx] = sample_general(src, u, v, mode);
+                        }
+                    }
+                }
+            }
+            Self::Exact2D { u_map, v_map } => {
+                for i in 0..n_px {
+                    let u = u_map[i];
+                    let v = v_map[i];
+                    if u.is_finite() && v.is_finite() {
+                        plane[i] = sample_general(src, u, v, mode);
+                    }
+                }
+            }
+        }
+        plane
+    }
+
+    fn as_bbox_coord_source(&self, dst_w: usize, dst_h: usize) -> crate::gpu_backend::BboxCoordSource<'_> {
+        match self {
+            Self::Separable { u_cols, v_rows } => crate::gpu_backend::BboxCoordSource::Separable {
+                u: u_cols,
+                v: v_rows,
+            },
+            Self::SeparableMasked {
+                u_cols,
+                v_rows,
+                mask_bits,
+            } => crate::gpu_backend::BboxCoordSource::SeparableMasked {
+                u: u_cols,
+                v: v_rows,
+                mask_bits,
+            },
+            Self::Exact2D { u_map, v_map } => crate::gpu_backend::BboxCoordSource::Exact2D {
+                dst_w,
+                dst_h,
+                u_map,
+                v_map,
+            },
+        }
+    }
+
+    fn sample_plane_cpu_f64(
+        &self,
+        src: &cogzilla_kernel::BandSource<'_>,
+        grid_w: usize,
+        grid_h: usize,
+        mode: ResampleMode,
+    ) -> Vec<f64> {
+        let n_px = grid_w * grid_h;
+        let mut plane = vec![f64::NAN; n_px];
+        match self {
+            Self::Separable { u_cols, v_rows } => {
+                for py in 0..grid_h {
+                    let v = v_rows[py];
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    let row_off = py * grid_w;
+                    for px in 0..grid_w {
+                        let u = u_cols[px];
+                        if u.is_finite() {
+                            plane[row_off + px] = sample_f64_general(src, u as f64, v as f64, mode);
+                        }
+                    }
+                }
+            }
+            Self::SeparableMasked {
+                u_cols,
+                v_rows,
+                mask_bits,
+            } => {
+                for py in 0..grid_h {
+                    let v = v_rows[py];
+                    if !v.is_finite() {
+                        continue;
+                    }
+                    let row_off = py * grid_w;
+                    for px in 0..grid_w {
+                        let idx = row_off + px;
+                        if (mask_bits[idx >> 5] >> (idx & 31)) & 1 == 0 {
+                            continue;
+                        }
+                        let u = u_cols[px];
+                        if u.is_finite() {
+                            plane[idx] = sample_f64_general(src, u as f64, v as f64, mode);
+                        }
+                    }
+                }
+            }
+            Self::Exact2D { u_map, v_map } => {
+                for i in 0..n_px {
+                    let u = u_map[i];
+                    let v = v_map[i];
+                    if u.is_finite() && v.is_finite() {
+                        plane[i] = sample_f64_general(src, u as f64, v as f64, mode);
+                    }
+                }
+            }
+        }
+        plane
+    }
+}
+
+struct BuiltZarrRectCoords {
+    coords: ZarrRectCoords,
+    grid_w: usize,
+    grid_h: usize,
+    wx0: u32,
+    wy0: u32,
+    wx1: u32,
+    wy1: u32,
+    lon_wrap_shift: bool,
+}
+
+fn pack_polygon_center_mask_bits(
+    pm: &crate::stats::PolygonMask,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+    out_w: usize,
+    out_h: usize,
+) -> (Vec<u32>, usize) {
+    let n_px = out_w * out_h;
+    let [min_x, min_y, max_x, max_y] = dst_bounds;
+    let step_x = (max_x - min_x) / (out_w.max(1) as f64);
+    let step_y = (max_y - min_y) / (out_h.max(1) as f64);
+    let mut words = vec![0u32; n_px.div_ceil(32)];
+    let mut covered = 0usize;
+    for py in 0..out_h {
+        let dy = max_y - (py as f64 + 0.5) * step_y;
+        let row_off = py * out_w;
+        for px in 0..out_w {
+            let dx = min_x + (px as f64 + 0.5) * step_x;
+            let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
+            if lon.is_finite() && lat.is_finite() && pm.contains(lon, lat) {
+                let idx = row_off + px;
+                words[idx >> 5] |= 1u32 << (idx & 31);
+                covered += 1;
+            }
+        }
+    }
+    (words, covered)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_zarr_rect_coords(
+    dst_crs: &CrsModel,
+    dst_epsg: Option<u16>,
     dst_bounds: [f64; 4],
     geo: &ZarrGeo,
     ifd_w: u32,
     ifd_h: u32,
-) -> Option<CoordPlan<N>> {
-    let crs_to_pixel = geo.affine.invert()?;
+    out_w: u32,
+    out_h: u32,
+    halo: usize,
+    poly_mask: Option<&crate::stats::PolygonMask>,
+    mask_mode_all_touched: bool,
+) -> Result<Option<BuiltZarrRectCoords>, ZarrError> {
+    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
+        dim: geo.x_dim.clone(),
+        index: 0,
+        detail: "singular affine transform".into(),
+    })?;
     let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let step_x = (max_x - min_x) / (N as f64);
-    let step_y = (max_y - min_y) / (N as f64);
+    let step_x = (max_x - min_x) / (out_w.max(1) as f64);
+    let step_y = (max_y - min_y) / (out_h.max(1) as f64);
+    let exact_same = crs_models_exact_same(dst_crs, dst_epsg, &geo.crs.model, geo.crs.epsg);
+    let min_lon_360 = geo.crs.model.geographic_0_360_min_lon(&geo.affine, ifd_w);
+    let fw = ifd_w as f32;
+    let fh = ifd_h as f32;
+    let pad = 2u32;
 
-    let mut u = vec![f32::NAN; N * N].into_boxed_slice();
-    let mut v = vec![f32::NAN; N * N].into_boxed_slice();
+    if halo == 0
+        && crs_to_pixel.is_axis_aligned()
+        && (exact_same || (crs_is_separable_axis(dst_crs) && crs_is_separable_axis(&geo.crs.model)))
+    {
+        let w = out_w as usize;
+        let h = out_h as usize;
+        let mut u_cols = vec![f32::NAN; w];
+        let mut v_rows = vec![f32::NAN; h];
+        let mut min_u = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        let mut any_u = false;
+        let mut any_v = false;
+        let (origin_x, origin_y) = match dst_crs {
+            CrsModel::CylindricalEqualArea(cea) => (cea.false_easting, cea.false_northing),
+            _ => (0.0, 0.0),
+        };
+        let mut wrapped = false;
+
+        for (px, slot) in u_cols.iter_mut().enumerate() {
+            let dx = min_x + (px as f64 + 0.5) * step_x;
+            let mut sx = if exact_same {
+                dx
+            } else if matches!(dst_crs, CrsModel::Geographic) {
+                let lon = if dx > 180.0 { dx - 360.0 } else { dx };
+                geo.crs.model.from_lonlat_deg(lon, 0.0).0
+            } else if matches!(dst_crs, CrsModel::Epsg3857) {
+                geo.crs.model.from_3857(dx, origin_y).0
+            } else {
+                let (lon, _) = dst_crs.to_lonlat_deg(dx, origin_y);
+                if lon.is_finite() {
+                    geo.crs.model.from_lonlat_deg(lon, 0.0).0
+                } else {
+                    f64::NAN
+                }
+            };
+            if let Some(min_lon) = min_lon_360
+                && sx.is_finite()
+                && sx < min_lon
+            {
+                sx += 360.0;
+                wrapped = true;
+            }
+            if sx.is_finite() {
+                let uu = (crs_to_pixel.a * sx + crs_to_pixel.c - 0.5) as f32;
+                *slot = uu;
+                if uu >= -1.0 && uu <= fw {
+                    any_u = true;
+                    min_u = min_u.min(uu);
+                    max_u = max_u.max(uu);
+                }
+            }
+        }
+        for (py, slot) in v_rows.iter_mut().enumerate() {
+            let dy = max_y - (py as f64 + 0.5) * step_y;
+            let sy = if exact_same {
+                dy
+            } else if matches!(dst_crs, CrsModel::Geographic) {
+                geo.crs.model.from_lonlat_deg(0.0, dy).1
+            } else if matches!(dst_crs, CrsModel::Epsg3857) {
+                geo.crs.model.from_3857(origin_x, dy).1
+            } else {
+                let (_, lat) = dst_crs.to_lonlat_deg(origin_x, dy);
+                if lat.is_finite() {
+                    geo.crs.model.from_lonlat_deg(0.0, lat).1
+                } else {
+                    f64::NAN
+                }
+            };
+            if sy.is_finite() {
+                let vv = (crs_to_pixel.e * sy + crs_to_pixel.f - 0.5) as f32;
+                *slot = vv;
+                if vv >= -1.0 && vv <= fh {
+                    any_v = true;
+                    min_v = min_v.min(vv);
+                    max_v = max_v.max(vv);
+                }
+            }
+        }
+        if !any_u || !any_v {
+            return Ok(None);
+        }
+        let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
+        let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
+        let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
+        let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
+
+        let coords = if let Some(pm) = poly_mask {
+            let (mask_bits, covered) = if mask_mode_all_touched {
+                pm.rasterize_all_touched_bits(w, h, dst_bounds, dst_crs)
+            } else {
+                pack_polygon_center_mask_bits(pm, dst_crs, dst_bounds, w, h)
+            };
+            if !mask_mode_all_touched && covered == 0 {
+                return Ok(None);
+            }
+            ZarrRectCoords::SeparableMasked {
+                u_cols,
+                v_rows,
+                mask_bits,
+            }
+        } else {
+            ZarrRectCoords::Separable { u_cols, v_rows }
+        };
+
+        return Ok(Some(BuiltZarrRectCoords {
+            coords,
+            grid_w: w,
+            grid_h: h,
+            wx0,
+            wy0,
+            wx1,
+            wy1,
+            lon_wrap_shift: wrapped || min_lon_360.is_some(),
+        }));
+    }
+
+    let grid_w = (out_w as usize) + 2 * halo;
+    let grid_h = (out_h as usize) + 2 * halo;
+    let n_px = grid_w * grid_h;
+    let mut u_map = vec![f32::NAN; n_px];
+    let mut v_map = vec![f32::NAN; n_px];
     let mut min_u = f32::INFINITY;
     let mut max_u = f32::NEG_INFINITY;
     let mut min_v = f32::INFINITY;
     let mut max_v = f32::NEG_INFINITY;
     let mut any_in = false;
-    let fw = ifd_w as f32;
-    let fh = ifd_h as f32;
+    let mut wrapped = false;
 
-    let same_3857 = matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
-
-    for py in 0..N {
-        let dy = max_y - (py as f64 + 0.5) * step_y;
-        let row_off = py * N;
-        for px in 0..N {
-            let dx = min_x + (px as f64 + 0.5) * step_x;
-            let (sx, sy) = if same_3857 || same_geo {
+    for py_g in 0..grid_h {
+        let py_s = py_g as isize - halo as isize;
+        let dy = max_y - (py_s as f64 + 0.5) * step_y;
+        let row_off = py_g * grid_w;
+        let row_in_interior = py_g >= halo && py_g < halo + (out_h as usize);
+        for px_g in 0..grid_w {
+            let px_s = px_g as isize - halo as isize;
+            let dx = min_x + (px_s as f64 + 0.5) * step_x;
+            let (mut sx, sy) = if exact_same {
                 (dx, dy)
             } else {
                 let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
                 if !lon.is_finite() || !lat.is_finite() {
                     continue;
                 }
+                if !mask_mode_all_touched
+                    && let Some(pm) = poly_mask
+                    && !pm.contains(lon, lat)
+                {
+                    continue;
+                }
                 geo.crs.model.from_lonlat_deg(lon, lat)
             };
+            if exact_same && !mask_mode_all_touched && let Some(pm) = poly_mask {
+                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
+                if !lon.is_finite() || !lat.is_finite() || !pm.contains(lon, lat) {
+                    continue;
+                }
+            }
+            if let Some(min_lon) = min_lon_360
+                && sx.is_finite()
+                && sx < min_lon
+            {
+                sx += 360.0;
+                wrapped = true;
+            }
             if sx.is_finite() && sy.is_finite() {
                 let (col, row) = crs_to_pixel.forward(sx, sy);
                 let uu = (col - 0.5) as f32;
                 let vv = (row - 0.5) as f32;
-                u[row_off + px] = uu;
-                v[row_off + px] = vv;
+                u_map[row_off + px_g] = uu;
+                v_map[row_off + px_g] = vv;
                 if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                    any_in = true;
+                    if row_in_interior && px_g >= halo && px_g < halo + (out_w as usize) {
+                        any_in = true;
+                    }
                     min_u = min_u.min(uu);
                     max_u = max_u.max(uu);
                     min_v = min_v.min(vv);
@@ -3029,28 +3556,135 @@ fn build_general_tile_plan<const N: usize>(
         }
     }
     if !any_in {
-        return None;
+        return Ok(None);
     }
-    let src_min_col = (min_u.floor() as i32).max(0);
-    let src_max_col = (max_u.floor() as i32)
-        .saturating_add(1)
-        .min(ifd_w as i32 - 1);
-    let src_min_row = (min_v.floor() as i32).max(0);
-    let src_max_row = (max_v.floor() as i32)
-        .saturating_add(1)
-        .min(ifd_h as i32 - 1);
-    if src_min_col > src_max_col || src_min_row > src_max_row {
-        return None;
+    if mask_mode_all_touched
+        && halo == 0
+        && let Some(pm) = poly_mask
+    {
+        let keep = pm.rasterize_all_touched(grid_w, grid_h, dst_bounds, dst_crs);
+        for (i, &k) in keep.iter().enumerate() {
+            if !k {
+                u_map[i] = f32::NAN;
+                v_map[i] = f32::NAN;
+            }
+        }
     }
-    Some(CoordPlan::Exact2D {
-        u,
-        v,
-        src_min_col,
-        src_max_col,
-        src_min_row,
-        src_max_row,
-        all_in_bounds: false,
-    })
+
+    let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
+    let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
+    let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
+    let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
+
+    Ok(Some(BuiltZarrRectCoords {
+        coords: ZarrRectCoords::Exact2D { u_map, v_map },
+        grid_w,
+        grid_h,
+        wx0,
+        wy0,
+        wx1,
+        wy1,
+        lon_wrap_shift: wrapped || min_lon_360.is_some(),
+    }))
+}
+
+/// Build an exact `CoordPlan<N>` from any TMS bounds `[minx, miny, maxx, maxy]` in `dst_crs` into
+/// the Zarr array's pixel grid (`geo.crs.model` + `geo.affine`).
+fn build_general_tile_plan<const N: usize>(
+    dst_crs: &CrsModel,
+    dst_epsg: u16,
+    dst_bounds: [f64; 4],
+    geo: &ZarrGeo,
+    ifd_w: u32,
+    ifd_h: u32,
+) -> Option<CoordPlan<N>> {
+    let built = build_zarr_rect_coords(
+        dst_crs,
+        Some(dst_epsg),
+        dst_bounds,
+        geo,
+        ifd_w,
+        ifd_h,
+        N as u32,
+        N as u32,
+        0,
+        None,
+        false,
+    )
+    .ok()??;
+    match built.coords {
+        ZarrRectCoords::Separable { u_cols, v_rows } => {
+            let mut min_u = f32::INFINITY;
+            let mut max_u = f32::NEG_INFINITY;
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            let fw = ifd_w as f32;
+            let fh = ifd_h as f32;
+            for &uu in &u_cols {
+                if uu.is_finite() && uu >= -1.0 && uu <= fw {
+                    min_u = min_u.min(uu);
+                    max_u = max_u.max(uu);
+                }
+            }
+            for &vv in &v_rows {
+                if vv.is_finite() && vv >= -1.0 && vv <= fh {
+                    min_v = min_v.min(vv);
+                    max_v = max_v.max(vv);
+                }
+            }
+            let u: Box<[f32; N]> = u_cols.into_boxed_slice().try_into().ok()?;
+            let v: Box<[f32; N]> = v_rows.into_boxed_slice().try_into().ok()?;
+            let src_min_col = (min_u.floor() as i32).max(0);
+            let src_max_col = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
+            let src_min_row = (min_v.floor() as i32).max(0);
+            let src_max_row = (max_v.floor() as i32).saturating_add(1).min(ifd_h as i32 - 1);
+            if src_min_col > src_max_col || src_min_row > src_max_row {
+                return None;
+            }
+            Some(CoordPlan::Separable1D {
+                u,
+                v,
+                src_min_col,
+                src_max_col,
+                src_min_row,
+                src_max_row,
+                all_in_bounds: false,
+            })
+        }
+        ZarrRectCoords::Exact2D { u_map, v_map } => {
+            let mut min_u = f32::INFINITY;
+            let mut max_u = f32::NEG_INFINITY;
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            let fw = ifd_w as f32;
+            let fh = ifd_h as f32;
+            for (&uu, &vv) in u_map.iter().zip(v_map.iter()) {
+                if uu.is_finite() && vv.is_finite() && uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
+                    min_u = min_u.min(uu);
+                    max_u = max_u.max(uu);
+                    min_v = min_v.min(vv);
+                    max_v = max_v.max(vv);
+                }
+            }
+            let src_min_col = (min_u.floor() as i32).max(0);
+            let src_max_col = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
+            let src_min_row = (min_v.floor() as i32).max(0);
+            let src_max_row = (max_v.floor() as i32).saturating_add(1).min(ifd_h as i32 - 1);
+            if src_min_col > src_max_col || src_min_row > src_max_row {
+                return None;
+            }
+            Some(CoordPlan::Exact2D {
+                u: u_map.into_boxed_slice(),
+                v: v_map.into_boxed_slice(),
+                src_min_col,
+                src_max_col,
+                src_min_row,
+                src_max_row,
+                all_in_bounds: false,
+            })
+        }
+        ZarrRectCoords::SeparableMasked { .. } => None,
+    }
 }
 
 /// Compute the ground-resolution downsampling ratio (`tile_res_in_src_units / base_res`)
@@ -3203,6 +3837,7 @@ async fn handle_tile(
         } else {
             ResampleMode::Bilinear
         };
+        let gpu = engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu());
         let rendered = engine
             .tile_cache
             .get_or_render(cache_key, || async {
@@ -3217,6 +3852,7 @@ async fn handle_tile(
                     n_plus_1,
                     q,
                     Some(mode),
+                    gpu,
                 )
                 .await
                 .map_err(zarr_err_to_engine_err)?;
@@ -3312,7 +3948,14 @@ async fn handle_tile(
                 resample: q.resample_mode(),
                 format: fmt,
             };
-            let body = if tile_size == 256 && !q.needs_general_render() {
+            let use_wide_f64 = zarr_wide_f64_dtype(sel_var.meta, q, &selection).is_some()
+                && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32);
+            let styled_tif = fmt == OutputFormat::RawF32
+                && (q.rescale.is_some()
+                    || q.colormap_explicit
+                    || q.custom_colormap_json.is_some()
+                    || q.color_formula.is_some());
+            let body = if !use_wide_f64 && tile_size == 256 && !q.needs_general_render() && !styled_tif {
                 let plan = if tms_id == "WebMercatorQuad" {
                     CoordPlan::<256>::build(
                         &geo.crs.model,
@@ -3323,7 +3966,7 @@ async fn handle_tile(
                         TileCoord { z, x, y },
                     )
                 } else {
-                    build_general_tile_plan::<256>(&dst_crs, tile_bounds, &geo, ifd_w, ifd_h)
+                    build_general_tile_plan::<256>(&dst_crs, tms.epsg, tile_bounds, &geo, ifd_w, ifd_h)
                 };
                 let Some(plan) = plan else {
                     return Err(crate::engine::EngineError::NotFound(format!(
@@ -3337,6 +3980,7 @@ async fn handle_tile(
                 let wx1 = ((c1.max(0) as u32) + 1 + pad).min(ifd_w);
                 let wy1 = ((r1.max(0) as u32) + 1 + pad).min(ifd_h);
 
+                let gpu = engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu());
                 let wb = read_zarr_window_for_query(
                     &store,
                     &sel_var,
@@ -3348,43 +3992,109 @@ async fn handle_tile(
                     16,
                     &caps,
                     q,
+                    gpu,
                 )
                 .await
                 .map_err(zarr_err_to_engine_err)?;
                 let refs = wb.block_refs();
-                let src = configure_band_source(&wb, &refs, q, &selection);
+                let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, &selection);
+                let store_url = q.url.as_deref().unwrap_or("");
+                let lon_wrap_shift = geo
+                    .crs
+                    .model
+                    .geographic_0_360_min_lon(&geo.affine, ifd_w)
+                    .is_some();
+                let cache_key = engine.gpu.as_ref().and_then(|_| {
+                    make_zarr_slab_key(
+                        store_url,
+                        &validator,
+                        &sel_var.store_prefix,
+                        &selection,
+                        lon_wrap_shift,
+                        &src,
+                    )
+                });
                 match fmt {
                     OutputFormat::RawF32 => {
-                        let raw = render_single_band::<256>(
-                            &plan,
-                            &src,
-                            &SingleBandStyle {
-                                format: OutputFormat::RawF32,
-                                ..style
-                            },
+                        let raw = if let Some(ref gpu) = engine.gpu
+                            && let Some(gpu_raw) = gpu
+                                .try_render_single_band_f32_with_key(
+                                    cache_key,
+                                    &plan,
+                                    &src,
+                                    style.resample,
+                                )
+                                .await
+                        {
+                            engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            gpu_raw
+                        } else {
+                            render_single_band::<256>(
+                                &plan,
+                                &src,
+                                &SingleBandStyle {
+                                    format: OutputFormat::RawF32,
+                                    ..style
+                                },
+                            )
+                        };
+                        let kind = resolve_zarr_tif_dtype(
+                            sel_var.meta.dtype,
+                            q,
+                            None,
+                            matches!(selection, ZarrBandSelection::Temporal(_)),
                         );
-                        encode_geotiff_f32(256, 256, &raw, tile_bounds, tms.epsg, q.return_mask)
+                        encode_zarr_raw_tif(&raw, 256, 256, tile_bounds, tms.epsg, q, kind)
                     }
                     OutputFormat::Npy => {
-                        let raw = render_single_band::<256>(
-                            &plan,
-                            &src,
-                            &SingleBandStyle {
-                                format: OutputFormat::RawF32,
-                                ..style
-                            },
-                        );
+                        let raw = if let Some(ref gpu) = engine.gpu
+                            && let Some(gpu_raw) = gpu
+                                .try_render_single_band_f32_with_key(
+                                    cache_key,
+                                    &plan,
+                                    &src,
+                                    style.resample,
+                                )
+                                .await
+                        {
+                            engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            gpu_raw
+                        } else {
+                            render_single_band::<256>(
+                                &plan,
+                                &src,
+                                &SingleBandStyle {
+                                    format: OutputFormat::RawF32,
+                                    ..style
+                                },
+                            )
+                        };
                         let plane: Vec<f32> = raw
                             .chunks_exact(4)
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             .collect();
                         encode_zarr_npy(&plane, 256, 256, q.return_mask)
                     }
-                    _ => render_single_band::<256>(&plan, &src, &style),
+                    _ => {
+                        if let Some(ref gpu) = engine.gpu
+                            && let Some(gpu_bytes) = gpu
+                                .try_render_single_band_with_key(cache_key, &plan, &src, &style)
+                                .await
+                        {
+                            engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            gpu_bytes
+                        } else {
+                            render_single_band::<256>(&plan, &src, &style)
+                        }
+                    }
                 }
             } else {
                 // General tile size, buffered tile, or expression/algorithm/colormap/color_formula
+                let gpu = engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu());
                 render_zarr_rect_bytes(
+                    engine,
+                    q.url.as_deref().unwrap_or(""),
+                    &validator,
                     &store,
                     &sel_var,
                     &geo,
@@ -3396,6 +4106,7 @@ async fn handle_tile(
                     out_dim,
                     q,
                     fmt,
+                    gpu,
                 )
                 .await
                 .map_err(zarr_err_to_engine_err)?
@@ -3434,121 +4145,638 @@ async fn render_zarr_rect_scalar_plane(
     out_h: u32,
     q: &ZarrQuery,
     mode_override: Option<ResampleMode>,
+    gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
-    let spec = ZarrRenderSpec::from_query(q)?;
+    let mut spec = ZarrRenderSpec::from_query(q)?;
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-        dim: geo.x_dim.clone(),
-        index: 0,
-        detail: "singular affine transform".into(),
-    })?;
+    let step_x = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
 
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let step_x = (max_x - min_x) / (out_w as f64);
-    let step_y = (max_y - min_y) / (out_h as f64);
-    let same_3857 = matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
-
-    let halo = match spec.alg {
-        Some(ZarrAlg::DemStencil { alg, .. }) => {
+    let expr_halo = spec.expr.as_ref().map_or(0, ExprProgram::halo_pixels);
+    let alg_halo = match spec.alg {
+        Some(ZarrAlg::DemStencil { alg, .. }) | Some(ZarrAlg::ShadedRelief { alg, .. }) => {
             alg.halo_pixels_for_pixel_size(step_x.abs().max(1e-9)).max(1) as usize
         }
         _ => 0,
     };
-    let grid_w = (out_w as usize) + 2 * halo;
-    let grid_h = (out_h as usize) + 2 * halo;
-    let n_px = grid_w * grid_h;
-    let mut u_coords = vec![f32::NAN; n_px];
-    let mut v_coords = vec![f32::NAN; n_px];
-    let mut min_u = f32::INFINITY;
-    let mut max_u = f32::NEG_INFINITY;
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    let mut any_in = false;
-    let fw = ifd_w as f32;
-    let fh = ifd_h as f32;
-
-    for py_g in 0..grid_h {
-        let py_s = py_g as isize - halo as isize;
-        let dy = max_y - (py_s as f64 + 0.5) * step_y;
-        let row_off = py_g * grid_w;
-        let row_in_interior = py_g >= halo && py_g < halo + (out_h as usize);
-        for px_g in 0..grid_w {
-            let px_s = px_g as isize - halo as isize;
-            let dx = min_x + (px_s as f64 + 0.5) * step_x;
-            let (sx, sy) = if same_3857 || same_geo {
-                (dx, dy)
-            } else {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() {
-                    continue;
-                }
-                geo.crs.model.from_lonlat_deg(lon, lat)
-            };
-            if sx.is_finite() && sy.is_finite() {
-                let (col, row) = crs_to_pixel.forward(sx, sy);
-                let uu = (col - 0.5) as f32;
-                let vv = (row - 0.5) as f32;
-                u_coords[row_off + px_g] = uu;
-                v_coords[row_off + px_g] = vv;
-                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                    if row_in_interior && px_g >= halo && px_g < halo + (out_w as usize) {
-                        any_in = true;
-                    }
-                    min_u = min_u.min(uu);
-                    max_u = max_u.max(uu);
-                    min_v = min_v.min(vv);
-                    max_v = max_v.max(vv);
-                }
-            }
-        }
-    }
-
-    if !any_in {
+    let halo = expr_halo + alg_halo;
+    let Some(built) = build_zarr_rect_coords(
+        dst_crs,
+        None,
+        dst_bounds,
+        geo,
+        ifd_w,
+        ifd_h,
+        out_w,
+        out_h,
+        halo,
+        None,
+        false,
+    )?
+    else {
         return Err(ZarrError::NotFound {
             key: "requested bbox/tile lies outside Zarr dataset bounds".into(),
         });
-    }
-
-    let pad = 2u32;
-    let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
-    let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
-    let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
-    let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
+    };
 
     let caps = ZarrCaps::from_env();
     let wb = read_zarr_window_for_query(
         store,
         sel_var,
         selection,
-        wx0,
-        wy0,
-        wx1,
-        wy1,
+        built.wx0,
+        built.wy0,
+        built.wx1,
+        built.wy1,
         16,
         &caps,
         q,
+        gpu,
     )
     .await?;
     let refs = wb.block_refs();
-    let src = configure_band_source(&wb, &refs, q, selection);
+    let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, selection);
 
     let mode = mode_override.unwrap_or_else(|| q.resample_mode());
-    let mut plane = vec![f32::NAN; n_px];
-    for i in 0..n_px {
-        let u = u_coords[i];
-        let v = v_coords[i];
-        if u.is_finite() && v.is_finite() {
-            plane[i] = sample_general(&src, u, v, mode);
-        }
+    let plane = built.coords.sample_plane_cpu(&src, built.grid_w, built.grid_h, mode);
+
+    if expr_halo > 0
+        && let Some(prog) = spec.expr.take()
+    {
+        let eval_w = (out_w as usize) + 2 * alg_halo;
+        let eval_h = (out_h as usize) + 2 * alg_halo;
+        let mut eval_out = vec![f32::NAN; eval_w * eval_h];
+        prog.eval_plane_with_halo(&[&plane], built.grid_w, built.grid_h, &mut eval_out);
+        return Ok((eval_out, spec, alg_halo));
     }
 
-    Ok((plane, spec, halo))
+    Ok((plane, spec, alg_halo))
+}
+
+fn make_zarr_slab_key(
+    store_url: &str,
+    validator: &str,
+    array_path: &str,
+    selection: &ZarrBandSelection,
+    lon_wrap_shift: bool,
+    src: &cogzilla_kernel::BandSource<'_>,
+) -> Option<crate::gpu_backend::SlabKey> {
+    let (pinned_slices, temporal_op, temporal_slices) = match selection {
+        ZarrBandSelection::Single(p) => (p.as_slice(), None, &[][..]),
+        ZarrBandSelection::Temporal(plan) => (&[][..], Some(plan.op), plan.slices.as_slice()),
+    };
+    let zkey = crate::gpu_backend::ZarrGpuSourceKey {
+        store_url,
+        store_validator: validator,
+        array_path,
+        pinned_slices,
+        temporal_op,
+        temporal_slices,
+        lon_wrap_shift: u32::from(lon_wrap_shift),
+    };
+    crate::gpu_backend::GpuBackend::zarr_slab_key(&zkey, 0, src)
+}
+
+fn make_zarr_multiband_key(
+    store_url: &str,
+    validator: &str,
+    array_path: &str,
+    selection: &ZarrBandSelection,
+    lon_wrap_shift: bool,
+    src: &cogzilla_kernel::BandSource<'_>,
+) -> Option<crate::gpu_backend::MultiBandSlabKey> {
+    let (pinned_slices, temporal_op, temporal_slices) = match selection {
+        ZarrBandSelection::Single(p) => (p.as_slice(), None, &[][..]),
+        ZarrBandSelection::Temporal(plan) => (&[][..], Some(plan.op), plan.slices.as_slice()),
+    };
+    let zkey = crate::gpu_backend::ZarrGpuSourceKey {
+        store_url,
+        store_validator: validator,
+        array_path,
+        pinned_slices,
+        temporal_op,
+        temporal_slices,
+        lon_wrap_shift: u32::from(lon_wrap_shift),
+    };
+    crate::gpu_backend::GpuBackend::zarr_multiband_key(&zkey, &[1], std::slice::from_ref(src))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_render_zarr_gpu(
+    engine: &TileEngine,
+    store_url: &str,
+    validator: &str,
+    array_path: &str,
+    selection: &ZarrBandSelection,
+    built: &BuiltZarrRectCoords,
+    src: &cogzilla_kernel::BandSource<'_>,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    out_w: u32,
+    out_h: u32,
+    q: &ZarrQuery,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+) -> Option<Bytes> {
+    let gpu = engine.gpu.as_ref()?;
+    let coords = built.coords.as_bbox_coord_source(out_w as usize, out_h as usize);
+    let cache_key = make_zarr_slab_key(
+        store_url,
+        validator,
+        array_path,
+        selection,
+        built.lon_wrap_shift,
+        src,
+    );
+    let dem_params = |alg: DemAlgorithm| -> (DemAlgorithm, f32, f32) {
+        let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64))
+            .abs()
+            .max(1e-12);
+        let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64))
+            .abs()
+            .max(1e-12);
+        let eff_alg = alg.resolve_for_pixel_size(0.5 * (dx + dy));
+        if matches!(eff_alg, DemAlgorithm::Curvature { .. })
+            && CrsModel::from_epsg(dst_epsg).is_ok_and(|c| c.is_geographic())
+        {
+            let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
+                .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
+            dx = (dx * mx).max(1e-9);
+            dy = (dy * my).max(1e-9);
+        }
+        (eff_alg, dx as f32, dy as f32)
+    };
+
+    if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) {
+        let f32_out = crate::gpu_backend::GpuBboxOutput::F32 {
+            resample: q.resample_mode(),
+        };
+        let raw_opt = match (spec.expr.as_ref(), &spec.alg) {
+            (None, None) => gpu
+                .try_render_bbox(
+                    coords,
+                    &crate::gpu_backend::GpuBboxBands::Single { cache_key, src },
+                    &f32_out,
+                )
+                .and_then(crate::gpu_backend::GpuBboxResult::into_bytes),
+            (Some(prog), None) => {
+                let mb_key = make_zarr_multiband_key(
+                    store_url,
+                    validator,
+                    array_path,
+                    selection,
+                    built.lon_wrap_shift,
+                    src,
+                );
+                gpu.try_render_bbox(
+                    coords,
+                    &crate::gpu_backend::GpuBboxBands::Expr {
+                        cache_key: mb_key,
+                        srcs: std::slice::from_ref(src),
+                        prog,
+                    },
+                    &f32_out,
+                )
+                .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+            }
+            (None, Some(ZarrAlg::DemStencil { alg, .. })) => {
+                if matches!(alg, DemAlgorithm::Tpi { radius, .. } if *radius > 1) {
+                    None
+                } else {
+                    let (eff_alg, dx_m, dy_m) = dem_params(*alg);
+                    gpu.try_render_bbox(
+                        coords,
+                        &crate::gpu_backend::GpuBboxBands::Dem {
+                            cache_key,
+                            src,
+                            algorithm: eff_alg,
+                            dx_m,
+                            dy_m,
+                        },
+                        &f32_out,
+                    )
+                    .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                }
+            }
+            _ => None,
+        }?;
+        return Some(match fmt {
+            OutputFormat::RawF32 => {
+                crate::geotiff::encode_geotiff_f32_with_options(
+                    out_w,
+                    out_h,
+                    &raw_opt,
+                    dst_bounds,
+                    dst_epsg,
+                    q.return_mask,
+                    q.tiff_options,
+                )
+            }
+            OutputFormat::Npy => {
+                let plane: Vec<f32> = raw_opt
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                encode_zarr_npy(&plane, out_w, out_h, q.return_mask)
+            }
+            _ => unreachable!(),
+        });
+    }
+
+    if !matches!(
+        fmt,
+        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba
+    ) {
+        return None;
+    }
+
+    match (spec.expr.as_ref(), &spec.alg) {
+        (None, None) => {
+            let (rmin, rmax) = q.numeric_rescale().unwrap_or((0.0, 255.0));
+            let cmap = q.colormap();
+            let rgb_lut = crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
+                cmap,
+                spec.custom_cmap.as_ref(),
+                spec.color_formula.as_ref(),
+            )?;
+            let style = SingleBandStyle {
+                rescale_min: rmin,
+                rescale_max: rmax,
+                colormap: cmap,
+                resample: q.resample_mode(),
+                format: fmt,
+            };
+            gpu.try_render_bbox(
+                coords,
+                &crate::gpu_backend::GpuBboxBands::Single { cache_key, src },
+                &crate::gpu_backend::GpuBboxOutput::StyledLut {
+                    style: &style,
+                    rgb_lut: &rgb_lut,
+                    return_mask: q.return_mask,
+                },
+            )
+            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+        }
+        (Some(prog), None) => {
+            let (rmin, rmax) = q.numeric_rescale().unwrap_or((0.0, 255.0));
+            let cmap = q.colormap();
+            let rgb_lut = crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
+                cmap,
+                spec.custom_cmap.as_ref(),
+                spec.color_formula.as_ref(),
+            )?;
+            let mb_key = make_zarr_multiband_key(
+                store_url,
+                validator,
+                array_path,
+                selection,
+                built.lon_wrap_shift,
+                src,
+            );
+            let style = SingleBandStyle {
+                rescale_min: rmin,
+                rescale_max: rmax,
+                colormap: cmap,
+                resample: q.resample_mode(),
+                format: fmt,
+            };
+            gpu.try_render_bbox(
+                coords,
+                &crate::gpu_backend::GpuBboxBands::Expr {
+                    cache_key: mb_key,
+                    srcs: std::slice::from_ref(src),
+                    prog,
+                },
+                &crate::gpu_backend::GpuBboxOutput::StyledLut {
+                    style: &style,
+                    rgb_lut: &rgb_lut,
+                    return_mask: q.return_mask,
+                },
+            )
+            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+        }
+        (
+            None,
+            Some(ZarrAlg::DemStencil {
+                alg,
+                default_rescale,
+                default_cmap,
+            }),
+        ) => {
+            if matches!(alg, DemAlgorithm::Tpi { radius, .. } if *radius > 1) {
+                return None;
+            }
+            let (eff_alg, dx_m, dy_m) = dem_params(*alg);
+            let cmap = if !q.colormap_explicit {
+                default_cmap.unwrap_or_else(|| q.colormap())
+            } else {
+                q.colormap()
+            };
+            let (rmin, rmax) = q.numeric_rescale().unwrap_or(*default_rescale);
+            let rgb_lut = crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
+                cmap,
+                spec.custom_cmap.as_ref(),
+                spec.color_formula.as_ref(),
+            )?;
+            let style = SingleBandStyle {
+                rescale_min: rmin,
+                rescale_max: rmax,
+                colormap: cmap,
+                resample: q.resample_mode(),
+                format: fmt,
+            };
+            gpu.try_render_bbox(
+                coords,
+                &crate::gpu_backend::GpuBboxBands::Dem {
+                    cache_key,
+                    src,
+                    algorithm: eff_alg,
+                    dx_m,
+                    dy_m,
+                },
+                &crate::gpu_backend::GpuBboxOutput::StyledLut {
+                    style: &style,
+                    rgb_lut: &rgb_lut,
+                    return_mask: q.return_mask,
+                },
+            )
+            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+        }
+        (None, Some(ZarrAlg::ShadedRelief { alg, default_rescale })) => {
+            if spec.custom_cmap.is_some() || spec.color_formula.is_some() {
+                return None;
+            }
+            let (eff_alg, dx_m, dy_m) = dem_params(*alg);
+            let cmap = if q.colormap_explicit {
+                q.colormap()
+            } else {
+                ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
+            };
+            let (rmin, rmax) = q.numeric_rescale().unwrap_or(*default_rescale);
+            let rgb_lut = crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(cmap, None, None)?;
+            let style = SingleBandStyle {
+                rescale_min: rmin,
+                rescale_max: rmax,
+                colormap: cmap,
+                resample: q.resample_mode(),
+                format: fmt,
+            };
+            gpu.try_render_bbox(
+                coords,
+                &crate::gpu_backend::GpuBboxBands::Dem {
+                    cache_key,
+                    src,
+                    algorithm: eff_alg,
+                    dx_m,
+                    dy_m,
+                },
+                &crate::gpu_backend::GpuBboxOutput::StyledLut {
+                    style: &style,
+                    rgb_lut: &rgb_lut,
+                    return_mask: q.return_mask,
+                },
+            )
+            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+        }
+        (None, Some(ZarrAlg::TerrainRgb(alg))) => {
+            if !alg.is_terrain_rgb_encoding()
+                || spec.custom_cmap.is_some()
+                || spec.color_formula.is_some()
+            {
+                return None;
+            }
+            gpu.try_render_bbox(
+                coords,
+                &crate::gpu_backend::GpuBboxBands::Terrain {
+                    cache_key,
+                    src,
+                    algorithm: *alg,
+                },
+                &crate::gpu_backend::GpuBboxOutput::StyledTerrain {
+                    resample: q.resample_mode(),
+                    format: fmt,
+                    return_mask: q.return_mask,
+                },
+            )
+            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_zarr_coords_to_bytes(
+    engine: &TileEngine,
+    store_url: &str,
+    validator: &str,
+    store: &ServerZarrStore,
+    sel_var: &cogzilla_zarr::SelectedVariable<'_>,
+    geo: &ZarrGeo,
+    selection: &ZarrBandSelection,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&crate::stats::PolygonMask>,
+    q: &ZarrQuery,
+    fmt: OutputFormat,
+) -> Result<Bytes, ZarrError> {
+    let spec = ZarrRenderSpec::from_query(q)?;
+    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
+    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
+    let Some(built) = build_zarr_rect_coords(
+        dst_crs,
+        Some(dst_epsg),
+        dst_bounds,
+        geo,
+        ifd_w,
+        ifd_h,
+        out_w,
+        out_h,
+        0,
+        poly_mask,
+        true,
+    )?
+    else {
+        return Err(ZarrError::NotFound {
+            key: if poly_mask.is_some() {
+                "GeoJSON feature does not intersect Zarr dataset bounds".into()
+            } else {
+                "requested bbox/tile lies outside Zarr dataset bounds".into()
+            },
+        });
+    };
+
+    let caps = ZarrCaps::from_env();
+    let wb = read_zarr_window_for_query(
+        store,
+        sel_var,
+        selection,
+        built.wx0,
+        built.wy0,
+        built.wx1,
+        built.wy1,
+        16,
+        &caps,
+        q,
+        engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+    )
+    .await?;
+    let refs = wb.block_refs();
+    let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, selection);
+
+    if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
+        && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, q, selection)
+    {
+        let vals =
+            built
+                .coords
+                .sample_plane_cpu_f64(&src, built.grid_w, built.grid_h, q.resample_mode());
+        return Ok(encode_zarr_f64_plane(
+            &vals,
+            out_w,
+            out_h,
+            dst_bounds,
+            dst_epsg,
+            out_dtype,
+            q.return_mask,
+            q.tiff_options,
+            fmt,
+        ));
+    }
+
+    if let Some(gpu_bytes) = try_render_zarr_gpu(
+        engine,
+        store_url,
+        validator,
+        &sel_var.store_prefix,
+        selection,
+        &built,
+        &src,
+        dst_bounds,
+        dst_epsg,
+        out_w,
+        out_h,
+        q,
+        &spec,
+        fmt,
+    ) {
+        engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+        return Ok(gpu_bytes);
+    }
+
+    let step_x = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
+    let halo = if poly_mask.is_none() {
+        match spec.alg {
+            Some(ZarrAlg::DemStencil { alg, .. }) => {
+                alg.halo_pixels_for_pixel_size(step_x.abs().max(1e-9)).max(1) as usize
+            }
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    let mode = q.resample_mode();
+    if halo > 0
+        && let Some(halo_built) = build_zarr_rect_coords(
+            dst_crs,
+            Some(dst_epsg),
+            dst_bounds,
+            geo,
+            ifd_w,
+            ifd_h,
+            out_w,
+            out_h,
+            halo,
+            None,
+            false,
+        )?
+    {
+        if halo_built.wx0 >= built.wx0
+            && halo_built.wy0 >= built.wy0
+            && halo_built.wx1 <= built.wx1
+            && halo_built.wy1 <= built.wy1
+        {
+            let plane = halo_built.coords.sample_plane_cpu(
+                &src,
+                halo_built.grid_w,
+                halo_built.grid_h,
+                mode,
+            );
+            return Ok(encode_zarr_plane_with_halo_typed(
+                &plane,
+                out_w,
+                out_h,
+                halo,
+                dst_bounds,
+                dst_epsg,
+                q,
+                &spec,
+                fmt,
+                sel_var.meta.dtype,
+                matches!(selection, ZarrBandSelection::Temporal(_)),
+            ));
+        }
+        let wb_h = read_zarr_window_for_query(
+            store,
+            sel_var,
+            selection,
+            halo_built.wx0,
+            halo_built.wy0,
+            halo_built.wx1,
+            halo_built.wy1,
+            16,
+            &caps,
+            q,
+            engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+        )
+        .await?;
+        let refs_h = wb_h.block_refs();
+        let src_h = configure_band_source(&wb_h, &refs_h, sel_var.meta.dtype, q, selection);
+        let plane = halo_built.coords.sample_plane_cpu(
+            &src_h,
+            halo_built.grid_w,
+            halo_built.grid_h,
+            mode,
+        );
+        return Ok(encode_zarr_plane_with_halo_typed(
+            &plane,
+            out_w,
+            out_h,
+            halo,
+            dst_bounds,
+            dst_epsg,
+            q,
+            &spec,
+            fmt,
+            sel_var.meta.dtype,
+            matches!(selection, ZarrBandSelection::Temporal(_)),
+        ));
+    }
+
+    let plane = built
+        .coords
+        .sample_plane_cpu(&src, built.grid_w, built.grid_h, mode);
+    Ok(encode_zarr_plane_typed(
+        &plane,
+        out_w,
+        out_h,
+        dst_bounds,
+        dst_epsg,
+        q,
+        &spec,
+        fmt,
+        sel_var.meta.dtype,
+        matches!(selection, ZarrBandSelection::Temporal(_)),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn render_zarr_rect_bytes(
+    engine: &TileEngine,
+    store_url: &str,
+    validator: &str,
     store: &ServerZarrStore,
     sel_var: &cogzilla_zarr::SelectedVariable<'_>,
     geo: &ZarrGeo,
@@ -3560,21 +4788,26 @@ async fn render_zarr_rect_bytes(
     out_h: u32,
     q: &ZarrQuery,
     fmt: OutputFormat,
+    _gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<Bytes, ZarrError> {
-    let (plane, spec, halo) = render_zarr_rect_scalar_plane(
+    render_zarr_coords_to_bytes(
+        engine,
+        store_url,
+        validator,
         store,
         sel_var,
         geo,
         selection,
         dst_crs,
         dst_bounds,
+        dst_epsg,
         out_w,
         out_h,
-        q,
         None,
+        q,
+        fmt,
     )
-    .await?;
-    Ok(encode_zarr_plane_with_halo(&plane, out_w, out_h, halo, dst_bounds, dst_epsg, q, &spec, fmt))
+    .await
 }
 
 fn zarr_contour_spec(q: &ZarrQuery) -> Result<crate::stats::contours::ContourExtractSpec, ZarrError> {
@@ -3594,13 +4827,13 @@ fn zarr_contour_spec(q: &ZarrQuery) -> Result<crate::stats::contours::ContourExt
 }
 
 async fn handle_get_contours(
-    io: &Arc<cogzilla_io::CogStore>,
+    engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     raw_query: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let spec = zarr_contour_spec(q)?;
-    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     let eff_group = if q.group.is_none()
         && let Ok(root_g) = hierarchy.group(None)
         && let Ok(Some(pyr)) = MultiscalePyramid::discover(&hierarchy, &root_g, q.variable.as_deref())
@@ -3704,6 +4937,7 @@ async fn handle_get_contours(
         out_h,
         q,
         Some(mode),
+        engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
     )
     .await?;
 
@@ -3741,6 +4975,9 @@ async fn handle_get_contours(
 
 #[allow(clippy::too_many_arguments)]
 async fn render_zarr_rect(
+    engine: &TileEngine,
+    store_url: &str,
+    validator: &str,
     store: &ServerZarrStore,
     sel_var: &cogzilla_zarr::SelectedVariable<'_>,
     geo: &ZarrGeo,
@@ -3755,8 +4992,12 @@ async fn render_zarr_rect(
     content_type: &'static str,
     etag_key: &str,
     if_none_match: Option<&str>,
+    gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let body = render_zarr_rect_bytes(
+        engine,
+        store_url,
+        validator,
         store,
         sel_var,
         geo,
@@ -3768,6 +5009,7 @@ async fn render_zarr_rect(
         out_h,
         q,
         fmt,
+        gpu,
     )
     .await?;
     let mut resp = binary_ok_with_etag(body, content_type, etag_key, if_none_match);
@@ -3795,6 +5037,83 @@ fn encode_zarr_npy(plane: &[f32], out_w: u32, out_h: u32, return_mask: bool) -> 
     )
 }
 
+fn resolve_zarr_tif_dtype(
+    src_dtype: SampleType,
+    q: &ZarrQuery,
+    spec: Option<&ZarrRenderSpec>,
+    is_temporal: bool,
+) -> SampleType {
+    if q.unscale || is_temporal {
+        return SampleType::Float32;
+    }
+    if let Some(alg) = spec.and_then(|s| s.alg.as_ref()) {
+        return match alg {
+            ZarrAlg::Bitonal { .. } | ZarrAlg::Ceil | ZarrAlg::Floor => SampleType::Uint8,
+            _ => SampleType::Float32,
+        };
+    }
+    if let Some(ref expr) = q.expression {
+        let parts: Vec<String> = expr.split(';').map(str::to_string).collect();
+        return super::array_type::band_math_type(parts.iter(), src_dtype);
+    }
+    src_dtype
+}
+
+fn encode_zarr_raw_tif(
+    raw_f32_chw: &[u8],
+    out_w: u32,
+    out_h: u32,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    q: &ZarrQuery,
+    kind: SampleType,
+) -> Bytes {
+    if matches!(kind, SampleType::Float32) {
+        return encode_geotiff_f32_with_options(
+            out_w,
+            out_h,
+            raw_f32_chw,
+            dst_bounds,
+            dst_epsg,
+            q.return_mask,
+            q.tiff_options,
+        );
+    }
+    let resampled = q.resample_mode() != ResampleMode::Nearest;
+    let is_cast_like = matches!(q.algorithm.as_deref(), Some("ceil" | "floor" | "bitonal"));
+    let round_fn = if is_cast_like {
+        None
+    } else if !q.unscale && resampled && kind.storable_range().is_some() {
+        Some(super::array_type::round_into(kind))
+    } else {
+        None
+    };
+    let nodata_fill =
+        if kind.storable_range().is_some() && q.expression.is_none() && q.algorithm.is_none() {
+            q.nodata.map(f64::from)
+        } else {
+            None
+        };
+    write_geotiff_typed_f32_chw_with_options(
+        raw_f32_chw,
+        out_w,
+        out_h,
+        kind,
+        None,
+        dst_bounds,
+        dst_epsg,
+        q.return_mask,
+        nodata_fill,
+        |v| match round_fn {
+            Some(r) => super::array_type::astype(kind, r(v)),
+            None if is_cast_like => super::array_type::astype(kind, v),
+            None => v,
+        },
+        q.tiff_options,
+    )
+}
+
+#[cfg(test)]
 fn encode_zarr_plane(
     plane: &[f32],
     out_w: u32,
@@ -3805,11 +5124,51 @@ fn encode_zarr_plane(
     spec: &ZarrRenderSpec,
     fmt: OutputFormat,
 ) -> Bytes {
-    encode_zarr_plane_with_halo(plane, out_w, out_h, 0, dst_bounds, dst_epsg, q, spec, fmt)
+    encode_zarr_plane_with_halo_typed(
+        plane,
+        out_w,
+        out_h,
+        0,
+        dst_bounds,
+        dst_epsg,
+        q,
+        spec,
+        fmt,
+        SampleType::Float32,
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_zarr_plane_with_halo(
+fn encode_zarr_plane_typed(
+    plane: &[f32],
+    out_w: u32,
+    out_h: u32,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    q: &ZarrQuery,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+    src_dtype: SampleType,
+    is_temporal: bool,
+) -> Bytes {
+    encode_zarr_plane_with_halo_typed(
+        plane,
+        out_w,
+        out_h,
+        0,
+        dst_bounds,
+        dst_epsg,
+        q,
+        spec,
+        fmt,
+        src_dtype,
+        is_temporal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_zarr_plane_with_halo_typed(
     plane: &[f32],
     out_w: u32,
     out_h: u32,
@@ -3819,6 +5178,8 @@ fn encode_zarr_plane_with_halo(
     q: &ZarrQuery,
     spec: &ZarrRenderSpec,
     fmt: OutputFormat,
+    src_dtype: SampleType,
+    is_temporal: bool,
 ) -> Bytes {
     let w = out_w as usize;
     let h = out_h as usize;
@@ -3877,27 +5238,68 @@ fn encode_zarr_plane_with_halo(
         };
         let lut_rgb = &cmap.lut().rgb;
         let mut rgba = vec![0u8; w * h * 4];
-        for row in 0..h {
-            for col in 0..w {
-                let idx = row * w + col;
-                let zc = base_plane[idx];
-                let n = if row > 0 { base_plane[(row - 1) * w + col] } else { f32::NAN };
-                let s = if row + 1 < h { base_plane[(row + 1) * w + col] } else { f32::NAN };
-                let west = if col > 0 { base_plane[row * w + (col - 1)] } else { f32::NAN };
-                let east = if col + 1 < w { base_plane[row * w + (col + 1)] } else { f32::NAN };
-                let px = cogzilla_kernel::eval_shaded_relief_pixel(
-                    n,
-                    west,
-                    zc,
-                    east,
-                    s,
-                    rmin,
-                    inv_range,
-                    lut_rgb,
-                    spec.custom_cmap.as_ref(),
-                    alg,
-                );
+        if alg.uses_horizon_lighting() {
+            let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64)).abs().max(1e-12);
+            let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64)).abs().max(1e-12);
+            if let Ok(dst_model) = CrsModel::from_epsg(dst_epsg) {
+                if dst_model.is_geographic() {
+                    let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
+                        .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                    dx = (dx * mx).max(1e-6);
+                    dy = (dy * my).max(1e-6);
+                } else if matches!(dst_model, CrsModel::Epsg3857) {
+                    let c = cogzilla_proj::mercator_cos_lat(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                    dx = (dx * c).max(1e-6);
+                    dy = (dy * c).max(1e-6);
+                }
+            }
+            let all_fin = base_plane.iter().all(|v| v.is_finite());
+            let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
+                base_plane,
+                w,
+                h,
+                halo,
+                dx as f32,
+                dy as f32,
+                rmin,
+                inv_range,
+                lut_rgb,
+                spec.custom_cmap.as_ref(),
+                alg,
+                all_fin,
+            );
+            for (idx, px) in h_rgba.into_iter().enumerate() {
                 rgba[idx * 4..idx * 4 + 4].copy_from_slice(&px);
+            }
+        } else {
+            for row in 0..h {
+                let rg = row + halo;
+                let rm = rg.saturating_sub(1);
+                let rp = (rg + 1).min(rh.saturating_sub(1));
+                for col in 0..w {
+                    let cg = col + halo;
+                    let cm = cg.saturating_sub(1);
+                    let cp = (cg + 1).min(rw.saturating_sub(1));
+                    let idx = row * w + col;
+                    let zc = base_plane[rg * rw + cg];
+                    let n = if rg > 0 { base_plane[rm * rw + cg] } else { f32::NAN };
+                    let s = if rg + 1 < rh { base_plane[rp * rw + cg] } else { f32::NAN };
+                    let west = if cg > 0 { base_plane[rg * rw + cm] } else { f32::NAN };
+                    let east = if cg + 1 < rw { base_plane[rg * rw + cp] } else { f32::NAN };
+                    let px = cogzilla_kernel::eval_shaded_relief_pixel(
+                        n,
+                        west,
+                        zc,
+                        east,
+                        s,
+                        rmin,
+                        inv_range,
+                        lut_rgb,
+                        spec.custom_cmap.as_ref(),
+                        alg,
+                    );
+                    rgba[idx * 4..idx * 4 + 4].copy_from_slice(&px);
+                }
             }
         }
         if let Some(ref cf) = spec.color_formula {
@@ -3916,13 +5318,14 @@ fn encode_zarr_plane_with_halo(
                 }
                 encode_npy_typed(&planes, 3, h, w, SampleType::Uint8, None, q.return_mask)
             }
-            OutputFormat::RawF32 => crate::geotiff::encode_geotiff_rgba(
+            OutputFormat::RawF32 => encode_geotiff_rgba_with_options(
                 out_w,
                 out_h,
                 &rgba,
                 dst_bounds,
                 dst_epsg,
                 q.return_mask,
+                q.tiff_options,
             ),
             _ => encode_rgba_output(w, h, &rgba, fmt, q.return_mask),
         };
@@ -3970,15 +5373,33 @@ fn encode_zarr_plane_with_halo(
                     }
                     (Some(out), default_rescale, default_cmap)
                 } else {
-                    if matches!(alg, DemAlgorithm::Curvature { .. })
-                        && CrsModel::from_epsg(dst_epsg).is_ok_and(|c| c.is_geographic())
+                    if alg.uses_ground_meters()
+                        && let Ok(dst_model) = CrsModel::from_epsg(dst_epsg)
                     {
-                        let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
-                            .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
-                        dx = (dx * mx).max(1e-9);
-                        dy = (dy * my).max(1e-9);
+                        if dst_model.is_geographic() {
+                            let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
+                                .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                            dx = (dx * mx).max(1e-9);
+                            dy = (dy * my).max(1e-9);
+                        } else if matches!(dst_model, CrsModel::Epsg3857) {
+                            let c = cogzilla_proj::mercator_cos_lat(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                            dx = (dx * c).max(1e-9);
+                            dy = (dy * c).max(1e-9);
+                        }
                     }
-                    let inv_dx = (1.0 / dx) as f32;
+                    if alg.is_horizon() {
+                        let out = cogzilla_kernel::eval_horizon_plane(
+                            base_plane,
+                            w,
+                            h,
+                            halo,
+                            dx as f32,
+                            dy as f32,
+                            alg,
+                        );
+                        (Some(out), default_rescale, default_cmap)
+                    } else {
+                        let inv_dx = (1.0 / dx) as f32;
                     let inv_dy = (1.0 / dy) as f32;
                     let mut out = vec![f32::NAN; w * h];
                     let at = |r: usize, c: usize, ok: bool| -> f32 {
@@ -4007,6 +5428,7 @@ fn encode_zarr_plane_with_halo(
                         }
                     }
                     (Some(out), default_rescale, default_cmap)
+                    }
                 }
             }
             Some(ZarrAlg::Ceil) => (
@@ -4070,23 +5492,30 @@ fn encode_zarr_plane_with_halo(
                     q.return_mask,
                 )
             }
-            OutputFormat::RawF32 => crate::geotiff::encode_geotiff_rgba(
+            OutputFormat::RawF32 => encode_geotiff_rgba_with_options(
                 out_w,
                 out_h,
                 &rgba,
                 dst_bounds,
                 dst_epsg,
                 q.return_mask,
+                q.tiff_options,
             ),
             _ => encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, q.return_mask),
         };
     }
 
+    let styled_tif = fmt == OutputFormat::RawF32
+        && (q.rescale.is_some()
+            || q.colormap_explicit
+            || spec.custom_cmap.is_some()
+            || spec.color_formula.is_some());
     match fmt {
         OutputFormat::Npy => encode_zarr_npy(final_plane, out_w, out_h, q.return_mask),
-        OutputFormat::RawF32 => {
+        OutputFormat::RawF32 if !styled_tif => {
             let raw = f32_plane_to_le_bytes(final_plane);
-            encode_geotiff_f32(out_w, out_h, &raw, dst_bounds, dst_epsg, q.return_mask)
+            let kind = resolve_zarr_tif_dtype(src_dtype, q, Some(spec), is_temporal);
+            encode_zarr_raw_tif(&raw, out_w, out_h, dst_bounds, dst_epsg, q, kind)
         }
         _ => {
             let mut rgba = vec![0u8; final_plane.len() * 4];
@@ -4107,6 +5536,9 @@ fn encode_zarr_plane_with_halo(
                         rgba[i * 4 + 3] = c[3];
                     }
                 }
+                if let Some(ref cf) = spec.color_formula {
+                    cf.apply_buffer_in_place(&mut rgba, 4);
+                }
             } else {
                 let cmap = if !q.colormap_explicit {
                     default_cmap.unwrap_or_else(|| q.colormap())
@@ -4114,10 +5546,21 @@ fn encode_zarr_plane_with_halo(
                     q.colormap()
                 };
                 let lut = cmap.lut();
+                let cf_lut: Option<[u8; 256]> = spec.color_formula.as_ref().map(|cf| {
+                    let mut t = [0u8; 256];
+                    for (idx, slot) in t.iter_mut().enumerate() {
+                        let (r, _, _) = cf.apply_rgb(idx as u8, idx as u8, idx as u8);
+                        *slot = r;
+                    }
+                    t
+                });
+                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
                 for (i, &val) in final_plane.iter().enumerate() {
                     if val.is_finite() {
-                        let norm = ((val - rmin) / denom).clamp(0.0, 1.0);
-                        let idx = (norm * 255.0).round() as usize;
+                        let mut idx = ((val - rmin) * inv).clamp(0.0, 255.0) as usize;
+                        if let Some(ref t) = cf_lut {
+                            idx = t[idx] as usize;
+                        }
                         let c = lut.rgb[idx];
                         rgba[i * 4] = c[0];
                         rgba[i * 4 + 1] = c[1];
@@ -4126,15 +5569,37 @@ fn encode_zarr_plane_with_halo(
                     }
                 }
             }
-            if let Some(ref cf) = spec.color_formula {
-                cf.apply_buffer_in_place(&mut rgba, 4);
+            if fmt == OutputFormat::RawF32 {
+                encode_geotiff_rgba_with_options(
+                    out_w,
+                    out_h,
+                    &rgba,
+                    dst_bounds,
+                    dst_epsg,
+                    q.return_mask,
+                    q.tiff_options,
+                )
+            } else {
+                encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, q.return_mask)
             }
-            encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, q.return_mask)
         }
     }
 }
 
 async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &str) -> Result<Response<Full<Bytes>>, ZarrError> {
+    if q.expression.is_some() {
+        let spec = ZarrRenderSpec::from_query(q)?;
+        if let Some(ref prog) = spec.expr
+            && prog.halo_pixels() > 0
+        {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "spatial operator '{}' requires a 2D neighborhood and cannot be evaluated on point queries",
+                    prog.first_spatial_op_name().unwrap_or("focal")
+                ),
+            });
+        }
+    }
     let Some((xs, ys)) = coords.split_once(',') else {
         return Err(ZarrError::InvalidSelection {
             detail: format!("expected /zarr/point/{{lon}},{{lat}}, got {coords:?}"),
@@ -4199,10 +5664,11 @@ async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &s
         1,
         &caps,
         q,
+        None,
     )
     .await?;
     let refs = wb.block_refs();
-    let src = configure_band_source(&wb, &refs, q, &selection);
+    let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, &selection);
 
     let val_json = if sel_var.meta.dtype.needs_f64() || selection.is_temporal() {
         let v = src.sample_f64_checked(col, row);
@@ -4290,6 +5756,9 @@ async fn handle_preview(
         None => format!("zarr:preview:{out_w}x{out_h}?{raw_query}#{validator}"),
     };
     render_zarr_rect(
+        engine,
+        q.url.as_deref().unwrap_or(""),
+        &validator,
         &store,
         &sel_var,
         &geo,
@@ -4304,6 +5773,7 @@ async fn handle_preview(
         content_type,
         &etag_key,
         if_none_match,
+        engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
     )
     .await
 }
@@ -4418,6 +5888,9 @@ async fn handle_bbox(
         None => format!("zarr:bbox:{bbox_str}:{out_w}x{out_h}?{raw_query}#{validator}"),
     };
     render_zarr_rect(
+        engine,
+        q.url.as_deref().unwrap_or(""),
+        &validator,
         &store,
         &sel_var,
         &geo,
@@ -4432,6 +5905,7 @@ async fn handle_bbox(
         content_type,
         &etag_key,
         if_none_match,
+        engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
     )
     .await
 }
@@ -4445,6 +5919,8 @@ async fn handle_bbox(
 #[derive(Clone)]
 pub(crate) struct OpenedZarrAsset {
     pub(crate) store: ServerZarrStore,
+    pub(crate) store_url: String,
+    pub(crate) validator: String,
     pub(crate) store_prefix: String,
     pub(crate) group_path: Option<String>,
     pub(crate) variable: String,
@@ -4471,7 +5947,7 @@ pub(crate) async fn open_zarr_asset(
     cube_vars_hint: Option<&[String]>,
     require_pinned: bool,
 ) -> Result<Arc<OpenedZarrAsset>, crate::engine::EngineError> {
-    let (store, hierarchy, _) = open_store_and_hierarchy_url(io, href)
+    let (store, hierarchy, validator) = open_store_and_hierarchy_url(io, href)
         .await
         .map_err(zarr_err_to_engine_err)?;
     let group = hierarchy
@@ -4533,6 +6009,8 @@ pub(crate) async fn open_zarr_asset(
 
     Ok(Arc::new(OpenedZarrAsset {
         store,
+        store_url: href.to_string(),
+        validator,
         store_prefix: sel_var.store_prefix,
         group_path: group_hint.map(str::to_string),
         variable: sel_var.name,
@@ -4635,6 +6113,7 @@ pub(crate) fn zarr_asset_covers_bbox(
 /// for multi-asset STAC compositing & band math.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sample_zarr_plane(
+    engine: &TileEngine,
     z: &OpenedZarrAsset,
     dst_bounds: [f64; 4],
     dst_crs: &CrsModel,
@@ -4648,86 +6127,23 @@ pub(crate) async fn sample_zarr_plane(
     let n_px = (out_w as usize) * (out_h as usize);
     let ifd_w = z.meta.shape[z.dims.x_axis] as u32;
     let ifd_h = z.meta.shape[z.dims.y_axis] as u32;
-    let crs_to_pixel = z
-        .geo
-        .affine
-        .invert()
-        .ok_or_else(|| crate::engine::EngineError::BadRequest("singular Zarr affine transform".into()))?;
-
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let step_x = (max_x - min_x) / (out_w.max(1) as f64);
-    let step_y = (max_y - min_y) / (out_h.max(1) as f64);
-    let same_3857 =
-        matches!(dst_crs, CrsModel::Epsg3857) && matches!(z.geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && z.geo.crs.model.is_wgs84_degrees();
-
-    let mut u_coords = vec![f32::NAN; n_px];
-    let mut v_coords = vec![f32::NAN; n_px];
-    let mut min_u = f32::INFINITY;
-    let mut max_u = f32::NEG_INFINITY;
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    let mut any_in = false;
-    let fw = ifd_w as f32;
-    let fh = ifd_h as f32;
-
-    let min_lon_360 = z
-        .geo
-        .crs
-        .model
-        .geographic_0_360_min_lon(&z.geo.affine, ifd_w);
-
-    for py in 0..out_h as usize {
-        let dy = max_y - (py as f64 + 0.5) * step_y;
-        let row_off = py * (out_w as usize);
-        for px in 0..out_w as usize {
-            let dx = min_x + (px as f64 + 0.5) * step_x;
-            if let Some(pm) = poly_mask {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() || !pm.contains(lon, lat) {
-                    continue;
-                }
-            }
-            let (mut sx, sy) = if same_3857 || same_geo {
-                (dx, dy)
-            } else {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() {
-                    continue;
-                }
-                z.geo.crs.model.from_lonlat_deg(lon, lat)
-            };
-            if let Some(min_lon) = min_lon_360
-                && sx < min_lon
-            {
-                sx += 360.0;
-            }
-            if sx.is_finite() && sy.is_finite() {
-                let (col, row) = crs_to_pixel.forward(sx, sy);
-                let uu = (col - 0.5) as f32;
-                let vv = (row - 0.5) as f32;
-                u_coords[row_off + px] = uu;
-                v_coords[row_off + px] = vv;
-                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                    any_in = true;
-                    min_u = min_u.min(uu);
-                    max_u = max_u.max(uu);
-                    min_v = min_v.min(vv);
-                    max_v = max_v.max(vv);
-                }
-            }
-        }
-    }
-
-    if !any_in {
+    let Some(built) = build_zarr_rect_coords(
+        dst_crs,
+        None,
+        dst_bounds,
+        &z.geo,
+        ifd_w,
+        ifd_h,
+        out_w,
+        out_h,
+        0,
+        poly_mask,
+        false,
+    )
+    .map_err(zarr_err_to_engine_err)?
+    else {
         return Ok(vec![f32::NAN; n_px]);
-    }
-
-    let pad = 2u32;
-    let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
-    let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
-    let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
-    let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
+    };
 
     let caps = ZarrCaps::from_env();
     let wb = read_chunk_window_with_slices_and_caps(
@@ -4736,10 +6152,10 @@ pub(crate) async fn sample_zarr_plane(
         &z.meta,
         &z.dims,
         &z.pinned,
-        wx0,
-        wy0,
-        wx1,
-        wy1,
+        built.wx0,
+        built.wy0,
+        built.wx1,
+        built.wy1,
         16,
         &caps,
     )
@@ -4751,19 +6167,41 @@ pub(crate) async fn sample_zarr_plane(
     if !unscale {
         src.scale_offset = None;
     }
-    if let Some(nd) = nodata_override {
+    if let Some(nd) = effective_zarr_nodata(z.dtype, nodata_override) {
         src = src.with_nodata_override(Some(nd));
     }
 
-    let mut plane = vec![f32::NAN; n_px];
-    for i in 0..n_px {
-        let u = u_coords[i];
-        let v = v_coords[i];
-        if u.is_finite() && v.is_finite() {
-            plane[i] = sample_general(&src, u, v, resample);
+    if let Some(ref gpu) = engine.gpu {
+        let zkey = crate::gpu_backend::ZarrGpuSourceKey {
+            store_url: &z.store_url,
+            store_validator: &z.validator,
+            array_path: &z.store_prefix,
+            pinned_slices: &z.pinned,
+            temporal_op: None,
+            temporal_slices: &[],
+            lon_wrap_shift: u32::from(built.lon_wrap_shift),
+        };
+        let cache_key = crate::gpu_backend::GpuBackend::zarr_slab_key(&zkey, 0, &src);
+        let coords = built.coords.as_bbox_coord_source(out_w as usize, out_h as usize);
+        if let Some(crate::gpu_backend::GpuBboxResult::Bytes(raw)) = gpu.try_render_bbox(
+            coords,
+            &crate::gpu_backend::GpuBboxBands::Single {
+                cache_key,
+                src: &src,
+            },
+            &crate::gpu_backend::GpuBboxOutput::F32 { resample },
+        ) {
+            engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+            return Ok(raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect());
         }
     }
-    Ok(plane)
+
+    Ok(built
+        .coords
+        .sample_plane_cpu(&src, built.grid_w, built.grid_h, resample))
 }
 
 /// Footprint validity check for an `OpenedZarrAsset` without fetching chunks.
@@ -4896,7 +6334,7 @@ pub(crate) async fn query_zarr_point_value(
     if !unscale {
         src.scale_offset = None;
     }
-    if let Some(nd) = nodata_override {
+    if let Some(nd) = effective_zarr_nodata(z.dtype, nodata_override) {
         src = src.with_nodata_override(Some(nd));
     }
 
@@ -4926,11 +6364,101 @@ pub(crate) async fn compute_zarr_asset_stats(
 ) -> Result<Value, crate::engine::EngineError> {
     let ifd_w = z.meta.shape[z.dims.x_axis] as u32;
     let ifd_h = z.meta.shape[z.dims.y_axis] as u32;
+    let eff_nodata = effective_zarr_nodata(z.dtype, nodata_override);
+    if z.dtype.needs_f64() {
+        let pixels = if max_size > 0 && (ifd_w > max_size || ifd_h > max_size) {
+            let scale = (max_size as f64) / (ifd_w.max(ifd_h) as f64);
+            let ow = ((ifd_w as f64 * scale).round() as u32).clamp(1, 4096);
+            let oh = ((ifd_h as f64 * scale).round() as u32).clamp(1, 4096);
+            let Some(built) = build_zarr_rect_coords(
+                &z.geo.crs.model,
+                z.geo.crs.epsg,
+                z.geo.bounds,
+                &z.geo,
+                ifd_w,
+                ifd_h,
+                ow,
+                oh,
+                0,
+                None,
+                false,
+            )
+            .map_err(zarr_err_to_engine_err)?
+            else {
+                let stats = crate::stats::compute_f64_band_stats(&[], &z.variable, opts);
+                return Ok(json!({ "b1": stats }));
+            };
+            let caps = ZarrCaps::from_env();
+            let wb = read_chunk_window_with_slices_and_caps(
+                &z.store,
+                &z.store_prefix,
+                &z.meta,
+                &z.dims,
+                &z.pinned,
+                built.wx0,
+                built.wy0,
+                built.wx1,
+                built.wy1,
+                16,
+                &caps,
+            )
+            .await
+            .map_err(zarr_err_to_engine_err)?;
+            record_window_metrics(&wb);
+            let refs = wb.block_refs();
+            let mut src = wb.as_band_source(&refs);
+            if !unscale {
+                src.scale_offset = None;
+            }
+            if let Some(nd) = eff_nodata {
+                src = src.with_nodata_override(Some(nd));
+            }
+            built
+                .coords
+                .sample_plane_cpu_f64(&src, built.grid_w, built.grid_h, ResampleMode::Nearest)
+        } else {
+            let caps = ZarrCaps::from_env();
+            let wb = read_chunk_window_with_slices_and_caps(
+                &z.store,
+                &z.store_prefix,
+                &z.meta,
+                &z.dims,
+                &z.pinned,
+                0,
+                0,
+                ifd_w,
+                ifd_h,
+                16,
+                &caps,
+            )
+            .await
+            .map_err(zarr_err_to_engine_err)?;
+            record_window_metrics(&wb);
+            let refs = wb.block_refs();
+            let mut src = wb.as_band_source(&refs);
+            if !unscale {
+                src.scale_offset = None;
+            }
+            if let Some(nd) = eff_nodata {
+                src = src.with_nodata_override(Some(nd));
+            }
+            let mut px = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
+            for r in 0..ifd_h as i32 {
+                for c in 0..ifd_w as i32 {
+                    px.push(src.sample_f64_checked(c, r));
+                }
+            }
+            px
+        };
+        let stats = crate::stats::compute_f64_band_stats(&pixels, &z.variable, opts);
+        return Ok(json!({ "b1": stats }));
+    }
     let plane: Vec<f32> = if max_size > 0 && (ifd_w > max_size || ifd_h > max_size) {
         let scale = (max_size as f64) / (ifd_w.max(ifd_h) as f64);
         let ow = ((ifd_w as f64 * scale).round() as u32).clamp(1, 4096);
         let oh = ((ifd_h as f64 * scale).round() as u32).clamp(1, 4096);
         sample_zarr_plane(
+            engine,
             z,
             z.geo.bounds,
             &z.geo.crs.model,
@@ -4938,7 +6466,7 @@ pub(crate) async fn compute_zarr_asset_stats(
             oh,
             None,
             ResampleMode::Nearest,
-            nodata_override,
+            eff_nodata,
             unscale,
         )
         .await?
@@ -4965,7 +6493,7 @@ pub(crate) async fn compute_zarr_asset_stats(
         if !unscale {
             src.scale_offset = None;
         }
-        if let Some(nd) = nodata_override {
+        if let Some(nd) = eff_nodata {
             src = src.with_nodata_override(Some(nd));
         }
         let mut px = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
@@ -4981,7 +6509,9 @@ pub(crate) async fn compute_zarr_asset_stats(
 }
 
 /// Exact analytical coverage-weighted zonal statistics on a single Zarr STAC asset.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn compute_zarr_polygon_stats(
+    engine: &TileEngine,
     z: &OpenedZarrAsset,
     mask: &crate::stats::PolygonMask,
     area_weighted: bool,
@@ -4990,6 +6520,7 @@ pub(crate) async fn compute_zarr_polygon_stats(
     opts: &crate::stats::StatsOptions,
 ) -> Result<Value, crate::engine::EngineError> {
     stats::compute_zarr_mask_stats_for_asset(
+        engine,
         &z.store,
         &z.store_prefix,
         &z.variable,
@@ -5095,11 +6626,11 @@ mod tests {
             ),
             (
                 ZarrError::UnsupportedCrs {
-                    crs: "geostationary".into(),
+                    crs: "polyconic".into(),
                     detail: "not modelled".into(),
                 },
                 StatusCode::BAD_REQUEST,
-                "geostationary",
+                "polyconic",
             ),
             (
                 ZarrError::UnsupportedCodec {
@@ -5970,6 +7501,58 @@ mod tests {
         let pt_bytes = r_pt.into_body().collect().await.unwrap().to_bytes();
         let pt_json: Value = serde_json::from_slice(&pt_bytes).unwrap();
         assert_eq!(pt_json["values"][0], serde_json::json!(35.0));
+
+        // 4) Focal operators on /zarr/bbox & /zarr/tiles + 400 rejection on /zarr/{point,points,profile}
+        let r_zb = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/bbox/-1.0,-1.0,1.0,1.0/16x16.npy?url={manifest_url}&variable=temp&expression=focal_max(b1,2)&return_mask=false"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_zb.status(), StatusCode::OK);
+        let zb_bytes = r_zb.into_body().collect().await.unwrap().to_bytes();
+        let zb_hdr = usize::from(u16::from_le_bytes([zb_bytes[8], zb_bytes[9]]));
+        assert_eq!(zb_bytes.len() - (10 + zb_hdr), 16 * 16 * 4);
+
+        let r_zp_err = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/point/1.0,1.0?url={manifest_url}&variable=temp&expression=focal_max(b1,2)"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_zp_err.status(), StatusCode::BAD_REQUEST);
+
+        let r_zpts_err = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/zarr/points?url={manifest_url}&variable=temp&expression=focal_mean(b1,2)"))
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(r#"{"type":"Point","coordinates":[1.0,1.0]}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_zpts_err.status(), StatusCode::BAD_REQUEST);
+
+        let r_zprof_err = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/zarr/profile?url={manifest_url}&variable=temp&expression=grad(b1)"))
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(r#"{"type":"LineString","coordinates":[[0.0,0.0],[1.0,1.0]]}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_zprof_err.status(), StatusCode::BAD_REQUEST);
 
         assert_eq!(
             manifest_gets.load(Ordering::Relaxed),
@@ -6870,5 +8453,267 @@ mod tests {
         }
 
         srv.abort();
+    }
+
+    fn write_test_zarr_v3(
+        dir: &std::path::Path,
+        gm_attrs: Value,
+        x_vals: &[f64],
+        y_vals: &[f64],
+        x_units: Option<&str>,
+        y_units: Option<&str>,
+        data: &[f32],
+    ) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir.join("gm")).unwrap();
+        std::fs::create_dir_all(dir.join("x/c")).unwrap();
+        std::fs::create_dir_all(dir.join("y/c")).unwrap();
+        std::fs::create_dir_all(dir.join("band/c/0")).unwrap();
+
+        let root = serde_json::json!({"zarr_format": 3, "node_type": "group", "attributes": {}});
+        std::fs::write(dir.join("zarr.json"), serde_json::to_vec(&root).unwrap()).unwrap();
+
+        let gm_meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [],
+            "data_type": "int32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": 0,
+            "attributes": gm_attrs
+        });
+        std::fs::write(dir.join("gm/zarr.json"), serde_json::to_vec(&gm_meta).unwrap()).unwrap();
+
+        let mut x_attrs = serde_json::Map::new();
+        x_attrs.insert("axis".into(), serde_json::json!("X"));
+        if let Some(u) = x_units {
+            x_attrs.insert("units".into(), serde_json::json!(u));
+        }
+        let x_meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [x_vals.len()],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [x_vals.len()]}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": 0.0,
+            "dimension_names": ["x"],
+            "attributes": x_attrs
+        });
+        std::fs::write(dir.join("x/zarr.json"), serde_json::to_vec(&x_meta).unwrap()).unwrap();
+        let x_bytes: Vec<u8> = x_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join("x/c/0"), x_bytes).unwrap();
+
+        let mut y_attrs = serde_json::Map::new();
+        y_attrs.insert("axis".into(), serde_json::json!("Y"));
+        if let Some(u) = y_units {
+            y_attrs.insert("units".into(), serde_json::json!(u));
+        }
+        let y_meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [y_vals.len()],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [y_vals.len()]}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": 0.0,
+            "dimension_names": ["y"],
+            "attributes": y_attrs
+        });
+        std::fs::write(dir.join("y/zarr.json"), serde_json::to_vec(&y_meta).unwrap()).unwrap();
+        let y_bytes: Vec<u8> = y_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join("y/c/0"), y_bytes).unwrap();
+
+        let b_meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [y_vals.len(), x_vals.len()],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [y_vals.len(), x_vals.len()]}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": "NaN",
+            "dimension_names": ["y", "x"],
+            "attributes": {"grid_mapping": "gm"}
+        });
+        std::fs::write(dir.join("band/zarr.json"), serde_json::to_vec(&b_meta).unwrap()).unwrap();
+        let b_bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join("band/c/0/0"), b_bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn zarr_info_point_tiles_support_geos_rad_m_omerc_rotated_pole_and_krovak() {
+        use http_body_util::BodyExt;
+        let base_tmp = std::env::temp_dir().join(format!("cogzilla_792_zarr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let engine = Arc::new(TileEngine::new(32 * 1024 * 1024));
+
+        // 1. GOES-16 full-disk geostationary in radians (sweep="x")
+        let n = 64usize;
+        let span = 0.151_872 * 2.0;
+        let dx = span / (n as f64);
+        let x_rad: Vec<f64> = (0..n).map(|i| -0.151_872 + (i as f64 + 0.5) * dx).collect();
+        let y_rad: Vec<f64> = (0..n).map(|i| 0.151_872 - (i as f64 + 0.5) * dx).collect();
+        let d_geos: Vec<f32> = (0..(n * n)).map(|i| (i as f32) + 10.0).collect();
+        let dir_geos_rad = base_tmp.join("geos_rad.zarr");
+        write_test_zarr_v3(
+            &dir_geos_rad,
+            serde_json::json!({
+                "grid_mapping_name": "geostationary",
+                "perspective_point_height": 35_786_023.0,
+                "longitude_of_projection_origin": -75.0,
+                "sweep_angle_axis": "x",
+                "semi_major_axis": 6_378_137.0,
+                "inverse_flattening": 298.257_222_101
+            }),
+            &x_rad,
+            &y_rad,
+            Some("rad"),
+            Some("rad"),
+            &d_geos,
+        );
+        let u_rad = dir_geos_rad.display().to_string();
+        let r_info = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/info?url={u_rad}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_info.status(), StatusCode::OK);
+        let info: Value = serde_json::from_slice(&r_info.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let wb = info["wgs84_bounds"].as_array().unwrap();
+        assert!(wb[0].as_f64().unwrap() < -150.0 && wb[2].as_f64().unwrap() > 0.0, "wgs84_bounds={wb:?}");
+
+        let r_pt = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/-75.0,0.0?url={u_rad}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt.status(), StatusCode::OK);
+
+        // Horizon-straddling tile (z=4/8/7: lon 0..22.5E, lat 0..21.9N) renders cleanly with Earth+space mask
+        let r_tile = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/tiles/WebMercatorQuad/4/8/7.npy?url={u_rad}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_tile.status(), StatusCode::OK);
+        let npy = r_tile.into_body().collect().await.unwrap().to_bytes();
+        let hdr = npy.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let payload = &npy[hdr..];
+        let vals: Vec<f32> = payload.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        // Shape is [2, 256, 256]: band 0 = data, band 1 = mask (f32::MAX valid, f32::MIN space)
+        let mask_plane = &vals[256 * 256..];
+        let n_valid = mask_plane.iter().filter(|&&m| m > 0.0).count();
+        assert!(n_valid > 0 && n_valid < 256 * 256, "expected Earth+space mix, got n_valid={n_valid}");
+
+        // 2. Geostationary in metres (sweep="y")
+        let x_m: Vec<f64> = x_rad.iter().map(|v| v * 35_785_831.0).collect();
+        let y_m: Vec<f64> = y_rad.iter().map(|v| v * 35_785_831.0).collect();
+        let dir_geos_m = base_tmp.join("geos_m.zarr");
+        write_test_zarr_v3(
+            &dir_geos_m,
+            serde_json::json!({
+                "grid_mapping_name": "geostationary",
+                "perspective_point_height": 35_785_831.0,
+                "longitude_of_projection_origin": 0.0,
+                "sweep_angle_axis": "y"
+            }),
+            &x_m,
+            &y_m,
+            Some("m"),
+            Some("m"),
+            &d_geos,
+        );
+        let u_m = dir_geos_m.display().to_string();
+        let r_pt_m = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/0.0,0.0?url={u_m}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt_m.status(), StatusCode::OK);
+
+        // 3. Rotated pole with 0..360 rlon [331.75..363.25] covering Central Europe (10E, 50N)
+        let rlon: Vec<f64> = (0..n).map(|i| 331.75 + i as f64 * 0.5).collect();
+        let rlat: Vec<f64> = (0..n).map(|i| 15.0 - i as f64 * 0.5).collect();
+        let dir_rot = base_tmp.join("rotated.zarr");
+        write_test_zarr_v3(
+            &dir_rot,
+            serde_json::json!({
+                "grid_mapping_name": "rotated_latitude_longitude",
+                "grid_north_pole_latitude": 39.25,
+                "grid_north_pole_longitude": -162.0,
+                "north_pole_grid_longitude": 0.0
+            }),
+            &rlon,
+            &rlat,
+            Some("degrees"),
+            Some("degrees"),
+            &d_geos,
+        );
+        let u_rot = dir_rot.display().to_string();
+        let r_pt_rot = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/10.0,50.0?url={u_rot}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt_rot.status(), StatusCode::OK);
+        let r_tile_rot = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/tiles/WebMercatorQuad/5/16/10.png?url={u_rot}&variable=band&rescale=0,5000")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_tile_rot.status(), StatusCode::OK);
+
+        // 4. Oblique Mercator (CF "oblique_mercator")
+        let crs_om = cogzilla_proj::CrsModel::from_epsg(26931).unwrap();
+        let (jx, jy) = crs_om.from_lonlat_deg(-134.42, 58.30);
+        let x_om: Vec<f64> = (0..n).map(|i| jx - 16_000.0 + (i as f64 + 0.5) * 500.0).collect();
+        let y_om: Vec<f64> = (0..n).map(|i| jy + 16_000.0 - (i as f64 + 0.5) * 500.0).collect();
+        let dir_om = base_tmp.join("omerc.zarr");
+        write_test_zarr_v3(
+            &dir_om,
+            serde_json::json!({
+                "grid_mapping_name": "oblique_mercator",
+                "latitude_of_projection_origin": 57.0,
+                "longitude_of_projection_origin": -133.666_666_666_667,
+                "azimuth_of_central_line": 323.130_102_361_111,
+                "rectified_grid_angle": 323.130_102_361_111,
+                "scale_factor_at_projection_origin": 0.9999,
+                "false_easting": 5_000_000.0,
+                "false_northing": -5_000_000.0,
+                "no_uoff": true,
+                "semi_major_axis": 6_378_137.0,
+                "inverse_flattening": 298.257_222_101
+            }),
+            &x_om,
+            &y_om,
+            Some("m"),
+            Some("m"),
+            &d_geos,
+        );
+        let u_om = dir_om.display().to_string();
+        let r_pt_om = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/-134.42,58.30?url={u_om}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt_om.status(), StatusCode::OK);
+
+        // 5. Krovak (CF "krovak" with EPSG:5514 WKT) over Prague (14.42E, 50.08N)
+        let crs_kr = cogzilla_proj::CrsModel::from_epsg(5514).unwrap();
+        let (kx, ky) = crs_kr.from_lonlat_deg(14.42, 50.08);
+        let x_kr: Vec<f64> = (0..n).map(|i| kx - 16_000.0 + (i as f64 + 0.5) * 500.0).collect();
+        let y_kr: Vec<f64> = (0..n).map(|i| ky + 16_000.0 - (i as f64 + 0.5) * 500.0).collect();
+        let dir_kr = base_tmp.join("krovak.zarr");
+        write_test_zarr_v3(
+            &dir_kr,
+            serde_json::json!({
+                "grid_mapping_name": "krovak",
+                "crs_wkt": "PROJCRS[\"S-JTSK / Krovak East North\",ID[\"EPSG\",5514]]"
+            }),
+            &x_kr,
+            &y_kr,
+            Some("m"),
+            Some("m"),
+            &d_geos,
+        );
+        let u_kr = dir_kr.display().to_string();
+        let r_pt_kr = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/14.42,50.08?url={u_kr}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt_kr.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

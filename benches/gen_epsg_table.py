@@ -44,11 +44,15 @@ DATUM_TOLERANCE_M = 2.0
 UNITS = {"m": (0, 1.0), "ft": (1, 0.3048), "us-ft": (2, 1200.0 / 3937.0)}
 ALLOWED_KEYS = {
     "proj", "zone", "south", "lat_0", "lon_0", "lat_1", "lat_2", "lat_ts", "k", "k_0", "x_0", "y_0",
+    "lonc", "alpha", "gamma", "no_uoff",
     "ellps", "datum", "a", "rf", "b", "R", "units", "no_defs", "type", "towgs84",
 }
 # Method ids shared with epsg_table.rs.
-TM, LCC2, LCC1, AEA, PS_TS, PS_K, LAEA, SINU = range(8)
-METHOD_NAMES = ["Tm", "Lcc2sp", "Lcc1sp", "Albers", "PolarTs", "PolarK", "Laea", "Sinusoidal"]
+TM, LCC2, LCC1, AEA, PS_TS, PS_K, LAEA, SINU, CEA, EQEARTH, OMERC_A, OMERC_B = range(12)
+METHOD_NAMES = [
+    "Tm", "Lcc2sp", "Lcc1sp", "Albers", "PolarTs", "PolarK",
+    "Laea", "Sinusoidal", "Cea", "EqualEarth", "OmercA", "OmercB",
+]
 
 
 def ellipsoid_ok(crs: CRS, allow_sphere: bool):
@@ -93,7 +97,7 @@ def classify(code: int):
         return f"units {d.get('units')}"
     unit_id, unit_m = unit
     proj = d.get("proj")
-    ell = ellipsoid_ok(crs, allow_sphere=proj in ("laea", "sinu"))
+    ell = ellipsoid_ok(crs, allow_sphere=proj in ("laea", "sinu", "cea"))
     if ell is None:
         return "ellipsoid"
     a, rf = ell
@@ -137,6 +141,19 @@ def classify(code: int):
         method, p = LAEA, [lat0, lon0, x0, y0]
     elif proj == "sinu":
         method, p = SINU, [lon0, x0, y0]
+    elif proj == "cea":
+        lat_ts = d.get("lat_ts", 0.0)
+        method, p = CEA, [lat_ts, lon0, x0, y0]
+    elif proj == "eqearth":
+        method, p = EQEARTH, [lon0, x0, y0]
+    elif proj == "omerc":
+        if "lonc" not in d or "alpha" not in d:
+            return "omerc two-point"
+        lonc = d["lonc"]
+        alpha = d["alpha"]
+        gamma = d.get("gamma", alpha)
+        method = OMERC_A if "no_uoff" in d else OMERC_B
+        p = [lat0, lonc, alpha, gamma, k, x0, y0]
     else:
         return f"method {proj}"
 
@@ -157,7 +174,7 @@ def classify(code: int):
         rows.append((code, lon, lat, x1, y1))
     if len(rows) < 3:
         return "too few valid sample points"
-    return (code, method, unit_id, a, rf, p + [0.0] * (6 - len(p))), rows
+    return (code, method, unit_id, a, rf, p + [0.0] * (7 - len(p))), rows
 
 
 def wgs84_like_geographic():

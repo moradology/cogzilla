@@ -134,8 +134,13 @@ fn common_band_render_params() -> Vec<Value> {
         q_str("colormap", false, "JSON-encoded custom discrete or interval colormap"),
         q_str("colormap_type", false, "Colormap type (explicit or linear)"),
         q_bool("return_mask", false, "Include alpha/validity mask in output"),
-        q_str("algorithm", false, "Raster algorithm (hillshade, slope, aspect, contours, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, ...)"),
+        q_str("algorithm", false, "Raster algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, lupton_rgb, pansharpen, ...)"),
         q_str("algorithm_params", false, "JSON-encoded algorithm parameters"),
+        q_str("tiff_compression", false, "GeoTIFF compression codec (none, deflate, zlib, zstd)"),
+        q_str("tiff_predictor", false, "TIFF differencing predictor (auto, 1/none, 2/horizontal, 3/floating_point)"),
+        q_bool("tiff_tiled", false, "Emit Cloud-Optimized tiled GeoTIFF (256x256 default tile size)"),
+        q_int("tiff_tile_size", "COG tile width/height in pixels (multiple of 16 in 16..=4096; implies tiff_tiled=true)"),
+        q_bool("tiff_overviews", false, "Include 2x downsampled overview IFDs in coarsest-to-finest COG order"),
     ]
 }
 
@@ -223,6 +228,14 @@ fn add_family_routes(
         if caps.mosaic {
             v.push(q_str("pixel_selection", false, "Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, lastbandlow, lastbandhigh, count, iqr, medoid, quality_high, quality_low, p10..p90, p<N>, percentile_<N>)"));
             v.push(q_str("quality_expr", false, "Scalar band-math quality score expression evaluated per scene for pixel_selection=quality_high or quality_low"));
+            v.push(q_str("datetime_a", false, "Epoch t1 ISO-8601/RFC3339 instant or interval for dual/multi-window mosaic differencing"));
+            v.push(q_str("datetime_b", false, "Epoch t2 ISO-8601/RFC3339 instant or interval for dual/multi-window mosaic differencing"));
+            v.push(q_str("datetime_c", false, "Optional epoch t3 ISO-8601/RFC3339 instant or interval (max 4 windows)"));
+            v.push(q_str("datetime_d", false, "Optional epoch t4 ISO-8601/RFC3339 instant or interval (max 4 windows)"));
+            v.push(q_str("pixel_selection_a", false, "Override pixel_selection for epoch window t1"));
+            v.push(q_str("pixel_selection_b", false, "Override pixel_selection for epoch window t2"));
+            v.push(q_str("pixel_selection_c", false, "Override pixel_selection for epoch window t3"));
+            v.push(q_str("pixel_selection_d", false, "Override pixel_selection for epoch window t4"));
         }
         if prefix == "/zarr" {
             v.extend(zarr_extra_params());
@@ -536,10 +549,13 @@ fn add_family_routes(
         let mut sp = extra_family();
         sp.extend(common_band_render_params());
         sp.extend(stats_params());
-        sp.push(q_str("coord_crs", false, "CRS of incoming GeoJSON or external FlatGeobuf zones geometry (overrides FlatGeobuf header CRS)"));
+        sp.push(q_str("coord_crs", false, "CRS of incoming GeoJSON or external FlatGeobuf/GeoParquet zones geometry (overrides header / 'geo' CRS metadata)"));
         sp.push(q_bool("area_weighted", false, "Weight statistics by exact WGS84 ellipsoidal pixel ground area (default true; pass area_weighted=false for unweighted CRS-plane TiTiler parity)"));
-        sp.push(q_str("zones_url", false, "Cloud-native FlatGeobuf (.fgb) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree bbox pruning (.parquet returns 501 Not Implemented until GeoParquet lands)"));
+        sp.push(q_str("zones_url", false, "Cloud-native FlatGeobuf (.fgb) or GeoParquet (.parquet / .geoparquet) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree / RowGroup bbox pruning (native GeoArrow geometry encodings return 501 Not Implemented)"));
         sp.push(q_str("id_field", false, "Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)"));
+        sp.push(q_str("columns", false, "Comma-separated zone attribute columns to project from zones_url (by default projects flat scalar columns; nested LIST/MAP columns are skipped unless requested)"));
+        sp.push(q_str("bbox", false, "Optional spatial filter bbox (minx,miny,maxx,maxy) intersected with dataset bounds when pruning zones_url"));
+        sp.push(q_str("bbox_crs", false, "CRS of optional ?bbox= filter (default WGS84)"));
         sp.push(q_bool("return_geometry", false, "Include feature geometries in GeoJSON FeatureCollection / NDJSON statistics responses (default true; pass false for geometry-free lightweight responses)"));
         sp.push(q_str("f", false, "Optional response format override ('ndjson' for application/x-ndjson streaming, or use Accept: application/x-ndjson)"));
         let mut post_sp = sp.clone();
@@ -548,8 +564,8 @@ fn add_family_routes(
         paths.insert(
             format!("{prefix}/statistics"),
             json!({
-                "get": op(tag, &format!("{tag} raster statistics (supports ?zones_url= FlatGeobuf & Accept: application/x-ndjson)"), sp, "application/json"),
-                "post": post_op(tag, &format!("Polygon-clipped {tag} statistics (GeoJSON body or ?zones_url= FlatGeobuf; supports Accept: application/x-ndjson)"), post_sp, "#/components/schemas/GeoJSONFeature", "application/geo+json")
+                "get": op(tag, &format!("{tag} raster statistics (supports ?zones_url= FlatGeobuf/GeoParquet & Accept: application/x-ndjson)"), sp, "application/json"),
+                "post": post_op(tag, &format!("Polygon-clipped {tag} statistics (GeoJSON body or ?zones_url= FlatGeobuf/GeoParquet; supports Accept: application/x-ndjson)"), post_sp, "#/components/schemas/GeoJSONFeature", "application/geo+json")
             }),
         );
 
@@ -872,7 +888,7 @@ pub fn build_openapi_spec() -> Value {
         &mut paths,
         "/stac",
         "SpatioTemporal Asset Catalog",
-        "STAC Item URL",
+        "STAC Item URL (repeatable up to 4 items for multi-epoch t1_/t2_ algebra)",
         FamilyCaps {
             assets: true,
             mosaic: false,

@@ -412,7 +412,10 @@ fn parse_geo_keys(raw_keys: &[u16], double_params: &[f64]) -> GeoKeys {
             3090 => gk.center_easting = get_double(),
             3091 => gk.center_northing = get_double(),
             3092 => gk.scale_at_nat_origin = get_double(),
+            3093 => gk.scale_at_center = get_double(),
+            3094 => gk.azimuth_angle = get_double(),
             3095 => gk.straight_vert_pole_long = get_double(),
+            3096 => gk.rectified_grid_angle = get_double(),
             _ => {}
         }
     }
@@ -1572,5 +1575,22 @@ mod tests {
             let cog = parse_cog(&buf).expect("parse compression TIFF");
             assert_eq!(cog.full_res().compression, expected, "code={code}");
         }
+    }
+
+    #[test]
+    fn parse_geo_keys_extracts_omerc_double_params() {
+        let raw_keys: [u16; 4 + 4 * 4] = [
+            1, 1, 0, 4, // header, 4 keys
+            3075, 0, 1, 3, // CT_ObliqueMercator
+            3093, TAG_GEO_DOUBLE_PARAMS, 1, 0, // scale_at_center
+            3094, TAG_GEO_DOUBLE_PARAMS, 1, 1, // azimuth_angle
+            3096, TAG_GEO_DOUBLE_PARAMS, 1, 2, // rectified_grid_angle
+        ];
+        let doubles = [0.99984, 323.025_796_466_666_66, 323.130_102_361_111_1];
+        let gk = parse_geo_keys(&raw_keys, &doubles);
+        assert_eq!(gk.proj_coord_trans, Some(3));
+        assert_eq!(gk.scale_at_center, Some(0.99984));
+        assert_eq!(gk.azimuth_angle, Some(323.025_796_466_666_66));
+        assert_eq!(gk.rectified_grid_angle, Some(323.130_102_361_111_1));
     }
 }

@@ -71,4 +71,13 @@ impl SpeckleAlgorithm {
     pub const fn halo_pixels(self) -> usize {
         (self.window() as usize) / 2
     }
+
+    /// GPU shader mode integer (`0` = Lee MMSE, `1` = Gamma-MAP).
+    #[inline(always)]
+    pub const fn gpu_mode(self) -> u32 {
+        match self {
+            Self::Lee { .. } => 0,
+            Self::GammaMap { .. } => 1,
+        }
+    }
 }

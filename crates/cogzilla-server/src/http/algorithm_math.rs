@@ -149,7 +149,9 @@ pub(super) fn over_results(
     }
     let mut ops = 0usize;
     for (_, text) in parts {
-        ops += cogzilla_kernel::ExprProgram::compile(text).map_err(super::EngineError::BadRequest)?.ops.len();
+        ops += cogzilla_kernel::ExprProgram::compile(text)
+            .map_err(super::EngineError::BadRequest)?
+            .op_count();
     }
     let max_ops = 2 * ops + 64;
     let whole = typed.and_then(|kind| whole_numbers(kind, false));

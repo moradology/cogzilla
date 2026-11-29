@@ -13,6 +13,8 @@ use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 use cogzilla_kernel::BandSource;
 use futures_util::stream::{self, StreamExt};
 
+use crate::codecs::max_decoded_bytes_per_sample;
+use crate::scientific::f16_to_f32;
 use crate::sharding::{ShardIndexCache, ShardingConfig, read_sharded_inner_chunk};
 use crate::temporal::{
     TemporalOp, TemporalParams, TemporalSlice, TileTemporalAccumulator, decode_sample_f64,
@@ -223,7 +225,8 @@ impl ChunkWindow {
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
             .unwrap_or(usize::MAX);
-        let chunk_bytes = chunk_elems.saturating_mul(meta.dtype.bytes_per_sample());
+        let max_bps = max_decoded_bytes_per_sample(meta)?;
+        let chunk_bytes = chunk_elems.saturating_mul(max_bps);
         let window_bytes = count.saturating_mul(chunk_bytes);
         if window_bytes > caps.max_decoded_window_bytes {
             return Err(ZarrError::CapExceeded {
@@ -704,7 +707,8 @@ async fn read_chunk_coords_with_slices_and_caps(
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
         .unwrap_or(usize::MAX);
-    let chunk_bytes = chunk_elems.saturating_mul(meta.dtype.bytes_per_sample());
+    let max_bps = max_decoded_bytes_per_sample(meta)?;
+    let chunk_bytes = chunk_elems.saturating_mul(max_bps);
     let window_bytes = count.saturating_mul(chunk_bytes);
     if window_bytes > caps.max_decoded_window_bytes {
         return Err(ZarrError::CapExceeded {
@@ -1311,6 +1315,42 @@ pub fn stream_timeseries_chunks(
 
 /// Stream-reduce a 3-D Zarr temporal window in `O(W * H)` pixel memory, fetching and decoding each
 /// unique `(tz, ty, tx)` chunk at most once after validating `caps` up front (#729).
+/// Per-request streaming GPU accumulator handle returned by [`TemporalCubeGpu::start_session`].
+pub trait TemporalGpuSession: Send {
+    #[allow(clippy::too_many_arguments)]
+    fn push_slot_batch(
+        &mut self,
+        state_base: u32,
+        state_row_stride: u32,
+        vw: u32,
+        vh: u32,
+        slices_f32: &[f32],
+        t_vals: &[f32],
+        is_last: &[bool],
+        merge: bool,
+    ) -> Result<(), String>;
+
+    fn finish_grid(self: Box<Self>, op: TemporalOp, tw: u32) -> Result<Vec<f32>, String>;
+}
+
+/// Optional GPU accelerator hook for streaming 3D `(T, Y, X)` temporal reductions.
+pub trait TemporalCubeGpu: Sync {
+    fn should_use_gpu(
+        &self,
+        op: TemporalOp,
+        num_slices: usize,
+        slot_count: usize,
+        tw: usize,
+        th: usize,
+    ) -> bool;
+
+    fn start_session(&self, total_state_elems: usize)
+    -> Result<Box<dyn TemporalGpuSession>, String>;
+}
+
+/// Stream-reduce a 3-D Zarr temporal window in `O(W * H)` pixel memory via single-pass
+/// `f64` Welford, fetching and decoding each unique `(tz, ty, tx)` chunk at most once after
+/// validating `caps` up front (#729).
 #[allow(clippy::too_many_arguments)]
 pub async fn read_temporal_window_with_caps(
     store: &dyn ZarrStore,
@@ -1328,6 +1368,46 @@ pub async fn read_temporal_window_with_caps(
     nodata_override: Option<f64>,
     unscale: bool,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
+    read_temporal_window_with_caps_and_gpu(
+        store,
+        array_prefix,
+        meta,
+        dims,
+        op,
+        slices,
+        x0,
+        y0,
+        x1,
+        y1,
+        max_concurrency,
+        caps,
+        nodata_override,
+        unscale,
+        None,
+    )
+    .await
+}
+
+/// Stream-reduce a 3-D Zarr temporal window, offloading non-`f64` cubes to GPU Welford when
+/// `gpu` is provided and [`TemporalCubeGpu::should_use_gpu`] approves (#806).
+#[allow(clippy::too_many_arguments)]
+pub async fn read_temporal_window_with_caps_and_gpu(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    dims: &ArrangedDims,
+    op: TemporalOp,
+    slices: &[TemporalSlice],
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+    nodata_override: Option<f64>,
+    unscale: bool,
+    gpu: Option<&dyn TemporalCubeGpu>,
+) -> Result<ZarrWindowBlocks, ZarrError> {
     if meta.rank() != 3 {
         return Err(ZarrError::InvalidSelection {
             detail: format!("temporal_op requires a 3-D array, got {}D", meta.rank()),
@@ -1336,7 +1416,7 @@ pub async fn read_temporal_window_with_caps(
     let ea = dims.extra_axis().ok_or_else(|| ZarrError::InvalidSelection {
         detail: "3-D array has no extra/temporal axis".into(),
     })?;
-    read_temporal_window_nd_with_caps(
+    read_temporal_window_nd_with_caps_and_gpu(
         store,
         array_prefix,
         meta,
@@ -1354,6 +1434,7 @@ pub async fn read_temporal_window_with_caps(
         caps,
         nodata_override,
         unscale,
+        gpu,
     )
     .await
 }
@@ -1381,6 +1462,52 @@ pub async fn read_temporal_window_nd_with_caps(
     nodata_override: Option<f64>,
     unscale: bool,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
+    read_temporal_window_nd_with_caps_and_gpu(
+        store,
+        array_prefix,
+        meta,
+        dims,
+        time_axis,
+        pinned,
+        op,
+        params,
+        slices,
+        x0,
+        y0,
+        x1,
+        y1,
+        max_concurrency,
+        caps,
+        nodata_override,
+        unscale,
+        None,
+    )
+    .await
+}
+
+/// Stream-reduce any 3-D or `?sel=`-pinned N-D Zarr temporal window, optionally offloading
+/// non-`f64` Welford ops to GPU when `gpu` approves (#729, #797, #806).
+#[allow(clippy::too_many_arguments)]
+pub async fn read_temporal_window_nd_with_caps_and_gpu(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    dims: &ArrangedDims,
+    time_axis: usize,
+    pinned: &[(usize, u64)],
+    op: TemporalOp,
+    params: &TemporalParams,
+    slices: &[TemporalSlice],
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+    nodata_override: Option<f64>,
+    unscale: bool,
+    gpu: Option<&dyn TemporalCubeGpu>,
+) -> Result<ZarrWindowBlocks, ZarrError> {
     params.validate_for_op(op, slices.len())?;
 
     let window = ChunkWindow::from_pixel_window_dims(meta, dims, x0, y0, x1, y1)?;
@@ -1406,25 +1533,43 @@ pub async fn read_temporal_window_nd_with_caps(
 
     let tw = window.tile_w as usize;
     let th = window.tile_h as usize;
-    let mut accumulators = Vec::with_capacity(window.chunk_count());
     let mut slot_dims = Vec::with_capacity(window.chunk_count());
     for gy in 0..window.grid_h {
         let ty = window.ty0 + gy;
         for gx in 0..window.grid_w {
             let tx = window.tx0 + gx;
             let (vw, vh) = window.valid_chunk_dims(tx, ty);
-            accumulators.push(TileTemporalAccumulator::new_with_params(
-                op,
-                params,
-                tw,
-                th,
-                vw as usize,
-                vh as usize,
-            ));
             slot_dims.push((tx, ty, vw as usize, vh as usize));
         }
     }
 
+    let slot_plane = tw.checked_mul(th).unwrap_or(0);
+    let total_state_elems = slot_dims.len().checked_mul(slot_plane).unwrap_or(0);
+    let can_gpu = gpu
+        .filter(|_| {
+            op.supports_gpu()
+                && !meta.dtype.needs_f64()
+                && !matches!(
+                    meta.dtype,
+                    SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12
+                )
+                && tw <= 65_535
+                && total_state_elems > 0
+        })
+        .filter(|g| g.should_use_gpu(op, slices.len(), slot_dims.len(), tw, th));
+    let mut gpu_session = can_gpu.and_then(|g| g.start_session(total_state_elems).ok());
+
+    let mut accumulators = if gpu_session.is_none() {
+        slot_dims
+            .iter()
+            .map(|&(_, _, vw, vh)| {
+                TileTemporalAccumulator::new_with_params(op, params, tw, th, vw, vh)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut slot_started = vec![false; slot_dims.len()];
     let prefix = array_prefix.trim_matches('/');
     let concurrency = max_concurrency.max(1);
     let index_cache = Arc::new(ShardIndexCache::new());
@@ -1479,27 +1624,91 @@ pub async fn read_temporal_window_nd_with_caps(
             });
         }
         let (_, _, vw, vh) = slot_dims[slot];
-        let acc = &mut accumulators[slot];
-        for s in &plan.tz_groups[tz_pos].1 {
-            let (sin_wt, cos_wt) = if is_harmonic {
-                (omega * s.t_val).sin_cos()
-            } else {
-                (0.0, 0.0)
-            };
-            for r in 0..vh {
-                let px_row = r * tw;
-                for c in 0..vw {
-                    let y = plan.decode_sample(&bytes, s.lz, r, c);
-                    acc.update_pixel_with_trig(px_row + c, y, s.t_val, cos_wt, sin_wt, s.is_last);
+        if let Some(session) = gpu_session.as_mut() {
+            let tz_slices = &plan.tz_groups[tz_pos].1;
+            let mut batch_f32 = Vec::with_capacity(tz_slices.len() * vw * vh);
+            let mut t_vals_f32 = Vec::with_capacity(tz_slices.len());
+            let mut last_flags = Vec::with_capacity(tz_slices.len());
+            for s in tz_slices {
+                t_vals_f32.push(s.t_val as f32);
+                last_flags.push(s.is_last);
+                for r in 0..vh {
+                    for c in 0..vw {
+                        let y = plan.decode_sample(&bytes, s.lz, r, c);
+                        batch_f32.push(if y.is_finite() { y as f32 } else { f32::NAN });
+                    }
+                }
+            }
+            session
+                .push_slot_batch(
+                    (slot * slot_plane) as u32,
+                    tw as u32,
+                    vw as u32,
+                    vh as u32,
+                    &batch_f32,
+                    &t_vals_f32,
+                    &last_flags,
+                    slot_started[slot],
+                )
+                .map_err(|detail| ZarrError::Codec {
+                    codec: "gpu-temporal".into(),
+                    chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
+                    detail,
+                })?;
+            slot_started[slot] = true;
+        } else {
+            let acc = &mut accumulators[slot];
+            for s in &plan.tz_groups[tz_pos].1 {
+                let (sin_wt, cos_wt) = if is_harmonic {
+                    (omega * s.t_val).sin_cos()
+                } else {
+                    (0.0, 0.0)
+                };
+                for r in 0..vh {
+                    let px_row = r * tw;
+                    for c in 0..vw {
+                        let y = plan.decode_sample(&bytes, s.lz, r, c);
+                        acc.update_pixel_with_trig(px_row + c, y, s.t_val, cos_wt, sin_wt, s.is_last);
+                    }
                 }
             }
         }
     }
 
-    let blocks = accumulators
-        .into_iter()
-        .map(TileTemporalAccumulator::finalize)
-        .collect();
+    let blocks = if let Some(session) = gpu_session {
+        let gpu_out = session
+            .finish_grid(op, tw as u32)
+            .map_err(|detail| ZarrError::Codec {
+                codec: "gpu-temporal".into(),
+                chunk_key: prefix.into(),
+                detail,
+            })?;
+        slot_dims
+            .iter()
+            .enumerate()
+            .map(|(slot, &(_, _, vw, vh))| {
+                let start = slot * slot_plane;
+                let mut slab = AlignedF32Slab::new_uninit(slot_plane);
+                slab.as_mut_slice().copy_from_slice(&gpu_out[start..start + slot_plane]);
+                let stats = compute_stats_f32(slab.as_slice(), tw, vw, vh);
+                if stats.all_nodata {
+                    None
+                } else {
+                    Some(DecodedBand {
+                        data: BandData::F32(slab),
+                        width: vw as u32,
+                        height: vh as u32,
+                        stats,
+                    })
+                }
+            })
+            .collect()
+    } else {
+        accumulators
+            .into_iter()
+            .map(TileTemporalAccumulator::finalize)
+            .collect()
+    };
     Ok(ZarrWindowBlocks {
         window,
         blocks,
@@ -1878,33 +2087,6 @@ pub(crate) fn compute_stats_f64(data: &[f64], stride: usize, vw: usize, vh: usiz
             max: max as f32,
         }
     }
-}
-
-/// Convert IEEE 754 binary16 bits to `f32`.
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = ((bits >> 10) & 0x1F) as u32;
-    let mant = (bits & 0x03FF) as u32;
-    let f_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            // Subnormal
-            let mut m = mant;
-            let mut e = 127 - 14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            sign | (e << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7F80_0000 | (mant << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(f_bits)
 }
 
 #[cfg(test)]
@@ -2512,5 +2694,162 @@ mod tests {
         .expect("TheilSen > 256 slices must be rejected");
         assert!(matches!(err, ZarrError::InvalidSelection { .. }));
         assert_eq!(fresh_store.get_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn sharded_v3_fixedscaleoffset_and_holes_and_widening_zarr_caps() {
+        use base64::Engine;
+        // Python-generated 4x4 float64 sharded array (inner chunks 2x2) with numcodecs.fixedscaleoffset
+        let zjson = br#"{
+            "shape":[4,4],
+            "data_type":"float64",
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4,4]}},
+            "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
+            "fill_value":0.0,
+            "codecs":[{
+                "name":"sharding_indexed",
+                "configuration":{
+                    "chunk_shape":[2,2],
+                    "codecs":[
+                        {"name":"numcodecs.fixedscaleoffset","configuration":{"offset":100.0,"scale":4.0,"dtype":"float64","astype":"int16"}},
+                        {"name":"bytes","configuration":{"endian":"little"}},
+                        {"name":"zstd","configuration":{"level":3,"checksum":false}}
+                    ],
+                    "index_codecs":[{"name":"bytes","configuration":{"endian":"little"}},{"name":"crc32c"}],
+                    "index_location":"end"
+                }
+            }],
+            "zarr_format":3
+        }"#;
+        let meta = ArrayMeta::from_v3(zjson).unwrap();
+        let shard_bytes = base64::engine::general_purpose::STANDARD
+            .decode("KLUv/SAIQQAAAAABAAQABQAotS/9IAhBAAAIAAkADAANACi1L/0gCEEAAAIAAwAGAAcAKLUv/SAIQQAACgALAA4ADwAAAAAAAAAAABEAAAAAAAAAIgAAAAAAAAARAAAAAAAAABEAAAAAAAAAEQAAAAAAAAAzAAAAAAAAABEAAAAAAAAA55jZ7g==")
+            .unwrap();
+        let mut store = MemoryStore::new();
+        store.insert("sh/c/0/0", shard_bytes);
+
+        let wb = read_chunk_window(&store, "sh", &meta, 0, 0, 4, 4).await.unwrap();
+        let refs = wb.block_refs();
+        let src = wb.as_band_source(&refs);
+        for y in 0..4i32 {
+            for x in 0..4i32 {
+                let expected = (y * 4 + x) as f64 * 0.25 + 100.0;
+                assert_eq!(src.sample_checked(x, y) as f64, expected);
+            }
+        }
+
+        // Missing-chunk hole with finite logical fill_value (-3276.8) and FixedScaleOffset
+        let hole_zarray = br#"{
+            "zarr_format":2,
+            "shape":[4,4],
+            "chunks":[2,2],
+            "dtype":"<f8",
+            "fill_value":-3276.8,
+            "filters":[{"id":"fixedscaleoffset","scale":10.0,"offset":0.0,"dtype":"<f8","astype":"<i2"}],
+            "compressor":null
+        }"#;
+        let hole_meta = ArrayMeta::from_v2(hole_zarray, None).unwrap();
+        let mut hole_store = MemoryStore::new();
+        // Only write chunk 0.0 (with one sentinel -32768 -> -3276.8 nodata); 0.1/1.0/1.1 are holes.
+        let c00: Vec<u8> = [100i16, 200, 300, -32768]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        hole_store.insert("hole/0.0", c00);
+        let hole_wb = read_chunk_window(&hole_store, "hole", &hole_meta, 0, 0, 4, 4)
+            .await
+            .unwrap();
+        let b0 = hole_wb.blocks[0].as_ref().unwrap();
+        assert!(!b0.stats.all_nodata);
+        assert!(!b0.stats.no_nodata);
+        assert_eq!(b0.stats.min, 10.0);
+        assert_eq!(b0.stats.max, 30.0);
+        assert!(hole_wb.blocks[1].is_none());
+        assert!(hole_wb.blocks[2].is_none());
+        assert!(hole_wb.blocks[3].is_none());
+
+        // ZarrCaps must account for widening inner codec (f32 logical -> f64 wire inside sharding_indexed)
+        let wide_shard_json = br#"{
+            "shape":[8,8],
+            "data_type":"float32",
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[8,8]}},
+            "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
+            "fill_value":0.0,
+            "codecs":[{
+                "name":"sharding_indexed",
+                "configuration":{
+                    "chunk_shape":[4,4],
+                    "codecs":[
+                        {"name":"numcodecs.astype","configuration":{"encode_dtype":"float64","decode_dtype":"float32"}},
+                        {"name":"bytes","configuration":{"endian":"little"}}
+                    ],
+                    "index_codecs":[{"name":"bytes","configuration":{"endian":"little"}}],
+                    "index_location":"end"
+                }
+            }],
+            "zarr_format":3
+        }"#;
+        let wide_meta = ArrayMeta::from_v3(wide_shard_json).unwrap();
+        // 16 elems * 8 bytes (wire f64) = 128 bytes per inner chunk (vs 64 bytes at logical f32).
+        let cap_100 = ZarrCaps {
+            max_chunks_per_request: 16,
+            max_decoded_window_bytes: 100,
+            ..ZarrCaps::default()
+        };
+        let empty_store = MemoryStore::new();
+        let err = read_chunk_window_for_band_with_caps(
+            &empty_store,
+            "w",
+            &wide_meta,
+            None,
+            0,
+            0,
+            1,
+            1,
+            1,
+            &cap_100,
+        )
+        .await
+        .err()
+        .expect("widening inner codec should exceed 100-byte ZarrCaps");
+        assert!(matches!(err, ZarrError::CapExceeded { computed: 128, cap: 100, .. }), "{err}");
+
+        // Sharded V3 inner chunks combining numcodecs.delta(i64 <- i32) + numcodecs.pcodec + zstd
+        let delta_pco_json = br#"{
+            "shape":[4,4],
+            "data_type":"int64",
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4,4]}},
+            "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
+            "fill_value":0,
+            "codecs":[{
+                "name":"sharding_indexed",
+                "configuration":{
+                    "chunk_shape":[2,2],
+                    "codecs":[
+                        {"name":"numcodecs.delta","configuration":{"dtype":"int64","astype":"int32"}},
+                        {"name":"numcodecs.pcodec","configuration":{"level":4}},
+                        {"name":"zstd","configuration":{"level":0,"checksum":false}}
+                    ],
+                    "index_codecs":[{"name":"bytes","configuration":{"endian":"little"}},{"name":"crc32c"}],
+                    "index_location":"end"
+                }
+            }],
+            "zarr_format":3
+        }"#;
+        let dp_meta = ArrayMeta::from_v3(delta_pco_json).unwrap();
+        let dp_shard = base64::engine::general_purpose::STANDARD
+            .decode("KLUv/SAkIQEAcGNvIQMAAgEEAQMDAAAAMgAIILy+EABgNDwSAEBZcxcAIQAAKLUv/SAkIQEAcGNvIQMAAgEEAQMDAAAAMgAIILy+EABgNDwSAEA6aR0AIQAAKLUv/SAkIQEAcGNvIQMAAgEEAQMDAAAAMgAIILy+EABgNDwSAIDR8BgAIQAAKLUv/SAkIQEAcGNvIQMAAgEEAQMDAAAAMgAIILy+EABgNDwSAICy5h4AIQAAAAAAAAAAAAAtAAAAAAAAAFoAAAAAAAAALQAAAAAAAAAtAAAAAAAAAC0AAAAAAAAAhwAAAAAAAAAtAAAAAAAAANPKylQ=")
+            .unwrap();
+        let mut dp_store = MemoryStore::new();
+        dp_store.insert("dp/c/0/0", dp_shard);
+        let dp_wb = read_chunk_window(&dp_store, "dp", &dp_meta, 0, 0, 4, 4).await.unwrap();
+        let dp_refs = dp_wb.block_refs();
+        let dp_src = dp_wb.as_band_source(&dp_refs);
+        for y in 0..4i32 {
+            for x in 0..4i32 {
+                let expected = 1_000_000_000_i64 + ((y * 4 + x) as i64) * 100_000_000;
+                assert_eq!(dp_src.sample_f64_checked(x, y), expected as f64);
+            }
+        }
     }
 }

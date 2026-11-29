@@ -152,6 +152,87 @@ if method == Method::POST && path == "/mosaic/register" {
 //   GET  /mosaicjson/tiles/{tms}/{z}/{x}/{y}[@scale][.{ext}]?url=...
 //   POST /mosaicjson/validate
 // ------------------------------------------------------------------------
+if pq.has_temporal_windows() && segs.first() == Some(&"mosaicjson") {
+    let sub = &segs[1..];
+    let handles_temporal = match (&method, sub) {
+        (&Method::GET, ["point", _] | ["bbox", _] | ["bbox", _, _] | ["statistics"]) => true,
+        (&Method::POST, ["points"] | ["profile"] | ["statistics"]) => true,
+        (&Method::POST, [s]) if *s == "feature" || s.starts_with("feature.") => true,
+        (&Method::POST, ["feature", _]) => true,
+        (&Method::GET, ["tiles", _, zs, xs, ys] | ["tiles", zs, xs, ys])
+            if parse_u8_like(zs).is_some()
+                && parse_u32_like(xs).is_some()
+                && parse_y_scale_ext(ys).is_some() =>
+        {
+            true
+        }
+        _ => false,
+    };
+    if handles_temporal {
+        if let Err(e) = super::mosaic_bitemporal::parse_window_specs(&pq) {
+            return to_http_response(&engine, Err(e), if_none_match);
+        }
+        let Some(u) = pq.urls.first().cloned() else {
+            return to_http_response(
+                &engine,
+                Err(EngineError::BadRequest("missing ?url=".into())),
+                if_none_match,
+            );
+        };
+        let catalog =
+            match super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(&engine, &u, raw_query)
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => return to_http_response(&engine, Err(e), if_none_match),
+            };
+        let tile_parsed = if method == Method::GET {
+            match sub {
+                ["tiles", tms, zs, xs, ys] => Some((*tms, zs, xs, ys)),
+                ["tiles", zs, xs, ys] => Some(("WebMercatorQuad", zs, xs, ys)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((tms, zs, xs, ys)) = tile_parsed {
+            let (Some(z), Some(x), Some((y, sc, ext))) = (
+                parse_u8_like(zs),
+                parse_u32_like(xs),
+                parse_y_scale_ext(ys),
+            ) else {
+                return to_http_response(
+                    &engine,
+                    Err(EngineError::BadRequest("invalid /mosaicjson/tiles coord".into())),
+                    if_none_match,
+                );
+            };
+            return super::mosaic_bitemporal::render_temporal_mosaic_tile(
+                &engine,
+                catalog,
+                tms,
+                (z, x, y, sc, ext),
+                &pq,
+                path,
+                raw_query,
+                if_none_match,
+            )
+            .await;
+        }
+        return super::mosaic_bitemporal::handle_catalog_subroute(
+            engine,
+            catalog,
+            method,
+            sub,
+            pq,
+            req,
+            path,
+            raw_query,
+            if_none_match,
+        )
+        .await;
+    }
+}
 if matches!(segs, ["mosaicjson", "statistics"]) && matches!(method, Method::GET | Method::POST) {
     return match handle_mosaic_statistics(&engine, &method, pq, req).await {
         Ok(r) => r,
@@ -945,6 +1026,12 @@ if method == Method::GET
                             3857,
                             pq.jpeg_quality,
                             pq.return_mask,
+                            geotiff_stage_options(
+                                &pq,
+                                fmt,
+                                ct,
+                                matches!(array_asked(&pq, segs.last()), Some(ArrayAsked::Typed(..))),
+                            ),
                         );
                         let data = mosaic_array_in_its_type(
                             &engine,
@@ -1013,6 +1100,58 @@ if method == Method::GET
 //   GET /mosaic/{name}/tiles/{z}/{x}/{y}[@scale][.{ext}]
 // ------------------------------------------------------------------------
 if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == Some(&"tiles") {
+    let coords = match segs {
+        ["mosaic", "tiles", tms, zs, xs, ys] => (
+            *tms,
+            parse_u8_like(zs),
+            parse_u32_like(xs),
+            parse_y_scale_ext(ys),
+        ),
+        ["mosaic", "tiles", zs, xs, ys] => (
+            "WebMercatorQuad",
+            parse_u8_like(zs),
+            parse_u32_like(xs),
+            parse_y_scale_ext(ys),
+        ),
+        _ => ("WebMercatorQuad", None, None, None),
+    };
+    if pq.has_temporal_windows()
+        && let (tms, Some(z), Some(x), Some((y, sc, ext))) = coords
+    {
+        if pq.urls.len() != 1 {
+            return to_http_response(
+                &engine,
+                Err(EngineError::BadRequest(
+                    "temporal window mosaic differencing requires a single catalog ?url= (GeoParquet or STAC FeatureCollection)".into(),
+                )),
+                if_none_match,
+            );
+        }
+        if let Err(e) = super::mosaic_bitemporal::parse_window_specs(&pq) {
+            return to_http_response(&engine, Err(e), if_none_match);
+        }
+        let catalog = match super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(
+            &engine,
+            &pq.urls[0],
+            raw_query,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => return to_http_response(&engine, Err(e), if_none_match),
+        };
+        return super::mosaic_bitemporal::render_temporal_mosaic_tile(
+            &engine,
+            catalog,
+            tms,
+            (z, x, y, sc, ext),
+            &pq,
+            path,
+            raw_query,
+            if_none_match,
+        )
+        .await;
+    }
     let coords = match segs {
         ["mosaic", "tiles", "WebMercatorQuad", zs, xs, ys]
         | ["mosaic", "tiles", zs, xs, ys] => (
@@ -1128,6 +1267,12 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == So
                             buf_bbox,
                             3857,
                             pq.return_mask,
+                            geotiff_stage_options(
+                                &pq,
+                                fmt,
+                                ct,
+                                matches!(array_asked(&pq, segs.last()), Some(ArrayAsked::Typed(..))),
+                            ),
                         );
                         let b = mosaic_array_in_its_type(
                             &engine,
@@ -1181,6 +1326,37 @@ if method == Method::GET && segs.len() == 3 && segs[0] == "mosaic" && segs[2] ==
 
 if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == Some(&"tiles") {
     let cat_name = segs[1];
+    let tms_coords = match segs {
+        ["mosaic", _, "tiles", tms, zs, xs, ys] => (
+            *tms,
+            parse_u8_like(zs),
+            parse_u32_like(xs),
+            parse_y_scale_ext(ys),
+        ),
+        ["mosaic", _, "tiles", zs, xs, ys] => (
+            "WebMercatorQuad",
+            parse_u8_like(zs),
+            parse_u32_like(xs),
+            parse_y_scale_ext(ys),
+        ),
+        _ => ("WebMercatorQuad", None, None, None),
+    };
+    if pq.has_temporal_windows()
+        && let (Some(catalog), (tms, Some(z), Some(x), Some((y, sc, ext)))) =
+            (engine.get_catalog(cat_name), tms_coords)
+    {
+        return super::mosaic_bitemporal::render_temporal_mosaic_tile(
+            &engine,
+            catalog,
+            tms,
+            (z, x, y, sc, ext),
+            &pq,
+            path,
+            raw_query,
+            if_none_match,
+        )
+        .await;
+    }
     let coords = match segs {
         ["mosaic", _, "tiles", "WebMercatorQuad", zs, xs, ys]
         | ["mosaic", _, "tiles", zs, xs, ys] => (
@@ -1216,6 +1392,33 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == So
             if_none_match,
         ),
     };
+}
+if pq.has_temporal_windows()
+    && segs.len() >= 3
+    && segs[0] == "mosaic"
+    && segs[1] != "tiles"
+    && segs[1] != "register"
+{
+    let cat_name = segs[1];
+    let Some(catalog) = engine.get_catalog(cat_name) else {
+        return to_http_response(
+            &engine,
+            Err(EngineError::NotFound(format!("mosaic catalog '{cat_name}'"))),
+            if_none_match,
+        );
+    };
+    return super::mosaic_bitemporal::handle_catalog_subroute(
+        engine,
+        catalog,
+        method,
+        &segs[2..],
+        pq,
+        req,
+        path,
+        raw_query,
+        if_none_match,
+    )
+    .await;
 }
     let allow = if matches!(
         segs,
@@ -1336,13 +1539,16 @@ where
     };
 
     if let Some(zones_url) = pq.zones_url.as_deref() {
-        return super::statistics::execute_fgb_zones_statistics(
+        return super::statistics::execute_zones_statistics(
             engine,
             zones_url,
             pq.id_field.as_deref(),
+            pq.columns.as_deref(),
             pq.return_geometry,
             pq.coord_crs.as_ref(),
             Some(mj.bounds),
+            pq.bbox_param,
+            pq.bbox_crs.as_ref().map(|(c, _)| c),
             ndjson,
             move |mask, bbox| compute_for_mask(mask, bbox),
         )
@@ -1462,7 +1668,7 @@ fn geoparquet_opts_from_json(spec: &serde_json::Value) -> crate::geoparquet_cata
     opts
 }
 
-fn geoparquet_opts_from_query(raw_query: &str) -> crate::geoparquet_catalog::GeoparquetOptions {
+pub(super) fn geoparquet_opts_from_query(raw_query: &str) -> crate::geoparquet_catalog::GeoparquetOptions {
     let mut opts = crate::geoparquet_catalog::GeoparquetOptions::default();
     for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
         let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
@@ -1493,7 +1699,7 @@ fn geoparquet_opts_from_query(raw_query: &str) -> crate::geoparquet_catalog::Geo
     opts
 }
 
-async fn resolve_geoparquet_catalog(
+pub(super) async fn resolve_geoparquet_catalog(
     engine: &TileEngine,
     url: &str,
     opts: crate::geoparquet_catalog::GeoparquetOptions,
@@ -1614,6 +1820,7 @@ async fn render_scene_catalog_tile(
                     buf_bbox,
                     3857,
                     pq.return_mask,
+                    pq.geotiff_write_options(),
                 );
                 Ok((b, ct))
             } else {
@@ -1670,6 +1877,7 @@ async fn render_scene_catalog_tile(
                     buf_bbox,
                     3857,
                     pq.return_mask,
+                    pq.geotiff_write_options(),
                 );
                 Ok((b, ct))
             }

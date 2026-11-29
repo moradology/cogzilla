@@ -46,6 +46,17 @@
   }
   #dropzone.over { border-color: var(--accent); color: var(--accent); }
   #status { margin-top: 10px; font-size: 12px; color: #f0a35e; min-height: 18px; }
+  @media (max-width: 780px) {
+    body { flex-direction: column-reverse; overflow: hidden; }
+    #mapwrap { flex: none; width: 100%; height: 50vh; min-height: 280px; }
+    aside {
+      width: 100%; flex: 1; min-height: 0; border-right: none;
+      border-top: 1px solid var(--line); padding: 12px 14px 18px;
+    }
+    #hud { top: 10px; left: 10px; right: 54px; gap: 10px; padding: 6px 10px; }
+    #hud b { font-size: 14px; }
+    #hud span { font-size: 10px; }
+  }
 </style>
 </head>
 <body>

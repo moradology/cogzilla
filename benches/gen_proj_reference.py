@@ -14,6 +14,7 @@ projection math alone and no datum shift enters.
 import math
 from pathlib import Path
 
+from pyproj import Transformer
 from rasterio.warp import transform
 
 OUT = Path(__file__).resolve().parent.parent / "crates/cogzilla-proj/tests/data/proj_reference_data.rs"
@@ -139,6 +140,63 @@ CASES = [
      user(24, gcs=4326, center_long=-60.0, false_easting=5000000.0, false_northing=10000000.0),
      "+proj=sinu +lon_0=-60 +x_0=5000000 +y_0=10000000 +ellps=WGS84 +units=m", WGS84,
      grid([-179.0, -100.0, -60.0, -34.0, 119.0], [-56.0, -15.0, 0.0, 13.0, 75.0])),
+    ("EPSG:26931 NAD83 Alaska Zone 1 (omerc Variant A)", epsg(26931), "EPSG:26931", "EPSG:4269",
+     grid([-138.0, -135.5, -133.666666666667, -131.0], [55.0, 57.0, 59.5])),
+    ("EPSG:6394 NAD83(2011) Alaska Zone 1 (omerc Variant A)", epsg(6394), "EPSG:6394", "EPSG:6318",
+     grid([-138.0, -135.5, -131.0], [55.0, 57.0, 59.5])),
+    ("EPSG:3375 GDM2000 Peninsula RSO (omerc alpha != gamma)", epsg(3375), "EPSG:3375", "EPSG:4742",
+     grid([100.2, 101.9, 103.8], [1.4, 4.0, 6.4])),
+    ("custom Hotine Oblique Mercator Variant A (CT_ObliqueMercator=3, alpha != gamma)",
+     user(3, center_lat=4.0, center_long=102.25, azimuth_angle=323.02579646666666,
+          rectified_grid_angle=323.1301023611111, scale_at_center=0.99984,
+          false_easting=804671.0, false_northing=0.0),
+     "+proj=omerc +no_uoff +lat_0=4 +lonc=102.25 +alpha=323.02579646666666 +gamma=323.1301023611111 +k=0.99984 +x_0=804671 +y_0=0 +ellps=GRS80 +units=m", GRS80,
+     grid([100.2, 101.9, 103.8], [1.4, 4.0, 6.4])),
+    ("custom Hotine Oblique Mercator Variant B (center origin, 9815)",
+     user(9815, gcs=4326, center_lat=27.5188288055556, center_long=52.6035391666667,
+          azimuth_angle=0.571661194444444, rectified_grid_angle=0.571661194444444,
+          scale_at_center=0.999895934, false_easting=658377.437, false_northing=3044969.194),
+     "+proj=omerc +lat_0=27.5188288055556 +lonc=52.6035391666667 +alpha=0.571661194444444 +gamma=0.571661194444444 +k=0.999895934 +x_0=658377.437 +y_0=3044969.194 +ellps=WGS84 +units=m", WGS84,
+     grid([51.0, 52.6, 54.0], [26.0, 27.5, 29.0])),
+    ("EPSG:5514 S-JTSK / Krovak East North (Prague & Bratislava, S-JTSK Helmert)",
+     epsg(5514),
+     "+proj=pipeline +step +proj=unitconvert +xy_in=deg +xy_out=rad +step +proj=push +v_3 +step +proj=cart +ellps=WGS84 +step +proj=helmert +x=-589 +y=-76 +z=-480 +step +inv +proj=cart +ellps=bessel +step +proj=pop +v_3 +step +proj=krovak +lat_0=49.5 +lon_0=24.833333333333332 +alpha=30.28813975277778 +k=0.9999 +x_0=0 +y_0=0 +ellps=bessel",
+     WGS84,
+     [(14.42, 50.08), (16.61, 49.19), (18.29, 49.82), (17.11, 48.15), (21.26, 48.72)]),
+    ("EPSG:5513 S-JTSK / Krovak South-West",
+     epsg(5513),
+     "+proj=pipeline +step +proj=unitconvert +xy_in=deg +xy_out=rad +step +proj=push +v_3 +step +proj=cart +ellps=WGS84 +step +proj=helmert +x=-589 +y=-76 +z=-480 +step +inv +proj=cart +ellps=bessel +step +proj=pop +v_3 +step +proj=krovak +axis=swu +lat_0=49.5 +lon_0=24.833333333333332 +alpha=30.28813975277778 +k=0.9999 +x_0=0 +y_0=0 +ellps=bessel",
+     WGS84,
+     [(14.42, 50.08), (17.11, 48.15)]),
+]
+
+# (name, Rust CrsModel expr, PROJ target, PROJ source, ground_scale_m, points)
+MODEL_CASES = [
+    ("GOES-16 Geostationary sweep=x (metres)",
+     "CrsModel::Geostationary(Geostationary::new(Ellipsoid::GRS80, 35_786_023.0, -75.0, SweepAxis::X, 0.0, 0.0))",
+     "+proj=geos +h=35786023 +lon_0=-75 +sweep=x +ellps=GRS80 +units=m +no_defs", GRS80, 1.0,
+     [(-75.0, 0.0), (-100.0, 40.0), (-55.0, 30.0), (-120.0, -45.0), (-30.0, 55.0)]),
+    ("GOES-16 Geostationary sweep=x (rad)",
+     "{ let mut g = Geostationary::new(Ellipsoid::GRS80, 35_786_023.0, -75.0, SweepAxis::X, 0.0, 0.0); g.unit = 35_786_023.0; CrsModel::Geostationary(g) }",
+     "+proj=geos +h=35786023 +lon_0=-75 +sweep=x +ellps=GRS80 +to_meter=35786023 +no_defs", GRS80, 35_786_023.0,
+     [(-75.0, 0.0), (-100.0, 40.0), (-55.0, 30.0)]),
+    ("Meteosat SEVIRI Geostationary sweep=y",
+     "CrsModel::Geostationary(Geostationary::new(Ellipsoid::new(6_378_169.0, 6_378_169.0 / (6_378_169.0 - 6_356_583.8)), 35_785_831.0, 0.0, SweepAxis::Y, 0.0, 0.0))",
+     "+proj=geos +h=35785831 +lon_0=0 +sweep=y +a=6378169 +b=6356583.8 +units=m +no_defs",
+     "+proj=longlat +a=6378169 +b=6356583.8 +no_defs", 1.0,
+     [(0.0, 0.0), (20.0, 45.0), (-40.0, -30.0), (50.0, 50.0)]),
+    ("Himawari-8 AHI Geostationary sweep=y",
+     "CrsModel::Geostationary(Geostationary::new(Ellipsoid::WGS84, 35_785_863.0, 140.7, SweepAxis::Y, 0.0, 0.0))",
+     "+proj=geos +h=35785863 +lon_0=140.7 +sweep=y +ellps=WGS84 +units=m +no_defs", WGS84, 1.0,
+     [(140.7, 0.0), (139.7, 35.7), (151.2, -33.9), (110.0, 20.0)]),
+    ("CORDEX EUR-11 Rotated Pole",
+     "CrsModel::RotatedPole(RotatedPole::new(39.25, -162.0, 0.0))",
+     "+proj=ob_tran +o_proj=longlat +o_lat_p=39.25 +o_lon_p=0 +lon_0=18 +ellps=WGS84 +no_defs", WGS84, 111_320.0,
+     [(10.0, 50.0), (-20.0, 35.0), (40.0, 65.0), (0.0, 45.0)]),
+    ("Rotated Pole with north_pole_grid_longitude=18",
+     "CrsModel::RotatedPole(RotatedPole::new(39.25, -162.0, 18.0))",
+     "+proj=ob_tran +o_proj=longlat +o_lat_p=39.25 +o_lon_p=18 +lon_0=18 +ellps=WGS84 +no_defs", WGS84, 111_320.0,
+     [(10.0, 50.0), (-15.0, 40.0), (30.0, 60.0)]),
 ]
 
 
@@ -157,7 +215,11 @@ def main():
     ]
     total = 0
     for name, keys, dst, src, pts in CASES:
-        xs, ys = transform(src, dst, [p[0] for p in pts], [p[1] for p in pts])
+        if dst.startswith("+proj=pipeline"):
+            t = Transformer.from_pipeline(dst)
+            xs, ys = t.transform([p[0] for p in pts], [p[1] for p in pts])
+        else:
+            xs, ys = transform(src, dst, [p[0] for p in pts], [p[1] for p in pts])
         rows = []
         for (lon, lat), x, y in zip(pts, xs, ys):
             assert math.isfinite(x) and math.isfinite(y), (name, lon, lat)
@@ -173,8 +235,39 @@ def main():
             "        },",
         ]
     out += ["    ]", "}", ""]
+    out += [
+        "pub struct ModelCase {",
+        "    pub name: &'static str,",
+        "    pub model: CrsModel,",
+        "    pub scale_m: f64,",
+        "    /// (lon, lat, x, y)",
+        "    pub points: &'static [(f64, f64, f64, f64)],",
+        "}",
+        "",
+        "pub fn model_cases() -> Vec<ModelCase> {",
+        "    vec![",
+    ]
+    for name, expr, dst, src, scale_m, pts in MODEL_CASES:
+        t = Transformer.from_crs(src, dst, always_xy=True)
+        xs, ys = t.transform([p[0] for p in pts], [p[1] for p in pts])
+        rows = []
+        for (lon, lat), x, y in zip(pts, xs, ys):
+            assert math.isfinite(x) and math.isfinite(y), (name, lon, lat)
+            rows.append(f"                ({lon!r}, {lat!r}, {x!r}, {y!r}),")
+            total += 1
+        out += [
+            "        ModelCase {",
+            f'            name: "{name}",',
+            f"            model: {expr},",
+            f"            scale_m: {scale_m!r},",
+            "            points: &[",
+            *rows,
+            "            ],",
+            "        },",
+        ]
+    out += ["    ]", "}", ""]
     OUT.write_text("\n".join(out))
-    print(f"wrote {len(CASES)} cases, {total} points to {OUT}")
+    print(f"wrote {len(CASES) + len(MODEL_CASES)} cases, {total} points to {OUT}")
 
 
 if __name__ == "__main__":

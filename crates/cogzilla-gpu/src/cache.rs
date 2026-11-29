@@ -7,13 +7,28 @@ use crate::expr::GpuMultiBandSlab;
 use crate::resample::GpuSlab;
 
 /// Cache key identifying a decoded raster block/slab resident on the GPU.
+///
+/// `domain` separates source families (`DOMAIN_COG`, `DOMAIN_ZARR`) so 64-bit `dataset_id`
+/// values can never collide across backends. `dataset_id` is a collision-free 64-bit
+/// dataset + freshness/epoch + slice + override identity hash (e.g. a COG `cog_id`, or a
+/// Zarr hash over store URL/validator, array path, slice selection, `lon_wrap_shift`, and
+/// `scale_offset` / `nodata_override`). `tx` / `ty` hold full 32-bit block origins and
+/// `grid_w` / `grid_h` hold full 32-bit block-grid extents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SlabKey {
+    pub domain: u8,
     pub dataset_id: u64,
     pub ifd_idx: u16,
     pub band: u16,
     pub tx: u32,
     pub ty: u32,
+    pub grid_w: u32,
+    pub grid_h: u32,
+}
+
+impl SlabKey {
+    pub const DOMAIN_COG: u8 = 0;
+    pub const DOMAIN_ZARR: u8 = 1;
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -187,12 +202,15 @@ impl GpuSlabCache {
 /// Cache key identifying a stacked multi-band `GpuMultiBandSlab` resident on the GPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MultiBandSlabKey {
+    pub domain: u8,
     pub dataset_id: u64,
     pub ifd_idx: u16,
     pub num_bands: u8,
     pub bands: [u16; 8],
     pub tx: u32,
     pub ty: u32,
+    pub grid_w: u32,
+    pub grid_h: u32,
 }
 
 /// Thread-safe byte-bounded LRU cache of GPU-resident `GpuMultiBandSlab` buffers.
@@ -248,9 +266,9 @@ mod tests {
         let cache = GpuSlabCache::new(2 * 1024 * 1024);
         let data = vec![1.0f32; 512 * 512];
 
-        let k0 = SlabKey { dataset_id: 1, ifd_idx: 0, band: 0, tx: 0, ty: 0 };
-        let k1 = SlabKey { dataset_id: 1, ifd_idx: 0, band: 0, tx: 1, ty: 0 };
-        let k2 = SlabKey { dataset_id: 1, ifd_idx: 0, band: 0, tx: 2, ty: 0 };
+        let k0 = SlabKey { domain: SlabKey::DOMAIN_COG, dataset_id: 1, ifd_idx: 0, band: 0, tx: 0, ty: 0, grid_w: 1, grid_h: 1 };
+        let k1 = SlabKey { domain: SlabKey::DOMAIN_COG, dataset_id: 1, ifd_idx: 0, band: 0, tx: 1, ty: 0, grid_w: 1, grid_h: 1 };
+        let k2 = SlabKey { domain: SlabKey::DOMAIN_COG, dataset_id: 1, ifd_idx: 0, band: 0, tx: 2, ty: 0, grid_w: 1, grid_h: 1 };
 
         let _ = cache.get_or_upload(k0, &data, 512, 512, 512, &ctx.device).unwrap();
         let _ = cache.get_or_upload(k1, &data, 512, 512, 512, &ctx.device).unwrap();

@@ -23,16 +23,15 @@ pub use self::bbox::{
     render_crs_bbox, render_exact_f64_array, render_mercator_bbox, render_native_preview,
     render_native_preview_stats, render_wgs84_bbox, render_wgs84_bbox_stats,
 };
-pub(crate) use self::bbox::render_bbox_impl;
+pub(crate) use self::bbox::{render_bbox_impl, resolve_cog_grid_for_bbox};
 mod compute;
 mod metadata;
 pub mod point_batch;
 pub mod profile;
 mod polygon;
 
-use self::band_stats::gpu_band_stats_to_json;
+pub(crate) use self::band_stats::{compute_f64_band_stats, format_category_key, gpu_band_stats_to_json};
 pub use self::compute::{compute_statistics, compute_statistics_with_options};
-pub(crate) use self::band_stats::format_category_key;
 pub use self::band_stats::{
     BandHistogram, BandStats, StatCount, StatScalar, StatsOptions, compute_f32_band_stats,
     compute_f32_band_stats_with_engine,

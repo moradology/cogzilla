@@ -12,6 +12,8 @@ use crate::reader::compute_stats_f64;
 use crate::sel::CfTimeUnits;
 use crate::{SampleType, ZarrError};
 
+pub use cogzilla_raster::TemporalOp;
+
 /// Maximum number of time slices permitted for `TemporalOp::TheilSen` ($O(T^2)$ pairs/pixel).
 pub const MAX_THEIL_SEN_SLICES: usize = 256;
 
@@ -21,83 +23,13 @@ const HARMONIC_DET_EPS: f64 = 1e-12;
 /// Minimum timestamp separation for Theil-Sen pairwise slope evaluation.
 const THEIL_SEN_DT_EPS: f64 = 1e-12;
 
-/// Temporal reduction operation applied across a selected coordinate slice range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TemporalOp {
-    Mean,
-    Std,
-    Min,
-    Max,
-    TrendSlope,
-    Anomaly,
-    Zscore,
-    HarmonicAmp,
-    HarmonicPhase,
-    DeseasonalizedAnomaly,
-    TheilSen,
-    CountAbove,
-    CountBelow,
-    DegreeDays,
-}
-
-impl TemporalOp {
-    pub fn parse(raw: &str) -> Result<Self, ZarrError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "mean" => Ok(Self::Mean),
-            "std" | "stdev" => Ok(Self::Std),
-            "min" => Ok(Self::Min),
-            "max" => Ok(Self::Max),
-            "trend_slope" => Ok(Self::TrendSlope),
-            "anomaly" => Ok(Self::Anomaly),
-            "zscore" => Ok(Self::Zscore),
-            "harmonic_amp" => Ok(Self::HarmonicAmp),
-            "harmonic_phase" => Ok(Self::HarmonicPhase),
-            "deseasonalized_anomaly" => Ok(Self::DeseasonalizedAnomaly),
-            "theil_sen" => Ok(Self::TheilSen),
-            "count_above" => Ok(Self::CountAbove),
-            "count_below" => Ok(Self::CountBelow),
-            "degree_days" => Ok(Self::DegreeDays),
-            other => Err(ZarrError::InvalidSelection {
-                detail: format!(
-                    "unsupported temporal_op {other:?} (expected mean, std, min, max, trend_slope, anomaly, zscore, harmonic_amp, harmonic_phase, deseasonalized_anomaly, theil_sen, count_above, count_below, or degree_days)"
-                ),
-            }),
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Mean => "mean",
-            Self::Std => "std",
-            Self::Min => "min",
-            Self::Max => "max",
-            Self::TrendSlope => "trend_slope",
-            Self::Anomaly => "anomaly",
-            Self::Zscore => "zscore",
-            Self::HarmonicAmp => "harmonic_amp",
-            Self::HarmonicPhase => "harmonic_phase",
-            Self::DeseasonalizedAnomaly => "deseasonalized_anomaly",
-            Self::TheilSen => "theil_sen",
-            Self::CountAbove => "count_above",
-            Self::CountBelow => "count_below",
-            Self::DegreeDays => "degree_days",
-        }
-    }
-
-    pub const fn is_harmonic(self) -> bool {
-        matches!(
-            self,
-            Self::HarmonicAmp | Self::HarmonicPhase | Self::DeseasonalizedAnomaly
-        )
-    }
-
-    pub const fn requires_threshold(self) -> bool {
-        matches!(self, Self::CountAbove | Self::CountBelow | Self::DegreeDays)
-    }
-
-    pub const fn requires_cf_time(self) -> bool {
-        self.is_harmonic()
-    }
+/// Parse a `temporal_op` query parameter into [`TemporalOp`], returning a [`ZarrError`] on unknown ops.
+pub fn parse_temporal_op(raw: &str) -> Result<TemporalOp, ZarrError> {
+    TemporalOp::from_str_opt(raw).ok_or_else(|| ZarrError::InvalidSelection {
+        detail: format!(
+            "unsupported temporal_op {raw:?} (expected mean, std, min, max, trend_slope, anomaly, zscore, harmonic_amp, harmonic_phase, deseasonalized_anomaly, theil_sen, count_above, count_below, or degree_days)"
+        ),
+    })
 }
 
 /// Runtime options decoupled from [`TemporalOp`] (`threshold` for threshold indices, slice cap

@@ -37,6 +37,10 @@ pub enum GpuOp {
     DemHornCubic,
     DemHornLanczos3,
     DemTerrainRgbCubic,
+    TpiWindowed,
+    SpeckleWindowed,
+    Pansharpen,
+    TemporalWelford,
 }
 
 /// Startup-calibrated hardware profile for a `GpuContext`.
@@ -262,6 +266,10 @@ impl DispatchPolicy {
             GpuOp::DemHornCubic => 0.0085,
             GpuOp::DemHornLanczos3 => 0.0650,
             GpuOp::DemTerrainRgbCubic => 0.0055,
+            GpuOp::TpiWindowed => 0.0120,
+            GpuOp::SpeckleWindowed => 0.0180,
+            GpuOp::Pansharpen => 0.0045,
+            GpuOp::TemporalWelford => 0.0150,
         }
     }
 
@@ -270,10 +278,12 @@ impl DispatchPolicy {
         match op {
             GpuOp::ResampleBilinear | GpuOp::FusedColormapBilinear => 0.00008,
             GpuOp::ResampleCubic | GpuOp::FusedColormapCubic | GpuOp::DemTerrainRgbCubic => 0.00020,
-            GpuOp::DemHornCubic => 0.00030,
+            GpuOp::DemHornCubic | GpuOp::Pansharpen => 0.00030,
             GpuOp::ResampleLanczos3 | GpuOp::FusedColormapLanczos3 | GpuOp::DemHornLanczos3 => {
                 0.00050
             }
+            GpuOp::TpiWindowed | GpuOp::TemporalWelford => 0.00070,
+            GpuOp::SpeckleWindowed => 0.00090,
         }
     }
 
