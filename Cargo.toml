@@ -39,6 +39,8 @@ mozjpeg = { version = "0.10", default-features = false, features = ["nasm_simd",
 zune-jpeg = "0.4"
 lerc-core = "=0.5.2"
 lerc-reader = { version = "=0.5.2", default-features = false }
+jxl-oxide = { version = "0.12.6", default-features = false }
+jxl-render = { version = "0.12.4", default-features = false }
 memmap2 = "0.9"
 dashmap = "6"
 parking_lot = "0.12"

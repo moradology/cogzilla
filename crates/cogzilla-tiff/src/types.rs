@@ -39,6 +39,7 @@ pub enum Compression {
     PackBits,
     Zstd,
     Webp,
+    Jxl,
     Lerc,
     LercDeflate,
     LercZstd,

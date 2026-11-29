@@ -15,6 +15,8 @@ libwebp-sys.workspace = true
 zune-jpeg.workspace = true
 lerc-core.workspace = true
 lerc-reader.workspace = true
+jxl-oxide.workspace = true
+jxl-render.workspace = true
 
 [lints]
 workspace = true
