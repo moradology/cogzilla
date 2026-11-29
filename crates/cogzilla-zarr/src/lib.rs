@@ -67,12 +67,14 @@ pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_
 pub use kerchunk_parquet::{ParquetRefStore, is_kerchunk_parquet_store};
 pub use multiscales::{MultiscaleLevel, MultiscalePyramid};
 pub use reader::{
-    ChunkWindow, DEFAULT_MAX_CHUNKS_PER_REQUEST, DEFAULT_MAX_DECODED_WINDOW_BYTES, ZarrCaps,
-    ZarrSampledBlocks, ZarrSparseChunks, ZarrWindowBlocks, read_chunk_window,
+    ChunkWindow, DEFAULT_MAX_CHUNKS_PER_REQUEST, DEFAULT_MAX_DECODED_WINDOW_BYTES,
+    DEFAULT_MAX_TIMESERIES_CHUNKS, TemporalChunkPlan, TemporalSlabSlice, TimeseriesTzSlab,
+    ZarrCaps, ZarrSampledBlocks, ZarrSparseChunks, ZarrWindowBlocks, read_chunk_window,
     read_chunk_window_for_band, read_chunk_window_for_band_with_caps,
     read_chunk_window_with_slices, read_chunk_window_with_slices_and_caps,
     read_sparse_chunks_for_band_with_caps, read_strided_chunk_sample_for_band_with_caps,
-    read_temporal_window_with_caps,
+    read_temporal_window_nd_with_caps, read_temporal_window_with_caps, read_timeseries_tz_slab,
+    stream_timeseries_chunks,
 };
 pub use sel::{
     CfCalendar, CfTimeUnits, SelDimSpec, SelMethod, parse_sel_params, resolve_sel_indices,
@@ -84,7 +86,8 @@ pub use select::{
 };
 pub use sharding::{IndexLocation, ShardIndex, ShardIndexCache, ShardingConfig};
 pub use temporal::{
-    TemporalOp, TemporalSlice, TrendUnit, normalize_temporal_slices, resolve_trend_unit,
+    MAX_THEIL_SEN_SLICES, TemporalOp, TemporalParams, TemporalSlice, TrendUnit,
+    harmonic_angular_freq, normalize_temporal_slices, resolve_trend_unit,
 };
 
 /// Anything that can go wrong reading Zarr metadata, navigating a store, or decoding chunks.

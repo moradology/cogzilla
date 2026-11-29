@@ -14,7 +14,9 @@ use cogzilla_kernel::BandSource;
 use futures_util::stream::{self, StreamExt};
 
 use crate::sharding::{ShardIndexCache, ShardingConfig, read_sharded_inner_chunk};
-use crate::temporal::{TemporalOp, TemporalSlice, TileWelford, decode_sample_f64};
+use crate::temporal::{
+    TemporalOp, TemporalParams, TemporalSlice, TileTemporalAccumulator, decode_sample_f64,
+};
 use crate::{ArrangedDims, ArrayMeta, SampleType, ZarrError, ZarrStore, arrange_dims, decode_chunk_bytes};
 
 /// Default concurrency limit for chunk fetches inside a single window read.
@@ -26,11 +28,15 @@ pub const DEFAULT_MAX_CHUNKS_PER_REQUEST: usize = 256;
 /// Default maximum total decoded bytes across all covering chunks in one Zarr request (256 MiB, #386).
 pub const DEFAULT_MAX_DECODED_WINDOW_BYTES: usize = 256 * 1024 * 1024;
 
-/// Pre-fetch fan-out and decoded-byte safety caps (#386).
+/// Default maximum total unique `(tz, ty, tx)` chunks permitted for `/zarr/timeseries` (#797).
+pub const DEFAULT_MAX_TIMESERIES_CHUNKS: usize = 4096;
+
+/// Pre-fetch fan-out and decoded-byte safety caps (#386, #797).
 #[derive(Debug, Clone, Copy)]
 pub struct ZarrCaps {
     pub max_chunks_per_request: usize,
     pub max_decoded_window_bytes: usize,
+    pub max_timeseries_chunks: usize,
 }
 
 impl Default for ZarrCaps {
@@ -38,13 +44,15 @@ impl Default for ZarrCaps {
         Self {
             max_chunks_per_request: DEFAULT_MAX_CHUNKS_PER_REQUEST,
             max_decoded_window_bytes: DEFAULT_MAX_DECODED_WINDOW_BYTES,
+            max_timeseries_chunks: DEFAULT_MAX_TIMESERIES_CHUNKS,
         }
     }
 }
 
 impl ZarrCaps {
-    /// Load caps from `COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST` and
-    /// `COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES`, falling back to defaults.
+    /// Load caps from `COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST`,
+    /// `COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES`, and `COGZILLA_ZARR_MAX_TIMESERIES_CHUNKS`,
+    /// falling back to defaults.
     pub fn from_env() -> Self {
         let max_chunks = std::env::var("COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST")
             .ok()
@@ -56,9 +64,15 @@ impl ZarrCaps {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_MAX_DECODED_WINDOW_BYTES);
+        let max_ts_chunks = std::env::var("COGZILLA_ZARR_MAX_TIMESERIES_CHUNKS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MAX_TIMESERIES_CHUNKS);
         Self {
             max_chunks_per_request: max_chunks,
             max_decoded_window_bytes: max_bytes,
+            max_timeseries_chunks: max_ts_chunks,
         }
     }
 }
@@ -892,9 +906,411 @@ async fn fetch_and_decode_nd_chunk(
     decode_chunk_bytes(meta, &raw, &full_key).map(Some)
 }
 
-/// Stream-reduce a 3-D Zarr temporal window in `O(W * H)` pixel memory via single-pass
-/// `f64` Welford, fetching and decoding each unique `(tz, ty, tx)` chunk at most once after
-/// validating `caps` up front (#729).
+/// One resolved time step inside a physical temporal chunk group `tz`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TemporalSlabSlice {
+    pub slice_idx: usize,
+    pub lz: usize,
+    pub t_val: f64,
+    pub is_last: bool,
+}
+
+/// Decoded chunk slab for a single temporal chunk `tz`, aligned 1:1 with `spatial_coords`.
+pub struct TimeseriesTzSlab {
+    pub tz_pos: usize,
+    pub tz: u64,
+    pub slices: Vec<TemporalSlabSlice>,
+    pub chunks: Vec<Option<Vec<u8>>>,
+}
+
+/// Unified N-D temporal chunk plan supporting 3-D and `?sel=`-pinned N-D arrays (including
+/// v3 `sharding_indexed` and arbitrary non-canonical axis orders via [`ArrangedDims`]) (#797).
+#[derive(Clone)]
+pub struct TemporalChunkPlan {
+    pub rank: usize,
+    pub time_axis: usize,
+    pub y_axis: usize,
+    pub x_axis: usize,
+    pub sharding: Option<Arc<ShardingConfig>>,
+    pub effective_chunk_shape: Vec<u64>,
+    pub base_chunk_coords: Vec<u64>,
+    pub base_elem: usize,
+    pub st: usize,
+    pub sy: usize,
+    pub sx: usize,
+    pub expected_bytes: usize,
+    pub chunk_bytes: usize,
+    pub dtype: SampleType,
+    pub nodata: Option<f64>,
+    pub nd_f16: Option<f32>,
+    pub scale_offset_f64: Option<(f64, f64)>,
+    pub has_fill: bool,
+    pub tz_groups: Vec<(u64, Vec<TemporalSlabSlice>)>,
+}
+
+impl TemporalChunkPlan {
+    /// Build a chunk-major temporal plan for `time_axis` with all other non-spatial axes pinned.
+    pub fn new(
+        meta: &ArrayMeta,
+        dims: &ArrangedDims,
+        time_axis: usize,
+        pinned: &[(usize, u64)],
+        slices: &[TemporalSlice],
+        nodata_override: Option<f64>,
+        unscale: bool,
+    ) -> Result<Self, ZarrError> {
+        let dtype = meta.numeric_dtype()?;
+        let rank = meta.rank();
+        if rank < 3 {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("temporal selection requires at least 3 dimensions, got {rank}D"),
+            });
+        }
+        if time_axis >= rank || time_axis == dims.y_axis || time_axis == dims.x_axis {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("invalid temporal axis {time_axis} for rank-{rank} array"),
+            });
+        }
+        if slices.is_empty() {
+            return Err(ZarrError::InvalidSelection {
+                detail: "temporal reduction matched zero slices".into(),
+            });
+        }
+
+        let sharding = ShardingConfig::from_meta(meta)?.map(Arc::new);
+        let effective_chunk_shape: Vec<u64> = sharding
+            .as_ref()
+            .map(|s| s.inner_chunk_shape.clone())
+            .unwrap_or_else(|| meta.chunk_shape.clone());
+
+        let depth = meta.shape[time_axis];
+        let ce = effective_chunk_shape[time_axis];
+        if ce == 0 {
+            return Err(ZarrError::InvalidSelection {
+                detail: "array has temporal chunk size 0".into(),
+            });
+        }
+
+        let mut pinned_by_axis: Vec<Option<u64>> = vec![None; rank];
+        for &(ax, idx) in pinned {
+            if ax >= rank || ax == dims.y_axis || ax == dims.x_axis || ax == time_axis {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!("invalid non-spatial slice axis {ax} for rank-{rank} array"),
+                });
+            }
+            if pinned_by_axis[ax].is_some() {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!("duplicate slice index for axis {ax}"),
+                });
+            }
+            let dlen = meta.shape[ax];
+            if idx >= dlen {
+                let dim_label = meta
+                    .dimension_names
+                    .as_ref()
+                    .and_then(|n| n.get(ax))
+                    .and_then(|o| o.as_deref())
+                    .unwrap_or("dim");
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!("index {idx} out of range for dimension {dim_label:?} (size {dlen})"),
+                });
+            }
+            pinned_by_axis[ax] = Some(idx);
+        }
+
+        let mut base_chunk_coords = vec![0u64; rank];
+        let mut local_non_spatial: Vec<(usize, usize)> = Vec::new();
+        for ns in &dims.non_spatial {
+            let ax = ns.axis;
+            if ax == time_axis {
+                continue;
+            }
+            let idx = match pinned_by_axis[ax] {
+                Some(v) => v,
+                None if ns.len == 1 => 0,
+                None => {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: format!(
+                            "missing ?sel= pinning for non-spatial dimension {:?} (axis {ax}, size {})",
+                            ns.name.as_deref().unwrap_or("unnamed"),
+                            ns.len
+                        ),
+                    });
+                }
+            };
+            let cd = effective_chunk_shape[ax];
+            if cd == 0 {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!("array has chunk size 0 on axis {ax}"),
+                });
+            }
+            base_chunk_coords[ax] = idx / cd;
+            local_non_spatial.push((ax, (idx % cd) as usize));
+        }
+
+        let mut tz_map: BTreeMap<u64, Vec<TemporalSlabSlice>> = BTreeMap::new();
+        for s in slices {
+            let idx_u64 = s.slice_idx as u64;
+            if idx_u64 >= depth {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!(
+                        "temporal slice index {} out of range for depth {depth}",
+                        s.slice_idx
+                    ),
+                });
+            }
+            let tz = idx_u64 / ce;
+            let lz = (idx_u64 % ce) as usize;
+            tz_map.entry(tz).or_default().push(TemporalSlabSlice {
+                slice_idx: s.slice_idx,
+                lz,
+                t_val: s.t_val,
+                is_last: s.is_last,
+            });
+        }
+        let tz_groups: Vec<(u64, Vec<TemporalSlabSlice>)> = tz_map.into_iter().collect();
+
+        let chunk_elems = effective_chunk_shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
+            .ok_or_else(|| ZarrError::InvalidSelection {
+                detail: "N-D chunk element count overflow".into(),
+            })?;
+        let chunk_bytes = chunk_elems
+            .checked_mul(dtype.bytes_per_sample())
+            .ok_or_else(|| ZarrError::InvalidSelection {
+                detail: "N-D chunk byte count overflow".into(),
+            })?;
+
+        let mut strides_elems = vec![1usize; rank];
+        for d in (0..rank.saturating_sub(1)).rev() {
+            strides_elems[d] = strides_elems[d + 1] * (effective_chunk_shape[d + 1] as usize);
+        }
+        let mut base_elem = 0usize;
+        for &(ax, coord) in &local_non_spatial {
+            base_elem = base_elem.saturating_add(coord * strides_elems[ax]);
+        }
+
+        let nodata = nodata_override.or_else(|| meta.effective_nodata());
+        let nd_f16 = (dtype == SampleType::Float16)
+            .then(|| nodata.map(|v| cogzilla_codec::quantize_f16_nodata(v as f32)))
+            .flatten();
+        let scale_offset_f64 = if unscale {
+            let scale = meta
+                .attributes
+                .get("scale_factor")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(1.0);
+            let offset = meta
+                .attributes
+                .get("add_offset")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0);
+            if scale != 1.0 || offset != 0.0 {
+                Some((scale, offset))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(Self {
+            rank,
+            time_axis,
+            y_axis: dims.y_axis,
+            x_axis: dims.x_axis,
+            sharding,
+            effective_chunk_shape,
+            base_chunk_coords,
+            base_elem,
+            st: strides_elems[time_axis],
+            sy: strides_elems[dims.y_axis],
+            sx: strides_elems[dims.x_axis],
+            expected_bytes: chunk_bytes,
+            chunk_bytes,
+            dtype,
+            nodata,
+            nd_f16,
+            scale_offset_f64,
+            has_fill: meta.fill_value.is_some(),
+            tz_groups,
+        })
+    }
+
+    pub fn num_time_chunks(&self) -> usize {
+        self.tz_groups.len()
+    }
+
+    /// Enforce `/zarr/timeseries` total unique `(tz, ty, tx)` chunk cap and peak single-`tz`-slab
+    /// resident byte cap BEFORE issuing any upstream GET (#797).
+    pub fn check_timeseries_caps(
+        &self,
+        active_spatial_chunks: usize,
+        caps: &ZarrCaps,
+    ) -> Result<(), ZarrError> {
+        let total_chunks = active_spatial_chunks.saturating_mul(self.tz_groups.len());
+        if total_chunks > caps.max_timeseries_chunks {
+            return Err(ZarrError::CapExceeded {
+                kind: "timeseries chunk count",
+                computed: total_chunks,
+                cap: caps.max_timeseries_chunks,
+            });
+        }
+        let resident_bytes = active_spatial_chunks.saturating_mul(self.chunk_bytes);
+        if resident_bytes > caps.max_decoded_window_bytes {
+            return Err(ZarrError::CapExceeded {
+                kind: "decoded window bytes",
+                computed: resident_bytes,
+                cap: caps.max_decoded_window_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub fn chunk_coords_for(&self, tz: u64, tx: u32, ty: u32) -> Vec<u64> {
+        let mut idx = self.base_chunk_coords.clone();
+        idx[self.time_axis] = tz;
+        idx[self.y_axis] = ty as u64;
+        idx[self.x_axis] = tx as u64;
+        idx
+    }
+
+    /// Decode a single `(lz, local_y, local_x)` sample from a decoded chunk buffer in `f64`.
+    #[inline(always)]
+    pub fn decode_sample(&self, bytes: &[u8], lz: usize, local_y: usize, local_x: usize) -> f64 {
+        let elem_idx = self.base_elem + lz * self.st + local_y * self.sy + local_x * self.sx;
+        decode_sample_f64(
+            bytes,
+            elem_idx,
+            self.dtype,
+            self.nodata,
+            self.nd_f16,
+            self.scale_offset_f64,
+        )
+    }
+}
+
+/// Fetch and decode all active spatial chunks for a single temporal chunk group `tz_pos` (#797).
+pub async fn read_timeseries_tz_slab(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    plan: &TemporalChunkPlan,
+    index_cache: &ShardIndexCache,
+    tz_pos: usize,
+    spatial_coords: &[(u32, u32)],
+    max_concurrency: usize,
+) -> Result<TimeseriesTzSlab, ZarrError> {
+    let (tz, ref slices) = plan.tz_groups[tz_pos];
+    if spatial_coords.is_empty() {
+        return Ok(TimeseriesTzSlab {
+            tz_pos,
+            tz,
+            slices: slices.clone(),
+            chunks: Vec::new(),
+        });
+    }
+
+    let prefix = array_prefix.trim_matches('/');
+    let concurrency = max_concurrency.max(1);
+    let mut chunks = vec![None; spatial_coords.len()];
+    let mut futs = stream::iter(spatial_coords.iter().copied().enumerate())
+        .map(|(slot, (tx, ty))| {
+            let idx = plan.chunk_coords_for(tz, tx, ty);
+            let sharding = plan.sharding.as_deref();
+            async move {
+                let decoded = fetch_and_decode_nd_chunk(
+                    store,
+                    prefix,
+                    meta,
+                    sharding,
+                    index_cache,
+                    &idx,
+                    plan.has_fill,
+                )
+                .await?;
+                if let Some(ref bytes) = decoded
+                    && bytes.len() < plan.expected_bytes
+                {
+                    return Err(ZarrError::Codec {
+                        codec: "chunk".into(),
+                        chunk_key: format!("tz[{tz}] slot[{slot}]"),
+                        detail: format!(
+                            "decoded N-D chunk len {} < expected {}",
+                            bytes.len(),
+                            plan.expected_bytes
+                        ),
+                    });
+                }
+                Ok::<_, ZarrError>((slot, decoded))
+            }
+        })
+        .buffered(concurrency);
+
+    while let Some(res) = futs.next().await {
+        let (slot, decoded) = res?;
+        chunks[slot] = decoded;
+    }
+
+    Ok(TimeseriesTzSlab {
+        tz_pos,
+        tz,
+        slices: slices.clone(),
+        chunks,
+    })
+}
+
+/// Stream decoded `TimeseriesTzSlab`s monotonically by temporal chunk `tz`, holding only one `tz`
+/// slab in memory at a time (`O(T_c * active_spatial_chunks)` peak RAM) (#797).
+pub fn stream_timeseries_chunks(
+    store: Arc<dyn ZarrStore>,
+    array_prefix: String,
+    meta: Arc<ArrayMeta>,
+    plan: Arc<TemporalChunkPlan>,
+    spatial_coords: Vec<(u32, u32)>,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+) -> Result<
+    std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<TimeseriesTzSlab, ZarrError>> + Send + 'static>,
+    >,
+    ZarrError,
+> {
+    plan.check_timeseries_caps(spatial_coords.len(), caps)?;
+    let index_cache = Arc::new(ShardIndexCache::new());
+    let total_tz = plan.tz_groups.len();
+
+    Ok(Box::pin(stream::unfold(0usize, move |tz_pos| {
+        let store = Arc::clone(&store);
+        let array_prefix = array_prefix.clone();
+        let meta = Arc::clone(&meta);
+        let plan = Arc::clone(&plan);
+        let spatial_coords = spatial_coords.clone();
+        let index_cache = Arc::clone(&index_cache);
+        async move {
+            if tz_pos >= total_tz {
+                return None;
+            }
+            let res = read_timeseries_tz_slab(
+                store.as_ref(),
+                &array_prefix,
+                &meta,
+                &plan,
+                &index_cache,
+                tz_pos,
+                &spatial_coords,
+                max_concurrency,
+            )
+            .await;
+            Some((res, tz_pos + 1))
+        }
+    })))
+}
+
+/// Stream-reduce a 3-D Zarr temporal window in `O(W * H)` pixel memory, fetching and decoding each
+/// unique `(tz, ty, tx)` chunk at most once after validating `caps` up front (#729).
 #[allow(clippy::too_many_arguments)]
 pub async fn read_temporal_window_with_caps(
     store: &dyn ZarrStore,
@@ -920,43 +1336,66 @@ pub async fn read_temporal_window_with_caps(
     let ea = dims.extra_axis().ok_or_else(|| ZarrError::InvalidSelection {
         detail: "3-D array has no extra/temporal axis".into(),
     })?;
-    let ya = dims.y_axis;
-    let xa = dims.x_axis;
+    read_temporal_window_nd_with_caps(
+        store,
+        array_prefix,
+        meta,
+        dims,
+        ea,
+        &[],
+        op,
+        &TemporalParams::default(),
+        slices,
+        x0,
+        y0,
+        x1,
+        y1,
+        max_concurrency,
+        caps,
+        nodata_override,
+        unscale,
+    )
+    .await
+}
+
+/// Stream-reduce any 3-D or `?sel=`-pinned N-D Zarr temporal window in `O(W * H)` pixel memory
+/// (or bounded `O(T * W * H)` for `theil_sen`, $T \le 256$), fetching and decoding each unique
+/// `(tz, ty, tx)` chunk at most once after validating `params` and `caps` up front (#729, #797).
+#[allow(clippy::too_many_arguments)]
+pub async fn read_temporal_window_nd_with_caps(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    dims: &ArrangedDims,
+    time_axis: usize,
+    pinned: &[(usize, u64)],
+    op: TemporalOp,
+    params: &TemporalParams,
+    slices: &[TemporalSlice],
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+    nodata_override: Option<f64>,
+    unscale: bool,
+) -> Result<ZarrWindowBlocks, ZarrError> {
+    params.validate_for_op(op, slices.len())?;
 
     let window = ChunkWindow::from_pixel_window_dims(meta, dims, x0, y0, x1, y1)?;
-    let sharding = ShardingConfig::from_meta(meta)?.map(Arc::new);
-    let effective_chunk_shape: &[u64] = sharding
-        .as_ref()
-        .map(|s| s.inner_chunk_shape.as_slice())
-        .unwrap_or(&meta.chunk_shape);
-    let depth = meta.shape[ea];
-    let ce = effective_chunk_shape[ea];
-    if ce == 0 {
-        return Err(ZarrError::InvalidSelection {
-            detail: "3D array has temporal chunk size 0".into(),
-        });
-    }
-
-    if slices.is_empty() {
-        return Err(ZarrError::InvalidSelection {
-            detail: "temporal reduction matched zero slices".into(),
-        });
-    }
-    let mut tz_groups: BTreeMap<u64, Vec<(usize, f64, bool)>> = BTreeMap::new();
-    for s in slices {
-        let idx_u64 = s.slice_idx as u64;
-        if idx_u64 >= depth {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!("temporal slice index {} out of range for depth {depth}", s.slice_idx),
-            });
-        }
-        let tz = idx_u64 / ce;
-        let lz = (idx_u64 % ce) as usize;
-        tz_groups.entry(tz).or_default().push((lz, s.t_val, s.is_last));
-    }
+    let plan = TemporalChunkPlan::new(
+        meta,
+        dims,
+        time_axis,
+        pinned,
+        slices,
+        nodata_override,
+        unscale,
+    )?;
 
     // Check aggregate fan-out + decoded bytes over all unique (tz, ty, tx) chunks BEFORE fetching!
-    window.check_caps_for_time_chunks(meta, caps, tz_groups.len())?;
+    window.check_caps_for_time_chunks(meta, caps, plan.num_time_chunks())?;
     if window.chunk_count() == 0 {
         return Ok(ZarrWindowBlocks {
             window,
@@ -964,42 +1403,6 @@ pub async fn read_temporal_window_with_caps(
             scale_offset: None,
         });
     }
-
-    let c0 = effective_chunk_shape[0] as usize;
-    let c1 = effective_chunk_shape[1] as usize;
-    let c2 = effective_chunk_shape[2] as usize;
-    let chunk_elems = c0
-        .checked_mul(c1)
-        .and_then(|v| v.checked_mul(c2))
-        .ok_or_else(|| ZarrError::InvalidSelection {
-            detail: "3D chunk element count overflow".into(),
-        })?;
-    let expected_bytes = chunk_elems * meta.dtype.bytes_per_sample();
-    let strides = [c1 * c2, c2, 1usize];
-
-    let nodata = nodata_override.or_else(|| meta.effective_nodata());
-    let nd_f16 = (meta.dtype == SampleType::Float16)
-        .then(|| nodata.map(|v| cogzilla_codec::quantize_f16_nodata(v as f32)))
-        .flatten();
-    let scale_offset_f64 = if unscale {
-        let scale = meta
-            .attributes
-            .get("scale_factor")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(1.0);
-        let offset = meta
-            .attributes
-            .get("add_offset")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(0.0);
-        if scale != 1.0 || offset != 0.0 {
-            Some((scale, offset))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
 
     let tw = window.tile_w as usize;
     let th = window.tile_h as usize;
@@ -1010,34 +1413,37 @@ pub async fn read_temporal_window_with_caps(
         for gx in 0..window.grid_w {
             let tx = window.tx0 + gx;
             let (vw, vh) = window.valid_chunk_dims(tx, ty);
-            accumulators.push(TileWelford::new(op, tw, th, vw as usize, vh as usize));
+            accumulators.push(TileTemporalAccumulator::new_with_params(
+                op,
+                params,
+                tw,
+                th,
+                vw as usize,
+                vh as usize,
+            ));
             slot_dims.push((tx, ty, vw as usize, vh as usize));
         }
     }
 
-    let has_fill = meta.fill_value.is_some();
     let prefix = array_prefix.trim_matches('/');
     let concurrency = max_concurrency.max(1);
     let index_cache = Arc::new(ShardIndexCache::new());
 
     // Build jobs ordered by `tz` so `.buffered(concurrency)` downloads/decodes up to
     // `concurrency` chunks in parallel while yielding chunks in deterministic chronological order.
-    let tz_list: Vec<(u64, Vec<(usize, f64, bool)>)> = tz_groups.into_iter().collect();
-    let mut jobs = Vec::with_capacity(tz_list.len() * slot_dims.len());
-    for (tz_pos, (tz, _)) in tz_list.iter().enumerate() {
+    let mut jobs = Vec::with_capacity(plan.tz_groups.len() * slot_dims.len());
+    for (tz_pos, (tz, _)) in plan.tz_groups.iter().enumerate() {
         for (slot, &(tx, ty, _, _)) in slot_dims.iter().enumerate() {
-            let mut idx = [0u64; 3];
-            idx[ea] = *tz;
-            idx[ya] = ty as u64;
-            idx[xa] = tx as u64;
+            let idx = plan.chunk_coords_for(*tz, tx, ty);
             jobs.push((tz_pos, slot, idx));
         }
     }
 
     let mut chunk_stream = stream::iter(jobs)
         .map(|(tz_pos, slot, idx)| {
-            let sharding = sharding.clone();
+            let sharding = plan.sharding.clone();
             let index_cache = Arc::clone(&index_cache);
+            let has_fill = plan.has_fill;
             async move {
                 let decoded = fetch_and_decode_nd_chunk(
                     store,
@@ -1054,46 +1460,46 @@ pub async fn read_temporal_window_with_caps(
         })
         .buffered(concurrency);
 
-    let se = strides[ea];
-    let sy = strides[ya];
-    let sx = strides[xa];
+    let omega = params.harmonic_omega.unwrap_or(2.0 * std::f64::consts::PI);
+    let is_harmonic = op.is_harmonic();
+
     while let Some(res) = chunk_stream.next().await {
         let (tz_pos, slot, Some(bytes)) = res? else {
             continue;
         };
-        if bytes.len() < expected_bytes {
+        if bytes.len() < plan.expected_bytes {
             return Err(ZarrError::Codec {
                 codec: "chunk".into(),
                 chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
                 detail: format!(
-                    "decoded 3D chunk len {} < expected {expected_bytes}",
-                    bytes.len()
+                    "decoded N-D chunk len {} < expected {}",
+                    bytes.len(),
+                    plan.expected_bytes
                 ),
             });
         }
         let (_, _, vw, vh) = slot_dims[slot];
         let acc = &mut accumulators[slot];
-        for &(lz, t_val, is_last) in &tz_list[tz_pos].1 {
-            let z_base = lz * se;
+        for s in &plan.tz_groups[tz_pos].1 {
+            let (sin_wt, cos_wt) = if is_harmonic {
+                (omega * s.t_val).sin_cos()
+            } else {
+                (0.0, 0.0)
+            };
             for r in 0..vh {
-                let zy_base = z_base + r * sy;
                 let px_row = r * tw;
                 for c in 0..vw {
-                    let y = decode_sample_f64(
-                        &bytes,
-                        zy_base + c * sx,
-                        meta.dtype,
-                        nodata,
-                        nd_f16,
-                        scale_offset_f64,
-                    );
-                    acc.update_pixel(px_row + c, y, t_val, is_last);
+                    let y = plan.decode_sample(&bytes, s.lz, r, c);
+                    acc.update_pixel_with_trig(px_row + c, y, s.t_val, cos_wt, sin_wt, s.is_last);
                 }
             }
         }
     }
 
-    let blocks = accumulators.into_iter().map(TileWelford::finalize).collect();
+    let blocks = accumulators
+        .into_iter()
+        .map(TileTemporalAccumulator::finalize)
+        .collect();
     Ok(ZarrWindowBlocks {
         window,
         blocks,
@@ -1593,6 +1999,7 @@ mod tests {
         let caps = ZarrCaps {
             max_chunks_per_request: 16,
             max_decoded_window_bytes: 1024 * 1024,
+            ..ZarrCaps::default()
         };
         let err = read_chunk_window_for_band_with_caps(
             &store, "arr", &meta, None, 0, 0, 1024, 1024, 4, &caps,
@@ -1700,6 +2107,7 @@ mod tests {
         let small_caps = ZarrCaps {
             max_chunks_per_request: 2,
             max_decoded_window_bytes: 1024 * 1024,
+            ..ZarrCaps::default()
         };
         let err = read_temporal_window_with_caps(
             &store,
@@ -1953,5 +2361,156 @@ mod tests {
         let refs5 = wb5.block_refs();
         let src5 = wb5.as_band_source(&refs5);
         assert_eq!(src5.sample_checked(3, 2), 11123.0);
+    }
+
+    #[tokio::test]
+    async fn timeseries_chunk_plan_4d_and_active_slot_pruning_and_caps() {
+        use crate::temporal::{TrendUnit, normalize_temporal_slices};
+        use crate::{CfCalendar, CfTimeUnits};
+
+        // 4-D (time=6, level=3, y=8, x=8), chunked [2, 2, 4, 4] -> 3 time chunks, 2x2 spatial chunks.
+        // Pin level=2 (chunk_idx=1, local_lev=0).
+        let meta = ArrayMeta {
+            version: crate::ZarrVersion::V3,
+            shape: vec![6, 3, 8, 8],
+            chunk_shape: vec![2, 2, 4, 4],
+            dtype: SampleType::Float64,
+            string_dtype: None,
+            endianness: crate::Endianness::Little,
+            fill_value: Some(f64::NAN),
+            codecs: vec![],
+            chunk_key: crate::ChunkKeyEncoding::Default { separator: '/' },
+            dimension_names: Some(vec![
+                Some("time".into()),
+                Some("level".into()),
+                Some("y".into()),
+                Some("x".into()),
+            ]),
+            attributes: BTreeMap::new(),
+            order_f: false,
+        };
+        let dims = arrange_dims(&meta).unwrap();
+        let mut store = MemoryStore::new();
+        for tz in 0..3u64 {
+            for ty in 0..2u64 {
+                for tx in 0..2u64 {
+                    let mut vals = vec![0.0_f64; 2 * 2 * 4 * 4];
+                    for lt in 0..2usize {
+                        let t = (tz as usize) * 2 + lt;
+                        for ll in 0..2usize {
+                            let lev = 2 + ll; // chunk_idx 1 covers level=2..4
+                            for ly in 0..4usize {
+                                let gy = (ty as usize) * 4 + ly;
+                                for lx in 0..4usize {
+                                    let gx = (tx as usize) * 4 + lx;
+                                    let off = lt * (2 * 4 * 4) + ll * (4 * 4) + ly * 4 + lx;
+                                    vals[off] = (t as f64) * 1000.0
+                                        + (lev as f64) * 100.0
+                                        + (gy as f64) * 10.0
+                                        + (gx as f64);
+                                }
+                            }
+                        }
+                    }
+                    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    store.insert(format!("var/c/{tz}/1/{ty}/{tx}"), bytes);
+                }
+            }
+        }
+
+        let cf = CfTimeUnits {
+            step_seconds: 86400.0,
+            ref_days: 0,
+            ref_sec_of_day: 0,
+            calendar: CfCalendar::Days360,
+        };
+        let raw_slices: Vec<(usize, f64)> = (0..6).map(|i| (i, (i as f64) * 30.0)).collect();
+        let slices = normalize_temporal_slices(&raw_slices, TrendUnit::Year, Some(&cf)).unwrap();
+        let plan = Arc::new(
+            TemporalChunkPlan::new(&meta, &dims, 0, &[(1, 2)], &slices, None, false).unwrap(),
+        );
+
+        // 1. Cap refusal on max_timeseries_chunks stops BEFORE any GET!
+        let tiny_caps = ZarrCaps {
+            max_chunks_per_request: 256,
+            max_decoded_window_bytes: 256 * 1024 * 1024,
+            max_timeseries_chunks: 5, // 3 time chunks * 2 spatial slots = 6 > 5
+        };
+        let store_arc: Arc<dyn ZarrStore> = Arc::new(store);
+        let meta_arc = Arc::new(meta);
+        assert!(
+            stream_timeseries_chunks(
+                Arc::clone(&store_arc),
+                "var".into(),
+                Arc::clone(&meta_arc),
+                Arc::clone(&plan),
+                vec![(0, 0), (1, 1)],
+                4,
+                &tiny_caps,
+            )
+            .is_err()
+        );
+
+        // 2. Active-slot pruning: only (0,0) and (1,1) requested -> 3 * 2 = 6 GETs (not 12!).
+        let mut s = stream_timeseries_chunks(
+            Arc::clone(&store_arc),
+            "var".into(),
+            Arc::clone(&meta_arc),
+            Arc::clone(&plan),
+            vec![(0, 0), (1, 1)],
+            4,
+            &ZarrCaps::default(),
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+        while let Some(res) = s.next().await {
+            let slab = res.unwrap();
+            for sl in &slab.slices {
+                let b0 = slab.chunks[0].as_ref().unwrap();
+                let b1 = slab.chunks[1].as_ref().unwrap();
+                let v0 = plan.decode_sample(b0, sl.lz, 2, 3); // (gy=2, gx=3)
+                let v1 = plan.decode_sample(b1, sl.lz, 1, 2); // (gy=5, gx=6)
+                seen.push((sl.slice_idx, v0, v1));
+            }
+        }
+        assert_eq!(seen.len(), 6);
+        for (t, v0, v1) in seen {
+            assert_eq!(v0, (t as f64) * 1000.0 + 200.0 + 23.0);
+            assert_eq!(v1, (t as f64) * 1000.0 + 200.0 + 56.0);
+        }
+
+        // 3. read_temporal_window_nd_with_caps on 4-D array with TheilSen > 256 cap returns Err before fetch.
+        let over_slices: Vec<TemporalSlice> = (0..257)
+            .map(|i| TemporalSlice {
+                slice_idx: i % 6,
+                t_val: i as f64,
+                is_last: i == 256,
+            })
+            .collect();
+        let fresh_store = MemoryStore::new();
+        let err = read_temporal_window_nd_with_caps(
+            &fresh_store,
+            "var",
+            &meta_arc,
+            &dims,
+            0,
+            &[(1, 2)],
+            TemporalOp::TheilSen,
+            &TemporalParams::default(),
+            &over_slices,
+            0,
+            0,
+            8,
+            8,
+            4,
+            &ZarrCaps::default(),
+            None,
+            false,
+        )
+        .await
+        .err()
+        .expect("TheilSen > 256 slices must be rejected");
+        assert!(matches!(err, ZarrError::InvalidSelection { .. }));
+        assert_eq!(fresh_store.get_count(), 0);
     }
 }
