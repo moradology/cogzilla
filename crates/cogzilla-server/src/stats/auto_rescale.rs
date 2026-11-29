@@ -114,62 +114,64 @@ impl AutoRescaleCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Vec<f64>, EngineError>>,
     {
-        if let Some(hit) = self.get_cached(&key) {
-            return Ok(hit);
-        }
-
-        let (cell, is_owner) = {
-            use dashmap::mapref::entry::Entry;
-            match self.inflight.entry(key.clone()) {
-                Entry::Occupied(occ) => (Arc::clone(occ.get()), false),
-                Entry::Vacant(vac) => {
-                    let c = Arc::new(OnceCell::new());
-                    vac.insert(Arc::clone(&c));
-                    (c, true)
-                }
+        loop {
+            if let Some(hit) = self.get_cached(&key) {
+                return Ok(hit);
             }
-        };
 
-        if is_owner {
-            let _guard = InflightGuard {
-                map: &self.inflight,
-                key: key.clone(),
-                cell: Arc::clone(&cell),
+            let (cell, is_owner) = {
+                use dashmap::mapref::entry::Entry;
+                match self.inflight.entry(key.clone()) {
+                    Entry::Occupied(occ) => (Arc::clone(occ.get()), false),
+                    Entry::Vacant(vac) => {
+                        let c = Arc::new(OnceCell::new());
+                        vac.insert(Arc::clone(&c));
+                        (c, true)
+                    }
+                }
             };
-            let res = sample_fn().await;
-            match res {
-                Ok(mut vals) => {
-                    vals.retain(|v| v.is_finite());
-                    vals.sort_by(f64::total_cmp);
-                    let arc = Arc::new(vals);
-                    self.insert_bounded(key, Arc::clone(&arc));
-                    let _ = cell.set(Ok(Arc::clone(&arc)));
-                    Ok(arc)
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let _ = cell.set(Err(msg));
-                    Err(e)
-                }
-            }
-        } else {
-            let mut backoff_ms = 1u64;
-            loop {
-                if let Some(res) = cell.get() {
-                    return match res {
-                        Ok(arc) => Ok(Arc::clone(arc)),
-                        Err(msg) => Err(EngineError::BadGateway(msg.clone())),
-                    };
-                }
-                if let Some(hit) = self.get_cached(&key) {
-                    return Ok(hit);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                backoff_ms = (backoff_ms * 2).min(16);
-                if self.inflight.get(&key).is_none_or(|c| !Arc::ptr_eq(c.value(), &cell))
-                    && let Some(hit) = self.get_cached(&key)
-                {
-                    return Ok(hit);
+
+            if is_owner {
+                let _guard = InflightGuard {
+                    map: &self.inflight,
+                    key: key.clone(),
+                    cell: Arc::clone(&cell),
+                };
+                let res = sample_fn().await;
+                return match res {
+                    Ok(mut vals) => {
+                        vals.retain(|v| v.is_finite());
+                        vals.sort_by(f64::total_cmp);
+                        let arc = Arc::new(vals);
+                        self.insert_bounded(key, Arc::clone(&arc));
+                        let _ = cell.set(Ok(Arc::clone(&arc)));
+                        Ok(arc)
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let _ = cell.set(Err(msg));
+                        Err(e)
+                    }
+                };
+            } else {
+                let mut backoff_ms = 1u64;
+                loop {
+                    if let Some(res) = cell.get() {
+                        return match res {
+                            Ok(arc) => Ok(Arc::clone(arc)),
+                            Err(msg) => Err(EngineError::BadGateway(msg.clone())),
+                        };
+                    }
+                    if let Some(hit) = self.get_cached(&key) {
+                        return Ok(hit);
+                    }
+                    // If the owner task was cancelled (dropped mid-fetch) or the cache was cleared,
+                    // `InflightGuard` removed `cell` without populating it; retry ownership.
+                    if self.inflight.get(&key).is_none_or(|c| !Arc::ptr_eq(c.value(), &cell)) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 2).min(16);
                 }
             }
         }

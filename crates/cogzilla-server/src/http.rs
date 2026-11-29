@@ -1601,7 +1601,7 @@ fn build_band_request(
                 });
             }
             AlgorithmId::MultidirectionalHillshade => {
-                let rescale = pq.rescale.first().copied().unwrap_or((0.0, 255.0));
+                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 255.0));
                 let colormap = if pq.colormap_explicit {
                     pq.colormap
                 } else {
