@@ -18,6 +18,35 @@ Measured against real COGs on S3 (Sentinel-2, USGS 3DEP, Copernicus DEM), with T
   <img src="../assets/bench-s3-cache-scaling.png" alt="Real S3 COGs compute cost vs decoded block-cache hit rate: cogzilla vs TiTiler" width="100%" />
 </p>
 
+## Cold Remote Blobstore (`25 ms` S3/GCS RTT): COG & Zarr
+
+To measure **cold uncached remote I/O** (latency, origin HTTP request count, and cloud egress) cleanly without home-network jitter, both `cogzilla` (single process, `--tile-cache-mb 0`) and live **TiTiler 2.4 / GDAL (`10` Uvicorn workers)** / **`titiler.xarray` (`10` Uvicorn workers)** were benchmarked against a counting HTTP Range origin with **`25 ms` RTT** (typical in-region S3/GCS/Azure) on Apple M5:
+
+### Interactive TMS COGs — Cold 4×4 Viewport (16 Parallel Tiles) & Pan Right+Down (8 Edge Tiles)
+
+| Fixture (25 ms Blobstore RTT) | Phase | `cogzilla` Default (`gap=32K, c=0ms`) | `cogzilla` Coalesced (`gap=32K, c=1ms`) | TiTiler 2.4 / GDAL (`10w`) | `cogzilla` (`c=1ms`) vs. TiTiler |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| **1. UTM10N RGB DEFLATE 512px** (`EPSG:32610`, `u16` `SEPARATE`) | Cold 4×4 (16t) | `86 ms` (`35g`, `1,071K`) | **`82 ms` (`17g`, `1,130K`)** | `318 ms` (`108r`, `3,135K`) | **`3.9×` faster, `6.4×` fewer reqs, `2.8×` less egress** |
+| | Pan (8t) | `9 ms` (`0g`, `0K`) | **`8 ms` (`0g`, `0K`)** | `242 ms` (`34r`, `781K`) | **`30×` faster, `0` vs `34` reqs** |
+| **2. Mercator DEM ZSTD 512px** (`EPSG:3857`, `f32`, hillshade) | Cold 4×4 (16t) | `81 ms` (`8g`, `3,419K`) | **`78 ms` (`7g`, `3,419K`)** | `261 ms` (`48r`, `13,566K`) | **`3.3×` faster, `6.9×` fewer reqs, `4.0×` less egress** |
+| | Pan (8t) | `76 ms` (`6g`, `2,182K`) | **`78 ms` (`4g`, `2,182K`)** | `178 ms` (`15r`, `8,605K`) | **`2.3×` faster, `3.8×` fewer reqs, `3.9×` less egress** |
+| **3. WGS84 RGB JPEG 256px** (`EPSG:4326`, `u8` `CONTIG`) | Cold 4×4 (16t) | `80 ms` (`7g`, `209K`) | **`87 ms` (`2g`, `201K`)** | `262 ms` (`42r`, `513K`) | **`3.0×` faster, `21×` fewer reqs, `2.6×` less egress** |
+| | Pan (8t) | `72 ms` (`5g`, `13K`) | **`75 ms` (`2g`, `10K`)** | `218 ms` (`13r`, `93K`) | **`2.9×` faster, `6.5×` fewer reqs, `9.3×` less egress** |
+| **4. Large-IFD 16K DEFLATE 256px** (`EPSG:3857`, 4,096 tiles/IFD) | Cold 4×4 (16t) | `83 ms` (`12g`, `272K`) | **`87 ms` (`2g`, `221K`)** | `308 ms` (`65r`, `829K`) | **`3.5×` faster, `32.5×` fewer reqs, `3.8×` less egress** |
+| | Pan (8t) | `70 ms` (`6g`, `5K`) | **`72 ms` (`2g`, `4K`)** | `88 ms` (`16r`, `22K`) | **`8.0×` fewer reqs, `5.5×` less egress** |
+
+### Remote Zarr v2 & Zarr v3 Sharded (`25 ms` Blobstore RTT)
+
+| Server / Dataset | Cold 4×4 Viewport (16t) | Pan Right+Down (8t) |
+| :--- | ---: | ---: |
+| **`cogzilla`** (Zarr v2 `256px` Blosc, singleflight) | **`270 ms` (`31` reqs, `3,735 KiB`)** (`5.2×` fewer reqs, `2.6×` less egress) | **`80 ms` (`10` reqs, `1,488 KiB`)** (`2.4×` faster, `3.5×` fewer reqs) |
+| `titiler.xarray` (`10w`, Zarr v2 `256px` Blosc) | `266 ms` (`160` reqs, `9,827 KiB`) | `193 ms` (`35` reqs, `4,779 KiB`) |
+| **`cogzilla`** (Zarr v3 Sharded `1K/256px`, 1-RTT `bytes=-N` + `c=0ms`) | **`208 ms` (`33` reqs, `5,463 KiB`)** *(0 shard `HEAD`s)* | **`67 ms` (`10` reqs, `2,169 KiB`)** |
+| **`cogzilla`** (Zarr v3 Sharded `1K/256px`, 1-RTT `bytes=-N` + `c=1ms`) | **`199 ms` (`17` reqs, `5,463 KiB`)** *(0 shard `HEAD`s, `-43%` inner reqs)* | **`78 ms` (`8` reqs, `2,169 KiB`)** |
+| `titiler.xarray` (`10w`, Zarr v3 Sharded `1K/256px`) | `HTTP 500` | — |
+
+*Notes: `COGZILLA_RANGE_GAP_KB` defaults to `32` KiB (merging adjacent GDAL COG blocks separated by 4–9 B tile leaders while stashing bridged blocks into Tier-1.5 `RawBlockCache`). Cross-request coalescing (`COGZILLA_RANGE_COALESCE_MS`) defaults to `0` (safe for round-robin HA & low-RTT origins) and can be set to `1–2` ms on single-node or URL-consistent-hashed HA clusters — see [docs/configuration.md](configuration.md).*
+
 ## Local fixtures, warm cache
 
 The ceiling, with the network taken out entirely (local files, warm block cache, CPU-only), on two machines. Single-tile rows measure **1 core** (one sequential request); HTTP throughput rows saturate **all cores** (`10 cores` on Apple M5, `4 vCPU` on AMD EPYC 9V45):
@@ -41,7 +70,7 @@ Each cell is `cogzilla` against TiTiler on the same machine. The two columns dif
 - **Not every path is that far ahead.** On the Linux x86-64 run (`45302863059`), lossy WebP output is **10.9×** faster warm (**7.0×** cold) vs GDAL, and first-touch (cold) local PNG tiles are 8.4–21.5× faster (low-zoom multi-file scenes are 23–32× faster with adaptive quadtree projection). One raw decode path remains slightly slower than GDAL on x86-64 (LZW with predictor 1 at `0.9×`; DEFLATE with predictor 2 is 1.1–1.2× and LZW with predictor 3 is 1.4×). Those are decode-only measurements, and a warm tile does no decoding.
 - **The S3 results are M5-only and from v0.1.0.** The CPU, memory and cost figures in the first table have not been repeated on x86, and have not been re-run since the rendering optimizations in 0.2.0.
 - **The larger multiples (13–62× on S3) need the cache to fit.** `cogzilla` keeps decoded blocks in a persistent in-process cache (`CogStore`). GDAL *does* cache COG headers and single-range reads (`GDAL_CACHEMAX=200`, `CPL_VSIL_CURL_CACHE_SIZE=200MB`, `VSI_CACHE=TRUE` were all enabled for TiTiler), but `rio-tiler` opens and closes `rasterio.open(url)` on every HTTP request (flushing `GDAL_CACHEMAX` decoded blocks and per-handle `VSI_CACHE`), and `GTiff` multi-range reads bypass `/vsicurl/`'s global chunk cache — verified against a counting HTTP Range origin on a `3.12 MiB` DEFLATE COG (`4.2` origin reqs/tile and `25.0–25.9 CPU-s/1k` on repeated tiles for both `MERGE_RANGES=YES` and `NO`, vs `0.007` origin reqs/tile and `0.7 CPU-s/1k` on `cogzilla`). With `cogzilla`'s default 512 MiB cache, three of the five S3 workloads outgrew it and fell back to S3; size `--cache-mb` to your working set and budget about 250 MiB on top.
-- **No uncached latency win has been measured.** The S3 run was made from a home network, where both servers were limited by bandwidth and finished roughly level. Lower CPU should become lower latency in-region, but that run has not been done.
+- **Cold remote latency wins are measured in the `25 ms` blobstore section above** (`3.0–3.9×` faster cold COG viewports, `3–32×` fewer origin requests, `2.5–9.3×` less cloud egress, and `5.2×` fewer requests / `2.4×` faster pans on remote Zarr v2). The earlier v0.1.0 home-network S3 run was bandwidth-limited on both servers.
 - **The cost row is a model, not a bill.** It assumes a Graviton vCPU does half the work of an M5 core, 60% target utilization, and compute only. The ratio is measured; the instance counts are not.
 - **Same picture, not the same bytes.** Valid-data masks agree with TiTiler on 99.6–100% of pixels; pixel values differ slightly on high-frequency imagery (32–34 dB PSNR on Sentinel-2, 49–54 dB on DEMs).
 - **One request in 822 failed.** A single uncached tile returned HTTP 500 during the S3 run, most likely an S3 connection failure that was not retried. Retries and timeouts for that case were added in 0.1.2; the benchmark has not been re-run since.
