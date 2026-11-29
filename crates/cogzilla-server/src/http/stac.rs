@@ -262,8 +262,10 @@ where
         host,
         forwarded_prefix,
         if_none_match,
+        accept,
     } = ctx;
     let engine = Arc::clone(engine);
+    let mut resp_vary: (Option<&'static str>, bool) = (None, false);
     let StacContext {
         prefix: stac_prefix,
         mut pgstac_item,
@@ -1100,7 +1102,9 @@ where
             let (def_w, def_h) = aspect_preserving_dims(out_bbox, pq_stac.max_size);
             let (out_w, out_h) = resolve_query_dims(def_w, def_h, pq_stac.width, pq_stac.height);
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
-            let ext = pq_stac.format_param.as_deref().unwrap_or("png");
+            let neg = resolve_negotiated_format(None, &pq_stac, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
+            let ext = pq_stac.format_param.as_deref().or(neg.eff_ext).unwrap_or("png");
             let (fmt, ct) = parse_ext_format_pq(ext, &pq_stac)?;
             let st = widest_sample_type(&assets);
             let mut bands =
@@ -1234,6 +1238,8 @@ where
                 StacSource::Url(None) => Vec::new(),
             };
             let zarr_val = zarr::zarr_validators_hash(&engine.store, &zarr_urls).await;
+            let tile_ext = parse_y_scale_ext(ys).and_then(|(_, _, ext)| ext);
+            let neg = resolve_negotiated_format(tile_ext, &pq, accept, &engine);
             let cache_key = match (&stac_source, zarr_val) {
                 #[cfg(feature = "pgstac")]
                 (StacSource::Item(item), Some(zv)) => {
@@ -1250,6 +1256,7 @@ where
                 (StacSource::Url(_), Some(zv)) => format!("{path}?{raw_query}#{zv}"),
                 (StacSource::Url(_), None) => format!("{path}?{raw_query}"),
             };
+            let cache_key = append_cache_salt(cache_key, neg.cache_salt);
             if let StacSource::Url(Some(u)) = &stac_source
                 && let Some(item) = engine.stac_cache.get(u)
             {
@@ -1309,11 +1316,12 @@ where
                         cogs[0].index.full_res().samples_per_pixel
                     };
                     let st = widest_sample_type(&cogs);
+                    let eff_ext = ext.or(neg.eff_ext);
                     let (mut treq, ct, auto_etag) = build_resolved_tile_request_for_tms(
                         &engine,
                         TileCoord { z, x, y },
                         sc,
-                        ext,
+                        eff_ext,
                         &mut pq_stac,
                         &cogs,
                         slot_bands.as_deref(),
@@ -1331,9 +1339,9 @@ where
                     // titiler-pgstac's item routes name the media type after the extension
                     // and, without one, choose the format from the pixels.
                     let item_route = stac_prefix != "stac";
-                    let ct = if item_route && ext == Some("jpg") { "image/jpg" } else { ct };
+                    let ct = if item_route && eff_ext == Some("jpg") { "image/jpg" } else { ct };
                     let item_auto_format =
-                        item_route && ext.is_none() && pq_stac.format_param.is_none();
+                        item_route && eff_ext.is_none() && pq_stac.format_param.is_none();
                     if pq_stac.unscale {
                         apply_unscale_cogs(&mut treq.bands, &cogs, slot_bands.as_deref());
                     }
@@ -1408,7 +1416,7 @@ where
                         || (treq.tile_size != 256 && treq.tile_size != 512)
                         || has_embedded_palette(&pq_stac, &cogs[0], &treq.bands)
                         || !crate::engine::cogs_share_base_grid(&cogs);
-                    let auto_fmt = ext.is_none() && pq_stac.format_param.is_none();
+                    let auto_fmt = eff_ext.is_none() && pq_stac.format_param.is_none();
                     if auto_fmt {
                         treq.format = OutputFormat::RawRgba;
                     } else if wants_u16_png(treq.format, ct, &pq_stac, Some(&cogs[0]), &treq.bands, st) {
@@ -1578,11 +1586,12 @@ where
                             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
                             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
                             let st = widest_sample_type(&assets);
+                            let eff_ext = ext.or(neg.eff_ext);
                             let (mut treq, ct) = build_tile_request_for_tms(
                                 Some(&engine),
                                 TileCoord { z, x, y },
                                 sc,
-                                ext,
+                                eff_ext,
                                 &pq_stac,
                                 db,
                                 st,
@@ -1591,9 +1600,9 @@ where
                                 true,
                             )?;
                             let item_route = stac_prefix != "stac";
-                            let ct = if item_route && ext == Some("jpg") { "image/jpg" } else { ct };
+                            let ct = if item_route && eff_ext == Some("jpg") { "image/jpg" } else { ct };
                             let item_auto_format =
-                                item_route && ext.is_none() && pq_stac.format_param.is_none();
+                                item_route && eff_ext.is_none() && pq_stac.format_param.is_none();
                             if pq_stac.unscale {
                                 apply_unscale_cogs(&mut treq.bands, &assets, slot_bands.as_deref());
                             }
@@ -1653,7 +1662,7 @@ where
                                     b[0], b[1], b[2], b[3]
                                 )));
                             }
-                            let auto_fmt = ext.is_none() && pq_stac.format_param.is_none();
+                            let auto_fmt = eff_ext.is_none() && pq_stac.format_param.is_none();
                             if auto_fmt {
                                 treq.format = OutputFormat::RawRgba;
                             } else if wants_u16_png(treq.format, ct, &pq_stac, first_cog, &treq.bands, st) {
@@ -1716,7 +1725,10 @@ where
             {
                 return pgstac::engine_error(e);
             }
-            let mut resp = to_http_response_cached(&engine, cached, if_none_match);
+            let mut resp = finalize_negotiated_response(
+                to_http_response_cached(&engine, cached, if_none_match),
+                neg.emit_vary_accept,
+            );
             attach_resolved_stac_assets(&mut resp);
             if let (Some(z), Some(x), Some((y, sc, _))) =
                 (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys))
@@ -1990,7 +2002,10 @@ where
         // GET /stac/preview[/{w}x{h}][.{ext}]
         (Method::GET, [p]) if *p == "preview" || p.starts_with("preview.") => async {
             let ext_opt = p.strip_prefix("preview.");
-            let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
+            let eff_ext_opt = ext_opt.or(neg.eff_ext);
+            let auto_fmt = eff_ext_opt.is_none() && pq.format_param.is_none();
             let item = stac_source.load(&engine).await?;
             let (names, resolved, rewritten_expr) =
                 resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
@@ -1998,7 +2013,7 @@ where
             let rewritten_expr = if stac_prefix != "stac" { pq_stac.expr_raw.clone() } else { rewritten_expr };
             let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, stac_prefix == "stac")?;
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
-            let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
+            let ext = eff_ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
             let (fmt, ct) = parse_ext_format_pq(ext, &pq_stac)?;
             let st = widest_sample_type(&assets);
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
@@ -2098,6 +2113,8 @@ where
         .await,
         (Method::GET, ["preview", dims_ext]) => async {
             let (out_w, out_h, ext_opt) = parse_wxh_ext(dims_ext).map_err(EngineError::BadRequest)?;
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
             let item = stac_source.load(&engine).await?;
             let (names, resolved, rewritten_expr) =
                 resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
@@ -2105,7 +2122,7 @@ where
             let rewritten_expr = if stac_prefix != "stac" { pq_stac.expr_raw.clone() } else { rewritten_expr };
             let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, stac_prefix == "stac")?;
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
-            let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
+            let ext = ext_opt.or(pq_stac.format_param.as_deref()).or(neg.eff_ext).unwrap_or("png");
             let (fmt, ct) = parse_ext_format_pq(ext, &pq_stac)?;
             let st = widest_sample_type(&assets);
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
@@ -2188,7 +2205,10 @@ where
                 return Err(EngineError::BadRequest("invalid bbox".into()));
             };
             let bbox = resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?;
-            let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
+            let eff_ext_opt = ext_opt.or(neg.eff_ext);
+            let auto_fmt = eff_ext_opt.is_none() && pq.format_param.is_none();
             let item = stac_source.load(&engine).await?;
             let (names, resolved, rewritten_expr) =
                 resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
@@ -2197,7 +2217,7 @@ where
             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
             let (fmt, ct) = parse_ext_format_pq(
-                ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png"),
+                eff_ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png"),
                 &pq_stac,
             )?;
             let st = widest_sample_type(&assets);
@@ -2303,6 +2323,8 @@ where
             };
             let bbox = resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?;
             let (out_w, out_h, ext_opt) = parse_wxh_ext(dims_ext).map_err(EngineError::BadRequest)?;
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
             let item = stac_source.load(&engine).await?;
             let (names, resolved, rewritten_expr) =
                 resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
@@ -2310,7 +2332,7 @@ where
             let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, true)?;
             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
-            let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
+            let ext = ext_opt.or(pq_stac.format_param.as_deref()).or(neg.eff_ext).unwrap_or("png");
             let (fmt, ct) = parse_ext_format_pq(ext, &pq_stac)?;
             let st = widest_sample_type(&assets);
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
@@ -2389,6 +2411,8 @@ where
         // POST /stac/feature/{w}x{h}[.{ext}] and POST /stac/feature[.{ext}]
         (Method::POST, ["feature", dims_ext]) => async {
             let (out_w, out_h, ext_opt) = parse_wxh_ext(dims_ext).map_err(EngineError::BadRequest)?;
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
             let item = stac_source.load(&engine).await?;
             let body_bytes = read_limited_body(req.into_body()).await?;
             let geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
@@ -2400,7 +2424,7 @@ where
             let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, true)?;
             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
-            let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
+            let ext = ext_opt.or(pq_stac.format_param.as_deref()).or(neg.eff_ext).unwrap_or("png");
             let (fmt, ct) = parse_ext_format_pq(ext, &pq_stac)?;
             let st = widest_sample_type(&assets);
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
@@ -2454,7 +2478,10 @@ where
             if *feat_ext == "feature" || feat_ext.starts_with("feature.") =>
         async {
             let ext_opt = feat_ext.strip_prefix("feature.");
-            let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
+            let eff_ext_opt = ext_opt.or(neg.eff_ext);
+            let auto_fmt = eff_ext_opt.is_none() && pq.format_param.is_none();
             let s = effective_bbox_max_size(&pq);
             let item = stac_source.load(&engine).await?;
             let body_bytes = read_limited_body(req.into_body()).await?;
@@ -2467,7 +2494,7 @@ where
             let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, true)?;
             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
-            let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
+            let ext = eff_ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
             let (fmt, ct) = parse_ext_format_pq(ext, &pq_stac)?;
             let st = widest_sample_type(&assets);
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
@@ -2577,7 +2604,13 @@ where
                     ct,
                 ) {
                     Ok(fixed) => {
-                        let mut resp = to_http_response(&engine, Ok(fixed), if_none_match);
+                        let mut resp = to_http_response_negotiated(
+                            &engine,
+                            Ok(fixed),
+                            if_none_match,
+                            resp_vary.0,
+                            resp_vary.1,
+                        );
                         attach_x_assets(&mut resp, &stac_x_assets);
                         let resp = if method == Method::GET {
                             pgstac::item_placed(resp, sub, raw_query)
@@ -2594,7 +2627,7 @@ where
     }
     #[cfg(not(feature = "pgstac"))]
     let _ = (&stac_prefix, &stac_x_assets, &geo_meta);
-    let mut resp = to_http_response(&engine, res, if_none_match);
+    let mut resp = to_http_response_negotiated(&engine, res, if_none_match, resp_vary.0, resp_vary.1);
     if !matches!(
         sub,
         ["assets"]

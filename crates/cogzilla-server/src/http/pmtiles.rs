@@ -1208,6 +1208,7 @@ where
         host,
         forwarded_prefix: _,
         if_none_match,
+        accept,
     } = ctx;
     if method != Method::GET {
         return super::method_not_allowed_resp("GET, HEAD");
@@ -1229,10 +1230,10 @@ where
         ["map.html"] => handle_map_html(&engine.store, url, "WebMercatorQuad", host, raw_query).await,
         [tms, "map.html"] => handle_map_html(&engine.store, url, tms, host, raw_query).await,
         ["tiles", zs, xs, ys] => {
-            handle_tile(engine, url, path, "WebMercatorQuad", zs, xs, ys, &pq, &pp, raw_query, if_none_match).await
+            handle_tile(engine, url, path, "WebMercatorQuad", zs, xs, ys, &pq, &pp, raw_query, if_none_match, accept).await
         }
         ["tiles", tms, zs, xs, ys] => {
-            handle_tile(engine, url, path, tms, zs, xs, ys, &pq, &pp, raw_query, if_none_match).await
+            handle_tile(engine, url, path, tms, zs, xs, ys, &pq, &pp, raw_query, if_none_match, accept).await
         }
         ["point", coords] => handle_point(&engine.store, url, &percent_decode(coords), &pq, &pp).await,
         _ => Err(PmTilesRouteError::NotFound(format!("unknown PMTiles route {path}"))),
@@ -1604,6 +1605,8 @@ fn can_zero_decode_passthrough(
     ext_opt: Option<&str>,
     pq: &ParsedQuery,
     pp: &PmTilesParams,
+    negotiated_ext: Option<&str>,
+    negotiation_active: bool,
 ) -> bool {
     if scale_opt.is_some_and(|s| s != 1) {
         return false;
@@ -1631,7 +1634,8 @@ fn can_zero_decode_passthrough(
     {
         return false;
     }
-    let req_ext = ext_opt.or(pq.format_param.as_deref());
+    let _ = negotiation_active;
+    let req_ext = ext_opt.or(pq.format_param.as_deref()).or(negotiated_ext);
     match req_ext {
         None => archive.header.tile_type.content_type().is_some(),
         Some(ext) => ext_matches_tile_type(&ext.to_ascii_lowercase(), archive.header.tile_type),
@@ -1741,6 +1745,7 @@ async fn handle_tile(
     pp: &PmTilesParams,
     raw_query: &str,
     if_none_match: Option<&str>,
+    accept: Option<&str>,
 ) -> Result<super::Resp, PmTilesRouteError> {
     require_pmtiles_tms(tms_id)?;
     let (Some(z), Some(x), Some((y, scale_opt, ext_opt))) =
@@ -1772,10 +1777,22 @@ async fn handle_tile(
         )));
     }
 
-    let cache_key = format!("{path}?{raw_query}#{}", archive.validator);
+    let neg = super::resolve_negotiated_format(ext_opt, pq, accept, engine);
+    let cache_key = super::append_cache_salt(
+        format!("{path}?{raw_query}#{}", archive.validator),
+        neg.cache_salt,
+    );
 
     // 1. Zero-decode pass-through fast path
-    if can_zero_decode_passthrough(&archive, scale_opt, ext_opt, pq, pp) {
+    if can_zero_decode_passthrough(
+        &archive,
+        scale_opt,
+        ext_opt,
+        pq,
+        pp,
+        neg.eff_ext,
+        neg.emit_vary_accept,
+    ) {
         let ct = archive.header.tile_type.content_type().ok_or_else(|| {
             PmTilesRouteError::NotImplemented("unsupported PMTiles tile_type".into())
         })?;
@@ -1827,8 +1844,12 @@ async fn handle_tile(
         match rendered {
             Ok(cached) => {
                 engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
-                let etag_hdr = crate::tile_cache::compute_tile_etag(Some(&archive.validator), &cached.bytes);
-                let mut resp = cached_resp_with_etag(cached.bytes, cached.content_type, etag_hdr, if_none_match);
+                let etag_key = super::append_cache_salt(archive.validator.clone(), neg.cache_salt);
+                let etag_hdr = crate::tile_cache::compute_tile_etag(Some(&etag_key), &cached.bytes);
+                let mut resp = super::finalize_negotiated_response(
+                    cached_resp_with_etag(cached.bytes, cached.content_type, etag_hdr, if_none_match),
+                    neg.emit_vary_accept,
+                );
                 attach_tile_geo_headers(&mut resp, tms_id, z, x, y, scale_opt, pq);
                 return Ok(resp);
             }
@@ -1856,7 +1877,10 @@ async fn handle_tile(
         )));
     }
 
-    let req_ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+    let req_ext = ext_opt
+        .or(pq.format_param.as_deref())
+        .or(neg.eff_ext)
+        .unwrap_or("png");
     let (base_fmt, content_type) = parse_ext_format_pq(req_ext, pq)?;
     let use_terrain_decode = terrain_encoding.is_some()
         && (pq.algorithm.is_some()
@@ -1911,7 +1935,10 @@ async fn handle_tile(
     {
         pmtiles_archive_cache().map.remove(url.trim());
         active_archive = open_with_retry_once(&engine.store, url).await?;
-        let fresh_key = format!("{path}?{raw_query}#{}", active_archive.validator);
+        let fresh_key = super::append_cache_salt(
+            format!("{path}?{raw_query}#{}", active_archive.validator),
+            neg.cache_salt,
+        );
         rendered = engine
             .tile_cache
             .get_or_render(fresh_key, || async {
@@ -1941,11 +1968,15 @@ async fn handle_tile(
     match rendered {
         Ok(cached) => {
             engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
+            let etag_key = super::append_cache_salt(active_archive.validator.clone(), neg.cache_salt);
             let etag_hdr = crate::tile_cache::compute_tile_etag(
-                Some(&active_archive.validator),
+                Some(&etag_key),
                 &cached.bytes,
             );
-            let mut resp = cached_resp_with_etag(cached.bytes, cached.content_type, etag_hdr, if_none_match);
+            let mut resp = super::finalize_negotiated_response(
+                cached_resp_with_etag(cached.bytes, cached.content_type, etag_hdr, if_none_match),
+                neg.emit_vary_accept,
+            );
             attach_tile_geo_headers(&mut resp, tms_id, z, x, y, scale_opt, pq);
             Ok(resp)
         }

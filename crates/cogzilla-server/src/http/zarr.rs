@@ -1215,6 +1215,12 @@ struct ZarrQuery {
     bbox_crs: Option<(CrsModel, u16)>,
     tilesize: Option<u32>,
     format: Option<String>,
+    format_auto: bool,
+    webp_quality: Option<f32>,
+    jpeg_quality: u8,
+    avif_quality: u8,
+    jxl_quality: Option<f32>,
+    quality_lossless: bool,
     coord_crs: Option<u16>,
     dst_crs: Option<u16>,
     shape_mask: bool,
@@ -1289,6 +1295,12 @@ impl ZarrQuery {
             bbox_crs: common.bbox_crs,
             tilesize: zp.tilesize,
             format: common.format_param,
+            format_auto: common.format_auto,
+            webp_quality: common.webp_quality,
+            jpeg_quality: common.jpeg_quality,
+            avif_quality: common.avif_quality,
+            jxl_quality: common.jxl_quality,
+            quality_lossless: common.quality_lossless,
             coord_crs: zp.coord_crs_raw_epsg,
             dst_crs: zp.dst_crs_raw_epsg.or_else(|| common.dst_crs.map(|(_, epsg)| epsg)),
             shape_mask: common.shape_mask,
@@ -1571,16 +1583,50 @@ impl ZarrRenderSpec {
     }
 }
 
-fn parse_output_format(ext: Option<&str>, q_fmt: Option<&str>) -> (OutputFormat, &'static str) {
-    let raw = ext.or(q_fmt).unwrap_or("png").to_ascii_lowercase();
-    match raw.as_str() {
+fn resolve_zarr_format(
+    engine: &TileEngine,
+    ext: Option<&str>,
+    q: &ZarrQuery,
+    accept_hdr: Option<&str>,
+) -> (OutputFormat, &'static str, Option<&'static str>, bool) {
+    let neg = super::resolve_negotiated_parts(
+        ext,
+        q.format.as_deref(),
+        q.format_auto,
+        accept_hdr,
+        engine.accept_negotiation_enabled(),
+    );
+    let raw = ext
+        .or(q.format.as_deref())
+        .or(neg.eff_ext)
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let (fmt, ct) = match raw.as_str() {
         "tif" | "tiff" => (OutputFormat::RawF32, "image/tiff; application=geotiff"),
         // Zarr encoders treat `OutputFormat::RawF32` as GeoTIFF, so do not route raw binary
         // extensions through `parse_ext_format`'s `RawF32` sentinel.
         "f32" | "bin" | "raw" => (OutputFormat::Png, "image/png"),
-        other => super::parse_ext_format(other, Some(80.0), 85)
-            .unwrap_or((OutputFormat::Png, "image/png")),
+        other => super::parse_ext_format_with_quality(
+            other,
+            q.webp_quality.or(Some(80.0)),
+            q.jpeg_quality,
+            q.avif_quality,
+            q.jxl_quality,
+            q.quality_lossless,
+        )
+        .unwrap_or((OutputFormat::Png, "image/png")),
+    };
+    (fmt, ct, neg.cache_salt, neg.emit_vary_accept)
+}
+
+fn append_zarr_vary_accept(
+    mut resp: Response<Full<Bytes>>,
+    emit_vary: bool,
+) -> Response<Full<Bytes>> {
+    if emit_vary && (resp.status().is_success() || resp.status() == StatusCode::NOT_MODIFIED) {
+        super::html::append_vary_accept(resp.headers_mut());
     }
+    resp
 }
 
 fn binary_ok_with_etag_hdr(
@@ -1674,12 +1720,14 @@ where
         host,
         forwarded_prefix: _,
         if_none_match,
+        accept,
     } = ctx;
-    let accept_hdr = req
-        .headers()
-        .get(hyper::header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let accept_hdr = accept.map(str::to_string).or_else(|| {
+        req.headers()
+            .get(hyper::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    });
     let post_body = if method == Method::POST {
         match super::read_limited_body(req.into_body()).await {
             Ok(b) => Some(b),
@@ -1746,7 +1794,7 @@ where
         }
         (Method::GET, [tms, "WMTSCapabilities.xml"]) => handle_wmts(io, &q, tms, host, raw_query).await,
         (Method::GET, ["tiles", tms, zs, xs, ys]) => {
-            handle_tile(engine, &q, path, tms, zs, xs, ys, raw_query, if_none_match).await
+            handle_tile(engine, &q, path, tms, zs, xs, ys, raw_query, if_none_match, accept_hdr.as_deref()).await
         }
         (Method::GET, ["tiles", zs, xs, ys]) => {
             handle_tile(
@@ -1759,22 +1807,23 @@ where
                 ys,
                 raw_query,
                 if_none_match,
+                accept_hdr.as_deref(),
             )
             .await
         }
         (Method::GET, ["point", coords]) => handle_point(io, &q, &percent_decode(coords)).await,
-        (Method::GET, ["preview"]) => handle_preview(engine, &q, None, None, raw_query, if_none_match).await,
+        (Method::GET, ["preview"]) => handle_preview(engine, &q, None, None, raw_query, if_none_match, accept_hdr.as_deref()).await,
         (Method::GET, [seg]) if seg.starts_with("preview.") => {
             let ext = seg.strip_prefix("preview.");
-            handle_preview(engine, &q, None, ext, raw_query, if_none_match).await
+            handle_preview(engine, &q, None, ext, raw_query, if_none_match, accept_hdr.as_deref()).await
         }
         (Method::GET, ["preview", dims_seg]) => match parse_dims_ext(dims_seg) {
-            Ok((dims, ext)) => handle_preview(engine, &q, Some(dims), ext, raw_query, if_none_match).await,
+            Ok((dims, ext)) => handle_preview(engine, &q, Some(dims), ext, raw_query, if_none_match, accept_hdr.as_deref()).await,
             Err(e) => Err(e),
         },
         (Method::GET, ["bbox", bbox_seg]) => {
             let (bbox_str, ext) = split_bbox_ext(&percent_decode(bbox_seg));
-            handle_bbox(engine, &q, &bbox_str, None, ext.as_deref(), raw_query, if_none_match).await
+            handle_bbox(engine, &q, &bbox_str, None, ext.as_deref(), raw_query, if_none_match, accept_hdr.as_deref()).await
         }
         (Method::GET, ["bbox", bbox_seg, dims_seg]) => match parse_dims_ext(dims_seg) {
             Ok((dims, ext)) => {
@@ -1786,6 +1835,7 @@ where
                     ext,
                     raw_query,
                     if_none_match,
+                    accept_hdr.as_deref(),
                 )
                 .await
             }
@@ -1808,15 +1858,15 @@ where
             return super::method_not_allowed_resp("POST");
         }
         (Method::POST, ["feature"]) => {
-            handle_post_feature(engine, &q, None, None, post_body.unwrap_or_default()).await
+            handle_post_feature(engine, &q, None, None, post_body.unwrap_or_default(), accept_hdr.as_deref()).await
         }
         (Method::POST, [seg]) if seg.starts_with("feature.") => {
             let ext = seg.strip_prefix("feature.");
-            handle_post_feature(engine, &q, None, ext, post_body.unwrap_or_default()).await
+            handle_post_feature(engine, &q, None, ext, post_body.unwrap_or_default(), accept_hdr.as_deref()).await
         }
         (Method::POST, ["feature", dims_seg]) => match parse_dims_ext(dims_seg) {
             Ok((dims, ext)) => {
-                handle_post_feature(engine, &q, Some(dims), ext, post_body.unwrap_or_default()).await
+                handle_post_feature(engine, &q, Some(dims), ext, post_body.unwrap_or_default(), accept_hdr.as_deref()).await
             }
             Err(e) => Err(e),
         },
@@ -2803,6 +2853,7 @@ async fn handle_tile(
     ys: &str,
     raw_query: &str,
     if_none_match: Option<&str>,
+    accept_hdr: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let tms = require_tms(tms_id)?;
     let (Some(z), Some(x), Some((y, scale_opt, ext_opt))) =
@@ -2944,12 +2995,13 @@ async fn handle_tile(
         detail: "singular affine transform".into(),
     })?;
 
-    let (fmt, content_type) = parse_output_format(ext_opt, q.format.as_deref());
+    let (fmt, content_type, cache_salt, emit_vary) =
+        resolve_zarr_format(engine, ext_opt, q, accept_hdr);
 
     let caps = ZarrCaps::from_env();
     // Key on the full request path + query (which carries extension, format, tilesize, TMS, etc.)
     // plus the store freshness validator — the same seam used by the other four route families.
-    let cache_key = format!("{path}?{raw_query}#{validator}");
+    let cache_key = super::append_cache_salt(format!("{path}?{raw_query}#{validator}"), cache_salt);
 
     let rendered = engine
         .tile_cache
@@ -3090,12 +3142,16 @@ async fn handle_tile(
     match rendered {
         Ok(mut cached) => {
             if validator.starts_with("icechunk:") {
+                let etag_key = super::append_cache_salt(validator.clone(), cache_salt);
                 cached.etag = Some(crate::tile_cache::compute_tile_etag(
-                    Some(&validator),
+                    Some(&etag_key),
                     &cached.bytes,
                 ));
             }
-            let mut resp = binary_ok_from_cached_tile(cached, if_none_match);
+            let mut resp = append_zarr_vary_accept(
+                binary_ok_from_cached_tile(cached, if_none_match),
+                emit_vary,
+            );
             let is_crs84 = tms_id == "WorldCRS84Quad";
             super::attach_geo_headers(&mut resp, tile_bounds, Some(tms.epsg), is_crs84);
             Ok(resp)
@@ -3909,6 +3965,7 @@ async fn handle_preview(
     ext: Option<&str>,
     raw_query: &str,
     if_none_match: Option<&str>,
+    accept_hdr: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let _spec = ZarrRenderSpec::from_query(q)?;
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
@@ -3966,12 +4023,16 @@ async fn handle_preview(
         }
     };
 
-    let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
-    let etag_key = match auto_etag {
-        Some(tag) => format!("zarr:preview:{out_w}x{out_h}?{raw_query}#{validator}|{tag}"),
-        None => format!("zarr:preview:{out_w}x{out_h}?{raw_query}#{validator}"),
-    };
-    render_zarr_rect(
+    let (fmt, content_type, cache_salt, emit_vary) =
+        resolve_zarr_format(engine, ext, q, accept_hdr);
+    let etag_key = super::append_cache_salt(
+        match auto_etag {
+            Some(tag) => format!("zarr:preview:{out_w}x{out_h}?{raw_query}#{validator}|{tag}"),
+            None => format!("zarr:preview:{out_w}x{out_h}?{raw_query}#{validator}"),
+        },
+        cache_salt,
+    );
+    let resp = render_zarr_rect(
         &store,
         &sel_var,
         &geo,
@@ -3987,7 +4048,8 @@ async fn handle_preview(
         &etag_key,
         if_none_match,
     )
-    .await
+    .await?;
+    Ok(append_zarr_vary_accept(resp, emit_vary))
 }
 
 fn reproject_bbox_between_crs(
@@ -4014,6 +4076,7 @@ async fn handle_bbox(
     ext: Option<&str>,
     raw_query: &str,
     if_none_match: Option<&str>,
+    accept_hdr: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let _spec = ZarrRenderSpec::from_query(q)?;
     let parts: Vec<f64> = bbox_str
@@ -4094,12 +4157,16 @@ async fn handle_bbox(
     let q = &q_res;
 
     let (out_w, out_h) = dims.unwrap_or((256, 256));
-    let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
-    let etag_key = match auto_etag {
-        Some(tag) => format!("zarr:bbox:{bbox_str}:{out_w}x{out_h}?{raw_query}#{validator}|{tag}"),
-        None => format!("zarr:bbox:{bbox_str}:{out_w}x{out_h}?{raw_query}#{validator}"),
-    };
-    render_zarr_rect(
+    let (fmt, content_type, cache_salt, emit_vary) =
+        resolve_zarr_format(engine, ext, q, accept_hdr);
+    let etag_key = super::append_cache_salt(
+        match auto_etag {
+            Some(tag) => format!("zarr:bbox:{bbox_str}:{out_w}x{out_h}?{raw_query}#{validator}|{tag}"),
+            None => format!("zarr:bbox:{bbox_str}:{out_w}x{out_h}?{raw_query}#{validator}"),
+        },
+        cache_salt,
+    );
+    let resp = render_zarr_rect(
         &store,
         &sel_var,
         &geo,
@@ -4115,7 +4182,8 @@ async fn handle_bbox(
         &etag_key,
         if_none_match,
     )
-    .await
+    .await?;
+    Ok(append_zarr_vary_accept(resp, emit_vary))
 }
 
 // ============================================================================

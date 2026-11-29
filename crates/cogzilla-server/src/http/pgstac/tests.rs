@@ -451,6 +451,7 @@ fn wmts_lists_default_layers_and_the_query_layer() {
         forwarded_prefix: "",
         path: "/searches/abc/WMTSCapabilities.xml",
         raw_query,
+        accept: None,
         if_none_match: None,
         only: None,
     };

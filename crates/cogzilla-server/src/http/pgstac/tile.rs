@@ -87,7 +87,11 @@ pub(super) async fn render_non_mercator_tms_tile(
         Ok(n) => n,
         Err(r) => return r,
     };
-    let explicit = ext_opt.map(str::to_string).or_else(|| pq.format_param.clone());
+    let neg = super::super::resolve_negotiated_format(ext_opt, &pq, ctx.accept, ctx.engine);
+    let explicit = ext_opt
+        .map(str::to_string)
+        .or_else(|| pq.format_param.clone())
+        .or_else(|| neg.eff_ext.map(str::to_string));
     let tiff = matches!(explicit.as_deref(), Some("tif" | "tiff"));
     let format = match explicit.as_deref() {
         None => None,
@@ -322,7 +326,17 @@ pub(super) async fn render_non_mercator_tms_tile(
     }
     .await;
     match rendered {
-        Ok(made) => placed(crate::http::to_http_response(engine, Ok(made), ctx.if_none_match), bbox, tms_def.epsg),
+        Ok(made) => placed(
+            crate::http::to_http_response_negotiated(
+                engine,
+                Ok(made),
+                ctx.if_none_match,
+                neg.cache_salt,
+                neg.emit_vary_accept,
+            ),
+            bbox,
+            tms_def.epsg,
+        ),
         Err(e) => engine_error(&e),
     }
 }
@@ -429,12 +443,16 @@ pub(super) async fn tile(
         Err(resp) => return resp,
     };
 
-    // An explicit extension, then `format=`, then TiTiler's rule: JPEG when every pixel is
-    // valid and PNG when some are not.
-    let explicit = if ext.is_empty() {
-        pq.format_param.clone().unwrap_or_default()
-    } else {
+    // An explicit extension, then `format=`, then opt-in Accept negotiation, then TiTiler's rule:
+    // JPEG when every pixel is valid and PNG when some are not.
+    let ext_opt = (!ext.is_empty()).then_some(ext);
+    let neg = super::super::resolve_negotiated_format(ext_opt, &pq, ctx.accept, ctx.engine);
+    let explicit = if !ext.is_empty() {
         ext.to_string()
+    } else if let Some(ref f) = pq.format_param {
+        f.clone()
+    } else {
+        neg.eff_ext.unwrap_or_default().to_string()
     };
     // A GeoTIFF is the array with a place on the ground: it is made as the array is, and
     // wrapped at the end.
@@ -451,7 +469,10 @@ pub(super) async fn tile(
     let specs = query.assets;
     // The tile is of these rasters: a search that comes to list others, or an item whose
     // asset has moved, is another tile, not this one served again.
-    let cache_key = format!("{}?{}#{:x}", ctx.path, ctx.raw_query, source_identity(&scenes));
+    let cache_key = super::super::append_cache_salt(
+        format!("{}?{}#{:x}", ctx.path, ctx.raw_query, source_identity(&scenes)),
+        neg.cache_salt,
+    );
     let rendered = engine
         .tile_cache
         .get_or_render(cache_key, || async {
@@ -841,7 +862,11 @@ pub(super) async fn tile(
     match rendered {
         Ok(made) => {
             let (west, south, east, north) = tile_bounds_3857(tile);
-            placed(to_http_response_cached(engine, Ok(made), ctx.if_none_match), [west, south, east, north], 3857)
+            let resp = super::super::finalize_negotiated_response(
+                to_http_response_cached(engine, Ok(made), ctx.if_none_match),
+                neg.emit_vary_accept,
+            );
+            placed(resp, [west, south, east, north], 3857)
         }
         Err(e) => engine_error(&e),
     }

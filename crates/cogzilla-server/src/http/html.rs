@@ -109,19 +109,32 @@ pub(crate) fn wants_html(query: &str, accept: Option<&str>) -> bool {
     }
 }
 
-/// RFC 9110 §12.5.1 content negotiation for `GET /colorMaps/{id}` when no explicit
-/// `?format=` / `?f=` query parameter is given. Returns `Some("png" | "jpg" | "webp")`
-/// only when an image representation strictly beats `application/json` and `text/html`
-/// by `(q, specificity, client_position)`; otherwise returns `None` (JSON or HTML).
-pub(crate) fn negotiate_colormap_accept(accept: &str) -> Option<&'static str> {
-    let mut best_json: Option<(f32, usize)> = None;
-    let mut best_html: Option<(f32, usize)> = None;
-    let mut best_png: Option<(f32, usize)> = None;
-    let mut best_jpg: Option<(f32, usize)> = None;
-    let mut best_webp: Option<(f32, usize)> = None;
-    let mut best_img_wild: Option<(f32, usize)> = None;
-    let mut best_app_wild: Option<(f32, usize)> = None;
-    let mut best_any_wild: Option<(f32, usize)> = None;
+struct ParsedAcceptRanges {
+    json: Option<(f32, usize)>,
+    html: Option<(f32, usize)>,
+    png: Option<(f32, usize)>,
+    jpg: Option<(f32, usize)>,
+    webp: Option<(f32, usize)>,
+    avif: Option<(f32, usize)>,
+    jxl: Option<(f32, usize)>,
+    img_wild: Option<(f32, usize)>,
+    app_wild: Option<(f32, usize)>,
+    any_wild: Option<(f32, usize)>,
+}
+
+fn parse_accept_ranges(accept: &str) -> ParsedAcceptRanges {
+    let mut parsed = ParsedAcceptRanges {
+        json: None,
+        html: None,
+        png: None,
+        jpg: None,
+        webp: None,
+        avif: None,
+        jxl: None,
+        img_wild: None,
+        app_wild: None,
+        any_wild: None,
+    };
 
     for (idx, item) in accept.split(',').enumerate() {
         let mut parts = item.split(';');
@@ -133,33 +146,37 @@ pub(crate) fn negotiate_colormap_accept(accept: &str) -> Option<&'static str> {
             if let Some((k, v)) = param.split_once('=')
                 && k.trim().eq_ignore_ascii_case("q")
             {
-                if let Ok(parsed) = v.trim().parse::<f32>()
-                    && parsed.is_finite()
+                if let Ok(val) = v.trim().parse::<f32>()
+                    && val.is_finite()
                 {
-                    q = parsed.clamp(0.0, 1.0);
+                    q = val.clamp(0.0, 1.0);
                 } else {
                     q = 0.0;
                 }
             }
         }
         let slot = if media_type.eq_ignore_ascii_case("application/json") {
-            &mut best_json
+            &mut parsed.json
         } else if media_type.eq_ignore_ascii_case("text/html") {
-            &mut best_html
+            &mut parsed.html
         } else if media_type.eq_ignore_ascii_case("image/png") {
-            &mut best_png
+            &mut parsed.png
         } else if media_type.eq_ignore_ascii_case("image/jpeg")
             || media_type.eq_ignore_ascii_case("image/jpg")
         {
-            &mut best_jpg
+            &mut parsed.jpg
         } else if media_type.eq_ignore_ascii_case("image/webp") {
-            &mut best_webp
+            &mut parsed.webp
+        } else if media_type.eq_ignore_ascii_case("image/avif") {
+            &mut parsed.avif
+        } else if media_type.eq_ignore_ascii_case("image/jxl") {
+            &mut parsed.jxl
         } else if media_type.eq_ignore_ascii_case("image/*") {
-            &mut best_img_wild
+            &mut parsed.img_wild
         } else if media_type.eq_ignore_ascii_case("application/*") {
-            &mut best_app_wild
+            &mut parsed.app_wild
         } else if media_type == "*/*" {
-            &mut best_any_wild
+            &mut parsed.any_wild
         } else {
             continue;
         };
@@ -167,36 +184,32 @@ pub(crate) fn negotiate_colormap_accept(accept: &str) -> Option<&'static str> {
             *slot = Some((q, idx));
         }
     }
+    parsed
+}
 
-    // Most-specific matching range determines each representation's effective (q, specificity, pos).
-    let eff = |exact: Option<(f32, usize)>,
-               type_wild: Option<(f32, usize)>,
-               any_wild: Option<(f32, usize)>|
-     -> Option<(f32, u8, usize)> {
-        let (q, spec, pos) = if let Some((q, pos)) = exact {
-            (q, 2u8, pos)
-        } else if let Some((q, pos)) = type_wild {
-            (q, 1u8, pos)
-        } else if let Some((q, pos)) = any_wild {
-            (q, 0u8, pos)
-        } else {
-            return None;
-        };
-        (q > 0.0).then_some((q, spec, pos))
+/// Most-specific matching range determines a representation's effective `(q, specificity, pos)`.
+fn effective_accept_score(
+    exact: Option<(f32, usize)>,
+    type_wild: Option<(f32, usize)>,
+    any_wild: Option<(f32, usize)>,
+) -> Option<(f32, u8, usize)> {
+    let (q, spec, pos) = if let Some((q, pos)) = exact {
+        (q, 2u8, pos)
+    } else if let Some((q, pos)) = type_wild {
+        (q, 1u8, pos)
+    } else if let Some((q, pos)) = any_wild {
+        (q, 0u8, pos)
+    } else {
+        return None;
     };
+    (q > 0.0).then_some((q, spec, pos))
+}
 
-    let candidates: [(Option<&'static str>, Option<(f32, u8, usize)>); 5] = [
-        (None, eff(best_json, best_app_wild, best_any_wild)),
-        // Wildcards do not trigger HTML on their own (consistent with accepts_html).
-        (None, eff(best_html, None, None)),
-        // `image/*` prefers PNG, falling back to JPEG if PNG is explicitly excluded (`q=0`).
-        (Some("png"), eff(best_png, best_img_wild, None)),
-        (Some("jpg"), eff(best_jpg, best_img_wild, None)),
-        (Some("webp"), eff(best_webp, None, None)),
-    ];
-
+fn select_accept_winner(
+    candidates: &[(Option<&'static str>, Option<(f32, u8, usize)>)],
+) -> Option<&'static str> {
     let mut winner: Option<(Option<&'static str>, (f32, u8, usize))> = None;
-    for (fmt, score) in candidates {
+    for &(fmt, score) in candidates {
         let Some((q, spec, pos)) = score else {
             continue;
         };
@@ -211,6 +224,55 @@ pub(crate) fn negotiate_colormap_accept(accept: &str) -> Option<&'static str> {
         }
     }
     winner.and_then(|(fmt, _)| fmt)
+}
+
+/// RFC 9110 §12.5.1 content negotiation for `GET /colorMaps/{id}` when no explicit
+/// `?format=` / `?f=` query parameter is given. Returns `Some("png" | "jpg" | "webp")`
+/// only when an image representation strictly beats `application/json` and `text/html`
+/// by `(q, specificity, client_position)`; otherwise returns `None` (JSON or HTML).
+pub(crate) fn negotiate_colormap_accept(accept: &str) -> Option<&'static str> {
+    let p = parse_accept_ranges(accept);
+    let candidates: [(Option<&'static str>, Option<(f32, u8, usize)>); 5] = [
+        (None, effective_accept_score(p.json, p.app_wild, p.any_wild)),
+        // Wildcards do not trigger HTML on their own (consistent with accepts_html).
+        (None, effective_accept_score(p.html, None, None)),
+        // `image/*` prefers PNG, falling back to JPEG if PNG is explicitly excluded (`q=0`).
+        (Some("png"), effective_accept_score(p.png, p.img_wild, None)),
+        (Some("jpg"), effective_accept_score(p.jpg, p.img_wild, None)),
+        (Some("webp"), effective_accept_score(p.webp, None, None)),
+    ];
+    select_accept_winner(&candidates)
+}
+
+/// RFC 9110 §12.5.1 content negotiation for opt-in image tile & crop routes (`?format=auto`
+/// or `COGZILLA_ACCEPT_NEGOTIATION=true`).
+///
+/// Returns `Some("avif" | "webp" | "jxl" | "png" | "jpg")` when a concrete representation
+/// strictly wins; returns `None` for `*/*`, unconstrained `image/*`, or unparseable/empty
+/// headers so the caller falls back to dynamic TiTiler JPEG/PNG (`encode_auto_image`).
+pub(crate) fn negotiate_tile_accept(accept: &str) -> Option<&'static str> {
+    let p = parse_accept_ranges(accept);
+    let auto_wild_ok = p.img_wild.and_then(|(q, pos)| {
+        let png_ok = p.png.is_none_or(|(pq, _)| pq > 0.0);
+        let jpg_ok = p.jpg.is_none_or(|(jq, _)| jq > 0.0);
+        (q > 0.0 && png_ok && jpg_ok).then_some((q, 1u8, pos))
+    });
+    let any_wild_score = p.any_wild.and_then(|(q, pos)| (q > 0.0).then_some((q, 0u8, pos)));
+    let fallback_auto = match (auto_wild_ok, any_wild_score) {
+        (Some(iw), Some(aw)) => Some(if iw.0 >= aw.0 { iw } else { aw }),
+        (Some(iw), None) => Some(iw),
+        (None, Some(aw)) => Some(aw),
+        (None, None) => None,
+    };
+    let candidates: [(Option<&'static str>, Option<(f32, u8, usize)>); 6] = [
+        (Some("avif"), effective_accept_score(p.avif, None, None)),
+        (Some("webp"), effective_accept_score(p.webp, None, None)),
+        (Some("jxl"), effective_accept_score(p.jxl, None, None)),
+        (None, fallback_auto),
+        (Some("png"), effective_accept_score(p.png, p.img_wild, None)),
+        (Some("jpg"), effective_accept_score(p.jpg, p.img_wild, None)),
+    ];
+    select_accept_winner(&candidates)
 }
 
 /// Ensure `Vary` includes `Accept` without duplicating it or clobbering existing tokens.
@@ -485,6 +547,24 @@ mod tests {
             negotiate_colormap_accept("image/avif,image/webp,image/apng,image/*,*/*;q=0.8"),
             Some("webp")
         );
+    }
+
+    #[test]
+    fn tile_accept_negotiation() {
+        assert_eq!(negotiate_tile_accept(""), None);
+        assert_eq!(negotiate_tile_accept("*/*"), None);
+        assert_eq!(negotiate_tile_accept("image/*"), None);
+        assert_eq!(negotiate_tile_accept("image/avif,image/webp,*/*"), Some("avif"));
+        assert_eq!(negotiate_tile_accept("image/webp,*/*"), Some("webp"));
+        assert_eq!(negotiate_tile_accept("image/jxl,image/avif,*/*"), Some("jxl"));
+        assert_eq!(negotiate_tile_accept("image/png, */*;q=0.8"), Some("png"));
+        assert_eq!(negotiate_tile_accept("image/jpeg, */*;q=0.8"), Some("jpg"));
+        assert_eq!(negotiate_tile_accept("image/avif;q=0.5, image/webp;q=0.9, */*;q=0.8"), Some("webp"));
+        assert_eq!(negotiate_tile_accept("image/avif;q=0.5, */*;q=0.8"), None);
+        assert_eq!(negotiate_tile_accept("image/avif;q=0, image/webp, */*"), Some("webp"));
+        assert_eq!(negotiate_tile_accept("image/avif;q=0, */*"), None);
+        assert_eq!(negotiate_tile_accept("image/png;q=0, image/*"), Some("jpg"));
+        assert_eq!(negotiate_tile_accept("image/jpeg;q=0, image/*"), Some("png"));
     }
 
     #[test]

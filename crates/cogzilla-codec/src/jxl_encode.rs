@@ -1458,11 +1458,11 @@ mod tests {
                 let idx = (y * w + x) as usize;
                 let xf = x as f64 * 0.09;
                 let yf = y as f64 * 0.11;
-                let r = (128.0 + 90.0 * (xf).sin() * (yf).cos() + ((x * 13 ^ y * 7) & 15) as f64)
+                let r = (128.0 + 90.0 * (xf).sin() * (yf).cos() + (((x * 13) ^ (y * 7)) & 15) as f64)
                     .clamp(0.0, 255.0) as u8;
-                let g = (120.0 + 80.0 * (xf * 1.3).cos() + ((x * 5 ^ y * 11) & 15) as f64)
+                let g = (120.0 + 80.0 * (xf * 1.3).cos() + (((x * 5) ^ (y * 11)) & 15) as f64)
                     .clamp(0.0, 255.0) as u8;
-                let b = (110.0 + 70.0 * (yf * 0.8).sin() + ((x * 3 ^ y * 17) & 15) as f64)
+                let b = (110.0 + 70.0 * (yf * 0.8).sin() + (((x * 3) ^ (y * 17)) & 15) as f64)
                     .clamp(0.0, 255.0) as u8;
                 let a = if x < 48 && y < 48 {
                     0

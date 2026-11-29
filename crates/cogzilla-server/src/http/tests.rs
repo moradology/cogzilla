@@ -1638,3 +1638,510 @@ async fn jxl_cog_serves_info_tiles_point_statistics_and_501_502_mapping() {
 
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[tokio::test]
+async fn avif_and_jxl_http_encoding_roundtrip_and_capabilities() {
+    use cogzilla_raster::SampleType;
+    use cogzilla_tiff::{Compression, IfdMeta, PlanarConfig, Predictor};
+    use http_body_util::BodyExt;
+
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    let rgba_path = dir.join(format!("cogzilla_test_rgba_{pid}.tif"));
+    let mj_path = dir.join(format!("cogzilla_test_mj_{pid}.json"));
+    let u16_path = dir.join(format!("cogzilla_test_u16_{pid}.tif"));
+    let f32_path = dir.join(format!("cogzilla_test_f32_{pid}.tif"));
+
+    // 1. Translucent + bordered 128x256 RGBA covering western half of WebMercatorQuad tile 1/0/0.
+    // Smooth trigonometric shading with subtle detail ensures realistic PNG/WebP/AVIF ratios.
+    let mut rgba_bytes = vec![0u8; 128 * 256 * 4];
+    for y in 0..256usize {
+        for x in 0..128usize {
+            let fx = x as f64;
+            let fy = y as f64;
+            let r = (128.0 + 90.0 * (fx / 19.0).sin() * (fy / 23.0).cos() + ((x ^ y) & 3) as f64)
+                .clamp(0.0, 255.0) as u8;
+            let g = (110.0 + 95.0 * (fx / 29.0).cos() * (fy / 17.0).sin() + ((x + y) & 3) as f64)
+                .clamp(0.0, 255.0) as u8;
+            let b = (140.0 + 80.0 * ((fx + fy) / 31.0).sin())
+                .clamp(0.0, 255.0) as u8;
+            let a = if x >= 116 { 128 } else { 255 };
+            let i = (y * 128 + x) * 4;
+            rgba_bytes[i] = r;
+            rgba_bytes[i + 1] = g;
+            rgba_bytes[i + 2] = b;
+            rgba_bytes[i + 3] = a;
+        }
+    }
+    let west_half_3857 = [
+        -20_037_508.342_789_244,
+        0.0,
+        -10_018_754.171_394_622,
+        20_037_508.342_789_244,
+    ];
+    let tile_100_3857 = [-20_037_508.342_789_244, 0.0, 0.0, 20_037_508.342_789_244];
+    let rgba_tif = crate::geotiff::encode_geotiff_rgba(
+        128,
+        256,
+        &rgba_bytes,
+        west_half_3857,
+        3857,
+        true,
+    );
+    std::fs::write(&rgba_path, &rgba_tif).unwrap();
+
+    let mj_json = serde_json::json!({
+        "mosaicjson": "0.0.3",
+        "minzoom": 0,
+        "maxzoom": 4,
+        "quadkey_zoom": 1,
+        "bounds": [-180.0, 0.0, 0.0, 85.0],
+        "tiles": { "0": [rgba_path.display().to_string()] }
+    });
+    std::fs::write(&mj_path, serde_json::to_vec(&mj_json).unwrap()).unwrap();
+
+    // 2. Smooth 256x256 Uint16 scientific COG aligned exactly to tile 1/0/0.
+    let mut u16_vals = Vec::with_capacity(256 * 256);
+    let mut u16_f64 = Vec::with_capacity(256 * 256);
+    for y in 0..256usize {
+        for x in 0..256usize {
+            let v = (4000.0 + 2500.0 * ((x as f64) / 21.0).sin() * ((y as f64) / 19.0).cos())
+                .round() as u16;
+            u16_vals.push(v);
+            u16_f64.push(v as f64);
+        }
+    }
+    let u16_tif = crate::geotiff::write_geotiff_typed_f64(
+        &u16_f64,
+        1,
+        256,
+        256,
+        SampleType::Uint16,
+        tile_100_3857,
+        3857,
+        false,
+    );
+    std::fs::write(&u16_path, &u16_tif).unwrap();
+
+    // 3. 64x64 Float32 COG with negatives, fractional precision, and NaN nodata.
+    let mut f32_vals = Vec::with_capacity(64 * 64);
+    let mut f32_f64 = Vec::with_capacity(64 * 64);
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let v = if x == 0 && y < 4 {
+                f32::NAN
+            } else {
+                -250.5f32 + ((x * 64 + y) as f32) * 0.375
+            };
+            f32_vals.push(v);
+            f32_f64.push(v as f64);
+        }
+    }
+    let f32_tif = crate::geotiff::write_geotiff_typed_f64(
+        &f32_f64,
+        1,
+        64,
+        64,
+        SampleType::Float32,
+        tile_100_3857,
+        3857,
+        false,
+    );
+    std::fs::write(&f32_path, &f32_tif).unwrap();
+
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let call = |uri: String| {
+        let eng = engine.clone();
+        async move {
+            let resp = handle_request(
+                eng,
+                Request::builder().uri(uri).body(Full::new(Bytes::new())).unwrap(),
+            )
+            .await
+            .unwrap();
+            let st = resp.status();
+            let headers = resp.headers().clone();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (st, headers, body)
+        }
+    };
+
+    let rgba_u = rgba_path.display().to_string();
+    let mj_u = mj_path.display().to_string();
+    let u16_u = u16_path.display().to_string();
+    let f32_u = f32_path.display().to_string();
+
+    // AVIF tile vs WebP vs PNG on translucent border tile
+    let (st_avif, h_avif, b_avif) =
+        call(format!("/cog/tiles/WebMercatorQuad/1/0/0.avif?url={rgba_u}&avif_quality=75")).await;
+    assert_eq!(st_avif, StatusCode::OK);
+    assert_eq!(h_avif.get(CONTENT_TYPE).unwrap(), "image/avif");
+    assert!(h_avif.get(hyper::header::VARY).is_none(), "fixed .avif must not emit Vary: Accept");
+    assert!(b_avif.len() > 12 && &b_avif[4..12] == b"ftypavif");
+
+    let (st_webp, _, b_webp) =
+        call(format!("/cog/tiles/WebMercatorQuad/1/0/0.webp?url={rgba_u}")).await;
+    let (st_png, _, b_png) =
+        call(format!("/cog/tiles/WebMercatorQuad/1/0/0.png?url={rgba_u}")).await;
+    assert_eq!(st_webp, StatusCode::OK);
+    assert_eq!(st_png, StatusCode::OK);
+    assert!(
+        b_avif.len() * 100 <= b_webp.len() * 65,
+        "AVIF ({}) should be >=35% smaller than WebP ({})",
+        b_avif.len(),
+        b_webp.len()
+    );
+    assert!(
+        b_avif.len() * 100 <= b_png.len() * 20,
+        "AVIF ({}) should be >=80% smaller than PNG ({})",
+        b_avif.len(),
+        b_png.len()
+    );
+
+    // Preview AVIF & MosaicJSON AVIF
+    let (st_prev, h_prev, b_prev) =
+        call(format!("/cog/preview.avif?url={rgba_u}&max_size=128")).await;
+    assert_eq!(st_prev, StatusCode::OK);
+    assert_eq!(h_prev.get(CONTENT_TYPE).unwrap(), "image/avif");
+    assert!(b_prev.len() > 12 && &b_prev[4..12] == b"ftypavif");
+
+    let (st_mj, h_mj, b_mj) =
+        call(format!("/mosaicjson/tiles/WebMercatorQuad/1/0/0.avif?url={mj_u}")).await;
+    assert_eq!(st_mj, StatusCode::OK);
+    assert_eq!(h_mj.get(CONTENT_TYPE).unwrap(), "image/avif");
+    assert!(h_mj.get(hyper::header::VARY).is_none());
+    assert!(b_mj.len() > 12 && &b_mj[4..12] == b"ftypavif");
+
+    // Helper IfdMeta to decode returned JXL tiles with cogzilla_codec::jxl::decode_jxl_tile
+    let jxl_ifd = |w: u32, h: u32, st: SampleType| -> IfdMeta {
+        let p2c = cogzilla_raster::Affine2D { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: -1.0, f: 0.0 };
+        IfdMeta {
+            width: w,
+            height: h,
+            tile_width: w,
+            tile_height: h,
+            tiles_across: 1,
+            tiles_down: 1,
+            sample_type: st,
+            samples_per_pixel: 1,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::Jxl,
+            predictor: Predictor::None,
+            photometric: 1,
+            extra_samples: vec![],
+            jpeg_tables: None,
+            mask_ifd: None,
+            is_stripped: false,
+            pixel_to_crs: p2c,
+            crs_to_pixel: p2c.invert().unwrap(),
+            gcp_poly: None,
+            tile_offsets: vec![0].into_boxed_slice(),
+            tile_byte_counts: vec![0].into_boxed_slice(),
+        }
+    };
+
+    // Lossless uint16 JXL tile round-trip + size benchmark vs zlib & zstd
+    let (st_jxl16, h_jxl16, b_jxl16) = call(format!(
+        "/cog/tiles/WebMercatorQuad/1/0/0.jxl?url={u16_u}&quality=lossless&return_mask=false"
+    ))
+    .await;
+    assert_eq!(st_jxl16, StatusCode::OK);
+    assert_eq!(h_jxl16.get(CONTENT_TYPE).unwrap(), "image/jxl");
+    assert!(h_jxl16.get(hyper::header::VARY).is_none());
+    let dec16 = cogzilla_codec::jxl::decode_jxl_tile(
+        &b_jxl16,
+        &jxl_ifd(256, 256, SampleType::Uint16),
+        256,
+        1,
+        None,
+    )
+    .unwrap();
+    match &dec16[0].data {
+        cogzilla_codec::BandData::U16 { data, .. } => assert_eq!(data.as_ref(), &u16_vals),
+        other => panic!("expected BandData::U16, got {:?}", std::mem::discriminant(other)),
+    }
+    let raw_u16_le: Vec<u8> = u16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let zlib_u16 = cogzilla_codec::compress_zlib(&raw_u16_le).unwrap();
+    let zstd_u16 = cogzilla_codec::compress_zstd(&raw_u16_le, 3).unwrap();
+    assert!(
+        b_jxl16.len() * 100 <= zlib_u16.len() * 70,
+        "Modular JXL u16 ({}) should be >=30% smaller than zlib ({})",
+        b_jxl16.len(),
+        zlib_u16.len()
+    );
+    assert!(
+        b_jxl16.len() * 100 <= zstd_u16.len() * 70,
+        "Modular JXL u16 ({}) should be >=30% smaller than zstd ({})",
+        b_jxl16.len(),
+        zstd_u16.len()
+    );
+
+    // Lossless float32 JXL bbox crop bit-exact round-trip (preserving negatives & NaNs)
+    let (st_jxl32, h_jxl32, b_jxl32) = call(format!(
+        "/cog/bbox/-20037508.342789244,0.0,0.0,20037508.342789244/64x64.jxl?url={f32_u}&coord_crs=epsg:3857&dst_crs=epsg:3857&quality=lossless&return_mask=false"
+    ))
+    .await;
+    assert_eq!(st_jxl32, StatusCode::OK);
+    assert_eq!(h_jxl32.get(CONTENT_TYPE).unwrap(), "image/jxl");
+    let dec32 = cogzilla_codec::jxl::decode_jxl_tile(
+        &b_jxl32,
+        &jxl_ifd(64, 64, SampleType::Float32),
+        64,
+        1,
+        None,
+    )
+    .unwrap();
+    let got_f32 = dec32[0].data.as_f32_slice().unwrap();
+    assert_eq!(got_f32.len(), f32_vals.len());
+    for (idx, (exp, got)) in f32_vals.iter().zip(got_f32.iter()).enumerate() {
+        if exp.is_nan() {
+            assert!(got.is_nan(), "pixel {idx}: expected NaN, got {got}");
+        } else {
+            assert_eq!(got.to_bits(), exp.to_bits(), "pixel {idx} bit mismatch");
+        }
+    }
+
+    // WMTS (?tile_format=avif|jxl) & WMS capabilities advertise image/avif and image/jxl
+    let (st_wmts_a, _, b_wmts_a) =
+        call(format!("/cog/WebMercatorQuad/WMTSCapabilities.xml?url={rgba_u}&tile_format=avif")).await;
+    assert_eq!(st_wmts_a, StatusCode::OK);
+    let wmts_a = std::str::from_utf8(&b_wmts_a).unwrap();
+    assert!(wmts_a.contains("<Format>image/avif</Format>") && wmts_a.contains(".avif"));
+
+    let (st_wmts_j, _, b_wmts_j) =
+        call(format!("/cog/WebMercatorQuad/WMTSCapabilities.xml?url={rgba_u}&tile_format=jxl")).await;
+    assert_eq!(st_wmts_j, StatusCode::OK);
+    let wmts_j = std::str::from_utf8(&b_wmts_j).unwrap();
+    assert!(wmts_j.contains("<Format>image/jxl</Format>") && wmts_j.contains(".jxl"));
+
+    let (st_wms, _, b_wms) = call(format!(
+        "/cog/wms?url={rgba_u}&SERVICE=WMS&REQUEST=GetCapabilities&VERSION=1.3.0"
+    ))
+    .await;
+    assert_eq!(st_wms, StatusCode::OK);
+    let wms_s = std::str::from_utf8(&b_wms).unwrap();
+    assert!(wms_s.contains("<Format>image/avif</Format>"));
+    assert!(wms_s.contains("<Format>image/jxl</Format>"));
+
+    for p in [&rgba_path, &mj_path, &u16_path, &f32_path] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[tokio::test]
+async fn opt_in_accept_negotiation_vary_accept_cache_isolation_and_titiler_parity() {
+    use http_body_util::BodyExt;
+
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    let opaque_path = dir.join(format!("cogzilla_neg_opaque_{pid}.tif"));
+    let trans_path = dir.join(format!("cogzilla_neg_trans_{pid}.tif"));
+
+    let tile_100_3857 = [-20_037_508.342_789_244, 0.0, 0.0, 20_037_508.342_789_244];
+    let west_half_3857 = [
+        -20_037_508.342_789_244,
+        0.0,
+        -10_018_754.171_394_622,
+        20_037_508.342_789_244,
+    ];
+
+    let mut op_rgba = vec![0u8; 64 * 64 * 4];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let i = (y * 64 + x) * 4;
+            op_rgba[i] = (x * 4) as u8;
+            op_rgba[i + 1] = (y * 4) as u8;
+            op_rgba[i + 2] = 160;
+            op_rgba[i + 3] = 255;
+        }
+    }
+    std::fs::write(
+        &opaque_path,
+        crate::geotiff::encode_geotiff_rgba(64, 64, &op_rgba, tile_100_3857, 3857, false),
+    )
+    .unwrap();
+
+    let mut tr_rgba = vec![0u8; 32 * 64 * 4];
+    for px in tr_rgba.chunks_exact_mut(4) {
+        px[0] = 40;
+        px[1] = 180;
+        px[2] = 90;
+        px[3] = 200;
+    }
+    std::fs::write(
+        &trans_path,
+        crate::geotiff::encode_geotiff_rgba(32, 64, &tr_rgba, west_half_3857, 3857, true),
+    )
+    .unwrap();
+
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    engine.set_accept_negotiation(false);
+
+    let call_hdr = |eng: Arc<TileEngine>, uri: String, accept: Option<&str>, inm: Option<&str>| {
+        let mut b = Request::builder().uri(uri);
+        if let Some(a) = accept {
+            b = b.header(hyper::header::ACCEPT, a);
+        }
+        if let Some(m) = inm {
+            b = b.header(hyper::header::IF_NONE_MATCH, m);
+        }
+        let req = b.body(Full::new(Bytes::new())).unwrap();
+        async move {
+            let resp = handle_request(eng, req).await.unwrap();
+            let st = resp.status();
+            let headers = resp.headers().clone();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (st, headers, body)
+        }
+    };
+    let has_vary_accept = |h: &hyper::HeaderMap| {
+        h.get(hyper::header::VARY)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("accept"))
+    };
+
+    let op_u = opaque_path.display().to_string();
+    let tr_u = trans_path.display().to_string();
+
+    // 1. Default (accept_negotiation = false, no ?format=auto): strict TiTiler JPEG/PNG & NO Vary
+    let (st, h, _) = call_hdr(
+        engine.clone(),
+        format!("/cog/tiles/WebMercatorQuad/1/0/0?url={op_u}"),
+        Some("image/avif,image/webp,*/*"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h.get(CONTENT_TYPE).unwrap(), "image/jpeg");
+    assert!(!has_vary_accept(&h));
+
+    let (st, h, _) = call_hdr(
+        engine.clone(),
+        format!("/cog/tiles/WebMercatorQuad/1/0/0?url={tr_u}"),
+        Some("image/avif,image/webp,*/*"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h.get(CONTENT_TYPE).unwrap(), "image/png");
+    assert!(!has_vary_accept(&h));
+
+    // 2. Per-request ?format=auto opt-in while global flag is false
+    let (st, h, _) = call_hdr(
+        engine.clone(),
+        format!("/cog/tiles/WebMercatorQuad/1/0/0?url={op_u}&format=auto"),
+        Some("image/avif,image/webp,*/*"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h.get(CONTENT_TYPE).unwrap(), "image/avif");
+    assert!(has_vary_accept(&h));
+
+    let (st, h, _) = call_hdr(
+        engine.clone(),
+        format!("/cog/tiles/WebMercatorQuad/1/0/0?url={op_u}&format=auto"),
+        Some("image/jxl,image/avif;q=0.8"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h.get(CONTENT_TYPE).unwrap(), "image/jxl");
+    assert!(has_vary_accept(&h));
+
+    // 3. Global opt-in enabled on TileEngine (without ?format=auto): cache isolation & ETag/304
+    engine.set_accept_negotiation(true);
+
+    // Fixed extensions and explicit ?format= never emit Vary: Accept
+    for uri in [
+        format!("/cog/tiles/WebMercatorQuad/1/0/0.png?url={op_u}"),
+        format!("/cog/tiles/WebMercatorQuad/1/0/0?url={op_u}&format=webp"),
+    ] {
+        let (st, h, _) =
+            call_hdr(engine.clone(), uri, Some("image/avif,image/webp,*/*"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(!has_vary_accept(&h));
+    }
+
+    // Sequential identical URL under differing Accept headers must not poison TileCache
+    let extless = format!("/cog/tiles/WebMercatorQuad/1/0/0?url={op_u}");
+    let (st_a, h_a, b_a) = call_hdr(
+        engine.clone(),
+        extless.clone(),
+        Some("image/avif,image/webp,*/*"),
+        None,
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::OK);
+    assert_eq!(h_a.get(CONTENT_TYPE).unwrap(), "image/avif");
+    assert!(has_vary_accept(&h_a));
+    assert!(&b_a[4..12] == b"ftypavif");
+    let etag_a = h_a.get(ETAG).unwrap().to_str().unwrap().to_string();
+
+    let (st_a304, h_a304, _) = call_hdr(
+        engine.clone(),
+        extless.clone(),
+        Some("image/avif,image/webp,*/*"),
+        Some(&etag_a),
+    )
+    .await;
+    assert_eq!(st_a304, StatusCode::NOT_MODIFIED);
+    assert!(has_vary_accept(&h_a304));
+
+    let (st_w, h_w, _) = call_hdr(
+        engine.clone(),
+        extless.clone(),
+        Some("image/webp,image/png"),
+        None,
+    )
+    .await;
+    assert_eq!(st_w, StatusCode::OK);
+    assert_eq!(h_w.get(CONTENT_TYPE).unwrap(), "image/webp");
+    assert!(has_vary_accept(&h_w));
+    let etag_w = h_w.get(ETAG).unwrap().to_str().unwrap().to_string();
+    assert_ne!(etag_a, etag_w);
+
+    let (st_star, h_star, _) =
+        call_hdr(engine.clone(), extless, Some("*/*"), None).await;
+    assert_eq!(st_star, StatusCode::OK);
+    assert_eq!(h_star.get(CONTENT_TYPE).unwrap(), "image/jpeg");
+    assert!(has_vary_accept(&h_star));
+    let etag_star = h_star.get(ETAG).unwrap().to_str().unwrap().to_string();
+    assert_ne!(etag_star, etag_a);
+
+    let (st_tr_star, h_tr_star, _) = call_hdr(
+        engine.clone(),
+        format!("/cog/tiles/WebMercatorQuad/1/0/0?url={tr_u}"),
+        Some("*/*"),
+        None,
+    )
+    .await;
+    assert_eq!(st_tr_star, StatusCode::OK);
+    assert_eq!(h_tr_star.get(CONTENT_TYPE).unwrap(), "image/png");
+    assert!(has_vary_accept(&h_tr_star));
+
+    // Crop/preview negotiation too
+    let (st_p1, h_p1, _) = call_hdr(
+        engine.clone(),
+        format!("/cog/preview?url={op_u}&max_size=64"),
+        Some("image/avif,image/webp"),
+        None,
+    )
+    .await;
+    let (st_p2, h_p2, _) = call_hdr(
+        engine.clone(),
+        format!("/cog/preview?url={op_u}&max_size=64"),
+        Some("image/webp"),
+        None,
+    )
+    .await;
+    assert_eq!(st_p1, StatusCode::OK);
+    assert_eq!(h_p1.get(CONTENT_TYPE).unwrap(), "image/avif");
+    assert!(has_vary_accept(&h_p1));
+    assert_eq!(st_p2, StatusCode::OK);
+    assert_eq!(h_p2.get(CONTENT_TYPE).unwrap(), "image/webp");
+    assert!(has_vary_accept(&h_p2));
+
+    let _ = std::fs::remove_file(&opaque_path);
+    let _ = std::fs::remove_file(&trans_path);
+}

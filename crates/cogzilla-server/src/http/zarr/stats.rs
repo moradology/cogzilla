@@ -22,9 +22,9 @@ use crate::zonal::{
 };
 
 use super::{
-    ServerZarrStore, ZarrBandSelection, ZarrQuery, ZarrRenderSpec, configure_band_source,
-    encode_zarr_plane, open_store_and_hierarchy, parse_output_format, read_zarr_window_for_query,
-    resolve_zarr_selection, zarr_err_to_engine_err,
+    ServerZarrStore, ZarrBandSelection, ZarrQuery, ZarrRenderSpec, append_zarr_vary_accept,
+    configure_band_source, encode_zarr_plane, open_store_and_hierarchy, read_zarr_window_for_query,
+    resolve_zarr_format, resolve_zarr_selection, zarr_err_to_engine_err,
 };
 
 #[derive(Clone)]
@@ -633,6 +633,7 @@ pub(super) async fn handle_post_feature(
     dims: Option<(u32, u32)>,
     ext: Option<&str>,
     body: Bytes,
+    accept_hdr: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let geojson: Value = serde_json::from_slice(&body)?;
     let coord_crs_model = match q.coord_crs {
@@ -804,7 +805,7 @@ pub(super) async fn handle_post_feature(
         }
     }
 
-    let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
+    let (fmt, content_type, _, emit_vary) = resolve_zarr_format(engine, ext, q, accept_hdr);
     let encoded = encode_zarr_plane(&plane, out_w, out_h, dst_bounds, dst_epsg, q, &spec, fmt);
     let mut resp = Response::builder()
         .status(StatusCode::OK)
@@ -813,5 +814,5 @@ pub(super) async fn handle_post_feature(
         .body(Full::new(encoded))
         .unwrap();
     super::super::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
-    Ok(resp)
+    Ok(append_zarr_vary_accept(resp, emit_vary))
 }

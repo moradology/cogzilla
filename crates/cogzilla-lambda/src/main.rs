@@ -289,4 +289,13 @@ mod tests {
         assert_eq!(r4.to_string(), "/v10/healthz");
         assert_eq!(p4, None);
     }
+
+    #[test]
+    fn binary_content_type_recognizes_avif_and_jxl() {
+        assert!(is_binary_content_type("image/avif"));
+        assert!(is_binary_content_type("image/jxl"));
+        assert!(is_binary_content_type("image/png"));
+        assert!(is_binary_content_type("application/x-binary"));
+        assert!(!is_binary_content_type("application/json"));
+    }
 }

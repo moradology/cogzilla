@@ -20,9 +20,11 @@ where
         host,
         forwarded_prefix,
         if_none_match,
+        accept,
     } = ctx;
     let engine = Arc::clone(engine);
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
+    let mut resp_vary: (Option<&'static str>, bool) = (None, false);
     let cog_array = array_asked(&pq, sub.last());
     let cog_urls = pq.urls.clone();
     if (method == Method::GET || method == Method::POST) && sub == ["statistics"] {
@@ -184,7 +186,9 @@ where
         //        and alias GET /cog/tiles/{z}/{x}/{y}[@scale][.{format}] (implicit WebMercatorQuad)
         (Method::GET, ["tiles", _, zs, xs, ys]) | (Method::GET, ["tiles", zs, xs, ys]) => {
             let tms = if sub.len() == 5 { sub[1] } else { "WebMercatorQuad" };
-            let cache_key = format!("{path}?{raw_query}");
+            let tile_ext = parse_y_scale_ext(ys).and_then(|(_, _, ext)| ext);
+            let neg = resolve_negotiated_format(tile_ext, &pq, accept, &engine);
+            let cache_key = append_cache_salt(format!("{path}?{raw_query}"), neg.cache_salt);
             if let Err(e) = engine.store.ensure_uris_fresh(&pq.urls).await {
                 engine.sync_tile_cache_epoch();
                 return error_to_http_response(&EngineError::Io(e));
@@ -222,6 +226,7 @@ where
                     ) else {
                         return Err(EngineError::BadRequest("invalid z/x/y tile coord".into()));
                     };
+                    let eff_ext = ext.or(neg.eff_ext);
                     let db = if cogs.len() > 1 {
                         cogs.len() as u16
                     } else {
@@ -232,7 +237,7 @@ where
                         &engine,
                         TileCoord { z, x, y },
                         sc,
-                        ext,
+                        eff_ext,
                         &mut pq,
                         &cogs,
                         None,
@@ -311,7 +316,7 @@ where
                         || has_embedded_palette(&pq, &cogs[0], &treq.bands)
                         || !crate::engine::cogs_share_base_grid(&cogs);
 
-                    let auto_fmt = ext.is_none() && pq.format_param.is_none();
+                    let auto_fmt = eff_ext.is_none() && pq.format_param.is_none();
                     if auto_fmt {
                         treq.format = OutputFormat::RawRgba;
                     } else if wants_u16_png(treq.format, ct, &pq, Some(&cogs[0]), &treq.bands, st) {
@@ -450,7 +455,10 @@ where
                     }
                 }))
                 .await;
-            let mut resp = to_http_response_cached(&engine, cached, if_none_match);
+            let mut resp = finalize_negotiated_response(
+                to_http_response_cached(&engine, cached, if_none_match),
+                neg.emit_vary_accept,
+            );
             if let (Some(z), Some(x), Some((y, sc, _))) =
                 (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys))
             {
@@ -724,7 +732,9 @@ where
             let (native_crs, native_epsg, native_bounds) =
                 dataset_native_crs_and_bounds(&engine, &cogs[0])?;
             let full = cogs[0].index.full_res();
-            let ext = pq.format_param.as_deref().unwrap_or("png");
+            let neg = resolve_negotiated_format(None, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
+            let ext = pq.format_param.as_deref().or(neg.eff_ext).unwrap_or("png");
             let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let explicit_crs = pq.dst_crs.clone().or_else(|| pq.bounds_crs.clone());
             let (dst_crs, dst_epsg, used_native_crs) = match explicit_crs {
@@ -1001,8 +1011,11 @@ where
         // 11. GET /cog/preview, /cog/preview.{format}, /cog/preview/{w}x{h}.{format}
         (Method::GET, [p]) if *p == "preview" || p.starts_with("preview.") => async {
             let ext_opt = p.strip_prefix("preview.");
-            let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
-            let ext = ext_opt
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
+            let eff_ext_opt = ext_opt.or(neg.eff_ext);
+            let auto_fmt = eff_ext_opt.is_none() && pq.format_param.is_none();
+            let ext = eff_ext_opt
                 .or(pq.format_param.as_deref())
                 .unwrap_or("png");
             let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
@@ -1125,9 +1138,11 @@ where
         .await,
         (Method::GET, ["preview", dims_ext]) => async {
             let (out_w, out_h, ext_opt) = parse_wxh_ext(dims_ext).map_err(EngineError::BadRequest)?;
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
             let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
-            let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+            let ext = ext_opt.or(pq.format_param.as_deref()).or(neg.eff_ext).unwrap_or("png");
             let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let st = widest_sample_type(&cogs);
             let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
@@ -1225,12 +1240,15 @@ where
                 return Err(EngineError::BadRequest("expected /cog/bbox/{minx},{miny},{maxx},{maxy}.{ext}".into()));
             };
             let bbox = resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?;
-            let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
+            let eff_ext_opt = ext_opt.or(neg.eff_ext);
+            let auto_fmt = eff_ext_opt.is_none() && pq.format_param.is_none();
             let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
             let full = cogs[0].index.full_res();
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
             let (fmt, ct) = parse_ext_format_pq(
-                ext_opt.or(pq.format_param.as_deref()).unwrap_or("png"),
+                eff_ext_opt.or(pq.format_param.as_deref()).unwrap_or("png"),
                 &pq,
             )?;
             let st = widest_sample_type(&cogs);
@@ -1325,10 +1343,12 @@ where
             };
             let bbox = resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?;
             let (out_w, out_h, ext_opt) = parse_wxh_ext(dims_ext).map_err(EngineError::BadRequest)?;
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
             let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
             let full = cogs[0].index.full_res();
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
-            let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+            let ext = ext_opt.or(pq.format_param.as_deref()).or(neg.eff_ext).unwrap_or("png");
             let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let st = widest_sample_type(&cogs);
             let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
@@ -1395,8 +1415,11 @@ where
         // 13. POST /cog/feature, /cog/feature.{format}, /cog/feature/{w}x{h}.{format}
         (Method::POST, [f]) if *f == "feature" || f.starts_with("feature.") => async {
             let ext_opt = f.strip_prefix("feature.");
-            let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
-            let ext = ext_opt
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
+            let eff_ext_opt = ext_opt.or(neg.eff_ext);
+            let auto_fmt = eff_ext_opt.is_none() && pq.format_param.is_none();
+            let ext = eff_ext_opt
                 .or(pq.format_param.as_deref())
                 .unwrap_or("png");
             let body_bytes = read_limited_body(req.into_body()).await?;
@@ -1475,6 +1498,8 @@ where
         .await,
         (Method::POST, ["feature", dims_ext]) => async {
             let (out_w, out_h, ext_opt) = parse_wxh_ext(dims_ext).map_err(EngineError::BadRequest)?;
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
             let body_bytes = read_limited_body(req.into_body()).await?;
             let geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
                 .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
@@ -1482,7 +1507,7 @@ where
             let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
             let full = cogs[0].index.full_res();
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
-            let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+            let ext = ext_opt.or(pq.format_param.as_deref()).or(neg.eff_ext).unwrap_or("png");
             let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let st = widest_sample_type(&cogs);
             let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
@@ -1544,7 +1569,7 @@ where
         Ok((data, ct)) => Ok((cog_array_in_its_type(&engine, cog_array, &cog_urls, data).await, ct)),
         Err(e) => Err(e),
     };
-    let mut resp = to_http_response(&engine, res, if_none_match);
+    let mut resp = to_http_response_negotiated(&engine, res, if_none_match, resp_vary.0, resp_vary.1);
     if let Some((bbox, epsg, is_crs84)) = geo_meta {
         attach_geo_headers(&mut resp, bbox, epsg, is_crs84);
     }

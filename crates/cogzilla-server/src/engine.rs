@@ -415,6 +415,7 @@ pub struct TileEngine {
     pgstac: std::sync::OnceLock<Arc<cogzilla_pgstac::PgStac>>,
     pub aimd: crate::aimd::AimdLimiter,
     pub gpu: Option<Arc<crate::gpu_backend::GpuBackend>>,
+    accept_negotiation: std::sync::atomic::AtomicBool,
 }
 
 /// Run a synchronous CPU-heavy closure via `tokio::task::block_in_place` when `should_offload` is
@@ -599,7 +600,23 @@ impl TileEngine {
             pgstac: std::sync::OnceLock::new(),
             aimd: crate::aimd::AimdLimiter::from_env(has_gpu),
             gpu,
+            accept_negotiation: std::sync::atomic::AtomicBool::new(
+                crate::config::Config::global().accept_negotiation,
+            ),
         }
+    }
+
+    /// Whether opt-in `Accept` negotiation is enabled for extensionless tile/crop routes.
+    #[inline]
+    pub fn accept_negotiation_enabled(&self) -> bool {
+        self.accept_negotiation.load(Ordering::Relaxed)
+    }
+
+    /// Override the per-engine opt-in `Accept` negotiation toggle (initialized from
+    /// `COGZILLA_ACCEPT_NEGOTIATION`).
+    #[inline]
+    pub fn set_accept_negotiation(&self, enabled: bool) {
+        self.accept_negotiation.store(enabled, Ordering::Relaxed);
     }
 
     /// Returns the active GPU backend when the `gpu` feature is enabled and hardware initialized,

@@ -9,7 +9,7 @@ use crate::stats::render_crs_bbox;
 use super::{
     ParsedQuery, apply_unscale_cogs, data_band_count, finalize_scientific_jxl,
     geotiff_render_format, make_jxl_spec, open_query_urls, parse_bbox4, parse_bool_param,
-    parse_coord_crs_with_epsg, parse_ext_format, parse_ext_format_pq, percent_decode, query_key,
+    parse_coord_crs_with_epsg, parse_ext_format_pq, percent_decode, query_key,
     resolve_custom_lut, resolve_input_bbox, resolve_resample, widest_sample_type, wrap_geotiff_fmt,
 };
 
@@ -136,7 +136,7 @@ pub(super) fn parse_wms_format(
     jpeg_quality: u8,
 ) -> Result<(OutputFormat, &'static str), EngineError> {
     let ext = wms_format_ext(raw)?;
-    parse_ext_format(ext, webp_quality, jpeg_quality)
+    super::parse_ext_format(ext, webp_quality, jpeg_quality)
 }
 
 fn parse_wms_format_pq(

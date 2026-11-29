@@ -179,6 +179,7 @@ pub(super) struct RequestCtx<'a> {
     pub(super) host: &'a str,
     pub(super) forwarded_prefix: &'a str,
     pub(super) if_none_match: Option<&'a str>,
+    pub(super) accept: Option<&'a str>,
 }
 
 pub use self::server::{serve, serve_listener, serve_listener_with_shutdown};
@@ -977,7 +978,7 @@ fn scientific_jxl_kind(
     bands: &BandRequest,
     sample_type: cogzilla_raster::SampleType,
 ) -> Option<ScientificJxlKind> {
-    if !matches!(fmt, OutputFormat::Jxl { .. }) || ct != "image/jxl" {
+    if ct != "image/jxl" || !matches!(fmt, OutputFormat::Jxl { .. } | OutputFormat::Npy) {
         return None;
     }
     if !pq.rescale.is_empty()
@@ -1897,6 +1898,88 @@ fn parse_ext_format_pq(
         pq.jxl_quality,
         pq.quality_lossless,
     )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NegotiatedFormat {
+    pub(super) eff_ext: Option<&'static str>,
+    pub(super) cache_salt: Option<&'static str>,
+    pub(super) emit_vary_accept: bool,
+}
+
+pub(super) fn resolve_negotiated_format_with(
+    ext_opt: Option<&str>,
+    pq: &ParsedQuery,
+    accept_hdr: Option<&str>,
+    accept_negotiation: bool,
+) -> NegotiatedFormat {
+    resolve_negotiated_parts(
+        ext_opt,
+        pq.format_param.as_deref(),
+        pq.format_auto,
+        accept_hdr,
+        accept_negotiation,
+    )
+}
+
+pub(super) fn resolve_negotiated_parts(
+    ext_opt: Option<&str>,
+    format_param: Option<&str>,
+    format_auto: bool,
+    accept_hdr: Option<&str>,
+    accept_negotiation: bool,
+) -> NegotiatedFormat {
+    if ext_opt.is_some() || format_param.is_some() || (!format_auto && !accept_negotiation) {
+        return NegotiatedFormat {
+            eff_ext: None,
+            cache_salt: None,
+            emit_vary_accept: false,
+        };
+    }
+    let negotiated = accept_hdr.and_then(html::negotiate_tile_accept);
+    let cache_salt = Some(match negotiated {
+        Some("avif") => "|accept=avif",
+        Some("webp") => "|accept=webp",
+        Some("jxl") => "|accept=jxl",
+        Some("png") => "|accept=png",
+        Some("jpg") => "|accept=jpg",
+        _ => "|accept=auto",
+    });
+    NegotiatedFormat {
+        eff_ext: negotiated,
+        cache_salt,
+        emit_vary_accept: true,
+    }
+}
+
+pub(super) fn resolve_negotiated_format(
+    ext_opt: Option<&str>,
+    pq: &ParsedQuery,
+    accept_hdr: Option<&str>,
+    engine: &TileEngine,
+) -> NegotiatedFormat {
+    resolve_negotiated_format_with(
+        ext_opt,
+        pq,
+        accept_hdr,
+        engine.accept_negotiation_enabled(),
+    )
+}
+
+pub(super) fn append_cache_salt(mut key: String, salt: Option<&str>) -> String {
+    if let Some(s) = salt {
+        key.push_str(s);
+    }
+    key
+}
+
+pub(super) fn finalize_negotiated_response(mut resp: Resp, emit_vary_accept: bool) -> Resp {
+    if emit_vary_accept
+        && (resp.status().is_success() || resp.status() == StatusCode::NOT_MODIFIED)
+    {
+        html::append_vary_accept(resp.headers_mut());
+    }
+    resp
 }
 
 /// Fold GDAL `scale`/`offset` into rescale bounds when `?unscale=true` (zero per-pixel cost!).
@@ -6591,6 +6674,11 @@ where
         common: mut pq,
         family: req_family,
     } = req_params;
+    let accept_hdr = req
+        .headers()
+        .get(hyper::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let req_ctx = RequestCtx {
         engine: &engine,
         path: &path,
@@ -6598,6 +6686,7 @@ where
         host: &host,
         forwarded_prefix: &forwarded_prefix,
         if_none_match: if_none_match.as_deref(),
+        accept: accept_hdr.as_deref(),
     };
 
     // titiler-pgstac's item routes, /collections/{c}/items/{i}/..., are the /stac router over
@@ -6817,7 +6906,7 @@ where
             parse_u32_like(segs[3]),
             parse_y_scale_ext(segs[4]),
         );
-        let cache_key = format!("{path}?{raw_query}");
+        let base_cache_key = format!("{path}?{raw_query}");
         let res = match parsed {
             (Some(z), Some(x), Some((y, sc, ext))) => {
                 if z > 30 {
@@ -6825,6 +6914,10 @@ where
                         "invalid zoom level z={z} (expected 0..=30)"
                     )))
                 } else {
+                    let neg = resolve_negotiated_format(ext, &pq, accept_hdr.as_deref(), &engine);
+                    let eff_ext_opt = ext.or(neg.eff_ext);
+                    let neg_auto_fmt = neg.emit_vary_accept && eff_ext_opt.is_none() && pq.format_param.is_none();
+                    let cache_key = append_cache_salt(base_cache_key, neg.cache_salt);
                     let cached = engine
                         .tile_cache
                         .get_or_render_with_etag(cache_key, || async {
@@ -6844,7 +6937,7 @@ where
                             let st = widest_sample_type(&cogs);
                             let mut pq_tile = pq.clone();
                             let auto_etag = if pq_tile.has_percentile_rescale() {
-                                let ext_eff = ext.or(pq_tile.format_param.as_deref()).unwrap_or("png");
+                                let ext_eff = eff_ext_opt.or(pq_tile.format_param.as_deref()).unwrap_or("png");
                                 let (fmt_probe, ct_probe) = parse_ext_format_pq(ext_eff, &pq_tile)?;
                                 crate::stats::auto_rescale::resolve_cog_rescale(
                                     &engine,
@@ -6861,27 +6954,34 @@ where
                                 None
                             };
                             let pq = &pq_tile;
-                            let eff_ext = ext.or(pq.format_param.as_deref()).unwrap_or("png");
+                            let eff_ext = eff_ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
                             let (orig_fmt, orig_ct) = parse_ext_format_pq(eff_ext, pq)?;
                             let (mut treq, ct) = build_tile_request(
                                 Some(&engine),
                                 TileCoord { z, x, y },
                                 sc,
-                                ext,
+                                eff_ext_opt,
                                 pq,
                                 db,
                                 st,
                                 false,
                                 Some(&cogs[0]),
                             )?;
-                            let jxl_spec = make_jxl_spec(
-                                orig_fmt,
-                                orig_ct,
-                                pq,
-                                Some(&cogs[0]),
-                                &treq.bands,
-                                st,
-                            );
+                            let jxl_spec = if neg_auto_fmt {
+                                None
+                            } else {
+                                make_jxl_spec(
+                                    orig_fmt,
+                                    orig_ct,
+                                    pq,
+                                    Some(&cogs[0]),
+                                    &treq.bands,
+                                    st,
+                                )
+                            };
+                            if neg_auto_fmt {
+                                treq.format = OutputFormat::RawRgba;
+                            }
                             if pq.unscale {
                                 apply_unscale_cogs(&mut treq.bands, &cogs, None);
                             }
@@ -6938,18 +7038,22 @@ where
                                     pq.unscale,
                                 )
                                 .await?;
-                                let data = wrap_geotiff_fmt(
+                                let data = finalize_image_output_with_jxl(
+                                    &engine,
                                     data,
                                     ct,
                                     treq.format,
+                                    neg_auto_fmt,
+                                    jxl_spec,
                                     out_dim,
                                     out_dim,
                                     bbox_3857,
                                     3857,
+                                    pq.jpeg_quality,
                                     pq.return_mask,
-                                );
-                                let data = finalize_scientific_jxl(&engine, data, jxl_spec, out_dim, out_dim).await?;
-                                Ok((data, ct, auto_etag))
+                                )
+                                .await?;
+                                Ok((data.0, data.1, auto_etag))
                             } else if (pq.color_formula.is_some() || !pq.return_mask)
                                 && !matches!(treq.format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64)
                             {
@@ -6958,44 +7062,63 @@ where
                                 treq.format = OutputFormat::RawRgba;
                                 let raw = engine.render_multi_cog_tile(&cogs, &treq).await?;
                                 let dim = treq.tile_size as usize;
-                                let data = if let Some(cf) = cf {
-                                    let mut buf = raw.to_vec();
-                                    cf.apply_buffer_in_place(&mut buf, 4);
-                                    encode_rgba_output(dim, dim, &buf, orig_format, pq.return_mask)
+                                if neg_auto_fmt {
+                                    let buf = if let Some(cf) = cf {
+                                        let mut b = raw.to_vec();
+                                        cf.apply_buffer_in_place(&mut b, 4);
+                                        Bytes::from(b)
+                                    } else {
+                                        raw
+                                    };
+                                    let (out_bytes, out_ct) = encode_auto_image(dim, dim, &buf, pq.jpeg_quality, pq.return_mask);
+                                    Ok((out_bytes, out_ct, auto_etag))
                                 } else {
-                                    encode_rgba_output(dim, dim, &raw, orig_format, pq.return_mask)
-                                };
-                                let (min_x, min_y, max_x, max_y) = tile_bounds_3857(treq.tile);
-                                let data = wrap_geotiff_fmt(
-                                    data,
-                                    ct,
-                                    orig_format,
-                                    treq.tile_size,
-                                    treq.tile_size,
-                                    [min_x, min_y, max_x, max_y],
-                                    3857,
-                                    pq.return_mask,
-                                );
-                                Ok((data, ct, auto_etag))
+                                    let data = if let Some(cf) = cf {
+                                        let mut buf = raw.to_vec();
+                                        cf.apply_buffer_in_place(&mut buf, 4);
+                                        encode_rgba_output(dim, dim, &buf, orig_format, pq.return_mask)
+                                    } else {
+                                        encode_rgba_output(dim, dim, &raw, orig_format, pq.return_mask)
+                                    };
+                                    let (min_x, min_y, max_x, max_y) = tile_bounds_3857(treq.tile);
+                                    let data = wrap_geotiff_fmt(
+                                        data,
+                                        ct,
+                                        orig_format,
+                                        treq.tile_size,
+                                        treq.tile_size,
+                                        [min_x, min_y, max_x, max_y],
+                                        3857,
+                                        pq.return_mask,
+                                    );
+                                    Ok((data, ct, auto_etag))
+                                }
                             } else {
                                 let (min_x, min_y, max_x, max_y) = tile_bounds_3857(treq.tile);
                                 let b = engine.render_multi_cog_tile(&cogs, &treq).await?;
-                                let b = wrap_geotiff_fmt(
+                                let (out_bytes, out_ct) = finalize_image_output_with_jxl(
+                                    &engine,
                                     b,
                                     ct,
                                     treq.format,
+                                    neg_auto_fmt,
+                                    jxl_spec,
                                     treq.tile_size,
                                     treq.tile_size,
                                     [min_x, min_y, max_x, max_y],
                                     3857,
+                                    pq.jpeg_quality,
                                     pq.return_mask,
-                                );
-                                let b = finalize_scientific_jxl(&engine, b, jxl_spec, treq.tile_size, treq.tile_size).await?;
-                                Ok((b, ct, auto_etag))
+                                )
+                                .await?;
+                                Ok((out_bytes, out_ct, auto_etag))
                             }
                         })
                         .await;
-                    let mut resp = to_http_response_cached(&engine, cached, if_none_match.as_deref());
+                    let mut resp = finalize_negotiated_response(
+                        to_http_response_cached(&engine, cached, if_none_match.as_deref()),
+                        neg.emit_vary_accept,
+                    );
                     attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, &pq);
                     return Ok(resp);
                 }
@@ -7335,13 +7458,24 @@ fn to_http_response(
     res: Result<(Bytes, &'static str), EngineError>,
     if_none_match: Option<&str>,
 ) -> Resp {
+    to_http_response_negotiated(engine, res, if_none_match, None, false)
+}
+
+fn to_http_response_negotiated(
+    engine: &TileEngine,
+    res: Result<(Bytes, &'static str), EngineError>,
+    if_none_match: Option<&str>,
+    etag_salt: Option<&str>,
+    emit_vary_accept: bool,
+) -> Resp {
     match res {
         Ok((bytes, content_type)) => {
             let is_binary_tile = content_type.starts_with("image/")
                 || content_type == "application/octet-stream"
                 || content_type == "application/x-binary";
-            let etag = is_binary_tile.then(|| crate::tile_cache::compute_tile_etag(None, &bytes));
-            binary_or_plain_response(engine, bytes, content_type, etag, if_none_match)
+            let etag = is_binary_tile.then(|| crate::tile_cache::compute_tile_etag(etag_salt, &bytes));
+            let resp = binary_or_plain_response(engine, bytes, content_type, etag, if_none_match);
+            finalize_negotiated_response(resp, emit_vary_accept)
         }
         Err(EngineError::Shared(inner)) => error_to_http_response(&inner),
         Err(e) => error_to_http_response(&e),

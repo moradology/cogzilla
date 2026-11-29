@@ -20,6 +20,7 @@ where
         host,
         forwarded_prefix,
         if_none_match,
+        accept,
     } = ctx;
     let engine = Arc::clone(engine);
     if pq.has_percentile_rescale() {
@@ -162,6 +163,7 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
     let mj_url = pq.urls.first().cloned();
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
     let mut x_assets: Vec<String> = Vec::new();
+    let mut resp_vary: (Option<&'static str>, bool) = (None, false);
     let res: Result<(Bytes, &'static str), EngineError> = match segs {
         ["mosaicjson", "validate"] => async {
             let body_bytes = read_limited_body(req.into_body()).await?;
@@ -185,6 +187,9 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
         ["mosaicjson", feat_ext]
             if *feat_ext == "feature" || feat_ext.starts_with("feature.") =>
         async {
+            let ext_opt = feat_ext.strip_prefix("feature.");
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
             let u = mj_url.ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
             let mj = load_mosaicjson(&engine, &u).await?;
             let body_bytes = read_limited_body(req.into_body()).await?;
@@ -192,9 +197,9 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
                 .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
             let (mask, bbox) = PolygonMask::from_geojson_in_crs(&geojson, pq.coord_crs.as_ref())?;
             let urls = query_mosaicjson_wgs84_bbox(&mj, bbox);
-            let ext = feat_ext
-                .strip_prefix("feature.")
+            let ext = ext_opt
                 .or(pq.format_param.as_deref())
+                .or(neg.eff_ext)
                 .unwrap_or("png");
             let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let (dst_crs, dst_epsg) = resolve_bbox_dst_crs(&pq)
@@ -228,6 +233,8 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
         .await,
         ["mosaicjson", "feature", dims_ext] => async {
             let (out_w, out_h, ext_opt) = parse_wxh_ext(dims_ext).map_err(EngineError::BadRequest)?;
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
             let u = mj_url.ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
             let mj = load_mosaicjson(&engine, &u).await?;
             let body_bytes = read_limited_body(req.into_body()).await?;
@@ -235,7 +242,7 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
                 .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
             let (mask, bbox) = PolygonMask::from_geojson_in_crs(&geojson, pq.coord_crs.as_ref())?;
             let urls = query_mosaicjson_wgs84_bbox(&mj, bbox);
-            let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+            let ext = ext_opt.or(pq.format_param.as_deref()).or(neg.eff_ext).unwrap_or("png");
             let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let (dst_crs, dst_epsg) = resolve_bbox_dst_crs(&pq)
                 .unwrap_or((cogzilla_proj::CrsModel::Geographic, 4326));
@@ -266,7 +273,7 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
         .await,
         _ => Err(EngineError::NotFound(path.to_string())),
     };
-    let mut resp = to_http_response(&engine, res, if_none_match);
+    let mut resp = to_http_response_negotiated(&engine, res, if_none_match, resp_vary.0, resp_vary.1);
     if let Some((bbox, epsg, is_crs84)) = geo_meta {
         attach_geo_headers(&mut resp, bbox, epsg, is_crs84);
     }
@@ -284,6 +291,7 @@ if method == Method::GET
     let mj_url = pq.urls.first().cloned();
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
     let mut x_assets: Vec<String> = Vec::new();
+    let mut resp_vary: (Option<&'static str>, bool) = (None, false);
     let res: Result<(Bytes, &'static str), EngineError> = match segs {
         ["mosaicjson"] => async {
             let u = mj_url.ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
@@ -352,12 +360,14 @@ if method == Method::GET
             let Some((raw_bbox, ext_opt)) = parse_bbox4(bbox_seg) else {
                 return Err(EngineError::BadRequest("invalid bbox".into()));
             };
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
             let bbox = resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?;
             let u = mj_url.ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
             let mj = load_mosaicjson(&engine, &u).await?;
             let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
             let urls = query_mosaicjson_wgs84_bbox(&mj, wgs_bbox);
-            let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+            let ext = ext_opt.or(pq.format_param.as_deref()).or(neg.eff_ext).unwrap_or("png");
             let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let (dst_crs, dst_epsg) = resolve_bbox_dst_crs(&pq).unwrap_or({
                 if pq.coord_crs_3857 {
@@ -408,11 +418,13 @@ if method == Method::GET
             };
             let bbox = resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?;
             let (out_w, out_h, ext_opt) = parse_wxh_ext(dims_ext).map_err(EngineError::BadRequest)?;
+            let neg = resolve_negotiated_format(ext_opt, &pq, accept, &engine);
+            resp_vary = (neg.cache_salt, neg.emit_vary_accept);
             let u = mj_url.ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
             let mj = load_mosaicjson(&engine, &u).await?;
             let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
             let urls = query_mosaicjson_wgs84_bbox(&mj, wgs_bbox);
-            let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+            let ext = ext_opt.or(pq.format_param.as_deref()).or(neg.eff_ext).unwrap_or("png");
             let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let (dst_crs, dst_epsg) = resolve_bbox_dst_crs(&pq).unwrap_or({
                 if pq.coord_crs_3857 {
@@ -718,7 +730,9 @@ if method == Method::GET
         ["mosaicjson", "tiles", _, zs, xs, ys]
         | ["mosaicjson", "tiles", zs, xs, ys] => {
             let tms = if segs.len() == 6 { segs[2] } else { "WebMercatorQuad" };
-            let cache_key = format!("{path}?{raw_query}");
+            let tile_ext = parse_y_scale_ext(ys).and_then(|(_, _, ext)| ext);
+            let neg = resolve_negotiated_format(tile_ext, &pq, accept, &engine);
+            let cache_key = append_cache_salt(format!("{path}?{raw_query}"), neg.cache_salt);
             if let (Some(u), Some(z), Some(x), Some((y, _, _))) = (
                 mj_url.as_deref(),
                 parse_u8_like(zs),
@@ -759,7 +773,8 @@ if method == Method::GET
                         )));
                     }
                     let tile = TileCoord { z, x, y };
-                    let auto_fmt = ext.is_none() && pq.format_param.is_none();
+                    let eff_ext = ext.or(neg.eff_ext);
+                    let auto_fmt = eff_ext.is_none() && pq.format_param.is_none();
                     if tms != "WebMercatorQuad" {
                         let tms_def = crate::tms::lookup_tms(tms).ok_or_else(|| {
                             EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'"))
@@ -789,7 +804,7 @@ if method == Method::GET
                             Some(&engine),
                             tile,
                             sc,
-                            ext,
+                            eff_ext,
                             &pq,
                             empty_default_bands,
                             cogzilla_raster::SampleType::Uint8,
@@ -891,11 +906,13 @@ if method == Method::GET
                         let first_cog = open_first_mosaic_cog(&engine, &urls).await?;
                         let db = first_cog.index.full_res().samples_per_pixel;
                         let st = first_cog.index.full_res().sample_type;
+                        let eff_ext = ext.or(neg.eff_ext);
+                        let auto_fmt = eff_ext.is_none() && pq.format_param.is_none();
                         let (mut treq, ct) = build_tile_request(
                             Some(&engine),
                             tile,
                             sc,
-                            ext,
+                            eff_ext,
                             &pq,
                             db,
                             st,
@@ -966,7 +983,10 @@ if method == Method::GET
                     }
                 })
                 .await;
-            let mut resp = to_http_response_cached(&engine, cached, if_none_match);
+            let mut resp = finalize_negotiated_response(
+                to_http_response_cached(&engine, cached, if_none_match),
+                neg.emit_vary_accept,
+            );
             let failed = failed_assets.lock().unwrap_or_else(|e| e.into_inner()).clone();
             attach_x_failed_assets(&mut resp, &failed);
             if let (Some(z), Some(x), Some((y, sc, _))) =
@@ -1004,7 +1024,7 @@ if method == Method::GET
         }
         _ => Err(EngineError::NotFound(path.to_string())),
     };
-    let mut resp = to_http_response(&engine, res, if_none_match);
+    let mut resp = to_http_response_negotiated(&engine, res, if_none_match, resp_vary.0, resp_vary.1);
     if let Some((bbox, epsg, is_crs84)) = geo_meta {
         attach_geo_headers(&mut resp, bbox, epsg, is_crs84);
     }
@@ -1047,10 +1067,13 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == So
             path,
             raw_query,
             if_none_match,
+            accept,
         )
         .await;
     }
-    let cache_key = format!("{path}?{raw_query}");
+    let tile_ext = coords.2.and_then(|(_, _, ext)| ext);
+    let neg = resolve_negotiated_format(tile_ext, &pq, accept, &engine);
+    let cache_key = append_cache_salt(format!("{path}?{raw_query}"), neg.cache_salt);
     let res = match coords {
         (Some(z), Some(x), Some((y, sc, ext))) => {
             if z > 30 {
@@ -1087,11 +1110,12 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == So
                         let first_cog = open_first_mosaic_cog(&engine, &pq.urls).await?;
                         let db = first_cog.index.full_res().samples_per_pixel;
                         let st = first_cog.index.full_res().sample_type;
+                        let eff_ext = ext.or(neg.eff_ext);
                         let (mut treq, ct) = build_tile_request(
                             Some(&engine),
                             TileCoord { z, x, y },
                             sc,
-                            ext,
+                            eff_ext,
                             &pq,
                             db,
                             st,
@@ -1150,7 +1174,10 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == So
                         Ok((b, ct))
                     })
                     .await;
-                let mut resp = to_http_response_cached(&engine, cached, if_none_match);
+                let mut resp = finalize_negotiated_response(
+                    to_http_response_cached(&engine, cached, if_none_match),
+                    neg.emit_vary_accept,
+                );
                 let failed = failed_assets.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 attach_x_failed_assets(&mut resp, &failed);
                 attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, &pq);
@@ -1215,6 +1242,7 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == So
                 path,
                 raw_query,
                 if_none_match,
+                accept,
             )
             .await
         }
@@ -1531,6 +1559,7 @@ async fn resolve_geoparquet_catalog(
     Ok(cat)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn render_scene_catalog_tile(
     engine: &TileEngine,
     catalog: Arc<dyn crate::catalog::SceneCatalog>,
@@ -1539,6 +1568,7 @@ async fn render_scene_catalog_tile(
     path: &str,
     raw_query: &str,
     if_none_match: Option<&str>,
+    accept: Option<&str>,
 ) -> Resp {
     if z > 30 {
         return to_http_response(
@@ -1549,7 +1579,9 @@ async fn render_scene_catalog_tile(
             if_none_match,
         );
     }
-    let cache_key = format!("{path}?{raw_query}");
+    let neg = resolve_negotiated_format(ext, pq, accept, engine);
+    let eff_ext = ext.or(neg.eff_ext);
+    let cache_key = append_cache_salt(format!("{path}?{raw_query}"), neg.cache_salt);
     let tile = TileCoord { z, x, y };
     let query_ts = match sc {
         Some(s) if (1..=4).contains(&s) => s * 256,
@@ -1589,7 +1621,7 @@ async fn render_scene_catalog_tile(
                     Some(engine),
                     tile,
                     sc,
-                    ext,
+                    eff_ext,
                     pq,
                     empty_default_bands,
                     cogzilla_raster::SampleType::Uint8,
@@ -1634,7 +1666,7 @@ async fn render_scene_catalog_tile(
                     Some(engine),
                     tile,
                     sc,
-                    ext,
+                    eff_ext,
                     pq,
                     db,
                     st,
@@ -1687,7 +1719,10 @@ async fn render_scene_catalog_tile(
             }
         })
         .await;
-    let mut resp = to_http_response_cached(engine, cached, if_none_match);
+    let mut resp = finalize_negotiated_response(
+        to_http_response_cached(engine, cached, if_none_match),
+        neg.emit_vary_accept,
+    );
     attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, pq);
     let failed = failed_assets
         .lock()

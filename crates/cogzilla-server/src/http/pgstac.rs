@@ -60,6 +60,7 @@ pub(super) struct Ctx<'a> {
     pub path: &'a str,
     pub raw_query: &'a str,
     pub if_none_match: Option<&'a str>,
+    pub accept: Option<&'a str>,
     /// The one item a picture is made of, when the request is for an item and not a
     /// search: the search's routes then draw that item and look nothing up.
     pub only: Option<&'a Arc<Vec<MosaicItem>>>,
@@ -74,6 +75,7 @@ impl<'a> Ctx<'a> {
             path: req.path,
             raw_query: req.raw_query,
             if_none_match: req.if_none_match,
+            accept: req.accept,
             only: None,
         }
     }
@@ -3550,8 +3552,12 @@ async fn part_image_of(
             "dst_crs 'epsg:3857' is not drawn for a posted shape with `algorithm`, or with band math only the renderer reads",
         );
     }
-    // The extension in the path, then `format=`; with neither, the pixels decide.
-    let explicit = ext.map(str::to_string).or_else(|| pq.format_param.clone());
+    // The extension in the path, then `format=`; with neither, opt-in negotiation or pixels decide.
+    let neg = super::resolve_negotiated_format(ext, &pq, ctx.accept, ctx.engine);
+    let explicit = ext
+        .map(str::to_string)
+        .or_else(|| pq.format_param.clone())
+        .or_else(|| neg.eff_ext.map(str::to_string));
     let format = match explicit.as_deref() {
         None => None,
         Some(e) => match parse_ext_format_pq(e, &pq) {
@@ -3903,7 +3909,10 @@ async fn part_image_of(
             resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             // The system drawn in is `dst_crs`, or `coord_crs` without one.
             let spelled = query_value(pairs, "dst_crs").or_else(|| query_value(pairs, "coord_crs"));
-            placed_as(resp, bbox, drawn_epsg, spelled)
+            super::finalize_negotiated_response(
+                placed_as(resp, bbox, drawn_epsg, spelled),
+                neg.emit_vary_accept,
+            )
         }
         Err(e) => engine_error(&e),
     }
@@ -7074,6 +7083,7 @@ pub(super) async fn item_route(
             path: ctx.path,
             raw_query: ctx.raw_query,
             if_none_match: ctx.if_none_match,
+            accept: ctx.accept,
             only: Some(&only),
         };
         // A tile the grid does not have is outside the item like any other.
