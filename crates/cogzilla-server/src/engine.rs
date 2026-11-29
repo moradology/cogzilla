@@ -27,7 +27,7 @@ pub const MOSAIC_SCENES_AHEAD: usize = 8;
 mod mosaic;
 pub(crate) mod multi_cog;
 
-pub(crate) use self::multi_cog::{cogs_share_base_grid, validate_multi_cog_grid};
+pub(crate) use self::multi_cog::cogs_share_base_grid;
 
 #[derive(Debug, Error)]
 pub enum EngineError {

@@ -1,0 +1,25 @@
+//! Single-item ([`StacReader`]) and 2..=4-epoch ([`StacMultiEpochReader`]) STAC dataset
+//! readers with format-polymorphic COG + Zarr (`zarr_seam`) asset composition (#856).
+
+pub mod assets;
+pub mod item;
+pub mod multi_asset;
+pub mod reader;
+
+pub use assets::{
+    ResolvedAssets, StacRasterAsset, finalize_multi_epoch_expr, multi_epoch_slot_epochs,
+    open_multi_epoch_assets, open_stac_assets,
+};
+pub use item::{
+    AssetFormat, AssetSpec, EpochAssetSelection, EpochFootprintMode, MAX_STAC_EPOCHS,
+    MAX_STAC_EXPR_SLOTS, MAX_STAC_JSON_BYTES, MultiEpochPlan, StacAssetMeta, StacItem,
+    StacZarrSlotOpts, classify_footprint_mode_and_validate, inspect_temporal_window_expr,
+    load_stac_epochs, load_stac_item, plan_multi_epoch_stac, resolve_href, rewrite_stac_expr,
+    rewrite_stac_expr_to, rewrite_stac_expr_with, rewrite_temporal_window_expr,
+    select_stac_asset_names, stac_item_from_json,
+};
+pub use multi_asset::{
+    eval_expr_on_planes, read_mixed_raster_geobox, render_mixed_raster_bbox_with_ortho,
+    sample_slot_footprint, sample_slot_plane, sample_slot_plane_mode,
+};
+pub use reader::{StacMultiEpochReader, StacReader, sample_asset_to_buffer};

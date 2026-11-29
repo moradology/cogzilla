@@ -27,17 +27,20 @@ pub mod gpu_impl;
 pub mod gpu_zonal;
 pub mod helpers;
 pub mod metadata;
+pub mod mosaic;
 pub mod multi_cog;
 pub mod ortho;
 pub mod plan;
 pub mod point_batch;
 pub mod profile;
 pub mod reader;
+pub mod stac;
 pub mod statistics;
 pub mod sync_map;
 pub mod vector;
 pub mod zarr;
 pub mod zarr_seam;
+pub mod zonal_ext;
 pub mod zonal_native;
 
 /// Unified GPU backend module re-exporting `GpuBackend` (hardware or CPU stub) plus
@@ -61,6 +64,9 @@ pub use crate::cog::{BandRequest, EngineStats, TileRequest, TilerContext};
 pub use crate::cog_reader::CogReader;
 pub use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
 pub use crate::error::{TilerError, asset_fetch_error, tolerate_asset_failure};
+pub use crate::mosaic::{
+    FoldGpuExt, MOSAIC_SCENES_AHEAD, MosaicDiffReader, MosaicQuery, MosaicReader, MosaicWindowSpec,
+};
 pub use crate::multi_cog::{MultiCogReader, cogs_share_base_grid, validate_multi_cog_grid};
 pub use crate::ortho::{OrthoOptions, PrefetchedDem, ResolvedCogRpc};
 pub use crate::plan::{
@@ -69,6 +75,7 @@ pub use crate::plan::{
     TilerOutputFormat, VectorExtractMode,
 };
 pub use crate::reader::{DatasetReader, encode_raster_buffer};
+pub use crate::stac::{StacItem, StacMultiEpochReader, StacReader};
 pub use crate::zarr::{
     ByteStoreZarrAdapter, OpenedZarrAsset, TemporalRasterCube, ZarrByteStore, ZarrCacheStats,
     ZarrCaches, ZarrMetrics, ZarrOpenOpts, ZarrReader, ZarrReaderOpener, clear_zarr_caches,

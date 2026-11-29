@@ -360,6 +360,31 @@ pub struct EngineStats {
     pub gpu_dispatches: AtomicU64,
 }
 
+/// Shared catalog & STAC metadata caches held on [`TilerContext<S>`] (#856).
+pub struct CatalogCaches {
+    pub stac_cache: ConcurrentMap<String, Arc<crate::stac::StacItem>>,
+    pub mosaicjson_cache: ConcurrentMap<String, Arc<cogzilla_catalog::MosaicJsonCatalog>>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub geoparquet_cache: ConcurrentMap<String, Arc<cogzilla_catalog::GeoparquetCatalog>>,
+}
+
+impl Default for CatalogCaches {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CatalogCaches {
+    pub fn new() -> Self {
+        Self {
+            stac_cache: ConcurrentMap::new(),
+            mosaicjson_cache: ConcurrentMap::new(),
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            geoparquet_cache: ConcurrentMap::new(),
+        }
+    }
+}
+
 /// Shared execution context for `cogzilla-tiler` readers (`CogReader<S>`, `MultiCogReader<S>`,
 /// and in Wave 2b/2c `ZarrReader<S>`, `StacReader<S>`, `MosaicReader<S, C>`).
 pub struct TilerContext<S: CogBlockStore> {
@@ -374,6 +399,7 @@ pub struct TilerContext<S: CogBlockStore> {
     pub stats: Arc<EngineStats>,
     pub gpu: Option<Arc<crate::gpu::GpuBackend>>,
     zarr_opener: std::sync::OnceLock<Arc<dyn crate::zarr_seam::ZarrAssetOpener<S>>>,
+    pub catalog_caches: Arc<CatalogCaches>,
 }
 
 /// Run a synchronous CPU-heavy closure via `tokio::task::block_in_place` when `should_offload` is
@@ -564,6 +590,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             stats: Arc::new(EngineStats::default()),
             gpu,
             zarr_opener: std::sync::OnceLock::new(),
+            catalog_caches: Arc::new(CatalogCaches::new()),
         }
     }
 
