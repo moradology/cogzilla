@@ -802,6 +802,32 @@ pub fn sign_s3_get(
     range_header: Option<&str>,
     requester_pays: bool,
 ) -> Vec<(&'static str, String)> {
+    sign_s3_get_with_query(
+        access_key,
+        secret_key,
+        session_token,
+        region,
+        host,
+        canonical_uri,
+        "",
+        range_header,
+        requester_pays,
+    )
+}
+
+/// Sign an S3 `GET` request with an optional canonicalized query string (`list-type=2&...`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_s3_get_with_query(
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+    region: &str,
+    host: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    range_header: Option<&str>,
+    requester_pays: bool,
+) -> Vec<(&'static str, String)> {
     let now = time::OffsetDateTime::now_utc();
     let date_stamp = format!("{:04}{:02}{:02}", now.year(), now.month() as u8, now.day());
     let amz_date = format!(
@@ -841,7 +867,7 @@ pub fn sign_s3_get(
     }
 
     let canonical_request = format!(
-        "GET\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{empty_hash}"
+        "GET\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{empty_hash}"
     );
     let scope = format!("{date_stamp}/{region}/s3/aws4_request");
     let string_to_sign = format!(
@@ -993,6 +1019,175 @@ pub(crate) async fn fetch_s3_suffix_with_size(
         metrics,
     )
     .await
+}
+
+fn encode_query_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_xml_tag_values(xml: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(s) = rest.find(&open) {
+        let after = &rest[s + open.len()..];
+        let Some(e) = after.find(&close) else {
+            break;
+        };
+        let raw = after[..e]
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
+        out.push(raw);
+        rest = &after[e + close.len()..];
+    }
+    out
+}
+
+/// List object keys matching `prefix` on S3 (`ListObjectsV2`, bounded by `max_keys`).
+#[allow(clippy::too_many_arguments)]
+pub async fn list_s3_prefix(
+    client: &reqwest::Client,
+    bucket: &str,
+    prefix: &str,
+    cfg: &S3Config,
+    dynamic_creds: Option<&Arc<DynamicCredsCache>>,
+    max_keys: usize,
+    limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
+    metrics: Option<&crate::backend::IoMetrics>,
+) -> Result<Vec<String>, IoError> {
+    let mut region = bucket_region_cache()
+        .get(bucket)
+        .map(|r| r.clone())
+        .unwrap_or_else(|| cfg.region.clone());
+    let capped = max_keys.clamp(1, 1000);
+    let canonical_query = format!(
+        "list-type=2&max-keys={capped}&prefix={}",
+        encode_query_component(prefix)
+    );
+
+    let resolved_dynamic = if !cfg.no_sign_request && !cfg.has_credentials() {
+        match dynamic_creds {
+            Some(dc) => dc.resolve_dynamic(client).await,
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    for attempt in 0..=cfg.max_retries {
+        let permit = match limiter {
+            Some(l) => Some(l.acquire().await),
+            None => None,
+        };
+        if let Some(m) = metrics {
+            m.remote_range_requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let (base_url, host, canonical_uri) = build_s3_endpoint(bucket, "", &region, cfg);
+        let url = format!("{base_url}?{canonical_query}");
+        let mut req = client.get(&url);
+        if !cfg.no_sign_request {
+            if cfg.has_credentials() {
+                for (k, v) in sign_s3_get_with_query(
+                    &cfg.access_key,
+                    &cfg.secret_key,
+                    cfg.session_token.as_deref(),
+                    &region,
+                    &host,
+                    &canonical_uri,
+                    &canonical_query,
+                    None,
+                    cfg.requester_pays,
+                ) {
+                    req = req.header(k, v);
+                }
+            } else if let Some(ref creds) = resolved_dynamic {
+                for (k, v) in sign_s3_get_with_query(
+                    &creds.access_key,
+                    &creds.secret_key,
+                    creds.session_token.as_deref(),
+                    &region,
+                    &host,
+                    &canonical_uri,
+                    &canonical_query,
+                    None,
+                    cfg.requester_pays,
+                ) {
+                    req = req.header(k, v);
+                }
+            }
+        }
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) if is_retryable_transport_error(&e) && attempt < cfg.max_retries => {
+                if let Some(p) = permit
+                    && e.is_timeout()
+                {
+                    p.on_throttle();
+                }
+                tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
+                continue;
+            }
+            Err(e) => {
+                drop(permit);
+                return Err(crate::backend::io_error_from_reqwest(e));
+            }
+        };
+        let status = resp.status().as_u16();
+        if (status == 400 || status == 301)
+            && cfg.endpoint_url.is_none()
+            && let Some(new_region) = resp
+                .headers()
+                .get("x-amz-bucket-region")
+                .and_then(|v| v.to_str().ok())
+                .filter(|r| is_valid_aws_region(r) && *r != region)
+        {
+            bucket_region_cache().insert(bucket.to_string(), new_region.to_string());
+            region = new_region.to_string();
+            continue;
+        }
+        if !resp.status().is_success() {
+            if let Some(p) = permit
+                && is_retryable_status(status)
+            {
+                p.on_throttle();
+            }
+            if is_retryable_status(status) && attempt < cfg.max_retries {
+                tokio::time::sleep(retry_backoff_duration(attempt, None)).await;
+                continue;
+            }
+            return Err(IoError::HttpStatus {
+                status,
+                url: crate::backend::redact_http_url(&url),
+            });
+        }
+        let body = crate::read_response_capped(resp, 4 * 1024 * 1024).await?;
+        if let Some(p) = permit {
+            p.on_success();
+        }
+        let xml = String::from_utf8_lossy(&body);
+        let mut keys = extract_xml_tag_values(&xml, "Key");
+        keys.sort();
+        keys.dedup();
+        keys.truncate(capped);
+        return Ok(keys);
+    }
+    unreachable!()
 }
 
 #[allow(clippy::too_many_arguments)]

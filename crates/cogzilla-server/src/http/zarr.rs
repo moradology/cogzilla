@@ -18,7 +18,7 @@ use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
 use cogzilla_raster::SampleType;
 use cogzilla_zarr::hierarchy::BoxFuture;
 use cogzilla_zarr::{
-    CfTimeUnits, FsStore, MultiscalePyramid, TemporalOp, TemporalSlice,
+    CfTimeUnits, FsStore, IcechunkRef, IcechunkStore, MultiscalePyramid, TemporalOp, TemporalSlice,
     ZarrCaps, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore, ZarrWindowBlocks,
     normalize_temporal_slices, parse_sel_params, read_chunk_window_for_band_with_caps,
     read_coord_1d, read_temporal_window_with_caps, resolve_geo, resolve_sel_indices,
@@ -133,10 +133,23 @@ struct CachedZarrStore {
     /// Pre-opened layered virtual store (Kerchunk JSON/Parquet, Icechunk) cached alongside
     /// `hierarchy` so subsequent chunk/tile/point requests avoid re-parsing the manifest.
     virtual_store: Option<Arc<dyn ZarrStore>>,
-    /// Store freshness validator (local `mtime_ns:size` or remote `ETag`/`Last-Modified`).
+    /// Store freshness validator (local `mtime_ns:size`, remote `ETag`/`Last-Modified`, or
+    /// `icechunk:<snapshot_id>`).
     validator: String,
     fetched_at: Instant,
     last_used: AtomicU64,
+}
+
+#[derive(Clone)]
+struct CachedZarrRef {
+    snapshot_id: String,
+    fetched_at: Instant,
+    immutable: bool,
+}
+
+fn zarr_ref_cache() -> &'static DashMap<String, CachedZarrRef, ahash::RandomState> {
+    static REFS: OnceLock<DashMap<String, CachedZarrRef, ahash::RandomState>> = OnceLock::new();
+    REFS.get_or_init(|| DashMap::with_hasher(ahash::RandomState::new()))
 }
 
 struct ZarrHierarchyCache {
@@ -544,6 +557,7 @@ fn zarr_shard_index_cache() -> &'static ZarrShardIndexCache {
 
 /// Flush all cached Zarr store hierarchies and remote chunks (called by `POST /admin/clear-cache`, #387).
 pub(crate) fn clear_zarr_cache() {
+    zarr_ref_cache().clear();
     zarr_hierarchy_cache().clear();
     zarr_remote_chunk_cache().clear();
     zarr_shard_index_cache().clear();
@@ -632,7 +646,9 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
         ZarrError::UpstreamRefused { .. } => super::HttpErrorClass::Forbidden,
         ZarrError::UpstreamTimeout { .. } => super::HttpErrorClass::UpstreamTimeout,
 
-        ZarrError::UnsupportedCodec { .. } => super::HttpErrorClass::NotImplemented,
+        ZarrError::UnsupportedCodec { .. } | ZarrError::UnsupportedOperation { .. } => {
+            super::HttpErrorClass::NotImplemented
+        }
 
         ZarrError::MissingChunk { .. }
         | ZarrError::Codec { .. }
@@ -727,6 +743,9 @@ fn map_io_err<T>(key: String, err: cogzilla_io::IoError) -> Result<Option<T>, Za
             status: *status,
         }),
         cogzilla_io::IoError::Forbidden(_) => Err(ZarrError::UpstreamRefused { key, status: 403 }),
+        cogzilla_io::IoError::Unsupported(detail) => Err(ZarrError::UnsupportedOperation {
+            detail: detail.clone(),
+        }),
         cogzilla_io::IoError::ResponseTooLarge { limit, actual } => Err(ZarrError::CapExceeded {
             kind: "remote_response_bytes",
             computed: actual
@@ -1030,6 +1049,35 @@ impl ZarrStore for ServerZarrStore {
         }
     }
 
+    fn list_prefix_objects<'a>(
+        &'a self,
+        prefix: &'a str,
+        max_keys: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
+        match self {
+            Self::Virtual(s) => s.list_prefix_objects(prefix, max_keys),
+            Self::Local { fs, .. } => fs.list_prefix_objects(prefix, max_keys),
+            Self::Remote { base_uri, io } => {
+                let p = prefix.trim_start_matches('/');
+                let uri_prefix = if p.is_empty() {
+                    format!("{base_uri}/")
+                } else {
+                    format!("{base_uri}/{p}")
+                };
+                let io = Arc::clone(io);
+                Box::pin(async move {
+                    match io.list_uri_prefix(&uri_prefix, max_keys).await {
+                        Ok(list) => Ok(Some(list)),
+                        Err(cogzilla_io::IoError::Unsupported(d)) => {
+                            Err(ZarrError::UnsupportedOperation { detail: d })
+                        }
+                        Err(e) => map_io_err(uri_prefix, e),
+                    }
+                })
+            }
+        }
+    }
+
     fn virtual_resolver(&self) -> Option<&dyn cogzilla_zarr::VirtualChunkResolver> {
         match self {
             Self::Virtual(vs) => vs.virtual_resolver(),
@@ -1127,6 +1175,9 @@ struct ZarrQuery {
     variable: Option<String>,
     group: Option<String>,
     sel: Vec<String>,
+    snapshot: Option<String>,
+    branch: Option<String>,
+    tag: Option<String>,
     bidx: Option<u64>,
     decode_times: bool,
     show_times: bool,
@@ -1188,6 +1239,9 @@ impl ZarrQuery {
             variable: zp.variable,
             group: zp.group,
             sel: zp.sel,
+            snapshot: zp.snapshot,
+            branch: zp.branch,
+            tag: zp.tag,
             bidx: zp.bidx,
             decode_times: zp.decode_times,
             show_times: zp.show_times,
@@ -1845,12 +1899,119 @@ async fn open_remote_hierarchy(
     maybe_upgrade_kerchunk_parquet(store, base_uri, hierarchy).await
 }
 
+async fn open_icechunk_store(
+    io: &Arc<cogzilla_io::CogStore>,
+    url: &str,
+    backing: ServerZarrStore,
+    ice_ref: &IcechunkRef,
+) -> Result<(ServerZarrStore, Arc<ZarrHierarchy>, String), ZarrError> {
+    let ref_cache = zarr_ref_cache();
+    let cache = zarr_hierarchy_cache();
+    let ttl = io.remote_cache_ttl();
+
+    let snapshot_id = match ice_ref {
+        IcechunkRef::Snapshot(s) => s.clone(),
+        _ => {
+            let rkey = format!("{url}#ref:{}", ice_ref.cache_key_suffix());
+            let cached_hit = ref_cache.get(&rkey).and_then(|e| {
+                let fresh = e.immutable
+                    || (backing.is_remote_store()
+                        && ttl > Duration::ZERO
+                        && e.fetched_at.elapsed() < ttl);
+                fresh.then(|| e.snapshot_id.clone())
+            });
+            if let Some(sid) = cached_hit {
+                sid
+            } else {
+                let sid = cogzilla_zarr::icechunk::resolve_snapshot_id(&backing, ice_ref).await?;
+                if ref_cache.len() >= 1024 {
+                    ref_cache.clear();
+                }
+                ref_cache.insert(
+                    rkey,
+                    CachedZarrRef {
+                        snapshot_id: sid.clone(),
+                        fetched_at: Instant::now(),
+                        immutable: ice_ref.is_immutable(),
+                    },
+                );
+                sid
+            }
+        }
+    };
+
+    let hkey = format!("{url}#snap:{snapshot_id}");
+    if let Some(entry) = cache.map.get(&hkey)
+        && let Some(ref vs) = entry.virtual_store
+    {
+        cache.touch(&entry);
+        return Ok((
+            ServerZarrStore::Virtual(Arc::clone(vs)),
+            Arc::clone(&entry.hierarchy),
+            entry.validator.clone(),
+        ));
+    }
+
+    let open_lock = cache.acquire_lock(&hkey);
+    let _guard = open_lock.lock().await;
+    if let Some(entry) = cache.map.get(&hkey)
+        && let Some(ref vs) = entry.virtual_store
+    {
+        cache.touch(&entry);
+        let res = (
+            ServerZarrStore::Virtual(Arc::clone(vs)),
+            Arc::clone(&entry.hierarchy),
+            entry.validator.clone(),
+        );
+        drop(_guard);
+        cache.release_lock(&hkey, &open_lock);
+        return Ok(res);
+    }
+
+    let backing_arc: Arc<dyn ZarrStore> = Arc::new(backing);
+    let ice = match IcechunkStore::open_snapshot(backing_arc, &snapshot_id).await {
+        Ok(i) => i,
+        Err(e) => {
+            drop(_guard);
+            cache.release_lock(&hkey, &open_lock);
+            return Err(e);
+        }
+    };
+    let hierarchy = ice.hierarchy();
+    let vstore: Arc<dyn ZarrStore> = ice;
+    let validator = format!("icechunk:{snapshot_id}");
+    ZARR_METRICS.stores_opened.fetch_add(1, Ordering::Relaxed);
+    let stamp = cache.budget.touch();
+    cache.insert_and_evict(
+        hkey.clone(),
+        CachedZarrStore {
+            hierarchy: Arc::clone(&hierarchy),
+            virtual_store: Some(Arc::clone(&vstore)),
+            validator: validator.clone(),
+            fetched_at: Instant::now(),
+            last_used: AtomicU64::new(stamp),
+        },
+        io.max_open_uris(),
+    );
+    drop(_guard);
+    cache.release_lock(&hkey, &open_lock);
+    Ok((ServerZarrStore::Virtual(vstore), hierarchy, validator))
+}
+
 async fn open_store_and_hierarchy(
     io: &Arc<cogzilla_io::CogStore>,
     q: &ZarrQuery,
 ) -> Result<(ServerZarrStore, Arc<ZarrHierarchy>, String), ZarrError> {
     let url = q.url.as_deref().unwrap_or("");
+    let ice_ref = IcechunkRef::from_parts(
+        q.snapshot.as_deref(),
+        q.branch.as_deref(),
+        q.tag.as_deref(),
+    )?;
     let store = ServerZarrStore::from_url(url, Arc::clone(io))?;
+    if ice_ref != IcechunkRef::Default {
+        return open_icechunk_store(io, url, store, &ice_ref).await;
+    }
     let cache = zarr_hierarchy_cache();
 
     match &store {
@@ -1867,6 +2028,12 @@ async fn open_store_and_hierarchy(
                 Some(file_path) => local_file_validator(file_path),
                 None => local_store_validator(fs.root()),
             };
+            if single_file.is_none()
+                && validator == "fs:none"
+                && cogzilla_zarr::icechunk::looks_like_icechunk(&store, &ice_ref).await
+            {
+                return open_icechunk_store(io, url, store, &ice_ref).await;
+            }
             if let Some(entry) = cache.map.get(url)
                 && entry.validator == validator
             {
@@ -2002,6 +2169,14 @@ async fn open_store_and_hierarchy(
             let open_res = open_remote_hierarchy(&store, base_uri, io).await;
             let (hierarchy, virtual_store) = match open_res {
                 Ok(pair) => pair,
+                Err(ZarrError::NotAZarrStore { .. })
+                    if cogzilla_zarr::icechunk::looks_like_icechunk(&store, &ice_ref).await =>
+                {
+                    let backing_clone = store.clone();
+                    drop(_guard);
+                    cache.release_lock(url, &open_lock);
+                    return open_icechunk_store(io, url, backing_clone, &ice_ref).await;
+                }
                 Err(e) => {
                     drop(_guard);
                     cache.release_lock(url, &open_lock);
@@ -2624,7 +2799,13 @@ async fn handle_tile(
 
     engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
     match rendered {
-        Ok(cached) => {
+        Ok(mut cached) => {
+            if validator.starts_with("icechunk:") {
+                cached.etag = Some(crate::tile_cache::compute_tile_etag(
+                    Some(&validator),
+                    &cached.bytes,
+                ));
+            }
             let mut resp = binary_ok_from_cached_tile(cached, if_none_match);
             let is_crs84 = tms_id == "WorldCRS84Quad";
             super::attach_geo_headers(&mut resp, tile_bounds, Some(tms.epsg), is_crs84);
@@ -3296,8 +3477,8 @@ async fn handle_preview(
 
     let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
     let etag_key = match auto_etag {
-        Some(tag) => format!("zarr:preview:{out_w}x{out_h}?{raw_query}|{tag}"),
-        None => format!("zarr:preview:{out_w}x{out_h}?{raw_query}"),
+        Some(tag) => format!("zarr:preview:{out_w}x{out_h}?{raw_query}#{validator}|{tag}"),
+        None => format!("zarr:preview:{out_w}x{out_h}?{raw_query}#{validator}"),
     };
     render_zarr_rect(
         &store,
@@ -3424,8 +3605,8 @@ async fn handle_bbox(
     let (out_w, out_h) = dims.unwrap_or((256, 256));
     let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
     let etag_key = match auto_etag {
-        Some(tag) => format!("zarr:bbox:{bbox_str}:{out_w}x{out_h}?{raw_query}|{tag}"),
-        None => format!("zarr:bbox:{bbox_str}:{out_w}x{out_h}?{raw_query}"),
+        Some(tag) => format!("zarr:bbox:{bbox_str}:{out_w}x{out_h}?{raw_query}#{validator}|{tag}"),
+        None => format!("zarr:bbox:{bbox_str}:{out_w}x{out_h}?{raw_query}#{validator}"),
     };
     render_zarr_rect(
         &store,
@@ -3724,7 +3905,7 @@ mod tests {
         let super::super::query::FamilyParams::Zarr(zp) = parsed.family else {
             unreachable!()
         };
-        let q = ZarrQuery::from_parts(parsed.common, zp);
+        let q = ZarrQuery::from_parts(parsed.common, *zp);
         assert_eq!(q.coord_crs, Some(4326));
         assert_eq!(q.dst_crs, Some(3857));
         assert!(!q.shape_mask);
@@ -3734,7 +3915,7 @@ mod tests {
         let super::super::query::FamilyParams::Zarr(zp_bad) = bad.family else {
             unreachable!()
         };
-        let q_bad = ZarrQuery::from_parts(bad.common, zp_bad);
+        let q_bad = ZarrQuery::from_parts(bad.common, *zp_bad);
         assert_eq!(q_bad.dst_crs, Some(9999));
         assert!(q_bad.shape_mask, "shape_mask defaults to true");
         assert!(q_bad.area_weighted, "area_weighted defaults to true");
@@ -3745,7 +3926,7 @@ mod tests {
         let super::super::query::FamilyParams::Zarr(zp_st) = st.family else {
             unreachable!()
         };
-        let q_st = ZarrQuery::from_parts(st.common, zp_st);
+        let q_st = ZarrQuery::from_parts(st.common, *zp_st);
         assert!(!q_st.area_weighted);
         let opts = q_st.stats_opts.expect("valid stats opts");
         assert!(opts.categorical);
@@ -3819,7 +4000,7 @@ mod tests {
             let super::super::query::FamilyParams::Zarr(zp) = parsed.family else {
                 unreachable!()
             };
-            ZarrQuery::from_parts(parsed.common, zp)
+            ZarrQuery::from_parts(parsed.common, *zp)
         };
 
         // 1. Unknown algorithm and invalid expression/color_formula must fail validation.
@@ -4798,6 +4979,514 @@ mod tests {
 
         eprintln!("PARQUET_ZARR_RANGE_GETS={}", parq_reqs.load(Ordering::Relaxed));
         eprintln!("PARQUET_ZARR_PNG_BYTES={}", bbox_png.len());
+
+        srv.abort();
+    }
+
+    // Compact back-to-front FlatBuffer encoder for HTTP Icechunk v1 tests.
+    struct TestFb {
+        buf: Vec<u8>,
+        head: usize,
+    }
+
+    impl TestFb {
+        fn new() -> Self {
+            let cap = 64 * 1024;
+            Self { buf: vec![0u8; cap], head: cap }
+        }
+        fn dist(&self) -> usize { self.buf.len() - self.head }
+        fn align(&mut self, a: usize) {
+            while !self.dist().is_multiple_of(a) {
+                self.head -= 1;
+                self.buf[self.head] = 0;
+            }
+        }
+        fn push_raw(&mut self, b: &[u8]) -> usize {
+            self.head -= b.len();
+            self.buf[self.head..self.head + b.len()].copy_from_slice(b);
+            self.dist()
+        }
+        fn finish(mut self, root: usize) -> Vec<u8> {
+            self.align(4);
+            let slot = self.dist() + 4;
+            let rel = (slot - root) as u32;
+            self.push_raw(&rel.to_le_bytes());
+            self.buf[self.head..].to_vec()
+        }
+        fn push_str(&mut self, s: &str) -> usize {
+            self.align(4);
+            let pad = (4 - ((s.len() + 1) % 4)) % 4;
+            for _ in 0..pad {
+                self.head -= 1;
+                self.buf[self.head] = 0;
+            }
+            self.push_raw(&[0]);
+            self.push_raw(s.as_bytes());
+            self.push_raw(&(s.len() as u32).to_le_bytes())
+        }
+        fn push_bytes(&mut self, b: &[u8]) -> usize {
+            self.align(4);
+            let pad = (4 - (b.len() % 4)) % 4;
+            for _ in 0..pad {
+                self.head -= 1;
+                self.buf[self.head] = 0;
+            }
+            self.push_raw(b);
+            self.push_raw(&(b.len() as u32).to_le_bytes())
+        }
+        fn push_u32_vec(&mut self, v: &[u32]) -> usize {
+            self.align(4);
+            for &x in v.iter().rev() { self.push_raw(&x.to_le_bytes()); }
+            self.push_raw(&(v.len() as u32).to_le_bytes())
+        }
+        fn push_struct_vec(&mut self, items: &[&[u8]]) -> usize {
+            self.align(4);
+            for it in items.iter().rev() { self.push_raw(it); }
+            self.push_raw(&(items.len() as u32).to_le_bytes())
+        }
+        fn push_table_vec(&mut self, targets: &[usize]) -> usize {
+            self.align(4);
+            for &t in targets.iter().rev() {
+                let rel = (self.dist() + 4 - t) as u32;
+                self.push_raw(&rel.to_le_bytes());
+            }
+            self.push_raw(&(targets.len() as u32).to_le_bytes())
+        }
+        fn push_table(&mut self, max_vt: usize, fields: &[(usize, Vec<u8>, Option<usize>)]) -> usize {
+            let mut foffs = std::collections::HashMap::new();
+            let mut cur = 4usize;
+            for (vt, data, ind) in fields {
+                if ind.is_some() {
+                    cur = cur.div_ceil(4) * 4;
+                    foffs.insert(*vt, cur);
+                    cur += 4;
+                } else {
+                    if data.len() >= 8 { cur = cur.div_ceil(8) * 8; }
+                    else if data.len() >= 4 { cur = cur.div_ceil(4) * 4; }
+                    foffs.insert(*vt, cur);
+                    cur += data.len();
+                }
+            }
+            let tlen = cur.div_ceil(8) * 8;
+            self.align(8);
+            self.head -= tlen;
+            let tp = self.head;
+            let td = self.dist();
+            self.buf[tp..tp + tlen].fill(0);
+            for (vt, data, ind) in fields {
+                let off = foffs[vt];
+                if let Some(t) = ind {
+                    let rel = (td - off - *t) as u32;
+                    self.buf[tp + off..tp + off + 4].copy_from_slice(&rel.to_le_bytes());
+                } else {
+                    self.buf[tp + off..tp + off + data.len()].copy_from_slice(data);
+                }
+            }
+            let vtl = max_vt + 2;
+            self.align(4);
+            let mut vtb = Vec::with_capacity(vtl);
+            vtb.extend_from_slice(&(vtl as u16).to_le_bytes());
+            vtb.extend_from_slice(&(tlen as u16).to_le_bytes());
+            for vt in (4..vtl).step_by(2) {
+                vtb.extend_from_slice(&(foffs.get(&vt).copied().unwrap_or(0) as u16).to_le_bytes());
+            }
+            let vd = self.push_raw(&vtb);
+            let rel_vt = (vd as isize - td as isize) as i32;
+            self.buf[tp..tp + 4].copy_from_slice(&rel_vt.to_le_bytes());
+            td
+        }
+    }
+
+    fn wrap_ic_zstd(file_type: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(39 + payload.len());
+        out.extend_from_slice("ICE\u{1f9ca}CHUNK".as_bytes());
+        out.extend_from_slice(b"cogzilla-test           ");
+        out.push(1);
+        out.push(file_type);
+        out.push(1);
+        out.extend_from_slice(&cogzilla_codec::compress_zstd(payload, 3).unwrap());
+        out
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build_ic_manifest(
+        mid: [u8; 12],
+        arr_chunks: Vec<(
+            [u8; 8],
+            Vec<(Vec<u32>, Option<Vec<u8>>, Option<([u8; 12], u64, u64)>, Option<(String, u64, u64)>)>,
+        )>,
+    ) -> Vec<u8> {
+        let mut fb = TestFb::new();
+        let mut am_tabs = Vec::with_capacity(arr_chunks.len());
+        for (node_id, chunks) in arr_chunks {
+            let mut ctabs = Vec::new();
+            for (idx, inline, native, virt) in chunks {
+                let ip = fb.push_u32_vec(&idx);
+                let tab = if let Some(b) = inline {
+                    let dp = fb.push_bytes(&b);
+                    fb.push_table(6, &[(4, vec![], Some(ip)), (6, vec![], Some(dp))])
+                } else if let Some((cid, off, len)) = native {
+                    fb.push_table(12, &[(4, vec![], Some(ip)), (8, off.to_le_bytes().into(), None), (10, len.to_le_bytes().into(), None), (12, cid.into(), None)])
+                } else {
+                    let (loc, off, len) = virt.unwrap();
+                    let lp = fb.push_str(&loc);
+                    fb.push_table(14, &[(4, vec![], Some(ip)), (8, off.to_le_bytes().into(), None), (10, len.to_le_bytes().into(), None), (14, vec![], Some(lp))])
+                };
+                ctabs.push(tab);
+            }
+            let cvec = fb.push_table_vec(&ctabs);
+            am_tabs.push(fb.push_table(6, &[(4, node_id.into(), None), (6, vec![], Some(cvec))]));
+        }
+        let avec = fb.push_table_vec(&am_tabs);
+        let root = fb.push_table(6, &[(4, mid.into(), None), (6, vec![], Some(avec))]);
+        wrap_ic_zstd(2, &fb.finish(root))
+    }
+
+    fn build_ic_snapshot(
+        sid: [u8; 12],
+        lat_id: [u8; 8],
+        lon_id: [u8; 8],
+        elev_id: [u8; 8],
+        w: u64,
+        h: u64,
+        lat_json: &[u8],
+        lon_json: &[u8],
+        elev_json: &[u8],
+        mid: [u8; 12],
+    ) -> Vec<u8> {
+        let mut fb = TestFb::new();
+        let rp = fb.push_str("/");
+        let rud = fb.push_bytes(br#"{"attributes":{}}"#);
+        let gt = fb.push_table(4, &[]);
+        let mut ntabs = vec![fb.push_table(
+            12,
+            &[(4, vec![0; 8], None), (6, vec![], Some(rp)), (8, vec![], Some(rud)), (10, vec![2], None), (12, vec![], Some(gt))],
+        )];
+
+        let mut push_arr = |nid: [u8; 8], path: &str, shape: &[u64], dims: &[&str], ud_bytes: &[u8]| {
+            let mut dim_bytes = Vec::new();
+            for &s in shape {
+                let mut d = [0u8; 16];
+                d[..8].copy_from_slice(&s.to_le_bytes());
+                d[8..12].copy_from_slice(&1u32.to_le_bytes());
+                dim_bytes.push(d);
+            }
+            let dim_slices: Vec<&[u8]> = dim_bytes.iter().map(|d| d.as_slice()).collect();
+            let svec = fb.push_struct_vec(&dim_slices);
+            let mut dn_tabs = Vec::new();
+            for &nm in dims {
+                let ns = fb.push_str(nm);
+                dn_tabs.push(fb.push_table(4, &[(4, vec![], Some(ns))]));
+            }
+            let dvec = fb.push_table_vec(&dn_tabs);
+            let mut e_bytes = Vec::new();
+            for _ in shape {
+                let mut e = [0u8; 8];
+                e[4..8].copy_from_slice(&1u32.to_le_bytes());
+                e_bytes.push(e);
+            }
+            let ex_slices: Vec<&[u8]> = e_bytes.iter().map(|e| e.as_slice()).collect();
+            let exv = fb.push_struct_vec(&ex_slices);
+            let mr = fb.push_table(6, &[(4, mid.into(), None), (6, vec![], Some(exv))]);
+            let mvec = fb.push_table_vec(&[mr]);
+            let ad = fb.push_table(8, &[(4, vec![], Some(svec)), (6, vec![], Some(dvec)), (8, vec![], Some(mvec))]);
+            let ap = fb.push_str(path);
+            let aud = fb.push_bytes(ud_bytes);
+            fb.push_table(12, &[(4, nid.into(), None), (6, vec![], Some(ap)), (8, vec![], Some(aud)), (10, vec![1], None), (12, vec![], Some(ad))])
+        };
+
+        ntabs.push(push_arr(lat_id, "/lat", &[h], &["lat"], lat_json));
+        ntabs.push(push_arr(lon_id, "/lon", &[w], &["lon"], lon_json));
+        ntabs.push(push_arr(elev_id, "/elev", &[h, w], &["lat", "lon"], elev_json));
+
+        let nvec = fb.push_table_vec(&ntabs);
+        let root = fb.push_table(8, &[(4, sid.into(), None), (8, vec![], Some(nvec))]);
+        wrap_ic_zstd(1, &fb.finish(root))
+    }
+
+    #[tokio::test]
+    async fn icechunk_http_versioning_caching_etag_and_security() {
+        use cogzilla_zarr::icechunk::encode_crockford;
+        use http_body_util::BodyExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dim: u64 = if std::env::var("COGZILLA_REAL_RAINIER_F32").is_ok() { 256 } else { 16 };
+        let n_px = (dim * dim) as usize;
+        let raw_t0: Vec<u8> = if let Ok(p) = std::env::var("COGZILLA_REAL_RAINIER_F32") {
+            let b = std::fs::read(p).unwrap();
+            assert_eq!(b.len(), n_px * 4);
+            b
+        } else {
+            (0..n_px).flat_map(|i| (500.0 + (i as f32) * 10.0).to_le_bytes()).collect()
+        };
+        let raw_t1: Vec<u8> = raw_t0
+            .chunks_exact(4)
+            .flat_map(|c| {
+                let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                let v2 = if dim == 256 {
+                    if v >= 2200.0 { v } else { f32::NAN }
+                } else {
+                    v + 200.0
+                };
+                v2.to_le_bytes()
+            })
+            .collect();
+
+        let (west, south, east, north) = (-121.92_f64, 46.72_f64, -121.62_f64, 46.98_f64);
+        let dx = (east - west) / (dim as f64);
+        let dy = -(north - south) / (dim as f64);
+        let lat_raw: Vec<u8> = (0..dim).flat_map(|r| (north + (r as f64 + 0.5) * dy).to_le_bytes()).collect();
+        let lon_raw: Vec<u8> = (0..dim).flat_map(|c| (west + (c as f64 + 0.5) * dx).to_le_bytes()).collect();
+        let lat_json = serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [dim], "data_type": "float64",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [dim] } },
+            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+            "dimension_names": ["lat"], "attributes": { "units": "degrees_north" }
+        })).unwrap();
+        let lon_json = serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [dim], "data_type": "float64",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [dim] } },
+            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+            "dimension_names": ["lon"], "attributes": { "units": "degrees_east" }
+        })).unwrap();
+        let meta_json = serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [dim, dim],
+            "data_type": "float32",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [dim, dim] } },
+            "codecs": [
+                { "name": "bytes", "configuration": { "endian": "little" } },
+                { "name": "zstd", "configuration": { "level": 3 } }
+            ],
+            "dimension_names": ["lat", "lon"],
+            "fill_value": "NaN",
+            "attributes": { "units": "m" }
+        }))
+        .unwrap();
+
+        let comp_t0 = cogzilla_codec::compress_zstd(&raw_t0, 3).unwrap();
+        let comp_t1 = cogzilla_codec::compress_zstd(&raw_t1, 3).unwrap();
+
+        let snap_t0 = [1u8; 12];
+        let snap_t1 = [2u8; 12];
+        let snap_t0_id = encode_crockford(&snap_t0);
+        let snap_t1_id = encode_crockford(&snap_t1);
+        let man0 = [10u8; 12];
+        let man1 = [11u8; 12];
+        let man0_id = encode_crockford(&man0);
+        let man1_id = encode_crockford(&man1);
+        let chk0 = [20u8; 12];
+        let chk1 = [21u8; 12];
+        let chk0_id = encode_crockford(&chk0);
+        let chk1_id = encode_crockford(&chk1);
+        let lat_id = [0xA1u8; 8];
+        let lon_id = [0xA2u8; 8];
+        let node_id = [0xAAu8; 8];
+
+        let mut routes: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
+        routes.insert(format!("/repo/snapshots/{snap_t0_id}"), build_ic_snapshot(snap_t0, lat_id, lon_id, node_id, dim, dim, &lat_json, &lon_json, &meta_json, man0));
+        routes.insert(format!("/repo/snapshots/{snap_t1_id}"), build_ic_snapshot(snap_t1, lat_id, lon_id, node_id, dim, dim, &lat_json, &lon_json, &meta_json, man1));
+        routes.insert(
+            format!("/repo/manifests/{man0_id}"),
+            build_ic_manifest(man0, vec![
+                (lat_id, vec![(vec![0], Some(lat_raw.clone()), None, None)]),
+                (lon_id, vec![(vec![0], Some(lon_raw.clone()), None, None)]),
+                (node_id, vec![(vec![0, 0], None, Some((chk0, 0, comp_t0.len() as u64)), None)]),
+            ]),
+        );
+        routes.insert(
+            format!("/repo/manifests/{man1_id}"),
+            build_ic_manifest(man1, vec![
+                (lat_id, vec![(vec![0], Some(lat_raw.clone()), None, None)]),
+                (lon_id, vec![(vec![0], Some(lon_raw.clone()), None, None)]),
+                (node_id, vec![(vec![0, 0], None, Some((chk1, 0, comp_t1.len() as u64)), None)]),
+            ]),
+        );
+        routes.insert(format!("/repo/chunks/{chk0_id}"), comp_t0);
+        routes.insert(format!("/repo/chunks/{chk1_id}"), comp_t1);
+        routes.insert("/repo/refs/tag.v1.0/ref.json".into(), format!(r#"{{"snapshot":"{snap_t0_id}"}}"#).into_bytes());
+        routes.insert("/repo/refs/branch.main/ref.json".into(), format!(r#"{{"snapshot":"{snap_t1_id}"}}"#).into_bytes());
+
+        // Also test SSRF pivot from remote Icechunk manifest -> file:///etc/passwd
+        let snap_ssrf = [3u8; 12];
+        let snap_ssrf_id = encode_crockford(&snap_ssrf);
+        let man_ssrf = [12u8; 12];
+        let man_ssrf_id = encode_crockford(&man_ssrf);
+        routes.insert(format!("/repo/snapshots/{snap_ssrf_id}"), build_ic_snapshot(snap_ssrf, lat_id, lon_id, node_id, dim, dim, &lat_json, &lon_json, &meta_json, man_ssrf));
+        routes.insert(
+            format!("/repo/manifests/{man_ssrf_id}"),
+            build_ic_manifest(man_ssrf, vec![
+                (lat_id, vec![(vec![0], Some(lat_raw), None, None)]),
+                (lon_id, vec![(vec![0], Some(lon_raw), None, None)]),
+                (node_id, vec![(vec![0, 0], None, None, Some(("file:///etc/passwd".into(), 0, 16)))]),
+            ]),
+        );
+
+        let routes = Arc::new(std::sync::Mutex::new(routes));
+        let snap_t0_gets = Arc::new(AtomicU64::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let routes_s = Arc::clone(&routes);
+        let s0_hits_s = Arc::clone(&snap_t0_gets);
+        let t0_snap_path = format!("/repo/snapshots/{snap_t0_id}");
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break; };
+                let rh = Arc::clone(&routes_s);
+                let s0h = Arc::clone(&s0_hits_s);
+                let t0p = t0_snap_path.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 { break; }
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let mut lines = req.lines();
+                        let first = lines.next().unwrap_or("");
+                        let target = first.split_whitespace().nth(1).unwrap_or("/");
+                        if target == t0p { s0h.fetch_add(1, Ordering::Relaxed); }
+                        let mut rng = None;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') && k.trim().eq_ignore_ascii_case("range") {
+                                rng = Some(v.trim().to_string());
+                            }
+                        }
+                        let blob_opt = rh.lock().unwrap().get(target).cloned();
+                        let (hdr, body) = if let Some(blob) = blob_opt {
+                            if let Some(r) = rng {
+                                let (ss, ee) = r.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                                let s: usize = ss.parse().unwrap();
+                                let e: usize = ee.parse::<usize>().unwrap().min(blob.len() - 1);
+                                (format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n\r\n", blob.len(), e - s + 1), blob[s..=e].to_vec())
+                            } else {
+                                (format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", blob.len()), blob)
+                            }
+                        } else {
+                            ("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(), Vec::new())
+                        };
+                        if sock.write_all(hdr.as_bytes()).await.is_err() || (!body.is_empty() && sock.write_all(&body).await.is_err()) {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let engine = Arc::new(crate::TileEngine::new(8 * 1024 * 1024));
+        let repo_url = format!("http://{addr}/repo");
+
+        // 1) Tag v1.0 -> snapshot t0 (baseline Mt. Rainier DEM)
+        let r_tag = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/preview.png?url={repo_url}&tag=v1.0&variable=elev&colormap_name=terrain&rescale=500,4400")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        let st_t0 = r_tag.status();
+        let etag_t0 = r_tag.headers().get(ETAG).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let png_t0 = r_tag.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(st_t0, StatusCode::OK, "r_tag failed: {}", String::from_utf8_lossy(&png_t0));
+
+        // Switch to ?snapshot=<t0> -> reuses cached snapshot (ZERO additional snapshot GETs!), and
+        // repeat request with If-None-Match returns 304 Not Modified cleanly with zero network traffic.
+        let before_pinned = snap_t0_gets.load(Ordering::Relaxed);
+        let r_pinned = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/preview.png?url={repo_url}&snapshot={snap_t0_id}&variable=elev&colormap_name=terrain&rescale=500,4400"))
+                .body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pinned.status(), StatusCode::OK);
+        let etag_pinned = r_pinned.headers().get(ETAG).unwrap().to_str().unwrap().to_string();
+        assert_eq!(snap_t0_gets.load(Ordering::Relaxed), before_pinned, "pinned ?snapshot= must reuse cached snapshot without upstream GETs");
+        let r_pinned_304 = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/preview.png?url={repo_url}&snapshot={snap_t0_id}&variable=elev&colormap_name=terrain&rescale=500,4400"))
+                .header("if-none-match", &etag_pinned)
+                .body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pinned_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(snap_t0_gets.load(Ordering::Relaxed), before_pinned);
+
+        // 2) Branch main -> snapshot t1 (must yield distinct ETag & statistics!)
+        let r_branch = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/preview.png?url={repo_url}&branch=main&variable=elev&colormap_name=plasma&rescale=2200,4400")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        let st_t1 = r_branch.status();
+        let etag_t1 = r_branch.headers().get(ETAG).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let png_t1 = r_branch.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(st_t1, StatusCode::OK, "r_branch failed: {}", String::from_utf8_lossy(&png_t1));
+        assert_ne!(etag_t0, etag_t1);
+
+        let r_stats0 = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/statistics?url={repo_url}&tag=v1.0&variable=elev")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        let r_stats1 = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/statistics?url={repo_url}&branch=main&variable=elev")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        let s0_json: Value = serde_json::from_slice(&r_stats0.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let s1_json: Value = serde_json::from_slice(&r_stats1.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_ne!(s0_json["b1"]["min"], s1_json["b1"]["min"]);
+
+        // 3) Security & error semantics:
+        // Mutual exclusion -> 400
+        let r_excl = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/info?url={repo_url}&branch=main&snapshot={snap_t0_id}")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_excl.status(), StatusCode::BAD_REQUEST);
+        // Traversal -> 400
+        let r_trav = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/info?url={repo_url}&branch=../../etc")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_trav.status(), StatusCode::BAD_REQUEST);
+        // Unlistable HTTP branch -> 501
+        let r_501 = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/info?url={repo_url}&branch=dev")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_501.status(), StatusCode::NOT_IMPLEMENTED);
+        // Remote->local file:// virtual chunk -> 403 Forbidden
+        let r_403 = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/preview.png?url={repo_url}&snapshot={snap_ssrf_id}&variable=elev")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_403.status(), StatusCode::FORBIDDEN);
+
+        // 4) Local filesystem branch sequence listing (refs/branch.main/<seq>.json lex-first wins)
+        let local_repo = std::env::temp_dir().join("cogzilla_icechunk_local_repo_test");
+        let _ = std::fs::remove_dir_all(&local_repo);
+        std::fs::create_dir_all(local_repo.join("snapshots")).unwrap();
+        std::fs::create_dir_all(local_repo.join("manifests")).unwrap();
+        std::fs::create_dir_all(local_repo.join("chunks")).unwrap();
+        std::fs::create_dir_all(local_repo.join("refs/branch.main")).unwrap();
+        for (k, v) in routes.lock().unwrap().iter() {
+            if let Some(rel) = k.strip_prefix("/repo/") {
+                if rel.starts_with("refs/branch.") { continue; }
+                let dest = local_repo.join(rel);
+                std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                std::fs::write(dest, v).unwrap();
+            }
+        }
+        std::fs::write(local_repo.join("refs/branch.main/00000001.json"), format!(r#"{{"snapshot":"{snap_t1_id}"}}"#)).unwrap();
+        std::fs::write(local_repo.join("refs/branch.main/00000002.json"), format!(r#"{{"snapshot":"{snap_t0_id}"}}"#)).unwrap();
+        let r_local = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/info?url={}", local_repo.display())).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_local.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&local_repo);
+
+        if let Ok(out_dir) = std::env::var("COGZILLA_ICECHUNK_PREVIEW_DIR") {
+            std::fs::write(format!("{out_dir}/demo_714_t0.png"), &png_t0).unwrap();
+            std::fs::write(format!("{out_dir}/demo_714_t1.png"), &png_t1).unwrap();
+            eprintln!("ICECHUNK_TAG_ETAG={etag_t0}");
+            eprintln!("ICECHUNK_BRANCH_ETAG={etag_t1}");
+            eprintln!("ICECHUNK_T0_STATS={}", s0_json["b1"]);
+            eprintln!("ICECHUNK_T1_STATS={}", s1_json["b1"]);
+        }
 
         srv.abort();
     }
