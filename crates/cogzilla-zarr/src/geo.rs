@@ -1560,4 +1560,137 @@ mod tests {
         let (cy, cx) = discover_xy_coord_names(&g, &dcv, cv, &crs, 2, 2).unwrap();
         assert_eq!((cy.as_str(), cx.as_str()), ("curv_lat", "curv_lon"));
     }
+
+    #[test]
+    fn rectilinear_gaussian_ascending_and_descending_round_trips_under_1e4_px() {
+        // Synthetic N64-like non-uniform cosine/Gaussian latitude spacing + stretched 0..360 lon
+        let h = 64usize;
+        let w = 48usize;
+        let lats_desc: Vec<f64> = (0..h)
+            .map(|i| {
+                let u = ((i as f64) + 0.5) / (h as f64);
+                let theta = std::f64::consts::PI * (u - 0.5);
+                -(theta.sin() * 88.5)
+            })
+            .collect();
+        let lons: Vec<f64> = (0..w)
+            .map(|i| {
+                let t = (i as f64) / ((w - 1) as f64);
+                170.0 + 30.0 * (0.4 * t + 0.6 * t * t) // stretched across 170..200 (0..360° wrapping)
+            })
+            .collect();
+        let g = derive_regular_geo(geo_crs(), "lon".into(), &lons, "lat".into(), &lats_desc).unwrap();
+        assert_eq!(g.grid_type_label(), "rectilinear");
+        assert!(g.lon_0_360);
+
+        for &(col, row) in &[(0.5, 0.5), (11.25, 19.75), (27.8, 41.3), (47.5, 63.5)] {
+            let (sx, sy) = g.pixel_to_crs(col, row);
+            let (ic, ir) = g.crs_to_pixel_unwrapped(sx, sy).unwrap();
+            let err = (ic - col).hypot(ir - row);
+            assert!(err < 1e-4, "rectilinear desc error {err:.2e} px at ({col}, {row})");
+        }
+
+        // Ascending Gaussian latitudes
+        let mut lats_asc = lats_desc.clone();
+        lats_asc.reverse();
+        let ga = derive_regular_geo(geo_crs(), "lon".into(), &lons, "lat".into(), &lats_asc).unwrap();
+        assert_eq!(ga.grid_type_label(), "rectilinear");
+        for &(col, row) in &[(0.5, 0.5), (14.4, 22.9), (46.2, 61.1)] {
+            let (sx, sy) = ga.pixel_to_crs(col, row);
+            let (ic, ir) = ga.crs_to_pixel_unwrapped(sx, sy).unwrap();
+            let err = (ic - col).hypot(ir - row);
+            assert!(err < 1e-4, "rectilinear asc error {err:.2e} px at ({col}, {row})");
+        }
+
+        // Out of bounds maps outside [0..w, 0..h]
+        let (oc, or) = ga.crs_to_pixel(-10.0, 0.0).unwrap();
+        assert!(oc < 0.0 || oc >= w as f64 || or < 0.0 || or >= h as f64);
+        assert!(ga.crs_to_pixel(175.0, 90.0).is_some_and(|(_, r)| r < 0.0 || r >= h as f64));
+    }
+
+    #[tokio::test]
+    async fn curvilinear_cap_enforced_before_chunk_fetch_and_transposed_2d_coords() {
+        let mut store = crate::MemoryStore::new();
+        let root = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {},
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    // Transposed [x=3, y=2] 2D coords while data array is [y=2, x=3]
+                    "lon2d": {
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [3, 2],
+                        "data_type": "float64",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3, 2]}},
+                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "dimension_names": ["x", "y"],
+                        "attributes": {"standard_name": "longitude"}
+                    },
+                    "lat2d": {
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [3, 2],
+                        "data_type": "float64",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [3, 2]}},
+                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "dimension_names": ["x", "y"],
+                        "attributes": {"standard_name": "latitude"}
+                    },
+                    "sst": {
+                        "zarr_format": 3,
+                        "node_type": "array",
+                        "shape": [2, 3],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [2, 3]}},
+                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "dimension_names": ["y", "x"],
+                        "attributes": {"coordinates": "lat2d lon2d"}
+                    }
+                }
+            }
+        });
+        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let h = crate::ZarrHierarchy::open(&store).await.unwrap();
+        let g = h.group(None).unwrap();
+        // data_variables() must exclude lat2d & lon2d
+        assert_eq!(g.data_variables(), vec!["sst".to_string()]);
+        let meta = g.array("sst").unwrap();
+
+        // With 16-byte cap (2 * 3*2*8 = 96 bytes), CapExceeded fires BEFORE any chunk read!
+        let tiny_caps = ZarrCaps {
+            max_curvilinear_coord_bytes: 16,
+            ..ZarrCaps::default()
+        };
+        let err = resolve_geo_with_caps(&store, &g, meta, &tiny_caps).await.unwrap_err();
+        assert!(matches!(err, ZarrError::CapExceeded { kind: "curvilinear coordinate bytes", computed: 96, cap: 16 }), "{err:?}");
+
+        // Now write transposed [x=3, y=2] chunks in row-major C order: (x0,y0),(x0,y1),(x1,y0),...
+        let lon_vals = [10.0f64, 10.2, 11.0, 11.2, 12.0, 12.2];
+        let lat_vals = [40.0f64, 41.0, 40.3, 41.3, 40.6, 41.6];
+        let mut lon_bytes = Vec::new();
+        for v in lon_vals {
+            lon_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut lat_bytes = Vec::new();
+        for v in lat_vals {
+            lat_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        store.insert("lon2d/c/0/0", lon_bytes);
+        store.insert("lat2d/c/0/0", lat_bytes);
+
+        let geo = resolve_geo(&store, &g, meta).await.unwrap();
+        assert_eq!(geo.grid_type_label(), "curvilinear");
+        // col=2, row=1 corresponds to x=2, y=1 -> lon=12.2, lat=41.6
+        let (lon, lat) = geo.pixel_to_crs(2.5, 1.5);
+        assert!((lon - 12.2).abs() < 1e-12 && (lat - 41.6).abs() < 1e-12);
+        let (ic, ir) = geo.crs_to_pixel(11.1, 40.8).unwrap();
+        let (rlon, rlat) = geo.pixel_to_crs(ic, ir);
+        assert!((rlon - 11.1).abs() < 1e-6 && (rlat - 40.8).abs() < 1e-6);
+    }
 }

@@ -1355,3 +1355,182 @@ fn sphere_aabb_for_lonlat_bbox(min_lon: f64, min_lat: f64, max_lon: f64, max_lat
         mx[2] + pad,
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_rotated_swath(w: u32, h: u32, origin_lon: f64, origin_lat: f64, theta_deg: f64) -> CurvilinearGrid2D {
+        let th = theta_deg.to_radians();
+        let (st, ct) = th.sin_cos();
+        let mut xs = Vec::with_capacity((w * h) as usize);
+        let mut ys = Vec::with_capacity((w * h) as usize);
+        let sx = 0.12;
+        let sy = 0.09;
+        for r in 0..h {
+            for c in 0..w {
+                let u = c as f64;
+                let v = r as f64;
+                // Rotated + nonlinear sinusoidal swath curvature
+                let curve_x = 0.015 * (v * 0.18).sin() + 0.0008 * u * v;
+                let curve_y = 0.012 * (u * 0.14).cos() - 0.0005 * u * v;
+                let lx = u * sx + curve_x;
+                let ly = v * sy + curve_y;
+                let lon = origin_lon + lx * ct - ly * st;
+                let lat = origin_lat + lx * st + ly * ct;
+                xs.push(lon);
+                ys.push(lat);
+            }
+        }
+        CurvilinearGrid2D::new("lon", "lat", w, h, xs, ys, true).unwrap()
+    }
+
+    #[test]
+    fn rotated_and_curved_swath_round_trips_under_1e4_px() {
+        let g = make_rotated_swath(40, 36, -124.0, 34.0, 32.0);
+        assert!(!g.crosses_antimeridian);
+        for &(col, row) in &[
+            (0.5, 0.5),
+            (5.5, 4.5),
+            (15.25, 16.75),
+            (23.81, 19.37),
+            (38.9, 34.85),
+            (0.2, 0.2),   // outer half-cell margin
+            (39.8, 35.8), // far outer half-cell margin
+        ] {
+            let (lon, lat) = g.pixel_to_crs(col, row);
+            let (ic, ir) = g.crs_to_pixel(lon, lat)
+                .unwrap_or_else(|| panic!("missed ({col}, {row}) -> ({lon}, {lat})"));
+            let err = (ic - col).hypot(ir - row);
+            assert!(
+                err < 1e-4,
+                "round-trip error {err:.2e} px at ({col}, {row}) -> ({ic}, {ir})"
+            );
+        }
+
+        // Far outside swath must return None
+        assert!(g.crs_to_pixel(-10.0, -10.0).is_none());
+        assert!(g.crs_to_pixel(-150.0, 60.0).is_none());
+    }
+
+    #[test]
+    fn antimeridian_crossing_swath_does_not_span_earth_and_inverts_under_1e4_px() {
+        // 36x28 swath centered right on +/-180 deg
+        let g = make_rotated_swath(36, 28, 177.5, -18.0, 22.0);
+        assert!(g.crosses_antimeridian);
+        let wgs = g.wgs84_bounds(&CrsModel::Geographic);
+        assert!(
+            wgs[0] > 175.0 && wgs[2] > 180.0 && (wgs[2] - wgs[0]) < 15.0,
+            "expected compact unwrapped antimeridian bounds, got {wgs:?}"
+        );
+
+        // Check both sides of the antimeridian with wrapped (-180..180) AND 0..360 query longitudes
+        for &(col, row) in &[(2.5, 3.5), (17.37, 14.62), (33.8, 25.4)] {
+            let (lon_raw, lat) = g.pixel_to_crs(col, row);
+            let lon_neg180 = normalize_geographic_lon(lon_raw).unwrap();
+            let lon_0_360 = lon_neg180.rem_euclid(360.0);
+            for &qlon in &[lon_neg180, lon_0_360] {
+                let (ic, ir) = g.crs_to_pixel(qlon, lat)
+                    .unwrap_or_else(|| panic!("missed antimeridian point ({col}, {row}) at qlon={qlon}"));
+                let err = (ic - col).hypot(ir - row);
+                assert!(err < 1e-4, "antimeridian error {err:.2e} px at qlon={qlon}");
+            }
+        }
+
+        // Far side of globe (0, 0) must NOT match any patch
+        assert!(g.crs_to_pixel(0.0, 0.0).is_none());
+        assert!(!g.intersects_crs_bbox(-10.0, -10.0, 10.0, 10.0));
+    }
+
+    #[test]
+    fn nan_swath_margin_excludes_affected_quads_while_keeping_neighbors_queryable() {
+        let w = 24u32;
+        let h = 24u32;
+        let mut g = make_rotated_swath(w, h, 10.0, 45.0, 15.0);
+        // Set corner bow-margin triangles (row 0..4, col 0..4 and row 20..24, col 20..24) to NaN
+        for r in 0..h {
+            for c in 0..w {
+                if (r < 3 && c < 3) || (r >= 21 && c >= 21) {
+                    let idx = (r * w + c) as usize;
+                    g.xs[idx] = f64::NAN;
+                    g.ys[idx] = f64::NAN;
+                }
+            }
+        }
+        let g = CurvilinearGrid2D::new("lon", "lat", w, h, g.xs, g.ys, true).unwrap();
+
+        // Cell inside valid neighbor of the same 16x16 first patch remains queryable to < 1e-4 px
+        for &(col, row) in &[(6.42, 7.19), (12.25, 10.75), (18.6, 14.3)] {
+            let (lon, lat) = g.pixel_to_crs(col, row);
+            let (ic, ir) = g.crs_to_pixel(lon, lat).unwrap();
+            assert!((ic - col).hypot(ir - row) < 1e-4);
+        }
+
+        // Entirely NaN 2x2 grid is refused
+        let err = CurvilinearGrid2D::new(
+            "lon",
+            "lat",
+            2,
+            2,
+            vec![f64::NAN; 4],
+            vec![f64::NAN; 4],
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ZarrError::IrregularGrid { .. }));
+    }
+
+    #[test]
+    fn high_latitude_polar_curvilinear_swath_round_trips_via_tangent_plane() {
+        // Curved grid over 84N..89.5N wrapping right past the North Pole & 180E
+        let w = 20u32;
+        let h = 20u32;
+        let mut xs = Vec::with_capacity((w * h) as usize);
+        let mut ys = Vec::with_capacity((w * h) as usize);
+        // Polar stereographic-like tangent offsets around North Pole (in degrees-equivalent offset)
+        for r in 0..h {
+            for c in 0..w {
+                let x = (c as f64 - 9.5) * 0.45 + 0.08 * (r as f64 * 0.2).sin();
+                let y = (r as f64 - 9.5) * 0.45 + 0.08 * (c as f64 * 0.2).cos();
+                let radius_deg = x.hypot(y).max(0.2);
+                let lat = 90.0 - radius_deg;
+                let lon = y.atan2(x).to_degrees();
+                xs.push(lon);
+                ys.push(lat);
+            }
+        }
+        let g = CurvilinearGrid2D::new("lon", "lat", w, h, xs, ys, true).unwrap();
+        for &(col, row) in &[(5.3, 6.7), (9.8, 9.6), (13.4, 14.1), (10.5, 4.5)] {
+            let (lon, lat) = g.pixel_to_crs(col, row);
+            assert!(lat > 80.0);
+            let (ic, ir) = g.crs_to_pixel(lon, lat)
+                .unwrap_or_else(|| panic!("polar miss at ({col}, {row}) -> ({lon}, {lat})"));
+            let err = (ic - col).hypot(ir - row);
+            assert!(err < 1e-4, "polar error {err:.2e} px at ({col}, {row}) -> ({ic}, {ir})");
+        }
+    }
+
+    #[test]
+    fn self_folding_bowtie_quad_resolves_deterministically_without_nan() {
+        // Quad corners flip/cross inside a 3x3 grid; valid non-folded interior must still invert cleanly
+        // and any query inside overlapping region must stay finite & deterministic.
+        let xs = vec![
+            0.0, 1.0, 2.0,
+            0.0, 1.5, 2.0,
+            0.0, 0.5, 2.0, // twisted quad at bottom row
+        ];
+        let ys = vec![
+            2.0, 2.0, 2.0,
+            1.0, 1.0, 1.0,
+            0.0, 0.0, 0.0,
+        ];
+        let g = CurvilinearGrid2D::new("x", "y", 3, 3, xs, ys, false).unwrap();
+        let (sx, sy) = g.pixel_to_crs(0.75, 0.75);
+        let r1 = g.crs_to_pixel(sx, sy);
+        let r2 = g.crs_to_pixel(sx, sy);
+        assert_eq!(r1, r2);
+        let (ic, ir) = r1.unwrap();
+        assert!(ic.is_finite() && ir.is_finite());
+        assert!((ic - 0.75).hypot(ir - 0.75) < 1e-4);
+    }
+}

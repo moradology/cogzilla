@@ -133,10 +133,8 @@ def main() -> int:
         st_360, body_360, _ = req_raw(f"{base}/zarr/bounds?url={u('lon_0_360_desc_y.zarr')}")
         assert st_360 == 200 and json.loads(body_360)["bounds"] == [-180.0, -90.0, 180.0, 90.0]
 
-        st_irr, body_irr, _ = req_raw(f"{base}/zarr/info?url={u('irregular_coords.zarr')}")
-        assert st_irr == 400
-        detail = json.loads(body_irr)["detail"]
-        assert '"x"' in detail and "index 2" in detail
+        st_irr, body_irr, _ = req_raw(f"{base}/zarr/validate?url={u('irregular_coords.zarr')}")
+        assert st_irr == 200 and json.loads(body_irr).get("grid_type") == "rectilinear"
 
     # 7. Multiscale store serves low-zoom and high-zoom tiles
     def case_multiscale():

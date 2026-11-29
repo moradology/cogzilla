@@ -230,7 +230,7 @@ GET http://localhost:8080/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url=s3://you
 
 ## Zarr (`/zarr/*`)
 
-Native Zarr v2 and v3 serving (consolidated `.zmetadata` / inline `consolidated_metadata`, v3 `sharding_indexed` ranged reads, pure-Rust Blosc 1.x + BloscLZ/lz4/zstd/zlib/gzip/shuffle/bitshuffle/transpose/big-endian, CF `grid_mapping` + `spatial_ref` WKT CRS, regular 1-D coordinate affine with `0..360` longitude normalization, CF time decoding, and GeoZarr/OME-Zarr `multiscales`).
+Native Zarr v2 and v3 serving (consolidated `.zmetadata` / inline `consolidated_metadata`, v3 `sharding_indexed` ranged reads, pure-Rust Blosc 1.x + BloscLZ/lz4/zstd/zlib/gzip/shuffle/bitshuffle/transpose/big-endian, CF `grid_mapping` + `spatial_ref` WKT CRS, regular 1-D affine, monotonic non-uniform 1-D rectilinear (`Gaussian`/`stretched` axes), and 2-D curvilinear `lat(y,x), lon(y,x)` swath grids with `0..360` / antimeridian normalization, CF time decoding, `/zarr/validate` `grid_type` reporting, and GeoZarr/OME-Zarr `multiscales`).
 
 ### Routes
 
@@ -257,6 +257,8 @@ Native Zarr v2 and v3 serving (consolidated `.zmetadata` / inline `consolidated_
 | `decode_times` | Decode CF time coordinates (`<unit> since <epoch>`, supporting `standard`/`gregorian`/`proleptic_gregorian`/`noleap`/`365_day`/`all_leap`/`366_day`/`360_day`) to ISO-8601 (default `true`). |
 | `show_times` | Include decoded time coordinate values on `/zarr/info` (default `false`). |
 | `reproject` / `resampling` | Resampling kernel (`nearest`, `bilinear`, `cubic`, `cubic_spline`, `lanczos`, `average`, `mode`, `max`, `min`, `med`). |
+
+`/zarr/validate` includes `grid_type` (`"regular"`, `"rectilinear"`, or `"curvilinear"`) alongside `regular_grid`. Two-dimensional curvilinear coordinate reads enforce `COGZILLA_ZARR_MAX_COORD_BYTES` (default `67108864` / 64 MiB combined across `(lat, lon)` arrays) before fetching chunks.
 
 Example requests:
 

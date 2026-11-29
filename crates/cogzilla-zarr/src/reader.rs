@@ -1971,4 +1971,59 @@ mod tests {
         let src5 = wb5.as_band_source(&refs5);
         assert_eq!(src5.sample_checked(3, 2), 11123.0);
     }
+
+    #[tokio::test]
+    async fn non_canonical_xy_dims_window_reads_exact_transposed_pixels() {
+        let meta_json = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4, 3],
+            "data_type": "float32",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2, 2] } },
+            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+            "fill_value": "NaN",
+            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+            "dimension_names": ["x", "y"]
+        }"#;
+        let meta = ArrayMeta::from_v3(meta_json).unwrap();
+        let dims = arrange_dims(&meta).unwrap();
+        assert_eq!((dims.x_axis, dims.y_axis), (0, 1));
+        let mut store = MemoryStore::new();
+        for cx in 0..2u64 {
+            for cy in 0..2u64 {
+                let mut buf = Vec::new();
+                for lx in 0..2u64 {
+                    for ly in 0..2u64 {
+                        let gx = cx * 2 + lx;
+                        let gy = cy * 2 + ly;
+                        let val = if gx < 4 && gy < 3 {
+                            (gy * 100 + gx) as f32
+                        } else {
+                            f32::NAN
+                        };
+                        buf.extend_from_slice(&val.to_le_bytes());
+                    }
+                }
+                store.insert(format!("a/c/{cx}/{cy}"), buf);
+            }
+        }
+        let wb = read_chunk_window_with_slices(
+            &store,
+            "a",
+            &meta,
+            &dims,
+            &[],
+            1,
+            1,
+            4,
+            3,
+            16,
+        )
+        .await
+        .unwrap();
+        let refs = wb.block_refs();
+        let src = wb.as_band_source(&refs);
+        assert_eq!(src.sample_checked(1, 1), 101.0);
+        assert_eq!(src.sample_checked(3, 2), 203.0);
+    }
 }
