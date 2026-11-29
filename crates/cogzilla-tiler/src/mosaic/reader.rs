@@ -1,0 +1,980 @@
+//! [`MosaicReader<S, C>`] and 2..=4-window [`MosaicDiffReader<S, C>`] implementing [`DatasetReader`].
+
+use std::sync::Arc;
+
+use cogzilla_catalog::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_catalog::{CatalogQuery, SceneCatalog, wgs84_bbox_to_3857};
+use cogzilla_kernel::ExprProgram;
+use cogzilla_proj::CrsModel;
+use cogzilla_raster::SampleType;
+use cogzilla_tms::GeoBox;
+use futures_util::future::try_join_all;
+
+use crate::block_store::CogBlockStore;
+use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
+use crate::cog::{TilerContext, block_in_place_if_multithread};
+use crate::cog_reader::CogReader;
+use crate::error::TilerError;
+use crate::mosaic::engine::{MOSAIC_SCENES_AHEAD, catalog_err_to_tiler};
+use crate::mosaic::gpu::FoldGpuExt;
+use crate::plan::{
+    BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
+    PointResult, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
+};
+use crate::reader::{DatasetReader, encode_raster_buffer};
+use crate::stac::item::{
+    EpochFootprintMode, MAX_STAC_EPOCHS, inspect_temporal_window_expr, rewrite_temporal_window_expr,
+};
+use crate::stac::multi_asset::eval_expr_on_planes;
+
+/// Query & compositing configuration for [`MosaicReader`].
+#[derive(Debug, Clone)]
+pub struct MosaicQuery {
+    pub cql2_filter: Option<String>,
+    pub cql2_filter_lang: Option<String>,
+    pub datetime: Option<String>,
+    pub collections: Vec<String>,
+    pub assets: Vec<String>,
+    pub pixel_selection: Selection,
+    pub quality_expr: Option<String>,
+    pub scan_limit: Option<usize>,
+    pub sort_by_datetime: Option<bool>,
+    pub max_scenes: usize,
+    pub tolerate_asset_failure: bool,
+    pub max_fold_bytes: usize,
+}
+
+impl Default for MosaicQuery {
+    fn default() -> Self {
+        Self {
+            cql2_filter: None,
+            cql2_filter_lang: None,
+            datetime: None,
+            collections: Vec::new(),
+            assets: Vec::new(),
+            pixel_selection: Selection::First,
+            quality_expr: None,
+            scan_limit: None,
+            sort_by_datetime: None,
+            max_scenes: 64,
+            tolerate_asset_failure: true,
+            max_fold_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+/// Spatial mosaic reader combining a [`TilerContext<S>`], a pluggable [`SceneCatalog`], and a
+/// [`MosaicQuery`], supporting `MOSAIC_SCENES_AHEAD` short-circuiting, full `Fold` stack reducers
+/// (`First`, `Highest`, `Lowest`, `Mean`, `Median`, `Stdev`, `Percentile`, `Medoid`, `Iqr`,
+/// `Count`, `LastBand*`, `QualityHigh`/`QualityLow`), and GPU compositing via [`FoldGpuExt`].
+pub struct MosaicReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn SceneCatalog> {
+    pub ctx: Arc<TilerContext<S>>,
+    pub catalog: Arc<C>,
+    pub query: MosaicQuery,
+    pub bounds_wgs84: Option<[f64; 4]>,
+}
+
+impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
+    pub fn new(ctx: Arc<TilerContext<S>>, catalog: Arc<C>, query: MosaicQuery) -> Self {
+        Self {
+            ctx,
+            catalog,
+            query,
+            bounds_wgs84: None,
+        }
+    }
+
+    pub fn with_bounds_wgs84(mut self, bounds: [f64; 4]) -> Self {
+        self.bounds_wgs84 = Some(bounds);
+        self
+    }
+
+    async fn read_scene_planes(
+        ctx: &Arc<TilerContext<S>>,
+        hrefs: &[String],
+        geobox: &GeoBox,
+        base_opts: &ReadOpts,
+    ) -> Result<(Vec<f32>, usize, SampleType), TilerError> {
+        let w = geobox.width as usize;
+        let h = geobox.height as usize;
+        let n = w * h;
+
+        if hrefs.len() == 1 {
+            let reader = CogReader::open(Arc::clone(ctx), &hrefs[0]).await?;
+            let st = reader.info().sample_type;
+            let buf = reader.read(geobox, base_opts).await?;
+            let nb = buf.bands().max(1);
+            let alpha = buf.mask.to_alpha_vec(n);
+            let mut flat = Vec::with_capacity(nb * n);
+            for b in 0..nb {
+                let mut p = buf.band_to_f32(b).unwrap_or_else(|| vec![f32::NAN; n]);
+                for (v, &a) in p.iter_mut().zip(alpha.iter()) {
+                    if a == 0 {
+                        *v = f32::NAN;
+                    }
+                }
+                flat.extend_from_slice(&p);
+            }
+            return Ok((flat, nb, st));
+        }
+
+        // Multi-asset scene: open each asset concurrently and stack band 1 of each.
+        let single_opts = ReadOpts {
+            bands: BandSelection::Indices(vec![1]),
+            ..base_opts.clone()
+        };
+        let futs = hrefs.iter().map(|uri| {
+            let ctx = Arc::clone(ctx);
+            let opts = single_opts.clone();
+            async move {
+                let reader = CogReader::open(ctx, uri).await?;
+                let st = reader.info().sample_type;
+                let buf = reader.read(geobox, &opts).await?;
+                Ok::<_, TilerError>((buf, st))
+            }
+        });
+        let bufs = try_join_all(futs).await?;
+        let nb = bufs.len();
+        let st = bufs
+            .first()
+            .map(|(_, s)| *s)
+            .unwrap_or(SampleType::Float32);
+        let mut flat = Vec::with_capacity(nb * n);
+        for (buf, _) in bufs {
+            let alpha = buf.mask.to_alpha_vec(n);
+            let mut p = buf.band_to_f32(0).unwrap_or_else(|| vec![f32::NAN; n]);
+            for (v, &a) in p.iter_mut().zip(alpha.iter()) {
+                if a == 0 {
+                    *v = f32::NAN;
+                }
+            }
+            flat.extend_from_slice(&p);
+        }
+        Ok((flat, nb, st))
+    }
+
+    async fn composite_geobox(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> Result<(RasterBuffer, usize), TilerError> {
+        let w = geobox.width as usize;
+        let h = geobox.height as usize;
+        let n_px = w * h;
+        let wgs = geobox.bounds_wgs84();
+        let bbox_3857 = wgs84_bbox_to_3857(wgs);
+        let grid = if self.query.pixel_selection == Selection::First {
+            cogzilla_raster::coverage::SampleGrid::for_image(geobox.width, geobox.height, true)
+        } else {
+            None
+        };
+        let cq = CatalogQuery {
+            bbox_3857,
+            grid,
+            assets: self.query.assets.clone(),
+            datetime: self.query.datetime.clone(),
+            collections: self.query.collections.clone(),
+            filter: self.query.cql2_filter.clone(),
+            filter_lang: self.query.cql2_filter_lang.clone(),
+            scan_limit: self.query.scan_limit,
+            sort_by_datetime: self.query.sort_by_datetime,
+        };
+        let scenes = self
+            .catalog
+            .query_scenes_3857_async(&cq)
+            .await
+            .map_err(catalog_err_to_tiler)?;
+
+        let scene_hrefs: Vec<Vec<String>> = scenes
+            .iter()
+            .filter_map(|s| s.resolve_hrefs(&self.query.assets, true))
+            .take(self.query.max_scenes.max(1))
+            .collect();
+
+        // Separate expression post-processing from per-scene band reading.
+        let (scene_read_opts, post_exprs): (ReadOpts, Option<Vec<ExprProgram>>) = match &opts.bands
+        {
+            BandSelection::Expr(prog) => (
+                ReadOpts {
+                    bands: BandSelection::All,
+                    ..opts.clone()
+                },
+                Some(vec![prog.clone()]),
+            ),
+            BandSelection::ExprMulti(progs) => (
+                ReadOpts {
+                    bands: BandSelection::All,
+                    ..opts.clone()
+                },
+                Some(progs.clone()),
+            ),
+            _ => (opts.clone(), None),
+        };
+
+        let mut fold: Option<Fold<f32>> = None;
+        let mut taken = 0usize;
+        let mut scenes_evaluated = 0usize;
+        let mut sample_type = SampleType::Float32;
+        let method = self.query.pixel_selection;
+        let max_bytes = self.query.max_fold_bytes;
+
+        // Stream scenes in batches of `MOSAIC_SCENES_AHEAD` (starting with 1 for `First` so a
+        // single covering scene opens zero extra scenes!).
+        let mut idx = 0usize;
+        let mut batch_size = if method == Selection::First {
+            1usize
+        } else {
+            MOSAIC_SCENES_AHEAD
+        };
+        while idx < scene_hrefs.len() {
+            let end = (idx + batch_size).min(scene_hrefs.len());
+            let slice = &scene_hrefs[idx..end];
+            idx = end;
+            batch_size = (batch_size * 2).min(MOSAIC_SCENES_AHEAD);
+
+            let futs = slice.iter().map(|hrefs| {
+                let ctx = Arc::clone(&self.ctx);
+                let opts = scene_read_opts.clone();
+                async move {
+                    let res = Self::read_scene_planes(&ctx, hrefs, geobox, &opts).await;
+                    match res {
+                        Ok(v) => Ok(Some(v)),
+                        Err(e) if self.query.tolerate_asset_failure && !e.is_fatal() => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                }
+            });
+            let batch_results = try_join_all(futs).await?;
+
+            let mut done = false;
+            for item in batch_results.into_iter().flatten() {
+                let (flat, nb, st) = item;
+                scenes_evaluated += 1;
+                if fold.is_none() {
+                    sample_type = st;
+                    let integer = !opts.unscale
+                        && matches!(
+                            st,
+                            SampleType::Uint1
+                                | SampleType::Uint4
+                                | SampleType::Uint8
+                                | SampleType::Uint12
+                                | SampleType::Uint16
+                                | SampleType::Uint32
+                                | SampleType::Uint64
+                                | SampleType::Int8
+                                | SampleType::Int16
+                                | SampleType::Int32
+                                | SampleType::Int64
+                        );
+                    Fold::<f32>::check_working_limit(
+                        method,
+                        nb,
+                        n_px,
+                        max_bytes,
+                        "mosaic width/height or band count",
+                    )
+                    .map_err(catalog_err_to_tiler)?;
+                    let f = Fold::<f32>::new(method, nb, n_px, integer)
+                        .with_quality_expr(self.query.quality_expr.as_deref())
+                        .map_err(catalog_err_to_tiler)?;
+                    fold = Some(f);
+                }
+                let f = fold.as_mut().unwrap();
+                if flat.len() != f.bands() * n_px {
+                    continue;
+                }
+                taken += 1;
+                Fold::<f32>::check_held_limit(
+                    method,
+                    taken,
+                    f.bands(),
+                    n_px,
+                    max_bytes,
+                    "mosaic max_scenes or tile size",
+                )
+                .map_err(catalog_err_to_tiler)?;
+                f.add(flat.into_iter());
+                if f.is_done() {
+                    done = true;
+                    break;
+                }
+            }
+            if done {
+                break;
+            }
+        }
+
+        let selected: Option<Selected<f32>> = match fold {
+            Some(f) => {
+                if let Some(gpu_sel) = f.try_gpu_composite(&self.ctx, geobox.width, geobox.height) {
+                    Some(gpu_sel)
+                } else {
+                    block_in_place_if_multithread(n_px >= 65_536, move || f.finish())
+                }
+            }
+            None => None,
+        };
+
+        let (mut planes, mut metas): (Vec<Vec<f32>>, Vec<BandMeta>) = match selected {
+            Some(Selected { bands, values }) => {
+                let mut ps = Vec::with_capacity(bands);
+                let mut ms = Vec::with_capacity(bands);
+                for b in 0..bands {
+                    ps.push(values[b * n_px..(b + 1) * n_px].to_vec());
+                    ms.push(BandMeta {
+                        name: if method == Selection::Count {
+                            "count".to_string()
+                        } else {
+                            format!("b{}", b + 1)
+                        },
+                        source_sample_type: sample_type,
+                        ..Default::default()
+                    });
+                }
+                (ps, ms)
+            }
+            None => (
+                vec![vec![f32::NAN; n_px]],
+                vec![BandMeta {
+                    name: "b1".to_string(),
+                    source_sample_type: SampleType::Float32,
+                    ..Default::default()
+                }],
+            ),
+        };
+
+        if let Some(progs) = post_exprs {
+            let mut expr_planes = Vec::with_capacity(progs.len());
+            let mut expr_metas = Vec::with_capacity(progs.len());
+            for (ei, prog) in progs.iter().enumerate() {
+                let p = eval_expr_on_planes(prog, &planes, n_px)?;
+                expr_planes.push(p);
+                expr_metas.push(BandMeta {
+                    name: format!("expr{}", ei + 1),
+                    source_sample_type: SampleType::Float32,
+                    ..Default::default()
+                });
+            }
+            planes = expr_planes;
+            metas = expr_metas;
+        }
+
+        let mut alpha = vec![255u8; n_px];
+        let mut all_valid = true;
+        for (i, a) in alpha.iter_mut().enumerate() {
+            if planes.iter().any(|p| !p[i].is_finite()) {
+                *a = 0;
+                all_valid = false;
+            }
+        }
+        let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+        let data = RasterPlanes::from_f32_planes(&refs);
+        Ok((
+            RasterBuffer {
+                geobox: geobox.clone(),
+                storage: RasterStorage::ContiguousChw {
+                    bands: planes.len(),
+                    data,
+                },
+                mask: if all_valid {
+                    RasterMask::AllValid
+                } else {
+                    RasterMask::AlphaU8(alpha)
+                },
+                band_meta: metas,
+            },
+            scenes_evaluated,
+        ))
+    }
+
+    /// Read a [`RasterBuffer`] aligned to `geobox` and also return how many scenes were evaluated
+    /// (useful for verifying `Selection::First` short-circuiting).
+    pub async fn read_with_scene_count(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> Result<(RasterBuffer, usize), TilerError> {
+        self.composite_geobox(geobox, opts).await
+    }
+}
+
+impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<S, C> {
+    fn info(&self) -> DatasetInfo {
+        DatasetInfo {
+            bounds_wgs84: self.bounds_wgs84.unwrap_or([-180.0, -85.051129, 180.0, 85.051129]),
+            minzoom: 0,
+            maxzoom: 24,
+            width: 0,
+            height: 0,
+            band_count: 1,
+            sample_type: SampleType::Float32,
+            nodata: None,
+            band_descriptions: Vec::new(),
+        }
+    }
+
+    fn read(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> impl std::future::Future<Output = Result<RasterBuffer, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let geobox = geobox.clone();
+        let opts = opts.clone();
+        async move { Ok(self.composite_geobox(&geobox, &opts).await?.0) }
+    }
+
+    fn render(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> impl std::future::Future<Output = Result<EncodedOutput, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let geobox = geobox.clone();
+        let plan = plan.clone();
+        async move {
+            let target_geobox = if plan.buffer_px > 0 {
+                geobox
+                    .pad_pixels(plan.buffer_px)
+                    .unwrap_or_else(|_| geobox.clone())
+            } else {
+                geobox.clone()
+            };
+            if let RenderStyle::Vector {
+                band_1based,
+                ref math,
+                mode,
+                spec,
+                mvt_buffer,
+                ..
+            } = plan.style
+            {
+                let bands = match math {
+                    Some(prog) => BandSelection::Expr(prog.clone()),
+                    None => BandSelection::Indices(vec![band_1based]),
+                };
+                let read_opts = ReadOpts {
+                    bands,
+                    resample: plan.resample,
+                    unscale: plan.unscale,
+                    nodata_override: plan.nodata_override.map(f64::from),
+                    return_mask: true,
+                    ortho: plan.ortho.clone(),
+                };
+                let (buf, _) = self.composite_geobox(&target_geobox, &read_opts).await?;
+                let plane = buf
+                    .band_to_f32(0)
+                    .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
+                let w = target_geobox.width as usize;
+                let h = target_geobox.height as usize;
+                let bounds = target_geobox.bounds();
+                let step_x = (bounds[2] - bounds[0]) / (w.max(1) as f64);
+                let step_y = -(bounds[3] - bounds[1]) / (h.max(1) as f64);
+                let grid = cogzilla_raster::ContourGrid {
+                    width: w,
+                    height: h,
+                    origin_x: bounds[0] + 0.5 * step_x,
+                    origin_y: bounds[3] + 0.5 * step_y,
+                    step_x,
+                    step_y,
+                    values: plane.into_iter().map(f64::from).collect(),
+                };
+                let vmode = match mode {
+                    crate::plan::VectorExtractMode::Contours => {
+                        crate::vector::VectorExtractMode::Contours
+                    }
+                    crate::plan::VectorExtractMode::Isobands => {
+                        crate::vector::VectorExtractMode::Isobands
+                    }
+                    crate::plan::VectorExtractMode::Polygonize => {
+                        crate::vector::VectorExtractMode::Polygonize
+                    }
+                };
+                let cspec = crate::vector::ContourExtractSpec {
+                    increment: f64::from(spec.increment),
+                    minz: spec.minz.map(f64::from),
+                    maxz: spec.maxz.map(f64::from),
+                };
+                return match plan.format {
+                    TilerOutputFormat::Mvt => {
+                        let bytes = crate::vector::extract_vector_mvt(
+                            &grid,
+                            geobox.bounds(),
+                            vmode,
+                            &cspec,
+                            mvt_buffer,
+                        )?;
+                        Ok(EncodedOutput {
+                            bytes: bytes::Bytes::from(bytes),
+                            content_type: TilerOutputFormat::Mvt.content_type(),
+                        })
+                    }
+                    _ => {
+                        let bytes = crate::vector::extract_vector_geojson(
+                            &grid,
+                            &target_geobox.crs,
+                            &CrsModel::Geographic,
+                            vmode,
+                            &cspec,
+                        )?;
+                        Ok(EncodedOutput {
+                            bytes: bytes::Bytes::from(bytes),
+                            content_type: TilerOutputFormat::GeoJson.content_type(),
+                        })
+                    }
+                };
+            }
+
+            let bands = match &plan.style {
+                RenderStyle::SingleBand { band_1based, .. } => {
+                    BandSelection::Indices(vec![*band_1based])
+                }
+                RenderStyle::Rgb { bands_1based, .. } => {
+                    BandSelection::Indices(bands_1based.to_vec())
+                }
+                RenderStyle::MultiBand { bands_1based } => {
+                    BandSelection::Indices(bands_1based.clone())
+                }
+                RenderStyle::ExprVm { prog, .. } => BandSelection::Expr(prog.clone()),
+                RenderStyle::ExprRgb { progs, .. } => BandSelection::ExprMulti(progs.to_vec()),
+                RenderStyle::ExprMulti { progs } => BandSelection::ExprMulti(progs.clone()),
+                _ => BandSelection::All,
+            };
+            let read_opts = ReadOpts {
+                bands,
+                resample: plan.resample,
+                unscale: plan.unscale,
+                nodata_override: plan.nodata_override.map(f64::from),
+                return_mask: plan.return_mask,
+                ortho: plan.ortho.clone(),
+            };
+            let (buf, _) = self.composite_geobox(&target_geobox, &read_opts).await?;
+            encode_raster_buffer(&buf, &plan)
+        }
+    }
+
+    fn point(
+        &self,
+        lon: f64,
+        lat: f64,
+        opts: &PointOpts,
+    ) -> impl std::future::Future<Output = Result<PointResult, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let opts = opts.clone();
+        async move {
+            let eps = 1e-4;
+            let geobox = GeoBox::from_bbox(
+                [lon - eps, lat - eps, lon + eps, lat + eps],
+                CrsModel::Geographic,
+                1,
+                1,
+            )?;
+            let read_opts = ReadOpts {
+                bands: BandSelection::All,
+                resample: cogzilla_kernel::ResampleMode::Nearest,
+                unscale: opts.unscale,
+                nodata_override: opts.nodata_override.map(f64::from),
+                return_mask: true,
+                ortho: opts.ortho.clone(),
+            };
+            let (buf, _) = self.composite_geobox(&geobox, &read_opts).await?;
+            let alpha = buf.mask.to_alpha_vec(1);
+            let mut values = Vec::with_capacity(buf.bands());
+            let mut band_names = Vec::with_capacity(buf.bands());
+            for b in 0..buf.bands() {
+                let v = if alpha[0] != 0 {
+                    buf.band_to_f32(b)
+                        .and_then(|p| p.first().copied())
+                        .filter(|x| x.is_finite())
+                        .map(f64::from)
+                } else {
+                    None
+                };
+                values.push(v);
+                band_names.push(
+                    buf.band_meta
+                        .get(b)
+                        .map(|m| m.name.clone())
+                        .unwrap_or_else(|| format!("b{}", b + 1)),
+                );
+            }
+            Ok(PointResult {
+                coordinates: [lon, lat],
+                values,
+                band_names,
+            })
+        }
+    }
+
+    fn statistics(
+        &self,
+        opts: &DatasetStatsOpts,
+    ) -> impl std::future::Future<Output = Result<DatasetStatistics, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let bounds = self.info().bounds_wgs84;
+        let opts = opts.clone();
+        async move {
+            let dim = opts.max_size.clamp(16, 1024);
+            let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, dim, dim)?;
+            let read_opts = ReadOpts {
+                bands: BandSelection::All,
+                unscale: opts.unscale,
+                nodata_override: opts.nodata_override.map(f64::from),
+                ortho: opts.ortho.clone(),
+                ..Default::default()
+            };
+            let (buf, _) = self.composite_geobox(&geobox, &read_opts).await?;
+            let n = buf.pixels();
+            let alpha = buf.mask.to_alpha_vec(n);
+            let mut stats = DatasetStatistics::new();
+            for b in 0..buf.bands() {
+                let vals = buf.band_to_f32(b).unwrap_or_default();
+                let valid: Vec<f32> = vals
+                    .into_iter()
+                    .zip(alpha.iter())
+                    .filter_map(|(v, &a)| (a != 0 && v.is_finite()).then_some(v))
+                    .collect();
+                let name = buf
+                    .band_meta
+                    .get(b)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| format!("b{}", b + 1));
+                let jv = cogzilla_zonal::compute_f32_band_stats(&valid, &name, &opts.stats);
+                stats
+                    .bands
+                    .insert(format!("b{}", b + 1), json_to_band_stats(&jv));
+            }
+            Ok(stats)
+        }
+    }
+}
+
+/// One temporal window specification (`datetime_a..d`) for [`MosaicDiffReader`].
+#[derive(Debug, Clone)]
+pub struct MosaicWindowSpec {
+    pub datetime: String,
+    pub pixel_selection: Selection,
+    pub quality_expr: Option<String>,
+}
+
+impl MosaicWindowSpec {
+    pub fn new(datetime: impl Into<String>, pixel_selection: Selection) -> Self {
+        Self {
+            datetime: datetime.into(),
+            pixel_selection,
+            quality_expr: None,
+        }
+    }
+}
+
+/// Multi-window (`2..=4` ordered windows `datetime_a..d`) mosaic change-detection reader (#833)
+/// supporting `t1_`..`t4_` `ExprVM` change expressions (`dNBR`, `dNDVI`, `where(...)` `Union` mode)
+/// over any [`SceneCatalog`] (including [`cogzilla_catalog::GeoparquetCatalog`]).
+pub struct MosaicDiffReader<S: CogBlockStore, C: SceneCatalog + ?Sized = dyn SceneCatalog> {
+    pub ctx: Arc<TilerContext<S>>,
+    pub catalog: Arc<C>,
+    pub base_query: MosaicQuery,
+    pub windows: Vec<MosaicWindowSpec>,
+    pub expression: String,
+    pub footprint_mode: EpochFootprintMode,
+    pub referenced_epochs: Vec<usize>,
+    pub bounds_wgs84: Option<[f64; 4]>,
+}
+
+impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicDiffReader<S, C> {
+    /// Validate `2..=4` temporal windows and `expression` (`t1_b1`, `t2_b1`, ...), classifying
+    /// `EpochFootprintMode::Intersection` vs `Union` (`Op::Where`).
+    pub fn new(
+        ctx: Arc<TilerContext<S>>,
+        catalog: Arc<C>,
+        base_query: MosaicQuery,
+        windows: Vec<MosaicWindowSpec>,
+        expression: impl Into<String>,
+    ) -> Result<Self, TilerError> {
+        if windows.len() < 2 || windows.len() > MAX_STAC_EPOCHS {
+            return Err(TilerError::BadRequest(format!(
+                "MosaicDiffReader requires 2..={MAX_STAC_EPOCHS} temporal windows (got {})",
+                windows.len()
+            )));
+        }
+        let expr = expression.into();
+        let (footprint_mode, referenced_epochs) = inspect_temporal_window_expr(&expr, windows.len())?;
+        Ok(Self {
+            ctx,
+            catalog,
+            base_query,
+            windows,
+            expression: expr,
+            footprint_mode,
+            referenced_epochs,
+            bounds_wgs84: None,
+        })
+    }
+
+    pub fn with_bounds_wgs84(mut self, bounds: [f64; 4]) -> Self {
+        self.bounds_wgs84 = Some(bounds);
+        self
+    }
+
+    pub fn footprint_mode(&self) -> EpochFootprintMode {
+        self.footprint_mode
+    }
+}
+
+impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffReader<S, C> {
+    fn info(&self) -> DatasetInfo {
+        DatasetInfo {
+            bounds_wgs84: self
+                .bounds_wgs84
+                .unwrap_or([-180.0, -85.051129, 180.0, 85.051129]),
+            minzoom: 0,
+            maxzoom: 24,
+            width: 0,
+            height: 0,
+            band_count: self
+                .expression
+                .split(';')
+                .filter(|s| !s.trim().is_empty())
+                .count()
+                .max(1) as u16,
+            sample_type: SampleType::Float32,
+            nodata: None,
+            band_descriptions: Vec::new(),
+        }
+    }
+
+    fn read(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> impl std::future::Future<Output = Result<RasterBuffer, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let geobox = geobox.clone();
+        let opts = opts.clone();
+        async move {
+            let n_px = (geobox.width as usize) * (geobox.height as usize);
+            let window_read_opts = ReadOpts {
+                bands: BandSelection::All,
+                ..opts.clone()
+            };
+
+            // Evaluate all windows concurrently over `geobox`.
+            let futs = self.windows.iter().map(|win| {
+                let mut q = self.base_query.clone();
+                q.datetime = Some(win.datetime.clone());
+                q.pixel_selection = win.pixel_selection;
+                q.quality_expr = win.quality_expr.clone();
+                let reader =
+                    MosaicReader::new(Arc::clone(&self.ctx), Arc::clone(&self.catalog), q);
+                let gb = geobox.clone();
+                let ro = window_read_opts.clone();
+                async move { reader.read(&gb, &ro).await }
+            });
+            let window_bufs = try_join_all(futs).await?;
+
+            let mut window_bands: Vec<usize> = Vec::with_capacity(window_bufs.len());
+            let mut all_planes: Vec<Vec<f32>> = Vec::new();
+            for buf in &window_bufs {
+                let nb = buf.bands().max(1);
+                window_bands.push(nb);
+                let alpha = buf.mask.to_alpha_vec(n_px);
+                for b in 0..nb {
+                    let mut p = buf.band_to_f32(b).unwrap_or_else(|| vec![f32::NAN; n_px]);
+                    for (v, &a) in p.iter_mut().zip(alpha.iter()) {
+                        if a == 0 {
+                            *v = f32::NAN;
+                        }
+                    }
+                    all_planes.push(p);
+                }
+            }
+
+            let asset_names =
+                (!self.base_query.assets.is_empty()).then_some(self.base_query.assets.as_slice());
+            let (rewritten, _mode, _refs) =
+                rewrite_temporal_window_expr(&self.expression, &window_bands, asset_names)?;
+
+            let mut out_planes = Vec::new();
+            let mut metas = Vec::new();
+            for (ei, part) in rewritten
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .enumerate()
+            {
+                let prog = ExprProgram::compile(part).map_err(TilerError::BadRequest)?;
+                let p = eval_expr_on_planes(&prog, &all_planes, n_px)?;
+                out_planes.push(p);
+                metas.push(BandMeta {
+                    name: format!("diff{}", ei + 1),
+                    source_sample_type: SampleType::Float32,
+                    ..Default::default()
+                });
+            }
+
+            let mut alpha = vec![255u8; n_px];
+            let mut all_valid = true;
+            for (i, a) in alpha.iter_mut().enumerate() {
+                if out_planes.iter().any(|p| !p[i].is_finite()) {
+                    *a = 0;
+                    all_valid = false;
+                }
+            }
+            let refs: Vec<&[f32]> = out_planes.iter().map(Vec::as_slice).collect();
+            Ok(RasterBuffer {
+                geobox,
+                storage: RasterStorage::ContiguousChw {
+                    bands: out_planes.len(),
+                    data: RasterPlanes::from_f32_planes(&refs),
+                },
+                mask: if all_valid {
+                    RasterMask::AllValid
+                } else {
+                    RasterMask::AlphaU8(alpha)
+                },
+                band_meta: metas,
+            })
+        }
+    }
+
+    fn point(
+        &self,
+        lon: f64,
+        lat: f64,
+        opts: &PointOpts,
+    ) -> impl std::future::Future<Output = Result<PointResult, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let opts = opts.clone();
+        async move {
+            let eps = 1e-4;
+            let geobox = GeoBox::from_bbox(
+                [lon - eps, lat - eps, lon + eps, lat + eps],
+                CrsModel::Geographic,
+                1,
+                1,
+            )?;
+            let read_opts = ReadOpts {
+                bands: BandSelection::All,
+                resample: cogzilla_kernel::ResampleMode::Nearest,
+                unscale: opts.unscale,
+                nodata_override: opts.nodata_override.map(f64::from),
+                return_mask: true,
+                ortho: opts.ortho.clone(),
+            };
+            let buf = self.read(&geobox, &read_opts).await?;
+            let alpha = buf.mask.to_alpha_vec(1);
+            let mut values = Vec::with_capacity(buf.bands());
+            let mut band_names = Vec::with_capacity(buf.bands());
+            for b in 0..buf.bands() {
+                let v = if alpha[0] != 0 {
+                    buf.band_to_f32(b)
+                        .and_then(|p| p.first().copied())
+                        .filter(|x| x.is_finite())
+                        .map(f64::from)
+                } else {
+                    None
+                };
+                values.push(v);
+                band_names.push(format!("b{}", b + 1));
+            }
+            Ok(PointResult {
+                coordinates: [lon, lat],
+                values,
+                band_names,
+            })
+        }
+    }
+
+    fn statistics(
+        &self,
+        opts: &DatasetStatsOpts,
+    ) -> impl std::future::Future<Output = Result<DatasetStatistics, TilerError>> + cogzilla_io::MaybeSend
+    {
+        let bounds = self.info().bounds_wgs84;
+        let opts = opts.clone();
+        async move {
+            let dim = opts.max_size.clamp(16, 1024);
+            let geobox = GeoBox::from_bbox(bounds, CrsModel::Geographic, dim, dim)?;
+            let read_opts = ReadOpts {
+                bands: BandSelection::All,
+                unscale: opts.unscale,
+                nodata_override: opts.nodata_override.map(f64::from),
+                ortho: opts.ortho.clone(),
+                ..Default::default()
+            };
+            let buf = self.read(&geobox, &read_opts).await?;
+            let n = buf.pixels();
+            let alpha = buf.mask.to_alpha_vec(n);
+            let mut stats = DatasetStatistics::new();
+            for b in 0..buf.bands() {
+                let vals = buf.band_to_f32(b).unwrap_or_default();
+                let valid: Vec<f32> = vals
+                    .into_iter()
+                    .zip(alpha.iter())
+                    .filter_map(|(v, &a)| (a != 0 && v.is_finite()).then_some(v))
+                    .collect();
+                let name = buf
+                    .band_meta
+                    .get(b)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| format!("b{}", b + 1));
+                let jv = cogzilla_zonal::compute_f32_band_stats(&valid, &name, &opts.stats);
+                stats
+                    .bands
+                    .insert(format!("b{}", b + 1), json_to_band_stats(&jv));
+            }
+            Ok(stats)
+        }
+    }
+}
+
+fn json_to_band_stats(v: &serde_json::Value) -> cogzilla_zonal::BandStats {
+    use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
+    let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
+    let u = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
+    let hist = v
+        .get("histogram")
+        .and_then(|h| h.as_array())
+        .and_then(|arr| {
+            let counts: Vec<u64> = arr
+                .first()?
+                .as_array()?
+                .iter()
+                .filter_map(|x| x.as_u64())
+                .collect();
+            let edges: Vec<f64> = arr
+                .get(1)?
+                .as_array()?
+                .iter()
+                .filter_map(|x| x.as_f64())
+                .collect();
+            Some(BandHistogram::NumericInt(counts, edges))
+        })
+        .unwrap_or_else(|| BandHistogram::NumericInt(Vec::new(), Vec::new()));
+    BandStats {
+        min: f("min").map(StatScalar::F64),
+        max: f("max").map(StatScalar::F64),
+        mean: f("mean"),
+        count: StatCount::Int(u("count")),
+        sum: f("sum").unwrap_or(0.0),
+        std: f("std"),
+        median: f("median").map(StatScalar::F64),
+        majority: f("majority").map(StatScalar::F64),
+        minority: f("minority").map(StatScalar::F64),
+        unique: StatCount::Int(u("unique")),
+        valid_percent: f("valid_percent").unwrap_or(0.0),
+        masked_pixels: StatCount::Int(u("masked_pixels")),
+        valid_pixels: StatCount::Int(u("valid_pixels")),
+        percentiles: Vec::new(),
+        histogram: hist,
+        categories: None,
+        category_areas: None,
+        area: None,
+        length: None,
+        description: v
+            .get("description")
+            .and_then(|x| x.as_str())
+            .map(str::to_string),
+    }
+}
