@@ -24,6 +24,8 @@ mod pansharpen;
 mod rgb;
 mod single_band;
 mod speckle;
+#[forbid(unsafe_code)]
+pub mod tensor;
 mod widened;
 
 pub use self::complex::{
