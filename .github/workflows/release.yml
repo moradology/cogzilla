@@ -41,6 +41,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Install nasm (for mozjpeg SIMD)
+        run: |
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends nasm
+          elif [[ "$RUNNER_OS" == "macOS" ]]; then
+            command -v nasm >/dev/null 2>&1 || brew install nasm
+          fi
       - name: Build
         run: |
           cargo build --release --locked -p cogzilla-server --target ${{ matrix.target }}

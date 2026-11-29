@@ -401,7 +401,7 @@ dependencies = [
 
 [[package]]
 name = "cogmark"
-version = "0.8.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "clap",
@@ -422,7 +422,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-codec"
-version = "0.8.0"
+version = "0.14.0"
 dependencies = [
  "brotli",
  "cogzilla-raster",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-gpu"
-version = "0.8.0"
+version = "0.14.0"
 dependencies = [
  "bytemuck",
  "cogzilla-codec",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-io"
-version = "0.8.0"
+version = "0.14.0"
 dependencies = [
  "ahash",
  "bytes",
@@ -478,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-kernel"
-version = "0.8.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "cogzilla-codec",
@@ -495,7 +495,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-lambda"
-version = "0.8.0"
+version = "0.14.0"
 dependencies = [
  "bytes",
  "cogzilla-io",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-pgstac"
-version = "0.8.0"
+version = "0.14.0"
 dependencies = [
  "deadpool-postgres",
  "parking_lot",
@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-proj"
-version = "0.8.0"
+version = "0.14.0"
 dependencies = [
  "cogzilla-raster",
  "cogzilla-tiff",
@@ -533,11 +533,11 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-raster"
-version = "0.8.0"
+version = "0.14.0"
 
 [[package]]
 name = "cogzilla-server"
-version = "0.8.0"
+version = "0.14.0"
 dependencies = [
  "ahash",
  "bytes",
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-tiff"
-version = "0.8.0"
+version = "0.14.0"
 dependencies = [
  "cogzilla-raster",
  "thiserror 2.0.21",
@@ -579,7 +579,7 @@ dependencies = [
 
 [[package]]
 name = "cogzilla-zarr"
-version = "0.8.0"
+version = "0.14.0"
 dependencies = [
  "cogzilla-codec",
  "cogzilla-kernel",

@@ -56,7 +56,7 @@ Mt. Rainier from the public Copernicus 30 m DEM on S3, six ways from one file: c
 One command, no data to download and no account:
 
 ```bash
-docker run --rm -p 8080:8080 ghcr.io/moradology/cogzilla:0.8.0
+docker run --rm -p 8080:8080 ghcr.io/moradology/cogzilla:0.14.0
 ```
 
 Then open <http://localhost:8080>.
@@ -88,7 +88,7 @@ Prebuilt binaries for Linux and macOS (x86_64 and arm64) and native **AWS Lambda
 
 ## Coming from TiTiler
 
-Change the base URL. The `/cog`, `/stac`, `/mosaicjson`, `/zarr`, `/algorithms`, `/colorMaps`, and `/tileMatrixSets` routes pass **755 of 755** differential checks against a live TiTiler 2.4 (`benches/titiler_diff_oracle.py` & `benches/adversarial_diff_oracle.py`). Outputs are the same picture, not necessarily the same bytes.
+Change the base URL. The `/cog`, `/stac`, `/mosaicjson`, `/zarr`, `/algorithms`, `/colorMaps`, and `/tileMatrixSets` routes pass **1,400+** differential checks against live TiTiler 2.4, `titiler-xarray`, and `titiler-mosaic` (`benches/titiler_diff_oracle.py` & `benches/adversarial_diff_oracle.py`). Outputs are the same picture, not necessarily the same bytes.
 
 `cogzilla` is not a general replacement. Its [pgSTAC support](docs/api.md#pgstac) covers titiler-pgstac's search, collection and item routes with [some options still missing](docs/api.md#not-there-yet), it has no custom Python algorithms or readers, and it only reads GeoTIFFs in the [coordinate systems it can place exactly](docs/api.md#coordinate-systems). For anything else, use TiTiler. A TiTiler option that `cogzilla` does not implement returns a `400` or `422` rather than being ignored; intentional differences are documented in [docs/titiler-divergences.md](docs/titiler-divergences.md) and [docs/api.md](docs/api.md#notes-on-titiler-compatibility).
 
