@@ -482,6 +482,14 @@ pub fn render_single_band<const N: usize>(
     if src.all_nodata {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
+    if src.is_complex() {
+        return super::complex::render_complex_tile(
+            plan,
+            src,
+            style,
+            cogzilla_raster::ComplexMode::Amplitude,
+        );
+    }
     let (c0, c1, r0, r1) = plan.src_pixel_bounds();
     let clean = plan.all_in_bounds() && src.is_clean_inbounds(c0, c1, r0, r1);
 

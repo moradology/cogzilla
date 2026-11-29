@@ -3136,6 +3136,556 @@ pub fn reconstruct_f64(
         .collect()
 }
 
+/// Normalize complex `(re, im)` against `finite_nodata` and update `BlockStats` on amplitude `hypot(re, im)`.
+#[inline(always)]
+fn check_complex_f32(
+    re_raw: f32,
+    im_raw: f32,
+    finite_nodata: Option<f32>,
+    any_valid: &mut bool,
+    any_nodata: &mut bool,
+    min_amp: &mut f32,
+    max_amp: &mut f32,
+) -> (f32, f32) {
+    if !re_raw.is_finite()
+        || !im_raw.is_finite()
+        || finite_nodata.is_some_and(|nd| re_raw == nd && (im_raw == 0.0 || im_raw == nd))
+    {
+        *any_nodata = true;
+        (f32::NAN, f32::NAN)
+    } else {
+        *any_valid = true;
+        let amp = re_raw.hypot(im_raw);
+        if amp < *min_amp {
+            *min_amp = amp;
+        }
+        if amp > *max_amp {
+            *max_amp = amp;
+        }
+        (re_raw, im_raw)
+    }
+}
+
+/// Normalize wide complex `(re, im)` against `finite_nodata` and update `BlockStats` on amplitude `hypot(re, im)`.
+#[inline(always)]
+fn check_complex_f64(
+    re_raw: f64,
+    im_raw: f64,
+    finite_nodata: Option<f64>,
+    any_valid: &mut bool,
+    any_nodata: &mut bool,
+    min_amp: &mut f64,
+    max_amp: &mut f64,
+) -> (f64, f64) {
+    if !re_raw.is_finite()
+        || !im_raw.is_finite()
+        || finite_nodata.is_some_and(|nd| re_raw == nd && (im_raw == 0.0 || im_raw == nd))
+    {
+        *any_nodata = true;
+        (f64::NAN, f64::NAN)
+    } else {
+        *any_valid = true;
+        let amp = re_raw.hypot(im_raw);
+        if amp < *min_amp {
+            *min_amp = amp;
+        }
+        if amp > *max_amp {
+            *max_amp = amp;
+        }
+        (re_raw, im_raw)
+    }
+}
+
+/// Reconstruct complex floating-point tiles (`CFloat32` when `!is_f64`, `CFloat64` when `is_f64`)
+/// across Predictor 1 (`None`), Predictor 2 (`HorizontalInt`), and Predictor 3 (`FloatingPoint`)
+/// using component stride `2 * bands_in_tile`, deinterleaving `(re, im)` into paired planar slabs.
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_complex_float(
+    raw: &[u8],
+    raw_mut: Option<&mut [u8]>,
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+    is_f64: bool,
+    byte_order: ByteOrder,
+    predictor: cogzilla_tiff::Predictor,
+    nodata_f64: Option<f64>,
+) -> Vec<DecodedBand> {
+    let w = tile_w as usize;
+    let h = tile_h as usize;
+    let pixels = w * h;
+    let comp_stride = 2 * bands_in_tile;
+    let samples_per_row = w * comp_stride;
+
+    if !is_f64 {
+        let finite_nodata = nodata_f64.filter(|v| !v.is_nan()).map(|v| v as f32);
+        let mut re_slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
+            .map(|_| AlignedF32Slab::new_uninit(pixels))
+            .collect();
+        let mut im_slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
+            .map(|_| AlignedF32Slab::new_uninit(pixels))
+            .collect();
+        let mut any_valid = vec![false; bands_in_tile];
+        let mut any_nodata = vec![false; bands_in_tile];
+        let mut min_val = vec![f32::INFINITY; bands_in_tile];
+        let mut max_val = vec![f32::NEG_INFINITY; bands_in_tile];
+
+        match predictor {
+            cogzilla_tiff::Predictor::FloatingPoint => {
+                let buf = raw_mut.expect("Predictor::FloatingPoint requires mutable buffer");
+                let row_bytes = samples_per_row * 4;
+                for y in 0..h {
+                    let row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
+                    prefix_sum_scalar(row, comp_stride);
+                    let p0 = &row[0..samples_per_row];
+                    let p1 = &row[samples_per_row..2 * samples_per_row];
+                    let p2 = &row[2 * samples_per_row..3 * samples_per_row];
+                    let p3 = &row[3 * samples_per_row..4 * samples_per_row];
+                    let row_off = y * w;
+                    for x in 0..w {
+                        for b in 0..bands_in_tile {
+                            let idx_re = (x * bands_in_tile + b) * 2;
+                            let idx_im = idx_re + 1;
+                            let re_raw = f32::from_le_bytes([
+                                p3[idx_re], p2[idx_re], p1[idx_re], p0[idx_re],
+                            ]);
+                            let im_raw = f32::from_le_bytes([
+                                p3[idx_im], p2[idx_im], p1[idx_im], p0[idx_im],
+                            ]);
+                            let (re_v, im_v) = check_complex_f32(
+                                re_raw,
+                                im_raw,
+                                finite_nodata,
+                                &mut any_valid[b],
+                                &mut any_nodata[b],
+                                &mut min_val[b],
+                                &mut max_val[b],
+                            );
+                            re_slabs[b][row_off + x] = re_v;
+                            im_slabs[b][row_off + x] = im_v;
+                        }
+                    }
+                }
+            }
+            cogzilla_tiff::Predictor::HorizontalInt => {
+                let mut acc = vec![0u32; comp_stride];
+                for y in 0..h {
+                    acc.fill(0);
+                    let row_off = y * w;
+                    for x in 0..w {
+                        for b in 0..bands_in_tile {
+                            let c_re = b * 2;
+                            let c_im = c_re + 1;
+                            let off_re = ((row_off + x) * comp_stride + c_re) * 4;
+                            let off_im = off_re + 4;
+                            let d_re = match byte_order {
+                                ByteOrder::Little => {
+                                    u32::from_le_bytes(raw[off_re..off_re + 4].try_into().unwrap())
+                                }
+                                ByteOrder::Big => {
+                                    u32::from_be_bytes(raw[off_re..off_re + 4].try_into().unwrap())
+                                }
+                            };
+                            let d_im = match byte_order {
+                                ByteOrder::Little => {
+                                    u32::from_le_bytes(raw[off_im..off_im + 4].try_into().unwrap())
+                                }
+                                ByteOrder::Big => {
+                                    u32::from_be_bytes(raw[off_im..off_im + 4].try_into().unwrap())
+                                }
+                            };
+                            acc[c_re] = acc[c_re].wrapping_add(d_re);
+                            acc[c_im] = acc[c_im].wrapping_add(d_im);
+                            let (re_v, im_v) = check_complex_f32(
+                                f32::from_bits(acc[c_re]),
+                                f32::from_bits(acc[c_im]),
+                                finite_nodata,
+                                &mut any_valid[b],
+                                &mut any_nodata[b],
+                                &mut min_val[b],
+                                &mut max_val[b],
+                            );
+                            re_slabs[b][row_off + x] = re_v;
+                            im_slabs[b][row_off + x] = im_v;
+                        }
+                    }
+                }
+            }
+            cogzilla_tiff::Predictor::None => {
+                for i in 0..pixels {
+                    for b in 0..bands_in_tile {
+                        let off_re = (i * bands_in_tile + b) * 8;
+                        let off_im = off_re + 4;
+                        let re_raw = match byte_order {
+                            ByteOrder::Little => {
+                                f32::from_le_bytes(raw[off_re..off_re + 4].try_into().unwrap())
+                            }
+                            ByteOrder::Big => {
+                                f32::from_be_bytes(raw[off_re..off_re + 4].try_into().unwrap())
+                            }
+                        };
+                        let im_raw = match byte_order {
+                            ByteOrder::Little => {
+                                f32::from_le_bytes(raw[off_im..off_im + 4].try_into().unwrap())
+                            }
+                            ByteOrder::Big => {
+                                f32::from_be_bytes(raw[off_im..off_im + 4].try_into().unwrap())
+                            }
+                        };
+                        let (re_v, im_v) = check_complex_f32(
+                            re_raw,
+                            im_raw,
+                            finite_nodata,
+                            &mut any_valid[b],
+                            &mut any_nodata[b],
+                            &mut min_val[b],
+                            &mut max_val[b],
+                        );
+                        re_slabs[b][i] = re_v;
+                        im_slabs[b][i] = im_v;
+                    }
+                }
+            }
+        }
+
+        return re_slabs
+            .into_iter()
+            .zip(im_slabs)
+            .enumerate()
+            .map(|(b, (re, im))| DecodedBand {
+                data: BandData::ComplexF32 { re, im },
+                width: tile_w,
+                height: tile_h,
+                stats: finalize_stats(any_valid[b], any_nodata[b], min_val[b], max_val[b]),
+            })
+            .collect();
+    }
+
+    // CFloat64 path (`BandData::ComplexF64`).
+    let finite_nodata = nodata_f64.filter(|v| !v.is_nan());
+    let mut re_slabs: Vec<Vec<f64>> = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
+    let mut im_slabs: Vec<Vec<f64>> = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
+    let mut any_valid = vec![false; bands_in_tile];
+    let mut any_nodata = vec![false; bands_in_tile];
+    let mut min_val = vec![f64::INFINITY; bands_in_tile];
+    let mut max_val = vec![f64::NEG_INFINITY; bands_in_tile];
+
+    match predictor {
+        cogzilla_tiff::Predictor::FloatingPoint => {
+            let buf = raw_mut.expect("Predictor::FloatingPoint requires mutable buffer");
+            let row_bytes = samples_per_row * 8;
+            for y in 0..h {
+                let row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
+                prefix_sum_scalar(row, comp_stride);
+                let row_off = y * w;
+                for x in 0..w {
+                    for b in 0..bands_in_tile {
+                        let idx_re = (x * bands_in_tile + b) * 2;
+                        let idx_im = idx_re + 1;
+                        let re_raw = f64::from_le_bytes([
+                            row[7 * samples_per_row + idx_re],
+                            row[6 * samples_per_row + idx_re],
+                            row[5 * samples_per_row + idx_re],
+                            row[4 * samples_per_row + idx_re],
+                            row[3 * samples_per_row + idx_re],
+                            row[2 * samples_per_row + idx_re],
+                            row[samples_per_row + idx_re],
+                            row[idx_re],
+                        ]);
+                        let im_raw = f64::from_le_bytes([
+                            row[7 * samples_per_row + idx_im],
+                            row[6 * samples_per_row + idx_im],
+                            row[5 * samples_per_row + idx_im],
+                            row[4 * samples_per_row + idx_im],
+                            row[3 * samples_per_row + idx_im],
+                            row[2 * samples_per_row + idx_im],
+                            row[samples_per_row + idx_im],
+                            row[idx_im],
+                        ]);
+                        let (re_v, im_v) = check_complex_f64(
+                            re_raw,
+                            im_raw,
+                            finite_nodata,
+                            &mut any_valid[b],
+                            &mut any_nodata[b],
+                            &mut min_val[b],
+                            &mut max_val[b],
+                        );
+                        re_slabs[b][row_off + x] = re_v;
+                        im_slabs[b][row_off + x] = im_v;
+                    }
+                }
+            }
+        }
+        cogzilla_tiff::Predictor::HorizontalInt => {
+            let mut acc = vec![0u64; comp_stride];
+            for y in 0..h {
+                acc.fill(0);
+                let row_off = y * w;
+                for x in 0..w {
+                    for b in 0..bands_in_tile {
+                        let c_re = b * 2;
+                        let c_im = c_re + 1;
+                        let off_re = ((row_off + x) * comp_stride + c_re) * 8;
+                        let off_im = off_re + 8;
+                        let d_re = match byte_order {
+                            ByteOrder::Little => {
+                                u64::from_le_bytes(raw[off_re..off_re + 8].try_into().unwrap())
+                            }
+                            ByteOrder::Big => {
+                                u64::from_be_bytes(raw[off_re..off_re + 8].try_into().unwrap())
+                            }
+                        };
+                        let d_im = match byte_order {
+                            ByteOrder::Little => {
+                                u64::from_le_bytes(raw[off_im..off_im + 8].try_into().unwrap())
+                            }
+                            ByteOrder::Big => {
+                                u64::from_be_bytes(raw[off_im..off_im + 8].try_into().unwrap())
+                            }
+                        };
+                        acc[c_re] = acc[c_re].wrapping_add(d_re);
+                        acc[c_im] = acc[c_im].wrapping_add(d_im);
+                        let (re_v, im_v) = check_complex_f64(
+                            f64::from_bits(acc[c_re]),
+                            f64::from_bits(acc[c_im]),
+                            finite_nodata,
+                            &mut any_valid[b],
+                            &mut any_nodata[b],
+                            &mut min_val[b],
+                            &mut max_val[b],
+                        );
+                        re_slabs[b][row_off + x] = re_v;
+                        im_slabs[b][row_off + x] = im_v;
+                    }
+                }
+            }
+        }
+        cogzilla_tiff::Predictor::None => {
+            for i in 0..pixels {
+                for b in 0..bands_in_tile {
+                    let off_re = (i * bands_in_tile + b) * 16;
+                    let off_im = off_re + 8;
+                    let re_raw = match byte_order {
+                        ByteOrder::Little => {
+                            f64::from_le_bytes(raw[off_re..off_re + 8].try_into().unwrap())
+                        }
+                        ByteOrder::Big => {
+                            f64::from_be_bytes(raw[off_re..off_re + 8].try_into().unwrap())
+                        }
+                    };
+                    let im_raw = match byte_order {
+                        ByteOrder::Little => {
+                            f64::from_le_bytes(raw[off_im..off_im + 8].try_into().unwrap())
+                        }
+                        ByteOrder::Big => {
+                            f64::from_be_bytes(raw[off_im..off_im + 8].try_into().unwrap())
+                        }
+                    };
+                    let (re_v, im_v) = check_complex_f64(
+                        re_raw,
+                        im_raw,
+                        finite_nodata,
+                        &mut any_valid[b],
+                        &mut any_nodata[b],
+                        &mut min_val[b],
+                        &mut max_val[b],
+                    );
+                    re_slabs[b][i] = re_v;
+                    im_slabs[b][i] = im_v;
+                }
+            }
+        }
+    }
+
+    re_slabs
+        .into_iter()
+        .zip(im_slabs)
+        .enumerate()
+        .map(|(b, (re, im))| DecodedBand {
+            data: BandData::ComplexF64 {
+                re: re.into_boxed_slice(),
+                im: im.into_boxed_slice(),
+            },
+            width: tile_w,
+            height: tile_h,
+            stats: finalize_stats(
+                any_valid[b],
+                any_nodata[b],
+                clamp_f64_stat(min_val[b]),
+                clamp_f64_stat(max_val[b]),
+            ),
+        })
+        .collect()
+}
+
+/// Reconstruct complex signed integer tiles (`CInt16` when `!is_i32` -> `ComplexF32`,
+/// `CInt32` when `is_i32` -> `ComplexF64`) across Predictor 1 (`None`) and component-strided
+/// Predictor 2 (`HorizontalInt`, stride `2 * bands_in_tile`).
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_complex_int(
+    raw: &[u8],
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+    is_i32: bool,
+    byte_order: ByteOrder,
+    horizontal_diff: bool,
+    nodata_f64: Option<f64>,
+) -> Vec<DecodedBand> {
+    let w = tile_w as usize;
+    let h = tile_h as usize;
+    let pixels = w * h;
+    let comp_stride = 2 * bands_in_tile;
+
+    if !is_i32 {
+        let finite_nodata = nodata_f64.filter(|v| !v.is_nan()).map(|v| v as f32);
+        let mut re_slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
+            .map(|_| AlignedF32Slab::new_uninit(pixels))
+            .collect();
+        let mut im_slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
+            .map(|_| AlignedF32Slab::new_uninit(pixels))
+            .collect();
+        let mut any_valid = vec![false; bands_in_tile];
+        let mut any_nodata = vec![false; bands_in_tile];
+        let mut min_val = vec![f32::INFINITY; bands_in_tile];
+        let mut max_val = vec![f32::NEG_INFINITY; bands_in_tile];
+        let mut acc = vec![0i16; comp_stride];
+
+        for y in 0..h {
+            if horizontal_diff {
+                acc.fill(0);
+            }
+            let row_off = y * w;
+            for x in 0..w {
+                for b in 0..bands_in_tile {
+                    let c_re = b * 2;
+                    let c_im = c_re + 1;
+                    let off_re = ((row_off + x) * comp_stride + c_re) * 2;
+                    let off_im = off_re + 2;
+                    let d_re = match byte_order {
+                        ByteOrder::Little => i16::from_le_bytes([raw[off_re], raw[off_re + 1]]),
+                        ByteOrder::Big => i16::from_be_bytes([raw[off_re], raw[off_re + 1]]),
+                    };
+                    let d_im = match byte_order {
+                        ByteOrder::Little => i16::from_le_bytes([raw[off_im], raw[off_im + 1]]),
+                        ByteOrder::Big => i16::from_be_bytes([raw[off_im], raw[off_im + 1]]),
+                    };
+                    let (re_i, im_i) = if horizontal_diff {
+                        acc[c_re] = acc[c_re].wrapping_add(d_re);
+                        acc[c_im] = acc[c_im].wrapping_add(d_im);
+                        (acc[c_re], acc[c_im])
+                    } else {
+                        (d_re, d_im)
+                    };
+                    let (re_v, im_v) = check_complex_f32(
+                        re_i as f32,
+                        im_i as f32,
+                        finite_nodata,
+                        &mut any_valid[b],
+                        &mut any_nodata[b],
+                        &mut min_val[b],
+                        &mut max_val[b],
+                    );
+                    re_slabs[b][row_off + x] = re_v;
+                    im_slabs[b][row_off + x] = im_v;
+                }
+            }
+        }
+
+        return re_slabs
+            .into_iter()
+            .zip(im_slabs)
+            .enumerate()
+            .map(|(b, (re, im))| DecodedBand {
+                data: BandData::ComplexF32 { re, im },
+                width: tile_w,
+                height: tile_h,
+                stats: finalize_stats(any_valid[b], any_nodata[b], min_val[b], max_val[b]),
+            })
+            .collect();
+    }
+
+    // CInt32 path (`BandData::ComplexF64`).
+    let finite_nodata = nodata_f64.filter(|v| !v.is_nan());
+    let mut re_slabs: Vec<Vec<f64>> = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
+    let mut im_slabs: Vec<Vec<f64>> = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
+    let mut any_valid = vec![false; bands_in_tile];
+    let mut any_nodata = vec![false; bands_in_tile];
+    let mut min_val = vec![f64::INFINITY; bands_in_tile];
+    let mut max_val = vec![f64::NEG_INFINITY; bands_in_tile];
+    let mut acc = vec![0i32; comp_stride];
+
+    for y in 0..h {
+        if horizontal_diff {
+            acc.fill(0);
+        }
+        let row_off = y * w;
+        for x in 0..w {
+            for b in 0..bands_in_tile {
+                let c_re = b * 2;
+                let c_im = c_re + 1;
+                let off_re = ((row_off + x) * comp_stride + c_re) * 4;
+                let off_im = off_re + 4;
+                let d_re = match byte_order {
+                    ByteOrder::Little => {
+                        i32::from_le_bytes(raw[off_re..off_re + 4].try_into().unwrap())
+                    }
+                    ByteOrder::Big => {
+                        i32::from_be_bytes(raw[off_re..off_re + 4].try_into().unwrap())
+                    }
+                };
+                let d_im = match byte_order {
+                    ByteOrder::Little => {
+                        i32::from_le_bytes(raw[off_im..off_im + 4].try_into().unwrap())
+                    }
+                    ByteOrder::Big => {
+                        i32::from_be_bytes(raw[off_im..off_im + 4].try_into().unwrap())
+                    }
+                };
+                let (re_i, im_i) = if horizontal_diff {
+                    acc[c_re] = acc[c_re].wrapping_add(d_re);
+                    acc[c_im] = acc[c_im].wrapping_add(d_im);
+                    (acc[c_re], acc[c_im])
+                } else {
+                    (d_re, d_im)
+                };
+                let (re_v, im_v) = check_complex_f64(
+                    f64::from(re_i),
+                    f64::from(im_i),
+                    finite_nodata,
+                    &mut any_valid[b],
+                    &mut any_nodata[b],
+                    &mut min_val[b],
+                    &mut max_val[b],
+                );
+                re_slabs[b][row_off + x] = re_v;
+                im_slabs[b][row_off + x] = im_v;
+            }
+        }
+    }
+
+    re_slabs
+        .into_iter()
+        .zip(im_slabs)
+        .enumerate()
+        .map(|(b, (re, im))| DecodedBand {
+            data: BandData::ComplexF64 {
+                re: re.into_boxed_slice(),
+                im: im.into_boxed_slice(),
+            },
+            width: tile_w,
+            height: tile_h,
+            stats: finalize_stats(
+                any_valid[b],
+                any_nodata[b],
+                clamp_f64_stat(min_val[b]),
+                clamp_f64_stat(max_val[b]),
+            ),
+        })
+        .collect()
+}
+
 /// Reconstruct `uint8` Predictor 1 or Predictor 2 (Sentinel-2 TCI, visual RGB, masks) -> compact `BandData::U8` (1 B/px).
 pub fn reconstruct_u8(
     raw: &[u8],
@@ -3395,6 +3945,753 @@ pub fn reconstruct_u8(
         .collect()
 }
 
+// ============================================================================
+// Forward Predictor 2 & Predictor 3 Encoders (NEON / AVX2 + Scalar)
+// ============================================================================
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn diff_u8_stride1_neon(row: &mut [u8]) {
+    use std::arch::aarch64::*;
+    let len = row.len();
+    let ptr = row.as_mut_ptr();
+    let mut prev = unsafe { vdupq_n_u8(0) };
+    let mut i = 0usize;
+    while i + 16 <= len {
+        unsafe {
+            let v = vld1q_u8(ptr.add(i));
+            let shifted = vextq_u8::<15>(prev, v);
+            vst1q_u8(ptr.add(i), vsubq_u8(v, shifted));
+            prev = v;
+        }
+        i += 16;
+    }
+    if i < len {
+        let mut prev_b = if i > 0 {
+            unsafe { vgetq_lane_u8::<15>(prev) }
+        } else {
+            0
+        };
+        for b in &mut row[i..] {
+            let orig = *b;
+            *b = orig.wrapping_sub(prev_b);
+            prev_b = orig;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn diff_u8_stride3_neon(row: &mut [u8]) {
+    use std::arch::aarch64::*;
+    let len = row.len();
+    let ptr = row.as_mut_ptr();
+    let mut p0 = unsafe { vdupq_n_u8(0) };
+    let mut p1 = unsafe { vdupq_n_u8(0) };
+    let mut p2 = unsafe { vdupq_n_u8(0) };
+    let mut i = 0usize;
+    while i + 48 <= len {
+        unsafe {
+            let mut v = vld3q_u8(ptr.add(i));
+            let s0 = vextq_u8::<15>(p0, v.0);
+            let s1 = vextq_u8::<15>(p1, v.1);
+            let s2 = vextq_u8::<15>(p2, v.2);
+            p0 = v.0;
+            p1 = v.1;
+            p2 = v.2;
+            v.0 = vsubq_u8(v.0, s0);
+            v.1 = vsubq_u8(v.1, s1);
+            v.2 = vsubq_u8(v.2, s2);
+            vst3q_u8(ptr.add(i), v);
+        }
+        i += 48;
+    }
+    if i < len {
+        let mut prev = if i >= 3 {
+            unsafe {
+                [
+                    vgetq_lane_u8::<15>(p0),
+                    vgetq_lane_u8::<15>(p1),
+                    vgetq_lane_u8::<15>(p2),
+                ]
+            }
+        } else {
+            [0u8; 3]
+        };
+        let mut idx = i;
+        while idx + 3 <= len {
+            for c in 0..3 {
+                let orig = row[idx + c];
+                row[idx + c] = orig.wrapping_sub(prev[c]);
+                prev[c] = orig;
+            }
+            idx += 3;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn diff_u16_stride1_neon(row: &mut [u8]) {
+    use std::arch::aarch64::*;
+    let samples = row.len() / 2;
+    let ptr = row.as_mut_ptr() as *mut u16;
+    let mut prev = unsafe { vdupq_n_u16(0) };
+    let mut i = 0usize;
+    while i + 8 <= samples {
+        unsafe {
+            let v = vld1q_u16(ptr.add(i));
+            let shifted = vextq_u16::<7>(prev, v);
+            vst1q_u16(ptr.add(i), vsubq_u16(v, shifted));
+            prev = v;
+        }
+        i += 8;
+    }
+    if i < samples {
+        let mut prev_s = if i > 0 {
+            unsafe { vgetq_lane_u16::<7>(prev) }
+        } else {
+            0
+        };
+        while i < samples {
+            let off = i * 2;
+            let orig = u16::from_le_bytes([row[off], row[off + 1]]);
+            let diff = orig.wrapping_sub(prev_s).to_le_bytes();
+            row[off] = diff[0];
+            row[off + 1] = diff[1];
+            prev_s = orig;
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn diff_u32_stride1_neon(row: &mut [u8]) {
+    use std::arch::aarch64::*;
+    let samples = row.len() / 4;
+    let ptr = row.as_mut_ptr() as *mut u32;
+    let mut prev = unsafe { vdupq_n_u32(0) };
+    let mut i = 0usize;
+    while i + 4 <= samples {
+        unsafe {
+            let v = vld1q_u32(ptr.add(i));
+            let shifted = vextq_u32::<3>(prev, v);
+            vst1q_u32(ptr.add(i), vsubq_u32(v, shifted));
+            prev = v;
+        }
+        i += 4;
+    }
+    if i < samples {
+        let mut prev_s = if i > 0 {
+            unsafe { vgetq_lane_u32::<3>(prev) }
+        } else {
+            0
+        };
+        while i < samples {
+            let off = i * 4;
+            let orig = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+            let diff = orig.wrapping_sub(prev_s).to_le_bytes();
+            row[off..off + 4].copy_from_slice(&diff);
+            prev_s = orig;
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn diff_u64_stride1_neon(row: &mut [u8]) {
+    use std::arch::aarch64::*;
+    let samples = row.len() / 8;
+    let ptr = row.as_mut_ptr() as *mut u64;
+    let mut prev = unsafe { vdupq_n_u64(0) };
+    let mut i = 0usize;
+    while i + 2 <= samples {
+        unsafe {
+            let v = vld1q_u64(ptr.add(i));
+            let shifted = vextq_u64::<1>(prev, v);
+            vst1q_u64(ptr.add(i), vsubq_u64(v, shifted));
+            prev = v;
+        }
+        i += 2;
+    }
+    if i < samples {
+        let mut prev_s = if i > 0 {
+            unsafe { vgetq_lane_u64::<1>(prev) }
+        } else {
+            0
+        };
+        while i < samples {
+            let off = i * 8;
+            let orig = u64::from_le_bytes(row[off..off + 8].try_into().unwrap());
+            let diff = orig.wrapping_sub(prev_s).to_le_bytes();
+            row[off..off + 8].copy_from_slice(&diff);
+            prev_s = orig;
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_u8_stride_1_or_3_avx2(row: &mut [u8], stride: usize) {
+    use std::arch::x86_64::*;
+    let len = row.len();
+    let ptr = row.as_mut_ptr();
+    let mut prev = _mm_setzero_si128();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let v = unsafe { _mm_loadu_si128(ptr.add(i) as *const __m128i) };
+        let shifted = if stride == 1 {
+            _mm_alignr_epi8::<15>(v, prev)
+        } else {
+            _mm_alignr_epi8::<13>(v, prev)
+        };
+        unsafe { _mm_storeu_si128(ptr.add(i) as *mut __m128i, _mm_sub_epi8(v, shifted)) };
+        prev = v;
+        i += 16;
+    }
+    if i < len {
+        let mut tail_prev = [0u8; 3];
+        if i >= stride {
+            let mut pbuf = [0u8; 16];
+            unsafe { _mm_storeu_si128(pbuf.as_mut_ptr() as *mut __m128i, prev) };
+            for c in 0..stride {
+                tail_prev[c] = pbuf[16 - stride + c];
+            }
+        }
+        let mut idx = i;
+        while idx < len {
+            let lane = (idx - i) % stride;
+            let orig = row[idx];
+            row[idx] = orig.wrapping_sub(tail_prev[lane]);
+            tail_prev[lane] = orig;
+            idx += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_u16_stride1_avx2(row: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let samples = row.len() / 2;
+    let ptr = row.as_mut_ptr();
+    let mut prev = _mm_setzero_si128();
+    let mut i = 0usize;
+    while i + 8 <= samples {
+        let v = unsafe { _mm_loadu_si128(ptr.add(i * 2) as *const __m128i) };
+        let shifted = _mm_alignr_epi8::<14>(v, prev);
+        unsafe { _mm_storeu_si128(ptr.add(i * 2) as *mut __m128i, _mm_sub_epi16(v, shifted)) };
+        prev = v;
+        i += 8;
+    }
+    if i < samples {
+        let mut prev_s = if i > 0 {
+            _mm_extract_epi16::<7>(prev) as u16
+        } else {
+            0
+        };
+        while i < samples {
+            let off = i * 2;
+            let orig = u16::from_le_bytes([row[off], row[off + 1]]);
+            let diff = orig.wrapping_sub(prev_s).to_le_bytes();
+            row[off] = diff[0];
+            row[off + 1] = diff[1];
+            prev_s = orig;
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_u32_stride1_avx2(row: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let samples = row.len() / 4;
+    let ptr = row.as_mut_ptr();
+    let mut prev = _mm_setzero_si128();
+    let mut i = 0usize;
+    while i + 4 <= samples {
+        let v = unsafe { _mm_loadu_si128(ptr.add(i * 4) as *const __m128i) };
+        let shifted = _mm_alignr_epi8::<12>(v, prev);
+        unsafe { _mm_storeu_si128(ptr.add(i * 4) as *mut __m128i, _mm_sub_epi32(v, shifted)) };
+        prev = v;
+        i += 4;
+    }
+    if i < samples {
+        let mut prev_s = if i > 0 {
+            _mm_extract_epi32::<3>(prev) as u32
+        } else {
+            0
+        };
+        while i < samples {
+            let off = i * 4;
+            let orig = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+            let diff = orig.wrapping_sub(prev_s).to_le_bytes();
+            row[off..off + 4].copy_from_slice(&diff);
+            prev_s = orig;
+            i += 1;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_u64_stride1_avx2(row: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let samples = row.len() / 8;
+    let ptr = row.as_mut_ptr();
+    let mut prev = _mm_setzero_si128();
+    let mut i = 0usize;
+    while i + 2 <= samples {
+        let v = unsafe { _mm_loadu_si128(ptr.add(i * 8) as *const __m128i) };
+        let shifted = _mm_alignr_epi8::<8>(v, prev);
+        unsafe { _mm_storeu_si128(ptr.add(i * 8) as *mut __m128i, _mm_sub_epi64(v, shifted)) };
+        prev = v;
+        i += 2;
+    }
+    if i < samples {
+        let mut prev_s = if i > 0 {
+            _mm_extract_epi64::<1>(prev) as u64
+        } else {
+            0
+        };
+        while i < samples {
+            let off = i * 8;
+            let orig = u64::from_le_bytes(row[off..off + 8].try_into().unwrap());
+            let diff = orig.wrapping_sub(prev_s).to_le_bytes();
+            row[off..off + 8].copy_from_slice(&diff);
+            prev_s = orig;
+            i += 1;
+        }
+    }
+}
+
+#[inline(always)]
+fn diff_u8_backward_scalar(row: &mut [u8], stride: usize) {
+    for i in (stride..row.len()).rev() {
+        row[i] = row[i].wrapping_sub(row[i - stride]);
+    }
+}
+
+#[inline(always)]
+fn diff_u16_backward_scalar(row: &mut [u8], stride: usize) {
+    let samples = row.len() / 2;
+    for i in (stride..samples).rev() {
+        let off = i * 2;
+        let prev_off = (i - stride) * 2;
+        let a = u16::from_le_bytes([row[off], row[off + 1]]);
+        let b = u16::from_le_bytes([row[prev_off], row[prev_off + 1]]);
+        let d = a.wrapping_sub(b).to_le_bytes();
+        row[off] = d[0];
+        row[off + 1] = d[1];
+    }
+}
+
+#[inline(always)]
+fn diff_u32_backward_scalar(row: &mut [u8], stride: usize) {
+    let samples = row.len() / 4;
+    for i in (stride..samples).rev() {
+        let off = i * 4;
+        let prev_off = (i - stride) * 4;
+        let a = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+        let b = u32::from_le_bytes([
+            row[prev_off],
+            row[prev_off + 1],
+            row[prev_off + 2],
+            row[prev_off + 3],
+        ]);
+        let d = a.wrapping_sub(b).to_le_bytes();
+        row[off..off + 4].copy_from_slice(&d);
+    }
+}
+
+#[inline(always)]
+fn diff_u64_backward_scalar(row: &mut [u8], stride: usize) {
+    let samples = row.len() / 8;
+    for i in (stride..samples).rev() {
+        let off = i * 8;
+        let prev_off = (i - stride) * 8;
+        let a = u64::from_le_bytes(row[off..off + 8].try_into().unwrap());
+        let b = u64::from_le_bytes(row[prev_off..prev_off + 8].try_into().unwrap());
+        let d = a.wrapping_sub(b).to_le_bytes();
+        row[off..off + 8].copy_from_slice(&d);
+    }
+}
+
+/// Apply TIFF Predictor 2 (horizontal sample-width wrapping differencing, little-endian)
+/// in-place across each scanline of a tile/strip buffer.
+///
+/// `bytes_per_sample` must be `1`, `2`, `4`, or `8`, and `bands_in_tile` is the sample
+/// stride within each scanline (`samples_per_pixel` for Chunky, `1` for Planar).
+pub fn encode_predictor2_le(
+    buf: &mut [u8],
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+    bytes_per_sample: usize,
+) {
+    assert!(
+        matches!(bytes_per_sample, 1 | 2 | 4 | 8),
+        "encode_predictor2_le: unsupported sample width {bytes_per_sample}"
+    );
+    assert!(bands_in_tile >= 1, "encode_predictor2_le: bands_in_tile must be >= 1");
+    let samples_per_row = (tile_w as usize)
+        .checked_mul(bands_in_tile)
+        .expect("predictor2 samples_per_row overflow");
+    let row_bytes = samples_per_row
+        .checked_mul(bytes_per_sample)
+        .expect("predictor2 row_bytes overflow");
+    let expected = row_bytes
+        .checked_mul(tile_h as usize)
+        .expect("predictor2 total bytes overflow");
+    assert!(
+        buf.len() >= expected,
+        "encode_predictor2_le: buffer too short ({} < {expected})",
+        buf.len()
+    );
+    if row_bytes == 0 || tile_h == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = std::is_x86_feature_detected!("avx2");
+
+    for y in 0..tile_h as usize {
+        let row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
+        match (bytes_per_sample, bands_in_tile) {
+            (1, 1) => {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    diff_u8_stride1_neon(row);
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if has_avx2 {
+                        unsafe { diff_u8_stride_1_or_3_avx2(row, 1) };
+                    } else {
+                        diff_u8_backward_scalar(row, 1);
+                    }
+                }
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                diff_u8_backward_scalar(row, 1);
+            }
+            (1, 3) => {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    diff_u8_stride3_neon(row);
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if has_avx2 {
+                        unsafe { diff_u8_stride_1_or_3_avx2(row, 3) };
+                    } else {
+                        diff_u8_backward_scalar(row, 3);
+                    }
+                }
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                diff_u8_backward_scalar(row, 3);
+            }
+            (1, s) => diff_u8_backward_scalar(row, s),
+            (2, 1) => {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    diff_u16_stride1_neon(row);
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if has_avx2 {
+                        unsafe { diff_u16_stride1_avx2(row) };
+                    } else {
+                        diff_u16_backward_scalar(row, 1);
+                    }
+                }
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                diff_u16_backward_scalar(row, 1);
+            }
+            (2, s) => diff_u16_backward_scalar(row, s),
+            (4, 1) => {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    diff_u32_stride1_neon(row);
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if has_avx2 {
+                        unsafe { diff_u32_stride1_avx2(row) };
+                    } else {
+                        diff_u32_backward_scalar(row, 1);
+                    }
+                }
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                diff_u32_backward_scalar(row, 1);
+            }
+            (4, s) => diff_u32_backward_scalar(row, s),
+            (8, 1) => {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    diff_u64_stride1_neon(row);
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if has_avx2 {
+                        unsafe { diff_u64_stride1_avx2(row) };
+                    } else {
+                        diff_u64_backward_scalar(row, 1);
+                    }
+                }
+                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                diff_u64_backward_scalar(row, 1);
+            }
+            (8, s) => diff_u64_backward_scalar(row, s),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[inline(always)]
+fn diff_bytes_from(src: &[u8], dst: &mut [u8], stride: usize) {
+    let len = src.len();
+    debug_assert_eq!(len, dst.len());
+    let head = stride.min(len);
+    dst[..head].copy_from_slice(&src[..head]);
+    let mut i = head;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        while i + 16 <= len {
+            unsafe {
+                let a = vld1q_u8(src.as_ptr().add(i));
+                let b = vld1q_u8(src.as_ptr().add(i - stride));
+                vst1q_u8(dst.as_mut_ptr().add(i), vsubq_u8(a, b));
+            }
+            i += 16;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 availability verified above and `i + 32 <= len` + `i >= stride` keep loads/stores in bounds.
+        unsafe { diff_bytes_from_avx2_tail(src, dst, stride, &mut i) };
+    }
+    while i < len {
+        dst[i] = src[i].wrapping_sub(src[i - stride]);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn diff_bytes_from_avx2_tail(src: &[u8], dst: &mut [u8], stride: usize, i: &mut usize) {
+    use std::arch::x86_64::*;
+    let len = src.len();
+    while *i + 32 <= len {
+        let a = unsafe { _mm256_loadu_si256(src.as_ptr().add(*i) as *const __m256i) };
+        let b = unsafe { _mm256_loadu_si256(src.as_ptr().add(*i - stride) as *const __m256i) };
+        unsafe {
+            _mm256_storeu_si256(
+                dst.as_mut_ptr().add(*i) as *mut __m256i,
+                _mm256_sub_epi8(a, b),
+            );
+        }
+        *i += 32;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn shuffle_f32_row_avx2(src: &[u8], shuffled: &mut [u8], samples_per_row: usize) {
+    use std::arch::x86_64::*;
+    // 4-lane byte transpose per 16 samples using 4x4 SSE unpacks.
+    let mut i = 0usize;
+    let p0 = shuffled.as_mut_ptr();
+    let p1 = unsafe { p0.add(samples_per_row) };
+    let p2 = unsafe { p0.add(2 * samples_per_row) };
+    let p3 = unsafe { p0.add(3 * samples_per_row) };
+    let sptr = src.as_ptr();
+    while i + 16 <= samples_per_row {
+        // Load 16 f32s = 64 bytes as 4x 16-byte vectors (each holding 4 f32s).
+        let r0 = unsafe { _mm_loadu_si128(sptr.add(i * 4) as *const __m128i) };
+        let r1 = unsafe { _mm_loadu_si128(sptr.add(i * 4 + 16) as *const __m128i) };
+        let r2 = unsafe { _mm_loadu_si128(sptr.add(i * 4 + 32) as *const __m128i) };
+        let r3 = unsafe { _mm_loadu_si128(sptr.add(i * 4 + 48) as *const __m128i) };
+
+        let t0 = _mm_unpacklo_epi8(r0, r1); // s0b0,s4b0, s0b1,s4b1, ...
+        let t1 = _mm_unpackhi_epi8(r0, r1);
+        let t2 = _mm_unpacklo_epi8(r2, r3);
+        let t3 = _mm_unpackhi_epi8(r2, r3);
+
+        // Interleave 16-bit pairs to group [s0,s4,s8,s12] -> transpose into [b0..b3] across 4 samples:
+        // Better: group bytes 0..3 across [r0,r1,r2,r3] via 32-bit unpacks? Actually shuffle each 16B chunk
+        // into [b0_0..3, b1_0..3, b2_0..3, b3_0..3] then unpack 32-bit words!
+        let shuf = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        let _ = (t0, t1, t2, t3);
+        let a0 = _mm_shuffle_epi8(r0, shuf);
+        let a1 = _mm_shuffle_epi8(r1, shuf);
+        let a2 = _mm_shuffle_epi8(r2, shuf);
+        let a3 = _mm_shuffle_epi8(r3, shuf);
+
+        let lo01 = _mm_unpacklo_epi32(a0, a1); // [b0:0..7, b1:0..7]
+        let lo23 = _mm_unpacklo_epi32(a2, a3); // [b0:8..15, b1:8..15]
+        let hi01 = _mm_unpackhi_epi32(a0, a1); // [b2:0..7, b3:0..7]
+        let hi23 = _mm_unpackhi_epi32(a2, a3); // [b2:8..15, b3:8..15]
+
+        let lsb = _mm_unpacklo_epi64(lo01, lo23); // b0 (LSB)
+        let b1 = _mm_unpackhi_epi64(lo01, lo23);
+        let b2 = _mm_unpacklo_epi64(hi01, hi23);
+        let msb = _mm_unpackhi_epi64(hi01, hi23); // b3 (MSB)
+
+        unsafe {
+            _mm_storeu_si128(p0.add(i) as *mut __m128i, msb);
+            _mm_storeu_si128(p1.add(i) as *mut __m128i, b2);
+            _mm_storeu_si128(p2.add(i) as *mut __m128i, b1);
+            _mm_storeu_si128(p3.add(i) as *mut __m128i, lsb);
+        }
+        i += 16;
+    }
+    while i < samples_per_row {
+        shuffled[i] = src[i * 4 + 3];
+        shuffled[samples_per_row + i] = src[i * 4 + 2];
+        shuffled[2 * samples_per_row + i] = src[i * 4 + 1];
+        shuffled[3 * samples_per_row + i] = src[i * 4];
+        i += 1;
+    }
+}
+
+fn encode_predictor3_le_impl<const B: usize>(
+    buf: &mut [u8],
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+) {
+    assert!(bands_in_tile >= 1, "encode_predictor3: bands_in_tile must be >= 1");
+    let samples_per_row = (tile_w as usize)
+        .checked_mul(bands_in_tile)
+        .expect("predictor3 samples_per_row overflow");
+    let row_bytes = samples_per_row
+        .checked_mul(B)
+        .expect("predictor3 row_bytes overflow");
+    let expected = row_bytes
+        .checked_mul(tile_h as usize)
+        .expect("predictor3 total bytes overflow");
+    assert!(
+        buf.len() >= expected,
+        "encode_predictor3: buffer too short ({} < {expected})",
+        buf.len()
+    );
+    if row_bytes == 0 || tile_h == 0 {
+        return;
+    }
+
+    let mut stack_buf = [0u8; 16384];
+    let mut heap_buf = if row_bytes > stack_buf.len() {
+        vec![0u8; row_bytes]
+    } else {
+        Vec::new()
+    };
+    let shuffled = if row_bytes > stack_buf.len() {
+        &mut heap_buf[..row_bytes]
+    } else {
+        &mut stack_buf[..row_bytes]
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = std::is_x86_feature_detected!("avx2");
+
+    for y in 0..tile_h as usize {
+        let row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
+        if B == 4 {
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::arch::aarch64::*;
+                let mut i = 0usize;
+                let sp = row.as_ptr();
+                let dp = shuffled.as_mut_ptr();
+                while i + 16 <= samples_per_row {
+                    unsafe {
+                        let v = vld4q_u8(sp.add(i * 4));
+                        vst1q_u8(dp.add(i), v.3);
+                        vst1q_u8(dp.add(samples_per_row + i), v.2);
+                        vst1q_u8(dp.add(2 * samples_per_row + i), v.1);
+                        vst1q_u8(dp.add(3 * samples_per_row + i), v.0);
+                    }
+                    i += 16;
+                }
+                while i < samples_per_row {
+                    shuffled[i] = row[i * 4 + 3];
+                    shuffled[samples_per_row + i] = row[i * 4 + 2];
+                    shuffled[2 * samples_per_row + i] = row[i * 4 + 1];
+                    shuffled[3 * samples_per_row + i] = row[i * 4];
+                    i += 1;
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                if has_avx2 {
+                    unsafe { shuffle_f32_row_avx2(row, shuffled, samples_per_row) };
+                } else {
+                    for i in 0..samples_per_row {
+                        shuffled[i] = row[i * 4 + 3];
+                        shuffled[samples_per_row + i] = row[i * 4 + 2];
+                        shuffled[2 * samples_per_row + i] = row[i * 4 + 1];
+                        shuffled[3 * samples_per_row + i] = row[i * 4];
+                    }
+                }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                for i in 0..samples_per_row {
+                    shuffled[i] = row[i * 4 + 3];
+                    shuffled[samples_per_row + i] = row[i * 4 + 2];
+                    shuffled[2 * samples_per_row + i] = row[i * 4 + 1];
+                    shuffled[3 * samples_per_row + i] = row[i * 4];
+                }
+            }
+        } else {
+            for i in 0..samples_per_row {
+                for k in 0..B {
+                    shuffled[k * samples_per_row + i] = row[i * B + (B - 1 - k)];
+                }
+            }
+        }
+        diff_bytes_from(shuffled, row, bands_in_tile);
+    }
+}
+
+/// Apply TIFF Technical Note 3 floating-point Predictor 3 (MSB-first 4-plane byte shuffle +
+/// horizontal byte differencing with stride `bands_in_tile`) in-place on little-endian `f32` samples.
+pub fn encode_predictor3_f32(
+    buf: &mut [u8],
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+) {
+    encode_predictor3_le_impl::<4>(buf, tile_w, tile_h, bands_in_tile);
+}
+
+/// Apply TIFF Technical Note 3 floating-point Predictor 3 (MSB-first 8-plane byte shuffle +
+/// horizontal byte differencing with stride `bands_in_tile`) in-place on little-endian `f64` samples.
+pub fn encode_predictor3_f64(
+    buf: &mut [u8],
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+) {
+    encode_predictor3_le_impl::<8>(buf, tile_w, tile_h, bands_in_tile);
+}
+
+/// Apply TIFF Technical Note 3 floating-point Predictor 3 (MSB-first 2-plane byte shuffle +
+/// horizontal byte differencing with stride `bands_in_tile`) in-place on little-endian `f16` samples.
+pub fn encode_predictor3_f16(
+    buf: &mut [u8],
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+) {
+    encode_predictor3_le_impl::<2>(buf, tile_w, tile_h, bands_in_tile);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3609,5 +4906,309 @@ mod tests {
         assert_eq!(bands_p2[0].data.get_f32(1), 3.0);
         assert_eq!(bands_p2[0].data.get_f32(2), -2.0);
         assert!(bands_p2[0].data.get_f32(3).is_nan());
+    }
+
+    #[test]
+    fn complex_cint16_cfloat32_cfloat64_predictors_decode_with_component_stride() {
+        // 1. CFloat32 Predictor 3 (4 byte-planes at component stride 2 * 1 = 2 per pixel)
+        let pairs: [(f32, f32); 4] = [(1.5, -2.25), (-0.75, 4.5), (0.0, -3.0), (12.25, 0.5)];
+        let mut raw_cf32_p3 = Vec::new();
+        for row in 0..2 {
+            let comps = [
+                pairs[row * 2].0,
+                pairs[row * 2].1,
+                pairs[row * 2 + 1].0,
+                pairs[row * 2 + 1].1,
+            ];
+            let mut planes = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            for &c in &comps {
+                let be = c.to_be_bytes();
+                for p in 0..4 {
+                    planes[p].push(be[p]);
+                }
+            }
+            let mut row_bytes = Vec::new();
+            for p in &planes {
+                row_bytes.extend_from_slice(p);
+            }
+            // Apply TIFF Predictor 3 horizontal byte diff at component stride 2:
+            for i in (2..row_bytes.len()).rev() {
+                row_bytes[i] = row_bytes[i].wrapping_sub(row_bytes[i - 2]);
+            }
+            raw_cf32_p3.extend_from_slice(&row_bytes);
+        }
+        let bands = reconstruct_complex_float(
+            &[],
+            Some(&mut raw_cf32_p3),
+            2,
+            2,
+            1,
+            false,
+            ByteOrder::Little,
+            cogzilla_tiff::Predictor::FloatingPoint,
+            None,
+        );
+        assert_eq!(bands.len(), 1);
+        for (i, &(want_re, want_im)) in pairs.iter().enumerate() {
+            let (re, im) = bands[0].data.get_complex_f32(i);
+            assert!((re - want_re).abs() < 1e-6 && (im - want_im).abs() < 1e-6);
+        }
+
+        // 2. CInt16 Predictor 2 (i16 component stride 2, avoiding carry leak across re/im)
+        let ipairs: [(i16, i16); 4] = [(10, -20), (-300, 400), (32000, -32000), (-15, 25)];
+        let mut raw_ci16_p2 = Vec::new();
+        for row in 0..2 {
+            let (r0, i0) = ipairs[row * 2];
+            let (r1, i1) = ipairs[row * 2 + 1];
+            raw_ci16_p2.extend_from_slice(&r0.to_be_bytes());
+            raw_ci16_p2.extend_from_slice(&i0.to_be_bytes());
+            raw_ci16_p2.extend_from_slice(&r1.wrapping_sub(r0).to_be_bytes());
+            raw_ci16_p2.extend_from_slice(&i1.wrapping_sub(i0).to_be_bytes());
+        }
+        let ibands = reconstruct_complex_int(
+            &raw_ci16_p2,
+            2,
+            2,
+            1,
+            false,
+            ByteOrder::Big,
+            true,
+            None,
+        );
+        for (i, &(want_re, want_im)) in ipairs.iter().enumerate() {
+            let (re, im) = ibands[0].data.get_complex_f32(i);
+            assert_eq!(re, want_re as f32);
+            assert_eq!(im, want_im as f32);
+        }
+
+        // 3. CFloat64 Predictor 3 (8 byte-planes at component stride 2)
+        let dpairs: [(f64, f64); 2] = [(1.125e9, -2.5e-4), (-3.75, 42.125)];
+        let mut raw_cf64_p3 = Vec::new();
+        let dcomps = [dpairs[0].0, dpairs[0].1, dpairs[1].0, dpairs[1].1];
+        let mut dplanes = vec![Vec::new(); 8];
+        for &c in &dcomps {
+            let be = c.to_be_bytes();
+            for p in 0..8 {
+                dplanes[p].push(be[p]);
+            }
+        }
+        let mut drow = Vec::new();
+        for p in &dplanes {
+            drow.extend_from_slice(p);
+        }
+        for i in (2..drow.len()).rev() {
+            drow[i] = drow[i].wrapping_sub(drow[i - 2]);
+        }
+        raw_cf64_p3.extend_from_slice(&drow);
+        let dbands = reconstruct_complex_float(
+            &[],
+            Some(&mut raw_cf64_p3),
+            2,
+            1,
+            1,
+            true,
+            ByteOrder::Little,
+            cogzilla_tiff::Predictor::FloatingPoint,
+            None,
+        );
+        for (i, &(want_re, want_im)) in dpairs.iter().enumerate() {
+            let (re, im) = dbands[0].data.get_complex_f64(i);
+            assert!((re - want_re).abs() < 1e-12 && (im - want_im).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn encode_predictor2_le_roundtrips_bit_exact_across_widths_and_bands() {
+        for &(w, h) in &[(1u32, 1u32), (3, 2), (7, 5), (15, 3), (16, 4), (17, 3), (33, 2)] {
+            let pixels = (w * h) as usize;
+            for bands in [1usize, 2, 3, 4, 5] {
+                // u8
+                let raw_u8: Vec<u8> = (0..pixels * bands)
+                    .map(|i| ((i.wrapping_mul(73) ^ (i >> 2)) & 0xFF) as u8)
+                    .collect();
+                let mut enc_u8 = raw_u8.clone();
+                encode_predictor2_le(&mut enc_u8, w, h, bands, 1);
+                let dec_u8 = reconstruct_u8(&enc_u8, w, h, bands, true, None);
+                assert_eq!(dec_u8.len(), bands);
+                for b in 0..bands {
+                    for p in 0..pixels {
+                        let expected = raw_u8[p * bands + b] as f32;
+                        assert_eq!(dec_u8[b].data.get_f32(p), expected, "u8 w={w} bands={bands}");
+                    }
+                }
+
+                // u16
+                let raw_u16: Vec<u16> = (0..pixels * bands)
+                    .map(|i| (i.wrapping_mul(997) ^ (i << 5)) as u16)
+                    .collect();
+                let mut enc_u16: Vec<u8> = raw_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+                encode_predictor2_le(&mut enc_u16, w, h, bands, 2);
+                let dec_u16 = reconstruct_u16(&enc_u16, w, h, bands, ByteOrder::Little, true, None);
+                for b in 0..bands {
+                    let BandData::U16 { ref data, .. } = dec_u16[b].data else {
+                        panic!("expected U16");
+                    };
+                    for p in 0..pixels {
+                        assert_eq!(data[p], raw_u16[p * bands + b], "u16 w={w} bands={bands}");
+                    }
+                }
+
+                // i16
+                let raw_i16: Vec<i16> = (0..pixels * bands)
+                    .map(|i| (i.wrapping_mul(1231) as i16).wrapping_sub(15000))
+                    .collect();
+                let mut enc_i16: Vec<u8> = raw_i16.iter().flat_map(|v| v.to_le_bytes()).collect();
+                encode_predictor2_le(&mut enc_i16, w, h, bands, 2);
+                let dec_i16 = reconstruct_i16(&enc_i16, w, h, bands, ByteOrder::Little, true, None);
+                for b in 0..bands {
+                    for p in 0..pixels {
+                        assert_eq!(
+                            dec_i16[b].data.get_f32(p),
+                            raw_i16[p * bands + b] as f32,
+                            "i16 w={w} bands={bands}"
+                        );
+                    }
+                }
+
+                // u32 & i32 via reconstruct_int32
+                let raw_i32: Vec<i32> = (0..pixels * bands)
+                    .map(|i| (i as i32).wrapping_mul(100_003).wrapping_sub(50_000_000))
+                    .collect();
+                let mut enc_i32: Vec<u8> = raw_i32.iter().flat_map(|v| v.to_le_bytes()).collect();
+                encode_predictor2_le(&mut enc_i32, w, h, bands, 4);
+                let dec_i32 = reconstruct_int32(&enc_i32, w, h, bands, ByteOrder::Little, true, true, None);
+                for b in 0..bands {
+                    for p in 0..pixels {
+                        assert_eq!(
+                            dec_i32[b].data.get_f64(p),
+                            raw_i32[p * bands + b] as f64,
+                            "i32 w={w} bands={bands}"
+                        );
+                    }
+                }
+
+                // u64 & i64 via reconstruct_int64 (including values within exact f64 range)
+                let raw_i64: Vec<i64> = (0..pixels * bands)
+                    .map(|i| (i as i64).wrapping_mul(1_000_000_007).wrapping_sub(1_000_000_000_000))
+                    .collect();
+                let mut enc_i64: Vec<u8> = raw_i64.iter().flat_map(|v| v.to_le_bytes()).collect();
+                encode_predictor2_le(&mut enc_i64, w, h, bands, 8);
+                let dec_i64 = reconstruct_int64(&enc_i64, w, h, bands, ByteOrder::Little, true, true, None);
+                for b in 0..bands {
+                    for p in 0..pixels {
+                        assert_eq!(
+                            dec_i64[b].data.get_f64(p),
+                            raw_i64[p * bands + b] as f64,
+                            "i64 w={w} bands={bands}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn encode_predictor3_roundtrips_bit_exact_across_widths_and_bands() {
+        for &(w, h) in &[(1u32, 1u32), (3, 2), (7, 5), (15, 3), (16, 4), (17, 3), (33, 2)] {
+            let pixels = (w * h) as usize;
+            for bands in [1usize, 2, 3, 4, 5] {
+                // f32
+                let raw_f32: Vec<f32> = (0..pixels * bands)
+                    .map(|i| {
+                        if i % 13 == 0 {
+                            f32::NAN
+                        } else if i % 17 == 1 {
+                            f32::INFINITY
+                        } else {
+                            (i as f32) * 0.375 - 100.25
+                        }
+                    })
+                    .collect();
+                let mut enc_f32: Vec<u8> = raw_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+                encode_predictor3_f32(&mut enc_f32, w, h, bands);
+                let dec_f32 = reconstruct_predictor3(&mut enc_f32, w, h, bands, None);
+                assert_eq!(dec_f32.len(), bands);
+                for b in 0..bands {
+                    for p in 0..pixels {
+                        let exp = raw_f32[p * bands + b];
+                        let got = dec_f32[b].data.get_f32(p);
+                        if exp.is_nan() {
+                            assert!(got.is_nan(), "f32 NaN mismatch w={w} bands={bands}");
+                        } else {
+                            assert_eq!(got.to_bits(), exp.to_bits(), "f32 bits w={w} bands={bands}");
+                        }
+                    }
+                }
+
+                // f64
+                let raw_f64: Vec<f64> = (0..pixels * bands)
+                    .map(|i| {
+                        if i % 11 == 0 {
+                            f64::NAN
+                        } else {
+                            (i as f64) * 1.125 - 5000.5
+                        }
+                    })
+                    .collect();
+                let mut enc_f64: Vec<u8> = raw_f64.iter().flat_map(|v| v.to_le_bytes()).collect();
+                encode_predictor3_f64(&mut enc_f64, w, h, bands);
+                let dec_f64 = reconstruct_f64(
+                    &mut enc_f64,
+                    w,
+                    h,
+                    bands,
+                    ByteOrder::Little,
+                    cogzilla_tiff::Predictor::FloatingPoint,
+                    None,
+                );
+                for b in 0..bands {
+                    let BandData::F64(ref slice) = dec_f64[b].data else {
+                        panic!("expected F64");
+                    };
+                    for p in 0..pixels {
+                        let exp = raw_f64[p * bands + b];
+                        let got = slice[p];
+                        if exp.is_nan() {
+                            assert!(got.is_nan(), "f64 NaN mismatch w={w} bands={bands}");
+                        } else {
+                            assert_eq!(got.to_bits(), exp.to_bits(), "f64 bits w={w} bands={bands}");
+                        }
+                    }
+                }
+
+                // f16
+                let raw_f16: Vec<u16> = (0..pixels * bands)
+                    .map(|i| match i % 5 {
+                        0 => 0x3C00, // 1.0
+                        1 => 0xC000, // -2.0
+                        2 => 0x4500, // 5.0
+                        3 => 0x0000, // 0.0
+                        _ => 0x7E00, // NaN
+                    })
+                    .collect();
+                let mut enc_f16: Vec<u8> = raw_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
+                encode_predictor3_f16(&mut enc_f16, w, h, bands);
+                let dec_f16 = reconstruct_f16(
+                    &mut enc_f16,
+                    w,
+                    h,
+                    bands,
+                    ByteOrder::Little,
+                    cogzilla_tiff::Predictor::FloatingPoint,
+                    None,
+                );
+                for b in 0..bands {
+                    for p in 0..pixels {
+                        let exp = f16_to_f32(raw_f16[p * bands + b]);
+                        let got = dec_f16[b].data.get_f32(p);
+                        if exp.is_nan() {
+                            assert!(got.is_nan(), "f16 NaN mismatch w={w} bands={bands}");
+                        } else {
+                            assert_eq!(got, exp, "f16 mismatch w={w} bands={bands}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

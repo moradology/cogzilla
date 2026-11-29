@@ -980,6 +980,19 @@ async fn pmtiles_terrain_3x3_halo_seamless_algorithms_and_point_query() {
                     "DEM border/halo parity mismatch for {name} {qs} tile ({qx},{qy}): diff_count={diff_count} max_abs={max_abs} first_diff={first_diff:?}"
                 );
             }
+
+            // Horizon algorithms (`svf`, `shadows`) set dem_margin: None yet must trigger
+            // `needs_dem_halo` and fetch 3x3 neighbor tiles even under default resampling=nearest.
+            for h_qs in [
+                "algorithm=svf&radius=16&directions=8&resampling=nearest",
+                "algorithm=shadows&azimuth=315&altitude=25&radius=16&resampling=nearest",
+                "algorithm=shaded_relief&cast_shadows=true&ambient_svf=0.4&shadow_radius=16&resampling=nearest",
+            ] {
+                let h_uri = format!("/pmtiles/tiles/{z}/{tx}/{ty}.png?url={url}&{h_qs}");
+                let h_resp = send_req(&engine, "GET", &h_uri, None).await;
+                assert_eq!(h_resp.status(), StatusCode::OK, "failed {h_uri}");
+                assert_eq!(&h_resp.body()[0..4], b"\x89PNG");
+            }
         }
 
         // Verify `/pmtiles/point/{lon},{lat}` at pixel (255, 255) of (163, 395) near the mountain peak!

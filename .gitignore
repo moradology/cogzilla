@@ -2,4 +2,5 @@
 /benches/.venv
 /benches/fixtures
 /benches/results
+/examples/wasm-demo/pkg
 **/*.DS_Store

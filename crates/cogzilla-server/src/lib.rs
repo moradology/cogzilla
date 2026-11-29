@@ -4,6 +4,7 @@ pub mod aimd;
 pub mod algorithms;
 pub mod catalog;
 pub mod config;
+pub mod cql2_eval;
 pub mod engine;
 pub mod geoparquet_catalog;
 #[cfg(feature = "gpu")]
@@ -14,6 +15,7 @@ pub mod gpu_backend;
 pub mod geotiff;
 pub mod http;
 pub mod openapi;
+pub mod ortho;
 pub mod stac;
 pub mod tile_cache;
 pub mod multi_asset;
@@ -25,8 +27,8 @@ pub use aimd::{AimdLimiter, AimdPermit, AimdSnapshot};
 pub use config::{Config, ConfigWarning};
 
 pub use catalog::{
-    InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry, load_catalog_json_file,
-    load_catalog_json_str, tile_to_quadkey, wgs84_bbox_to_3857,
+    CatalogQuery, CatalogScene, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry,
+    load_catalog_json_file, load_catalog_json_str, tile_to_quadkey, wgs84_bbox_to_3857,
 };
 pub use engine::{
     BandRequest, EngineBootConfig, EngineError, EngineStats, TileEngine, TileRequest,

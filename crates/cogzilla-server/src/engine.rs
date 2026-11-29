@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use cogzilla_io::{CogStore, IoError, OpenedCog};
 use cogzilla_kernel::{
-    BandSource, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
+    BandSource, ColormapName, ComplexMode, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
     PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr,
-    empty_tile_bytes, render_bandmath, render_dem_algorithm, render_expr_vm, render_lupton_rgb,
-    render_rgb_bands, render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
+    empty_tile_bytes, render_bandmath, render_complex_coherence_tile, render_complex_tile,
+    render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands, render_sar_rgb,
+    render_single_band, render_speckle_tile, render_terrain_tile,
 };
 use cogzilla_proj::{
     CoordPlan, CrsModel, ProjError, TileCoord, tile_bounds_3857,
@@ -25,7 +26,7 @@ use crate::tile_cache::TileCache;
 pub const MOSAIC_SCENES_AHEAD: usize = 8;
 
 mod mosaic;
-mod multi_cog;
+pub(crate) mod multi_cog;
 
 pub(crate) use self::multi_cog::{cogs_share_base_grid, validate_multi_cog_grid};
 
@@ -125,13 +126,27 @@ pub enum BandRequest {
     MultiBand {
         bands_1based: Vec<u16>,
     },
-    /// Spatial window SAR speckle filter (`lee`, `gamma_map`) optionally composed with `SpectralExpr`.
+    /// Spatial window SAR speckle filter (`lee`, `refined_lee`, `gamma_map`) optionally composed with `SpectralExpr`.
     Speckle {
         bands_1based: Vec<u16>,
         algorithm: SpeckleAlgorithm,
         post: Option<SpectralExpr>,
         rescale_min: [f32; 3],
         rescale_max: [f32; 3],
+        colormap: ColormapName,
+    },
+    /// Native complex SAR (`CInt16`/`CInt32`/`CFloat32`/`CFloat64`) projection with Cartesian `(re, im)` interpolation.
+    Complex {
+        band_1based: u16,
+        mode: ComplexMode,
+        rescale: (f32, f32),
+        colormap: ColormapName,
+    },
+    /// Two-band interferometric complex SAR coherence `|∑ z1·conj(z2)| / √(∑|z1|²·∑|z2|²)`.
+    ComplexCoherence {
+        bands_1based: [u16; 2],
+        window: u8,
+        rescale: (f32, f32),
         colormap: ColormapName,
     },
 }
@@ -164,11 +179,22 @@ impl BandRequest {
         }
     }
 
-    /// Extra destination pixels around each side needed for spatial neighbourhood stencils (`Dem` / `Speckle`).
-    pub const fn halo_out_px(&self) -> usize {
+    /// Extra destination pixels around each side needed for spatial neighbourhood stencils
+    /// (`Dem`, `Speckle`, `ComplexCoherence`, or `CustomExpr*` with focal/gradient operators).
+    pub fn halo_out_px(&self) -> usize {
         match self {
-            Self::Dem { algorithm, .. } => algorithm.halo_pixels() as usize,
+            Self::Dem { algorithm, math, .. } | Self::Terrain { algorithm, math, .. } => {
+                algorithm.halo_pixels() as usize + math.as_ref().map_or(0, ExprProgram::halo_pixels)
+            }
             Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
+            Self::ComplexCoherence { window, .. } => (*window as usize) / 2,
+            Self::CustomExpr { prog, .. } => prog.halo_pixels(),
+            Self::CustomExprRgb { progs, .. } => {
+                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
+            }
+            Self::CustomExprMulti { progs } => {
+                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
+            }
             _ => 0,
         }
     }
@@ -177,9 +203,11 @@ impl BandRequest {
     /// (such as `Tpi { radius_m: Some(_) }`) against `pixel_size_m`.
     pub fn halo_out_px_for_pixel_size(&self, pixel_size_m: f64) -> usize {
         match self {
-            Self::Dem { algorithm, .. } => algorithm.halo_pixels_for_pixel_size(pixel_size_m) as usize,
-            Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
-            _ => 0,
+            Self::Dem { algorithm, math, .. } | Self::Terrain { algorithm, math, .. } => {
+                algorithm.halo_pixels_for_pixel_size(pixel_size_m) as usize
+                    + math.as_ref().map_or(0, ExprProgram::halo_pixels)
+            }
+            _ => self.halo_out_px(),
         }
     }
 }
@@ -212,6 +240,21 @@ impl TerrainBlocks {
             None => self.band(band_1based),
         }
     }
+
+    fn compute_math(&mut self, cog: &OpenedCog, prog: &ExprProgram, unscale: bool) {
+        if self.math.is_some() {
+            return;
+        }
+        let refs: Vec<_> = prog.used_bands.iter().map(|&b| self.band(b)).collect();
+        let inputs: Vec<_> = prog
+            .used_bands
+            .iter()
+            .zip(&refs)
+            .map(|(&b, r)| (&r[..], None, unscale.then(|| band_scale_offset(cog, b))))
+            .collect();
+        let blocks = block_in_place_if_multithread(true, || cogzilla_kernel::band_math_blocks(prog, &inputs));
+        self.math = Some(blocks);
+    }
 }
 
 fn band_scale_offset(cog: &OpenedCog, b_1based: u16) -> (f32, f32) {
@@ -228,6 +271,7 @@ impl TileEngine {
         band_1based: u16,
         math: Option<&ExprProgram>,
         unscale: bool,
+        defer_math: bool,
     ) -> Result<TerrainBlocks, EngineError> {
         let ifd = &cog.index.ifds[ifd_idx];
         // The bands read: the one asked for, or those of the band math over them.
@@ -254,17 +298,10 @@ impl TileEngine {
         }
         let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
         let mut read = TerrainBlocks { tiles, planar, planes, per_plane, math: None };
-        if let Some(prog) = math {
-            let refs: Vec<_> = prog.used_bands.iter().map(|&b| read.band(b)).collect();
-            let inputs: Vec<_> = prog
-                .used_bands
-                .iter()
-                .zip(&refs)
-                .map(|(&b, r)| (&r[..], None, unscale.then(|| band_scale_offset(cog, b))))
-                .collect();
-            // Every pixel of every block read: kept off the async I/O workers.
-            let blocks = block_in_place_if_multithread(true, || cogzilla_kernel::band_math_blocks(prog, &inputs));
-            read.math = Some(blocks);
+        if let Some(prog) = math
+            && !defer_math
+        {
+            read.compute_math(cog, prog, unscale);
         }
         Ok(read)
     }
@@ -295,6 +332,8 @@ pub(crate) fn needs_source_unscale(bands: &BandRequest, format: OutputFormat) ->
 fn draws_one_grey_band(bands: &BandRequest) -> bool {
     match bands {
         BandRequest::Single { colormap: ColormapName::Grayscale, .. }
+        | BandRequest::Complex { colormap: ColormapName::Grayscale, .. }
+        | BandRequest::ComplexCoherence { colormap: ColormapName::Grayscale, .. }
         | BandRequest::Spectral { colormap: ColormapName::Grayscale, .. }
         | BandRequest::CustomExpr { colormap: ColormapName::Grayscale, .. }
         | BandRequest::Dem { colormap: ColormapName::Grayscale, .. } => true,
@@ -609,6 +648,15 @@ impl TileEngine {
         self.gpu.as_deref()
     }
 
+    /// Force `PolicyOverride::Always` on this engine's GPU backend when exclusively owned.
+    pub fn force_gpu_always(&mut self) {
+        if let Some(gpu_arc) = self.gpu.as_mut()
+            && let Some(gpu) = Arc::get_mut(gpu_arc)
+        {
+            gpu.set_policy_always();
+        }
+    }
+
     /// Build a `TileEngine` from `EngineBootConfig`, opening the optional tier-2
     /// compressed-block disk cache if `disk_cache_mb > 0`.
     pub fn boot(cfg: EngineBootConfig) -> Arc<Self> {
@@ -739,16 +787,20 @@ impl TileEngine {
     pub fn get_or_build_crs(&self, cog: &OpenedCog) -> Result<CrsModel, EngineError> {
         if !cog.index.is_georeferenced {
             let msg = if cog.index.has_rpc {
-                "dataset has no supported georeferencing (missing GeoTransform/GCPs; RPC georeferencing is not supported); geographic operations require a georeferenced raster"
+                "dataset has no supported georeferencing (invalid or singular RPC coefficients and missing GeoTransform/GCPs); geographic operations require a valid georeferenced raster"
             } else {
-                "dataset has no georeferencing (missing GeoTransform/GCPs; RPCs are not supported); geographic operations require a georeferenced raster"
+                "dataset has no georeferencing (missing GeoTransform/GCPs; no valid RPCs); geographic operations require a georeferenced raster"
             };
             return Err(EngineError::BadRequest(msg.into()));
         }
         if let Some(c) = self.crs_cache.get(&cog.id) {
             return Ok(c.clone());
         }
-        let crs = CrsModel::from_geo_keys(&cog.index.geo_keys)?;
+        let crs = if !cog.index.has_geo_transform && cog.index.rpc.is_some() {
+            CrsModel::Geographic
+        } else {
+            CrsModel::from_geo_keys(&cog.index.geo_keys)?
+        };
         if self.crs_cache.len() >= 8192 {
             self.crs_cache.clear();
         }
@@ -761,6 +813,17 @@ impl TileEngine {
         &self,
         cog: &OpenedCog,
         req: &TileRequest,
+    ) -> Result<Bytes, EngineError> {
+        self.render_tile_with_ortho(cog, req, &crate::ortho::OrthoOptions::default())
+            .await
+    }
+
+    /// Render a single XYZ tile for an already-opened COG with optional RPC/DEM orthorectification.
+    pub async fn render_tile_with_ortho(
+        &self,
+        cog: &OpenedCog,
+        req: &TileRequest,
+        ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Bytes, EngineError> {
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
@@ -777,7 +840,7 @@ impl TileEngine {
             if let Some(b1) = bands_1based {
                 let kind = cog.index.full_res().sample_type;
                 let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(req.tile);
-                return Box::pin(crate::stats::render_exact_f64_array(
+                return Box::pin(crate::stats::render_exact_f64_array_with_ortho(
                     self,
                     cog,
                     [minx, miny, maxx, maxy],
@@ -794,6 +857,7 @@ impl TileEngine {
                     true,
                     matches!(req.format, OutputFormat::RawF64),
                     true,
+                    ortho,
                 ))
                 .await;
             }
@@ -807,8 +871,8 @@ impl TileEngine {
             let mut raw_req = req.clone();
             raw_req.format = OutputFormat::RawF32;
             let raw = match raw_req.tile_size {
-                256 => Box::pin(self.render_tile_sized::<256>(cog, &raw_req)).await?,
-                512 => Box::pin(self.render_tile_sized::<512>(cog, &raw_req)).await?,
+                256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, &raw_req, ortho)).await?,
+                512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, &raw_req, ortho)).await?,
                 other => {
                     return Err(EngineError::BadRequest(format!(
                         "unsupported tile_size={other}, expected 256 or 512"
@@ -817,8 +881,8 @@ impl TileEngine {
             };
             let continuous_alpha = if has_alpha_channel {
                 match req.tile_size {
-                    256 => Box::pin(self.sample_continuous_alpha_tile::<256>(cog, req)).await?,
-                    512 => Box::pin(self.sample_continuous_alpha_tile::<512>(cog, req)).await?,
+                    256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req, ortho)).await?,
+                    512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req, ortho)).await?,
                     _ => None,
                 }
             } else {
@@ -841,8 +905,8 @@ impl TileEngine {
             )
         {
             let continuous_alpha = match req.tile_size {
-                256 => Box::pin(self.sample_continuous_alpha_tile::<256>(cog, req)).await?,
-                512 => Box::pin(self.sample_continuous_alpha_tile::<512>(cog, req)).await?,
+                256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req, ortho)).await?,
+                512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req, ortho)).await?,
                 other => {
                     return Err(EngineError::BadRequest(format!(
                         "unsupported tile_size={other}, expected 256 or 512"
@@ -853,8 +917,8 @@ impl TileEngine {
                 let mut rgba_req = req.clone();
                 rgba_req.format = OutputFormat::RawRgba;
                 let raw = match rgba_req.tile_size {
-                    256 => Box::pin(self.render_tile_sized::<256>(cog, &rgba_req)).await?,
-                    512 => Box::pin(self.render_tile_sized::<512>(cog, &rgba_req)).await?,
+                    256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, &rgba_req, ortho)).await?,
+                    512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, &rgba_req, ortho)).await?,
                     _ => unreachable!(),
                 };
                 let mut rgba = raw.to_vec();
@@ -870,40 +934,98 @@ impl TileEngine {
             }
         }
         match req.tile_size {
-            256 => Box::pin(self.render_tile_sized::<256>(cog, req)).await,
-            512 => Box::pin(self.render_tile_sized::<512>(cog, req)).await,
+            256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, req, ortho)).await,
+            512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, req, ortho)).await,
             other => Err(EngineError::BadRequest(format!(
                 "unsupported tile_size={other}, expected 256 or 512"
             ))),
         }
     }
 
-    /// Resample an RGBA / Gray+Alpha COG's `ExtraSamples` alpha band onto the tile's
-    /// `CoordPlan` when any intersecting block contains intermediate translucency values
-    /// (`0 < alpha < full_opaque`). Returns `Ok(None)` in O(blocks) for opaque or binary
-    /// `0/255` alpha tiles so they stay on the fast path.
-    async fn sample_continuous_alpha_tile<const N: usize>(
+    async fn build_tile_plan_with_ortho<const N: usize>(
         &self,
         cog: &OpenedCog,
-        req: &TileRequest,
-    ) -> Result<Option<Vec<f32>>, EngineError> {
+        tile: cogzilla_proj::TileCoord,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<(CrsModel, usize, CoordPlan<N>)>, EngineError> {
         let crs = self.get_or_build_crs(cog)?;
-        let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
+        if let Some(resolved_rpc) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
+            let (target_rx, target_ry) = CrsModel::Geographic.target_resolution_for_tile(tile, N as u32);
+            let ifd_idx =
+                crate::ortho::select_rpc_ifd(&cog.index, &resolved_rpc.model, target_rx, target_ry);
+            let full = cog.index.full_res();
+            let ifd = &cog.index.ifds[ifd_idx];
+            let scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
+            let scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
+            let plan = if let Some(ref dem_url) = ortho.dem_url {
+                let (mx0, my0, mx1, my1) = tile_bounds_3857(tile);
+                let (w, s) = cogzilla_proj::mercator_to_lonlat_deg(mx0, my0);
+                let (e, n) = cogzilla_proj::mercator_to_lonlat_deg(mx1, my1);
+                let dem = crate::ortho::prefetch_dem_for_wgs84_bounds(
+                    self,
+                    dem_url,
+                    [w, s, e, n],
+                    (target_rx, target_ry),
+                    ortho.rpc_height_offset,
+                )
+                .await?;
+                CoordPlan::<N>::build_rpc(
+                    &resolved_rpc.model,
+                    Some(&dem),
+                    resolved_rpc.base_height,
+                    scale_x,
+                    scale_y,
+                    ifd.width,
+                    ifd.height,
+                    tile,
+                )
+            } else {
+                CoordPlan::<N>::build_rpc(
+                    &resolved_rpc.model,
+                    None,
+                    resolved_rpc.base_height,
+                    scale_x,
+                    scale_y,
+                    ifd.width,
+                    ifd.height,
+                    tile,
+                )
+            };
+            return Ok(plan.map(|p| (crs, ifd_idx, p)));
+        }
+        let (target_rx, target_ry) = crs.target_resolution_for_tile(tile, N as u32);
         let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
         let ifd = &cog.index.ifds[ifd_idx];
-        let Some(alpha_idx) =
-            cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples)
-        else {
-            return Ok(None);
-        };
-        let Some(plan) = CoordPlan::<N>::build(
+        let plan = CoordPlan::<N>::build(
             &crs,
             &ifd.crs_to_pixel,
             ifd.gcp_poly.as_deref(),
             ifd.width,
             ifd.height,
-            req.tile,
-        ) else {
+            tile,
+        );
+        Ok(plan.map(|p| (crs, ifd_idx, p)))
+    }
+
+    /// Resample an RGBA / Gray+Alpha COG's `ExtraSamples` alpha band onto the tile's
+    /// `CoordPlan` when any intersecting block contains intermediate translucency values
+    /// (`0 < alpha < full_opaque`). Returns `Ok(None)` in O(blocks) for opaque or binary
+    /// `0/255` alpha tiles so they stay on the fast path.
+    async fn sample_continuous_alpha_tile_with_ortho<const N: usize>(
+        &self,
+        cog: &OpenedCog,
+        req: &TileRequest,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        let Some((_crs, ifd_idx, plan)) =
+            self.build_tile_plan_with_ortho::<N>(cog, req.tile, ortho).await?
+        else {
+            return Ok(None);
+        };
+        let ifd = &cog.index.ifds[ifd_idx];
+        let Some(alpha_idx) =
+            cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples)
+        else {
             return Ok(None);
         };
         let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(&plan, req.resample, 0, ifd);
@@ -980,6 +1102,7 @@ impl TileEngine {
             (0..reqs.len()).map(|_| None).collect();
 
         if reqs.len() >= 2
+            && cog.index.has_geo_transform
             && let Some(ref gpu) = self.gpu
             && let Ok(crs) = self.get_or_build_crs(cog)
         {
@@ -1221,38 +1344,52 @@ impl TileEngine {
         final_out
     }
 
-    async fn render_tile_sized<const N: usize>(
+    async fn render_tile_sized_with_ortho<const N: usize>(
         &self,
         cog: &OpenedCog,
         req: &TileRequest,
+        ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Bytes, EngineError> {
-        let crs = self.get_or_build_crs(cog)?;
-        let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
-        let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
-        let ifd = &cog.index.ifds[ifd_idx];
+        let rpc_active = crate::ortho::resolve_cog_rpc(cog, ortho)?.is_some();
+        let (ifd_idx, plan) = if rpc_active {
+            let Some((_crs, ifd_idx, plan)) =
+                self.build_tile_plan_with_ortho::<N>(cog, req.tile, ortho).await?
+            else {
+                self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+                return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
+            };
+            (ifd_idx, plan)
+        } else {
+            let crs = self.get_or_build_crs(cog)?;
+            let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
+            let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
+            let ifd = &cog.index.ifds[ifd_idx];
 
-        // Zero-decode pass-through for WebMercator-aligned JPEG/WebP COGs:
-        // when the requested XYZ tile matches an internal IFD tile 1:1 with identity RGB
-        // styling and matching compression, stream raw compressed bytes straight through
-        // without decoding, resampling, or re-encoding.
-        if let Some(bytes) = self
-            .try_zero_decode_passthrough::<N>(cog, &crs, ifd_idx, ifd, req)
-            .await?
-        {
-            return Ok(bytes);
-        }
+            // Zero-decode pass-through for WebMercator-aligned JPEG/WebP COGs:
+            // when the requested XYZ tile matches an internal IFD tile 1:1 with identity RGB
+            // styling and matching compression, stream raw compressed bytes straight through
+            // without decoding, resampling, or re-encoding.
+            if let Some(bytes) = self
+                .try_zero_decode_passthrough::<N>(cog, &crs, ifd_idx, ifd, req)
+                .await?
+            {
+                return Ok(bytes);
+            }
 
-        let Some(plan) = CoordPlan::<N>::build(
-            &crs,
-            &ifd.crs_to_pixel,
-            ifd.gcp_poly.as_deref(),
-            ifd.width,
-            ifd.height,
-            req.tile,
-        ) else {
-            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
-            return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
+            let Some(plan) = CoordPlan::<N>::build(
+                &crs,
+                &ifd.crs_to_pixel,
+                ifd.gcp_poly.as_deref(),
+                ifd.width,
+                ifd.height,
+                req.tile,
+            ) else {
+                self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+                return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
+            };
+            (ifd_idx, plan)
         };
+        let ifd = &cog.index.ifds[ifd_idx];
 
         let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
         let tile_pixel_size_m = (bx1 - bx0) / N as f64;
@@ -1347,15 +1484,68 @@ impl TileEngine {
                 math,
             } => {
                 let band0 = band_1based.saturating_sub(1);
-                // Band math reads its bands through the shared (boxed) reader; one band keeps
-                // the inline read, which the tile path is timed on.
-                let math_read = match math {
+                let mut math_read = match math {
                     Some(prog) => Some(
-                        Box::pin(self.read_terrain_blocks(cog, ifd_idx, (tx0, tx1, ty0, ty1), *band_1based, Some(prog), req.unscale))
-                            .await?,
+                        Box::pin(self.read_terrain_blocks(
+                            cog,
+                            ifd_idx,
+                            (tx0, tx1, ty0, ty1),
+                            *band_1based,
+                            Some(prog),
+                            req.unscale,
+                            self.gpu.is_some(),
+                        ))
+                        .await?,
                     ),
                     None => None,
                 };
+                if let Some(prog) = math
+                    && let Some(read) = math_read.as_mut()
+                {
+                    if let Some(gpu) = self.gpu.as_ref() {
+                        let ref_vecs: Vec<_> =
+                            prog.used_bands.iter().map(|&b| read.band(b)).collect();
+                        let srcs: Vec<BandSource<'_>> = prog
+                            .used_bands
+                            .iter()
+                            .zip(&ref_vecs)
+                            .map(|(&b, refs)| {
+                                let (sc, off) = if req.unscale {
+                                    band_scale_offset(cog, b)
+                                } else {
+                                    (1.0, 0.0)
+                                };
+                                BandSource::new(
+                                    ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
+                                    tx0, ty0, grid_w, grid_h, refs,
+                                )
+                                .with_scale_offset(sc, off)
+                            })
+                            .collect();
+                        let cache_key = crate::gpu_backend::GpuBackend::multiband_key(
+                            cog.id,
+                            ifd_idx,
+                            &prog.used_bands,
+                            &srcs,
+                        );
+                        if let Some(bytes) = gpu
+                            .try_render_terrain_from_expr::<N>(
+                                cache_key,
+                                &plan,
+                                &srcs,
+                                prog,
+                                *algorithm,
+                                req.resample,
+                                req.format,
+                            )
+                            .await
+                        {
+                            self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            return Ok(bytes);
+                        }
+                    }
+                    read.compute_math(cog, prog, req.unscale);
+                }
                 let tiles;
                 let (block_refs, (sc, off)) = if let Some(read) = &math_read {
                     (read.refs(*band_1based), (1.0, 0.0))
@@ -1407,10 +1597,11 @@ impl TileEngine {
                 if src.all_nodata {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
-                if let Some(gpu) = self.gpu.as_ref()
+                if math.is_none()
+                    && let Some(gpu) = self.gpu.as_ref()
                     && let Some(bytes) = gpu
                         .try_render_terrain::<N>(
-                            math.is_none().then_some((cog.id, ifd_idx, band0)),
+                            Some((cog.id, ifd_idx, band0)),
                             tx0,
                             ty0,
                             &plan,
@@ -1436,15 +1627,77 @@ impl TileEngine {
                 math,
             } => {
                 let band0 = band_1based.saturating_sub(1);
-                // Band math reads its bands through the shared (boxed) reader; one band keeps
-                // the inline read, which the tile path is timed on.
-                let math_read = match math {
+                let pixel_size_m = tile_pixel_size_m as f32;
+                let resolved_algorithm = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
+                let style = SingleBandStyle {
+                    rescale_min: rescale.0,
+                    rescale_max: rescale.1,
+                    colormap: *colormap,
+                    resample: req.resample,
+                    format: req.format,
+                };
+                let mut math_read = match math {
                     Some(prog) => Some(
-                        Box::pin(self.read_terrain_blocks(cog, ifd_idx, (tx0, tx1, ty0, ty1), *band_1based, Some(prog), req.unscale))
-                            .await?,
+                        Box::pin(self.read_terrain_blocks(
+                            cog,
+                            ifd_idx,
+                            (tx0, tx1, ty0, ty1),
+                            *band_1based,
+                            Some(prog),
+                            req.unscale,
+                            self.gpu.is_some(),
+                        ))
+                        .await?,
                     ),
                     None => None,
                 };
+                if let Some(prog) = math
+                    && let Some(read) = math_read.as_mut()
+                {
+                    if let Some(gpu) = self.gpu.as_ref() {
+                        let ref_vecs: Vec<_> =
+                            prog.used_bands.iter().map(|&b| read.band(b)).collect();
+                        let srcs: Vec<BandSource<'_>> = prog
+                            .used_bands
+                            .iter()
+                            .zip(&ref_vecs)
+                            .map(|(&b, refs)| {
+                                let (sc, off) = if req.unscale {
+                                    band_scale_offset(cog, b)
+                                } else {
+                                    (1.0, 0.0)
+                                };
+                                BandSource::new(
+                                    ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
+                                    tx0, ty0, grid_w, grid_h, refs,
+                                )
+                                .with_scale_offset(sc, off)
+                            })
+                            .collect();
+                        let cache_key = crate::gpu_backend::GpuBackend::multiband_key(
+                            cog.id,
+                            ifd_idx,
+                            &prog.used_bands,
+                            &srcs,
+                        );
+                        if let Some(bytes) = gpu
+                            .try_render_dem_from_expr::<N>(
+                                cache_key,
+                                &plan,
+                                &srcs,
+                                prog,
+                                resolved_algorithm,
+                                pixel_size_m,
+                                &style,
+                            )
+                            .await
+                        {
+                            self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            return Ok(bytes);
+                        }
+                    }
+                    read.compute_math(cog, prog, req.unscale);
+                }
                 let tiles;
                 let (block_refs, (sc, off)) = if let Some(read) = &math_read {
                     (read.refs(*band_1based), (1.0, 0.0))
@@ -1496,8 +1749,12 @@ impl TileEngine {
                 if src.all_nodata {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
-                let pixel_size_m = tile_pixel_size_m as f32;
                 let resolved_algorithm = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
+                let pixel_size_m = if resolved_algorithm.uses_ground_meters() {
+                    cogzilla_proj::tile_ground_dxy_3857(req.tile, N as u32).0 as f32
+                } else {
+                    tile_pixel_size_m as f32
+                };
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -1505,10 +1762,11 @@ impl TileEngine {
                     resample: req.resample,
                     format: req.format,
                 };
-                if let Some(gpu) = self.gpu.as_ref()
+                if math.is_none()
+                    && let Some(gpu) = self.gpu.as_ref()
                     && let Some(bytes) = gpu
                         .try_render_dem::<N>(
-                            math.is_none().then_some((cog.id, ifd_idx, band0)),
+                            Some((cog.id, ifd_idx, band0)),
                             tx0,
                             ty0,
                             &plan,
@@ -2327,6 +2585,24 @@ impl TileEngine {
                         .with_scale_offset(sc, off)
                     })
                     .collect();
+                if let Some(ref gpu) = self.gpu
+                    && let Some(bytes) = gpu
+                        .try_render_speckle::<N>(
+                            cog.id,
+                            ifd_idx,
+                            bands_1based,
+                            &plan,
+                            &srcs,
+                            *algorithm,
+                            *post,
+                            &single_style,
+                            Some(&rgb_style),
+                        )
+                        .await
+                {
+                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                    return Ok(bytes);
+                }
                 let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
                 Ok(run_cpu_render(N, ResampleMode::Cubic, || {
                     render_speckle_tile::<N>(
@@ -2337,6 +2613,149 @@ impl TileEngine {
                         &single_style,
                         Some(&rgb_style),
                     )
+                })
+                .await)
+            }
+            BandRequest::Complex {
+                band_1based,
+                mode,
+                rescale,
+                colormap,
+            } => {
+                let band0 = band_1based.saturating_sub(1);
+                if *band_1based == 0 || band0 >= ifd.samples_per_pixel {
+                    return Err(EngineError::BadRequest(format!(
+                        "band {} out of range (dataset has {} bands)",
+                        band_1based, ifd.samples_per_pixel
+                    )));
+                }
+                let mut indices = Vec::with_capacity(grid_len);
+                for ty in ty0..=ty1 {
+                    for tx in tx0..=tx1 {
+                        indices.push(Some(ifd.tile_index(tx, ty, band0) as u32));
+                    }
+                }
+                let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
+                let band_in_decoded = match ifd.planar_config {
+                    PlanarConfig::Chunky => band0 as usize,
+                    PlanarConfig::Planar => 0,
+                };
+                let block_refs: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles
+                    .iter()
+                    .map(|opt| opt.as_ref().and_then(|t| t.bands.get(band_in_decoded)))
+                    .collect();
+                let src = BandSource::new(
+                    ifd.width,
+                    ifd.height,
+                    ifd.tile_width,
+                    ifd.tile_height,
+                    tx0,
+                    ty0,
+                    grid_w,
+                    grid_h,
+                    &block_refs,
+                );
+                let style = SingleBandStyle {
+                    rescale_min: rescale.0,
+                    rescale_max: rescale.1,
+                    colormap: *colormap,
+                    resample: req.resample,
+                    format: req.format,
+                };
+                let mode = *mode;
+                Ok(run_cpu_render(N, req.resample, || {
+                    render_complex_tile::<N>(&plan, &src, &style, mode)
+                })
+                .await)
+            }
+            BandRequest::ComplexCoherence {
+                bands_1based,
+                window,
+                rescale,
+                colormap,
+            } => {
+                for &b1 in bands_1based {
+                    let b0 = b1.saturating_sub(1);
+                    if b1 == 0 || b0 >= ifd.samples_per_pixel {
+                        return Err(EngineError::BadRequest(format!(
+                            "band {} out of range (dataset has {} bands)",
+                            b1, ifd.samples_per_pixel
+                        )));
+                    }
+                }
+                let (tiles0, tiles1, b0_idx, b1_idx) = match ifd.planar_config {
+                    PlanarConfig::Chunky => {
+                        let mut indices = Vec::with_capacity(grid_len);
+                        for ty in ty0..=ty1 {
+                            for tx in tx0..=tx1 {
+                                indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
+                            }
+                        }
+                        let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
+                        (
+                            tiles.clone(),
+                            tiles,
+                            (bands_1based[0] - 1) as usize,
+                            (bands_1based[1] - 1) as usize,
+                        )
+                    }
+                    PlanarConfig::Planar => {
+                        let b0 = bands_1based[0] - 1;
+                        let b1 = bands_1based[1] - 1;
+                        let mut indices = Vec::with_capacity(grid_len * 2);
+                        for &b in &[b0, b1] {
+                            for ty in ty0..=ty1 {
+                                for tx in tx0..=tx1 {
+                                    indices.push(Some(ifd.tile_index(tx, ty, b) as u32));
+                                }
+                            }
+                        }
+                        let all_tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
+                        let t0 = all_tiles[..grid_len].to_vec();
+                        let t1 = all_tiles[grid_len..].to_vec();
+                        (t0, t1, 0usize, 0usize)
+                    }
+                };
+                let refs0: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles0
+                    .iter()
+                    .map(|opt| opt.as_ref().and_then(|t| t.bands.get(b0_idx)))
+                    .collect();
+                let refs1: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles1
+                    .iter()
+                    .map(|opt| opt.as_ref().and_then(|t| t.bands.get(b1_idx)))
+                    .collect();
+                let src0 = BandSource::new(
+                    ifd.width,
+                    ifd.height,
+                    ifd.tile_width,
+                    ifd.tile_height,
+                    tx0,
+                    ty0,
+                    grid_w,
+                    grid_h,
+                    &refs0,
+                );
+                let src1 = BandSource::new(
+                    ifd.width,
+                    ifd.height,
+                    ifd.tile_width,
+                    ifd.tile_height,
+                    tx0,
+                    ty0,
+                    grid_w,
+                    grid_h,
+                    &refs1,
+                );
+                let style = SingleBandStyle {
+                    rescale_min: rescale.0,
+                    rescale_max: rescale.1,
+                    colormap: *colormap,
+                    resample: req.resample,
+                    format: req.format,
+                };
+                let window = *window;
+                Ok(run_cpu_render(N, ResampleMode::Cubic, || {
+                    render_complex_coherence_tile::<N>(&plan, &src0, &src1, window, &style)
                 })
                 .await)
             }
@@ -2661,7 +3080,9 @@ mod tests {
             byte_order: cogzilla_tiff::ByteOrder::Little,
             is_bigtiff: false,
             is_georeferenced: true,
+            has_geo_transform: true,
             has_rpc: false,
+            rpc: None,
             main_ifd_offset: 8,
             ifd_offsets: vec![8],
             gcp_residual_px: None,

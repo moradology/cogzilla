@@ -219,7 +219,17 @@ fn unrescaled_uint16_png_emits_16_bit_png_and_clamps_overshoot() {
     for v in [-1.0f32, 123.6, 70000.0, f32::NAN] {
         raw.extend_from_slice(&v.to_le_bytes());
     }
-    let png = wrap_geotiff_fmt(Bytes::from(raw), "image/png", OutputFormat::RawF32, 4, 1, [0.0; 4], 4326, true);
+    let png = wrap_geotiff_fmt(
+        Bytes::from(raw),
+        "image/png",
+        OutputFormat::RawF32,
+        4,
+        1,
+        [0.0; 4],
+        4326,
+        true,
+        crate::geotiff::GeoTiffWriteOptions::default(),
+    );
     assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
     // IHDR: byte 24 is bit depth (16), byte 25 is colour type (4 = Greyscale+Alpha).
     assert_eq!(png[24], 16, "expected 16-bit PNG");
@@ -482,8 +492,8 @@ fn xyz_bounds_and_http_error_status_mapping() {
         cogzilla_tiff::TiffError::UnsupportedCompression(34712),
         cogzilla_tiff::TiffError::UnsupportedPredictor(99),
         cogzilla_tiff::TiffError::UnsupportedSampleFormat {
-            format: 5,
-            bits: 128,
+            format: 4,
+            bits: 32,
         },
         cogzilla_tiff::TiffError::UnsupportedGcpGeoreferencing(2),
     ] {
@@ -506,7 +516,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
     // AlgorithmFactory JSON responses (/algorithms and /algorithms/{id})
     let algs = list_algorithms_json("http://localhost:8080");
     let list = algs["algorithms"].as_array().unwrap();
-    assert_eq!(list.len(), 31);
+    assert_eq!(list.len(), 35);
     assert_eq!(list[0]["id"], "hillshade");
     assert_eq!(get_algorithm_json("isobands").unwrap()["title"], "Filled Isobands");
     assert_eq!(get_algorithm_json("polygonize").unwrap()["title"], "Discrete Polygonize");
@@ -517,6 +527,36 @@ fn xyz_bounds_and_http_error_status_mapping() {
     assert_eq!(sr["outputs"]["dtype"], "uint8");
     assert_eq!(sr["parameters"]["multidirectional"]["type"], "boolean");
     assert_eq!(sr["parameters"]["blend_intensity"]["default"], 0.6);
+    assert_eq!(sr["parameters"]["cast_shadows"]["default"], false);
+    assert_eq!(sr["parameters"]["ambient_svf"]["default"], 0.0);
+    assert_eq!(sr["parameters"]["shadow_radius"]["default"], 32);
+    let svf = get_algorithm_json("svf").unwrap();
+    assert_eq!(svf["title"], "Sky-View Factor");
+    assert_eq!(svf["outputs"]["dtype"], "float32");
+    assert_eq!(svf["parameters"]["radius"]["default"], 32);
+    assert_eq!(svf["parameters"]["radius"]["maximum"], 64);
+    assert_eq!(svf["parameters"]["directions"]["default"], 8);
+    let open = get_algorithm_json("openness").unwrap();
+    assert_eq!(open["title"], "Topographic Openness");
+    assert_eq!(open["outputs"]["dtype"], "float32");
+    assert_eq!(open["parameters"]["kind"]["default"], "positive");
+    let shd = get_algorithm_json("shadows").unwrap();
+    assert_eq!(shd["title"], "Solar Cast Shadows");
+    assert_eq!(shd["outputs"]["dtype"], "float32");
+    assert_eq!(shd["parameters"]["azimuth"]["default"], 315.0);
+    assert_eq!(shd["parameters"]["altitude"]["default"], 25.0);
+    assert_eq!(shd["parameters"]["penumbra_deg"]["default"], 0.53);
+    for alg_name in ["svf", "openness", "shadows"] {
+        let pq_alg = parse_query(Some(&format!("algorithm={alg_name}")));
+        let req_alg = build_band_request(&pq_alg, 1, cogzilla_raster::SampleType::Float32).unwrap();
+        assert!(wants_f32_geotiff(
+            GEOTIFF_CONTENT_TYPE,
+            &pq_alg,
+            None,
+            &req_alg,
+            cogzilla_raster::SampleType::Float32
+        ));
+    }
     assert_eq!(get_algorithm_json("contours").unwrap()["title"], "Contours");
     // Colorized DEM algorithms (`shaded_relief`) emit Typed(Uint8) `.npy` rather than re-rescaled Shown arrays.
     let sr_pq = parse_query(Some("algorithm=shaded_relief&rescale=0,4400&colormap_name=terrain"));
@@ -1639,4 +1679,228 @@ async fn jxl_cog_serves_info_tiles_point_statistics_and_501_502_mapping() {
     assert_eq!(stats_json["b1"]["max"], 500.0);
 
     let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn focal_morphological_expr_e2e_routes_and_point_guards() {
+    use http_body_util::BodyExt;
+
+    let world = 20_037_508.342_789_244_f64;
+    let world_bbox = [-world, -world, world, world];
+
+    // 1. 512x512 2-band EPSG:3857 GeoTIFF aligned to WebMercatorQuad zoom 1 (256x256 tiles: (1,0,0) & (1,1,0)).
+    // Band 1 = 10_000.0 constant reflectance; Band 2 = 4.0 everywhere except cloud pixel (255, 128) = 8.0 on tile seam.
+    let w = 512usize;
+    let h = 512usize;
+    let npix = w * h;
+    let mut raw_2band = Vec::with_capacity(npix * 2 * 4);
+    for _ in 0..npix {
+        raw_2band.extend_from_slice(&10_000.0f32.to_le_bytes());
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let v = if x == 255 && y == 128 { 8.0f32 } else { 4.0f32 };
+            raw_2band.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let cog_bytes = crate::geotiff::encode_geotiff_f32(
+        w as u32,
+        h as u32,
+        &raw_2band,
+        world_bbox,
+        3857,
+        false,
+    );
+    let tmp_cog = std::env::temp_dir().join(format!("cogzilla_focal_e2e_{}.tif", std::process::id()));
+    std::fs::write(&tmp_cog, &cog_bytes).unwrap();
+    let cog_url = tmp_cog.display().to_string();
+
+    // 2. Mixed-grid STAC item: 10m-like 64x64 B04 (10_000.0) + 20m-like 32x32 SCL (cloud at (16, 16) = 8.0).
+    let raw_b04: Vec<u8> = vec![10_000.0f32; 64 * 64]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let b04_bytes = crate::geotiff::encode_geotiff_f32(
+        64,
+        64,
+        &raw_b04,
+        [0.0, 0.0, 640.0, 640.0],
+        3857,
+        false,
+    );
+    let mut raw_scl = Vec::with_capacity(32 * 32 * 4);
+    for y in 0..32 {
+        for x in 0..32 {
+            let v = if x == 16 && y == 16 { 8.0f32 } else { 4.0f32 };
+            raw_scl.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let scl_bytes = crate::geotiff::encode_geotiff_f32(
+        32,
+        32,
+        &raw_scl,
+        [0.0, 0.0, 640.0, 640.0],
+        3857,
+        false,
+    );
+    let tmp_b04 = std::env::temp_dir().join(format!("cogzilla_focal_b04_{}.tif", std::process::id()));
+    let tmp_scl = std::env::temp_dir().join(format!("cogzilla_focal_scl_{}.tif", std::process::id()));
+    let tmp_stac = std::env::temp_dir().join(format!("cogzilla_focal_item_{}.json", std::process::id()));
+    std::fs::write(&tmp_b04, &b04_bytes).unwrap();
+    std::fs::write(&tmp_scl, &scl_bytes).unwrap();
+    let stac_item = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "focal-mixed",
+        "geometry": { "type": "Polygon", "coordinates": [[[-0.01,-0.01],[0.01,-0.01],[0.01,0.01],[-0.01,0.01],[-0.01,-0.01]]] },
+        "bbox": [-0.01, -0.01, 0.01, 0.01],
+        "properties": { "datetime": "2025-01-01T00:00:00Z" },
+        "assets": {
+            "b04": { "href": tmp_b04.display().to_string(), "type": "image/tiff; application=geotiff" },
+            "scl": { "href": tmp_scl.display().to_string(), "type": "image/tiff; application=geotiff" }
+        }
+    });
+    std::fs::write(&tmp_stac, stac_item.to_string()).unwrap();
+    let stac_url = tmp_stac.display().to_string();
+
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let call_req = |method: Method, uri: String, body: Bytes| {
+        let eng = engine.clone();
+        async move {
+            let mut rb = Request::builder().method(method).uri(uri);
+            if !body.is_empty() {
+                rb = rb.header("content-type", "application/json");
+            }
+            let resp = handle_request(eng, rb.body(Full::new(body)).unwrap())
+                .await
+                .unwrap();
+            let st = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (st, bytes)
+        }
+    };
+    let read_npy_f32 = |npy: &[u8]| -> Vec<f32> {
+        let hdr_len = usize::from(u16::from_le_bytes([npy[8], npy[9]]));
+        let data = &npy[10 + hdr_len..];
+        data.chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+
+    // A. Adjacent WebMercatorQuad tiles (1,0,0) and (1,1,0) with cloud-mask dilation r=4 across seam.
+    let expr_cloud = "where(focal_max(in(b2,%203,%208,%209),%204),%20nan,%20b1)";
+    let (st_l, npy_l) = call_req(
+        Method::GET,
+        format!("/cog/tiles/WebMercatorQuad/1/0/0.npy?url={cog_url}&expression={expr_cloud}&resampling=nearest&return_mask=false"),
+        Bytes::new(),
+    ).await;
+    assert_eq!(st_l, StatusCode::OK);
+    let (st_r, npy_r) = call_req(
+        Method::GET,
+        format!("/cog/tiles/WebMercatorQuad/1/1/0.npy?url={cog_url}&expression={expr_cloud}&resampling=nearest&return_mask=false"),
+        Bytes::new(),
+    ).await;
+    assert_eq!(st_r, StatusCode::OK);
+    let left_vals = read_npy_f32(&npy_l);
+    let right_vals = read_npy_f32(&npy_r);
+    assert_eq!(left_vals.len(), 256 * 256);
+    assert_eq!(right_vals.len(), 256 * 256);
+    // Cloud at (255, 128) dilates +/-4 px: in left tile x in 251..=255, in right tile x in 0..=3 (global 256..=259), y in 124..=132!
+    for y in 0..256 {
+        for x in 0..256 {
+            let v_l = left_vals[y * 256 + x];
+            let dil_l = (251..=255).contains(&x) && (124..=132).contains(&y);
+            if dil_l {
+                assert!(v_l.is_nan(), "left tile ({x},{y}) expected NaN, got {v_l}");
+            } else {
+                assert_eq!(v_l, 10_000.0, "left tile ({x},{y})");
+            }
+            let v_r = right_vals[y * 256 + x];
+            let dil_r = (0..=3).contains(&x) && (124..=132).contains(&y);
+            if dil_r {
+                assert!(v_r.is_nan(), "right tile ({x},{y}) expected NaN, got {v_r}");
+            } else {
+                assert_eq!(v_r, 10_000.0, "right tile ({x},{y})");
+            }
+        }
+    }
+
+    // B. Nested morphological opening/closing `focal_min(focal_max(in(b2, 8), 3), 3)` (halo=6) + constant 10_000.0 focal_std == 0.0
+    let (st_std, npy_std) = call_req(
+        Method::GET,
+        format!("/cog/tiles/WebMercatorQuad/1/0/0.npy?url={cog_url}&expression=focal_std(b1,%203)&resampling=nearest&return_mask=false"),
+        Bytes::new(),
+    ).await;
+    assert_eq!(st_std, StatusCode::OK);
+    let std_vals = read_npy_f32(&npy_std);
+    assert!(std_vals.iter().all(|&v| v == 0.0), "constant 10_000.0 focal_std must be exact 0.0");
+
+    let (st_open_l, npy_open_l) = call_req(
+        Method::GET,
+        format!("/cog/tiles/WebMercatorQuad/1/0/0.npy?url={cog_url}&expression=focal_min(focal_max(in(b2,%208),%203),%203)&resampling=nearest&return_mask=false"),
+        Bytes::new(),
+    ).await;
+    let (st_open_r, npy_open_r) = call_req(
+        Method::GET,
+        format!("/cog/tiles/WebMercatorQuad/1/1/0.npy?url={cog_url}&expression=focal_min(focal_max(in(b2,%208),%203),%203)&resampling=nearest&return_mask=false"),
+        Bytes::new(),
+    ).await;
+    assert_eq!(st_open_l, StatusCode::OK);
+    assert_eq!(st_open_r, StatusCode::OK);
+    let open_l = read_npy_f32(&npy_open_l);
+    let open_r = read_npy_f32(&npy_open_r);
+    // Closing a single pixel at (255, 128) restores 1.0 at (255, 128) and 0.0 everywhere else (including right tile x=0!).
+    assert_eq!(open_l[128 * 256 + 255], 1.0);
+    assert_eq!(open_r[128 * 256], 0.0);
+
+    // C. /cog/bbox parity
+    let (st_bbox, npy_bbox) = call_req(
+        Method::GET,
+        format!("/cog/bbox/{},{},{},{}/64x64.npy?coord_crs=EPSG:3857&dst_crs=EPSG:3857&url={cog_url}&expression=focal_std(b1,%204)&resampling=nearest&return_mask=false", -world, -world, world, world),
+        Bytes::new(),
+    ).await;
+    assert_eq!(st_bbox, StatusCode::OK);
+    assert!(read_npy_f32(&npy_bbox).iter().all(|&v| v == 0.0));
+
+    // D. STAC mixed-grid (10m b04 + 20m scl) cloud-mask dilation via /stac/bbox
+    let (st_stac, npy_stac) = call_req(
+        Method::GET,
+        format!("/stac/bbox/0,0,640,640/64x64.npy?coord_crs=EPSG:3857&dst_crs=EPSG:3857&url={stac_url}&assets=b04&assets=scl&expression=where(focal_max(in(scl,3,8,9),4),nan,b04)&resampling=nearest&return_mask=false"),
+        Bytes::new(),
+    ).await;
+    assert_eq!(st_stac, StatusCode::OK, "stac body={}", String::from_utf8_lossy(&npy_stac));
+    let stac_vals = read_npy_f32(&npy_stac);
+    assert_eq!(stac_vals.len(), 64 * 64);
+    // 20m pixel (16, 16) maps to 10m pixels [32..=33] x [32..=33]; dilated by r=4 => [28..=37] x [28..=37]!
+    for y in 0..64 {
+        for x in 0..64 {
+            let v = stac_vals[y * 64 + x];
+            if (28..=37).contains(&x) && (28..=37).contains(&y) {
+                assert!(v.is_nan(), "mixed-grid STAC ({x},{y}) expected NaN, got {v}");
+            } else {
+                assert_eq!(v, 10_000.0, "mixed-grid STAC ({x},{y})");
+            }
+        }
+    }
+
+    // E. 400 Bad Request rejections on /point, /points, /profile, /statistics, and DEM math
+    let pts_body = Bytes::from(r#"{"type":"Point","coordinates":[0.0,0.0]}"#);
+    let prof_body = Bytes::from(r#"{"type":"LineString","coordinates":[[0.0,0.0],[1.0,1.0]]}"#);
+    for (method, uri, body) in [
+        (Method::GET, format!("/cog/point/0,0?url={cog_url}&expression=focal_max(b1,2)"), Bytes::new()),
+        (Method::POST, format!("/cog/points?url={cog_url}&expression=focal_mean(b1,2)"), pts_body.clone()),
+        (Method::POST, format!("/cog/profile?url={cog_url}&expression=grad(b1)"), prof_body),
+        (Method::GET, format!("/cog/statistics?url={cog_url}&expression=focal_max(b1,2)"), Bytes::new()),
+        (Method::GET, format!("/cog/tiles/WebMercatorQuad/1/0/0.png?url={cog_url}&algorithm=hillshade&expression=focal_max(b1,2)"), Bytes::new()),
+        (Method::GET, format!("/stac/point/0.002,0.002?url={stac_url}&assets=b04&expression=focal_max(b1,2)"), Bytes::new()),
+        (Method::POST, format!("/stac/points?url={stac_url}&assets=b04&expression=focal_std(b1,2)"), pts_body),
+    ] {
+        let (st, resp_b) = call_req(method, uri.clone(), body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {uri}, got {st}: {}", String::from_utf8_lossy(&resp_b));
+    }
+
+    let _ = std::fs::remove_file(&tmp_cog);
+    let _ = std::fs::remove_file(&tmp_b04);
+    let _ = std::fs::remove_file(&tmp_scl);
+    let _ = std::fs::remove_file(&tmp_stac);
 }

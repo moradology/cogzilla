@@ -820,6 +820,33 @@ impl CogStore {
         self.nodata_views.entry(key).or_insert(view).clone()
     }
 
+    /// Return a view of `cog` with an external RPC00B sensor model attached (e.g. from STAC
+    /// `rpc:*` metadata or `.RPB` sidecar), preserving existing block cache entries via
+    /// `source_id` while allocating a distinct view `id` for downstream render caches.
+    pub fn with_rpc(
+        &self,
+        cog: &Arc<OpenedCog>,
+        rpc: cogzilla_tiff::RpcCoeffs,
+    ) -> Arc<OpenedCog> {
+        if !rpc.is_valid() {
+            return cog.clone();
+        }
+        if cog.index.rpc.as_deref() == Some(&rpc) {
+            return cog.clone();
+        }
+        let mut index = cog.index.clone();
+        index.attach_rpc(rpc);
+        Arc::new(OpenedCog {
+            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            source_id: cog.source_id,
+            sparse_fill: cog.sparse_fill,
+            uri: cog.uri.clone(),
+            index,
+            source: cog.source.clone(),
+            freshness: cog.freshness.snapshot(),
+        })
+    }
+
     /// The block of an unwritten tile of `cog`'s IFD `ifd_idx`: `None` (no data), or for a
     /// `?nodata=` view with a [`OpenedCog::sparse_fill`], a tile of that value. The fill is the
     /// parent's, so one tile per parent and IFD serves every view of it; it is kept in the block
@@ -840,16 +867,20 @@ impl CogStore {
             _ => 1,
         };
         let px = (ifd.tile_width as usize) * (ifd.tile_height as usize);
-        let wide = matches!(
-            ifd.sample_type,
-            cogzilla_raster::SampleType::Uint32
-                | cogzilla_raster::SampleType::Int32
-                | cogzilla_raster::SampleType::Uint64
-                | cogzilla_raster::SampleType::Int64
-                | cogzilla_raster::SampleType::Float64
-        );
+        let wide = ifd.sample_type.needs_f64();
+        let complex = ifd.sample_type.is_complex();
         let band = || cogzilla_codec::DecodedBand {
-            data: if wide {
+            data: if complex && wide {
+                BandData::ComplexF64 {
+                    re: vec![fill; px].into_boxed_slice(),
+                    im: vec![0.0; px].into_boxed_slice(),
+                }
+            } else if complex {
+                BandData::ComplexF32 {
+                    re: cogzilla_codec::AlignedF32Slab::filled(px, fill as f32),
+                    im: cogzilla_codec::AlignedF32Slab::filled(px, 0.0),
+                }
+            } else if wide {
                 BandData::F64(vec![fill; px].into_boxed_slice())
             } else {
                 BandData::F32(cogzilla_codec::AlignedF32Slab::filled(px, fill as f32))
@@ -859,8 +890,8 @@ impl CogStore {
             stats: cogzilla_codec::BlockStats {
                 all_nodata: false,
                 no_nodata: true,
-                min: fill as f32,
-                max: fill as f32,
+                min: fill.abs() as f32,
+                max: fill.abs() as f32,
             },
         };
         let tile = Arc::new(DecodedTile { bands: (0..bands).map(|_| band()).collect() });

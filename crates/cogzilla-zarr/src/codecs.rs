@@ -6,15 +6,15 @@
 
 use serde_json::Value;
 
-use crate::{ArrayMeta, Endianness, SampleType, StringDtype, ZarrError, ZarrVersion};
+use crate::scientific::{self, native_endian};
+use crate::{ArrayMeta, CodecSpec, Endianness, SampleType, StringDtype, ZarrError, ZarrVersion};
 
 /// Hard upper bound on a single decoded chunk (128 MiB), matching `cogzilla-codec`'s
 /// `MAX_DECODED_TILE_BYTES` to prevent hostile chunk headers from triggering OOM allocations.
 pub const MAX_DECODED_CHUNK_BYTES: usize = 128 * 1024 * 1024;
 
 /// Human-readable list of codecs supported by this build (included in `UnsupportedCodec` errors).
-pub const SUPPORTED_CODECS: &str =
-    "bytes, transpose, crc32c, fletcher32, gzip, zlib, zstd, lz4, blosc, shuffle, bitshuffle";
+pub const SUPPORTED_CODECS: &str = "bytes, transpose, crc32c, fletcher32, gzip, zlib, zstd, lz4, blosc, shuffle, bitshuffle, bitround, quantize, fixedscaleoffset, delta, astype, pcodec";
 
 /// Compute HDF5 `H5_checksum_fletcher32` (`numcodecs.Fletcher32` compatible) over `data`:
 /// 16-bit big-endian word pairs summed with `sum1 = 0, sum2 = 0` mod `65535`, odd trailing byte
@@ -99,33 +99,259 @@ pub fn decode_chunk_bytes(
     )
 }
 
+#[derive(Debug, Clone)]
+enum StageOp {
+    Crc32c,
+    Fletcher32,
+    Gzip,
+    Zlib,
+    Zstd,
+    Lz4,
+    Blosc,
+    Shuffle(Option<usize>),
+    BitShuffle(Option<usize>),
+    Bytes(Endianness),
+    Transpose(Vec<usize>),
+    BitRound,
+    Quantize,
+    FixedScaleOffset { scale: f64, offset: f64 },
+    Delta,
+    AsType,
+    Pcodec,
+}
+
+#[derive(Debug, Clone)]
+struct StageLayout {
+    op: StageOp,
+    logical_dtype: SampleType,
+    logical_endian: Endianness,
+    wire_dtype: SampleType,
+    wire_endian: Endianness,
+    wire_bytes: usize,
+    pending_checksum_bytes: usize,
+    after_pcodec: bool,
+}
+
+#[inline]
+pub(crate) fn canonical_codec_name(raw: &str) -> &str {
+    let bare = raw.strip_prefix("numcodecs.").unwrap_or(raw);
+    match bare {
+        "pco" => "pcodec",
+        other => other,
+    }
+}
+
+/// Maximum sample width (in bytes) across `meta.dtype` and any intermediate wire dtype produced by
+/// dtype-changing codecs in `meta.codecs` or `sharding_indexed` `inner_codecs`.
+pub fn max_decoded_bytes_per_sample(meta: &ArrayMeta) -> Result<usize, ZarrError> {
+    let cur_dtype = meta.numeric_dtype()?;
+    let mut max_bps = cur_dtype.bytes_per_sample();
+    let sharding = crate::ShardingConfig::from_meta(meta)?;
+    let codecs = sharding
+        .as_ref()
+        .map(|s| s.inner_codecs.as_slice())
+        .unwrap_or(&meta.codecs);
+
+    for codec in codecs {
+        let key = match canonical_codec_name(&codec.name) {
+            "fixedscaleoffset" | "delta" | "quantize" => Some("astype"),
+            "astype" => Some("encode_dtype"),
+            _ => None,
+        };
+        if let Some(field) = key
+            && let Some(dtype_str) = codec.configuration.get(field).and_then(Value::as_str)
+            && let Ok((dt, _)) = crate::parse_codec_dtype(dtype_str)
+        {
+            max_bps = max_bps.max(dt.bytes_per_sample());
+        }
+    }
+    Ok(max_bps)
+}
+
+fn parse_bytes_endian(cfg: &Value) -> Endianness {
+    cfg.get("endian")
+        .and_then(Value::as_str)
+        .map(|e| {
+            if e == "big" {
+                Endianness::Big
+            } else {
+                Endianness::Little
+            }
+        })
+        .unwrap_or(Endianness::Little)
+}
+
+fn resolve_stage_plan(
+    meta: &ArrayMeta,
+    chunk_shape: &[u64],
+    codecs: &[CodecSpec],
+    chunk_key: &str,
+) -> Result<(usize, Vec<StageLayout>), ZarrError> {
+    let mut cur_dtype = meta.numeric_dtype()?;
+    let mut cur_endian = meta.endianness;
+    let mut cur_bytes = expected_chunk_bytes(chunk_shape, cur_dtype, chunk_key)?;
+    let logical_bytes = cur_bytes;
+    let mut pending_checksums = 0usize;
+    let mut seen_pcodec = false;
+    let mut stages = Vec::with_capacity(codecs.len());
+
+    for codec in codecs {
+        let pending_checksum_bytes = 4 * pending_checksums;
+        let after_pcodec = seen_pcodec;
+        let logical_dtype = cur_dtype;
+        let logical_endian = cur_endian;
+        let mut wire_dtype = cur_dtype;
+        let mut wire_endian = cur_endian;
+        let mut wire_bytes = cur_bytes;
+
+        let op = match canonical_codec_name(&codec.name) {
+            "crc32c" => {
+                pending_checksums += 1;
+                StageOp::Crc32c
+            }
+            "fletcher32" => {
+                pending_checksums += 1;
+                StageOp::Fletcher32
+            }
+            "gzip" => StageOp::Gzip,
+            "zlib" => StageOp::Zlib,
+            "zstd" => StageOp::Zstd,
+            "lz4" => StageOp::Lz4,
+            "blosc" => StageOp::Blosc,
+            "shuffle" => {
+                let elem_size = codec
+                    .configuration
+                    .get("elementsize")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize);
+                StageOp::Shuffle(elem_size)
+            }
+            "bitshuffle" => {
+                let elem_size = codec
+                    .configuration
+                    .get("elementsize")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize);
+                StageOp::BitShuffle(elem_size)
+            }
+            "bytes" => {
+                let endian = parse_bytes_endian(&codec.configuration);
+                wire_endian = endian;
+                StageOp::Bytes(endian)
+            }
+            "transpose" => {
+                let order =
+                    parse_transpose_order(&codec.configuration, chunk_shape.len(), chunk_key)?;
+                StageOp::Transpose(order)
+            }
+            "bitround" => {
+                scientific::validate_bitround_config(&codec.configuration, cur_dtype, chunk_key)?;
+                StageOp::BitRound
+            }
+            "quantize" => {
+                let (wd, we) = scientific::parse_quantize_config(
+                    &codec.configuration,
+                    cur_dtype,
+                    cur_endian,
+                    chunk_key,
+                )?;
+                wire_dtype = wd;
+                wire_endian = we;
+                wire_bytes = expected_chunk_bytes(chunk_shape, wire_dtype, chunk_key)?;
+                StageOp::Quantize
+            }
+            "fixedscaleoffset" => {
+                let fso = scientific::parse_fixedscaleoffset_config(
+                    &codec.configuration,
+                    cur_dtype,
+                    cur_endian,
+                    chunk_key,
+                )?;
+                wire_dtype = fso.wire_dtype;
+                wire_endian = fso.wire_endian;
+                wire_bytes = expected_chunk_bytes(chunk_shape, wire_dtype, chunk_key)?;
+                StageOp::FixedScaleOffset {
+                    scale: fso.scale,
+                    offset: fso.offset,
+                }
+            }
+            "delta" => {
+                let (wd, we) = scientific::parse_delta_config(
+                    &codec.configuration,
+                    cur_dtype,
+                    cur_endian,
+                    chunk_key,
+                )?;
+                wire_dtype = wd;
+                wire_endian = we;
+                wire_bytes = expected_chunk_bytes(chunk_shape, wire_dtype, chunk_key)?;
+                StageOp::Delta
+            }
+            "astype" => {
+                let (wd, we) = scientific::parse_astype_config(
+                    &codec.configuration,
+                    cur_dtype,
+                    chunk_key,
+                )?;
+                wire_dtype = wd;
+                wire_endian = we;
+                wire_bytes = expected_chunk_bytes(chunk_shape, wire_dtype, chunk_key)?;
+                StageOp::AsType
+            }
+            "pcodec" => {
+                scientific::validate_pcodec_dtype(cur_dtype, chunk_key)?;
+                seen_pcodec = true;
+                StageOp::Pcodec
+            }
+            _ => {
+                return Err(ZarrError::UnsupportedCodec {
+                    codec: codec.name.clone(),
+                    chunk_key: chunk_key.to_string(),
+                    supported: SUPPORTED_CODECS,
+                });
+            }
+        };
+
+        stages.push(StageLayout {
+            op,
+            logical_dtype,
+            logical_endian,
+            wire_dtype,
+            wire_endian,
+            wire_bytes,
+            pending_checksum_bytes,
+            after_pcodec,
+        });
+        cur_dtype = wire_dtype;
+        cur_endian = wire_endian;
+        cur_bytes = wire_bytes;
+    }
+
+    Ok((logical_bytes, stages))
+}
+
 /// Decode a raw chunk payload with an explicit chunk shape and codec list (also usable by
 /// inner chunks of a v3 shard).
 pub fn decode_chunk_with_shape(
     meta: &ArrayMeta,
     chunk_shape: &[u64],
-    codecs: &[crate::CodecSpec],
+    codecs: &[CodecSpec],
     raw: &[u8],
     chunk_key: &str,
 ) -> Result<Vec<u8>, ZarrError> {
-    let dtype = meta.numeric_dtype()?;
-    let expected = expected_chunk_bytes(chunk_shape, dtype, chunk_key)?;
+    let (logical_bytes, stages) = resolve_stage_plan(meta, chunk_shape, codecs, chunk_key)?;
     let mut buf = raw.to_vec();
     let mut endian_handled = false;
 
     // Decode runs in reverse of declared (encode) order: outermost bytes-to-bytes first, then
-    // array-to-bytes (`bytes`), then array-to-array (`transpose`).
-    // Any checksum filter declared before a compressor (`codecs[..idx]`) adds a 4-byte trailer
-    // inside the compressed stream, so add 4 bytes per still-pending checksum to the compressor's
-    // expected output length.
-    for (idx, codec) in codecs.iter().enumerate().rev() {
-        let pending_checksum_bytes = 4 * codecs[..idx]
-            .iter()
-            .filter(|c| matches!(c.name.as_str(), "fletcher32" | "crc32c"))
-            .count();
-        let stage_expected = expected.saturating_add(pending_checksum_bytes);
-        match codec.name.as_str() {
-            "crc32c" => {
+    // array-to-bytes (`bytes`), then array-to-array (`transpose`, `fixedscaleoffset`, `delta`,
+    // `astype`, `bitround`, `quantize`).
+    for stage in stages.iter().rev() {
+        let stage_expected = stage
+            .wire_bytes
+            .saturating_add(stage.pending_checksum_bytes);
+        match &stage.op {
+            StageOp::Crc32c => {
                 if buf.len() < 4 {
                     return Err(ZarrError::Codec {
                         codec: "crc32c".into(),
@@ -147,7 +373,7 @@ pub fn decode_chunk_with_shape(
                 }
                 buf.truncate(body_len);
             }
-            "fletcher32" => {
+            StageOp::Fletcher32 => {
                 if buf.len() < 4 {
                     return Err(ZarrError::Codec {
                         codec: "fletcher32".into(),
@@ -172,81 +398,169 @@ pub fn decode_chunk_with_shape(
                 }
                 buf.truncate(body_len);
             }
-            "gzip" => {
-                buf = decompress_gzip(&buf, stage_expected, chunk_key)?;
+            StageOp::Gzip => {
+                buf = if stage.after_pcodec {
+                    decompress_bounded(&buf, "gzip", chunk_key, |s, cap| {
+                        decompress_gzip(s, cap, chunk_key)
+                    })?
+                } else {
+                    decompress_gzip(&buf, stage_expected, chunk_key)?
+                };
             }
-            "zlib" => {
-                buf = decompress_zlib(&buf, stage_expected, chunk_key)?;
+            StageOp::Zlib => {
+                buf = if stage.after_pcodec {
+                    decompress_bounded(&buf, "zlib", chunk_key, |s, cap| {
+                        decompress_zlib(s, cap, chunk_key)
+                    })?
+                } else {
+                    decompress_zlib(&buf, stage_expected, chunk_key)?
+                };
             }
-            "zstd" => {
-                buf = decompress_zstd(&buf, stage_expected, chunk_key)?;
+            StageOp::Zstd => {
+                buf = if stage.after_pcodec {
+                    decompress_bounded(&buf, "zstd", chunk_key, |s, cap| {
+                        decompress_zstd(s, cap, chunk_key)
+                    })?
+                } else {
+                    decompress_zstd(&buf, stage_expected, chunk_key)?
+                };
             }
-            "lz4" => {
-                buf = decompress_lz4(&buf, stage_expected, chunk_key)?;
+            StageOp::Lz4 => {
+                let cap = if stage.after_pcodec {
+                    MAX_DECODED_CHUNK_BYTES
+                } else {
+                    stage_expected
+                };
+                buf = decompress_lz4(&buf, cap, chunk_key)?;
             }
-            "blosc" => {
-                buf = crate::blosc::decompress_blosc(&buf, stage_expected, chunk_key)?;
+            StageOp::Blosc => {
+                let cap = if stage.after_pcodec {
+                    MAX_DECODED_CHUNK_BYTES
+                } else {
+                    stage_expected
+                };
+                buf = crate::blosc::decompress_blosc(&buf, cap, chunk_key)?;
             }
-            "shuffle" => {
-                let elem_size = codec
-                    .configuration
-                    .get("elementsize")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as usize)
-                    .unwrap_or_else(|| meta.dtype.bytes_per_sample());
+            StageOp::Shuffle(explicit) => {
+                let elem_size = explicit.unwrap_or_else(|| stage.wire_dtype.bytes_per_sample());
                 buf = unshuffle_bytes(&buf, elem_size, chunk_key)?;
             }
-            "bitshuffle" => {
-                let elem_size = codec
-                    .configuration
-                    .get("elementsize")
-                    .and_then(Value::as_u64)
-                    .map(|v| v as usize)
-                    .unwrap_or_else(|| meta.dtype.bytes_per_sample());
+            StageOp::BitShuffle(explicit) => {
+                let elem_size = explicit.unwrap_or_else(|| stage.wire_dtype.bytes_per_sample());
                 buf = unbitshuffle_bytes(&buf, elem_size, chunk_key)?;
             }
-            "bytes" => {
-                let endian = codec
-                    .configuration
-                    .get("endian")
-                    .and_then(Value::as_str)
-                    .map(|e| {
-                        if e == "big" {
-                            Endianness::Big
-                        } else {
-                            Endianness::Little
-                        }
-                    })
-                    .unwrap_or(Endianness::Little);
-                ensure_exact_len(&buf, expected, "bytes", chunk_key)?;
-                convert_endian_to_native(&mut buf, meta.dtype.bytes_per_sample(), endian);
+            StageOp::Bytes(endian) => {
+                ensure_exact_len(&buf, stage.wire_bytes, "bytes", chunk_key)?;
+                convert_endian_to_native(&mut buf, stage.wire_dtype.component_bytes(), *endian);
                 endian_handled = true;
             }
-            "transpose" => {
-                ensure_exact_len(&buf, expected, "transpose", chunk_key)?;
-                let order = parse_transpose_order(&codec.configuration, chunk_shape.len(), chunk_key)?;
-                buf = untranspose(&buf, chunk_shape, &order, meta.dtype.bytes_per_sample(), chunk_key)?;
+            StageOp::Transpose(order) => {
+                ensure_exact_len(&buf, stage.wire_bytes, "transpose", chunk_key)?;
+                buf = untranspose(
+                    &buf,
+                    chunk_shape,
+                    order,
+                    stage.wire_dtype.bytes_per_sample(),
+                    chunk_key,
+                )?;
             }
-            other => {
-                return Err(ZarrError::UnsupportedCodec {
-                    codec: other.to_string(),
-                    chunk_key: chunk_key.to_string(),
-                    supported: SUPPORTED_CODECS,
-                });
+            StageOp::BitRound => {
+                ensure_exact_len(&buf, stage.wire_bytes, "bitround", chunk_key)?;
+            }
+            StageOp::Quantize => {
+                ensure_exact_len(&buf, stage.wire_bytes, "quantize", chunk_key)?;
+                if stage.wire_dtype != stage.logical_dtype
+                    || (!endian_handled && stage.wire_endian != stage.logical_endian)
+                {
+                    let in_endian = if endian_handled {
+                        native_endian()
+                    } else {
+                        stage.wire_endian
+                    };
+                    buf = scientific::decode_astype(
+                        &buf,
+                        stage.wire_dtype,
+                        in_endian,
+                        stage.logical_dtype,
+                        chunk_key,
+                    )?;
+                    endian_handled = true;
+                }
+            }
+            StageOp::FixedScaleOffset { scale, offset } => {
+                ensure_exact_len(&buf, stage.wire_bytes, "fixedscaleoffset", chunk_key)?;
+                let in_endian = if endian_handled {
+                    native_endian()
+                } else {
+                    stage.wire_endian
+                };
+                buf = scientific::decode_fixedscaleoffset(
+                    &buf,
+                    stage.wire_dtype,
+                    in_endian,
+                    stage.logical_dtype,
+                    *scale,
+                    *offset,
+                    chunk_key,
+                )?;
+                endian_handled = true;
+            }
+            StageOp::Delta => {
+                ensure_exact_len(&buf, stage.wire_bytes, "delta", chunk_key)?;
+                let in_endian = if endian_handled {
+                    native_endian()
+                } else {
+                    stage.wire_endian
+                };
+                buf = scientific::decode_delta(
+                    &buf,
+                    stage.wire_dtype,
+                    in_endian,
+                    stage.logical_dtype,
+                    chunk_key,
+                )?;
+                endian_handled = true;
+            }
+            StageOp::AsType => {
+                ensure_exact_len(&buf, stage.wire_bytes, "astype", chunk_key)?;
+                let in_endian = if endian_handled {
+                    native_endian()
+                } else {
+                    stage.wire_endian
+                };
+                buf = scientific::decode_astype(
+                    &buf,
+                    stage.wire_dtype,
+                    in_endian,
+                    stage.logical_dtype,
+                    chunk_key,
+                )?;
+                endian_handled = true;
+            }
+            StageOp::Pcodec => {
+                let expected_elems = stage.wire_bytes / stage.wire_dtype.bytes_per_sample();
+                buf = scientific::decode_pcodec(&buf, stage.wire_dtype, expected_elems, chunk_key)?;
+                endian_handled = true;
             }
         }
     }
 
     // Verify final decoded length matches declared chunk shape.
-    ensure_exact_len(&buf, expected, "chunk", chunk_key)?;
+    ensure_exact_len(&buf, logical_bytes, "chunk", chunk_key)?;
 
     // Zarr v2 carries endianness in dtype (not a `bytes` codec) and optional Fortran order.
     if meta.version == ZarrVersion::V2 && !endian_handled {
-        convert_endian_to_native(&mut buf, meta.dtype.bytes_per_sample(), meta.endianness);
+        convert_endian_to_native(&mut buf, meta.dtype.component_bytes(), meta.endianness);
     }
     if meta.order_f && chunk_shape.len() > 1 {
         let f_order: Vec<usize> = (0..chunk_shape.len()).rev().collect();
-        buf = untranspose(&buf, chunk_shape, &f_order, meta.dtype.bytes_per_sample(), chunk_key)?;
+        buf = untranspose(
+            &buf,
+            chunk_shape,
+            &f_order,
+            meta.dtype.bytes_per_sample(),
+            chunk_key,
+        )?;
     }
 
     Ok(buf)
@@ -321,7 +635,7 @@ pub fn decode_string_chunk(
     let mut buf = raw.to_vec();
     let mut endian_handled = false;
     for codec in meta.codecs.iter().rev() {
-        match codec.name.as_str() {
+        match canonical_codec_name(&codec.name) {
             "vlen-utf8" => {}
             "crc32c" => {
                 if buf.len() < 4 {
@@ -397,8 +711,9 @@ pub fn decode_string_chunk(
                 }
             }
             other => {
+                let _ = other;
                 return Err(ZarrError::UnsupportedCodec {
-                    codec: other.to_string(),
+                    codec: codec.name.clone(),
                     chunk_key: chunk_key.to_string(),
                     supported: SUPPORTED_CODECS,
                 });
@@ -1390,5 +1705,522 @@ mod tests {
             decode_string_chunk(&v_meta, &v_comp, "0", 2).unwrap(),
             vec!["historical", "ssp245"]
         );
+    }
+
+    #[test]
+    fn complex_big_endian_swaps_per_component_not_across_re_im() {
+        // >c8 (big-endian complex64): byteswapping must use component width 4 (keeping re then im),
+        // NOT 8 (which would swap re and im).
+        let meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":">c8"}"#,
+            None,
+        )
+        .unwrap();
+        let pairs: [(f32, f32); 4] = [(1.25, -3.5), (-7.0, 0.25), (10.0, 20.0), (-0.5, -1.5)];
+        let mut raw = Vec::with_capacity(32);
+        for (r, i) in pairs {
+            raw.extend_from_slice(&r.to_be_bytes());
+            raw.extend_from_slice(&i.to_be_bytes());
+        }
+        let decoded = decode_chunk_bytes(&meta, &raw, "0.0").unwrap();
+        for (idx, (want_r, want_i)) in pairs.iter().enumerate() {
+            let r = f32::from_ne_bytes(decoded[idx * 8..idx * 8 + 4].try_into().unwrap());
+            let i = f32::from_ne_bytes(decoded[idx * 8 + 4..idx * 8 + 8].try_into().unwrap());
+            assert_eq!(r, *want_r);
+            assert_eq!(i, *want_i);
+        }
+
+        // v3 complex128 with big-endian bytes codec + transpose
+        let meta_v3 = ArrayMeta::from_v3(
+            br#"{"zarr_format":3,"shape":[2,2],"data_type":"complex128","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"big"}}]}"#,
+        )
+        .unwrap();
+        let dpairs: [(f64, f64); 4] = [(1.5, -2.5), (3.25, -4.75), (5.5, 6.5), (-7.25, 8.125)];
+        let mut raw_v3 = Vec::with_capacity(64);
+        for (r, i) in dpairs {
+            raw_v3.extend_from_slice(&r.to_be_bytes());
+            raw_v3.extend_from_slice(&i.to_be_bytes());
+        }
+        let dec_v3 = decode_chunk_bytes(&meta_v3, &raw_v3, "c/0/0").unwrap();
+        for (idx, (want_r, want_i)) in dpairs.iter().enumerate() {
+            let r = f64::from_ne_bytes(dec_v3[idx * 16..idx * 16 + 8].try_into().unwrap());
+            let i = f64::from_ne_bytes(dec_v3[idx * 16 + 8..idx * 16 + 16].try_into().unwrap());
+            assert_eq!(r, *want_r);
+            assert_eq!(i, *want_i);
+        }
+    }
+
+    fn b64_decode(s: &str) -> Vec<u8> {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.decode(s).unwrap()
+    }
+
+    #[test]
+    fn python_parity_fixedscaleoffset_v2_shuffle_zstd_and_v3_be_blosc() {
+        // 1. V2 FixedScaleOffset(f8->i2) + Shuffle(2) + Zstd
+        let v2_zarray = br#"{"shape":[2,3],"chunks":[2,3],"dtype":"<f8","fill_value":0.0,"order":"C","filters":[{"id":"fixedscaleoffset","scale":100.0,"offset":250.0,"dtype":"<f8","astype":"<i2"},{"id":"shuffle","elementsize":2}],"dimension_separator":".","compressor":{"id":"zstd","level":3},"zarr_format":2}"#;
+        let v2_meta = ArrayMeta::from_v2(v2_zarray, None).unwrap();
+        let v2_raw = b64_decode("KLUv/SAMYQAADIahCwCbAAD/CQD/");
+        let v2_dec = decode_chunk_bytes(&v2_meta, &v2_raw, "0.0").unwrap();
+        let v2_vals: Vec<f64> = v2_dec
+            .chunks_exact(8)
+            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        let expected = [250.12_f64, 251.34, 249.05, 273.15, 250.0, 248.99];
+        assert_eq!(v2_vals, expected);
+
+        // 2. V3 numcodecs.fixedscaleoffset(f8->i2) + bytes(big) + blosc(zstd+shuffle)
+        let v3_json = br#"{"shape":[2,3],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,3]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0.0,"codecs":[{"name":"numcodecs.fixedscaleoffset","configuration":{"offset":250.0,"scale":100.0,"dtype":"float64","astype":"int16"}},{"name":"bytes","configuration":{"endian":"big"}},{"name":"blosc","configuration":{"typesize":2,"cname":"zstd","clevel":3,"shuffle":"shuffle","blocksize":0}}],"zarr_format":3}"#;
+        let v3_meta = ArrayMeta::from_v3(v3_json).unwrap();
+        let v3_raw = b64_decode("AgGTAgwAAAAMAAAAHAAAAAAMAIb/oQkLAAD/mw==");
+        let v3_dec = decode_chunk_bytes(&v3_meta, &v3_raw, "c/0/0").unwrap();
+        let v3_vals: Vec<f64> = v3_dec
+            .chunks_exact(8)
+            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(v3_vals, expected);
+    }
+
+    #[test]
+    fn python_parity_fixedscaleoffset_nan_propagation_and_errors() {
+        let zarray = br#"{"shape":[2,2],"chunks":[2,2],"dtype":"<f8","fill_value":0.0,"order":"C","filters":[{"id":"fixedscaleoffset","scale":2.0,"offset":1.5,"dtype":"<f8","astype":"<f4"}],"dimension_separator":".","compressor":{"id":"zstd","level":3},"zarr_format":2}"#;
+        let meta = ArrayMeta::from_v2(zarray, None).unwrap();
+        let raw = b64_decode("KLUv/SAQgQAAAACQQQAAwH8AACDBAABAwA==");
+        let dec = decode_chunk_bytes(&meta, &raw, "0.0").unwrap();
+        let bits: Vec<u64> = dec
+            .chunks_exact(8)
+            .map(|c| u64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            bits,
+            [4622100592565682176, 9221120237041090560, 13838435755002691584, 0]
+        );
+
+        // scale == 0.0 -> ZarrError::Codec
+        let zero_scale = make_meta(
+            vec![2, 2],
+            SampleType::Float64,
+            Endianness::Little,
+            vec![CodecSpec {
+                name: "fixedscaleoffset".into(),
+                configuration: serde_json::json!({"scale": 0.0, "offset": 0.0, "dtype": "<f8", "astype": "<i2"}),
+            }],
+        );
+        let err = decode_chunk_bytes(&zero_scale, &[0u8; 8], "c/0/0").unwrap_err();
+        assert!(matches!(err, ZarrError::Codec { ref codec, .. } if codec == "fixedscaleoffset"), "{err}");
+    }
+
+    #[test]
+    fn python_parity_v2_order_f_delta_crossing_i32_max_and_omitted_astype() {
+        let zarray = br#"{"shape":[3,4],"chunks":[3,4],"dtype":"<i8","fill_value":0,"order":"F","filters":[{"id":"delta","dtype":"<i8","astype":"<i4"}],"dimension_separator":".","compressor":{"id":"zstd","level":3},"zarr_format":2}"#;
+        let meta = ArrayMeta::from_v2(zarray, None).unwrap();
+        let raw = b64_decode("KLUv/SAwpQAAYACUNXcADicHgKd78wIAL0hmHRc=");
+        let dec = decode_chunk_bytes(&meta, &raw, "0.0").unwrap();
+        let vals: Vec<i64> = dec
+            .chunks_exact(8)
+            .map(|c| i64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        let expected: Vec<i64> = (0..12).map(|i| 2_000_000_000 + i * 30_000_000).collect();
+        assert_eq!(vals, expected);
+
+        // Delta with astype: null (defaults to dtype) and u4 <- i2 wrapping negative deltas
+        let meta_null = make_meta(
+            vec![4],
+            SampleType::Int32,
+            Endianness::Little,
+            vec![CodecSpec {
+                name: "numcodecs.delta".into(),
+                configuration: serde_json::json!({"dtype": "int32", "astype": null}),
+            }],
+        );
+        let enc_null: Vec<u8> = [10i32, -3, 5, 2]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let dec_null: Vec<i32> = decode_chunk_bytes(&meta_null, &enc_null, "c/0")
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| i32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(dec_null, [10, 7, 12, 14]);
+
+        let meta_u4_i2 = make_meta(
+            vec![4],
+            SampleType::Uint32,
+            Endianness::Little,
+            vec![CodecSpec {
+                name: "delta".into(),
+                configuration: serde_json::json!({"dtype": "<u4", "astype": "<i2"}),
+            }],
+        );
+        let enc_u4_i2: Vec<u8> = [100i16, -5, 20, -10]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let dec_u4_i2: Vec<u32> = decode_chunk_bytes(&meta_u4_i2, &enc_u4_i2, "c/0")
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(dec_u4_i2, [100, 95, 115, 105]);
+    }
+
+    #[test]
+    fn python_parity_bitround_quantize_and_astype_v2_and_v3() {
+        // V3 numcodecs.bitround + numcodecs.astype + bytes + zstd
+        let v3_json = br#"{"shape":[2,2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0.0,"codecs":[{"name":"numcodecs.bitround","configuration":{"keepbits":10}},{"name":"numcodecs.astype","configuration":{"encode_dtype":"<f4","decode_dtype":"<f8"}},{"name":"bytes","configuration":{"endian":"little"}},{"name":"zstd","configuration":{"level":3,"checksum":false}}],"zarr_format":3}"#;
+        let v3_meta = ArrayMeta::from_v3(v3_json).unwrap();
+        let v3_raw = b64_decode("KLUv/SAQgQAAAACePwBgGsYAgAE5AAAqQg==");
+        let v3_bits: Vec<u64> = decode_chunk_bytes(&v3_meta, &v3_raw, "c/0/0")
+            .unwrap()
+            .chunks_exact(8)
+            .map(|c| u64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            v3_bits,
+            [4608237949962682368, 13890029238624452608, 4548688400202334208, 4631178160564600832]
+        );
+
+        // V2 quantize + bitround + zstd
+        let v2_zarray = br#"{"shape":[2,3],"chunks":[2,3],"dtype":"<f8","fill_value":0.0,"order":"C","filters":[{"id":"quantize","digits":3,"dtype":"<f8","astype":"<f8"},{"id":"bitround","keepbits":12}],"dimension_separator":".","compressor":{"id":"zstd","level":3},"zarr_format":2}"#;
+        let v2_meta = ArrayMeta::from_v2(v2_zarray, None).unwrap();
+        let v2_raw = b64_decode("KLUv/SAw5QAAeAAAoMk/AKDZMOOY6QDwPwUAYGAw8MpgEIgBsA==");
+        let v2_bits: Vec<u64> = decode_chunk_bytes(&v2_meta, &v2_raw, "0.0")
+            .unwrap()
+            .chunks_exact(8)
+            .map(|c| u64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            v2_bits,
+            [0, 4596380816568745984, 4600884416196116480, 4603576020660912128, 4605379219730464768, 4607182418800017408]
+        );
+
+        // Invalid bitround keepbits > 23 for float32 -> Codec error
+        let bad_br = make_meta(
+            vec![2, 2],
+            SampleType::Float32,
+            Endianness::Little,
+            vec![CodecSpec {
+                name: "bitround".into(),
+                configuration: serde_json::json!({"keepbits": 24}),
+            }],
+        );
+        let err = decode_chunk_bytes(&bad_br, &[0u8; 16], "c/0/0").unwrap_err();
+        assert!(matches!(err, ZarrError::Codec { ref codec, .. } if codec == "bitround"), "{err}");
+
+        // Invalid quantize on integer dtype -> Codec error
+        let bad_q = make_meta(
+            vec![2, 2],
+            SampleType::Int16,
+            Endianness::Little,
+            vec![CodecSpec {
+                name: "quantize".into(),
+                configuration: serde_json::json!({"digits": 2}),
+            }],
+        );
+        let err_q = decode_chunk_bytes(&bad_q, &[0u8; 8], "c/0/0").unwrap_err();
+        assert!(matches!(err_q, ZarrError::Codec { ref codec, .. } if codec == "quantize"), "{err_q}");
+    }
+
+    #[test]
+    fn transpose_combined_with_fixedscaleoffset_tracks_wire_vs_logical_elem_size() {
+        // Non-square [2, 3] chunk: logical f64 -> fixedscaleoffset(i16) -> transpose([1, 0]) -> bytes(little)
+        let samples = [10.0_f64, 11.0, 12.0, 13.0, 14.0, 15.0];
+        // Encoded i16 values (scale=10, offset=0): [100, 110, 120, 130, 140, 150]
+        // Transposed [3, 2] stored order: [(0,0)=100, (1,0)=130, (0,1)=110, (1,1)=140, (0,2)=120, (1,2)=150]
+        let wire: Vec<u8> = [100i16, 130, 110, 140, 120, 150]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let meta = make_meta(
+            vec![2, 3],
+            SampleType::Float64,
+            Endianness::Little,
+            vec![
+                CodecSpec {
+                    name: "numcodecs.fixedscaleoffset".into(),
+                    configuration: serde_json::json!({"scale": 10.0, "offset": 0.0, "dtype": "float64", "astype": "int16"}),
+                },
+                CodecSpec {
+                    name: "transpose".into(),
+                    configuration: serde_json::json!({"order": [1, 0]}),
+                },
+                CodecSpec {
+                    name: "bytes".into(),
+                    configuration: serde_json::json!({"endian": "little"}),
+                },
+            ],
+        );
+        let dec = decode_chunk_bytes(&meta, &wire, "c/0/0").unwrap();
+        let got: Vec<f64> = dec
+            .chunks_exact(8)
+            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(got, samples);
+    }
+
+    #[test]
+    fn hostile_u8_to_f64_expansion_exceeding_128mib_fails_before_allocation() {
+        // 32 MiB of u8 wire (33_554_432 elements) expands 8x to 256 MiB of f64 (> 128 MiB cap).
+        let meta = make_meta(
+            vec![4096, 8192],
+            SampleType::Float64,
+            Endianness::Little,
+            vec![CodecSpec {
+                name: "fixedscaleoffset".into(),
+                configuration: serde_json::json!({"scale": 1.0, "offset": 0.0, "dtype": "<f8", "astype": "|u1"}),
+            }],
+        );
+        let err = decode_chunk_bytes(&meta, &[], "c/0/0").unwrap_err();
+        assert!(matches!(err, ZarrError::ChunkTooLarge { .. }), "{err}");
+    }
+
+    #[test]
+    fn python_parity_pcodec_all_dtypes_multichunk_v2_v3_and_fso() {
+        // V2 pcodec across f32, f64, f16, i16, i32, u16, u32 (including >f4 no double-swap)
+        let f32_raw = b64_decode("cGNvIQMAAgEEAQUDAAAAEAD4///+AQEBAMB/AAAAAAEAkIABACBAAA==");
+        let f32_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<f4","compressor":{"id":"pcodec","level":4}}"#,
+            None,
+        )
+        .unwrap();
+        let f32_got: Vec<f32> = decode_chunk_bytes(&f32_meta, &f32_raw, "0.0")
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(f32_got, [1.25_f32, -2.5, 3.75, 0.0]);
+
+        // Same payload on a V2 >f4 array: pcodec outputs native endianness, must NOT double-swap!
+        let f32_be_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":">f4","compressor":{"id":"pco"}}"#,
+            None,
+        )
+        .unwrap();
+        let f32_be_got: Vec<f32> = decode_chunk_bytes(&f32_be_meta, &f32_raw, "0.0")
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(f32_be_got, [1.25_f32, -2.5, 3.75, 0.0]);
+
+        let f64_raw = b64_decode("cGNvIQMAAgEEAQYDAAAAQgDg///////d8gcAAAAAAABCFjAAAAAAAABmOWAAAAAAAAAAecAAYwAA");
+        let f64_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<f8","compressor":{"id":"pcodec","level":4}}"#,
+            None,
+        )
+        .unwrap();
+        let f64_got: Vec<f64> = decode_chunk_bytes(&f64_meta, &f64_raw, "0.0")
+            .unwrap()
+            .chunks_exact(8)
+            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(f64_got, [100.125_f64, -200.5, 300.75, 400.0]);
+
+        let f16_raw = b64_decode("cGNvIQMAAgEEAQkDAAAAEAD4+4GBfgAAwZGBQAA=");
+        let f16_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<f2","compressor":{"id":"pcodec","level":4}}"#,
+            None,
+        )
+        .unwrap();
+        let f16_bits: Vec<u16> = decode_chunk_bytes(&f16_meta, &f16_raw, "0.0")
+            .unwrap()
+            .chunks_exact(2)
+            .map(|c| u16::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        // 1.5=0x3E00, -2.25=0xC080, 42.0=0x5140, 0.0=0x0000
+        assert_eq!(f16_bits, [0x3E00, 0xC080, 0x5140, 0x0000]);
+
+        let i16_raw = b64_decode("cGNvIQMAAgEEAQgDAAAAEAAAg2uWj/YxQwAAAA==");
+        let i16_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<i2","compressor":{"id":"pcodec","level":4}}"#,
+            None,
+        )
+        .unwrap();
+        let i16_got: Vec<i16> = decode_chunk_bytes(&i16_meta, &i16_raw, "0.0")
+            .unwrap()
+            .chunks_exact(2)
+            .map(|c| i16::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(i16_got, [-10i16, 20, 300, -4000]);
+
+        let i32_raw = b64_decode("cGNvIQMAAgEEAQMDAAAAEAAAuBf+uwBggjsgCyDwsxoAAAAA");
+        let i32_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<i4","compressor":{"id":"pcodec","level":4}}"#,
+            None,
+        )
+        .unwrap();
+        let i32_got: Vec<i32> = decode_chunk_bytes(&i32_meta, &i32_raw, "0.0")
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| i32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(i32_got, [-100_000i32, 200_000, 3_000_000, -4_000_000]);
+
+        let u16_raw = b64_decode("cGNvIQMAAgEEAQcDAAAAEAAAAIAAAGQAiBPc/wA=");
+        let u16_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<u2","compressor":{"id":"pcodec","level":4}}"#,
+            None,
+        )
+        .unwrap();
+        let u16_got: Vec<u16> = decode_chunk_bytes(&u16_meta, &u16_raw, "0.0")
+            .unwrap()
+            .chunks_exact(2)
+            .map(|c| u16::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(u16_got, [0u16, 100, 5000, 65500]);
+
+        let u32_raw = b64_decode("cGNvIQMAAgEEAQEDAAAAIgAQAAAA4AIAZc0dAGoAAABADQNAS0wA");
+        let u32_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":"<u4","compressor":{"id":"pcodec","level":4}}"#,
+            None,
+        )
+        .unwrap();
+        let u32_got: Vec<u32> = decode_chunk_bytes(&u32_meta, &u32_raw, "0.0")
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(u32_got, [0u32, 100_000, 5_000_000, 4_000_000_000]);
+
+        // Multi-pco-chunk stream (10 elements across multiple pco chunks, V3 bare pcodec without bytes)
+        let mc_raw = b64_decode("cGNvIQMAgwIEAQUDAAAAEAD4///9AQEAAAAAAACAAAEAQEABAACABQIAAAAQAAAAAALGAAAAAAAAUAAAgAUCAAAAEAAAAIAHtgAAAAAAAAgAgAMA");
+        let mc_meta = make_meta(
+            vec![10],
+            SampleType::Float32,
+            Endianness::Little,
+            vec![CodecSpec {
+                name: "pcodec".into(),
+                configuration: Value::Null,
+            }],
+        );
+        let mc_got: Vec<f32> = decode_chunk_bytes(&mc_meta, &mc_raw, "c/0")
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        let mc_exp: Vec<f32> = (0..10).map(|i| i as f32 * 1.5 - 3.0).collect();
+        assert_eq!(mc_got, mc_exp);
+
+        // V3 numcodecs.fixedscaleoffset + numcodecs.pcodec + zstd (no bytes codec)
+        let v3_fso_pco_json = br#"{"shape":[2,3],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,3]}},"chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},"fill_value":0.0,"codecs":[{"name":"numcodecs.fixedscaleoffset","configuration":{"offset":20.0,"scale":10.0,"dtype":"float64","astype":"int16"}},{"name":"numcodecs.pcodec","configuration":{"level":4}},{"name":"zstd","configuration":{"level":0,"checksum":false}}],"zarr_format":3}"#;
+        let v3_fso_pco_meta = ArrayMeta::from_v3(v3_fso_pco_json).unwrap();
+        let v3_fso_pco_raw = b64_decode("KLUv/SAb2QAAcGNvIQMAggEEAQgFAAAAEACA/zuRj0MIAQAA");
+        let v3_fso_pco_got: Vec<f64> = decode_chunk_bytes(&v3_fso_pco_meta, &v3_fso_pco_raw, "c/0/0")
+            .unwrap()
+            .chunks_exact(8)
+            .map(|c| f64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(v3_fso_pco_got, [20.1_f64, 21.5, 19.8, 25.0, 20.0, 18.4]);
+
+        // Also cover i64 & u64 via pco::standalone::simple_compress
+        let i64_vals = [-9_000_000_000_000_i64, 0, 42, 9_000_000_000_000];
+        let i64_comp = pco::standalone::simple_compress(&i64_vals, &Default::default()).unwrap();
+        let i64_meta = make_meta(
+            vec![4],
+            SampleType::Int64,
+            Endianness::Little,
+            vec![CodecSpec {
+                name: "numcodecs.pcodec".into(),
+                configuration: Value::Null,
+            }],
+        );
+        let i64_got: Vec<i64> = decode_chunk_bytes(&i64_meta, &i64_comp, "c/0")
+            .unwrap()
+            .chunks_exact(8)
+            .map(|c| i64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(i64_got, i64_vals);
+
+        let u64_vals = [0u64, 1, 1 << 40, u64::MAX - 7];
+        let u64_comp = pco::standalone::simple_compress(&u64_vals, &Default::default()).unwrap();
+        let u64_meta = make_meta(
+            vec![4],
+            SampleType::Uint64,
+            Endianness::Little,
+            vec![CodecSpec {
+                name: "pcodec".into(),
+                configuration: Value::Null,
+            }],
+        );
+        let u64_got: Vec<u64> = decode_chunk_bytes(&u64_meta, &u64_comp, "c/0")
+            .unwrap()
+            .chunks_exact(8)
+            .map(|c| u64::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(u64_got, u64_vals);
+    }
+
+    #[test]
+    fn hostile_pcodec_oversized_counts_truncated_and_dtype_mismatch_fail_safely() {
+        // 1. Stream with huge n_hint (1_000_000_000) in header but actual 4 elements succeeds when
+        // expected_elems=4 (proving n_hint never causes huge allocation), and fails when expected=2.
+        let mut big_hint_pco = Vec::new();
+        let fc = pco::standalone::FileCompressor::default().with_n_hint(1_000_000_000);
+        fc.write_header(&mut big_hint_pco).unwrap();
+        let mut cc = fc
+            .chunk_compressor(&[1.0_f32, 2.0, 3.0, 4.0], &Default::default())
+            .unwrap();
+        cc.write(&mut big_hint_pco).unwrap();
+        fc.write_footer(&mut big_hint_pco).unwrap();
+
+        let meta_4 = make_meta(
+            vec![2, 2],
+            SampleType::Float32,
+            Endianness::Little,
+            vec![CodecSpec {
+                name: "pcodec".into(),
+                configuration: Value::Null,
+            }],
+        );
+        let ok_4: Vec<f32> = decode_chunk_bytes(&meta_4, &big_hint_pco, "c/0/0")
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(ok_4, [1.0, 2.0, 3.0, 4.0]);
+
+        // Oversized chunk element count (4 > expected 2) fails before allocation
+        let meta_2 = make_meta(
+            vec![1, 2],
+            SampleType::Float32,
+            Endianness::Little,
+            vec![CodecSpec {
+                name: "pcodec".into(),
+                configuration: Value::Null,
+            }],
+        );
+        let err_over = decode_chunk_bytes(&meta_2, &big_hint_pco, "c/0/0").unwrap_err();
+        assert!(matches!(err_over, ZarrError::Codec { ref codec, .. } if codec == "pcodec"), "{err_over}");
+
+        // Dtype mismatch (f32 stream decoded as i32)
+        let meta_i32 = make_meta(
+            vec![2, 2],
+            SampleType::Int32,
+            Endianness::Little,
+            vec![CodecSpec {
+                name: "pcodec".into(),
+                configuration: Value::Null,
+            }],
+        );
+        let err_dt = decode_chunk_bytes(&meta_i32, &big_hint_pco, "c/0/0").unwrap_err();
+        assert!(matches!(err_dt, ZarrError::Codec { ref codec, .. } if codec == "pcodec"), "{err_dt}");
+
+        // Truncated header
+        let err_trunc = decode_chunk_bytes(&meta_4, b"pco!", "c/0/0").unwrap_err();
+        assert!(matches!(err_trunc, ZarrError::Codec { ref codec, .. } if codec == "pcodec"), "{err_trunc}");
+
+        // Unsupported dtype (uint8)
+        let meta_u8 = make_meta(
+            vec![4],
+            SampleType::Uint8,
+            Endianness::Little,
+            vec![CodecSpec {
+                name: "pcodec".into(),
+                configuration: Value::Null,
+            }],
+        );
+        let err_u8 = decode_chunk_bytes(&meta_u8, &[], "c/0").unwrap_err();
+        assert!(matches!(err_u8, ZarrError::Codec { ref codec, .. } if codec == "pcodec"), "{err_u8}");
     }
 }

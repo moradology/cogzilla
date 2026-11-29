@@ -7313,13 +7313,14 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
         ok = rt.status_code == 400 and "no georeferencing" in rt.text.lower() and rv.status_code == 200
         rec(lb, ok, f"tile={rt.status_code} validate={rv.status_code}", pt)
 
-    lb = "W30 TIFF RPC-only (tag 50844) -> 400 RPC msg & 200 validate"
+    lb = "W30 TIFF RPC-only (tag 50844) -> 200 tile & validate (#787)"
     if wanted(lb):
         pt = f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(p_rpc)}"
         pv = f"/cog/validate?url={q(p_rpc)}"
-        rt, rv = client.get(cw_base + pt), client.get(cw_base + pv)
-        ok = rt.status_code == 400 and "rpc" in rt.text.lower() and rv.status_code == 200
-        rec(lb, ok, f"tile={rt.status_code} validate={rv.status_code} msg={rt.text[:70]!r}", pt)
+        pp = f"/cog/point/-122.25,37.75?url={q(p_rpc)}"
+        rt, rv, rp = client.get(cw_base + pt), client.get(cw_base + pv), client.get(cw_base + pp)
+        ok = rt.status_code == 200 and rv.status_code == 200 and rp.status_code == 200
+        rec(lb, ok, f"tile={rt.status_code} validate={rv.status_code} point={rp.status_code}", pt)
 
     # --- Wave 32: Zarr v3 sharding_indexed with gzip inner codec + missing inner chunk + cubic /zarr/preview ---
     if wanted("W32 ZARR v3 sharding_indexed + gzip + missing chunk .npy") or wanted("W32 ZARR v3 /zarr/preview cubic .png"):

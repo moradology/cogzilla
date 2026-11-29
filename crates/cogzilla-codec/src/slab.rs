@@ -227,6 +227,16 @@ pub enum BandData {
         channel: u8,
         nodata: Option<u8>,
     },
+    /// Paired `(re, im)` `f32` planes for complex SAR (`CInt16`, `CFloat32`).
+    ComplexF32 {
+        re: AlignedF32Slab,
+        im: AlignedF32Slab,
+    },
+    /// Paired `(re, im)` `f64` planes for wide complex SAR (`CInt32`, `CFloat64`).
+    ComplexF64 {
+        re: Box<[f64]>,
+        im: Box<[f64]>,
+    },
 }
 
 impl From<AlignedF32Slab> for BandData {
@@ -245,6 +255,8 @@ impl BandData {
             Self::U16 { data, .. } => data.len(),
             Self::U8 { data, .. } => data.len(),
             Self::RgbU8Channel { rgb, .. } => rgb.len() / 3,
+            Self::ComplexF32 { re, .. } => re.len(),
+            Self::ComplexF64 { re, .. } => re.len(),
         }
     }
 
@@ -253,7 +265,13 @@ impl BandData {
         self.len() == 0
     }
 
-    /// Resident heap byte size of this band (1 B/px for `U8`/`RgbU8Channel`, 2 B/px for `U16`, 4 B/px for `F32`, 8 B/px for `F64`).
+    /// True if this band holds paired `(re, im)` complex SAR samples.
+    #[inline(always)]
+    pub fn is_complex(&self) -> bool {
+        matches!(self, Self::ComplexF32 { .. } | Self::ComplexF64 { .. })
+    }
+
+    /// Resident heap byte size of this band.
     #[inline(always)]
     pub fn byte_len(&self) -> usize {
         match self {
@@ -262,6 +280,8 @@ impl BandData {
             Self::U16 { data, .. } => data.len() * 2,
             Self::U8 { data, .. } => data.len(),
             Self::RgbU8Channel { rgb, .. } => rgb.len() / 3,
+            Self::ComplexF32 { re, .. } => re.len() * 8,
+            Self::ComplexF64 { re, .. } => re.len() * 16,
         }
     }
 
@@ -283,7 +303,55 @@ impl BandData {
         }
     }
 
+    /// Borrow paired `(re, im)` `f32` slices if this band is stored as `ComplexF32`.
+    #[inline(always)]
+    pub fn as_complex_f32(&self) -> Option<(&[f32], &[f32])> {
+        match self {
+            Self::ComplexF32 { re, im } => Some((re.as_slice(), im.as_slice())),
+            _ => None,
+        }
+    }
+
+    /// Borrow paired `(re, im)` `f64` slices if this band is stored as `ComplexF64`.
+    #[inline(always)]
+    pub fn as_complex_f64(&self) -> Option<(&[f64], &[f64])> {
+        match self {
+            Self::ComplexF64 { re, im } => Some((re, im)),
+            _ => None,
+        }
+    }
+
+    /// Bounds-checked read of pixel `idx` as `(re, im)` `f32` (`nodata` normalized to `(NaN, NaN)`).
+    #[inline(always)]
+    pub fn get_complex_f32(&self, idx: usize) -> (f32, f32) {
+        match self {
+            Self::ComplexF32 { re, im } => (re.as_slice()[idx], im.as_slice()[idx]),
+            Self::ComplexF64 { re, im } => (re[idx] as f32, im[idx] as f32),
+            _ => {
+                let v = self.get_f32(idx);
+                if v.is_nan() { (f32::NAN, f32::NAN) } else { (v, 0.0) }
+            }
+        }
+    }
+
+    /// Bounds-checked read of pixel `idx` as `(re, im)` `f64` (`nodata` normalized to `(NaN, NaN)`).
+    #[inline(always)]
+    pub fn get_complex_f64(&self, idx: usize) -> (f64, f64) {
+        match self {
+            Self::ComplexF64 { re, im } => (re[idx], im[idx]),
+            Self::ComplexF32 { re, im } => (
+                f64::from(re.as_slice()[idx]),
+                f64::from(im.as_slice()[idx]),
+            ),
+            _ => {
+                let v = self.get_f64(idx);
+                if v.is_nan() { (f64::NAN, f64::NAN) } else { (v, 0.0) }
+            }
+        }
+    }
+
     /// Read pixel `idx` as `f32` without bounds checking (`nodata` normalized to `f32::NAN`).
+    /// For complex bands, returns scalar amplitude `re.hypot(im)`.
     ///
     /// # Safety
     /// `idx` must be `< self.len()`.
@@ -292,6 +360,16 @@ impl BandData {
         match self {
             Self::F32(s) => unsafe { *s.as_slice().get_unchecked(idx) },
             Self::F64(s) => unsafe { *s.get_unchecked(idx) as f32 },
+            Self::ComplexF32 { re, im } => unsafe {
+                let r = *re.as_slice().get_unchecked(idx);
+                let i = *im.as_slice().get_unchecked(idx);
+                if r.is_finite() && i.is_finite() { r.hypot(i) } else { f32::NAN }
+            },
+            Self::ComplexF64 { re, im } => unsafe {
+                let r = *re.get_unchecked(idx);
+                let i = *im.get_unchecked(idx);
+                if r.is_finite() && i.is_finite() { r.hypot(i) as f32 } else { f32::NAN }
+            },
             Self::U16 { data, nodata } => {
                 let v = unsafe { *data.get_unchecked(idx) };
                 if *nodata == Some(v) {
@@ -324,11 +402,22 @@ impl BandData {
     }
 
     /// Bounds-checked read of pixel `idx` as `f32` (`nodata` normalized to `f32::NAN`).
+    /// For complex bands, returns scalar amplitude `re.hypot(im)`.
     #[inline(always)]
     pub fn get_f32(&self, idx: usize) -> f32 {
         match self {
             Self::F32(s) => s.as_slice()[idx],
             Self::F64(s) => s[idx] as f32,
+            Self::ComplexF32 { re, im } => {
+                let r = re.as_slice()[idx];
+                let i = im.as_slice()[idx];
+                if r.is_finite() && i.is_finite() { r.hypot(i) } else { f32::NAN }
+            }
+            Self::ComplexF64 { re, im } => {
+                let r = re[idx];
+                let i = im[idx];
+                if r.is_finite() && i.is_finite() { r.hypot(i) as f32 } else { f32::NAN }
+            }
             Self::U16 { data, nodata } => {
                 let v = data[idx];
                 if *nodata == Some(v) {
@@ -361,11 +450,22 @@ impl BandData {
     }
 
     /// Bounds-checked read of pixel `idx` as exact `f64` (`nodata` normalized to `f64::NAN`).
+    /// For complex bands, returns scalar amplitude `re.hypot(im)`.
     #[inline(always)]
     pub fn get_f64(&self, idx: usize) -> f64 {
         match self {
             Self::F64(s) => s[idx],
             Self::F32(s) => s.as_slice()[idx] as f64,
+            Self::ComplexF64 { re, im } => {
+                let r = re[idx];
+                let i = im[idx];
+                if r.is_finite() && i.is_finite() { r.hypot(i) } else { f64::NAN }
+            }
+            Self::ComplexF32 { re, im } => {
+                let r = f64::from(re.as_slice()[idx]);
+                let i = f64::from(im.as_slice()[idx]);
+                if r.is_finite() && i.is_finite() { r.hypot(i) } else { f64::NAN }
+            }
             Self::U16 { data, nodata } => {
                 let v = data[idx];
                 if *nodata == Some(v) {
@@ -398,6 +498,7 @@ impl BandData {
     }
 
     /// Read pixel `idx` as exact `f64` without bounds checking (`nodata` normalized to `f64::NAN`).
+    /// For complex bands, returns scalar amplitude `re.hypot(im)`.
     ///
     /// # Safety
     /// `idx` must be `< self.len()`.
@@ -406,6 +507,16 @@ impl BandData {
         match self {
             Self::F64(s) => unsafe { *s.get_unchecked(idx) },
             Self::F32(s) => unsafe { *s.as_slice().get_unchecked(idx) as f64 },
+            Self::ComplexF64 { re, im } => unsafe {
+                let r = *re.get_unchecked(idx);
+                let i = *im.get_unchecked(idx);
+                if r.is_finite() && i.is_finite() { r.hypot(i) } else { f64::NAN }
+            },
+            Self::ComplexF32 { re, im } => unsafe {
+                let r = f64::from(*re.as_slice().get_unchecked(idx));
+                let i = f64::from(*im.as_slice().get_unchecked(idx));
+                if r.is_finite() && i.is_finite() { r.hypot(i) } else { f64::NAN }
+            },
             Self::U16 { data, nodata } => {
                 let v = unsafe { *data.get_unchecked(idx) };
                 if *nodata == Some(v) {

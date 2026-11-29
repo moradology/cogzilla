@@ -14,15 +14,16 @@ use cogzilla_raster::{ContourGrid, DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT};
 use crate::engine::{BandRequest, EngineError, TileEngine};
 use crate::stats::contours::{
     ContourExtractSpec, DEFAULT_CONTOUR_MAX_SIZE, VectorExtractMode, VectorTileFormat,
-    expanded_corner_bbox, extract_vector_geojson, extract_vector_mvt, sample_cog_scalar_grid,
+    expanded_corner_bbox, extract_vector_geojson, extract_vector_mvt,
+    sample_cog_scalar_grid_with_ortho,
 };
 use crate::tms::TmsDef;
 
 use super::{
     ParsedQuery, apply_unscale_cogs, bbox_to_wgs84, build_band_request_for_output,
     data_band_count, expand_stac_asset_bidx, normalize_render_bbox, open_query_urls,
-    render_stac_bbox_opt, reproject_wgs84_bounds, resolve_bbox_query_dims, resolve_input_bbox,
-    tile_intersects_cog, widest_sample_type,
+    render_stac_bbox_opt_with_ortho, reproject_wgs84_bounds, resolve_bbox_query_dims_with_ortho,
+    resolve_input_bbox, tile_intersects_cog_with_ortho, widest_sample_type,
 };
 
 pub(super) fn contour_spec_from_query(pq: &ParsedQuery) -> Result<ContourExtractSpec, EngineError> {
@@ -228,14 +229,9 @@ fn resolve_contour_bbox_dims(
     primary_cog: &OpenedCog,
     pq: &ParsedQuery,
 ) -> Result<([f64; 4], CrsModel, CrsModel, u32, u32), EngineError> {
+    let ortho = pq.ortho_options();
     let crs = engine.get_or_build_crs(primary_cog)?;
-    let full = primary_cog.index.full_res();
-    let ds_wgs = crs.wgs84_bounds(
-        &full.pixel_to_crs,
-        full.gcp_poly.as_deref(),
-        full.width,
-        full.height,
-    );
+    let ds_wgs = crate::ortho::cog_wgs84_bounds_with_ortho(engine, primary_cog, &ortho)?;
     let (dst_crs, dst_epsg) = pq
         .dst_crs
         .clone()
@@ -274,7 +270,7 @@ fn resolve_contour_bbox_dims(
         (ds_wgs, dst_b)
     };
 
-    let (raw_w, raw_h) = resolve_bbox_query_dims(
+    let (raw_w, raw_h) = resolve_bbox_query_dims_with_ortho(
         engine,
         primary_cog,
         &dst_crs,
@@ -283,6 +279,7 @@ fn resolve_contour_bbox_dims(
         max_dim,
         pq.width,
         pq.height,
+        &ortho,
     );
     let (out_w, out_h) = validate_contour_dims(pq, raw_w, raw_h)?;
     Ok((dst_bbox, dst_crs, crs, out_w, out_h))
@@ -311,6 +308,8 @@ fn scalar_band_request_for_contours(
     }
     match &bands {
         BandRequest::Single { .. }
+        | BandRequest::Complex { .. }
+        | BandRequest::ComplexCoherence { .. }
         | BandRequest::Spectral { .. }
         | BandRequest::CustomExpr { .. } => Ok(bands),
         other => Err(EngineError::BadRequest(format!(
@@ -341,8 +340,18 @@ pub(super) async fn handle_cog_contours(
     let bands = scalar_band_request_for_contours(pq, db, st, &cogs, None)?;
     let rs = vector_resample(pq, mode);
 
-    let values = sample_cog_scalar_grid(
-        engine, &cogs, dst_bbox, &dst_crs, out_w, out_h, &bands, rs, pq.nodata, pq.unscale,
+    let values = sample_cog_scalar_grid_with_ortho(
+        engine,
+        &cogs,
+        dst_bbox,
+        &dst_crs,
+        out_w,
+        out_h,
+        &bands,
+        rs,
+        pq.nodata,
+        pq.unscale,
+        &pq.ortho_options(),
     )
     .await?;
     let grid = ContourGrid::from_pixel_centers(dst_bbox, out_w as usize, out_h as usize, values)
@@ -354,6 +363,98 @@ pub(super) async fn handle_cog_contours(
     Ok((Bytes::from(bytes), fmt.content_type()))
 }
 
+async fn resolve_stac_contour_cogs(
+    engine: &TileEngine,
+    stac_source: &crate::stac::StacSource,
+    pq: &ParsedQuery,
+) -> Result<
+    (
+        Vec<Arc<OpenedCog>>,
+        Option<Vec<u16>>,
+        ParsedQuery,
+        Vec<usize>,
+        Vec<usize>,
+        crate::stac::EpochFootprintMode,
+    ),
+    EngineError,
+> {
+    let items = stac_source.load_epochs(engine).await?;
+    let mut pq_stac = pq.clone();
+    if items.len() == 1 {
+        let (names, cogs, rewritten_expr) = crate::stac::resolve_stac_assets(
+            engine,
+            &items[0],
+            &pq.assets,
+            pq.expr_raw.as_deref(),
+            pq.nodata,
+        )
+        .await?;
+        let n = cogs.len();
+        let (cogs, slot_bands) =
+            expand_stac_asset_bidx(&mut pq_stac, &names, cogs, rewritten_expr, true)?;
+        let slot_epochs = vec![1usize; cogs.len().max(n)];
+        return Ok((
+            cogs,
+            slot_bands,
+            pq_stac,
+            slot_epochs,
+            vec![1],
+            crate::stac::EpochFootprintMode::Union,
+        ));
+    }
+    let plan = crate::stac::plan_multi_epoch_stac(
+        &items,
+        &pq.asset_entries,
+        &pq.asset_bidx_by_name,
+        pq.expr_raw.as_deref(),
+        &pq.bidx,
+    )?;
+    let resolved = crate::stac::open_multi_epoch_assets(
+        engine,
+        &items,
+        &plan,
+        pq.zarr_variable.as_deref(),
+        pq.zarr_group.as_deref(),
+        &pq.zarr_sel,
+        pq.zarr_decode_times,
+        pq.nodata,
+        true,
+    )
+    .await?;
+    let pre_assets = resolved.as_polymorphic();
+    let slot_epochs = crate::stac::multi_epoch_slot_epochs(&plan, &pre_assets, pq.asset_as_band);
+    let (exp_assets, slot_bands, rewritten_expr, _) = crate::stac::finalize_multi_epoch_expr(
+        &items,
+        &plan,
+        pre_assets,
+        pq.expr_raw.as_deref(),
+        pq.asset_as_band,
+    )?;
+    let mut cogs = Vec::with_capacity(exp_assets.len());
+    for a in exp_assets {
+        match a {
+            crate::stac::StacRasterAsset::Cog(c) => cogs.push(c),
+            crate::stac::StacRasterAsset::Zarr(_) => {
+                return Err(EngineError::BadRequest(
+                    "this operation requires COG/GeoTIFF assets; found a Zarr asset".into(),
+                ));
+            }
+        }
+    }
+    pq_stac.expr_raw = rewritten_expr;
+    pq_stac.asset_exprs.clear();
+    pq_stac.asset_bidx.clear();
+    pq_stac.bidx.clear();
+    Ok((
+        cogs,
+        slot_bands,
+        pq_stac,
+        slot_epochs,
+        plan.referenced_epochs,
+        plan.footprint_mode,
+    ))
+}
+
 /// `GET /stac/contours`
 pub(super) async fn handle_stac_contours(
     engine: &Arc<TileEngine>,
@@ -363,13 +464,8 @@ pub(super) async fn handle_stac_contours(
     let mode = VectorExtractMode::from_contours_route_algorithm(pq.algorithm.as_deref())?;
     let fmt = resolve_contours_route_format(pq.format_param.as_deref())?;
     let spec = contour_spec_from_query(pq)?;
-    let item = stac_source.load(engine).await?;
-    let (names, cogs, rewritten_expr) =
-        crate::stac::resolve_stac_assets(engine, &item, &pq.assets, pq.expr_raw.as_deref(), pq.nodata)
-            .await?;
-    let mut pq_stac = pq.clone();
-    let (cogs, slot_bands) =
-        expand_stac_asset_bidx(&mut pq_stac, &names, cogs, rewritten_expr, true)?;
+    let (cogs, slot_bands, pq_stac, _, _, _) =
+        resolve_stac_contour_cogs(engine, &stac_source, pq).await?;
     let (dst_bbox, dst_crs, _src_crs, out_w, out_h) =
         resolve_contour_bbox_dims(engine, &cogs[0], &pq_stac)?;
 
@@ -384,7 +480,8 @@ pub(super) async fn handle_stac_contours(
         scalar_band_request_for_contours(&pq_stac, db, st, &cogs, slot_bands.as_deref())?;
     let rs = vector_resample(&pq_stac, mode);
 
-    let raw = render_stac_bbox_opt(
+    let ortho = pq_stac.ortho_options();
+    let raw = render_stac_bbox_opt_with_ortho(
         engine,
         &cogs,
         slot_bands.as_deref(),
@@ -402,6 +499,7 @@ pub(super) async fn handle_stac_contours(
         None,
         true,
         pq_stac.unscale,
+        &ortho,
     )
     .await?;
 
@@ -464,10 +562,19 @@ pub(super) async fn handle_cog_vector_tile(
         .map(|(c, _)| c.clone())
         .unwrap_or(CrsModel::Geographic);
 
+    let ortho = pq.ortho_options();
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
     let mut any_intersects = false;
     for c in &cogs {
-        if tile_intersects_cog(engine, c, tms, coord, plan.intersection_buffer, plan.base_ts)? {
+        if tile_intersects_cog_with_ortho(
+            engine,
+            c,
+            tms,
+            coord,
+            plan.intersection_buffer,
+            plan.base_ts,
+            &ortho,
+        )? {
             any_intersects = true;
             break;
         }
@@ -485,7 +592,7 @@ pub(super) async fn handle_cog_vector_tile(
     let st = widest_sample_type(&cogs);
     let bands = scalar_band_request_for_contours(pq, db, st, &cogs, None)?;
 
-    let values = sample_cog_scalar_grid(
+    let values = sample_cog_scalar_grid_with_ortho(
         engine,
         &cogs,
         plan.render_bbox,
@@ -496,6 +603,7 @@ pub(super) async fn handle_cog_vector_tile(
         plan.resample,
         pq.nodata,
         pq.unscale,
+        &ortho,
     )
     .await?;
     encode_vector_tile_bytes(&plan, values, &tms_crs, &dst_crs, fmt)
@@ -541,29 +649,34 @@ pub(super) async fn handle_stac_vector_tile(
         .map(|(c, _)| c.clone())
         .unwrap_or(CrsModel::Geographic);
 
-    let item = stac_source.load(engine).await?;
-    let (names, cogs, rewritten_expr) =
-        crate::stac::resolve_stac_assets(engine, &item, &pq.assets, pq.expr_raw.as_deref(), pq.nodata)
-            .await?;
-    let mut pq_stac = pq.clone();
-    let (cogs, slot_bands) =
-        expand_stac_asset_bidx(&mut pq_stac, &names, cogs, rewritten_expr, true)?;
+    let (cogs, slot_bands, pq_stac, slot_epochs, referenced_epochs, footprint_mode) =
+        resolve_stac_contour_cogs(engine, &stac_source, pq).await?;
 
+    let ortho = pq.ortho_options();
+    let mut epoch_hit = vec![false; referenced_epochs.len()];
     let mut any_intersects = false;
-    for c in &cogs {
-        if tile_intersects_cog(
+    for (idx, c) in cogs.iter().enumerate() {
+        if tile_intersects_cog_with_ortho(
             engine,
             c,
             tms,
             coord,
             plan.intersection_buffer,
             plan.base_ts,
+            &ortho,
         )? {
             any_intersects = true;
-            break;
+            let ep = slot_epochs.get(idx).copied().unwrap_or(1);
+            if let Some(pos) = referenced_epochs.iter().position(|&e| e == ep) {
+                epoch_hit[pos] = true;
+            }
         }
     }
-    if !any_intersects {
+    let passes = match footprint_mode {
+        crate::stac::EpochFootprintMode::Intersection => !epoch_hit.is_empty() && epoch_hit.iter().all(|&h| h),
+        crate::stac::EpochFootprintMode::Union => any_intersects,
+    };
+    if !passes {
         return Err(EngineError::NotFound("tile is outside STAC asset bounds".into()));
     }
 
@@ -577,7 +690,7 @@ pub(super) async fn handle_stac_vector_tile(
     let bands =
         scalar_band_request_for_contours(&pq_stac, db, st, &cogs, slot_bands.as_deref())?;
 
-    let raw = render_stac_bbox_opt(
+    let raw = render_stac_bbox_opt_with_ortho(
         engine,
         &cogs,
         slot_bands.as_deref(),
@@ -595,6 +708,7 @@ pub(super) async fn handle_stac_vector_tile(
         None,
         true,
         pq_stac.unscale,
+        &ortho,
     )
     .await?;
 

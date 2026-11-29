@@ -149,7 +149,7 @@ fn cubic_weights_f64(t: f64) -> [f64; 4] {
     ]
 }
 
-fn collect_stencil_tiles(
+pub(crate) fn collect_stencil_tiles(
     col_f: f64,
     row_f: f64,
     ifd_w: i64,
@@ -221,7 +221,7 @@ fn collect_stencil_tiles(
     }
 }
 
-fn eval_stencil_f64(
+pub(crate) fn eval_stencil_f64(
     col_f: f64,
     row_f: f64,
     ifd_w: i64,
@@ -353,8 +353,38 @@ pub async fn sample_cog_points_at_ifd(
     nodata_override: Option<f32>,
     max_blocks: usize,
 ) -> Result<SampledPointMatrix, EngineError> {
+    sample_cog_points_at_ifd_with_ortho(
+        engine,
+        cog,
+        ifd_idx,
+        lonlat_pts,
+        selected_bands_1based,
+        resample,
+        unscale,
+        nodata_override,
+        max_blocks,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+/// [`sample_cog_points_at_ifd`] with explicit RPC00B height / DEM orthorectification options.
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_cog_points_at_ifd_with_ortho(
+    engine: &TileEngine,
+    cog: &OpenedCog,
+    ifd_idx: usize,
+    lonlat_pts: &[(f64, f64)],
+    selected_bands_1based: Option<&[u16]>,
+    resample: ResampleMode,
+    unscale: bool,
+    nodata_override: Option<f32>,
+    max_blocks: usize,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<SampledPointMatrix, EngineError> {
     let mode = PointResample::from_mode(resample)?;
     let crs = engine.get_or_build_crs(cog)?;
+    let rpc_ctx = crate::ortho::resolve_cog_rpc(cog, ortho)?;
     let ifd = cog
         .index
         .ifds
@@ -379,6 +409,26 @@ pub async fn sample_cog_points_at_ifd(
     let max_neg_180 = crs.geographic_neg_180_max_lon(&ifd.pixel_to_crs, ifd.width);
     let ifd_w = ifd.width as i64;
     let ifd_h = ifd.height as i64;
+    let dem = if rpc_ctx.is_some() {
+        if let Some(ref dem_url) = ortho.dem_url {
+            Some(
+                crate::ortho::prefetch_dem_for_points(
+                    engine,
+                    dem_url,
+                    lonlat_pts,
+                    ortho.rpc_height_offset,
+                )
+                .await?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let full = cog.index.full_res();
+    let rpc_scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
+    let rpc_scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
 
     let mut pixel_coords: Vec<Option<(f64, f64)>> = Vec::with_capacity(lonlat_pts.len());
     let mut touched_tiles: HashSet<(u32, u32)> = HashSet::new();
@@ -388,19 +438,34 @@ pub async fn sample_cog_points_at_ifd(
             pixel_coords.push(None);
             continue;
         }
-        let q_lon = if let Some(lo) = min_0_360
-            && norm_lon < lo
-        {
-            norm_lon + 360.0
-        } else if let Some(hi) = max_neg_180
-            && norm_lon > hi
-        {
-            norm_lon - 360.0
+        let (col_f, row_f) = if let Some(ref resolved) = rpc_ctx {
+            use cogzilla_proj::ElevationSampler;
+            let elev = dem
+                .as_ref()
+                .and_then(|d| d.sample_lonlat(norm_lon, lat))
+                .unwrap_or(resolved.base_height);
+            resolved.model.forward_to_ifd_corner(
+                norm_lon,
+                lat,
+                elev,
+                rpc_scale_x,
+                rpc_scale_y,
+            )
         } else {
-            norm_lon
+            let q_lon = if let Some(lo) = min_0_360
+                && norm_lon < lo
+            {
+                norm_lon + 360.0
+            } else if let Some(hi) = max_neg_180
+                && norm_lon > hi
+            {
+                norm_lon - 360.0
+            } else {
+                norm_lon
+            };
+            let (sx, sy) = crs.from_lonlat_deg(q_lon, lat);
+            ifd.crs_to_pixel_pt(sx, sy)
         };
-        let (sx, sy) = crs.from_lonlat_deg(q_lon, lat);
-        let (col_f, row_f) = ifd.crs_to_pixel_pt(sx, sy);
         if collect_stencil_tiles(
             col_f,
             row_f,
@@ -557,6 +622,82 @@ pub async fn sample_cog_points_at_ifd(
     })
 }
 
+/// Shared WGS84-to-Zarr-pixel projector and stencil collector used by `GET /zarr/point`,
+/// `POST /zarr/points`, and `GET|POST /zarr/timeseries` (#797).
+#[derive(Clone)]
+pub(crate) struct ZarrPointProjection {
+    geo: ZarrGeo,
+    pub(crate) ifd_w: i64,
+    pub(crate) ifd_h: i64,
+    pub(crate) tile_w: u32,
+    pub(crate) tile_h: u32,
+}
+
+impl ZarrPointProjection {
+    pub(crate) fn new(
+        meta: &cogzilla_zarr::ArrayMeta,
+        x_axis: usize,
+        y_axis: usize,
+        geo: &ZarrGeo,
+    ) -> Result<Self, ZarrError> {
+        let sharding = cogzilla_zarr::ShardingConfig::from_meta(meta)?;
+        let eff_chunk_shape: &[u64] = sharding
+            .as_ref()
+            .map(|s| s.inner_chunk_shape.as_slice())
+            .unwrap_or(&meta.chunk_shape);
+        let ifd_w = meta.shape[x_axis] as i64;
+        let ifd_h = meta.shape[y_axis] as i64;
+        let tile_w = (eff_chunk_shape[x_axis] as u32).max(1);
+        let tile_h = (eff_chunk_shape[y_axis] as u32).max(1);
+        Ok(Self {
+            geo: geo.clone(),
+            ifd_w,
+            ifd_h,
+            tile_w,
+            tile_h,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn project_lonlat(&self, norm_lon: f64, lat: f64) -> Option<(f64, f64)> {
+        if !norm_lon.is_finite() || !lat.is_finite() || lat.abs() > 90.0 {
+            return None;
+        }
+        self.geo.lonlat_to_pixel(norm_lon, lat)
+    }
+
+    #[inline]
+    pub(crate) fn collect_stencil(
+        &self,
+        col_f: f64,
+        row_f: f64,
+        mode: PointResample,
+        tile_set: &mut HashSet<(u32, u32)>,
+    ) -> bool {
+        collect_stencil_tiles(
+            col_f,
+            row_f,
+            self.ifd_w,
+            self.ifd_h,
+            self.tile_w,
+            self.tile_h,
+            mode,
+            tile_set,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn eval_stencil_f64(
+        &self,
+        col_f: f64,
+        row_f: f64,
+        mode: PointResample,
+        read_px: impl Fn(i64, i64) -> f64,
+    ) -> f64 {
+        eval_stencil_f64(col_f, row_f, self.ifd_w, self.ifd_h, mode, read_px)
+    }
+}
+
 /// Sample a batch of WGS84 `(lon, lat)` points against a Zarr 2-D/3-D array using sparse
 /// Morton-sorted chunks via [`read_sparse_chunks_for_band_with_caps`].
 #[allow(clippy::too_many_arguments)]
@@ -582,62 +723,17 @@ pub async fn sample_zarr_points(
         return Ok(SampledPointMatrix::empty(band_names.clone(), band_names, 0));
     }
 
-    let sharding = cogzilla_zarr::ShardingConfig::from_meta(meta)?;
-    let eff_chunk_shape: &[u64] = sharding
-        .as_ref()
-        .map(|s| s.inner_chunk_shape.as_slice())
-        .unwrap_or(&meta.chunk_shape);
-    let ifd_w = meta.shape[x_axis] as i64;
-    let ifd_h = meta.shape[y_axis] as i64;
-    let chunk_w = eff_chunk_shape[x_axis] as u32;
-    let chunk_h = eff_chunk_shape[y_axis] as u32;
-
-    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-        dim: geo.x_dim.clone(),
-        index: 0,
-        detail: "singular affine transform".into(),
-    })?;
-
-    let min_0_360 = geo
-        .crs
-        .model
-        .geographic_0_360_min_lon(&geo.affine, ifd_w as u32);
-    let max_neg_180 = geo
-        .crs
-        .model
-        .geographic_neg_180_max_lon(&geo.affine, ifd_w as u32);
+    let proj = ZarrPointProjection::new(meta, x_axis, y_axis, geo)?;
 
     let mut pixel_coords: Vec<Option<(f64, f64)>> = Vec::with_capacity(lonlat_pts.len());
     let mut touched_chunks: HashSet<(u32, u32)> = HashSet::new();
 
     for &(norm_lon, lat) in lonlat_pts {
-        if !norm_lon.is_finite() || !lat.is_finite() || lat.abs() > 90.0 {
+        let Some((col_f, row_f)) = proj.project_lonlat(norm_lon, lat) else {
             pixel_coords.push(None);
             continue;
-        }
-        let q_lon = if let Some(lo) = min_0_360
-            && norm_lon < lo
-        {
-            norm_lon + 360.0
-        } else if let Some(hi) = max_neg_180
-            && norm_lon > hi
-        {
-            norm_lon - 360.0
-        } else {
-            norm_lon
         };
-        let (sx, sy) = geo.crs.model.from_lonlat_deg(q_lon, lat);
-        let (col_f, row_f) = crs_to_pixel.forward(sx, sy);
-        if collect_stencil_tiles(
-            col_f,
-            row_f,
-            ifd_w,
-            ifd_h,
-            chunk_w.max(1),
-            chunk_h.max(1),
-            mode,
-            &mut touched_chunks,
-        ) {
+        if proj.collect_stencil(col_f, row_f, mode, &mut touched_chunks) {
             pixel_coords.push(Some((col_f, row_f)));
         } else {
             pixel_coords.push(None);

@@ -15,8 +15,10 @@ fn build_plte_opaque(lut: &ColormapLut) -> &[u8] {
     lut.rgb.as_flattened()
 }
 
+mod complex;
 mod dem;
 mod expr;
+mod horizon;
 mod npy;
 mod pansharpen;
 mod rgb;
@@ -24,14 +26,25 @@ mod single_band;
 mod speckle;
 mod widened;
 
+pub use self::complex::{
+    ComplexMode, eval_coherence_plane, project_complex, project_complex_f64,
+    render_complex_coherence_tile, render_complex_tile, sample_complex_f64_general_scaled,
+    sample_complex_general_scaled, sample_complex_pair_scaled,
+};
+
 pub use self::dem::{
-    CurvatureKind, DemAlgorithm, DemStencil3x3, dem_gradient, encode_contours_rgb,
+    CurvatureKind, DemAlgorithm, DemStencil3x3, OpennessKind, dem_gradient, encode_contours_rgb,
     encode_terrain_pixel, encode_terrain_rgb, encode_terrarium_rgb, eval_dem_stencil,
     eval_shaded_relief_pixel, eval_tpi_windowed, oklab_modulate_rgb, render_dem_algorithm,
     render_terrain_tile, safe_rescale_denom,
 };
+pub use self::horizon::{
+    eval_horizon_plane, eval_horizon_plane_with_clean, eval_shaded_relief_horizon_plane,
+    oklab_modulate_rgb_horizon,
+};
 pub use self::pansharpen::{
-    PansharpenMethod, PansharpenParams, pansharpen_pixel, pansharpen_scanline,
+    PansharpenMethod, PansharpenParams, lowpass_pan_box_into, pansharpen_hpm_strip,
+    pansharpen_pixel, pansharpen_scanline,
 };
 pub use self::speckle::{
     SpeckleAlgorithm, apply_speckle_post_planes, render_speckle_tile, speckle_filter_plane,
@@ -129,9 +142,17 @@ struct KernelScratch {
     row_buf: Vec<u8>,
     f32_row: Vec<f32>,
     dem_elev: Vec<f32>,
+    expr_halo_planes: Vec<f32>,
+    expr_out_plane: Vec<f32>,
     sat_sum: Vec<f64>,
     sat_sq: Vec<f64>,
     sat_cnt: Vec<u32>,
+    diag_sw_sum: Vec<f64>,
+    diag_sw_sq: Vec<f64>,
+    diag_sw_cnt: Vec<u32>,
+    diag_nw_sum: Vec<f64>,
+    diag_nw_sq: Vec<f64>,
+    diag_nw_cnt: Vec<u32>,
 }
 
 impl KernelScratch {
@@ -141,9 +162,17 @@ impl KernelScratch {
             row_buf: vec![0u8; 512 * 4],
             f32_row: vec![0.0f32; 512],
             dem_elev: Vec::new(),
+            expr_halo_planes: Vec::new(),
+            expr_out_plane: Vec::new(),
             sat_sum: Vec::new(),
             sat_sq: Vec::new(),
             sat_cnt: Vec::new(),
+            diag_sw_sum: Vec::new(),
+            diag_sw_sq: Vec::new(),
+            diag_sw_cnt: Vec::new(),
+            diag_nw_sum: Vec::new(),
+            diag_nw_sq: Vec::new(),
+            diag_nw_cnt: Vec::new(),
         }
     }
 }

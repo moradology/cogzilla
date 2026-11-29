@@ -60,6 +60,8 @@ impl Paint {
     pub(super) fn of(bands: &BandRequest) -> Option<Self> {
         Some(match bands {
             BandRequest::Single { rescale, colormap, .. }
+            | BandRequest::Complex { rescale, colormap, .. }
+            | BandRequest::ComplexCoherence { rescale, colormap, .. }
             | BandRequest::Spectral { rescale, colormap, .. }
             | BandRequest::CustomExpr { rescale, colormap, .. } => Self::Gray { min: rescale.0, max: rescale.1, colormap: *colormap },
             BandRequest::Dem { algorithm, rescale, colormap, .. } => {

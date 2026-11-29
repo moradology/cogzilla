@@ -676,3 +676,152 @@ async fn stac_mixed_cog_and_zarr_compositing_and_band_math() {
     assert_eq!(st, StatusCode::OK);
     assert!(hs.starts_with(b"\x89PNG"));
 }
+
+#[tokio::test]
+async fn stac_curvilinear_and_rectilinear_zarr_assets_end_to_end() {
+    let tmp = TestDir::new("curvilinear_stac");
+    let zdir = tmp.path().join("swath.zarr");
+    fs::create_dir_all(&zdir).unwrap();
+    fs::write(zdir.join("zarr.json"), r#"{"zarr_format":3,"node_type":"group","attributes":{"Conventions":"CF-1.8"}}"#).unwrap();
+
+    let w = 20usize;
+    let h = 16usize;
+    let th = 22.0f64.to_radians();
+    let (st_a, ct_a) = th.sin_cos();
+    let mut lon2d = Vec::with_capacity(w * h);
+    let mut lat2d = Vec::with_capacity(w * h);
+    let mut chla = Vec::with_capacity(w * h);
+    for r in 0..h {
+        for c in 0..w {
+            let lx = c as f64 * 0.12;
+            let ly = r as f64 * 0.10;
+            let lon = -122.0 + lx * ct_a - ly * st_a;
+            let lat = 36.0 + lx * st_a + ly * ct_a;
+            lon2d.push(lon);
+            lat2d.push(lat);
+            chla.push((c * 5 + r * 3) as f32);
+        }
+    }
+
+    let write_f64_2d = |name: &str, vals: &[f64], std_name: &str| {
+        let d = zdir.join(name);
+        fs::create_dir_all(d.join("c/0")).unwrap();
+        let meta = json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [h, w],
+            "data_type": "float64",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [h, w] } },
+            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+            "dimension_names": ["y", "x"],
+            "attributes": { "standard_name": std_name }
+        });
+        fs::write(d.join("zarr.json"), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        let mut raw = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        fs::write(d.join("c/0/0"), raw).unwrap();
+    };
+    write_f64_2d("nav_lon", &lon2d, "longitude");
+    write_f64_2d("nav_lat", &lat2d, "latitude");
+
+    // Write chla with attributes.coordinates = "nav_lat nav_lon"
+    let d_chla = zdir.join("chla");
+    fs::create_dir_all(d_chla.join("c/0")).unwrap();
+    let chla_meta = json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [h, w],
+        "data_type": "float32",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [h, w] } },
+        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+        "fill_value": "NaN",
+        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+        "dimension_names": ["y", "x"],
+        "attributes": { "coordinates": "nav_lat nav_lon" }
+    });
+    fs::write(d_chla.join("zarr.json"), serde_json::to_vec_pretty(&chla_meta).unwrap()).unwrap();
+    let mut craw = Vec::with_capacity(chla.len() * 4);
+    for &v in &chla {
+        craw.extend_from_slice(&v.to_le_bytes());
+    }
+    fs::write(d_chla.join("c/0/0"), craw).unwrap();
+
+    let item_path = tmp.path().join("item.json");
+    let item = json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "curvilinear-swath",
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[-123.0, 35.5], [-119.0, 35.5], [-119.0, 39.0], [-123.0, 39.0], [-123.0, 35.5]]]
+        },
+        "bbox": [-123.0, 35.5, -119.0, 39.0],
+        "properties": { "datetime": "2025-01-01T00:00:00Z" },
+        "assets": {
+            "chla": {
+                "href": zdir.to_string_lossy(),
+                "type": "application/vnd+zarr",
+                "roles": ["data"],
+                "zarr:variable": "chla"
+            }
+        }
+    });
+    fs::write(&item_path, serde_json::to_vec_pretty(&item).unwrap()).unwrap();
+    let url = item_path.to_string_lossy().to_string();
+    let engine = test_engine();
+
+    // /stac/info
+    let (st, info) = get_json(&engine, &format!("/stac/info?url={url}&assets=chla")).await;
+    assert_eq!(st, StatusCode::OK, "stac info: {info}");
+    assert_eq!(info["chla"]["driver"], "Zarr");
+
+    // /stac/preview.png (native swath layout) + /stac/preview.tif (georeferenced)
+    let (st, prev_png) = send(&engine, "GET", &format!("/stac/preview/24x24.png?url={url}&assets=chla&rescale=0,140"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(prev_png.starts_with(b"\x89PNG"));
+
+    let (st, prev_tif) = send(&engine, "GET", &format!("/stac/preview/24x24.tif?url={url}&assets=chla"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(prev_tif.starts_with(b"II*\0") || prev_tif.starts_with(b"MM\0*"));
+
+    // /stac/point
+    let qlon = lon2d[7 * w + 10];
+    let qlat = lat2d[7 * w + 10];
+    let (st, pt) = get_json(&engine, &format!("/stac/point/{qlon},{qlat}?url={url}&assets=chla")).await;
+    assert_eq!(st, StatusCode::OK, "stac point: {pt}");
+    assert!((pt["values"][0].as_f64().unwrap() - 71.0).abs() < 1e-3);
+
+    // /stac/tiles
+    let (st, tile) = send(&engine, "GET", &format!("/stac/tiles/WebMercatorQuad/7/21/49.png?url={url}&assets=chla&rescale=0,140"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(tile.starts_with(b"\x89PNG"));
+
+    // POST /stac/statistics
+    let poly = json!({
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[
+                [lon2d[4 * w + 4], lat2d[4 * w + 4]],
+                [lon2d[4 * w + 14], lat2d[4 * w + 14]],
+                [lon2d[12 * w + 14], lat2d[12 * w + 14]],
+                [lon2d[12 * w + 4], lat2d[12 * w + 4]],
+                [lon2d[4 * w + 4], lat2d[4 * w + 4]]
+            ]]
+        }
+    });
+    let (st, st_body) = send(
+        &engine,
+        "POST",
+        &format!("/stac/statistics?url={url}&assets=chla"),
+        Some(Bytes::from(poly.to_string())),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "stac stats: {}", String::from_utf8_lossy(&st_body));
+    let sval: Value = serde_json::from_slice(&st_body).unwrap();
+    assert!(sval["properties"]["statistics"]["b1"]["count"].as_f64().unwrap() > 1.0);
+}

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,6 +16,317 @@ pub struct SceneEntry {
     pub bbox_3857: [f64; 4],
     /// Higher priority is composited first (front-to-back).
     pub priority: i64,
+}
+
+/// Multi-asset STAC scene returned by [`SceneCatalog::query_scenes_3857_async`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogScene {
+    pub id: Option<String>,
+    pub collection: Option<String>,
+    pub bbox_wgs84: Option<[f64; 4]>,
+    pub assets: BTreeMap<String, String>,
+}
+
+const DEFAULT_SCENE_ASSET_PRIORITY: &[&str] = &[
+    "visual",
+    "data",
+    "rendered_preview",
+    "B04",
+    "red",
+    "image",
+    "cog",
+    "tif",
+];
+
+impl CatalogScene {
+    /// Wrap a single asset URI into a `CatalogScene` under the default `"data"` key.
+    pub fn from_single_uri(uri: String) -> Self {
+        let mut assets = BTreeMap::new();
+        assets.insert("data".to_string(), uri);
+        Self {
+            id: None,
+            collection: None,
+            bbox_wgs84: None,
+            assets,
+        }
+    }
+
+    /// Resolve ordered asset hrefs for `requested` asset names.
+    ///
+    /// When `requested` is empty, returns the highest-priority single asset href.
+    /// When `requested` is non-empty, preserves `requested` order and returns `None` if any
+    /// requested asset is missing (unless `allow_flat_fallback` is true for flat single-URI
+    /// catalogs such as `InMemoryCatalog` / `MosaicJsonCatalog`).
+    pub fn resolve_hrefs(
+        &self,
+        requested: &[String],
+        allow_flat_fallback: bool,
+    ) -> Option<Vec<String>> {
+        if requested.is_empty() {
+            return self.primary_href().map(|h| vec![h.to_string()]);
+        }
+        if allow_flat_fallback && self.assets.len() == 1 && self.assets.contains_key("data") {
+            return self.assets.get("data").map(|h| vec![h.clone()]);
+        }
+        let mut out = Vec::with_capacity(requested.len());
+        for name in requested {
+            out.push(self.assets.get(name)?.clone());
+        }
+        Some(out)
+    }
+
+    pub fn primary_href(&self) -> Option<&str> {
+        for p in DEFAULT_SCENE_ASSET_PRIORITY {
+            if let Some(h) = self.assets.get(*p) {
+                return Some(h.as_str());
+            }
+        }
+        self.assets.values().next().map(String::as_str)
+    }
+}
+
+/// Dynamic query options passed to [`SceneCatalog::query_scenes_3857_async`].
+#[derive(Debug, Clone, Default)]
+pub struct CatalogQuery {
+    pub bbox_3857: [f64; 4],
+    pub grid: Option<cogzilla_raster::coverage::SampleGrid>,
+    pub assets: Vec<String>,
+    pub datetime: Option<String>,
+    pub collections: Vec<String>,
+    pub filter: Option<String>,
+    pub filter_lang: Option<String>,
+    pub scan_limit: Option<usize>,
+    pub sort_by_datetime: Option<bool>,
+}
+
+/// Inclusive nanosecond interval in UTC nanoseconds since `1970-01-01T00:00:00Z`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DatetimeRange {
+    pub start_ns: Option<i128>,
+    pub end_ns: Option<i128>,
+}
+
+impl DatetimeRange {
+    /// Parse an RFC 3339 / ISO-8601 instant or interval (`start/end`, `../end`, `start/..`,
+    /// `YYYY-MM-DD`, `YYYY-MM`, or `YYYY`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty datetime filter".into());
+        }
+        let range = if let Some((a, b)) = trimmed.split_once('/') {
+            if b.contains('/') {
+                return Err(format!("invalid datetime interval '{raw}'"));
+            }
+            let is_open = |s: &str| matches!(s.trim(), "" | "..");
+            if is_open(a) && is_open(b) {
+                return Err(format!("datetime interval '{raw}' cannot be open on both ends"));
+            }
+            let start_ns = if is_open(a) {
+                None
+            } else {
+                Some(parse_iso_datetime_bounds_ns(a.trim())?.0)
+            };
+            let end_ns = if is_open(b) {
+                None
+            } else {
+                Some(parse_iso_datetime_bounds_ns(b.trim())?.1)
+            };
+            Self { start_ns, end_ns }
+        } else {
+            if trimmed == ".." {
+                return Err("unbounded '..' datetime is invalid without the other endpoint".into());
+            }
+            let (s, e) = parse_iso_datetime_bounds_ns(trimmed)?;
+            Self {
+                start_ns: Some(s),
+                end_ns: Some(e),
+            }
+        };
+        if let (Some(s), Some(e)) = (range.start_ns, range.end_ns)
+            && s > e
+        {
+            return Err(format!("datetime interval '{raw}' has start after end"));
+        }
+        Ok(range)
+    }
+
+    #[inline]
+    pub fn intersects(&self, item: (i128, i128)) -> bool {
+        let (item_start, item_end) = item;
+        if let Some(s) = self.start_ns
+            && item_end < s
+        {
+            return false;
+        }
+        if let Some(e) = self.end_ns
+            && item_start > e
+        {
+            return false;
+        }
+        true
+    }
+
+    pub fn normalized_key(&self) -> String {
+        let s = self.start_ns.map_or_else(|| "..".to_string(), |v| v.to_string());
+        let e = self.end_ns.map_or_else(|| "..".to_string(), |v| v.to_string());
+        format!("{s}/{e}")
+    }
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Parse an ISO-8601 / RFC 3339 date or timestamp into inclusive `(start_ns, end_ns)` UTC nanoseconds.
+pub fn parse_iso_datetime_bounds_ns(s: &str) -> Result<(i128, i128), String> {
+    let s = s.trim();
+    if s.len() == 4 && s.bytes().all(|b| b.is_ascii_digit()) {
+        let y: i64 = s.parse().map_err(|_| format!("invalid year '{s}'"))?;
+        let d0 = days_from_civil(y, 1, 1) as i128 * 86_400_000_000_000;
+        let d1 = days_from_civil(y + 1, 1, 1) as i128 * 86_400_000_000_000 - 1;
+        return Ok((d0, d1));
+    }
+    if s.len() == 7 && s.as_bytes().get(4) == Some(&b'-') {
+        let y: i64 = s[0..4].parse().map_err(|_| format!("invalid datetime '{s}'"))?;
+        let m: u32 = s[5..7].parse().map_err(|_| format!("invalid datetime '{s}'"))?;
+        let dim = days_in_month(y, m);
+        if dim == 0 {
+            return Err(format!("invalid month in datetime '{s}'"));
+        }
+        let d0 = days_from_civil(y, m, 1) as i128 * 86_400_000_000_000;
+        let d1 = (days_from_civil(y, m, dim) as i128 + 1) * 86_400_000_000_000 - 1;
+        return Ok((d0, d1));
+    }
+    let b = s.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return Err(format!("invalid ISO-8601 datetime '{s}'"));
+    }
+    let y: i64 = s[0..4].parse().map_err(|_| format!("invalid datetime '{s}'"))?;
+    let m: u32 = s[5..7].parse().map_err(|_| format!("invalid datetime '{s}'"))?;
+    let d: u32 = s[8..10].parse().map_err(|_| format!("invalid datetime '{s}'"))?;
+    let dim = days_in_month(y, m);
+    if !(1..=12).contains(&m) || d == 0 || d > dim {
+        return Err(format!("invalid calendar date '{s}'"));
+    }
+    let day_ns = days_from_civil(y, m, d) as i128 * 86_400_000_000_000;
+    if b.len() == 10 {
+        return Ok((day_ns, day_ns + 86_400_000_000_000 - 1));
+    }
+    if !matches!(b[10], b'T' | b't' | b' ' | b'_') || b.len() < 16 || b[13] != b':' {
+        return Err(format!("invalid time in datetime '{s}'"));
+    }
+    let hh: i128 = s[11..13].parse().map_err(|_| format!("invalid hour in '{s}'"))?;
+    let mm: i128 = s[14..16].parse().map_err(|_| format!("invalid minute in '{s}'"))?;
+    if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) {
+        return Err(format!("out-of-range hour/minute in '{s}'"));
+    }
+    let mut at = 16usize;
+    let ss: i128 = if b.get(at) == Some(&b':') && b.len() >= at + 3 {
+        let sec: i128 = s[at + 1..at + 3]
+            .parse()
+            .map_err(|_| format!("invalid second in '{s}'"))?;
+        if !(0..=60).contains(&sec) {
+            return Err(format!("out-of-range second in '{s}'"));
+        }
+        at += 3;
+        sec
+    } else {
+        0
+    };
+    let mut frac_ns: i128 = 0;
+    if b.get(at) == Some(&b'.') {
+        at += 1;
+        let fstart = at;
+        let mut mul = 100_000_000i128;
+        while at < b.len() && b[at].is_ascii_digit() {
+            if mul > 0 {
+                frac_ns += ((b[at] - b'0') as i128) * mul;
+                mul /= 10;
+            }
+            at += 1;
+        }
+        if at == fstart {
+            return Err(format!("empty fractional seconds in '{s}'"));
+        }
+    }
+    let mut tz_offset_sec: i128 = 0;
+    if at < b.len() {
+        match b[at] {
+            b'Z' | b'z' => {
+                if at + 1 != b.len() {
+                    return Err(format!("trailing characters after timezone in '{s}'"));
+                }
+            }
+            b'+' | b'-' => {
+                let sign = if b[at] == b'-' { -1i128 } else { 1i128 };
+                let rest = &s[at + 1..];
+                let (oh, om) = if rest.len() == 5 && rest.as_bytes()[2] == b':' {
+                    (
+                        rest[0..2].parse::<i128>().map_err(|_| format!("invalid tz in '{s}'"))?,
+                        rest[3..5].parse::<i128>().map_err(|_| format!("invalid tz in '{s}'"))?,
+                    )
+                } else if rest.len() == 4 && rest.bytes().all(|c| c.is_ascii_digit()) {
+                    (
+                        rest[0..2].parse::<i128>().map_err(|_| format!("invalid tz in '{s}'"))?,
+                        rest[2..4].parse::<i128>().map_err(|_| format!("invalid tz in '{s}'"))?,
+                    )
+                } else {
+                    return Err(format!("invalid timezone offset in '{s}'"));
+                };
+                if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+                    return Err(format!("out-of-range timezone offset in '{s}'"));
+                }
+                tz_offset_sec = sign * (oh * 3600 + om * 60);
+            }
+            _ => return Err(format!("unexpected timezone suffix in '{s}'")),
+        }
+    }
+    let total_ns = day_ns
+        + (hh * 3600 + mm * 60 + ss - tz_offset_sec) * 1_000_000_000
+        + frac_ns;
+    Ok((total_ns, total_ns))
+}
+
+/// Normalize a raw integer epoch timestamp (seconds, ms, us, or ns) to UTC nanoseconds.
+pub fn epoch_int_to_ns(v: i64) -> i128 {
+    let a = v.abs() as i128;
+    let v = v as i128;
+    if a < 100_000_000_000 {
+        v * 1_000_000_000
+    } else if a < 100_000_000_000_000 {
+        v * 1_000_000
+    } else if a < 100_000_000_000_000_000 {
+        v * 1_000
+    } else {
+        v
+    }
 }
 
 /// Pluggable spatial index in front of `/mosaic/{name}/tiles`.
@@ -47,9 +358,96 @@ pub trait SceneCatalog: Send + Sync {
         Box::pin(async move { Ok(out) })
     }
 
+    /// Multi-asset, filter-aware async query returning [`CatalogScene`] entries.
+    ///
+    /// Default blanket implementation wraps [`Self::query_bbox_3857_async`] so existing
+    /// `InMemoryCatalog` and `MosaicJsonCatalog` keep their sub-microsecond hot path.
+    fn query_scenes_3857_async<'a>(
+        &'a self,
+        q: &'a CatalogQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<CatalogScene>, crate::engine::EngineError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let uris = self
+                .query_bbox_3857_async(
+                    q.bbox_3857[0],
+                    q.bbox_3857[1],
+                    q.bbox_3857[2],
+                    q.bbox_3857[3],
+                    q.grid,
+                )
+                .await?;
+            Ok(uris.into_iter().map(CatalogScene::from_single_uri).collect())
+        })
+    }
+
+    /// Query scenes whose bounding box intersects `[min_x, min_y, max_x, max_y]` AND whose
+    /// acquisition timestamp intersects `range`. Catalogs without per-scene timestamps (e.g.
+    /// MosaicJSON) return `Err(EngineError::BadRequest)` so dual-window differencing fails loud.
+    fn query_bbox_3857_in_datetime_async<'a>(
+        &'a self,
+        _min_x: f64,
+        _min_y: f64,
+        _max_x: f64,
+        _max_y: f64,
+        _range: &'a DatetimeRange,
+        _grid: Option<cogzilla_raster::coverage::SampleGrid>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<String>, crate::engine::EngineError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            Err(crate::engine::EngineError::BadRequest(
+                "temporal datetime filtering (datetime_a / datetime_b) is not supported by this catalog (use STAC FeatureCollection, GeoParquet, or pgSTAC)"
+                    .into(),
+            ))
+        })
+    }
+
     /// Optional WGS84 `[west, south, east, north]` catalog bounds.
     fn bounds_wgs84(&self) -> Option<[f64; 4]> {
         None
+    }
+
+    fn minzoom(&self) -> u8 {
+        0
+    }
+
+    fn maxzoom(&self) -> u8 {
+        24
+    }
+
+    fn doc_version(&self) -> &str {
+        "1.0.0"
+    }
+
+    fn asset_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn supports_named_assets(&self) -> bool {
+        false
+    }
+
+    fn info_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "bounds": self.bounds_wgs84(),
+            "crs": "http://www.opengis.net/def/crs/EPSG/0/4326",
+            "minzoom": self.minzoom(),
+            "maxzoom": self.maxzoom(),
+            "mosaic_tilematrixset": "WebMercatorQuad",
+            "mosaic_minzoom": self.minzoom(),
+            "mosaic_maxzoom": self.maxzoom(),
+            "scenes": self.len(),
+        })
     }
 
     /// Total number of indexed scenes.
@@ -174,23 +572,55 @@ impl FlatGrid {
 pub struct InMemoryCatalog {
     uris: Vec<String>,
     bboxes: Vec<[f64; 4]>,
+    datetimes_ns: Vec<Option<(i128, i128)>>,
     fine: FlatGrid,
     coarse: FlatGrid,
     overflow: Vec<u32>,
 }
 
+fn extract_json_datetime_interval(obj: &serde_json::Value) -> Option<(i128, i128)> {
+    let props = obj.get("properties").unwrap_or(obj);
+    if let Some(dt) = props.get("datetime").and_then(|v| v.as_str())
+        && let Ok(iv) = parse_iso_datetime_bounds_ns(dt)
+    {
+        return Some(iv);
+    }
+    let s = props
+        .get("start_datetime")
+        .and_then(|v| v.as_str())
+        .and_then(|v| parse_iso_datetime_bounds_ns(v).ok())
+        .map(|b| b.0);
+    let e = props
+        .get("end_datetime")
+        .and_then(|v| v.as_str())
+        .and_then(|v| parse_iso_datetime_bounds_ns(v).ok())
+        .map(|b| b.1);
+    match (s, e) {
+        (Some(s), Some(e)) => Some((s, e.max(s))),
+        (Some(s), None) => Some((s, s)),
+        (None, Some(e)) => Some((e, e)),
+        (None, None) => None,
+    }
+}
+
 impl InMemoryCatalog {
-    pub fn new(mut entries: Vec<SceneEntry>) -> Self {
+    pub fn new(entries: Vec<SceneEntry>) -> Self {
+        let with_dt = entries.into_iter().map(|e| (e, None)).collect();
+        Self::new_with_datetimes(with_dt)
+    }
+
+    pub fn new_with_datetimes(mut entries: Vec<(SceneEntry, Option<(i128, i128)>)>) -> Self {
         // Stable sort by descending priority so ties preserve input order.
-        entries.sort_by_key(|e| std::cmp::Reverse(e.priority));
+        entries.sort_by_key(|(e, _)| std::cmp::Reverse(e.priority));
 
         let mut uris = Vec::with_capacity(entries.len());
         let mut bboxes = Vec::with_capacity(entries.len());
+        let mut datetimes_ns = Vec::with_capacity(entries.len());
         let mut fine_items = Vec::new();
         let mut coarse_items = Vec::new();
         let mut overflow = Vec::new();
 
-        for (i, e) in entries.into_iter().enumerate() {
+        for (i, (e, dt)) in entries.into_iter().enumerate() {
             let idx = i as u32;
             let bb = [
                 e.bbox_3857[0].min(e.bbox_3857[2]),
@@ -200,6 +630,7 @@ impl InMemoryCatalog {
             ];
             uris.push(e.uri);
             bboxes.push(bb);
+            datetimes_ns.push(dt);
 
             let (fx0, fx1) = cell_range(bb[0], bb[2], FINE_DIM);
             let (fy0, fy1) = cell_range(bb[1], bb[3], FINE_DIM);
@@ -222,84 +653,14 @@ impl InMemoryCatalog {
         Self {
             uris,
             bboxes,
+            datetimes_ns,
             fine,
             coarse,
             overflow,
         }
     }
 
-    /// Load a catalog from either:
-    /// - A STAC `FeatureCollection` JSON (`{"type": "FeatureCollection", "features": [...]}`), or
-    /// - A JSON array of objects (`[{"url": "...", "bbox": [minlon, minlat, maxlon, maxlat], "priority": 10}]`).
-    ///
-    /// For STAC items, `bbox` is WGS84 degrees; if an entry specifies `"bbox_3857"`, it is used directly.
-    pub fn from_json_str(json: &str) -> Result<Self, String> {
-        let val: serde_json::Value =
-            serde_json::from_str(json).map_err(|e| format!("invalid catalog JSON: {e}"))?;
-        let mut entries = Vec::new();
-
-        if let Some(arr) = val.as_array() {
-            for (i, item) in arr.iter().enumerate() {
-                let uri = item
-                    .get("url")
-                    .or_else(|| item.get("uri"))
-                    .or_else(|| item.get("href"))
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| format!("catalog entry {i} missing url/uri/href"))?
-                    .to_string();
-                let bbox_3857 = parse_entry_bbox(item)
-                    .ok_or_else(|| format!("catalog entry {i} missing valid bbox or bbox_3857"))?;
-                let priority = item
-                    .get("priority")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or((arr.len() - i) as i64);
-                entries.push(SceneEntry {
-                    uri,
-                    bbox_3857,
-                    priority,
-                });
-            }
-            return Ok(Self::new(entries));
-        }
-
-        if let Some(features) = val.get("features").and_then(|v| v.as_array()) {
-            for (i, feat) in features.iter().enumerate() {
-                let Some(bbox_3857) = parse_entry_bbox(feat) else {
-                    continue;
-                };
-                let Some(uri) = extract_stac_feature_uri(feat) else {
-                    continue;
-                };
-                let priority = feat
-                    .get("properties")
-                    .and_then(|p| p.get("priority").and_then(|v| v.as_i64()))
-                    .or_else(|| {
-                        feat.get("properties")
-                            .and_then(|p| p.get("datetime").and_then(|v| v.as_str()))
-                            .and_then(parse_iso_datetime_rank)
-                    })
-                    .unwrap_or((features.len() - i) as i64);
-                entries.push(SceneEntry {
-                    uri,
-                    bbox_3857,
-                    priority,
-                });
-            }
-            return Ok(Self::new(entries));
-        }
-
-        Err("expected JSON array or STAC FeatureCollection with 'features'".into())
-    }
-
-    pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, String> {
-        let raw = std::fs::read_to_string(path.as_ref())
-            .map_err(|e| format!("failed to read catalog {}: {e}", path.as_ref().display()))?;
-        Self::from_json_str(&raw)
-    }
-}
-
-impl SceneCatalog for InMemoryCatalog {
-    fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String> {
+    fn query_hits_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<u32> {
         let mut hits: Vec<u32> = Vec::new();
 
         let (fx0, fx1) = cell_range(min_x, max_x, FINE_DIM);
@@ -336,9 +697,123 @@ impl SceneCatalog for InMemoryCatalog {
             hits.sort_unstable();
             hits.dedup();
         }
-        hits.into_iter()
+        hits
+    }
+
+    /// Load a catalog from either:
+    /// - A STAC `FeatureCollection` JSON (`{"type": "FeatureCollection", "features": [...]}`), or
+    /// - A JSON array of objects (`[{"url": "...", "bbox": [minlon, minlat, maxlon, maxlat], "priority": 10}]`).
+    ///
+    /// For STAC items, `bbox` is WGS84 degrees; if an entry specifies `"bbox_3857"`, it is used directly.
+    pub fn from_json_str(json: &str) -> Result<Self, String> {
+        let val: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("invalid catalog JSON: {e}"))?;
+        let mut entries = Vec::new();
+
+        if let Some(arr) = val.as_array() {
+            for (i, item) in arr.iter().enumerate() {
+                let uri = item
+                    .get("url")
+                    .or_else(|| item.get("uri"))
+                    .or_else(|| item.get("href"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| format!("catalog entry {i} missing url/uri/href"))?
+                    .to_string();
+                let bbox_3857 = parse_entry_bbox(item)
+                    .ok_or_else(|| format!("catalog entry {i} missing valid bbox or bbox_3857"))?;
+                let priority = item
+                    .get("priority")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or((arr.len() - i) as i64);
+                let dt = extract_json_datetime_interval(item);
+                entries.push((
+                    SceneEntry {
+                        uri,
+                        bbox_3857,
+                        priority,
+                    },
+                    dt,
+                ));
+            }
+            return Ok(Self::new_with_datetimes(entries));
+        }
+
+        if let Some(features) = val.get("features").and_then(|v| v.as_array()) {
+            for (i, feat) in features.iter().enumerate() {
+                let Some(bbox_3857) = parse_entry_bbox(feat) else {
+                    continue;
+                };
+                let Some(uri) = extract_stac_feature_uri(feat) else {
+                    continue;
+                };
+                let priority = feat
+                    .get("properties")
+                    .and_then(|p| p.get("priority").and_then(|v| v.as_i64()))
+                    .or_else(|| {
+                        feat.get("properties")
+                            .and_then(|p| p.get("datetime").and_then(|v| v.as_str()))
+                            .and_then(parse_iso_datetime_rank)
+                    })
+                    .unwrap_or((features.len() - i) as i64);
+                let dt = extract_json_datetime_interval(feat);
+                entries.push((
+                    SceneEntry {
+                        uri,
+                        bbox_3857,
+                        priority,
+                    },
+                    dt,
+                ));
+            }
+            return Ok(Self::new_with_datetimes(entries));
+        }
+
+        Err("expected JSON array or STAC FeatureCollection with 'features'".into())
+    }
+
+    pub fn from_json_file(path: impl AsRef<Path>) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path.as_ref())
+            .map_err(|e| format!("failed to read catalog {}: {e}", path.as_ref().display()))?;
+        Self::from_json_str(&raw)
+    }
+}
+
+impl SceneCatalog for InMemoryCatalog {
+    fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String> {
+        self.query_hits_3857(min_x, min_y, max_x, max_y)
+            .into_iter()
             .map(|idx| self.uris[idx as usize].clone())
             .collect()
+    }
+
+    fn query_bbox_3857_in_datetime_async<'a>(
+        &'a self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        range: &'a DatetimeRange,
+        _grid: Option<cogzilla_raster::coverage::SampleGrid>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<String>, crate::engine::EngineError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let out: Vec<String> = self
+            .query_hits_3857(min_x, min_y, max_x, max_y)
+            .into_iter()
+            .filter(|&idx| {
+                self.datetimes_ns
+                    .get(idx as usize)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|iv| range.intersects(iv))
+            })
+            .map(|idx| self.uris[idx as usize].clone())
+            .collect();
+        Box::pin(async move { Ok(out) })
     }
 
     fn bounds_wgs84(&self) -> Option<[f64; 4]> {
@@ -747,6 +1222,22 @@ impl SceneCatalog for MosaicJsonCatalog {
         }
     }
 
+    fn minzoom(&self) -> u8 {
+        self.minzoom
+    }
+
+    fn maxzoom(&self) -> u8 {
+        self.maxzoom
+    }
+
+    fn doc_version(&self) -> &str {
+        &self.doc_version
+    }
+
+    fn info_json(&self) -> serde_json::Value {
+        MosaicJsonCatalog::info_json(self)
+    }
+
     fn len(&self) -> usize {
         self.tiles.len()
     }
@@ -1021,5 +1512,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mj.bounds_wgs84(), Some([-122.5, 37.5, -122.0, 38.0]));
+    }
+
+    #[tokio::test]
+    async fn datetime_range_and_in_memory_catalog_temporal_filtering() {
+        // Closed/open intervals, timezone offsets, and leap-day boundaries
+        let r_june = DatetimeRange::parse("2024-06-01/2024-06-30").unwrap();
+        let r_utc_equiv = DatetimeRange::parse("2024-06-01T00:00:00Z/2024-06-30T23:59:59.999999999Z").unwrap();
+        assert_eq!(r_june.normalized_key(), r_utc_equiv.normalized_key());
+
+        let t_tz = parse_iso_datetime_bounds_ns("2024-06-01T02:00:00+02:00").unwrap();
+        let t_z = parse_iso_datetime_bounds_ns("2024-06-01T00:00:00Z").unwrap();
+        assert_eq!(t_tz, t_z);
+
+        let r_open_end = DatetimeRange::parse("2024-08-01/..").unwrap();
+        assert!(r_open_end.start_ns.is_some() && r_open_end.end_ns.is_none());
+        assert!(DatetimeRange::parse("../..").is_err());
+
+        let fc = r#"{
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "bbox": [-122.5, 37.5, -122.1, 37.9],
+                    "properties": { "datetime": "2024-06-15T12:00:00Z" },
+                    "assets": { "visual": { "href": "/june.tif" } }
+                },
+                {
+                    "type": "Feature",
+                    "bbox": [-122.5, 37.5, -122.1, 37.9],
+                    "properties": { "datetime": "2024-09-15T12:00:00Z" },
+                    "assets": { "visual": { "href": "/sept.tif" } }
+                }
+            ]
+        }"#;
+        let cat = InMemoryCatalog::from_json_str(fc).unwrap();
+        let bb = wgs84_bbox_to_3857([-122.4, 37.6, -122.2, 37.8]);
+        let hits_june = cat
+            .query_bbox_3857_in_datetime_async(bb[0], bb[1], bb[2], bb[3], &r_june, None)
+            .await
+            .unwrap();
+        assert_eq!(hits_june, vec!["/june.tif".to_string()]);
+        let hits_open = cat
+            .query_bbox_3857_in_datetime_async(bb[0], bb[1], bb[2], bb[3], &r_open_end, None)
+            .await
+            .unwrap();
+        assert_eq!(hits_open, vec!["/sept.tif".to_string()]);
+
+        // MosaicJSON lacks per-scene timestamps and must fail loud
+        let mj = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.3","minzoom":8,"maxzoom":12,"bounds":[-122.5,37.5,-122.0,38.0],"tiles":{"02301020":["a.tif"]}}"#,
+        )
+        .unwrap();
+        assert!(
+            mj.query_bbox_3857_in_datetime_async(bb[0], bb[1], bb[2], bb[3], &r_june, None)
+                .await
+                .is_err()
+        );
     }
 }

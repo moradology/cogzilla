@@ -14,13 +14,13 @@ pub(crate) fn wider_type(a: SampleType, b: SampleType) -> SampleType {
     if a == b {
         return a;
     }
-    let float = |t| matches!(t, T::Float16 | T::Float32 | T::Float64);
+    let float = |t| matches!(t, T::Float16 | T::Float32 | T::Float64 | T::CInt16 | T::CInt32 | T::CFloat32 | T::CFloat64);
     let signed = |t| matches!(t, T::Int8 | T::Int16 | T::Int32 | T::Int64);
     let bits = |t| match t {
         T::Bool | T::Uint1 | T::Uint4 | T::Uint8 | T::Int8 => 8u32,
         T::Uint12 | T::Uint16 | T::Int16 | T::Float16 => 16,
-        T::Uint32 | T::Int32 | T::Float32 => 32,
-        T::Uint64 | T::Int64 | T::Float64 => 64,
+        T::Uint32 | T::Int32 | T::Float32 | T::CInt16 | T::CFloat32 => 32,
+        T::Uint64 | T::Int64 | T::Float64 | T::CInt32 | T::CFloat64 => 64,
     };
     if float(a) || float(b) {
         // float32 holds whole numbers of 16 bits and no more (and Float16 promotes to Float32).
@@ -196,7 +196,11 @@ fn single_expr_type(expr: &str, read: SampleType) -> SampleType {
     let plain = |e: &str| {
         !has_non_pow_float_literal(e) && !e.contains("minimum(") && !e.contains("maximum(")
     };
-    if matches!(read, SampleType::Float16 | SampleType::Float32) && plain(trimmed) {
+    if matches!(
+        read,
+        SampleType::Float16 | SampleType::Float32 | SampleType::CInt16 | SampleType::CFloat32
+    ) && plain(trimmed)
+    {
         SampleType::Float32
     } else if !whole(trimmed) {
         SampleType::Float64
@@ -246,7 +250,17 @@ pub(super) fn shown(pq: &ParsedQuery) -> bool {
 pub(crate) fn cast_type(dtype: Option<&str>) -> Option<SampleType> {
     let st = SampleType::from_numpy_name(dtype.unwrap_or("uint8"))?;
     match st {
-        SampleType::Bool | SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12 | SampleType::Uint64 | SampleType::Int64 | SampleType::Float16 => None,
+        SampleType::Bool
+        | SampleType::Uint1
+        | SampleType::Uint4
+        | SampleType::Uint12
+        | SampleType::Uint64
+        | SampleType::Int64
+        | SampleType::Float16
+        | SampleType::CInt16
+        | SampleType::CInt32
+        | SampleType::CFloat32
+        | SampleType::CFloat64 => None,
         _ => Some(st),
     }
 }
@@ -269,7 +283,7 @@ pub(crate) fn astype(kind: SampleType, v: f64) -> f64 {
 
 /// Round to the nearest and hold to `kind`'s range, as GDAL puts a resampled value into an
 /// integer type (where [`astype`] would wrap a cubic kernel's undershoot around).
-fn round_into(kind: SampleType) -> fn(f64) -> f64 {
+pub(super) fn round_into(kind: SampleType) -> fn(f64) -> f64 {
     use SampleType as T;
     match kind {
         T::Bool | T::Uint1 => |v: f64| v.round().clamp(0.0, 1.0),
@@ -361,7 +375,12 @@ impl ArrayRule {
         let read = if self.unscales() {
             SampleType::Float32
         } else {
-            reads[1..].iter().fold(first, |a, b| wider_type(a, *b))
+            let widened = reads[1..].iter().fold(first, |a, b| wider_type(a, *b));
+            if widened.is_complex() {
+                if widened.needs_f64() { SampleType::Float64 } else { SampleType::Float32 }
+            } else {
+                widened
+            }
         };
         match self {
             Self::Data { .. } => Some(read),

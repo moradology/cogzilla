@@ -25,6 +25,9 @@ pub enum AlgorithmId {
     Tri,
     Roughness,
     Tpi,
+    Svf,
+    Openness,
+    Shadows,
     Terrarium,
     TerrainRgb,
     NormalizedIndex,
@@ -45,8 +48,31 @@ pub enum AlgorithmId {
     Polygonize,
     Lee,
     GammaMap,
+    RefinedLee,
     LuptonRgb,
     Pansharpen,
+}
+
+impl AlgorithmId {
+    /// Convert a speckle [`AlgorithmId`] (`Lee`, `GammaMap`, `RefinedLee`) into [`cogzilla_raster::SpeckleAlgorithm`].
+    #[inline]
+    pub const fn to_speckle_algorithm(
+        self,
+        window: u8,
+        looks: f32,
+        to_db: bool,
+    ) -> Option<cogzilla_raster::SpeckleAlgorithm> {
+        match self {
+            Self::Lee => Some(cogzilla_raster::SpeckleAlgorithm::Lee { window, looks, to_db }),
+            Self::GammaMap => {
+                Some(cogzilla_raster::SpeckleAlgorithm::GammaMap { window, looks, to_db })
+            }
+            Self::RefinedLee => {
+                Some(cogzilla_raster::SpeckleAlgorithm::RefinedLee { window, looks, to_db })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Dispatch family for an algorithm: neighbourhood/terrain DEM kernel, spatial windowed
@@ -144,7 +170,8 @@ impl OutputDtype {
             Self::SumWiden => Some(match read {
                 T::Bool | T::Uint1 | T::Uint4 | T::Uint8 | T::Uint12 | T::Uint16 | T::Uint32 | T::Uint64 => T::Uint64,
                 T::Int8 | T::Int16 | T::Int32 | T::Int64 => T::Int64,
-                T::Float16 => T::Float32,
+                T::Float16 | T::CInt16 | T::CFloat32 => T::Float32,
+                T::CInt32 | T::CFloat64 => T::Float64,
                 T::Float32 | T::Float64 => read,
             }),
             Self::MedianWiden => Some(if matches!(read, T::Float32) { T::Float32 } else { T::Float64 }),
@@ -482,6 +509,42 @@ const SHADED_RELIEF_PARAMS: &[ParamDef] = &[
         min: 0.0,
         max: 99.0,
     },
+    ParamDef {
+        name: "cast_shadows",
+        title: "Cast Shadows",
+        description: Some("Enable ray-marched solar cast shadows and self-shadowing."),
+        kind: ParamKind::Bool,
+        default: ParamDefault::Bool(false),
+        min: 0.0,
+        max: 1.0,
+    },
+    ParamDef {
+        name: "ambient_svf",
+        title: "Ambient SVF",
+        description: Some("Sky-View Factor ambient occlusion strength in [0, 1]."),
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(0.0),
+        min: 0.0,
+        max: 1.0,
+    },
+    ParamDef {
+        name: "shadow_radius",
+        title: "Shadow Radius",
+        description: Some("Horizon ray-march radius in output pixels (8..=64) when shadows or ambient SVF are enabled."),
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(32),
+        min: 8.0,
+        max: 64.0,
+    },
+    ParamDef {
+        name: "penumbra_deg",
+        title: "Solar Penumbra (deg)",
+        description: Some("Solar angular diameter in degrees for soft shadow penumbra (0 = hard, 0.53 = solar disk)."),
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(0.53),
+        min: 0.0,
+        max: 10.0,
+    },
 ];
 
 const SLOPE_PARAMS: &[ParamDef] = &[
@@ -595,6 +658,125 @@ const TPI_PARAMS: &[ParamDef] = &[
         default: ParamDefault::Bool(false),
         min: 0.0,
         max: 1.0,
+    },
+];
+
+const SVF_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "radius",
+        title: "Radius",
+        description: Some("Horizon search radius in output pixels (8..=64)"),
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(32),
+        min: 8.0,
+        max: 64.0,
+    },
+    ParamDef {
+        name: "directions",
+        title: "Directions",
+        description: Some("Number of evenly spaced horizon azimuths (4..=32)"),
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(8),
+        min: 4.0,
+        max: 32.0,
+    },
+    ParamDef {
+        name: "z_exaggeration",
+        title: "Z Exaggeration",
+        description: None,
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(1.0),
+        min: 1e-6,
+        max: 1_000_000.0,
+    },
+];
+
+const OPENNESS_KINDS: &[&str] = &["positive", "negative"];
+
+const OPENNESS_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "kind",
+        title: "Kind",
+        description: Some("Topographic openness variant: positive (zenith) or negative (nadir)"),
+        kind: ParamKind::Enum(OPENNESS_KINDS),
+        default: ParamDefault::Str("positive"),
+        min: 0.0,
+        max: 0.0,
+    },
+    ParamDef {
+        name: "radius",
+        title: "Radius",
+        description: Some("Horizon search radius in output pixels (8..=64)"),
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(32),
+        min: 8.0,
+        max: 64.0,
+    },
+    ParamDef {
+        name: "directions",
+        title: "Directions",
+        description: Some("Number of evenly spaced horizon azimuths (4..=32)"),
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(8),
+        min: 4.0,
+        max: 32.0,
+    },
+    ParamDef {
+        name: "z_exaggeration",
+        title: "Z Exaggeration",
+        description: None,
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(1.0),
+        min: 1e-6,
+        max: 1_000_000.0,
+    },
+];
+
+const SHADOWS_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "azimuth",
+        title: "Solar Azimuth (deg)",
+        description: Some("Compass solar azimuth in degrees clockwise from North (0=N, 90=E, 180=S, 270=W, 315=NW)"),
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(315.0),
+        min: 0.0,
+        max: 360.0,
+    },
+    ParamDef {
+        name: "altitude",
+        title: "Solar Altitude (deg)",
+        description: Some("Solar elevation angle above horizon in degrees [0, 90]"),
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(25.0),
+        min: 0.0,
+        max: 90.0,
+    },
+    ParamDef {
+        name: "radius",
+        title: "Radius",
+        description: Some("Ray-march search radius in output pixels (8..=64)"),
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(32),
+        min: 8.0,
+        max: 64.0,
+    },
+    ParamDef {
+        name: "z_exaggeration",
+        title: "Z Exaggeration",
+        description: None,
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(1.0),
+        min: 1e-6,
+        max: 1_000_000.0,
+    },
+    ParamDef {
+        name: "penumbra_deg",
+        title: "Solar Penumbra (deg)",
+        description: Some("Solar angular diameter in degrees for soft penumbra (0 = crisp edge, 0.53 = solar disk)"),
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(0.53),
+        min: 0.0,
+        max: 10.0,
     },
 ];
 
@@ -714,7 +896,7 @@ const PANSHARPEN_PARAMS: &[ParamDef] = &[
         name: "method",
         title: "Method",
         description: Some("Pansharpening intensity-injection method"),
-        kind: ParamKind::StringEnum(&["brovey", "ihs", "weighted", "vey"]),
+        kind: ParamKind::StringEnum(&["brovey", "ihs", "weighted", "vey", "hpm"]),
         default: ParamDefault::Str("brovey"),
         min: 0.0,
         max: 0.0,
@@ -727,6 +909,24 @@ const PANSHARPEN_PARAMS: &[ParamDef] = &[
         default: ParamDefault::Null,
         min: -10.0,
         max: 10.0,
+    },
+    ParamDef {
+        name: "ratio",
+        title: "Ratio",
+        description: Some("Optional MS-to-PAN GSD ratio for HPM low-pass filtering (auto-inferred when omitted)"),
+        kind: ParamKind::OptionalFloat,
+        default: ParamDefault::Null,
+        min: 1.0,
+        max: 32.0,
+    },
+    ParamDef {
+        name: "sigma",
+        title: "Sigma",
+        description: Some("Optional Gaussian low-pass sigma in PAN pixels for HPM"),
+        kind: ParamKind::OptionalFloat,
+        default: ParamDefault::Null,
+        min: 0.25,
+        max: 16.0,
     },
 ];
 
@@ -1101,6 +1301,22 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         params: SPECKLE_PARAMS,
     },
     AlgorithmDef {
+        id: AlgorithmId::RefinedLee,
+        name: "refined_lee",
+        aliases: &["refinedlee", "refined-lee"],
+        title: "Refined Lee Speckle Filter",
+        pydantic_name: Some("RefinedLeeFilter"),
+        description: "8-directional edge-aligned O(1)/px Refined Lee (1981) SAR speckle filter in linear power domain.",
+        input_bands: None,
+        out_bands: None,
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: None,
+        out_max: None,
+        dem_margin: None,
+        kind: AlgorithmKind::Windowed,
+        params: SPECKLE_PARAMS,
+    },
+    AlgorithmDef {
         id: AlgorithmId::Curvature,
         name: "curvature",
         aliases: &[],
@@ -1228,6 +1444,54 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         kind: AlgorithmKind::Vector,
         params: &[],
     },
+    AlgorithmDef {
+        id: AlgorithmId::Svf,
+        name: "svf",
+        aliases: &["sky_view_factor"],
+        title: "Sky-View Factor",
+        pydantic_name: Some("SkyViewFactor"),
+        description: "Calculate horizontal-plane Sky-View Factor (Zaksek et al. 2011) in [0, 1] via horizon ray-marching.",
+        input_bands: Some(1),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: Some(0.0),
+        out_max: Some(1.0),
+        dem_margin: None,
+        kind: AlgorithmKind::Dem,
+        params: SVF_PARAMS,
+    },
+    AlgorithmDef {
+        id: AlgorithmId::Openness,
+        name: "openness",
+        aliases: &["topographic_openness"],
+        title: "Topographic Openness",
+        pydantic_name: Some("Openness"),
+        description: "Calculate positive or negative topographic openness (Yokoyama et al. 2002) in degrees [0, 180].",
+        input_bands: Some(1),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: Some(0.0),
+        out_max: Some(180.0),
+        dem_margin: None,
+        kind: AlgorithmKind::Dem,
+        params: OPENNESS_PARAMS,
+    },
+    AlgorithmDef {
+        id: AlgorithmId::Shadows,
+        name: "shadows",
+        aliases: &["cast_shadows"],
+        title: "Solar Cast Shadows",
+        pydantic_name: Some("Shadows"),
+        description: "Calculate ray-marched solar terrain cast shadows and self-shadowing in [0, 1] (0=umbra, 1=sunlit).",
+        input_bands: Some(1),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: Some(0.0),
+        out_max: Some(1.0),
+        dem_margin: None,
+        kind: AlgorithmKind::Dem,
+        params: SHADOWS_PARAMS,
+    },
 ];
 
 /// Canonical list of advertised algorithm names, derived from [`ALGORITHMS`].
@@ -1263,6 +1527,10 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[28].name,
     ALGORITHMS[29].name,
     ALGORITHMS[30].name,
+    ALGORITHMS[31].name,
+    ALGORITHMS[32].name,
+    ALGORITHMS[33].name,
+    ALGORITHMS[34].name,
 ];
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).

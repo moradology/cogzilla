@@ -1,0 +1,29 @@
+[package]
+name = "cogzilla-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Serverless browser/WASM Cloud Optimized GeoTIFF tile renderer powered by cogzilla"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-tiff = { path = "../cogzilla-tiff" }
+cogzilla-codec = { path = "../cogzilla-codec" }
+cogzilla-proj = { path = "../cogzilla-proj" }
+cogzilla-kernel = { path = "../cogzilla-kernel" }
+cogzilla-zarr = { path = "../cogzilla-zarr" }
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys.workspace = true
+
+[lints]
+workspace = true
