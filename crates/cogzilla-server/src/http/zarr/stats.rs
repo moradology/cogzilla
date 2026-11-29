@@ -14,7 +14,7 @@ use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Response, StatusCode};
 use serde_json::{Value, json};
 
-use crate::stats::{PolygonMask, StatsOptions, compute_f32_band_stats};
+use crate::stats::{PolygonMask, compute_f32_band_stats};
 use crate::zonal::{
     PixelAreaModel, ZonalGeomKind, compute_weighted_band_stats_with_geom,
     densify_ring_lonlat_to_pixel, rasterize_exact_coverage,
@@ -62,8 +62,10 @@ pub(super) async fn handle_get_statistics(io: &Arc<cogzilla_io::CogStore>, q: &Z
             pixels.push(src.sample_checked(c, r));
         }
     }
-    let opts = StatsOptions::default();
-    let b1 = compute_f32_band_stats(&pixels, &sel_var.name, &opts);
+    let opts = q.stats_opts.as_ref().map_err(|detail| ZarrError::InvalidSelection {
+        detail: detail.clone(),
+    })?;
+    let b1 = compute_f32_band_stats(&pixels, &sel_var.name, opts);
     record_window_metrics(&wb);
     Ok(json_ok(&json!({ "b1": b1 }), "application/json"))
 }
@@ -244,19 +246,21 @@ async fn compute_zarr_feature_stats(
 
     let cov = rasterize_exact_coverage(&px_polys, &[], &[], c0, r0, win_w, win_h);
     let area_model = PixelAreaModel::build(&geo.crs.model, &geo.affine, c0, r0, win_w, win_h);
-    let opts = StatsOptions::default();
+    let opts = q.stats_opts.as_ref().map_err(|detail| ZarrError::InvalidSelection {
+        detail: detail.clone(),
+    })?;
     let b1 = compute_weighted_band_stats_with_geom(
         &pixels,
         &cov,
         win_w,
         win_h,
         &area_model,
-        true,
+        q.area_weighted,
         ZonalGeomKind::Polygon,
         None,
         None,
         &sel_var.name,
-        &opts,
+        opts,
     );
     Ok(json!({ "b1": b1 }))
 }
