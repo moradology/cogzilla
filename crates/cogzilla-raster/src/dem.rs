@@ -119,7 +119,7 @@ pub enum DemAlgorithm {
 
 impl DemAlgorithm {
     /// The `alg_mode` written into `terrain.wgsl`'s uniform params, or `None` when the
-    /// algorithm runs on CPU only (`Tpi { radius > 1 }`).
+    /// algorithm must first resolve `radius_m` against pixel size (`Tpi { radius_m: Some(_) }`).
     #[inline(always)]
     pub const fn gpu_mode(self) -> Option<u32> {
         match self {
@@ -139,6 +139,11 @@ impl DemAlgorithm {
                 ..
             } => Some(10),
             Self::Contours { .. } => Some(11),
+            Self::Tpi {
+                radius: 2..=32,
+                radius_m: None,
+                ..
+            } => Some(12),
             Self::Tpi { .. } => None,
         }
     }

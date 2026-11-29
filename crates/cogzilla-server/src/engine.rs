@@ -2444,6 +2444,24 @@ impl TileEngine {
                         .with_scale_offset(sc, off)
                     })
                     .collect();
+                if let Some(ref gpu) = self.gpu
+                    && let Some(bytes) = gpu
+                        .try_render_speckle::<N>(
+                            cog.id,
+                            ifd_idx,
+                            bands_1based,
+                            &plan,
+                            &srcs,
+                            *algorithm,
+                            *post,
+                            &single_style,
+                            Some(&rgb_style),
+                        )
+                        .await
+                {
+                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                    return Ok(bytes);
+                }
                 let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
                 Ok(run_cpu_render(N, ResampleMode::Cubic, || {
                     render_speckle_tile::<N>(

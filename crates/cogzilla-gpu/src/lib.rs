@@ -17,7 +17,9 @@ pub(crate) mod wgpu_util;
 
 pub use batch::{GpuTileBatcher, TileCoordSlice};
 pub use cache::{GpuCacheStats, GpuMultiBandCache, GpuSlabCache, MultiBandSlabKey, SlabKey};
-pub use coalesce::{CoalescedJob, CoalescedOutput, CoalescerStats, GpuCoalescer, OwnedCoordPlan};
+pub use coalesce::{
+    CoalescedJob, CoalescedOutput, CoalescerStats, GpuCoalescer, GpuSpecklePost, OwnedCoordPlan,
+};
 pub use colormap::{GpuColormapMode, GpuPixelOutput, pack_rgb_lut};
 pub use context::{GpuAdapterInfo, GpuContext, GpuError, GpuOptions};
 pub use expr::{GpuColorFormula, GpuInstr, GpuMultiBandSlab};
@@ -32,6 +34,6 @@ pub use policy::{
 };
 pub use resample::GpuSlab;
 pub use stats::{GpuBandStats, GpuStatsReducer, decode_stats_readback};
-pub use cogzilla_raster::{CurvatureKind, DemAlgorithm};
+pub use cogzilla_raster::{CurvatureKind, DemAlgorithm, SpeckleAlgorithm};
 pub use weighted_stats::{GpuWeightedBandStats, GpuWeightedStatsReducer};
 pub use wgpu;

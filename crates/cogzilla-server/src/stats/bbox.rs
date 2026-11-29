@@ -2803,6 +2803,33 @@ async fn render_bbox_core(
                         BandRequest::Spectral {
                             expr, bands_1based, ..
                         } => dispatch_spectral_stats(*expr, &bands_1based[..expr.required_bands()]),
+                        BandRequest::Speckle {
+                            bands_1based,
+                            algorithm,
+                            post,
+                            ..
+                        } if bands_1based.len() <= 8
+                            && (!matches!(post, Some(cogzilla_kernel::SpectralExpr::SarRgb))
+                                && (post.is_some() || bands_1based.len() == 1)) =>
+                        {
+                            let ref_vecs: Vec<_> = bands_1based
+                                .iter()
+                                .enumerate()
+                                .map(|(slot, &b)| get_band_refs(b, slot))
+                                .collect();
+                            let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                            gpu.try_render_bbox(
+                                coords,
+                                &GpuBboxBands::Speckle {
+                                    cache_key: mb_key(bands_1based, &srcs),
+                                    srcs: &srcs,
+                                    algorithm: *algorithm,
+                                    post: *post,
+                                },
+                                &stats_out,
+                            )
+                            .and_then(GpuBboxResult::into_stats)
+                        }
                         _ => None,
                     };
                     if let Some(gs) = gpu_stats {
@@ -3119,6 +3146,30 @@ async fn render_bbox_core(
                             )
                             .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
                         }
+                    }
+                    BandRequest::Speckle {
+                        bands_1based,
+                        algorithm,
+                        post,
+                        ..
+                    } if !bands_1based.is_empty() && bands_1based.len() <= 8 => {
+                        let ref_vecs: Vec<_> = bands_1based
+                            .iter()
+                            .enumerate()
+                            .map(|(slot, &b)| get_band_refs(b, slot))
+                            .collect();
+                        let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::Speckle {
+                                cache_key: mb_key(bands_1based, &srcs),
+                                srcs: &srcs,
+                                algorithm: *algorithm,
+                                post: *post,
+                            },
+                            &f32_out,
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
                     }
                     _ => None,
                 };
@@ -3959,6 +4010,86 @@ async fn render_bbox_core(
                     *rescale,
                     *colormap,
                 ),
+                BandRequest::Speckle {
+                    bands_1based,
+                    algorithm,
+                    post,
+                    rescale_min,
+                    rescale_max,
+                    colormap,
+                } if !bands_1based.is_empty() && bands_1based.len() <= 8 => {
+                    let out_3 = matches!(post, Some(cogzilla_kernel::SpectralExpr::SarRgb))
+                        || (post.is_none() && bands_1based.len() >= 3);
+                    let out_1 = post.is_some() && !out_3 || (post.is_none() && bands_1based.len() == 1);
+                    if out_1 {
+                        let style = cogzilla_kernel::SingleBandStyle {
+                            rescale_min: rescale_min[0],
+                            rescale_max: rescale_max[0],
+                            colormap: *colormap,
+                            resample,
+                            format,
+                        };
+                        if let Some(lut) = crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
+                            *colormap,
+                            custom_lut,
+                            color_formula,
+                        ) {
+                            let ref_vecs: Vec<_> = bands_1based
+                                .iter()
+                                .enumerate()
+                                .map(|(slot, &b)| get_band_refs(b, slot))
+                                .collect();
+                            let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                            gpu.try_render_bbox(
+                                coords,
+                                &crate::gpu_backend::GpuBboxBands::Speckle {
+                                    cache_key: mb_key(bands_1based, &srcs),
+                                    srcs: &srcs,
+                                    algorithm: *algorithm,
+                                    post: *post,
+                                },
+                                &crate::gpu_backend::GpuBboxOutput::StyledLut {
+                                    style: &style,
+                                    rgb_lut: &lut,
+                                    return_mask,
+                                },
+                            )
+                            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                        } else {
+                            None
+                        }
+                    } else if out_3 && custom_lut.is_none() {
+                        let style = cogzilla_kernel::RgbStyle {
+                            rescale_min: *rescale_min,
+                            rescale_max: *rescale_max,
+                            resample,
+                            format,
+                        };
+                        let ref_vecs: Vec<_> = bands_1based
+                            .iter()
+                            .enumerate()
+                            .map(|(slot, &b)| get_band_refs(b, slot))
+                            .collect();
+                        let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::Speckle {
+                                cache_key: mb_key(bands_1based, &srcs),
+                                srcs: &srcs,
+                                algorithm: *algorithm,
+                                post: *post,
+                            },
+                            &crate::gpu_backend::GpuBboxOutput::StyledRgb {
+                                style: &style,
+                                color_formula,
+                                return_mask,
+                            },
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             };
             if let Some(bytes) = gpu_out {

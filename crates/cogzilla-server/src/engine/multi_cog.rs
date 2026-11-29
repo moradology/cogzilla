@@ -743,6 +743,24 @@ impl TileEngine {
                     resample: req.resample,
                     format: req.format,
                 };
+                if let Some(ref gpu) = self.gpu
+                    && let Some(bytes) = gpu
+                        .try_render_speckle::<N>(
+                            0,
+                            0,
+                            bands_1based,
+                            &plan,
+                            &srcs,
+                            *algorithm,
+                            *post,
+                            &single_style,
+                            Some(&rgb_style),
+                        )
+                        .await
+                {
+                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                    return Ok(bytes);
+                }
                 Ok(run_cpu_render(N, cogzilla_kernel::ResampleMode::Cubic, || {
                     render_speckle_tile::<N>(
                         &plan,

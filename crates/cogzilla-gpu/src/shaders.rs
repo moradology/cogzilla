@@ -47,6 +47,20 @@ pub(crate) const EXPR_WGSL: &str = concat!(
     "\n",
     include_str!("shaders/common_extent.wgsl"),
     "\n",
+    include_str!("shaders/common_sample_multiband.wgsl"),
+    "\n",
+    include_str!("shaders/common_eval_uv.wgsl"),
+);
+
+pub(crate) const SPECKLE_WGSL: &str = concat!(
+    include_str!("shaders/common_math.wgsl"),
+    "\n",
+    include_str!("shaders/speckle.wgsl"),
+    "\n",
+    include_str!("shaders/common_extent.wgsl"),
+    "\n",
+    include_str!("shaders/common_sample_multiband.wgsl"),
+    "\n",
     include_str!("shaders/common_eval_uv.wgsl"),
 );
 
@@ -87,6 +101,7 @@ mod tests {
             ("BATCH_TILE_WGSL", BATCH_TILE_WGSL),
             ("TERRAIN_WGSL", TERRAIN_WGSL),
             ("EXPR_WGSL", EXPR_WGSL),
+            ("SPECKLE_WGSL", SPECKLE_WGSL),
         ] {
             assert!(
                 wgsl.contains("fn in_sample_extent("),

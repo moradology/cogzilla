@@ -13,7 +13,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_kernel::{
     BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram,
-    LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
+    LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm,
+    SpectralExpr,
 };
 use cogzilla_proj::CoordPlan;
 
@@ -163,6 +164,12 @@ pub enum GpuBboxBands<'a> {
     MultiBand {
         cache_key: Option<MultiBandSlabKey>,
         srcs: &'a [BandSource<'a>],
+    },
+    Speckle {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+        algorithm: SpeckleAlgorithm,
+        post: Option<SpectralExpr>,
     },
 }
 
@@ -591,6 +598,23 @@ impl GpuBackend {
         _plan: &CoordPlan<N>,
         _srcs: &[BandSource<'_>; 2],
         _style: &RgbStyle,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_render_speckle<const N: usize>(
+        &self,
+        _cog_id: u64,
+        _ifd_idx: usize,
+        _bands_1based: &[u16],
+        _plan: &CoordPlan<N>,
+        _srcs: &[BandSource<'_>],
+        _algorithm: SpeckleAlgorithm,
+        _post: Option<SpectralExpr>,
+        _single_style: &SingleBandStyle,
+        _rgb_style: Option<&RgbStyle>,
     ) -> Option<Bytes> {
         None
     }
