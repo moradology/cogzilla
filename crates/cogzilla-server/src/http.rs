@@ -41,6 +41,7 @@ fn build_git_sha() -> Option<String> {
 mod mosaicjson;
 mod paint;
 mod pmtiles;
+mod copc;
 mod html;
 pub(crate) mod pixel_selection;
 #[cfg(feature = "pgstac")]
@@ -6253,6 +6254,7 @@ where
         engine.mosaicjson_cache.clear();
         zarr::clear_zarr_cache();
         pmtiles::clear_pmtiles_cache();
+        copc::clear_copc_cache();
         #[cfg(feature = "pgstac")]
         if let Some(pg) = engine.pgstac() {
             pg.clear_caches();
@@ -6796,6 +6798,14 @@ where
     if let query::FamilyParams::PmTiles(pp) = req_family {
         let sub = &segs[1..];
         return Ok(Box::pin(pmtiles::handle(req_ctx, method, sub, pq, pp, req)).await);
+    }
+
+    // ------------------------------------------------------------------------
+    // COPC API: /copc/* (Cloud-Optimized Point Cloud v1.0 LiDAR)
+    // ------------------------------------------------------------------------
+    if let query::FamilyParams::Copc(cp) = req_family {
+        let sub = &segs[1..];
+        return Ok(Box::pin(copc::handle(req_ctx, method, sub, pq, cp, req)).await);
     }
 
     // ------------------------------------------------------------------------

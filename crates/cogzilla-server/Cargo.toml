@@ -19,6 +19,7 @@ cogzilla-io = { path = "../cogzilla-io" }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
 cogzilla-zarr = { path = "../cogzilla-zarr" }
 cogzilla-pmtiles = { path = "../cogzilla-pmtiles" }
+cogzilla-copc = { path = "../cogzilla-copc" }
 cogzilla-pgstac = { path = "../cogzilla-pgstac", optional = true }
 cogzilla-gpu = { path = "../cogzilla-gpu", optional = true }
 thiserror.workspace = true

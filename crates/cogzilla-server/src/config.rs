@@ -21,6 +21,8 @@ pub const AIMD_TARGET_MS_ENV: &str = "COGZILLA_AIMD_TARGET_MS";
 pub const AIMD_MIN_LIMIT_ENV: &str = "COGZILLA_AIMD_MIN_LIMIT";
 pub const AIMD_MAX_LIMIT_ENV: &str = "COGZILLA_AIMD_MAX_LIMIT";
 pub const MAX_TILESIZE_ENV: &str = "COGZILLA_MAX_TILESIZE";
+pub const COPC_MAX_POINTS_PER_REQ_ENV: &str = "COGZILLA_COPC_MAX_POINTS_PER_REQ";
+pub const COPC_MAX_CHUNKS_PER_REQ_ENV: &str = "COGZILLA_COPC_MAX_CHUNKS_PER_REQ";
 
 /// Default `Cache-Control: public, max-age=<N>` seconds on raster & pgSTAC responses.
 pub const DEFAULT_CACHE_CONTROL_MAX_AGE_SECS: u64 = 3600;
@@ -44,6 +46,10 @@ pub const DEFAULT_AIMD_MAX_LIMIT: usize = 4096;
 pub const DEFAULT_MAX_TILESIZE: u32 = 2048;
 /// Hard ceiling on `COGZILLA_MAX_TILESIZE` matching the bbox renderer's 4096 px cap.
 pub const HARD_MAX_TILESIZE: u32 = 4096;
+/// Default pre-flight cap on total COPC points intersecting a single request (`0` = unlimited).
+pub const DEFAULT_COPC_MAX_POINTS_PER_REQ: usize = 2_000_000;
+/// Default pre-flight cap on total COPC LAZ chunks fetched for a single request (`0` = unlimited).
+pub const DEFAULT_COPC_MAX_CHUNKS_PER_REQ: usize = 256;
 
 /// Warning emitted when a `COGZILLA_*` environment variable is set to an unparseable value
 /// and falls back to its default.
@@ -76,6 +82,8 @@ pub struct Config {
     pub aimd_min_limit: Option<usize>,
     pub aimd_max_limit: usize,
     pub max_tilesize: u32,
+    pub copc_max_points_per_req: usize,
+    pub copc_max_chunks_per_req: usize,
     cache_control: HeaderValue,
     zarr_cache_control: HeaderValue,
 }
@@ -315,6 +323,19 @@ impl Config {
             clamped
         };
 
+        let copc_max_points_per_req = parse_usize(
+            get,
+            COPC_MAX_POINTS_PER_REQ_ENV,
+            DEFAULT_COPC_MAX_POINTS_PER_REQ,
+            &mut warnings,
+        );
+        let copc_max_chunks_per_req = parse_usize(
+            get,
+            COPC_MAX_CHUNKS_PER_REQ_ENV,
+            DEFAULT_COPC_MAX_CHUNKS_PER_REQ,
+            &mut warnings,
+        );
+
         let cfg = Self {
             cache_control_max_age_secs,
             zarr_cache_control_max_age_secs,
@@ -329,6 +350,8 @@ impl Config {
             aimd_min_limit,
             aimd_max_limit,
             max_tilesize,
+            copc_max_points_per_req,
+            copc_max_chunks_per_req,
             cache_control: format_cache_control(cache_control_max_age_secs),
             zarr_cache_control: format_cache_control(zarr_cache_control_max_age_secs),
         };
@@ -378,6 +401,8 @@ impl Config {
             ),
             (AIMD_MAX_LIMIT_ENV, self.aimd_max_limit.to_string()),
             (MAX_TILESIZE_ENV, self.max_tilesize.to_string()),
+            (COPC_MAX_POINTS_PER_REQ_ENV, self.copc_max_points_per_req.to_string()),
+            (COPC_MAX_CHUNKS_PER_REQ_ENV, self.copc_max_chunks_per_req.to_string()),
         ]
     }
 }
@@ -414,7 +439,9 @@ mod tests {
         assert_eq!(cfg.aimd_target_ms, DEFAULT_AIMD_TARGET_MS);
         assert_eq!(cfg.aimd_min_limit, None);
         assert_eq!(cfg.aimd_max_limit, DEFAULT_AIMD_MAX_LIMIT);
-        assert_eq!(cfg.effective_entries().len(), 13);
+        assert_eq!(cfg.copc_max_points_per_req, DEFAULT_COPC_MAX_POINTS_PER_REQ);
+        assert_eq!(cfg.copc_max_chunks_per_req, DEFAULT_COPC_MAX_CHUNKS_PER_REQ);
+        assert_eq!(cfg.effective_entries().len(), 15);
     }
 
     #[test]

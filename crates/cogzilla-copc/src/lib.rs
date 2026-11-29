@@ -19,6 +19,7 @@ pub use header::{
     SPECULATIVE_OPEN_BYTES, VLR_HEADER_SIZE, VlrHeader,
 };
 pub use laz::{CopcPoint, decode_copc_chunk, parse_laz_vlr};
+pub use ::laz::LazVlr;
 pub use octree::{
     ChunkRef, HierarchyEntry, HierarchyPageRef, OctreePlan, OctreeState, VoxelKey,
     parse_hierarchy_page, select_octree_depth,

@@ -738,6 +738,215 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
     }
 }
 
+fn add_copc_routes(paths: &mut Map<String, Value>) {
+    let tag = "COPC";
+    let url_p = q_str("url", true, "COPC v1.0 (.copc.laz) path or HTTP/S3/GCS/Azure URL");
+    let copc_extra = || -> Vec<Value> {
+        vec![
+            url_p.clone(),
+            q_str("mode", false, "Point-to-raster surface mode: dsm (default), dtm, chm, intensity, or density"),
+            q_str("classes", false, "Comma-separated LAS 1.4 classification filter (e.g. 2,6; dtm defaults to 2)"),
+            q_str("return_filter", false, "Return filter: all (default), first, last, or ground"),
+            q_int("max_fill_px", "Small-radius IDW void fill radius in pixels (0..=16)"),
+            q_str("intensity_stat", false, "Intensity aggregator: mean (default) or max"),
+            q_str("coord_crs", false, "Override source CRS when WKT 2112 VLR is absent"),
+        ]
+    };
+
+    // Metadata & Bounds
+    {
+        let mut info_p = copc_extra();
+        info_p.push(q_str("crs", false, "Target CRS for bounds"));
+        paths.insert(
+            "/copc/info".into(),
+            json!({ "get": op(tag, "COPC header, octree metadata & WKT CRS info", info_p.clone(), "application/json") }),
+        );
+        paths.insert(
+            "/copc/info.geojson".into(),
+            json!({ "get": op(tag, "COPC GeoJSON metadata", info_p, "application/geo+json") }),
+        );
+        paths.insert(
+            "/copc/bounds".into(),
+            json!({ "get": op(tag, "COPC WGS84/reprojected bounds", vec![url_p.clone(), q_str("crs", false, "Target CRS for bounds")], "application/json") }),
+        );
+        paths.insert(
+            "/copc/tiles".into(),
+            json!({ "get": op(tag, "COPC OGC API Tiles list", vec![url_p.clone()], "application/json") }),
+        );
+        paths.insert(
+            "/copc/tiles/{tileMatrixSetId}".into(),
+            json!({ "get": op(tag, "COPC OGC API Tileset metadata", vec![
+                path_param("tileMatrixSetId", "string", "TileMatrixSet identifier"),
+                url_p.clone(),
+            ], "application/json") }),
+        );
+    }
+
+    // Tiles
+    let tile_query = || -> Vec<Value> {
+        let mut v = copc_extra();
+        v.extend(common_band_render_params());
+        v.push(q_int("tilesize", "Output tile pixel dimension"));
+        v
+    };
+    let tile_coords = |with_tms: bool| -> Vec<Value> {
+        let mut v = Vec::new();
+        if with_tms {
+            v.push(path_param("tileMatrixSetId", "string", "TileMatrixSet identifier"));
+        }
+        v.push(path_param("z", "integer", "Tile zoom level"));
+        v.push(path_param("x", "integer", "Tile column"));
+        v.push(path_param("y", "integer", "Tile row"));
+        v
+    };
+    for (with_tms, tms_prefix) in [(false, ""), (true, "/{tileMatrixSetId}")] {
+        {
+            let mut p = tile_coords(with_tms);
+            p.extend(tile_query());
+            p.push(q_str("format", false, "Output image format override (png, jpg, webp, tif, npy)"));
+            paths.insert(
+                format!("/copc/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}"),
+                json!({ "get": op(tag, "Render COPC LiDAR tile", p, "image/png") }),
+            );
+        }
+        {
+            let mut p = tile_coords(with_tms);
+            p.push(path_param("format", "string", "Output image format (png, jpg, webp, tif, npy)"));
+            p.extend(tile_query());
+            paths.insert(
+                format!("/copc/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}.{{format}}"),
+                json!({ "get": op(tag, "Render COPC LiDAR tile", p, "image/png") }),
+            );
+        }
+        {
+            let mut p = tile_coords(with_tms);
+            p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
+            p.extend(tile_query());
+            p.push(q_str("format", false, "Output image format override"));
+            paths.insert(
+                format!("/copc/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}@{{scale}}x"),
+                json!({ "get": op(tag, "Render scaled COPC LiDAR tile", p, "image/png") }),
+            );
+        }
+        {
+            let mut p = tile_coords(with_tms);
+            p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
+            p.push(path_param("format", "string", "Output image format"));
+            p.extend(tile_query());
+            paths.insert(
+                format!("/copc/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}@{{scale}}x.{{format}}"),
+                json!({ "get": op(tag, "Render scaled COPC LiDAR tile", p, "image/png") }),
+            );
+        }
+    }
+
+    // TileJSON, map.html, WMTSCapabilities.xml
+    let tj_query = || -> Vec<Value> {
+        let mut v = copc_extra();
+        v.extend(common_band_render_params());
+        v.extend(tms_tilejson_params());
+        v
+    };
+    {
+        let mut p = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier")];
+        p.extend(tj_query());
+        paths.insert(
+            "/copc/{tileMatrixSetId}/tilejson.json".into(),
+            json!({ "get": op(tag, "COPC TileJSON 3.0", p, "application/json") }),
+        );
+        paths.insert(
+            "/copc/tilejson.json".into(),
+            json!({ "get": op(tag, "COPC TileJSON 3.0 (WebMercatorQuad)", tj_query(), "application/json") }),
+        );
+    }
+    {
+        let mut p = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier")];
+        p.extend(tj_query());
+        paths.insert(
+            "/copc/{tileMatrixSetId}/map.html".into(),
+            json!({ "get": op(tag, "COPC interactive map viewer", p, "text/html") }),
+        );
+        paths.insert(
+            "/copc/map.html".into(),
+            json!({ "get": op(tag, "COPC interactive map viewer (WebMercatorQuad)", tj_query(), "text/html") }),
+        );
+    }
+    {
+        let mut wq = copc_extra();
+        wq.extend(common_band_render_params());
+        wq.extend(wmts_params());
+        paths.insert(
+            "/copc/WMTSCapabilities.xml".into(),
+            json!({ "get": op(tag, "COPC OGC WMTS Capabilities (WebMercatorQuad)", wq.clone(), "application/xml") }),
+        );
+        let mut wp = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier")];
+        wp.extend(wq);
+        paths.insert(
+            "/copc/{tileMatrixSetId}/WMTSCapabilities.xml".into(),
+            json!({ "get": op(tag, "COPC OGC WMTS Capabilities", wp, "application/xml") }),
+        );
+    }
+
+    // Preview & Bbox
+    let prev_q = || -> Vec<Value> {
+        let mut v = copc_extra();
+        v.extend(common_band_render_params());
+        v.push(q_int("max_size", "Maximum preview/bbox dimension"));
+        v.push(q_int("width", "Explicit output width"));
+        v.push(q_int("height", "Explicit output height"));
+        v.push(q_str("dst_crs", false, "Target CRS for preview/bbox"));
+        v
+    };
+    {
+        let mut p_auto = prev_q();
+        p_auto.push(q_str("format", false, "Output image format override"));
+        paths.insert(
+            "/copc/preview".into(),
+            json!({ "get": op(tag, "Render COPC preview", p_auto, "image/png") }),
+        );
+        let mut pf = vec![path_param("format", "string", "Output image format")];
+        pf.extend(prev_q());
+        paths.insert(
+            "/copc/preview.{format}".into(),
+            json!({ "get": op(tag, "Render COPC preview", pf, "image/png") }),
+        );
+        let mut pwh = vec![
+            path_param("width", "integer", "Preview width"),
+            path_param("height", "integer", "Preview height"),
+            path_param("format", "string", "Output image format"),
+        ];
+        pwh.extend(prev_q());
+        paths.insert(
+            "/copc/preview/{width}x{height}.{format}".into(),
+            json!({ "get": op(tag, "Render sized COPC preview", pwh, "image/png") }),
+        );
+    }
+    {
+        let bbox_p = vec![
+            path_param("minx", "number", "Minimum X"),
+            path_param("miny", "number", "Minimum Y"),
+            path_param("maxx", "number", "Maximum X"),
+            path_param("maxy", "number", "Maximum Y"),
+        ];
+        let mut bf = bbox_p.clone();
+        bf.push(path_param("format", "string", "Output image format"));
+        bf.extend(prev_q());
+        paths.insert(
+            "/copc/bbox/{minx},{miny},{maxx},{maxy}.{format}".into(),
+            json!({ "get": op(tag, "Render COPC bounding-box crop", bf, "image/png") }),
+        );
+        let mut bwh = bbox_p;
+        bwh.push(path_param("width", "integer", "Output width"));
+        bwh.push(path_param("height", "integer", "Output height"));
+        bwh.push(path_param("format", "string", "Output image format"));
+        bwh.extend(prev_q());
+        paths.insert(
+            "/copc/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}".into(),
+            json!({ "get": op(tag, "Render sized COPC bounding-box crop", bwh, "image/png") }),
+        );
+    }
+}
+
 pub fn build_openapi_spec() -> Value {
     let mut paths = Map::new();
 
@@ -1004,6 +1213,9 @@ pub fn build_openapi_spec() -> Value {
 
     // PMTiles family (/pmtiles/*): cloud-native Raster & Terrain PMTiles v3
     add_pmtiles_routes(&mut paths);
+
+    // COPC family (/copc/*): cloud-native COPC v1.0 LiDAR elevation, CHM & intensity
+    add_copc_routes(&mut paths);
 
     json!({
         "openapi": "3.1.0",

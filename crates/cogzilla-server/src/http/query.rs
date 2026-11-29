@@ -98,6 +98,19 @@ pub(super) struct PmTilesParams {
     pub(super) z: Option<u8>,
 }
 
+/// COPC-specific query overrides (`mode`, `classes`, `return_filter`, `max_fill_px`, `z`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct CopcParams {
+    pub(super) mode: cogzilla_copc::CopcMode,
+    pub(super) classes: Option<cogzilla_copc::ClassMask>,
+    pub(super) return_filter: cogzilla_copc::ReturnFilter,
+    pub(super) max_fill_px: Option<u32>,
+    pub(super) intensity_max: bool,
+    pub(super) profile_native: bool,
+    pub(super) z: Option<u8>,
+    pub(super) param_error: Option<String>,
+}
+
 /// Per-route-family query extension paired with [`RequestParams`].
 #[derive(Clone)]
 pub(super) enum FamilyParams {
@@ -107,6 +120,7 @@ pub(super) enum FamilyParams {
     Searches,
     Zarr(Box<ZarrParams>),
     PmTiles(PmTilesParams),
+    Copc(CopcParams),
 }
 
 /// Unified request parameters: shared [`RequestParams`] + per-family extension.
@@ -156,6 +170,7 @@ pub(super) fn parse_family_request(family_segment: Option<&str>, raw_query: &str
         Some("searches" | "collections") => parse_searches_request(raw_query),
         Some("zarr") => parse_zarr_request(raw_query),
         Some("pmtiles") => parse_pmtiles_request(raw_query),
+        Some("copc") => parse_copc_request(raw_query),
         _ => parse_cog_request(raw_query),
     }
 }
@@ -195,6 +210,97 @@ pub(super) fn parse_pmtiles_request(raw_query: &str) -> FamilyRequestParams {
     FamilyRequestParams {
         common,
         family: FamilyParams::PmTiles(pp),
+    }
+}
+
+/// Parse a `/copc/*` query string using [`parse_query`] for shared parameters and extracting
+/// COPC-specific `mode`, `classes`, `return_filter`, `max_fill_px`, and `z` overrides.
+pub(super) fn parse_copc_request(raw_query: &str) -> FamilyRequestParams {
+    let common = parse_query((!raw_query.is_empty()).then_some(raw_query));
+    let mut cp = CopcParams::default();
+    for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = query_key(k);
+        match key.as_ref() {
+            "mode" => {
+                let dec = percent_decode(v);
+                if dec.trim().eq_ignore_ascii_case("native") {
+                    cp.profile_native = true;
+                } else if let Some(m) = cogzilla_copc::CopcMode::parse_str(&dec) {
+                    cp.mode = m;
+                    cp.profile_native = false;
+                } else {
+                    cp.param_error = Some(format!(
+                        "unsupported COPC mode '{dec}' (expected dsm, dtm, chm, intensity, or density)"
+                    ));
+                }
+            }
+            "surface" => {
+                let dec = percent_decode(v);
+                if let Some(m) = cogzilla_copc::CopcMode::parse_str(&dec) {
+                    cp.mode = m;
+                } else {
+                    cp.param_error = Some(format!(
+                        "unsupported COPC surface '{dec}' (expected dsm, dtm, chm, intensity, or density)"
+                    ));
+                }
+            }
+            "classes" => {
+                let dec = percent_decode(v);
+                match cogzilla_copc::ClassMask::parse_csv(&dec) {
+                    Ok(mask) => cp.classes = Some(mask),
+                    Err(e) => cp.param_error = Some(e.to_string()),
+                }
+            }
+            "return_filter" => {
+                let dec = percent_decode(v);
+                if let Some(rf) = cogzilla_copc::ReturnFilter::parse_str(&dec) {
+                    cp.return_filter = rf;
+                } else {
+                    cp.param_error = Some(format!(
+                        "unsupported return_filter '{dec}' (expected all, first, last, or ground)"
+                    ));
+                }
+            }
+            "max_fill_px" | "fill_radius" => {
+                let dec = percent_decode(v);
+                if let Some(val) = parse_u32_like(&dec)
+                    && val <= 16
+                {
+                    cp.max_fill_px = Some(val);
+                } else {
+                    cp.param_error = Some(format!(
+                        "invalid {}='{dec}' (expected integer 0..=16)",
+                        key.as_ref()
+                    ));
+                }
+            }
+            "intensity_stat" => {
+                let dec = percent_decode(v);
+                match dec.trim().to_ascii_lowercase().as_str() {
+                    "mean" | "avg" => cp.intensity_max = false,
+                    "max" => cp.intensity_max = true,
+                    _ => {
+                        cp.param_error = Some(format!(
+                            "unsupported intensity_stat '{dec}' (expected mean or max)"
+                        ));
+                    }
+                }
+            }
+            "z" => {
+                let dec = percent_decode(v);
+                if let Some(zv) = parse_u8_like(&dec) {
+                    cp.z = Some(zv);
+                } else {
+                    cp.param_error = Some(format!("invalid zoom parameter z='{dec}'"));
+                }
+            }
+            _ => {}
+        }
+    }
+    FamilyRequestParams {
+        common,
+        family: FamilyParams::Copc(cp),
     }
 }
 
