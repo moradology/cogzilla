@@ -1789,7 +1789,7 @@ struct MosaicQuery {
     lookup: Lookup,
     /// `pixel_selection`, when it is not `first`.
     selection: Option<Selection>,
-    /// Optional `?quality_expr=` score formula for `quality_high`/`quality_low`/`max_ndvi`.
+    /// Optional `?quality_expr=` score formula for `quality_high`/`quality_low`.
     quality_expr: Option<String>,
 }
 
@@ -1931,30 +1931,27 @@ fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<Mo
                 return Err(invalid_param(
                     "query",
                     "pixel_selection",
-                    "Input should be 'first', 'highest', 'lowest', 'mean', 'median', 'stdev', 'lastbandlow', 'lastbandhigh', 'count', 'iqr', 'medoid', 'max_ndvi', 'quality_high', 'quality_low', 'p1'..'p99', or 'percentile_1'..'percentile_99'",
+                    "Input should be 'first', 'highest', 'lowest', 'mean', 'median', 'stdev', 'lastbandlow', 'lastbandhigh', 'count', 'iqr', 'medoid', 'quality_high', 'quality_low', 'p1'..'p99', or 'percentile_1'..'percentile_99'",
                 ));
             }
         },
     };
-    let mut quality_expr = pq.quality_expr.clone();
+    let quality_expr = pq.quality_expr.clone();
     if quality_expr.is_some() {
         if selection.is_none_or(|s| !s.accepts_quality_expr()) {
             let name = selection.map_or_else(|| "first".into(), Selection::name);
             return Err(detail(
                 StatusCode::BAD_REQUEST,
-                format!("quality_expr requires pixel_selection=quality_high, quality_low, or max_ndvi (got {name})"),
+                format!("quality_expr requires pixel_selection=quality_high or quality_low (got {name})"),
             ));
         }
-    } else if let Some(method) = selection {
-        if method.requires_quality_expr() {
-            return Err(detail(
-                StatusCode::BAD_REQUEST,
-                format!("pixel_selection={} requires ?quality_expr=...", method.name()),
-            ));
-        }
-        if method == Selection::MaxNdvi {
-            quality_expr = resolve_max_ndvi_asset_expr(&assets);
-        }
+    } else if let Some(method) = selection
+        && method.requires_quality_expr()
+    {
+        return Err(detail(
+            StatusCode::BAD_REQUEST,
+            format!("pixel_selection={} requires ?quality_expr=...", method.name()),
+        ));
     }
     // A tile's `buffer` is taken before this is asked; anything else has none.
     if pq.buffer > 0.0 {
@@ -1976,31 +1973,6 @@ fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<Mo
         resampling: parse_resample(pairs, "resampling")?,
         reproject: parse_resample(pairs, "reproject")?,
     })
-}
-
-fn resolve_max_ndvi_asset_expr(assets: &[AssetSpec]) -> Option<String> {
-    if assets.iter().any(|a| a.expression.is_some()) {
-        return None;
-    }
-    let mut red_band = None;
-    let mut nir_band = None;
-    let mut band_1based = 1usize;
-    for asset in assets {
-        let nb = asset.indexes.as_ref().map_or(1, Vec::len);
-        if nb == 1 {
-            let lower = asset.name.to_ascii_lowercase();
-            if matches!(lower.as_str(), "red" | "b04" | "b4") && red_band.is_none() {
-                red_band = Some(band_1based);
-            } else if matches!(lower.as_str(), "nir" | "b08" | "b8" | "b8a") && nir_band.is_none() {
-                nir_band = Some(band_1based);
-            }
-        }
-        band_1based += nb;
-    }
-    match (red_band, nir_band) {
-        (Some(r), Some(n)) => Some(format!("(b{n}-b{r})/(b{n}+b{r})")),
-        _ => None,
-    }
 }
 
 /// What a cached tile was made from, for its cache key: the hrefs read, in order.

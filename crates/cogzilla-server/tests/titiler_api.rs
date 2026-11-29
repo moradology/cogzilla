@@ -8865,7 +8865,7 @@ fn write_synthetic_u16_3band_4326_geotiff(
 }
 
 /// Issue #727: multi-band `medoid` eliminates RGB spectral chimeras (100% tuple membership,
-/// GPU==CPU parity), plus streaming O(1)-memory `max_ndvi` & `quality_high`/`quality_low` + `?quality_expr=`.
+/// GPU==CPU parity), plus streaming O(1)-memory `quality_high`/`quality_low` + `?quality_expr=`.
 #[tokio::test]
 async fn issue_727_mosaic_medoid_and_quality_expr_end_to_end() {
     let tmp = std::env::temp_dir().join(format!("cogzilla_727_{}", std::process::id()));
@@ -8974,16 +8974,7 @@ async fn issue_727_mosaic_medoid_and_quality_expr_end_to_end() {
     ];
     assert_eq!(tile_rgb, [52, 152, 15]);
 
-    // 2. Streaming O(1) max_ndvi & quality_high / quality_low
-    let r_ndvi = client
-        .get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={ndvi_mp}&pixel_selection=max_ndvi&return_mask=false"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r_ndvi.status(), 200);
-    let (_, v_ndvi) = decode_npy_any(&r_ndvi.bytes().await.unwrap());
-    assert_eq!([v_ndvi[0] as u16, v_ndvi[1024] as u16], [100, 500]);
-
+    // 2. Streaming O(1) quality_high / quality_low with ?quality_expr=
     let r_qhigh = client
         .get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={ndvi_mp}&pixel_selection=quality_high&quality_expr=(b2-b1)/(b2%2Bb1)&return_mask=false"))
         .send()
@@ -9025,8 +9016,8 @@ async fn issue_727_mosaic_medoid_and_quality_expr_end_to_end() {
     assert_eq!(r_cog_qexpr.status(), 400);
 
     println!(
-        "[#727 demo] 5-scene RGB stack -> median={med_tuple:?} (chimera!), medoid={medoid_tuple:?} (100% authentic scene s1 tuple), max_ndvi/quality_high=({}, {}), quality_low=({}, {})",
-        v_ndvi[0], v_ndvi[1024], v_qlow[0], v_qlow[1024]
+        "[#727 demo] 5-scene RGB stack -> median={med_tuple:?} (chimera!), medoid={medoid_tuple:?} (100% authentic scene s1 tuple), quality_high=({}, {}), quality_low=({}, {})",
+        v_qhigh[0], v_qhigh[1024], v_qlow[0], v_qlow[1024]
     );
 
     srv_task.abort();

@@ -6420,7 +6420,7 @@ where
             return Ok(json_error_resp(
                 StatusCode::BAD_REQUEST,
                 &format!(
-                    "quality_expr requires pixel_selection=quality_high, quality_low, or max_ndvi (got {})",
+                    "quality_expr requires pixel_selection=quality_high or quality_low (got {})",
                     pq.pixel_selection.name()
                 ),
             ));
