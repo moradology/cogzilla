@@ -571,6 +571,9 @@ mod tests {
         assert_eq!(DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false }.halo_pixels(), 16);
         assert_eq!(DemAlgorithm::Terrarium.halo_pixels(), 0);
         assert_eq!(DemAlgorithm::Slope { z_factor: 1.0 }.output_channels(), 1);
+        assert!(DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.uses_ground_meters());
+        assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.uses_ground_meters());
+        assert!(!DemAlgorithm::Aspect.uses_ground_meters());
         assert_eq!(
             DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.output_channels(),
             1

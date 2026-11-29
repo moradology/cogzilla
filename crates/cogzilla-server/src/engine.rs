@@ -1496,8 +1496,12 @@ impl TileEngine {
                 if src.all_nodata {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
-                let pixel_size_m = tile_pixel_size_m as f32;
                 let resolved_algorithm = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
+                let pixel_size_m = if resolved_algorithm.uses_ground_meters() {
+                    cogzilla_proj::tile_ground_dxy_3857(req.tile, N as u32).0 as f32
+                } else {
+                    tile_pixel_size_m as f32
+                };
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,

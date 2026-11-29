@@ -2211,8 +2211,10 @@ async fn render_bbox_core(
     } else {
         None
     };
-    let curvature_geo_scale: Option<(f64, f64)> = if native_preview {
-        if crs.is_geographic() && primary.index.is_georeferenced {
+    let ground_meters_scale: Option<(f64, f64)> = if native_preview {
+        if (crs.is_geographic() || matches!(crs, cogzilla_proj::CrsModel::Epsg3857))
+            && primary.index.is_georeferenced
+        {
             let full = primary.index.full_res();
             let wb = crs.wgs84_bounds(
                 &full.pixel_to_crs,
@@ -2220,12 +2222,21 @@ async fn render_bbox_core(
                 full.width,
                 full.height,
             );
-            Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (wb[1] + wb[3])))
+            let mid_lat = 0.5 * (wb[1] + wb[3]);
+            if crs.is_geographic() {
+                Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(mid_lat))
+            } else {
+                let c = mid_lat.to_radians().cos().max(1e-6);
+                Some((c, c))
+            }
         } else {
             None
         }
     } else if dst_crs.is_geographic() {
         Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bbox[1] + bbox[3])))
+    } else if matches!(dst_crs, cogzilla_proj::CrsModel::Epsg3857) {
+        let c = cogzilla_proj::mercator_cos_lat(0.5 * (bbox[1] + bbox[3]));
+        Some((c, c))
     } else {
         None
     };
@@ -2633,13 +2644,14 @@ async fn render_bbox_core(
             };
 
         // The DEM grid's pixel size in its own system's units (degrees on a grid in degrees),
-        // as TiTiler's slope divides by the transform's pixel size. For `Curvature`, geographic
-        // degrees are converted to local WGS84 ellipsoidal ground metres so curvature is in m^-1.
+        // as TiTiler's slope divides by the transform's pixel size. For physical-metre algorithms
+        // (`uses_ground_meters()`), geographic degrees convert to WGS84 ellipsoidal metres and
+        // `EPSG:3857` Web Mercator metres scale by `cos(lat)`.
         let dem_dxy = |alg: cogzilla_kernel::DemAlgorithm| -> (f32, f32) {
             let (dx, dy) = native_dem_dxy
                 .unwrap_or(((dlx.abs()).max(1e-9) as f32, (dly.abs()).max(1e-9) as f32));
-            if matches!(alg, cogzilla_kernel::DemAlgorithm::Curvature { .. })
-                && let Some((mx, my)) = curvature_geo_scale
+            if alg.uses_ground_meters()
+                && let Some((mx, my)) = ground_meters_scale
             {
                 return ((dx as f64 * mx).max(1e-6) as f32, (dy as f64 * my).max(1e-6) as f32);
             }
@@ -2960,23 +2972,25 @@ async fn render_bbox_core(
                     let refs = get_band_refs(*band_1based, 0);
                     let src = dem_src!(&refs);
                     if algorithm.is_colorized_rgba() {
-                        let ring = sample_halo_ring(&src, &coord_map, 1);
-                        let rw = w + 2;
+                        let halo = algorithm.halo_pixels().max(1) as usize;
+                        let ring = sample_halo_ring(&src, &coord_map, halo);
+                        let rw = w + 2 * halo;
                         let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
                         let lut_rgb = &colormap.lut().rgb;
                         let mut g_plane = Vec::with_capacity(w * h * 4);
                         let mut b_plane = Vec::with_capacity(w * h * 4);
                         for py in 0..h {
-                            let r0 = py * rw;
-                            let r1 = (py + 1) * rw;
-                            let r2 = (py + 2) * rw;
+                            let r0 = (py + halo - 1) * rw;
+                            let r1 = (py + halo) * rw;
+                            let r2 = (py + halo + 1) * rw;
                             for px in 0..w {
+                                let c = px + halo;
                                 let [r, g, b, a] = cogzilla_kernel::eval_shaded_relief_pixel(
-                                    ring[r0 + px + 1],
-                                    ring[r1 + px],
-                                    ring[r1 + px + 1],
-                                    ring[r1 + px + 2],
-                                    ring[r2 + px + 1],
+                                    ring[r0 + c],
+                                    ring[r1 + c - 1],
+                                    ring[r1 + c],
+                                    ring[r1 + c + 1],
+                                    ring[r2 + c],
                                     rescale.0,
                                     inv,
                                     lut_rgb,
@@ -3771,20 +3785,22 @@ async fn render_bbox_core(
                 let src = dem_src!(&refs);
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
                 if algorithm.is_colorized_rgba() {
-                    let ring = sample_halo_ring(&src, &coord_map, 1);
-                    let rw = w + 2;
+                    let halo = algorithm.halo_pixels().max(1) as usize;
+                    let ring = sample_halo_ring(&src, &coord_map, halo);
+                    let rw = w + 2 * halo;
                     let lut_rgb = &colormap.lut().rgb;
                     for py in 0..h {
-                        let r0 = py * rw;
-                        let r1 = (py + 1) * rw;
-                        let r2 = (py + 2) * rw;
+                        let r0 = (py + halo - 1) * rw;
+                        let r1 = (py + halo) * rw;
+                        let r2 = (py + halo + 1) * rw;
                         for px in 0..w {
+                            let cx = px + halo;
                             let c = cogzilla_kernel::eval_shaded_relief_pixel(
-                                ring[r0 + px + 1],
-                                ring[r1 + px],
-                                ring[r1 + px + 1],
-                                ring[r1 + px + 2],
-                                ring[r2 + px + 1],
+                                ring[r0 + cx],
+                                ring[r1 + cx - 1],
+                                ring[r1 + cx],
+                                ring[r1 + cx + 1],
+                                ring[r2 + cx],
                                 rescale.0,
                                 inv,
                                 lut_rgb,

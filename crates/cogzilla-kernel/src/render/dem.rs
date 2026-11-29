@@ -1529,11 +1529,11 @@ pub fn render_dem_algorithm<const N: usize>(
                     let (r_buf, gb_buf) = out.split_at_mut(plane_len);
                     let (g_buf, b_buf) = gb_buf.split_at_mut(plane_len);
                     for py in 0..N {
-                        let r0 = py * pad;
-                        let r1 = (py + 1) * pad;
-                        let r2 = (py + 2) * pad;
+                        let r0 = (py + halo - 1) * pad;
+                        let r1 = (py + halo) * pad;
+                        let r2 = (py + halo + 1) * pad;
                         for px in 0..N {
-                            let c = px + 1;
+                            let c = px + halo;
                             let [r, g, b, a] = eval_shaded_relief_pixel(
                                 elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c],
                                 min_val, inv_range, &lut.rgb, None, alg,
@@ -1560,12 +1560,12 @@ pub fn render_dem_algorithm<const N: usize>(
                     let rgba = &mut sc.img_buf[..total];
                     let mut all_opaque = clean;
                     for py in 0..N {
-                        let r0 = py * pad;
-                        let r1 = (py + 1) * pad;
-                        let r2 = (py + 2) * pad;
+                        let r0 = (py + halo - 1) * pad;
+                        let r1 = (py + halo) * pad;
+                        let r2 = (py + halo + 1) * pad;
                         let row_off = py * N * 4;
                         for px in 0..N {
-                            let c = px + 1;
+                            let c = px + halo;
                             let px_rgba = eval_shaded_relief_pixel(
                                 elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c],
                                 min_val, inv_range, &lut.rgb, None, alg,

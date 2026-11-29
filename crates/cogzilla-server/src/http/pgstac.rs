@@ -4827,6 +4827,11 @@ impl BandAlgorithm {
         )
     }
 
+    /// Whether the algorithm operates in physical ground metres rather than raw CRS units.
+    fn uses_ground_meters(&self) -> bool {
+        matches!(self, Self::Curvature { .. })
+    }
+
     /// Whether the values are float32, as rio-tiler's statistics then count them.
     fn float32(&self) -> bool {
         matches!(
@@ -5594,9 +5599,14 @@ async fn feature_statistics(
             // arithmetic) keeps the raster's type, which `grayscale` comes back to.
             let whole = whole && (program.is_none() || canvas.iter().flatten().all(|v| v.is_nan() || v.fract() == 0.0));
             let mut pixel = ((bounds[2] - bounds[0]) / width as f64, (bounds[3] - bounds[1]) / height as f64);
-            if matches!(algorithm, BandAlgorithm::Curvature { .. }) && !mercator {
-                let (mx, my) = cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bounds[1] + bounds[3]));
-                pixel = (pixel.0 * mx, pixel.1 * my);
+            if algorithm.uses_ground_meters() {
+                if !mercator {
+                    let (mx, my) = cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bounds[1] + bounds[3]));
+                    pixel = (pixel.0 * mx, pixel.1 * my);
+                } else {
+                    let c = cogzilla_proj::mercator_cos_lat(0.5 * (bounds[1] + bounds[3]));
+                    pixel = (pixel.0 * c, pixel.1 * c);
+                }
             }
             // rio-tiler's feature image is masked outside the shape, and a gradient beside the
             // mask is masked too: the shape is burned on the grid before them. A `buffer` is

@@ -418,7 +418,7 @@ pub(crate) struct ParsedQuery {
     pub(super) blend_intensity: f32,
     pub(super) multidirectional: bool,
     pub(super) curvature_kind: cogzilla_raster::CurvatureKind,
-    pub(super) tpi_radius: u8,
+    pub(super) radius: Option<u8>,
     pub(super) tpi_radius_m: Option<f32>,
     pub(super) dem_normalize: bool,
     pub(crate) threshold: f32,
@@ -786,7 +786,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         blend_intensity: 0.6,
         multidirectional: false,
         curvature_kind: cogzilla_raster::CurvatureKind::Mean,
-        tpi_radius: 1,
+        radius: None,
         tpi_radius_m: None,
         dem_normalize: false,
         threshold: 127.0,
@@ -1044,8 +1044,8 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                         {
                             pq.curvature_kind = kind;
                         }
-                        if let Some(r) = number("radius").filter(|r| r.fract() == 0.0 && (1.0..=32.0).contains(r)) {
-                            pq.tpi_radius = r as u8;
+                        if let Some(r) = number("radius").filter(|r| r.fract() == 0.0 && (1.0..=64.0).contains(r)) {
+                            pq.radius = Some(r as u8);
                         }
                         if let Some(rm) = number("radius_m").filter(|rm| rm.is_finite() && (1.0..=100_000.0).contains(rm)) {
                             pq.tpi_radius_m = Some(rm as f32);
@@ -1110,11 +1110,11 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
             }
             "radius" => {
                 if let Ok(r) = v.parse::<i64>()
-                    && (1..=32).contains(&r)
+                    && (1..=64).contains(&r)
                 {
-                    pq.tpi_radius = r as u8;
+                    pq.radius = Some(r as u8);
                 } else {
-                    bad("expected an integer between 1 and 32");
+                    bad("expected an integer between 1 and 64");
                 }
             }
             "radius_m" => {
@@ -1578,6 +1578,19 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         // Without an algorithm its parameters are not read, whatever they are.
         (None, _) => pq.algorithm_error = None,
         _ => {}
+    }
+    if pq.algorithm_error.is_none()
+        && let (Some(alg), Some(r)) = (pq.algorithm.as_deref(), pq.radius)
+        && let Some(def) = crate::algorithms::lookup_algorithm(alg)
+        && let Some(pdef) = def.params.iter().find(|p| p.name == "radius")
+    {
+        let rf = f64::from(r);
+        if rf < pdef.min || rf > pdef.max {
+            pq.algorithm_error = Some(format!(
+                "radius {r} out of range {}..={} for algorithm '{}'",
+                pdef.min as i64, pdef.max as i64, def.name
+            ));
+        }
     }
     pq.errors = pq_errors;
     pq

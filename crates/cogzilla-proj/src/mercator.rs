@@ -47,3 +47,42 @@ pub fn lonlat_deg_to_mercator(lon_deg: f64, lat_deg: f64) -> (f64, f64) {
     let my = (std::f64::consts::FRAC_PI_4 + 0.5 * lat_clamped).tan().ln() * WEB_MERCATOR_R;
     (mx, my)
 }
+
+/// Web Mercator conformal scale inverse `cos(lat)` at northing `my` (metres), clamped away
+/// from the poles so physical ground distances stay strictly positive.
+#[inline(always)]
+pub fn mercator_cos_lat(my: f64) -> f64 {
+    let (_, lat_rad) = mercator_to_lonlat_rad(0.0, my);
+    lat_rad.cos().max(1e-6)
+}
+
+/// Physical ground pixel spacing `(dx_m, dy_m)` in metres for an `n x n` `EPSG:3857` tile,
+/// scaling Web Mercator metres by `cos(lat)` at the tile centre latitude.
+#[inline]
+pub fn tile_ground_dxy_3857(tile: TileCoord, n: u32) -> (f64, f64) {
+    let (bx0, by0, bx1, by1) = tile_bounds_3857(tile);
+    let d_3857 = (bx1 - bx0) / (n.max(1) as f64);
+    let gm = d_3857 * mercator_cos_lat(0.5 * (by0 + by1));
+    (gm, gm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ground_dxy_3857_scales_by_cos_lat() {
+        // At z=12, y=2047/2048 straddles equator (~0 deg), cos(lat) ~ 1.0
+        let eq = TileCoord { z: 12, x: 2048, y: 2048 };
+        let (bx0, _, bx1, _) = tile_bounds_3857(eq);
+        let raw_eq = (bx1 - bx0) / 256.0;
+        let (gx_eq, gy_eq) = tile_ground_dxy_3857(eq, 256);
+        assert!((gx_eq - gy_eq).abs() < 1e-12);
+        assert!((gx_eq / raw_eq - 1.0).abs() < 1e-3);
+
+        // At ~60 deg N (lat = 60 -> y = 1188 at z=12), ground pixel size is ~0.5 * raw_3857
+        let (_, my60) = lonlat_deg_to_mercator(0.0, 60.0);
+        let c60 = mercator_cos_lat(my60);
+        assert!((c60 - 0.5).abs() < 1e-6, "cos(60 deg) expected 0.5, got {c60}");
+    }
+}

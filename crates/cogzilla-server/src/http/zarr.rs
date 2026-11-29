@@ -1231,7 +1231,7 @@ struct ZarrQuery {
     minz_opt: Option<f32>,
     maxz_opt: Option<f32>,
     curvature_kind: cogzilla_raster::CurvatureKind,
-    tpi_radius: u8,
+    radius: Option<u8>,
     tpi_radius_m: Option<f32>,
     dem_normalize: bool,
     threshold: f32,
@@ -1305,7 +1305,7 @@ impl ZarrQuery {
             minz_opt: common.minz_opt,
             maxz_opt: common.maxz_opt,
             curvature_kind: common.curvature_kind,
-            tpi_radius: common.tpi_radius,
+            radius: common.radius,
             tpi_radius_m: common.tpi_radius_m,
             dem_normalize: common.dem_normalize,
             threshold: common.threshold,
@@ -1492,7 +1492,7 @@ impl ZarrRenderSpec {
                     },
                     AlgorithmId::Tpi => ZarrAlg::DemStencil {
                         alg: DemAlgorithm::Tpi {
-                            radius: q.tpi_radius.clamp(1, 32),
+                            radius: q.radius.unwrap_or(1).clamp(1, 32),
                             radius_m: q.tpi_radius_m,
                             normalize: q.dem_normalize,
                         },
@@ -3133,7 +3133,7 @@ async fn render_zarr_rect_scalar_plane(
     let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
 
     let halo = match spec.alg {
-        Some(ZarrAlg::DemStencil { alg, .. }) => {
+        Some(ZarrAlg::DemStencil { alg, .. }) | Some(ZarrAlg::ShadedRelief { alg, .. }) => {
             alg.halo_pixels_for_pixel_size(step_x.abs().max(1e-9)).max(1) as usize
         }
         _ => 0,
@@ -3560,13 +3560,19 @@ fn encode_zarr_plane_with_halo(
         let lut_rgb = &cmap.lut().rgb;
         let mut rgba = vec![0u8; w * h * 4];
         for row in 0..h {
+            let rg = row + halo;
+            let rm = rg.saturating_sub(1);
+            let rp = (rg + 1).min(rh.saturating_sub(1));
             for col in 0..w {
+                let cg = col + halo;
+                let cm = cg.saturating_sub(1);
+                let cp = (cg + 1).min(rw.saturating_sub(1));
                 let idx = row * w + col;
-                let zc = base_plane[idx];
-                let n = if row > 0 { base_plane[(row - 1) * w + col] } else { f32::NAN };
-                let s = if row + 1 < h { base_plane[(row + 1) * w + col] } else { f32::NAN };
-                let west = if col > 0 { base_plane[row * w + (col - 1)] } else { f32::NAN };
-                let east = if col + 1 < w { base_plane[row * w + (col + 1)] } else { f32::NAN };
+                let zc = base_plane[rg * rw + cg];
+                let n = if rg > 0 { base_plane[rm * rw + cg] } else { f32::NAN };
+                let s = if rg + 1 < rh { base_plane[rp * rw + cg] } else { f32::NAN };
+                let west = if cg > 0 { base_plane[rg * rw + cm] } else { f32::NAN };
+                let east = if cg + 1 < rw { base_plane[rg * rw + cp] } else { f32::NAN };
                 let px = cogzilla_kernel::eval_shaded_relief_pixel(
                     n,
                     west,
@@ -3652,13 +3658,19 @@ fn encode_zarr_plane_with_halo(
                     }
                     (Some(out), default_rescale, default_cmap)
                 } else {
-                    if matches!(alg, DemAlgorithm::Curvature { .. })
-                        && CrsModel::from_epsg(dst_epsg).is_ok_and(|c| c.is_geographic())
+                    if alg.uses_ground_meters()
+                        && let Ok(dst_model) = CrsModel::from_epsg(dst_epsg)
                     {
-                        let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
-                            .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
-                        dx = (dx * mx).max(1e-9);
-                        dy = (dy * my).max(1e-9);
+                        if dst_model.is_geographic() {
+                            let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
+                                .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                            dx = (dx * mx).max(1e-9);
+                            dy = (dy * my).max(1e-9);
+                        } else if matches!(dst_model, CrsModel::Epsg3857) {
+                            let c = cogzilla_proj::mercator_cos_lat(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                            dx = (dx * c).max(1e-9);
+                            dy = (dy * c).max(1e-9);
+                        }
                     }
                     let inv_dx = (1.0 / dx) as f32;
                     let inv_dy = (1.0 / dy) as f32;

@@ -1991,7 +1991,7 @@ fn build_band_request(
                 return Ok(BandRequest::Dem {
                     band_1based,
                     algorithm: DemAlgorithm::Tpi {
-                        radius: pq.tpi_radius.clamp(1, 32),
+                        radius: pq.radius.unwrap_or(1).clamp(1, 32),
                         radius_m: pq.tpi_radius_m,
                         normalize: pq.dem_normalize,
                     },

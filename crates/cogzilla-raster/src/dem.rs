@@ -229,6 +229,14 @@ impl DemAlgorithm {
             _ => 0,
         }
     }
+    /// True when the algorithm operates in physical ground metres (requiring `cos(lat)` scaling on
+    /// `EPSG:3857` Web Mercator tiles and ellipsoidal `meters_per_degree` on `EPSG:4326` grids),
+    /// rather than raw CRS units (such as TiTiler-parity `Slope` and `Aspect`).
+    #[inline(always)]
+    pub const fn uses_ground_meters(self) -> bool {
+        matches!(self, Self::Curvature { .. })
+    }
+
     /// True for direct 24-bit RGB elevation encodings (`Terrarium`, `TerrainRgb`) that run
     /// through the `dem_terrain_rgb` entry point rather than the 3x3 stencil derivative path.
     #[inline(always)]
