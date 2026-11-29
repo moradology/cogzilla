@@ -622,6 +622,12 @@ impl<S: CogBlockStore> TilerContext<S> {
         Ok(opened)
     }
 
+    /// Clear the cached [`OpenedCog`] handle map (e.g. after underlying files are replaced
+    /// or `POST /admin/clear-cache` bumps the store's invalidation epoch).
+    pub fn clear_cog_cache(&self) {
+        self.cog_cache.clear();
+    }
+
     /// Open a [`crate::cog_reader::CogReader`] handle for `uri`.
     pub async fn open_cog_reader(
         self: &Arc<Self>,

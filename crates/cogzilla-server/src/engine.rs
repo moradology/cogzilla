@@ -307,6 +307,7 @@ impl TileEngine {
         if cur != seen && self.tile_cache_epoch.swap(cur, Ordering::AcqRel) != cur {
             self.tile_cache.clear();
             self.auto_rescale_cache.clear();
+            self.tiler.clear_cog_cache();
             self.clear_gpu_caches();
         }
     }
