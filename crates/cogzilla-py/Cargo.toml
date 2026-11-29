@@ -1,0 +1,40 @@
+[package]
+name = "cogzilla-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-copy Python bindings for Cogzilla (PyO3 ABI3 py39+, GIL-free async, NumPy, DLPack, Arrow C Stream)"
+
+[lib]
+name = "_cogzilla"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+extension-module = ["pyo3/extension-module"]
+gpu = ["cogzilla-tiler/gpu"]
+
+[dependencies]
+pyo3 = { version = "0.24", features = ["abi3-py39"] }
+numpy = "0.24"
+
+cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["native"] }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
+cogzilla-tms = { path = "../cogzilla-tms" }
+cogzilla-proj = { path = "../cogzilla-proj" }
+cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false, features = ["c-codecs", "mozjpeg"] }
+cogzilla-io = { path = "../cogzilla-io" }
+cogzilla-zonal = { path = "../cogzilla-zonal" }
+cogzilla-catalog = { path = "../cogzilla-catalog" }
+cogzilla-zarr = { path = "../cogzilla-zarr", default-features = false, features = ["c-codecs"] }
+
+bytes.workspace = true
+futures-util.workspace = true
+half.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

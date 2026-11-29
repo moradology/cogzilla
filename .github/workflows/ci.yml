@@ -166,3 +166,18 @@ jobs:
           load: true
           tags: cogzilla:ci
       - run: docker run --rm cogzilla:ci --help
+
+  python:
+    name: Python Bindings (maturin + pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: astral-sh/setup-uv@v5
+      - name: Build cogzilla-py wheel and run pytest
+        run: |
+          uv venv --python 3.12 .venv-py
+          uv pip install --python .venv-py/bin/python maturin pytest numpy pyarrow
+          .venv-py/bin/maturin develop --manifest-path crates/cogzilla-py/Cargo.toml --release
+          .venv-py/bin/pytest -v crates/cogzilla-py/tests/test_cogzilla.py

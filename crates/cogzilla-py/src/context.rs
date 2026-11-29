@@ -1,0 +1,278 @@
+//! `os.fork()`-safe PID-keyed Tokio runtime and shared [`PyContext`] (zero `unsafe`).
+//!
+//! PyTorch `DataLoader(num_workers > 0)` forks Python processes on Linux/macOS. Dropping an
+//! inherited Tokio `Runtime` in a child process would close the parent's shared kqueue/epoll
+//! descriptors or deadlock waiting on dead worker threads. [`ForkSafeRuntime`] tracks the owning
+//! PID and, on mismatch, `std::mem::forget`s the inherited `Arc<Runtime>` handle without dropping
+//! it, then lazily creates a fresh child-local Tokio runtime + connection pool.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+
+use cogzilla_io::{CogStore, DiskBlockCache};
+use cogzilla_tiler::TilerContext;
+use parking_lot::Mutex;
+use pyo3::exceptions::PyRuntimeError;
+use pyo3::prelude::*;
+
+use crate::store::PyByteStore;
+
+struct RuntimeState {
+    pid: u32,
+    rt: Option<Arc<tokio::runtime::Runtime>>,
+}
+
+/// PID-keyed Tokio runtime wrapper that safely survives `os.fork()`.
+pub struct ForkSafeRuntime {
+    state: Mutex<RuntimeState>,
+}
+
+impl ForkSafeRuntime {
+    pub fn new() -> Result<Self, String> {
+        let rt = Self::build_runtime()?;
+        Ok(Self {
+            state: Mutex::new(RuntimeState {
+                pid: std::process::id(),
+                rt: Some(Arc::new(rt)),
+            }),
+        })
+    }
+
+    fn build_runtime() -> Result<tokio::runtime::Runtime, String> {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("cogzilla-py-rt")
+            .build()
+            .map_err(|e| format!("failed to initialize Tokio runtime: {e}"))
+    }
+
+    /// Return a handle to the current process's Tokio runtime.
+    /// If `os.fork()` occurred since creation, forgets the inherited handle without dropping it
+    /// and initializes a fresh runtime in the child process.
+    pub fn handle(&self) -> Result<Arc<tokio::runtime::Runtime>, String> {
+        let current_pid = std::process::id();
+        let mut guard = self.state.lock();
+        if guard.pid != current_pid {
+            // Leak the inherited pre-fork `Arc<Runtime>` so the child never closes parent
+            // kqueue/epoll file descriptors or joins dead pre-fork threads.
+            if let Some(old_rt) = guard.rt.take() {
+                std::mem::forget(old_rt);
+            }
+            let fresh = Arc::new(Self::build_runtime()?);
+            guard.pid = current_pid;
+            guard.rt = Some(Arc::clone(&fresh));
+            return Ok(fresh);
+        }
+        if let Some(ref rt) = guard.rt {
+            return Ok(Arc::clone(rt));
+        }
+        let fresh = Arc::new(Self::build_runtime()?);
+        guard.rt = Some(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+
+    /// Run `fut` to completion on the current process's Tokio runtime.
+    pub fn block_on<F: Future>(&self, fut: F) -> Result<F::Output, String> {
+        let rt = self.handle()?;
+        Ok(rt.block_on(fut))
+    }
+
+    /// Current PID recorded by this runtime (useful for diagnostics and tests).
+    pub fn owner_pid(&self) -> u32 {
+        self.state.lock().pid
+    }
+}
+
+/// Shared execution context holding block caches, connection pools, optional tier-2 disk cache,
+/// and a `fork()`-safe Tokio runtime.
+#[derive(Clone)]
+pub struct ContextInner {
+    pub cache_bytes: usize,
+    pub disk_cache_dir: Option<PathBuf>,
+    pub disk_cache_bytes: u64,
+    pub gpu: bool,
+    pub runtime: Arc<ForkSafeRuntime>,
+    /// PID-keyed `(pid, Arc<CogStore>, Arc<TilerContext<PyByteStore>>)` so forked children also
+    /// get a fresh HTTP connection pool / store rather than sharing pre-fork sockets.
+    tiler_state: Arc<Mutex<(u32, Arc<CogStore>, Arc<TilerContext<PyByteStore>>)>>,
+}
+
+impl ContextInner {
+    pub fn new(
+        cache_mb: usize,
+        disk_cache_dir: Option<PathBuf>,
+        disk_cache_mb: u64,
+        gpu: bool,
+    ) -> Result<Self, String> {
+        let cache_bytes = cache_mb.max(1).saturating_mul(1024 * 1024);
+        let disk_cache_bytes = disk_cache_mb.saturating_mul(1024 * 1024);
+        let runtime = Arc::new(ForkSafeRuntime::new()?);
+        let (cog_store, tiler) = Self::build_tiler(cache_bytes, disk_cache_dir.as_deref(), disk_cache_bytes)?;
+        let pid = std::process::id();
+        Ok(Self {
+            cache_bytes,
+            disk_cache_dir,
+            disk_cache_bytes,
+            gpu,
+            runtime,
+            tiler_state: Arc::new(Mutex::new((pid, cog_store, tiler))),
+        })
+    }
+
+    fn build_tiler(
+        cache_bytes: usize,
+        disk_cache_dir: Option<&std::path::Path>,
+        disk_cache_bytes: u64,
+    ) -> Result<(Arc<CogStore>, Arc<TilerContext<PyByteStore>>), String> {
+        let mut cog_store = CogStore::new(cache_bytes);
+        if let Some(dir) = disk_cache_dir
+            && disk_cache_bytes > 0
+        {
+            let disk = DiskBlockCache::open(dir, disk_cache_bytes)
+                .map_err(|e| format!("failed to open disk cache at {}: {e}", dir.display()))?;
+            cog_store = cog_store.with_disk_cache(disk);
+        }
+        let cog_store = Arc::new(cog_store);
+        let py_store = PyByteStore::native(Arc::clone(&cog_store));
+        let tiler = Arc::new(TilerContext::new(py_store, cache_bytes));
+        Ok((cog_store, tiler))
+    }
+
+    /// Return the current process's `(Arc<CogStore>, Arc<TilerContext<PyByteStore>>)`,
+    /// automatically rebuilding after `os.fork()`.
+    pub fn current_tiler(&self) -> Result<(Arc<CogStore>, Arc<TilerContext<PyByteStore>>), String> {
+        let pid = std::process::id();
+        let mut guard = self.tiler_state.lock();
+        if guard.0 != pid {
+            let (cog_store, tiler) = Self::build_tiler(
+                self.cache_bytes,
+                self.disk_cache_dir.as_deref(),
+                self.disk_cache_bytes,
+            )?;
+            let old = std::mem::replace(&mut *guard, (pid, Arc::clone(&cog_store), Arc::clone(&tiler)));
+            // Avoid dropping pre-fork reqwest/tokio pools in a forked child.
+            std::mem::forget(old);
+            return Ok((cog_store, tiler));
+        }
+        Ok((Arc::clone(&guard.1), Arc::clone(&guard.2)))
+    }
+
+    pub fn tiler(&self) -> Result<Arc<TilerContext<PyByteStore>>, String> {
+        Ok(self.current_tiler()?.1)
+    }
+
+    pub fn cog_store(&self) -> Result<Arc<CogStore>, String> {
+        Ok(self.current_tiler()?.0)
+    }
+
+    /// Run an async future to completion while releasing the Python GIL (`py.allow_threads`).
+    pub fn run_gil_free<F, T, E>(
+        &self,
+        py: Python<'_>,
+        fut: F,
+        map_err: impl FnOnce(E) -> PyErr,
+    ) -> PyResult<T>
+    where
+        F: Future<Output = Result<T, E>> + Send,
+        T: Send,
+        E: Send,
+    {
+        let rt = Arc::clone(&self.runtime);
+        let res = py.allow_threads(move || rt.block_on(fut));
+        match res {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(e)) => Err(map_err(e)),
+            Err(rt_err) => Err(PyRuntimeError::new_err(rt_err)),
+        }
+    }
+}
+
+static DEFAULT_CONTEXT: OnceLock<ContextInner> = OnceLock::new();
+
+/// Lazily initialized process-wide default [`ContextInner`] used when `ctx=None`.
+pub fn default_context() -> PyResult<ContextInner> {
+    if let Some(ctx) = DEFAULT_CONTEXT.get() {
+        return Ok(ctx.clone());
+    }
+    let built = ContextInner::new(512, None, 0, false).map_err(PyRuntimeError::new_err)?;
+    let _ = DEFAULT_CONTEXT.set(built.clone());
+    Ok(DEFAULT_CONTEXT.get().cloned().unwrap_or(built))
+}
+
+/// Resolve an optional Python `Context` argument to a [`ContextInner`].
+pub fn resolve_context(ctx: Option<&PyContext>) -> PyResult<ContextInner> {
+    match ctx {
+        Some(c) => Ok(c.inner.clone()),
+        None => default_context(),
+    }
+}
+
+/// Shared Cogzilla execution context (block caches, connection pools, `os.fork()`-safe runtime).
+#[pyclass(name = "Context")]
+#[derive(Clone)]
+pub struct PyContext {
+    pub inner: ContextInner,
+}
+
+#[pymethods]
+impl PyContext {
+    #[new]
+    #[pyo3(signature = (cache_mb=512, disk_cache_dir=None, disk_cache_mb=0, gpu=false))]
+    fn new(
+        cache_mb: usize,
+        disk_cache_dir: Option<String>,
+        disk_cache_mb: u64,
+        gpu: bool,
+    ) -> PyResult<Self> {
+        let dir = disk_cache_dir.map(PathBuf::from);
+        let inner =
+            ContextInner::new(cache_mb, dir, disk_cache_mb, gpu).map_err(PyRuntimeError::new_err)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn cache_mb(&self) -> usize {
+        self.inner.cache_bytes / (1024 * 1024)
+    }
+
+    #[getter]
+    fn gpu(&self) -> bool {
+        self.inner.gpu
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Context(cache_mb={}, disk_cache_mb={}, gpu={})",
+            self.cache_mb(),
+            self.inner.disk_cache_bytes / (1024 * 1024),
+            self.inner.gpu
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fork_safe_runtime_tracks_pid_and_executes() {
+        let rt = ForkSafeRuntime::new().expect("rt");
+        assert_eq!(rt.owner_pid(), std::process::id());
+        let val = rt.block_on(async { 40usize + 2 }).expect("block_on");
+        assert_eq!(val, 42);
+    }
+
+    #[test]
+    fn fork_safe_runtime_rebuilds_on_simulated_pid_mismatch() {
+        let rt = ForkSafeRuntime::new().expect("rt");
+        {
+            // Simulate a child process after os.fork() by mutating recorded PID.
+            let mut guard = rt.state.lock();
+            guard.pid = guard.pid.wrapping_add(1);
+        }
+        let val = rt.block_on(async { 99u32 }).expect("rebuild after fork");
+        assert_eq!(val, 99);
+        assert_eq!(rt.owner_pid(), std::process::id());
+    }
+}
