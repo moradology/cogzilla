@@ -221,6 +221,7 @@ impl TileEngine {
 
     /// Force `PolicyOverride::Always` on this engine's GPU backend when exclusively owned.
     pub fn force_gpu_always(&mut self) {
+        self.gpu = None;
         if let Some(tiler) = Arc::get_mut(&mut self.tiler) {
             tiler.force_gpu_always();
             self.gpu = tiler.gpu.clone();

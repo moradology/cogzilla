@@ -151,6 +151,21 @@ pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
         uri: &str,
         max_bytes: usize,
     ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend;
+
+    /// List object names relative to `uri_prefix` (sorted lexicographically, capped at `max_keys`),
+    /// used for Icechunk branch sequence resolution under `refs/branch.<name>/`.
+    /// Default returns `Err(IoError::Unsupported(...))` for backends without prefix listing.
+    fn list_prefix(
+        &self,
+        _uri_prefix: &str,
+        _max_keys: usize,
+    ) -> impl Future<Output = Result<Vec<String>, IoError>> + MaybeSend {
+        async {
+            Err(IoError::Unsupported(
+                "prefix listing is not supported by this ByteStore backend".into(),
+            ))
+        }
+    }
 }
 
 impl<T: ByteStore> ByteStore for Arc<T> {
@@ -203,6 +218,14 @@ impl<T: ByteStore> ByteStore for Arc<T> {
         max_bytes: usize,
     ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
         (**self).get_bytes_capped(uri, max_bytes)
+    }
+
+    fn list_prefix(
+        &self,
+        uri_prefix: &str,
+        max_keys: usize,
+    ) -> impl Future<Output = Result<Vec<String>, IoError>> + MaybeSend {
+        (**self).list_prefix(uri_prefix, max_keys)
     }
 }
 
@@ -398,6 +421,47 @@ impl ByteStore for MemoryByteStore {
                 .bytes_read
                 .fetch_add(data.len() as u64, Ordering::Relaxed);
             Ok(data)
+        }
+    }
+
+    fn list_prefix(
+        &self,
+        uri_prefix: &str,
+        max_keys: usize,
+    ) -> impl Future<Output = Result<Vec<String>, IoError>> + MaybeSend {
+        let store = self.clone();
+        let prefix = uri_prefix.to_string();
+        async move {
+            let mut out: Vec<String> = Vec::new();
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            {
+                for item in store.objects.iter() {
+                    if let Some(rest) = item.key().strip_prefix(&prefix) {
+                        let rel = rest.trim_start_matches('/');
+                        if !rel.is_empty() {
+                            out.push(rel.to_string());
+                        }
+                    }
+                }
+            }
+            #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+            {
+                if let Ok(g) = store.objects.read() {
+                    for k in g.keys() {
+                        if let Some(rest) = k.strip_prefix(&prefix) {
+                            let rel = rest.trim_start_matches('/');
+                            if !rel.is_empty() {
+                                out.push(rel.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            out.sort();
+            if out.len() > max_keys {
+                out.truncate(max_keys);
+            }
+            Ok(out)
         }
     }
 }

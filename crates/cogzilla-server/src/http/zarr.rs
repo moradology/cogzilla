@@ -2,43 +2,27 @@
 //! Zarr store adapter.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use bytes::Bytes;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, DemStencil3x3, ExprProgram,
-    OutputFormat, ResampleMode, SingleBandStyle, encode_npy_typed, encode_npy_typed_f64,
-    encode_terrain_pixel, eval_dem_stencil, eval_tpi_windowed, render_complex_tile,
-    render_single_band, sample_complex_general_scaled, sample_f64_general, sample_general,
+    ColorFormula, ColormapName, CustomColormap, OutputFormat, ResampleMode, SingleBandStyle,
+    render_complex_tile, render_single_band,
 };
-use cogzilla_io::{ByteBudget, EvictTarget};
 use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
 use cogzilla_raster::SampleType;
-use cogzilla_zarr::hierarchy::BoxFuture;
 use cogzilla_zarr::{
-    CfTimeUnits, CoordValues, FsStore, IcechunkRef, IcechunkStore, MAX_THEIL_SEN_SLICES,
-    MultiscalePyramid, TemporalCubeGpu, TemporalOp, TemporalParams, TemporalSlice, ZarrCaps,
-    ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore, ZarrWindowBlocks, harmonic_angular_freq,
-    normalize_temporal_slices, parse_sel_params, parse_temporal_op,
-    read_chunk_window_with_slices_and_caps, read_coord_1d_values,
-    read_temporal_window_nd_with_caps_and_gpu, resolve_geo, resolve_sel_indices,
-    resolve_sel_indices_values, resolve_sel_range_indices, resolve_trend_unit, select_variable,
+    IcechunkRef, MultiscalePyramid, TemporalCubeGpu, ZarrCaps, ZarrError, ZarrGeo, ZarrHierarchy,
+    ZarrWindowBlocks, select_variable,
 };
-use dashmap::DashMap;
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::engine::TileEngine;
-use crate::geotiff::{
-    GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
-    write_geotiff_typed_f32_chw_with_options,
-};
-use crate::stats::encode_rgba_output;
+use crate::geotiff::GeoTiffWriteOptions;
 use super::html::append_vary_accept;
 use super::{parse_u8_like, parse_u32_like, parse_y_scale_ext, percent_decode};
 
@@ -53,194 +37,56 @@ use self::metadata::{
 };
 use self::stats::{handle_post_feature, handle_post_points, handle_post_profile};
 
-/// Global observability counters for `/zarr/*` exposed on `/metrics` (#386).
-struct ZarrMetrics {
-    stores_opened: AtomicU64,
-    chunks_fetched: AtomicU64,
-    chunk_holes: AtomicU64,
-    bytes_decoded: AtomicU64,
-    cap_refusals: AtomicU64,
+/// Shared per-process [`cogzilla_tiler::zarr::ZarrCaches`] backing `/zarr/*`, `/stac/*` Zarr
+/// assets, `/metrics`, `/stats`, and `POST /admin/clear-cache`.
+pub(super) fn server_zarr_caches() -> &'static Arc<cogzilla_tiler::zarr::ZarrCaches> {
+    static CACHES: OnceLock<Arc<cogzilla_tiler::zarr::ZarrCaches>> = OnceLock::new();
+    CACHES.get_or_init(|| Arc::new(cogzilla_tiler::zarr::ZarrCaches::new()))
 }
-
-static ZARR_METRICS: ZarrMetrics = ZarrMetrics {
-    stores_opened: AtomicU64::new(0),
-    chunks_fetched: AtomicU64::new(0),
-    chunk_holes: AtomicU64::new(0),
-    bytes_decoded: AtomicU64::new(0),
-    cap_refusals: AtomicU64::new(0),
-};
 
 /// Append Prometheus `/metrics` lines for Zarr reads, holes, decoded bytes, and cap refusals (#386).
 pub(crate) fn append_zarr_metrics(out: &mut String) {
+    let st = server_zarr_caches().stats();
     let _ = writeln!(out, "# HELP cogzilla_zarr_stores_opened_total Total Zarr hierarchies opened.");
     let _ = writeln!(out, "# TYPE cogzilla_zarr_stores_opened_total counter");
-    let _ = writeln!(
-        out,
-        "cogzilla_zarr_stores_opened_total {}",
-        ZARR_METRICS.stores_opened.load(Ordering::Relaxed)
-    );
+    let _ = writeln!(out, "cogzilla_zarr_stores_opened_total {}", st.stores_opened);
     let _ = writeln!(out, "# HELP cogzilla_zarr_chunks_fetched_total Total Zarr chunks decoded.");
     let _ = writeln!(out, "# TYPE cogzilla_zarr_chunks_fetched_total counter");
-    let _ = writeln!(
-        out,
-        "cogzilla_zarr_chunks_fetched_total {}",
-        ZARR_METRICS.chunks_fetched.load(Ordering::Relaxed)
-    );
+    let _ = writeln!(out, "cogzilla_zarr_chunks_fetched_total {}", st.chunks_fetched);
     let _ = writeln!(out, "# HELP cogzilla_zarr_chunk_holes_total Unwritten Zarr chunk holes short-circuited.");
     let _ = writeln!(out, "# TYPE cogzilla_zarr_chunk_holes_total counter");
-    let _ = writeln!(
-        out,
-        "cogzilla_zarr_chunk_holes_total {}",
-        ZARR_METRICS.chunk_holes.load(Ordering::Relaxed)
-    );
+    let _ = writeln!(out, "cogzilla_zarr_chunk_holes_total {}", st.chunk_holes);
     let _ = writeln!(out, "# HELP cogzilla_zarr_bytes_decoded_total Resident bytes decoded from Zarr chunks.");
     let _ = writeln!(out, "# TYPE cogzilla_zarr_bytes_decoded_total counter");
-    let _ = writeln!(
-        out,
-        "cogzilla_zarr_bytes_decoded_total {}",
-        ZARR_METRICS.bytes_decoded.load(Ordering::Relaxed)
-    );
+    let _ = writeln!(out, "cogzilla_zarr_bytes_decoded_total {}", st.bytes_decoded);
     let _ = writeln!(out, "# HELP cogzilla_zarr_cap_refusals_total Zarr requests refused by fan-out or decode caps.");
     let _ = writeln!(out, "# TYPE cogzilla_zarr_cap_refusals_total counter");
-    let _ = writeln!(
-        out,
-        "cogzilla_zarr_cap_refusals_total {}",
-        ZARR_METRICS.cap_refusals.load(Ordering::Relaxed)
-    );
+    let _ = writeln!(out, "cogzilla_zarr_cap_refusals_total {}", st.cap_refusals);
     let _ = writeln!(out, "# HELP cogzilla_zarr_hierarchy_cache_entries Cached Zarr store hierarchies.");
     let _ = writeln!(out, "# TYPE cogzilla_zarr_hierarchy_cache_entries gauge");
-    let _ = writeln!(
-        out,
-        "cogzilla_zarr_hierarchy_cache_entries {}",
-        zarr_hierarchy_cache().len()
-    );
+    let _ = writeln!(out, "cogzilla_zarr_hierarchy_cache_entries {}", st.hierarchy_cache_entries);
     let _ = writeln!(out, "# HELP cogzilla_zarr_remote_chunk_cache_bytes Resident bytes in the Zarr remote chunk cache.");
     let _ = writeln!(out, "# TYPE cogzilla_zarr_remote_chunk_cache_bytes gauge");
-    let _ = writeln!(
-        out,
-        "cogzilla_zarr_remote_chunk_cache_bytes {}",
-        zarr_remote_chunk_cache().current_bytes()
-    );
+    let _ = writeln!(out, "cogzilla_zarr_remote_chunk_cache_bytes {}", st.remote_chunk_cache_bytes);
 }
 
 /// Snapshot of Zarr telemetry and cache occupancy for `GET /stats`.
 pub(crate) fn zarr_stats_json() -> Value {
+    let st = server_zarr_caches().stats();
     json!({
-        "stores_opened": ZARR_METRICS.stores_opened.load(Ordering::Relaxed),
-        "chunks_fetched": ZARR_METRICS.chunks_fetched.load(Ordering::Relaxed),
-        "chunk_holes": ZARR_METRICS.chunk_holes.load(Ordering::Relaxed),
-        "bytes_decoded": ZARR_METRICS.bytes_decoded.load(Ordering::Relaxed),
-        "cap_refusals": ZARR_METRICS.cap_refusals.load(Ordering::Relaxed),
-        "hierarchy_cache_entries": zarr_hierarchy_cache().len(),
-        "remote_chunk_cache_bytes": zarr_remote_chunk_cache().current_bytes(),
+        "stores_opened": st.stores_opened,
+        "chunks_fetched": st.chunks_fetched,
+        "chunk_holes": st.chunk_holes,
+        "bytes_decoded": st.bytes_decoded,
+        "cap_refusals": st.cap_refusals,
+        "hierarchy_cache_entries": st.hierarchy_cache_entries,
+        "remote_chunk_cache_bytes": st.remote_chunk_cache_bytes,
     })
 }
 
-#[derive(Default)]
-struct ZarrGeoCache {
-    map: DashMap<(String, String), Arc<ZarrGeo>>,
-    inflight: DashMap<(String, String), Arc<tokio::sync::Mutex<()>>>,
-}
-
-struct CachedZarrStore {
-    hierarchy: Arc<ZarrHierarchy>,
-    /// Pre-opened layered virtual store (Kerchunk JSON/Parquet, Icechunk) cached alongside
-    /// `hierarchy` so subsequent chunk/tile/point requests avoid re-parsing the manifest.
-    virtual_store: Option<Arc<dyn ZarrStore>>,
-    /// Store freshness validator (local `mtime_ns:size`, remote `ETag`/`Last-Modified`, or
-    /// `icechunk:<snapshot_id>`).
-    validator: String,
-    geo_cache: Arc<ZarrGeoCache>,
-    fetched_at: Instant,
-    last_used: AtomicU64,
-}
-
-#[derive(Clone)]
-struct CachedZarrRef {
-    snapshot_id: String,
-    fetched_at: Instant,
-    immutable: bool,
-}
-
-fn zarr_ref_cache() -> &'static DashMap<String, CachedZarrRef, ahash::RandomState> {
-    static REFS: OnceLock<DashMap<String, CachedZarrRef, ahash::RandomState>> = OnceLock::new();
-    REFS.get_or_init(|| DashMap::with_hasher(ahash::RandomState::new()))
-}
-
-struct ZarrHierarchyCache {
-    map: DashMap<String, CachedZarrStore>,
-    /// Per-URL singleflight locks preventing 16 concurrent cold tiles from issuing 16× duplicate
-    /// HEAD + metadata GETs when opening a remote Zarr store.
-    inflight: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
-    budget: cogzilla_io::ByteBudget,
-}
-
-impl ZarrHierarchyCache {
-    fn new() -> Self {
-        Self {
-            map: DashMap::new(),
-            inflight: DashMap::new(),
-            budget: cogzilla_io::ByteBudget::new(1024),
-        }
-    }
-
-    #[inline(always)]
-    fn len(&self) -> usize {
-        self.map.len()
-    }
-
-    #[inline(always)]
-    fn clear(&self) {
-        self.map.clear();
-        self.inflight.clear();
-    }
-
-    fn acquire_lock(&self, url: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.inflight
-            .entry(url.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    }
-
-    fn release_lock(&self, url: &str, lock: &Arc<tokio::sync::Mutex<()>>) {
-        self.inflight
-            .remove_if(url, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
-    }
-
-    #[inline(always)]
-    fn touch(&self, entry: &CachedZarrStore) {
-        entry.last_used.store(self.budget.touch(), Ordering::Relaxed);
-    }
-
-    fn insert_and_evict(&self, key: String, entry: CachedZarrStore, max_entries: usize) {
-        self.map.insert(key, entry);
-        let limit = max_entries.max(1) as u64;
-        if self.map.len() as u64 > limit {
-            self.budget.evict_to_limit(self, limit);
-        }
-    }
-
-    fn geo_cache_for(&self, url: &str, validator: &str) -> Option<Arc<ZarrGeoCache>> {
-        if let Some(entry) = self.map.get(url)
-            && entry.validator == validator
-        {
-            return Some(Arc::clone(&entry.geo_cache));
-        }
-        if let Some(sid) = validator.strip_prefix("icechunk:") {
-            let hkey = format!("{url}#snap:{sid}");
-            if let Some(entry) = self.map.get(&hkey)
-                && entry.validator == validator
-            {
-                return Some(Arc::clone(&entry.geo_cache));
-            }
-        }
-        None
-    }
-}
-
 /// Resolve [`ZarrGeo`] for `(group_path, variable)` using the per-store [`ZarrGeoCache`]
-/// inside [`ZarrHierarchyCache`] so 1D tables and 2D curvilinear BVHs are built once per
-/// store validator (#783).
+/// inside [`cogzilla_tiler::zarr::ZarrCaches`] so 1D tables and 2D curvilinear BVHs are built
+/// once per store validator (#783, #820, #855).
 pub(super) async fn resolve_geo_cached(
     url: Option<&str>,
     validator: &str,
@@ -250,402 +96,14 @@ pub(super) async fn resolve_geo_cached(
     variable: &str,
     meta: &cogzilla_zarr::ArrayMeta,
 ) -> Result<Arc<ZarrGeo>, ZarrError> {
-    let Some(gc) = url.and_then(|u| zarr_hierarchy_cache().geo_cache_for(u, validator)) else {
-        return Ok(Arc::new(resolve_geo(store, group, meta).await?));
-    };
-    let key = (
-        group_path.unwrap_or("").trim_matches('/').to_string(),
-        variable.to_string(),
-    );
-    if let Some(hit) = gc.map.get(&key) {
-        return Ok(Arc::clone(&hit));
-    }
-    let lock = gc
-        .inflight
-        .entry(key.clone())
-        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-        .clone();
-    let _guard = lock.lock().await;
-    if let Some(hit) = gc.map.get(&key) {
-        drop(_guard);
-        gc.inflight
-            .remove_if(&key, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
-        return Ok(Arc::clone(&hit));
-    }
-    let resolved = resolve_geo(store, group, meta).await;
-    let out = match resolved {
-        Ok(geo) => {
-            let arc = Arc::new(geo);
-            if gc.map.len() >= 256 {
-                gc.map.clear();
-            }
-            gc.map.insert(key.clone(), Arc::clone(&arc));
-            Ok(arc)
-        }
-        Err(e) => Err(e),
-    };
-    drop(_guard);
-    gc.inflight
-        .remove_if(&key, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
-    out
+    server_zarr_caches()
+        .resolve_geo_cached(url, validator, store, group, group_path, variable, meta)
+        .await
 }
 
-
-impl cogzilla_io::EvictTarget for ZarrHierarchyCache {
-    type Key = String;
-
-    fn current_usage(&self) -> Option<u64> {
-        Some(self.map.len() as u64)
-    }
-
-    fn candidates(&self) -> Vec<(u64, Self::Key)> {
-        self.map
-            .iter()
-            .map(|item| (item.value().last_used.load(Ordering::Relaxed), item.key().clone()))
-            .collect()
-    }
-
-    fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
-        self.map
-            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
-            .map(|_| 1)
-    }
-
-    fn remove_now(&self, key: &Self::Key) -> Option<u64> {
-        self.map.remove(key).map(|_| 1)
-    }
-}
-
-fn zarr_hierarchy_cache() -> &'static ZarrHierarchyCache {
-    static CACHE: OnceLock<ZarrHierarchyCache> = OnceLock::new();
-    CACHE.get_or_init(ZarrHierarchyCache::new)
-}
-
-const MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES: u64 = 128 * 1024 * 1024;
-
-struct ZarrChunkEntry {
-    bytes: Bytes,
-    last_used: AtomicU64,
-}
-
-/// Bounded LRU remote Zarr chunk & shard-range cache backed by [`ByteBudget`] with per-key
-/// singleflight deduplication (eliminates both 100% cache-clear cliffs on overflow and N×
-/// thundering herds on cold Zarr v2 chunks & Zarr v3 sharded ranges/sizes).
-struct ZarrRemoteChunkCache {
-    map: DashMap<Arc<str>, ZarrChunkEntry, ahash::RandomState>,
-    inflight: DashMap<Arc<str>, Arc<tokio::sync::Mutex<()>>, ahash::RandomState>,
-    size_cache: DashMap<Arc<str>, Option<u64>, ahash::RandomState>,
-    budget: ByteBudget,
-}
-
-impl ZarrRemoteChunkCache {
-    fn new(max_bytes: u64) -> Self {
-        Self {
-            map: DashMap::with_hasher(ahash::RandomState::new()),
-            inflight: DashMap::with_hasher(ahash::RandomState::new()),
-            size_cache: DashMap::with_hasher(ahash::RandomState::new()),
-            budget: ByteBudget::new(max_bytes),
-        }
-    }
-
-    fn get(&self, uri: &str) -> Option<Bytes> {
-        let entry = self.map.get(uri)?;
-        self.budget.touch_hit(&entry.last_used);
-        Some(entry.bytes.clone())
-    }
-
-    fn acquire_lock(&self, key: &Arc<str>) -> Arc<tokio::sync::Mutex<()>> {
-        self.inflight
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    }
-
-    fn release_lock(&self, key: &Arc<str>, lock: &Arc<tokio::sync::Mutex<()>>) {
-        self.inflight
-            .remove_if(key, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
-    }
-
-    /// Singleflight cache lookup or fetch for a remote Zarr chunk or byte-range key.
-    /// Cancel-safe: if the owning task is dropped mid-fetch, the per-key mutex releases
-    /// automatically and the next waiter takes over.
-    async fn get_or_fetch<F, Fut>(&self, key: &str, fetch: F) -> Result<Option<Vec<u8>>, ZarrError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<Option<Bytes>, ZarrError>>,
-    {
-        if let Some(cached) = self.get(key) {
-            return Ok(Some(cached.to_vec()));
-        }
-        let arc_key: Arc<str> = Arc::from(key);
-        let lock = self.acquire_lock(&arc_key);
-        let _guard = lock.lock().await;
-        if let Some(cached) = self.get(key) {
-            drop(_guard);
-            self.release_lock(&arc_key, &lock);
-            return Ok(Some(cached.to_vec()));
-        }
-        let res = fetch().await;
-        let out = match res {
-            Ok(Some(bytes)) => {
-                let vec = bytes.to_vec();
-                self.put(arc_key.clone(), bytes);
-                Ok(Some(vec))
-            }
-            Ok(None) => Ok(None),
-            Err(e) => Err(e),
-        };
-        drop(_guard);
-        self.release_lock(&arc_key, &lock);
-        out
-    }
-
-    /// Singleflight cached `HEAD` size lookup (used by Zarr v3 sharded stores to locate shard footers).
-    async fn get_or_fetch_size<F, Fut>(&self, uri: &str, fetch: F) -> Result<Option<u64>, ZarrError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<Option<u64>, ZarrError>>,
-    {
-        if let Some(sz) = self.size_cache.get(uri) {
-            return Ok(*sz);
-        }
-        let arc_key: Arc<str> = Arc::from(format!("sz:{uri}"));
-        let lock = self.acquire_lock(&arc_key);
-        let _guard = lock.lock().await;
-        if let Some(sz) = self.size_cache.get(uri) {
-            drop(_guard);
-            self.release_lock(&arc_key, &lock);
-            return Ok(*sz);
-        }
-        let res = fetch().await;
-        if let Ok(sz) = &res {
-            self.record_size(uri, *sz);
-        }
-        drop(_guard);
-        self.release_lock(&arc_key, &lock);
-        res
-    }
-
-    fn record_size(&self, uri: &str, sz: Option<u64>) {
-        if self.size_cache.len() >= 8192 {
-            self.size_cache.clear();
-        }
-        self.size_cache.insert(Arc::from(uri), sz);
-    }
-
-    fn put(&self, uri: Arc<str>, bytes: Bytes) {
-        let len = bytes.len() as u64;
-        if len == 0 || len > 16 * 1024 * 1024 || len > self.budget.max_bytes() {
-            return;
-        }
-        let mut now = self.budget.add(len);
-        let stamp = self.budget.touch();
-        if let Some(old) = self.map.insert(
-            uri,
-            ZarrChunkEntry {
-                bytes,
-                last_used: AtomicU64::new(stamp),
-            },
-        ) {
-            now = self.budget.sub(old.bytes.len() as u64);
-        }
-        if now > self.budget.max_bytes() {
-            self.budget.evict_to_budget(self);
-        }
-    }
-
-    fn clear(&self) {
-        let mut removed = 0u64;
-        self.map.retain(|_, entry| {
-            removed = removed.saturating_add(entry.bytes.len() as u64);
-            false
-        });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
-        self.size_cache.clear();
-    }
-
-    fn current_bytes(&self) -> u64 {
-        self.budget.current_bytes_acquire()
-    }
-}
-
-impl EvictTarget for ZarrRemoteChunkCache {
-    type Key = Arc<str>;
-
-    fn candidates(&self) -> Vec<(u64, Arc<str>)> {
-        self.map
-            .iter()
-            .map(|e| (e.value().last_used.load(Ordering::Relaxed), e.key().clone()))
-            .collect()
-    }
-
-    fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
-        self.map
-            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
-            .map(|(_, v)| v.bytes.len() as u64)
-    }
-
-    fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
-        self.map.remove(key).map(|(_, v)| v.bytes.len() as u64)
-    }
-}
-
-fn zarr_remote_chunk_cache() -> &'static ZarrRemoteChunkCache {
-    static CACHE: OnceLock<ZarrRemoteChunkCache> = OnceLock::new();
-    CACHE.get_or_init(|| ZarrRemoteChunkCache::new(MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES))
-}
-
-const MAX_ZARR_SHARD_INDEX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
-
-struct ZarrShardIndexEntry {
-    bytes: Bytes,
-    total_size: u64,
-    last_used: AtomicU64,
-}
-
-/// Dedicated bounded LRU cache for Zarr v3 `sharding_indexed` footer bytes + shard sizes,
-/// separated from [`ZarrRemoteChunkCache`] so large inner-chunk reads under memory pressure can
-/// never evict tiny shard indexes (TensorStore / `zarrs` `ArrayShardedReadableExtCache` pattern).
-struct ZarrShardIndexCache {
-    map: DashMap<Arc<str>, ZarrShardIndexEntry, ahash::RandomState>,
-    inflight: DashMap<Arc<str>, Arc<tokio::sync::Mutex<()>>, ahash::RandomState>,
-    budget: ByteBudget,
-}
-
-impl ZarrShardIndexCache {
-    fn new(max_bytes: u64) -> Self {
-        Self {
-            map: DashMap::with_hasher(ahash::RandomState::new()),
-            inflight: DashMap::with_hasher(ahash::RandomState::new()),
-            budget: ByteBudget::new(max_bytes),
-        }
-    }
-
-    fn get(&self, key: &str) -> Option<(Bytes, u64)> {
-        let entry = self.map.get(key)?;
-        self.budget.touch_hit(&entry.last_used);
-        Some((entry.bytes.clone(), entry.total_size))
-    }
-
-    fn acquire_lock(&self, key: &Arc<str>) -> Arc<tokio::sync::Mutex<()>> {
-        self.inflight
-            .entry(key.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    }
-
-    fn release_lock(&self, key: &Arc<str>, lock: &Arc<tokio::sync::Mutex<()>>) {
-        self.inflight
-            .remove_if(key, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
-    }
-
-    fn put(&self, key: Arc<str>, bytes: Bytes, total_size: u64) {
-        let len = bytes.len() as u64;
-        if len == 0 || len > self.budget.max_bytes() {
-            return;
-        }
-        let mut now = self.budget.add(len);
-        let stamp = self.budget.touch();
-        if let Some(old) = self.map.insert(
-            key,
-            ZarrShardIndexEntry {
-                bytes,
-                total_size,
-                last_used: AtomicU64::new(stamp),
-            },
-        ) {
-            now = self.budget.sub(old.bytes.len() as u64);
-        }
-        if now > self.budget.max_bytes() {
-            self.budget.evict_to_limit(self, self.budget.max_bytes());
-        }
-    }
-
-    async fn get_or_fetch<F, Fut>(
-        &self,
-        key: &str,
-        fetch: F,
-    ) -> Result<Option<(Vec<u8>, u64)>, ZarrError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<Option<(Bytes, u64)>, ZarrError>>,
-    {
-        if let Some((bytes, total_size)) = self.get(key) {
-            return Ok(Some((bytes.to_vec(), total_size)));
-        }
-        let key_arc: Arc<str> = Arc::from(key);
-        let lock = self.acquire_lock(&key_arc);
-        let _guard = lock.lock().await;
-        if let Some((bytes, total_size)) = self.get(key) {
-            drop(_guard);
-            self.release_lock(&key_arc, &lock);
-            return Ok(Some((bytes.to_vec(), total_size)));
-        }
-        let res = fetch().await;
-        let out = match res {
-            Ok(Some((bytes, total_size))) => {
-                let vec = bytes.to_vec();
-                self.put(key_arc.clone(), bytes, total_size);
-                Ok(Some((vec, total_size)))
-            }
-            Ok(None) => Ok(None),
-            Err(e) => Err(e),
-        };
-        drop(_guard);
-        self.release_lock(&key_arc, &lock);
-        out
-    }
-
-    fn clear(&self) {
-        let mut removed = 0u64;
-        self.map.retain(|_, entry| {
-            removed = removed.saturating_add(entry.bytes.len() as u64);
-            false
-        });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
-    }
-}
-
-impl cogzilla_io::EvictTarget for ZarrShardIndexCache {
-    type Key = Arc<str>;
-
-    fn current_usage(&self) -> Option<u64> {
-        None
-    }
-
-    fn candidates(&self) -> Vec<(u64, Arc<str>)> {
-        self.map
-            .iter()
-            .map(|e| (e.value().last_used.load(Ordering::Relaxed), e.key().clone()))
-            .collect()
-    }
-
-    fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
-        self.map
-            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
-            .map(|(_, v)| v.bytes.len() as u64)
-    }
-
-    fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
-        self.map.remove(key).map(|(_, v)| v.bytes.len() as u64)
-    }
-}
-
-fn zarr_shard_index_cache() -> &'static ZarrShardIndexCache {
-    static CACHE: OnceLock<ZarrShardIndexCache> = OnceLock::new();
-    CACHE.get_or_init(|| ZarrShardIndexCache::new(MAX_ZARR_SHARD_INDEX_CACHE_BYTES))
-}
-
-/// Flush all cached Zarr store hierarchies and remote chunks (called by `POST /admin/clear-cache`, #387).
+/// Flush all cached Zarr store hierarchies, curvilinear BVHs, remote chunks, and shard indexes.
 pub(crate) fn clear_zarr_cache() {
-    zarr_ref_cache().clear();
-    zarr_hierarchy_cache().clear();
-    zarr_remote_chunk_cache().clear();
-    zarr_shard_index_cache().clear();
+    server_zarr_caches().clear();
 }
 
 /// Collect current freshness validators (`mtime_ns:size` or ETag) for cached/live Zarr store URIs.
@@ -653,86 +111,15 @@ pub(crate) async fn zarr_validators_hash(
     io: &Arc<cogzilla_io::CogStore>,
     urls: &[String],
 ) -> Option<String> {
-    if urls.is_empty() {
-        return None;
-    }
-    let mut parts = Vec::with_capacity(urls.len());
-    for u in urls {
-        if let Ok((_, _, validator)) = open_store_and_hierarchy_url(io, u).await {
-            parts.push(validator);
-        }
-    }
-    (!parts.is_empty()).then(|| parts.join(","))
+    cogzilla_tiler::zarr::zarr_validators_hash(io, server_zarr_caches(), urls).await
 }
 
 fn zarr_cache_control_header() -> &'static HeaderValue {
     crate::config::Config::global().zarr_cache_control_header()
 }
 
-fn local_file_validator(path: &std::path::Path) -> String {
-    if let Ok(meta) = std::fs::metadata(path) {
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        return format!("fs:file:{}:{mtime_ns}", meta.len());
-    }
-    "fs:none".into()
-}
-
-fn local_store_validator(root: &std::path::Path) -> String {
-    // Hash mtime + len of whichever root metadata file exists (plus root dir mtime if present).
-    for name in ["zarr.json", ".zmetadata", ".zgroup", ".zarray"] {
-        let p = root.join(name);
-        if let Ok(meta) = std::fs::metadata(&p) {
-            let mtime_ns = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            return format!("fs:{name}:{}:{mtime_ns}", meta.len());
-        }
-    }
-    "fs:none".into()
-}
-
-fn record_window_metrics(wb: &cogzilla_zarr::ZarrWindowBlocks) {
-    let mut fetched = 0u64;
-    let mut holes = 0u64;
-    let mut bytes = 0u64;
-    for blk in &wb.blocks {
-        match blk {
-            Some(b) => {
-                fetched += 1;
-                bytes += b.data.byte_len() as u64;
-            }
-            None => holes += 1,
-        }
-    }
-    ZARR_METRICS.chunks_fetched.fetch_add(fetched, Ordering::Relaxed);
-    ZARR_METRICS.chunk_holes.fetch_add(holes, Ordering::Relaxed);
-    ZARR_METRICS.bytes_decoded.fetch_add(bytes, Ordering::Relaxed);
-}
-
-fn record_timeseries_slab_metrics(slab: &cogzilla_zarr::TimeseriesTzSlab) {
-    let mut fetched = 0u64;
-    let mut holes = 0u64;
-    let mut bytes = 0u64;
-    for blk in &slab.chunks {
-        match blk {
-            Some(b) => {
-                fetched += 1;
-                bytes += b.len() as u64;
-            }
-            None => holes += 1,
-        }
-    }
-    ZARR_METRICS.chunks_fetched.fetch_add(fetched, Ordering::Relaxed);
-    ZARR_METRICS.chunk_holes.fetch_add(holes, Ordering::Relaxed);
-    ZARR_METRICS.bytes_decoded.fetch_add(bytes, Ordering::Relaxed);
+pub(super) fn record_timeseries_slab_metrics(slab: &cogzilla_zarr::TimeseriesTzSlab) {
+    server_zarr_caches().record_timeseries_slab_metrics(slab);
 }
 
 /// Unified failure -> HTTP status table for every `/zarr/*` route (#388), delegating to the
@@ -784,7 +171,7 @@ pub fn zarr_error_status(err: &ZarrError) -> StatusCode {
 /// Convert any [`ZarrError`] into a JSON HTTP error response using [`zarr_error_status`].
 pub fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
     if matches!(err, ZarrError::CapExceeded { .. } | ZarrError::ChunkTooLarge { .. }) {
-        ZARR_METRICS.cap_refusals.fetch_add(1, Ordering::Relaxed);
+        server_zarr_caches().record_cap_refusal();
     }
     let status = zarr_error_status(err);
     let body = serde_json::to_vec(&json!({ "detail": err.to_string() })).unwrap_or_default();
@@ -800,491 +187,9 @@ fn json_ok(val: &Value, content_type: &'static str) -> Response<Full<Bytes>> {
     resp
 }
 
-/// Store adapter bridging local filesystem paths (`file://` or bare path) and any remote URI
-/// supported by `cogzilla-io` (`http://`, `https://`, `s3://`, `gs://`, `az://`, `abfs://`,
-/// `abfss://`, `/vsi*`) into [`ZarrStore`] using the shared [`cogzilla_io::CogStore`] client pool,
-/// cloud credential chain, allowlist, AIMD concurrency limiter, and `IoMetrics`.
-pub enum ServerZarrStore {
-    Local {
-        fs: FsStore,
-        io: Arc<cogzilla_io::CogStore>,
-        single_file: Option<PathBuf>,
-    },
-    Remote {
-        base_uri: String,
-        io: Arc<cogzilla_io::CogStore>,
-    },
-    Virtual(Arc<dyn ZarrStore>),
-}
-
-impl Clone for ServerZarrStore {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Local {
-                fs,
-                io,
-                single_file,
-            } => Self::Local {
-                fs: FsStore::new(fs.root()),
-                io: Arc::clone(io),
-                single_file: single_file.clone(),
-            },
-            Self::Remote { base_uri, io } => Self::Remote {
-                base_uri: base_uri.clone(),
-                io: Arc::clone(io),
-            },
-            Self::Virtual(vs) => Self::Virtual(Arc::clone(vs)),
-        }
-    }
-}
-
-fn is_remote_zarr_uri(uri: &str) -> bool {
-    uri.starts_with("http://")
-        || uri.starts_with("https://")
-        || uri.starts_with("s3://")
-        || uri.starts_with("gs://")
-        || uri.starts_with("az://")
-        || uri.starts_with("abfs://")
-        || uri.starts_with("abfss://")
-        || uri.starts_with("/vsicurl/")
-        || uri.starts_with("/vsis3/")
-        || uri.starts_with("/vsigs/")
-        || uri.starts_with("/vsiaz/")
-}
-
-fn map_io_err<T>(key: String, err: cogzilla_io::IoError) -> Result<Option<T>, ZarrError> {
-    match err.root() {
-        cogzilla_io::IoError::HttpStatus { status: 404, .. } => Ok(None),
-        cogzilla_io::IoError::HttpStatus {
-            status: status @ (401 | 403),
-            ..
-        } => Err(ZarrError::UpstreamRefused {
-            key,
-            status: *status,
-        }),
-        cogzilla_io::IoError::Forbidden(_) => Err(ZarrError::UpstreamRefused { key, status: 403 }),
-        cogzilla_io::IoError::Unsupported(detail) => Err(ZarrError::UnsupportedOperation {
-            detail: detail.clone(),
-        }),
-        cogzilla_io::IoError::ResponseTooLarge { limit, actual } => Err(ZarrError::CapExceeded {
-            kind: "remote_response_bytes",
-            computed: actual
-                .and_then(|n| usize::try_from(n).ok())
-                .unwrap_or_else(|| limit.saturating_add(1)),
-            cap: *limit,
-        }),
-        cogzilla_io::IoError::Http(e) if e.is_timeout() => Err(ZarrError::UpstreamTimeout {
-            key,
-            detail: e.to_string(),
-        }),
-        cogzilla_io::IoError::Fs(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        other => Err(ZarrError::UpstreamError {
-            key,
-            detail: other.to_string(),
-        }),
-    }
-}
-
-async fn remote_get_ranges(
-    io: &cogzilla_io::CogStore,
-    uri: &str,
-    ranges: &[(u64, u64)],
-) -> Result<Vec<Option<Vec<u8>>>, ZarrError> {
-    if ranges.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut out: Vec<Option<Vec<u8>>> = vec![None; ranges.len()];
-    let mut misses: Vec<(usize, u64, u64)> = Vec::new();
-    for (idx, &(start, len)) in ranges.iter().enumerate() {
-        if len == 0 {
-            out[idx] = Some(Vec::new());
-            continue;
-        }
-        let end = start.checked_add(len).ok_or_else(|| ZarrError::Codec {
-            codec: "byte_range".into(),
-            chunk_key: uri.to_string(),
-            detail: format!("byte range {start}+{len} overflows u64"),
-        })?;
-        let cache_key = format!("{uri}#r:{start}-{end}");
-        if let Some(hit) = zarr_remote_chunk_cache().get(&cache_key) {
-            out[idx] = Some(hit.to_vec());
-        } else {
-            misses.push((idx, start, len));
-        }
-    }
-    if !misses.is_empty() {
-        let reqs: Vec<(u64, u64)> = misses.iter().map(|&(_, s, l)| (s, l)).collect();
-        match io.fetch_uri_ranges(uri, &reqs).await {
-            Ok(fetched) => {
-                for ((idx, start, len), data) in misses.into_iter().zip(fetched) {
-                    let end = start + len;
-                    let cache_key = format!("{uri}#r:{start}-{end}");
-                    zarr_remote_chunk_cache().put(Arc::from(cache_key), data.clone());
-                    out[idx] = Some(data.to_vec());
-                }
-            }
-            Err(err) => match map_io_err::<Vec<u8>>(uri.to_string(), err) {
-                Ok(None) => return Ok(vec![None; ranges.len()]),
-                Err(e) => return Err(e),
-                Ok(Some(_)) => unreachable!(),
-            },
-        }
-    }
-    Ok(out)
-}
-
-async fn remote_get_object(
-    io: &cogzilla_io::CogStore,
-    uri: &str,
-    max_bytes: usize,
-) -> Result<Option<Vec<u8>>, ZarrError> {
-    zarr_remote_chunk_cache()
-        .get_or_fetch(uri, || async {
-            match io.fetch_uri_bytes(uri, max_bytes).await {
-                Ok(bytes) => Ok(Some(bytes)),
-                Err(err) => map_io_err(uri.to_string(), err),
-            }
-        })
-        .await
-}
-
-impl ServerZarrStore {
-    pub fn from_url(raw_url: &str, io: Arc<cogzilla_io::CogStore>) -> Result<Self, ZarrError> {
-        let trimmed = raw_url.trim();
-        if trimmed.is_empty() {
-            return Err(ZarrError::InvalidSelection {
-                detail: "missing required query parameter 'url'".into(),
-            });
-        }
-        // Honour COGZILLA_ALLOWED_URL_PREFIXES allowlist consistently with /cog/*.
-        if cogzilla_io::check_uri_allowed(trimmed).is_err() {
-            return Err(ZarrError::UpstreamRefused {
-                key: trimmed.to_string(),
-                status: 403,
-            });
-        }
-        if is_remote_zarr_uri(trimmed) {
-            return Ok(Self::Remote {
-                base_uri: trimmed.trim_end_matches('/').to_string(),
-                io,
-            });
-        }
-        if let Some(scheme_pos) = trimmed.find("://") {
-            let scheme = &trimmed[..scheme_pos];
-            if scheme != "file" {
-                return Err(ZarrError::InvalidSelection {
-                    detail: format!("unsupported Zarr URL scheme '{scheme}://'"),
-                });
-            }
-        }
-        let local_path = match cogzilla_io::strip_file_uri_prefix(trimmed) {
-            Ok(Some(p)) => p,
-            Ok(None) => trimmed,
-            Err(()) => {
-                return Err(ZarrError::InvalidSelection {
-                    detail: format!("invalid file:// URI {trimmed:?}"),
-                });
-            }
-        };
-        let p = PathBuf::from(local_path);
-        if !p.exists() {
-            return Err(ZarrError::NotFound {
-                key: trimmed.to_string(),
-            });
-        }
-        if p.is_file() {
-            let root = p
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| std::path::Path::new("."));
-            return Ok(Self::Local {
-                fs: FsStore::new(root),
-                io,
-                single_file: Some(p),
-            });
-        }
-        Ok(Self::Local {
-            fs: FsStore::new(p),
-            io,
-            single_file: None,
-        })
-    }
-}
-
-impl ZarrStore for ServerZarrStore {
-    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        match self {
-            Self::Local { fs, .. } => fs.get(key),
-            Self::Remote { base_uri, io } => {
-                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
-                let io = Arc::clone(io);
-                let key_owned = key.to_string();
-                Box::pin(async move {
-                    zarr_remote_chunk_cache()
-                        .get_or_fetch(&uri, || async {
-                            match io
-                                .fetch_uri_bytes(&uri, cogzilla_zarr::MAX_DECODED_CHUNK_BYTES)
-                                .await
-                            {
-                                Ok(bytes) => Ok(Some(bytes)),
-                                Err(err) => map_io_err(key_owned, err),
-                            }
-                        })
-                        .await
-                })
-            }
-            Self::Virtual(vs) => vs.get(key),
-        }
-    }
-
-    fn get_range<'a>(
-        &'a self,
-        key: &'a str,
-        start: u64,
-        end: u64,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        match self {
-            Self::Local { fs, .. } => fs.get_range(key, start, end),
-            Self::Remote { base_uri, io } => {
-                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
-                let io = Arc::clone(io);
-                let key_owned = key.to_string();
-                Box::pin(async move {
-                    if start >= end {
-                        return Ok(Some(Vec::new()));
-                    }
-                    let cache_key = format!("{uri}#r:{start}-{end}");
-                    zarr_remote_chunk_cache()
-                        .get_or_fetch(&cache_key, || async {
-                            match io.fetch_uri_range(&uri, start, end).await {
-                                Ok(bytes) => Ok(Some(bytes)),
-                                Err(err) => map_io_err(key_owned, err),
-                            }
-                        })
-                        .await
-                })
-            }
-            Self::Virtual(vs) => vs.get_range(key, start, end),
-        }
-    }
-
-    fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
-        match self {
-            Self::Local { fs, .. } => fs.size(key),
-            Self::Remote { base_uri, io } => {
-                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
-                let io = Arc::clone(io);
-                let key_owned = key.to_string();
-                Box::pin(async move {
-                    zarr_remote_chunk_cache()
-                        .get_or_fetch_size(&uri, || async {
-                            match io.fetch_uri_size(&uri).await {
-                                Ok(size) => Ok(size),
-                                Err(err) => map_io_err(key_owned, err),
-                            }
-                        })
-                        .await
-                })
-            }
-            Self::Virtual(vs) => vs.size(key),
-        }
-    }
-
-    fn get_suffix_with_size<'a>(
-        &'a self,
-        key: &'a str,
-        suffix_bytes: u64,
-    ) -> BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
-        match self {
-            Self::Local { fs, .. } => fs.get_suffix_with_size(key, suffix_bytes),
-            Self::Remote { base_uri, io } => {
-                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
-                let io = Arc::clone(io);
-                let key_owned = key.to_string();
-                Box::pin(async move {
-                    let cache_key = format!("{uri}#suffix:{suffix_bytes}");
-                    zarr_shard_index_cache()
-                        .get_or_fetch(&cache_key, || async {
-                            // Fast path: 1-RTT HTTP/S3 `Range: bytes=-{suffix_bytes}` returning
-                            // both the footer bytes and `total_size` from `Content-Range`.
-                            match io.fetch_uri_suffix_with_size(&uri, suffix_bytes).await {
-                                Ok(Some((bytes, total_size))) => {
-                                    zarr_remote_chunk_cache().record_size(&uri, Some(total_size));
-                                    return Ok(Some((bytes, total_size)));
-                                }
-                                Ok(None) => {}
-                                Err(err) => return map_io_err(key_owned.clone(), err),
-                            }
-                            // Fallback for backends/origins without suffix-range support (e.g.
-                            // GCS/Azure or origins omitting `Content-Range` total length):
-                            // `HEAD` size + explicit byte-range GET.
-                            let Some(total_size) = zarr_remote_chunk_cache()
-                                .get_or_fetch_size(&uri, || async {
-                                    match io.fetch_uri_size(&uri).await {
-                                        Ok(sz) => Ok(sz),
-                                        Err(err) => map_io_err(key_owned.clone(), err),
-                                    }
-                                })
-                                .await?
-                            else {
-                                return Ok(None);
-                            };
-                            let start = total_size.saturating_sub(suffix_bytes);
-                            match io.fetch_uri_range(&uri, start, total_size).await {
-                                Ok(bytes) => Ok(Some((bytes, total_size))),
-                                Err(err) => map_io_err(key_owned, err),
-                            }
-                        })
-                        .await
-                })
-            }
-            Self::Virtual(vs) => vs.get_suffix_with_size(key, suffix_bytes),
-        }
-    }
-
-    fn get_ranges_for_key<'a>(
-        &'a self,
-        key: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        match self {
-            Self::Local { fs, .. } => fs.get_ranges_for_key(key, ranges),
-            Self::Remote { base_uri, io } => {
-                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
-                let io = Arc::clone(io);
-                Box::pin(async move { remote_get_ranges(&io, &uri, ranges).await })
-            }
-            Self::Virtual(vs) => vs.get_ranges_for_key(key, ranges),
-        }
-    }
-
-    fn list_dir<'a>(
-        &'a self,
-        prefix: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
-        match self {
-            Self::Local { fs, .. } => fs.list_dir(prefix),
-            Self::Remote { .. } => Box::pin(async { Ok(None) }),
-            Self::Virtual(vs) => vs.list_dir(prefix),
-        }
-    }
-
-    fn list_prefix_objects<'a>(
-        &'a self,
-        prefix: &'a str,
-        max_keys: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
-        match self {
-            Self::Virtual(s) => s.list_prefix_objects(prefix, max_keys),
-            Self::Local { fs, .. } => fs.list_prefix_objects(prefix, max_keys),
-            Self::Remote { base_uri, io } => {
-                let p = prefix.trim_start_matches('/');
-                let uri_prefix = if p.is_empty() {
-                    format!("{base_uri}/")
-                } else {
-                    format!("{base_uri}/{p}")
-                };
-                let io = Arc::clone(io);
-                Box::pin(async move {
-                    match io.list_uri_prefix(&uri_prefix, max_keys).await {
-                        Ok(list) => Ok(Some(list)),
-                        Err(cogzilla_io::IoError::Unsupported(d)) => {
-                            Err(ZarrError::UnsupportedOperation { detail: d })
-                        }
-                        Err(e) => map_io_err(uri_prefix, e),
-                    }
-                })
-            }
-        }
-    }
-
-    fn virtual_resolver(&self) -> Option<&dyn cogzilla_zarr::VirtualChunkResolver> {
-        match self {
-            Self::Virtual(vs) => vs.virtual_resolver(),
-            _ => None,
-        }
-    }
-
-    fn is_remote_store(&self) -> bool {
-        match self {
-            Self::Remote { .. } => true,
-            Self::Local { .. } => false,
-            Self::Virtual(vs) => vs.is_remote_store(),
-        }
-    }
-
-    fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
-        if self.is_remote_store() && cogzilla_zarr::is_local_or_non_remote_uri(uri) {
-            return Err(ZarrError::UpstreamRefused {
-                key: uri.to_string(),
-                status: 403,
-            });
-        }
-        if cogzilla_io::check_uri_allowed(uri).is_err() {
-            return Err(ZarrError::UpstreamRefused {
-                key: uri.to_string(),
-                status: 403,
-            });
-        }
-        Ok(())
-    }
-
-    fn get_external_ranges<'a>(
-        &'a self,
-        uri: &'a str,
-        ranges: &'a [(u64, u64)],
-    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
-        match self {
-            Self::Local { fs, io, .. } => {
-                let io = Arc::clone(io);
-                Box::pin(async move {
-                    self.check_external_uri(uri)?;
-                    if is_remote_zarr_uri(uri) {
-                        remote_get_ranges(&io, uri, ranges).await
-                    } else {
-                        fs.get_external_ranges(uri, ranges).await
-                    }
-                })
-            }
-            Self::Remote { io, .. } => {
-                let io = Arc::clone(io);
-                Box::pin(async move {
-                    self.check_external_uri(uri)?;
-                    remote_get_ranges(&io, uri, ranges).await
-                })
-            }
-            Self::Virtual(vs) => vs.get_external_ranges(uri, ranges),
-        }
-    }
-
-    fn get_external_object<'a>(
-        &'a self,
-        uri: &'a str,
-        max_bytes: usize,
-    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
-        match self {
-            Self::Local { fs, io, .. } => {
-                let io = Arc::clone(io);
-                Box::pin(async move {
-                    self.check_external_uri(uri)?;
-                    if is_remote_zarr_uri(uri) {
-                        remote_get_object(&io, uri, max_bytes).await
-                    } else {
-                        fs.get_external_object(uri, max_bytes).await
-                    }
-                })
-            }
-            Self::Remote { io, .. } => {
-                let io = Arc::clone(io);
-                Box::pin(async move {
-                    self.check_external_uri(uri)?;
-                    remote_get_object(&io, uri, max_bytes).await
-                })
-            }
-            Self::Virtual(vs) => vs.get_external_object(uri, max_bytes),
-        }
-    }
-}
+/// Store adapter bridging local filesystem paths, remote URIs, and Kerchunk/Icechunk virtual
+/// stores into [`ZarrStore`] via [`cogzilla_tiler::zarr::ByteStoreZarrAdapter`] (#855).
+pub type ServerZarrStore = cogzilla_tiler::zarr::ByteStoreZarrAdapter<Arc<cogzilla_io::CogStore>>;
 
 /// Parsed `/zarr/*` query parameters, projected from the shared [`super::query::parse_zarr_request`]
 /// parser so all 12 common parameters follow the exact same rules as `/cog`, `/stac`,
@@ -1489,278 +394,152 @@ impl ZarrQuery {
     }
 }
 
-enum ZarrAlg {
-    DemStencil { alg: DemAlgorithm, default_rescale: (f32, f32), default_cmap: Option<ColormapName> },
-    ShadedRelief { alg: DemAlgorithm, default_rescale: (f32, f32) },
-    TerrainRgb(DemAlgorithm),
-    Ceil,
-    Floor,
-    Bitonal { threshold: f32 },
-    Speckle(cogzilla_kernel::SpeckleAlgorithm),
-    Vector(&'static str),
-}
+pub(super) use cogzilla_tiler::zarr::{ZarrAlg, ZarrRenderOpts, ZarrRenderSpec};
 
-struct ZarrRenderSpec {
-    expr: Option<ExprProgram>,
-    alg: Option<ZarrAlg>,
-    custom_cmap: Option<CustomColormap>,
-    color_formula: Option<ColorFormula>,
-}
-
-impl ZarrRenderSpec {
-    fn from_query(q: &ZarrQuery) -> Result<Self, ZarrError> {
-        if !q.buffer.is_finite() || q.buffer < 0.0 || q.buffer > 256.0 {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!("buffer {} out of range [0, 256]", q.buffer),
-            });
+impl ZarrQuery {
+    fn to_dem_params(&self) -> cogzilla_tiler::algorithms::DemParams {
+        cogzilla_tiler::algorithms::DemParams {
+            azimuth: self.azimuth,
+            azimuth_param: self.azimuth_param,
+            altitude: self.altitude,
+            z_factor: self.z_factor,
+            blend_intensity: self.blend_intensity,
+            multidirectional: self.multidirectional,
+            cast_shadows: self.cast_shadows,
+            ambient_svf: self.ambient_svf,
+            shadow_radius: self.shadow_radius,
+            penumbra_deg: self.penumbra_deg,
+            curvature_kind: self.curvature_kind,
+            dem_normalize: self.dem_normalize,
+            radius: self.radius,
+            tpi_radius_m: self.tpi_radius_m,
+            directions: self.directions,
+            openness_kind: self.openness_kind,
+            minz_opt: self.minz_opt,
+            maxz_opt: self.maxz_opt,
+            contour_increment: self.contour_increment,
+            contour_thickness: self.contour_thickness,
+            contour_minz: self.contour_minz,
+            contour_maxz: self.contour_maxz,
         }
-        if let Some(ref bad) = q.algorithm_params_unread {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!("algorithm_params is not valid JSON: {bad}"),
-            });
-        }
-        if let Some(ref msg) = q.algorithm_error {
-            return Err(ZarrError::InvalidSelection { detail: msg.clone() });
-        }
-        if let Some(ref msg) = q.complex_mode_error {
-            return Err(ZarrError::InvalidSelection { detail: msg.clone() });
-        }
-        if q.complex_mode == Some(cogzilla_raster::ComplexMode::Coherence) {
-            return Err(ZarrError::InvalidSelection {
-                detail: "complex_mode=coherence requires 2 bands (use a 2-band complex COG with ?bidx=1,2)".into(),
-            });
-        }
-        if let Some(ref msg) = q.tiff_error {
-            return Err(ZarrError::InvalidSelection { detail: msg.clone() });
-        }
-        let expr = match q.expression.as_deref() {
-            Some(s) => {
-                let prog = if let Some(preset) = cogzilla_kernel::SpectralExpr::from_str_opt(s) {
-                    let req_bands = preset.required_bands();
-                    if req_bands != 1 {
-                        return Err(ZarrError::InvalidSelection {
-                            detail: format!("Zarr single-band expression '{s}' requires {req_bands} bands (only b1 supported)"),
-                        });
-                    }
-                    let ops = preset.to_ops().ok_or_else(|| ZarrError::InvalidSelection {
-                        detail: format!("expression '{s}' is not single-output"),
-                    })?;
-                    ExprProgram::from_pointwise_ops(ops.to_vec(), vec![1], 8)
-                } else {
-                    ExprProgram::compile(s).map_err(|e| ZarrError::InvalidSelection {
-                        detail: format!("invalid expression '{s}': {e}"),
-                    })?
-                };
-                if prog.used_bands.iter().any(|&b| b > 1) {
-                    return Err(ZarrError::InvalidSelection {
-                        detail: format!("Zarr single-band expression '{s}' only supports band b1"),
-                    });
-                }
-                Some(prog)
-            }
-            None => None,
-        };
-        let alg = match q.algorithm.as_deref() {
-            Some(name) => {
-                let def = crate::algorithms::lookup_algorithm(name).ok_or_else(|| {
-                    ZarrError::InvalidSelection {
-                        detail: format!("unknown algorithm '{name}'"),
-                    }
-                })?;
-                use crate::algorithms::AlgorithmId;
-                let parsed = match def.id {
-                    AlgorithmId::Hillshade => ZarrAlg::DemStencil {
-                        alg: DemAlgorithm::Hillshade {
-                            azimuth_deg: q.azimuth,
-                            altitude_deg: q.altitude.unwrap_or(45.0),
-                            z_factor: q.z_factor,
-                        },
-                        default_rescale: (0.0, 255.0),
-                        default_cmap: Some(
-                            ColormapName::from_str_opt("gray").unwrap_or(ColormapName::Grayscale),
-                        ),
-                    },
-                    AlgorithmId::MultidirectionalHillshade => ZarrAlg::DemStencil {
-                        alg: DemAlgorithm::MultidirectionalHillshade {
-                            altitude_deg: q.altitude.unwrap_or(30.0).clamp(0.0, 90.0),
-                            z_factor: q.z_factor,
-                        },
-                        default_rescale: (0.0, 255.0),
-                        default_cmap: Some(
-                            ColormapName::from_str_opt("gray").unwrap_or(ColormapName::Grayscale),
-                        ),
-                    },
-                    AlgorithmId::ShadedRelief => ZarrAlg::ShadedRelief {
-                        alg: DemAlgorithm::ShadedRelief {
-                            azimuth_deg: q.azimuth,
-                            altitude_deg: q.altitude.unwrap_or(45.0),
-                            z_factor: q.z_factor,
-                            blend_intensity: q.blend_intensity,
-                            multidirectional: q.multidirectional,
-                            cast_shadows: q.cast_shadows,
-                            ambient_svf: q.ambient_svf,
-                            shadow_radius: q.shadow_radius,
-                            penumbra_deg: q.penumbra_deg,
-                        },
-                        default_rescale: (q.minz_opt.unwrap_or(0.0), q.maxz_opt.unwrap_or(4000.0)),
-                    },
-                    AlgorithmId::Slope => ZarrAlg::DemStencil {
-                        alg: DemAlgorithm::Slope { z_factor: q.z_factor },
-                        default_rescale: (0.0, 90.0),
-                        default_cmap: None,
-                    },
-                    AlgorithmId::Aspect => ZarrAlg::DemStencil {
-                        alg: DemAlgorithm::Aspect,
-                        default_rescale: (0.0, 360.0),
-                        default_cmap: None,
-                    },
-                    AlgorithmId::Curvature => ZarrAlg::DemStencil {
-                        alg: DemAlgorithm::Curvature {
-                            kind: q.curvature_kind,
-                            z_factor: q.z_factor,
-                        },
-                        default_rescale: (-0.05, 0.05),
-                        default_cmap: Some(
-                            ColormapName::from_str_opt("rdbu_r").unwrap_or(ColormapName::Viridis),
-                        ),
-                    },
-                    AlgorithmId::Tri => ZarrAlg::DemStencil {
-                        alg: DemAlgorithm::Tri {
-                            normalize: q.dem_normalize,
-                        },
-                        default_rescale: if q.dem_normalize { (0.0, 2.5) } else { (0.0, 50.0) },
-                        default_cmap: None,
-                    },
-                    AlgorithmId::Roughness => ZarrAlg::DemStencil {
-                        alg: DemAlgorithm::Roughness {
-                            normalize: q.dem_normalize,
-                        },
-                        default_rescale: if q.dem_normalize { (0.0, 2.5) } else { (0.0, 50.0) },
-                        default_cmap: None,
-                    },
-                    AlgorithmId::Tpi => ZarrAlg::DemStencil {
-                        alg: DemAlgorithm::Tpi {
-                            radius: q.radius.unwrap_or(1).clamp(1, 32),
-                            radius_m: q.tpi_radius_m,
-                            normalize: q.dem_normalize,
-                        },
-                        default_rescale: if q.dem_normalize { (-0.2, 0.2) } else { (-20.0, 20.0) },
-                        default_cmap: Some(
-                            ColormapName::from_str_opt("rdbu_r").unwrap_or(ColormapName::Viridis),
-                        ),
-                    },
-                    AlgorithmId::Svf => ZarrAlg::DemStencil {
-                        alg: DemAlgorithm::Svf {
-                            radius: q.radius.unwrap_or(32).clamp(8, 64),
-                            directions: q.directions.clamp(4, 32),
-                            z_factor: q.z_factor,
-                        },
-                        default_rescale: (0.0, 1.0),
-                        default_cmap: None,
-                    },
-                    AlgorithmId::Openness => ZarrAlg::DemStencil {
-                        alg: DemAlgorithm::Openness {
-                            kind: q.openness_kind,
-                            radius: q.radius.unwrap_or(32).clamp(8, 64),
-                            directions: q.directions.clamp(4, 32),
-                            z_factor: q.z_factor,
-                        },
-                        default_rescale: (45.0, 135.0),
-                        default_cmap: None,
-                    },
-                    AlgorithmId::Shadows => ZarrAlg::DemStencil {
-                        alg: DemAlgorithm::Shadows {
-                            azimuth_deg: q.azimuth_param.unwrap_or(q.azimuth),
-                            altitude_deg: q.altitude.unwrap_or(25.0).clamp(0.0, 90.0),
-                            radius: q.radius.unwrap_or(32).clamp(8, 64),
-                            z_factor: q.z_factor,
-                            penumbra_deg: q.penumbra_deg,
-                        },
-                        default_rescale: (0.0, 1.0),
-                        default_cmap: None,
-                    },
-                    AlgorithmId::Terrarium => ZarrAlg::TerrainRgb(DemAlgorithm::Terrarium),
-                    AlgorithmId::TerrainRgb => ZarrAlg::TerrainRgb(DemAlgorithm::TerrainRgb),
-                    AlgorithmId::Contours => ZarrAlg::TerrainRgb(DemAlgorithm::Contours {
-                        increment: q.contour_increment.max(1e-6),
-                        thickness: q.contour_thickness,
-                        minz: q.contour_minz,
-                        maxz: q.contour_maxz,
-                    }),
-                    AlgorithmId::Ceil => ZarrAlg::Ceil,
-                    AlgorithmId::Floor => ZarrAlg::Floor,
-                    AlgorithmId::Bitonal => ZarrAlg::Bitonal { threshold: q.threshold },
-                    AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
-                        ZarrAlg::Speckle(
-                            def.id
-                                .to_speckle_algorithm(
-                                    q.speckle_window,
-                                    q.speckle_looks,
-                                    q.speckle_to_db,
-                                )
-                                .expect("speckle AlgorithmId"),
-                        )
-                    }
-                    AlgorithmId::Isobands => ZarrAlg::Vector("isobands"),
-                    AlgorithmId::Polygonize => ZarrAlg::Vector("polygonize"),
-                    _ => {
-                        return Err(ZarrError::InvalidSelection {
-                            detail: format!("algorithm '{name}' is not supported on single-band /zarr/*"),
-                        });
-                    }
-                };
-                if matches!(parsed, ZarrAlg::DemStencil { .. } | ZarrAlg::TerrainRgb(_))
-                    && q.rescale.is_some_and(|r| r.is_percentile())
-                {
-                    return Err(ZarrError::InvalidSelection {
-                        detail: format!(
-                            "rescale=auto / percentile rescale is not supported with DEM algorithm '{name}'"
-                        ),
-                    });
-                }
-                Some(parsed)
-            }
-            None => None,
-        };
-        if let Some(ref prog) = expr
-            && prog.halo_pixels() > 0
-            && matches!(alg, Some(ZarrAlg::Speckle(_)))
-        {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!(
-                    "spatial operator '{}' cannot be combined with speckle filtering on Zarr",
-                    prog.first_spatial_op_name().unwrap_or("focal")
-                ),
-            });
-        }
-        let custom_cmap = match q.custom_colormap_json.as_deref() {
-            Some(j) => Some(
-                CustomColormap::from_json_str_with_type(
-                    j,
-                    q.rescale.is_some(),
-                    q.colormap_type_linear,
-                )
-                .map_err(|e| ZarrError::InvalidSelection {
-                    detail: format!("invalid colormap JSON: {e}"),
-                })?,
-            ),
-            None => None,
-        };
-        let color_formula = match q.color_formula.as_deref() {
-            Some(s) => Some(
-                ColorFormula::parse(s).map_err(|e| ZarrError::InvalidSelection {
-                    detail: format!("invalid color_formula '{s}': {e}"),
-                })?,
-            ),
-            None => None,
-        };
-        Ok(Self {
-            expr,
-            alg,
-            custom_cmap,
-            color_formula,
-        })
     }
+
+    fn to_render_opts(&self) -> ZarrRenderOpts {
+        ZarrRenderOpts {
+            unscale: self.unscale,
+            nodata: self.nodata,
+            resample: self.resample_mode(),
+            complex_mode: self.complex_mode,
+            rescale: self.numeric_rescale(),
+            colormap: self.colormap(),
+            colormap_explicit: self.colormap_explicit,
+            return_mask: self.return_mask,
+            tiff_options: self.tiff_options,
+            has_expression: self.expression.is_some(),
+            has_algorithm: self.algorithm.is_some(),
+            has_colormap_override: self.custom_colormap_json.is_some(),
+            has_color_formula: self.color_formula.is_some(),
+        }
+    }
+}
+
+fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpec, ZarrError> {
+    if !q.buffer.is_finite() || q.buffer < 0.0 || q.buffer > 256.0 {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("buffer {} out of range [0, 256]", q.buffer),
+        });
+    }
+    if let Some(ref bad) = q.algorithm_params_unread {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("algorithm_params is not valid JSON: {bad}"),
+        });
+    }
+    if let Some(ref msg) = q.algorithm_error {
+        return Err(ZarrError::InvalidSelection {
+            detail: msg.clone(),
+        });
+    }
+    if let Some(ref msg) = q.complex_mode_error {
+        return Err(ZarrError::InvalidSelection {
+            detail: msg.clone(),
+        });
+    }
+    if q.complex_mode == Some(cogzilla_raster::ComplexMode::Coherence) {
+        return Err(ZarrError::InvalidSelection {
+            detail: "complex_mode=coherence requires 2 bands (use a 2-band complex COG with ?bidx=1,2)".into(),
+        });
+    }
+    if let Some(ref msg) = q.tiff_error {
+        return Err(ZarrError::InvalidSelection {
+            detail: msg.clone(),
+        });
+    }
+    let expr = match q.expression.as_deref() {
+        Some(s) => Some(ZarrRenderSpec::compile_single_band_expr(s)?),
+        None => None,
+    };
+    let alg = match q.algorithm.as_deref() {
+        Some(name) => {
+            // Single authoritative DEM/algorithm resolver via cogzilla_tiler::algorithms::resolve_dem_spec (#848).
+            let parsed = ZarrAlg::from_name(
+                name,
+                &q.to_dem_params(),
+                q.threshold,
+                q.speckle_window,
+                q.speckle_looks,
+                q.speckle_to_db,
+            )?;
+            if matches!(parsed, ZarrAlg::DemStencil { .. } | ZarrAlg::TerrainRgb(_))
+                && q.rescale.is_some_and(|r| r.is_percentile())
+            {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!(
+                        "rescale=auto / percentile rescale is not supported with DEM algorithm '{name}'"
+                    ),
+                });
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    if let Some(ref prog) = expr
+        && prog.halo_pixels() > 0
+        && matches!(alg, Some(ZarrAlg::Speckle(_)))
+    {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "spatial operator '{}' cannot be combined with speckle filtering on Zarr",
+                prog.first_spatial_op_name().unwrap_or("focal")
+            ),
+        });
+    }
+    let custom_cmap = match q.custom_colormap_json.as_deref() {
+        Some(j) => Some(
+            CustomColormap::from_json_str_with_type(
+                j,
+                q.rescale.is_some(),
+                q.colormap_type_linear,
+            )
+            .map_err(|e| ZarrError::InvalidSelection {
+                detail: format!("invalid colormap JSON: {e}"),
+            })?,
+        ),
+        None => None,
+    };
+    let color_formula = match q.color_formula.as_deref() {
+        Some(s) => Some(
+            ColorFormula::parse(s).map_err(|e| ZarrError::InvalidSelection {
+                detail: format!("invalid color_formula '{s}': {e}"),
+            })?,
+        ),
+        None => None,
+    };
+    Ok(ZarrRenderSpec {
+        expr,
+        alg,
+        custom_cmap,
+        color_formula,
+    })
 }
 
 fn parse_output_format(ext: Option<&str>, q_fmt: Option<&str>) -> (OutputFormat, &'static str) {
@@ -1827,7 +606,7 @@ fn binary_ok_from_cached_tile(
 pub(super) fn zarr_err_to_engine_err(err: ZarrError) -> crate::engine::EngineError {
     use crate::engine::EngineError;
     if matches!(err, ZarrError::CapExceeded { .. } | ZarrError::ChunkTooLarge { .. }) {
-        ZARR_METRICS.cap_refusals.fetch_add(1, Ordering::Relaxed);
+        server_zarr_caches().record_cap_refusal();
     }
     match classify_zarr_error(&err) {
         super::HttpErrorClass::NotFound => EngineError::NotFound(err.to_string()),
@@ -2127,158 +906,6 @@ fn split_bbox_ext(seg: &str) -> (String, Option<String>) {
     (seg.to_string(), None)
 }
 
-async fn maybe_upgrade_kerchunk_parquet(
-    store: &ServerZarrStore,
-    manifest_uri: &str,
-    hierarchy: Arc<ZarrHierarchy>,
-) -> Result<(Arc<ZarrHierarchy>, Option<Arc<dyn ZarrStore>>), ZarrError> {
-    if hierarchy.open_mode == cogzilla_zarr::OpenMode::V2Consolidated
-        && let Some(zmeta_bytes) = store.get(".zmetadata").await?
-        && cogzilla_zarr::is_kerchunk_parquet_store(manifest_uri, &zmeta_bytes)
-    {
-        let pstore = cogzilla_zarr::ParquetRefStore::from_zmetadata_bytes(
-            store.clone(),
-            manifest_uri,
-            &zmeta_bytes,
-        )?;
-        let h = Arc::new(pstore.hierarchy().clone());
-        let vs: Arc<dyn ZarrStore> = Arc::new(pstore);
-        return Ok((h, Some(vs)));
-    }
-    Ok((hierarchy, None))
-}
-
-async fn open_remote_hierarchy(
-    store: &ServerZarrStore,
-    base_uri: &str,
-    io: &cogzilla_io::CogStore,
-) -> Result<(Arc<ZarrHierarchy>, Option<Arc<dyn ZarrStore>>), ZarrError> {
-    if cogzilla_zarr::is_kerchunk_json_path(base_uri) {
-        let bytes = match io
-            .fetch_uri_bytes(base_uri, cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES)
-            .await
-        {
-            Ok(b) => b,
-            Err(err) => {
-                let _ = map_io_err::<()>(base_uri.to_string(), err)?;
-                return Err(ZarrError::NotFound {
-                    key: base_uri.to_string(),
-                });
-            }
-        };
-        let kstore = cogzilla_zarr::KerchunkStore::from_json_bytes(
-            store.clone(),
-            base_uri,
-            &bytes,
-        )?;
-        let hierarchy = Arc::new(kstore.open_hierarchy().await?);
-        let vs: Arc<dyn ZarrStore> = Arc::new(kstore);
-        return Ok((hierarchy, Some(vs)));
-    }
-    let hierarchy = Arc::new(ZarrHierarchy::open(store).await?);
-    maybe_upgrade_kerchunk_parquet(store, base_uri, hierarchy).await
-}
-
-async fn open_icechunk_store(
-    io: &Arc<cogzilla_io::CogStore>,
-    url: &str,
-    backing: ServerZarrStore,
-    ice_ref: &IcechunkRef,
-) -> Result<(ServerZarrStore, Arc<ZarrHierarchy>, String), ZarrError> {
-    let ref_cache = zarr_ref_cache();
-    let cache = zarr_hierarchy_cache();
-    let ttl = io.remote_cache_ttl();
-
-    let snapshot_id = match ice_ref {
-        IcechunkRef::Snapshot(s) => s.clone(),
-        _ => {
-            let rkey = format!("{url}#ref:{}", ice_ref.cache_key_suffix());
-            let cached_hit = ref_cache.get(&rkey).and_then(|e| {
-                let fresh = e.immutable
-                    || (backing.is_remote_store()
-                        && ttl > Duration::ZERO
-                        && e.fetched_at.elapsed() < ttl);
-                fresh.then(|| e.snapshot_id.clone())
-            });
-            if let Some(sid) = cached_hit {
-                sid
-            } else {
-                let sid = cogzilla_zarr::icechunk::resolve_snapshot_id(&backing, ice_ref).await?;
-                if ref_cache.len() >= 1024 {
-                    ref_cache.clear();
-                }
-                ref_cache.insert(
-                    rkey,
-                    CachedZarrRef {
-                        snapshot_id: sid.clone(),
-                        fetched_at: Instant::now(),
-                        immutable: ice_ref.is_immutable(),
-                    },
-                );
-                sid
-            }
-        }
-    };
-
-    let hkey = format!("{url}#snap:{snapshot_id}");
-    if let Some(entry) = cache.map.get(&hkey)
-        && let Some(ref vs) = entry.virtual_store
-    {
-        cache.touch(&entry);
-        return Ok((
-            ServerZarrStore::Virtual(Arc::clone(vs)),
-            Arc::clone(&entry.hierarchy),
-            entry.validator.clone(),
-        ));
-    }
-
-    let open_lock = cache.acquire_lock(&hkey);
-    let _guard = open_lock.lock().await;
-    if let Some(entry) = cache.map.get(&hkey)
-        && let Some(ref vs) = entry.virtual_store
-    {
-        cache.touch(&entry);
-        let res = (
-            ServerZarrStore::Virtual(Arc::clone(vs)),
-            Arc::clone(&entry.hierarchy),
-            entry.validator.clone(),
-        );
-        drop(_guard);
-        cache.release_lock(&hkey, &open_lock);
-        return Ok(res);
-    }
-
-    let backing_arc: Arc<dyn ZarrStore> = Arc::new(backing);
-    let ice = match IcechunkStore::open_snapshot(backing_arc, &snapshot_id).await {
-        Ok(i) => i,
-        Err(e) => {
-            drop(_guard);
-            cache.release_lock(&hkey, &open_lock);
-            return Err(e);
-        }
-    };
-    let hierarchy = ice.hierarchy();
-    let vstore: Arc<dyn ZarrStore> = ice;
-    let validator = format!("icechunk:{snapshot_id}");
-    ZARR_METRICS.stores_opened.fetch_add(1, Ordering::Relaxed);
-    let stamp = cache.budget.touch();
-    cache.insert_and_evict(
-        hkey.clone(),
-        CachedZarrStore {
-            hierarchy: Arc::clone(&hierarchy),
-            virtual_store: Some(Arc::clone(&vstore)),
-            validator: validator.clone(),
-            geo_cache: Arc::new(ZarrGeoCache::default()),
-            fetched_at: Instant::now(),
-            last_used: AtomicU64::new(stamp),
-        },
-        io.max_open_uris(),
-    );
-    drop(_guard);
-    cache.release_lock(&hkey, &open_lock);
-    Ok((ServerZarrStore::Virtual(vstore), hierarchy, validator))
-}
-
 async fn open_store_and_hierarchy(
     io: &Arc<cogzilla_io::CogStore>,
     q: &ZarrQuery,
@@ -2292,463 +919,28 @@ async fn open_store_and_hierarchy(
     open_store_and_hierarchy_with_ref(io, url, &ice_ref).await
 }
 
-async fn open_store_and_hierarchy_url(
-    io: &Arc<cogzilla_io::CogStore>,
-    url: &str,
-) -> Result<(ServerZarrStore, Arc<ZarrHierarchy>, String), ZarrError> {
-    open_store_and_hierarchy_with_ref(io, url, &IcechunkRef::Default).await
-}
-
 async fn open_store_and_hierarchy_with_ref(
     io: &Arc<cogzilla_io::CogStore>,
     url: &str,
     ice_ref: &IcechunkRef,
 ) -> Result<(ServerZarrStore, Arc<ZarrHierarchy>, String), ZarrError> {
-    let store = ServerZarrStore::from_url(url, Arc::clone(io))?;
-    if *ice_ref != IcechunkRef::Default {
-        return open_icechunk_store(io, url, store, ice_ref).await;
-    }
-    let cache = zarr_hierarchy_cache();
-
-    match &store {
-        ServerZarrStore::Virtual(vs) => {
-            let hierarchy = Arc::new(ZarrHierarchy::open(vs.as_ref()).await?);
-            Ok((store, hierarchy, "virtual".into()))
-        }
-        ServerZarrStore::Local {
-            fs,
-            single_file,
-            ..
-        } => {
-            let validator = match single_file {
-                Some(file_path) => local_file_validator(file_path),
-                None => local_store_validator(fs.root()),
-            };
-            if single_file.is_none()
-                && validator == "fs:none"
-                && cogzilla_zarr::icechunk::looks_like_icechunk(&store, ice_ref).await
-            {
-                return open_icechunk_store(io, url, store, ice_ref).await;
-            }
-            if let Some(entry) = cache.map.get(url)
-                && entry.validator == validator
-            {
-                cache.touch(&entry);
-                let out_store = match &entry.virtual_store {
-                    Some(vs) => ServerZarrStore::Virtual(Arc::clone(vs)),
-                    None => store,
-                };
-                return Ok((out_store, Arc::clone(&entry.hierarchy), validator));
-            }
-            let (out_store, hierarchy, virtual_store) = if let Some(file_path) = single_file {
-                let path_owned = file_path.to_path_buf();
-                let url_owned = url.to_string();
-                let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ZarrError> {
-                    let meta = std::fs::metadata(&path_owned).map_err(|e| ZarrError::Io {
-                        key: url_owned.clone(),
-                        message: e.to_string(),
-                    })?;
-                    if meta.len() > cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES as u64 {
-                        return Err(ZarrError::CapExceeded {
-                            kind: "kerchunk_manifest_bytes",
-                            computed: usize::try_from(meta.len()).unwrap_or(usize::MAX),
-                            cap: cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES,
-                        });
-                    }
-                    std::fs::read(&path_owned).map_err(|e| ZarrError::Io {
-                        key: url_owned,
-                        message: e.to_string(),
-                    })
-                })
-                .await
-                .map_err(|e| ZarrError::Io {
-                    key: url.to_string(),
-                    message: e.to_string(),
-                })??;
-                let kstore = cogzilla_zarr::KerchunkStore::from_json_bytes(
-                    store.clone(),
-                    url,
-                    &bytes,
-                )?;
-                let h = Arc::new(kstore.open_hierarchy().await?);
-                let vs: Arc<dyn ZarrStore> = Arc::new(kstore);
-                (ServerZarrStore::Virtual(Arc::clone(&vs)), h, Some(vs))
-            } else {
-                let h = Arc::new(ZarrHierarchy::open(&store).await?);
-                let (h, vs_opt) = maybe_upgrade_kerchunk_parquet(&store, url, h).await?;
-                let out_s = match &vs_opt {
-                    Some(vs) => ServerZarrStore::Virtual(Arc::clone(vs)),
-                    None => store,
-                };
-                (out_s, h, vs_opt)
-            };
-            ZARR_METRICS.stores_opened.fetch_add(1, Ordering::Relaxed);
-            let stamp = cache.budget.touch();
-            cache.insert_and_evict(
-                url.to_string(),
-                CachedZarrStore {
-                    hierarchy: Arc::clone(&hierarchy),
-                    virtual_store,
-                    validator: validator.clone(),
-                    geo_cache: Arc::new(ZarrGeoCache::default()),
-            fetched_at: Instant::now(),
-                    last_used: AtomicU64::new(stamp),
-                },
-                io.max_open_uris(),
-            );
-            Ok((out_store, hierarchy, validator))
-        }
-        ServerZarrStore::Remote { base_uri, io } => {
-            let ttl = io.remote_cache_ttl();
-            if ttl > Duration::ZERO
-                && let Some(entry) = cache.map.get(url)
-                && entry.fetched_at.elapsed() < ttl
-            {
-                cache.touch(&entry);
-                let out_store = match &entry.virtual_store {
-                    Some(vs) => ServerZarrStore::Virtual(Arc::clone(vs)),
-                    None => store,
-                };
-                return Ok((out_store, Arc::clone(&entry.hierarchy), entry.validator.clone()));
-            }
-
-            // Singleflight cold open / TTL revalidation per remote Zarr URL so concurrent viewport
-            // requests do 1 open instead of N duplicate HEAD + metadata GETs.
-            let open_lock = cache.acquire_lock(url);
-            let _guard = open_lock.lock().await;
-
-            if ttl > Duration::ZERO
-                && let Some(entry) = cache.map.get(url)
-                && entry.fetched_at.elapsed() < ttl
-            {
-                cache.touch(&entry);
-                let out_store = match &entry.virtual_store {
-                    Some(vs) => ServerZarrStore::Virtual(Arc::clone(vs)),
-                    None => store,
-                };
-                let res = (out_store, Arc::clone(&entry.hierarchy), entry.validator.clone());
-                drop(_guard);
-                cache.release_lock(url, &open_lock);
-                return Ok(res);
-            }
-
-            // Probe root metadata validator cheaply via shared CogStore HEAD (ETag / Last-Modified)
-            let mut remote_validator = String::new();
-            if cogzilla_zarr::is_kerchunk_json_path(base_uri) {
-                if let Some(v) = io.head_uri_validator(base_uri).await {
-                    remote_validator = format!("kerchunk:{v}");
-                }
-            } else {
-                for meta_name in ["zarr.json", ".zmetadata"] {
-                    if let Some(v) = io.head_uri_validator(&format!("{base_uri}/{meta_name}")).await {
-                        remote_validator = format!("{meta_name}:{v}");
-                        break;
-                    }
-                }
-            }
-
-            if !remote_validator.is_empty()
-                && let Some(mut entry) = cache.map.get_mut(url)
-                && entry.validator == remote_validator
-            {
-                entry.fetched_at = Instant::now();
-                cache.touch(&entry);
-                let out_store = match &entry.virtual_store {
-                    Some(vs) => ServerZarrStore::Virtual(Arc::clone(vs)),
-                    None => store,
-                };
-                let res = (out_store, Arc::clone(&entry.hierarchy), remote_validator);
-                drop(_guard);
-                cache.release_lock(url, &open_lock);
-                return Ok(res);
-            }
-
-            let open_res = open_remote_hierarchy(&store, base_uri, io).await;
-            let (hierarchy, virtual_store) = match open_res {
-                Ok(pair) => pair,
-                Err(ZarrError::NotAZarrStore { .. })
-                    if cogzilla_zarr::icechunk::looks_like_icechunk(&store, ice_ref).await =>
-                {
-                    let backing_clone = store.clone();
-                    drop(_guard);
-                    cache.release_lock(url, &open_lock);
-                    return open_icechunk_store(io, url, backing_clone, ice_ref).await;
-                }
-                Err(e) => {
-                    drop(_guard);
-                    cache.release_lock(url, &open_lock);
-                    return Err(e);
-                }
-            };
-            ZARR_METRICS.stores_opened.fetch_add(1, Ordering::Relaxed);
-            let validator = if remote_validator.is_empty() {
-                format!("http:gen:{}", ZARR_METRICS.stores_opened.load(Ordering::Relaxed))
-            } else {
-                remote_validator
-            };
-            let max_open = io.max_open_uris();
-            let out_store = match &virtual_store {
-                Some(vs) => ServerZarrStore::Virtual(Arc::clone(vs)),
-                None => store,
-            };
-            let stamp = cache.budget.touch();
-            cache.insert_and_evict(
-                url.to_string(),
-                CachedZarrStore {
-                    hierarchy: Arc::clone(&hierarchy),
-                    virtual_store,
-                    validator: validator.clone(),
-                    geo_cache: Arc::new(ZarrGeoCache::default()),
-            fetched_at: Instant::now(),
-                    last_used: AtomicU64::new(stamp),
-                },
-                max_open,
-            );
-            drop(_guard);
-            cache.release_lock(url, &open_lock);
-            Ok((out_store, hierarchy, validator))
-        }
-    }
+    cogzilla_tiler::zarr::open_store_and_hierarchy_with_ref(
+        io,
+        server_zarr_caches(),
+        url,
+        ice_ref,
+    )
+    .await
 }
 
 // ============================================================================
 // Raster route family (#373) — all pixels flow through BandSource + cogzilla-kernel
 // ============================================================================
 
-struct TemporalPlan {
-    op: TemporalOp,
-    params: TemporalParams,
-    time_axis: usize,
-    pinned: Vec<(usize, u64)>,
-    slices: Vec<TemporalSlice>,
-}
-
-struct ResolvedTemporalAxis {
-    time_axis: usize,
-    time_dim_name: String,
-    pinned: Vec<(usize, u64)>,
-    raw_slices: Vec<(usize, f64)>,
-    time_labels: std::collections::HashMap<usize, Value>,
-    cf_time: Option<CfTimeUnits>,
-}
-
-enum ZarrBandSelection {
-    Single(Vec<(usize, u64)>),
-    Temporal(TemporalPlan),
-}
-
-impl ZarrBandSelection {
-    fn is_temporal(&self) -> bool {
-        matches!(self, Self::Temporal(_))
-    }
-
-    fn single_band_idx(&self) -> Option<u64> {
-        match self {
-            Self::Single(pinned) => pinned.first().map(|&(_, idx)| idx),
-            Self::Temporal(_) => None,
-        }
-    }
-}
-
-async fn coord_range_hint(
-    store: &ServerZarrStore,
-    group: &cogzilla_zarr::GroupView<'_>,
-    dim: &str,
-    len: u64,
-    decode_times: bool,
-) -> String {
-    if let Some(meta) = group.array(dim)
-        && meta.rank() == 1
-        && len > 0
-        && len <= 1_048_576
-        && let Ok(vals) = read_coord_1d_values(store, &group.child_prefix(dim), meta).await
-    {
-        match vals {
-            CoordValues::String(strs) if !strs.is_empty() => {
-                return format!(
-                    "[{:?}..{:?}] (len={len})",
-                    strs.first().unwrap(),
-                    strs.last().unwrap()
-                );
-            }
-            CoordValues::Numeric(nums) if !nums.is_empty() => {
-                let min = nums.iter().copied().fold(f64::INFINITY, f64::min);
-                let max = nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                if decode_times
-                    && !meta.is_string()
-                    && let Ok(Some(cf)) = CfTimeUnits::from_meta(meta)
-                {
-                    return format!(
-                        "[{}..{}] (len={len})",
-                        cf.decode_to_iso(min),
-                        cf.decode_to_iso(max)
-                    );
-                }
-                return format!("[{min}..{max}] (len={len})");
-            }
-            _ => {}
-        }
-    }
-    format!("indices [0..{}] (len={len})", len.saturating_sub(1))
-}
-
-async fn resolve_non_spatial_slices(
-    store: &ServerZarrStore,
-    hierarchy: &ZarrHierarchy,
-    group: &cogzilla_zarr::GroupView<'_>,
-    sel_var: &cogzilla_zarr::SelectedVariable<'_>,
-    q: &ZarrQuery,
-) -> Result<Vec<(usize, u64)>, ZarrError> {
-    resolve_non_spatial_slices_parts(
-        store,
-        hierarchy,
-        group,
-        &sel_var.name,
-        sel_var.meta.rank(),
-        &sel_var.dims,
-        &q.sel,
-        q.bidx,
-        q.decode_times,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn resolve_non_spatial_slices_parts(
-    store: &ServerZarrStore,
-    hierarchy: &ZarrHierarchy,
-    group: &cogzilla_zarr::GroupView<'_>,
-    var_name: &str,
-    rank: usize,
-    dims: &cogzilla_zarr::ArrangedDims,
-    sel_params: &[String],
-    bidx_0based: Option<u64>,
-    decode_times: bool,
-) -> Result<Vec<(usize, u64)>, ZarrError> {
-    let specs = if sel_params.is_empty() {
-        Vec::new()
-    } else {
-        parse_sel_params(sel_params)?
-    };
-
-    for spec in &specs {
-        if spec.values.iter().any(|v| v.contains("..")) {
-            return Err(ZarrError::InvalidSel {
-                detail: "sel range syntax '..' requires ?temporal_op=...".into(),
-            });
-        }
-    }
-
-    let selectable: Vec<&str> = dims
-        .non_spatial
-        .iter()
-        .filter_map(|ns| ns.name.as_deref())
-        .collect();
-
-    for spec in &specs {
-        if !selectable.contains(&spec.dim.as_str()) {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!(
-                    "unknown or spatial dimension {:?} in sel (selectable non-spatial dimensions: {:?})",
-                    spec.dim, selectable
-                ),
-            });
-        }
-    }
-
-    if rank == 2 {
-        return Ok(Vec::new());
-    }
-
-    let mut pinned = Vec::with_capacity(dims.non_spatial.len());
-    let mut missing: Vec<(String, u64)> = Vec::new();
-
-    for ns in &dims.non_spatial {
-        let matched_spec = ns
-            .name
-            .as_deref()
-            .and_then(|dname| specs.iter().find(|s| s.dim == dname));
-
-        if let Some(spec) = matched_spec {
-            let dim = &spec.dim;
-            let (coord_meta, coord_prefix) = if let Some(cm) = group.array(dim) {
-                (Some(cm), group.child_prefix(dim))
-            } else if let Ok(root_g) = hierarchy.group(None)
-                && let Some(cm) = root_g.array(dim)
-            {
-                (Some(cm), root_g.child_prefix(dim))
-            } else {
-                (None, String::new())
-            };
-            let coord_meta = coord_meta.ok_or_else(|| ZarrError::InvalidSelection {
-                detail: format!(
-                    "dimension {dim:?} has no 1D coordinate array; cannot resolve sel={:?}",
-                    spec.values
-                ),
-            })?;
-            let vals = read_coord_1d_values(store, &coord_prefix, coord_meta).await?;
-            let cf = if decode_times && !coord_meta.is_string() {
-                CfTimeUnits::from_meta(coord_meta)?
-            } else {
-                None
-            };
-            let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
-            if idxs.len() > 1 {
-                return Err(ZarrError::InvalidSelection {
-                    detail: format!(
-                        "dimension {dim:?} matched {} slices via sel=; single-band raster route requires a single pinned value",
-                        idxs.len()
-                    ),
-                });
-            }
-            pinned.push((ns.axis, idxs[0] as u64));
-        } else if rank == 3 {
-            pinned.push((ns.axis, bidx_0based.unwrap_or(0)));
-        } else if ns.len == 1 {
-            pinned.push((ns.axis, 0));
-        } else {
-            let label = ns
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("axis_{}", ns.axis));
-            missing.push((label, ns.len));
-        }
-    }
-
-    if !missing.is_empty() {
-        let mut parts = Vec::with_capacity(missing.len());
-        for (dim, len) in &missing {
-            let range = coord_range_hint(store, group, dim, *len, decode_times).await;
-            parts.push(format!("{dim} {range}"));
-        }
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "{}D variable {:?} requires ?sel= pinning for all non-spatial dimensions; missing: {}",
-                rank,
-                var_name,
-                parts.join(", ")
-            ),
-        });
-    }
-
-    Ok(pinned)
-}
-
-fn find_coord_meta<'a>(
-    hierarchy: &'a ZarrHierarchy,
-    group: &'a cogzilla_zarr::GroupView<'a>,
-    dim_name: &str,
-) -> (Option<&'a cogzilla_zarr::ArrayMeta>, String) {
-    if let Some(cm) = group.array(dim_name) {
-        (Some(cm), group.child_prefix(dim_name))
-    } else if let Ok(root_g) = hierarchy.group(None)
-        && let Some(cm) = root_g.array(dim_name)
-    {
-        (Some(cm), root_g.child_prefix(dim_name))
-    } else {
-        (None, String::new())
-    }
-}
+pub(super) use cogzilla_tiler::zarr::render::{
+    ResolvedTemporalAxis, ZarrBandSelection, encode_zarr_npy, make_zarr_slab_key,
+};
+pub(super) use cogzilla_tiler::zarr::grid::multiscale_downsample_factor;
 
 async fn resolve_temporal_axis_and_slices(
     store: &ServerZarrStore,
@@ -2758,263 +950,16 @@ async fn resolve_temporal_axis_and_slices(
     q: &ZarrQuery,
     require_numeric_time: bool,
 ) -> Result<ResolvedTemporalAxis, ZarrError> {
-    if sel_var.meta.rank() < 3 || sel_var.dims.non_spatial.is_empty() {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "temporal selection requires at least a 3-D array with a temporal/extra dimension, got {}D",
-                sel_var.meta.rank()
-            ),
-        });
-    }
-    let specs = if q.sel.is_empty() {
-        Vec::new()
-    } else {
-        parse_sel_params(&q.sel)?
-    };
-    let selectable: Vec<&str> = sel_var
-        .dims
-        .non_spatial
-        .iter()
-        .filter_map(|ns| ns.name.as_deref())
-        .collect();
-    for spec in &specs {
-        if !selectable.contains(&spec.dim.as_str()) {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!(
-                    "unknown or spatial dimension {:?} in sel (selectable non-spatial dimensions: {:?})",
-                    spec.dim, selectable
-                ),
-            });
-        }
-    }
-
-    // Identify the single unpinned temporal axis for 3-D and N-D (`rank >= 3`) arrays.
-    let time_axis = if sel_var.dims.non_spatial.len() == 1 {
-        sel_var.dims.non_spatial[0].axis
-    } else {
-        let mut range_or_multi_axes = Vec::new();
-        for ns in &sel_var.dims.non_spatial {
-            if let Some(name) = ns.name.as_deref()
-                && let Some(spec) = specs.iter().find(|s| s.dim == name)
-                && (spec.values.iter().any(|v| v.contains("..")) || spec.values.len() > 1)
-            {
-                range_or_multi_axes.push(ns.axis);
-            }
-        }
-        if range_or_multi_axes.len() > 1 {
-            return Err(ZarrError::InvalidSelection {
-                detail: "temporal selection can only vary along a single non-spatial dimension".into(),
-            });
-        }
-        if let Some(&ax) = range_or_multi_axes.first() {
-            ax
-        } else {
-            let is_time_name = |n: Option<&str>| {
-                n.is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "time" | "t"))
-            };
-            let unpinned_time = sel_var.dims.non_spatial.iter().find(|ns| {
-                is_time_name(ns.name.as_deref())
-                    && ns
-                        .name
-                        .as_deref()
-                        .is_none_or(|n| !specs.iter().any(|s| s.dim == n))
-            });
-            let unpinned_multi = sel_var.dims.non_spatial.iter().find(|ns| {
-                ns.len > 1
-                    && ns
-                        .name
-                        .as_deref()
-                        .is_none_or(|n| !specs.iter().any(|s| s.dim == n))
-            });
-            let named_time = sel_var
-                .dims
-                .non_spatial
-                .iter()
-                .find(|ns| is_time_name(ns.name.as_deref()));
-            unpinned_time
-                .or(unpinned_multi)
-                .or(named_time)
-                .unwrap_or(&sel_var.dims.non_spatial[0])
-                .axis
-        }
-    };
-
-    let time_ns = sel_var
-        .dims
-        .non_spatial
-        .iter()
-        .find(|ns| ns.axis == time_axis)
-        .expect("resolved time_axis in non_spatial");
-    let time_dim_name = time_ns
-        .name
-        .clone()
-        .unwrap_or_else(|| format!("axis_{time_axis}"));
-    let depth = sel_var.meta.shape[time_axis] as usize;
-    if depth == 0 {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!("temporal dimension {time_dim_name:?} has length 0"),
-        });
-    }
-
-    // Pin all non-temporal, non-spatial dimensions.
-    let mut pinned = Vec::with_capacity(sel_var.dims.non_spatial.len().saturating_sub(1));
-    let mut missing: Vec<(String, u64)> = Vec::new();
-    for ns in &sel_var.dims.non_spatial {
-        if ns.axis == time_axis {
-            continue;
-        }
-        let matched_spec = ns
-            .name
-            .as_deref()
-            .and_then(|dname| specs.iter().find(|s| s.dim == dname));
-        if let Some(spec) = matched_spec {
-            let dim = &spec.dim;
-            let (coord_meta, coord_prefix) = find_coord_meta(hierarchy, group, dim);
-            let coord_meta = coord_meta.ok_or_else(|| ZarrError::InvalidSelection {
-                detail: format!(
-                    "dimension {dim:?} has no 1D coordinate array; cannot resolve sel={:?}",
-                    spec.values
-                ),
-            })?;
-            let vals = read_coord_1d_values(store, &coord_prefix, coord_meta).await?;
-            let cf = if q.decode_times && !coord_meta.is_string() {
-                CfTimeUnits::from_meta(coord_meta)?
-            } else {
-                None
-            };
-            let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
-            if idxs.len() > 1 {
-                return Err(ZarrError::InvalidSelection {
-                    detail: format!(
-                        "dimension {dim:?} matched {} slices via sel=; non-temporal dimensions require a single pinned value",
-                        idxs.len()
-                    ),
-                });
-            }
-            pinned.push((ns.axis, idxs[0] as u64));
-        } else if ns.len == 1 {
-            pinned.push((ns.axis, 0));
-        } else {
-            let label = ns
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("axis_{}", ns.axis));
-            missing.push((label, ns.len));
-        }
-    }
-    if !missing.is_empty() {
-        let mut parts = Vec::with_capacity(missing.len());
-        for (dim, len) in &missing {
-            let range = coord_range_hint(store, group, dim, *len, q.decode_times).await;
-            parts.push(format!("{dim} {range}"));
-        }
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "{}D variable {:?} requires ?sel= pinning for all non-temporal dimensions; missing: {}",
-                sel_var.meta.rank(),
-                sel_var.name,
-                parts.join(", ")
-            ),
-        });
-    }
-
-    let matching_spec = specs.iter().find(|spec| {
-        time_ns.name.as_deref() == Some(spec.dim.as_str())
-            || (time_ns.name.is_none() && specs.len() == 1)
-    });
-    let (coord_meta, coord_prefix) = match time_ns.name.as_deref() {
-        Some(name) => find_coord_meta(hierarchy, group, name),
-        None => (None, String::new()),
-    };
-
-    let mut time_labels = std::collections::HashMap::new();
-    let (raw_slices, cf_time) = if let Some(cm) = coord_meta {
-        let vals = read_coord_1d_values(store, &coord_prefix, cm).await?;
-        match vals {
-            CoordValues::Numeric(nums) => {
-                let cf = if q.decode_times {
-                    CfTimeUnits::from_meta(cm)?
-                } else {
-                    None
-                };
-                let pairs: Vec<(usize, f64)> = if let Some(spec) = matching_spec {
-                    if spec.values.iter().any(|v| v.contains("..")) {
-                        resolve_sel_range_indices(spec, &nums, cf.as_ref())?
-                    } else {
-                        let idxs = resolve_sel_indices(spec, &nums, cf.as_ref())?;
-                        idxs.into_iter().map(|i| (i, nums[i])).collect()
-                    }
-                } else {
-                    nums.iter().copied().enumerate().collect()
-                };
-                for &(idx, val) in &pairs {
-                    let lbl = match &cf {
-                        Some(cft) => json!(cft.decode_to_iso(val)),
-                        None => json!(val),
-                    };
-                    time_labels.insert(idx, lbl);
-                }
-                (pairs, cf)
-            }
-            CoordValues::String(strs) => {
-                if require_numeric_time {
-                    return Err(ZarrError::InvalidSelection {
-                        detail: format!(
-                            "temporal_op requires a numeric or CF time axis, got string coordinate {:?}",
-                            time_dim_name
-                        ),
-                    });
-                }
-                let idxs = if let Some(spec) = matching_spec {
-                    if spec.values.iter().any(|v| v.contains("..")) {
-                        return Err(ZarrError::InvalidSel {
-                            detail: format!(
-                                "range '..' is not supported on string coordinate {:?}",
-                                time_dim_name
-                            ),
-                        });
-                    }
-                    resolve_sel_indices_values(spec, &CoordValues::String(strs.clone()), None)?
-                } else {
-                    (0..strs.len()).collect()
-                };
-                let pairs: Vec<(usize, f64)> = idxs
-                    .into_iter()
-                    .enumerate()
-                    .map(|(rank, idx)| {
-                        time_labels.insert(idx, json!(strs[idx]));
-                        (idx, rank as f64)
-                    })
-                    .collect();
-                (pairs, None)
-            }
-        }
-    } else {
-        if let Some(spec) = matching_spec {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!(
-                    "dimension {:?} has no 1D coordinate array; cannot resolve sel={:?}",
-                    time_dim_name, spec.values
-                ),
-            });
-        }
-        let pairs: Vec<(usize, f64)> = (0..depth)
-            .map(|i| {
-                time_labels.insert(i, json!(i));
-                (i, i as f64)
-            })
-            .collect();
-        (pairs, None)
-    };
-
-    Ok(ResolvedTemporalAxis {
-        time_axis,
-        time_dim_name,
-        pinned,
-        raw_slices,
-        time_labels,
-        cf_time,
-    })
+    cogzilla_tiler::zarr::resolve_temporal_axis_and_slices(
+        store,
+        hierarchy,
+        group,
+        sel_var,
+        &q.sel,
+        q.decode_times,
+        require_numeric_time,
+    )
+    .await
 }
 
 async fn resolve_zarr_selection(
@@ -3024,50 +969,19 @@ async fn resolve_zarr_selection(
     sel_var: &cogzilla_zarr::SelectedVariable<'_>,
     q: &ZarrQuery,
 ) -> Result<ZarrBandSelection, ZarrError> {
-    let parsed_op = q
-        .temporal_op
-        .as_deref()
-        .map(parse_temporal_op)
-        .transpose()?;
-    let parsed_unit = q
-        .trend_unit
-        .as_deref()
-        .map(cogzilla_zarr::TrendUnit::parse)
-        .transpose()?;
-
-    let Some(op) = parsed_op else {
-        if parsed_unit.is_some() {
-            return Err(ZarrError::InvalidSelection {
-                detail: "parameter 'trend_unit' requires ?temporal_op=...".into(),
-            });
-        }
-        let pinned = resolve_non_spatial_slices(store, hierarchy, group, sel_var, q).await?;
-        return Ok(ZarrBandSelection::Single(pinned));
-    };
-
-    let resolved =
-        resolve_temporal_axis_and_slices(store, hierarchy, group, sel_var, q, true).await?;
-    let unit = resolve_trend_unit(parsed_unit, resolved.cf_time.as_ref())?;
-    let harmonic_omega = if op.is_harmonic() {
-        Some(harmonic_angular_freq(unit, resolved.cf_time.as_ref())?)
-    } else {
-        None
-    };
-    let params = TemporalParams {
-        threshold: q.threshold_explicit,
-        max_theil_sen_slices: MAX_THEIL_SEN_SLICES,
-        harmonic_omega,
-    };
-    params.validate_for_op(op, resolved.raw_slices.len())?;
-
-    let slices = normalize_temporal_slices(&resolved.raw_slices, unit, resolved.cf_time.as_ref())?;
-    Ok(ZarrBandSelection::Temporal(TemporalPlan {
-        op,
-        params,
-        time_axis: resolved.time_axis,
-        pinned: resolved.pinned,
-        slices,
-    }))
+    cogzilla_tiler::zarr::resolve_zarr_selection(
+        store,
+        hierarchy,
+        group,
+        sel_var,
+        &q.sel,
+        q.bidx,
+        q.decode_times,
+        q.temporal_op.as_deref(),
+        q.trend_unit.as_deref(),
+        q.threshold_explicit,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3084,76 +998,22 @@ async fn read_zarr_window_for_query(
     q: &ZarrQuery,
     gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
-    let wb = match selection {
-        ZarrBandSelection::Single(pinned) => {
-            read_chunk_window_with_slices_and_caps(
-                store,
-                &sel_var.store_prefix,
-                sel_var.meta,
-                &sel_var.dims,
-                pinned,
-                x0,
-                y0,
-                x1,
-                y1,
-                max_concurrency,
-                caps,
-            )
-            .await?
-        }
-        ZarrBandSelection::Temporal(plan) => {
-            read_temporal_window_nd_with_caps_and_gpu(
-                store,
-                &sel_var.store_prefix,
-                sel_var.meta,
-                &sel_var.dims,
-                plan.time_axis,
-                &plan.pinned,
-                plan.op,
-                &plan.params,
-                &plan.slices,
-                x0,
-                y0,
-                x1,
-                y1,
-                max_concurrency,
-                caps,
-                effective_zarr_nodata(sel_var.meta.dtype, q.nodata).map(f64::from),
-                q.unscale,
-                gpu,
-            )
-            .await?
-        }
-    };
-    record_window_metrics(&wb);
-    Ok(wb)
-}
-
-fn sample_zarr_scalar(
-    src: &cogzilla_kernel::BandSource<'_>,
-    u: f32,
-    v: f32,
-    sx: f32,
-    sy: f32,
-    mode: ResampleMode,
-    complex_mode: Option<cogzilla_raster::ComplexMode>,
-) -> f32 {
-    if src.is_complex() {
-        let cm = complex_mode.unwrap_or(cogzilla_raster::ComplexMode::Amplitude);
-        sample_complex_general_scaled(src, u, v, sx, sy, mode, cm)
-    } else {
-        sample_general(src, u, v, mode)
-    }
-}
-
-fn effective_zarr_nodata(dtype: SampleType, nodata: Option<f32>) -> Option<f32> {
-    nodata.map(|nd| {
-        if dtype == SampleType::Float16 && !nd.is_nan() {
-            cogzilla_codec::quantize_f16_nodata(nd)
-        } else {
-            nd
-        }
-    })
+    cogzilla_tiler::zarr::read_zarr_window(
+        store,
+        server_zarr_caches(),
+        sel_var,
+        selection,
+        x0,
+        y0,
+        x1,
+        y1,
+        max_concurrency,
+        caps,
+        q.nodata,
+        q.unscale,
+        gpu,
+    )
+    .await
 }
 
 fn zarr_wide_f64_dtype(
@@ -3161,58 +1021,7 @@ fn zarr_wide_f64_dtype(
     q: &ZarrQuery,
     selection: &ZarrBandSelection,
 ) -> Option<SampleType> {
-    if meta.dtype.needs_f64()
-        && !meta.dtype.is_complex()
-        && !selection.is_temporal()
-        && q.expression.is_none()
-        && q.algorithm.is_none()
-        && q.color_formula.is_none()
-        && q.custom_colormap_json.is_none()
-    {
-        Some(if q.unscale && meta.scale_offset().is_some() {
-            SampleType::Float64
-        } else {
-            meta.dtype
-        })
-    } else {
-        None
-    }
-}
-
-fn encode_zarr_f64_plane(
-    vals: &[f64],
-    out_w: u32,
-    out_h: u32,
-    dst_bounds: [f64; 4],
-    dst_epsg: u16,
-    out_dtype: SampleType,
-    return_mask: bool,
-    tiff_options: crate::geotiff::GeoTiffWriteOptions,
-    fmt: OutputFormat,
-) -> Bytes {
-    match fmt {
-        OutputFormat::Npy => encode_npy_typed_f64(
-            vals,
-            1,
-            out_h as usize,
-            out_w as usize,
-            out_dtype,
-            None,
-            return_mask,
-        ),
-        OutputFormat::RawF32 => crate::geotiff::write_geotiff_typed_f64_with_options(
-            vals,
-            1,
-            out_w,
-            out_h,
-            out_dtype,
-            dst_bounds,
-            dst_epsg,
-            return_mask,
-            tiff_options,
-        ),
-        _ => unreachable!("encode_zarr_f64_plane only supports Npy and RawF32 GeoTIFF"),
-    }
+    cogzilla_tiler::zarr::zarr_wide_f64_dtype(meta, &q.to_render_opts(), selection)
 }
 
 fn configure_band_source<'a>(
@@ -3222,471 +1031,7 @@ fn configure_band_source<'a>(
     q: &ZarrQuery,
     selection: &ZarrBandSelection,
 ) -> cogzilla_kernel::BandSource<'a> {
-    let mut src = wb.as_band_source(refs);
-    if !q.unscale || selection.is_temporal() {
-        src.scale_offset = None;
-    }
-    if !selection.is_temporal()
-        && let Some(nd) = effective_zarr_nodata(dtype, q.nodata)
-    {
-        src = src.with_nodata_override(Some(nd));
-    }
-    src
-}
-
-#[allow(dead_code)]
-fn crs_is_separable_axis(crs: &CrsModel) -> bool {
-    matches!(
-        crs,
-        CrsModel::Geographic
-            | CrsModel::Epsg3857
-            | CrsModel::WorldMercator
-            | CrsModel::CylindricalEqualArea(_)
-    )
-}
-
-#[allow(dead_code)]
-fn crs_models_exact_same(
-    dst_crs: &CrsModel,
-    dst_epsg: Option<u16>,
-    src_crs: &CrsModel,
-    src_epsg: Option<u16>,
-) -> bool {
-    std::ptr::eq(dst_crs, src_crs)
-        || (dst_epsg.is_some() && dst_epsg == src_epsg)
-        || (matches!(dst_crs, CrsModel::Epsg3857) && matches!(src_crs, CrsModel::Epsg3857))
-        || (dst_crs.is_wgs84_degrees() && src_crs.is_wgs84_degrees())
-}
-
-#[allow(dead_code)]
-enum ZarrRectCoords {
-    Separable {
-        u_cols: Vec<f32>,
-        v_rows: Vec<f32>,
-    },
-    SeparableMasked {
-        u_cols: Vec<f32>,
-        v_rows: Vec<f32>,
-        mask_bits: Vec<u32>,
-    },
-    Exact2D {
-        u_map: Vec<f32>,
-        v_map: Vec<f32>,
-    },
-}
-
-impl ZarrRectCoords {
-    fn sample_plane_cpu(
-        &self,
-        src: &cogzilla_kernel::BandSource<'_>,
-        grid_w: usize,
-        grid_h: usize,
-        mode: ResampleMode,
-        complex_mode: Option<cogzilla_raster::ComplexMode>,
-    ) -> Vec<f32> {
-        let n_px = grid_w * grid_h;
-        let mut plane = vec![f32::NAN; n_px];
-        match self {
-            Self::Separable { u_cols, v_rows } => {
-                for py in 0..grid_h {
-                    let v = v_rows[py];
-                    if !v.is_finite() {
-                        continue;
-                    }
-                    let row_off = py * grid_w;
-                    for px in 0..grid_w {
-                        let u = u_cols[px];
-                        if u.is_finite() {
-                            plane[row_off + px] = sample_zarr_scalar(src, u, v, 1.0, 1.0, mode, complex_mode);
-                        }
-                    }
-                }
-            }
-            Self::SeparableMasked {
-                u_cols,
-                v_rows,
-                mask_bits,
-            } => {
-                for py in 0..grid_h {
-                    let v = v_rows[py];
-                    if !v.is_finite() {
-                        continue;
-                    }
-                    let row_off = py * grid_w;
-                    for px in 0..grid_w {
-                        let idx = row_off + px;
-                        if (mask_bits[idx >> 5] >> (idx & 31)) & 1 == 0 {
-                            continue;
-                        }
-                        let u = u_cols[px];
-                        if u.is_finite() {
-                            plane[idx] = sample_zarr_scalar(src, u, v, 1.0, 1.0, mode, complex_mode);
-                        }
-                    }
-                }
-            }
-            Self::Exact2D { u_map, v_map } => {
-                for i in 0..n_px {
-                    let u = u_map[i];
-                    let v = v_map[i];
-                    if u.is_finite() && v.is_finite() {
-                        plane[i] = sample_zarr_scalar(src, u, v, 1.0, 1.0, mode, complex_mode);
-                    }
-                }
-            }
-        }
-        plane
-    }
-
-    fn as_bbox_coord_source(&self, dst_w: usize, dst_h: usize) -> crate::gpu_backend::BboxCoordSource<'_> {
-        match self {
-            Self::Separable { u_cols, v_rows } => crate::gpu_backend::BboxCoordSource::Separable {
-                u: u_cols,
-                v: v_rows,
-            },
-            Self::SeparableMasked {
-                u_cols,
-                v_rows,
-                mask_bits,
-            } => crate::gpu_backend::BboxCoordSource::SeparableMasked {
-                u: u_cols,
-                v: v_rows,
-                mask_bits,
-            },
-            Self::Exact2D { u_map, v_map } => crate::gpu_backend::BboxCoordSource::Exact2D {
-                dst_w,
-                dst_h,
-                u_map,
-                v_map,
-            },
-        }
-    }
-
-    fn sample_plane_cpu_f64(
-        &self,
-        src: &cogzilla_kernel::BandSource<'_>,
-        grid_w: usize,
-        grid_h: usize,
-        mode: ResampleMode,
-    ) -> Vec<f64> {
-        let n_px = grid_w * grid_h;
-        let mut plane = vec![f64::NAN; n_px];
-        match self {
-            Self::Separable { u_cols, v_rows } => {
-                for py in 0..grid_h {
-                    let v = v_rows[py];
-                    if !v.is_finite() {
-                        continue;
-                    }
-                    let row_off = py * grid_w;
-                    for px in 0..grid_w {
-                        let u = u_cols[px];
-                        if u.is_finite() {
-                            plane[row_off + px] = sample_f64_general(src, u as f64, v as f64, mode);
-                        }
-                    }
-                }
-            }
-            Self::SeparableMasked {
-                u_cols,
-                v_rows,
-                mask_bits,
-            } => {
-                for py in 0..grid_h {
-                    let v = v_rows[py];
-                    if !v.is_finite() {
-                        continue;
-                    }
-                    let row_off = py * grid_w;
-                    for px in 0..grid_w {
-                        let idx = row_off + px;
-                        if (mask_bits[idx >> 5] >> (idx & 31)) & 1 == 0 {
-                            continue;
-                        }
-                        let u = u_cols[px];
-                        if u.is_finite() {
-                            plane[idx] = sample_f64_general(src, u as f64, v as f64, mode);
-                        }
-                    }
-                }
-            }
-            Self::Exact2D { u_map, v_map } => {
-                for i in 0..n_px {
-                    let u = u_map[i];
-                    let v = v_map[i];
-                    if u.is_finite() && v.is_finite() {
-                        plane[i] = sample_f64_general(src, u as f64, v as f64, mode);
-                    }
-                }
-            }
-        }
-        plane
-    }
-}
-
-struct BuiltZarrRectCoords {
-    coords: ZarrRectCoords,
-    grid_w: usize,
-    grid_h: usize,
-    wx0: u32,
-    wy0: u32,
-    wx1: u32,
-    wy1: u32,
-    lon_wrap_shift: bool,
-}
-
-#[allow(dead_code)]
-fn pack_polygon_center_mask_bits(
-    pm: &crate::stats::PolygonMask,
-    dst_crs: &CrsModel,
-    dst_bounds: [f64; 4],
-    out_w: usize,
-    out_h: usize,
-) -> (Vec<u32>, usize) {
-    let n_px = out_w * out_h;
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let step_x = (max_x - min_x) / (out_w.max(1) as f64);
-    let step_y = (max_y - min_y) / (out_h.max(1) as f64);
-    let mut words = vec![0u32; n_px.div_ceil(32)];
-    let mut covered = 0usize;
-    for py in 0..out_h {
-        let dy = max_y - (py as f64 + 0.5) * step_y;
-        let row_off = py * out_w;
-        for px in 0..out_w {
-            let dx = min_x + (px as f64 + 0.5) * step_x;
-            let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-            if lon.is_finite() && lat.is_finite() && pm.contains(lon, lat) {
-                let idx = row_off + px;
-                words[idx >> 5] |= 1u32 << (idx & 31);
-                covered += 1;
-            }
-        }
-    }
-    (words, covered)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_zarr_rect_coords(
-    dst_crs: &CrsModel,
-    _dst_epsg: Option<u16>,
-    dst_bounds: [f64; 4],
-    geo: &ZarrGeo,
-    _ifd_w: u32,
-    _ifd_h: u32,
-    out_w: u32,
-    out_h: u32,
-    halo: usize,
-    poly_mask: Option<&crate::stats::PolygonMask>,
-    _mask_mode_all_touched: bool,
-) -> Result<Option<BuiltZarrRectCoords>, ZarrError> {
-    let Some(plan) = grid::plan_zarr_rect_uv(
-        geo,
-        dst_crs,
-        dst_bounds,
-        out_w,
-        out_h,
-        halo,
-        poly_mask,
-        false,
-        2,
-    ) else {
-        return Ok(None);
-    };
-    let grid_w = (out_w as usize) + 2 * halo;
-    let grid_h = (out_h as usize) + 2 * halo;
-    let lon_wrap_shift = geo.lon_0_360;
-    let (coords, wx0, wy0, wx1, wy1) = match plan {
-        grid::ZarrRectPlan::Separable {
-            u_cols,
-            v_rows,
-            wx0,
-            wy0,
-            wx1,
-            wy1,
-        } => (ZarrRectCoords::Separable { u_cols, v_rows }, wx0, wy0, wx1, wy1),
-        grid::ZarrRectPlan::Dense {
-            u_coords,
-            v_coords,
-            wx0,
-            wy0,
-            wx1,
-            wy1,
-        } => (
-            ZarrRectCoords::Exact2D {
-                u_map: u_coords,
-                v_map: v_coords,
-            },
-            wx0,
-            wy0,
-            wx1,
-            wy1,
-        ),
-    };
-    Ok(Some(BuiltZarrRectCoords {
-        coords,
-        grid_w,
-        grid_h,
-        wx0,
-        wy0,
-        wx1,
-        wy1,
-        lon_wrap_shift,
-    }))
-}
-
-#[allow(dead_code)]
-fn build_general_tile_plan<const N: usize>(
-    dst_crs: &CrsModel,
-    dst_epsg: u16,
-    dst_bounds: [f64; 4],
-    geo: &ZarrGeo,
-    ifd_w: u32,
-    ifd_h: u32,
-) -> Option<CoordPlan<N>> {
-    let built = build_zarr_rect_coords(
-        dst_crs,
-        Some(dst_epsg),
-        dst_bounds,
-        geo,
-        ifd_w,
-        ifd_h,
-        N as u32,
-        N as u32,
-        0,
-        None,
-        false,
-    )
-    .ok()??;
-    match built.coords {
-        ZarrRectCoords::Separable { u_cols, v_rows } => {
-            let mut min_u = f32::INFINITY;
-            let mut max_u = f32::NEG_INFINITY;
-            let mut min_v = f32::INFINITY;
-            let mut max_v = f32::NEG_INFINITY;
-            let fw = ifd_w as f32;
-            let fh = ifd_h as f32;
-            for &uu in &u_cols {
-                if uu.is_finite() && uu >= -1.0 && uu <= fw {
-                    min_u = min_u.min(uu);
-                    max_u = max_u.max(uu);
-                }
-            }
-            for &vv in &v_rows {
-                if vv.is_finite() && vv >= -1.0 && vv <= fh {
-                    min_v = min_v.min(vv);
-                    max_v = max_v.max(vv);
-                }
-            }
-            let u: Box<[f32; N]> = u_cols.into_boxed_slice().try_into().ok()?;
-            let v: Box<[f32; N]> = v_rows.into_boxed_slice().try_into().ok()?;
-            let src_min_col = (min_u.floor() as i32).max(0);
-            let src_max_col = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
-            let src_min_row = (min_v.floor() as i32).max(0);
-            let src_max_row = (max_v.floor() as i32).saturating_add(1).min(ifd_h as i32 - 1);
-            if src_min_col > src_max_col || src_min_row > src_max_row {
-                return None;
-            }
-            Some(CoordPlan::Separable1D {
-                u,
-                v,
-                src_min_col,
-                src_max_col,
-                src_min_row,
-                src_max_row,
-                all_in_bounds: false,
-            })
-        }
-        ZarrRectCoords::Exact2D { u_map, v_map } => {
-            let mut min_u = f32::INFINITY;
-            let mut max_u = f32::NEG_INFINITY;
-            let mut min_v = f32::INFINITY;
-            let mut max_v = f32::NEG_INFINITY;
-            let fw = ifd_w as f32;
-            let fh = ifd_h as f32;
-            for (&uu, &vv) in u_map.iter().zip(v_map.iter()) {
-                if uu.is_finite() && vv.is_finite() && uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                    min_u = min_u.min(uu);
-                    max_u = max_u.max(uu);
-                    min_v = min_v.min(vv);
-                    max_v = max_v.max(vv);
-                }
-            }
-            let src_min_col = (min_u.floor() as i32).max(0);
-            let src_max_col = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
-            let src_min_row = (min_v.floor() as i32).max(0);
-            let src_max_row = (max_v.floor() as i32).saturating_add(1).min(ifd_h as i32 - 1);
-            if src_min_col > src_max_col || src_min_row > src_max_row {
-                return None;
-            }
-            Some(CoordPlan::Exact2D {
-                u: u_map.into_boxed_slice(),
-                v: v_map.into_boxed_slice(),
-                src_min_col,
-                src_max_col,
-                src_min_row,
-                src_max_row,
-                all_in_bounds: false,
-            })
-        }
-        ZarrRectCoords::SeparableMasked { .. } => None,
-    }
-}
-
-/// Compute the ground-resolution downsampling ratio (`tile_res_in_src_units / base_res`)
-/// for multiscale Zarr overview selection, properly projecting a 1-pixel step from `dst_crs`
-/// into `base_crs` so cross-CRS requests (e.g. `WebMercatorQuad` meters over `EPSG:4326`
-/// degrees) do not compare meters against degrees.
-fn multiscale_downsample_factor(
-    dst_crs: &CrsModel,
-    tile_bounds: [f64; 4],
-    tile_size: u32,
-    base_crs: &CrsModel,
-    base_res: f64,
-) -> f64 {
-    if !base_res.is_finite() || base_res <= 0.0 {
-        return 1.0;
-    }
-    let denom = tile_size.max(1) as f64;
-    let step_x = (tile_bounds[2] - tile_bounds[0]).abs() / denom;
-    let step_y = (tile_bounds[3] - tile_bounds[1]).abs() / denom;
-    let same_crs = (matches!(dst_crs, CrsModel::Epsg3857)
-        && matches!(base_crs, CrsModel::Epsg3857))
-        || (dst_crs.is_wgs84_degrees() && base_crs.is_wgs84_degrees());
-    if same_crs {
-        return step_x.min(step_y) / base_res;
-    }
-    let cx = 0.5 * (tile_bounds[0] + tile_bounds[2]);
-    let cy = 0.5 * (tile_bounds[1] + tile_bounds[3]);
-    let project = |dx: f64, dy: f64| -> Option<(f64, f64)> {
-        let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-        if !lon.is_finite() || !lat.is_finite() {
-            return None;
-        }
-        let (sx, sy) = base_crs.from_lonlat_deg(lon, lat);
-        (sx.is_finite() && sy.is_finite()).then_some((sx, sy))
-    };
-    if let (Some((x0, y0)), Some((x1, y1)), Some((x2, y2))) = (
-        project(cx, cy),
-        project(cx + step_x, cy),
-        project(cx, cy + step_y),
-    ) {
-        let is_geo = base_crs.is_geographic();
-        let wrap_dx = |d: f64| {
-            if is_geo && d.abs() > 180.0 {
-                d - 360.0 * d.signum()
-            } else {
-                d
-            }
-        };
-        let rx = wrap_dx(x1 - x0).hypot(y1 - y0);
-        let ry = wrap_dx(x2 - x0).hypot(y2 - y0);
-        let tile_res_src = rx.min(ry);
-        if tile_res_src.is_finite() && tile_res_src > 0.0 {
-            return tile_res_src / base_res;
-        }
-    }
-    // Degenerate projection (e.g. pole): stay on the finest level rather than over-downsampling.
-    1.0
+    cogzilla_tiler::zarr::configure_band_source(wb, refs, dtype, q.unscale, q.nodata, selection)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3720,7 +1065,7 @@ async fn handle_tile(
         });
     }
 
-    let _spec = ZarrRenderSpec::from_query(q)?;
+    let _spec = zarr_render_spec_from_query(q)?;
     let out_dim = (tile_size as f32 + 2.0 * q.buffer).round() as u32;
     let Some(tile_bounds) = tms.tile_bounds(z, x, y, q.buffer, tile_size) else {
         return Err(ZarrError::NotFound {
@@ -3742,7 +1087,16 @@ async fn handle_tile(
         let base_lvl = &pyr.levels[0];
         if let Ok(base_g) = hierarchy.group(Some(&base_lvl.group_path))
             && let Some(base_meta) = base_g.array(&base_lvl.variable)
-            && let Ok(base_geo) = resolve_geo(&store, &base_g, base_meta).await
+            && let Ok(base_geo) = resolve_geo_cached(
+                q.url.as_deref(),
+                &validator,
+                &store,
+                &base_g,
+                Some(&base_lvl.group_path),
+                &base_lvl.variable,
+                base_meta,
+            )
+            .await
         {
             let base_res = base_geo.nominal_resolution();
             let req_downsample = multiscale_downsample_factor(
@@ -3758,7 +1112,16 @@ async fn handle_tile(
     }
     let sel_var = select_variable(&hierarchy, effective_group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(effective_group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        effective_group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
     if let Some(vfmt) = ext_opt.and_then(crate::stats::contours::VectorTileFormat::from_ext) {
@@ -3993,13 +1356,22 @@ async fn handle_tile(
                                 },
                             )
                         };
-                        let kind = resolve_zarr_tif_dtype(
+                        let opts = q.to_render_opts();
+                        let kind = cogzilla_tiler::zarr::resolve_zarr_tif_dtype(
                             sel_var.meta.dtype,
-                            q,
+                            &opts,
                             None,
                             matches!(selection, ZarrBandSelection::Temporal(_)),
                         );
-                        encode_zarr_raw_tif(&raw, 256, 256, tile_bounds, tms.epsg, q, kind)
+                        cogzilla_tiler::zarr::encode_zarr_raw_tif(
+                            &raw,
+                            256,
+                            256,
+                            tile_bounds,
+                            tms.epsg,
+                            &opts,
+                            kind,
+                        )
                     }
                     OutputFormat::Npy => {
                         let raw = if !src.is_complex()
@@ -4104,426 +1476,23 @@ async fn render_zarr_rect_scalar_plane(
     mode_override: Option<ResampleMode>,
     gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
-    let mut spec = ZarrRenderSpec::from_query(q)?;
-    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
-    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let step_x = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
-
-    let expr_halo = spec.expr.as_ref().map_or(0, ExprProgram::halo_pixels);
-    let alg_halo = match spec.alg {
-        Some(ZarrAlg::DemStencil { alg, .. }) | Some(ZarrAlg::ShadedRelief { alg, .. }) => {
-            alg.halo_pixels_for_pixel_size(step_x.abs().max(1e-9)).max(1) as usize
-        }
-        _ => 0,
-    };
-    let halo = expr_halo + alg_halo;
-    let Some(built) = build_zarr_rect_coords(
-        dst_crs,
-        None,
-        dst_bounds,
+    let spec = zarr_render_spec_from_query(q)?;
+    cogzilla_tiler::zarr::render_zarr_rect_scalar_plane(
+        store,
+        server_zarr_caches(),
+        sel_var,
         geo,
-        ifd_w,
-        ifd_h,
+        selection,
+        dst_crs,
+        dst_bounds,
         out_w,
         out_h,
-        halo,
-        None,
-        false,
-    )?
-    else {
-        return Err(ZarrError::NotFound {
-            key: "requested bbox/tile lies outside Zarr dataset bounds".into(),
-        });
-    };
-
-    let caps = ZarrCaps::from_env();
-    let wb = read_zarr_window_for_query(
-        store,
-        sel_var,
-        selection,
-        built.wx0,
-        built.wy0,
-        built.wx1,
-        built.wy1,
-        16,
-        &caps,
-        q,
+        &q.to_render_opts(),
+        spec,
+        mode_override,
         gpu,
     )
-    .await?;
-    let refs = wb.block_refs();
-    let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, selection);
-
-    let mode = mode_override.unwrap_or_else(|| q.resample_mode());
-    let effective_cm = if matches!(spec.alg, Some(ZarrAlg::Speckle(_))) {
-        Some(cogzilla_raster::ComplexMode::Intensity)
-    } else {
-        q.complex_mode
-    };
-    let plane = built.coords.sample_plane_cpu(&src, built.grid_w, built.grid_h, mode, effective_cm);
-
-    if expr_halo > 0
-        && let Some(prog) = spec.expr.take()
-    {
-        let eval_w = (out_w as usize) + 2 * alg_halo;
-        let eval_h = (out_h as usize) + 2 * alg_halo;
-        let mut eval_out = vec![f32::NAN; eval_w * eval_h];
-        prog.eval_plane_with_halo(&[&plane], built.grid_w, built.grid_h, &mut eval_out);
-        return Ok((eval_out, spec, alg_halo));
-    }
-
-    Ok((plane, spec, alg_halo))
-}
-
-fn make_zarr_slab_key(
-    store_url: &str,
-    validator: &str,
-    array_path: &str,
-    selection: &ZarrBandSelection,
-    lon_wrap_shift: bool,
-    src: &cogzilla_kernel::BandSource<'_>,
-) -> Option<crate::gpu_backend::SlabKey> {
-    let (pinned_slices, temporal_op, temporal_slices) = match selection {
-        ZarrBandSelection::Single(p) => (p.as_slice(), None, &[][..]),
-        ZarrBandSelection::Temporal(plan) => (&[][..], Some(plan.op), plan.slices.as_slice()),
-    };
-    let zkey = crate::gpu_backend::ZarrGpuSourceKey {
-        store_url,
-        store_validator: validator,
-        array_path,
-        pinned_slices,
-        temporal_op,
-        temporal_slices,
-        lon_wrap_shift: u32::from(lon_wrap_shift),
-    };
-    crate::gpu_backend::GpuBackend::zarr_slab_key(&zkey, 0, src)
-}
-
-fn make_zarr_multiband_key(
-    store_url: &str,
-    validator: &str,
-    array_path: &str,
-    selection: &ZarrBandSelection,
-    lon_wrap_shift: bool,
-    src: &cogzilla_kernel::BandSource<'_>,
-) -> Option<crate::gpu_backend::MultiBandSlabKey> {
-    let (pinned_slices, temporal_op, temporal_slices) = match selection {
-        ZarrBandSelection::Single(p) => (p.as_slice(), None, &[][..]),
-        ZarrBandSelection::Temporal(plan) => (&[][..], Some(plan.op), plan.slices.as_slice()),
-    };
-    let zkey = crate::gpu_backend::ZarrGpuSourceKey {
-        store_url,
-        store_validator: validator,
-        array_path,
-        pinned_slices,
-        temporal_op,
-        temporal_slices,
-        lon_wrap_shift: u32::from(lon_wrap_shift),
-    };
-    crate::gpu_backend::GpuBackend::zarr_multiband_key(&zkey, &[1], std::slice::from_ref(src))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_render_zarr_gpu(
-    engine: &TileEngine,
-    store_url: &str,
-    validator: &str,
-    array_path: &str,
-    selection: &ZarrBandSelection,
-    built: &BuiltZarrRectCoords,
-    src: &cogzilla_kernel::BandSource<'_>,
-    dst_bounds: [f64; 4],
-    dst_epsg: u16,
-    out_w: u32,
-    out_h: u32,
-    q: &ZarrQuery,
-    spec: &ZarrRenderSpec,
-    fmt: OutputFormat,
-) -> Option<Bytes> {
-    let gpu = engine.gpu.as_ref()?;
-    let coords = built.coords.as_bbox_coord_source(out_w as usize, out_h as usize);
-    let cache_key = make_zarr_slab_key(
-        store_url,
-        validator,
-        array_path,
-        selection,
-        built.lon_wrap_shift,
-        src,
-    );
-    let dem_params = |alg: DemAlgorithm| -> (DemAlgorithm, f32, f32) {
-        let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64))
-            .abs()
-            .max(1e-12);
-        let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64))
-            .abs()
-            .max(1e-12);
-        let eff_alg = alg.resolve_for_pixel_size(0.5 * (dx + dy));
-        if matches!(eff_alg, DemAlgorithm::Curvature { .. })
-            && CrsModel::from_epsg(dst_epsg).is_ok_and(|c| c.is_geographic())
-        {
-            let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
-                .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
-            dx = (dx * mx).max(1e-9);
-            dy = (dy * my).max(1e-9);
-        }
-        (eff_alg, dx as f32, dy as f32)
-    };
-
-    if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) {
-        let f32_out = crate::gpu_backend::GpuBboxOutput::F32 {
-            resample: q.resample_mode(),
-        };
-        let raw_opt = match (spec.expr.as_ref(), &spec.alg) {
-            (None, None) => gpu
-                .try_render_bbox(
-                    coords,
-                    &crate::gpu_backend::GpuBboxBands::Single { cache_key, src },
-                    &f32_out,
-                )
-                .and_then(crate::gpu_backend::GpuBboxResult::into_bytes),
-            (Some(prog), None) => {
-                let mb_key = make_zarr_multiband_key(
-                    store_url,
-                    validator,
-                    array_path,
-                    selection,
-                    built.lon_wrap_shift,
-                    src,
-                );
-                gpu.try_render_bbox(
-                    coords,
-                    &crate::gpu_backend::GpuBboxBands::Expr {
-                        cache_key: mb_key,
-                        srcs: std::slice::from_ref(src),
-                        prog,
-                    },
-                    &f32_out,
-                )
-                .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
-            }
-            (None, Some(ZarrAlg::DemStencil { alg, .. })) => {
-                if matches!(alg, DemAlgorithm::Tpi { radius, .. } if *radius > 1) {
-                    None
-                } else {
-                    let (eff_alg, dx_m, dy_m) = dem_params(*alg);
-                    gpu.try_render_bbox(
-                        coords,
-                        &crate::gpu_backend::GpuBboxBands::Dem {
-                            cache_key,
-                            src,
-                            algorithm: eff_alg,
-                            dx_m,
-                            dy_m,
-                        },
-                        &f32_out,
-                    )
-                    .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
-                }
-            }
-            _ => None,
-        }?;
-        return Some(match fmt {
-            OutputFormat::RawF32 => {
-                crate::geotiff::encode_geotiff_f32_with_options(
-                    out_w,
-                    out_h,
-                    &raw_opt,
-                    dst_bounds,
-                    dst_epsg,
-                    q.return_mask,
-                    q.tiff_options,
-                )
-            }
-            OutputFormat::Npy => {
-                let plane: Vec<f32> = raw_opt
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect();
-                encode_zarr_npy(&plane, out_w, out_h, q.return_mask)
-            }
-            _ => unreachable!(),
-        });
-    }
-
-    if !matches!(
-        fmt,
-        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba
-    ) {
-        return None;
-    }
-
-    match (spec.expr.as_ref(), &spec.alg) {
-        (None, None) => {
-            let (rmin, rmax) = q.numeric_rescale().unwrap_or((0.0, 255.0));
-            let cmap = q.colormap();
-            let rgb_lut = crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
-                cmap,
-                spec.custom_cmap.as_ref(),
-                spec.color_formula.as_ref(),
-            )?;
-            let style = SingleBandStyle {
-                rescale_min: rmin,
-                rescale_max: rmax,
-                colormap: cmap,
-                resample: q.resample_mode(),
-                format: fmt,
-            };
-            gpu.try_render_bbox(
-                coords,
-                &crate::gpu_backend::GpuBboxBands::Single { cache_key, src },
-                &crate::gpu_backend::GpuBboxOutput::StyledLut {
-                    style: &style,
-                    rgb_lut: &rgb_lut,
-                    return_mask: q.return_mask,
-                },
-            )
-            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
-        }
-        (Some(prog), None) => {
-            let (rmin, rmax) = q.numeric_rescale().unwrap_or((0.0, 255.0));
-            let cmap = q.colormap();
-            let rgb_lut = crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
-                cmap,
-                spec.custom_cmap.as_ref(),
-                spec.color_formula.as_ref(),
-            )?;
-            let mb_key = make_zarr_multiband_key(
-                store_url,
-                validator,
-                array_path,
-                selection,
-                built.lon_wrap_shift,
-                src,
-            );
-            let style = SingleBandStyle {
-                rescale_min: rmin,
-                rescale_max: rmax,
-                colormap: cmap,
-                resample: q.resample_mode(),
-                format: fmt,
-            };
-            gpu.try_render_bbox(
-                coords,
-                &crate::gpu_backend::GpuBboxBands::Expr {
-                    cache_key: mb_key,
-                    srcs: std::slice::from_ref(src),
-                    prog,
-                },
-                &crate::gpu_backend::GpuBboxOutput::StyledLut {
-                    style: &style,
-                    rgb_lut: &rgb_lut,
-                    return_mask: q.return_mask,
-                },
-            )
-            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
-        }
-        (
-            None,
-            Some(ZarrAlg::DemStencil {
-                alg,
-                default_rescale,
-                default_cmap,
-            }),
-        ) => {
-            if matches!(alg, DemAlgorithm::Tpi { radius, .. } if *radius > 1) {
-                return None;
-            }
-            let (eff_alg, dx_m, dy_m) = dem_params(*alg);
-            let cmap = if !q.colormap_explicit {
-                default_cmap.unwrap_or_else(|| q.colormap())
-            } else {
-                q.colormap()
-            };
-            let (rmin, rmax) = q.numeric_rescale().unwrap_or(*default_rescale);
-            let rgb_lut = crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
-                cmap,
-                spec.custom_cmap.as_ref(),
-                spec.color_formula.as_ref(),
-            )?;
-            let style = SingleBandStyle {
-                rescale_min: rmin,
-                rescale_max: rmax,
-                colormap: cmap,
-                resample: q.resample_mode(),
-                format: fmt,
-            };
-            gpu.try_render_bbox(
-                coords,
-                &crate::gpu_backend::GpuBboxBands::Dem {
-                    cache_key,
-                    src,
-                    algorithm: eff_alg,
-                    dx_m,
-                    dy_m,
-                },
-                &crate::gpu_backend::GpuBboxOutput::StyledLut {
-                    style: &style,
-                    rgb_lut: &rgb_lut,
-                    return_mask: q.return_mask,
-                },
-            )
-            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
-        }
-        (None, Some(ZarrAlg::ShadedRelief { alg, default_rescale })) => {
-            if spec.custom_cmap.is_some() || spec.color_formula.is_some() {
-                return None;
-            }
-            let (eff_alg, dx_m, dy_m) = dem_params(*alg);
-            let cmap = if q.colormap_explicit {
-                q.colormap()
-            } else {
-                ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
-            };
-            let (rmin, rmax) = q.numeric_rescale().unwrap_or(*default_rescale);
-            let rgb_lut = crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(cmap, None, None)?;
-            let style = SingleBandStyle {
-                rescale_min: rmin,
-                rescale_max: rmax,
-                colormap: cmap,
-                resample: q.resample_mode(),
-                format: fmt,
-            };
-            gpu.try_render_bbox(
-                coords,
-                &crate::gpu_backend::GpuBboxBands::Dem {
-                    cache_key,
-                    src,
-                    algorithm: eff_alg,
-                    dx_m,
-                    dy_m,
-                },
-                &crate::gpu_backend::GpuBboxOutput::StyledLut {
-                    style: &style,
-                    rgb_lut: &rgb_lut,
-                    return_mask: q.return_mask,
-                },
-            )
-            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
-        }
-        (None, Some(ZarrAlg::TerrainRgb(alg))) => {
-            if !alg.is_terrain_rgb_encoding()
-                || spec.custom_cmap.is_some()
-                || spec.color_formula.is_some()
-            {
-                return None;
-            }
-            gpu.try_render_bbox(
-                coords,
-                &crate::gpu_backend::GpuBboxBands::Terrain {
-                    cache_key,
-                    src,
-                    algorithm: *alg,
-                },
-                &crate::gpu_backend::GpuBboxOutput::StyledTerrain {
-                    resample: q.resample_mode(),
-                    format: fmt,
-                    return_mask: q.return_mask,
-                },
-            )
-            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
-        }
-        _ => None,
-    }
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4544,209 +1513,28 @@ async fn render_zarr_coords_to_bytes(
     q: &ZarrQuery,
     fmt: OutputFormat,
 ) -> Result<Bytes, ZarrError> {
-    let spec = ZarrRenderSpec::from_query(q)?;
-    if let Some(ZarrAlg::Vector(name)) = spec.alg {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "algorithm '{name}' is only supported on vector outputs (.mvt, .pbf, .geojson, or /contours)"
-            ),
-        });
-    }
-    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
-    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let Some(built) = build_zarr_rect_coords(
-        dst_crs,
-        Some(dst_epsg),
-        dst_bounds,
-        geo,
-        ifd_w,
-        ifd_h,
-        out_w,
-        out_h,
-        0,
-        poly_mask,
-        true,
-    )?
-    else {
-        return Err(ZarrError::NotFound {
-            key: if poly_mask.is_some() {
-                "GeoJSON feature does not intersect Zarr dataset bounds".into()
-            } else {
-                "requested bbox/tile lies outside Zarr dataset bounds".into()
-            },
-        });
-    };
-
-    let caps = ZarrCaps::from_env();
-    let wb = read_zarr_window_for_query(
-        store,
-        sel_var,
-        selection,
-        built.wx0,
-        built.wy0,
-        built.wx1,
-        built.wy1,
-        16,
-        &caps,
-        q,
-        engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
-    )
-    .await?;
-    let refs = wb.block_refs();
-    let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, selection);
-
-    if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
-        && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, q, selection)
-    {
-        let vals =
-            built
-                .coords
-                .sample_plane_cpu_f64(&src, built.grid_w, built.grid_h, q.resample_mode());
-        return Ok(encode_zarr_f64_plane(
-            &vals,
-            out_w,
-            out_h,
-            dst_bounds,
-            dst_epsg,
-            out_dtype,
-            q.return_mask,
-            q.tiff_options,
-            fmt,
-        ));
-    }
-
-    if !src.is_complex()
-        && let Some(gpu_bytes) = try_render_zarr_gpu(
-        engine,
+    let spec = zarr_render_spec_from_query(q)?;
+    cogzilla_tiler::zarr::render_zarr_coords_to_bytes(
+        engine.gpu.as_deref(),
+        Some(&engine.stats),
+        server_zarr_caches(),
         store_url,
         validator,
-        &sel_var.store_prefix,
+        store,
+        sel_var,
+        geo,
         selection,
-        &built,
-        &src,
+        dst_crs,
         dst_bounds,
         dst_epsg,
         out_w,
         out_h,
-        q,
+        poly_mask,
+        &q.to_render_opts(),
         &spec,
         fmt,
-    ) {
-        engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-        return Ok(gpu_bytes);
-    }
-
-    let step_x = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
-    let halo = if poly_mask.is_none() {
-        match spec.alg {
-            Some(ZarrAlg::DemStencil { alg, .. }) => {
-                alg.halo_pixels_for_pixel_size(step_x.abs().max(1e-9)).max(1) as usize
-            }
-            _ => 0,
-        }
-    } else {
-        0
-    };
-    let mode = q.resample_mode();
-    let effective_cm = if matches!(spec.alg, Some(ZarrAlg::Speckle(_))) {
-        Some(cogzilla_raster::ComplexMode::Intensity)
-    } else {
-        q.complex_mode
-    };
-    if halo > 0
-        && let Some(halo_built) = build_zarr_rect_coords(
-            dst_crs,
-            Some(dst_epsg),
-            dst_bounds,
-            geo,
-            ifd_w,
-            ifd_h,
-            out_w,
-            out_h,
-            halo,
-            None,
-            false,
-        )?
-    {
-        if halo_built.wx0 >= built.wx0
-            && halo_built.wy0 >= built.wy0
-            && halo_built.wx1 <= built.wx1
-            && halo_built.wy1 <= built.wy1
-        {
-            let plane = halo_built.coords.sample_plane_cpu(
-                &src,
-                halo_built.grid_w,
-                halo_built.grid_h,
-                mode,
-                effective_cm,
-            );
-            return Ok(encode_zarr_plane_with_halo_typed(
-                &plane,
-                out_w,
-                out_h,
-                halo,
-                dst_bounds,
-                dst_epsg,
-                q,
-                &spec,
-                fmt,
-                sel_var.meta.dtype,
-                matches!(selection, ZarrBandSelection::Temporal(_)),
-            ));
-        }
-        let wb_h = read_zarr_window_for_query(
-            store,
-            sel_var,
-            selection,
-            halo_built.wx0,
-            halo_built.wy0,
-            halo_built.wx1,
-            halo_built.wy1,
-            16,
-            &caps,
-            q,
-            engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
-        )
-        .await?;
-        let refs_h = wb_h.block_refs();
-        let src_h = configure_band_source(&wb_h, &refs_h, sel_var.meta.dtype, q, selection);
-        let plane = halo_built.coords.sample_plane_cpu(
-            &src_h,
-            halo_built.grid_w,
-            halo_built.grid_h,
-            mode,
-            effective_cm,
-        );
-        return Ok(encode_zarr_plane_with_halo_typed(
-            &plane,
-            out_w,
-            out_h,
-            halo,
-            dst_bounds,
-            dst_epsg,
-            q,
-            &spec,
-            fmt,
-            sel_var.meta.dtype,
-            matches!(selection, ZarrBandSelection::Temporal(_)),
-        ));
-    }
-
-    let plane = built
-        .coords
-        .sample_plane_cpu(&src, built.grid_w, built.grid_h, mode, effective_cm);
-    Ok(encode_zarr_plane_typed(
-        &plane,
-        out_w,
-        out_h,
-        dst_bounds,
-        dst_epsg,
-        q,
-        &spec,
-        fmt,
-        sel_var.meta.dtype,
-        matches!(selection, ZarrBandSelection::Temporal(_)),
-    ))
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4835,7 +1623,16 @@ async fn handle_get_contours(
     };
     let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(eff_group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        eff_group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
     let dst_epsg = q.dst_crs.unwrap_or(4326);
@@ -5023,102 +1820,7 @@ async fn render_zarr_rect(
     Ok(resp)
 }
 
-fn f32_plane_to_le_bytes(plane: &[f32]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity(plane.len() * 4);
-    for &v in plane {
-        raw.extend_from_slice(&v.to_le_bytes());
-    }
-    raw
-}
-
-fn encode_zarr_npy(plane: &[f32], out_w: u32, out_h: u32, return_mask: bool) -> Bytes {
-    encode_npy_typed(
-        plane,
-        1,
-        out_h as usize,
-        out_w as usize,
-        SampleType::Float32,
-        None,
-        return_mask,
-    )
-}
-
-fn resolve_zarr_tif_dtype(
-    src_dtype: SampleType,
-    q: &ZarrQuery,
-    spec: Option<&ZarrRenderSpec>,
-    is_temporal: bool,
-) -> SampleType {
-    if q.unscale || is_temporal {
-        return SampleType::Float32;
-    }
-    if let Some(alg) = spec.and_then(|s| s.alg.as_ref()) {
-        return match alg {
-            ZarrAlg::Bitonal { .. } | ZarrAlg::Ceil | ZarrAlg::Floor => SampleType::Uint8,
-            _ => SampleType::Float32,
-        };
-    }
-    if let Some(ref expr) = q.expression {
-        let parts: Vec<String> = expr.split(';').map(str::to_string).collect();
-        return super::array_type::band_math_type(parts.iter(), src_dtype);
-    }
-    src_dtype
-}
-
-fn encode_zarr_raw_tif(
-    raw_f32_chw: &[u8],
-    out_w: u32,
-    out_h: u32,
-    dst_bounds: [f64; 4],
-    dst_epsg: u16,
-    q: &ZarrQuery,
-    kind: SampleType,
-) -> Bytes {
-    if matches!(kind, SampleType::Float32) {
-        return encode_geotiff_f32_with_options(
-            out_w,
-            out_h,
-            raw_f32_chw,
-            dst_bounds,
-            dst_epsg,
-            q.return_mask,
-            q.tiff_options,
-        );
-    }
-    let resampled = q.resample_mode() != ResampleMode::Nearest;
-    let is_cast_like = matches!(q.algorithm.as_deref(), Some("ceil" | "floor" | "bitonal"));
-    let round_fn = if is_cast_like {
-        None
-    } else if !q.unscale && resampled && kind.storable_range().is_some() {
-        Some(super::array_type::round_into(kind))
-    } else {
-        None
-    };
-    let nodata_fill =
-        if kind.storable_range().is_some() && q.expression.is_none() && q.algorithm.is_none() {
-            q.nodata.map(f64::from)
-        } else {
-            None
-        };
-    write_geotiff_typed_f32_chw_with_options(
-        raw_f32_chw,
-        out_w,
-        out_h,
-        kind,
-        None,
-        dst_bounds,
-        dst_epsg,
-        q.return_mask,
-        nodata_fill,
-        |v| match round_fn {
-            Some(r) => super::array_type::astype(kind, r(v)),
-            None if is_cast_like => super::array_type::astype(kind, v),
-            None => v,
-        },
-        q.tiff_options,
-    )
-}
-
+#[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 fn encode_zarr_plane(
     plane: &[f32],
@@ -5130,14 +1832,13 @@ fn encode_zarr_plane(
     spec: &ZarrRenderSpec,
     fmt: OutputFormat,
 ) -> Bytes {
-    encode_zarr_plane_with_halo_typed(
+    cogzilla_tiler::zarr::encode_zarr_plane_typed(
         plane,
         out_w,
         out_h,
-        0,
         dst_bounds,
         dst_epsg,
-        q,
+        &q.to_render_opts(),
         spec,
         fmt,
         SampleType::Float32,
@@ -5145,460 +1846,9 @@ fn encode_zarr_plane(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn encode_zarr_plane_typed(
-    plane: &[f32],
-    out_w: u32,
-    out_h: u32,
-    dst_bounds: [f64; 4],
-    dst_epsg: u16,
-    q: &ZarrQuery,
-    spec: &ZarrRenderSpec,
-    fmt: OutputFormat,
-    src_dtype: SampleType,
-    is_temporal: bool,
-) -> Bytes {
-    encode_zarr_plane_with_halo_typed(
-        plane,
-        out_w,
-        out_h,
-        0,
-        dst_bounds,
-        dst_epsg,
-        q,
-        spec,
-        fmt,
-        src_dtype,
-        is_temporal,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_zarr_plane_with_halo_typed(
-    plane: &[f32],
-    out_w: u32,
-    out_h: u32,
-    halo: usize,
-    dst_bounds: [f64; 4],
-    dst_epsg: u16,
-    q: &ZarrQuery,
-    spec: &ZarrRenderSpec,
-    fmt: OutputFormat,
-    src_dtype: SampleType,
-    is_temporal: bool,
-) -> Bytes {
-    let w = out_w as usize;
-    let h = out_h as usize;
-    let rw = w + 2 * halo;
-    let rh = h + 2 * halo;
-    // Speckle filters always run in linear power space BEFORE optional expression (e.g. `db(b1)`).
-    let (speckle_pre, speckle_rescale): (Option<Vec<f32>>, Option<(f32, f32)>) =
-        if let Some(ZarrAlg::Speckle(alg)) = spec.alg {
-            let filter_alg = if spec.expr.is_some() && alg.to_db() {
-                alg.with_to_db(false)
-            } else {
-                alg
-            };
-            let def_r = if alg.to_db() || spec.expr.is_some() {
-                (-25.0, 0.0)
-            } else {
-                (0.0, 0.5)
-            };
-            (
-                Some(cogzilla_kernel::speckle_filter_unpadded(plane, w, h, filter_alg)),
-                Some(def_r),
-            )
-        } else {
-            (None, None)
-        };
-    let linear_plane: &[f32] = speckle_pre.as_deref().unwrap_or(plane);
-
-    // 1. Optional single-band expression (`b1`).
-    let expr_plane: Option<Vec<f32>> = spec.expr.as_ref().map(|prog| {
-        linear_plane
-            .iter()
-            .map(|&v| if v.is_finite() { prog.eval(&[v]) } else { f32::NAN })
-            .collect()
-    });
-    let base_plane: &[f32] = expr_plane.as_deref().unwrap_or(linear_plane);
-
-    // 2. Optional algorithm transform.
-    if let Some(ZarrAlg::ShadedRelief { alg, default_rescale }) = spec.alg {
-        let (rmin, rmax) = q
-            .rescale
-            .as_ref()
-            .and_then(super::query::RescaleSpec::as_numeric)
-            .unwrap_or(default_rescale);
-        let inv_range = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
-        let cmap = if q.colormap_explicit {
-            q.colormap()
-        } else {
-            ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
-        };
-        let lut_rgb = &cmap.lut().rgb;
-        let mut rgba = vec![0u8; w * h * 4];
-        if alg.uses_horizon_lighting() {
-            let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64)).abs().max(1e-12);
-            let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64)).abs().max(1e-12);
-            if let Ok(dst_model) = CrsModel::from_epsg(dst_epsg) {
-                if dst_model.is_geographic() {
-                    let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
-                        .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
-                    dx = (dx * mx).max(1e-6);
-                    dy = (dy * my).max(1e-6);
-                } else if matches!(dst_model, CrsModel::Epsg3857) {
-                    let c = cogzilla_proj::mercator_cos_lat(0.5 * (dst_bounds[1] + dst_bounds[3]));
-                    dx = (dx * c).max(1e-6);
-                    dy = (dy * c).max(1e-6);
-                }
-            }
-            let all_fin = base_plane.iter().all(|v| v.is_finite());
-            let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
-                base_plane,
-                w,
-                h,
-                halo,
-                dx as f32,
-                dy as f32,
-                rmin,
-                inv_range,
-                lut_rgb,
-                spec.custom_cmap.as_ref(),
-                alg,
-                all_fin,
-            );
-            for (idx, px) in h_rgba.into_iter().enumerate() {
-                rgba[idx * 4..idx * 4 + 4].copy_from_slice(&px);
-            }
-        } else {
-            for row in 0..h {
-                let rg = row + halo;
-                let rm = rg.saturating_sub(1);
-                let rp = (rg + 1).min(rh.saturating_sub(1));
-                for col in 0..w {
-                    let cg = col + halo;
-                    let cm = cg.saturating_sub(1);
-                    let cp = (cg + 1).min(rw.saturating_sub(1));
-                    let idx = row * w + col;
-                    let zc = base_plane[rg * rw + cg];
-                    let n = if rg > 0 { base_plane[rm * rw + cg] } else { f32::NAN };
-                    let s = if rg + 1 < rh { base_plane[rp * rw + cg] } else { f32::NAN };
-                    let west = if cg > 0 { base_plane[rg * rw + cm] } else { f32::NAN };
-                    let east = if cg + 1 < rw { base_plane[rg * rw + cp] } else { f32::NAN };
-                    let px = cogzilla_kernel::eval_shaded_relief_pixel(
-                        n,
-                        west,
-                        zc,
-                        east,
-                        s,
-                        rmin,
-                        inv_range,
-                        lut_rgb,
-                        spec.custom_cmap.as_ref(),
-                        alg,
-                    );
-                    rgba[idx * 4..idx * 4 + 4].copy_from_slice(&px);
-                }
-            }
-        }
-        if let Some(ref cf) = spec.color_formula {
-            cf.apply_buffer_in_place(&mut rgba, 4);
-        }
-        return match fmt {
-            OutputFormat::Npy => {
-                let npix = w * h;
-                let mut planes = vec![f32::NAN; npix * 3];
-                for i in 0..npix {
-                    if rgba[i * 4 + 3] > 0 {
-                        planes[i] = f32::from(rgba[i * 4]);
-                        planes[npix + i] = f32::from(rgba[i * 4 + 1]);
-                        planes[2 * npix + i] = f32::from(rgba[i * 4 + 2]);
-                    }
-                }
-                encode_npy_typed(&planes, 3, h, w, SampleType::Uint8, None, q.return_mask)
-            }
-            OutputFormat::RawF32 => encode_geotiff_rgba_with_options(
-                out_w,
-                out_h,
-                &rgba,
-                dst_bounds,
-                dst_epsg,
-                q.return_mask,
-                q.tiff_options,
-            ),
-            _ => encode_rgba_output(w, h, &rgba, fmt, q.return_mask),
-        };
-    }
-    let (derived_plane, default_rescale, default_cmap): (
-        Option<Vec<f32>>,
-        (f32, f32),
-        Option<ColormapName>,
-    ) =
-        match spec.alg {
-            Some(ZarrAlg::Speckle(_)) => (None, speckle_rescale.unwrap_or((0.0, 0.5)), None),
-            Some(ZarrAlg::DemStencil {
-                alg,
-                default_rescale,
-                default_cmap,
-            }) => {
-                let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64)).abs().max(1e-12);
-                let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64)).abs().max(1e-12);
-                let alg = alg.resolve_for_pixel_size(0.5 * (dx + dy));
-                if let DemAlgorithm::Tpi {
-                    radius, normalize, ..
-                } = alg
-                    && radius > 1
-                {
-                    let r = usize::from(radius);
-                    let mut out = if halo == r {
-                        eval_tpi_windowed(base_plane, w, h, r)
-                    } else {
-                        let pad_w = w + 2 * r;
-                        let pad_h = h + 2 * r;
-                        let mut padded = vec![f32::NAN; pad_w * pad_h];
-                        for row in 0..h {
-                            for col in 0..w {
-                                padded[(row + r) * pad_w + (col + r)] =
-                                    base_plane[(row + halo) * rw + (col + halo)];
-                            }
-                        }
-                        eval_tpi_windowed(&padded, w, h, r)
-                    };
-                    if normalize {
-                        let inv_r = (1.0 / ((radius as f64) * (0.5 * (dx + dy)).max(1e-9))) as f32;
-                        for v in &mut out {
-                            *v *= inv_r;
-                        }
-                    }
-                    (Some(out), default_rescale, default_cmap)
-                } else {
-                    if alg.uses_ground_meters()
-                        && let Ok(dst_model) = CrsModel::from_epsg(dst_epsg)
-                    {
-                        if dst_model.is_geographic() {
-                            let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
-                                .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
-                            dx = (dx * mx).max(1e-9);
-                            dy = (dy * my).max(1e-9);
-                        } else if matches!(dst_model, CrsModel::Epsg3857) {
-                            let c = cogzilla_proj::mercator_cos_lat(0.5 * (dst_bounds[1] + dst_bounds[3]));
-                            dx = (dx * c).max(1e-9);
-                            dy = (dy * c).max(1e-9);
-                        }
-                    }
-                    if alg.is_horizon() {
-                        let out = cogzilla_kernel::eval_horizon_plane(
-                            base_plane,
-                            w,
-                            h,
-                            halo,
-                            dx as f32,
-                            dy as f32,
-                            alg,
-                        );
-                        (Some(out), default_rescale, default_cmap)
-                    } else {
-                        let inv_dx = (1.0 / dx) as f32;
-                    let inv_dy = (1.0 / dy) as f32;
-                    let mut out = vec![f32::NAN; w * h];
-                    let at = |r: usize, c: usize, ok: bool| -> f32 {
-                        if ok { base_plane[r * rw + c] } else { f32::NAN }
-                    };
-                    for row in 0..h {
-                        let rg = row + halo;
-                        let rm = rg.saturating_sub(1);
-                        let rp = (rg + 1).min(rh.saturating_sub(1));
-                        for col in 0..w {
-                            let cg = col + halo;
-                            let cm = cg.saturating_sub(1);
-                            let cp = (cg + 1).min(rw.saturating_sub(1));
-                            let stencil = DemStencil3x3::new(
-                                at(rm, cm, rg > 0 && cg > 0),
-                                at(rm, cg, rg > 0),
-                                at(rm, cp, rg > 0 && cg + 1 < rw),
-                                at(rg, cm, cg > 0),
-                                base_plane[rg * rw + cg],
-                                at(rg, cp, cg + 1 < rw),
-                                at(rp, cm, rg + 1 < rh && cg > 0),
-                                at(rp, cg, rg + 1 < rh),
-                                at(rp, cp, rg + 1 < rh && cg + 1 < rw),
-                            );
-                            out[row * w + col] = eval_dem_stencil(stencil, inv_dx, inv_dy, alg);
-                        }
-                    }
-                    (Some(out), default_rescale, default_cmap)
-                    }
-                }
-            }
-            Some(ZarrAlg::Ceil) => (
-                Some(base_plane.iter().map(|&v| if v.is_finite() { v.ceil() } else { f32::NAN }).collect()),
-                (0.0, 255.0),
-                None,
-            ),
-            Some(ZarrAlg::Floor) => (
-                Some(base_plane.iter().map(|&v| if v.is_finite() { v.floor() } else { f32::NAN }).collect()),
-                (0.0, 255.0),
-                None,
-            ),
-            Some(ZarrAlg::Bitonal { threshold }) => (
-                Some(
-                    base_plane
-                        .iter()
-                        .map(|&v| if v.is_finite() { if v >= threshold { 255.0 } else { 0.0 } } else { f32::NAN })
-                        .collect(),
-                ),
-                (0.0, 255.0),
-                None,
-            ),
-            _ => {
-                if let Some(cm) = q.complex_mode {
-                    (
-                        None,
-                        cm.default_rescale(),
-                        (cm == cogzilla_raster::ComplexMode::Phase)
-                            .then(|| ColormapName::from_str_opt("twilight").unwrap_or(ColormapName::Viridis)),
-                    )
-                } else {
-                    (None, (0.0, 255.0), None)
-                }
-            }
-        };
-    let final_plane: &[f32] = derived_plane.as_deref().unwrap_or(base_plane);
-
-    // Terrain RGB encodings (`terrarium`, `terrainrgb`, `contours`) produce 3-band uint8 RGB
-    // across PNG/JPEG/WebP, `.npy` (planar uint8 + optional mask), and `.tif` (RGBA GeoTIFF).
-    if let Some(ZarrAlg::TerrainRgb(alg)) = spec.alg {
-        let mut rgba = vec![0u8; final_plane.len() * 4];
-        for (i, &val) in final_plane.iter().enumerate() {
-            if val.is_finite() {
-                let [r, g, b] = encode_terrain_pixel(alg, val);
-                rgba[i * 4] = r;
-                rgba[i * 4 + 1] = g;
-                rgba[i * 4 + 2] = b;
-                rgba[i * 4 + 3] = 255;
-            }
-        }
-        if let Some(ref cf) = spec.color_formula {
-            cf.apply_buffer_in_place(&mut rgba, 4);
-        }
-        return match fmt {
-            OutputFormat::Npy => {
-                let n = final_plane.len();
-                let mut planar = vec![f32::NAN; n * 3];
-                for i in 0..n {
-                    if rgba[i * 4 + 3] > 0 {
-                        planar[i] = f32::from(rgba[i * 4]);
-                        planar[n + i] = f32::from(rgba[i * 4 + 1]);
-                        planar[2 * n + i] = f32::from(rgba[i * 4 + 2]);
-                    }
-                }
-                encode_npy_typed(
-                    &planar,
-                    3,
-                    out_h as usize,
-                    out_w as usize,
-                    SampleType::Uint8,
-                    None,
-                    q.return_mask,
-                )
-            }
-            OutputFormat::RawF32 => encode_geotiff_rgba_with_options(
-                out_w,
-                out_h,
-                &rgba,
-                dst_bounds,
-                dst_epsg,
-                q.return_mask,
-                q.tiff_options,
-            ),
-            _ => encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, q.return_mask),
-        };
-    }
-
-    let styled_tif = fmt == OutputFormat::RawF32
-        && (q.rescale.is_some()
-            || q.colormap_explicit
-            || spec.custom_cmap.is_some()
-            || spec.color_formula.is_some());
-    match fmt {
-        OutputFormat::Npy => encode_zarr_npy(final_plane, out_w, out_h, q.return_mask),
-        OutputFormat::RawF32 if !styled_tif => {
-            let raw = f32_plane_to_le_bytes(final_plane);
-            let kind = resolve_zarr_tif_dtype(src_dtype, q, Some(spec), is_temporal);
-            encode_zarr_raw_tif(&raw, out_w, out_h, dst_bounds, dst_epsg, q, kind)
-        }
-        _ => {
-            let mut rgba = vec![0u8; final_plane.len() * 4];
-            let (rmin, rmax) = q.numeric_rescale().unwrap_or(default_rescale);
-            let denom = if (rmax - rmin).abs() < 1e-12 {
-                1.0
-            } else {
-                rmax - rmin
-            };
-            if let Some(ref custom) = spec.custom_cmap {
-                let inv_range = 255.0 / denom;
-                for (i, &val) in final_plane.iter().enumerate() {
-                    if val.is_finite() {
-                        let c = custom.lookup(val, rmin, inv_range);
-                        rgba[i * 4] = c[0];
-                        rgba[i * 4 + 1] = c[1];
-                        rgba[i * 4 + 2] = c[2];
-                        rgba[i * 4 + 3] = c[3];
-                    }
-                }
-                if let Some(ref cf) = spec.color_formula {
-                    cf.apply_buffer_in_place(&mut rgba, 4);
-                }
-            } else {
-                let cmap = if !q.colormap_explicit {
-                    default_cmap.unwrap_or_else(|| q.colormap())
-                } else {
-                    q.colormap()
-                };
-                let lut = cmap.lut();
-                let cf_lut: Option<[u8; 256]> = spec.color_formula.as_ref().map(|cf| {
-                    let mut t = [0u8; 256];
-                    for (idx, slot) in t.iter_mut().enumerate() {
-                        let (r, _, _) = cf.apply_rgb(idx as u8, idx as u8, idx as u8);
-                        *slot = r;
-                    }
-                    t
-                });
-                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
-                for (i, &val) in final_plane.iter().enumerate() {
-                    if val.is_finite() {
-                        let mut idx = ((val - rmin) * inv).clamp(0.0, 255.0) as usize;
-                        if let Some(ref t) = cf_lut {
-                            idx = t[idx] as usize;
-                        }
-                        let c = lut.rgb[idx];
-                        rgba[i * 4] = c[0];
-                        rgba[i * 4 + 1] = c[1];
-                        rgba[i * 4 + 2] = c[2];
-                        rgba[i * 4 + 3] = 255;
-                    }
-                }
-            }
-            if fmt == OutputFormat::RawF32 {
-                encode_geotiff_rgba_with_options(
-                    out_w,
-                    out_h,
-                    &rgba,
-                    dst_bounds,
-                    dst_epsg,
-                    q.return_mask,
-                    q.tiff_options,
-                )
-            } else {
-                encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, q.return_mask)
-            }
-        }
-    }
-}
-
 async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &str) -> Result<Response<Full<Bytes>>, ZarrError> {
     if q.expression.is_some() {
-        let spec = ZarrRenderSpec::from_query(q)?;
+        let spec = zarr_render_spec_from_query(q)?;
     if let Some(ZarrAlg::Vector(name)) = spec.alg {
         return Err(ZarrError::InvalidSelection {
             detail: format!(
@@ -5627,10 +1877,19 @@ async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &s
             detail: format!("invalid coordinates {coords:?}"),
         });
     };
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        q.group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
     let (lon, lat) = if let Some(epsg) = q.coord_crs {
@@ -5716,11 +1975,20 @@ async fn handle_preview(
     raw_query: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let _spec = ZarrRenderSpec::from_query(q)?;
+    let _spec = zarr_render_spec_from_query(q)?;
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        q.group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
     let auto_etag = match &selection {
@@ -5825,7 +2093,7 @@ async fn handle_bbox(
     raw_query: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let _spec = ZarrRenderSpec::from_query(q)?;
+    let _spec = zarr_render_spec_from_query(q)?;
     let parts: Vec<f64> = bbox_str
         .split(',')
         .filter_map(|s| s.trim().parse::<f64>().ok())
@@ -5869,7 +2137,16 @@ async fn handle_bbox(
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        q.group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
     let auto_etag = match &selection {
@@ -5936,29 +2213,11 @@ async fn handle_bbox(
 // STAC format-polymorphic Zarr bridge (#715)
 // ============================================================================
 
-/// An opened, georeferenced, slice-pinned Zarr variable ready to participate in `/stac/*`
-/// alongside `Arc<OpenedCog>` handles.
-#[derive(Clone)]
-pub(crate) struct OpenedZarrAsset {
-    pub(crate) store: ServerZarrStore,
-    #[allow(dead_code)]
-    pub(crate) store_url: String,
-    #[allow(dead_code)]
-    pub(crate) validator: String,
-    pub(crate) store_prefix: String,
-    pub(crate) group_path: Option<String>,
-    pub(crate) variable: String,
-    pub(crate) meta: cogzilla_zarr::ArrayMeta,
-    pub(crate) dims: cogzilla_zarr::ArrangedDims,
-    pub(crate) pinned: Vec<(usize, u64)>,
-    pub(crate) valid_min: Option<f64>,
-    pub(crate) valid_max: Option<f64>,
-    pub(crate) dtype: SampleType,
-    pub(crate) geo: ZarrGeo,
-    pub(crate) wgs84_bounds: [f64; 4],
-}
+/// Opened Zarr variable handle reusable across `/stac/*` format-polymorphic routes (#715, #855).
+pub(crate) type OpenedZarrAsset =
+    cogzilla_tiler::zarr::OpenedZarrAsset<Arc<cogzilla_io::CogStore>>;
 
-/// Open a STAC Zarr asset via the shared `ZarrHierarchyCache` & `CogStore` pipeline (#715).
+/// Open a STAC Zarr asset via the shared `ZarrCaches` & `CogStore` pipeline (#715, #855).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn open_zarr_asset(
     io: &Arc<cogzilla_io::CogStore>,
@@ -5971,128 +2230,29 @@ pub(crate) async fn open_zarr_asset(
     cube_vars_hint: Option<&[String]>,
     require_pinned: bool,
 ) -> Result<Arc<OpenedZarrAsset>, crate::engine::EngineError> {
-    let (store, hierarchy, validator) = open_store_and_hierarchy_url(io, href)
-        .await
-        .map_err(zarr_err_to_engine_err)?;
-    let group = hierarchy
-        .group(group_hint)
-        .map_err(zarr_err_to_engine_err)?;
-
-    let effective_var = match variable_hint {
-        Some(v) => Some(v.to_string()),
-        None => {
-            let group_vars = group.data_variables();
-            if group_vars.len() == 1 {
-                Some(group_vars[0].clone())
-            } else if let Some(hint_list) = cube_vars_hint {
-                let matching: Vec<&String> = hint_list
-                    .iter()
-                    .filter(|v| group_vars.contains(v))
-                    .collect();
-                if matching.len() == 1 {
-                    Some(matching[0].clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-    };
-
-    let sel_var = select_variable(&hierarchy, group_hint, effective_var.as_deref())
-        .map_err(zarr_err_to_engine_err)?;
-    let geo = resolve_geo(&store, &group, sel_var.meta)
-        .await
-        .map_err(zarr_err_to_engine_err)?;
-
-    let pinned = if require_pinned {
-        resolve_non_spatial_slices_parts(
-            &store,
-            &hierarchy,
-            &group,
-            &sel_var.name,
-            sel_var.meta.rank(),
-            &sel_var.dims,
-            sel,
-            bidx_0based,
-            decode_times,
-        )
-        .await
-        .map_err(zarr_err_to_engine_err)?
-    } else {
-        Vec::new()
-    };
-
-    let width = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
-    let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let wgs84_bounds = metadata::wgs84_bounds_for_geo(&geo, width, height);
-
-    Ok(Arc::new(OpenedZarrAsset {
-        store,
-        store_url: href.to_string(),
-        validator,
-        store_prefix: sel_var.store_prefix,
-        group_path: group_hint.map(str::to_string),
-        variable: sel_var.name,
-        meta: sel_var.meta.clone(),
-        dims: sel_var.dims,
-        pinned,
-        valid_min: sel_var.valid_min,
-        valid_max: sel_var.valid_max,
-        dtype: sel_var.meta.dtype,
-        geo,
-        wgs84_bounds,
-    }))
+    Box::pin(cogzilla_tiler::zarr::open_zarr_asset(
+        io,
+        server_zarr_caches(),
+        href,
+        variable_hint,
+        group_hint,
+        sel,
+        bidx_0based,
+        decode_times,
+        cube_vars_hint,
+        require_pinned,
+    ))
+    .await
+    .map_err(Into::into)
 }
 
 /// Build `/stac/info` metadata JSON matching `/zarr/info` for a Zarr STAC asset.
 pub(crate) fn build_zarr_asset_info_value(z: &OpenedZarrAsset) -> Value {
-    let width = z.meta.shape[z.dims.x_axis] as u32;
-    let height = z.meta.shape[z.dims.y_axis] as u32;
-    let nodata_val = z.meta.effective_nodata();
-    let (nodata_type, nodata_json) = match nodata_val {
-        None => ("None", Value::Null),
-        Some(v) if v.is_nan() => ("Nodata", Value::String("nan".into())),
-        Some(v) => ("Nodata", json!(v)),
-    };
-    let non_spatial_dims: Vec<Value> = z
-        .dims
-        .non_spatial
-        .iter()
-        .map(|ns| json!({ "axis": ns.axis, "name": ns.name, "size": ns.len }))
-        .collect();
-    let mut info = json!({
-        "bounds": z.geo.bounds,
-        "wgs84_bounds": z.wgs84_bounds,
-        "crs": z.geo.crs.description,
-        "width": width,
-        "height": height,
-        "count": 1,
-        "dtype": z.meta.dtype_label(),
-        "driver": "Zarr",
-        "nodata_type": nodata_type,
-        "nodata_value": nodata_json,
-        "band_metadata": [["b1", z.meta.attributes]],
-        "band_descriptions": [["b1", z.variable]],
-        "colorinterp": ["undefined"],
-        "variable": z.variable,
-        "group": z.group_path.as_deref().unwrap_or(""),
-        "dimensions": z.meta.dimension_names,
-        "non_spatial_dimensions": non_spatial_dims,
-        "attributes": z.meta.attributes,
-    });
-    if let Some(vmin) = z.valid_min {
-        info["valid_min"] = json!(vmin);
-    }
-    if let Some(vmax) = z.valid_max {
-        info["valid_max"] = json!(vmax);
-    }
-    info
+    cogzilla_tiler::zarr::build_zarr_asset_info_value(z)
 }
 
 pub(crate) fn zarr_zoom_range(tms: &crate::tms::TmsDef, z: &OpenedZarrAsset) -> (u8, u8) {
-    grid::zoom_range_for_zarr_geo(tms, &z.geo)
+    cogzilla_tiler::zarr::zarr_zoom_range(tms, z)
 }
 
 pub(crate) fn zarr_asset_covers_bbox(
@@ -6100,7 +2260,7 @@ pub(crate) fn zarr_asset_covers_bbox(
     dst_crs: &CrsModel,
     dst_bounds: [f64; 4],
 ) -> bool {
-    grid::zarr_geo_covers_bbox(&z.geo, dst_crs, dst_bounds)
+    cogzilla_tiler::zarr::zarr_asset_covers_bbox(z, dst_crs, dst_bounds)
 }
 
 /// Sample an `OpenedZarrAsset` into an `(out_w * out_h)` `f32` plane over `(dst_bounds, dst_crs)`
@@ -6118,51 +2278,20 @@ pub(crate) async fn sample_zarr_plane(
     unscale: bool,
     native_preview: bool,
 ) -> Result<Vec<f32>, crate::engine::EngineError> {
-    let n_px = (out_w as usize) * (out_h as usize);
-    let use_native_swath =
-        native_preview && matches!(z.geo.grid, cogzilla_zarr::ZarrGrid::Curvilinear2D(_));
-    let Some(plan) = grid::plan_zarr_rect_uv(
-        &z.geo,
-        dst_crs,
+    Box::pin(cogzilla_tiler::zarr::sample_zarr_plane(
+        z,
         dst_bounds,
+        dst_crs,
         out_w,
         out_h,
-        0,
         poly_mask,
-        use_native_swath,
-        2,
-    ) else {
-        return Ok(vec![f32::NAN; n_px]);
-    };
-    let (wx0, wy0, wx1, wy1) = plan.window_bounds();
-
-    let caps = ZarrCaps::from_env();
-    let wb = read_chunk_window_with_slices_and_caps(
-        &z.store,
-        &z.store_prefix,
-        &z.meta,
-        &z.dims,
-        &z.pinned,
-        wx0,
-        wy0,
-        wx1,
-        wy1,
-        16,
-        &caps,
-    )
+        resample,
+        nodata_override,
+        unscale,
+        native_preview,
+    ))
     .await
-    .map_err(zarr_err_to_engine_err)?;
-    record_window_metrics(&wb);
-    let refs = wb.block_refs();
-    let mut src = wb.as_band_source(&refs);
-    if !unscale {
-        src.scale_offset = None;
-    }
-    if let Some(nd) = nodata_override {
-        src = src.with_nodata_override(Some(nd));
-    }
-
-    Ok(plan.sample_plane(&src, out_w as usize, out_h as usize, resample))
+    .map_err(Into::into)
 }
 
 /// Footprint validity check for an `OpenedZarrAsset` without fetching chunks.
@@ -6174,7 +2303,7 @@ pub(crate) fn sample_zarr_footprint(
     out_h: u32,
     poly_mask: Option<&crate::stats::PolygonMask>,
 ) -> Vec<bool> {
-    grid::sample_zarr_footprint_grid(&z.geo, dst_bounds, dst_crs, out_w, out_h, poly_mask)
+    cogzilla_tiler::zarr::sample_zarr_footprint(z, dst_bounds, dst_crs, out_w, out_h, poly_mask)
 }
 
 /// Exact single-point query against an `OpenedZarrAsset`, returning `{coordinates, values, band_names}`.
@@ -6187,67 +2316,20 @@ pub(crate) async fn query_zarr_point_value(
     unscale: bool,
     nodata_override: Option<f32>,
 ) -> Result<Value, crate::engine::EngineError> {
-    let norm_lon = normalize_geographic_lon(lon).ok_or_else(|| {
-        crate::engine::EngineError::NotFound(format!("longitude {lon} out of range"))
-    })?;
-    let ifd_w = z.meta.shape[z.dims.x_axis] as i32;
-    let ifd_h = z.meta.shape[z.dims.y_axis] as i32;
-    let Some((col_f, row_f)) = z.geo.lonlat_to_pixel(norm_lon, lat) else {
-        return Err(crate::engine::EngineError::NotFound(format!(
-            "point ({orig_x}, {orig_y}) outside Zarr dataset bounds"
-        )));
-    };
-    let col = col_f.floor() as i32;
-    let row = row_f.floor() as i32;
-    if !col_f.is_finite()
-        || !row_f.is_finite()
-        || col < 0
-        || row < 0
-        || col >= ifd_w
-        || row >= ifd_h
-    {
-        return Err(crate::engine::EngineError::NotFound(format!(
-            "point ({orig_x}, {orig_y}) outside Zarr dataset bounds"
-        )));
-    }
-
-    let caps = ZarrCaps::from_env();
-    let wb = read_chunk_window_with_slices_and_caps(
-        &z.store,
-        &z.store_prefix,
-        &z.meta,
-        &z.dims,
-        &z.pinned,
-        col as u32,
-        row as u32,
-        (col as u32) + 1,
-        (row as u32) + 1,
-        1,
-        &caps,
-    )
-    .await
-    .map_err(zarr_err_to_engine_err)?;
-    let refs = wb.block_refs();
-    let mut src = wb.as_band_source(&refs);
-    if !unscale {
-        src.scale_offset = None;
-    }
-    if let Some(nd) = nodata_override {
-        src = src.with_nodata_override(Some(nd));
-    }
-
-    let val_json = if z.meta.dtype.needs_f64() {
-        let v = src.sample_f64_checked(col, row);
-        if v.is_nan() { Value::Null } else { json!(v) }
-    } else {
-        let v = src.sample_checked(col, row);
-        if v.is_nan() { Value::Null } else { json!(v) }
-    };
-
+    let pt = Box::pin(cogzilla_tiler::zarr::query_zarr_point_value(
+        z,
+        lon,
+        lat,
+        orig_x,
+        orig_y,
+        unscale,
+        nodata_override,
+    ))
+    .await?;
     Ok(json!({
-        "coordinates": [orig_x, orig_y],
-        "values": [val_json],
-        "band_names": ["b1"],
+        "coordinates": pt.coordinates,
+        "values": pt.values,
+        "band_names": pt.band_names,
     }))
 }
 
@@ -6260,150 +2342,17 @@ pub(crate) async fn compute_zarr_asset_stats(
     nodata_override: Option<f32>,
     opts: &crate::stats::StatsOptions,
 ) -> Result<Value, crate::engine::EngineError> {
-    let ifd_w = z.meta.shape[z.dims.x_axis] as u32;
-    let ifd_h = z.meta.shape[z.dims.y_axis] as u32;
-    let eff_nodata = effective_zarr_nodata(z.dtype, nodata_override);
-    if z.dtype.needs_f64() {
-        let pixels = if max_size > 0 && (ifd_w > max_size || ifd_h > max_size) {
-            let scale = (max_size as f64) / (ifd_w.max(ifd_h) as f64);
-            let ow = ((ifd_w as f64 * scale).round() as u32).clamp(1, 4096);
-            let oh = ((ifd_h as f64 * scale).round() as u32).clamp(1, 4096);
-            let Some(built) = build_zarr_rect_coords(
-                &z.geo.crs.model,
-                z.geo.crs.epsg,
-                z.geo.bounds,
-                &z.geo,
-                ifd_w,
-                ifd_h,
-                ow,
-                oh,
-                0,
-                None,
-                false,
-            )
-            .map_err(zarr_err_to_engine_err)?
-            else {
-                let stats = crate::stats::compute_f64_band_stats(&[], &z.variable, opts);
-                return Ok(json!({ "b1": stats }));
-            };
-            let caps = ZarrCaps::from_env();
-            let wb = read_chunk_window_with_slices_and_caps(
-                &z.store,
-                &z.store_prefix,
-                &z.meta,
-                &z.dims,
-                &z.pinned,
-                built.wx0,
-                built.wy0,
-                built.wx1,
-                built.wy1,
-                16,
-                &caps,
-            )
-            .await
-            .map_err(zarr_err_to_engine_err)?;
-            record_window_metrics(&wb);
-            let refs = wb.block_refs();
-            let mut src = wb.as_band_source(&refs);
-            if !unscale {
-                src.scale_offset = None;
-            }
-            if let Some(nd) = eff_nodata {
-                src = src.with_nodata_override(Some(nd));
-            }
-            built
-                .coords
-                .sample_plane_cpu_f64(&src, built.grid_w, built.grid_h, ResampleMode::Nearest)
-        } else {
-            let caps = ZarrCaps::from_env();
-            let wb = read_chunk_window_with_slices_and_caps(
-                &z.store,
-                &z.store_prefix,
-                &z.meta,
-                &z.dims,
-                &z.pinned,
-                0,
-                0,
-                ifd_w,
-                ifd_h,
-                16,
-                &caps,
-            )
-            .await
-            .map_err(zarr_err_to_engine_err)?;
-            record_window_metrics(&wb);
-            let refs = wb.block_refs();
-            let mut src = wb.as_band_source(&refs);
-            if !unscale {
-                src.scale_offset = None;
-            }
-            if let Some(nd) = eff_nodata {
-                src = src.with_nodata_override(Some(nd));
-            }
-            let mut px = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
-            for r in 0..ifd_h as i32 {
-                for c in 0..ifd_w as i32 {
-                    px.push(src.sample_f64_checked(c, r));
-                }
-            }
-            px
-        };
-        let stats = crate::stats::compute_f64_band_stats(&pixels, &z.variable, opts);
-        return Ok(json!({ "b1": stats }));
-    }
-    let plane: Vec<f32> = if max_size > 0 && (ifd_w > max_size || ifd_h > max_size) {
-        let scale = (max_size as f64) / (ifd_w.max(ifd_h) as f64);
-        let ow = ((ifd_w as f64 * scale).round() as u32).clamp(1, 4096);
-        let oh = ((ifd_h as f64 * scale).round() as u32).clamp(1, 4096);
-        sample_zarr_plane(
-            z,
-            z.geo.bounds,
-            &z.geo.crs.model,
-            ow,
-            oh,
-            None,
-            ResampleMode::Nearest,
-            eff_nodata,
-            unscale,
-            true,
-        )
-        .await?
-    } else {
-        let caps = ZarrCaps::from_env();
-        let wb = read_chunk_window_with_slices_and_caps(
-            &z.store,
-            &z.store_prefix,
-            &z.meta,
-            &z.dims,
-            &z.pinned,
-            0,
-            0,
-            ifd_w,
-            ifd_h,
-            16,
-            &caps,
-        )
-        .await
-        .map_err(zarr_err_to_engine_err)?;
-        record_window_metrics(&wb);
-        let refs = wb.block_refs();
-        let mut src = wb.as_band_source(&refs);
-        if !unscale {
-            src.scale_offset = None;
-        }
-        if let Some(nd) = eff_nodata {
-            src = src.with_nodata_override(Some(nd));
-        }
-        let mut px = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
-        for r in 0..ifd_h as i32 {
-            for c in 0..ifd_w as i32 {
-                px.push(src.sample_checked(c, r));
-            }
-        }
-        px
-    };
-    let stats = crate::stats::compute_f32_band_stats_with_engine(engine, &plane, &z.variable, opts);
-    Ok(json!({ "b1": stats }))
+    Box::pin(cogzilla_tiler::zarr::compute_zarr_asset_stats_json(
+        engine.gpu.as_deref(),
+        Some(&engine.stats),
+        z,
+        max_size,
+        unscale,
+        nodata_override,
+        opts,
+    ))
+    .await
+    .map_err(Into::into)
 }
 
 /// Exact analytical coverage-weighted zonal statistics on a single Zarr STAC asset.
@@ -6417,28 +2366,26 @@ pub(crate) async fn compute_zarr_polygon_stats(
     nodata_override: Option<f32>,
     opts: &crate::stats::StatsOptions,
 ) -> Result<Value, crate::engine::EngineError> {
-    stats::compute_zarr_mask_stats_for_asset(
-        engine,
-        &z.store,
-        &z.store_prefix,
-        &z.variable,
-        &z.meta,
-        &z.dims,
-        &z.geo,
-        &z.pinned,
+    Box::pin(cogzilla_tiler::zarr::compute_zarr_polygon_stats(
+        engine.gpu.as_deref(),
+        Some(&engine.stats),
+        z,
         mask,
         area_weighted,
         unscale,
         nodata_override,
         opts,
-    )
+    ))
     .await
-    .map_err(zarr_err_to_engine_err)
+    .map_err(Into::into)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
+    use cogzilla_zarr::hierarchy::BoxFuture;
     use cogzilla_zarr::SUPPORTED_CODECS;
 
     /// Asserts every single row of #388's failure-to-HTTP-status table: both the status code AND
@@ -6580,7 +2527,7 @@ mod tests {
 
     #[tokio::test]
     async fn zarr_remote_chunk_cache_singleflights_16_concurrent_misses() {
-        let cache = Arc::new(ZarrRemoteChunkCache::new(1024 * 1024));
+        let cache = Arc::new(cogzilla_tiler::zarr::ZarrRemoteChunkCache::new(1024 * 1024));
         let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut handles = Vec::new();
         for _ in 0..16 {
@@ -6605,7 +2552,7 @@ mod tests {
             1,
             "16 concurrent misses must coalesce into 1 upstream fetch"
         );
-        assert_eq!(cache.inflight.len(), 0, "idle inflight lock must be pruned");
+        assert_eq!(cache.inflight_len(), 0, "idle inflight lock must be pruned");
     }
 
     #[test]
@@ -6660,51 +2607,6 @@ mod tests {
         assert!(f_z10 < 1.0, "expected z10 downsample < 1.0, got {f_z10}");
         // At z=5 (~4892 m/px ~= 0.035 deg/px), factor must be > 4.0 (selects 4x coarser overview).
         assert!(f_z5 > 4.0 && f_z5 < 8.0, "expected z5 downsample in (4, 8), got {f_z5}");
-    }
-
-    #[test]
-    fn hierarchy_cache_evicts_coldest_entry_instead_of_clearing_all() {
-        let cache = ZarrHierarchyCache::new();
-        let max_open = 3usize;
-        let dummy = Arc::new(ZarrHierarchy {
-            version: cogzilla_zarr::ZarrVersion::V3,
-            open_mode: cogzilla_zarr::OpenMode::V3Consolidated,
-            nodes: std::collections::BTreeMap::new(),
-        });
-        let mk = |stamp: u64| CachedZarrStore {
-            hierarchy: Arc::clone(&dummy),
-            virtual_store: None,
-            validator: "v1".into(),
-            geo_cache: Arc::new(ZarrGeoCache::default()),
-            fetched_at: Instant::now(),
-            last_used: AtomicU64::new(stamp),
-        };
-
-        for name in ["store_a", "store_b", "store_c"] {
-            let stamp = cache.budget.touch();
-            cache.insert_and_evict(name.into(), mk(stamp), max_open);
-        }
-        assert_eq!(cache.len(), max_open);
-
-        // Touch store_a so store_b becomes the coldest entry.
-        {
-            let a = cache.map.get("store_a").unwrap();
-            cache.touch(&a);
-        }
-
-        // Inserting the (max_open + 1)-th store evicts only the coldest entry (store_b),
-        // leaving max_open (3) warm entries cached instead of flushing to 0.
-        let stamp_d = cache.budget.touch();
-        cache.insert_and_evict("store_d".into(), mk(stamp_d), max_open);
-        assert_eq!(
-            cache.len(),
-            max_open,
-            "opening max_open_uris + 1 stores must leave max_open_uris entries cached"
-        );
-        assert!(!cache.map.contains_key("store_b"), "coldest entry must be evicted");
-        assert!(cache.map.contains_key("store_a"), "recently touched entry must survive");
-        assert!(cache.map.contains_key("store_c"));
-        assert!(cache.map.contains_key("store_d"));
     }
 
     #[test]
@@ -6769,7 +2671,7 @@ mod tests {
     async fn shard_index_cache_deduplicates_concurrent_fetches_and_bounds_memory() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let cache = Arc::new(ZarrShardIndexCache::new(64));
+        let cache = Arc::new(cogzilla_tiler::zarr::ZarrShardIndexCache::new(64));
         let calls = Arc::new(AtomicUsize::new(0));
 
         // 8 concurrent callers for the same shard footer should trigger exactly 1 upstream fetch.
@@ -6798,9 +2700,9 @@ mod tests {
         for i in 0..6 {
             cache.put(Arc::from(format!("k{i}")), Bytes::from(vec![i as u8; 16]), 1024);
         }
-        assert!(cache.map.len() <= 4, "LRU budget must cap entries to <= 4 (64B / 16B)");
+        assert!(cache.len() <= 4, "LRU budget must cap entries to <= 4 (64B / 16B)");
         cache.clear();
-        assert!(cache.map.is_empty());
+        assert!(cache.is_empty());
     }
 
     #[test]
@@ -6822,14 +2724,14 @@ mod tests {
         ] {
             let q = parse_q(bad_qs);
             assert!(
-                ZarrRenderSpec::from_query(&q).is_err(),
+                zarr_render_spec_from_query(&q).is_err(),
                 "expected ZarrRenderSpec error for {bad_qs}"
             );
         }
 
         // 2. Expression b1*2+5 transforms plane values exactly in .npy output.
         let q_expr = parse_q("url=/tmp/a.zarr&expression=b1*2+5");
-        let spec_expr = ZarrRenderSpec::from_query(&q_expr).unwrap();
+        let spec_expr = zarr_render_spec_from_query(&q_expr).unwrap();
         let plane = vec![10.0f32, 20.0, 30.0, 40.0];
         let npy = encode_zarr_plane(
             &plane,
@@ -6851,7 +2753,7 @@ mod tests {
 
         // 3. Slope on a 45-degree ramp (dz/dx = 1.0, dz/dy = 0.0) produces 45.0 deg.
         let q_slope = parse_q("url=/tmp/a.zarr&algorithm=slope");
-        let spec_slope = ZarrRenderSpec::from_query(&q_slope).unwrap();
+        let spec_slope = zarr_render_spec_from_query(&q_slope).unwrap();
         let ramp: Vec<f32> = (0..9).map(|i| (i % 3) as f32).collect();
         let npy_s = encode_zarr_plane(
             &ramp,
@@ -6874,21 +2776,21 @@ mod tests {
 
         // 4. Hillshade PNG differs from raw PNG on a sloped ramp.
         let q_raw = parse_q("url=/tmp/a.zarr");
-        let spec_raw = ZarrRenderSpec::from_query(&q_raw).unwrap();
+        let spec_raw = zarr_render_spec_from_query(&q_raw).unwrap();
         let png_raw = encode_zarr_plane(&ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, &q_raw, &spec_raw, OutputFormat::Png);
 
         let q_hs = parse_q("url=/tmp/a.zarr&algorithm=hillshade");
-        let spec_hs = ZarrRenderSpec::from_query(&q_hs).unwrap();
+        let spec_hs = zarr_render_spec_from_query(&q_hs).unwrap();
         let png_hs = encode_zarr_plane(&ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, &q_hs, &spec_hs, OutputFormat::Png);
         assert_ne!(png_raw, png_hs, "hillshade PNG must differ from raw unshaded PNG");
 
         let q_mhs = parse_q("url=/tmp/a.zarr&algorithm=multidirectional_hillshade");
-        let spec_mhs = ZarrRenderSpec::from_query(&q_mhs).unwrap();
+        let spec_mhs = zarr_render_spec_from_query(&q_mhs).unwrap();
         let png_mhs = encode_zarr_plane(&ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, &q_mhs, &spec_mhs, OutputFormat::Png);
         assert_ne!(png_raw, png_mhs, "multidirectional_hillshade PNG must differ from raw PNG");
 
         let q_sr = parse_q("url=/tmp/a.zarr&algorithm=shaded_relief&rescale=0,2&multidirectional=true&blend_intensity=0.7");
-        let spec_sr = ZarrRenderSpec::from_query(&q_sr).unwrap();
+        let spec_sr = zarr_render_spec_from_query(&q_sr).unwrap();
         let png_sr = encode_zarr_plane(&ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, &q_sr, &spec_sr, OutputFormat::Png);
         assert!(matches!(png_sr[25], 2 | 6));
         assert_ne!(png_sr, png_raw, "shaded_relief PNG must differ from raw PNG");
@@ -6907,7 +2809,7 @@ mod tests {
             })
             .collect();
         let q_kg = parse_q("url=/tmp/a.zarr&algorithm=curvature&algorithm_params=%7B%22kind%22%3A%22gaussian%22%7D");
-        let spec_kg = ZarrRenderSpec::from_query(&q_kg).unwrap();
+        let spec_kg = zarr_render_spec_from_query(&q_kg).unwrap();
         let npy_kg = encode_zarr_plane(&saddle, 3, 3, [0.0, 0.0, 30.0, 30.0], 3857, &q_kg, &spec_kg, OutputFormat::Npy);
         let hdr_kg = npy_kg.iter().position(|&b| b == b'\n').unwrap() + 1;
         let center_k = f32::from_le_bytes(npy_kg[hdr_kg + 16..hdr_kg + 20].try_into().unwrap());
@@ -6919,7 +2821,7 @@ mod tests {
         assert!(center_kg.abs() > 0.0 && center_kg.abs() < 1e-4, "4326 Gaussian must stay in m^-2, got {center_kg}");
         // Default PNG colormap for curvature uses diverging rdbu_r (different from viridis).
         let q_cm = parse_q("url=/tmp/a.zarr&algorithm=curvature");
-        let spec_cm = ZarrRenderSpec::from_query(&q_cm).unwrap();
+        let spec_cm = zarr_render_spec_from_query(&q_cm).unwrap();
         let png_cm = encode_zarr_plane(&saddle, 3, 3, [0.0, 0.0, 30.0, 30.0], 3857, &q_cm, &spec_cm, OutputFormat::Png);
         assert_eq!(&png_cm[0..4], b"\x89PNG");
 
@@ -6930,7 +2832,7 @@ mod tests {
             ("url=/tmp/a.zarr&algorithm=tpi", 14.375f32),
         ] {
             let q = parse_q(qs);
-            let sp = ZarrRenderSpec::from_query(&q).unwrap();
+            let sp = zarr_render_spec_from_query(&q).unwrap();
             let npy = encode_zarr_plane(&spike, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, &q, &sp, OutputFormat::Npy);
             let h = npy.iter().position(|&b| b == b'\n').unwrap() + 1;
             let got = f32::from_le_bytes(npy[h + 16..h + 20].try_into().unwrap());
@@ -6941,7 +2843,7 @@ mod tests {
         // producing the exact same PNG as direct lookup on [0.0, 255.0].
         let cm_qs = "colormap=%7B%220%22%3A%5B255%2C0%2C0%2C255%5D%2C%22255%22%3A%5B0%2C0%2C255%2C255%5D%7D";
         let q_cm_rescaled = parse_q(&format!("url=/tmp/a.zarr&rescale=0,100&{cm_qs}"));
-        let spec_cm_rescaled = ZarrRenderSpec::from_query(&q_cm_rescaled).unwrap();
+        let spec_cm_rescaled = zarr_render_spec_from_query(&q_cm_rescaled).unwrap();
         let png_cm_rescaled = encode_zarr_plane(
             &[0.0, 100.0],
             2,
@@ -6953,7 +2855,7 @@ mod tests {
             OutputFormat::Png,
         );
         let q_cm_direct = parse_q(&format!("url=/tmp/a.zarr&{cm_qs}"));
-        let spec_cm_direct = ZarrRenderSpec::from_query(&q_cm_direct).unwrap();
+        let spec_cm_direct = zarr_render_spec_from_query(&q_cm_direct).unwrap();
         let png_cm_direct = encode_zarr_plane(
             &[0.0, 255.0],
             2,
@@ -6971,14 +2873,14 @@ mod tests {
 
         // 6. Color formula modifies rendered PNG bytes.
         let q_cf = parse_q("url=/tmp/a.zarr&rescale=0,255&color_formula=Gamma%20RGB%202.0");
-        let spec_cf = ZarrRenderSpec::from_query(&q_cf).unwrap();
+        let spec_cf = zarr_render_spec_from_query(&q_cf).unwrap();
         let png_base = encode_zarr_plane(&[64.0, 128.0], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, &q_raw, &spec_raw, OutputFormat::Png);
         let png_cf = encode_zarr_plane(&[64.0, 128.0], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, &q_cf, &spec_cf, OutputFormat::Png);
         assert_ne!(png_base, png_cf, "color_formula must alter rendered PNG");
 
         // 7. Terrarium on .npy produces 4-band uint8 (R, G, B, mask) and on .tif produces RGBA GeoTIFF.
         let q_ter = parse_q("url=/tmp/a.zarr&algorithm=terrarium");
-        let spec_ter = ZarrRenderSpec::from_query(&q_ter).unwrap();
+        let spec_ter = zarr_render_spec_from_query(&q_ter).unwrap();
         let npy_ter = encode_zarr_plane(&[100.0, 200.5], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, &q_ter, &spec_ter, OutputFormat::Npy);
         let hdr_t = npy_ter.iter().position(|&b| b == b'\n').unwrap() + 1;
         let hdr_str = std::str::from_utf8(&npy_ter[10..hdr_t]).unwrap();
@@ -7107,7 +3009,7 @@ mod tests {
 
         // Default CogStore (COGZILLA_RANGE_COALESCE_MS = 0): batch coalescing still collapses adjacent chunks!
         let io = Arc::new(cogzilla_io::CogStore::new(8 * 1024 * 1024));
-        let server_store = ServerZarrStore::from_url(&format!("http://{addr}/manifest.json"), io).unwrap();
+        let server_store = ServerZarrStore::from_url(&format!("http://{addr}/manifest.json"), io, Arc::clone(server_zarr_caches())).unwrap();
         let data_uri: Arc<str> = Arc::from(format!("http://{addr}/granule.nc"));
         let vstore = VirtualZarrStore::new(
             server_store,

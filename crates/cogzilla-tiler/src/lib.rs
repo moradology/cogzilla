@@ -36,6 +36,7 @@ pub mod reader;
 pub mod statistics;
 pub mod sync_map;
 pub mod vector;
+pub mod zarr;
 pub mod zarr_seam;
 pub mod zonal_native;
 
@@ -68,4 +69,8 @@ pub use crate::plan::{
     TilerOutputFormat, VectorExtractMode,
 };
 pub use crate::reader::{DatasetReader, encode_raster_buffer};
+pub use crate::zarr::{
+    ByteStoreZarrAdapter, OpenedZarrAsset, TemporalRasterCube, ZarrByteStore, ZarrCacheStats,
+    ZarrCaches, ZarrMetrics, ZarrOpenOpts, ZarrReader, ZarrReaderOpener, clear_zarr_caches,
+};
 pub use crate::zarr_seam::{BoxZarrFuture, ZarrAssetHandle, ZarrAssetOpener};

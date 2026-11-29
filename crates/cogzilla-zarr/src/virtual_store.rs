@@ -11,7 +11,7 @@ use futures_util::stream::{self, StreamExt};
 
 use crate::ZarrError;
 use crate::codecs::MAX_DECODED_CHUNK_BYTES;
-use crate::hierarchy::{BoxFuture, ZarrStore};
+use crate::hierarchy::{BoxFuture, MaybeSend, MaybeSync, ZarrStore};
 
 /// Resolved backing location of a logical Zarr chunk key (or shard object).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +32,7 @@ pub enum ChunkLocation {
 
 /// Async resolver translating logical Zarr keys (e.g. `"temp/0.0"` or `"0/c/0/0"`) into
 /// [`ChunkLocation`]s.
-pub trait VirtualChunkResolver: Send + Sync {
+pub trait VirtualChunkResolver: MaybeSend + MaybeSync {
     fn resolve_chunk<'a>(
         &'a self,
         key: &'a str,

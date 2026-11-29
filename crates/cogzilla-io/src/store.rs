@@ -1172,6 +1172,17 @@ impl ByteStore for CogStore {
         let uri_owned = uri.to_string();
         async move { store.fetch_uri_bytes(&uri_owned, max_bytes).await }
     }
+
+    fn list_prefix(
+        &self,
+        uri_prefix: &str,
+        max_keys: usize,
+    ) -> impl std::future::Future<Output = Result<Vec<String>, IoError>>
+    + crate::byte_store::MaybeSend {
+        let store = self.clone();
+        let prefix = uri_prefix.to_string();
+        async move { store.list_uri_prefix(&prefix, max_keys).await }
+    }
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
