@@ -9,10 +9,12 @@ pub enum PansharpenMethod {
     Ihs,
     /// Weighted pseudo-panchromatic multiplicative injection (supports 4th NIR weight).
     Weighted,
+    /// High-Pass Modulation: `OUT_i = MS_i * PAN / (PAN_lowpass + eps)`.
+    Hpm,
 }
 
 impl PansharpenMethod {
-    /// Parse a method name or alias (`"brovey"`, `"ihs"`, `"weighted"`, `"vey"`), ASCII case-insensitive.
+    /// Parse a method name or alias (`"brovey"`, `"ihs"`, `"weighted"`, `"vey"`, `"hpm"`), ASCII case-insensitive.
     pub fn from_str_opt(s: &str) -> Option<Self> {
         let b = s.as_bytes();
         if b.len() > 16 {
@@ -26,6 +28,7 @@ impl PansharpenMethod {
             "brovey" => Some(Self::Brovey),
             "ihs" => Some(Self::Ihs),
             "weighted" | "vey" => Some(Self::Weighted),
+            "hpm" => Some(Self::Hpm),
             _ => None,
         }
     }
@@ -35,15 +38,18 @@ impl PansharpenMethod {
             Self::Brovey => "brovey",
             Self::Ihs => "ihs",
             Self::Weighted => "weighted",
+            Self::Hpm => "hpm",
         }
     }
 
-    /// GPU wire-mode opcode in `expr.wgsl` (`0 = Brovey/Weighted` multiplicative, `1 = Ihs` additive).
+    /// GPU wire-mode opcode in `expr.wgsl` (`0 = Brovey/Weighted` multiplicative, `1 = Ihs` additive,
+    /// `None` for CPU-only `Hpm` which requires a spatial low-pass PAN halo).
     #[inline(always)]
-    pub const fn gpu_mode(self) -> u32 {
+    pub const fn gpu_mode(self) -> Option<u32> {
         match self {
-            Self::Brovey | Self::Weighted => 0,
-            Self::Ihs => 1,
+            Self::Brovey | Self::Weighted => Some(0),
+            Self::Ihs => Some(1),
+            Self::Hpm => None,
         }
     }
 }
@@ -56,6 +62,8 @@ pub struct PansharpenParams {
     pub weights: [f32; 4],
     /// `true` when 4 multispectral bands `[R, G, B, NIR]` + `PAN` are supplied (`5` total inputs).
     pub has_nir: bool,
+    /// MS-to-PAN GSD ratio (`>= 1.0`, default `2.0`) used by [`PansharpenMethod::Hpm`].
+    pub hpm_ratio: f32,
 }
 
 impl Default for PansharpenParams {
@@ -64,6 +72,7 @@ impl Default for PansharpenParams {
             method: PansharpenMethod::Brovey,
             weights: [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0],
             has_nir: false,
+            hpm_ratio: 0.0,
         }
     }
 }
@@ -108,6 +117,42 @@ impl PansharpenParams {
             method,
             weights: w,
             has_nir,
+            hpm_ratio: 0.0,
         })
+    }
+
+    /// Override the MS-to-PAN GSD ratio (`1.0..=32.0`) used by [`PansharpenMethod::Hpm`].
+    #[inline]
+    pub fn with_hpm_ratio(mut self, ratio: f32) -> Self {
+        if ratio.is_finite() && ratio >= 1.0 {
+            self.hpm_ratio = ratio.clamp(1.0, 32.0);
+        }
+        self
+    }
+
+    /// Derive an equivalent MS-to-PAN GSD ratio from an explicit Gaussian low-pass `sigma`.
+    #[inline]
+    pub fn with_hpm_sigma(mut self, sigma: f32) -> Self {
+        if sigma.is_finite() && sigma > 0.0 {
+            let box_r = (1.732_050_8 * sigma - 0.5).round().clamp(1.0, 16.0);
+            self.hpm_ratio = (box_r * 2.0).clamp(1.0, 32.0);
+        }
+        self
+    }
+
+    /// Low-pass box filter half-width in PAN pixels (`0` for pointwise methods, `>= 1` for `Hpm`).
+    #[inline]
+    pub fn hpm_radius(self) -> usize {
+        if self.method != PansharpenMethod::Hpm {
+            return 0;
+        }
+        let ratio = if self.hpm_ratio >= 1.0 { self.hpm_ratio } else { 2.0 };
+        ((ratio * 0.5).round() as usize).clamp(1, 16)
+    }
+
+    /// Halo collar in PAN pixels required on all 4 sides of the PAN strip/tile (`hpm_radius()`).
+    #[inline]
+    pub fn hpm_halo(self) -> usize {
+        self.hpm_radius()
     }
 }

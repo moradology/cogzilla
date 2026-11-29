@@ -452,6 +452,10 @@ fn reads_whole_numbers(unscale: bool, bands: &BandRequest, sample_type: cogzilla
             cogzilla_raster::SampleType::Float16
                 | cogzilla_raster::SampleType::Float32
                 | cogzilla_raster::SampleType::Float64
+                | cogzilla_raster::SampleType::CInt16
+                | cogzilla_raster::SampleType::CInt32
+                | cogzilla_raster::SampleType::CFloat32
+                | cogzilla_raster::SampleType::CFloat64
         )
 }
 
@@ -907,6 +911,8 @@ fn wants_f32_geotiff(
         | BandRequest::CustomExprMulti { .. }
         | BandRequest::MultiBand { .. }
         | BandRequest::Speckle { .. }
+        | BandRequest::Complex { .. }
+        | BandRequest::ComplexCoherence { .. }
         | BandRequest::Spectral { .. }
         | BandRequest::SarRgb { .. } => true,
         BandRequest::LuptonRgb { .. } => false,
@@ -2049,6 +2055,9 @@ fn build_band_request(
     default_bands: u16,
     sample_type: cogzilla_raster::SampleType,
 ) -> Result<BandRequest, EngineError> {
+    if let Some(ref err) = pq.complex_mode_error {
+        return Err(EngineError::BadRequest(err.clone()));
+    }
     if let Some(composed) = algorithm_over_expression(pq, Some(sample_type))? {
         return build_band_request(&composed, default_bands, sample_type);
     }
@@ -2309,20 +2318,11 @@ fn build_band_request(
                     math: dem_math,
                 });
             }
-            AlgorithmId::Lee | AlgorithmId::GammaMap => {
-                let algorithm = match def.id {
-                    AlgorithmId::Lee => cogzilla_kernel::SpeckleAlgorithm::Lee {
-                        window: pq.speckle_window,
-                        looks: pq.speckle_looks,
-                        to_db: pq.speckle_to_db,
-                    },
-                    AlgorithmId::GammaMap => cogzilla_kernel::SpeckleAlgorithm::GammaMap {
-                        window: pq.speckle_window,
-                        looks: pq.speckle_looks,
-                        to_db: pq.speckle_to_db,
-                    },
-                    _ => unreachable!(),
-                };
+            AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
+                let algorithm = def
+                    .id
+                    .to_speckle_algorithm(pq.speckle_window, pq.speckle_looks, pq.speckle_to_db)
+                    .expect("speckle AlgorithmId");
                 let post = match pq.expr_raw.as_deref() {
                     Some(raw) => {
                         let Some(preset) = SpectralExpr::from_str_opt(raw) else {
@@ -2462,12 +2462,17 @@ fn build_band_request(
                 let method_str = self::algorithm_params::string(params_map, "method").unwrap_or("brovey");
                 let method = cogzilla_kernel::PansharpenMethod::from_str_opt(method_str).ok_or_else(|| {
                     EngineError::BadRequest(format!(
-                        "unknown pansharpen method '{method_str}' (expected 'brovey', 'ihs', or 'weighted')"
+                        "unknown pansharpen method '{method_str}' (expected 'brovey', 'ihs', 'weighted', or 'hpm')"
                     ))
                 })?;
                 let weights = self::algorithm_params::float_list(params_map, "weights");
-                let params = cogzilla_kernel::PansharpenParams::from_weights(method, weights.as_deref(), has_nir)
+                let mut params = cogzilla_kernel::PansharpenParams::from_weights(method, weights.as_deref(), has_nir)
                     .map_err(EngineError::BadRequest)?;
+                if let Some(ratio) = self::algorithm_params::number(params_map, "ratio") {
+                    params = params.with_hpm_ratio(ratio as f32);
+                } else if let Some(sigma) = self::algorithm_params::number(params_map, "sigma") {
+                    params = params.with_hpm_sigma(sigma as f32);
+                }
                 let ms_resample = if pq.keys.iter().any(|k| k == "resampling" || k == "reproject") {
                     pq.resample
                 } else {
@@ -2683,6 +2688,69 @@ fn build_band_request(
             rescale,
             colormap: pq.colormap,
         });
+    }
+
+    if sample_type.is_complex() {
+        let mode = pq
+            .complex_mode
+            .unwrap_or(cogzilla_raster::ComplexMode::Amplitude);
+        if mode == cogzilla_raster::ComplexMode::Coherence {
+            let bs = if pq.bidx.len() == 2 {
+                [pq.bidx[0], pq.bidx[1]]
+            } else if pq.bidx.is_empty() && default_bands >= 2 {
+                [1, 2]
+            } else {
+                return Err(EngineError::BadRequest(format!(
+                    "complex_mode=coherence requires exactly 2 complex bands (pass ?bidx=1,2; got {} bands)",
+                    if pq.bidx.is_empty() { default_bands as usize } else { pq.bidx.len() }
+                )));
+            };
+            if rescale_vals.len() > 1 {
+                return Err(EngineError::BadRequest(format!(
+                    "expected 1 rescale pair for complex coherence output, got {}",
+                    rescale_vals.len()
+                )));
+            }
+            let rescale = rescale_vals.first().copied().unwrap_or((0.0, 1.0));
+            return Ok(BandRequest::ComplexCoherence {
+                bands_1based: bs,
+                window: pq.speckle_window,
+                rescale,
+                colormap: pq.colormap,
+            });
+        }
+        if pq.bidx.len() <= 1 {
+            if rescale_vals.len() > 1 {
+                return Err(EngineError::BadRequest(format!(
+                    "expected 1 rescale pair for complex-band output, got {}",
+                    rescale_vals.len()
+                )));
+            }
+            let band_1based = pq.bidx.first().copied().unwrap_or(1);
+            let rescale = rescale_vals
+                .first()
+                .copied()
+                .unwrap_or_else(|| mode.default_rescale());
+            let colormap = if mode == cogzilla_raster::ComplexMode::Phase
+                && !pq.colormap_explicit
+                && !pq.colormap_name_set
+                && pq.custom_colormap_json.is_none()
+            {
+                ColormapName::from_str_opt("twilight").unwrap_or(ColormapName::Viridis)
+            } else {
+                pq.colormap
+            };
+            return Ok(BandRequest::Complex {
+                band_1based,
+                mode,
+                rescale,
+                colormap,
+            });
+        }
+    } else if pq.complex_mode.is_some() {
+        return Err(EngineError::BadRequest(format!(
+            "complex_mode is only supported on complex-valued rasters (got {sample_type:?})"
+        )));
     }
 
     if !pq.bidx.is_empty() && pq.bidx.len() != 1 && pq.bidx.len() != 3 {
@@ -3093,6 +3161,12 @@ fn maybe_upgrade_multiband_default(
     pq: &ParsedQuery,
     default_bands: u16,
 ) -> BandRequest {
+    if matches!(
+        bands,
+        BandRequest::Complex { .. } | BandRequest::ComplexCoherence { .. }
+    ) {
+        return bands;
+    }
     if pq.bidx.is_empty()
         && pq.expr_raw.is_none()
         && pq.algorithm.is_none()

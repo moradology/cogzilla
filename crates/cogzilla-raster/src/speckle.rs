@@ -19,6 +19,15 @@ pub enum SpeckleAlgorithm {
         /// Convert filtered linear power output to decibels (`10 * log10(x)`).
         to_db: bool,
     },
+    /// Lee (1981) 8-directional edge-aligned Refined Lee speckle filter in linear power domain.
+    RefinedLee {
+        /// Odd filter kernel width in pixels (`3..=15`, default `7`).
+        window: u8,
+        /// Equivalent number of looks (`>= 0.25`, default `1.0`).
+        looks: f32,
+        /// Convert filtered linear power output to decibels (`10 * log10(x)`).
+        to_db: bool,
+    },
 }
 
 impl SpeckleAlgorithm {
@@ -28,6 +37,7 @@ impl SpeckleAlgorithm {
         match self {
             Self::Lee { .. } => "lee",
             Self::GammaMap { .. } => "gamma_map",
+            Self::RefinedLee { .. } => "refined_lee",
         }
     }
 
@@ -35,7 +45,9 @@ impl SpeckleAlgorithm {
     #[inline]
     pub const fn window(self) -> u8 {
         let w = match self {
-            Self::Lee { window, .. } | Self::GammaMap { window, .. } => window,
+            Self::Lee { window, .. }
+            | Self::GammaMap { window, .. }
+            | Self::RefinedLee { window, .. } => window,
         };
         if w < 3 {
             3
@@ -52,7 +64,9 @@ impl SpeckleAlgorithm {
     #[inline]
     pub const fn looks(self) -> f32 {
         match self {
-            Self::Lee { looks, .. } | Self::GammaMap { looks, .. } => {
+            Self::Lee { looks, .. }
+            | Self::GammaMap { looks, .. }
+            | Self::RefinedLee { looks, .. } => {
                 if looks < 0.25 { 0.25 } else { looks }
             }
         }
@@ -62,7 +76,19 @@ impl SpeckleAlgorithm {
     #[inline]
     pub const fn to_db(self) -> bool {
         match self {
-            Self::Lee { to_db, .. } | Self::GammaMap { to_db, .. } => to_db,
+            Self::Lee { to_db, .. }
+            | Self::GammaMap { to_db, .. }
+            | Self::RefinedLee { to_db, .. } => to_db,
+        }
+    }
+
+    /// Return a copy of this speckle algorithm configuration with `to_db` overridden.
+    #[inline]
+    pub const fn with_to_db(self, to_db: bool) -> Self {
+        match self {
+            Self::Lee { window, looks, .. } => Self::Lee { window, looks, to_db },
+            Self::GammaMap { window, looks, .. } => Self::GammaMap { window, looks, to_db },
+            Self::RefinedLee { window, looks, .. } => Self::RefinedLee { window, looks, to_db },
         }
     }
 
@@ -72,12 +98,13 @@ impl SpeckleAlgorithm {
         (self.window() as usize) / 2
     }
 
-    /// GPU shader mode integer (`0` = Lee MMSE, `1` = Gamma-MAP).
+    /// GPU shader mode integer (`0` = Lee MMSE, `1` = Gamma-MAP; `None` for CPU-only `RefinedLee`).
     #[inline(always)]
-    pub const fn gpu_mode(self) -> u32 {
+    pub const fn gpu_mode(self) -> Option<u32> {
         match self {
-            Self::Lee { .. } => 0,
-            Self::GammaMap { .. } => 1,
+            Self::Lee { .. } => Some(0),
+            Self::GammaMap { .. } => Some(1),
+            Self::RefinedLee { .. } => None,
         }
     }
 }

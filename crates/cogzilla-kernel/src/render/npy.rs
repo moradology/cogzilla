@@ -100,6 +100,34 @@ fn write_npy_typed_planes(
         }
         SampleType::Float32 => write_planes!(f32, |v: f64| (v as f32).clamp(f32::MIN, f32::MAX)),
         SampleType::Float64 => write_planes!(f64, |v: f64| v.clamp(f64::MIN, f64::MAX)),
+        SampleType::CInt16 | SampleType::CFloat32 => {
+            for v in data {
+                let re = (v as f32).clamp(f32::MIN, f32::MAX);
+                out.extend_from_slice(&re.to_le_bytes());
+                out.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            if let Some(bits) = mask_bits {
+                for there in bits {
+                    let re = if there { f32::MAX } else { f32::MIN };
+                    out.extend_from_slice(&re.to_le_bytes());
+                    out.extend_from_slice(&0.0f32.to_le_bytes());
+                }
+            }
+        }
+        SampleType::CInt32 | SampleType::CFloat64 => {
+            for v in data {
+                let re = v.clamp(f64::MIN, f64::MAX);
+                out.extend_from_slice(&re.to_le_bytes());
+                out.extend_from_slice(&0.0f64.to_le_bytes());
+            }
+            if let Some(bits) = mask_bits {
+                for there in bits {
+                    let re = if there { f64::MAX } else { f64::MIN };
+                    out.extend_from_slice(&re.to_le_bytes());
+                    out.extend_from_slice(&0.0f64.to_le_bytes());
+                }
+            }
+        }
     }
 }
 

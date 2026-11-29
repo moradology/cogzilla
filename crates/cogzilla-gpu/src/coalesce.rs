@@ -2793,6 +2793,12 @@ impl WorkerState {
                         let d = max - min;
                         255.0 / if d.is_finite() && d.abs() > 1e-20 { d } else { 1.0 }
                     };
+                    let Some(alg_mode) = alg.gpu_mode() else {
+                        reply(Err(GpuError::InvalidDimensions(
+                            "unsupported GPU speckle algorithm".into(),
+                        )));
+                        continue;
+                    };
                     let (inv_range_255, inv_range_254) =
                         crate::wgpu_util::safe_inv_ranges(rescale_min[0], rescale_max[0]);
                     let speckle_to_db = u32::from(matches!(post, GpuSpecklePost::None) && alg.to_db());
@@ -2805,7 +2811,7 @@ impl WorkerState {
                         dst_h: dst_h as u32,
                         num_bands: slab.num_bands,
                         resample_mode: mode.as_u32(),
-                        alg_mode: alg.gpu_mode(),
+                        alg_mode,
                         radius: alg.halo_pixels() as u32,
                         coord_mode,
                         to_db: speckle_to_db,
@@ -3155,6 +3161,12 @@ impl WorkerState {
                         ],
                         rgb_nodata_fill: [0.0; 4],
                     };
+                    let Some(pan_method) = params.method.gpu_mode() else {
+                        reply(Err(GpuError::InvalidDimensions(
+                            "unsupported GPU pansharpen method".into(),
+                        )));
+                        continue;
+                    };
                     let pp = PanParams {
                         pan_src_w: pan_slab.width,
                         pan_src_h: pan_slab.height,
@@ -3163,7 +3175,7 @@ impl WorkerState {
                         dst_h: dst_h as u32,
                         pan_resample_mode: pan_mode.as_u32(),
                         pan_coord_mode,
-                        method: params.method.gpu_mode(),
+                        method: pan_method,
                         has_nir: u32::from(params.has_nir),
                         _pad0: 0,
                         _pad1: 0,

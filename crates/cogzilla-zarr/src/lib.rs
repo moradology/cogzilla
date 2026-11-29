@@ -258,6 +258,8 @@ fn parse_v2_dtype_code(rest: &str) -> Result<SampleType, ZarrError> {
         "f2" => Ok(SampleType::Float16),
         "f4" => Ok(SampleType::Float32),
         "f8" => Ok(SampleType::Float64),
+        "c8" => Ok(SampleType::CFloat32),
+        "c16" => Ok(SampleType::CFloat64),
         other => Err(ZarrError::UnsupportedSampleType(other.to_string())),
     }
 }
@@ -953,11 +955,38 @@ mod tests {
 
     #[test]
     fn an_unreadable_dtype_is_refused_by_name() {
-        let src = br#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":"<c8"}"#;
-        let err = ArrayMeta::from_v2(src, None).unwrap_err();
+        for (raw, want_dt, want_endian) in [
+            (r#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":"<c8"}"#, SampleType::CFloat32, Endianness::Little),
+            (r#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":">c8"}"#, SampleType::CFloat32, Endianness::Big),
+            (r#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":"<c16"}"#, SampleType::CFloat64, Endianness::Little),
+            (r#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":">c16"}"#, SampleType::CFloat64, Endianness::Big),
+        ] {
+            let m = ArrayMeta::from_v2(raw.as_bytes(), None).unwrap();
+            assert_eq!(m.dtype, want_dt);
+            assert_eq!(m.endianness, want_endian);
+        }
+        let v3_c64 = ArrayMeta::from_v3(
+            br#"{"zarr_format":3,"shape":[2,2],"data_type":"complex64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(v3_c64.dtype, SampleType::CFloat32);
+        let v3_c128 = ArrayMeta::from_v3(
+            br#"{"zarr_format":3,"shape":[2,2],"data_type":"complex128","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(v3_c128.dtype, SampleType::CFloat64);
+
+        let src_void = br#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":"|V8"}"#;
+        let err = ArrayMeta::from_v2(src_void, None).unwrap_err();
         assert!(
-            matches!(&err, ZarrError::UnsupportedSampleType(d) if d == "c8"),
+            matches!(&err, ZarrError::UnsupportedSampleType(d) if d == "V8"),
             "{err}"
+        );
+        let src_f16 = br#"{"zarr_format":2,"shape":[2,2],"chunks":[1,1],"dtype":"<f16"}"#;
+        let err_f16 = ArrayMeta::from_v2(src_f16, None).unwrap_err();
+        assert!(
+            matches!(&err_f16, ZarrError::UnsupportedSampleType(d) if d == "f16"),
+            "{err_f16}"
         );
     }
 
@@ -975,10 +1004,18 @@ mod tests {
             SampleType::Int64,
             SampleType::Uint64,
             SampleType::Float64,
+            SampleType::CInt32,
+            SampleType::CFloat64,
         ] {
             assert!(dt.needs_f64(), "{dt:?}");
         }
-        for dt in [SampleType::Uint8, SampleType::Int16, SampleType::Float32] {
+        for dt in [
+            SampleType::Uint8,
+            SampleType::Int16,
+            SampleType::Float32,
+            SampleType::CInt16,
+            SampleType::CFloat32,
+        ] {
             assert!(!dt.needs_f64(), "{dt:?}");
         }
     }

@@ -11,8 +11,8 @@ use bytes::Bytes;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemAlgorithm, DemStencil3x3, ExprProgram,
     OutputFormat, ResampleMode, SingleBandStyle, encode_npy_typed, encode_npy_typed_f64,
-    encode_terrain_pixel, eval_dem_stencil, eval_tpi_windowed, render_single_band,
-    sample_f64_general, sample_general,
+    encode_terrain_pixel, eval_dem_stencil, eval_tpi_windowed, render_complex_tile,
+    render_single_band, sample_complex_general_scaled, sample_f64_general, sample_general,
 };
 use cogzilla_io::{ByteBudget, EvictTarget};
 use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
@@ -1352,6 +1352,8 @@ struct ZarrQuery {
     speckle_window: u8,
     speckle_looks: f32,
     speckle_to_db: bool,
+    complex_mode: Option<cogzilla_raster::ComplexMode>,
+    complex_mode_error: Option<String>,
     contour_increment_f64: Option<f64>,
     contour_minz_f64: Option<f64>,
     contour_maxz_f64: Option<f64>,
@@ -1443,6 +1445,8 @@ impl ZarrQuery {
             speckle_window: common.speckle_window,
             speckle_looks: common.speckle_looks,
             speckle_to_db: common.speckle_to_db,
+            complex_mode: common.complex_mode,
+            complex_mode_error: common.complex_mode_error,
             contour_increment_f64: common.contour_increment_f64,
             contour_minz_f64: common.contour_minz_f64,
             contour_maxz_f64: common.contour_maxz_f64,
@@ -1514,6 +1518,14 @@ impl ZarrRenderSpec {
         }
         if let Some(ref msg) = q.algorithm_error {
             return Err(ZarrError::InvalidSelection { detail: msg.clone() });
+        }
+        if let Some(ref msg) = q.complex_mode_error {
+            return Err(ZarrError::InvalidSelection { detail: msg.clone() });
+        }
+        if q.complex_mode == Some(cogzilla_raster::ComplexMode::Coherence) {
+            return Err(ZarrError::InvalidSelection {
+                detail: "complex_mode=coherence requires 2 bands (use a 2-band complex COG with ?bidx=1,2)".into(),
+            });
         }
         if let Some(ref msg) = q.tiff_error {
             return Err(ZarrError::InvalidSelection { detail: msg.clone() });
@@ -1675,16 +1687,17 @@ impl ZarrRenderSpec {
                     AlgorithmId::Ceil => ZarrAlg::Ceil,
                     AlgorithmId::Floor => ZarrAlg::Floor,
                     AlgorithmId::Bitonal => ZarrAlg::Bitonal { threshold: q.threshold },
-                    AlgorithmId::Lee => ZarrAlg::Speckle(cogzilla_kernel::SpeckleAlgorithm::Lee {
-                        window: q.speckle_window,
-                        looks: q.speckle_looks,
-                        to_db: q.speckle_to_db,
-                    }),
-                    AlgorithmId::GammaMap => ZarrAlg::Speckle(cogzilla_kernel::SpeckleAlgorithm::GammaMap {
-                        window: q.speckle_window,
-                        looks: q.speckle_looks,
-                        to_db: q.speckle_to_db,
-                    }),
+                    AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
+                        ZarrAlg::Speckle(
+                            def.id
+                                .to_speckle_algorithm(
+                                    q.speckle_window,
+                                    q.speckle_looks,
+                                    q.speckle_to_db,
+                                )
+                                .expect("speckle AlgorithmId"),
+                        )
+                    }
                     _ => {
                         return Err(ZarrError::InvalidSelection {
                             detail: format!("algorithm '{name}' is not supported on single-band /zarr/*"),
@@ -3111,6 +3124,23 @@ async fn read_zarr_window_for_query(
     Ok(wb)
 }
 
+fn sample_zarr_scalar(
+    src: &cogzilla_kernel::BandSource<'_>,
+    u: f32,
+    v: f32,
+    sx: f32,
+    sy: f32,
+    mode: ResampleMode,
+    complex_mode: Option<cogzilla_raster::ComplexMode>,
+) -> f32 {
+    if src.is_complex() {
+        let cm = complex_mode.unwrap_or(cogzilla_raster::ComplexMode::Amplitude);
+        sample_complex_general_scaled(src, u, v, sx, sy, mode, cm)
+    } else {
+        sample_general(src, u, v, mode)
+    }
+}
+
 fn effective_zarr_nodata(dtype: SampleType, nodata: Option<f32>) -> Option<f32> {
     nodata.map(|nd| {
         if dtype == SampleType::Float16 && !nd.is_nan() {
@@ -3127,6 +3157,7 @@ fn zarr_wide_f64_dtype(
     selection: &ZarrBandSelection,
 ) -> Option<SampleType> {
     if meta.dtype.needs_f64()
+        && !meta.dtype.is_complex()
         && !selection.is_temporal()
         && q.expression.is_none()
         && q.algorithm.is_none()
@@ -3246,6 +3277,7 @@ impl ZarrRectCoords {
         grid_w: usize,
         grid_h: usize,
         mode: ResampleMode,
+        complex_mode: Option<cogzilla_raster::ComplexMode>,
     ) -> Vec<f32> {
         let n_px = grid_w * grid_h;
         let mut plane = vec![f32::NAN; n_px];
@@ -3260,7 +3292,7 @@ impl ZarrRectCoords {
                     for px in 0..grid_w {
                         let u = u_cols[px];
                         if u.is_finite() {
-                            plane[row_off + px] = sample_general(src, u, v, mode);
+                            plane[row_off + px] = sample_zarr_scalar(src, u, v, 1.0, 1.0, mode, complex_mode);
                         }
                     }
                 }
@@ -3283,7 +3315,7 @@ impl ZarrRectCoords {
                         }
                         let u = u_cols[px];
                         if u.is_finite() {
-                            plane[idx] = sample_general(src, u, v, mode);
+                            plane[idx] = sample_zarr_scalar(src, u, v, 1.0, 1.0, mode, complex_mode);
                         }
                     }
                 }
@@ -3293,7 +3325,7 @@ impl ZarrRectCoords {
                     let u = u_map[i];
                     let v = v_map[i];
                     if u.is_finite() && v.is_finite() {
-                        plane[i] = sample_general(src, u, v, mode);
+                        plane[i] = sample_zarr_scalar(src, u, v, 1.0, 1.0, mode, complex_mode);
                     }
                 }
             }
@@ -3909,9 +3941,27 @@ async fn handle_tile(
                         &src,
                     )
                 });
+                let render_256 = |p: &CoordPlan<256>, s: &cogzilla_kernel::BandSource<'_>, st: &SingleBandStyle| -> Bytes {
+                    if s.is_complex() {
+                        let cm = q.complex_mode.unwrap_or(cogzilla_raster::ComplexMode::Amplitude);
+                        let mut eff = *st;
+                        if q.numeric_rescale().is_none() {
+                            let (r0, r1) = cm.default_rescale();
+                            eff.rescale_min = r0;
+                            eff.rescale_max = r1;
+                        }
+                        if !q.colormap_explicit && cm == cogzilla_raster::ComplexMode::Phase {
+                            eff.colormap = ColormapName::from_str_opt("twilight").unwrap_or(ColormapName::Viridis);
+                        }
+                        render_complex_tile::<256>(p, s, &eff, cm)
+                    } else {
+                        render_single_band::<256>(p, s, st)
+                    }
+                };
                 match fmt {
                     OutputFormat::RawF32 => {
-                        let raw = if let Some(ref gpu) = engine.gpu
+                        let raw = if !src.is_complex()
+                            && let Some(ref gpu) = engine.gpu
                             && let Some(gpu_raw) = gpu
                                 .try_render_single_band_f32_with_key(
                                     cache_key,
@@ -3924,7 +3974,7 @@ async fn handle_tile(
                             engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                             gpu_raw
                         } else {
-                            render_single_band::<256>(
+                            render_256(
                                 &plan,
                                 &src,
                                 &SingleBandStyle {
@@ -3942,7 +3992,8 @@ async fn handle_tile(
                         encode_zarr_raw_tif(&raw, 256, 256, tile_bounds, tms.epsg, q, kind)
                     }
                     OutputFormat::Npy => {
-                        let raw = if let Some(ref gpu) = engine.gpu
+                        let raw = if !src.is_complex()
+                            && let Some(ref gpu) = engine.gpu
                             && let Some(gpu_raw) = gpu
                                 .try_render_single_band_f32_with_key(
                                     cache_key,
@@ -3955,7 +4006,7 @@ async fn handle_tile(
                             engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                             gpu_raw
                         } else {
-                            render_single_band::<256>(
+                            render_256(
                                 &plan,
                                 &src,
                                 &SingleBandStyle {
@@ -3971,7 +4022,8 @@ async fn handle_tile(
                         encode_zarr_npy(&plane, 256, 256, q.return_mask)
                     }
                     _ => {
-                        if let Some(ref gpu) = engine.gpu
+                        if !src.is_complex()
+                            && let Some(ref gpu) = engine.gpu
                             && let Some(gpu_bytes) = gpu
                                 .try_render_single_band_with_key(cache_key, &plan, &src, &style)
                                 .await
@@ -3979,7 +4031,7 @@ async fn handle_tile(
                             engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                             gpu_bytes
                         } else {
-                            render_single_band::<256>(&plan, &src, &style)
+                            render_256(&plan, &src, &style)
                         }
                     }
                 }
@@ -4093,7 +4145,12 @@ async fn render_zarr_rect_scalar_plane(
     let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, selection);
 
     let mode = mode_override.unwrap_or_else(|| q.resample_mode());
-    let plane = built.coords.sample_plane_cpu(&src, built.grid_w, built.grid_h, mode);
+    let effective_cm = if matches!(spec.alg, Some(ZarrAlg::Speckle(_))) {
+        Some(cogzilla_raster::ComplexMode::Intensity)
+    } else {
+        q.complex_mode
+    };
+    let plane = built.coords.sample_plane_cpu(&src, built.grid_w, built.grid_h, mode, effective_cm);
 
     if expr_halo > 0
         && let Some(prog) = spec.expr.take()
@@ -4541,7 +4598,8 @@ async fn render_zarr_coords_to_bytes(
         ));
     }
 
-    if let Some(gpu_bytes) = try_render_zarr_gpu(
+    if !src.is_complex()
+        && let Some(gpu_bytes) = try_render_zarr_gpu(
         engine,
         store_url,
         validator,
@@ -4573,6 +4631,11 @@ async fn render_zarr_coords_to_bytes(
         0
     };
     let mode = q.resample_mode();
+    let effective_cm = if matches!(spec.alg, Some(ZarrAlg::Speckle(_))) {
+        Some(cogzilla_raster::ComplexMode::Intensity)
+    } else {
+        q.complex_mode
+    };
     if halo > 0
         && let Some(halo_built) = build_zarr_rect_coords(
             dst_crs,
@@ -4598,6 +4661,7 @@ async fn render_zarr_coords_to_bytes(
                 halo_built.grid_w,
                 halo_built.grid_h,
                 mode,
+                effective_cm,
             );
             return Ok(encode_zarr_plane_with_halo_typed(
                 &plane,
@@ -4634,6 +4698,7 @@ async fn render_zarr_coords_to_bytes(
             halo_built.grid_w,
             halo_built.grid_h,
             mode,
+            effective_cm,
         );
         return Ok(encode_zarr_plane_with_halo_typed(
             &plane,
@@ -4652,7 +4717,7 @@ async fn render_zarr_coords_to_bytes(
 
     let plane = built
         .coords
-        .sample_plane_cpu(&src, built.grid_w, built.grid_h, mode);
+        .sample_plane_cpu(&src, built.grid_w, built.grid_h, mode, effective_cm);
     Ok(encode_zarr_plane_typed(
         &plane,
         out_w,
@@ -5084,14 +5149,7 @@ fn encode_zarr_plane_with_halo_typed(
     let (speckle_pre, speckle_rescale): (Option<Vec<f32>>, Option<(f32, f32)>) =
         if let Some(ZarrAlg::Speckle(alg)) = spec.alg {
             let filter_alg = if spec.expr.is_some() && alg.to_db() {
-                match alg {
-                    cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, .. } => {
-                        cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, to_db: false }
-                    }
-                    cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, .. } => {
-                        cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, to_db: false }
-                    }
-                }
+                alg.with_to_db(false)
             } else {
                 alg
             };
@@ -5346,7 +5404,18 @@ fn encode_zarr_plane_with_halo_typed(
                 (0.0, 255.0),
                 None,
             ),
-            _ => (None, (0.0, 255.0), None),
+            _ => {
+                if let Some(cm) = q.complex_mode {
+                    (
+                        None,
+                        cm.default_rescale(),
+                        (cm == cogzilla_raster::ComplexMode::Phase)
+                            .then(|| ColormapName::from_str_opt("twilight").unwrap_or(ColormapName::Viridis)),
+                    )
+                } else {
+                    (None, (0.0, 255.0), None)
+                }
+            }
         };
     let final_plane: &[f32] = derived_plane.as_deref().unwrap_or(base_plane);
 
@@ -5565,7 +5634,12 @@ async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &s
     let refs = wb.block_refs();
     let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, &selection);
 
-    let val_json = if sel_var.meta.dtype.needs_f64() || selection.is_temporal() {
+    let val_json = if sel_var.meta.dtype.is_complex() && !selection.is_temporal() {
+        let cm = q.complex_mode.unwrap_or(cogzilla_raster::ComplexMode::Amplitude);
+        let (re, im) = src.sample_complex_checked(col, row);
+        let v = cogzilla_kernel::project_complex(re, im, cm);
+        if v.is_finite() { json!(v) } else { Value::Null }
+    } else if sel_var.meta.dtype.needs_f64() || selection.is_temporal() {
         let v = src.sample_f64_checked(col, row);
         if v.is_nan() { Value::Null } else { json!(v) }
     } else {

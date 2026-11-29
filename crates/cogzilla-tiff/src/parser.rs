@@ -993,6 +993,10 @@ fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
             (3, 16) => SampleType::Float16,
             (3, 32) => SampleType::Float32,
             (3, 64) => SampleType::Float64,
+            (5, 32) => SampleType::CInt16,
+            (5, 64) => SampleType::CInt32,
+            (6, 64) => SampleType::CFloat32,
+            (6, 128) => SampleType::CFloat64,
             _ => {
                 return Err(TiffError::UnsupportedSampleFormat {
                     format: fmt,

@@ -15,6 +15,7 @@ pub struct BandSource<'a> {
     pub blocks: &'a [Option<&'a DecodedBand>],
     pub all_nodata: bool,
     pub no_nodata: bool,
+    pub is_complex: bool,
     /// Optional runtime `?nodata=` override; when `Some(nd)`, values equal to `nd` become `NaN`.
     pub nodata_override: Option<f32>,
     /// Optional GDAL `scale`/`offset` applied when `?unscale=true` (`v * scale + offset`).
@@ -40,6 +41,7 @@ impl<'a> BandSource<'a> {
     ) -> Self {
         let mut all_nodata = true;
         let mut no_nodata = true;
+        let mut is_complex = false;
         for blk in blocks {
             match blk {
                 Some(b) => {
@@ -48,6 +50,9 @@ impl<'a> BandSource<'a> {
                     }
                     if !b.stats.no_nodata {
                         no_nodata = false;
+                    }
+                    if b.data.is_complex() {
+                        is_complex = true;
                     }
                 }
                 None => {
@@ -67,6 +72,7 @@ impl<'a> BandSource<'a> {
             blocks,
             all_nodata,
             no_nodata,
+            is_complex,
             nodata_override: None,
             scale_offset: None,
             shift_x: tile_w.is_power_of_two().then(|| tile_w.trailing_zeros()),
@@ -165,6 +171,105 @@ impl<'a> BandSource<'a> {
             return f32::NAN;
         }
         self.sample_inbounds(col as u32, row as u32)
+    }
+
+    /// True if any loaded block in this source stores paired `(re, im)` complex samples.
+    #[inline(always)]
+    pub fn is_complex(&self) -> bool {
+        self.is_complex
+    }
+
+    /// Sample complex `(re, im)` pixel `(col, row)` with bounds check.
+    #[inline(always)]
+    pub fn sample_complex_checked(&self, col: i32, row: i32) -> (f32, f32) {
+        if col < 0 || row < 0 || col >= self.ifd_w || row >= self.ifd_h {
+            return (f32::NAN, f32::NAN);
+        }
+        self.sample_complex_inbounds(col as u32, row as u32)
+    }
+
+    /// Sample complex `(re, im)` pixel `(col, row)` guaranteed in `[0..ifd_w, 0..ifd_h]`.
+    #[inline(always)]
+    pub fn sample_complex_inbounds(&self, col: u32, row: u32) -> (f32, f32) {
+        let (tx, lx) = match self.shift_x {
+            Some(s) => (col >> s, col & self.mask_x),
+            None => (col / self.tile_w, col % self.tile_w),
+        };
+        let (ty, ly) = match self.shift_y {
+            Some(s) => (row >> s, row & self.mask_y),
+            None => (row / self.tile_h, row % self.tile_h),
+        };
+        let gx = tx.wrapping_sub(self.tx0);
+        let gy = ty.wrapping_sub(self.ty0);
+        if gx >= self.grid_w || gy >= self.grid_h {
+            return (f32::NAN, f32::NAN);
+        }
+        let bidx = (gy * self.grid_w + gx) as usize;
+        let (re, im) = match unsafe { *self.blocks.get_unchecked(bidx) } {
+            Some(blk) if ly < blk.height && lx < blk.width => {
+                let pidx = (ly as usize) * (self.tile_w as usize) + (lx as usize);
+                blk.data.get_complex_f32(pidx)
+            }
+            _ => (f32::NAN, f32::NAN),
+        };
+        if !re.is_finite() || !im.is_finite() {
+            return (f32::NAN, f32::NAN);
+        }
+        if let Some(nd) = self.nodata_override
+            && re == nd
+            && (im == 0.0 || im == nd)
+        {
+            return (f32::NAN, f32::NAN);
+        }
+        match self.scale_offset {
+            Some((sc, off)) => (re * sc + off, im * sc),
+            None => (re, im),
+        }
+    }
+
+    /// Exact `f64` complex `(re, im)` pixel read with bounds check.
+    #[inline]
+    pub fn sample_complex_f64_checked(&self, col: i32, row: i32) -> (f64, f64) {
+        if col < 0 || row < 0 || col >= self.ifd_w || row >= self.ifd_h {
+            return (f64::NAN, f64::NAN);
+        }
+        let col = col as u32;
+        let row = row as u32;
+        let (tx, lx) = match self.shift_x {
+            Some(s) => (col >> s, col & self.mask_x),
+            None => (col / self.tile_w, col % self.tile_w),
+        };
+        let (ty, ly) = match self.shift_y {
+            Some(s) => (row >> s, row & self.mask_y),
+            None => (row / self.tile_h, row % self.tile_h),
+        };
+        let gx = tx.wrapping_sub(self.tx0);
+        let gy = ty.wrapping_sub(self.ty0);
+        if gx >= self.grid_w || gy >= self.grid_h {
+            return (f64::NAN, f64::NAN);
+        }
+        let bidx = (gy * self.grid_w + gx) as usize;
+        let (re, im) = match unsafe { *self.blocks.get_unchecked(bidx) } {
+            Some(blk) if ly < blk.height && lx < blk.width => {
+                let pidx = (ly as usize) * (self.tile_w as usize) + (lx as usize);
+                blk.data.get_complex_f64(pidx)
+            }
+            _ => (f64::NAN, f64::NAN),
+        };
+        if !re.is_finite() || !im.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        if let Some(nd) = self.nodata_override
+            && !nd.is_nan()
+            && re == f64::from(nd)
+            && (im == 0.0 || im == f64::from(nd))
+        {
+            return (f64::NAN, f64::NAN);
+        }
+        match self.scale_offset {
+            Some((sc, off)) => (re * f64::from(sc) + f64::from(off), im * f64::from(sc)),
+            None => (re, im),
+        }
     }
 
     /// Sample source pixel `(col, row)` guaranteed in `[0..ifd_w, 0..ifd_h]`.
@@ -345,6 +450,15 @@ impl<'a> BandSource<'a> {
                                         if d == nd { f32::NAN } else { d as f32 },
                                     ),
                                 }
+                            },
+                            cogzilla_codec::BandData::ComplexF32 { .. }
+                            | cogzilla_codec::BandData::ComplexF64 { .. } => unsafe {
+                                (
+                                    blk.data.get_f32_unchecked(p00),
+                                    blk.data.get_f32_unchecked(p00 + 1),
+                                    blk.data.get_f32_unchecked(p01),
+                                    blk.data.get_f32_unchecked(p01 + 1),
+                                )
                             },
                         }
                     }
@@ -995,6 +1109,30 @@ pub fn copy_band_data_rect_to_f32(
                             None => v,
                         };
                     }
+                }
+            }
+        }
+        BandData::ComplexF32 { .. } | BandData::ComplexF64 { .. } => {
+            for dy in 0..copy_h {
+                let s0 = (ly0 + dy) * src_stride + lx0;
+                let d0 = (dst_y0 + dy) * dst_stride + dst_x0;
+                let drow = &mut dst[d0..d0 + copy_w];
+                for (i, d) in drow.iter_mut().enumerate() {
+                    let v = data.get_f32(s0 + i);
+                    if reject_non_finite && !v.is_finite() {
+                        *d = f32::NAN;
+                        continue;
+                    }
+                    if let Some(nd) = nd_ovr
+                        && v == nd
+                    {
+                        *d = f32::NAN;
+                        continue;
+                    }
+                    *d = match scale_offset {
+                        Some((sc, off)) if !v.is_nan() => v * sc + off,
+                        _ => v,
+                    };
                 }
             }
         }

@@ -1378,8 +1378,8 @@ pub(crate) fn geotiff_sample(kind: cogzilla_raster::SampleType) -> GeoTiffSample
         T::Int32 => GeoTiffSample::I32,
         T::Uint64 => GeoTiffSample::U64,
         T::Int64 => GeoTiffSample::I64,
-        T::Float16 | T::Float32 => GeoTiffSample::F32,
-        T::Float64 => GeoTiffSample::F64,
+        T::Float16 | T::Float32 | T::CInt16 | T::CFloat32 => GeoTiffSample::F32,
+        T::Float64 | T::CInt32 | T::CFloat64 => GeoTiffSample::F64,
     }
 }
 
@@ -1498,8 +1498,8 @@ fn write_typed_sample_stream(
         T::Int32 => put_binary_mask!(i32, |v: f64| v as i32),
         T::Uint64 => put_binary_mask!(u64, |v: f64| v as u64),
         T::Int64 => put_binary_mask!(i64, |v: f64| v as i64),
-        T::Float16 | T::Float32 => put_binary_mask!(f32, |v: f64| v as f32),
-        T::Float64 => put_binary_mask!(f64, |v: f64| v),
+        T::Float16 | T::Float32 | T::CInt16 | T::CFloat32 => put_binary_mask!(f32, |v: f64| v as f32),
+        T::Float64 | T::CInt32 | T::CFloat64 => put_binary_mask!(f64, |v: f64| v),
     }
 }
 

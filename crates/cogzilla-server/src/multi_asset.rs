@@ -31,20 +31,66 @@ async fn sample_slot_plane(
     ortho: &crate::ortho::OrthoOptions,
     native_preview: bool,
 ) -> Result<Vec<f32>, EngineError> {
+    sample_slot_plane_mode(
+        engine,
+        asset,
+        src_band,
+        eff_bbox,
+        eff_crs,
+        w,
+        h,
+        poly_mask,
+        resample,
+        nodata_override,
+        return_mask,
+        sub_unscale,
+        ortho,
+        native_preview,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sample_slot_plane_mode(
+    engine: &TileEngine,
+    asset: &StacRasterAsset,
+    src_band: u16,
+    eff_bbox: [f64; 4],
+    eff_crs: &cogzilla_proj::CrsModel,
+    w: usize,
+    h: usize,
+    poly_mask: Option<&PolygonMask>,
+    resample: ResampleMode,
+    nodata_override: Option<f32>,
+    return_mask: bool,
+    sub_unscale: bool,
+    ortho: &crate::ortho::OrthoOptions,
+    native_preview: bool,
+    complex_mode: Option<cogzilla_raster::ComplexMode>,
+) -> Result<Vec<f32>, EngineError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
             let single_cog = [cog.clone()];
-            let single_band = BandRequest::Single {
-                band_1based: src_band,
-                rescale: (0.0, 1.0),
-                colormap: ColormapName::Grayscale,
+            let single_band = match complex_mode {
+                Some(mode) => BandRequest::Complex {
+                    band_1based: src_band,
+                    mode,
+                    rescale: (0.0, 1.0),
+                    colormap: ColormapName::Grayscale,
+                },
+                None => BandRequest::Single {
+                    band_1based: src_band,
+                    rescale: (0.0, 1.0),
+                    colormap: ColormapName::Grayscale,
+                },
             };
             let raw = Box::pin(render_bbox_impl_with_ortho(
                 engine,
                 &single_cog,
                 eff_bbox,
                 eff_crs,
-                false,
+                native_preview,
                 w as u32,
                 h as u32,
                 poly_mask,
@@ -525,8 +571,13 @@ pub(crate) async fn render_mixed_raster_bbox_with_ortho(
             }
         }
         BandRequest::Single { band_1based, .. }
+        | BandRequest::Complex { band_1based, .. }
         | BandRequest::Terrain { band_1based, .. }
         | BandRequest::Dem { band_1based, .. } => push_b(*band_1based)?,
+        BandRequest::ComplexCoherence { bands_1based, .. } => {
+            push_b(bands_1based[0])?;
+            push_b(bands_1based[1])?;
+        }
         BandRequest::Spectral { expr, bands_1based, .. } => {
             for &b in &bands_1based[..expr.required_bands()] {
                 push_b(b)?;
@@ -623,17 +674,14 @@ pub(crate) async fn render_mixed_raster_bbox_with_ortho(
         && (crate::engine::needs_source_unscale(bands, format)
             || custom_lut.is_some_and(CustomColormap::uses_direct_lookup));
     let mut planes: Vec<(u16, Vec<f32>)> = Vec::with_capacity(needed.len());
+    let slot_complex_mode = match bands {
+        BandRequest::Complex { mode, .. } => Some(*mode),
+        _ => None,
+    };
     let speckle_cfg = match bands {
         BandRequest::Speckle { algorithm, post, .. } => {
             let filter_alg = if post.is_some() && algorithm.to_db() {
-                match *algorithm {
-                    cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, .. } => {
-                        cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, to_db: false }
-                    }
-                    cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, .. } => {
-                        cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, to_db: false }
-                    }
-                }
+                algorithm.with_to_db(false)
             } else {
                 *algorithm
             };
@@ -663,99 +711,144 @@ pub(crate) async fn render_mixed_raster_bbox_with_ortho(
     let halo_poly_keep = (spatial_halo > 0)
         .then(|| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)))
         .flatten();
-    for &b1 in &needed {
-        let src_band = asset_bands
-            .and_then(|ab| ab.get((b1 - 1) as usize).copied())
-            .unwrap_or(1);
-        let vals = if spatial_halo > 0 {
-            let step_x = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
-            let step_y = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
-            let pad_bbox = [
-                eff_bbox[0] - (spatial_halo as f64) * step_x,
-                eff_bbox[1] - (spatial_halo as f64) * step_y,
-                eff_bbox[2] + (spatial_halo as f64) * step_x,
-                eff_bbox[3] + (spatial_halo as f64) * step_y,
-            ];
-            let pw = w + 2 * spatial_halo;
-            let ph = h + 2 * spatial_halo;
-            let padded = sample_slot_plane(
-                engine,
-                &assets[(b1 - 1) as usize],
-                src_band,
-                pad_bbox,
-                eff_crs,
-                pw,
-                ph,
-                None,
-                resample,
-                nodata_override,
-                return_mask,
-                sub_unscale,
-                ortho,
-                false,
-            )
-            .await?;
-            if let Some((_, filter_alg)) = speckle_cfg {
-                let mut filtered = cogzilla_kernel::speckle_filter_plane(&padded, w, h, filter_alg);
-                if let Some(ref keep) = halo_poly_keep {
-                    for (px, &ok) in filtered.iter_mut().zip(keep.iter()) {
-                        if !ok {
-                            *px = f32::NAN;
+    if let BandRequest::ComplexCoherence { bands_1based, window, .. } = bands {
+        let halo = usize::from(*window) / 2;
+        let step_x = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
+        let step_y = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
+        let pad_bbox = [
+            eff_bbox[0] - (halo as f64) * step_x,
+            eff_bbox[1] - (halo as f64) * step_y,
+            eff_bbox[2] + (halo as f64) * step_x,
+            eff_bbox[3] + (halo as f64) * step_y,
+        ];
+        let pw = w + 2 * halo;
+        let ph = h + 2 * halo;
+        let mut comp_pairs = Vec::with_capacity(2);
+        for &b1 in bands_1based {
+            let src_band = asset_bands
+                .and_then(|ab| ab.get((b1 - 1) as usize).copied())
+                .unwrap_or(1);
+            let asset = &assets[(b1 - 1) as usize];
+            let re = sample_slot_plane_mode(
+                engine, asset, src_band, pad_bbox, eff_crs, pw, ph, None, resample,
+                nodata_override, return_mask, sub_unscale, ortho, false,
+                Some(cogzilla_raster::ComplexMode::Real),
+            ).await?;
+            let im = sample_slot_plane_mode(
+                engine, asset, src_band, pad_bbox, eff_crs, pw, ph, None, resample,
+                nodata_override, return_mask, sub_unscale, ortho, false,
+                Some(cogzilla_raster::ComplexMode::Imag),
+            ).await?;
+            comp_pairs.push((re, im));
+        }
+        let mut coh = cogzilla_kernel::eval_coherence_plane(
+            &comp_pairs[0].0, &comp_pairs[0].1, &comp_pairs[1].0, &comp_pairs[1].1, w, h, halo,
+        );
+        if let Some(pm) = poly_mask {
+            let keep = pm.rasterize_all_touched(w, h, eff_bbox, eff_crs);
+            for (px, &ok) in coh.iter_mut().zip(keep.iter()) {
+                if !ok {
+                    *px = f32::NAN;
+                }
+            }
+        }
+        planes.push((0, coh));
+    } else {
+        for &b1 in &needed {
+            let src_band = asset_bands
+                .and_then(|ab| ab.get((b1 - 1) as usize).copied())
+                .unwrap_or(1);
+            let vals = if spatial_halo > 0 {
+                let step_x = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
+                let step_y = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
+                let pad_bbox = [
+                    eff_bbox[0] - (spatial_halo as f64) * step_x,
+                    eff_bbox[1] - (spatial_halo as f64) * step_y,
+                    eff_bbox[2] + (spatial_halo as f64) * step_x,
+                    eff_bbox[3] + (spatial_halo as f64) * step_y,
+                ];
+                let pw = w + 2 * spatial_halo;
+                let ph = h + 2 * spatial_halo;
+                let padded = sample_slot_plane(
+                    engine,
+                    &assets[(b1 - 1) as usize],
+                    src_band,
+                    pad_bbox,
+                    eff_crs,
+                    pw,
+                    ph,
+                    None,
+                    resample,
+                    nodata_override,
+                    return_mask,
+                    sub_unscale,
+                    ortho,
+                    false,
+                )
+                .await?;
+                if let Some((_, filter_alg)) = speckle_cfg {
+                    let mut filtered = cogzilla_kernel::speckle_filter_plane(&padded, w, h, filter_alg);
+                    if let Some(ref keep) = halo_poly_keep {
+                        for (px, &ok) in filtered.iter_mut().zip(keep.iter()) {
+                            if !ok {
+                                *px = f32::NAN;
+                            }
                         }
                     }
+                    filtered
+                } else {
+                    padded
                 }
-                filtered
+            } else if let Some((_, halo)) = dem_halo {
+                let step_x = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
+                let step_y = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
+                let pad_bbox = [
+                    eff_bbox[0] - (halo as f64) * step_x,
+                    eff_bbox[1] - (halo as f64) * step_y,
+                    eff_bbox[2] + (halo as f64) * step_x,
+                    eff_bbox[3] + (halo as f64) * step_y,
+                ];
+                let pw = w + 2 * halo;
+                let ph = h + 2 * halo;
+                sample_slot_plane(
+                    engine,
+                    &assets[(b1 - 1) as usize],
+                    src_band,
+                    pad_bbox,
+                    eff_crs,
+                    pw,
+                    ph,
+                    None,
+                    resample,
+                    nodata_override,
+                    return_mask,
+                    sub_unscale,
+                    ortho,
+                    false,
+                )
+                .await?
             } else {
-                padded
-            }
-        } else if let Some((_, halo)) = dem_halo {
-            let step_x = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
-            let step_y = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
-            let pad_bbox = [
-                eff_bbox[0] - (halo as f64) * step_x,
-                eff_bbox[1] - (halo as f64) * step_y,
-                eff_bbox[2] + (halo as f64) * step_x,
-                eff_bbox[3] + (halo as f64) * step_y,
-            ];
-            let pw = w + 2 * halo;
-            let ph = h + 2 * halo;
-            sample_slot_plane(
-                engine,
-                &assets[(b1 - 1) as usize],
-                src_band,
-                pad_bbox,
-                eff_crs,
-                pw,
-                ph,
-                None,
-                resample,
-                nodata_override,
-                return_mask,
-                sub_unscale,
-                ortho,
-                false,
-            )
-            .await?
-        } else {
-            sample_slot_plane(
-                engine,
-                &assets[(b1 - 1) as usize],
-                src_band,
-                eff_bbox,
-                eff_crs,
-                w,
-                h,
-                poly_mask,
-                resample,
-                nodata_override,
-                return_mask,
-                sub_unscale,
-                ortho,
-                native_preview && assets.len() == 1,
-            )
-            .await?
-        };
-        planes.push((b1, vals));
+                sample_slot_plane_mode(
+                    engine,
+                    &assets[(b1 - 1) as usize],
+                    src_band,
+                    eff_bbox,
+                    eff_crs,
+                    w,
+                    h,
+                    poly_mask,
+                    resample,
+                    nodata_override,
+                    return_mask,
+                    sub_unscale,
+                    ortho,
+                    native_preview && assets.len() == 1,
+                    slot_complex_mode,
+                )
+                .await?
+            };
+            planes.push((b1, vals));
+        }
     }
 
     let prog_needs_mask = |p: &cogzilla_kernel::ExprProgram| {
@@ -1055,6 +1148,7 @@ pub(crate) async fn render_mixed_raster_bbox_with_ortho(
                 None => input_planes,
             })
         }
+        BandRequest::ComplexCoherence { .. } => Some(vec![get_plane(0).to_vec()]),
         _ => None,
     };
 
@@ -1391,6 +1485,23 @@ pub(crate) async fn render_mixed_raster_bbox_with_ortho(
                 }
                 outs.len().max(1)
             }
+            BandRequest::Complex { band_1based, .. } => {
+                for &v in get_plane(*band_1based) {
+                    out.put_slice(&v.to_le_bytes());
+                }
+                1
+            }
+            BandRequest::ComplexCoherence { .. } => {
+                for &v in speckle_outputs
+                    .as_deref()
+                    .and_then(|s| s.first())
+                    .map(|p| &p[..npix])
+                    .unwrap_or(&[])
+                {
+                    out.put_slice(&v.to_le_bytes());
+                }
+                1
+            }
             BandRequest::Pansharpen { .. } => unreachable!("handled by render_pansharpen_strips"),
         };
         let raw = out.freeze();
@@ -1410,6 +1521,8 @@ pub(crate) async fn render_mixed_raster_bbox_with_ortho(
         && matches!(
             bands,
             BandRequest::Single { .. }
+                | BandRequest::Complex { .. }
+                | BandRequest::ComplexCoherence { .. }
                 | BandRequest::Dem { .. }
                 | BandRequest::CustomExpr { .. }
                 | BandRequest::Spectral { .. }
@@ -1447,9 +1560,33 @@ pub(crate) async fn render_mixed_raster_bbox_with_ortho(
             band_1based,
             rescale: (rescale_min, rescale_max),
             colormap,
+        }
+        | BandRequest::Complex {
+            band_1based,
+            rescale: (rescale_min, rescale_max),
+            colormap,
+            ..
         } => {
             let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*rescale_min, *rescale_max);
             for (i, &v) in get_plane(*band_1based).iter().enumerate() {
+                if !v.is_nan() {
+                    let c = map_color(v, *rescale_min, inv, *colormap);
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
+                }
+            }
+        }
+        BandRequest::ComplexCoherence {
+            rescale: (rescale_min, rescale_max),
+            colormap,
+            ..
+        } => {
+            let p = speckle_outputs
+                .as_deref()
+                .and_then(|s| s.first())
+                .map(|p| &p[..npix])
+                .unwrap_or(&[]);
+            let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*rescale_min, *rescale_max);
+            for (i, &v) in p.iter().enumerate() {
                 if !v.is_nan() {
                     let c = map_color(v, *rescale_min, inv, *colormap);
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
@@ -1982,8 +2119,32 @@ async fn render_pansharpen_strips(
         return Ok(bytes);
     }
     let count = usize::from(band_count);
+    let mut eff_params = *params;
+    if eff_params.method == cogzilla_kernel::PansharpenMethod::Hpm
+        && eff_params.hpm_ratio < 1.0
+        && cogs.len() >= count
+    {
+        let ms_cog = &cogs[usize::from(bands_1based[0].saturating_sub(1)).min(cogs.len() - 1)];
+        let pan_cog =
+            &cogs[usize::from(bands_1based[count - 1].saturating_sub(1)).min(cogs.len() - 1)];
+        let ms_ifd = ms_cog.index.full_res();
+        let pan_ifd = pan_cog.index.full_res();
+        if (ms_cog.index.geo_keys.projected_cs_type, ms_cog.index.geo_keys.geographic_type)
+            == (pan_cog.index.geo_keys.projected_cs_type, pan_cog.index.geo_keys.geographic_type)
+        {
+            let (ms_rx, ms_ry) = ms_ifd.pixel_resolution();
+            let (pan_rx, pan_ry) = pan_ifd.pixel_resolution();
+            let ms_g = 0.5 * (ms_rx + ms_ry);
+            let pan_g = 0.5 * (pan_rx + pan_ry);
+            if ms_g.is_finite() && pan_g.is_finite() && pan_g > 0.0 && ms_g >= pan_g {
+                eff_params = eff_params.with_hpm_ratio((ms_g / pan_g) as f32);
+            }
+        }
+    }
+    let halo = eff_params.hpm_halo();
     let strip_h = if w.saturating_mul(h) > 512 * 512 { 256 } else { h };
-    let dly = (eff_bbox[3] - eff_bbox[1]) / (h as f64);
+    let dlx = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
+    let dly = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
     let is_float = matches!(format, OutputFormat::RawF32 | OutputFormat::Npy);
     let inv = [
         255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
@@ -2000,6 +2161,9 @@ async fn render_pansharpen_strips(
     let mut row_r = vec![0.0f32; w];
     let mut row_g = vec![0.0f32; w];
     let mut row_b = vec![0.0f32; w];
+    let mut hpm_r_strip = Vec::new();
+    let mut hpm_g_strip = Vec::new();
+    let mut hpm_b_strip = Vec::new();
 
     let bytes_to_f32s = |raw: &[u8], expected: usize| -> Vec<f32> {
         let mut vals = vec![f32::NAN; expected];
@@ -2031,20 +2195,28 @@ async fn render_pansharpen_strips(
                 rescale: (0.0, 1.0),
                 colormap: ColormapName::Grayscale,
             };
-            let slot_resample = if slot_idx + 1 == count {
-                pan_resample
+            let is_pan = slot_idx + 1 == count;
+            let slot_resample = if is_pan { pan_resample } else { ms_resample };
+            let (slot_bbox, slot_w, slot_h, slot_poly) = if is_pan && halo > 0 {
+                let pad_bbox = [
+                    sub_bbox[0] - (halo as f64) * dlx,
+                    sub_bbox[1] - (halo as f64) * dly,
+                    sub_bbox[2] + (halo as f64) * dlx,
+                    sub_bbox[3] + (halo as f64) * dly,
+                ];
+                (pad_bbox, w + 2 * halo, sh + 2 * halo, None)
             } else {
-                ms_resample
+                (sub_bbox, w, sh, poly_mask)
             };
             let raw = Box::pin(render_bbox_impl_with_ortho(
                 engine,
                 &single_cog,
-                sub_bbox,
+                slot_bbox,
                 eff_crs,
                 false,
-                w as u32,
-                sh as u32,
-                poly_mask,
+                slot_w as u32,
+                slot_h as u32,
+                slot_poly,
                 &single_band,
                 slot_resample,
                 OutputFormat::RawF32,
@@ -2056,38 +2228,76 @@ async fn render_pansharpen_strips(
                 &crate::ortho::OrthoOptions::default(),
             ))
             .await?;
-            band_strips.push(bytes_to_f32s(&raw, strip_px));
+            band_strips.push(bytes_to_f32s(&raw, slot_w * slot_h));
         }
 
         let nir_strip = (count == 5).then(|| band_strips[3].as_slice());
         let pan_strip = band_strips[count - 1].as_slice();
-        for sy in 0..sh {
-            let s_off = sy * w;
-            let dst_off = (row0 + sy) * w;
-            cogzilla_kernel::pansharpen_scanline(
-                &band_strips[0][s_off..s_off + w],
-                &band_strips[1][s_off..s_off + w],
-                &band_strips[2][s_off..s_off + w],
-                nir_strip.map(|n| &n[s_off..s_off + w]),
-                &pan_strip[s_off..s_off + w],
-                params,
-                &mut row_r,
-                &mut row_g,
-                &mut row_b,
+        if eff_params.method == cogzilla_kernel::PansharpenMethod::Hpm {
+            hpm_r_strip.resize(strip_px, 0.0);
+            hpm_g_strip.resize(strip_px, 0.0);
+            hpm_b_strip.resize(strip_px, 0.0);
+            cogzilla_kernel::pansharpen_hpm_strip(
+                &band_strips[0],
+                &band_strips[1],
+                &band_strips[2],
+                nir_strip,
+                pan_strip,
+                w,
+                sh,
+                halo,
+                &eff_params,
+                &mut hpm_r_strip[..strip_px],
+                &mut hpm_g_strip[..strip_px],
+                &mut hpm_b_strip[..strip_px],
             );
             if is_float {
-                out_r_plane[dst_off..dst_off + w].copy_from_slice(&row_r);
-                out_g_plane[dst_off..dst_off + w].copy_from_slice(&row_g);
-                out_b_plane[dst_off..dst_off + w].copy_from_slice(&row_b);
+                let dst_off = row0 * w;
+                out_r_plane[dst_off..dst_off + strip_px].copy_from_slice(&hpm_r_strip[..strip_px]);
+                out_g_plane[dst_off..dst_off + strip_px].copy_from_slice(&hpm_g_strip[..strip_px]);
+                out_b_plane[dst_off..dst_off + strip_px].copy_from_slice(&hpm_b_strip[..strip_px]);
             } else {
-                for x in 0..w {
-                    let (ro, go, bo) = (row_r[x], row_g[x], row_b[x]);
+                let dst_off = row0 * w;
+                for i in 0..strip_px {
+                    let (ro, go, bo) = (hpm_r_strip[i], hpm_g_strip[i], hpm_b_strip[i]);
                     if !(ro.is_nan() || go.is_nan() || bo.is_nan()) {
-                        let px = (dst_off + x) * 4;
+                        let px = (dst_off + i) * 4;
                         rgba[px] = ((ro - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
                         rgba[px + 1] = ((go - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
                         rgba[px + 2] = ((bo - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
                         rgba[px + 3] = 255;
+                    }
+                }
+            }
+        } else {
+            for sy in 0..sh {
+                let s_off = sy * w;
+                let dst_off = (row0 + sy) * w;
+                cogzilla_kernel::pansharpen_scanline(
+                    &band_strips[0][s_off..s_off + w],
+                    &band_strips[1][s_off..s_off + w],
+                    &band_strips[2][s_off..s_off + w],
+                    nir_strip.map(|n| &n[s_off..s_off + w]),
+                    &pan_strip[s_off..s_off + w],
+                    &eff_params,
+                    &mut row_r,
+                    &mut row_g,
+                    &mut row_b,
+                );
+                if is_float {
+                    out_r_plane[dst_off..dst_off + w].copy_from_slice(&row_r);
+                    out_g_plane[dst_off..dst_off + w].copy_from_slice(&row_g);
+                    out_b_plane[dst_off..dst_off + w].copy_from_slice(&row_b);
+                } else {
+                    for x in 0..w {
+                        let (ro, go, bo) = (row_r[x], row_g[x], row_b[x]);
+                        if !(ro.is_nan() || go.is_nan() || bo.is_nan()) {
+                            let px = (dst_off + x) * 4;
+                            rgba[px] = ((ro - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
+                            rgba[px + 1] = ((go - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
+                            rgba[px + 2] = ((bo - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                            rgba[px + 3] = 255;
+                        }
                     }
                 }
             }

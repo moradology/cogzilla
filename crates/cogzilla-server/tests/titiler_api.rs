@@ -10208,6 +10208,43 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
     assert_eq!(sh_600, vec![4, 600, 600]);
     assert!(vals_600[3 * 600 * 600..].iter().all(|&m| m == 65_535.0));
 
+    // HPM pansharpening: preview + strip-chunked 600x600 vs sub-strip around row 256 seam (must agree cleanly).
+    let (_, sh_hpm, vals_hpm) = fetch_npy(format!(
+        "{base}/stac/preview.npy?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22hpm%22%7D"
+    ))
+    .await;
+    assert_eq!(sh_hpm, vec![4, 128, 128]);
+    assert!(vals_hpm[3 * 128 * 128..].iter().all(|&m| m == 65_535.0));
+
+    let (_, sh_hpm_600, vals_hpm_600) = fetch_npy(format!(
+        "{base}/stac/bbox/{bbox_str}/600x600.npy?coord_crs=EPSG:32610&dst_crs=EPSG:32610&url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22hpm%22%7D"
+    ))
+    .await;
+    assert_eq!(sh_hpm_600, vec![4, 600, 600]);
+    // Render a single-strip 600x64 window spanning rows 224..288 (across the 256-row strip boundary)
+    // and verify exact agreement with the strip-chunked 600x600 output (0 seam error).
+    let dly = 1800.0 / 600.0;
+    let seam_ymax = (oy - 60.0) - 224.0 * dly;
+    let seam_ymin = (oy - 60.0) - 288.0 * dly;
+    let seam_bbox = format!("{:.8},{:.8},{:.8},{:.8}", ox + 60.0, seam_ymin, ox + 1860.0, seam_ymax);
+    let (_, sh_seam, vals_seam) = fetch_npy(format!(
+        "{base}/stac/bbox/{seam_bbox}/600x64.npy?coord_crs=EPSG:32610&dst_crs=EPSG:32610&url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22hpm%22%7D"
+    ))
+    .await;
+    assert_eq!(sh_seam, vec![4, 64, 600]);
+    for c in 0..3 {
+        let p600 = &vals_hpm_600[c * 600 * 600 + 224 * 600..c * 600 * 600 + 288 * 600];
+        let pseam = &vals_seam[c * 600 * 64..(c + 1) * 600 * 64];
+        for (idx, (&a, &b)) in p600.iter().zip(pseam.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1.0,
+                "HPM 256-row strip seam mismatch on band {c} at idx={idx} (row={}, col={}): 600x600={a} vs 600x64={b}",
+                224 + idx / 600,
+                idx % 600
+            );
+        }
+    }
+
     // Optional export for visual PR comparison panel.
     if let Some(dir) = std::env::var_os("COGZILLA_WRITE_DEMO_DIR") {
         let out_dir = PathBuf::from(dir);
@@ -10336,6 +10373,238 @@ async fn cog_tiles_bbox_point_support_omerc_and_krovak_5514() {
         assert_eq!(tile_vals.len(), 256 * 256);
         assert!(tile_vals.iter().any(|v| v.is_finite() && *v > 0.0));
     }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_synthetic_4326_tiled_sample_tiff(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    bands: u16,
+    bits_per_sample: u16,
+    sample_format: u16,
+    origin_lon: f64,
+    origin_lat: f64,
+    pixel_deg: f64,
+    raw_pixels: &[u8],
+) {
+    let mut buf = Vec::<u8>::new();
+    buf.extend_from_slice(b"II");
+    buf.extend_from_slice(&42u16.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+
+    let num_entries: u16 = 14;
+    let ifd_size = 2 + (num_entries as usize) * 12 + 4;
+    let bps_ool = if bands > 2 { bands as u32 * 2 } else { 0 };
+    let sf_ool = if bands > 2 { bands as u32 * 2 } else { 0 };
+    let scale_off = (8 + ifd_size) as u32;
+    let tiepoint_off = scale_off + 24;
+    let geokey_off = tiepoint_off + 48;
+    let bps_off = geokey_off + 24;
+    let sf_off = bps_off + bps_ool;
+    let pixel_off = sf_off + sf_ool;
+
+    let inline_u16_pair = |v: u16| -> u32 {
+        if bands == 1 {
+            u32::from(v)
+        } else {
+            u32::from(v) | (u32::from(v) << 16)
+        }
+    };
+    let push_entry = |b: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+        b.extend_from_slice(&tag.to_le_bytes());
+        b.extend_from_slice(&ty.to_le_bytes());
+        b.extend_from_slice(&count.to_le_bytes());
+        b.extend_from_slice(&val.to_le_bytes());
+    };
+
+    buf.extend_from_slice(&num_entries.to_le_bytes());
+    push_entry(&mut buf, 256, 4, 1, width);
+    push_entry(&mut buf, 257, 4, 1, height);
+    push_entry(
+        &mut buf,
+        258,
+        3,
+        u32::from(bands),
+        if bands > 2 { bps_off } else { inline_u16_pair(bits_per_sample) },
+    );
+    push_entry(&mut buf, 259, 3, 1, 1);
+    push_entry(&mut buf, 262, 3, 1, 1);
+    push_entry(&mut buf, 277, 3, 1, u32::from(bands));
+    push_entry(&mut buf, 322, 4, 1, width);
+    push_entry(&mut buf, 323, 4, 1, height);
+    push_entry(&mut buf, 324, 4, 1, pixel_off);
+    push_entry(&mut buf, 325, 4, 1, raw_pixels.len() as u32);
+    push_entry(
+        &mut buf,
+        339,
+        3,
+        u32::from(bands),
+        if bands > 2 { sf_off } else { inline_u16_pair(sample_format) },
+    );
+    push_entry(&mut buf, 33550, 12, 3, scale_off);
+    push_entry(&mut buf, 33922, 12, 6, tiepoint_off);
+    push_entry(&mut buf, 34735, 3, 12, geokey_off);
+    buf.extend_from_slice(&0u32.to_le_bytes());
+
+    for v in [pixel_deg, pixel_deg, 0.0f64] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [0.0f64, 0.0, 0.0, origin_lon, origin_lat, 0.0] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    if bands > 2 {
+        for _ in 0..bands {
+            buf.extend_from_slice(&bits_per_sample.to_le_bytes());
+        }
+        for _ in 0..bands {
+            buf.extend_from_slice(&sample_format.to_le_bytes());
+        }
+    }
+    assert_eq!(buf.len(), pixel_off as usize);
+    buf.extend_from_slice(raw_pixels);
+    std::fs::write(path, &buf).unwrap();
+}
+
+#[tokio::test]
+async fn complex_sar_cog_cint16_cfloat32_phase_coherence_refined_lee_and_void_501() {
+    let tmp = std::env::temp_dir().join(format!("cogzilla_complex_sar_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let w = 64u32;
+    let h = 64u32;
+    let mut cint16_bytes = Vec::with_capacity((w * h * 4) as usize);
+    for _ in 0..w * h {
+        cint16_bytes.extend_from_slice(&3i16.to_le_bytes());
+        cint16_bytes.extend_from_slice(&4i16.to_le_bytes());
+    }
+    let cint16_path = tmp.join("slc_cint16.tif");
+    write_synthetic_4326_tiled_sample_tiff(&cint16_path, w, h, 1, 32, 5, 0.0, 3.2, 0.05, &cint16_bytes);
+
+    let mut cf32_bytes = Vec::with_capacity((w * h * 2 * 8) as usize);
+    let cos45 = std::f32::consts::FRAC_1_SQRT_2;
+    let sin45 = std::f32::consts::FRAC_1_SQRT_2;
+    for _r in 0..h {
+        for c in 0..w {
+            let re1 = -1.0f32;
+            let im1 = if c < w / 2 { 0.01f32 } else { -0.01f32 };
+            let re2 = re1 * cos45 - im1 * sin45;
+            let im2 = re1 * sin45 + im1 * cos45;
+            cf32_bytes.extend_from_slice(&re1.to_le_bytes());
+            cf32_bytes.extend_from_slice(&im1.to_le_bytes());
+            cf32_bytes.extend_from_slice(&re2.to_le_bytes());
+            cf32_bytes.extend_from_slice(&im2.to_le_bytes());
+        }
+    }
+    let cf32_path = tmp.join("slc_cf32.tif");
+    write_synthetic_4326_tiled_sample_tiff(&cf32_path, w, h, 2, 64, 6, 0.0, 3.2, 0.05, &cf32_bytes);
+
+    let void_bytes = vec![0u8; (w * h * 4) as usize];
+    let void_path = tmp.join("void_sf4.tif");
+    write_synthetic_4326_tiled_sample_tiff(&void_path, w, h, 1, 32, 4, 0.0, 3.2, 0.05, &void_bytes);
+
+    let (base, client) = {
+        let engine = Arc::new(TileEngine::new(64 * 1024 * 1024));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_listener(engine, listener).await;
+        });
+        (format!("http://{addr}"), reqwest::Client::new())
+    };
+
+    for (mode, expected) in [
+        ("amplitude", 5.0f64),
+        ("intensity", 25.0),
+        ("real", 3.0),
+        ("imag", 4.0),
+    ] {
+        let resp = client
+            .get(format!(
+                "{base}/cog/preview.npy?url={}&complex_mode={mode}",
+                cint16_path.display()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "CInt16 {mode} failed");
+        let bytes = resp.bytes().await.unwrap();
+        let (_shape, vals) = decode_npy_any(&bytes);
+        let center = vals[32 * 64 + 32];
+        assert!(
+            (center - expected).abs() < 1e-3,
+            "CInt16 {mode} expected {expected}, got {center}"
+        );
+    }
+
+    let rlee_resp = client
+        .get(format!(
+            "{base}/cog/preview.npy?url={}&algorithm=refined_lee&algorithm_params=%7B%22window%22:5,%22looks%22:4%7D",
+            cint16_path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rlee_resp.status().as_u16(), 200);
+    let (_rsh, rvals) = decode_npy_any(&rlee_resp.bytes().await.unwrap());
+    assert!((rvals[32 * 64 + 32] - 25.0).abs() < 1e-2);
+
+    let bbox_url = format!(
+        "{base}/cog/bbox/1.525,1.5,1.675,1.7/3x2.npy?coord_crs=EPSG:4326&dst_crs=EPSG:4326&url={}&complex_mode=phase&resampling=bilinear",
+        cf32_path.display()
+    );
+    let phase_resp = client.get(&bbox_url).send().await.unwrap();
+    assert_eq!(phase_resp.status().as_u16(), 200);
+    let (ph_shape, ph_vals) = decode_npy_any(&phase_resp.bytes().await.unwrap());
+    assert_eq!(ph_shape, vec![2, 2, 3]);
+    let mid_phase = ph_vals[1];
+    assert!(
+        mid_phase.abs() > 3.1,
+        "phase branch-cut bilinear midpoint must stay near ±π, got {mid_phase}"
+    );
+
+    let ph_png = client
+        .get(format!(
+            "{base}/cog/preview.png?url={}&complex_mode=phase&resampling=bilinear",
+            cf32_path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ph_png.status().as_u16(), 200);
+    let png_b = ph_png.bytes().await.unwrap();
+    assert_eq!(&png_b[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(u32::from_be_bytes(png_b[16..20].try_into().unwrap()), 64);
+    assert_eq!(u32::from_be_bytes(png_b[20..24].try_into().unwrap()), 64);
+
+    let coh_resp = client
+        .get(format!(
+            "{base}/cog/preview.npy?url={}&complex_mode=coherence&bidx=1,2",
+            cf32_path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(coh_resp.status().as_u16(), 200);
+    let (_csh, cvals) = decode_npy_any(&coh_resp.bytes().await.unwrap());
+    assert!(
+        cvals[32 * 64 + 16] > 0.99,
+        "correlated 2-band CFloat32 coherence expected ~1.0, got {}",
+        cvals[32 * 64 + 16]
+    );
+
+    let void_resp = client
+        .get(format!("{base}/cog/preview.npy?url={}", void_path.display()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(void_resp.status().as_u16(), 501);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

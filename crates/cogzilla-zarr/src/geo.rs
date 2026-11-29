@@ -1179,8 +1179,14 @@ fn append_native_as_f64(bytes: &[u8], dtype: SampleType, count: usize, out: &mut
                 out.push(f as f64);
             }
         }
-        SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12 => {
-            unreachable!("Zarr stores never produce bit-packed TIFF sample types")
+        SampleType::Uint1
+        | SampleType::Uint4
+        | SampleType::Uint12
+        | SampleType::CInt16
+        | SampleType::CInt32
+        | SampleType::CFloat32
+        | SampleType::CFloat64 => {
+            unreachable!("Zarr coordinate arrays never use bit-packed or complex sample types")
         }
     }
 }

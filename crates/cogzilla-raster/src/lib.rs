@@ -54,17 +54,47 @@ pub enum SampleType {
     Float32,
     /// IEEE-754 64-bit float (scientific / geodetic rasters).
     Float64,
+    /// Complex signed 16-bit integer `(re: i16, im: i16)` (TIFF `SampleFormat=5`, 32 bpp).
+    CInt16,
+    /// Complex signed 32-bit integer `(re: i32, im: i32)` (TIFF `SampleFormat=5`, 64 bpp).
+    CInt32,
+    /// Complex IEEE-754 32-bit float `(re: f32, im: f32)` (TIFF `SampleFormat=6`, 64 bpp; Zarr `complex64`).
+    CFloat32,
+    /// Complex IEEE-754 64-bit float `(re: f64, im: f64)` (TIFF `SampleFormat=6`, 128 bpp; Zarr `complex128`).
+    CFloat64,
 }
 
 impl SampleType {
+    /// True for complex `(re, im)` sample types (`CInt16`, `CInt32`, `CFloat32`, `CFloat64`).
+    #[inline(always)]
+    pub const fn is_complex(self) -> bool {
+        matches!(
+            self,
+            Self::CInt16 | Self::CInt32 | Self::CFloat32 | Self::CFloat64
+        )
+    }
+
+    /// Byte width of a single scalar component (`2` for `CInt16`, `4` for `CInt32`/`CFloat32`,
+    /// `8` for `CFloat64`, and equal to [`Self::bytes_per_sample`] for real types).
+    #[inline(always)]
+    pub const fn component_bytes(self) -> usize {
+        match self {
+            Self::CInt16 => 2,
+            Self::CInt32 | Self::CFloat32 => 4,
+            Self::CFloat64 => 8,
+            _ => self.bytes_per_sample(),
+        }
+    }
+
     /// Storage width of one unpacked sample in bytes.
     #[inline(always)]
     pub const fn bytes_per_sample(self) -> usize {
         match self {
             Self::Bool | Self::Uint1 | Self::Uint4 | Self::Uint8 | Self::Int8 => 1,
             Self::Uint12 | Self::Uint16 | Self::Int16 | Self::Float16 => 2,
-            Self::Uint32 | Self::Int32 | Self::Float32 => 4,
-            Self::Uint64 | Self::Int64 | Self::Float64 => 8,
+            Self::Uint32 | Self::Int32 | Self::Float32 | Self::CInt16 => 4,
+            Self::Uint64 | Self::Int64 | Self::Float64 | Self::CInt32 | Self::CFloat32 => 8,
+            Self::CFloat64 => 16,
         }
     }
 
@@ -103,6 +133,10 @@ impl SampleType {
             Self::Float16 => "float16",
             Self::Float32 => "float32",
             Self::Float64 => "float64",
+            Self::CInt16 => "cint16",
+            Self::CInt32 => "cint32",
+            Self::CFloat32 => "complex64",
+            Self::CFloat64 => "complex128",
         }
     }
 
@@ -128,11 +162,15 @@ impl SampleType {
             "float16" => Some(Self::Float16),
             "float32" => Some(Self::Float32),
             "float64" => Some(Self::Float64),
+            "cint16" | "CInt16" => Some(Self::CInt16),
+            "cint32" | "CInt32" => Some(Self::CInt32),
+            "complex64" | "CFloat32" => Some(Self::CFloat32),
+            "complex128" | "CFloat64" => Some(Self::CFloat64),
             _ => None,
         }
     }
 
-    /// Little-endian NumPy `.npy` descriptor string (`"|u1"`, `"<u2"`, `"<f4"`, …).
+    /// Little-endian NumPy `.npy` descriptor string (`"|u1"`, `"<u2"`, `"<f4"`, `"<c8"`, `"<c16"`, …).
     #[inline(always)]
     pub const fn npy_descr(self) -> &'static str {
         match self {
@@ -148,12 +186,14 @@ impl SampleType {
             Self::Float16 => "<f2",
             Self::Float32 => "<f4",
             Self::Float64 => "<f8",
+            Self::CInt16 | Self::CFloat32 => "<c8",
+            Self::CInt32 | Self::CFloat64 => "<c16",
         }
     }
 
     /// The `(min, max)` range of the dtype this type is *reported* as (`gdal_name`), for
     /// TiTiler's `dtype_ranges` default rescale. Packed types (`Uint1`, `Uint4`, `Uint12`)
-    /// report their unpacked GDAL dtype's range (`0..255` / `0..65535`); floats return `None`.
+    /// report their unpacked GDAL dtype's range (`0..255` / `0..65535`); floats and complex return `None`.
     #[inline(always)]
     pub const fn reported_range(self) -> Option<(f32, f32)> {
         match self {
@@ -166,12 +206,18 @@ impl SampleType {
             Self::Int32 => Some((i32::MIN as f32, i32::MAX as f32)),
             Self::Uint64 => Some((0.0, u64::MAX as f32)),
             Self::Int64 => Some((i64::MIN as f32, i64::MAX as f32)),
-            Self::Float16 | Self::Float32 | Self::Float64 => None,
+            Self::Float16
+            | Self::Float32
+            | Self::Float64
+            | Self::CInt16
+            | Self::CInt32
+            | Self::CFloat32
+            | Self::CFloat64 => None,
         }
     }
 
     /// The exact `(min, max)` values this sample type can actually store (`f64`), or `None`
-    /// for floating-point types. Used for post-resample clamping (preventing cubic/lanczos
+    /// for floating-point and complex types. Used for post-resample clamping (preventing cubic/lanczos
     /// overshoot past packed bit widths: `Uint1` `0..1`, `Uint4` `0..15`, `Uint12` `0..4095`)
     /// and integer-range checks.
     #[inline(always)]
@@ -188,18 +234,105 @@ impl SampleType {
             Self::Int32 => Some((i32::MIN as f64, i32::MAX as f64)),
             Self::Uint64 => Some((0.0, u64::MAX as f64)),
             Self::Int64 => Some((i64::MIN as f64, i64::MAX as f64)),
-            Self::Float16 | Self::Float32 | Self::Float64 => None,
+            Self::Float16
+            | Self::Float32
+            | Self::Float64
+            | Self::CInt16
+            | Self::CInt32
+            | Self::CFloat32
+            | Self::CFloat64 => None,
         }
     }
 
     /// True when the sample type has values that cannot be represented exactly in IEEE-754 `f32`
-    /// (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`), requiring `f64` storage on data paths.
+    /// (`Uint32`, `Int32`, `Uint64`, `Int64`, `Float64`, `CInt32`, `CFloat64`), requiring `f64` storage on data paths.
     #[inline(always)]
     pub const fn needs_f64(self) -> bool {
         matches!(
             self,
-            Self::Uint32 | Self::Int32 | Self::Uint64 | Self::Int64 | Self::Float64
+            Self::Uint32
+                | Self::Int32
+                | Self::Uint64
+                | Self::Int64
+                | Self::Float64
+                | Self::CInt32
+                | Self::CFloat64
         )
+    }
+}
+
+/// On-the-fly scalar/interferometric projection applied after Cartesian `(re, im)` resampling
+/// of complex SAR / InSAR datasets (`CInt16`, `CInt32`, `CFloat32`, `CFloat64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ComplexMode {
+    /// Magnitude `sqrt(re^2 + im^2)`.
+    #[default]
+    Amplitude,
+    /// Linear backscatter power `re^2 + im^2`.
+    Intensity,
+    /// Decibel backscatter `10 * log10(re^2 + im^2)`.
+    Db,
+    /// Cyclic wrapped interferogram phase `atan2(im, re)` in `[-pi, pi]`.
+    Phase,
+    /// Real part `re`.
+    Real,
+    /// Imaginary part `im`.
+    Imag,
+    /// Two-band interferometric complex coherence `|sum(z1 * conj(z2))| / sqrt(sum(|z1|^2) * sum(|z2|^2))`.
+    Coherence,
+}
+
+impl ComplexMode {
+    /// Parse a `complex_mode` query parameter (ASCII case-insensitive).
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        let mut buf = [0u8; 16];
+        let b = s.as_bytes();
+        if b.len() > buf.len() {
+            return None;
+        }
+        for (dst, &src) in buf.iter_mut().zip(b) {
+            *dst = src.to_ascii_lowercase();
+        }
+        match std::str::from_utf8(&buf[..b.len()]).ok()? {
+            "amplitude" | "amp" | "mag" | "magnitude" => Some(Self::Amplitude),
+            "intensity" | "power" | "pwr" => Some(Self::Intensity),
+            "db" => Some(Self::Db),
+            "phase" | "angle" => Some(Self::Phase),
+            "real" | "re" => Some(Self::Real),
+            "imag" | "im" => Some(Self::Imag),
+            "coherence" | "coh" => Some(Self::Coherence),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Amplitude => "amplitude",
+            Self::Intensity => "intensity",
+            Self::Db => "db",
+            Self::Phase => "phase",
+            Self::Real => "real",
+            Self::Imag => "imag",
+            Self::Coherence => "coherence",
+        }
+    }
+
+    /// True if this mode evaluates a two-band interferometric coherence pair.
+    #[inline(always)]
+    pub const fn is_coherence(self) -> bool {
+        matches!(self, Self::Coherence)
+    }
+
+    /// Sensible default visual rescale range for this projection mode.
+    #[inline(always)]
+    pub const fn default_rescale(self) -> (f32, f32) {
+        match self {
+            Self::Db => (-25.0, 0.0),
+            Self::Phase => (-std::f32::consts::PI, std::f32::consts::PI),
+            Self::Coherence => (0.0, 1.0),
+            Self::Amplitude | Self::Intensity | Self::Real | Self::Imag => (0.0, 1.0),
+        }
     }
 }
 
@@ -393,9 +526,13 @@ mod tests {
             SampleType::Float16,
             SampleType::Float32,
             SampleType::Float64,
+            SampleType::CInt16,
+            SampleType::CInt32,
+            SampleType::CFloat32,
+            SampleType::CFloat64,
         ];
         for st in all {
-            assert!(matches!(st.bytes_per_sample(), 1 | 2 | 4 | 8));
+            assert!(matches!(st.bytes_per_sample(), 1 | 2 | 4 | 8 | 16));
             assert_eq!(st.gdal_name(), st.numpy_name());
             let parsed = SampleType::from_numpy_name(st.numpy_name()).unwrap();
             if matches!(st, SampleType::Uint1 | SampleType::Uint4) {
@@ -405,7 +542,7 @@ mod tests {
             } else {
                 assert_eq!(parsed, st);
             }
-            assert!(st.npy_descr().len() == 3);
+            assert!(matches!(st.npy_descr().len(), 3 | 4));
         }
         assert_eq!(SampleType::Uint1.reported_range(), Some((0.0, 255.0)));
         assert_eq!(SampleType::Uint1.storable_range(), Some((0.0, 1.0)));
@@ -477,6 +614,8 @@ mod tests {
         assert!(SampleType::Uint64.needs_f64());
         assert!(SampleType::Int64.needs_f64());
         assert!(SampleType::Float64.needs_f64());
+        assert!(SampleType::CInt32.needs_f64());
+        assert!(SampleType::CFloat64.needs_f64());
         for narrow in [
             SampleType::Bool,
             SampleType::Uint1,
@@ -488,11 +627,20 @@ mod tests {
             SampleType::Int16,
             SampleType::Float16,
             SampleType::Float32,
+            SampleType::CInt16,
+            SampleType::CFloat32,
         ] {
             assert!(!narrow.needs_f64(), "{narrow:?} should not require f64");
         }
-        assert_eq!(SampleType::from_numpy_name("complex64"), None);
+        assert_eq!(SampleType::from_numpy_name("complex64"), Some(SampleType::CFloat32));
+        assert_eq!(SampleType::from_numpy_name("complex128"), Some(SampleType::CFloat64));
+        assert_eq!(SampleType::from_numpy_name("cint16"), Some(SampleType::CInt16));
+        assert_eq!(SampleType::from_numpy_name("cint32"), Some(SampleType::CInt32));
+        assert_eq!(SampleType::from_numpy_name("float128"), None);
         assert_eq!(SampleType::from_numpy_name(""), None);
+        assert_eq!(ComplexMode::from_str_opt("phase"), Some(ComplexMode::Phase));
+        assert_eq!(ComplexMode::from_str_opt("Coherence"), Some(ComplexMode::Coherence));
+        assert_eq!(ComplexMode::from_str_opt("bogus"), None);
     }
 
     #[test]

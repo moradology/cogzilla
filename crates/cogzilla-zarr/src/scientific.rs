@@ -102,11 +102,13 @@ fn ensure_numeric_zarr_dtype(
     codec: &str,
     chunk_key: &str,
 ) -> Result<(), ZarrError> {
-    if matches!(dtype, SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12) {
+    if matches!(dtype, SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12)
+        || dtype.is_complex()
+    {
         return Err(codec_err(
             codec,
             chunk_key,
-            format!("packed sample type {} is not supported in Zarr", dtype.numpy_name()),
+            format!("sample type {} is not supported by codec {codec}", dtype.numpy_name()),
         ));
     }
     Ok(())
@@ -470,7 +472,13 @@ fn read_scalar(chunk: &[u8], dtype: SampleType, endian: Endianness) -> Scalar {
         SampleType::Uint64 => Scalar::U64(read_u64(chunk, endian)),
         SampleType::Int64 => Scalar::I64(read_u64(chunk, endian) as i64),
         SampleType::Float64 => Scalar::F64(f64::from_bits(read_u64(chunk, endian))),
-        SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12 => unreachable!(),
+        SampleType::Uint1
+        | SampleType::Uint4
+        | SampleType::Uint12
+        | SampleType::CInt16
+        | SampleType::CInt32
+        | SampleType::CFloat32
+        | SampleType::CFloat64 => unreachable!(),
     }
 }
 
@@ -489,7 +497,13 @@ fn write_scalar_ne(out: &mut Vec<u8>, dtype: SampleType, val: Scalar) {
         SampleType::Uint64 => out.extend_from_slice(&val.as_u64().to_ne_bytes()),
         SampleType::Int64 => out.extend_from_slice(&val.as_i64().to_ne_bytes()),
         SampleType::Float64 => out.extend_from_slice(&val.as_f64().to_ne_bytes()),
-        SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12 => unreachable!(),
+        SampleType::Uint1
+        | SampleType::Uint4
+        | SampleType::Uint12
+        | SampleType::CInt16
+        | SampleType::CInt32
+        | SampleType::CFloat32
+        | SampleType::CFloat64 => unreachable!(),
     }
 }
 
@@ -644,7 +658,14 @@ pub(crate) fn decode_delta(
                 out.extend_from_slice(&acc.to_ne_bytes());
             }
         }
-        SampleType::Bool | SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12 => {
+        SampleType::Bool
+        | SampleType::Uint1
+        | SampleType::Uint4
+        | SampleType::Uint12
+        | SampleType::CInt16
+        | SampleType::CInt32
+        | SampleType::CFloat32
+        | SampleType::CFloat64 => {
             unreachable!()
         }
     }

@@ -3067,3 +3067,113 @@ async fn zarr_curvilinear_2d_swath_antimeridian_nan_and_all_routes() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn complex_sar_zarr_c8_and_v8_rejected() {
+    let tmp_dir = std::env::temp_dir().join(format!("cogzilla_zarr_c8_http_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let c8_dir = tmp_dir.join("slc_c8.zarr");
+    let v8_dir = tmp_dir.join("void_v8.zarr");
+    for d in [&c8_dir, &v8_dir] {
+        std::fs::create_dir_all(d.join("y")).unwrap();
+        std::fs::create_dir_all(d.join("x")).unwrap();
+        std::fs::create_dir_all(d.join("slc")).unwrap();
+    }
+
+    let ys: Vec<f64> = (0..16).map(|r| 3.15 - (r as f64) * 0.1).collect();
+    let xs: Vec<f64> = (0..16).map(|c| 0.05 + (c as f64) * 0.1).collect();
+    for d in [&c8_dir, &v8_dir] {
+        std::fs::write(d.join("y/0"), ys.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        std::fs::write(d.join("x/0"), xs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    }
+
+    let mut c8_chunk = Vec::with_capacity(16 * 16 * 8);
+    for _r in 0..16 {
+        for c in 0..16 {
+            let re = -1.0f32;
+            let im = if c < 8 { 0.01f32 } else { -0.01f32 };
+            c8_chunk.extend_from_slice(&re.to_le_bytes());
+            c8_chunk.extend_from_slice(&im.to_le_bytes());
+        }
+    }
+    std::fs::write(c8_dir.join("slc/0.0"), &c8_chunk).unwrap();
+    let c8_meta = serde_json::json!({
+        "zarr_consolidated_format": 1,
+        "metadata": {
+            ".zgroup": {"zarr_format": 2},
+            ".zattrs": {"Conventions": "CF-1.8"},
+            "y/.zarray": {"zarr_format": 2, "shape": [16], "chunks": [16], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+            "x/.zarray": {"zarr_format": 2, "shape": [16], "chunks": [16], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+            "slc/.zarray": {"zarr_format": 2, "shape": [16, 16], "chunks": [16, 16], "dtype": "<c8", "compressor": null, "filters": null, "fill_value": null},
+            "slc/.zattrs": {"_ARRAY_DIMENSIONS": ["y", "x"], "grid_mapping": "spatial_ref"},
+            "spatial_ref/.zarray": {"zarr_format": 2, "shape": [], "chunks": [], "dtype": "<i8", "compressor": null, "filters": null, "fill_value": 0},
+            "spatial_ref/.zattrs": {"grid_mapping_name": "latitude_longitude"}
+        }
+    });
+    std::fs::write(c8_dir.join(".zmetadata"), serde_json::to_vec(&c8_meta).unwrap()).unwrap();
+
+    std::fs::write(v8_dir.join("slc/0.0"), vec![0u8; 16 * 16 * 8]).unwrap();
+    let v8_meta = serde_json::json!({
+        "zarr_consolidated_format": 1,
+        "metadata": {
+            ".zgroup": {"zarr_format": 2},
+            ".zattrs": {"Conventions": "CF-1.8"},
+            "y/.zarray": {"zarr_format": 2, "shape": [16], "chunks": [16], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+            "x/.zarray": {"zarr_format": 2, "shape": [16], "chunks": [16], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+            "slc/.zarray": {"zarr_format": 2, "shape": [16, 16], "chunks": [16, 16], "dtype": "|V8", "compressor": null, "filters": null, "fill_value": null},
+            "slc/.zattrs": {"_ARRAY_DIMENSIONS": ["y", "x"], "grid_mapping": "spatial_ref"},
+            "spatial_ref/.zarray": {"zarr_format": 2, "shape": [], "chunks": [], "dtype": "<i8", "compressor": null, "filters": null, "fill_value": 0},
+            "spatial_ref/.zattrs": {"grid_mapping_name": "latitude_longitude"}
+        }
+    });
+    std::fs::write(v8_dir.join(".zmetadata"), serde_json::to_vec(&v8_meta).unwrap()).unwrap();
+
+    let engine = test_engine();
+    let c8_url = c8_dir.to_string_lossy().to_string();
+    let v8_url = v8_dir.to_string_lossy().to_string();
+
+    let (st_amp, _, amp_npy) = get_bytes(
+        &engine,
+        &format!("/zarr/preview.npy?url={c8_url}&complex_mode=amplitude"),
+        None,
+    )
+    .await;
+    assert_eq!(st_amp, StatusCode::OK);
+    let hlen = u16::from_le_bytes([amp_npy[8], amp_npy[9]]) as usize;
+    let f0 = f32::from_le_bytes(amp_npy[10 + hlen..14 + hlen].try_into().unwrap());
+    assert!((f0 - (1.0f32).hypot(0.01)).abs() < 1e-4, "expected amplitude ~1.00005, got {f0}");
+
+    let (st_ph, _, ph_npy) = get_bytes(
+        &engine,
+        &format!("/zarr/bbox/0.65,1.5,0.95,1.8/3x2.npy?coord_crs=EPSG:4326&dst_crs=EPSG:4326&url={c8_url}&complex_mode=phase&resampling=bilinear"),
+        None,
+    )
+    .await;
+    assert_eq!(st_ph, StatusCode::OK);
+    let ph_hlen = u16::from_le_bytes([ph_npy[8], ph_npy[9]]) as usize;
+    let mid = f32::from_le_bytes(ph_npy[10 + ph_hlen + 4..10 + ph_hlen + 8].try_into().unwrap());
+    assert!(
+        mid.abs() > 3.1,
+        "Zarr <c8 phase branch-cut bilinear midpoint must stay near ±π, got {mid}"
+    );
+
+    let (st_pt, pt_ph) = get_json(
+        &engine,
+        &format!("/zarr/point/{},{}?url={c8_url}&complex_mode=phase", xs[3], ys[3]),
+    )
+    .await;
+    assert_eq!(st_pt, StatusCode::OK, "zarr complex point failed: {pt_ph}");
+    assert!(pt_ph["values"][0].as_f64().unwrap() > 3.1);
+
+    let (st_v8, _, body_v8) = get_bytes(
+        &engine,
+        &format!("/zarr/preview.npy?url={v8_url}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_v8, StatusCode::BAD_REQUEST);
+    let msg_v8 = std::str::from_utf8(&body_v8).unwrap();
+    assert!(msg_v8.contains("V8"), "expected V8 dtype in error, got: {msg_v8}");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

@@ -492,8 +492,8 @@ fn xyz_bounds_and_http_error_status_mapping() {
         cogzilla_tiff::TiffError::UnsupportedCompression(34712),
         cogzilla_tiff::TiffError::UnsupportedPredictor(99),
         cogzilla_tiff::TiffError::UnsupportedSampleFormat {
-            format: 5,
-            bits: 128,
+            format: 4,
+            bits: 32,
         },
         cogzilla_tiff::TiffError::UnsupportedGcpGeoreferencing(2),
     ] {
@@ -516,7 +516,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
     // AlgorithmFactory JSON responses (/algorithms and /algorithms/{id})
     let algs = list_algorithms_json("http://localhost:8080");
     let list = algs["algorithms"].as_array().unwrap();
-    assert_eq!(list.len(), 32);
+    assert_eq!(list.len(), 33);
     assert_eq!(list[0]["id"], "hillshade");
     assert_eq!(get_algorithm_json("multidirectional_hillshade").unwrap()["title"], "Multidirectional Hillshade");
     let sr = get_algorithm_json("shaded_relief").unwrap();

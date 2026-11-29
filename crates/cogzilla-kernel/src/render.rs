@@ -15,6 +15,7 @@ fn build_plte_opaque(lut: &ColormapLut) -> &[u8] {
     lut.rgb.as_flattened()
 }
 
+mod complex;
 mod dem;
 mod expr;
 mod horizon;
@@ -24,6 +25,12 @@ mod rgb;
 mod single_band;
 mod speckle;
 mod widened;
+
+pub use self::complex::{
+    ComplexMode, eval_coherence_plane, project_complex, project_complex_f64,
+    render_complex_coherence_tile, render_complex_tile, sample_complex_f64_general_scaled,
+    sample_complex_general_scaled, sample_complex_pair_scaled,
+};
 
 pub use self::dem::{
     CurvatureKind, DemAlgorithm, DemStencil3x3, OpennessKind, dem_gradient, encode_contours_rgb,
@@ -36,7 +43,8 @@ pub use self::horizon::{
     oklab_modulate_rgb_horizon,
 };
 pub use self::pansharpen::{
-    PansharpenMethod, PansharpenParams, pansharpen_pixel, pansharpen_scanline,
+    PansharpenMethod, PansharpenParams, lowpass_pan_box_into, pansharpen_hpm_strip,
+    pansharpen_pixel, pansharpen_scanline,
 };
 pub use self::speckle::{
     SpeckleAlgorithm, apply_speckle_post_planes, render_speckle_tile, speckle_filter_plane,
@@ -139,6 +147,12 @@ struct KernelScratch {
     sat_sum: Vec<f64>,
     sat_sq: Vec<f64>,
     sat_cnt: Vec<u32>,
+    diag_sw_sum: Vec<f64>,
+    diag_sw_sq: Vec<f64>,
+    diag_sw_cnt: Vec<u32>,
+    diag_nw_sum: Vec<f64>,
+    diag_nw_sq: Vec<f64>,
+    diag_nw_cnt: Vec<u32>,
 }
 
 impl KernelScratch {
@@ -153,6 +167,12 @@ impl KernelScratch {
             sat_sum: Vec::new(),
             sat_sq: Vec::new(),
             sat_cnt: Vec::new(),
+            diag_sw_sum: Vec::new(),
+            diag_sw_sq: Vec::new(),
+            diag_sw_cnt: Vec::new(),
+            diag_nw_sum: Vec::new(),
+            diag_nw_sq: Vec::new(),
+            diag_nw_cnt: Vec::new(),
         }
     }
 }

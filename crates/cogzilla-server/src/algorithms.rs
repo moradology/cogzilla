@@ -46,8 +46,31 @@ pub enum AlgorithmId {
     Contours,
     Lee,
     GammaMap,
+    RefinedLee,
     LuptonRgb,
     Pansharpen,
+}
+
+impl AlgorithmId {
+    /// Convert a speckle [`AlgorithmId`] (`Lee`, `GammaMap`, `RefinedLee`) into [`cogzilla_raster::SpeckleAlgorithm`].
+    #[inline]
+    pub const fn to_speckle_algorithm(
+        self,
+        window: u8,
+        looks: f32,
+        to_db: bool,
+    ) -> Option<cogzilla_raster::SpeckleAlgorithm> {
+        match self {
+            Self::Lee => Some(cogzilla_raster::SpeckleAlgorithm::Lee { window, looks, to_db }),
+            Self::GammaMap => {
+                Some(cogzilla_raster::SpeckleAlgorithm::GammaMap { window, looks, to_db })
+            }
+            Self::RefinedLee => {
+                Some(cogzilla_raster::SpeckleAlgorithm::RefinedLee { window, looks, to_db })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Dispatch family for an algorithm: neighbourhood/terrain DEM kernel, spatial windowed
@@ -144,7 +167,8 @@ impl OutputDtype {
             Self::SumWiden => Some(match read {
                 T::Bool | T::Uint1 | T::Uint4 | T::Uint8 | T::Uint12 | T::Uint16 | T::Uint32 | T::Uint64 => T::Uint64,
                 T::Int8 | T::Int16 | T::Int32 | T::Int64 => T::Int64,
-                T::Float16 => T::Float32,
+                T::Float16 | T::CInt16 | T::CFloat32 => T::Float32,
+                T::CInt32 | T::CFloat64 => T::Float64,
                 T::Float32 | T::Float64 => read,
             }),
             Self::MedianWiden => Some(if matches!(read, T::Float32) { T::Float32 } else { T::Float64 }),
@@ -869,7 +893,7 @@ const PANSHARPEN_PARAMS: &[ParamDef] = &[
         name: "method",
         title: "Method",
         description: Some("Pansharpening intensity-injection method"),
-        kind: ParamKind::StringEnum(&["brovey", "ihs", "weighted", "vey"]),
+        kind: ParamKind::StringEnum(&["brovey", "ihs", "weighted", "vey", "hpm"]),
         default: ParamDefault::Str("brovey"),
         min: 0.0,
         max: 0.0,
@@ -882,6 +906,24 @@ const PANSHARPEN_PARAMS: &[ParamDef] = &[
         default: ParamDefault::Null,
         min: -10.0,
         max: 10.0,
+    },
+    ParamDef {
+        name: "ratio",
+        title: "Ratio",
+        description: Some("Optional MS-to-PAN GSD ratio for HPM low-pass filtering (auto-inferred when omitted)"),
+        kind: ParamKind::OptionalFloat,
+        default: ParamDefault::Null,
+        min: 1.0,
+        max: 32.0,
+    },
+    ParamDef {
+        name: "sigma",
+        title: "Sigma",
+        description: Some("Optional Gaussian low-pass sigma in PAN pixels for HPM"),
+        kind: ParamKind::OptionalFloat,
+        default: ParamDefault::Null,
+        min: 0.25,
+        max: 16.0,
     },
 ];
 
@@ -1256,6 +1298,22 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         params: SPECKLE_PARAMS,
     },
     AlgorithmDef {
+        id: AlgorithmId::RefinedLee,
+        name: "refined_lee",
+        aliases: &["refinedlee", "refined-lee"],
+        title: "Refined Lee Speckle Filter",
+        pydantic_name: Some("RefinedLeeFilter"),
+        description: "8-directional edge-aligned O(1)/px Refined Lee (1981) SAR speckle filter in linear power domain.",
+        input_bands: None,
+        out_bands: None,
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: None,
+        out_max: None,
+        dem_margin: None,
+        kind: AlgorithmKind::Windowed,
+        params: SPECKLE_PARAMS,
+    },
+    AlgorithmDef {
         id: AlgorithmId::Curvature,
         name: "curvature",
         aliases: &[],
@@ -1435,6 +1493,7 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[29].name,
     ALGORITHMS[30].name,
     ALGORITHMS[31].name,
+    ALGORITHMS[32].name,
 ];
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).

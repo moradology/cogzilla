@@ -867,16 +867,20 @@ impl CogStore {
             _ => 1,
         };
         let px = (ifd.tile_width as usize) * (ifd.tile_height as usize);
-        let wide = matches!(
-            ifd.sample_type,
-            cogzilla_raster::SampleType::Uint32
-                | cogzilla_raster::SampleType::Int32
-                | cogzilla_raster::SampleType::Uint64
-                | cogzilla_raster::SampleType::Int64
-                | cogzilla_raster::SampleType::Float64
-        );
+        let wide = ifd.sample_type.needs_f64();
+        let complex = ifd.sample_type.is_complex();
         let band = || cogzilla_codec::DecodedBand {
-            data: if wide {
+            data: if complex && wide {
+                BandData::ComplexF64 {
+                    re: vec![fill; px].into_boxed_slice(),
+                    im: vec![0.0; px].into_boxed_slice(),
+                }
+            } else if complex {
+                BandData::ComplexF32 {
+                    re: cogzilla_codec::AlignedF32Slab::filled(px, fill as f32),
+                    im: cogzilla_codec::AlignedF32Slab::filled(px, 0.0),
+                }
+            } else if wide {
                 BandData::F64(vec![fill; px].into_boxed_slice())
             } else {
                 BandData::F32(cogzilla_codec::AlignedF32Slab::filled(px, fill as f32))
@@ -886,8 +890,8 @@ impl CogStore {
             stats: cogzilla_codec::BlockStats {
                 all_nodata: false,
                 no_nodata: true,
-                min: fill as f32,
-                max: fill as f32,
+                min: fill.abs() as f32,
+                max: fill.abs() as f32,
             },
         };
         let tile = Arc::new(DecodedTile { bands: (0..bands).map(|_| band()).collect() });

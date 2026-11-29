@@ -3136,6 +3136,556 @@ pub fn reconstruct_f64(
         .collect()
 }
 
+/// Normalize complex `(re, im)` against `finite_nodata` and update `BlockStats` on amplitude `hypot(re, im)`.
+#[inline(always)]
+fn check_complex_f32(
+    re_raw: f32,
+    im_raw: f32,
+    finite_nodata: Option<f32>,
+    any_valid: &mut bool,
+    any_nodata: &mut bool,
+    min_amp: &mut f32,
+    max_amp: &mut f32,
+) -> (f32, f32) {
+    if !re_raw.is_finite()
+        || !im_raw.is_finite()
+        || finite_nodata.is_some_and(|nd| re_raw == nd && (im_raw == 0.0 || im_raw == nd))
+    {
+        *any_nodata = true;
+        (f32::NAN, f32::NAN)
+    } else {
+        *any_valid = true;
+        let amp = re_raw.hypot(im_raw);
+        if amp < *min_amp {
+            *min_amp = amp;
+        }
+        if amp > *max_amp {
+            *max_amp = amp;
+        }
+        (re_raw, im_raw)
+    }
+}
+
+/// Normalize wide complex `(re, im)` against `finite_nodata` and update `BlockStats` on amplitude `hypot(re, im)`.
+#[inline(always)]
+fn check_complex_f64(
+    re_raw: f64,
+    im_raw: f64,
+    finite_nodata: Option<f64>,
+    any_valid: &mut bool,
+    any_nodata: &mut bool,
+    min_amp: &mut f64,
+    max_amp: &mut f64,
+) -> (f64, f64) {
+    if !re_raw.is_finite()
+        || !im_raw.is_finite()
+        || finite_nodata.is_some_and(|nd| re_raw == nd && (im_raw == 0.0 || im_raw == nd))
+    {
+        *any_nodata = true;
+        (f64::NAN, f64::NAN)
+    } else {
+        *any_valid = true;
+        let amp = re_raw.hypot(im_raw);
+        if amp < *min_amp {
+            *min_amp = amp;
+        }
+        if amp > *max_amp {
+            *max_amp = amp;
+        }
+        (re_raw, im_raw)
+    }
+}
+
+/// Reconstruct complex floating-point tiles (`CFloat32` when `!is_f64`, `CFloat64` when `is_f64`)
+/// across Predictor 1 (`None`), Predictor 2 (`HorizontalInt`), and Predictor 3 (`FloatingPoint`)
+/// using component stride `2 * bands_in_tile`, deinterleaving `(re, im)` into paired planar slabs.
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_complex_float(
+    raw: &[u8],
+    raw_mut: Option<&mut [u8]>,
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+    is_f64: bool,
+    byte_order: ByteOrder,
+    predictor: cogzilla_tiff::Predictor,
+    nodata_f64: Option<f64>,
+) -> Vec<DecodedBand> {
+    let w = tile_w as usize;
+    let h = tile_h as usize;
+    let pixels = w * h;
+    let comp_stride = 2 * bands_in_tile;
+    let samples_per_row = w * comp_stride;
+
+    if !is_f64 {
+        let finite_nodata = nodata_f64.filter(|v| !v.is_nan()).map(|v| v as f32);
+        let mut re_slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
+            .map(|_| AlignedF32Slab::new_uninit(pixels))
+            .collect();
+        let mut im_slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
+            .map(|_| AlignedF32Slab::new_uninit(pixels))
+            .collect();
+        let mut any_valid = vec![false; bands_in_tile];
+        let mut any_nodata = vec![false; bands_in_tile];
+        let mut min_val = vec![f32::INFINITY; bands_in_tile];
+        let mut max_val = vec![f32::NEG_INFINITY; bands_in_tile];
+
+        match predictor {
+            cogzilla_tiff::Predictor::FloatingPoint => {
+                let buf = raw_mut.expect("Predictor::FloatingPoint requires mutable buffer");
+                let row_bytes = samples_per_row * 4;
+                for y in 0..h {
+                    let row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
+                    prefix_sum_scalar(row, comp_stride);
+                    let p0 = &row[0..samples_per_row];
+                    let p1 = &row[samples_per_row..2 * samples_per_row];
+                    let p2 = &row[2 * samples_per_row..3 * samples_per_row];
+                    let p3 = &row[3 * samples_per_row..4 * samples_per_row];
+                    let row_off = y * w;
+                    for x in 0..w {
+                        for b in 0..bands_in_tile {
+                            let idx_re = (x * bands_in_tile + b) * 2;
+                            let idx_im = idx_re + 1;
+                            let re_raw = f32::from_le_bytes([
+                                p3[idx_re], p2[idx_re], p1[idx_re], p0[idx_re],
+                            ]);
+                            let im_raw = f32::from_le_bytes([
+                                p3[idx_im], p2[idx_im], p1[idx_im], p0[idx_im],
+                            ]);
+                            let (re_v, im_v) = check_complex_f32(
+                                re_raw,
+                                im_raw,
+                                finite_nodata,
+                                &mut any_valid[b],
+                                &mut any_nodata[b],
+                                &mut min_val[b],
+                                &mut max_val[b],
+                            );
+                            re_slabs[b][row_off + x] = re_v;
+                            im_slabs[b][row_off + x] = im_v;
+                        }
+                    }
+                }
+            }
+            cogzilla_tiff::Predictor::HorizontalInt => {
+                let mut acc = vec![0u32; comp_stride];
+                for y in 0..h {
+                    acc.fill(0);
+                    let row_off = y * w;
+                    for x in 0..w {
+                        for b in 0..bands_in_tile {
+                            let c_re = b * 2;
+                            let c_im = c_re + 1;
+                            let off_re = ((row_off + x) * comp_stride + c_re) * 4;
+                            let off_im = off_re + 4;
+                            let d_re = match byte_order {
+                                ByteOrder::Little => {
+                                    u32::from_le_bytes(raw[off_re..off_re + 4].try_into().unwrap())
+                                }
+                                ByteOrder::Big => {
+                                    u32::from_be_bytes(raw[off_re..off_re + 4].try_into().unwrap())
+                                }
+                            };
+                            let d_im = match byte_order {
+                                ByteOrder::Little => {
+                                    u32::from_le_bytes(raw[off_im..off_im + 4].try_into().unwrap())
+                                }
+                                ByteOrder::Big => {
+                                    u32::from_be_bytes(raw[off_im..off_im + 4].try_into().unwrap())
+                                }
+                            };
+                            acc[c_re] = acc[c_re].wrapping_add(d_re);
+                            acc[c_im] = acc[c_im].wrapping_add(d_im);
+                            let (re_v, im_v) = check_complex_f32(
+                                f32::from_bits(acc[c_re]),
+                                f32::from_bits(acc[c_im]),
+                                finite_nodata,
+                                &mut any_valid[b],
+                                &mut any_nodata[b],
+                                &mut min_val[b],
+                                &mut max_val[b],
+                            );
+                            re_slabs[b][row_off + x] = re_v;
+                            im_slabs[b][row_off + x] = im_v;
+                        }
+                    }
+                }
+            }
+            cogzilla_tiff::Predictor::None => {
+                for i in 0..pixels {
+                    for b in 0..bands_in_tile {
+                        let off_re = (i * bands_in_tile + b) * 8;
+                        let off_im = off_re + 4;
+                        let re_raw = match byte_order {
+                            ByteOrder::Little => {
+                                f32::from_le_bytes(raw[off_re..off_re + 4].try_into().unwrap())
+                            }
+                            ByteOrder::Big => {
+                                f32::from_be_bytes(raw[off_re..off_re + 4].try_into().unwrap())
+                            }
+                        };
+                        let im_raw = match byte_order {
+                            ByteOrder::Little => {
+                                f32::from_le_bytes(raw[off_im..off_im + 4].try_into().unwrap())
+                            }
+                            ByteOrder::Big => {
+                                f32::from_be_bytes(raw[off_im..off_im + 4].try_into().unwrap())
+                            }
+                        };
+                        let (re_v, im_v) = check_complex_f32(
+                            re_raw,
+                            im_raw,
+                            finite_nodata,
+                            &mut any_valid[b],
+                            &mut any_nodata[b],
+                            &mut min_val[b],
+                            &mut max_val[b],
+                        );
+                        re_slabs[b][i] = re_v;
+                        im_slabs[b][i] = im_v;
+                    }
+                }
+            }
+        }
+
+        return re_slabs
+            .into_iter()
+            .zip(im_slabs)
+            .enumerate()
+            .map(|(b, (re, im))| DecodedBand {
+                data: BandData::ComplexF32 { re, im },
+                width: tile_w,
+                height: tile_h,
+                stats: finalize_stats(any_valid[b], any_nodata[b], min_val[b], max_val[b]),
+            })
+            .collect();
+    }
+
+    // CFloat64 path (`BandData::ComplexF64`).
+    let finite_nodata = nodata_f64.filter(|v| !v.is_nan());
+    let mut re_slabs: Vec<Vec<f64>> = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
+    let mut im_slabs: Vec<Vec<f64>> = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
+    let mut any_valid = vec![false; bands_in_tile];
+    let mut any_nodata = vec![false; bands_in_tile];
+    let mut min_val = vec![f64::INFINITY; bands_in_tile];
+    let mut max_val = vec![f64::NEG_INFINITY; bands_in_tile];
+
+    match predictor {
+        cogzilla_tiff::Predictor::FloatingPoint => {
+            let buf = raw_mut.expect("Predictor::FloatingPoint requires mutable buffer");
+            let row_bytes = samples_per_row * 8;
+            for y in 0..h {
+                let row = &mut buf[y * row_bytes..(y + 1) * row_bytes];
+                prefix_sum_scalar(row, comp_stride);
+                let row_off = y * w;
+                for x in 0..w {
+                    for b in 0..bands_in_tile {
+                        let idx_re = (x * bands_in_tile + b) * 2;
+                        let idx_im = idx_re + 1;
+                        let re_raw = f64::from_le_bytes([
+                            row[7 * samples_per_row + idx_re],
+                            row[6 * samples_per_row + idx_re],
+                            row[5 * samples_per_row + idx_re],
+                            row[4 * samples_per_row + idx_re],
+                            row[3 * samples_per_row + idx_re],
+                            row[2 * samples_per_row + idx_re],
+                            row[samples_per_row + idx_re],
+                            row[idx_re],
+                        ]);
+                        let im_raw = f64::from_le_bytes([
+                            row[7 * samples_per_row + idx_im],
+                            row[6 * samples_per_row + idx_im],
+                            row[5 * samples_per_row + idx_im],
+                            row[4 * samples_per_row + idx_im],
+                            row[3 * samples_per_row + idx_im],
+                            row[2 * samples_per_row + idx_im],
+                            row[samples_per_row + idx_im],
+                            row[idx_im],
+                        ]);
+                        let (re_v, im_v) = check_complex_f64(
+                            re_raw,
+                            im_raw,
+                            finite_nodata,
+                            &mut any_valid[b],
+                            &mut any_nodata[b],
+                            &mut min_val[b],
+                            &mut max_val[b],
+                        );
+                        re_slabs[b][row_off + x] = re_v;
+                        im_slabs[b][row_off + x] = im_v;
+                    }
+                }
+            }
+        }
+        cogzilla_tiff::Predictor::HorizontalInt => {
+            let mut acc = vec![0u64; comp_stride];
+            for y in 0..h {
+                acc.fill(0);
+                let row_off = y * w;
+                for x in 0..w {
+                    for b in 0..bands_in_tile {
+                        let c_re = b * 2;
+                        let c_im = c_re + 1;
+                        let off_re = ((row_off + x) * comp_stride + c_re) * 8;
+                        let off_im = off_re + 8;
+                        let d_re = match byte_order {
+                            ByteOrder::Little => {
+                                u64::from_le_bytes(raw[off_re..off_re + 8].try_into().unwrap())
+                            }
+                            ByteOrder::Big => {
+                                u64::from_be_bytes(raw[off_re..off_re + 8].try_into().unwrap())
+                            }
+                        };
+                        let d_im = match byte_order {
+                            ByteOrder::Little => {
+                                u64::from_le_bytes(raw[off_im..off_im + 8].try_into().unwrap())
+                            }
+                            ByteOrder::Big => {
+                                u64::from_be_bytes(raw[off_im..off_im + 8].try_into().unwrap())
+                            }
+                        };
+                        acc[c_re] = acc[c_re].wrapping_add(d_re);
+                        acc[c_im] = acc[c_im].wrapping_add(d_im);
+                        let (re_v, im_v) = check_complex_f64(
+                            f64::from_bits(acc[c_re]),
+                            f64::from_bits(acc[c_im]),
+                            finite_nodata,
+                            &mut any_valid[b],
+                            &mut any_nodata[b],
+                            &mut min_val[b],
+                            &mut max_val[b],
+                        );
+                        re_slabs[b][row_off + x] = re_v;
+                        im_slabs[b][row_off + x] = im_v;
+                    }
+                }
+            }
+        }
+        cogzilla_tiff::Predictor::None => {
+            for i in 0..pixels {
+                for b in 0..bands_in_tile {
+                    let off_re = (i * bands_in_tile + b) * 16;
+                    let off_im = off_re + 8;
+                    let re_raw = match byte_order {
+                        ByteOrder::Little => {
+                            f64::from_le_bytes(raw[off_re..off_re + 8].try_into().unwrap())
+                        }
+                        ByteOrder::Big => {
+                            f64::from_be_bytes(raw[off_re..off_re + 8].try_into().unwrap())
+                        }
+                    };
+                    let im_raw = match byte_order {
+                        ByteOrder::Little => {
+                            f64::from_le_bytes(raw[off_im..off_im + 8].try_into().unwrap())
+                        }
+                        ByteOrder::Big => {
+                            f64::from_be_bytes(raw[off_im..off_im + 8].try_into().unwrap())
+                        }
+                    };
+                    let (re_v, im_v) = check_complex_f64(
+                        re_raw,
+                        im_raw,
+                        finite_nodata,
+                        &mut any_valid[b],
+                        &mut any_nodata[b],
+                        &mut min_val[b],
+                        &mut max_val[b],
+                    );
+                    re_slabs[b][i] = re_v;
+                    im_slabs[b][i] = im_v;
+                }
+            }
+        }
+    }
+
+    re_slabs
+        .into_iter()
+        .zip(im_slabs)
+        .enumerate()
+        .map(|(b, (re, im))| DecodedBand {
+            data: BandData::ComplexF64 {
+                re: re.into_boxed_slice(),
+                im: im.into_boxed_slice(),
+            },
+            width: tile_w,
+            height: tile_h,
+            stats: finalize_stats(
+                any_valid[b],
+                any_nodata[b],
+                clamp_f64_stat(min_val[b]),
+                clamp_f64_stat(max_val[b]),
+            ),
+        })
+        .collect()
+}
+
+/// Reconstruct complex signed integer tiles (`CInt16` when `!is_i32` -> `ComplexF32`,
+/// `CInt32` when `is_i32` -> `ComplexF64`) across Predictor 1 (`None`) and component-strided
+/// Predictor 2 (`HorizontalInt`, stride `2 * bands_in_tile`).
+#[allow(clippy::too_many_arguments)]
+pub fn reconstruct_complex_int(
+    raw: &[u8],
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+    is_i32: bool,
+    byte_order: ByteOrder,
+    horizontal_diff: bool,
+    nodata_f64: Option<f64>,
+) -> Vec<DecodedBand> {
+    let w = tile_w as usize;
+    let h = tile_h as usize;
+    let pixels = w * h;
+    let comp_stride = 2 * bands_in_tile;
+
+    if !is_i32 {
+        let finite_nodata = nodata_f64.filter(|v| !v.is_nan()).map(|v| v as f32);
+        let mut re_slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
+            .map(|_| AlignedF32Slab::new_uninit(pixels))
+            .collect();
+        let mut im_slabs: Vec<AlignedF32Slab> = (0..bands_in_tile)
+            .map(|_| AlignedF32Slab::new_uninit(pixels))
+            .collect();
+        let mut any_valid = vec![false; bands_in_tile];
+        let mut any_nodata = vec![false; bands_in_tile];
+        let mut min_val = vec![f32::INFINITY; bands_in_tile];
+        let mut max_val = vec![f32::NEG_INFINITY; bands_in_tile];
+        let mut acc = vec![0i16; comp_stride];
+
+        for y in 0..h {
+            if horizontal_diff {
+                acc.fill(0);
+            }
+            let row_off = y * w;
+            for x in 0..w {
+                for b in 0..bands_in_tile {
+                    let c_re = b * 2;
+                    let c_im = c_re + 1;
+                    let off_re = ((row_off + x) * comp_stride + c_re) * 2;
+                    let off_im = off_re + 2;
+                    let d_re = match byte_order {
+                        ByteOrder::Little => i16::from_le_bytes([raw[off_re], raw[off_re + 1]]),
+                        ByteOrder::Big => i16::from_be_bytes([raw[off_re], raw[off_re + 1]]),
+                    };
+                    let d_im = match byte_order {
+                        ByteOrder::Little => i16::from_le_bytes([raw[off_im], raw[off_im + 1]]),
+                        ByteOrder::Big => i16::from_be_bytes([raw[off_im], raw[off_im + 1]]),
+                    };
+                    let (re_i, im_i) = if horizontal_diff {
+                        acc[c_re] = acc[c_re].wrapping_add(d_re);
+                        acc[c_im] = acc[c_im].wrapping_add(d_im);
+                        (acc[c_re], acc[c_im])
+                    } else {
+                        (d_re, d_im)
+                    };
+                    let (re_v, im_v) = check_complex_f32(
+                        re_i as f32,
+                        im_i as f32,
+                        finite_nodata,
+                        &mut any_valid[b],
+                        &mut any_nodata[b],
+                        &mut min_val[b],
+                        &mut max_val[b],
+                    );
+                    re_slabs[b][row_off + x] = re_v;
+                    im_slabs[b][row_off + x] = im_v;
+                }
+            }
+        }
+
+        return re_slabs
+            .into_iter()
+            .zip(im_slabs)
+            .enumerate()
+            .map(|(b, (re, im))| DecodedBand {
+                data: BandData::ComplexF32 { re, im },
+                width: tile_w,
+                height: tile_h,
+                stats: finalize_stats(any_valid[b], any_nodata[b], min_val[b], max_val[b]),
+            })
+            .collect();
+    }
+
+    // CInt32 path (`BandData::ComplexF64`).
+    let finite_nodata = nodata_f64.filter(|v| !v.is_nan());
+    let mut re_slabs: Vec<Vec<f64>> = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
+    let mut im_slabs: Vec<Vec<f64>> = (0..bands_in_tile).map(|_| vec![0.0f64; pixels]).collect();
+    let mut any_valid = vec![false; bands_in_tile];
+    let mut any_nodata = vec![false; bands_in_tile];
+    let mut min_val = vec![f64::INFINITY; bands_in_tile];
+    let mut max_val = vec![f64::NEG_INFINITY; bands_in_tile];
+    let mut acc = vec![0i32; comp_stride];
+
+    for y in 0..h {
+        if horizontal_diff {
+            acc.fill(0);
+        }
+        let row_off = y * w;
+        for x in 0..w {
+            for b in 0..bands_in_tile {
+                let c_re = b * 2;
+                let c_im = c_re + 1;
+                let off_re = ((row_off + x) * comp_stride + c_re) * 4;
+                let off_im = off_re + 4;
+                let d_re = match byte_order {
+                    ByteOrder::Little => {
+                        i32::from_le_bytes(raw[off_re..off_re + 4].try_into().unwrap())
+                    }
+                    ByteOrder::Big => {
+                        i32::from_be_bytes(raw[off_re..off_re + 4].try_into().unwrap())
+                    }
+                };
+                let d_im = match byte_order {
+                    ByteOrder::Little => {
+                        i32::from_le_bytes(raw[off_im..off_im + 4].try_into().unwrap())
+                    }
+                    ByteOrder::Big => {
+                        i32::from_be_bytes(raw[off_im..off_im + 4].try_into().unwrap())
+                    }
+                };
+                let (re_i, im_i) = if horizontal_diff {
+                    acc[c_re] = acc[c_re].wrapping_add(d_re);
+                    acc[c_im] = acc[c_im].wrapping_add(d_im);
+                    (acc[c_re], acc[c_im])
+                } else {
+                    (d_re, d_im)
+                };
+                let (re_v, im_v) = check_complex_f64(
+                    f64::from(re_i),
+                    f64::from(im_i),
+                    finite_nodata,
+                    &mut any_valid[b],
+                    &mut any_nodata[b],
+                    &mut min_val[b],
+                    &mut max_val[b],
+                );
+                re_slabs[b][row_off + x] = re_v;
+                im_slabs[b][row_off + x] = im_v;
+            }
+        }
+    }
+
+    re_slabs
+        .into_iter()
+        .zip(im_slabs)
+        .enumerate()
+        .map(|(b, (re, im))| DecodedBand {
+            data: BandData::ComplexF64 {
+                re: re.into_boxed_slice(),
+                im: im.into_boxed_slice(),
+            },
+            width: tile_w,
+            height: tile_h,
+            stats: finalize_stats(
+                any_valid[b],
+                any_nodata[b],
+                clamp_f64_stat(min_val[b]),
+                clamp_f64_stat(max_val[b]),
+            ),
+        })
+        .collect()
+}
+
 /// Reconstruct `uint8` Predictor 1 or Predictor 2 (Sentinel-2 TCI, visual RGB, masks) -> compact `BandData::U8` (1 B/px).
 pub fn reconstruct_u8(
     raw: &[u8],
@@ -4356,6 +4906,115 @@ mod tests {
         assert_eq!(bands_p2[0].data.get_f32(1), 3.0);
         assert_eq!(bands_p2[0].data.get_f32(2), -2.0);
         assert!(bands_p2[0].data.get_f32(3).is_nan());
+    }
+
+    #[test]
+    fn complex_cint16_cfloat32_cfloat64_predictors_decode_with_component_stride() {
+        // 1. CFloat32 Predictor 3 (4 byte-planes at component stride 2 * 1 = 2 per pixel)
+        let pairs: [(f32, f32); 4] = [(1.5, -2.25), (-0.75, 4.5), (0.0, -3.0), (12.25, 0.5)];
+        let mut raw_cf32_p3 = Vec::new();
+        for row in 0..2 {
+            let comps = [
+                pairs[row * 2].0,
+                pairs[row * 2].1,
+                pairs[row * 2 + 1].0,
+                pairs[row * 2 + 1].1,
+            ];
+            let mut planes = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            for &c in &comps {
+                let be = c.to_be_bytes();
+                for p in 0..4 {
+                    planes[p].push(be[p]);
+                }
+            }
+            let mut row_bytes = Vec::new();
+            for p in &planes {
+                row_bytes.extend_from_slice(p);
+            }
+            // Apply TIFF Predictor 3 horizontal byte diff at component stride 2:
+            for i in (2..row_bytes.len()).rev() {
+                row_bytes[i] = row_bytes[i].wrapping_sub(row_bytes[i - 2]);
+            }
+            raw_cf32_p3.extend_from_slice(&row_bytes);
+        }
+        let bands = reconstruct_complex_float(
+            &[],
+            Some(&mut raw_cf32_p3),
+            2,
+            2,
+            1,
+            false,
+            ByteOrder::Little,
+            cogzilla_tiff::Predictor::FloatingPoint,
+            None,
+        );
+        assert_eq!(bands.len(), 1);
+        for (i, &(want_re, want_im)) in pairs.iter().enumerate() {
+            let (re, im) = bands[0].data.get_complex_f32(i);
+            assert!((re - want_re).abs() < 1e-6 && (im - want_im).abs() < 1e-6);
+        }
+
+        // 2. CInt16 Predictor 2 (i16 component stride 2, avoiding carry leak across re/im)
+        let ipairs: [(i16, i16); 4] = [(10, -20), (-300, 400), (32000, -32000), (-15, 25)];
+        let mut raw_ci16_p2 = Vec::new();
+        for row in 0..2 {
+            let (r0, i0) = ipairs[row * 2];
+            let (r1, i1) = ipairs[row * 2 + 1];
+            raw_ci16_p2.extend_from_slice(&r0.to_be_bytes());
+            raw_ci16_p2.extend_from_slice(&i0.to_be_bytes());
+            raw_ci16_p2.extend_from_slice(&r1.wrapping_sub(r0).to_be_bytes());
+            raw_ci16_p2.extend_from_slice(&i1.wrapping_sub(i0).to_be_bytes());
+        }
+        let ibands = reconstruct_complex_int(
+            &raw_ci16_p2,
+            2,
+            2,
+            1,
+            false,
+            ByteOrder::Big,
+            true,
+            None,
+        );
+        for (i, &(want_re, want_im)) in ipairs.iter().enumerate() {
+            let (re, im) = ibands[0].data.get_complex_f32(i);
+            assert_eq!(re, want_re as f32);
+            assert_eq!(im, want_im as f32);
+        }
+
+        // 3. CFloat64 Predictor 3 (8 byte-planes at component stride 2)
+        let dpairs: [(f64, f64); 2] = [(1.125e9, -2.5e-4), (-3.75, 42.125)];
+        let mut raw_cf64_p3 = Vec::new();
+        let dcomps = [dpairs[0].0, dpairs[0].1, dpairs[1].0, dpairs[1].1];
+        let mut dplanes = vec![Vec::new(); 8];
+        for &c in &dcomps {
+            let be = c.to_be_bytes();
+            for p in 0..8 {
+                dplanes[p].push(be[p]);
+            }
+        }
+        let mut drow = Vec::new();
+        for p in &dplanes {
+            drow.extend_from_slice(p);
+        }
+        for i in (2..drow.len()).rev() {
+            drow[i] = drow[i].wrapping_sub(drow[i - 2]);
+        }
+        raw_cf64_p3.extend_from_slice(&drow);
+        let dbands = reconstruct_complex_float(
+            &[],
+            Some(&mut raw_cf64_p3),
+            2,
+            1,
+            1,
+            true,
+            ByteOrder::Little,
+            cogzilla_tiff::Predictor::FloatingPoint,
+            None,
+        );
+        for (i, &(want_re, want_im)) in dpairs.iter().enumerate() {
+            let (re, im) = dbands[0].data.get_complex_f64(i);
+            assert!((re - want_re).abs() < 1e-12 && (im - want_im).abs() < 1e-12);
+        }
     }
 
     #[test]

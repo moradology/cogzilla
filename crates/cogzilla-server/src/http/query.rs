@@ -454,6 +454,8 @@ pub(crate) struct ParsedQuery {
     pub(super) speckle_window: u8,
     pub(super) speckle_looks: f32,
     pub(super) speckle_to_db: bool,
+    pub(super) complex_mode: Option<cogzilla_raster::ComplexMode>,
+    pub(super) complex_mode_error: Option<String>,
     /// Optional explicit `f64` contour levels (`increment`, `minz`, `maxz`) from top-level query
     /// parameters or `algorithm_params` for lossless vector contour extraction (#734).
     pub(super) contour_increment_f64: Option<f64>,
@@ -996,6 +998,8 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         speckle_window: 7,
         speckle_looks: 1.0,
         speckle_to_db: false,
+        complex_mode: None,
+        complex_mode_error: None,
         contour_increment_f64: None,
         contour_minz_f64: None,
         contour_maxz_f64: None,
@@ -1376,6 +1380,22 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                 Some(b) => pq.dem_normalize = b,
                 None => bad("expected boolean"),
             },
+            "complex_mode" => {
+                let dec = percent_decode(v);
+                match cogzilla_raster::ComplexMode::from_str_opt(&dec) {
+                    Some(m) => {
+                        pq.complex_mode = Some(m);
+                        pq.complex_mode_error = None;
+                    }
+                    None => {
+                        let msg = format!(
+                            "unsupported complex_mode '{dec}' (expected one of: amplitude, intensity, db, phase, real, imag, coherence)"
+                        );
+                        pq.complex_mode_error = Some(msg.clone());
+                        bad(&msg);
+                    }
+                }
+            }
             "directions" => {
                 if let Ok(d) = v.parse::<i64>()
                     && (4..=32).contains(&d)

@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use cogzilla_io::{CogStore, IoError, OpenedCog};
 use cogzilla_kernel::{
-    BandSource, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
+    BandSource, ColormapName, ComplexMode, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
     PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr,
-    empty_tile_bytes, render_bandmath, render_dem_algorithm, render_expr_vm, render_lupton_rgb,
-    render_rgb_bands, render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
+    empty_tile_bytes, render_bandmath, render_complex_coherence_tile, render_complex_tile,
+    render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands, render_sar_rgb,
+    render_single_band, render_speckle_tile, render_terrain_tile,
 };
 use cogzilla_proj::{
     CoordPlan, CrsModel, ProjError, TileCoord, tile_bounds_3857,
@@ -125,13 +126,27 @@ pub enum BandRequest {
     MultiBand {
         bands_1based: Vec<u16>,
     },
-    /// Spatial window SAR speckle filter (`lee`, `gamma_map`) optionally composed with `SpectralExpr`.
+    /// Spatial window SAR speckle filter (`lee`, `refined_lee`, `gamma_map`) optionally composed with `SpectralExpr`.
     Speckle {
         bands_1based: Vec<u16>,
         algorithm: SpeckleAlgorithm,
         post: Option<SpectralExpr>,
         rescale_min: [f32; 3],
         rescale_max: [f32; 3],
+        colormap: ColormapName,
+    },
+    /// Native complex SAR (`CInt16`/`CInt32`/`CFloat32`/`CFloat64`) projection with Cartesian `(re, im)` interpolation.
+    Complex {
+        band_1based: u16,
+        mode: ComplexMode,
+        rescale: (f32, f32),
+        colormap: ColormapName,
+    },
+    /// Two-band interferometric complex SAR coherence `|∑ z1·conj(z2)| / √(∑|z1|²·∑|z2|²)`.
+    ComplexCoherence {
+        bands_1based: [u16; 2],
+        window: u8,
+        rescale: (f32, f32),
         colormap: ColormapName,
     },
 }
@@ -165,13 +180,14 @@ impl BandRequest {
     }
 
     /// Extra destination pixels around each side needed for spatial neighbourhood stencils
-    /// (`Dem`, `Speckle`, or `CustomExpr*` with focal/gradient operators).
+    /// (`Dem`, `Speckle`, `ComplexCoherence`, or `CustomExpr*` with focal/gradient operators).
     pub fn halo_out_px(&self) -> usize {
         match self {
             Self::Dem { algorithm, math, .. } | Self::Terrain { algorithm, math, .. } => {
                 algorithm.halo_pixels() as usize + math.as_ref().map_or(0, ExprProgram::halo_pixels)
             }
             Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
+            Self::ComplexCoherence { window, .. } => (*window as usize) / 2,
             Self::CustomExpr { prog, .. } => prog.halo_pixels(),
             Self::CustomExprRgb { progs, .. } => {
                 progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
@@ -316,6 +332,8 @@ pub(crate) fn needs_source_unscale(bands: &BandRequest, format: OutputFormat) ->
 fn draws_one_grey_band(bands: &BandRequest) -> bool {
     match bands {
         BandRequest::Single { colormap: ColormapName::Grayscale, .. }
+        | BandRequest::Complex { colormap: ColormapName::Grayscale, .. }
+        | BandRequest::ComplexCoherence { colormap: ColormapName::Grayscale, .. }
         | BandRequest::Spectral { colormap: ColormapName::Grayscale, .. }
         | BandRequest::CustomExpr { colormap: ColormapName::Grayscale, .. }
         | BandRequest::Dem { colormap: ColormapName::Grayscale, .. } => true,
@@ -2595,6 +2613,149 @@ impl TileEngine {
                         &single_style,
                         Some(&rgb_style),
                     )
+                })
+                .await)
+            }
+            BandRequest::Complex {
+                band_1based,
+                mode,
+                rescale,
+                colormap,
+            } => {
+                let band0 = band_1based.saturating_sub(1);
+                if *band_1based == 0 || band0 >= ifd.samples_per_pixel {
+                    return Err(EngineError::BadRequest(format!(
+                        "band {} out of range (dataset has {} bands)",
+                        band_1based, ifd.samples_per_pixel
+                    )));
+                }
+                let mut indices = Vec::with_capacity(grid_len);
+                for ty in ty0..=ty1 {
+                    for tx in tx0..=tx1 {
+                        indices.push(Some(ifd.tile_index(tx, ty, band0) as u32));
+                    }
+                }
+                let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
+                let band_in_decoded = match ifd.planar_config {
+                    PlanarConfig::Chunky => band0 as usize,
+                    PlanarConfig::Planar => 0,
+                };
+                let block_refs: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles
+                    .iter()
+                    .map(|opt| opt.as_ref().and_then(|t| t.bands.get(band_in_decoded)))
+                    .collect();
+                let src = BandSource::new(
+                    ifd.width,
+                    ifd.height,
+                    ifd.tile_width,
+                    ifd.tile_height,
+                    tx0,
+                    ty0,
+                    grid_w,
+                    grid_h,
+                    &block_refs,
+                );
+                let style = SingleBandStyle {
+                    rescale_min: rescale.0,
+                    rescale_max: rescale.1,
+                    colormap: *colormap,
+                    resample: req.resample,
+                    format: req.format,
+                };
+                let mode = *mode;
+                Ok(run_cpu_render(N, req.resample, || {
+                    render_complex_tile::<N>(&plan, &src, &style, mode)
+                })
+                .await)
+            }
+            BandRequest::ComplexCoherence {
+                bands_1based,
+                window,
+                rescale,
+                colormap,
+            } => {
+                for &b1 in bands_1based {
+                    let b0 = b1.saturating_sub(1);
+                    if b1 == 0 || b0 >= ifd.samples_per_pixel {
+                        return Err(EngineError::BadRequest(format!(
+                            "band {} out of range (dataset has {} bands)",
+                            b1, ifd.samples_per_pixel
+                        )));
+                    }
+                }
+                let (tiles0, tiles1, b0_idx, b1_idx) = match ifd.planar_config {
+                    PlanarConfig::Chunky => {
+                        let mut indices = Vec::with_capacity(grid_len);
+                        for ty in ty0..=ty1 {
+                            for tx in tx0..=tx1 {
+                                indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
+                            }
+                        }
+                        let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
+                        (
+                            tiles.clone(),
+                            tiles,
+                            (bands_1based[0] - 1) as usize,
+                            (bands_1based[1] - 1) as usize,
+                        )
+                    }
+                    PlanarConfig::Planar => {
+                        let b0 = bands_1based[0] - 1;
+                        let b1 = bands_1based[1] - 1;
+                        let mut indices = Vec::with_capacity(grid_len * 2);
+                        for &b in &[b0, b1] {
+                            for ty in ty0..=ty1 {
+                                for tx in tx0..=tx1 {
+                                    indices.push(Some(ifd.tile_index(tx, ty, b) as u32));
+                                }
+                            }
+                        }
+                        let all_tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
+                        let t0 = all_tiles[..grid_len].to_vec();
+                        let t1 = all_tiles[grid_len..].to_vec();
+                        (t0, t1, 0usize, 0usize)
+                    }
+                };
+                let refs0: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles0
+                    .iter()
+                    .map(|opt| opt.as_ref().and_then(|t| t.bands.get(b0_idx)))
+                    .collect();
+                let refs1: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles1
+                    .iter()
+                    .map(|opt| opt.as_ref().and_then(|t| t.bands.get(b1_idx)))
+                    .collect();
+                let src0 = BandSource::new(
+                    ifd.width,
+                    ifd.height,
+                    ifd.tile_width,
+                    ifd.tile_height,
+                    tx0,
+                    ty0,
+                    grid_w,
+                    grid_h,
+                    &refs0,
+                );
+                let src1 = BandSource::new(
+                    ifd.width,
+                    ifd.height,
+                    ifd.tile_width,
+                    ifd.tile_height,
+                    tx0,
+                    ty0,
+                    grid_w,
+                    grid_h,
+                    &refs1,
+                );
+                let style = SingleBandStyle {
+                    rescale_min: rescale.0,
+                    rescale_max: rescale.1,
+                    colormap: *colormap,
+                    resample: req.resample,
+                    format: req.format,
+                };
+                let window = *window;
+                Ok(run_cpu_render(N, ResampleMode::Cubic, || {
+                    render_complex_coherence_tile::<N>(&plan, &src0, &src1, window, &style)
                 })
                 .await)
             }
