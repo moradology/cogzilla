@@ -8,7 +8,7 @@ license.workspace = true
 default = ["native", "gpu"]
 native = ["native-io", "c-codecs", "mozjpeg"]
 native-io = ["cogzilla-io/native-io", "dep:tokio", "dep:dashmap", "dep:ahash"]
-c-codecs = ["cogzilla-kernel/c-codecs", "cogzilla-codec/c-codecs"]
+c-codecs = ["cogzilla-kernel/c-codecs", "cogzilla-codec/c-codecs", "cogzilla-zarr/c-codecs"]
 mozjpeg = ["cogzilla-kernel/mozjpeg"]
 gpu = ["dep:cogzilla-gpu", "dep:tokio"]
 
@@ -21,7 +21,7 @@ cogzilla-tms = { path = "../cogzilla-tms" }
 cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-io = { path = "../cogzilla-io", default-features = false }
 cogzilla-zonal = { path = "../cogzilla-zonal" }
-cogzilla-zarr = { path = "../cogzilla-zarr" }
+cogzilla-zarr = { path = "../cogzilla-zarr", default-features = false }
 bytes.workspace = true
 futures-util.workspace = true
 half.workspace = true

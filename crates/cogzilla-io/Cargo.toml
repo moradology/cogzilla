@@ -25,7 +25,7 @@ native-io = [
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-tiff = { path = "../cogzilla-tiff" }
-cogzilla-codec = { path = "../cogzilla-codec" }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
 thiserror.workspace = true
 bytes.workspace = true

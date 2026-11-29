@@ -137,6 +137,8 @@ jobs:
           cargo check -p cogzilla-codec -p cogzilla-kernel --no-default-features --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-io --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-io --no-default-features --target wasm32-unknown-unknown --locked
+          cargo check -p cogzilla-zarr --no-default-features --target wasm32-unknown-unknown --locked
+          cargo check -p cogzilla-zonal --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-catalog --no-default-features --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-tiler --no-default-features --target wasm32-unknown-unknown --locked
           cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked

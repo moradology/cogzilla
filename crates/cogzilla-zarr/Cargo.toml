@@ -4,9 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["c-codecs"]
+c-codecs = ["cogzilla-codec/c-codecs", "cogzilla-kernel/c-codecs"]
+
 [dependencies]
-cogzilla-codec = { path = "../cogzilla-codec" }
-cogzilla-kernel = { path = "../cogzilla-kernel" }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
+cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
 cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-raster = { path = "../cogzilla-raster" }
