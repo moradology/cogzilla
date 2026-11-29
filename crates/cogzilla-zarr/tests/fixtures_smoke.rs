@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cogzilla_zarr::{
-    ArrayMeta, SampleType, Endianness, FsStore, OpenMode, ZarrError, ZarrHierarchy, ZarrStore,
+    ArrayMeta, SampleType, Endianness, FsStore, OpenMode, ZarrHierarchy, ZarrStore,
     ZarrVersion, decode_chunk_bytes, read_chunk_window, resolve_geo,
 };
 
@@ -496,17 +496,15 @@ async fn crs_and_geo_resolve_correctly_across_all_fixtures() {
     assert!(l360_geo.regular_affine().unwrap().e < 0.0);
     assert_eq!(l360_geo.bounds, [-180.0, -90.0, 180.0, 90.0]);
 
-    // 6. Irregular coordinate spacing must be refused with dim name & index
+    // 6. Monotonic non-uniform coordinate spacing resolves as Rectilinear1D (#783)
     let irr_store = FsStore::new(dir.join("irregular_coords.zarr"));
     let irr_h = ZarrHierarchy::open(&irr_store).await.unwrap();
     let irr_g = irr_h.group(None).unwrap();
-    let err = resolve_geo(&irr_store, &irr_g, irr_g.array("warped").unwrap())
+    let irr_geo = resolve_geo(&irr_store, &irr_g, irr_g.array("warped").unwrap())
         .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, ZarrError::IrregularGrid { dim, index, .. } if dim == "x" && *index == 2),
-        "{err}"
-    );
+        .unwrap();
+    assert_eq!(irr_geo.grid_type_label(), "rectilinear");
+    assert!(!irr_geo.is_regular());
 }
 
 #[tokio::test]

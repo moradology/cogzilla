@@ -22,12 +22,161 @@ const Y_NAMES: &[&str] = &["y", "Y", "lat", "LAT", "latitude", "LATITUDE"];
 const X_STD_NAMES: &[&str] = &["longitude", "projection_x_coordinate", "grid_longitude"];
 const Y_STD_NAMES: &[&str] = &["latitude", "projection_y_coordinate", "grid_latitude"];
 
+/// Strictly monotonic 1-D coordinate axis supporting O(log N) binary-search fractional index lookup.
+#[derive(Debug, Clone)]
+pub struct RectilinearAxis {
+    pub centers: Vec<f64>,
+    pub ascending: bool,
+    pub edge_lo: f64,
+    pub edge_hi: f64,
+    pub min_val: f64,
+    pub max_val: f64,
+    pub median_step: f64,
+}
+
+impl RectilinearAxis {
+    /// Validate strict monotonicity (ascending or descending) and finite values.
+    pub fn from_centers(dim: &str, vals: &[f64]) -> Result<Self, ZarrError> {
+        if vals.len() < 2 {
+            return Err(ZarrError::IrregularGrid {
+                dim: dim.to_string(),
+                index: 0,
+                detail: format!("need at least 2 coordinate values, got {}", vals.len()),
+            });
+        }
+        for (i, &v) in vals.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(ZarrError::IrregularGrid {
+                    dim: dim.to_string(),
+                    index: i,
+                    detail: format!("non-finite coordinate value {v}"),
+                });
+            }
+        }
+        let d0 = vals[1] - vals[0];
+        if !d0.is_finite() || d0 == 0.0 {
+            return Err(ZarrError::IrregularGrid {
+                dim: dim.to_string(),
+                index: 1,
+                detail: format!("duplicate or invalid coordinate spacing ({} -> {})", vals[0], vals[1]),
+            });
+        }
+        let ascending = d0 > 0.0;
+        let mut steps = Vec::with_capacity(vals.len() - 1);
+        steps.push(d0.abs());
+        for i in 1..vals.len() - 1 {
+            let d = vals[i + 1] - vals[i];
+            let valid = if ascending { d > 0.0 } else { d < 0.0 };
+            if !valid || !d.is_finite() {
+                return Err(ZarrError::IrregularGrid {
+                    dim: dim.to_string(),
+                    index: i + 1,
+                    detail: format!(
+                        "non-monotonic coordinate transition at index {} ({} -> {}, expected {})",
+                        i + 1,
+                        vals[i],
+                        vals[i + 1],
+                        if ascending { "strictly increasing" } else { "strictly decreasing" }
+                    ),
+                });
+            }
+            steps.push(d.abs());
+        }
+        steps.sort_by(f64::total_cmp);
+        let median_step = steps[steps.len() / 2];
+
+        let n = vals.len();
+        let edge_lo = vals[0] - 0.5 * (vals[1] - vals[0]);
+        let edge_hi = vals[n - 1] + 0.5 * (vals[n - 1] - vals[n - 2]);
+        Ok(Self {
+            centers: vals.to_vec(),
+            ascending,
+            edge_lo,
+            edge_hi,
+            min_val: edge_lo.min(edge_hi),
+            max_val: edge_lo.max(edge_hi),
+            median_step,
+        })
+    }
+
+    /// Shift all coordinate centers and edges uniformly by `delta`.
+    pub fn shift(&mut self, delta: f64) {
+        for v in &mut self.centers {
+            *v += delta;
+        }
+        self.edge_lo += delta;
+        self.edge_hi += delta;
+        self.min_val += delta;
+        self.max_val += delta;
+    }
+
+    /// Outer pixel edge coordinate for pixel boundary `idx` in `0..=centers.len()`.
+    #[inline]
+    pub fn edge(&self, idx: usize) -> f64 {
+        let n = self.centers.len();
+        if idx == 0 {
+            self.edge_lo
+        } else if idx >= n {
+            self.edge_hi
+        } else {
+            0.5 * (self.centers[idx - 1] + self.centers[idx])
+        }
+    }
+
+    /// Map fractional pixel coordinate `pos` (`0.5` = center of pixel `0`) to CRS coordinate.
+    #[inline]
+    pub fn pixel_to_coord(&self, pos: f64) -> f64 {
+        let n = self.centers.len();
+        if pos <= 0.5 {
+            self.centers[0] + (pos - 0.5) * (self.centers[1] - self.centers[0])
+        } else if pos >= (n as f64) - 0.5 {
+            self.centers[n - 1] + (pos - ((n as f64) - 0.5)) * (self.centers[n - 1] - self.centers[n - 2])
+        } else {
+            let i = ((pos - 0.5).floor() as usize).min(n - 2);
+            let t = (pos - 0.5) - (i as f64);
+            self.centers[i] + t * (self.centers[i + 1] - self.centers[i])
+        }
+    }
+
+    /// Map CRS coordinate `val` to fractional pixel coordinate via sign-aware O(log N) binary search.
+    #[inline]
+    pub fn coord_to_pixel(&self, val: f64) -> f64 {
+        let n = self.centers.len();
+        if (self.ascending && val < self.centers[0]) || (!self.ascending && val > self.centers[0]) {
+            return 0.5 + (val - self.centers[0]) / (self.centers[1] - self.centers[0]);
+        }
+        if (self.ascending && val > self.centers[n - 1])
+            || (!self.ascending && val < self.centers[n - 1])
+        {
+            return ((n as f64) - 0.5)
+                + (val - self.centers[n - 1]) / (self.centers[n - 1] - self.centers[n - 2]);
+        }
+        let idx = if self.ascending {
+            self.centers.partition_point(|&c| c <= val)
+        } else {
+            self.centers.partition_point(|&c| c >= val)
+        };
+        let i = idx.saturating_sub(1).min(n - 2);
+        let t = (val - self.centers[i]) / (self.centers[i + 1] - self.centers[i]);
+        (i as f64) + 0.5 + t
+    }
+}
+
+/// Non-uniform monotonic 1-D rectilinear grid (`x(col)`, `y(row)`).
+#[derive(Debug, Clone)]
+pub struct RectilinearGrid {
+    pub x: RectilinearAxis,
+    pub y: RectilinearAxis,
+}
+
 /// Spatial coordinate mapping model for a Zarr array (#369, #783).
 #[derive(Debug, Clone)]
 pub enum ZarrGrid {
     /// Uniform affine fast path:
     /// `affine.forward(col + 0.5, row + 0.5) == (x[col], y[row])`.
     Regular(Affine2D),
+    /// Strictly monotonic (ascending or descending) non-uniform 1-D rectilinear grid.
+    Rectilinear1D(RectilinearGrid),
 }
 
 /// Complete georeferencing derived for a 2-D or N-D Zarr array.
@@ -67,6 +216,7 @@ impl ZarrGeo {
     pub fn regular_affine(&self) -> Option<&Affine2D> {
         match &self.grid {
             ZarrGrid::Regular(aff) => Some(aff),
+            ZarrGrid::Rectilinear1D(_) => None,
         }
     }
 
@@ -75,6 +225,7 @@ impl ZarrGeo {
     pub fn grid_type_label(&self) -> &'static str {
         match &self.grid {
             ZarrGrid::Regular(_) => "regular",
+            ZarrGrid::Rectilinear1D(_) => "rectilinear",
         }
     }
 
@@ -84,6 +235,9 @@ impl ZarrGeo {
     pub fn pixel_to_crs(&self, col: f64, row: f64) -> (f64, f64) {
         match &self.grid {
             ZarrGrid::Regular(aff) => aff.forward(col, row),
+            ZarrGrid::Rectilinear1D(rect) => {
+                (rect.x.pixel_to_coord(col), rect.y.pixel_to_coord(row))
+            }
         }
     }
 
@@ -99,6 +253,7 @@ impl ZarrGeo {
                 let x1 = aff.forward(self.width as f64, 0.0).0;
                 Some((x0.min(x1), x0.max(x1)))
             }
+            ZarrGrid::Rectilinear1D(rect) => Some((rect.x.min_val, rect.x.max_val)),
         }
     }
 
@@ -106,6 +261,15 @@ impl ZarrGeo {
     pub fn geographic_0_360_min_lon(&self) -> Option<f64> {
         match &self.grid {
             ZarrGrid::Regular(aff) => self.crs.model.geographic_0_360_min_lon(aff, self.width),
+            ZarrGrid::Rectilinear1D(rect) => {
+                if !self.crs.model.is_geographic() {
+                    return None;
+                }
+                let lo = rect.x.min_val;
+                let hi = rect.x.max_val;
+                let px_w = ((hi - lo) / (self.width.max(1) as f64)).max(1e-6);
+                (lo >= -px_w && hi > 180.0 + 1e-6).then_some(lo)
+            }
         }
     }
 
@@ -113,6 +277,15 @@ impl ZarrGeo {
     pub fn geographic_neg_180_max_lon(&self) -> Option<f64> {
         match &self.grid {
             ZarrGrid::Regular(aff) => self.crs.model.geographic_neg_180_max_lon(aff, self.width),
+            ZarrGrid::Rectilinear1D(rect) => {
+                if !self.crs.model.is_geographic() {
+                    return None;
+                }
+                let lo = rect.x.min_val;
+                let hi = rect.x.max_val;
+                let px_w = ((hi - lo) / (self.width.max(1) as f64)).max(1e-6);
+                (lo < -180.0 - 1e-6 && hi <= px_w).then_some(hi)
+            }
         }
     }
 
@@ -144,6 +317,9 @@ impl ZarrGeo {
         }
         match &self.grid {
             ZarrGrid::Regular(aff) => aff.invert().map(|inv| inv.forward(sx, sy)),
+            ZarrGrid::Rectilinear1D(rect) => {
+                Some((rect.x.coord_to_pixel(sx), rect.y.coord_to_pixel(sy)))
+            }
         }
     }
 
@@ -169,6 +345,14 @@ impl ZarrGeo {
         if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
             return None;
         }
+        if let Some(lo) = self.geographic_0_360_min_lon()
+            && min_x < lo
+            && max_x >= lo
+        {
+            // Bbox straddles the 0° seam of a 0..360 grid: include full longitude range.
+            let y_bounds = self.covering_y_bounds(min_y, max_y)?;
+            return Some([0, y_bounds[0], self.width, y_bounds[1]]);
+        }
         let mut c_min = f64::INFINITY;
         let mut c_max = f64::NEG_INFINITY;
         let mut r_min = f64::INFINITY;
@@ -179,7 +363,7 @@ impl ZarrGeo {
             (min_x, max_y),
             (max_x, max_y),
         ] {
-            if let Some((c, r)) = self.crs_to_pixel_unwrapped(x, y) {
+            if let Some((c, r)) = self.crs_to_pixel(x, y) {
                 c_min = c_min.min(c);
                 c_max = c_max.max(c);
                 r_min = r_min.min(r);
@@ -196,10 +380,29 @@ impl ZarrGeo {
         (x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1])
     }
 
+    fn covering_y_bounds(&self, min_y: f64, max_y: f64) -> Option<[u32; 2]> {
+        let mut r_min = f64::INFINITY;
+        let mut r_max = f64::NEG_INFINITY;
+        let mid_x = 0.5 * (self.bounds[0] + self.bounds[2]);
+        for y in [min_y, max_y] {
+            if let Some((_, r)) = self.crs_to_pixel_unwrapped(mid_x, y) {
+                r_min = r_min.min(r);
+                r_max = r_max.max(r);
+            }
+        }
+        if !r_min.is_finite() {
+            return None;
+        }
+        let y0 = (r_min.floor().max(0.0) as u32).min(self.height);
+        let y1 = (r_max.ceil().max(0.0) as u32).min(self.height);
+        (y0 < y1).then_some([y0, y1])
+    }
+
     /// Nominal spatial step in native CRS units (used for multiscale overview selection).
     pub fn nominal_resolution(&self) -> f64 {
         match &self.grid {
             ZarrGrid::Regular(aff) => aff.a.abs().min(aff.e.abs()).max(1e-9),
+            ZarrGrid::Rectilinear1D(rect) => rect.x.median_step.min(rect.y.median_step).max(1e-9),
         }
     }
 
@@ -231,7 +434,63 @@ impl ZarrGeo {
     pub fn wgs84_bounds(&self) -> [f64; 4] {
         match &self.grid {
             ZarrGrid::Regular(aff) => self.crs.model.wgs84_bounds(aff, None, self.width, self.height),
+            ZarrGrid::Rectilinear1D(_) => {
+                if self.crs.model.is_wgs84_degrees() {
+                    if self.lon_0_360
+                        && self.lon_wrap_shift > 0
+                        && self.bounds[2] - self.bounds[0] >= 359.0
+                    {
+                        return [-180.0, self.bounds[1], 180.0, self.bounds[3]];
+                    }
+                    return self.bounds;
+                }
+                self.sample_edge_wgs84_bounds()
+            }
         }
+    }
+
+    fn sample_edge_wgs84_bounds(&self) -> [f64; 4] {
+        let w = self.width as f64;
+        let h = self.height as f64;
+        let mut min_lon = f64::INFINITY;
+        let mut min_lat = f64::INFINITY;
+        let mut max_lon = f64::NEG_INFINITY;
+        let mut max_lat = f64::NEG_INFINITY;
+        let mut crosses_am = false;
+        let steps = 16usize;
+        let mut visit_edge = |pts: Vec<(f64, f64)>| {
+            let mut prev_lon: Option<f64> = None;
+            for (col, row) in pts {
+                let (sx, sy) = self.pixel_to_crs(col, row);
+                if sx.is_finite() && sy.is_finite() {
+                    let (lon, lat) = self.crs.model.to_lonlat_deg(sx, sy);
+                    if lon.is_finite() && lat.is_finite() {
+                        if let Some(pl) = prev_lon
+                            && (lon - pl).abs() > 180.0
+                        {
+                            crosses_am = true;
+                        }
+                        prev_lon = Some(lon);
+                        min_lon = min_lon.min(lon);
+                        max_lon = max_lon.max(lon);
+                        min_lat = min_lat.min(lat);
+                        max_lat = max_lat.max(lat);
+                    }
+                }
+            }
+        };
+        visit_edge((0..=steps).map(|i| (i as f64 / steps as f64 * w, 0.0)).collect());
+        visit_edge((0..=steps).map(|i| (i as f64 / steps as f64 * w, h)).collect());
+        visit_edge((0..=steps).map(|i| (0.0, i as f64 / steps as f64 * h)).collect());
+        visit_edge((0..=steps).map(|i| (w, i as f64 / steps as f64 * h)).collect());
+        if !min_lon.is_finite() || !min_lat.is_finite() {
+            return [-180.0, -85.05112878, 180.0, 85.05112878];
+        }
+        if crosses_am {
+            min_lon = -180.0;
+            max_lon = 180.0;
+        }
+        [min_lon, min_lat, max_lon, max_lat]
     }
 }
 
@@ -304,8 +563,9 @@ pub async fn resolve_geo_with_caps(
     derive_regular_geo_with_dtypes(crs, x_name, &x_vals, x_meta.dtype, y_name, &y_vals, y_meta.dtype)
 }
 
-/// Derive a regular affine and bounds from 1-D cell-center coordinate arrays, enforcing uniform
-/// spacing and normalizing `0..360` geographic longitudes.
+/// Derive georeferencing (`Regular` or `Rectilinear1D`) from 1-D cell-center coordinate arrays,
+/// enforcing uniform spacing (for `Regular`) or strict monotonicity (for `Rectilinear1D`), and
+/// normalizing `0..360` geographic longitudes.
 pub fn derive_regular_geo(
     crs: ZarrCrs,
     x_dim: String,
@@ -313,7 +573,7 @@ pub fn derive_regular_geo(
     y_dim: String,
     y_vals: &[f64],
 ) -> Result<ZarrGeo, ZarrError> {
-    derive_regular_geo_with_dtypes(
+    derive_1d_geo_with_dtypes(
         crs,
         x_dim,
         x_vals,
@@ -333,66 +593,115 @@ fn derive_regular_geo_with_dtypes(
     y_vals: &[f64],
     y_dtype: SampleType,
 ) -> Result<ZarrGeo, ZarrError> {
-    let dx = check_regular_axis_with_dtype(&x_dim, x_vals, x_dtype)?;
-    let dy = check_regular_axis_with_dtype(&y_dim, y_vals, y_dtype)?;
+    derive_1d_geo_with_dtypes(crs, x_dim, x_vals, x_dtype, y_dim, y_vals, y_dtype)
+}
 
-    let w = x_vals.len() as f64;
-    let h = y_vals.len() as f64;
+fn derive_1d_geo_with_dtypes(
+    crs: ZarrCrs,
+    x_dim: String,
+    x_vals: &[f64],
+    x_dtype: SampleType,
+    y_dim: String,
+    y_vals: &[f64],
+    y_dtype: SampleType,
+) -> Result<ZarrGeo, ZarrError> {
+    // Fast path: if both axes have uniform spacing, emit ZarrGrid::Regular(Affine2D).
+    if let (Ok(dx), Ok(dy)) = (
+        check_regular_axis_with_dtype(&x_dim, x_vals, x_dtype),
+        check_regular_axis_with_dtype(&y_dim, y_vals, y_dtype),
+    ) {
+        let w = x_vals.len() as f64;
+        let h = y_vals.len() as f64;
+        let mut x_origin = x_vals[0] - 0.5 * dx;
+        let y_origin = y_vals[0] - 0.5 * dy;
 
-    // Half-cell convention: coordinate values are cell centers, so pixel (0, 0)'s outer corner is
-    // half a step before center[0].
-    let mut x_origin = x_vals[0] - 0.5 * dx;
-    let y_origin = y_vals[0] - 0.5 * dy;
+        let mut lon_0_360 = false;
+        let mut lon_wrap_shift = 0u32;
+        if crs.model.is_geographic() {
+            let x_min = x_vals.first().copied().unwrap_or(0.0).min(x_vals.last().copied().unwrap_or(0.0));
+            let x_max = x_vals.first().copied().unwrap_or(0.0).max(x_vals.last().copied().unwrap_or(0.0));
+            if x_min >= -1e-6 && x_max > 180.0 && x_max <= 360.0 + dx.abs() {
+                lon_0_360 = true;
+                if x_min >= 180.0 - 1e-6 {
+                    if let Some(norm_first) = normalize_geographic_lon(x_vals[0]) {
+                        x_origin = norm_first - 0.5 * dx;
+                    }
+                } else if dx > 0.0
+                    && let Some(split) = x_vals.iter().position(|&lon| lon >= 180.0)
+                {
+                    lon_wrap_shift = split as u32;
+                }
+            }
+        }
+
+        let affine = Affine2D {
+            a: dx,
+            b: 0.0,
+            c: x_origin,
+            d: 0.0,
+            e: dy,
+            f: y_origin,
+        };
+
+        let bounds = if lon_0_360 && lon_wrap_shift > 0 {
+            crs.model.wgs84_bounds(&affine, None, x_vals.len() as u32, y_vals.len() as u32)
+        } else {
+            let (x0, y0) = affine.forward(0.0, 0.0);
+            let (x1, y1) = affine.forward(w, h);
+            [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+        };
+
+        let width = x_vals.len() as u32;
+        let height = y_vals.len() as u32;
+
+        return Ok(ZarrGeo {
+            crs,
+            grid: ZarrGrid::Regular(affine),
+            width,
+            height,
+            bounds,
+            x_dim,
+            y_dim,
+            lon_0_360,
+            lon_wrap_shift,
+        });
+    }
+
+    // Non-uniform 1-D rectilinear path: validate strict monotonicity (ascending or descending).
+    let mut x_axis = RectilinearAxis::from_centers(&x_dim, x_vals)?;
+    let y_axis = RectilinearAxis::from_centers(&y_dim, y_vals)?;
 
     let mut lon_0_360 = false;
     let mut lon_wrap_shift = 0u32;
-
-    // 0..360 geographic longitude normalization.
-    // - Regional [180..360] grids shift `x_origin` by -360° directly.
-    // - Global grids spanning across 180° keep their true `0..360` pixel-to-CRS affine so
-    //   `cogzilla_proj::CoordPlan` wraps western-hemisphere longitudes without column shifting,
-    //   while reporting WGS84 bounds via `CrsModel::wgs84_bounds`.
     if crs.model.is_geographic() {
-        let x_min = x_vals.first().copied().unwrap_or(0.0).min(x_vals.last().copied().unwrap_or(0.0));
-        let x_max = x_vals.first().copied().unwrap_or(0.0).max(x_vals.last().copied().unwrap_or(0.0));
-        if x_min >= -1e-6 && x_max > 180.0 && x_max <= 360.0 + dx.abs() {
+        let x_min = x_axis.centers.first().copied().unwrap_or(0.0).min(x_axis.centers.last().copied().unwrap_or(0.0));
+        let x_max = x_axis.centers.first().copied().unwrap_or(0.0).max(x_axis.centers.last().copied().unwrap_or(0.0));
+        let end_step = (x_axis.centers[1] - x_axis.centers[0])
+            .abs()
+            .max((x_axis.centers[x_axis.centers.len() - 1] - x_axis.centers[x_axis.centers.len() - 2]).abs());
+        if x_min >= -1e-6 && x_max > 180.0 && x_max <= 360.0 + end_step {
             lon_0_360 = true;
             if x_min >= 180.0 - 1e-6 {
-                // Entirely in [180..360]: shift origin by -360°, no column wrap needed.
-                if let Some(norm_first) = normalize_geographic_lon(x_vals[0]) {
-                    x_origin = norm_first - 0.5 * dx;
-                }
-            } else if dx > 0.0
-                && let Some(split) = x_vals.iter().position(|&lon| lon >= 180.0)
+                x_axis.shift(-360.0);
+            } else if x_axis.ascending
+                && let Some(split) = x_axis.centers.iter().position(|&lon| lon >= 180.0)
             {
                 lon_wrap_shift = split as u32;
             }
         }
     }
 
-    let affine = Affine2D {
-        a: dx,
-        b: 0.0,
-        c: x_origin,
-        d: 0.0,
-        e: dy,
-        f: y_origin,
-    };
-
-    let bounds = if lon_0_360 && lon_wrap_shift > 0 {
-        crs.model.wgs84_bounds(&affine, None, x_vals.len() as u32, y_vals.len() as u32)
+    let bounds = if lon_0_360 && lon_wrap_shift > 0 && x_axis.max_val - x_axis.min_val >= 359.0 {
+        [-180.0, y_axis.min_val, 180.0, y_axis.max_val]
     } else {
-        let (x0, y0) = affine.forward(0.0, 0.0);
-        let (x1, y1) = affine.forward(w, h);
-        [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+        [x_axis.min_val, y_axis.min_val, x_axis.max_val, y_axis.max_val]
     };
-
-    let width = x_vals.len() as u32;
-    let height = y_vals.len() as u32;
+    let width = x_axis.centers.len() as u32;
+    let height = y_axis.centers.len() as u32;
 
     Ok(ZarrGeo {
         crs,
-        grid: ZarrGrid::Regular(affine),
+        grid: ZarrGrid::Rectilinear1D(RectilinearGrid { x: x_axis, y: y_axis }),
         width,
         height,
         bounds,
@@ -795,10 +1104,17 @@ mod tests {
     }
 
     #[test]
-    fn irregular_spacing_names_dimension_and_offending_index() {
-        let x = [0.0, 1.0, 2.0, 4.5, 5.5];
+    fn non_monotonic_spacing_names_dimension_and_offending_index_while_rectilinear_succeeds() {
+        // Non-uniform but strictly monotonic -> Rectilinear1D succeeds
+        let x_mono = [0.0, 1.0, 2.0, 4.5, 5.5];
         let y = [10.0, 9.0, 8.0];
-        let err = derive_regular_geo(geo_crs(), "lon".into(), &x, "lat".into(), &y).unwrap_err();
+        let g = derive_regular_geo(geo_crs(), "lon".into(), &x_mono, "lat".into(), &y).unwrap();
+        assert_eq!(g.grid_type_label(), "rectilinear");
+        assert!(!g.is_regular());
+
+        // Non-monotonic reversal -> IrregularGrid naming dimension and offending index
+        let x_bad = [0.0, 1.0, 2.0, 1.5, 5.5];
+        let err = derive_regular_geo(geo_crs(), "lon".into(), &x_bad, "lat".into(), &y).unwrap_err();
         match err {
             ZarrError::IrregularGrid { dim, index, .. } => {
                 assert_eq!(dim, "lon");
@@ -806,6 +1122,12 @@ mod tests {
             }
             other => panic!("expected IrregularGrid, got {other:?}"),
         }
+
+        // Duplicate coordinate stop -> IrregularGrid
+        let x_dup = [0.0, 1.0, 1.0, 2.0];
+        let err_dup =
+            derive_regular_geo(geo_crs(), "lon".into(), &x_dup, "lat".into(), &y).unwrap_err();
+        assert!(matches!(err_dup, ZarrError::IrregularGrid { ref dim, index: 2, .. } if dim == "lon"));
     }
 
     #[test]

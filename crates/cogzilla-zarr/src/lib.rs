@@ -62,8 +62,8 @@ pub use virtual_store::{
 };
 pub use crs::{ZarrCrs, resolve_crs};
 pub use geo::{
-    CoordValues, ZarrGeo, ZarrGrid, read_coord_1d, read_coord_1d_values, resolve_geo,
-    resolve_geo_with_caps,
+    CoordValues, RectilinearAxis, RectilinearGrid, ZarrGeo, ZarrGrid, read_coord_1d,
+    read_coord_1d_values, resolve_geo, resolve_geo_with_caps,
 };
 pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode, ZarrStore};
 pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};
