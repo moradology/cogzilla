@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_kernel::sample_general;
 use cogzilla_proj::CrsModel;
 use cogzilla_zarr::{
     ArrayMeta, ArrangedDims, SelectedVariable, ZarrCaps, ZarrError, ZarrGeo, resolve_geo,
@@ -15,16 +14,18 @@ use hyper::{Method, Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::engine::{EngineError, TileEngine};
-use crate::stats::{PolygonMask, compute_f32_band_stats};
+use crate::stats::{PolygonMask, compute_f32_band_stats, compute_f64_band_stats};
 use crate::zonal::{
     PixelAreaModel, ZonalGeomKind, compute_weighted_band_stats_with_geom,
-    densify_ring_lonlat_to_pixel, rasterize_exact_coverage,
+    compute_weighted_f64_band_stats_with_geom, densify_ring_lonlat_to_pixel,
+    rasterize_exact_coverage,
 };
 
 use super::{
-    ServerZarrStore, ZarrBandSelection, ZarrQuery, ZarrRenderSpec, configure_band_source,
-    encode_zarr_plane, open_store_and_hierarchy, parse_output_format, read_zarr_window_for_query,
-    resolve_zarr_selection, zarr_err_to_engine_err,
+    ServerZarrStore, ZarrBandSelection, ZarrQuery, ZarrRenderSpec, build_zarr_rect_coords,
+    configure_band_source, encode_zarr_f64_plane, encode_zarr_plane, open_store_and_hierarchy,
+    parse_output_format, read_zarr_window_for_query, resolve_zarr_selection,
+    zarr_err_to_engine_err, zarr_wide_f64_dtype,
 };
 
 #[derive(Clone)]
@@ -171,16 +172,26 @@ pub(super) async fn handle_statistics(
         .await
         .map_err(zarr_err_to_engine_err)?;
         let refs = wb.block_refs();
-        let src = configure_band_source(&wb, &refs, q, &selection);
+        let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, &selection);
 
-        let mut pixels = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
-        for r in 0..ifd_h as i32 {
-            for c in 0..ifd_w as i32 {
-                pixels.push(src.sample_checked(c, r));
-            }
-        }
         let opts = q.stats_opts.as_ref().unwrap();
-        let b1 = compute_f32_band_stats(&pixels, &sel_var.name, opts);
+        let b1 = if sel_var.meta.dtype.needs_f64() && !selection.is_temporal() {
+            let mut pixels = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
+            for r in 0..ifd_h as i32 {
+                for c in 0..ifd_w as i32 {
+                    pixels.push(src.sample_f64_checked(c, r));
+                }
+            }
+            compute_f64_band_stats(&pixels, &sel_var.name, opts)
+        } else {
+            let mut pixels = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
+            for r in 0..ifd_h as i32 {
+                for c in 0..ifd_w as i32 {
+                    pixels.push(src.sample_checked(c, r));
+                }
+            }
+            compute_f32_band_stats(&pixels, &sel_var.name, opts)
+        };
         return Ok(super::super::plain_resp(
             StatusCode::OK,
             Bytes::from(json!({ "b1": b1 }).to_string()),
@@ -593,14 +604,7 @@ async fn compute_zarr_mask_stats(
     .await?;
 
     let refs = wb.block_refs();
-    let src = configure_band_source(&wb, &refs, q, selection);
-
-    let mut pixels = Vec::with_capacity(win_w * win_h);
-    for r in r0..r0 + win_h {
-        for c in c0..c0 + win_w {
-            pixels.push(src.sample_checked(c as i32, r as i32));
-        }
-    }
+    let src = configure_band_source(&wb, &refs, var_meta.dtype, q, selection);
 
     let cov = rasterize_exact_coverage(&px_polys, &px_lines, &px_points, c0, r0, win_w, win_h);
     let geom_kind = if !px_polys.is_empty() {
@@ -611,19 +615,47 @@ async fn compute_zarr_mask_stats(
         ZonalGeomKind::Point
     };
     let area_model = PixelAreaModel::build(&geo.crs.model, &geo.affine, c0, r0, win_w, win_h);
-    let b1 = compute_weighted_band_stats_with_geom(
-        &pixels,
-        &cov,
-        win_w,
-        win_h,
-        &area_model,
-        q.area_weighted,
-        geom_kind,
-        None,
-        None,
-        var_name,
-        opts,
-    );
+    let b1 = if var_meta.dtype.needs_f64() && !selection.is_temporal() {
+        let mut pixels = Vec::with_capacity(win_w * win_h);
+        for r in r0..r0 + win_h {
+            for c in c0..c0 + win_w {
+                pixels.push(src.sample_f64_checked(c as i32, r as i32));
+            }
+        }
+        compute_weighted_f64_band_stats_with_geom(
+            &pixels,
+            &cov,
+            win_w,
+            win_h,
+            &area_model,
+            q.area_weighted,
+            geom_kind,
+            None,
+            None,
+            var_name,
+            opts,
+        )
+    } else {
+        let mut pixels = Vec::with_capacity(win_w * win_h);
+        for r in r0..r0 + win_h {
+            for c in c0..c0 + win_w {
+                pixels.push(src.sample_checked(c as i32, r as i32));
+            }
+        }
+        compute_weighted_band_stats_with_geom(
+            &pixels,
+            &cov,
+            win_w,
+            win_h,
+            &area_model,
+            q.area_weighted,
+            geom_kind,
+            None,
+            None,
+            var_name,
+            opts,
+        )
+    };
     Ok(json!({ "b1": b1 }))
 }
 
@@ -708,104 +740,62 @@ pub(super) async fn handle_post_feature(
     };
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-        dim: geo.x_dim.clone(),
-        index: 0,
-        detail: "singular affine transform".into(),
-    })?;
-
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let step_x = (max_x - min_x) / (out_w as f64);
-    let step_y = (max_y - min_y) / (out_h as f64);
-    let same_3857 =
-        matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
-    let n_px = (out_w as usize) * (out_h as usize);
-    let mut u_coords = vec![f32::NAN; n_px];
-    let mut v_coords = vec![f32::NAN; n_px];
-    let mut min_u = f32::INFINITY;
-    let mut max_u = f32::NEG_INFINITY;
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    let mut any_in = false;
-    let fw = ifd_w as f32;
-    let fh = ifd_h as f32;
-
-    for py in 0..out_h as usize {
-        let dy = max_y - (py as f64 + 0.5) * step_y;
-        let row_off = py * (out_w as usize);
-        for px in 0..out_w as usize {
-            let dx = min_x + (px as f64 + 0.5) * step_x;
-            let (sx, sy) = if same_3857 || same_geo {
-                (dx, dy)
-            } else {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() {
-                    continue;
-                }
-                geo.crs.model.from_lonlat_deg(lon, lat)
-            };
-            if sx.is_finite() && sy.is_finite() {
-                let (col, row) = crs_to_pixel.forward(sx, sy);
-                let uu = (col - 0.5) as f32;
-                let vv = (row - 0.5) as f32;
-                u_coords[row_off + px] = uu;
-                v_coords[row_off + px] = vv;
-                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                    any_in = true;
-                    min_u = min_u.min(uu);
-                    max_u = max_u.max(uu);
-                    min_v = min_v.min(vv);
-                    max_v = max_v.max(vv);
-                }
-            }
-        }
-    }
-    if !any_in {
+    let Some(built) = build_zarr_rect_coords(
+        &dst_crs,
+        Some(dst_epsg),
+        dst_bounds,
+        &geo,
+        ifd_w,
+        ifd_h,
+        out_w,
+        out_h,
+        0,
+        q.shape_mask.then_some(&mask),
+        true,
+    )?
+    else {
         return Err(ZarrError::NotFound {
             key: "GeoJSON feature does not intersect Zarr dataset bounds".into(),
         });
-    }
-
-    let pad = 2u32;
-    let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
-    let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
-    let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
-    let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
+    };
 
     let caps = ZarrCaps::from_env();
     let wb = read_zarr_window_for_query(
         &store,
         &sel_var,
         &selection,
-        wx0,
-        wy0,
-        wx1,
-        wy1,
+        built.wx0,
+        built.wy0,
+        built.wx1,
+        built.wy1,
         16,
         &caps,
         q,
     )
     .await?;
     let refs = wb.block_refs();
-    let src = configure_band_source(&wb, &refs, q, &selection);
+    let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, &selection);
 
     let mode = q.resample_mode();
-    let poly_mask = if q.shape_mask {
-        Some(mask.rasterize_all_touched(out_w as usize, out_h as usize, dst_bounds, &dst_crs))
-    } else {
-        None
-    };
-    let mut plane = vec![f32::NAN; n_px];
-    for i in 0..n_px {
-        let keep = poly_mask.as_ref().is_none_or(|pm| pm[i]);
-        if keep && u_coords[i].is_finite() && v_coords[i].is_finite() {
-            plane[i] = sample_general(&src, u_coords[i], v_coords[i], mode);
-        }
-    }
-
     let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
-    let encoded = encode_zarr_plane(&plane, out_w, out_h, dst_bounds, dst_epsg, q, &spec, fmt);
+    let encoded = if matches!(fmt, cogzilla_kernel::OutputFormat::Npy | cogzilla_kernel::OutputFormat::RawF32)
+        && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, q, &selection)
+    {
+        let vals = built.coords.sample_plane_cpu_f64(&src, built.grid_w, built.grid_h, mode);
+        encode_zarr_f64_plane(
+            &vals,
+            out_w,
+            out_h,
+            dst_bounds,
+            dst_epsg,
+            out_dtype,
+            q.return_mask,
+            fmt,
+        )
+    } else {
+        let plane = built.coords.sample_plane_cpu(&src, built.grid_w, built.grid_h, mode);
+        encode_zarr_plane(&plane, out_w, out_h, dst_bounds, dst_epsg, q, &spec, fmt)
+    };
     let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, HeaderValue::from_static(content_type))

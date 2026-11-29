@@ -2706,9 +2706,9 @@ async fn render_bbox_core(
                             gpu.try_render_bbox(
                                 coords,
                                 &GpuBboxBands::Single {
-                                    cog_id: cid,
-                                    ifd_idx,
-                                    band0: b0,
+                                    cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(
+                                        cid, ifd_idx, b0, &src,
+                                    ),
                                     src: &src,
                                 },
                                 &stats_out,
@@ -2746,9 +2746,9 @@ async fn render_bbox_core(
                             gpu.try_render_bbox(
                                 coords,
                                 &GpuBboxBands::Dem {
-                                    cog_id: cid,
-                                    ifd_idx,
-                                    band0: b0,
+                                    cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(
+                                        cid, ifd_idx, b0, &src,
+                                    ),
                                     src: &src,
                                     algorithm: *algorithm,
                                     dx_m,
@@ -2804,9 +2804,9 @@ async fn render_bbox_core(
                         gpu.try_render_bbox(
                             coords,
                             &crate::gpu_backend::GpuBboxBands::Single {
-                                cog_id: cid,
-                                ifd_idx,
-                                band0: b0,
+                                cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(
+                                    cid, ifd_idx, b0, &src,
+                                ),
                                 src: &src,
                             },
                             &f32_out,
@@ -2826,9 +2826,9 @@ async fn render_bbox_core(
                         gpu.try_render_bbox(
                             coords,
                             &crate::gpu_backend::GpuBboxBands::Dem {
-                                cog_id: cid,
-                                ifd_idx,
-                                band0: b0,
+                                cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(
+                                    cid, ifd_idx, b0, &src,
+                                ),
                                 src: &src,
                                 algorithm: *algorithm,
                                 dx_m,
@@ -3439,9 +3439,9 @@ async fn render_bbox_core(
                     gpu.try_render_bbox(
                         coords,
                         &crate::gpu_backend::GpuBboxBands::Single {
-                            cog_id: cid,
-                            ifd_idx,
-                            band0: b0,
+                            cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(
+                                cid, ifd_idx, b0, &src,
+                            ),
                             src: &src,
                         },
                         &crate::gpu_backend::GpuBboxOutput::StyledLut {
@@ -3483,9 +3483,9 @@ async fn render_bbox_core(
                         gpu.try_render_bbox(
                             coords,
                             &crate::gpu_backend::GpuBboxBands::Dem {
-                                cog_id: cid,
-                                ifd_idx,
-                                band0: b0,
+                                cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(
+                                    cid, ifd_idx, b0, &src,
+                                ),
                                 src: &src,
                                 algorithm: *algorithm,
                                 dx_m,
@@ -3511,9 +3511,9 @@ async fn render_bbox_core(
                     gpu.try_render_bbox(
                         coords,
                         &crate::gpu_backend::GpuBboxBands::Terrain {
-                            cog_id: cid,
-                            ifd_idx,
-                            band0: b0,
+                            cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(
+                                cid, ifd_idx, b0, &src,
+                            ),
                             src: &src,
                             algorithm: *algorithm,
                         },
