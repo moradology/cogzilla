@@ -28,10 +28,12 @@ pub(crate) enum Selection {
     Count,
     LastBandLow,
     LastBandHigh,
+    Percentile(u8),
+    Iqr,
 }
 
 impl Selection {
-    /// The methods by TiTiler's names.
+    /// The methods by TiTiler's names plus cogzilla's cloud-resistant percentile/IQR extensions.
     pub(crate) fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "first" => Self::First,
@@ -40,16 +42,67 @@ impl Selection {
             "highest" => Self::Highest,
             "lowest" => Self::Lowest,
             "mean" => Self::Mean,
-            "median" => Self::Median,
+            "median" | "p50" | "percentile_50" => Self::Median,
             "stdev" => Self::Stdev,
             "count" => Self::Count,
-            _ => return None,
+            "iqr" => Self::Iqr,
+            other => {
+                let digits = other
+                    .strip_prefix("percentile_")
+                    .or_else(|| other.strip_prefix('p'))?;
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let p: u8 = digits.parse().ok()?;
+                if !(1..=99).contains(&p) {
+                    return None;
+                }
+                Self::Percentile(p)
+            }
         })
+    }
+
+    /// Canonical lowercase query name (used in dynamic error messages and diagnostics).
+    pub(crate) fn name(self) -> std::borrow::Cow<'static, str> {
+        use std::borrow::Cow;
+        match self {
+            Self::First => Cow::Borrowed("first"),
+            Self::Highest => Cow::Borrowed("highest"),
+            Self::Lowest => Cow::Borrowed("lowest"),
+            Self::Mean => Cow::Borrowed("mean"),
+            Self::Median => Cow::Borrowed("median"),
+            Self::Stdev => Cow::Borrowed("stdev"),
+            Self::Count => Cow::Borrowed("count"),
+            Self::LastBandLow => Cow::Borrowed("lastbandlow"),
+            Self::LastBandHigh => Cow::Borrowed("lastbandhigh"),
+            Self::Percentile(p) => Cow::Owned(format!("p{p}")),
+            Self::Iqr => Cow::Borrowed("iqr"),
+        }
     }
 
     /// Whether the method decides by the last band, which it then leaves out.
     pub(crate) fn by_last_band(self) -> bool {
         matches!(self, Self::LastBandLow | Self::LastBandHigh)
+    }
+
+    /// Whether the method buffers all scene planes in memory before finishing (`State::All`).
+    pub(crate) const fn holds_scenes(self) -> bool {
+        matches!(self, Self::Median | Self::Percentile(_) | Self::Iqr)
+    }
+
+    /// Whether the method truncates floating averages/quantiles back to whole numbers on integer inputs.
+    pub(crate) const fn truncates_integers(self) -> bool {
+        matches!(self, Self::Mean | Self::Median | Self::Percentile(_))
+    }
+
+    /// Whether the method measures spread/dispersion and always produces floating-point output.
+    pub(crate) const fn is_dispersion(self) -> bool {
+        matches!(self, Self::Stdev | Self::Iqr)
+    }
+
+    /// Whether default custom LUTs from source files should be skipped unless explicitly supplied.
+    pub(crate) const fn skips_custom_lut(self) -> bool {
+        matches!(self, Self::Count | Self::Stdev | Self::Iqr)
     }
 
     /// Matching GPU shader mode, or `None` for methods that no shader implements
@@ -64,6 +117,8 @@ impl Selection {
             Self::Median => Some(G::Median),
             Self::Stdev => Some(G::Stdev),
             Self::Count => Some(G::Count),
+            Self::Percentile(p) => Some(G::Percentile(p)),
+            Self::Iqr => Some(G::Iqr),
             Self::LastBandLow | Self::LastBandHigh => None,
         }
     }
@@ -75,6 +130,7 @@ pub(crate) trait Sample: Copy + PartialOrd {
     const ZERO: Self;
     const ONE: Self;
     fn is_nan(self) -> bool;
+    fn is_finite(self) -> bool;
     fn to_f64(self) -> f64;
     fn from_f64(v: f64) -> Self;
     fn total_order(a: &Self, b: &Self) -> std::cmp::Ordering;
@@ -89,6 +145,9 @@ macro_rules! sample {
             const ONE: Self = 1.0;
             fn is_nan(self) -> bool {
                 <$t>::is_nan(self)
+            }
+            fn is_finite(self) -> bool {
+                <$t>::is_finite(self)
             }
             fn to_f64(self) -> f64 {
                 f64::from(self)
@@ -146,11 +205,51 @@ impl Fold<f32> {
         debug_assert_eq!(scene.len(), self.bands * self.pixels * 4);
         self.add(scene.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]])));
     }
+
+    /// Borrow held scene planes and dispatch `State::All` compositing on the GPU
+    /// when available and within the shader's scene cap (`<= 32`).
+    pub(crate) fn try_gpu_composite(
+        &self,
+        engine: &crate::engine::TileEngine,
+        width: u32,
+        height: u32,
+    ) -> Option<Selected<f32>> {
+        let gpu = engine.accelerated()?;
+        let gpu_method = self.method.gpu()?;
+        let (nb, scenes) = self.held_scenes_for_gpu()?;
+        if scenes.len() > 32 || (width as usize).saturating_mul(height as usize) != self.pixels {
+            return None;
+        }
+        let band_planes: Vec<Vec<&[f32]>> = (0..nb)
+            .map(|b| {
+                let b_off = b * self.pixels;
+                scenes.iter().map(|s| &s[b_off..b_off + self.pixels]).collect()
+            })
+            .collect();
+        let gpu_bands = gpu
+            .try_composite_mosaic(&crate::gpu_backend::MosaicCompositeRequest {
+                width,
+                height,
+                input: crate::gpu_backend::MosaicCompositeInput::Bands(&band_planes),
+                method: gpu_method,
+                output: crate::gpu_backend::MosaicCompositeOutput::F32,
+            })
+            .and_then(crate::gpu_backend::MosaicCompositeResult::into_f32_bands)?;
+        engine
+            .stats
+            .gpu_dispatches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut values = Vec::with_capacity(nb * self.pixels);
+        for band_out in gpu_bands {
+            values.extend_from_slice(&band_out);
+        }
+        Some(Selected { bands: nb, values })
+    }
 }
 
 impl<T: Sample> Fold<T> {
-    /// `integer` says the source holds whole numbers, which `mean` and `median` are cast
-    /// back to.
+    /// `integer` says the source holds whole numbers, which `mean`, `median` and percentiles
+    /// are cast back to (`iqr` and `stdev` stay floating-point).
     pub(crate) fn new(method: Selection, bands: usize, pixels: usize, integer: bool) -> Self {
         let len = bands * pixels;
         let state = match method {
@@ -165,7 +264,7 @@ impl<T: Sample> Fold<T> {
             Selection::Stdev => {
                 State::Moments { sum: vec![0.0; len], squares: vec![0.0; len], count: vec![0; len] }
             }
-            Selection::Median => State::All(Vec::new()),
+            Selection::Median | Selection::Percentile(_) | Selection::Iqr => State::All(Vec::new()),
             Selection::Count => State::Count(vec![T::ZERO; pixels]),
         };
         Self { method, bands, pixels, integer, scenes: 0, absent: T::ZERO, state }
@@ -184,11 +283,12 @@ impl<T: Sample> Fold<T> {
         self.bands
     }
 
-    /// The bytes `scenes` scenes would be held in, for the method that holds them.
+    /// The bytes `scenes` scenes would be held in, for methods that retain all scenes (`State::All`).
     pub(crate) fn held_bytes(method: Selection, scenes: usize, bands: usize, pixels: usize) -> usize {
-        match method {
-            Selection::Median => scenes.saturating_mul(bands * pixels * std::mem::size_of::<T>()),
-            _ => 0,
+        if method.holds_scenes() {
+            scenes.saturating_mul(bands * pixels * std::mem::size_of::<T>())
+        } else {
+            0
         }
     }
 
@@ -198,11 +298,45 @@ impl<T: Sample> Fold<T> {
         let each = match method {
             Selection::Mean => std::mem::size_of::<f64>() + std::mem::size_of::<u32>(),
             Selection::Stdev => 2 * std::mem::size_of::<f64>() + std::mem::size_of::<u32>(),
-            Selection::Median => 0,
+            Selection::Median | Selection::Percentile(_) | Selection::Iqr => 0,
             Selection::Count => return pixels.saturating_mul(std::mem::size_of::<T>()),
             _ => std::mem::size_of::<T>(),
         };
         bands.saturating_mul(pixels).saturating_mul(each)
+    }
+
+    pub(crate) fn check_working_limit(
+        method: Selection,
+        bands: usize,
+        pixels: usize,
+        limit_bytes: usize,
+        context_hint: &str,
+    ) -> Result<(), crate::engine::EngineError> {
+        if Self::working_bytes(method, bands, pixels) > limit_bytes {
+            return Err(crate::engine::EngineError::BadRequest(format!(
+                "pixel_selection working buffer exceeds memory budget ({} MiB limit); reduce {context_hint}",
+                limit_bytes / (1024 * 1024)
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_held_limit(
+        method: Selection,
+        scenes: usize,
+        bands: usize,
+        pixels: usize,
+        limit_bytes: usize,
+        context_hint: &str,
+    ) -> Result<(), crate::engine::EngineError> {
+        if Self::held_bytes(method, scenes, bands, pixels) > limit_bytes {
+            return Err(crate::engine::EngineError::BadRequest(format!(
+                "pixel_selection={} exceeds memory budget ({} MiB limit); reduce {context_hint}",
+                method.name(),
+                limit_bytes / (1024 * 1024)
+            )));
+        }
+        Ok(())
     }
 
     /// Take one scene: `bands * pixels` values, band after band, NaN where it has no data.
@@ -292,12 +426,12 @@ impl<T: Sample> Fold<T> {
     }
 
     /// Borrow held scene planes for GPU compositing when the fold retains all scenes in memory
-    /// (`State::All`, currently `Selection::Median`), `scenes >= 3`, and `!integer`. Streaming
-    /// methods (`First`, `Highest`, `Lowest`, `Mean`, `Stdev`, `Count`) fold in O(1) per-pixel
-    /// state on CPU without allocating a scene stack, so they return `None`.
+    /// (`State::All`), `scenes >= 3`, and integer truncation does not apply. Streaming methods
+    /// (`First`, `Highest`, `Lowest`, `Mean`, `Stdev`, `Count`) fold in O(1) per-pixel state on
+    /// CPU without allocating a scene stack, so they return `None`.
     pub(crate) fn held_scenes_for_gpu(&self) -> Option<(usize, &[Vec<T>])> {
         if self.method.gpu().is_some()
-            && !self.integer
+            && (!self.integer || !self.method.truncates_integers())
             && self.scenes >= 3
             && let State::All(ref scenes) = self.state
         {
@@ -346,21 +480,34 @@ impl<T: Sample> Fold<T> {
             State::All(all) => {
                 let mut values = vec![T::NAN; len];
                 let mut column: Vec<T> = Vec::with_capacity(self.scenes);
+                let finite_only = !matches!(self.method, Selection::Median);
                 for (i, out) in values.iter_mut().enumerate() {
                     column.clear();
-                    column.extend(all.iter().map(|scene| scene[i]).filter(|v| !v.is_nan()));
-                    if column.is_empty() {
+                    column.extend(all.iter().map(|scene| scene[i]).filter(|v| {
+                        if finite_only {
+                            v.is_finite()
+                        } else {
+                            !v.is_nan()
+                        }
+                    }));
+                    let n = column.len();
+                    if n == 0 {
                         continue;
                     }
-                    column.sort_unstable_by(T::total_order);
-                    let mid = column.len() / 2;
-                    // An even number of values has no middle one: numpy takes the mean of the two.
-                    let median = if column.len() % 2 == 1 {
-                        column[mid].to_f64()
-                    } else {
-                        (column[mid - 1].to_f64() + column[mid].to_f64()) / 2.0
-                    };
-                    *out = cast(median);
+                    match self.method {
+                        Selection::Median => {
+                            *out = cast(quantile_linear(&mut column, 0.5));
+                        }
+                        Selection::Percentile(p) => {
+                            *out = cast(quantile_linear(&mut column, f64::from(p) / 100.0));
+                        }
+                        Selection::Iqr => {
+                            // IQR is a dispersion metric: keep floating-point precision even on
+                            // whole-number rasters, and return 0.0 when only one valid scene exists.
+                            *out = if n == 1 { T::ZERO } else { T::from_f64(iqr_linear(&mut column)) };
+                        }
+                        _ => unreachable!(),
+                    }
                 }
                 values
             }
@@ -369,6 +516,91 @@ impl<T: Sample> Fold<T> {
         };
         Some(Selected { bands: self.bands, values })
     }
+}
+
+/// NumPy Type-7 (`method="linear"`) quantile in `O(n)` via partial selection.
+fn quantile_linear<T: Sample>(vals: &mut [T], q: f64) -> f64 {
+    let n = vals.len();
+    debug_assert!(n > 0);
+    if n == 1 {
+        return vals[0].to_f64();
+    }
+    let pos = q * (n - 1) as f64;
+    let lo = (pos.floor() as usize).min(n - 1);
+    let hi = (pos.ceil() as usize).min(n - 1);
+    let (_, v_lo, right) = vals.select_nth_unstable_by(lo, T::total_order);
+    let a = v_lo.to_f64();
+    if hi == lo {
+        a
+    } else {
+        let b = right
+            .iter()
+            .copied()
+            .min_by(T::total_order)
+            .map_or(a, T::to_f64);
+        let frac = pos - lo as f64;
+        if frac == 0.5 {
+            (a + b) * 0.5
+        } else {
+            a + (b - a) * frac
+        }
+    }
+}
+
+/// Exact `p75 - p25` (Type-7 linear interpolation), guaranteed `>= 0.0`.
+fn iqr_linear<T: Sample>(vals: &mut [T]) -> f64 {
+    let n = vals.len();
+    if n <= 1 {
+        return 0.0;
+    }
+    if n <= 64 {
+        vals.sort_unstable_by(T::total_order);
+        let at = |q: f64| -> f64 {
+            let pos = q * (n - 1) as f64;
+            let lo = (pos.floor() as usize).min(n - 1);
+            let hi = (pos.ceil() as usize).min(n - 1);
+            let a = vals[lo].to_f64();
+            if hi == lo {
+                a
+            } else {
+                a + (vals[hi].to_f64() - a) * (pos - lo as f64)
+            }
+        };
+        return (at(0.75) - at(0.25)).max(0.0);
+    }
+    // For n > 64, ceil(0.25 * (n - 1)) < floor(0.75 * (n - 1)), so Q1 indices sit strictly
+    // inside the left partition produced by Q3 selection.
+    let pos75 = 0.75 * (n - 1) as f64;
+    let lo75 = (pos75.floor() as usize).min(n - 1);
+    let hi75 = (pos75.ceil() as usize).min(n - 1);
+    let (left, v_lo75, right) = vals.select_nth_unstable_by(lo75, T::total_order);
+    let a75 = v_lo75.to_f64();
+    let q75 = if hi75 == lo75 {
+        a75
+    } else {
+        let b75 = right
+            .iter()
+            .copied()
+            .min_by(T::total_order)
+            .map_or(a75, T::to_f64);
+        a75 + (b75 - a75) * (pos75 - lo75 as f64)
+    };
+    let pos25 = 0.25 * (n - 1) as f64;
+    let lo25 = pos25.floor() as usize;
+    let hi25 = pos25.ceil() as usize;
+    let (_, v_lo25, right25) = left.select_nth_unstable_by(lo25, T::total_order);
+    let a25 = v_lo25.to_f64();
+    let q25 = if hi25 == lo25 {
+        a25
+    } else {
+        let b25 = right25
+            .iter()
+            .copied()
+            .min_by(T::total_order)
+            .map_or(a25, T::to_f64);
+        a25 + (b25 - a25) * (pos25 - lo25 as f64)
+    };
+    (q75 - q25).max(0.0)
 }
 
 #[cfg(test)]
@@ -406,6 +638,15 @@ mod tests {
             ("lowest", Selection::Lowest),
             ("mean", Selection::Mean),
             ("median", Selection::Median),
+            ("p50", Selection::Median),
+            ("percentile_50", Selection::Median),
+            ("p10", Selection::Percentile(10)),
+            ("p20", Selection::Percentile(20)),
+            ("p25", Selection::Percentile(25)),
+            ("p75", Selection::Percentile(75)),
+            ("p90", Selection::Percentile(90)),
+            ("percentile_25", Selection::Percentile(25)),
+            ("iqr", Selection::Iqr),
             ("stdev", Selection::Stdev),
             ("count", Selection::Count),
         ] {
@@ -414,7 +655,7 @@ mod tests {
         assert_eq!(Selection::parse("first"), Some(Selection::First));
         assert_eq!(Selection::parse("lastbandlow"), Some(Selection::LastBandLow));
         assert_eq!(Selection::parse("lastbandhigh"), Some(Selection::LastBandHigh));
-        for name in ["sum", "Highest", ""] {
+        for name in ["sum", "Highest", "", "p0", "p100", "percentile_0", "percentile_100"] {
             assert_eq!(Selection::parse(name), None, "{name}");
         }
     }
@@ -565,12 +806,26 @@ mod tests {
     }
 
     #[test]
-    fn only_median_holds_its_scenes() {
-        assert_eq!(Fold::<f32>::held_bytes(Selection::Median, 10, 3, 256 * 256), 10 * 3 * 65536 * 4);
-        assert_eq!(Fold::<f64>::held_bytes(Selection::Median, 10, 3, 256 * 256), 10 * 3 * 65536 * 8);
+    fn only_median_percentile_and_iqr_hold_scenes() {
+        for method in [Selection::Median, Selection::Percentile(25), Selection::Iqr] {
+            assert_eq!(Fold::<f32>::held_bytes(method, 10, 3, 256 * 256), 10 * 3 * 65536 * 4);
+            assert_eq!(Fold::<f64>::held_bytes(method, 10, 3, 256 * 256), 10 * 3 * 65536 * 8);
+            assert_eq!(Fold::<f32>::working_bytes(method, 3, 1000), 0);
+        }
         for method in [Selection::Highest, Selection::Lowest, Selection::Mean, Selection::Stdev, Selection::Count] {
             assert_eq!(Fold::<f32>::held_bytes(method, 10_000, 3, 512 * 512), 0);
         }
+        let err = Fold::<f32>::check_held_limit(
+            Selection::Percentile(25),
+            100,
+            3,
+            256 * 256,
+            64 * 1024 * 1024,
+            "tile_size",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("pixel_selection=p25 exceeds memory budget (64 MiB limit)"), "{err}");
     }
 
     #[test]
@@ -585,6 +840,8 @@ mod tests {
             Selection::Median,
             Selection::Stdev,
             Selection::Count,
+            Selection::Percentile(25),
+            Selection::Iqr,
             Selection::LastBandLow,
             Selection::LastBandHigh,
         ];
@@ -596,5 +853,104 @@ mod tests {
         );
         assert!(Selection::LastBandLow.gpu().is_none());
         assert!(Selection::LastBandHigh.gpu().is_none());
+        assert_eq!(Selection::Percentile(20).gpu(), Some(GpuPixelSelection::Percentile(20)));
+        assert_eq!(Selection::Iqr.gpu(), Some(GpuPixelSelection::Iqr));
+    }
+
+    #[test]
+    fn percentiles_and_iqr_resist_clouds_and_preserve_numpy_type7() {
+        // 10 scenes at pixel 0: 2 cloud shadows (120, 140), 4 clear vegetation (1400, 1450, 1500, 1550),
+        // 4 dense clouds (9200, 9400, 9600, 9800). Plus pixel 1 all-NaN, pixel 2 singleton [42.0].
+        let stack = [120.0f32, 9600.0, 1450.0, 9400.0, 140.0, 1550.0, 9800.0, 1500.0, 9200.0, 1400.0];
+        let scenes: Vec<Vec<u8>> = stack
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| scene(&[v, N, if i == 3 { 42.0 } else { N }]))
+            .collect();
+
+        // Sorted finite values at px 0: [120, 140, 1400, 1450, 1500, 1550, 9200, 9400, 9600, 9800] (n = 10)
+        // idx(0.25) = 2.25 -> 1400 + 0.25*(1450 - 1400) = 1412.5
+        // idx(0.50) = 4.5  -> (1500 + 1550)/2 = 1525.0
+        // idx(0.75) = 6.75 -> 9200 + 0.75*(9400 - 9200) = 9350.0
+        // mean = 4361.0 (heavily cloud-contaminated!), p25 rejects the 4 clouds cleanly.
+        let p25 = select(Selection::Percentile(25), &scenes, 1, 3, false).unwrap();
+        assert!((p25.values[0] - 1412.5).abs() < 1e-4, "{p25:?}");
+        assert!(p25.values[1].is_nan());
+        assert_eq!(p25.values[2], 42.0);
+
+        let p25_int = select(Selection::Percentile(25), &scenes, 1, 3, true).unwrap();
+        assert_eq!(p25_int.values[0], 1412.0);
+
+        let p50 = select(Selection::Percentile(50), &scenes, 1, 3, false).unwrap();
+        let med = select(Selection::Median, &scenes, 1, 3, false).unwrap();
+        assert!(same(&p50.values, &med.values));
+        assert!((med.values[0] - 1525.0).abs() < 1e-4);
+
+        let iqr = select(Selection::Iqr, &scenes, 1, 3, true).unwrap();
+        // IQR is never truncated on integer inputs and equals 0.0 when k=1 valid observation.
+        assert!((iqr.values[0] - (9350.0 - 1412.5)).abs() < 1e-3, "{iqr:?}");
+        assert!(iqr.values[1].is_nan());
+        assert_eq!(iqr.values[2], 0.0);
+    }
+
+    #[test]
+    fn iqr_on_integers_stays_float_and_ignores_non_finite() {
+        let scenes = [
+            scene(&[1.0]),
+            scene(&[2.0]),
+            scene(&[f32::INFINITY]),
+            scene(&[3.0]),
+            scene(&[f32::NEG_INFINITY]),
+            scene(&[4.0]),
+        ];
+        // Finite sorted [1, 2, 3, 4]: Q3=3.25, Q1=1.75 => IQR=1.5 (not integer truncated to 1.0).
+        let got = select(Selection::Iqr, &scenes, 1, 1, true).unwrap();
+        assert!((got.values[0] - 1.5).abs() < 1e-6, "{got:?}");
+
+        // GPU eligibility: integers block Median/Percentile (truncation), allow Iqr (always float).
+        let mut fold_med = Fold::<f32>::new(Selection::Median, 1, 1, true);
+        let mut fold_iqr = Fold::<f32>::new(Selection::Iqr, 1, 1, true);
+        for s in [&scene(&[1.0]), &scene(&[2.0]), &scene(&[3.0])] {
+            fold_med.add_le_bytes(s);
+            fold_iqr.add_le_bytes(s);
+        }
+        assert!(fold_med.held_scenes_for_gpu().is_none());
+        assert!(fold_iqr.held_scenes_for_gpu().is_some());
+    }
+
+    #[test]
+    fn big_stack_percentiles_and_iqr_match_full_sort() {
+        // Exercises both <= 64 and > 64 O(n) select_nth paths across varying lengths and ties.
+        for n in [2usize, 3, 4, 17, 64, 65, 83, 120] {
+            let mut fold_p10 = Fold::<f64>::new(Selection::Percentile(10), 1, 1, false);
+            let mut fold_p90 = Fold::<f64>::new(Selection::Percentile(90), 1, 1, false);
+            let mut fold_iqr = Fold::<f64>::new(Selection::Iqr, 1, 1, false);
+            let mut raw = Vec::with_capacity(n);
+            for i in 0..n {
+                // Deterministic non-monotone sequence with duplicates.
+                let v = (((i * 37 + 13) % 29) as f64) * 1.25 - 7.0;
+                raw.push(v);
+                fold_p10.add([v].into_iter());
+                fold_p90.add([v].into_iter());
+                fold_iqr.add([v].into_iter());
+            }
+            raw.sort_by(f64::total_cmp);
+            let ref_q = |q: f64| -> f64 {
+                let pos = q * (n - 1) as f64;
+                let lo = pos.floor() as usize;
+                let hi = pos.ceil() as usize;
+                raw[lo] + (raw[hi] - raw[lo]) * (pos - lo as f64)
+            };
+            let got_p10 = fold_p10.finish().unwrap().values[0];
+            let got_p90 = fold_p90.finish().unwrap().values[0];
+            let got_iqr = fold_iqr.finish().unwrap().values[0];
+            assert!((got_p10 - ref_q(0.10)).abs() < 1e-12, "n={n}: {got_p10} vs {}", ref_q(0.10));
+            assert!((got_p90 - ref_q(0.90)).abs() < 1e-12, "n={n}: {got_p90} vs {}", ref_q(0.90));
+            assert!(
+                (got_iqr - (ref_q(0.75) - ref_q(0.25))).abs() < 1e-12,
+                "n={n}: {got_iqr} vs {}",
+                ref_q(0.75) - ref_q(0.25)
+            );
+        }
     }
 }

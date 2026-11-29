@@ -762,7 +762,7 @@ pub(super) async fn tile(
                     }
                     let kind = match method {
                         Selection::Count => SampleType::Uint8,
-                        Selection::Stdev => SampleType::Float64,
+                        s if s.is_dispersion() => SampleType::Float64,
                         _ if pq.unscale => SampleType::Float32,
                         _ => kind,
                     };

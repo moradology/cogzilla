@@ -1146,7 +1146,7 @@ async fn mosaic_array_in_its_type(
     };
     if let ArrayAsked::Typed(_, _, _, mask, _, _) = &asked {
         match selection {
-            pixel_selection::Selection::Stdev => {
+            s if s.is_dispersion() => {
                 return array_in_its_type(data, Some(cogzilla_raster::SampleType::Float32), *mask);
             }
             pixel_selection::Selection::Count => {
@@ -2642,8 +2642,8 @@ async fn render_mosaic_tile_pixel_selection(
     let n_px = (out_dim as usize) * (out_dim as usize);
     let mut first_lut: Option<cogzilla_kernel::CustomColormap> = None;
 
-    // Only `median` holds its scenes, within MAX_MEDIAN_BUFFER_BYTES; the other methods
-    // keep a running figure for each value.
+    // Only scene-holding methods (`median`, `p*`, `iqr`) retain scenes in MAX_MEDIAN_BUFFER_BYTES;
+    // streaming methods keep a running figure for each pixel.
     let method = pq.pixel_selection;
     let mut fold: Option<Fold> = None;
     let mut taken = 0usize;
@@ -2683,7 +2683,7 @@ async fn render_mosaic_tile_pixel_selection(
             apply_unscale_cogs(&mut scene_bands, &cogs, None);
         }
         if first_lut.is_none()
-            && !(matches!(method, Selection::Count | Selection::Stdev)
+            && !(method.skips_custom_lut()
                 && pq.custom_colormap_json.is_none())
         {
             first_lut = resolve_custom_lut(pq, &cogs[0], &scene_bands)?;
@@ -2738,12 +2738,13 @@ async fn render_mosaic_tile_pixel_selection(
                         "pixel_selection by the last band needs at least two bands".into(),
                     ));
                 }
-                if Fold::<f32>::working_bytes(method, nb, n_px) > MAX_MEDIAN_BUFFER_BYTES {
-                    return Err(EngineError::BadRequest(format!(
-                        "pixel_selection working buffer exceeds memory budget ({} MiB limit); reduce tile_size, buffer, or band count",
-                        MAX_MEDIAN_BUFFER_BYTES / (1024 * 1024)
-                    )));
-                }
+                Fold::<f32>::check_working_limit(
+                    method,
+                    nb,
+                    n_px,
+                    MAX_MEDIAN_BUFFER_BYTES,
+                    "tile_size, buffer, or band count",
+                )?;
                 let integer =
                     reads_whole_numbers(pq.unscale, &scene_bands, cogs[0].index.full_res().sample_type);
                 let absent = pq.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
@@ -2754,12 +2755,14 @@ async fn render_mosaic_tile_pixel_selection(
             continue;
         }
         taken += 1;
-        if Fold::<f32>::held_bytes(method, taken, nb, n_px) > MAX_MEDIAN_BUFFER_BYTES {
-            return Err(EngineError::BadRequest(format!(
-                "pixel_selection=median exceeds memory budget ({} MiB limit); reduce tile_size, buffer, or band count",
-                MAX_MEDIAN_BUFFER_BYTES / (1024 * 1024)
-            )));
-        }
+        Fold::<f32>::check_held_limit(
+            method,
+            taken,
+            nb,
+            n_px,
+            MAX_MEDIAN_BUFFER_BYTES,
+            "tile_size, buffer, or band count",
+        )?;
         fold.add_le_bytes(&raw);
     }
 
@@ -2768,45 +2771,14 @@ async fn render_mosaic_tile_pixel_selection(
     {
         return Err(err);
     }
-    let gpu_selected: Option<Selected<f32>> = if let Some(gpu) = engine.accelerated()
-        && let Some(gpu_method) = method.gpu()
-        && let Some(ref f) = fold
-        && let Some((nb, scenes)) = f.held_scenes_for_gpu()
-        && scenes.len() <= 32
-    {
-        let band_planes: Vec<Vec<&[f32]>> = (0..nb)
-            .map(|b| {
-                let b_off = b * n_px;
-                scenes.iter().map(|s| &s[b_off..b_off + n_px]).collect()
-            })
-            .collect();
-        gpu.try_composite_mosaic(&crate::gpu_backend::MosaicCompositeRequest {
-            width: out_dim,
-            height: out_dim,
-            input: crate::gpu_backend::MosaicCompositeInput::Bands(&band_planes),
-            method: gpu_method,
-            output: crate::gpu_backend::MosaicCompositeOutput::F32,
-        })
-        .and_then(crate::gpu_backend::MosaicCompositeResult::into_f32_bands)
-        .map(|gpu_bands| {
-            engine
-                .stats
-                .gpu_dispatches
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut values = Vec::with_capacity(nb * n_px);
-            for band_out in gpu_bands {
-                values.extend_from_slice(&band_out);
-            }
-            Selected { bands: nb, values }
-        })
-    } else {
-        None
-    };
+    let gpu_selected: Option<Selected<f32>> = fold
+        .as_ref()
+        .and_then(|f| f.try_gpu_composite(engine, out_dim, out_dim));
 
     let offload_cpu = gpu_selected.is_none()
         && fold.is_some()
         && n_px >= 256 * 256
-        && (matches!(method, Selection::Median) || n_px >= 512 * 512);
+        && (method.holds_scenes() || n_px >= 512 * 512);
     crate::engine::block_in_place_if_multithread(offload_cpu, || {
         let selected = gpu_selected
             .or_else(|| fold.and_then(Fold::finish))
@@ -3791,7 +3763,7 @@ async fn render_mosaic_bbox_composite(
         if pq.unscale {
             apply_unscale_cogs(&mut bands, &cogs, None);
         }
-        let custom_lut = if matches!(method, Selection::Count | Selection::Stdev)
+        let custom_lut = if method.skips_custom_lut()
             && pq.custom_colormap_json.is_none()
         {
             None
@@ -3876,12 +3848,13 @@ async fn render_mosaic_bbox_composite(
                             "pixel_selection by the last band needs at least two bands".into(),
                         ));
                     }
-                    if Fold::<f32>::working_bytes(method, nb, total_px) > MAX_MEDIAN_BUFFER_BYTES {
-                        return Err(EngineError::BadRequest(format!(
-                            "pixel_selection working buffer exceeds memory budget ({} MiB limit); reduce width, height, or band count",
-                            MAX_MEDIAN_BUFFER_BYTES / (1024 * 1024)
-                        )));
-                    }
+                    Fold::<f32>::check_working_limit(
+                        method,
+                        nb,
+                        total_px,
+                        MAX_MEDIAN_BUFFER_BYTES,
+                        "width, height, or band count",
+                    )?;
                     let integer = reads_whole_numbers(pq.unscale, &bands, full.sample_type);
                     let absent = pq.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
                     fold.insert(Fold::new(method, nb, total_px, integer).absent_as(absent))
@@ -3891,12 +3864,14 @@ async fn render_mosaic_bbox_composite(
                 continue;
             }
             taken += 1;
-            if Fold::<f32>::held_bytes(method, taken, nb, total_px) > MAX_MEDIAN_BUFFER_BYTES {
-                return Err(EngineError::BadRequest(format!(
-                    "pixel_selection=median exceeds memory budget ({} MiB limit); reduce width, height, or band count",
-                    MAX_MEDIAN_BUFFER_BYTES / (1024 * 1024)
-                )));
-            }
+            Fold::<f32>::check_held_limit(
+                method,
+                taken,
+                nb,
+                total_px,
+                MAX_MEDIAN_BUFFER_BYTES,
+                "width, height, or band count",
+            )?;
             fold.add_le_bytes(&raw);
             used_assets.push(u.clone());
             if fold.is_done() {
@@ -3953,7 +3928,10 @@ async fn render_mosaic_bbox_composite(
     }
     let final_fmt = eff_fmt.unwrap_or(fmt);
     if matches!(final_fmt, OutputFormat::RawF32 | OutputFormat::Npy) || method != Selection::First {
-        let (out_nb, mut combined): (usize, Vec<f32>) = match fold.and_then(Fold::finish) {
+        let gpu_selected = fold
+            .as_ref()
+            .and_then(|f| f.try_gpu_composite(engine, out_w, out_h));
+        let (out_nb, mut combined): (usize, Vec<f32>) = match gpu_selected.or_else(|| fold.and_then(Fold::finish)) {
             Some(Selected { bands, values }) => (bands, values),
             None => {
                 let nb = first_bands
@@ -4302,12 +4280,13 @@ async fn compute_mosaic_statistics_with_fold(
                         "pixel_selection by the last band needs at least two bands".into(),
                     ));
                 }
-                if Fold::<f32>::working_bytes(method, nb, total_px) > MAX_MEDIAN_BUFFER_BYTES {
-                    return Err(EngineError::BadRequest(format!(
-                        "pixel_selection working buffer exceeds memory budget ({} MiB limit); reduce max_size, width, height, or band count",
-                        MAX_MEDIAN_BUFFER_BYTES / (1024 * 1024)
-                    )));
-                }
+                Fold::<f32>::check_working_limit(
+                    method,
+                    nb,
+                    total_px,
+                    MAX_MEDIAN_BUFFER_BYTES,
+                    "max_size, width, height, or band count",
+                )?;
                 let integer = reads_whole_numbers(pq.unscale, &bands, full.sample_type);
                 let absent = pq.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
                 fold.insert(Fold::new(method, nb, total_px, integer).absent_as(absent))
@@ -4317,12 +4296,14 @@ async fn compute_mosaic_statistics_with_fold(
             continue;
         }
         taken += 1;
-        if Fold::<f32>::held_bytes(method, taken, nb, total_px) > MAX_MEDIAN_BUFFER_BYTES {
-            return Err(EngineError::BadRequest(format!(
-                "pixel_selection=median exceeds memory budget ({} MiB limit); reduce max_size, width, height, or band count",
-                MAX_MEDIAN_BUFFER_BYTES / (1024 * 1024)
-            )));
-        }
+        Fold::<f32>::check_held_limit(
+            method,
+            taken,
+            nb,
+            total_px,
+            MAX_MEDIAN_BUFFER_BYTES,
+            "max_size, width, height, or band count",
+        )?;
         fold.add_le_bytes(&raw);
         used_assets.push(u.clone());
         if fold.is_done() {

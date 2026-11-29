@@ -8198,3 +8198,163 @@ async fn return_mask_false_preserves_raw_rgb_behind_alpha_zero() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Issue #728: cloud-resistant percentiles (p10..p90, percentile_<N>, p25 vs median)
+/// and floating-point IQR over a 10-scene stack, plus single-asset statistics IQR == 0.0
+/// and dynamic memory budget errors naming `pixel_selection=p25`.
+#[tokio::test]
+async fn issue_728_mosaic_percentiles_and_iqr_end_to_end() {
+    let tmp = std::env::temp_dir().join(format!("cogzilla_728_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Tile 10/163/395 WGS84 bounds.
+    let bounds = [-122.6953125, 37.71859032558816, -122.34375, 37.996162679728116];
+    // 10 synthetic Uint16 scenes simulating 2 shadows, 4 clear vegetation pixels, and 4 bright clouds.
+    // Sorted: [120, 140, 1400, 1450, 1500, 1550, 9200, 9400, 9600, 9800]
+    // p25 -> 1412.5 (truncates to 1412 on integer source); median/p50 -> 1525; iqr -> 9350 - 1412.5 = 7937.5 (float!)
+    let vals = [120u16, 9600, 1450, 9400, 140, 1550, 9800, 1500, 9200, 1400];
+    let mut paths = Vec::with_capacity(vals.len());
+    for (idx, &v) in vals.iter().enumerate() {
+        let p = tmp.join(format!("s{idx}.tif"));
+        write_synthetic_u16_2band_4326_geotiff(&p, 32, 32, bounds, v, v.saturating_add(1), None);
+        paths.push(p.to_string_lossy().into_owned());
+    }
+    let mj_path = tmp.join("m10.json");
+    let mj = serde_json::json!({
+        "mosaicjson": "0.0.3",
+        "minzoom": 8,
+        "maxzoom": 12,
+        "quadkey_zoom": 10,
+        "bounds": bounds,
+        "center": [(bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0, 10],
+        "tiles": { "0230102033": paths }
+    });
+    std::fs::write(&mj_path, mj.to_string()).unwrap();
+
+    let single_mj_path = tmp.join("m1.json");
+    let single_mj = serde_json::json!({
+        "mosaicjson": "0.0.3",
+        "minzoom": 8,
+        "maxzoom": 12,
+        "quadkey_zoom": 10,
+        "bounds": bounds,
+        "center": [(bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0, 10],
+        "tiles": { "0230102033": [paths[2]] }
+    });
+    std::fs::write(&single_mj_path, single_mj.to_string()).unwrap();
+
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let _ = serve_listener(engine, listener).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let mp = mj_path.to_string_lossy().to_string();
+    let mp1 = single_mj_path.to_string_lossy().to_string();
+    let bbox_str = format!("{},{},{},{}", bounds[0], bounds[1], bounds[2], bounds[3]);
+
+    // 1. p25 rejects bright clouds and matches integer truncation on Uint16; p50 == median.
+    let (r_p25, r_p50, r_med, r_iqr) = tokio::join!(
+        client.get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={mp}&pixel_selection=p25&return_mask=false")).send(),
+        client.get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={mp}&pixel_selection=p50&return_mask=false")).send(),
+        client.get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={mp}&pixel_selection=median&return_mask=false")).send(),
+        client.get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={mp}&pixel_selection=iqr&return_mask=false")).send(),
+    );
+    let b_p25 = r_p25.unwrap().bytes().await.unwrap();
+    let b_p50 = r_p50.unwrap().bytes().await.unwrap();
+    let b_med = r_med.unwrap().bytes().await.unwrap();
+    let b_iqr = r_iqr.unwrap().bytes().await.unwrap();
+
+    assert_eq!(b_p50, b_med, "p50 must be canonicalized identically to median");
+    let (_, v_p25) = decode_npy_any(&b_p25);
+    let (_, v_med) = decode_npy_any(&b_med);
+    let (_, v_iqr) = decode_npy_any(&b_iqr);
+    assert_eq!(v_p25[0], 1412.0, "10-scene cloud-resistant p25");
+    assert_eq!(v_med[0], 1525.0, "10-scene median");
+    // IQR keeps floating-point precision even on Uint16 input: 9350.0 - 1412.5 = 7937.5.
+    assert!(
+        (v_iqr[0] - 7937.5).abs() < 1e-3,
+        "10-scene iqr should preserve float fraction 7937.5, got {}",
+        v_iqr[0]
+    );
+    // Verify .npy header reports floating-point dtype (<f4) for IQR!
+    assert_eq!(&b_iqr[..6], b"\x93NUMPY");
+    let hlen = u16::from_le_bytes([b_iqr[8], b_iqr[9]]) as usize;
+    let h_iqr = std::str::from_utf8(&b_iqr[10..10 + hlen]).unwrap();
+    assert!(h_iqr.contains("<f4"), "iqr .npy dtype must be <f4, got {h_iqr:?}");
+
+    let (r_p10, r_p90) = tokio::join!(
+        client.get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={mp}&pixel_selection=p10&return_mask=false")).send(),
+        client.get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={mp}&pixel_selection=p90&return_mask=false")).send(),
+    );
+    let (_, v_p10) = decode_npy_any(&r_p10.unwrap().bytes().await.unwrap());
+    let (_, v_p90) = decode_npy_any(&r_p90.unwrap().bytes().await.unwrap());
+    assert_eq!(v_p10[0], 138.0, "10-scene p10=138.0");
+    assert_eq!(v_p90[0], 9620.0, "10-scene p90=9620.0");
+    println!(
+        "[#728 demo] 10-scene stack [120,140,1400..1550,9200..9800] -> p10={}, p25={}, median/p50={}, p90={}, iqr={} ({}), single-scene iqr={}",
+        v_p10[0], v_p25[0], v_med[0], v_p90[0], v_iqr[0], h_iqr.trim(), 0.0
+    );
+
+    // 2. Tile route also works for percentile_25 and iqr, and budget refusal dynamically names p25.
+    let r_tile = client
+        .get(format!(
+            "{base}/mosaicjson/tiles/WebMercatorQuad/10/163/395.f32?url={mp}&pixel_selection=percentile_25"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_tile.status(), 200);
+    let tile_bytes = r_tile.bytes().await.unwrap();
+    let tile_first = f32::from_le_bytes(tile_bytes[..4].try_into().unwrap());
+    assert_eq!(tile_first, 1412.0);
+
+    let r_over = client
+        .get(format!(
+            "{base}/mosaicjson/tiles/WebMercatorQuad/10/163/395.f32?url={mp}&pixel_selection=p25&tilesize=2048"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_over.status(), 400);
+    let over_msg = r_over.text().await.unwrap();
+    assert!(
+        over_msg.contains("pixel_selection=p25 exceeds memory budget (64 MiB limit)"),
+        "expected dynamic p25 budget message, got {over_msg:?}"
+    );
+
+    // 3. Single-asset POST /mosaicjson/statistics?pixel_selection=iqr must NOT take identity fast-path;
+    // dispersion across 1 observation is 0.0 (not 1450.0).
+    let poly = serde_json::json!({
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[
+                [bounds[0] + 0.05, bounds[1] + 0.05],
+                [bounds[2] - 0.05, bounds[1] + 0.05],
+                [bounds[2] - 0.05, bounds[3] - 0.05],
+                [bounds[0] + 0.05, bounds[3] - 0.05],
+                [bounds[0] + 0.05, bounds[1] + 0.05]
+            ]]
+        }
+    });
+    let r_stat1 = client
+        .post(format!("{base}/mosaicjson/statistics?url={mp1}&pixel_selection=iqr"))
+        .header("content-type", "application/json")
+        .body(poly.to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_stat1.status(), 200);
+    let stat_body = r_stat1.bytes().await.unwrap();
+    let stat_json: serde_json::Value = serde_json::from_slice(&stat_body).unwrap();
+    let mean_b1 = stat_json["properties"]["statistics"]["b1"]["mean"].as_f64().unwrap();
+    assert_eq!(mean_b1, 0.0, "single-scene IQR must be 0.0, got {stat_json}");
+
+    srv_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
