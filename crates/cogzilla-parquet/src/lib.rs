@@ -39,6 +39,13 @@ pub enum ParquetError {
     Unsupported(String),
 }
 
+#[doc(hidden)]
+pub fn compress_snappy_for_test(raw: &[u8]) -> Result<Vec<u8>, ParquetError> {
+    snap::raw::Encoder::new()
+        .compress_vec(raw)
+        .map_err(|e| ParquetError::Codec(format!("snappy compress error: {e}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
