@@ -21,8 +21,8 @@ use crate::zonal::{
 };
 
 use super::{
-    ServerZarrStore, ZarrQuery, encode_zarr_plane, json_ok, open_store_and_hierarchy,
-    parse_output_format, record_window_metrics, resolve_band_index,
+    ServerZarrStore, ZarrQuery, ZarrRenderSpec, encode_zarr_plane, json_ok,
+    open_store_and_hierarchy, parse_output_format, record_window_metrics, resolve_band_index,
 };
 
 pub(super) async fn handle_get_statistics(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery) -> Result<Response<Full<Bytes>>, ZarrError> {
@@ -287,6 +287,7 @@ pub(super) async fn handle_post_feature(
             }
         })?;
 
+    let spec = ZarrRenderSpec::from_query(q)?;
     let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
@@ -418,7 +419,7 @@ pub(super) async fn handle_post_feature(
     }
 
     let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
-    let encoded = encode_zarr_plane(&plane, out_w, out_h, dst_bounds, dst_epsg, q, fmt);
+    let encoded = encode_zarr_plane(&plane, out_w, out_h, dst_bounds, dst_epsg, q, &spec, fmt);
     let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, HeaderValue::from_static(content_type))

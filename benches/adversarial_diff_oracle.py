@@ -7123,6 +7123,13 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
         "W108 ZARR /tiles ?nodata= override .npy",
         "W108 ZARR 3D ?bidx=1 integer time slice /point",
         "W108 ZARR /tiles/WGS1984Quad non-3857 TMS .npy (+ Content-Crs)",
+        "W109 ZARR v3 /tiles algorithm=terrarium .png (RGB decodes to elevation)",
+        "W109 ZARR v3 /bbox algorithm=slope .npy (analytical slope > 0)",
+        "W109 ZARR v3 /tiles algorithm=bogus -> 400",
+        "W109 ZARR v3 /bbox expression=b1*2+10 .npy (exact band math)",
+        "W109 ZARR v3 /tiles color_formula=Gamma RGB 2.0 .png (differs from base)",
+        "W109 ZARR v3 /bbox custom JSON colormap .png (exact RGB palette)",
+        "W109 ZARR v3 /tiles buffer=4 .png (264x264 buffered tile)",
     ]
     if not any(wanted(lb) for lb in labels):
         return 0
@@ -7501,6 +7508,13 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
         "W108 ZARR /tiles ?nodata= override .npy",
         "W108 ZARR 3D ?bidx=1 integer time slice /point",
         "W108 ZARR /tiles/WGS1984Quad non-3857 TMS .npy (+ Content-Crs)",
+        "W109 ZARR v3 /tiles algorithm=terrarium .png (RGB decodes to elevation)",
+        "W109 ZARR v3 /bbox algorithm=slope .npy (analytical slope > 0)",
+        "W109 ZARR v3 /tiles algorithm=bogus -> 400",
+        "W109 ZARR v3 /bbox expression=b1*2+10 .npy (exact band math)",
+        "W109 ZARR v3 /tiles color_formula=Gamma RGB 2.0 .png (differs from base)",
+        "W109 ZARR v3 /bbox custom JSON colormap .png (exact RGB palette)",
+        "W109 ZARR v3 /tiles buffer=4 .png (264x264 buffered tile)",
     ]
     if any(wanted(l) for l in w44_labels):
         def _crc32c_w44(data: bytes) -> int:
@@ -7810,13 +7824,17 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
 
         lb = "W54 ZARR GET /tiles algorithm=hillshade .png"
         if wanted(lb):
+            p_raw = f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={q(z_gz44)}&variable=data"
             p_hs = f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={q(z_gz44)}&variable=data&algorithm=hillshade"
+            r_raw = client.get(cw_base + p_raw)
             r_hs = client.get(cw_base + p_hs)
-            if r_hs.status_code == 200:
+            if r_raw.status_code == 200 and r_hs.status_code == 200:
+                im_raw = np.array(Image.open(io.BytesIO(r_raw.content)).convert("RGBA"))
                 im = np.array(Image.open(io.BytesIO(r_hs.content)).convert("RGBA"))
                 vm = im[..., 3] == 255
-                ok = im.shape == (256, 256, 4) and int(vm.sum()) > 10000 and int(im[vm, 0].max()) > 100
-                rec(lb, ok, f"shape={im.shape} valid={int(vm.sum())} max_r={int(im[vm, 0].max()) if vm.any() else 0}", p_hs)
+                diff_mean = float(np.abs(im[vm, 0].astype(np.float32) - im_raw[vm, 0].astype(np.float32)).mean()) if vm.any() else 0.0
+                ok = im.shape == (256, 256, 4) and int(vm.sum()) > 10000 and int(im[vm, 0].max()) > 100 and diff_mean > 5.0
+                rec(lb, ok, f"shape={im.shape} valid={int(vm.sum())} max_r={int(im[vm, 0].max()) if vm.any() else 0} diff_vs_raw={diff_mean:.1f}", p_hs)
                 if gpu_base:
                     rg = client.get(gpu_base + p_hs)
                     if rg.status_code != 200:
@@ -8422,14 +8440,19 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
 
             lb = "W100 ZARR v3 tile algorithm=slope .png"
             if wanted(lb):
+                p_raw = f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={q(z_f16)}&variable=temp&rescale=0,90&colormap_name=viridis"
                 p = f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={q(z_f16)}&variable=temp&algorithm=slope&rescale=0,90&colormap_name=viridis"
+                r_raw = client.get(cw_base + p_raw)
                 r = client.get(cw_base + p)
-                if r.status_code == 200:
+                if r_raw.status_code == 200 and r.status_code == 200:
+                    im_raw = np.array(Image.open(io.BytesIO(r_raw.content)).convert("RGBA"))
                     im = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
-                    ok = im.shape == (256, 256, 4) and int((im[:, :, 3] > 0).sum()) > 10000
-                    rec(lb, ok, f"shape={im.shape} valid={int((im[:,:,3]>0).sum())}", p)
+                    vm = im[:, :, 3] > 0
+                    diff_mean = float(np.abs(im[vm, :3].astype(np.float32) - im_raw[vm, :3].astype(np.float32)).mean()) if vm.any() else 0.0
+                    ok = im.shape == (256, 256, 4) and int(vm.sum()) > 10000 and diff_mean > 5.0
+                    rec(lb, ok, f"shape={im.shape} valid={int(vm.sum())} diff_vs_raw={diff_mean:.1f}", p)
                 else:
-                    rec(lb, False, f"HTTP {r.status_code}", p)
+                    rec(lb, False, f"HTTP raw={r_raw.status_code} slope={r.status_code}", p)
 
             lb = "W100 ZARR v3 HEAD tile + ETag + If-None-Match 304"
             if wanted(lb):
@@ -8879,8 +8902,8 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                 else:
                     rec(lb, False, f"HTTP {r.status_code}", p)
 
-        # --- Wave 108: Zarr StatsOptions (categorical, percentiles, histogram, area_weighted) & deep tile/bidx/TMS params ---
-        w108_labels = [l for l in w44_labels if l.startswith("W108 ")]
+        # --- Wave 108/109: Zarr StatsOptions, deep tile/bidx/TMS params, algorithms, expression, color_formula, colormap, buffer ---
+        w108_labels = [l for l in w44_labels if l.startswith(("W108 ", "W109 "))]
         if any(wanted(l) for l in w108_labels):
             z_cat = w30_dir / "w108_cat.zarr"
             _mk_z3_coords_w86(z_cat)
@@ -9054,6 +9077,92 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                     ccrs = r.headers.get("content-crs", "")
                     ok = a.shape == (2, 256, 256) and len(v) > 5000 and ccrs == "<http://www.opengis.net/def/crs/EPSG/0/4326>"
                     rec(lb, ok, f"valid={len(v)} crs={ccrs}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            # --- Wave 109: Zarr algorithms, expression, color_formula, custom JSON colormap, buffer ---
+            lb = "W109 ZARR v3 /tiles algorithm=terrarium .png (RGB decodes to elevation)"
+            if wanted(lb):
+                p_ter = f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={q(z_cat)}&variable=ramp&algorithm=terrarium"
+                p_npy = f"/zarr/tiles/WebMercatorQuad/10/164/396.npy?url={q(z_cat)}&variable=ramp"
+                rt, rn = client.get(cw_base + p_ter), client.get(cw_base + p_npy)
+                if rt.status_code == 200 and rn.status_code == 200:
+                    im = np.array(Image.open(io.BytesIO(rt.content)).convert("RGBA"))
+                    an = np.load(io.BytesIO(rn.content))
+                    vm = im[:, :, 3] == 255
+                    decoded = im[vm, 0].astype(np.float64) * 256.0 + im[vm, 1].astype(np.float64) + im[vm, 2].astype(np.float64) / 256.0 - 32768.0
+                    err = float(np.abs(decoded - an[0][vm].astype(np.float64)).max()) if vm.any() else 999.0
+                    rec(lb, int(vm.sum()) > 10000 and err < 0.02, f"valid={int(vm.sum())} max_err={err:.4f}", p_ter)
+                else:
+                    rec(lb, False, f"HTTP ter={rt.status_code} npy={rn.status_code}", p_ter)
+
+            lb = "W109 ZARR v3 /bbox algorithm=slope .npy (analytical slope > 0)"
+            if wanted(lb):
+                p_sl = f"/zarr/bbox/-122.4,37.6,-122.1,37.9/32x32.npy?url={q(z_cat)}&variable=ramp&algorithm=slope&dst_crs=EPSG:3857"
+                p_rw = f"/zarr/bbox/-122.4,37.6,-122.1,37.9/32x32.npy?url={q(z_cat)}&variable=ramp&dst_crs=EPSG:3857"
+                rs, rr = client.get(cw_base + p_sl), client.get(cw_base + p_rw)
+                if rs.status_code == 200 and rr.status_code == 200:
+                    asl, arw = np.load(io.BytesIO(rs.content)), np.load(io.BytesIO(rr.content))
+                    vsl = asl[0][np.isfinite(asl[0])]
+                    ok = len(vsl) > 500 and float(vsl.min()) >= 0.0 and float(vsl.max()) <= 90.0 and float(vsl.mean()) > 0.0 and float(np.abs(asl[0] - arw[0]).mean()) > 1.0
+                    rec(lb, ok, f"mean_slope={float(vsl.mean()):.4f} diff_vs_raw={float(np.abs(asl[0]-arw[0]).mean()):.2f}", p_sl)
+                else:
+                    rec(lb, False, f"HTTP sl={rs.status_code} rw={rr.status_code}", p_sl)
+
+            lb = "W109 ZARR v3 /tiles algorithm=bogus -> 400"
+            if wanted(lb):
+                p = f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={q(z_cat)}&variable=ramp&algorithm=not_a_real_alg"
+                r = client.get(cw_base + p)
+                rec(lb, r.status_code == 400, f"status={r.status_code}", p)
+
+            lb = "W109 ZARR v3 /bbox expression=b1*2+10 .npy (exact band math)"
+            if wanted(lb):
+                p_rw = f"/zarr/bbox/-122.4,37.6,-122.1,37.9/32x32.npy?url={q(z_cat)}&variable=ramp"
+                p_ex = f"/zarr/bbox/-122.4,37.6,-122.1,37.9/32x32.npy?url={q(z_cat)}&variable=ramp&expression={quote('b1*2+10', safe='')}"
+                rr, re_ = client.get(cw_base + p_rw), client.get(cw_base + p_ex)
+                if rr.status_code == 200 and re_.status_code == 200:
+                    ar, ae = np.load(io.BytesIO(rr.content)), np.load(io.BytesIO(re_.content))
+                    err = float(np.abs(ae[0] - (ar[0] * 2.0 + 10.0)).max())
+                    rec(lb, err < 1e-4, f"max_err={err:.6f}", p_ex)
+                else:
+                    rec(lb, False, f"HTTP rw={rr.status_code} ex={re_.status_code}", p_ex)
+
+            lb = "W109 ZARR v3 /tiles color_formula=Gamma RGB 2.0 .png (differs from base)"
+            if wanted(lb):
+                p_b = f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={q(z_cat)}&variable=ramp&rescale=0,255"
+                p_c = f"{p_b}&color_formula={quote('Gamma RGB 2.0', safe='')}"
+                rb, rc = client.get(cw_base + p_b), client.get(cw_base + p_c)
+                if rb.status_code == 200 and rc.status_code == 200:
+                    ib = np.array(Image.open(io.BytesIO(rb.content)).convert("RGBA"))
+                    ic = np.array(Image.open(io.BytesIO(rc.content)).convert("RGBA"))
+                    vm = ib[:, :, 3] == 255
+                    diff = float(np.abs(ic[vm, 0].astype(np.float32) - ib[vm, 0].astype(np.float32)).mean()) if vm.any() else 0.0
+                    rec(lb, int(vm.sum()) > 10000 and diff > 10.0, f"diff={diff:.2f}", p_c)
+                else:
+                    rec(lb, False, f"HTTP b={rb.status_code} c={rc.status_code}", p_c)
+
+            lb = "W109 ZARR v3 /bbox custom JSON colormap .png (exact RGB palette)"
+            if wanted(lb):
+                cmap_json = json.dumps({"10": [255, 0, 0, 255], "20": [0, 255, 0, 255], "30": [0, 0, 255, 255]})
+                p = f"/zarr/bbox/-122.5,37.5,-122.0,38.0/64x64.png?url={q(z_cat)}&variable=cls&colormap={quote(cmap_json, safe='')}"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    im = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
+                    vm = im[:, :, 3] == 255
+                    has_r = bool(((im[vm, 0] == 255) & (im[vm, 1] == 0) & (im[vm, 2] == 0)).any())
+                    has_g = bool(((im[vm, 0] == 0) & (im[vm, 1] == 255) & (im[vm, 2] == 0)).any())
+                    has_b = bool(((im[vm, 0] == 0) & (im[vm, 1] == 0) & (im[vm, 2] == 255)).any())
+                    rec(lb, has_r and has_g and has_b, f"r={has_r} g={has_g} b={has_b}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W109 ZARR v3 /tiles buffer=4 .png (264x264 buffered tile)"
+            if wanted(lb):
+                p = f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={q(z_cat)}&variable=ramp&buffer=4"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    im = np.array(Image.open(io.BytesIO(r.content)).convert("RGBA"))
+                    rec(lb, im.shape == (264, 264, 4) and int((im[:, :, 3] > 0).sum()) > 10000, f"shape={im.shape}", p)
                 else:
                     rec(lb, False, f"HTTP {r.status_code}", p)
 
