@@ -132,7 +132,7 @@ pub(super) fn dataset_native_crs_and_bounds(
 /// Transform a WGS84 `[min_lon, min_lat, max_lon, max_lat]` bbox into `dst` CRS by densifying
 /// along the 4 edges plus an interior lattice so curved/limited-domain projections (e.g. UTM,
 /// NZTM, LAEA on global COGs) preserve their full projected envelope.
-pub(super) fn reproject_wgs84_bounds(
+pub(crate) fn reproject_wgs84_bounds(
     wgs84: [f64; 4],
     dst: &cogzilla_proj::CrsModel,
 ) -> Result<[f64; 4], EngineError> {
@@ -288,7 +288,7 @@ pub(super) fn coord_to_lonlat(
     Ok((norm_lon, lat))
 }
 
-pub(super) fn bbox_to_wgs84(
+pub(crate) fn bbox_to_wgs84(
     bbox: [f64; 4],
     coord_crs: Option<&cogzilla_proj::CrsModel>,
 ) -> Result<[f64; 4], EngineError> {

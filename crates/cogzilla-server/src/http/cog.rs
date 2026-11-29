@@ -32,6 +32,15 @@ where
         };
         return resp;
     }
+    if sub == ["patches"] {
+        if method != Method::POST {
+            return method_not_allowed_resp("POST");
+        }
+        return match read_limited_body(req.into_body()).await {
+            Ok(body_bytes) => patches::handle_cog_patches(&engine, pq, &body_bytes).await,
+            Err(e) => error_to_http_response(&e),
+        };
+    }
     let res: Result<(Bytes, &'static str), EngineError> = match (method.clone(), sub) {
         // 1. GET /cog/info
         (Method::GET, ["info"]) => async {

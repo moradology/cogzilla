@@ -555,7 +555,7 @@ fn add_family_routes(
             }),
         );
 
-        let mut prof_p = pts_p;
+        let mut prof_p = pts_p.clone();
         prof_p.push(q_int("samples", "Uniform geodesic sample count (2..=4096, default 256)"));
         prof_p.push(q_str("step_m", false, "Fixed geodesic sample interval in metres (capped at 10,000 samples; always includes final endpoint)"));
         prof_p.push(q_str("mode", false, "Set to 'native' to emit exact native grid cell intersections along the transect"));
@@ -563,6 +563,17 @@ fn add_family_routes(
             format!("{prefix}/profile"),
             json!({
                 "post": post_op(tag, &format!("Geodesic elevation/band transect profile along LineString or MultiLineString on {tag}"), prof_p, "#/components/schemas/GeoJSONFeature", "application/json")
+            }),
+        );
+
+        let mut patch_p = pts_p;
+        patch_p.push(q_str("dst_crs", false, "Target CRS ('auto_utm' for per-chip WGS84 UTM/UPS, or 'EPSG:...')"));
+        patch_p.push(q_bool("return_mask", false, "Include validity mask band/tensor (default true)"));
+        patch_p.push(q_str("format", false, "Tensor encoding ('npy' or 'safetensors')"));
+        paths.insert(
+            format!("{prefix}/patches"),
+            json!({
+                "post": post_op(tag, &format!("Morton-batched multi-patch tensor extraction streaming POSIX UStar WebDataset .tar on {tag}"), patch_p, "#/components/schemas/GeoJSONFeature", "application/x-tar")
             }),
         );
 
@@ -907,6 +918,22 @@ pub fn build_openapi_spec() -> Value {
     paths.insert(
         "/mosaicjson/".into(),
         json!({ "get": op("MosaicJSON", "Read MosaicJSON document", vec![q_str("url", true, "MosaicJSON document URL")], "application/json") }),
+    );
+    paths.insert(
+        "/mosaic/patches".into(),
+        json!({ "post": post_op("MosaicJSON", "Morton-batched multi-patch tensor extraction streaming POSIX UStar WebDataset .tar across multi-URL or GeoParquet mosaics", vec![
+            q_str("url", true, "COG URL(s) or GeoParquet catalog URL"),
+            q_str("bidx", false, "Comma-separated 1-based band indices"),
+            q_str("expression", false, "Band math expression(s) separated by ';'"),
+            q_str("coord_crs", false, "CRS of incoming centers/bboxes (default WGS84)"),
+            q_str("dst_crs", false, "Target CRS ('auto_utm' or 'EPSG:...')"),
+            q_str("resampling", false, "Resampling kernel"),
+            q_bool("unscale", false, "Apply TIFF scale & offset"),
+            q_str("nodata", false, "Override nodata sentinel"),
+            q_str("pixel_selection", false, "Mosaic pixel selection method"),
+            q_bool("return_mask", false, "Include validity mask band/tensor"),
+            q_str("format", false, "Tensor encoding ('npy' or 'safetensors')"),
+        ], "#/components/schemas/GeoJSONFeature", "application/x-tar") }),
     );
     paths.insert(
         "/mosaicjson/validate".into(),

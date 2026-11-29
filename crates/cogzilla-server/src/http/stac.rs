@@ -43,7 +43,7 @@ pub(super) fn stac_zarr_slot_opts(pq: &ParsedQuery, names: &[String]) -> Vec<Sta
         .collect()
 }
 
-async fn resolve_stac_poly(
+pub(super) async fn resolve_stac_poly(
     engine: &TileEngine,
     item: &StacItem,
     pq: &ParsedQuery,
@@ -136,7 +136,7 @@ fn primary_query_dims(
     }
 }
 
-fn primary_resample(
+pub(super) fn primary_resample(
     engine: &TileEngine,
     pq: &ParsedQuery,
     asset: &StacRasterAsset,
@@ -167,7 +167,7 @@ fn target_grid_asset<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn build_resolved_band_request_for_assets(
+pub(super) async fn build_resolved_band_request_for_assets(
     engine: &TileEngine,
     pq: &mut ParsedQuery,
     assets: &[StacRasterAsset],
@@ -299,6 +299,17 @@ where
         Some(item) => StacSource::Item(item),
         None => StacSource::Url(pq.urls.first().cloned()),
     };
+    if sub == ["patches"] {
+        if method != Method::POST {
+            return method_not_allowed_resp("POST");
+        }
+        return match read_limited_body(req.into_body()).await {
+            Ok(body_bytes) => {
+                patches::handle_stac_patches(&engine, stac_source, pq, &body_bytes).await
+            }
+            Err(e) => error_to_http_response(&e),
+        };
+    }
     if (method == Method::POST && sub == ["statistics"])
         || (method == Method::GET && sub == ["statistics"] && pq.zones_url.is_some())
     {

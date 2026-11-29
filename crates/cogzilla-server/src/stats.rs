@@ -19,6 +19,7 @@ pub use self::histogram::HistDtype;
 mod band_stats;
 mod bbox;
 pub mod contours;
+pub mod patches;
 pub use self::bbox::{
     render_crs_bbox, render_exact_f64_array, render_mercator_bbox, render_native_preview,
     render_native_preview_stats, render_wgs84_bbox, render_wgs84_bbox_stats,

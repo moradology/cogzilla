@@ -66,6 +66,8 @@ pub(super) struct ZarrParams {
     pub(super) coord_crs_raw_epsg: Option<u16>,
     /// Raw EPSG code from `dst_crs` when supplied, so unsupported codes (e.g. EPSG:9999) trigger 400.
     pub(super) dst_crs_raw_epsg: Option<u16>,
+    /// True when `?dst_crs=auto_utm` was requested (valid on `/patches` routes).
+    pub(super) dst_crs_auto_utm: bool,
 }
 
 impl Default for ZarrParams {
@@ -86,6 +88,7 @@ impl Default for ZarrParams {
             tilesize: None,
             coord_crs_raw_epsg: None,
             dst_crs_raw_epsg: None,
+            dst_crs_auto_utm: false,
         }
     }
 }
@@ -275,7 +278,9 @@ pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
             }
             "dst_crs" => {
                 let dec = percent_decode(v);
-                if let Ok((_, epsg)) = parse_coord_crs_with_epsg(&dec) {
+                if dec.trim().eq_ignore_ascii_case("auto_utm") {
+                    zp.dst_crs_auto_utm = true;
+                } else if let Ok((_, epsg)) = parse_coord_crs_with_epsg(&dec) {
                     zp.dst_crs_raw_epsg = Some(epsg);
                 } else {
                     let trimmed = dec.trim();
@@ -403,6 +408,7 @@ pub(crate) struct ParsedQuery {
     pub(super) coord_crs: Option<cogzilla_proj::CrsModel>,
     pub(super) coord_crs_epsg: Option<u16>,
     pub(super) dst_crs: Option<(cogzilla_proj::CrsModel, u16)>,
+    pub(super) dst_crs_auto_utm: bool,
     pub(super) bounds_crs: Option<(cogzilla_proj::CrsModel, u16)>,
     pub(super) bbox_crs: Option<(cogzilla_proj::CrsModel, u16)>,
     pub(super) bbox_param: Option<[f64; 4]>,
@@ -771,6 +777,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         coord_crs: None,
         coord_crs_epsg: None,
         dst_crs: None,
+        dst_crs_auto_utm: false,
         bounds_crs: None,
         bbox_crs: None,
         bbox_param: None,
@@ -1427,9 +1434,13 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
             },
             "dst_crs" => {
                 let dec = percent_decode(v);
-                match parse_coord_crs_with_epsg(&dec) {
-                    Ok(pair) => pq.dst_crs = Some(pair),
-                    Err(msg) => bad(&msg),
+                if dec.trim().eq_ignore_ascii_case("auto_utm") {
+                    pq.dst_crs_auto_utm = true;
+                } else {
+                    match parse_coord_crs_with_epsg(&dec) {
+                        Ok(pair) => pq.dst_crs = Some(pair),
+                        Err(msg) => bad(&msg),
+                    }
                 }
             }
             "crs" => {

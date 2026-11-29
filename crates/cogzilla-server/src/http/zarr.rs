@@ -1217,6 +1217,7 @@ struct ZarrQuery {
     format: Option<String>,
     coord_crs: Option<u16>,
     dst_crs: Option<u16>,
+    dst_crs_auto_utm: bool,
     shape_mask: bool,
     area_weighted: bool,
     stats_opts: Result<crate::stats::StatsOptions, String>,
@@ -1291,6 +1292,7 @@ impl ZarrQuery {
             format: common.format_param,
             coord_crs: zp.coord_crs_raw_epsg,
             dst_crs: zp.dst_crs_raw_epsg.or_else(|| common.dst_crs.map(|(_, epsg)| epsg)),
+            dst_crs_auto_utm: zp.dst_crs_auto_utm || common.dst_crs_auto_utm,
             shape_mask: common.shape_mask,
             area_weighted,
             stats_opts,
@@ -1690,8 +1692,23 @@ where
     };
     let io = &engine.store;
     let is_head = method == Method::HEAD;
-    let dispatch_method = if is_head { Method::GET } else { method };
+    let dispatch_method = if is_head { Method::GET } else { method.clone() };
     let q = ZarrQuery::from_parts(pq, zp);
+    if sub == ["patches"] {
+        if method != Method::POST {
+            return super::method_not_allowed_resp("POST");
+        }
+        return match handle_post_patches(engine, &q, post_body.unwrap_or_default()).await {
+            Ok(r) => r,
+            Err(err) => zarr_error_to_response(&err).map(super::RespBody::Full),
+        };
+    }
+    if q.dst_crs_auto_utm {
+        return zarr_error_to_response(&ZarrError::InvalidSelection {
+            detail: "dst_crs=auto_utm is only supported on POST /zarr/patches".into(),
+        })
+        .map(super::RespBody::Full);
+    }
     if (dispatch_method == Method::GET || dispatch_method == Method::POST) && sub == ["statistics"] {
         let mut resp = match stats::handle_statistics(
             engine,
@@ -4687,6 +4704,225 @@ pub(crate) async fn compute_zarr_polygon_stats(
     )
     .await
     .map_err(zarr_err_to_engine_err)
+}
+
+/// `POST /zarr/patches` — Morton-ordered multi-patch WebDataset `.tar` streaming (#802).
+async fn handle_post_patches(
+    engine: &Arc<TileEngine>,
+    q: &ZarrQuery,
+    body: Bytes,
+) -> Result<super::Resp, ZarrError> {
+    let map_engine_err = |e: crate::engine::EngineError| match e {
+        crate::engine::EngineError::NotFound(k) => ZarrError::NotFound { key: k },
+        crate::engine::EngineError::Io(io_e) => ZarrError::Io {
+            key: q.url.clone().unwrap_or_default(),
+            message: io_e.to_string(),
+        },
+        other => ZarrError::InvalidSelection {
+            detail: other.to_string(),
+        },
+    };
+    let query_coord_crs = match q.coord_crs {
+        Some(code) => Some((
+            CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
+                crs: format!("EPSG:{code}"),
+                detail: e.to_string(),
+            })?,
+            code,
+        )),
+        None => None,
+    };
+    let query_dst_crs = match q.dst_crs {
+        Some(code) => Some((
+            CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
+                crs: format!("EPSG:{code}"),
+                detail: e.to_string(),
+            })?,
+            code,
+        )),
+        None => None,
+    };
+
+    let spec = crate::stats::patches::parse_patches_request(
+        &body,
+        query_coord_crs,
+        query_dst_crs,
+        q.dst_crs_auto_utm,
+        q.format.as_deref(),
+    )
+    .map_err(map_engine_err)?;
+
+    let mut zq = q.clone();
+    if let Some(u) = spec.raster.unscale {
+        zq.unscale = u;
+    }
+    if let Some(nd) = spec.raster.nodata {
+        zq.nodata = nd;
+    }
+    if let Some(rs) = spec.raster.resample {
+        zq.resample = rs;
+    }
+    if let Some(rm) = spec.raster.return_mask {
+        zq.return_mask = rm;
+    }
+    if let Some(ref expr) = spec.raster.expression {
+        zq.expression = Some(expr.clone());
+    }
+    if let Some(ref v) = spec.raster.variable {
+        zq.variable = Some(v.clone());
+    }
+    if let Some(ref g) = spec.raster.group {
+        zq.group = Some(g.clone());
+    }
+    if let Some(ref s) = spec.raster.sel {
+        zq.sel = s.clone();
+    }
+    if let Some(ref b) = spec.raster.bidx
+        && b.len() == 1
+    {
+        zq.bidx = Some(u64::from(b[0].saturating_sub(1)));
+    }
+
+    let render_spec = ZarrRenderSpec::from_query(&zq)?;
+    let (store, hierarchy, _validator) = open_store_and_hierarchy(&engine.store, &zq).await?;
+    let eff_group = stats::resolve_eff_group(&hierarchy, &zq);
+    let sel_var = select_variable(&hierarchy, eff_group.as_deref(), zq.variable.as_deref())?;
+    let group = hierarchy.group(eff_group.as_deref())?;
+    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+
+    let (selections, band_names): (Vec<ZarrBandSelection>, Vec<String>) =
+        if let Some(ref bidx) = spec.raster.bidx
+            && bidx.len() > 1
+        {
+            let mut sels = Vec::with_capacity(bidx.len());
+            let mut names = Vec::with_capacity(bidx.len());
+            for &b1 in bidx {
+                let mut zq_b = zq.clone();
+                zq_b.bidx = Some(u64::from(b1.saturating_sub(1)));
+                sels.push(resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, &zq_b).await?);
+                names.push(format!("{}_b{b1}", sel_var.name));
+            }
+            (sels, names)
+        } else {
+            let sel = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, &zq).await?;
+            let b_label = match (&zq.temporal_op, zq.bidx) {
+                (Some(op), _) => format!("{}_{op}", sel_var.name),
+                (None, Some(b0)) => format!("{}_b{}", sel_var.name, b0 + 1),
+                (None, None) => sel_var.name.clone(),
+            };
+            (vec![sel], vec![b_label])
+        };
+
+    let base_w = sel_var.meta.shape[sel_var.dims.x_axis].min(u32::MAX as u64) as u32;
+    let base_h = sel_var.meta.shape[sel_var.dims.y_axis].min(u32::MAX as u64) as u32;
+    let inferred_gsd = {
+        let g = crate::stats::profile::estimate_ground_m_per_px(
+            &geo.crs.model,
+            &geo.affine,
+            base_w,
+            base_h,
+        );
+        (g.is_finite() && g > 0.0).then_some(g)
+    };
+
+    let chunk_x = sel_var
+        .meta
+        .chunk_shape
+        .get(sel_var.dims.x_axis)
+        .copied()
+        .unwrap_or(256)
+        .max(1) as f64;
+    let chunk_y = sel_var
+        .meta
+        .chunk_shape
+        .get(sel_var.dims.y_axis)
+        .copied()
+        .unwrap_or(256)
+        .max(1) as f64;
+    let hint = if let Some(inv) = geo.affine.invert() {
+        crate::stats::patches::MortonGridHint::Native {
+            crs: Box::new(geo.crs.model.clone()),
+            crs_to_pixel: inv,
+            tile_w: chunk_x,
+            tile_h: chunk_y,
+        }
+    } else {
+        crate::stats::patches::MortonGridHint::Geographic
+    };
+
+    let planned =
+        crate::stats::patches::plan_chips(&spec, inferred_gsd, &hint).map_err(map_engine_err)?;
+    let num_bands = selections.len();
+    let var_name = sel_var.name.clone();
+    let store_prefix = sel_var.store_prefix.clone();
+    let meta = Arc::new(sel_var.meta.clone());
+    let dims = sel_var.dims;
+    let valid_min = sel_var.valid_min;
+    let valid_max = sel_var.valid_max;
+    let store = Arc::new(store);
+    let geo = Arc::new(geo);
+    let selections = Arc::new(selections);
+    let zq_arc = Arc::new(zq);
+    let expr_arc = Arc::new(render_spec.expr);
+
+    let stream = crate::stats::patches::build_patches_tar_stream(
+        planned,
+        spec.format,
+        zq_arc.return_mask,
+        spec.nodata_max_pct,
+        spec.on_error,
+        Arc::new(band_names),
+        num_bands,
+        move |chip| {
+            let store = Arc::clone(&store);
+            let var_name = var_name.clone();
+            let store_prefix = store_prefix.clone();
+            let meta = Arc::clone(&meta);
+            let geo = Arc::clone(&geo);
+            let selections = Arc::clone(&selections);
+            let zq = Arc::clone(&zq_arc);
+            let expr = Arc::clone(&expr_arc);
+            let dims = dims.clone();
+            async move {
+                let sv = cogzilla_zarr::SelectedVariable {
+                    name: var_name,
+                    store_prefix,
+                    meta: &meta,
+                    dims,
+                    valid_min,
+                    valid_max,
+                };
+                let n_px = (chip.width as usize).saturating_mul(chip.height as usize);
+                let mut out = bytes::BytesMut::with_capacity(selections.len() * n_px * 4);
+                for sel in selections.iter() {
+                    let (plane, _, _) = render_zarr_rect_scalar_plane(
+                        &store,
+                        &sv,
+                        &geo,
+                        sel,
+                        &chip.dst_crs,
+                        chip.bbox,
+                        chip.width,
+                        chip.height,
+                        &zq,
+                        None,
+                    )
+                    .await
+                    .map_err(zarr_err_to_engine_err)?;
+                    for &v in &plane {
+                        let fv = if let Some(prog) = expr.as_ref() {
+                            if v.is_finite() { prog.eval(&[v]) } else { f32::NAN }
+                        } else {
+                            v
+                        };
+                        out.extend_from_slice(&fv.to_le_bytes());
+                    }
+                }
+                Ok(out.freeze())
+            }
+        },
+    );
+    Ok(super::patches::tar_stream_response(stream))
 }
 
 #[cfg(test)]

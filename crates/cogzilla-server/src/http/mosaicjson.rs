@@ -158,6 +158,41 @@ if matches!(segs, ["mosaicjson", "statistics"]) && matches!(method, Method::GET 
         Err(e) => error_to_http_response(&e),
     };
 }
+if matches!(segs, ["mosaicjson", "patches"]) {
+    if method != Method::POST {
+        return method_not_allowed_resp("POST");
+    }
+    return match read_limited_body(req.into_body()).await {
+        Ok(body_bytes) => patches::handle_mosaicjson_patches(&engine, pq, &body_bytes).await,
+        Err(e) => error_to_http_response(&e),
+    };
+}
+if matches!(segs, ["mosaic", "patches"]) {
+    if method != Method::POST {
+        return method_not_allowed_resp("POST");
+    }
+    return match read_limited_body(req.into_body()).await {
+        Ok(body_bytes) => {
+            patches::handle_mosaic_patches(&engine, pq, raw_query, &body_bytes).await
+        }
+        Err(e) => error_to_http_response(&e),
+    };
+}
+if let ["mosaic", cat_name, "patches"] = segs {
+    if method != Method::POST {
+        return if engine.get_catalog(cat_name).is_some() {
+            method_not_allowed_resp("POST")
+        } else {
+            json_error_resp(StatusCode::NOT_FOUND, path)
+        };
+    }
+    return match read_limited_body(req.into_body()).await {
+        Ok(body_bytes) => {
+            patches::handle_mosaic_catalog_patches(&engine, cat_name, pq, &body_bytes).await
+        }
+        Err(e) => error_to_http_response(&e),
+    };
+}
 if method == Method::POST && segs.first() == Some(&"mosaicjson") {
     let mj_url = pq.urls.first().cloned();
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
@@ -1462,7 +1497,7 @@ fn geoparquet_opts_from_json(spec: &serde_json::Value) -> crate::geoparquet_cata
     opts
 }
 
-fn geoparquet_opts_from_query(raw_query: &str) -> crate::geoparquet_catalog::GeoparquetOptions {
+pub(super) fn geoparquet_opts_from_query(raw_query: &str) -> crate::geoparquet_catalog::GeoparquetOptions {
     let mut opts = crate::geoparquet_catalog::GeoparquetOptions::default();
     for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
         let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
@@ -1493,7 +1528,7 @@ fn geoparquet_opts_from_query(raw_query: &str) -> crate::geoparquet_catalog::Geo
     opts
 }
 
-async fn resolve_geoparquet_catalog(
+pub(super) async fn resolve_geoparquet_catalog(
     engine: &TileEngine,
     url: &str,
     opts: crate::geoparquet_catalog::GeoparquetOptions,

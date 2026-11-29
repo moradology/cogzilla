@@ -61,7 +61,7 @@ impl OwnedSelectedVariable {
     }
 }
 
-fn resolve_eff_group(hierarchy: &cogzilla_zarr::ZarrHierarchy, q: &ZarrQuery) -> Option<String> {
+pub(super) fn resolve_eff_group(hierarchy: &cogzilla_zarr::ZarrHierarchy, q: &ZarrQuery) -> Option<String> {
     if q.group.is_none()
         && let Ok(root_g) = hierarchy.group(None)
         && let Ok(Some(pyr)) =

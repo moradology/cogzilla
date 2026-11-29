@@ -267,7 +267,7 @@ mod tests {
         // Verify header 1 checksum & fields
         let h1 = &archive[0..512];
         assert!(h1.starts_with(b"000042.safetensors\0"));
-        assert_eq!(&h1[257..265], b"ustar\000");
+        assert_eq!(&h1[257..265], b"ustar\x0000");
         assert_eq!(h1[156], b'0');
         let stored_sum = std::str::from_utf8(&h1[148..154]).unwrap();
         let parsed_sum = u32::from_str_radix(stored_sum, 8).unwrap();

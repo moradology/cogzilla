@@ -40,6 +40,7 @@ fn build_git_sha() -> Option<String> {
 }
 mod mosaicjson;
 mod paint;
+mod patches;
 mod pmtiles;
 mod html;
 pub(crate) mod pixel_selection;
@@ -194,11 +195,13 @@ pub(super) struct RequestCtx<'a> {
 }
 
 pub use self::server::{serve, serve_listener, serve_listener_with_shutdown};
-pub(crate) use self::geo::{parse_coord_crs_with_epsg, tile_box_intersects_cog};
+pub(crate) use self::geo::{
+    bbox_to_wgs84, parse_coord_crs_with_epsg, reproject_wgs84_bounds, tile_box_intersects_cog,
+};
 use self::geo::{
-    bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds,
+    cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds,
     native_bbox_dims_in_crs, native_bbox_dims_in_crs_f64, normalize_render_bbox, query_mosaicjson_wgs84_bbox,
-    reproject_wgs84_bounds, tile_intersects_cog, wgs84_bboxes_intersect,
+    tile_intersects_cog, wgs84_bboxes_intersect,
 };
 #[cfg(test)]
 use self::geo::cog_standard_epsg;
@@ -477,6 +480,7 @@ fn route_supports_pixel_selection(segs: &[&str]) -> bool {
         ["mosaicjson", "statistics"] => true,
         ["mosaicjson", "points"] => true,
         ["mosaicjson", "profile"] => true,
+        ["mosaicjson", "patches"] | ["mosaic", "patches"] | ["mosaic", _, "patches"] => true,
         ["mosaicjson", "viewer"] => true,
         ["mosaicjson", _, "tilejson.json" | "map.html" | "WMTSCapabilities.xml"]
         | ["mosaicjson", "tilejson.json" | "map.html" | "WMTSCapabilities.xml"] => true,
@@ -570,10 +574,15 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
                 "parameter '{k}' is only supported on preview, bbox, feature, contours, map, wms, statistics, and colorMaps routes"
             ));
         }
-    if !(route("preview") || route("bbox") || route("feature") || route("contours") || is_geojson_tile || is_ogc_map || route("statistics"))
+    let is_patches = matches!(segs, ["cog" | "stac" | "mosaicjson" | "mosaic", "patches"])
+        || matches!(segs, ["mosaic", _, "patches"]);
+    if !is_patches && pq.dst_crs_auto_utm {
+        return Err("parameter 'dst_crs=auto_utm' is only supported on /patches routes".into());
+    }
+    if !(route("preview") || route("bbox") || route("feature") || route("contours") || is_geojson_tile || is_ogc_map || route("statistics") || is_patches)
         && let Some(k) = has(&["dst_crs"]) {
             return Err(format!(
-                "parameter '{k}' is only supported on preview, bbox, feature, contours, map, and statistics routes"
+                "parameter '{k}' is only supported on preview, bbox, feature, contours, map, patches, and statistics routes"
             ));
         }
     if !(route("bounds") || route("info") || route("contours") || is_ogc_map || route("wms") || is_tileset_meta)
@@ -598,9 +607,9 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
     } else if let Some(k) = has(&["p", "histogram_bins", "histogram_range", "categorical", "c"]) {
         return Err(format!("parameter '{k}' is only supported on statistics routes"));
     }
-    if route("point") || route("points") || route("profile") {
+    if route("point") || route("points") || route("profile") || is_patches {
         if let Some(k) = has(&["algorithm"]) {
-            return Err(format!("parameter '{k}' is not supported on point/profile routes"));
+            return Err(format!("parameter '{k}' is not supported on point/profile/patches routes"));
         }
     } else if !(route("bbox") || route("feature") || route("statistics") || route("contours") || (segs[0] == "mosaicjson" && route("assets")))
         && let Some(k) = has(&["coord_crs"]) {

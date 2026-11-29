@@ -59,6 +59,7 @@ fn is_binary_content_type(ct: &str) -> bool {
         || ct.starts_with("application/octet-stream")
         || ct.starts_with("application/x-binary")
         || ct.starts_with("application/x-npy")
+        || ct.starts_with("application/x-tar")
 }
 
 /// Strip a leading `/{stage}` prefix added by API Gateway v1 (REST) or API Gateway v2 named stages
@@ -288,5 +289,36 @@ mod tests {
         let (r4, p4) = strip_stage_prefix(&u3, Some("v1"));
         assert_eq!(r4.to_string(), "/v10/healthz");
         assert_eq!(p4, None);
+    }
+
+    #[tokio::test]
+    async fn lambda_handler_encodes_empty_tar_patch_stream_as_binary() {
+        assert!(is_binary_content_type("application/x-tar"));
+        assert!(is_binary_content_type("application/octet-stream"));
+        let merc_path = fixture("mercator_4k_zstd_p3.tif");
+        if !merc_path.exists() {
+            return;
+        }
+        let merc_url = merc_path.canonicalize().unwrap().to_string_lossy().to_string();
+        let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+        let req = lambda_http::http::Request::builder()
+            .method("POST")
+            .uri(format!("/cog/patches?url={merc_url}"))
+            .header("content-type", "application/json")
+            .body(Body::Text(r#"{"centers":[]}"#.to_string()))
+            .unwrap();
+        let resp = lambda_handler(engine, req).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(
+            resp.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("application/x-tar")
+        );
+        match resp.body() {
+            Body::Binary(b) => {
+                assert_eq!(b.len(), 1024);
+                assert!(b.iter().all(|&x| x == 0));
+            }
+            other => panic!("expected Body::Binary for empty .tar, got {other:?}"),
+        }
     }
 }
