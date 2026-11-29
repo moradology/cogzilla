@@ -18,6 +18,12 @@ pub enum Op {
     BitAnd,
     BitOr,
     BitNot,
+    BitXor,
+    BitNotInt,
+    Shl,
+    Shr,
+    Bit,
+    In(u8),
     Neg,
     Log10,
     Ln,
@@ -63,7 +69,7 @@ impl Op {
     /// (`cogzilla-gpu/src/shaders/common_expr_vm.wgsl`).
     ///
     /// Returns `None` only for multi-band reductions (`Median`, `Std`, `Var`) that remain
-    /// CPU-only. Every other [`Op`] has a dense, stable wire opcode in `0..=46`.
+    /// CPU-only. Every other [`Op`] has a dense, stable wire opcode in `0..=52`.
     pub const fn wire_opcode(self) -> Option<u32> {
         Some(match self {
             Self::PushConst(_) => 0,
@@ -113,6 +119,12 @@ impl Op {
             Self::Cosh => 44,
             Self::Tanh => 45,
             Self::Trunc => 46,
+            Self::BitXor => 47,
+            Self::BitNotInt => 48,
+            Self::Shl => 49,
+            Self::Shr => 50,
+            Self::Bit => 51,
+            Self::In(_) => 52,
             Self::Median(_) | Self::Std(_) | Self::Var(_) => return None,
         })
     }
@@ -172,7 +184,109 @@ impl Op {
         ("Cosh", 44),
         ("Tanh", 45),
         ("Trunc", 46),
+        ("BitXor", 47),
+        ("BitNotInt", 48),
+        ("Shl", 49),
+        ("Shr", 50),
+        ("Bit", 51),
+        ("In", 52),
     ];
+}
+
+#[inline(always)]
+fn eval_bit_binary(
+    a: f32,
+    b: f32,
+    op_u: impl FnOnce(u32, u32) -> u32,
+    op_i: impl FnOnce(i32, i32) -> i32,
+) -> f32 {
+    if !a.is_finite() || !b.is_finite() {
+        return f32::NAN;
+    }
+    if a >= 0.0 && b >= 0.0 && a <= 4_294_967_040.0 && b <= 4_294_967_040.0 {
+        op_u(a as u32, b as u32) as f32
+    } else if (-2_147_483_648.0..=2_147_483_520.0).contains(&a)
+        && (-2_147_483_648.0..=2_147_483_520.0).contains(&b)
+    {
+        op_i(a as i32, b as i32) as f32
+    } else {
+        f32::NAN
+    }
+}
+
+#[inline(always)]
+fn eval_bit_not_int(x: f32) -> f32 {
+    if !x.is_finite() {
+        return f32::NAN;
+    }
+    if (-2_147_483_648.0..=2_147_483_520.0).contains(&x) {
+        !(x as i32) as f32
+    } else if (0.0..=4_294_967_040.0).contains(&x) {
+        (!(x as u32) as i32) as f32
+    } else {
+        f32::NAN
+    }
+}
+
+#[inline(always)]
+fn eval_shl(a: f32, b: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() || b < 0.0 || b.fract() != 0.0 {
+        return f32::NAN;
+    }
+    if b >= 32.0 {
+        return if (-2_147_483_648.0..=4_294_967_040.0).contains(&a) {
+            0.0
+        } else {
+            f32::NAN
+        };
+    }
+    let k = b as u32;
+    if (0.0..=4_294_967_040.0).contains(&a) {
+        (a as u32).wrapping_shl(k) as f32
+    } else if (-2_147_483_648.0..0.0).contains(&a) {
+        (a as i32).wrapping_shl(k) as f32
+    } else {
+        f32::NAN
+    }
+}
+
+#[inline(always)]
+fn eval_shr(a: f32, b: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() || b < 0.0 || b.fract() != 0.0 {
+        return f32::NAN;
+    }
+    if b >= 32.0 {
+        return if (0.0..=4_294_967_040.0).contains(&a) {
+            0.0
+        } else if (-2_147_483_648.0..0.0).contains(&a) {
+            -1.0
+        } else {
+            f32::NAN
+        };
+    }
+    let k = b as u32;
+    if (0.0..=4_294_967_040.0).contains(&a) {
+        (a as u32).wrapping_shr(k) as f32
+    } else if (-2_147_483_648.0..0.0).contains(&a) {
+        (a as i32).wrapping_shr(k) as f32
+    } else {
+        f32::NAN
+    }
+}
+
+#[inline(always)]
+fn eval_bit(x: f32, k: f32) -> f32 {
+    if !x.is_finite() || !k.is_finite() || !(0.0..32.0).contains(&k) || k.fract() != 0.0 {
+        return f32::NAN;
+    }
+    let bit = k as u32;
+    if (0.0..=4_294_967_040.0).contains(&x) {
+        if (((x as u32) >> bit) & 1) != 0 { 1.0 } else { 0.0 }
+    } else if (-2_147_483_648.0..0.0).contains(&x) {
+        if (((x as i32) >> bit) & 1) != 0 { 1.0 } else { 0.0 }
+    } else {
+        f32::NAN
+    }
 }
 
 /// Compiled flat bytecode for any TiTiler-style band-math expression (e.g. `(b1-b2)/(b1+b2)`).
@@ -251,6 +365,10 @@ impl ExprProgram {
                 | Op::Pow
                 | Op::BitAnd
                 | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::Bit
                 | Op::Arctan2
                 | Op::Min
                 | Op::Max
@@ -264,6 +382,9 @@ impl ExprProgram {
                 }
                 Op::Clip | Op::Where => {
                     depth = depth.saturating_sub(2);
+                }
+                Op::In(n) => {
+                    depth = depth.saturating_sub(n as usize);
                 }
                 Op::Median(n) | Op::Std(n) | Op::Var(n) => {
                     depth = depth.saturating_sub((n as usize).saturating_sub(1));
@@ -349,21 +470,13 @@ impl ExprProgram {
                     sp -= 1;
                     let a = stack[sp - 1];
                     let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() {
-                        f32::NAN
-                    } else {
-                        ((a as i64) & (b as i64)) as f32
-                    };
+                    stack[sp - 1] = eval_bit_binary(a, b, |x, y| x & y, |x, y| x & y);
                 }
                 Op::BitOr => {
                     sp -= 1;
                     let a = stack[sp - 1];
                     let b = stack[sp];
-                    stack[sp - 1] = if a.is_nan() || b.is_nan() {
-                        f32::NAN
-                    } else {
-                        ((a as i64) | (b as i64)) as f32
-                    };
+                    stack[sp - 1] = eval_bit_binary(a, b, |x, y| x | y, |x, y| x | y);
                 }
                 Op::BitNot => {
                     let x = stack[sp - 1];
@@ -374,6 +487,49 @@ impl ExprProgram {
                     } else {
                         0.0
                     };
+                }
+                Op::BitXor => {
+                    sp -= 1;
+                    let a = stack[sp - 1];
+                    let b = stack[sp];
+                    stack[sp - 1] = eval_bit_binary(a, b, |x, y| x ^ y, |x, y| x ^ y);
+                }
+                Op::BitNotInt => {
+                    stack[sp - 1] = eval_bit_not_int(stack[sp - 1]);
+                }
+                Op::Shl => {
+                    sp -= 1;
+                    let a = stack[sp - 1];
+                    let b = stack[sp];
+                    stack[sp - 1] = eval_shl(a, b);
+                }
+                Op::Shr => {
+                    sp -= 1;
+                    let a = stack[sp - 1];
+                    let b = stack[sp];
+                    stack[sp - 1] = eval_shr(a, b);
+                }
+                Op::Bit => {
+                    sp -= 1;
+                    let x = stack[sp - 1];
+                    let k = stack[sp];
+                    stack[sp - 1] = eval_bit(x, k);
+                }
+                Op::In(n) => {
+                    let k = n as usize;
+                    let base = sp - (k + 1);
+                    let x = stack[base];
+                    let mut res = if x.is_nan() { f32::NAN } else { 0.0 };
+                    if !x.is_nan() {
+                        for i in 1..=k {
+                            if x == stack[base + i] {
+                                res = 1.0;
+                                break;
+                            }
+                        }
+                    }
+                    sp = base + 1;
+                    stack[base] = res;
                 }
                 Op::Neg => {
                     stack[sp - 1] = -stack[sp - 1];
@@ -622,9 +778,8 @@ impl ExprProgram {
         scratch: &mut Vec<[f32; N]>,
         out: &mut [f32; N],
     ) {
-        const MAX_STACK: usize = 16;
         let depth = self.max_depth as usize;
-        if depth > MAX_STACK || self.ops.is_empty() {
+        if depth > MAX_VM_STACK || self.ops.is_empty() {
             let mut vals = [0.0f32; 16];
             let nb = band_rows.len().min(16);
             for px in 0..N {
@@ -644,10 +799,9 @@ impl ExprProgram {
 
     /// Scanline-vectorized bytecode VM evaluation across `N` contiguous pixels (`[f32; N]`).
     /// Uses a compact 4-slot stack when `max_depth <= 4` (NDVI, NDWI, EVI, etc. — 4× less stack
-    /// zeroing per scanline), falling back to 16 slots for deeper expressions.
+    /// zeroing per scanline), 16 slots up to depth 16, and 32 slots up to `MAX_VM_STACK`.
     pub fn eval_row<const N: usize>(&self, band_rows: &[[f32; N]], out: &mut [f32; N]) {
-        const MAX_STACK: usize = 16;
-        if (self.max_depth as usize) > MAX_STACK || self.ops.is_empty() {
+        if (self.max_depth as usize) > MAX_VM_STACK || self.ops.is_empty() {
             let mut vals = [0.0f32; 16];
             let nb = band_rows.len().min(16);
             for px in 0..N {
@@ -661,8 +815,11 @@ impl ExprProgram {
         if self.max_depth <= 4 {
             let mut stack = [[0.0f32; N]; 4];
             self.eval_row_with_slice(band_rows, &mut stack, out);
+        } else if self.max_depth <= 16 {
+            let mut stack = [[0.0f32; N]; 16];
+            self.eval_row_with_slice(band_rows, &mut stack, out);
         } else {
-            let mut stack = [[0.0f32; N]; MAX_STACK];
+            let mut stack = [[0.0f32; N]; MAX_VM_STACK];
             self.eval_row_with_slice(band_rows, &mut stack, out);
         }
     }
@@ -771,13 +928,7 @@ impl ExprProgram {
                     let lhs = &mut lo[sp - 1];
                     let rhs = &hi[0];
                     for i in 0..N {
-                        let a = lhs[i];
-                        let b = rhs[i];
-                        lhs[i] = if a.is_nan() || b.is_nan() {
-                            f32::NAN
-                        } else {
-                            ((a as i64) & (b as i64)) as f32
-                        };
+                        lhs[i] = eval_bit_binary(lhs[i], rhs[i], |a, b| a & b, |a, b| a & b);
                     }
                 }
                 Op::BitOr => {
@@ -786,13 +937,7 @@ impl ExprProgram {
                     let lhs = &mut lo[sp - 1];
                     let rhs = &hi[0];
                     for i in 0..N {
-                        let a = lhs[i];
-                        let b = rhs[i];
-                        lhs[i] = if a.is_nan() || b.is_nan() {
-                            f32::NAN
-                        } else {
-                            ((a as i64) | (b as i64)) as f32
-                        };
+                        lhs[i] = eval_bit_binary(lhs[i], rhs[i], |a, b| a | b, |a, b| a | b);
                     }
                 }
                 Op::BitNot => {
@@ -807,6 +952,70 @@ impl ExprProgram {
                             0.0
                         };
                     }
+                }
+                Op::BitXor => {
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
+                    for i in 0..N {
+                        lhs[i] = eval_bit_binary(lhs[i], rhs[i], |a, b| a ^ b, |a, b| a ^ b);
+                    }
+                }
+                Op::BitNotInt => {
+                    let s = &mut stack[sp - 1];
+                    for i in 0..N {
+                        s[i] = eval_bit_not_int(s[i]);
+                    }
+                }
+                Op::Shl => {
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
+                    for i in 0..N {
+                        lhs[i] = eval_shl(lhs[i], rhs[i]);
+                    }
+                }
+                Op::Shr => {
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
+                    for i in 0..N {
+                        lhs[i] = eval_shr(lhs[i], rhs[i]);
+                    }
+                }
+                Op::Bit => {
+                    sp -= 1;
+                    let (lo, hi) = stack.split_at_mut(sp);
+                    let lhs = &mut lo[sp - 1];
+                    let rhs = &hi[0];
+                    for i in 0..N {
+                        lhs[i] = eval_bit(lhs[i], rhs[i]);
+                    }
+                }
+                Op::In(n) => {
+                    let k = n as usize;
+                    let base = sp - (k + 1);
+                    let (lo, hi) = stack.split_at_mut(base + 1);
+                    let lhs = &mut lo[base];
+                    for i in 0..N {
+                        let x = lhs[i];
+                        lhs[i] = if x.is_nan() {
+                            f32::NAN
+                        } else {
+                            let mut matched = 0.0;
+                            for j in 0..k {
+                                if x == hi[j][i] {
+                                    matched = 1.0;
+                                    break;
+                                }
+                            }
+                            matched
+                        };
+                    }
+                    sp = base + 1;
                 }
                 Op::Neg => {
                     let s = &mut stack[sp - 1];
@@ -1153,6 +1362,8 @@ enum Tok {
     Ge,
     EqEq,
     BangEq,
+    Shl,
+    Shr,
 }
 
 fn tokenize(s: &str) -> Result<Vec<Tok>, String> {
@@ -1223,6 +1434,9 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, String> {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     out.push(Tok::Le);
                     i += 2;
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b'<' {
+                    out.push(Tok::Shl);
+                    i += 2;
                 } else {
                     out.push(Tok::Lt);
                     i += 1;
@@ -1231,6 +1445,9 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, String> {
             '>' => {
                 if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
                     out.push(Tok::Ge);
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                    out.push(Tok::Shr);
                     i += 2;
                 } else {
                     out.push(Tok::Gt);
@@ -1320,10 +1537,10 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_expr(&mut self) -> Result<(), String> {
+    fn parse_expr(&mut self) -> Result<bool, String> {
         self.enter()?;
         let res = (|| {
-            self.parse_bitor()?;
+            let mut is_bool = self.parse_bitor()?;
             while let Some(tok) = self.peek().cloned() {
                 let op = match tok {
                     Tok::Lt => Op::Lt,
@@ -1337,66 +1554,89 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 self.parse_bitor()?;
                 self.ops.push(op);
+                is_bool = true;
             }
-            Ok(())
+            Ok(is_bool)
         })();
         self.depth -= 1;
         res
     }
 
-    fn parse_bitor(&mut self) -> Result<(), String> {
-        self.parse_bitand()?;
+    fn parse_bitor(&mut self) -> Result<bool, String> {
+        let mut is_bool = self.parse_bitand()?;
         while matches!(self.peek(), Some(Tok::Pipe)) {
             self.pos += 1;
-            self.parse_bitand()?;
+            let rhs_bool = self.parse_bitand()?;
             self.ops.push(Op::BitOr);
+            is_bool = is_bool && rhs_bool;
         }
-        Ok(())
+        Ok(is_bool)
     }
 
-    fn parse_bitand(&mut self) -> Result<(), String> {
-        self.parse_add_sub()?;
+    fn parse_bitand(&mut self) -> Result<bool, String> {
+        let mut is_bool = self.parse_shift()?;
         while matches!(self.peek(), Some(Tok::Amp)) {
             self.pos += 1;
-            self.parse_add_sub()?;
+            let rhs_bool = self.parse_shift()?;
             self.ops.push(Op::BitAnd);
+            is_bool = is_bool && rhs_bool;
         }
-        Ok(())
+        Ok(is_bool)
     }
 
-    fn parse_add_sub(&mut self) -> Result<(), String> {
-        self.parse_term()?;
+    fn parse_shift(&mut self) -> Result<bool, String> {
+        let mut is_bool = self.parse_add_sub()?;
+        while let Some(tok) = self.peek().cloned() {
+            let op = match tok {
+                Tok::Shl => Op::Shl,
+                Tok::Shr => Op::Shr,
+                _ => break,
+            };
+            self.pos += 1;
+            self.parse_add_sub()?;
+            self.ops.push(op);
+            is_bool = false;
+        }
+        Ok(is_bool)
+    }
+
+    fn parse_add_sub(&mut self) -> Result<bool, String> {
+        let mut is_bool = self.parse_term()?;
         while let Some(tok) = self.peek().cloned() {
             match tok {
                 Tok::Plus => {
                     self.pos += 1;
                     self.parse_term()?;
                     self.ops.push(Op::Add);
+                    is_bool = false;
                 }
                 Tok::Minus => {
                     self.pos += 1;
                     self.parse_term()?;
                     self.ops.push(Op::Sub);
+                    is_bool = false;
                 }
                 _ => break,
             }
         }
-        Ok(())
+        Ok(is_bool)
     }
 
-    fn parse_term(&mut self) -> Result<(), String> {
-        self.parse_unary()?;
+    fn parse_term(&mut self) -> Result<bool, String> {
+        let mut is_bool = self.parse_unary()?;
         while let Some(tok) = self.peek().cloned() {
             match tok {
                 Tok::Star => {
                     self.pos += 1;
                     self.parse_unary()?;
                     self.ops.push(Op::Mul);
+                    is_bool = false;
                 }
                 Tok::Slash => {
                     self.pos += 1;
                     self.parse_unary()?;
                     self.ops.push(Op::Div);
+                    is_bool = false;
                 }
                 Tok::Percent => {
                     self.pos += 1;
@@ -1408,22 +1648,23 @@ impl<'a> Parser<'a> {
                         }
                         _ => self.ops.push(Op::Mod),
                     }
+                    is_bool = false;
                 }
                 _ => break,
             }
         }
-        Ok(())
+        Ok(is_bool)
     }
 
     // Standard math/Python precedence: `-x^2 == -(x^2)` and `2^-3 == 2^(-3)`.
-    fn parse_unary(&mut self) -> Result<(), String> {
+    fn parse_unary(&mut self) -> Result<bool, String> {
         self.enter()?;
         let res = match self.peek() {
             Some(Tok::Minus) => {
                 self.pos += 1;
                 self.parse_unary()?;
                 self.ops.push(Op::Neg);
-                Ok(())
+                Ok(false)
             }
             Some(Tok::Plus) => {
                 self.pos += 1;
@@ -1431,9 +1672,9 @@ impl<'a> Parser<'a> {
             }
             Some(Tok::Tilde) => {
                 self.pos += 1;
-                self.parse_unary()?;
-                self.ops.push(Op::BitNot);
-                Ok(())
+                let inner_bool = self.parse_unary()?;
+                self.ops.push(if inner_bool { Op::BitNot } else { Op::BitNotInt });
+                Ok(inner_bool)
             }
             _ => self.parse_power(),
         };
@@ -1441,17 +1682,18 @@ impl<'a> Parser<'a> {
         res
     }
 
-    fn parse_power(&mut self) -> Result<(), String> {
-        self.parse_primary()?;
+    fn parse_power(&mut self) -> Result<bool, String> {
+        let mut is_bool = self.parse_primary()?;
         if matches!(self.peek(), Some(Tok::Caret)) {
             self.pos += 1;
             self.parse_unary()?;
             self.ops.push(Op::Pow);
+            is_bool = false;
         }
-        Ok(())
+        Ok(is_bool)
     }
 
-    fn parse_primary(&mut self) -> Result<(), String> {
+    fn parse_primary(&mut self) -> Result<bool, String> {
         let tok = self
             .peek()
             .cloned()
@@ -1460,16 +1702,16 @@ impl<'a> Parser<'a> {
             Tok::Num(n) => {
                 self.pos += 1;
                 self.ops.push(Op::PushConst(n));
-                Ok(())
+                Ok(false)
             }
             Tok::LParen => {
                 self.pos += 1;
-                self.parse_expr()?;
+                let inner = self.parse_expr()?;
                 if !matches!(self.peek(), Some(Tok::RParen)) {
                     return Err("expected ')'".to_string());
                 }
                 self.pos += 1;
-                Ok(())
+                Ok(inner)
             }
             Tok::Ident(name) => {
                 self.pos += 1;
@@ -1477,9 +1719,13 @@ impl<'a> Parser<'a> {
                     // Function call
                     self.pos += 1;
                     let mut argc = 0usize;
+                    let mut arg_bools = [false; 3];
                     if !matches!(self.peek(), Some(Tok::RParen)) {
                         loop {
-                            self.parse_expr()?;
+                            let arg_bool = self.parse_expr()?;
+                            if argc < arg_bools.len() {
+                                arg_bools[argc] = arg_bool;
+                            }
                             argc += 1;
                             if matches!(self.peek(), Some(Tok::Comma)) {
                                 self.pos += 1;
@@ -1492,42 +1738,50 @@ impl<'a> Parser<'a> {
                         return Err(format!("expected ')' after {name}(...)"));
                     }
                     self.pos += 1;
-                    let op = match (name.as_str(), argc) {
-                        ("log10", 1) => Op::Log10,
-                        ("ln" | "log", 1) => Op::Ln,
-                        ("log2", 1) => Op::Log2,
-                        ("log1p", 1) => Op::Log1p,
-                        ("db", 1) => Op::Db,
-                        ("exp", 1) => Op::Exp,
-                        ("expm1", 1) => Op::Expm1,
-                        ("sqrt", 1) => Op::Sqrt,
-                        ("abs", 1) => Op::Abs,
-                        ("sign", 1) => Op::Sign,
-                        ("sin", 1) => Op::Sin,
-                        ("cos", 1) => Op::Cos,
-                        ("tan", 1) => Op::Tan,
-                        ("arcsin" | "asin", 1) => Op::Arcsin,
-                        ("arccos" | "acos", 1) => Op::Arccos,
-                        ("arctan" | "atan", 1) => Op::Arctan,
-                        ("arctan2" | "atan2", 2) => Op::Arctan2,
-                        ("sinh", 1) => Op::Sinh,
-                        ("cosh", 1) => Op::Cosh,
-                        ("tanh", 1) => Op::Tanh,
-                        ("ceil", 1) => Op::Ceil,
-                        ("floor", 1) => Op::Floor,
-                        ("round", 1) => Op::Round,
-                        ("trunc", 1) => Op::Trunc,
-                        ("min" | "minimum", 2) => Op::Min,
-                        ("max" | "maximum", 2) => Op::Max,
-                        ("clip", 3) => Op::Clip,
-                        ("where", 3) => Op::Where,
-                        ("median", n) if (1..=MAX_EXPR_BANDS).contains(&n) => Op::Median(n as u8),
-                        ("std", n) if (1..=MAX_EXPR_BANDS).contains(&n) => Op::Std(n as u8),
-                        ("var", n) if (1..=MAX_EXPR_BANDS).contains(&n) => Op::Var(n as u8),
+                    let (op, returns_bool) = match (name.as_str(), argc) {
+                        ("log10", 1) => (Op::Log10, false),
+                        ("ln" | "log", 1) => (Op::Ln, false),
+                        ("log2", 1) => (Op::Log2, false),
+                        ("log1p", 1) => (Op::Log1p, false),
+                        ("db", 1) => (Op::Db, false),
+                        ("exp", 1) => (Op::Exp, false),
+                        ("expm1", 1) => (Op::Expm1, false),
+                        ("sqrt", 1) => (Op::Sqrt, false),
+                        ("abs", 1) => (Op::Abs, false),
+                        ("sign", 1) => (Op::Sign, false),
+                        ("sin", 1) => (Op::Sin, false),
+                        ("cos", 1) => (Op::Cos, false),
+                        ("tan", 1) => (Op::Tan, false),
+                        ("arcsin" | "asin", 1) => (Op::Arcsin, false),
+                        ("arccos" | "acos", 1) => (Op::Arccos, false),
+                        ("arctan" | "atan", 1) => (Op::Arctan, false),
+                        ("arctan2" | "atan2", 2) => (Op::Arctan2, false),
+                        ("sinh", 1) => (Op::Sinh, false),
+                        ("cosh", 1) => (Op::Cosh, false),
+                        ("tanh", 1) => (Op::Tanh, false),
+                        ("ceil", 1) => (Op::Ceil, false),
+                        ("floor", 1) => (Op::Floor, false),
+                        ("round", 1) => (Op::Round, false),
+                        ("trunc", 1) => (Op::Trunc, false),
+                        ("min" | "minimum", 2) => (Op::Min, false),
+                        ("max" | "maximum", 2) => (Op::Max, false),
+                        ("clip", 3) => (Op::Clip, false),
+                        ("where", 3) => (Op::Where, arg_bools[1] && arg_bools[2]),
+                        ("bitand", 2) => (Op::BitAnd, false),
+                        ("bitor", 2) => (Op::BitOr, false),
+                        ("xor" | "bitxor", 2) => (Op::BitXor, false),
+                        ("bitnot", 1) => (Op::BitNotInt, false),
+                        ("shl", 2) => (Op::Shl, false),
+                        ("shr", 2) => (Op::Shr, false),
+                        ("bit", 2) => (Op::Bit, true),
+                        ("in", n) if (2..=17).contains(&n) => (Op::In((n - 1) as u8), true),
+                        ("median", n) if (1..=MAX_EXPR_BANDS).contains(&n) => (Op::Median(n as u8), false),
+                        ("std", n) if (1..=MAX_EXPR_BANDS).contains(&n) => (Op::Std(n as u8), false),
+                        ("var", n) if (1..=MAX_EXPR_BANDS).contains(&n) => (Op::Var(n as u8), false),
                         _ => return Err(format!("unknown function '{name}' with {argc} args")),
                     };
                     self.ops.push(op);
-                    Ok(())
+                    Ok(returns_bool)
                 } else if let Some(rest) = name.strip_prefix('b') {
                     let b = rest
                         .parse::<u16>()
@@ -1537,7 +1791,7 @@ impl<'a> Parser<'a> {
                     }
                     let slot = self.band_slot(b);
                     self.ops.push(Op::LoadBand(slot));
-                    Ok(())
+                    Ok(false)
                 } else {
                     Err(format!("unknown identifier '{name}'"))
                 }
@@ -1710,7 +1964,7 @@ mod tests {
 
     #[test]
     fn wire_opcode_table_matches_every_op_variant() {
-        let all_gpu_ops: [(&str, Op); 47] = [
+        let all_gpu_ops: [(&str, Op); 53] = [
             ("PushConst", Op::PushConst(0.0)),
             ("LoadBand", Op::LoadBand(0)),
             ("Add", Op::Add),
@@ -1758,6 +2012,12 @@ mod tests {
             ("Cosh", Op::Cosh),
             ("Tanh", Op::Tanh),
             ("Trunc", Op::Trunc),
+            ("BitXor", Op::BitXor),
+            ("BitNotInt", Op::BitNotInt),
+            ("Shl", Op::Shl),
+            ("Shr", Op::Shr),
+            ("Bit", Op::Bit),
+            ("In", Op::In(2)),
         ];
         assert_eq!(all_gpu_ops.len(), Op::GPU_WIRE_OPCODES.len());
         for ((name, op), &(table_name, table_id)) in all_gpu_ops.iter().zip(Op::GPU_WIRE_OPCODES.iter()) {
@@ -1768,6 +2028,157 @@ mod tests {
         for cpu_only in [Op::Median(3), Op::Std(3), Op::Var(3)] {
             assert_eq!(cpu_only.wire_opcode(), None);
             assert!(!cpu_only.gpu_supported());
+        }
+    }
+
+    #[test]
+    fn bitwise_shifts_qa_bit_and_in_parity_and_edge_cases() {
+        // Caret stays exponentiation so existing TiTiler formulas don't silently break.
+        assert_eq!(ExprProgram::compile("2^3").unwrap().eval(&[]), 8.0);
+        // Precedence matches Python/numexpr: shifts > bitand > bitor > comparisons, '+' > '<<'.
+        assert_eq!(ExprProgram::compile("1 << 2 + 1").unwrap().eval(&[]), 8.0);
+        assert_eq!(ExprProgram::compile("b1 & 8 == 0").unwrap().eval(&[21824.0]), 1.0);
+        assert_eq!(ExprProgram::compile("b1 & 8 == 0").unwrap().eval(&[21832.0]), 0.0);
+        assert_eq!(
+            ExprProgram::compile("(b1 >> 8) & 3 == 1").unwrap().eval(&[16384.0 + 256.0]),
+            1.0
+        );
+        assert_eq!(
+            ExprProgram::compile("b1 >> 8 & 3 == 1").unwrap().eval(&[21824.0]),
+            1.0
+        );
+
+        // `~` splits logically vs two's complement at compile time; `bit`/`in` behave as booleans.
+        assert_eq!(ExprProgram::compile("~b1").unwrap().eval(&[8.0]), -9.0);
+        assert_eq!(ExprProgram::compile("~b1 & 24").unwrap().eval(&[8.0]), 16.0);
+        assert_eq!(ExprProgram::compile("~(b1 > 0)").unwrap().eval(&[8.0]), 0.0);
+        assert_eq!(ExprProgram::compile("~(b1 > 0)").unwrap().eval(&[0.0]), 1.0);
+        assert_eq!(ExprProgram::compile("~~(b1 > 0)").unwrap().eval(&[8.0]), 1.0);
+        assert_eq!(ExprProgram::compile("bitnot(8)").unwrap().eval(&[]), -9.0);
+        assert_eq!(ExprProgram::compile("~bit(b1, 3)").unwrap().eval(&[21824.0]), 1.0);
+        assert_eq!(ExprProgram::compile("~bit(b1, 3)").unwrap().eval(&[21832.0]), 0.0);
+        assert_eq!(
+            ExprProgram::compile("~in(b1, 3, 8, 9, 10)").unwrap().eval(&[4.0]),
+            1.0
+        );
+        assert_eq!(
+            ExprProgram::compile("~in(b1, 3, 8, 9, 10)").unwrap().eval(&[9.0]),
+            0.0
+        );
+
+        // Functional aliases (URL `&`-safe equivalents) match operators identically.
+        assert_eq!(
+            ExprProgram::compile("bitand(b1, 24) == 0").unwrap().eval(&[21824.0]),
+            1.0
+        );
+        assert_eq!(
+            ExprProgram::compile("xor(b1, b2)").unwrap().eval(&[0b1010 as f32, 0b1100 as f32]),
+            0b0110 as f32
+        );
+        assert_eq!(
+            ExprProgram::compile("bitxor(b1, b2)").unwrap().eval(&[0b1010 as f32, 0b1100 as f32]),
+            0b0110 as f32
+        );
+        assert_eq!(
+            ExprProgram::compile("bitor(b1, 4)").unwrap().eval(&[8.0]),
+            12.0
+        );
+        assert_eq!(ExprProgram::compile("shl(3, 4)").unwrap().eval(&[]), 48.0);
+        assert_eq!(ExprProgram::compile("shr(48, 4)").unwrap().eval(&[]), 3.0);
+
+        // 16-candidate `in` pushes stack depth to 17 (handled cleanly by stack<=32 tier).
+        let p_in16 = ExprProgram::compile(
+            "in(b1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)",
+        )
+        .unwrap();
+        assert_eq!(p_in16.eval(&[16.0]), 1.0);
+        assert_eq!(p_in16.eval(&[0.0]), 0.0);
+        assert!(p_in16.eval(&[f32::NAN]).is_nan());
+        // 17 candidates (18 total args) rejected cleanly.
+        assert!(
+            ExprProgram::compile(
+                "in(b1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17)"
+            )
+            .is_err()
+        );
+
+        // Edge cases: NaN, +/-Inf, negative/fractional shift, out-of-range float->int.
+        assert!(ExprProgram::compile("b1 & 8").unwrap().eval(&[f32::INFINITY]).is_nan());
+        assert!(ExprProgram::compile("b1 & 8").unwrap().eval(&[f32::NEG_INFINITY]).is_nan());
+        assert!(ExprProgram::compile("bit(b1, 3)").unwrap().eval(&[f32::NAN]).is_nan());
+        assert!(ExprProgram::compile("bit(b1, -1)").unwrap().eval(&[8.0]).is_nan());
+        assert!(ExprProgram::compile("bit(b1, 32)").unwrap().eval(&[8.0]).is_nan());
+        assert!(ExprProgram::compile("bit(b1, 1.5)").unwrap().eval(&[8.0]).is_nan());
+        assert!(ExprProgram::compile("b1 << -1").unwrap().eval(&[8.0]).is_nan());
+        assert!(ExprProgram::compile("b1 >> 1.5").unwrap().eval(&[8.0]).is_nan());
+        assert_eq!(ExprProgram::compile("b1 << 32").unwrap().eval(&[8.0]), 0.0);
+        assert_eq!(ExprProgram::compile("b1 >> 32").unwrap().eval(&[-8.0]), -1.0);
+        assert_eq!(
+            ExprProgram::compile("b1 & 4294967040").unwrap().eval(&[4294967040.0]),
+            4294967040.0
+        );
+        assert!(
+            ExprProgram::compile("b1 & 1")
+                .unwrap()
+                .eval(&[1e20])
+                .is_nan()
+        );
+
+        // Landsat QA_PIXEL + Sentinel-2 SCL + row parity across SIMD/scratch.
+        let qa_expr = "where(~bit(b2, 3) & ~bit(b2, 4), b1, 0/0)";
+        let scl_expr = "where(~in(b2, 3, 8, 9, 10), (b1 - b3) / (b1 + b3), 0/0)";
+        let parity_exprs = [
+            qa_expr,
+            scl_expr,
+            "bitand(b1, 24) | xor(b2, b3)",
+            "~b1",
+            "bitnot(b1)",
+            "(b1 << 2) + (b2 >> 1)",
+            "in(b1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)",
+        ];
+        let mut r0 = [0.0f32; 32];
+        let mut r1 = [0.0f32; 32];
+        let mut r2 = [0.0f32; 32];
+        for i in 0..32 {
+            r0[i] = match i {
+                0 => f32::NAN,
+                1 => f32::INFINITY,
+                2 => -7.0,
+                3 => 21824.0,
+                4 => 21832.0,
+                5 => 21840.0,
+                _ => i as f32,
+            };
+            r1[i] = match i {
+                0 => 21824.0,
+                1 => 21832.0,
+                2 => 21840.0,
+                3 => 8.0,
+                4 => 4.0,
+                5 => f32::NAN,
+                _ => (i % 12) as f32,
+            };
+            r2[i] = 0.25 + (i as f32) * 0.01;
+        }
+        let rows = [r0, r1, r2];
+        let mut scratch = Vec::new();
+        for expr in parity_exprs {
+            let prog = ExprProgram::compile(expr).unwrap();
+            let nb = prog.used_bands.len();
+            let mut out = [0.0f32; 32];
+            prog.eval_row_with_scratch(&rows[..nb], &mut scratch, &mut out);
+            for i in 0..32 {
+                let mut vals = [0.0f32; 3];
+                for b in 0..nb {
+                    vals[b] = rows[b][i];
+                }
+                let want = prog.eval(&vals[..nb]);
+                if want.is_nan() {
+                    assert!(out[i].is_nan(), "{expr} [{i}] want NaN, got {}", out[i]);
+                } else {
+                    assert_eq!(out[i], want, "{expr} [{i}] row vs scalar");
+                }
+            }
         }
     }
 }

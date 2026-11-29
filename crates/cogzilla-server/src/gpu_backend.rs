@@ -2034,7 +2034,13 @@ impl GpuBackend {
                 | Op::Sinh
                 | Op::Cosh
                 | Op::Tanh
-                | Op::Trunc => GpuInstr::op(opcode),
+                | Op::Trunc
+                | Op::BitXor
+                | Op::BitNotInt
+                | Op::Shl
+                | Op::Shr
+                | Op::Bit => GpuInstr::op(opcode),
+                Op::In(n) => GpuInstr::op_u32(opcode, n as u32),
                 Op::Median(_) | Op::Std(_) | Op::Var(_) => return None,
             };
             out.push(ins);
@@ -3564,11 +3570,14 @@ mod tests {
         let instrs = GpuBackend::compile_expr_to_gpu(&prog).expect("should translate to GPU VM");
         assert_eq!(instrs.len(), prog.ops.len());
 
-        // All 16 scalar opcodes unlocked in #435 must translate to GPU VM bytecode
+        // All 16 scalar opcodes unlocked in #435 + #723 bitwise/QA opcodes must translate to GPU VM
         for expr in [
             "b1 % b2",
             "b1 % 4",
             "(b1 & b2) | (~b1)",
+            "xor(b1, b2) + bitnot(b1)",
+            "(b1 << 2) | (b2 >> 1)",
+            "where(~bit(b2, 3) & ~in(b2, 3, 8, 9, 10), b1, 0)",
             "log1p(b1) + expm1(b2) + sign(b1 - b2)",
             "arcsin(b1) + arccos(b2) + arctan(b1) + arctan2(b1, b2)",
             "sinh(b1) + cosh(b2) + tanh(b1) + trunc(b2)",
@@ -3691,6 +3700,107 @@ mod tests {
                 max_err < 1e-4,
                 "{expr}: CPU vs GPU max_err={max_err} exceeded 1e-4"
             );
+        }
+    }
+
+    #[test]
+    fn gpu_expr_vm_bitwise_qa_matches_cpu() {
+        let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+            eprintln!("skipping GPU QA bitwise parity test (no adapter)");
+            return;
+        };
+        let w = 64u32;
+        let h = 64u32;
+        let n = (w * h) as usize;
+        let mut b1_vals = vec![0.0f32; n];
+        let mut b2_vals = vec![0.0f32; n];
+        let qa_cases = [
+            21824.0f32, // clear Landsat C2 QA_PIXEL
+            21832.0,    // cloud (bit 3)
+            21840.0,    // cloud shadow (bit 4)
+            (1u32 << 30) as f32,
+            4_294_967_040.0,
+            -7.0,
+            0.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for i in 0..n {
+            b1_vals[i] = qa_cases[i % qa_cases.len()];
+            b2_vals[i] = ((i % 20) as f32) - 2.0;
+        }
+        let slab = Arc::new(
+            cogzilla_gpu::GpuMultiBandSlab::upload_bands(
+                &gpu.ctx.device,
+                &[b1_vals.as_slice(), b2_vals.as_slice()],
+                w,
+                h,
+                w,
+            )
+            .unwrap(),
+        );
+        let u: Vec<f32> = (0..w).map(|x| x as f32).collect();
+        let v: Vec<f32> = (0..h).map(|y| y as f32).collect();
+
+        for expr in [
+            "b1 & 24",
+            "bitand(b1, 24) | b2",
+            "xor(b1, b2)",
+            "~b1",
+            "bitnot(b1)",
+            "~(b1 > 0)",
+            "b1 << 2",
+            "b1 >> 3",
+            "shl(b2, 4)",
+            "shr(b1, 8) & 3",
+            "bit(b1, 3)",
+            "bit(b1, 30)",
+            "~bit(b1, 3) & ~bit(b1, 4)",
+            "in(b2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)",
+            "where(~in(b2, 3, 8, 9, 10), b1, 0/0)",
+        ] {
+            let prog = ExprProgram::compile(expr).unwrap();
+            let mut instrs = GpuBackend::compile_expr_to_gpu(&prog).unwrap();
+            for ins in &mut instrs {
+                if ins.opcode == Op::LoadBand(0).wire_opcode().unwrap() {
+                    ins.imm_u32 = (prog.used_bands[ins.imm_u32 as usize] - 1) as u32;
+                }
+            }
+            let gpu_bytes = gpu
+                .coalescer
+                .submit(CoalescedJob::Expr {
+                    slab: Arc::clone(&slab),
+                    plan: OwnedCoordPlan::Separable1D {
+                        u: u.clone(),
+                        v: v.clone(),
+                    },
+                    mode: map_resample(ResampleMode::Nearest).unwrap(),
+                    instrs,
+                    rescale_min: 0.0,
+                    rescale_max: 1.0,
+                    lut_u32: [0u32; 256],
+                    output: CoalescedOutput::RawF32,
+                })
+                .unwrap_or_else(|e| panic!("GPU failed to render {expr}: {e}"));
+            let gpu_f32: Vec<f32> = gpu_bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            for i in 0..n {
+                let slot_vals: Vec<f32> = prog
+                    .used_bands
+                    .iter()
+                    .map(|&bidx| if bidx == 1 { b1_vals[i] } else { b2_vals[i] })
+                    .collect();
+                let cpu_v = prog.eval(&slot_vals);
+                let gpu_v = gpu_f32[i];
+                if cpu_v.is_nan() {
+                    assert!(gpu_v.is_nan(), "{expr} px {i}: cpu=NaN gpu={gpu_v}");
+                } else {
+                    assert_eq!(cpu_v, gpu_v, "{expr} px {i}: cpu={cpu_v} gpu={gpu_v}");
+                }
+            }
         }
     }
 

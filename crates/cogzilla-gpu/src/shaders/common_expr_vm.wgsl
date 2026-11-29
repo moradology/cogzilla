@@ -208,28 +208,28 @@ fn eval_expr_vm_range(
                 sp -= 1u;
                 let a = stack[sp - 1u];
                 let b = stack[sp];
-                if (is_nan_f32(a) || is_nan_f32(b)) {
+                if (!is_finite_f32(a) || !is_finite_f32(b)) {
                     stack[sp - 1u] = nan_f32();
-                } else if (a >= 0.0 && b >= 0.0 && a <= 4294967295.0 && b <= 4294967295.0) {
+                } else if (a >= 0.0 && b >= 0.0 && a <= 4294967040.0 && b <= 4294967040.0) {
                     stack[sp - 1u] = f32(u32(a) & u32(b));
+                } else if (a >= -2147483648.0 && a <= 2147483520.0 && b >= -2147483648.0 && b <= 2147483520.0) {
+                    stack[sp - 1u] = f32(i32(a) & i32(b));
                 } else {
-                    let ai = i32(clamp(a, -2147483648.0, 2147483520.0));
-                    let bi = i32(clamp(b, -2147483648.0, 2147483520.0));
-                    stack[sp - 1u] = f32(ai & bi);
+                    stack[sp - 1u] = nan_f32();
                 }
             }
             case 34u: { // BitOr
                 sp -= 1u;
                 let a = stack[sp - 1u];
                 let b = stack[sp];
-                if (is_nan_f32(a) || is_nan_f32(b)) {
+                if (!is_finite_f32(a) || !is_finite_f32(b)) {
                     stack[sp - 1u] = nan_f32();
-                } else if (a >= 0.0 && b >= 0.0 && a <= 4294967295.0 && b <= 4294967295.0) {
+                } else if (a >= 0.0 && b >= 0.0 && a <= 4294967040.0 && b <= 4294967040.0) {
                     stack[sp - 1u] = f32(u32(a) | u32(b));
+                } else if (a >= -2147483648.0 && a <= 2147483520.0 && b >= -2147483648.0 && b <= 2147483520.0) {
+                    stack[sp - 1u] = f32(i32(a) | i32(b));
                 } else {
-                    let ai = i32(clamp(a, -2147483648.0, 2147483520.0));
-                    let bi = i32(clamp(b, -2147483648.0, 2147483520.0));
-                    stack[sp - 1u] = f32(ai | bi);
+                    stack[sp - 1u] = nan_f32();
                 }
             }
             case 35u: { // BitNot
@@ -309,6 +309,109 @@ fn eval_expr_vm_range(
             }
             case 46u: { // Trunc
                 stack[sp - 1u] = trunc(stack[sp - 1u]);
+            }
+            case 47u: { // BitXor
+                sp -= 1u;
+                let a = stack[sp - 1u];
+                let b = stack[sp];
+                if (!is_finite_f32(a) || !is_finite_f32(b)) {
+                    stack[sp - 1u] = nan_f32();
+                } else if (a >= 0.0 && b >= 0.0 && a <= 4294967040.0 && b <= 4294967040.0) {
+                    stack[sp - 1u] = f32(u32(a) ^ u32(b));
+                } else if (a >= -2147483648.0 && a <= 2147483520.0 && b >= -2147483648.0 && b <= 2147483520.0) {
+                    stack[sp - 1u] = f32(i32(a) ^ i32(b));
+                } else {
+                    stack[sp - 1u] = nan_f32();
+                }
+            }
+            case 48u: { // BitNotInt
+                let x = stack[sp - 1u];
+                if (!is_finite_f32(x)) {
+                    stack[sp - 1u] = nan_f32();
+                } else if (x >= -2147483648.0 && x <= 2147483520.0) {
+                    stack[sp - 1u] = f32(~i32(x));
+                } else if (x >= 0.0 && x <= 4294967040.0) {
+                    stack[sp - 1u] = f32(bitcast<i32>(~u32(x)));
+                } else {
+                    stack[sp - 1u] = nan_f32();
+                }
+            }
+            case 49u: { // Shl
+                sp -= 1u;
+                let a = stack[sp - 1u];
+                let b = stack[sp];
+                if (!is_finite_f32(a) || !is_finite_f32(b) || b < 0.0 || trunc(b) != b) {
+                    stack[sp - 1u] = nan_f32();
+                } else if (b >= 32.0) {
+                    stack[sp - 1u] = select(nan_f32(), 0.0, a >= -2147483648.0 && a <= 4294967040.0);
+                } else {
+                    let k = u32(b);
+                    if (a >= 0.0 && a <= 4294967040.0) {
+                        stack[sp - 1u] = f32(u32(a) << k);
+                    } else if (a >= -2147483648.0 && a < 0.0) {
+                        stack[sp - 1u] = f32(i32(a) << k);
+                    } else {
+                        stack[sp - 1u] = nan_f32();
+                    }
+                }
+            }
+            case 50u: { // Shr
+                sp -= 1u;
+                let a = stack[sp - 1u];
+                let b = stack[sp];
+                if (!is_finite_f32(a) || !is_finite_f32(b) || b < 0.0 || trunc(b) != b) {
+                    stack[sp - 1u] = nan_f32();
+                } else if (b >= 32.0) {
+                    if (a >= 0.0 && a <= 4294967040.0) {
+                        stack[sp - 1u] = 0.0;
+                    } else if (a >= -2147483648.0 && a < 0.0) {
+                        stack[sp - 1u] = -1.0;
+                    } else {
+                        stack[sp - 1u] = nan_f32();
+                    }
+                } else {
+                    let k = u32(b);
+                    if (a >= 0.0 && a <= 4294967040.0) {
+                        stack[sp - 1u] = f32(u32(a) >> k);
+                    } else if (a >= -2147483648.0 && a < 0.0) {
+                        stack[sp - 1u] = f32(i32(a) >> k);
+                    } else {
+                        stack[sp - 1u] = nan_f32();
+                    }
+                }
+            }
+            case 51u: { // Bit
+                sp -= 1u;
+                let x = stack[sp - 1u];
+                let kf = stack[sp];
+                if (!is_finite_f32(x) || !is_finite_f32(kf) || kf < 0.0 || kf >= 32.0 || trunc(kf) != kf) {
+                    stack[sp - 1u] = nan_f32();
+                } else {
+                    let bit = u32(kf);
+                    if (x >= 0.0 && x <= 4294967040.0) {
+                        stack[sp - 1u] = select(0.0, 1.0, ((u32(x) >> bit) & 1u) != 0u);
+                    } else if (x >= -2147483648.0 && x < 0.0) {
+                        stack[sp - 1u] = select(0.0, 1.0, ((i32(x) >> bit) & 1) != 0);
+                    } else {
+                        stack[sp - 1u] = nan_f32();
+                    }
+                }
+            }
+            case 52u: { // In
+                let k = ins.imm_u32;
+                let base_sp = sp - (k + 1u);
+                let x = stack[base_sp];
+                var res = select(0.0, nan_f32(), is_nan_f32(x));
+                if (!is_nan_f32(x)) {
+                    for (var j: u32 = 1u; j <= k; j++) {
+                        if (x == stack[base_sp + j]) {
+                            res = 1.0;
+                            break;
+                        }
+                    }
+                }
+                sp = base_sp + 1u;
+                stack[base_sp] = res;
             }
             default: {}
         }

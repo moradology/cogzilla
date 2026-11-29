@@ -1009,7 +1009,17 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                     || lower.contains("=+")
                     || lower.contains("+!")
                     || lower.contains("+;")
-                    || lower.contains(";+");
+                    || lower.contains(";+")
+                    || lower.contains("+&")
+                    || lower.contains("&+")
+                    || lower.contains("+|")
+                    || lower.contains("|+")
+                    || lower.contains("+~")
+                    || lower.contains("+%26")
+                    || lower.contains("%26+")
+                    || lower.contains("+%7c")
+                    || lower.contains("%7c+")
+                    || lower.contains("+%7e");
                 let decoded = percent_decode_opts(v, plus_is_space);
                 if !decoded.trim().is_empty() {
                     pq.expr_raw = Some(decoded);

@@ -8358,3 +8358,187 @@ async fn issue_728_mosaic_percentiles_and_iqr_end_to_end() {
     srv_task.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn qa_bitmask_bitwise_shifts_and_in_end_to_end() {
+    let tmp = std::env::temp_dir().join(format!("cogzilla_qa_mask_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 4x4 2-band Uint16 GeoTIFF:
+    // Band 1: SR reflectance (10000..11500)
+    // Band 2: Landsat QA_PIXEL / Sentinel-2 SCL mix:
+    //   cols 0..2: clear QA_PIXEL = 21824 (bit 3=0, bit 4=0, bits 8..9=1)
+    //   col 2:     cloud QA_PIXEL = 21832 (bit 3=1)
+    //   col 3:     row<2 -> shadow 21840 (bit 4=1); row>=2 -> SCL cirrus 10
+    let w = 4u32;
+    let h = 4u32;
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let sr = 10000u16 + ((y * w + x) * 100) as u16;
+            let qa = match (x, y) {
+                (0 | 1, _) => 21824u16,
+                (2, _) => 21832u16,
+                (3, 0 | 1) => 21840u16,
+                _ => 10u16,
+            };
+            pixels.extend_from_slice(&sr.to_le_bytes());
+            pixels.extend_from_slice(&qa.to_le_bytes());
+        }
+    }
+
+    let bounds = [-122.5f64, 37.5, -122.0, 38.0];
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(b"II");
+    buf.extend_from_slice(&42u16.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    let n_entries = 13u16;
+    let ifd_end = 8 + 2 + (n_entries as u32) * 12 + 4;
+    let scale_off = ifd_end;
+    let tiepoint_off = scale_off + 24;
+    let geokey_off = tiepoint_off + 48;
+    let data_off = geokey_off + 24;
+    buf.extend_from_slice(&n_entries.to_le_bytes());
+    let push_entry = |b: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+        b.extend_from_slice(&tag.to_le_bytes());
+        b.extend_from_slice(&ty.to_le_bytes());
+        b.extend_from_slice(&count.to_le_bytes());
+        b.extend_from_slice(&val.to_le_bytes());
+    };
+    push_entry(&mut buf, 256, 4, 1, w);
+    push_entry(&mut buf, 257, 4, 1, h);
+    push_entry(&mut buf, 258, 3, 2, u32::from_le_bytes([16, 0, 16, 0])); // BitsPerSample = [16, 16]
+    push_entry(&mut buf, 259, 3, 1, 1); // Compression = None
+    push_entry(&mut buf, 262, 3, 1, 1); // Photometric = MinIsBlack
+    push_entry(&mut buf, 273, 4, 1, data_off);
+    push_entry(&mut buf, 277, 3, 1, 2); // SamplesPerPixel = 2
+    push_entry(&mut buf, 278, 4, 1, h);
+    push_entry(&mut buf, 279, 4, 1, pixels.len() as u32);
+    push_entry(&mut buf, 284, 3, 1, 1); // Chunky
+    push_entry(&mut buf, 33550, 12, 3, scale_off);
+    push_entry(&mut buf, 33922, 12, 6, tiepoint_off);
+    push_entry(&mut buf, 34735, 3, 12, geokey_off);
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    let sx = (bounds[2] - bounds[0]) / w as f64;
+    let sy = (bounds[3] - bounds[1]) / h as f64;
+    for v in [sx, sy, 0.0f64] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [0.0f64, 0.0, 0.0, bounds[0], bounds[3], 0.0] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf.extend_from_slice(&pixels);
+    let path = tmp.join("qa_mix.tif");
+    std::fs::write(&path, buf).unwrap();
+
+    let engine = Arc::new(TileEngine::new(64 * 1024 * 1024));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_listener(engine, listener).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. /cog/point on clear pixel vs cloud pixel using raw %-encoded `&` and `bitand`/`bit`/`in`/`xor`.
+    let clear_lon = bounds[0] + 0.5 * sx;
+    let cloud_lon = bounds[0] + 2.5 * sx;
+    let top_lat = bounds[3] - 0.5 * sy;
+    let cirr_lon = bounds[0] + 3.5 * sx;
+    let bot_lat = bounds[3] - 3.5 * sy;
+
+    let pt_clear = client
+        .get(format!(
+            "{base}/cog/point/{clear_lon},{top_lat}?url={}&expression=(b2%20%26%2024)==0;~bit(b2,3);shr(b2,8)%20%26%203;xor(b2,24);bitand(b2,24)==0",
+            path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    let st_clear = pt_clear.status();
+    let bytes_clear = pt_clear.bytes().await.unwrap();
+    assert_eq!(st_clear, 200, "body={}", String::from_utf8_lossy(&bytes_clear));
+    let pt_clear_json: serde_json::Value = serde_json::from_slice(&bytes_clear).unwrap();
+    assert_eq!(pt_clear_json["values"], serde_json::json!([1.0, 1.0, 1.0, 21824.0 + 24.0, 1.0]));
+
+    let pt_cloud = client
+        .get(format!(
+            "{base}/cog/point/{cloud_lon},{top_lat}?url={}&expression=~bit(b2,3);bitand(b2,24)==0",
+            path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pt_cloud.status(), 200);
+    let pt_cloud_json: serde_json::Value =
+        serde_json::from_slice(&pt_cloud.bytes().await.unwrap()).unwrap();
+    assert_eq!(pt_cloud_json["values"], serde_json::json!([0.0, 0.0]));
+
+    let pt_scl = client
+        .get(format!(
+            "{base}/cog/point/{cirr_lon},{bot_lat}?url={}&expression=in(b2,3,8,9,10);~in(b2,3,8,9,10)",
+            path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pt_scl.status(), 200);
+    let pt_scl_json: serde_json::Value =
+        serde_json::from_slice(&pt_scl.bytes().await.unwrap()).unwrap();
+    assert_eq!(pt_scl_json["values"], serde_json::json!([1.0, 0.0]));
+
+    // 2. /cog/statistics with QA mask: masks out cols 2..4 (`21832`, `21840`, `10` via ~bit(3) & ~bit(4) & ~in(10)).
+    let stats_resp = client
+        .get(format!(
+            "{base}/cog/statistics?url={}&expression=where(~bit(b2,3)%20%26%20~bit(b2,4)%20%26%20~in(b2,3,8,9,10),b1,0/0)",
+            path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stats_resp.status(), 200);
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&stats_resp.bytes().await.unwrap()).unwrap();
+    let band_stats = stats_json.as_object().unwrap().values().next().unwrap();
+    assert_eq!(band_stats["valid_pixels"].as_u64().unwrap(), 8);
+    assert_eq!(band_stats["masked_pixels"].as_u64().unwrap(), 8);
+
+    // 3. /cog/bbox.npy dtype for integer bitwise ops is `<i4` (Int32), matching `b1 & 24`.
+    for expr in ["bitand(b2,24)", "xor(b1,b2)", "b2%3C%3C2", "bit(b2,3)", "in(b2,3,8,9,10)"] {
+        let npy = client
+            .get(format!(
+                "{base}/cog/bbox/{},{},{},{}/4x4.npy?url={}&expression={expr}&resampling=nearest",
+                bounds[0], bounds[1], bounds[2], bounds[3], path.display()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(npy.status(), 200, "expr={expr}");
+        let npy_bytes = npy.bytes().await.unwrap();
+        let hlen = u16::from_le_bytes(npy_bytes[8..10].try_into().unwrap()) as usize;
+        let header = std::str::from_utf8(&npy_bytes[10..10 + hlen]).unwrap();
+        assert!(header.contains("'<i4'"), "expected '<i4' header for {expr}, got {header}");
+    }
+
+    // 4. Form-encoded `+` adjacent to `%26` works in query strings.
+    let npy_plus = client
+        .get(format!(
+            "{base}/cog/bbox/{},{},{},{}/4x4.npy?url={}&expression=where((b2+%26+24)+%3D%3D+0,b1,0)&resampling=nearest",
+            bounds[0], bounds[1], bounds[2], bounds[3], path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(npy_plus.status(), 200);
+
+    eprintln!(
+        "DEMO_723_POINT_CLEAR={}\nDEMO_723_STATS={}",
+        pt_clear_json, band_stats
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
