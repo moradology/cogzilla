@@ -9,7 +9,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use bytes::Bytes;
 use cogzilla_kernel::{
-    ColormapName, OutputFormat, ResampleMode, SingleBandStyle, encode_npy_typed,
+    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, OutputFormat,
+    ResampleMode, SingleBandStyle, encode_npy_typed, encode_terrain_pixel, eval_dem_stencil,
     render_single_band, sample_general,
 };
 use cogzilla_io::{ByteBudget, EvictTarget};
@@ -918,6 +919,23 @@ struct ZarrQuery {
     shape_mask: bool,
     area_weighted: bool,
     stats_opts: Result<crate::stats::StatsOptions, String>,
+    algorithm: Option<String>,
+    algorithm_error: Option<String>,
+    algorithm_params_unread: Option<String>,
+    azimuth: f32,
+    altitude: f32,
+    z_factor: f32,
+    threshold: f32,
+    contour_increment: f32,
+    contour_thickness: u32,
+    contour_minz: f32,
+    contour_maxz: f32,
+    expression: Option<String>,
+    color_formula: Option<String>,
+    custom_colormap_json: Option<String>,
+    colormap_explicit: bool,
+    colormap_type_linear: bool,
+    buffer: f32,
 }
 
 impl ZarrQuery {
@@ -948,7 +966,33 @@ impl ZarrQuery {
             shape_mask: common.shape_mask,
             area_weighted,
             stats_opts,
+            algorithm: common.algorithm,
+            algorithm_error: common.algorithm_error,
+            algorithm_params_unread: common.algorithm_params_unread,
+            azimuth: common.azimuth,
+            altitude: common.altitude,
+            z_factor: common.z_factor,
+            threshold: common.threshold,
+            contour_increment: common.contour_increment,
+            contour_thickness: common.contour_thickness,
+            contour_minz: common.contour_minz,
+            contour_maxz: common.contour_maxz,
+            expression: common.expr_raw,
+            color_formula: common.color_formula,
+            custom_colormap_json: common.custom_colormap_json,
+            colormap_explicit: common.colormap_explicit,
+            colormap_type_linear: common.colormap_type_linear,
+            buffer: common.buffer,
         }
+    }
+
+    fn needs_general_render(&self) -> bool {
+        self.algorithm.is_some()
+            || self.expression.is_some()
+            || self.color_formula.is_some()
+            || self.custom_colormap_json.is_some()
+            || self.buffer > 0.0
+            || !self.return_mask
     }
 
     fn resample_mode(&self) -> ResampleMode {
@@ -957,6 +1001,129 @@ impl ZarrQuery {
 
     fn colormap(&self) -> ColormapName {
         self.colormap
+    }
+}
+
+enum ZarrAlg {
+    DemStencil { alg: DemAlgorithm, default_rescale: (f32, f32), default_gray: bool },
+    TerrainRgb(DemAlgorithm),
+    Ceil,
+    Floor,
+    Bitonal { threshold: f32 },
+}
+
+struct ZarrRenderSpec {
+    expr: Option<ExprProgram>,
+    alg: Option<ZarrAlg>,
+    custom_cmap: Option<CustomColormap>,
+    color_formula: Option<ColorFormula>,
+}
+
+impl ZarrRenderSpec {
+    fn from_query(q: &ZarrQuery) -> Result<Self, ZarrError> {
+        if !q.buffer.is_finite() || q.buffer < 0.0 || q.buffer > 256.0 {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("buffer {} out of range [0, 256]", q.buffer),
+            });
+        }
+        if let Some(ref bad) = q.algorithm_params_unread {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("algorithm_params is not valid JSON: {bad}"),
+            });
+        }
+        if let Some(ref msg) = q.algorithm_error {
+            return Err(ZarrError::InvalidSelection { detail: msg.clone() });
+        }
+        let expr = match q.expression.as_deref() {
+            Some(s) => {
+                let prog = ExprProgram::compile(s).map_err(|e| ZarrError::InvalidSelection {
+                    detail: format!("invalid expression '{s}': {e}"),
+                })?;
+                if prog.used_bands.iter().any(|&b| b > 1) {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: format!("Zarr single-band expression '{s}' only supports band b1"),
+                    });
+                }
+                Some(prog)
+            }
+            None => None,
+        };
+        let alg = match q.algorithm.as_deref() {
+            Some(name) => {
+                let def = crate::algorithms::lookup_algorithm(name).ok_or_else(|| {
+                    ZarrError::InvalidSelection {
+                        detail: format!("unknown algorithm '{name}'"),
+                    }
+                })?;
+                use crate::algorithms::AlgorithmId;
+                let parsed = match def.id {
+                    AlgorithmId::Hillshade => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Hillshade {
+                            azimuth_deg: q.azimuth,
+                            altitude_deg: q.altitude,
+                            z_factor: q.z_factor,
+                        },
+                        default_rescale: (0.0, 255.0),
+                        default_gray: true,
+                    },
+                    AlgorithmId::Slope => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Slope { z_factor: q.z_factor },
+                        default_rescale: (0.0, 90.0),
+                        default_gray: false,
+                    },
+                    AlgorithmId::Aspect => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Aspect,
+                        default_rescale: (0.0, 360.0),
+                        default_gray: false,
+                    },
+                    AlgorithmId::Terrarium => ZarrAlg::TerrainRgb(DemAlgorithm::Terrarium),
+                    AlgorithmId::TerrainRgb => ZarrAlg::TerrainRgb(DemAlgorithm::TerrainRgb),
+                    AlgorithmId::Contours => ZarrAlg::TerrainRgb(DemAlgorithm::Contours {
+                        increment: q.contour_increment.max(1e-6),
+                        thickness: q.contour_thickness,
+                        minz: q.contour_minz,
+                        maxz: q.contour_maxz,
+                    }),
+                    AlgorithmId::Ceil => ZarrAlg::Ceil,
+                    AlgorithmId::Floor => ZarrAlg::Floor,
+                    AlgorithmId::Bitonal => ZarrAlg::Bitonal { threshold: q.threshold },
+                    _ => {
+                        return Err(ZarrError::InvalidSelection {
+                            detail: format!("algorithm '{name}' is not supported on single-band /zarr/*"),
+                        });
+                    }
+                };
+                Some(parsed)
+            }
+            None => None,
+        };
+        let custom_cmap = match q.custom_colormap_json.as_deref() {
+            Some(j) => Some(
+                CustomColormap::from_json_str_with_type(
+                    j,
+                    q.rescale.is_some(),
+                    q.colormap_type_linear,
+                )
+                .map_err(|e| ZarrError::InvalidSelection {
+                    detail: format!("invalid colormap JSON: {e}"),
+                })?,
+            ),
+            None => None,
+        };
+        let color_formula = match q.color_formula.as_deref() {
+            Some(s) => Some(
+                ColorFormula::parse(s).map_err(|e| ZarrError::InvalidSelection {
+                    detail: format!("invalid color_formula '{s}': {e}"),
+                })?,
+            ),
+            None => None,
+        };
+        Ok(Self {
+            expr,
+            alg,
+            custom_cmap,
+            color_formula,
+        })
     }
 }
 
@@ -1547,7 +1714,9 @@ async fn handle_tile(
         });
     }
 
-    let Some(tile_bounds) = tms.tile_bounds(z, x, y, 0.0, tile_size) else {
+    let _spec = ZarrRenderSpec::from_query(q)?;
+    let out_dim = (tile_size as f32 + 2.0 * q.buffer).round() as u32;
+    let Some(tile_bounds) = tms.tile_bounds(z, x, y, q.buffer, tile_size) else {
         return Err(ZarrError::NotFound {
             key: format!("tile {z}/{x}/{y} is out of matrix bounds for {tms_id}"),
         });
@@ -1573,7 +1742,7 @@ async fn handle_tile(
             let req_downsample = multiscale_downsample_factor(
                 &dst_crs,
                 tile_bounds,
-                tile_size,
+                out_dim,
                 &base_geo.crs.model,
                 base_res,
             );
@@ -1612,7 +1781,7 @@ async fn handle_tile(
     let rendered = engine
         .tile_cache
         .get_or_render(cache_key, || async {
-            let body = if tile_size == 256 {
+            let body = if tile_size == 256 && !q.needs_general_render() {
                 let plan = if tms_id == "WebMercatorQuad" {
                     CoordPlan::<256>::build(
                         &geo.crs.model,
@@ -1689,7 +1858,7 @@ async fn handle_tile(
                     _ => render_single_band::<256>(&plan, &src, &style),
                 }
             } else {
-                // General tile size (e.g. 512x512, @2x, custom tilesize): sample through `sample_general`
+                // General tile size, buffered tile, or expression/algorithm/colormap/color_formula
                 render_zarr_rect_bytes(
                     &store,
                     &sel_var,
@@ -1698,8 +1867,8 @@ async fn handle_tile(
                     &dst_crs,
                     tile_bounds,
                     tms.epsg,
-                    tile_size,
-                    tile_size,
+                    out_dim,
+                    out_dim,
                     q,
                     fmt,
                 )
@@ -1736,6 +1905,7 @@ async fn render_zarr_rect_bytes(
     q: &ZarrQuery,
     fmt: OutputFormat,
 ) -> Result<Bytes, ZarrError> {
+    let spec = ZarrRenderSpec::from_query(q)?;
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
     let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
@@ -1837,7 +2007,7 @@ async fn render_zarr_rect_bytes(
         }
     }
 
-    Ok(encode_zarr_plane(&plane, out_w, out_h, dst_bounds, dst_epsg, q, fmt))
+    Ok(encode_zarr_plane(&plane, out_w, out_h, dst_bounds, dst_epsg, q, &spec, fmt))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1903,33 +2073,128 @@ fn encode_zarr_plane(
     dst_bounds: [f64; 4],
     dst_epsg: u16,
     q: &ZarrQuery,
+    spec: &ZarrRenderSpec,
     fmt: OutputFormat,
 ) -> Bytes {
+    // 1. Optional single-band expression (`b1`).
+    let expr_plane: Option<Vec<f32>> = spec.expr.as_ref().map(|prog| {
+        plane
+            .iter()
+            .map(|&v| if v.is_finite() { prog.eval(&[v]) } else { f32::NAN })
+            .collect()
+    });
+    let base_plane: &[f32] = expr_plane.as_deref().unwrap_or(plane);
+
+    // 2. Optional algorithm transform.
+    let w = out_w as usize;
+    let h = out_h as usize;
+    let (derived_plane, default_rescale, default_gray): (Option<Vec<f32>>, (f32, f32), bool) =
+        match spec.alg {
+            Some(ZarrAlg::DemStencil {
+                alg,
+                default_rescale,
+                default_gray,
+            }) => {
+                let dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64)).abs().max(1e-12);
+                let dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64)).abs().max(1e-12);
+                let inv_dx = (1.0 / dx) as f32;
+                let inv_dy = (1.0 / dy) as f32;
+                let mut out = vec![f32::NAN; base_plane.len()];
+                for row in 0..h {
+                    for col in 0..w {
+                        let idx = row * w + col;
+                        let zc = base_plane[idx];
+                        let n = if row > 0 { base_plane[(row - 1) * w + col] } else { f32::NAN };
+                        let s = if row + 1 < h { base_plane[(row + 1) * w + col] } else { f32::NAN };
+                        let west = if col > 0 { base_plane[row * w + (col - 1)] } else { f32::NAN };
+                        let east = if col + 1 < w { base_plane[row * w + (col + 1)] } else { f32::NAN };
+                        out[idx] = eval_dem_stencil(n, west, zc, east, s, inv_dx, inv_dy, alg);
+                    }
+                }
+                (Some(out), default_rescale, default_gray)
+            }
+            Some(ZarrAlg::Ceil) => (
+                Some(base_plane.iter().map(|&v| if v.is_finite() { v.ceil() } else { f32::NAN }).collect()),
+                (0.0, 255.0),
+                false,
+            ),
+            Some(ZarrAlg::Floor) => (
+                Some(base_plane.iter().map(|&v| if v.is_finite() { v.floor() } else { f32::NAN }).collect()),
+                (0.0, 255.0),
+                false,
+            ),
+            Some(ZarrAlg::Bitonal { threshold }) => (
+                Some(
+                    base_plane
+                        .iter()
+                        .map(|&v| if v.is_finite() { if v >= threshold { 255.0 } else { 0.0 } } else { f32::NAN })
+                        .collect(),
+                ),
+                (0.0, 255.0),
+                false,
+            ),
+            _ => (None, (0.0, 255.0), false),
+        };
+    let final_plane: &[f32] = derived_plane.as_deref().unwrap_or(base_plane);
+
     match fmt {
-        OutputFormat::Npy => encode_zarr_npy(plane, out_w, out_h, q.return_mask),
+        OutputFormat::Npy => encode_zarr_npy(final_plane, out_w, out_h, q.return_mask),
         OutputFormat::RawF32 => {
-            let raw = f32_plane_to_le_bytes(plane);
+            let raw = f32_plane_to_le_bytes(final_plane);
             encode_geotiff_f32(out_w, out_h, &raw, dst_bounds, dst_epsg, q.return_mask)
         }
         _ => {
-            let (rmin, rmax) = q.rescale.unwrap_or((0.0, 255.0));
-            let denom = if (rmax - rmin).abs() < 1e-12 {
-                1.0
-            } else {
-                rmax - rmin
-            };
-            let lut = q.colormap().lut();
-            let mut rgba = vec![0u8; plane.len() * 4];
-            for (i, &val) in plane.iter().enumerate() {
-                if val.is_finite() {
-                    let norm = ((val - rmin) / denom).clamp(0.0, 1.0);
-                    let idx = (norm * 255.0).round() as usize;
-                    let c = lut.rgb[idx];
-                    rgba[i * 4] = c[0];
-                    rgba[i * 4 + 1] = c[1];
-                    rgba[i * 4 + 2] = c[2];
-                    rgba[i * 4 + 3] = 255;
+            let mut rgba = vec![0u8; final_plane.len() * 4];
+            if let Some(ZarrAlg::TerrainRgb(alg)) = spec.alg {
+                for (i, &val) in final_plane.iter().enumerate() {
+                    if val.is_finite() {
+                        let [r, g, b] = encode_terrain_pixel(alg, val);
+                        rgba[i * 4] = r;
+                        rgba[i * 4 + 1] = g;
+                        rgba[i * 4 + 2] = b;
+                        rgba[i * 4 + 3] = 255;
+                    }
                 }
+            } else {
+                let (rmin, rmax) = q.rescale.unwrap_or(default_rescale);
+                let denom = if (rmax - rmin).abs() < 1e-12 {
+                    1.0
+                } else {
+                    rmax - rmin
+                };
+                if let Some(ref custom) = spec.custom_cmap {
+                    let inv_range = 255.0 / denom;
+                    for (i, &val) in final_plane.iter().enumerate() {
+                        if val.is_finite() {
+                            let c = custom.lookup(val, rmin, inv_range);
+                            rgba[i * 4] = c[0];
+                            rgba[i * 4 + 1] = c[1];
+                            rgba[i * 4 + 2] = c[2];
+                            rgba[i * 4 + 3] = c[3];
+                        }
+                    }
+                } else {
+                    let cmap = if default_gray && !q.colormap_explicit {
+                        ColormapName::from_str_opt("gray").unwrap_or(ColormapName::Grayscale)
+                    } else {
+                        q.colormap()
+                    };
+                    let lut = cmap.lut();
+                    for (i, &val) in final_plane.iter().enumerate() {
+                        if val.is_finite() {
+                            let norm = ((val - rmin) / denom).clamp(0.0, 1.0);
+                            let idx = (norm * 255.0).round() as usize;
+                            let c = lut.rgb[idx];
+                            rgba[i * 4] = c[0];
+                            rgba[i * 4 + 1] = c[1];
+                            rgba[i * 4 + 2] = c[2];
+                            rgba[i * 4 + 3] = 255;
+                        }
+                    }
+                }
+            }
+            if let Some(ref cf) = spec.color_formula {
+                cf.apply_buffer_in_place(&mut rgba, 4);
             }
             encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, q.return_mask)
         }
@@ -2536,5 +2801,124 @@ mod tests {
         assert!(cache.map.len() <= 4, "LRU budget must cap entries to <= 4 (64B / 16B)");
         cache.clear();
         assert!(cache.map.is_empty());
+    }
+
+    #[test]
+    fn zarr_render_spec_applies_algorithms_expr_colormap_and_color_formula() {
+        let parse_q = |qs: &str| {
+            let parsed = super::super::query::parse_zarr_request(qs);
+            let super::super::query::FamilyParams::Zarr(zp) = parsed.family else {
+                unreachable!()
+            };
+            ZarrQuery::from_parts(parsed.common, zp)
+        };
+
+        // 1. Unknown algorithm and invalid expression/color_formula must fail validation.
+        for bad_qs in [
+            "url=/tmp/a.zarr&algorithm=not_an_alg",
+            "url=/tmp/a.zarr&expression=b1+b2",
+            "url=/tmp/a.zarr&color_formula=NotAFormula 1.0",
+            "url=/tmp/a.zarr&colormap={bad_json}",
+        ] {
+            let q = parse_q(bad_qs);
+            assert!(
+                ZarrRenderSpec::from_query(&q).is_err(),
+                "expected ZarrRenderSpec error for {bad_qs}"
+            );
+        }
+
+        // 2. Expression b1*2+5 transforms plane values exactly in .npy output.
+        let q_expr = parse_q("url=/tmp/a.zarr&expression=b1*2+5");
+        let spec_expr = ZarrRenderSpec::from_query(&q_expr).unwrap();
+        let plane = vec![10.0f32, 20.0, 30.0, 40.0];
+        let npy = encode_zarr_plane(
+            &plane,
+            2,
+            2,
+            [0.0, 0.0, 2.0, 2.0],
+            3857,
+            &q_expr,
+            &spec_expr,
+            OutputFormat::Npy,
+        );
+        // Header ends at newline; data is 4 f32s + 4 mask f32s.
+        let hdr_end = npy.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let vals: Vec<f32> = npy[hdr_end..hdr_end + 16]
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        assert_eq!(vals, vec![25.0, 45.0, 65.0, 85.0]);
+
+        // 3. Slope on a 45-degree ramp (dz/dx = 1.0, dz/dy = 0.0) produces 45.0 deg.
+        let q_slope = parse_q("url=/tmp/a.zarr&algorithm=slope");
+        let spec_slope = ZarrRenderSpec::from_query(&q_slope).unwrap();
+        let ramp: Vec<f32> = (0..9).map(|i| (i % 3) as f32).collect();
+        let npy_s = encode_zarr_plane(
+            &ramp,
+            3,
+            3,
+            [0.0, 0.0, 3.0, 3.0],
+            3857,
+            &q_slope,
+            &spec_slope,
+            OutputFormat::Npy,
+        );
+        let hdr_s = npy_s.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let center_slope = f32::from_le_bytes([
+            npy_s[hdr_s + 16],
+            npy_s[hdr_s + 17],
+            npy_s[hdr_s + 18],
+            npy_s[hdr_s + 19],
+        ]);
+        assert!((center_slope - 45.0).abs() < 1e-3, "expected 45 deg slope, got {center_slope}");
+
+        // 4. Hillshade PNG differs from raw PNG on a sloped ramp.
+        let q_raw = parse_q("url=/tmp/a.zarr");
+        let spec_raw = ZarrRenderSpec::from_query(&q_raw).unwrap();
+        let png_raw = encode_zarr_plane(&ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, &q_raw, &spec_raw, OutputFormat::Png);
+
+        let q_hs = parse_q("url=/tmp/a.zarr&algorithm=hillshade");
+        let spec_hs = ZarrRenderSpec::from_query(&q_hs).unwrap();
+        let png_hs = encode_zarr_plane(&ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, &q_hs, &spec_hs, OutputFormat::Png);
+        assert_ne!(png_raw, png_hs, "hillshade PNG must differ from raw unshaded PNG");
+
+        // 5. Rescaled custom JSON colormap must scale [rmin, rmax] -> [0, 255] (inv_range = 255 / denom),
+        // producing the exact same PNG as direct lookup on [0.0, 255.0].
+        let cm_qs = "colormap=%7B%220%22%3A%5B255%2C0%2C0%2C255%5D%2C%22255%22%3A%5B0%2C0%2C255%2C255%5D%7D";
+        let q_cm_rescaled = parse_q(&format!("url=/tmp/a.zarr&rescale=0,100&{cm_qs}"));
+        let spec_cm_rescaled = ZarrRenderSpec::from_query(&q_cm_rescaled).unwrap();
+        let png_cm_rescaled = encode_zarr_plane(
+            &[0.0, 100.0],
+            2,
+            1,
+            [0.0, 0.0, 2.0, 1.0],
+            3857,
+            &q_cm_rescaled,
+            &spec_cm_rescaled,
+            OutputFormat::Png,
+        );
+        let q_cm_direct = parse_q(&format!("url=/tmp/a.zarr&{cm_qs}"));
+        let spec_cm_direct = ZarrRenderSpec::from_query(&q_cm_direct).unwrap();
+        let png_cm_direct = encode_zarr_plane(
+            &[0.0, 255.0],
+            2,
+            1,
+            [0.0, 0.0, 2.0, 1.0],
+            3857,
+            &q_cm_direct,
+            &spec_cm_direct,
+            OutputFormat::Png,
+        );
+        assert_eq!(
+            png_cm_rescaled, png_cm_direct,
+            "rescaled custom JSON colormap [0, 100] must match direct lookup [0, 255]"
+        );
+
+        // 6. Color formula modifies rendered PNG bytes.
+        let q_cf = parse_q("url=/tmp/a.zarr&rescale=0,255&color_formula=Gamma%20RGB%202.0");
+        let spec_cf = ZarrRenderSpec::from_query(&q_cf).unwrap();
+        let png_base = encode_zarr_plane(&[64.0, 128.0], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, &q_raw, &spec_raw, OutputFormat::Png);
+        let png_cf = encode_zarr_plane(&[64.0, 128.0], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, &q_cf, &spec_cf, OutputFormat::Png);
+        assert_ne!(png_base, png_cf, "color_formula must alter rendered PNG");
     }
 }
