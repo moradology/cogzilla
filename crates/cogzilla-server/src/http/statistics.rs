@@ -566,7 +566,7 @@ where
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson"))
             .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-            .body(RespBody::Stream(StreamBody::new(chunk_stream)))
+            .body(RespBody::Stream(StreamBody::new(chunk_stream).without_rtt_feedback()))
             .unwrap();
         super::attach_x_assets(&mut resp, &x_assets);
         Ok(resp)

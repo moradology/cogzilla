@@ -122,3 +122,107 @@ pub fn lookup(code: u16) -> Option<&'static EpsgDef> {
         .ok()
         .map(|i| &EPSG_TABLE[i])
 }
+
+/// Resolve the WGS84 UTM or Polar Stereographic (UPS) EPSG code for a geographic `(lon, lat)`
+/// center in degrees, honoring MGRS Norway (`32V`) and Svalbard (`31X`/`33X`/`35X`/`37X`)
+/// exceptions as well as polar UPS North (`EPSG:32661`, `lat >= 84°`) and UPS South
+/// (`EPSG:32761`, `lat < -80°`).
+///
+/// Returns `None` for non-finite coordinates, latitudes outside `[-90°, 90°]`, or longitudes
+/// outside `[-720°, +720°]`.
+pub fn auto_utm_epsg(lon: f64, lat: f64) -> Option<u16> {
+    if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+        return None;
+    }
+    let norm_lon = crate::normalize_geographic_lon(lon)?;
+    // Wrap +180.0 into [-180.0, 180.0) so antimeridian resolves to Zone 1 instead of Zone 61.
+    let lon = if norm_lon >= 180.0 {
+        norm_lon - 360.0
+    } else {
+        norm_lon
+    };
+    if lat >= 84.0 {
+        return Some(32661);
+    }
+    if lat < -80.0 {
+        return Some(32761);
+    }
+    let mut zone = (((lon + 180.0) / 6.0).floor() as i32 + 1).clamp(1, 60) as u16;
+    if (56.0..64.0).contains(&lat) && (3.0..12.0).contains(&lon) {
+        zone = 32;
+    } else if (72.0..84.0).contains(&lat) {
+        if (0.0..9.0).contains(&lon) {
+            zone = 31;
+        } else if (9.0..21.0).contains(&lon) {
+            zone = 33;
+        } else if (21.0..33.0).contains(&lon) {
+            zone = 35;
+        } else if (33.0..42.0).contains(&lon) {
+            zone = 37;
+        }
+    }
+    let base = if lat >= 0.0 { 32600 } else { 32700 };
+    Some(base + zone)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_utm_resolves_standard_zones_mgrs_exceptions_and_polar_ups() {
+        // Standard northern & southern hemisphere UTM zones
+        assert_eq!(auto_utm_epsg(-122.33, 47.61), Some(32610)); // Seattle -> 10N
+        assert_eq!(auto_utm_epsg(151.21, -33.87), Some(32756)); // Sydney -> 56S
+        assert_eq!(auto_utm_epsg(0.0, 0.0), Some(32631)); // Equator/Prime Meridian -> 31N
+        assert_eq!(auto_utm_epsg(-0.001, -0.001), Some(32730)); // Just west/south -> 30S
+
+        // Antimeridian wrapping: +180 wraps to -180 (Zone 1)
+        assert_eq!(auto_utm_epsg(180.0, 10.0), Some(32601));
+        assert_eq!(auto_utm_epsg(-180.0, 10.0), Some(32601));
+        assert_eq!(auto_utm_epsg(540.0, -10.0), Some(32701));
+        assert_eq!(auto_utm_epsg(179.9, -10.0), Some(32760));
+
+        // Norway 32V exception: 56 <= lat < 64 && 3 <= lon < 12 -> 32632
+        assert_eq!(auto_utm_epsg(5.0, 60.0), Some(32632));
+        assert_eq!(auto_utm_epsg(3.0, 60.0), Some(32632));
+        assert_eq!(auto_utm_epsg(2.99, 60.0), Some(32631));
+        assert_eq!(auto_utm_epsg(12.0, 60.0), Some(32633));
+
+        // Svalbard 31X/33X/35X/37X exceptions: 72 <= lat < 84
+        assert_eq!(auto_utm_epsg(5.0, 78.0), Some(32631));
+        assert_eq!(auto_utm_epsg(15.0, 78.0), Some(32633));
+        assert_eq!(auto_utm_epsg(25.0, 78.0), Some(32635));
+        assert_eq!(auto_utm_epsg(35.0, 78.0), Some(32637));
+
+        // Polar UPS North (lat >= 84) & South (lat < -80)
+        assert_eq!(auto_utm_epsg(0.0, 85.0), Some(32661));
+        assert_eq!(auto_utm_epsg(0.0, 84.0), Some(32661));
+        assert_eq!(auto_utm_epsg(0.0, -85.0), Some(32761));
+        assert_eq!(auto_utm_epsg(0.0, -80.001), Some(32761));
+        assert_eq!(auto_utm_epsg(0.0, -80.0), Some(32731));
+
+        // Invalid inputs
+        assert_eq!(auto_utm_epsg(f64::NAN, 0.0), None);
+        assert_eq!(auto_utm_epsg(0.0, 90.1), None);
+        assert_eq!(auto_utm_epsg(0.0, -90.1), None);
+        assert_eq!(auto_utm_epsg(900.0, 0.0), None);
+
+        // Round-trip through CrsModel::from_epsg for all 122 codes at their domain centers
+        for code in (32601..=32661).chain(32701..=32761) {
+            let model = CrsModel::from_epsg(code)
+                .unwrap_or_else(|e| panic!("EPSG:{code} failed CrsModel::from_epsg: {e}"));
+            let zone = code % 100;
+            let (lon, lat) = if zone == 61 {
+                (0.0, if code == 32661 { 85.0 } else { -85.0 })
+            } else {
+                let cm = -183.0 + f64::from(zone) * 6.0;
+                (cm, if code >= 32700 { -45.0 } else { 45.0 })
+            };
+            let (x, y) = model.from_lonlat_deg(lon, lat);
+            assert!(x.is_finite() && y.is_finite(), "EPSG:{code} produced non-finite coords");
+            let (rlon, rlat) = model.to_lonlat_deg(x, y);
+            assert!((rlon - lon).abs() < 1e-6 && (rlat - lat).abs() < 1e-6);
+        }
+    }
+}

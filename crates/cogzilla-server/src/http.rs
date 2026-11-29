@@ -67,6 +67,7 @@ pub struct StreamBody {
         Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>,
     >,
     permit: Option<crate::aimd::OwnedAimdPermit>,
+    record_rtt: bool,
 }
 
 impl StreamBody {
@@ -77,10 +78,21 @@ impl StreamBody {
         Self {
             stream: Box::pin(stream),
             permit: None,
+            record_rtt: true,
         }
     }
 
-    pub(super) fn attach_permit(&mut self, permit: crate::aimd::OwnedAimdPermit) {
+    /// Opt this stream out of AIMD RTT latency feedback while still holding the `OwnedAimdPermit`
+    /// concurrency slot across the stream lifetime (used by multi-second `/patches` and NDJSON streams).
+    pub(super) fn without_rtt_feedback(mut self) -> Self {
+        self.record_rtt = false;
+        self
+    }
+
+    pub(super) fn attach_permit(&mut self, mut permit: crate::aimd::OwnedAimdPermit) {
+        if !self.record_rtt {
+            permit.ignore_rtt();
+        }
         self.permit = Some(permit);
     }
 }
