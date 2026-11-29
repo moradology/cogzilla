@@ -1388,7 +1388,7 @@ impl CrsModel {
 /// Maximum virtual overview level whose smallest dimension stays above `minsize` pixels,
 /// matching `rio_tiler.io.base.get_maximum_overview_level`.
 #[inline]
-fn max_overview_level(width: f64, height: f64, minsize: f64) -> u32 {
+pub(crate) fn max_overview_level(width: f64, height: f64, minsize: f64) -> u32 {
     let mut level = 0u32;
     while level < 30 && (width.min(height) / f64::from(1u32 << level)).floor() > minsize {
         level += 1;
@@ -1399,7 +1399,7 @@ fn max_overview_level(width: f64, height: f64, minsize: f64) -> u32 {
 /// Closest TMS zoom level for a target pixel resolution `res` in TMS units, matching
 /// GDAL's COG driver and `morecantile.TileMatrixSet.zoom_for_res(..., zoom_level_strategy="auto")`.
 #[inline]
-fn zoom_for_res(res: f64, cell0: f64, max_z: u8) -> u8 {
+pub(crate) fn zoom_for_res(res: f64, cell0: f64, max_z: u8) -> u8 {
     if !res.is_finite() || res <= 0.0 {
         return max_z;
     }

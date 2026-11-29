@@ -7,6 +7,7 @@ pub mod epsg_table;
 pub mod geodesic;
 pub mod mercator;
 pub mod plan;
+pub mod rpc;
 
 pub use crs::{CrsModel, ProjError};
 pub use geodesic::{
@@ -14,6 +15,7 @@ pub use geodesic::{
     geodesic_inverse, unwrap_lon_near,
 };
 pub use plan::{CoordPlan, GRID_DIM};
+pub use rpc::{ElevationSampler, RpcModel};
 pub use epsg::{EpsgDef, lookup as lookup_epsg};
 pub use ellipsoid::{
     AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular,
