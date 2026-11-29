@@ -5151,6 +5151,14 @@ def run_wave28_wms_and_mosaic_checks(
         "W102 MOSAIC scaled int16 unscale=true pixel_selection=mean .npy",
         "W102 MOSAIC DEM algorithm=hillshade tile .png",
         "W102 MOSAIC DEM algorithm=slope /bbox .tif",
+        "W106 MOSAIC GET /mosaicjson & /viewer (raw JSON + HTML)",
+        "W106 MOSAIC /info & /info.geojson (crs=EPSG:3857)",
+        "W106 MOSAIC /bounds & /bounds?crs=EPSG:3857",
+        "W106 MOSAIC /assets & /bbox/.../assets (coord_crs=EPSG:3857)",
+        "W106 MOSAIC /tiles/{tms}/{z}/{x}/{y}/assets (3857 & CRS84)",
+        "W106 MOSAIC OGC /tiles & /tiles/WebMercatorQuad",
+        "W106 MOSAIC POST /validate (valid -> 200, malformed -> 400)",
+        "W106 MOSAIC GET /statistics (full mosaic + X-Assets)",
     ]
     if not any(wanted(lb) for lb in labels):
         return 0
@@ -6169,6 +6177,87 @@ def run_wave28_wms_and_mosaic_checks(
             else:
                 rec(lb, False, f"HTTP {r.status_code}", p)
 
+    # --- Wave 106: Unprobed MosaicJSON metadata, validation, assets, OGC tilesets & GET /statistics endpoints ---
+    lb = "W106 MOSAIC GET /mosaicjson & /viewer (raw JSON + HTML)"
+    if wanted(lb):
+        pr = f"/mosaicjson?url={q(mj_p)}"
+        pv = f"/mosaicjson/viewer?url={q(mj_p)}"
+        rr, rv = client.get(cw_base + pr), client.get(cw_base + pv)
+        jr = rr.json() if rr.status_code == 200 else {}
+        ok = rr.status_code == 200 and rv.status_code == 200 and jr.get("mosaicjson") == "0.0.3" and "<html" in rv.text.lower()
+        rec(lb, ok, f"mosaicjson={jr.get('mosaicjson')} viewer_len={len(rv.text)}", pr)
+
+    lb = "W106 MOSAIC /info & /info.geojson (crs=EPSG:3857)"
+    if wanted(lb):
+        pi = f"/mosaicjson/info?url={q(mj_p)}&crs=EPSG:3857"
+        pg = f"/mosaicjson/info.geojson?url={q(mj_p)}"
+        ri, rg = client.get(cw_base + pi), client.get(cw_base + pg)
+        ji = ri.json() if ri.status_code == 200 else {}
+        jg = rg.json() if rg.status_code == 200 else {}
+        b3857 = ji.get("bounds", [])
+        ok = (
+            ri.status_code == 200 and rg.status_code == 200
+            and len(b3857) == 4 and b3857[0] < -13_000_000 and b3857[1] > 4_000_000
+            and jg.get("type") == "Feature" and jg.get("geometry", {}).get("type") == "Polygon"
+        )
+        rec(lb, ok, f"b3857_x0={b3857[0] if b3857 else None} geojson={jg.get('type')}", pi)
+
+    lb = "W106 MOSAIC /bounds & /bounds?crs=EPSG:3857"
+    if wanted(lb):
+        p4 = f"/mosaicjson/bounds?url={q(mj_p)}"
+        p3 = f"/mosaicjson/bounds?url={q(mj_p)}&crs=EPSG:3857"
+        r4, r3 = client.get(cw_base + p4), client.get(cw_base + p3)
+        b4 = r4.json().get("bounds", []) if r4.status_code == 200 else []
+        b3 = r3.json().get("bounds", []) if r3.status_code == 200 else []
+        ok = r4.status_code == 200 and r3.status_code == 200 and b4 == [-122.5, 37.5, -122.0, 38.0] and len(b3) == 4 and b3[0] < -13_000_000
+        rec(lb, ok, f"b4326={b4} b3857_x0={b3[0] if b3 else None}", p4)
+
+    lb = "W106 MOSAIC /assets & /bbox/.../assets (coord_crs=EPSG:3857)"
+    if wanted(lb):
+        pa = f"/mosaicjson/assets?url={q(mj_p)}"
+        pb = f"/mosaicjson/bbox/-13631071,4516025,-13586544,4572420/assets?url={q(mj_p)}&coord_crs=EPSG:3857"
+        ra, rb = client.get(cw_base + pa), client.get(cw_base + pb)
+        la = ra.json() if ra.status_code == 200 else []
+        lb_a = rb.json() if rb.status_code == 200 else []
+        ok = ra.status_code == 200 and rb.status_code == 200 and len(la) >= 1 and len(lb_a) >= 1 and any("wms_hole.tif" in u for u in lb_a)
+        rec(lb, ok, f"all={len(la)} bbox3857={len(lb_a)}", pa)
+
+    lb = "W106 MOSAIC /tiles/{tms}/{z}/{x}/{y}/assets (3857 & CRS84)"
+    if wanted(lb):
+        p3 = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396/assets?url={q(mj_p)}"
+        pc = f"/mosaicjson/tiles/WorldCRS84Quad/8/82/74/assets?url={q(mj_p)}"
+        r3, rc = client.get(cw_base + p3), client.get(cw_base + pc)
+        l3 = r3.json() if r3.status_code == 200 else []
+        lc = rc.json() if rc.status_code == 200 else []
+        ok = r3.status_code == 200 and rc.status_code == 200 and len(l3) >= 1 and len(lc) >= 1
+        rec(lb, ok, f"merc={len(l3)} crs84={len(lc)}", p3)
+
+    lb = "W106 MOSAIC OGC /tiles & /tiles/WebMercatorQuad"
+    if wanted(lb):
+        pl = f"/mosaicjson/tiles?url={q(mj_p)}"
+        po = f"/mosaicjson/tiles/WebMercatorQuad?url={q(mj_p)}"
+        rl, ro = client.get(cw_base + pl), client.get(cw_base + po)
+        jl = rl.json() if rl.status_code == 200 else {}
+        jo = ro.json() if ro.status_code == 200 else {}
+        ok = rl.status_code == 200 and ro.status_code == 200 and len(jl.get("tilesets", [])) >= 1 and "WebMercatorQuad" in jo.get("tileMatrixSetURI", "")
+        rec(lb, ok, f"tilesets={len(jl.get('tilesets', []))} uri={jo.get('tileMatrixSetURI')}", pl)
+
+    lb = "W106 MOSAIC POST /validate (valid -> 200, malformed -> 400)"
+    if wanted(lb):
+        rv_ok = client.post(cw_base + "/mosaicjson/validate", content=mj_p.read_bytes(), headers={"Content-Type": "application/json"})
+        rv_bad = client.post(cw_base + "/mosaicjson/validate", content=b'{"not_mosaicjson":true}', headers={"Content-Type": "application/json"})
+        ok = rv_ok.status_code == 200 and rv_ok.json().get("mosaicjson") == "0.0.3" and rv_bad.status_code == 400
+        rec(lb, ok, f"valid={rv_ok.status_code} bad={rv_bad.status_code}", "/mosaicjson/validate", method="POST")
+
+    lb = "W106 MOSAIC GET /statistics (full mosaic + X-Assets)"
+    if wanted(lb):
+        p = f"/mosaicjson/statistics?url={q(mj_p)}&max_size=128"
+        r = client.get(cw_base + p)
+        j = r.json() if r.status_code == 200 else {}
+        xa = r.headers.get("x-assets", "")
+        ok = r.status_code == 200 and "b1" in j and 80.0 < float(j["b1"].get("valid_percent", 0)) < 99.0 and "wms_hole.tif" in xa
+        rec(lb, ok, f"bands={sorted(j.keys())} b1_vp={j.get('b1', {}).get('valid_percent')} x_assets={bool(xa)}", p)
+
     return ran
 
 
@@ -6518,6 +6607,266 @@ def run_wave29_http_protocol_checks(
             srv.shutdown()
             t_srv.join(timeout=5)
             srv.server_close()
+
+    # --- Wave 106: Remote HTTP Zarr v3 (consolidated, sharding_indexed over HTTP Range, 16-way singleflight) ---
+    w106_zarr_labels = (
+        "W106 ZARR HTTP remote v3 /info & /validate",
+        "W106 ZARR HTTP remote v3 /point (valid & fill_value hole)",
+        "W106 ZARR HTTP remote v3 /tiles WebMercatorQuad .npy (+ Content-Crs)",
+        "W106 ZARR HTTP remote v3 /bbox dst_crs=EPSG:3857 .tif",
+        "W106 ZARR HTTP remote v3 sharding_indexed over HTTP Range /bbox .npy",
+        "W106 ZARR HTTP remote v3 16-way concurrent singleflight (no herd)",
+    )
+    if any(wanted(x) for x in w106_zarr_labels):
+        import concurrent.futures
+        import gzip as _gzip106
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import struct as _st106
+        import threading
+        import time as _time106
+
+        # Build an in-memory remote Zarr v3 store (regular gzip + sharding_indexed) served over HTTP Range
+        dx106 = 0.5 / 64.0
+        lons106 = np.linspace(-122.5 + dx106 / 2.0, -122.0 - dx106 / 2.0, 64, dtype=np.float64)
+        lats106 = np.linspace(38.0 - dx106 / 2.0, 37.5 + dx106 / 2.0, 64, dtype=np.float64)
+        yy106, xx106 = np.mgrid[0:64, 0:64]
+        d106 = (50.0 + xx106.astype(np.float32) * 2.0 + yy106.astype(np.float32) * 1.0)
+        d106[20:30, 20:30] = -9999.0
+        chunk_gz = _gzip106.compress(np.ascontiguousarray(d106).tobytes(), compresslevel=5)
+
+        # Build a 2x2 inner-chunk (32x32) sharded blob with index_location="end"
+        shard_parts = bytearray()
+        idx_entries = []
+        for ir in range(2):
+            for ic in range(2):
+                sub = np.ascontiguousarray(d106[ir * 32:(ir + 1) * 32, ic * 32:(ic + 1) * 32]).tobytes()
+                comp = _gzip106.compress(sub, compresslevel=5)
+                off = len(shard_parts)
+                shard_parts.extend(comp)
+                idx_entries.append((off, len(comp)))
+        for off, ln in idx_entries:
+            shard_parts.extend(_st106.pack("<QQ", off, ln))
+        shard_bytes = bytes(shard_parts)
+
+        z3_files: dict[str, bytes] = {
+            "/z3/zarr.json": json.dumps({"zarr_format": 3, "node_type": "group", "attributes": {}}).encode(),
+            "/z3/lon/zarr.json": json.dumps({
+                "zarr_format": 3, "node_type": "array", "shape": [64], "data_type": "float64",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN", "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["lon"], "attributes": {"_ARRAY_DIMENSIONS": ["lon"]},
+            }).encode(),
+            "/z3/lon/c/0": lons106.tobytes(),
+            "/z3/lat/zarr.json": json.dumps({
+                "zarr_format": 3, "node_type": "array", "shape": [64], "data_type": "float64",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN", "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["lat"], "attributes": {"_ARRAY_DIMENSIONS": ["lat"]},
+            }).encode(),
+            "/z3/lat/c/0": lats106.tobytes(),
+            "/z3/temp/zarr.json": json.dumps({
+                "zarr_format": 3, "node_type": "array", "shape": [64, 64], "data_type": "float32",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 64]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": -9999.0,
+                "codecs": [
+                    {"name": "bytes", "configuration": {"endian": "little"}},
+                    {"name": "gzip", "configuration": {"level": 5}},
+                ],
+                "dimension_names": ["lat", "lon"], "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]},
+            }).encode(),
+            "/z3/temp/c/0/0": chunk_gz,
+            "/z3/sharded/zarr.json": json.dumps({
+                "zarr_format": 3, "node_type": "array", "shape": [64, 64], "data_type": "float32",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 64]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": -9999.0,
+                "codecs": [{
+                    "name": "sharding_indexed",
+                    "configuration": {
+                        "chunk_shape": [32, 32],
+                        "codecs": [
+                            {"name": "bytes", "configuration": {"endian": "little"}},
+                            {"name": "gzip", "configuration": {"level": 5}},
+                        ],
+                        "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "index_location": "end",
+                    },
+                }],
+                "dimension_names": ["lat", "lon"], "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]},
+            }).encode(),
+            "/z3/sharded/c/0/0": shard_bytes,
+            "/z3/sf/zarr.json": json.dumps({
+                "zarr_format": 3, "node_type": "array", "shape": [64, 64], "data_type": "float32",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 64]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": -9999.0,
+                "codecs": [
+                    {"name": "bytes", "configuration": {"endian": "little"}},
+                    {"name": "gzip", "configuration": {"level": 5}},
+                ],
+                "dimension_names": ["lat", "lon"], "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]},
+            }).encode(),
+            "/z3/sf/c/0/0": chunk_gz,
+        }
+        # Also provide consolidated metadata at root zarr.json so HTTP open takes 1 GET!
+        z3_files["/z3/zarr.json"] = json.dumps({
+            "zarr_format": 3, "node_type": "group", "attributes": {},
+            "consolidated_metadata": {
+                "kind": "inline", "must_understand": False,
+                "metadata": {
+                    k.removeprefix("/z3/").removesuffix("/zarr.json"): json.loads(v)
+                    for k, v in z3_files.items() if k.endswith("/zarr.json") and k != "/z3/zarr.json"
+                },
+            },
+        }).encode()
+
+        z106_state = {"sf_chunk_gets": 0, "sharded_range_gets": 0, "lock": threading.Lock()}
+
+        class _W106ZarrHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_HEAD(self):
+                data = z3_files.get(self.path)
+                if data is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("ETag", '"w106-z3"')
+                self.end_headers()
+
+            def do_GET(self):
+                data = z3_files.get(self.path)
+                if data is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if self.path == "/z3/sf/c/0/0":
+                    with z106_state["lock"]:
+                        z106_state["sf_chunk_gets"] += 1
+                    _time106.sleep(0.03)
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    if self.path == "/z3/sharded/c/0/0":
+                        with z106_state["lock"]:
+                            z106_state["sharded_range_gets"] += 1
+                    s_s, e_s = rng[6:].split("-", 1)
+                    if not s_s and e_s:
+                        # Suffix range bytes=-N (used by sharding_indexed index_location="end"!)
+                        n = int(e_s)
+                        st = max(0, len(data) - n)
+                        en = len(data) - 1
+                    else:
+                        st = int(s_s) if s_s else 0
+                        en = min(int(e_s) if e_s else len(data) - 1, len(data) - 1)
+                    chunk = data[st:en + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {st}-{en}/{len(data)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("ETag", '"w106-z3"')
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("ETag", '"w106-z3"')
+                    self.end_headers()
+                    self.wfile.write(data)
+
+        zsrv = ThreadingHTTPServer(("127.0.0.1", 0), _W106ZarrHandler)
+        zsrv.daemon_threads = True
+        zport = zsrv.server_address[1]
+        zt = threading.Thread(target=zsrv.serve_forever, daemon=True)
+        zt.start()
+        zurl = f"http://127.0.0.1:{zport}/z3"
+        try:
+            lb = "W106 ZARR HTTP remote v3 /info & /validate"
+            if wanted(lb):
+                pi = f"/zarr/info?url={qe(zurl)}&variable=temp"
+                pv = f"/zarr/validate?url={qe(zurl)}&variable=temp"
+                ri, rv = client.get(cw_base + pi), client.get(cw_base + pv)
+                ji = ri.json() if ri.status_code == 200 else {}
+                jv = rv.json() if rv.status_code == 200 else {}
+                ok = ri.status_code == 200 and rv.status_code == 200 and ji.get("width") == 64 and jv.get("consolidated") is True and jv.get("valid") is True
+                rec(lb, ok, f"w={ji.get('width')} consolidated={jv.get('consolidated')} valid={jv.get('valid')}", pi)
+
+            lb = "W106 ZARR HTTP remote v3 /point (valid & fill_value hole)"
+            if wanted(lb):
+                pv = f"/zarr/point/-122.496,37.996?url={qe(zurl)}&variable=temp"
+                ph = f"/zarr/point/-122.30,37.80?url={qe(zurl)}&variable=temp"
+                rv, rh = client.get(cw_base + pv), client.get(cw_base + ph)
+                ok = rv.status_code == 200 and rh.status_code == 200 and rv.json()["values"][0] == 50.0 and rh.json()["values"][0] is None
+                rec(lb, ok, f"valid={rv.json().get('values') if rv.status_code == 200 else rv.status_code} hole={rh.json().get('values') if rh.status_code == 200 else rh.status_code}", pv)
+
+            lb = "W106 ZARR HTTP remote v3 /tiles WebMercatorQuad .npy (+ Content-Crs)"
+            if wanted(lb):
+                p = f"/zarr/tiles/WebMercatorQuad/10/164/396.npy?url={qe(zurl)}&variable=temp"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    a = np.load(io.BytesIO(r.content))
+                    low = np.finfo(a.dtype).min
+                    v = a[0][a[1] > low]
+                    ccrs = r.headers.get("content-crs", "")
+                    ok = a.shape == (2, 256, 256) and len(v) > 30000 and ccrs == "<http://www.opengis.net/def/crs/EPSG/0/3857>"
+                    rec(lb, ok, f"valid={len(v)} crs={ccrs}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W106 ZARR HTTP remote v3 /bbox dst_crs=EPSG:3857 .tif"
+            if wanted(lb):
+                p = f"/zarr/bbox/-122.45,37.55,-122.05,37.95/64x64.tif?url={qe(zurl)}&variable=temp&dst_crs=EPSG:3857"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    with rasterio.MemoryFile(r.content) as mf, mf.open() as ds:
+                        a = ds.read()
+                        epsg = ds.crs.to_epsg() if ds.crs else None
+                    ok = epsg == 3857 and a.shape == (2, 64, 64) and int((a[1] > 0).sum()) > 3700
+                    rec(lb, ok, f"epsg={epsg} valid={int((a[1]>0).sum())}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = "W106 ZARR HTTP remote v3 sharding_indexed over HTTP Range /bbox .npy"
+            if wanted(lb):
+                p = f"/zarr/bbox/-122.5,37.5,-122.0,38.0/64x64.npy?url={qe(zurl)}&variable=sharded"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    a = np.load(io.BytesIO(r.content))
+                    low = np.finfo(a.dtype).min
+                    valid = a[1] > low
+                    exp_valid = d106 != -9999.0
+                    err = float(np.max(np.abs(a[0][valid] - d106[valid]))) if valid.any() else 999.0
+                    ok = int(valid.sum()) == int(exp_valid.sum()) and err < 1e-4 and z106_state["sharded_range_gets"] >= 1
+                    rec(lb, ok, f"valid={int(valid.sum())}/{int(exp_valid.sum())} max_err={err:.5f} range_gets={z106_state['sharded_range_gets']}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
+
+            lb = "W106 ZARR HTTP remote v3 16-way concurrent singleflight (no herd)"
+            if wanted(lb):
+                p = f"/zarr/bbox/-122.5,37.5,-122.0,38.0/64x64.npy?url={qe(zurl)}&variable=sf"
+                bar = threading.Barrier(16)
+                def _fetch_z(_i: int):
+                    with httpx.Client(timeout=30.0) as c:
+                        bar.wait(timeout=10.0)
+                        return c.get(cw_base + p)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                    resps = list(ex.map(_fetch_z, range(16)))
+                all_200 = all(r.status_code == 200 for r in resps)
+                all_same = all_200 and all(r.content == resps[0].content for r in resps)
+                gets = z106_state["sf_chunk_gets"]
+                ok = all_200 and all_same and 1 <= gets <= 2
+                rec(lb, ok, f"all_200={all_200} all_same={all_same} chunk_gets={gets}/16_callers", p)
+        finally:
+            zsrv.shutdown()
+            zt.join(timeout=5)
+            zsrv.server_close()
 
     return ran
 
