@@ -3124,21 +3124,11 @@ mod tests {
             color_map: None,
             ifds: vec![ifd].into(),
         };
-        let source = cogzilla_io::CogSource::open_local(&tmp_path).unwrap();
-        let cog = OpenedCog {
-            id: 999_999,
-            source_id: 999_999,
-            sparse_fill: None,
-            uri: tmp_path.to_string_lossy().into_owned(),
+        let cog = OpenedCog::from_index(
+            999_999,
+            tmp_path.to_string_lossy().into_owned(),
             index,
-            source,
-            freshness: cogzilla_io::store::SourceFreshness::Local {
-                path: tmp_path.clone(),
-                len: 0,
-                mtime: None,
-                inode: 0,
-            },
-        };
+        );
 
         let engine = TileEngine::new(16 * 1024 * 1024);
         let req = TileRequest {

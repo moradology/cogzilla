@@ -18,8 +18,11 @@ use cogzilla_parquet::{
     parse_file_metadata, parse_footer_from_tail, parse_geo_metadata,
 };
 
-use crate::backend::{CogSource, IoError, RemoteValidator, TileByteReq, coalesce_ranges};
-use crate::zones::{ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use crate::backend::CogSource;
+use crate::backend::{IoError, RemoteValidator, TileByteReq, coalesce_ranges};
+use crate::byte_store::ByteStore;
+use crate::zones::{DefaultZoneStore, ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
 
 const LEAF_BATCH_TARGET_FEATURES: usize = 64;
 const ROWGROUP_COALESCE_GAP: u64 = 64 * 1024;
@@ -327,9 +330,10 @@ struct ProjectedPropCol {
     include_in_props: bool,
 }
 
-/// Ranged GeoParquet (`.parquet` / `.geoparquet`) zone source backed by [`CogSource`].
-pub struct GeoparquetZoneSource {
-    source: CogSource,
+/// Ranged GeoParquet (`.parquet` / `.geoparquet`) zone source backed by any [`ByteStore`].
+pub struct GeoparquetZoneSource<S: ByteStore = DefaultZoneStore> {
+    store: S,
+    uri: String,
     file_size: u64,
     tail: Bytes,
     tail_start: u64,
@@ -346,7 +350,8 @@ pub struct GeoparquetZoneSource {
     metrics: ZoneReadMetrics,
 }
 
-impl GeoparquetZoneSource {
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl GeoparquetZoneSource<CogSource> {
     /// Open and validate a GeoParquet zone source via a 1-RTT speculative suffix read
     /// (falling back to `fetch_size` + `fetch_range_with_meta` when suffix ranges are unavailable).
     pub async fn open(
@@ -354,11 +359,23 @@ impl GeoparquetZoneSource {
         uri: &str,
         max_zones_bytes: u64,
     ) -> Result<Self, IoError> {
-        Self::open_with_budget(source, uri, max_zones_bytes, 0, 0, None).await
+        Self::open_with_store(source, uri, max_zones_bytes).await
+    }
+}
+
+impl<S: ByteStore> GeoparquetZoneSource<S> {
+    /// Open and validate a GeoParquet zone source from any [`ByteStore`] via a 1-RTT speculative
+    /// suffix read (falling back to `get_size` + `get_range_validated` when suffix ranges are unavailable).
+    pub async fn open_with_store(
+        store: S,
+        uri: &str,
+        max_zones_bytes: u64,
+    ) -> Result<Self, IoError> {
+        Self::open_with_budget(store, uri, max_zones_bytes, 0, 0, None).await
     }
 
     pub(crate) async fn open_with_budget(
-        source: CogSource,
+        store: S,
         uri: &str,
         max_zones_bytes: u64,
         prior_bytes: u64,
@@ -382,18 +399,26 @@ impl GeoparquetZoneSource {
         let mut validator = prior_validator;
 
         let (tail, file_size, tail_start) =
-            if let Some((tail, fsize)) = source.fetch_suffix_with_size(suffix_len).await? {
-                bytes_read = bytes_read.saturating_add(tail.len() as u64);
+            if let Some(rr) = store.get_suffix(uri, suffix_len).await?
+                && let Some(fsize) = rr.total_size
+            {
+                if validator.is_none() && (rr.etag.is_some() || rr.last_modified.is_some()) {
+                    validator = Some(RemoteValidator {
+                        etag: rr.etag.clone(),
+                        last_modified: rr.last_modified.clone(),
+                    });
+                }
+                bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
                 range_requests += 1;
                 if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
                     return Err(IoError::InvalidZone(format!(
                         "zone file read ({bytes_read} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
                     )));
                 }
-                let tstart = fsize.saturating_sub(tail.len() as u64);
-                (tail, fsize, tstart)
+                let tstart = fsize.saturating_sub(rr.bytes.len() as u64);
+                (rr.bytes, fsize, tstart)
             } else {
-                let Some(fsize) = source.fetch_size().await? else {
+                let Some(fsize) = store.get_size(uri).await? else {
                     return Err(IoError::InvalidZone(format!(
                         "GeoParquet zone source not found at {uri:?}"
                     )));
@@ -405,8 +430,8 @@ impl GeoparquetZoneSource {
                 }
                 let tlen = SPECULATIVE_FOOTER_BYTES.min(fsize).min(remaining_cap);
                 let tstart = fsize - tlen;
-                let rr = source
-                    .fetch_range_with_meta(tstart, fsize, validator.as_ref())
+                let rr = store
+                    .get_range_validated(uri, tstart, tlen, validator.as_ref())
                     .await?;
                 if validator.is_none() && (rr.etag.is_some() || rr.last_modified.is_some()) {
                     validator = Some(RemoteValidator {
@@ -425,7 +450,8 @@ impl GeoparquetZoneSource {
             };
 
         Self::finish_open(
-            source,
+            store,
+            uri.to_string(),
             file_size,
             tail,
             tail_start,
@@ -438,7 +464,8 @@ impl GeoparquetZoneSource {
     }
 
     pub(crate) async fn open_from_full_prefix(
-        source: CogSource,
+        store: S,
+        uri: String,
         file_bytes: Bytes,
         validator: Option<RemoteValidator>,
         max_zones_bytes: u64,
@@ -447,7 +474,8 @@ impl GeoparquetZoneSource {
     ) -> Result<Self, IoError> {
         let file_size = file_bytes.len() as u64;
         Self::finish_open(
-            source,
+            store,
+            uri,
             file_size,
             file_bytes,
             0,
@@ -460,7 +488,8 @@ impl GeoparquetZoneSource {
     }
 
     async fn finish_open(
-        source: CogSource,
+        store: S,
+        uri: String,
         file_size: u64,
         tail: Bytes,
         tail_start: u64,
@@ -485,8 +514,8 @@ impl GeoparquetZoneSource {
                         bytes_read.saturating_add(length)
                     )));
                 }
-                let rr = source
-                    .fetch_range_with_meta(offset, offset + length, validator.as_ref())
+                let rr = store
+                    .get_range_validated(&uri, offset, length, validator.as_ref())
                     .await?;
                 if validator.is_none() && (rr.etag.is_some() || rr.last_modified.is_some()) {
                     validator = Some(RemoteValidator {
@@ -567,7 +596,8 @@ impl GeoparquetZoneSource {
         let geo_crs = primary_meta.and_then(|pm| pm.crs.clone());
 
         Ok(Self {
-            source,
+            store,
+            uri,
             file_size,
             tail,
             tail_start,
@@ -653,8 +683,8 @@ impl GeoparquetZoneSource {
             )));
         }
         let rr = self
-            .source
-            .fetch_range_with_meta(start, end, self.validator.as_ref())
+            .store
+            .get_range_validated(&self.uri, start, need, self.validator.as_ref())
             .await?;
         self.metrics.bytes_read = self.metrics.bytes_read.saturating_add(rr.bytes.len() as u64);
         self.metrics.range_requests += 1;
@@ -674,7 +704,7 @@ impl GeoparquetZoneSource {
         id_field: Option<&str>,
         columns: Option<&[String]>,
         max_features: usize,
-    ) -> Result<GeoparquetFeatureStream, IoError> {
+    ) -> Result<GeoparquetFeatureStream<S>, IoError> {
         let avail = self.flat_property_columns();
 
         let id_col_leaf = if let Some(field) = id_field {
@@ -801,8 +831,8 @@ impl GeoparquetZoneSource {
 }
 
 /// Async batch stream of matched GeoParquet features.
-pub struct GeoparquetFeatureStream {
-    reader: GeoparquetZoneSource,
+pub struct GeoparquetFeatureStream<S: ByteStore = DefaultZoneStore> {
+    reader: GeoparquetZoneSource<S>,
     query_bbox: Option<[f64; 4]>,
     id_field: Option<String>,
     id_leaf_index: Option<usize>,
@@ -814,7 +844,7 @@ pub struct GeoparquetFeatureStream {
     yielded: usize,
 }
 
-impl GeoparquetFeatureStream {
+impl<S: ByteStore> GeoparquetFeatureStream<S> {
     pub fn metrics(&self) -> ZoneReadMetrics {
         self.reader.metrics()
     }

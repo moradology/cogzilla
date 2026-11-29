@@ -1,17 +1,25 @@
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::fs::File;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use memmap2::Mmap;
 use thiserror::Error;
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::cloud::{
     AzureConfig, AzureTarget, GcsConfig, GcsTokenCache, fetch_azure_range, fetch_gcs_range,
     parse_azure_uri, parse_gcs_uri,
 };
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::limiter::AimdLimiter;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::s3::{
     DynamicCredsCache, S3Config, is_retryable_status, is_retryable_transport_error, parse_s3_uri,
     retry_backoff_duration,
@@ -21,8 +29,11 @@ use crate::s3::{
 pub enum IoError {
     #[error("filesystem error: {0}")]
     Fs(#[from] std::io::Error),
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
+    #[error("transport error: {0}")]
+    Transport(String),
     #[error("HTTP status {status} fetching {url}")]
     HttpStatus { status: u16, url: String },
     #[error("origin does not support HTTP range requests: {url}")]
@@ -92,6 +103,7 @@ pub struct RangeResponse {
 /// Convert a `reqwest::Error` into `IoError`, surfacing any nested `IoError::Forbidden` thrown
 /// by the redirect-allowlist policy hook as top-level `IoError::Forbidden` so every caller maps
 /// cross-allowlist redirects to `403 Forbidden`.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub fn io_error_from_reqwest(e: reqwest::Error) -> IoError {
     let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&e);
     while let Some(s) = src {
@@ -103,6 +115,7 @@ pub fn io_error_from_reqwest(e: reqwest::Error) -> IoError {
     IoError::Http(e.without_url())
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 #[derive(Clone)]
 pub enum CogSource {
     LocalMmap {
@@ -242,6 +255,7 @@ pub fn coalesce_ranges(
     spans
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) fn shared_dynamic_creds() -> Arc<DynamicCredsCache> {
     static CREDS: std::sync::OnceLock<Arc<DynamicCredsCache>> = std::sync::OnceLock::new();
     CREDS
@@ -249,11 +263,13 @@ pub(crate) fn shared_dynamic_creds() -> Arc<DynamicCredsCache> {
         .clone()
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) fn shared_gcs_token_cache() -> Arc<GcsTokenCache> {
     static CACHE: std::sync::OnceLock<Arc<GcsTokenCache>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| Arc::new(GcsTokenCache::default())).clone()
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl CogSource {
     pub fn open_local(path: impl AsRef<Path>) -> Result<Self, IoError> {
         let file = File::open(path)?;
@@ -821,7 +837,7 @@ impl CogSource {
 /// Validate that a `206 Partial Content` response's `Content-Range` (when present) starts at
 /// `expected_start` in `bytes` units and is not `multipart/byteranges`. Prevents misconfigured
 /// CDNs or proxies from silently serving offset-0 or misaligned bytes into TIFF/tile caches.
-pub(crate) fn validate_content_range_headers(
+pub fn validate_content_range_headers(
     content_type: Option<&str>,
     content_range: Option<&str>,
     expected_start: u64,
@@ -845,6 +861,7 @@ pub(crate) fn validate_content_range_headers(
     start_str.trim().parse::<u64>().ok() == Some(expected_start)
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub(crate) fn validate_content_range_start(resp: &reqwest::Response, expected_start: u64) -> bool {
     let ct = match resp.headers().get(reqwest::header::CONTENT_TYPE) {
         Some(v) => match v.to_str() {
@@ -864,21 +881,30 @@ pub(crate) fn validate_content_range_start(resp: &reqwest::Response, expected_st
 }
 
 /// Extract the numeric start offset from a `Range: bytes=<start>-<end>` header value.
+#[allow(dead_code)]
 pub(crate) fn parse_range_header_start(range_header: &str) -> Option<u64> {
     let rest = range_header.strip_prefix("bytes=")?;
     let (start_str, _) = rest.split_once('-')?;
     start_str.parse::<u64>().ok()
 }
 
-/// Extract the total object length from `Content-Range: bytes <start>-<end>/<total>`.
-/// Returns `None` when the header is missing, malformed, or uses unknown length `/*`.
-pub(crate) fn parse_content_range_total(resp: &reqwest::Response) -> Option<u64> {
-    let cr = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?.trim();
+/// Extract the total object length from a `Content-Range: bytes <start>-<end>/<total>` string.
+/// Returns `None` when malformed or using unknown length `/*`.
+pub fn parse_content_range_total_str(content_range: &str) -> Option<u64> {
+    let cr = content_range.trim();
     if !cr.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("bytes ")) {
         return None;
     }
     let (_, total_str) = cr.rsplit_once('/')?;
     total_str.trim().parse::<u64>().ok()
+}
+
+/// Extract the total object length from `Content-Range: bytes <start>-<end>/<total>`.
+/// Returns `None` when the header is missing, malformed, or uses unknown length `/*`.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub(crate) fn parse_content_range_total(resp: &reqwest::Response) -> Option<u64> {
+    let cr = resp.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    parse_content_range_total_str(cr)
 }
 
 #[cfg(test)]

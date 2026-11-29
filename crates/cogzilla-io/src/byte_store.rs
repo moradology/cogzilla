@@ -1,0 +1,1221 @@
+//! Generic async byte-range storage seam (`ByteStore`) with zero dynamic dispatch on hot paths.
+//!
+//! Implementations:
+//! - [`MemoryByteStore`]: deterministic in-memory store with atomic request/byte counters (all targets).
+//! - [`FetchByteStore`] (`wasm32` only): browser `fetch()` range client with local drag-and-drop overlay.
+//! - [`crate::CogStore`] and [`crate::CogSource`] (`native-io` only): zero-copy mmap + HTTP/S3/GCS/Azure.
+
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use bytes::Bytes;
+use futures_util::stream::{self, StreamExt};
+
+use crate::backend::{IoError, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges};
+
+/// Default gap threshold for coalescing adjacent ranges in [`ByteStore::get_ranges`].
+pub const DEFAULT_RANGE_GAP_BYTES: u64 = 64 * 1024;
+/// Default maximum coalesced span length in [`ByteStore::get_ranges`].
+pub const DEFAULT_RANGE_MAX_SPAN_BYTES: u64 = 4 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSend: Send {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send> MaybeSend for T {}
+
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSend {}
+#[cfg(target_arch = "wasm32")]
+impl<T> MaybeSend for T {}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSync: Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Sync> MaybeSync for T {}
+
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSync {}
+#[cfg(target_arch = "wasm32")]
+impl<T> MaybeSync for T {}
+
+/// Zero-vtable generic async byte-range store trait.
+///
+/// Uses RPITIT (`impl Future`) and conditional [`MaybeSend`]/[`MaybeSync`] bounds so native
+/// callers monomorphize statically without `Box<dyn Future>` allocations while single-threaded
+/// `wasm32` implementations (`JsFuture`, `Rc<RefCell<_>>`) compile cleanly.
+pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
+    /// Fetch exact byte slice `[offset .. offset + len)` from `uri`.
+    fn get_range(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend;
+
+    /// Optional validator-aware range fetch (`If-Match` / ETag / Last-Modified check).
+    /// Default delegates directly to [`ByteStore::get_range`].
+    fn get_range_validated(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+        _validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        self.get_range(uri, offset, len)
+    }
+
+    /// Fetch up to the last `suffix_len` bytes of `uri` in 1 RTT (e.g. `Range: bytes=-N`),
+    /// returning `Ok(Some(RangeResponse { total_size: Some(..), .. }))`, or `Ok(None)` when
+    /// suffix ranges are unsupported / total size is unknown so callers can fall back to
+    /// [`ByteStore::get_size`] + [`ByteStore::get_range`].
+    fn get_suffix(
+        &self,
+        uri: &str,
+        suffix_len: u64,
+    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend;
+
+    /// Return total object byte size (`Ok(None)` on `404`), used for Parquet/PMTiles/zone fallback.
+    fn get_size(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend;
+
+    /// Coalesced multi-range fetch (`TileByteReq` batch -> `Vec<Bytes>` in input order).
+    ///
+    /// Default implementation coalesces adjacent ranges via [`coalesce_ranges`] and drives
+    /// concurrent [`ByteStore::get_range`] calls with `futures_util::stream::StreamExt::buffer_unordered`
+    /// (zero `tokio::spawn`).
+    fn get_ranges(
+        &self,
+        uri: &str,
+        reqs: &[TileByteReq],
+        max_concurrency: usize,
+    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        let indexed: Vec<TileByteReq> = reqs
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| TileByteReq {
+                slot: idx,
+                offset: r.offset,
+                len: r.len,
+            })
+            .collect();
+        let count = indexed.len();
+        let concurrency = max_concurrency.max(1);
+        async move {
+            if count == 0 {
+                return Ok(Vec::new());
+            }
+            let spans = coalesce_ranges(
+                indexed,
+                DEFAULT_RANGE_GAP_BYTES,
+                DEFAULT_RANGE_MAX_SPAN_BYTES,
+            );
+            let mut results: Vec<Bytes> = vec![Bytes::new(); count];
+            let mut fetches = stream::iter(spans.into_iter().map(|span| {
+                let s = store.clone();
+                let u = uri_owned.clone();
+                async move {
+                    let len = span.end.saturating_sub(span.start);
+                    let resp = s.get_range(&u, span.start, len).await?;
+                    Ok::<_, IoError>((span, resp.bytes))
+                }
+            }))
+            .buffer_unordered(concurrency);
+
+            while let Some(res) = fetches.next().await {
+                let (span, bytes) = res?;
+                for item in span.items {
+                    let rel_start = usize::try_from(item.offset.saturating_sub(span.start))
+                        .unwrap_or(usize::MAX);
+                    let rel_end = rel_start.saturating_add(item.len as usize);
+                    if rel_start <= bytes.len() && rel_end <= bytes.len() {
+                        results[item.slot] = bytes.slice(rel_start..rel_end);
+                    } else if rel_start < bytes.len() {
+                        results[item.slot] = bytes.slice(rel_start..bytes.len());
+                    } else {
+                        results[item.slot] = Bytes::new();
+                    }
+                }
+            }
+            Ok(results)
+        }
+    }
+
+    /// Fetch complete bounded object (`<= max_bytes`), used for small JSON/STAC/Zarr metadata docs.
+    fn get_bytes_capped(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend;
+}
+
+impl<T: ByteStore> ByteStore for Arc<T> {
+    fn get_range(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        (**self).get_range(uri, offset, len)
+    }
+
+    fn get_range_validated(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        (**self).get_range_validated(uri, offset, len, validator)
+    }
+
+    fn get_suffix(
+        &self,
+        uri: &str,
+        suffix_len: u64,
+    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
+        (**self).get_suffix(uri, suffix_len)
+    }
+
+    fn get_size(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
+        (**self).get_size(uri)
+    }
+
+    fn get_ranges(
+        &self,
+        uri: &str,
+        reqs: &[TileByteReq],
+        max_concurrency: usize,
+    ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
+        (**self).get_ranges(uri, reqs, max_concurrency)
+    }
+
+    fn get_bytes_capped(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        (**self).get_bytes_capped(uri, max_bytes)
+    }
+}
+
+/// Deterministic in-memory [`ByteStore`] with built-in atomic request and byte counters.
+///
+/// Works identically on native and `wasm32` targets without sockets or filesystem I/O.
+#[derive(Clone, Default)]
+pub struct MemoryByteStore {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    objects: Arc<dashmap::DashMap<String, Bytes, ahash::RandomState>>,
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    objects: Arc<std::sync::RwLock<std::collections::HashMap<String, Bytes>>>,
+    requests: Arc<AtomicU64>,
+    bytes_read: Arc<AtomicU64>,
+}
+
+impl MemoryByteStore {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            objects: Arc::new(dashmap::DashMap::with_hasher(ahash::RandomState::new())),
+            #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+            objects: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            requests: Arc::new(AtomicU64::new(0)),
+            bytes_read: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn insert(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.objects.insert(uri.into(), bytes.into());
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            self.objects
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(uri.into(), bytes.into());
+        }
+    }
+
+    pub fn remove(&self, uri: &str) -> Option<Bytes> {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.objects.remove(uri).map(|(_, v)| v)
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            self.objects
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(uri)
+        }
+    }
+
+    fn lookup(&self, uri: &str) -> Option<Bytes> {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.objects.get(uri).map(|v| v.value().clone())
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            self.objects
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(uri)
+                .cloned()
+        }
+    }
+
+    pub fn requests(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    pub fn bytes_read(&self) -> u64 {
+        self.bytes_read.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_counters(&self) {
+        self.requests.store(0, Ordering::Relaxed);
+        self.bytes_read.store(0, Ordering::Relaxed);
+    }
+}
+
+impl ByteStore for MemoryByteStore {
+    fn get_range(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            store.requests.fetch_add(1, Ordering::Relaxed);
+            let Some(data) = store.lookup(&uri_owned) else {
+                return Err(IoError::HttpStatus {
+                    status: 404,
+                    url: uri_owned,
+                });
+            };
+            let total = data.len() as u64;
+            let s = usize::try_from(offset).unwrap_or(usize::MAX).min(data.len());
+            let e = usize::try_from(offset.saturating_add(len))
+                .unwrap_or(usize::MAX)
+                .min(data.len());
+            let slice = if s < e { data.slice(s..e) } else { Bytes::new() };
+            store
+                .bytes_read
+                .fetch_add(slice.len() as u64, Ordering::Relaxed);
+            Ok(RangeResponse {
+                bytes: slice,
+                etag: None,
+                last_modified: None,
+                total_size: Some(total),
+            })
+        }
+    }
+
+    fn get_suffix(
+        &self,
+        uri: &str,
+        suffix_len: u64,
+    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            store.requests.fetch_add(1, Ordering::Relaxed);
+            let Some(data) = store.lookup(&uri_owned) else {
+                return Err(IoError::HttpStatus {
+                    status: 404,
+                    url: uri_owned,
+                });
+            };
+            let total = data.len() as u64;
+            if suffix_len == 0 {
+                return Ok(Some(RangeResponse {
+                    bytes: Bytes::new(),
+                    etag: None,
+                    last_modified: None,
+                    total_size: Some(total),
+                }));
+            }
+            let n = usize::try_from(suffix_len).unwrap_or(usize::MAX).min(data.len());
+            let slice = data.slice(data.len() - n..);
+            store
+                .bytes_read
+                .fetch_add(slice.len() as u64, Ordering::Relaxed);
+            Ok(Some(RangeResponse {
+                bytes: slice,
+                etag: None,
+                last_modified: None,
+                total_size: Some(total),
+            }))
+        }
+    }
+
+    fn get_size(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            store.requests.fetch_add(1, Ordering::Relaxed);
+            Ok(store.lookup(&uri_owned).map(|b| b.len() as u64))
+        }
+    }
+
+    fn get_bytes_capped(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            store.requests.fetch_add(1, Ordering::Relaxed);
+            let Some(data) = store.lookup(&uri_owned) else {
+                return Err(IoError::HttpStatus {
+                    status: 404,
+                    url: uri_owned,
+                });
+            };
+            if data.len() > max_bytes {
+                return Err(IoError::ResponseTooLarge {
+                    limit: max_bytes,
+                    actual: Some(data.len() as u64),
+                });
+            }
+            store
+                .bytes_read
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
+            Ok(data)
+        }
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl ByteStore for crate::backend::CogSource {
+    fn get_range(
+        &self,
+        _uri: &str,
+        offset: u64,
+        len: u64,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        let src = self.clone();
+        async move {
+            src.fetch_range_with_meta(offset, offset.saturating_add(len), None)
+                .await
+        }
+    }
+
+    fn get_range_validated(
+        &self,
+        _uri: &str,
+        offset: u64,
+        len: u64,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        let src = self.clone();
+        let val = validator.cloned();
+        async move {
+            src.fetch_range_with_meta(offset, offset.saturating_add(len), val.as_ref())
+                .await
+        }
+    }
+
+    fn get_suffix(
+        &self,
+        _uri: &str,
+        suffix_len: u64,
+    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
+        let src = self.clone();
+        async move {
+            match src.fetch_suffix_with_size(suffix_len).await? {
+                Some((bytes, total)) => Ok(Some(RangeResponse {
+                    bytes,
+                    etag: None,
+                    last_modified: None,
+                    total_size: Some(total),
+                })),
+                None => Ok(None),
+            }
+        }
+    }
+
+    fn get_size(
+        &self,
+        _uri: &str,
+    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
+        let src = self.clone();
+        async move { src.fetch_size().await }
+    }
+
+    fn get_bytes_capped(
+        &self,
+        _uri: &str,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        let src = self.clone();
+        async move {
+            let probe = (max_bytes as u64).saturating_add(1);
+            let rr = src.fetch_range_with_meta(0, probe, None).await?;
+            if rr.bytes.len() > max_bytes || rr.total_size.is_some_and(|t| t > max_bytes as u64) {
+                return Err(IoError::ResponseTooLarge {
+                    limit: max_bytes,
+                    actual: rr.total_size.or(Some(rr.bytes.len() as u64)),
+                });
+            }
+            Ok(rr.bytes)
+        }
+    }
+}
+
+/// Browser `fetch()` range client for `wasm32` (supports both `Window` and `WorkerGlobalScope`
+/// plus an in-memory local overlay for drag-and-drop `File`/`ArrayBuffer` objects).
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Default)]
+pub struct FetchByteStore {
+    local: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, Bytes>>>,
+    telemetry: std::rc::Rc<std::cell::RefCell<FetchTelemetry>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct FetchTelemetry {
+    requests: u64,
+    bytes_read: u64,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl FetchByteStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register an in-memory byte buffer under `uri` (e.g. a drag-and-drop local file).
+    pub fn register_local_bytes(&self, uri: impl Into<String>, bytes: impl Into<Bytes>) {
+        self.local.borrow_mut().insert(uri.into(), bytes.into());
+    }
+
+    pub fn remove_local_bytes(&self, uri: &str) -> Option<Bytes> {
+        self.local.borrow_mut().remove(uri)
+    }
+
+    pub fn requests(&self) -> u64 {
+        self.telemetry.borrow().requests
+    }
+
+    pub fn bytes_read(&self) -> u64 {
+        self.telemetry.borrow().bytes_read
+    }
+
+    pub fn reset_counters(&self) {
+        let mut t = self.telemetry.borrow_mut();
+        t.requests = 0;
+        t.bytes_read = 0;
+    }
+
+    async fn fetch_request(req: &web_sys::Request) -> Result<web_sys::Response, IoError> {
+        use wasm_bindgen::JsCast;
+        use wasm_bindgen_futures::JsFuture;
+
+        let global = js_sys::global();
+        let promise = if let Some(win) = global.dyn_ref::<web_sys::Window>() {
+            win.fetch_with_request(req)
+        } else if let Some(worker) = global.dyn_ref::<web_sys::WorkerGlobalScope>() {
+            worker.fetch_with_request(req)
+        } else {
+            return Err(IoError::Transport(
+                "neither Window nor WorkerGlobalScope available for fetch()".to_string(),
+            ));
+        };
+        let resp_val = JsFuture::from(promise)
+            .await
+            .map_err(|e| IoError::Transport(format!("fetch() failed: {e:?}")))?;
+        resp_val
+            .dyn_into::<web_sys::Response>()
+            .map_err(|_| IoError::Transport("fetch() returned non-Response value".to_string()))
+    }
+
+    async fn read_response_bytes(resp: &web_sys::Response) -> Result<Bytes, IoError> {
+        use wasm_bindgen_futures::JsFuture;
+
+        let buf_promise = resp
+            .array_buffer()
+            .map_err(|e| IoError::Transport(format!("Response.arrayBuffer() failed: {e:?}")))?;
+        let buf = JsFuture::from(buf_promise)
+            .await
+            .map_err(|e| IoError::Transport(format!("Response.arrayBuffer() rejected: {e:?}")))?;
+        let u8arr = js_sys::Uint8Array::new(&buf);
+        let mut vec = vec![0u8; u8arr.length() as usize];
+        u8arr.copy_to(&mut vec);
+        Ok(Bytes::from(vec))
+    }
+
+    fn build_request(
+        uri: &str,
+        method: &str,
+        range_header: Option<&str>,
+        if_match: Option<&str>,
+    ) -> Result<web_sys::Request, IoError> {
+        let init = web_sys::RequestInit::new();
+        init.set_method(method);
+        init.set_mode(web_sys::RequestMode::Cors);
+
+        let headers = web_sys::Headers::new()
+            .map_err(|e| IoError::Transport(format!("Headers::new failed: {e:?}")))?;
+        if let Some(range) = range_header {
+            headers
+                .set("Range", range)
+                .map_err(|e| IoError::Transport(format!("Headers::set Range failed: {e:?}")))?;
+        }
+        if let Some(etag) = if_match {
+            headers
+                .set("If-Match", etag)
+                .map_err(|e| IoError::Transport(format!("Headers::set If-Match failed: {e:?}")))?;
+        }
+        init.set_headers(&headers.into());
+
+        web_sys::Request::new_with_str_and_init(uri, &init)
+            .map_err(|e| IoError::Transport(format!("Request::new failed: {e:?}")))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl ByteStore for FetchByteStore {
+    fn get_range(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        self.get_range_validated(uri, offset, len, None)
+    }
+
+    fn get_range_validated(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+        validator: Option<&RemoteValidator>,
+    ) -> impl Future<Output = Result<RangeResponse, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        let etag_cond = validator.and_then(|v| v.etag.clone());
+        async move {
+            if len == 0 {
+                return Ok(RangeResponse {
+                    bytes: Bytes::new(),
+                    etag: None,
+                    last_modified: None,
+                    total_size: None,
+                });
+            }
+            if let Some(local) = store.local.borrow().get(&uri_owned).cloned() {
+                store.telemetry.borrow_mut().requests += 1;
+                let total = local.len() as u64;
+                let s = usize::try_from(offset).unwrap_or(usize::MAX).min(local.len());
+                let e = usize::try_from(offset.saturating_add(len))
+                    .unwrap_or(usize::MAX)
+                    .min(local.len());
+                let slice = if s < e { local.slice(s..e) } else { Bytes::new() };
+                store.telemetry.borrow_mut().bytes_read += slice.len() as u64;
+                return Ok(RangeResponse {
+                    bytes: slice,
+                    etag: None,
+                    last_modified: None,
+                    total_size: Some(total),
+                });
+            }
+
+            store.telemetry.borrow_mut().requests += 1;
+            let end_incl = offset.saturating_add(len).saturating_sub(1);
+            let range_hdr = format!("bytes={offset}-{end_incl}");
+            let req = Self::build_request(&uri_owned, "GET", Some(&range_hdr), etag_cond.as_deref())?;
+            let resp = Self::fetch_request(&req).await?;
+            let status = resp.status();
+
+            if status == 412 {
+                return Err(IoError::SourceChanged {
+                    url: crate::backend::redact_http_url(&uri_owned),
+                });
+            }
+            if status == 416 {
+                return Ok(RangeResponse {
+                    bytes: Bytes::new(),
+                    etag: None,
+                    last_modified: None,
+                    total_size: None,
+                });
+            }
+            if status != 206 && status != 200 {
+                return Err(IoError::HttpStatus {
+                    status,
+                    url: crate::backend::redact_http_url(&uri_owned),
+                });
+            }
+
+            let headers = resp.headers();
+            let ct = headers.get("content-type").ok().flatten();
+            let cr = headers.get("content-range").ok().flatten();
+            let etag = headers.get("etag").ok().flatten();
+            let last_modified = headers.get("last-modified").ok().flatten();
+
+            if status == 206 {
+                if !crate::backend::validate_content_range_headers(
+                    ct.as_deref(),
+                    cr.as_deref(),
+                    offset,
+                ) {
+                    return Err(IoError::RangeNotSupported {
+                        url: crate::backend::redact_http_url(&uri_owned),
+                    });
+                }
+                let total_size = cr
+                    .as_deref()
+                    .and_then(crate::backend::parse_content_range_total_str);
+                let bytes = Self::read_response_bytes(&resp).await?;
+                store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
+                return Ok(RangeResponse {
+                    bytes,
+                    etag,
+                    last_modified,
+                    total_size,
+                });
+            }
+
+            // 200 OK: only valid when offset == 0 and body is bounded; reject for offset > 0.
+            if offset > 0 {
+                return Err(IoError::RangeNotSupported {
+                    url: crate::backend::redact_http_url(&uri_owned),
+                });
+            }
+            let bytes = Self::read_response_bytes(&resp).await?;
+            let total_size = Some(bytes.len() as u64);
+            let max_len = usize::try_from(len).unwrap_or(usize::MAX);
+            let out = if bytes.len() > max_len {
+                bytes.slice(..max_len)
+            } else {
+                bytes
+            };
+            store.telemetry.borrow_mut().bytes_read += out.len() as u64;
+            Ok(RangeResponse {
+                bytes: out,
+                etag,
+                last_modified,
+                total_size,
+            })
+        }
+    }
+
+    fn get_suffix(
+        &self,
+        uri: &str,
+        suffix_len: u64,
+    ) -> impl Future<Output = Result<Option<RangeResponse>, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            if suffix_len == 0 || suffix_len > 64 * 1024 * 1024 {
+                return Ok(None);
+            }
+            if let Some(local) = store.local.borrow().get(&uri_owned).cloned() {
+                store.telemetry.borrow_mut().requests += 1;
+                let total = local.len() as u64;
+                let n = usize::try_from(suffix_len).unwrap_or(usize::MAX).min(local.len());
+                let slice = local.slice(local.len() - n..);
+                store.telemetry.borrow_mut().bytes_read += slice.len() as u64;
+                return Ok(Some(RangeResponse {
+                    bytes: slice,
+                    etag: None,
+                    last_modified: None,
+                    total_size: Some(total),
+                }));
+            }
+
+            store.telemetry.borrow_mut().requests += 1;
+            let range_hdr = format!("bytes=-{suffix_len}");
+            let req = Self::build_request(&uri_owned, "GET", Some(&range_hdr), None)?;
+            let resp = Self::fetch_request(&req).await?;
+            let status = resp.status();
+            if status == 416 || status == 400 {
+                return Ok(None);
+            }
+            if status != 206 && status != 200 {
+                return Err(IoError::HttpStatus {
+                    status,
+                    url: crate::backend::redact_http_url(&uri_owned),
+                });
+            }
+            let headers = resp.headers();
+            let cr = headers.get("content-range").ok().flatten();
+            let etag = headers.get("etag").ok().flatten();
+            let last_modified = headers.get("last-modified").ok().flatten();
+            let bytes = Self::read_response_bytes(&resp).await?;
+            store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
+
+            if status == 206 {
+                let Some(total_size) = cr
+                    .as_deref()
+                    .and_then(crate::backend::parse_content_range_total_str)
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some(RangeResponse {
+                    bytes,
+                    etag,
+                    last_modified,
+                    total_size: Some(total_size),
+                }));
+            }
+
+            // 200 OK full object returned
+            let total_size = bytes.len() as u64;
+            let n = usize::try_from(suffix_len).unwrap_or(usize::MAX).min(bytes.len());
+            let slice = bytes.slice(bytes.len() - n..);
+            Ok(Some(RangeResponse {
+                bytes: slice,
+                etag,
+                last_modified,
+                total_size: Some(total_size),
+            }))
+        }
+    }
+
+    fn get_size(
+        &self,
+        uri: &str,
+    ) -> impl Future<Output = Result<Option<u64>, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            if let Some(local) = store.local.borrow().get(&uri_owned) {
+                store.telemetry.borrow_mut().requests += 1;
+                return Ok(Some(local.len() as u64));
+            }
+            store.telemetry.borrow_mut().requests += 1;
+            let req = Self::build_request(&uri_owned, "HEAD", None, None)?;
+            let resp = Self::fetch_request(&req).await?;
+            let status = resp.status();
+            if status == 404 {
+                return Ok(None);
+            }
+            if !(200..300).contains(&status) {
+                return Err(IoError::HttpStatus {
+                    status,
+                    url: crate::backend::redact_http_url(&uri_owned),
+                });
+            }
+            let cl = resp
+                .headers()
+                .get("content-length")
+                .ok()
+                .flatten()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            Ok(cl)
+        }
+    }
+
+    fn get_bytes_capped(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Bytes, IoError>> + MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            if let Some(local) = store.local.borrow().get(&uri_owned).cloned() {
+                store.telemetry.borrow_mut().requests += 1;
+                if local.len() > max_bytes {
+                    return Err(IoError::ResponseTooLarge {
+                        limit: max_bytes,
+                        actual: Some(local.len() as u64),
+                    });
+                }
+                store.telemetry.borrow_mut().bytes_read += local.len() as u64;
+                return Ok(local);
+            }
+            store.telemetry.borrow_mut().requests += 1;
+            let req = Self::build_request(&uri_owned, "GET", None, None)?;
+            let resp = Self::fetch_request(&req).await?;
+            let status = resp.status();
+            if !(200..300).contains(&status) {
+                return Err(IoError::HttpStatus {
+                    status,
+                    url: crate::backend::redact_http_url(&uri_owned),
+                });
+            }
+            if let Some(cl) = resp
+                .headers()
+                .get("content-length")
+                .ok()
+                .flatten()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                && cl > max_bytes as u64
+            {
+                return Err(IoError::ResponseTooLarge {
+                    limit: max_bytes,
+                    actual: Some(cl),
+                });
+            }
+            let bytes = Self::read_response_bytes(&resp).await?;
+            if bytes.len() > max_bytes {
+                return Err(IoError::ResponseTooLarge {
+                    limit: max_bytes,
+                    actual: Some(bytes.len() as u64),
+                });
+            }
+            store.telemetry.borrow_mut().bytes_read += bytes.len() as u64;
+            Ok(bytes)
+        }
+    }
+}
+
+#[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::cache::{RawBlockCache, SingleflightBlockCache};
+    use crate::store::{CogStore, fetch_cog_blocks_with_store, open_cog_with_store};
+
+    /// Build a minimal uncompressed tiled TIFF in memory.
+    ///
+    /// Supports:
+    /// - `ifd_offset_override`: place the IFD past 128 KiB to test lazy sparse `NeedRange` fetch.
+    /// - `planar_rgba`: 4-band planar RGBA (`ExtraSamples = 2`, unassociated alpha) where tile 0
+    ///   has known color + alpha values (half transparent, half opaque).
+    /// - `with_mask_ifd`: 1-band uint8 TIFF + internal 1-bit transparency `mask_ifd` (subfile type 4).
+    fn build_test_tiff(
+        ifd_offset_override: Option<usize>,
+        planar_rgba: bool,
+        with_mask_ifd: bool,
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+
+        let tw = 16u32;
+        let th = 16u32;
+        let px = (tw * th) as usize;
+
+        if planar_rgba {
+            // 4 planes (R, G, B, A), 1 tile per plane = 4 tiles of 256 bytes each.
+            let tile_r = vec![100u8; px];
+            let tile_g = vec![150u8; px];
+            let tile_b = vec![200u8; px];
+            let mut tile_a = vec![255u8; px];
+            // Top half transparent (alpha=0), bottom half opaque (alpha=255)
+            for p in &mut tile_a[..px / 2] {
+                *p = 0;
+            }
+
+            let ifd_off = ifd_offset_override.unwrap_or(8);
+            buf.extend_from_slice(&(ifd_off as u32).to_le_bytes());
+            if buf.len() < ifd_off {
+                buf.resize(ifd_off, 0);
+            }
+
+            let num_entries = 13u16;
+            let extra_start = ifd_off + 2 + (num_entries as usize) * 12 + 4;
+            let bps_off = extra_start;
+            let offs_off = bps_off + 8; // 4 * u16
+            let cnts_off = offs_off + 16; // 4 * u32
+            let data_off = cnts_off + 16; // 4 * u32
+
+            let t0 = data_off as u32;
+            let t1 = t0 + px as u32;
+            let t2 = t1 + px as u32;
+            let t3 = t2 + px as u32;
+
+            let entries: [(u16, u16, u32, u32); 13] = [
+                (256, 4, 1, tw),              // ImageWidth
+                (257, 4, 1, th),              // ImageLength
+                (258, 3, 4, bps_off as u32),  // BitsPerSample = [8,8,8,8]
+                (259, 3, 1, 1),               // Compression = None
+                (262, 3, 1, 2),               // Photometric = RGB
+                (277, 3, 1, 4),               // SamplesPerPixel = 4
+                (284, 3, 1, 2),               // PlanarConfiguration = Planar
+                (322, 4, 1, tw),              // TileWidth
+                (323, 4, 1, th),              // TileLength
+                (324, 4, 4, offs_off as u32), // TileOffsets
+                (325, 4, 4, cnts_off as u32), // TileByteCounts
+                (338, 3, 1, 2),               // ExtraSamples = Unassociated Alpha
+                (339, 3, 1, 1),               // SampleFormat = UnsignedInt
+            ];
+            buf.extend_from_slice(&num_entries.to_le_bytes());
+            for (tag, ty, cnt, val) in entries {
+                buf.extend_from_slice(&tag.to_le_bytes());
+                buf.extend_from_slice(&ty.to_le_bytes());
+                buf.extend_from_slice(&cnt.to_le_bytes());
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+            for _ in 0..4 {
+                buf.extend_from_slice(&8u16.to_le_bytes());
+            }
+            for o in [t0, t1, t2, t3] {
+                buf.extend_from_slice(&o.to_le_bytes());
+            }
+            for _ in 0..4 {
+                buf.extend_from_slice(&(px as u32).to_le_bytes());
+            }
+            buf.extend_from_slice(&tile_r);
+            buf.extend_from_slice(&tile_g);
+            buf.extend_from_slice(&tile_b);
+            buf.extend_from_slice(&tile_a);
+            return buf;
+        }
+
+        // Single-band uint8 tiled TIFF, optionally with internal 1-bit mask IFD.
+        let tile_data = vec![77u8; px];
+        // 1-bit mask: 16x16 = 256 bits = 32 bytes. Top 8 rows = 0x00 (masked), bottom 8 rows = 0xFF (valid).
+        let mut mask_data = vec![0xFFu8; px / 8];
+        for b in &mut mask_data[..px / 16] {
+            *b = 0x00;
+        }
+
+        let ifd0_off = ifd_offset_override.unwrap_or(8);
+        buf.extend_from_slice(&(ifd0_off as u32).to_le_bytes());
+        if buf.len() < ifd0_off {
+            buf.resize(ifd0_off, 0);
+        }
+
+        let n0 = 11u16;
+        let ifd0_end = ifd0_off + 2 + (n0 as usize) * 12 + 4;
+        let data0_off = ifd0_end;
+        let ifd1_off = if with_mask_ifd {
+            data0_off + tile_data.len()
+        } else {
+            0
+        };
+        let n1 = 12u16;
+        let mask_data_off = ifd1_off + 2 + (n1 as usize) * 12 + 4;
+
+        let entries0: [(u16, u16, u32, u32); 11] = [
+            (256, 4, 1, tw),
+            (257, 4, 1, th),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (277, 3, 1, 1),
+            (284, 3, 1, 1),
+            (322, 4, 1, tw),
+            (323, 4, 1, th),
+            (324, 4, 1, data0_off as u32),
+            (325, 4, 1, tile_data.len() as u32),
+        ];
+        buf.extend_from_slice(&n0.to_le_bytes());
+        for (tag, ty, cnt, val) in entries0 {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&ty.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&(ifd1_off as u32).to_le_bytes());
+        buf.extend_from_slice(&tile_data);
+
+        if with_mask_ifd {
+            let entries1: [(u16, u16, u32, u32); 12] = [
+                (254, 4, 1, 4), // NewSubfileType = 4 (transparency mask)
+                (256, 4, 1, tw),
+                (257, 4, 1, th),
+                (258, 3, 1, 1), // 1-bit mask
+                (259, 3, 1, 1),
+                (262, 3, 1, 4), // Photometric = TransparencyMask
+                (277, 3, 1, 1),
+                (284, 3, 1, 1),
+                (322, 4, 1, tw),
+                (323, 4, 1, th),
+                (324, 4, 1, mask_data_off as u32),
+                (325, 4, 1, mask_data.len() as u32),
+            ];
+            buf.extend_from_slice(&n1.to_le_bytes());
+            for (tag, ty, cnt, val) in entries1 {
+                buf.extend_from_slice(&tag.to_le_bytes());
+                buf.extend_from_slice(&ty.to_le_bytes());
+                buf.extend_from_slice(&cnt.to_le_bytes());
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&mask_data);
+        }
+
+        buf
+    }
+
+    #[tokio::test]
+    async fn memory_byte_store_suffix_size_capped_and_coalesced_ranges() {
+        let store = Arc::new(MemoryByteStore::new());
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i & 0xFF) as u8).collect();
+        store.insert("mem://blob.bin", data.clone());
+        store.insert("mem://tiny.bin", vec![1u8, 2, 3, 4, 5]);
+
+        // 1. get_suffix when object > suffix_len
+        let suf = store.get_suffix("mem://blob.bin", 1024).await.unwrap().unwrap();
+        assert_eq!(suf.total_size, Some(200_000));
+        assert_eq!(suf.bytes.as_ref(), &data[200_000 - 1024..]);
+
+        // 2. get_suffix when object < suffix_len
+        let suf_tiny = store.get_suffix("mem://tiny.bin", 1024).await.unwrap().unwrap();
+        assert_eq!(suf_tiny.total_size, Some(5));
+        assert_eq!(suf_tiny.bytes.as_ref(), &[1u8, 2, 3, 4, 5]);
+
+        // 3. get_size present & missing
+        assert_eq!(store.get_size("mem://blob.bin").await.unwrap(), Some(200_000));
+        assert_eq!(store.get_size("mem://missing.bin").await.unwrap(), None);
+
+        // 4. get_bytes_capped enforces limit
+        assert_eq!(
+            store.get_bytes_capped("mem://tiny.bin", 5).await.unwrap().as_ref(),
+            &[1u8, 2, 3, 4, 5]
+        );
+        assert!(matches!(
+            store.get_bytes_capped("mem://tiny.bin", 4).await,
+            Err(IoError::ResponseTooLarge { limit: 4, actual: Some(5) })
+        ));
+
+        // 5. Coalesced get_ranges merges nearby ranges (gap <= 64 KiB) and keeps distant ones separate
+        store.reset_counters();
+        let reqs = vec![
+            TileByteReq { slot: 10, offset: 100, len: 50 },
+            TileByteReq { slot: 20, offset: 200, len: 50 }, // 50 B gap -> coalesced with first
+            TileByteReq { slot: 30, offset: 150_000, len: 64 }, // > 64 KiB gap -> separate span
+        ];
+        let out = store.get_ranges("mem://blob.bin", &reqs, 4).await.unwrap();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].as_ref(), &data[100..150]);
+        assert_eq!(out[1].as_ref(), &data[200..250]);
+        assert_eq!(out[2].as_ref(), &data[150_000..150_064]);
+        // Only 2 underlying range requests for 3 tiles, and bounded byte amplification!
+        assert_eq!(store.requests(), 2);
+        assert_eq!(store.bytes_read(), (250 - 100) + 64);
+    }
+
+    #[tokio::test]
+    async fn open_cog_with_store_one_rtt_and_sparse_trailing_ifd() {
+        let store = MemoryByteStore::new();
+
+        // 1. Standard COG (IFD at offset 8): opens in exactly 1 RTT
+        let cog_bytes = build_test_tiff(None, false, false);
+        store.insert("mem://cog.tif", cog_bytes);
+        let opened = open_cog_with_store(&store, "mem://cog.tif", 1).await.unwrap();
+        assert_eq!(store.requests(), 1);
+        assert_eq!(opened.index.ifds[0].width, 16);
+        assert_eq!(opened.index.ifds[0].height, 16);
+
+        // 2. Non-COG TIFF with IFD past 128 KiB: 1st speculative 128 KiB read + 1 lazy NeedRange seek = 2 RTTs
+        store.reset_counters();
+        let trailing_bytes = build_test_tiff(Some(200 * 1024), false, false);
+        store.insert("mem://trailing.tif", trailing_bytes);
+        let opened_trailing = open_cog_with_store(&store, "mem://trailing.tif", 2).await.unwrap();
+        assert_eq!(store.requests(), 2);
+        assert_eq!(opened_trailing.index.ifds[0].width, 16);
+    }
+
+    #[tokio::test]
+    async fn masked_and_planar_alpha_decode_parity_with_cog_store() {
+        let mem_store = MemoryByteStore::new();
+        let cog_store = CogStore::new(4 * 1024 * 1024);
+        let cache = Arc::new(SingleflightBlockCache::new(4 * 1024 * 1024));
+        let raw_cache = Arc::new(RawBlockCache::new(2 * 1024 * 1024));
+
+        // A. Internal 1-bit mask_ifd parity
+        let masked_bytes = build_test_tiff(None, false, true);
+        let masked_path = std::env::temp_dir().join(format!(
+            "byte_store_masked_parity_{}.tif",
+            std::process::id()
+        ));
+        std::fs::write(&masked_path, &masked_bytes).unwrap();
+        mem_store.insert("mem://masked.tif", masked_bytes);
+
+        let cog_local = cog_store
+            .open_uri(masked_path.to_str().unwrap())
+            .await
+            .unwrap();
+        let cog_mem = open_cog_with_store(&mem_store, "mem://masked.tif", 10)
+            .await
+            .unwrap();
+
+        let local_tiles = cog_store
+            .get_blocks(&cog_local, 0, &[Some(0)])
+            .await
+            .unwrap();
+        let mem_tiles = fetch_cog_blocks_with_store::<_, true>(
+            &mem_store,
+            &cache,
+            Some(&raw_cache),
+            &cog_mem,
+            0,
+            &[0],
+            4,
+        )
+        .await
+        .unwrap();
+
+        let lb = local_tiles[0].as_ref().unwrap().bands[0].data.as_f32_slice().unwrap();
+        let mb = mem_tiles[0].as_ref().unwrap().bands[0].data.as_f32_slice().unwrap();
+        assert_eq!(lb.len(), mb.len());
+        // Top half NaN (masked), bottom half 77.0 (valid)
+        for i in 0..128 {
+            assert!(lb[i].is_nan() && mb[i].is_nan(), "pixel {i} should be masked");
+        }
+        for i in 128..256 {
+            assert_eq!(lb[i], 77.0);
+            assert_eq!(mb[i], 77.0);
+        }
+        let _ = std::fs::remove_file(&masked_path);
+
+        // B. Planar RGBA alpha-plane parity
+        let planar_bytes = build_test_tiff(None, true, false);
+        let planar_path = std::env::temp_dir().join(format!(
+            "byte_store_planar_parity_{}.tif",
+            std::process::id()
+        ));
+        std::fs::write(&planar_path, &planar_bytes).unwrap();
+        mem_store.insert("mem://planar.tif", planar_bytes);
+
+        let cog_local_p = cog_store
+            .open_uri(planar_path.to_str().unwrap())
+            .await
+            .unwrap();
+        let cog_mem_p = open_cog_with_store(&mem_store, "mem://planar.tif", 11)
+            .await
+            .unwrap();
+
+        let local_p = cog_store
+            .get_blocks(&cog_local_p, 0, &[Some(0)])
+            .await
+            .unwrap();
+        let mem_p = fetch_cog_blocks_with_store::<_, true>(
+            &mem_store,
+            &cache,
+            Some(&raw_cache),
+            &cog_mem_p,
+            0,
+            &[0],
+            4,
+        )
+        .await
+        .unwrap();
+
+        let lbp = local_p[0].as_ref().unwrap().bands[0].data.as_f32_slice().unwrap();
+        let mbp = mem_p[0].as_ref().unwrap().bands[0].data.as_f32_slice().unwrap();
+        assert_eq!(lbp.len(), mbp.len());
+        for i in 0..128 {
+            assert!(lbp[i].is_nan() && mbp[i].is_nan(), "planar pixel {i} should be masked by alpha=0");
+        }
+        for i in 128..256 {
+            assert_eq!(lbp[i], 100.0);
+            assert_eq!(mbp[i], 100.0);
+        }
+        let _ = std::fs::remove_file(&planar_path);
+    }
+}

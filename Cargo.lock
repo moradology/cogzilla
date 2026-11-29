@@ -497,6 +497,7 @@ name = "cogzilla-io"
 version = "0.14.0"
 dependencies = [
  "ahash",
+ "base64 0.22.1",
  "bytes",
  "cogzilla-codec",
  "cogzilla-parquet",
@@ -504,11 +505,13 @@ dependencies = [
  "cogzilla-tiff",
  "crc32fast",
  "dashmap",
+ "futures-util",
  "hex",
  "hmac 0.12.1",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "js-sys",
  "memmap2",
  "parking_lot",
  "reqwest",
@@ -517,6 +520,9 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

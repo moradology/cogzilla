@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use parking_lot::Mutex;
@@ -260,14 +262,6 @@ pub fn parse_gcs_service_account_json(json: &str) -> Option<GcsServiceAccount> {
     })
 }
 
-fn base64url_encode_nopad(input: &[u8]) -> String {
-    base64_encode(input)
-        .replace('+', "-")
-        .replace('/', "_")
-        .trim_end_matches('=')
-        .to_string()
-}
-
 fn decode_pem_pkcs8_der(pem: &str) -> Option<Vec<u8>> {
     let b64: String = pem
         .lines()
@@ -277,7 +271,7 @@ fn decode_pem_pkcs8_der(pem: &str) -> Option<Vec<u8>> {
     if b64.is_empty() {
         return None;
     }
-    base64_decode(&b64)
+    STANDARD.decode(&b64).ok()
 }
 
 /// Sign an RS256 OAuth2 JWT assertion for a Google Cloud service account.
@@ -295,8 +289,8 @@ pub fn sign_gcs_jwt_rs256(sa: &GcsServiceAccount, now_secs: u64) -> Option<Strin
     );
     let signing_input = format!(
         "{}.{}",
-        base64url_encode_nopad(header_json.as_bytes()),
-        base64url_encode_nopad(claims_json.as_bytes())
+        URL_SAFE_NO_PAD.encode(header_json.as_bytes()),
+        URL_SAFE_NO_PAD.encode(claims_json.as_bytes())
     );
     let rng = ring::rand::SystemRandom::new();
     let mut sig = vec![0u8; key_pair.public().modulus_len()];
@@ -308,7 +302,7 @@ pub fn sign_gcs_jwt_rs256(sa: &GcsServiceAccount, now_secs: u64) -> Option<Strin
             &mut sig,
         )
         .ok()?;
-    Some(format!("{signing_input}.{}", base64url_encode_nopad(&sig)))
+    Some(format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(&sig)))
 }
 
 /// Exchange a Google Cloud service-account JSON key for an OAuth2 bearer token + TTL seconds.
@@ -901,7 +895,7 @@ pub async fn list_azure_prefix(
                 } else if let Some(key) = &cfg.access_key {
                     let date_hdr = format_rfc1123_now();
                     req = req.header("x-ms-date", &date_hdr);
-                    let key_bytes = base64_decode(key).ok_or_else(|| {
+                    let key_bytes = STANDARD.decode(key.trim()).ok().ok_or_else(|| {
                         IoError::InvalidUri("invalid base64 AZURE_STORAGE_ACCESS_KEY".to_string())
                     })?;
                     let canon_hdrs = format!("x-ms-date:{date_hdr}\nx-ms-version:{AZURE_API_VERSION}\n");
@@ -914,7 +908,7 @@ pub async fn list_azure_prefix(
                         IoError::InvalidUri("invalid AZURE_STORAGE_ACCESS_KEY".to_string())
                     })?;
                     mac.update(sts.as_bytes());
-                    let sig = base64_encode(&mac.finalize().into_bytes());
+                    let sig = STANDARD.encode(mac.finalize().into_bytes());
                     req = req.header("Authorization", format!("SharedKey {}:{sig}", target.account));
                 }
             }
@@ -1178,7 +1172,7 @@ pub fn sign_azure_shared_key(
     x_ms_date: &str,
     access_key_b64: &str,
 ) -> Option<String> {
-    let key_bytes = base64_decode(access_key_b64)?;
+    let key_bytes = STANDARD.decode(access_key_b64.trim()).ok()?;
     // CanonicalizedHeaders (sorted lowercase) + CanonicalizedResource
     let canonical_headers = format!("x-ms-date:{x_ms_date}\nx-ms-version:{AZURE_API_VERSION}\n");
     let canonical_resource = format!("/{account}/{container}/{}", encode_path(blob));
@@ -1189,7 +1183,7 @@ pub fn sign_azure_shared_key(
     );
     let mut mac = HmacSha256::new_from_slice(&key_bytes).ok()?;
     mac.update(string_to_sign.as_bytes());
-    let sig = base64_encode(&mac.finalize().into_bytes());
+    let sig = STANDARD.encode(mac.finalize().into_bytes());
     Some(format!("SharedKey {account}:{sig}"))
 }
 
@@ -1462,63 +1456,6 @@ fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
     after[..digits_len].parse().ok()
 }
 
-const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-pub(crate) fn base64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(B64_TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            B64_TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64_TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let mut vals = Vec::with_capacity(input.len());
-    for b in input.bytes() {
-        if b == b'=' || b.is_ascii_whitespace() {
-            continue;
-        }
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        vals.push(v);
-    }
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    for chunk in vals.chunks(4) {
-        if chunk.len() < 2 {
-            break;
-        }
-        out.push((chunk[0] << 2) | (chunk[1] >> 4));
-        if chunk.len() > 2 {
-            out.push((chunk[1] << 4) | (chunk[2] >> 2));
-        }
-        if chunk.len() > 3 {
-            out.push((chunk[2] << 6) | chunk[3]);
-        }
-    }
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1554,7 +1491,7 @@ mod tests {
         assert_eq!(az2.blob, "tiles/TCI.tif");
 
         // Verify base64 round-trip and SharedKey signing
-        let key = base64_encode(b"0123456789abcdef0123456789abcdef");
+        let key = STANDARD.encode(b"0123456789abcdef0123456789abcdef");
         let auth = sign_azure_shared_key(
             "myacct",
             "cont",
@@ -1565,6 +1502,25 @@ mod tests {
         )
         .unwrap();
         assert!(auth.starts_with("SharedKey myacct:"));
+        // Non-canonical / malformed base64 keys must be rejected cleanly
+        assert!(sign_azure_shared_key(
+            "myacct",
+            "cont",
+            "cog.tif",
+            "bytes=0-15",
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            "not*valid*base64!",
+        )
+        .is_none());
+        assert!(sign_azure_shared_key(
+            "myacct",
+            "cont",
+            "cog.tif",
+            "bytes=0-15",
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            "AAAAA",
+        )
+        .is_none());
     }
 
     #[tokio::test]

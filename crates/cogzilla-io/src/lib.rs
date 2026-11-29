@@ -1,12 +1,19 @@
 pub mod allowlist;
 pub mod backend;
 pub mod budget;
+pub mod byte_store;
 pub mod cache;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod cloud;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod coalescer;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod disk_cache;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod limiter;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod retry;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod s3;
 pub mod store;
 pub mod zones;
@@ -16,24 +23,42 @@ pub use allowlist::{
     ALLOWED_URL_PREFIXES_ENV, ALLOWLIST_RESOLVE_SYMLINKS_ENV, allowlist_enabled, check_uri_allowed,
     strip_file_uri_prefix,
 };
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use backend::{CogSource, io_error_from_reqwest};
 pub use backend::{
-    CogSource, IoError, IoMetrics, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges,
-    io_error_from_reqwest, redact_http_url, resolve_local_or_reject_scheme,
+    CoalescedSpan, IoError, IoMetrics, RangeResponse, RemoteValidator, TileByteReq,
+    coalesce_ranges, parse_content_range_total_str, redact_http_url,
+    resolve_local_or_reject_scheme, validate_content_range_headers,
 };
 pub use budget::{ByteBudget, EvictTarget};
-pub use cache::{BlockKey, RawBlockCache, SingleflightBlockCache};
+#[cfg(target_arch = "wasm32")]
+pub use byte_store::FetchByteStore;
+pub use byte_store::{ByteStore, MaybeSend, MaybeSync, MemoryByteStore};
+pub use cache::{
+    BlockKey, InFlightBlock, InFlightGuard, LookupResult, RawBlockCache, SingleflightBlockCache,
+    SingleflightNotified, SingleflightNotify,
+};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use cloud::{
     AzureConfig, AzureTarget, GcsConfig, GcsTokenCache, fetch_azure_object_capped,
     fetch_azure_range, fetch_gcs_object_capped, fetch_gcs_range, parse_azure_uri, parse_gcs_uri,
     read_response_capped,
 };
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use disk_cache::{DiskBlockCache, DiskCacheStats};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use limiter::{AimdLimiter, AimdPermit};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use s3::{AwsCredentials, DynamicCredsCache, S3Config, fetch_s3_object, parse_s3_uri};
-pub use store::{CoarseBlockSample, CogStore, OpenedCog, ifd_has_alpha_or_mask, pick_strided_coords};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use store::CogStore;
+pub use store::{
+    CoarseBlockSample, OpenedCog, fetch_cog_blocks_with_store, ifd_has_alpha_or_mask,
+    open_cog_with_store, pick_strided_coords,
+};
 pub use zones::{
-    ColumnType, FgbFeatureStream, FgbZoneSource, GeometryType, ZoneColumn, ZoneCrsInfo,
-    ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneGeometry, ZoneHeader, ZoneReadMetrics,
-    ZoneSource, ZoneValue,
+    ColumnType, DefaultZoneStore, FgbFeatureStream, FgbZoneSource, GeometryType, ZoneColumn,
+    ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneGeometry, ZoneHeader,
+    ZoneReadMetrics, ZoneSource, ZoneValue,
 };
 pub use zones_parquet::{GeoparquetFeatureStream, GeoparquetZoneSource, wkb_to_zone_geometry};

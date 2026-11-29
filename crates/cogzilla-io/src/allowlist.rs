@@ -8,6 +8,7 @@
 //! restricts every dynamically opened location to that list. Datasets
 //! registered at startup (`--dataset`, `--scene`, `--mosaic`) are not affected.
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::sync::OnceLock;
 
 use crate::backend::IoError;
@@ -34,6 +35,20 @@ pub fn strip_file_uri_prefix(uri: &str) -> Result<Option<&str>, ()> {
     }
     Err(())
 }
+
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+pub fn check_uri_allowed(_uri: &str) -> Result<(), IoError> {
+    Ok(())
+}
+
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+pub fn allowlist_enabled() -> bool {
+    false
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+mod native {
+    use super::*;
 
 fn resolve_symlinks_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -574,3 +589,7 @@ mod tests {
         ));
     }
 }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub use native::{allowlist_enabled, check_uri_allowed, matches_any_prefix};
