@@ -436,6 +436,12 @@ pub(crate) struct ParsedQuery {
     pub(super) contour_increment_f64: Option<f64>,
     pub(super) contour_minz_f64: Option<f64>,
     pub(super) contour_maxz_f64: Option<f64>,
+    /// Quantized-Mesh 1.0 `.terrain` & `layer.json` parameters (#790).
+    pub(super) terrain_mesh_error: Option<f32>,
+    pub(super) terrain_nodata_height: f64,
+    pub(super) terrain_scheme: Option<crate::stats::quantized_mesh::TerrainScheme>,
+    pub(super) terrain_oct_normals: bool,
+    pub(super) terrain_error: Option<String>,
     pub(crate) cast_dtype: Option<String>,
     /// `algorithm_params` as given, when it is a JSON object.
     pub(super) algorithm_params: Option<serde_json::Map<String, serde_json::Value>>,
@@ -802,6 +808,11 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         contour_increment_f64: None,
         contour_minz_f64: None,
         contour_maxz_f64: None,
+        terrain_mesh_error: None,
+        terrain_nodata_height: 0.0,
+        terrain_scheme: None,
+        terrain_oct_normals: false,
+        terrain_error: None,
         cast_dtype: None,
         algorithm_params: None,
         algorithm_error: None,
@@ -1456,10 +1467,58 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
             },
             "tile_format" => {
                 let fmt = percent_decode(v).to_ascii_lowercase();
-                if parse_ext_format(&fmt, None, 85).is_ok() {
+                if fmt == "terrain" || parse_ext_format(&fmt, None, 85).is_ok() {
                     pq.tile_format = Some(fmt);
                 } else {
-                    bad("unsupported tile_format (use png, webp, jpg, f32, or npy)");
+                    bad("unsupported tile_format (use png, webp, jpg, f32, npy, or terrain)");
+                }
+            }
+            "mesh_error" => {
+                let dec = percent_decode(v);
+                match dec.trim().parse::<f64>() {
+                    Ok(err_m) if err_m.is_finite() && err_m >= 0.0 => {
+                        pq.terrain_mesh_error = Some(err_m as f32);
+                        pq.terrain_error = None;
+                    }
+                    _ => {
+                        pq.terrain_error = Some(format!(
+                            "invalid mesh_error '{}': must be finite and >= 0",
+                            dec.trim()
+                        ));
+                    }
+                }
+            }
+            "nodata_height" => {
+                let dec = percent_decode(v);
+                match dec.trim().parse::<f64>() {
+                    Ok(h) if h.is_finite() => {
+                        pq.terrain_nodata_height = h;
+                    }
+                    _ => {
+                        pq.terrain_error = Some(format!(
+                            "invalid nodata_height '{}': must be a finite number",
+                            dec.trim()
+                        ));
+                    }
+                }
+            }
+            "scheme" => {
+                let dec = percent_decode(v);
+                match crate::stats::quantized_mesh::TerrainScheme::parse(&dec) {
+                    Ok(s) => pq.terrain_scheme = Some(s),
+                    Err(msg) => pq.terrain_error = Some(msg),
+                }
+            }
+            "extensions" => {
+                let dec = percent_decode(v);
+                for tok in dec.split([',', '-']).map(str::trim).filter(|s| !s.is_empty()) {
+                    if tok.eq_ignore_ascii_case("octvertexnormals") {
+                        pq.terrain_oct_normals = true;
+                    } else {
+                        pq.terrain_error = Some(format!(
+                            "unsupported terrain extension '{tok}' (supported: octvertexnormals)"
+                        ));
+                    }
                 }
             }
             "width" => match parse_u32_like(v) {

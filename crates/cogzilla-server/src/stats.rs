@@ -29,6 +29,7 @@ mod metadata;
 pub mod point_batch;
 pub mod profile;
 mod polygon;
+pub mod quantized_mesh;
 
 use self::band_stats::gpu_band_stats_to_json;
 pub use self::compute::{compute_statistics, compute_statistics_with_options};
