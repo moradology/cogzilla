@@ -6449,8 +6449,8 @@ async fn item_extent(
     };
     let wanted = pq.assets.first().map(|a| a.split('|').next().unwrap_or(a).to_string());
     let href = match &wanted {
-        Some(name) => item.assets.get(name),
-        None => readable.iter().find_map(|name| item.assets.get(name)),
+        Some(name) => item.asset_href(name),
+        None => readable.iter().find_map(|name| item.asset_href(name)),
     };
     let Some(href) = href else {
         return Err(detail(StatusCode::NOT_FOUND, "the item has no readable raster asset"));
@@ -6928,7 +6928,10 @@ pub(super) async fn item_route(
         if !item.assets.contains_key(name)
             && let Some(href) = doc["assets"][name]["href"].as_str().filter(|h| !h.is_empty())
         {
-            item.assets.insert(name.clone(), crate::stac::resolve_href(self_href, href));
+            item.assets.insert(
+                name.clone(),
+                crate::stac::StacAssetMeta::cog(crate::stac::resolve_href(self_href, href)),
+            );
         }
     }
     // With no `self` link a relative href is relative to nothing: such an asset is not

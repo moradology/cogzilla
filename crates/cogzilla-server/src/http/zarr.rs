@@ -564,6 +564,23 @@ pub(crate) fn clear_zarr_cache() {
     zarr_shard_index_cache().clear();
 }
 
+/// Collect current freshness validators (`mtime_ns:size` or ETag) for cached/live Zarr store URIs.
+pub(crate) async fn zarr_validators_hash(
+    io: &Arc<cogzilla_io::CogStore>,
+    urls: &[String],
+) -> Option<String> {
+    if urls.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(urls.len());
+    for u in urls {
+        if let Ok((_, _, validator)) = open_store_and_hierarchy_url(io, u).await {
+            parts.push(validator);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(","))
+}
+
 fn zarr_cache_control_header() -> &'static HeaderValue {
     crate::config::Config::global().zarr_cache_control_header()
 }
@@ -2026,9 +2043,24 @@ async fn open_store_and_hierarchy(
         q.branch.as_deref(),
         q.tag.as_deref(),
     )?;
+    open_store_and_hierarchy_with_ref(io, url, &ice_ref).await
+}
+
+async fn open_store_and_hierarchy_url(
+    io: &Arc<cogzilla_io::CogStore>,
+    url: &str,
+) -> Result<(ServerZarrStore, Arc<ZarrHierarchy>, String), ZarrError> {
+    open_store_and_hierarchy_with_ref(io, url, &IcechunkRef::Default).await
+}
+
+async fn open_store_and_hierarchy_with_ref(
+    io: &Arc<cogzilla_io::CogStore>,
+    url: &str,
+    ice_ref: &IcechunkRef,
+) -> Result<(ServerZarrStore, Arc<ZarrHierarchy>, String), ZarrError> {
     let store = ServerZarrStore::from_url(url, Arc::clone(io))?;
-    if ice_ref != IcechunkRef::Default {
-        return open_icechunk_store(io, url, store, &ice_ref).await;
+    if *ice_ref != IcechunkRef::Default {
+        return open_icechunk_store(io, url, store, ice_ref).await;
     }
     let cache = zarr_hierarchy_cache();
 
@@ -2048,9 +2080,9 @@ async fn open_store_and_hierarchy(
             };
             if single_file.is_none()
                 && validator == "fs:none"
-                && cogzilla_zarr::icechunk::looks_like_icechunk(&store, &ice_ref).await
+                && cogzilla_zarr::icechunk::looks_like_icechunk(&store, ice_ref).await
             {
-                return open_icechunk_store(io, url, store, &ice_ref).await;
+                return open_icechunk_store(io, url, store, ice_ref).await;
             }
             if let Some(entry) = cache.map.get(url)
                 && entry.validator == validator
@@ -2188,12 +2220,12 @@ async fn open_store_and_hierarchy(
             let (hierarchy, virtual_store) = match open_res {
                 Ok(pair) => pair,
                 Err(ZarrError::NotAZarrStore { .. })
-                    if cogzilla_zarr::icechunk::looks_like_icechunk(&store, &ice_ref).await =>
+                    if cogzilla_zarr::icechunk::looks_like_icechunk(&store, ice_ref).await =>
                 {
                     let backing_clone = store.clone();
                     drop(_guard);
                     cache.release_lock(url, &open_lock);
-                    return open_icechunk_store(io, url, backing_clone, &ice_ref).await;
+                    return open_icechunk_store(io, url, backing_clone, ice_ref).await;
                 }
                 Err(e) => {
                     drop(_guard);
@@ -2307,10 +2339,36 @@ async fn resolve_non_spatial_slices(
     sel_var: &cogzilla_zarr::SelectedVariable<'_>,
     q: &ZarrQuery,
 ) -> Result<Vec<(usize, u64)>, ZarrError> {
-    let specs = if q.sel.is_empty() {
+    resolve_non_spatial_slices_parts(
+        store,
+        hierarchy,
+        group,
+        &sel_var.name,
+        sel_var.meta.rank(),
+        &sel_var.dims,
+        &q.sel,
+        q.bidx,
+        q.decode_times,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_non_spatial_slices_parts(
+    store: &ServerZarrStore,
+    hierarchy: &ZarrHierarchy,
+    group: &cogzilla_zarr::GroupView<'_>,
+    var_name: &str,
+    rank: usize,
+    dims: &cogzilla_zarr::ArrangedDims,
+    sel_params: &[String],
+    bidx_0based: Option<u64>,
+    decode_times: bool,
+) -> Result<Vec<(usize, u64)>, ZarrError> {
+    let specs = if sel_params.is_empty() {
         Vec::new()
     } else {
-        parse_sel_params(&q.sel)?
+        parse_sel_params(sel_params)?
     };
 
     for spec in &specs {
@@ -2321,8 +2379,7 @@ async fn resolve_non_spatial_slices(
         }
     }
 
-    let selectable: Vec<&str> = sel_var
-        .dims
+    let selectable: Vec<&str> = dims
         .non_spatial
         .iter()
         .filter_map(|ns| ns.name.as_deref())
@@ -2339,14 +2396,14 @@ async fn resolve_non_spatial_slices(
         }
     }
 
-    if sel_var.meta.rank() == 2 {
+    if rank == 2 {
         return Ok(Vec::new());
     }
 
-    let mut pinned = Vec::with_capacity(sel_var.dims.non_spatial.len());
+    let mut pinned = Vec::with_capacity(dims.non_spatial.len());
     let mut missing: Vec<(String, u64)> = Vec::new();
 
-    for ns in &sel_var.dims.non_spatial {
+    for ns in &dims.non_spatial {
         let matched_spec = ns
             .name
             .as_deref()
@@ -2370,7 +2427,7 @@ async fn resolve_non_spatial_slices(
                 ),
             })?;
             let vals = read_coord_1d_values(store, &coord_prefix, coord_meta).await?;
-            let cf = if q.decode_times && !coord_meta.is_string() {
+            let cf = if decode_times && !coord_meta.is_string() {
                 CfTimeUnits::from_meta(coord_meta)?
             } else {
                 None
@@ -2385,8 +2442,8 @@ async fn resolve_non_spatial_slices(
                 });
             }
             pinned.push((ns.axis, idxs[0] as u64));
-        } else if sel_var.meta.rank() == 3 {
-            pinned.push((ns.axis, q.bidx.unwrap_or(0)));
+        } else if rank == 3 {
+            pinned.push((ns.axis, bidx_0based.unwrap_or(0)));
         } else if ns.len == 1 {
             pinned.push((ns.axis, 0));
         } else {
@@ -2401,14 +2458,14 @@ async fn resolve_non_spatial_slices(
     if !missing.is_empty() {
         let mut parts = Vec::with_capacity(missing.len());
         for (dim, len) in &missing {
-            let range = coord_range_hint(store, group, dim, *len, q.decode_times).await;
+            let range = coord_range_hint(store, group, dim, *len, decode_times).await;
             parts.push(format!("{dim} {range}"));
         }
         return Err(ZarrError::InvalidSelection {
             detail: format!(
                 "{}D variable {:?} requires ?sel= pinning for all non-spatial dimensions; missing: {}",
-                sel_var.meta.rank(),
-                sel_var.name,
+                rank,
+                var_name,
                 parts.join(", ")
             ),
         });
@@ -4038,6 +4095,577 @@ async fn handle_bbox(
         if_none_match,
     )
     .await
+}
+
+// ============================================================================
+// STAC format-polymorphic Zarr bridge (#715)
+// ============================================================================
+
+/// An opened, georeferenced, slice-pinned Zarr variable ready to participate in `/stac/*`
+/// alongside `Arc<OpenedCog>` handles.
+#[derive(Clone)]
+pub(crate) struct OpenedZarrAsset {
+    pub(crate) store: ServerZarrStore,
+    pub(crate) store_prefix: String,
+    pub(crate) group_path: Option<String>,
+    pub(crate) variable: String,
+    pub(crate) meta: cogzilla_zarr::ArrayMeta,
+    pub(crate) dims: cogzilla_zarr::ArrangedDims,
+    pub(crate) pinned: Vec<(usize, u64)>,
+    pub(crate) valid_min: Option<f64>,
+    pub(crate) valid_max: Option<f64>,
+    pub(crate) dtype: SampleType,
+    pub(crate) geo: ZarrGeo,
+    pub(crate) wgs84_bounds: [f64; 4],
+}
+
+/// Open a STAC Zarr asset via the shared `ZarrHierarchyCache` & `CogStore` pipeline (#715).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn open_zarr_asset(
+    io: &Arc<cogzilla_io::CogStore>,
+    href: &str,
+    variable_hint: Option<&str>,
+    group_hint: Option<&str>,
+    sel: &[String],
+    bidx_0based: Option<u64>,
+    decode_times: bool,
+    cube_vars_hint: Option<&[String]>,
+    require_pinned: bool,
+) -> Result<Arc<OpenedZarrAsset>, crate::engine::EngineError> {
+    let (store, hierarchy, _) = open_store_and_hierarchy_url(io, href)
+        .await
+        .map_err(zarr_err_to_engine_err)?;
+    let group = hierarchy
+        .group(group_hint)
+        .map_err(zarr_err_to_engine_err)?;
+
+    let effective_var = match variable_hint {
+        Some(v) => Some(v.to_string()),
+        None => {
+            let group_vars = group.data_variables();
+            if group_vars.len() == 1 {
+                Some(group_vars[0].clone())
+            } else if let Some(hint_list) = cube_vars_hint {
+                let matching: Vec<&String> = hint_list
+                    .iter()
+                    .filter(|v| group_vars.contains(v))
+                    .collect();
+                if matching.len() == 1 {
+                    Some(matching[0].clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    let sel_var = select_variable(&hierarchy, group_hint, effective_var.as_deref())
+        .map_err(zarr_err_to_engine_err)?;
+    let geo = resolve_geo(&store, &group, sel_var.meta)
+        .await
+        .map_err(zarr_err_to_engine_err)?;
+
+    let pinned = if require_pinned {
+        resolve_non_spatial_slices_parts(
+            &store,
+            &hierarchy,
+            &group,
+            &sel_var.name,
+            sel_var.meta.rank(),
+            &sel_var.dims,
+            sel,
+            bidx_0based,
+            decode_times,
+        )
+        .await
+        .map_err(zarr_err_to_engine_err)?
+    } else {
+        Vec::new()
+    };
+
+    let width = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
+    let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
+    let wgs84_bounds = geo
+        .crs
+        .model
+        .wgs84_bounds(&geo.affine, None, width, height);
+
+    Ok(Arc::new(OpenedZarrAsset {
+        store,
+        store_prefix: sel_var.store_prefix,
+        group_path: group_hint.map(str::to_string),
+        variable: sel_var.name,
+        meta: sel_var.meta.clone(),
+        dims: sel_var.dims,
+        pinned,
+        valid_min: sel_var.valid_min,
+        valid_max: sel_var.valid_max,
+        dtype: sel_var.meta.dtype,
+        geo,
+        wgs84_bounds,
+    }))
+}
+
+/// Build `/stac/info` metadata JSON matching `/zarr/info` for a Zarr STAC asset.
+pub(crate) fn build_zarr_asset_info_value(z: &OpenedZarrAsset) -> Value {
+    let width = z.meta.shape[z.dims.x_axis] as u32;
+    let height = z.meta.shape[z.dims.y_axis] as u32;
+    let nodata_val = z.meta.effective_nodata();
+    let (nodata_type, nodata_json) = match nodata_val {
+        None => ("None", Value::Null),
+        Some(v) if v.is_nan() => ("Nodata", Value::String("nan".into())),
+        Some(v) => ("Nodata", json!(v)),
+    };
+    let non_spatial_dims: Vec<Value> = z
+        .dims
+        .non_spatial
+        .iter()
+        .map(|ns| json!({ "axis": ns.axis, "name": ns.name, "size": ns.len }))
+        .collect();
+    let mut info = json!({
+        "bounds": z.geo.bounds,
+        "wgs84_bounds": z.wgs84_bounds,
+        "crs": z.geo.crs.description,
+        "width": width,
+        "height": height,
+        "count": 1,
+        "dtype": z.meta.dtype_label(),
+        "driver": "Zarr",
+        "nodata_type": nodata_type,
+        "nodata_value": nodata_json,
+        "band_metadata": [["b1", z.meta.attributes]],
+        "band_descriptions": [["b1", z.variable]],
+        "colorinterp": ["undefined"],
+        "variable": z.variable,
+        "group": z.group_path.as_deref().unwrap_or(""),
+        "dimensions": z.meta.dimension_names,
+        "non_spatial_dimensions": non_spatial_dims,
+        "attributes": z.meta.attributes,
+    });
+    if let Some(vmin) = z.valid_min {
+        info["valid_min"] = json!(vmin);
+    }
+    if let Some(vmax) = z.valid_max {
+        info["valid_max"] = json!(vmax);
+    }
+    info
+}
+
+pub(crate) fn zarr_zoom_range(tms: &crate::tms::TmsDef, z: &OpenedZarrAsset) -> (u8, u8) {
+    let w = z.meta.shape[z.dims.x_axis] as u32;
+    let h = z.meta.shape[z.dims.y_axis] as u32;
+    tms.zoom_range_for_cog(&z.geo.crs.model, &z.geo.affine, w, h, 1.0)
+}
+
+pub(crate) fn zarr_asset_covers_bbox(
+    z: &OpenedZarrAsset,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+) -> bool {
+    let Some(crs_to_pixel) = z.geo.affine.invert() else {
+        return false;
+    };
+    let fw = z.meta.shape[z.dims.x_axis] as f64;
+    let fh = z.meta.shape[z.dims.y_axis] as f64;
+    let [min_x, min_y, max_x, max_y] = dst_bounds;
+    let samples = 8usize;
+    for py in 0..=samples {
+        let fy = min_y + (max_y - min_y) * (py as f64 / samples as f64);
+        for px in 0..=samples {
+            let fx = min_x + (max_x - min_x) * (px as f64 / samples as f64);
+            let (lon, lat) = dst_crs.to_lonlat_deg(fx, fy);
+            if !lon.is_finite() || !lat.is_finite() {
+                continue;
+            }
+            let (sx, sy) = z.geo.crs.model.from_lonlat_deg(lon, lat);
+            if !sx.is_finite() || !sy.is_finite() {
+                continue;
+            }
+            let (col, row) = crs_to_pixel.forward(sx, sy);
+            if col >= -0.5 && col <= fw + 0.5 && row >= -0.5 && row <= fh + 0.5 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Sample an `OpenedZarrAsset` into an `(out_w * out_h)` `f32` plane over `(dst_bounds, dst_crs)`
+/// for multi-asset STAC compositing & band math.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sample_zarr_plane(
+    z: &OpenedZarrAsset,
+    dst_bounds: [f64; 4],
+    dst_crs: &CrsModel,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&crate::stats::PolygonMask>,
+    resample: ResampleMode,
+    nodata_override: Option<f32>,
+    unscale: bool,
+) -> Result<Vec<f32>, crate::engine::EngineError> {
+    let n_px = (out_w as usize) * (out_h as usize);
+    let ifd_w = z.meta.shape[z.dims.x_axis] as u32;
+    let ifd_h = z.meta.shape[z.dims.y_axis] as u32;
+    let crs_to_pixel = z
+        .geo
+        .affine
+        .invert()
+        .ok_or_else(|| crate::engine::EngineError::BadRequest("singular Zarr affine transform".into()))?;
+
+    let [min_x, min_y, max_x, max_y] = dst_bounds;
+    let step_x = (max_x - min_x) / (out_w.max(1) as f64);
+    let step_y = (max_y - min_y) / (out_h.max(1) as f64);
+    let same_3857 =
+        matches!(dst_crs, CrsModel::Epsg3857) && matches!(z.geo.crs.model, CrsModel::Epsg3857);
+    let same_geo = dst_crs.is_wgs84_degrees() && z.geo.crs.model.is_wgs84_degrees();
+
+    let mut u_coords = vec![f32::NAN; n_px];
+    let mut v_coords = vec![f32::NAN; n_px];
+    let mut min_u = f32::INFINITY;
+    let mut max_u = f32::NEG_INFINITY;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    let mut any_in = false;
+    let fw = ifd_w as f32;
+    let fh = ifd_h as f32;
+
+    let min_lon_360 = z
+        .geo
+        .crs
+        .model
+        .geographic_0_360_min_lon(&z.geo.affine, ifd_w);
+
+    for py in 0..out_h as usize {
+        let dy = max_y - (py as f64 + 0.5) * step_y;
+        let row_off = py * (out_w as usize);
+        for px in 0..out_w as usize {
+            let dx = min_x + (px as f64 + 0.5) * step_x;
+            if let Some(pm) = poly_mask {
+                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
+                if !lon.is_finite() || !lat.is_finite() || !pm.contains(lon, lat) {
+                    continue;
+                }
+            }
+            let (mut sx, sy) = if same_3857 || same_geo {
+                (dx, dy)
+            } else {
+                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
+                if !lon.is_finite() || !lat.is_finite() {
+                    continue;
+                }
+                z.geo.crs.model.from_lonlat_deg(lon, lat)
+            };
+            if let Some(min_lon) = min_lon_360
+                && sx < min_lon
+            {
+                sx += 360.0;
+            }
+            if sx.is_finite() && sy.is_finite() {
+                let (col, row) = crs_to_pixel.forward(sx, sy);
+                let uu = (col - 0.5) as f32;
+                let vv = (row - 0.5) as f32;
+                u_coords[row_off + px] = uu;
+                v_coords[row_off + px] = vv;
+                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
+                    any_in = true;
+                    min_u = min_u.min(uu);
+                    max_u = max_u.max(uu);
+                    min_v = min_v.min(vv);
+                    max_v = max_v.max(vv);
+                }
+            }
+        }
+    }
+
+    if !any_in {
+        return Ok(vec![f32::NAN; n_px]);
+    }
+
+    let pad = 2u32;
+    let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
+    let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
+    let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
+    let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
+
+    let caps = ZarrCaps::from_env();
+    let wb = read_chunk_window_with_slices_and_caps(
+        &z.store,
+        &z.store_prefix,
+        &z.meta,
+        &z.dims,
+        &z.pinned,
+        wx0,
+        wy0,
+        wx1,
+        wy1,
+        16,
+        &caps,
+    )
+    .await
+    .map_err(zarr_err_to_engine_err)?;
+    record_window_metrics(&wb);
+    let refs = wb.block_refs();
+    let mut src = wb.as_band_source(&refs);
+    if !unscale {
+        src.scale_offset = None;
+    }
+    if let Some(nd) = nodata_override {
+        src = src.with_nodata_override(Some(nd));
+    }
+
+    let mut plane = vec![f32::NAN; n_px];
+    for i in 0..n_px {
+        let u = u_coords[i];
+        let v = v_coords[i];
+        if u.is_finite() && v.is_finite() {
+            plane[i] = sample_general(&src, u, v, resample);
+        }
+    }
+    Ok(plane)
+}
+
+/// Footprint validity check for an `OpenedZarrAsset` without fetching chunks.
+pub(crate) fn sample_zarr_footprint(
+    z: &OpenedZarrAsset,
+    dst_bounds: [f64; 4],
+    dst_crs: &CrsModel,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&crate::stats::PolygonMask>,
+) -> Vec<bool> {
+    let n_px = (out_w as usize) * (out_h as usize);
+    let mut out = vec![false; n_px];
+    let Some(crs_to_pixel) = z.geo.affine.invert() else {
+        return out;
+    };
+    let ifd_w = z.meta.shape[z.dims.x_axis] as f64;
+    let ifd_h = z.meta.shape[z.dims.y_axis] as f64;
+    let [min_x, min_y, max_x, max_y] = dst_bounds;
+    let step_x = (max_x - min_x) / (out_w.max(1) as f64);
+    let step_y = (max_y - min_y) / (out_h.max(1) as f64);
+    let same_3857 =
+        matches!(dst_crs, CrsModel::Epsg3857) && matches!(z.geo.crs.model, CrsModel::Epsg3857);
+    let same_geo = dst_crs.is_wgs84_degrees() && z.geo.crs.model.is_wgs84_degrees();
+    let min_lon_360 = z
+        .geo
+        .crs
+        .model
+        .geographic_0_360_min_lon(&z.geo.affine, ifd_w as u32);
+
+    for py in 0..out_h as usize {
+        let dy = max_y - (py as f64 + 0.5) * step_y;
+        let row_off = py * (out_w as usize);
+        for px in 0..out_w as usize {
+            let dx = min_x + (px as f64 + 0.5) * step_x;
+            if let Some(pm) = poly_mask {
+                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
+                if !lon.is_finite() || !lat.is_finite() || !pm.contains(lon, lat) {
+                    continue;
+                }
+            }
+            let (mut sx, sy) = if same_3857 || same_geo {
+                (dx, dy)
+            } else {
+                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
+                if !lon.is_finite() || !lat.is_finite() {
+                    continue;
+                }
+                z.geo.crs.model.from_lonlat_deg(lon, lat)
+            };
+            if let Some(min_lon) = min_lon_360
+                && sx < min_lon
+            {
+                sx += 360.0;
+            }
+            if sx.is_finite() && sy.is_finite() {
+                let (col, row) = crs_to_pixel.forward(sx, sy);
+                if col >= 0.0 && col < ifd_w && row >= 0.0 && row < ifd_h {
+                    out[row_off + px] = true;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Exact single-point query against an `OpenedZarrAsset`, returning `{coordinates, values, band_names}`.
+pub(crate) async fn query_zarr_point_value(
+    z: &OpenedZarrAsset,
+    lon: f64,
+    lat: f64,
+    orig_x: f64,
+    orig_y: f64,
+    unscale: bool,
+    nodata_override: Option<f32>,
+) -> Result<Value, crate::engine::EngineError> {
+    let norm_lon = normalize_geographic_lon(lon).ok_or_else(|| {
+        crate::engine::EngineError::NotFound(format!("longitude {lon} out of range"))
+    })?;
+    let ifd_w = z.meta.shape[z.dims.x_axis] as i32;
+    let ifd_h = z.meta.shape[z.dims.y_axis] as i32;
+    let (mut sx, sy) = z.geo.crs.model.from_lonlat_deg(norm_lon, lat);
+    if let Some(min_lon) = z
+        .geo
+        .crs
+        .model
+        .geographic_0_360_min_lon(&z.geo.affine, ifd_w as u32)
+        && sx < min_lon
+    {
+        sx += 360.0;
+    }
+    let crs_to_pixel = z
+        .geo
+        .affine
+        .invert()
+        .ok_or_else(|| crate::engine::EngineError::BadRequest("singular Zarr affine".into()))?;
+    let (col_f, row_f) = crs_to_pixel.forward(sx, sy);
+    let col = col_f.floor() as i32;
+    let row = row_f.floor() as i32;
+    if !col_f.is_finite()
+        || !row_f.is_finite()
+        || col < 0
+        || row < 0
+        || col >= ifd_w
+        || row >= ifd_h
+    {
+        return Err(crate::engine::EngineError::NotFound(format!(
+            "point ({orig_x}, {orig_y}) outside Zarr dataset bounds"
+        )));
+    }
+
+    let caps = ZarrCaps::from_env();
+    let wb = read_chunk_window_with_slices_and_caps(
+        &z.store,
+        &z.store_prefix,
+        &z.meta,
+        &z.dims,
+        &z.pinned,
+        col as u32,
+        row as u32,
+        (col as u32) + 1,
+        (row as u32) + 1,
+        1,
+        &caps,
+    )
+    .await
+    .map_err(zarr_err_to_engine_err)?;
+    let refs = wb.block_refs();
+    let mut src = wb.as_band_source(&refs);
+    if !unscale {
+        src.scale_offset = None;
+    }
+    if let Some(nd) = nodata_override {
+        src = src.with_nodata_override(Some(nd));
+    }
+
+    let val_json = if z.meta.dtype.needs_f64() {
+        let v = src.sample_f64_checked(col, row);
+        if v.is_nan() { Value::Null } else { json!(v) }
+    } else {
+        let v = src.sample_checked(col, row);
+        if v.is_nan() { Value::Null } else { json!(v) }
+    };
+
+    Ok(json!({
+        "coordinates": [orig_x, orig_y],
+        "values": [val_json],
+        "band_names": ["b1"],
+    }))
+}
+
+/// Compute single-asset statistics JSON `{ "b1": ... }` for a Zarr STAC asset.
+pub(crate) async fn compute_zarr_asset_stats(
+    engine: &TileEngine,
+    z: &OpenedZarrAsset,
+    max_size: u32,
+    unscale: bool,
+    nodata_override: Option<f32>,
+    opts: &crate::stats::StatsOptions,
+) -> Result<Value, crate::engine::EngineError> {
+    let ifd_w = z.meta.shape[z.dims.x_axis] as u32;
+    let ifd_h = z.meta.shape[z.dims.y_axis] as u32;
+    let plane: Vec<f32> = if max_size > 0 && (ifd_w > max_size || ifd_h > max_size) {
+        let scale = (max_size as f64) / (ifd_w.max(ifd_h) as f64);
+        let ow = ((ifd_w as f64 * scale).round() as u32).clamp(1, 4096);
+        let oh = ((ifd_h as f64 * scale).round() as u32).clamp(1, 4096);
+        sample_zarr_plane(
+            z,
+            z.geo.bounds,
+            &z.geo.crs.model,
+            ow,
+            oh,
+            None,
+            ResampleMode::Nearest,
+            nodata_override,
+            unscale,
+        )
+        .await?
+    } else {
+        let caps = ZarrCaps::from_env();
+        let wb = read_chunk_window_with_slices_and_caps(
+            &z.store,
+            &z.store_prefix,
+            &z.meta,
+            &z.dims,
+            &z.pinned,
+            0,
+            0,
+            ifd_w,
+            ifd_h,
+            16,
+            &caps,
+        )
+        .await
+        .map_err(zarr_err_to_engine_err)?;
+        record_window_metrics(&wb);
+        let refs = wb.block_refs();
+        let mut src = wb.as_band_source(&refs);
+        if !unscale {
+            src.scale_offset = None;
+        }
+        if let Some(nd) = nodata_override {
+            src = src.with_nodata_override(Some(nd));
+        }
+        let mut px = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
+        for r in 0..ifd_h as i32 {
+            for c in 0..ifd_w as i32 {
+                px.push(src.sample_checked(c, r));
+            }
+        }
+        px
+    };
+    let stats = crate::stats::compute_f32_band_stats_with_engine(engine, &plane, &z.variable, opts);
+    Ok(json!({ "b1": stats }))
+}
+
+/// Exact analytical coverage-weighted zonal statistics on a single Zarr STAC asset.
+pub(crate) async fn compute_zarr_polygon_stats(
+    z: &OpenedZarrAsset,
+    mask: &crate::stats::PolygonMask,
+    area_weighted: bool,
+    unscale: bool,
+    nodata_override: Option<f32>,
+    opts: &crate::stats::StatsOptions,
+) -> Result<Value, crate::engine::EngineError> {
+    stats::compute_zarr_mask_stats_for_asset(
+        &z.store,
+        &z.store_prefix,
+        &z.variable,
+        &z.meta,
+        &z.dims,
+        &z.geo,
+        &z.pinned,
+        mask,
+        area_weighted,
+        unscale,
+        nodata_override,
+        opts,
+    )
+    .await
+    .map_err(zarr_err_to_engine_err)
 }
 
 #[cfg(test)]

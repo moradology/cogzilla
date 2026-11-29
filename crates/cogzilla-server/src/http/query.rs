@@ -23,6 +23,25 @@ pub(super) type RequestParams = ParsedQuery;
 /// `show_times`). All 12 shared parameters (`url`, `bidx`, `rescale`, `colormap_name`,
 /// `resampling`/`reproject`, `nodata`, `unscale`, `return_mask`, `max_size`, `tilesize`,
 /// `format`/`f`, `coord_crs`) are parsed once by [`parse_query`].
+/// Push a Zarr `sel` selector string, splitting comma-separated `dim1=val1,dim2=val2` pairs
+/// when every comma-separated component contains `=` while preserving single-dim selectors.
+fn push_sel_spec(out: &mut Vec<String>, spec: &str) {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if trimmed.contains(',') && trimmed.split(',').all(|part| part.contains('=')) {
+        for part in trimmed.split(',') {
+            let p = part.trim();
+            if !p.is_empty() {
+                out.push(p.to_string());
+            }
+        }
+    } else {
+        out.push(trimmed.to_string());
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ZarrParams {
     pub(super) variable: Option<String>,
@@ -268,6 +287,9 @@ pub(super) struct AssetEntry {
     pub(super) name: String,
     pub(super) expression: Option<String>,
     pub(super) bands: Option<Vec<u16>>,
+    pub(super) variable: Option<String>,
+    pub(super) group: Option<String>,
+    pub(super) sel: Vec<String>,
     pub(super) listed: bool,
 }
 
@@ -376,6 +398,11 @@ pub(crate) struct ParsedQuery {
     pub(super) colormap_type_linear: bool,
     /// True when `?max_size=0` was explicitly requested (full native resolution, no overview step-down).
     pub(super) max_size_zero: bool,
+    /// Optional Zarr selection parameters shared with `/stac/*` polymorphic Zarr assets.
+    pub(super) zarr_variable: Option<String>,
+    pub(super) zarr_group: Option<String>,
+    pub(super) zarr_sel: Vec<String>,
+    pub(super) zarr_decode_times: bool,
     /// Parameter names present in the query, for per-route validation.
     pub(super) keys: Vec<String>,
     /// Values that could not be parsed or name something unsupported.
@@ -731,6 +758,10 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         colormap_name_set: false,
         colormap_type_linear: false,
         max_size_zero: false,
+        zarr_variable: None,
+        zarr_group: None,
+        zarr_sel: Vec::new(),
+        zarr_decode_times: true,
         keys: Vec::new(),
         errors: Vec::new(),
     };
@@ -762,6 +793,9 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                     let mut parsed = Vec::new();
                     let mut entry_bands: Option<Vec<u16>> = None;
                     let mut entry_expr: Option<&str> = None;
+                    let mut entry_variable: Option<String> = None;
+                    let mut entry_group: Option<String> = None;
+                    let mut entry_sel: Vec<String> = Vec::new();
                     for opt in parts {
                         if let Some(bidx_str) = opt
                             .strip_prefix("bidx=")
@@ -781,6 +815,22 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                             if !expr_str.is_empty() {
                                 entry_expr = Some(expr_str);
                             }
+                        } else if let Some(var_str) = opt.strip_prefix("variable=") {
+                            let var_str = var_str.trim();
+                            if var_str.is_empty() {
+                                bad("expected variable name in |variable=");
+                            } else {
+                                entry_variable = Some(var_str.to_string());
+                            }
+                        } else if let Some(grp_str) = opt.strip_prefix("group=") {
+                            entry_group = Some(grp_str.trim().to_string());
+                        } else if let Some(sel_str) = opt.strip_prefix("sel=") {
+                            let sel_str = sel_str.trim();
+                            if sel_str.is_empty() {
+                                bad("expected dim=value in |sel=");
+                            } else {
+                                push_sel_spec(&mut entry_sel, sel_str);
+                            }
                         }
                     }
                     if !asset_name.is_empty() {
@@ -789,6 +839,9 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                             name: asset_name.to_string(),
                             expression: entry_expr.map(str::to_string),
                             bands: entry_bands.filter(|b| !b.is_empty()),
+                            variable: entry_variable,
+                            group: entry_group,
+                            sel: entry_sel,
                             listed: true,
                         });
                     }
@@ -1411,6 +1464,20 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                     "linear" => pq.colormap_type_linear = true,
                     "explicit" | "discrete" | "" => pq.colormap_type_linear = false,
                     _ => bad("expected colormap_type=explicit or linear"),
+                }
+            }
+            "variable" => {
+                let dec = percent_decode(v);
+                let tr = dec.trim();
+                if !tr.is_empty() {
+                    pq.zarr_variable = Some(tr.to_string());
+                }
+            }
+            "group" => pq.zarr_group = Some(percent_decode(v)),
+            "sel" => push_sel_spec(&mut pq.zarr_sel, &percent_decode(v)),
+            "decode_times" => {
+                if let Some(b) = parse_bool_encoded(v) {
+                    pq.zarr_decode_times = b;
                 }
             }
             _ => {}

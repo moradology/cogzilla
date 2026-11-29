@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -6,31 +7,188 @@ use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ColormapName;
 use cogzilla_kernel::png_fast::{encode_filtered_png, filter_sub_rgb_row};
+use cogzilla_raster::SampleType;
 use dashmap::DashMap;
 
 use crate::engine::{EngineError, TileEngine};
+use crate::http::zarr::OpenedZarrAsset;
 
-/// Parsed & cached STAC Item holding resolved raster asset hrefs.
+/// Raster storage format for an entry in [`StacItem::assets`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AssetFormat {
+    Cog,
+    Zarr,
+}
+
+/// Resolved STAC asset metadata preserved alongside its href (#715).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StacAssetMeta {
+    pub href: String,
+    pub media_type: Option<String>,
+    pub roles: Vec<String>,
+    pub format: AssetFormat,
+    /// Optional STAC `xarray:open_kwargs` metadata for Zarr stores.
+    pub open_kwargs: Option<serde_json::Value>,
+    /// Data variable names listed in an asset-level `cube:variables` object.
+    pub cube_data_variables: Vec<String>,
+}
+
+impl Hash for StacAssetMeta {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.href.hash(state);
+        self.media_type.hash(state);
+        self.roles.hash(state);
+        self.format.hash(state);
+        self.cube_data_variables.hash(state);
+    }
+}
+
+impl StacAssetMeta {
+    pub fn cog(href: String) -> Self {
+        Self {
+            href,
+            media_type: None,
+            roles: Vec::new(),
+            format: AssetFormat::Cog,
+            open_kwargs: None,
+            cube_data_variables: Vec::new(),
+        }
+    }
+}
+
+fn extract_cube_data_vars(val: Option<&serde_json::Value>) -> Vec<String> {
+    val.and_then(|v| v.as_object())
+        .map(|obj| {
+            obj.iter()
+                .filter(|(_, meta)| {
+                    meta.get("type").and_then(|t| t.as_str()) == Some("data")
+                })
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Format-polymorphic raster handle resolved for `/stac/*` routes (#715).
+#[derive(Clone)]
+pub(crate) enum StacRasterAsset {
+    Cog(Arc<OpenedCog>),
+    Zarr(Arc<OpenedZarrAsset>),
+}
+
+impl StacRasterAsset {
+    pub(crate) fn band_count(&self) -> u16 {
+        match self {
+            StacRasterAsset::Cog(cog) => {
+                let ifd = cog.index.full_res();
+                if cogzilla_codec::alpha_channel_index(
+                    ifd.samples_per_pixel as usize,
+                    &ifd.extra_samples,
+                )
+                .is_some()
+                {
+                    ifd.samples_per_pixel.saturating_sub(1).max(1)
+                } else {
+                    ifd.samples_per_pixel
+                }
+            }
+            StacRasterAsset::Zarr(_) => 1,
+        }
+    }
+
+    pub(crate) fn sample_type(&self) -> SampleType {
+        match self {
+            StacRasterAsset::Cog(cog) => cog.index.full_res().sample_type,
+            StacRasterAsset::Zarr(z) => z.dtype,
+        }
+    }
+
+    pub(crate) fn as_cog(&self) -> Option<&Arc<OpenedCog>> {
+        match self {
+            StacRasterAsset::Cog(c) => Some(c),
+            StacRasterAsset::Zarr(_) => None,
+        }
+    }
+
+    pub(crate) fn wgs84_bounds(&self, engine: &TileEngine) -> Result<[f64; 4], EngineError> {
+        match self {
+            StacRasterAsset::Cog(cog) => {
+                let crs = engine.get_or_build_crs(cog)?;
+                let full = cog.index.full_res();
+                Ok(crs.wgs84_bounds(
+                    &full.pixel_to_crs,
+                    full.gcp_poly.as_deref(),
+                    full.width,
+                    full.height,
+                ))
+            }
+            StacRasterAsset::Zarr(z) => Ok(z.wgs84_bounds),
+        }
+    }
+}
+
+/// Result of opening requested STAC assets: pure-COG preserves the zero-overhead fast path,
+/// while Zarr or mixed COG+Zarr items share the format-polymorphic plane/sampling pipeline.
+#[derive(Clone)]
+pub(crate) enum ResolvedAssets {
+    AllCog(Vec<Arc<OpenedCog>>),
+    Mixed(Vec<StacRasterAsset>),
+}
+
+impl ResolvedAssets {
+    pub(crate) fn as_polymorphic(&self) -> Vec<StacRasterAsset> {
+        match self {
+            ResolvedAssets::AllCog(v) => v.iter().cloned().map(StacRasterAsset::Cog).collect(),
+            ResolvedAssets::Mixed(v) => v.clone(),
+        }
+    }
+
+    pub(crate) fn into_raster_assets(self) -> Vec<StacRasterAsset> {
+        match self {
+            ResolvedAssets::AllCog(v) => v.into_iter().map(StacRasterAsset::Cog).collect(),
+            ResolvedAssets::Mixed(v) => v,
+        }
+    }
+}
+
+/// Parsed & cached STAC Item holding resolved raster asset metadata.
 #[derive(Debug, Clone)]
 pub struct StacItem {
     pub id: String,
     pub bbox: Option<[f64; 4]>,
     pub geometry: Option<serde_json::Value>,
-    /// Ordered map of raster asset key -> resolved absolute path or HTTP/S3 URL.
-    pub assets: BTreeMap<String, String>,
+    /// Ordered map of raster asset key -> resolved asset metadata (`href`, media type, format).
+    pub assets: BTreeMap<String, StacAssetMeta>,
+    /// Optional STAC `cube:variables` data variable names (from item root or `properties`).
+    pub cube_data_variables: Vec<String>,
     /// Optional STAC Render Extension (`renders`) definitions.
     pub renders: BTreeMap<String, serde_json::Value>,
 }
 
-fn is_raster_asset(key: &str, asset: &serde_json::Value) -> bool {
+impl StacItem {
+    pub fn asset_href(&self, name: &str) -> Option<&str> {
+        self.assets.get(name).map(|a| a.href.as_str())
+    }
+}
+
+fn classify_raster_asset(key: &str, asset: &serde_json::Value) -> Option<AssetFormat> {
     let href = asset.get("href").and_then(|v| v.as_str()).unwrap_or("");
     if href.is_empty() {
-        return false;
+        return None;
     }
+    let path_only = href
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(href)
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
     if let Some(ty) = asset.get("type").and_then(|v| v.as_str()) {
         let lower = ty.to_ascii_lowercase();
+        if lower.contains("zarr") {
+            return Some(AssetFormat::Zarr);
+        }
         if lower.contains("tiff") || lower.contains("geotiff") {
-            return true;
+            return Some(AssetFormat::Cog);
         }
         if lower.contains("json")
             || lower.contains("xml")
@@ -38,14 +196,17 @@ fn is_raster_asset(key: &str, asset: &serde_json::Value) -> bool {
             || lower.contains("jpeg")
             || lower.contains("text")
         {
-            return false;
+            return None;
         }
     }
-    let lower_href = href.to_ascii_lowercase();
-    lower_href.ends_with(".tif")
-        || lower_href.ends_with(".tiff")
-        || lower_href.ends_with(".cog")
-        || (!key.contains("thumbnail") && !key.contains("metadata") && lower_href.contains(".tif"))
+    if path_only.ends_with(".zarr") || asset.get("xarray:open_kwargs").is_some() {
+        return Some(AssetFormat::Zarr);
+    }
+    let is_tiff = path_only.ends_with(".tif")
+        || path_only.ends_with(".tiff")
+        || path_only.ends_with(".cog")
+        || (!key.contains("thumbnail") && !key.contains("metadata") && path_only.contains(".tif"));
+    is_tiff.then_some(AssetFormat::Cog)
 }
 
 /// Split a remote URI (including GDAL `/vsicurl/`, `/vsis3/`, `/vsigs/`, `/vsiaz/`)
@@ -180,12 +341,40 @@ pub fn stac_item_from_json(val: &serde_json::Value, item_uri: &str) -> StacItem 
     let mut assets = BTreeMap::new();
     if let Some(obj) = val.get("assets").and_then(|v| v.as_object()) {
         for (k, a) in obj {
-            if is_raster_asset(k, a)
-                && let Some(href) = a.get("href").and_then(|v| v.as_str()) {
-                    assets.insert(k.clone(), resolve_href(item_uri, href));
-                }
+            if let Some(format) = classify_raster_asset(k, a)
+                && let Some(href) = a.get("href").and_then(|v| v.as_str())
+            {
+                let media_type = a.get("type").and_then(|v| v.as_str()).map(str::to_string);
+                let roles = a
+                    .get("roles")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|r| r.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let open_kwargs = a.get("xarray:open_kwargs").cloned();
+                let asset_cube_vars = extract_cube_data_vars(a.get("cube:variables"));
+                assets.insert(
+                    k.clone(),
+                    StacAssetMeta {
+                        href: resolve_href(item_uri, href),
+                        media_type,
+                        roles,
+                        format,
+                        open_kwargs,
+                        cube_data_variables: asset_cube_vars,
+                    },
+                );
+            }
         }
     }
+
+    let cube_data_variables = extract_cube_data_vars(
+        val.get("cube:variables")
+            .or_else(|| val.get("properties").and_then(|p| p.get("cube:variables"))),
+    );
 
     // The item's named renderings, at its root or among its properties.
     let mut renders = BTreeMap::new();
@@ -203,6 +392,7 @@ pub fn stac_item_from_json(val: &serde_json::Value, item_uri: &str) -> StacItem 
         bbox,
         geometry,
         assets,
+        cube_data_variables,
         renders,
     }
 }
@@ -353,6 +543,141 @@ pub fn select_stac_asset_names(
     Ok(names)
 }
 
+/// Per-slot Zarr selection modifiers extracted from `assets=name|variable=...|group=...|sel=...`.
+#[derive(Clone, Default)]
+pub(crate) struct StacZarrSlotOpts {
+    pub(crate) variable: Option<String>,
+    pub(crate) group: Option<String>,
+    pub(crate) sel: Vec<String>,
+    pub(crate) bidx_0based: Option<u64>,
+}
+
+/// Resolve requested STAC asset names and open all referenced COG and Zarr assets concurrently (#715).
+///
+/// Returns `ResolvedAssets::AllCog` when every asset is a GeoTIFF/COG so the existing zero-overhead
+/// COG fast path runs undisturbed, or `ResolvedAssets::Mixed` whenever any Zarr asset participates.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_stac_assets_poly(
+    engine: &TileEngine,
+    item: &StacItem,
+    requested_assets: &[String],
+    slot_zarr_opts: &[StacZarrSlotOpts],
+    top_variable: Option<&str>,
+    top_group: Option<&str>,
+    top_sel: &[String],
+    decode_times: bool,
+    expr_raw: Option<&str>,
+    nodata: Option<f32>,
+    require_pinned: bool,
+) -> Result<(Vec<String>, ResolvedAssets, Option<String>), EngineError> {
+    let names = select_stac_asset_names(item, requested_assets, expr_raw)?;
+
+    let mut metas = Vec::with_capacity(names.len());
+    for name in &names {
+        let meta = item.assets.get(name).ok_or_else(|| {
+            EngineError::NotFound(format!(
+                "STAC asset '{name}' not found (available: {:?})",
+                item.assets.keys().collect::<Vec<_>>()
+            ))
+        })?;
+        metas.push(meta.clone());
+    }
+
+    let cube_hint: Option<Vec<String>> = if item.cube_data_variables.is_empty() {
+        None
+    } else {
+        Some(item.cube_data_variables.clone())
+    };
+
+    let mut js = tokio::task::JoinSet::new();
+    for (idx, meta) in metas.into_iter().enumerate() {
+        let store = engine.store.clone();
+        let slot_opt = slot_zarr_opts.get(idx).cloned().unwrap_or_default();
+        let top_var_s = top_variable.map(str::to_string);
+        let top_grp_s = top_group.map(str::to_string);
+        let top_sel_v = top_sel.to_vec();
+        let cube_hint_c = cube_hint.clone();
+        js.spawn(async move {
+            match meta.format {
+                AssetFormat::Cog => {
+                    let cog = store
+                        .open_uri(&meta.href)
+                        .await
+                        .map_err(|e| crate::engine::asset_fetch_error(&meta.href, e))?;
+                    Ok::<_, EngineError>((idx, StacRasterAsset::Cog(store.with_nodata(&cog, nodata))))
+                }
+                AssetFormat::Zarr => {
+                    let kw_var = meta
+                        .open_kwargs
+                        .as_ref()
+                        .and_then(|kw| kw.get("variable"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let kw_grp = meta
+                        .open_kwargs
+                        .as_ref()
+                        .and_then(|kw| kw.get("group"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let var_hint = slot_opt.variable.or(kw_var).or(top_var_s);
+                    let grp_hint = slot_opt.group.or(kw_grp).or(top_grp_s);
+                    let sel = if slot_opt.sel.is_empty() {
+                        top_sel_v
+                    } else {
+                        slot_opt.sel
+                    };
+                    let effective_cube_hint: Option<&[String]> = if !meta.cube_data_variables.is_empty() {
+                        Some(meta.cube_data_variables.as_slice())
+                    } else {
+                        cube_hint_c.as_deref()
+                    };
+                    let zarr = crate::http::zarr::open_zarr_asset(
+                        &store,
+                        &meta.href,
+                        var_hint.as_deref(),
+                        grp_hint.as_deref(),
+                        &sel,
+                        slot_opt.bidx_0based,
+                        decode_times,
+                        effective_cube_hint,
+                        require_pinned,
+                    )
+                    .await?;
+                    Ok::<_, EngineError>((idx, StacRasterAsset::Zarr(zarr)))
+                }
+            }
+        });
+    }
+
+    let mut opened: Vec<Option<StacRasterAsset>> = vec![None; names.len()];
+    while let Some(res) = js.join_next().await {
+        let (idx, asset) = res.map_err(|e| EngineError::BadRequest(format!("join error: {e}")))??;
+        opened[idx] = Some(asset);
+    }
+    let resolved_vec: Vec<StacRasterAsset> = opened.into_iter().map(|o| o.unwrap()).collect();
+
+    let all_cog = resolved_vec.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
+    let resolved = if all_cog {
+        ResolvedAssets::AllCog(
+            resolved_vec
+                .into_iter()
+                .map(|a| match a {
+                    StacRasterAsset::Cog(c) => c,
+                    StacRasterAsset::Zarr(_) => unreachable!(),
+                })
+                .collect(),
+        )
+    } else {
+        ResolvedAssets::Mixed(resolved_vec)
+    };
+
+    let rewritten_expr = expr_raw
+        .map(|expr| rewrite_stac_expr(expr, &names))
+        .transpose()?;
+
+    Ok((names, resolved, rewritten_expr))
+}
+
 /// Resolve requested STAC asset names (or extract them from a STAC `?expression=`) and open all
 /// referenced COGs concurrently via `CogStore`; `nodata` (`?nodata=`) replaces each asset's own
 /// nodata, as GDAL's override does. Also rewrites asset-name identifiers in `expr_raw` (e.g. `(red-green)/(red+green)` -> `(b1-b2)/(b1+b2)`).
@@ -363,46 +688,26 @@ pub async fn resolve_stac_assets(
     expr_raw: Option<&str>,
     nodata: Option<f32>,
 ) -> Result<(Vec<String>, Vec<Arc<OpenedCog>>, Option<String>), EngineError> {
-    let names = select_stac_asset_names(item, requested_assets, expr_raw)?;
-
-    let mut hrefs = Vec::with_capacity(names.len());
-    for name in &names {
-        let href = item.assets.get(name).ok_or_else(|| {
-            EngineError::NotFound(format!(
-                "STAC asset '{name}' not found (available: {:?})",
-                item.assets.keys().collect::<Vec<_>>()
-            ))
-        })?;
-        hrefs.push(href.clone());
+    let (names, resolved, rewritten_expr) = resolve_stac_assets_poly(
+        engine,
+        item,
+        requested_assets,
+        &[],
+        None,
+        None,
+        &[],
+        true,
+        expr_raw,
+        nodata,
+        false,
+    )
+    .await?;
+    match resolved {
+        ResolvedAssets::AllCog(cogs) => Ok((names, cogs, rewritten_expr)),
+        ResolvedAssets::Mixed(_) => Err(EngineError::BadRequest(
+            "this operation requires COG/GeoTIFF assets; found a Zarr asset".into(),
+        )),
     }
-
-    // Open all STAC asset COGs concurrently!
-    let mut js = tokio::task::JoinSet::new();
-    for (idx, href) in hrefs.into_iter().enumerate() {
-        let store = engine.store.clone();
-        js.spawn(async move {
-            let cog = store
-                .open_uri(&href)
-                .await
-                .map_err(|e| crate::engine::asset_fetch_error(&href, e))?;
-            Ok::<_, EngineError>((idx, store.with_nodata(&cog, nodata)))
-        });
-    }
-    let mut opened: Vec<Option<Arc<OpenedCog>>> = vec![None; names.len()];
-    while let Some(res) = js.join_next().await {
-        let (idx, cog) = res
-            .map_err(|e| EngineError::BadRequest(format!("join error: {e}")))??;
-        opened[idx] = Some(cog);
-    }
-    let cogs: Vec<Arc<OpenedCog>> = opened.into_iter().map(|o| o.unwrap()).collect();
-
-    // Single-pass identifier-boundary rewrite (e.g. `(B4-B3)/(B4+B3)` -> `(b1-b2)/(b1+b2)`),
-    // preventing sequential double-replacement bugs when asset names overlap (`?assets=b2,b1`).
-    let rewritten_expr = expr_raw
-        .map(|expr| rewrite_stac_expr(expr, &names))
-        .transpose()?;
-
-    Ok((names, cogs, rewritten_expr))
 }
 
 /// Single-pass longest-prefix identifier-boundary replacement of STAC asset names with
