@@ -904,6 +904,7 @@ mod tests {
                         }
                     }
                 }
+                _ => unreachable!("GPU temporal reducer test only covers Welford ops"),
             })
             .collect()
     }

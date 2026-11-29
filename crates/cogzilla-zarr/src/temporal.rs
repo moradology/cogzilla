@@ -1,9 +1,10 @@
-//! Streaming single-pass `f64` Welford temporal reductions for 3-D Zarr cubes (#729).
+//! Streaming single-pass `f64` temporal reductions for 3-D and `?sel=`-pinned N-D Zarr cubes (#729, #797).
 //!
-//! Accumulates per-pixel Welford state across chunk-ordered time slices in $O(W \times H)$ memory
-//! so multi-year linear trends (`trend_slope`), anomalies (`anomaly`), standardized anomalies
-//! (`zscore`), and descriptive moments (`mean`, `std`, `min`, `max`) execute in one streaming
-//! pass without holding the full `(T, Y, X)` cube in RAM.
+//! Accumulates per-pixel state across chunk-ordered time slices in $O(W \times H)$ memory for
+//! Welford moments/trends (`mean`, `std`, `min`, `max`, `trend_slope`, `anomaly`, `zscore`),
+//! single-pass $3\times 3$ normal-equation harmonic regression (`harmonic_amp`, `harmonic_phase`,
+//! `deseasonalized_anomaly`), threshold climate indices (`count_above`, `count_below`,
+//! `degree_days`), and bounded non-parametric median pairwise slope (`theil_sen`, $T \le 256$).
 
 use cogzilla_codec::{BandData, DecodedBand};
 
@@ -13,13 +14,93 @@ use crate::{SampleType, ZarrError};
 
 pub use cogzilla_raster::TemporalOp;
 
+/// Maximum number of time slices permitted for `TemporalOp::TheilSen` ($O(T^2)$ pairs/pixel).
+pub const MAX_THEIL_SEN_SLICES: usize = 256;
+
+/// Determinant / scaled-pivot conditioning threshold for the $3\times 3$ harmonic normal matrix.
+const HARMONIC_DET_EPS: f64 = 1e-12;
+
+/// Minimum timestamp separation for Theil-Sen pairwise slope evaluation.
+const THEIL_SEN_DT_EPS: f64 = 1e-12;
+
 /// Parse a `temporal_op` query parameter into [`TemporalOp`], returning a [`ZarrError`] on unknown ops.
 pub fn parse_temporal_op(raw: &str) -> Result<TemporalOp, ZarrError> {
     TemporalOp::from_str_opt(raw).ok_or_else(|| ZarrError::InvalidSelection {
         detail: format!(
-            "unsupported temporal_op {raw:?} (expected mean, std, min, max, trend_slope, anomaly, or zscore)"
+            "unsupported temporal_op {raw:?} (expected mean, std, min, max, trend_slope, anomaly, zscore, harmonic_amp, harmonic_phase, deseasonalized_anomaly, theil_sen, count_above, count_below, or degree_days)"
         ),
     })
+}
+
+/// Runtime options decoupled from [`TemporalOp`] (`threshold` for threshold indices, slice cap
+/// for `theil_sen`, and annual angular frequency $\omega$ for harmonic regression).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TemporalParams {
+    pub threshold: Option<f64>,
+    pub max_theil_sen_slices: usize,
+    pub harmonic_omega: Option<f64>,
+}
+
+impl Default for TemporalParams {
+    fn default() -> Self {
+        Self {
+            threshold: None,
+            max_theil_sen_slices: MAX_THEIL_SEN_SLICES,
+            harmonic_omega: None,
+        }
+    }
+}
+
+impl TemporalParams {
+    /// Validate runtime options for `op` and `num_slices` before issuing any chunk fetches.
+    pub fn validate_for_op(&self, op: TemporalOp, num_slices: usize) -> Result<(), ZarrError> {
+        if op.requires_threshold() && !self.threshold.is_some_and(f64::is_finite) {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "temporal_op={} requires an explicit finite ?threshold= query parameter",
+                    op.as_str()
+                ),
+            });
+        }
+        if op == TemporalOp::TheilSen && num_slices > self.max_theil_sen_slices {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "temporal_op=theil_sen is bounded to at most {} time slices, got {}",
+                    self.max_theil_sen_slices, num_slices
+                ),
+            });
+        }
+        if op.is_harmonic() && !self.harmonic_omega.is_some_and(|w| w.is_finite() && w > 0.0) {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "temporal_op={} requires CF time metadata (and decode_times=true)",
+                    op.as_str()
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Derive the annual angular frequency $\omega = 2\pi / P_{\text{year}}$ matching
+/// [`normalize_temporal_slices`]'s `TrendUnit` scaling and CF calendar length.
+pub fn harmonic_angular_freq(
+    unit: TrendUnit,
+    cf_time: Option<&CfTimeUnits>,
+) -> Result<f64, ZarrError> {
+    let Some(cf) = cf_time else {
+        return Err(ZarrError::InvalidSelection {
+            detail: "harmonic temporal_op requires CF time metadata with a 'units' attribute (and decode_times=true)".into(),
+        });
+    };
+    match unit {
+        TrendUnit::Year => Ok(2.0 * std::f64::consts::PI),
+        TrendUnit::Day => Ok(2.0 * std::f64::consts::PI / cf.calendar.days_per_year()),
+        TrendUnit::Step => Err(ZarrError::InvalidSelection {
+            detail: "harmonic temporal_op requires trend_unit=year or trend_unit=day (not step)"
+                .into(),
+        }),
+    }
 }
 
 /// Time axis unit used as the denominator for `trend_slope` regression (`units / <trend_unit>`).
@@ -142,13 +223,137 @@ pub fn normalize_temporal_slices(
     Ok(out)
 }
 
-/// Per-chunk streaming `f64` Welford accumulator.
-pub(crate) struct TileWelford {
+/// Solve the per-pixel $3 \times 3$ harmonic normal system
+/// $A [\hat{c}_0, \hat{c}_1, \hat{s}_1]^T = b$ via partial-pivoted Gaussian elimination in `f64`.
+/// Returns `None` when $n < 3$, $|\det(A)| < 10^{-12}$, or scaled pivot conditioning fails.
+pub(crate) fn solve_harmonic_3x3(
+    n: u32,
+    sum_c: f64,
+    sum_s: f64,
+    sum_cc: f64,
+    sum_cs: f64,
+    sum_ss: f64,
+    sum_y: f64,
+    sum_cy: f64,
+    sum_sy: f64,
+) -> Option<[f64; 3]> {
+    if n < 3 {
+        return None;
+    }
+    let mut a = [
+        [f64::from(n), sum_c, sum_s],
+        [sum_c, sum_cc, sum_cs],
+        [sum_s, sum_cs, sum_ss],
+    ];
+    let mut b = [sum_y, sum_cy, sum_sy];
+
+    let det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+        - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if !det.is_finite() || det.abs() < HARMONIC_DET_EPS {
+        return None;
+    }
+
+    let mut scales = [
+        a[0][0].abs().max(a[0][1].abs()).max(a[0][2].abs()),
+        a[1][0].abs().max(a[1][1].abs()).max(a[1][2].abs()),
+        a[2][0].abs().max(a[2][1].abs()).max(a[2][2].abs()),
+    ];
+
+    for k in 0..3 {
+        let mut best_row = k;
+        let mut best_ratio = 0.0_f64;
+        for i in k..3 {
+            let s = scales[i];
+            if s == 0.0 {
+                continue;
+            }
+            let ratio = a[i][k].abs() / s;
+            if ratio > best_ratio {
+                best_ratio = ratio;
+                best_row = i;
+            }
+        }
+        if best_ratio < HARMONIC_DET_EPS || !best_ratio.is_finite() {
+            return None;
+        }
+        if best_row != k {
+            a.swap(k, best_row);
+            b.swap(k, best_row);
+            scales.swap(k, best_row);
+        }
+        let pivot = a[k][k];
+        if !pivot.is_finite() || pivot == 0.0 {
+            return None;
+        }
+        for i in (k + 1)..3 {
+            let factor = a[i][k] / pivot;
+            if factor == 0.0 {
+                continue;
+            }
+            for j in (k + 1)..3 {
+                a[i][j] -= factor * a[k][j];
+            }
+            b[i] -= factor * b[k];
+        }
+    }
+
+    let x2 = b[2] / a[2][2];
+    let x1 = (b[1] - a[1][2] * x2) / a[1][1];
+    let x0 = (b[0] - a[0][1] * x1 - a[0][2] * x2) / a[0][0];
+    if x0.is_finite() && x1.is_finite() && x2.is_finite() {
+        Some([x0, x1, x2])
+    } else {
+        None
+    }
+}
+
+/// Evaluate the exact median pairwise slope (Theil-Sen estimator) using `slopes` as reusable scratch.
+fn solve_theil_sen(pts: &[(f64, f64)], slopes: &mut Vec<f64>) -> f64 {
+    if pts.len() < 2 {
+        return f64::NAN;
+    }
+    slopes.clear();
+    for i in 0..pts.len() {
+        let (ti, yi) = pts[i];
+        for &(tj, yj) in &pts[(i + 1)..] {
+            let dt = tj - ti;
+            if dt.abs() > THEIL_SEN_DT_EPS {
+                let s = (yj - yi) / dt;
+                if s.is_finite() {
+                    slopes.push(s);
+                }
+            }
+        }
+    }
+    let m = slopes.len();
+    if m == 0 {
+        return f64::NAN;
+    }
+    if m % 2 == 1 {
+        let (_, med, _) = slopes.select_nth_unstable_by(m / 2, f64::total_cmp);
+        *med
+    } else {
+        let (_, hi, _) = slopes.select_nth_unstable_by(m / 2, f64::total_cmp);
+        let hi_val = *hi;
+        let lo_val = slopes[..m / 2]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        0.5 * (lo_val + hi_val)
+    }
+}
+
+/// Per-chunk streaming `f64` temporal accumulator across Welford, harmonic, threshold, and
+/// bounded Theil-Sen modes.
+pub(crate) struct TileTemporalAccumulator {
     op: TemporalOp,
     tw: usize,
     th: usize,
     vw: usize,
     vh: usize,
+    threshold: f64,
+    omega: f64,
     n: Vec<u32>,
     mean_y: Vec<f64>,
     m2_y: Vec<f64>,
@@ -156,34 +361,116 @@ pub(crate) struct TileWelford {
     m2_t: Vec<f64>,
     c_ty: Vec<f64>,
     last_y: Vec<f64>,
+    last_t: Vec<f64>,
+    sum_c: Vec<f64>,
+    sum_s: Vec<f64>,
+    sum_cc: Vec<f64>,
+    sum_cs: Vec<f64>,
+    sum_ss: Vec<f64>,
+    sum_y: Vec<f64>,
+    sum_cy: Vec<f64>,
+    sum_sy: Vec<f64>,
+    theil_sen_pts: Vec<Vec<(f64, f64)>>,
 }
 
-impl TileWelford {
+#[cfg(test)]
+pub(crate) type TileWelford = TileTemporalAccumulator;
+
+impl TileTemporalAccumulator {
+    #[cfg(test)]
     pub fn new(op: TemporalOp, tw: usize, th: usize, vw: usize, vh: usize) -> Self {
+        Self::new_with_params(op, &TemporalParams::default(), tw, th, vw, vh)
+    }
+
+    pub fn new_with_params(
+        op: TemporalOp,
+        params: &TemporalParams,
+        tw: usize,
+        th: usize,
+        vw: usize,
+        vh: usize,
+    ) -> Self {
         let len = tw * th;
+        let need_mean_y = matches!(
+            op,
+            TemporalOp::Mean
+                | TemporalOp::Min
+                | TemporalOp::Max
+                | TemporalOp::Std
+                | TemporalOp::Anomaly
+                | TemporalOp::Zscore
+                | TemporalOp::TrendSlope
+                | TemporalOp::CountAbove
+                | TemporalOp::CountBelow
+                | TemporalOp::DegreeDays
+        );
         let need_m2y = matches!(op, TemporalOp::Std | TemporalOp::Zscore);
-        let need_last = matches!(op, TemporalOp::Anomaly | TemporalOp::Zscore);
+        let need_last_y = matches!(
+            op,
+            TemporalOp::Anomaly | TemporalOp::Zscore | TemporalOp::DeseasonalizedAnomaly
+        );
+        let need_last_t = op == TemporalOp::DeseasonalizedAnomaly;
         let need_trend = op == TemporalOp::TrendSlope;
+        let need_harmonic = op.is_harmonic();
+        let need_theil_sen = op == TemporalOp::TheilSen;
         Self {
             op,
             tw,
             th,
             vw,
             vh,
+            threshold: params.threshold.unwrap_or(0.0),
+            omega: params.harmonic_omega.unwrap_or(2.0 * std::f64::consts::PI),
             n: vec![0; len],
-            mean_y: vec![0.0; len],
+            mean_y: if need_mean_y { vec![0.0; len] } else { Vec::new() },
             m2_y: if need_m2y { vec![0.0; len] } else { Vec::new() },
             mean_t: if need_trend { vec![0.0; len] } else { Vec::new() },
             m2_t: if need_trend { vec![0.0; len] } else { Vec::new() },
             c_ty: if need_trend { vec![0.0; len] } else { Vec::new() },
-            last_y: if need_last { vec![f64::NAN; len] } else { Vec::new() },
+            last_y: if need_last_y { vec![f64::NAN; len] } else { Vec::new() },
+            last_t: if need_last_t { vec![f64::NAN; len] } else { Vec::new() },
+            sum_c: if need_harmonic { vec![0.0; len] } else { Vec::new() },
+            sum_s: if need_harmonic { vec![0.0; len] } else { Vec::new() },
+            sum_cc: if need_harmonic { vec![0.0; len] } else { Vec::new() },
+            sum_cs: if need_harmonic { vec![0.0; len] } else { Vec::new() },
+            sum_ss: if need_harmonic { vec![0.0; len] } else { Vec::new() },
+            sum_y: if need_harmonic { vec![0.0; len] } else { Vec::new() },
+            sum_cy: if need_harmonic { vec![0.0; len] } else { Vec::new() },
+            sum_sy: if need_harmonic { vec![0.0; len] } else { Vec::new() },
+            theil_sen_pts: if need_theil_sen {
+                vec![Vec::new(); len]
+            } else {
+                Vec::new()
+            },
         }
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub fn update_pixel(&mut self, idx: usize, y: f64, t_val: f64, is_last: bool) {
+        let (sin_wt, cos_wt) = if self.op.is_harmonic() {
+            (self.omega * t_val).sin_cos()
+        } else {
+            (0.0, 0.0)
+        };
+        self.update_pixel_with_trig(idx, y, t_val, cos_wt, sin_wt, is_last);
+    }
+
+    #[inline(always)]
+    pub fn update_pixel_with_trig(
+        &mut self,
+        idx: usize,
+        y: f64,
+        t_val: f64,
+        cos_wt: f64,
+        sin_wt: f64,
+        is_last: bool,
+    ) {
         if is_last && !self.last_y.is_empty() {
             self.last_y[idx] = if y.is_finite() { y } else { f64::NAN };
+            if !self.last_t.is_empty() {
+                self.last_t[idx] = t_val;
+            }
         }
         if !y.is_finite() {
             return;
@@ -229,17 +516,58 @@ impl TileWelford {
                 self.m2_t[idx] += dt * dt2;
                 self.c_ty[idx] += dt * dy2;
             }
+            TemporalOp::HarmonicAmp
+            | TemporalOp::HarmonicPhase
+            | TemporalOp::DeseasonalizedAnomaly => {
+                self.n[idx] += 1;
+                self.sum_c[idx] += cos_wt;
+                self.sum_s[idx] += sin_wt;
+                self.sum_cc[idx] += cos_wt * cos_wt;
+                self.sum_cs[idx] += cos_wt * sin_wt;
+                self.sum_ss[idx] += sin_wt * sin_wt;
+                self.sum_y[idx] += y;
+                self.sum_cy[idx] += cos_wt * y;
+                self.sum_sy[idx] += sin_wt * y;
+            }
+            TemporalOp::TheilSen => {
+                self.n[idx] += 1;
+                self.theil_sen_pts[idx].push((t_val, y));
+            }
+            TemporalOp::CountAbove => {
+                if y > self.threshold {
+                    self.mean_y[idx] += 1.0;
+                }
+                self.n[idx] += 1;
+            }
+            TemporalOp::CountBelow => {
+                if y < self.threshold {
+                    self.mean_y[idx] += 1.0;
+                }
+                self.n[idx] += 1;
+            }
+            TemporalOp::DegreeDays => {
+                if y > self.threshold {
+                    self.mean_y[idx] += y - self.threshold;
+                }
+                self.n[idx] += 1;
+            }
         }
     }
 
     pub fn finalize(self) -> Option<DecodedBand> {
         let mut out = vec![f64::NAN; self.tw * self.th].into_boxed_slice();
+        let mut slope_scratch = Vec::new();
         for r in 0..self.vh {
             for c in 0..self.vw {
                 let idx = r * self.tw + c;
                 let n = self.n[idx];
                 out[idx] = match self.op {
-                    TemporalOp::Mean | TemporalOp::Min | TemporalOp::Max => {
+                    TemporalOp::Mean
+                    | TemporalOp::Min
+                    | TemporalOp::Max
+                    | TemporalOp::CountAbove
+                    | TemporalOp::CountBelow
+                    | TemporalOp::DegreeDays => {
                         if n == 0 {
                             f64::NAN
                         } else {
@@ -284,6 +612,62 @@ impl TileWelford {
                         } else {
                             self.c_ty[idx] / self.m2_t[idx]
                         }
+                    }
+                    TemporalOp::HarmonicAmp => solve_harmonic_3x3(
+                        n,
+                        self.sum_c[idx],
+                        self.sum_s[idx],
+                        self.sum_cc[idx],
+                        self.sum_cs[idx],
+                        self.sum_ss[idx],
+                        self.sum_y[idx],
+                        self.sum_cy[idx],
+                        self.sum_sy[idx],
+                    )
+                    .map_or(f64::NAN, |[_, c1, s1]| c1.hypot(s1)),
+                    TemporalOp::HarmonicPhase => solve_harmonic_3x3(
+                        n,
+                        self.sum_c[idx],
+                        self.sum_s[idx],
+                        self.sum_cc[idx],
+                        self.sum_cs[idx],
+                        self.sum_ss[idx],
+                        self.sum_y[idx],
+                        self.sum_cy[idx],
+                        self.sum_sy[idx],
+                    )
+                    .map_or(f64::NAN, |[_, c1, s1]| {
+                        if c1 == 0.0 && s1 == 0.0 {
+                            0.0
+                        } else {
+                            s1.atan2(c1)
+                        }
+                    }),
+                    TemporalOp::DeseasonalizedAnomaly => {
+                        let last_y = self.last_y[idx];
+                        let last_t = self.last_t[idx];
+                        if !last_y.is_finite() || !last_t.is_finite() {
+                            f64::NAN
+                        } else {
+                            solve_harmonic_3x3(
+                                n,
+                                self.sum_c[idx],
+                                self.sum_s[idx],
+                                self.sum_cc[idx],
+                                self.sum_cs[idx],
+                                self.sum_ss[idx],
+                                self.sum_y[idx],
+                                self.sum_cy[idx],
+                                self.sum_sy[idx],
+                            )
+                            .map_or(f64::NAN, |[c0, c1, s1]| {
+                                let (sin_l, cos_l) = (self.omega * last_t).sin_cos();
+                                last_y - (c0 + c1 * cos_l + s1 * sin_l)
+                            })
+                        }
+                    }
+                    TemporalOp::TheilSen => {
+                        solve_theil_sen(&self.theil_sen_pts[idx], &mut slope_scratch)
                     }
                 };
             }
@@ -487,5 +871,230 @@ mod tests {
         assert!((anom_asc[0] - anom_desc[0]).abs() < 1e-12);
         assert_eq!(anom_asc[2], 0.0);
         assert!(anom_asc[4].is_nan() && anom_desc[4].is_nan());
+    }
+
+    #[test]
+    fn harmonic_regression_recovers_amp_phase_and_anomaly_across_calendars() {
+        for (cal, days_per_yr) in [
+            (CfCalendar::Days360, 360.0),
+            (CfCalendar::NoLeap, 365.0),
+            (CfCalendar::ProlepticGregorian, 365.2425),
+        ] {
+            let cf = CfTimeUnits {
+                step_seconds: 86400.0,
+                ref_days: 0,
+                ref_sec_of_day: 0,
+                calendar: cal,
+            };
+            let n_steps = 36usize;
+            let dt_days = days_per_yr / 12.0;
+            let raw_slices: Vec<(usize, f64)> = (0..n_steps).map(|m| (m, (m as f64) * dt_days)).collect();
+
+            for unit in [TrendUnit::Year, TrendUnit::Day] {
+                let slices = normalize_temporal_slices(&raw_slices, unit, Some(&cf)).unwrap();
+                let omega = harmonic_angular_freq(unit, Some(&cf)).unwrap();
+                let params = TemporalParams {
+                    harmonic_omega: Some(omega),
+                    ..TemporalParams::default()
+                };
+
+                // Pixel 0: pure 15 + 4.5 * cos(wt - 1.1) (positive phi in [0, pi])
+                // Pixel 1: 15 + 3.2 * cos(wt - (-2.3)) with winter NaN gaps (m % 12 in {0, 1, 11})
+                // Pixel 2: 15 + 4.0 * cos(wt - 0.7) with last-step shock delta=5.0 (compared against exact 2-pass OLS)
+                // Pixel 3: constant phase (only m % 12 == 0 valid) -> collinear |det| < 1e-12 -> NaN
+                // Pixel 4: semi-annual only (m % 6 == 0) -> sin == 0 -> collinear -> NaN
+                // Pixel 5: last step is NaN -> deseasonalized_anomaly NaN, amp/phase still valid!
+                let run_op = |op| -> Vec<f64> {
+                    let mut acc = TileTemporalAccumulator::new_with_params(op, &params, 6, 1, 6, 1);
+                    for s in &slices {
+                        let m = s.slice_idx;
+                        let wt = omega * s.t_val;
+                        let y0 = 15.0 + 4.5 * (wt - 1.1).cos();
+                        let y1 = if matches!(m % 12, 1..=3) {
+                            f64::NAN
+                        } else {
+                            15.0 + 3.2 * (wt - (-2.3)).cos()
+                        };
+                        let y2 = 15.0 + 4.0 * (wt - 0.7).cos() + if s.is_last { 5.0 } else { 0.0 };
+                        let y3 = if m % 12 == 0 { 10.0 } else { f64::NAN };
+                        let y4 = if m % 6 == 0 { 10.0 + (wt).cos() } else { f64::NAN };
+                        let y5 = if s.is_last {
+                            f64::NAN
+                        } else {
+                            15.0 + 2.5 * (wt - 0.4).cos()
+                        };
+                        for (px, y) in [y0, y1, y2, y3, y4, y5].into_iter().enumerate() {
+                            acc.update_pixel(px, y, s.t_val, s.is_last);
+                        }
+                    }
+                    let band = acc.finalize().unwrap();
+                    let BandData::F64(vals) = band.data else { unreachable!() };
+                    vals.to_vec()
+                };
+
+                let amp = run_op(TemporalOp::HarmonicAmp);
+                let phase = run_op(TemporalOp::HarmonicPhase);
+                let anom = run_op(TemporalOp::DeseasonalizedAnomaly);
+
+                assert!((amp[0] - 4.5).abs() < 1e-11, "{cal:?} {unit:?} amp[0]={}", amp[0]);
+                assert!((phase[0] - 1.1).abs() < 1e-11, "{cal:?} {unit:?} phase[0]={}", phase[0]);
+                assert!(anom[0].abs() < 1e-11, "{cal:?} {unit:?} anom[0]={}", anom[0]);
+
+                assert!((amp[1] - 3.2).abs() < 1e-11, "{cal:?} {unit:?} amp[1]={}", amp[1]);
+                assert!((phase[1] - (-2.3)).abs() < 1e-11, "{cal:?} {unit:?} phase[1]={}", phase[1]);
+                assert!(anom[1].abs() < 1e-11, "{cal:?} {unit:?} anom[1]={}", anom[1]);
+
+                // Pixel 2: compare deseasonalized_anomaly against two-pass reference solve of exact model
+                let mut pts2 = Vec::new();
+                for s in &slices {
+                    let wt = omega * s.t_val;
+                    let y2 = 15.0 + 4.0 * (wt - 0.7).cos() + if s.is_last { 5.0 } else { 0.0 };
+                    pts2.push((s.t_val, y2, s.is_last));
+                }
+                let mut sc = 0.0;
+                let mut ss = 0.0;
+                let mut scc = 0.0;
+                let mut scs = 0.0;
+                let mut sss = 0.0;
+                let mut sy = 0.0;
+                let mut scy = 0.0;
+                let mut ssy = 0.0;
+                for &(t, y, _) in &pts2 {
+                    let (s, c) = (omega * t).sin_cos();
+                    sc += c;
+                    ss += s;
+                    scc += c * c;
+                    scs += c * s;
+                    sss += s * s;
+                    sy += y;
+                    scy += c * y;
+                    ssy += s * y;
+                }
+                let [c0, c1, s1] =
+                    solve_harmonic_3x3(pts2.len() as u32, sc, ss, scc, scs, sss, sy, scy, ssy)
+                        .unwrap();
+                let (lt, ly, _) = pts2.iter().copied().find(|p| p.2).unwrap();
+                let expected_anom2 = ly - (c0 + c1 * (omega * lt).cos() + s1 * (omega * lt).sin());
+                assert!(
+                    (anom[2] - expected_anom2).abs() < 1e-12 && anom[2] > 4.0,
+                    "anom[2]={} vs {}",
+                    anom[2],
+                    expected_anom2
+                );
+
+                // Collinear pixels return NaN
+                assert!(amp[3].is_nan() && phase[3].is_nan() && anom[3].is_nan());
+                assert!(amp[4].is_nan() && phase[4].is_nan() && anom[4].is_nan());
+                // Pixel 5: last_y is NaN -> deseasonalized_anomaly NaN, amp/phase finite
+                assert!((amp[5] - 2.5).abs() < 1e-11);
+                assert!((phase[5] - 0.4).abs() < 1e-11);
+                assert!(anom[5].is_nan());
+            }
+        }
+
+        // Sub-seasonal 3 6-hourly steps (collinear |det| < 1e-12) and missing CF time refusal
+        assert!(harmonic_angular_freq(TrendUnit::Year, None).is_err());
+        let cf = CfTimeUnits {
+            step_seconds: 86400.0,
+            ref_days: 0,
+            ref_sec_of_day: 0,
+            calendar: CfCalendar::NoLeap,
+        };
+        assert!(harmonic_angular_freq(TrendUnit::Step, Some(&cf)).is_err());
+        let short_slices =
+            normalize_temporal_slices(&[(0, 0.0), (1, 0.25), (2, 0.5)], TrendUnit::Year, Some(&cf))
+                .unwrap();
+        let params = TemporalParams {
+            harmonic_omega: Some(harmonic_angular_freq(TrendUnit::Year, Some(&cf)).unwrap()),
+            ..TemporalParams::default()
+        };
+        let mut acc =
+            TileTemporalAccumulator::new_with_params(TemporalOp::HarmonicAmp, &params, 1, 1, 1, 1);
+        for s in &short_slices {
+            acc.update_pixel(0, 10.0 + (s.slice_idx as f64) * 0.1, s.t_val, s.is_last);
+        }
+        assert!(acc.finalize().is_none(), "3 6-hourly steps must fail conditioning -> NaN");
+    }
+
+    #[test]
+    fn theil_sen_resists_outliers_and_enforces_slice_cap() {
+        let mut params = TemporalParams::default();
+        assert!(params.validate_for_op(TemporalOp::TheilSen, 256).is_ok());
+        assert!(params.validate_for_op(TemporalOp::TheilSen, 257).is_err());
+
+        // 20 steps: y = 5.0 + 0.5 * t, with 4 gross outliers (20%) corrupting OLS trend_slope.
+        let mut acc_ts = TileTemporalAccumulator::new_with_params(
+            TemporalOp::TheilSen,
+            &params,
+            3,
+            1,
+            3,
+            1,
+        );
+        let mut acc_ols = TileTemporalAccumulator::new_with_params(
+            TemporalOp::TrendSlope,
+            &params,
+            3,
+            1,
+            3,
+            1,
+        );
+        for i in 0..20usize {
+            let t = i as f64;
+            let clean = 5.0 + 0.5 * t;
+            // Pixel 0: 20% gross outliers (+500 at i in {2, 7, 13, 18})
+            let y0 = if matches!(i, 2 | 7 | 13 | 18) {
+                clean + 500.0 * if i > 10 { -1.0 } else { 1.0 }
+            } else {
+                clean
+            };
+            // Pixel 1: duplicate timestamps (all t = 3.0) -> |dt| <= 1e-12 -> NaN
+            let t1 = 3.0;
+            // Pixel 2: only 1 valid point -> NaN
+            let y2 = if i == 5 { 42.0 } else { f64::NAN };
+
+            acc_ts.update_pixel(0, y0, t, i == 19);
+            acc_ols.update_pixel(0, y0, t, i == 19);
+            acc_ts.update_pixel(1, clean, t1, i == 19);
+            acc_ts.update_pixel(2, y2, t, i == 19);
+        }
+
+        let BandData::F64(ts_vals) = acc_ts.finalize().unwrap().data else { unreachable!() };
+        let BandData::F64(ols_vals) = acc_ols.finalize().unwrap().data else { unreachable!() };
+
+        assert!((ts_vals[0] - 0.5).abs() < 1e-12, "theil_sen={}", ts_vals[0]);
+        assert!((ols_vals[0] - 0.5).abs() > 1.0, "OLS should be corrupted: {}", ols_vals[0]);
+        assert!(ts_vals[1].is_nan(), "duplicate timestamps must yield NaN");
+        assert!(ts_vals[2].is_nan(), "single valid observation must yield NaN");
+
+        // Threshold validation
+        assert!(params.validate_for_op(TemporalOp::CountAbove, 10).is_err());
+        params.threshold = Some(f64::NAN);
+        assert!(params.validate_for_op(TemporalOp::DegreeDays, 10).is_err());
+        params.threshold = Some(25.0);
+        assert!(params.validate_for_op(TemporalOp::CountAbove, 10).is_ok());
+    }
+
+    #[test]
+    fn threshold_reducers_match_bruteforce_and_preserve_nodata() {
+        let params = TemporalParams {
+            threshold: Some(25.0),
+            ..TemporalParams::default()
+        };
+        let series = [20.0, 25.0, 26.0, 30.0, f64::NAN, 35.0, 24.5];
+        for (op, expected) in [
+            (TemporalOp::CountAbove, 3.0), // 26, 30, 35
+            (TemporalOp::CountBelow, 2.0), // 20, 24.5
+            (TemporalOp::DegreeDays, (26.0 - 25.0) + (30.0 - 25.0) + (35.0 - 25.0)), // 16.0
+        ] {
+            let mut acc = TileTemporalAccumulator::new_with_params(op, &params, 2, 1, 2, 1);
+            for (i, &v) in series.iter().enumerate() {
+                acc.update_pixel(0, v, i as f64, i == series.len() - 1);
+                acc.update_pixel(1, f64::NAN, i as f64, i == series.len() - 1);
+            }
+            let BandData::F64(vals) = acc.finalize().unwrap().data else { unreachable!() };
+            assert!((vals[0] - expected).abs() < 1e-12, "{op:?}: {} vs {expected}", vals[0]);
+            assert!(vals[1].is_nan(), "{op:?}: all-NaN pixel must stay NaN");
+        }
     }
 }
