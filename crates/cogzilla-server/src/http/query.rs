@@ -255,6 +255,7 @@ pub(super) struct ParsedQuery {
     pub(super) height: Option<u32>,
     pub(super) orientation_vertical: bool,
     pub(super) pixel_selection: Selection,
+    pub(super) quality_expr: Option<String>,
     pub(super) use_epsg: bool,
     pub(super) percentiles: Vec<f64>,
     pub(super) histogram_bins: Option<usize>,
@@ -549,6 +550,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         height: None,
         orientation_vertical: false,
         pixel_selection: Selection::First,
+        quality_expr: None,
         use_epsg: false,
         percentiles: Vec::new(),
         histogram_bins: None,
@@ -1113,9 +1115,17 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
             "pixel_selection" => match parse_pixel_selection(v) {
                 Some(ps) => pq.pixel_selection = ps,
                 None => pq_errors.push(format!(
-                    "unsupported pixel_selection '{v}' (expected first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, p1..p99, or percentile_1..percentile_99)"
+                    "unsupported pixel_selection '{v}' (expected first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, medoid, max_ndvi, quality_high, quality_low, p1..p99, or percentile_1..percentile_99)"
                 )),
             },
+            "quality_expr" => {
+                // Preserve literal `+` in arithmetic quality expressions (e.g. `(b2-b1)/(b2+b1)`).
+                let dec = percent_decode_opts(v, false);
+                let trimmed = dec.trim();
+                if !trimmed.is_empty() {
+                    pq.quality_expr = Some(trimmed.to_string());
+                }
+            }
             "colormap_type" => {
                 let dec = percent_decode(v);
                 match dec.to_ascii_lowercase().as_str() {

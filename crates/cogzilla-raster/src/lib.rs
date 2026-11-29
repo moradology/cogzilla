@@ -314,11 +314,12 @@ pub enum GpuPixelSelection {
     Count,
     Percentile(u8),
     Iqr,
+    Medoid,
 }
 
 impl GpuPixelSelection {
-    /// Exhaustive list of all GPU-supported pixel-selection wire modes, ordered by wire code `0..=8`.
-    pub const ALL: [Self; 9] = [
+    /// Exhaustive list of all GPU-supported pixel-selection wire modes, ordered by wire code `0..=9`.
+    pub const ALL: [Self; 10] = [
         Self::First,
         Self::Highest,
         Self::Lowest,
@@ -328,6 +329,7 @@ impl GpuPixelSelection {
         Self::Count,
         Self::Percentile(25),
         Self::Iqr,
+        Self::Medoid,
     ];
 
     #[inline(always)]
@@ -342,6 +344,7 @@ impl GpuPixelSelection {
             Self::Count => 6,
             Self::Percentile(_) => 7,
             Self::Iqr => 8,
+            Self::Medoid => 9,
         }
     }
 

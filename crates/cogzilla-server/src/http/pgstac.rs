@@ -1772,6 +1772,8 @@ struct MosaicQuery {
     lookup: Lookup,
     /// `pixel_selection`, when it is not `first`.
     selection: Option<Selection>,
+    /// Optional `?quality_expr=` score formula for `quality_high`/`quality_low`/`max_ndvi`.
+    quality_expr: Option<String>,
 }
 
 /// The most a `median` may hold of its scenes at once.
@@ -1782,9 +1784,10 @@ const MAX_WORKING_BYTES: usize = 512 * 1024 * 1024;
 
 /// Refuse a pixel selection over more bands and pixels than it may work in.
 /// A fold for a pixel selection, refused before anything is read when holding every scene
-/// (the median does) or working through them would take too much.
+/// or working through them would take too much.
 fn fold_within_limits<T: super::pixel_selection::Sample>(
     method: Selection,
+    quality_expr: Option<&str>,
     scenes: usize,
     bands: usize,
     pixels: usize,
@@ -1800,7 +1803,7 @@ fn fold_within_limits<T: super::pixel_selection::Sample>(
         }));
     }
     check_working_bytes(Fold::<T>::working_bytes(method, bands, pixels))?;
-    Ok(Fold::new(method, bands, pixels, integer))
+    Fold::new(method, bands, pixels, integer).with_quality_expr(quality_expr)
 }
 
 fn check_working_bytes(bytes: usize) -> Result<(), EngineError> {
@@ -1905,11 +1908,31 @@ fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<Mo
                 return Err(invalid_param(
                     "query",
                     "pixel_selection",
-                    "Input should be 'first', 'highest', 'lowest', 'mean', 'median', 'stdev', 'lastbandlow', 'lastbandhigh', 'count', 'iqr', 'p1'..'p99', or 'percentile_1'..'percentile_99'",
+                    "Input should be 'first', 'highest', 'lowest', 'mean', 'median', 'stdev', 'lastbandlow', 'lastbandhigh', 'count', 'iqr', 'medoid', 'max_ndvi', 'quality_high', 'quality_low', 'p1'..'p99', or 'percentile_1'..'percentile_99'",
                 ));
             }
         },
     };
+    let mut quality_expr = pq.quality_expr.clone();
+    if quality_expr.is_some() {
+        if selection.is_none_or(|s| !s.accepts_quality_expr()) {
+            let name = selection.map_or_else(|| "first".into(), Selection::name);
+            return Err(detail(
+                StatusCode::BAD_REQUEST,
+                format!("quality_expr requires pixel_selection=quality_high, quality_low, or max_ndvi (got {name})"),
+            ));
+        }
+    } else if let Some(method) = selection {
+        if method.requires_quality_expr() {
+            return Err(detail(
+                StatusCode::BAD_REQUEST,
+                format!("pixel_selection={} requires ?quality_expr=...", method.name()),
+            ));
+        }
+        if method == Selection::MaxNdvi {
+            quality_expr = resolve_max_ndvi_asset_expr(&assets);
+        }
+    }
     // A tile's `buffer` is taken before this is asked; anything else has none.
     if pq.buffer > 0.0 {
         return Err(detail(StatusCode::BAD_REQUEST, "parameter 'buffer' is for tiles"));
@@ -1922,6 +1945,7 @@ fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<Mo
     }
     Ok(MosaicQuery {
         selection,
+        quality_expr,
         lookup: parse_lookup(pairs)?,
         assets,
         asset_as_band,
@@ -1929,6 +1953,31 @@ fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<Mo
         resampling: parse_resample(pairs, "resampling")?,
         reproject: parse_resample(pairs, "reproject")?,
     })
+}
+
+fn resolve_max_ndvi_asset_expr(assets: &[AssetSpec]) -> Option<String> {
+    if assets.iter().any(|a| a.expression.is_some()) {
+        return None;
+    }
+    let mut red_band = None;
+    let mut nir_band = None;
+    let mut band_1based = 1usize;
+    for asset in assets {
+        let nb = asset.indexes.as_ref().map_or(1, Vec::len);
+        if nb == 1 {
+            let lower = asset.name.to_ascii_lowercase();
+            if matches!(lower.as_str(), "red" | "b04" | "b4") && red_band.is_none() {
+                red_band = Some(band_1based);
+            } else if matches!(lower.as_str(), "nir" | "b08" | "b8" | "b8a") && nir_band.is_none() {
+                nir_band = Some(band_1based);
+            }
+        }
+        band_1based += nb;
+    }
+    match (red_band, nir_band) {
+        (Some(r), Some(n)) => Some(format!("(b{n}-b{r})/(b{n}+b{r})")),
+        _ => None,
+    }
 }
 
 /// What a cached tile was made from, for its cache key: the hrefs read, in order.
@@ -2176,6 +2225,7 @@ struct PlanesTile {
     as_band: bool,
     expression: Option<String>,
     selection: Selection,
+    quality_expr: Option<String>,
     resampling: ResampleMode,
     reproject: ResampleMode,
     window: Window,
@@ -2207,6 +2257,13 @@ enum Window {
 }
 
 impl Window {
+    fn dims(&self) -> (u32, u32) {
+        match self {
+            Window::Tile(request) => (request.tile_size, request.tile_size),
+            Window::Part { width, height, .. } => (*width, *height),
+        }
+    }
+
     fn pixels(&self) -> usize {
         match self {
             Window::Tile(request) => (request.tile_size as usize).pow(2),
@@ -2553,7 +2610,15 @@ impl PlanesTile {
                             "pixel_selection by the last band needs at least two bands".into(),
                         ));
                     }
-                    let new = fold_within_limits::<f32>(self.selection, scenes.len(), bands, pixels, item.integer, true)?;
+                    let new = fold_within_limits::<f32>(
+                        self.selection,
+                        self.quality_expr.as_deref(),
+                        scenes.len(),
+                        bands,
+                        pixels,
+                        item.integer,
+                        true,
+                    )?;
                     fold.insert((new.absent_as(self.nodata.unwrap_or(0.0)), item.sample_type, item.widest))
                 }
             };
@@ -2574,7 +2639,12 @@ impl PlanesTile {
                 break;
             }
         }
-        Ok(fold.and_then(|(fold, sample_type, widest)| fold.finish().map(|selected| (selected, sample_type, widest))))
+        let (w, h) = self.window.dims();
+        Ok(fold.and_then(|(fold, sample_type, widest)| {
+            fold.try_gpu_composite(engine, w, h)
+                .or_else(|| fold.finish())
+                .map(|selected| (selected, sample_type, widest))
+        }))
     }
 }
 
@@ -3501,6 +3571,7 @@ async fn part_image_of(
                 as_band: query.asset_as_band,
                 expression: expression.clone(),
                 selection: query.selection.unwrap_or(Selection::First),
+                quality_expr: query.quality_expr.clone(),
                 resampling: query.resampling,
                 reproject: query.reproject,
                 nodata: pq.nodata,
@@ -3598,7 +3669,19 @@ async fn part_image_of(
                         })?)
                     };
                     let integer = super::reads_whole_numbers(pq.unscale, &bands, full.sample_type);
-                    selecting = Some((fold_within_limits(method, scenes.len(), count, width * height, integer, false)?, paint, count));
+                    selecting = Some((
+                        fold_within_limits(
+                            method,
+                            query.quality_expr.as_deref(),
+                            scenes.len(),
+                            count,
+                            width * height,
+                            integer,
+                            false,
+                        )?,
+                        paint,
+                        count,
+                    ));
                 }
                 let values = render_crs_bbox(
                     engine,
@@ -4944,7 +5027,15 @@ async fn feature_statistics(
                         && !req.unscale
                         && assets.iter().all(|a| a.expression.is_none())
                         && !matches!(cogs[0].index.full_res().sample_type, SampleType::Float32 | SampleType::Float64);
-                    let new = fold_within_limits::<f64>(method, scene_count, canvas.len(), width * height, integer, false)?;
+                    let new = fold_within_limits::<f64>(
+                        method,
+                        req.query.quality_expr.as_deref(),
+                        scene_count,
+                        canvas.len(),
+                        width * height,
+                        integer,
+                        false,
+                    )?;
                     fold = Some(new.absent_as(req.nodata.map_or(0.0, f64::from)));
                 }
             }

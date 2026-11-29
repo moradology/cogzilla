@@ -30,10 +30,15 @@ pub(crate) enum Selection {
     LastBandHigh,
     Percentile(u8),
     Iqr,
+    Medoid,
+    MaxNdvi,
+    QualityHigh,
+    QualityLow,
 }
 
 impl Selection {
-    /// The methods by TiTiler's names plus cogzilla's cloud-resistant percentile/IQR extensions.
+    /// The methods by TiTiler's names plus cogzilla's cloud-resistant percentile/IQR,
+    /// multi-band medoid, and streaming quality-score extensions.
     pub(crate) fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "first" => Self::First,
@@ -46,6 +51,10 @@ impl Selection {
             "stdev" => Self::Stdev,
             "count" => Self::Count,
             "iqr" => Self::Iqr,
+            "medoid" => Self::Medoid,
+            "max_ndvi" | "maxndvi" => Self::MaxNdvi,
+            "quality_high" | "qualityhigh" => Self::QualityHigh,
+            "quality_low" | "qualitylow" => Self::QualityLow,
             other => {
                 let digits = other
                     .strip_prefix("percentile_")
@@ -77,6 +86,10 @@ impl Selection {
             Self::LastBandHigh => Cow::Borrowed("lastbandhigh"),
             Self::Percentile(p) => Cow::Owned(format!("p{p}")),
             Self::Iqr => Cow::Borrowed("iqr"),
+            Self::Medoid => Cow::Borrowed("medoid"),
+            Self::MaxNdvi => Cow::Borrowed("max_ndvi"),
+            Self::QualityHigh => Cow::Borrowed("quality_high"),
+            Self::QualityLow => Cow::Borrowed("quality_low"),
         }
     }
 
@@ -85,9 +98,19 @@ impl Selection {
         matches!(self, Self::LastBandLow | Self::LastBandHigh)
     }
 
+    /// Whether the method requires an explicit `?quality_expr=` score formula.
+    pub(crate) const fn requires_quality_expr(self) -> bool {
+        matches!(self, Self::QualityHigh | Self::QualityLow)
+    }
+
+    /// Whether `?quality_expr=` may accompany this selection method.
+    pub(crate) const fn accepts_quality_expr(self) -> bool {
+        matches!(self, Self::QualityHigh | Self::QualityLow | Self::MaxNdvi)
+    }
+
     /// Whether the method buffers all scene planes in memory before finishing (`State::All`).
     pub(crate) const fn holds_scenes(self) -> bool {
-        matches!(self, Self::Median | Self::Percentile(_) | Self::Iqr)
+        matches!(self, Self::Median | Self::Percentile(_) | Self::Iqr | Self::Medoid)
     }
 
     /// Whether the method truncates floating averages/quantiles back to whole numbers on integer inputs.
@@ -105,8 +128,7 @@ impl Selection {
         matches!(self, Self::Count | Self::Stdev | Self::Iqr)
     }
 
-    /// Matching GPU shader mode, or `None` for methods that no shader implements
-    /// (`LastBandLow` / `LastBandHigh`, which remain CPU-only).
+    /// Matching GPU shader mode, or `None` for CPU-only methods (`LastBand*`, `MaxNdvi`, `Quality*`).
     pub(crate) const fn gpu(self) -> Option<cogzilla_raster::GpuPixelSelection> {
         use cogzilla_raster::GpuPixelSelection as G;
         match self {
@@ -119,7 +141,8 @@ impl Selection {
             Self::Count => Some(G::Count),
             Self::Percentile(p) => Some(G::Percentile(p)),
             Self::Iqr => Some(G::Iqr),
-            Self::LastBandLow | Self::LastBandHigh => None,
+            Self::Medoid => Some(G::Medoid),
+            Self::LastBandLow | Self::LastBandHigh | Self::MaxNdvi | Self::QualityHigh | Self::QualityLow => None,
         }
     }
 }
@@ -174,8 +197,8 @@ pub(crate) struct Selected<T = f32> {
     pub values: Vec<T>,
 }
 
-/// A pixel selection being worked out, one scene at a time. Only `median` has to keep the
-/// scenes; the others keep a running figure for each value.
+/// A pixel selection being worked out, one scene at a time. Only `median`, percentiles,
+/// `iqr`, and `medoid` retain scenes in memory; all other methods keep a running state.
 pub(crate) struct Fold<T = f32> {
     method: Selection,
     bands: usize,
@@ -184,16 +207,21 @@ pub(crate) struct Fold<T = f32> {
     scenes: usize,
     /// What a last band holds where it has no data: see [`Fold::absent_as`].
     absent: T,
+    /// Compiled quality-score program for `quality_high`, `quality_low`, or `max_ndvi`.
+    quality_program: Option<crate::http::point_expr::Program>,
     state: State<T>,
 }
 
 enum State<T> {
     /// `first`, `highest`, `lowest` and the last-band methods: the value kept so far.
     Kept(Vec<T>),
+    /// `quality_high`, `quality_low`, and `max_ndvi`: full scene tuple for the highest/lowest
+    /// quality score seen so far at each pixel (`scores` initialized to `f64::NAN`).
+    Scored { kept: Vec<T>, scores: Vec<f64> },
     /// `mean` and `stdev`: the sum, the sum of squared distances from the mean and how many
     /// values went into them.
     Moments { sum: Vec<f64>, squares: Vec<f64>, count: Vec<u32> },
-    /// `median`: every scene's values, scene after scene.
+    /// `median`, percentiles, `iqr`, and `medoid`: every scene's values, scene after scene.
     All(Vec<Vec<T>>),
     /// `count`: how many scenes had a value in the first band.
     Count(Vec<T>),
@@ -249,7 +277,7 @@ impl Fold<f32> {
 
 impl<T: Sample> Fold<T> {
     /// `integer` says the source holds whole numbers, which `mean`, `median` and percentiles
-    /// are cast back to (`iqr` and `stdev` stay floating-point).
+    /// are cast back to (`iqr`, `stdev`, `medoid`, and quality selectors preserve exact/float values).
     pub(crate) fn new(method: Selection, bands: usize, pixels: usize, integer: bool) -> Self {
         let len = bands * pixels;
         let state = match method {
@@ -258,16 +286,78 @@ impl<T: Sample> Fold<T> {
             | Selection::Lowest
             | Selection::LastBandLow
             | Selection::LastBandHigh => State::Kept(vec![T::NAN; len]),
+            Selection::MaxNdvi | Selection::QualityHigh | Selection::QualityLow => State::Scored {
+                kept: vec![T::NAN; len],
+                scores: vec![f64::NAN; pixels],
+            },
             Selection::Mean => {
                 State::Moments { sum: vec![0.0; len], squares: Vec::new(), count: vec![0; len] }
             }
             Selection::Stdev => {
                 State::Moments { sum: vec![0.0; len], squares: vec![0.0; len], count: vec![0; len] }
             }
-            Selection::Median | Selection::Percentile(_) | Selection::Iqr => State::All(Vec::new()),
+            Selection::Median | Selection::Percentile(_) | Selection::Iqr | Selection::Medoid => {
+                State::All(Vec::new())
+            }
             Selection::Count => State::Count(vec![T::ZERO; pixels]),
         };
-        Self { method, bands, pixels, integer, scenes: 0, absent: T::ZERO, state }
+        Self {
+            method,
+            bands,
+            pixels,
+            integer,
+            scenes: 0,
+            absent: T::ZERO,
+            quality_program: None,
+            state,
+        }
+    }
+
+    /// Attach or infer the scalar per-pixel quality expression for `quality_high`,
+    /// `quality_low`, or `max_ndvi`, validating compatibility with `self.method` and `self.bands`.
+    pub(crate) fn with_quality_expr(
+        mut self,
+        quality_expr: Option<&str>,
+    ) -> Result<Self, crate::engine::EngineError> {
+        use crate::engine::EngineError;
+        let quality_expr = quality_expr.map(str::trim).filter(|s| !s.is_empty());
+        if !self.method.accepts_quality_expr() {
+            if quality_expr.is_some() {
+                return Err(EngineError::BadRequest(format!(
+                    "quality_expr requires pixel_selection=quality_high, quality_low, or max_ndvi (got {})",
+                    self.method.name()
+                )));
+            }
+            return Ok(self);
+        }
+        let expr_str: std::borrow::Cow<'_, str> = match quality_expr {
+            Some(e) => std::borrow::Cow::Borrowed(e),
+            None if self.method.requires_quality_expr() => {
+                return Err(EngineError::BadRequest(format!(
+                    "pixel_selection={} requires ?quality_expr=...",
+                    self.method.name()
+                )));
+            }
+            None => match self.bands {
+                2 => std::borrow::Cow::Borrowed("(b2-b1)/(b2+b1)"),
+                4.. => std::borrow::Cow::Borrowed("(b4-b3)/(b4+b3)"),
+                _ => {
+                    return Err(EngineError::BadRequest(
+                        "pixel_selection=max_ndvi requires 2 bands (Red, NIR), 4+ BGRN bands, or ?quality_expr=..."
+                            .into(),
+                    ));
+                }
+            },
+        };
+        let program = crate::http::point_expr::Program::parse(&expr_str, self.bands)
+            .map_err(EngineError::BadRequest)?;
+        if program.len() != 1 {
+            return Err(EngineError::BadRequest(
+                "quality_expr must evaluate to a single scalar expression".into(),
+            ));
+        }
+        self.quality_program = Some(program);
+        Ok(self)
     }
 
     /// The number a last band holds where it has no data, which the last-band methods
@@ -298,7 +388,13 @@ impl<T: Sample> Fold<T> {
         let each = match method {
             Selection::Mean => std::mem::size_of::<f64>() + std::mem::size_of::<u32>(),
             Selection::Stdev => 2 * std::mem::size_of::<f64>() + std::mem::size_of::<u32>(),
-            Selection::Median | Selection::Percentile(_) | Selection::Iqr => 0,
+            Selection::Median | Selection::Percentile(_) | Selection::Iqr | Selection::Medoid => 0,
+            Selection::MaxNdvi | Selection::QualityHigh | Selection::QualityLow => {
+                return bands
+                    .saturating_mul(pixels)
+                    .saturating_mul(std::mem::size_of::<T>())
+                    .saturating_add(pixels.saturating_mul(std::mem::size_of::<f64>()));
+            }
             Selection::Count => return pixels.saturating_mul(std::mem::size_of::<T>()),
             _ => std::mem::size_of::<T>(),
         };
@@ -382,6 +478,37 @@ impl<T: Sample> Fold<T> {
                     }
                 }
             }
+            State::Scored { kept, scores } => {
+                let Some(prog) = self.quality_program.as_ref() else {
+                    return;
+                };
+                let high = self.method != Selection::QualityLow;
+                let pixels = self.pixels;
+                let bands = self.bands;
+                let scene: Vec<T> = scene.take(kept.len()).collect();
+                if scene.len() != kept.len() {
+                    return;
+                }
+                let mut px_bands = vec![f64::NAN; bands];
+                for i in 0..pixels {
+                    for (b, slot) in px_bands.iter_mut().enumerate() {
+                        let v = scene[b * pixels + i];
+                        *slot = if v.is_nan() { f64::NAN } else { v.to_f64() };
+                    }
+                    let score = prog.eval(0, &px_bands);
+                    if score.is_finite() {
+                        let better = scores[i].is_nan()
+                            || if high { score > scores[i] } else { score < scores[i] };
+                        if better {
+                            scores[i] = score;
+                            for b in 0..bands {
+                                let at = b * pixels + i;
+                                kept[at] = scene[at];
+                            }
+                        }
+                    }
+                }
+            }
             State::Moments { sum, squares, count } => {
                 let track_sq = !squares.is_empty();
                 for (i, v) in scene.enumerate().take(sum.len()) {
@@ -457,6 +584,7 @@ impl<T: Sample> Fold<T> {
                 }
                 kept
             }
+            State::Scored { kept, .. } => kept,
             State::Moments { sum, squares, count } => {
                 let mut values = vec![T::NAN; len];
                 for i in 0..len {
@@ -478,6 +606,12 @@ impl<T: Sample> Fold<T> {
                 values
             }
             State::All(all) => {
+                if self.method == Selection::Medoid {
+                    return Some(Selected {
+                        bands: self.bands,
+                        values: medoid_cpu(&all, self.bands, self.pixels),
+                    });
+                }
                 let mut values = vec![T::NAN; len];
                 let mut column: Vec<T> = Vec::with_capacity(self.scenes);
                 let finite_only = !matches!(self.method, Selection::Median);
@@ -603,6 +737,57 @@ fn iqr_linear<T: Sample>(vals: &mut [T]) -> f64 {
     (q75 - q25).max(0.0)
 }
 
+/// Multi-band medoid: pick the single scene index whose finite all-band vector minimizes
+/// squared L2 distance to the per-band marginal median (earliest scene wins exact ties).
+fn medoid_cpu<T: Sample>(all: &[Vec<T>], bands: usize, pixels: usize) -> Vec<T> {
+    let mut values = vec![T::NAN; bands * pixels];
+    let n_scenes = all.len();
+    let mut valid_scenes: Vec<usize> = Vec::with_capacity(n_scenes);
+    let mut col: Vec<T> = Vec::with_capacity(n_scenes);
+    let mut dists: Vec<f64> = Vec::with_capacity(n_scenes);
+    for px in 0..pixels {
+        valid_scenes.clear();
+        for (s, scene) in all.iter().enumerate() {
+            if (0..bands).all(|b| scene[b * pixels + px].is_finite()) {
+                valid_scenes.push(s);
+            }
+        }
+        let k = valid_scenes.len();
+        if k == 0 {
+            continue;
+        }
+        let best_s = if k == 1 {
+            valid_scenes[0]
+        } else {
+            dists.clear();
+            dists.resize(k, 0.0);
+            for b in 0..bands {
+                let off = b * pixels + px;
+                col.clear();
+                col.extend(valid_scenes.iter().map(|&s| all[s][off]));
+                let med = quantile_linear(&mut col, 0.5);
+                for (j, &s) in valid_scenes.iter().enumerate() {
+                    let d = all[s][off].to_f64() - med;
+                    dists[j] += d * d;
+                }
+            }
+            let mut best_s = valid_scenes[0];
+            let mut best_d = dists[0];
+            for (j, &s) in valid_scenes.iter().enumerate().skip(1) {
+                if dists[j] < best_d {
+                    best_d = dists[j];
+                    best_s = s;
+                }
+            }
+            best_s
+        };
+        for b in 0..bands {
+            values[b * pixels + px] = all[best_s][b * pixels + px];
+        }
+    }
+    values
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,6 +832,13 @@ mod tests {
             ("p90", Selection::Percentile(90)),
             ("percentile_25", Selection::Percentile(25)),
             ("iqr", Selection::Iqr),
+            ("medoid", Selection::Medoid),
+            ("max_ndvi", Selection::MaxNdvi),
+            ("maxndvi", Selection::MaxNdvi),
+            ("quality_high", Selection::QualityHigh),
+            ("qualityhigh", Selection::QualityHigh),
+            ("quality_low", Selection::QualityLow),
+            ("qualitylow", Selection::QualityLow),
             ("stdev", Selection::Stdev),
             ("count", Selection::Count),
         ] {
@@ -807,14 +999,27 @@ mod tests {
 
     #[test]
     fn only_median_percentile_and_iqr_hold_scenes() {
-        for method in [Selection::Median, Selection::Percentile(25), Selection::Iqr] {
+        for method in [Selection::Median, Selection::Percentile(25), Selection::Iqr, Selection::Medoid] {
             assert_eq!(Fold::<f32>::held_bytes(method, 10, 3, 256 * 256), 10 * 3 * 65536 * 4);
             assert_eq!(Fold::<f64>::held_bytes(method, 10, 3, 256 * 256), 10 * 3 * 65536 * 8);
             assert_eq!(Fold::<f32>::working_bytes(method, 3, 1000), 0);
         }
-        for method in [Selection::Highest, Selection::Lowest, Selection::Mean, Selection::Stdev, Selection::Count] {
+        for method in [
+            Selection::Highest,
+            Selection::Lowest,
+            Selection::Mean,
+            Selection::Stdev,
+            Selection::Count,
+            Selection::MaxNdvi,
+            Selection::QualityHigh,
+            Selection::QualityLow,
+        ] {
             assert_eq!(Fold::<f32>::held_bytes(method, 10_000, 3, 512 * 512), 0);
         }
+        assert_eq!(
+            Fold::<f32>::working_bytes(Selection::QualityHigh, 3, 1000),
+            3 * 1000 * 4 + 1000 * 8
+        );
         let err = Fold::<f32>::check_held_limit(
             Selection::Percentile(25),
             100,
@@ -842,8 +1047,12 @@ mod tests {
             Selection::Count,
             Selection::Percentile(25),
             Selection::Iqr,
+            Selection::Medoid,
             Selection::LastBandLow,
             Selection::LastBandHigh,
+            Selection::MaxNdvi,
+            Selection::QualityHigh,
+            Selection::QualityLow,
         ];
         let gpu_mapped: Vec<GpuPixelSelection> = all_api.iter().filter_map(|m| m.gpu()).collect();
         assert_eq!(
@@ -853,8 +1062,12 @@ mod tests {
         );
         assert!(Selection::LastBandLow.gpu().is_none());
         assert!(Selection::LastBandHigh.gpu().is_none());
+        assert!(Selection::MaxNdvi.gpu().is_none());
+        assert!(Selection::QualityHigh.gpu().is_none());
+        assert!(Selection::QualityLow.gpu().is_none());
         assert_eq!(Selection::Percentile(20).gpu(), Some(GpuPixelSelection::Percentile(20)));
         assert_eq!(Selection::Iqr.gpu(), Some(GpuPixelSelection::Iqr));
+        assert_eq!(Selection::Medoid.gpu(), Some(GpuPixelSelection::Medoid));
     }
 
     #[test]
@@ -952,5 +1165,89 @@ mod tests {
                 ref_q(0.75) - ref_q(0.25)
             );
         }
+    }
+
+    #[test]
+    fn medoid_preserves_scene_tuples_excludes_partial_nodata_and_breaks_ties_earliest() {
+        // 3 bands, 3 pixels, 6 scenes:
+        // Pixel 0 valid scenes (5 complete tuples; s5 has partial nodata on B3 -> excluded):
+        //   s0: (50, 900, 10)   [green outlier]
+        //   s1: (10, 150, 900)  [blue outlier]
+        //   s2: (52, 152, 15)   [authentic clear tuple -> medoid winner!]
+        //   s3: (900, 910, 920) [bright cloud]
+        //   s4: (15, 20, 12)    [dark shadow]
+        //   s5: (50, 152, NaN)  [partial-band nodata -> excluded!]
+        // Marginal median across s0..s4 is chimera (50, 152, 15) -> nearest real tuple is s2 (52, 152, 15).
+        // Pixel 1: distance tie between s0 (10,20,30) and s1 (20,10,40) -> earliest s0 wins.
+        // Pixel 2: only partial-band scenes -> NaN across all 3 bands.
+        let scenes = [
+            scene(&[50.0,  10.0, 1.0,   900.0, 20.0, 2.0,   10.0, 30.0, N]),
+            scene(&[10.0,  20.0, N,     150.0, 10.0, 5.0,  900.0, 40.0, 6.0]),
+            scene(&[52.0,  N,    7.0,   152.0, N,    8.0,   15.0, N,    N]),
+            scene(&[900.0, N,    N,     910.0, N,    N,    920.0, N,    N]),
+            scene(&[15.0,  N,    N,      20.0, N,    N,     12.0, N,    N]),
+            scene(&[50.0,  N,    N,     152.0, N,    N,      N,   N,    N]),
+        ];
+        // Note `integer = true` must NOT truncate or disturb medoid selection.
+        let got = select(Selection::Medoid, &scenes, 3, 3, true).unwrap();
+        assert_eq!(got.bands, 3);
+        // Pixel 0 -> exact tuple from s2 (52, 152, 15)
+        assert_eq!([got.values[0], got.values[3], got.values[6]], [52.0, 152.0, 15.0]);
+        // Pixel 1 -> exact tie broken toward earliest scene s0 (10, 20, 30)
+        assert_eq!([got.values[1], got.values[4], got.values[7]], [10.0, 20.0, 30.0]);
+        // Pixel 2 -> partial nodata -> all NaN
+        assert!(got.values[2].is_nan() && got.values[5].is_nan() && got.values[8].is_nan());
+    }
+
+    #[test]
+    fn quality_high_low_and_max_ndvi_stream_in_o1_and_validate_expr() {
+        // 2 bands [Red, NIR], 2 pixels, 3 scenes:
+        // Pixel 0:
+        //   s0: (Red=100, NIR=110) -> NDVI = 10/210 = 0.0476
+        //   s1: (Red=50,  NIR=250) -> NDVI = 200/300 = 0.6667 (highest NDVI)
+        //   s2: (Red=900, NIR=900) -> NDVI = 0.0 (bright cloud, lowest NDVI)
+        // Pixel 1:
+        //   s0: (Red=NaN, NIR=200) -> quality score NaN
+        //   s1: (Red=40,  NIR=80)  -> NDVI = 40/120 = 0.3333
+        //   s2: (Red=40,  NIR=80)  -> tie -> s1 wins!
+        let scenes = [
+            scene(&[100.0, N,    110.0, 200.0]),
+            scene(&[50.0,  40.0, 250.0,  80.0]),
+            scene(&[900.0, 40.0, 900.0,  80.0]),
+        ];
+        let mut fold = Fold::<f32>::new(Selection::MaxNdvi, 2, 2, true)
+            .with_quality_expr(None)
+            .unwrap();
+        for s in &scenes {
+            fold.add_le_bytes(s);
+        }
+        let max_ndvi = fold.finish().unwrap();
+        assert_eq!([max_ndvi.values[0], max_ndvi.values[2]], [50.0, 250.0]);
+        assert_eq!([max_ndvi.values[1], max_ndvi.values[3]], [40.0, 80.0]);
+
+        // quality_low picks scene 2 (brightest / highest cloud index b1) -> s1 has min b1=50!
+        let mut qlow = Fold::<f32>::new(Selection::QualityLow, 2, 2, true)
+            .with_quality_expr(Some("b1"))
+            .unwrap();
+        for s in &scenes {
+            qlow.add_le_bytes(s);
+        }
+        let got_low = qlow.finish().unwrap();
+        assert_eq!([got_low.values[0], got_low.values[2]], [50.0, 250.0]);
+
+        // Validation guards: missing quality_expr, mismatched selection, out-of-range band, multi-part expr.
+        assert!(Fold::<f32>::new(Selection::QualityHigh, 2, 1, false).with_quality_expr(None).is_err());
+        assert!(Fold::<f32>::new(Selection::Mean, 2, 1, false).with_quality_expr(Some("b1")).is_err());
+        assert!(Fold::<f32>::new(Selection::MaxNdvi, 3, 1, false).with_quality_expr(None).is_err());
+        assert!(
+            Fold::<f32>::new(Selection::QualityHigh, 2, 1, false)
+                .with_quality_expr(Some("b3"))
+                .is_err()
+        );
+        assert!(
+            Fold::<f32>::new(Selection::QualityHigh, 2, 1, false)
+                .with_quality_expr(Some("b1;b2"))
+                .is_err()
+        );
     }
 }

@@ -2418,6 +2418,7 @@ impl GpuBackend {
             GpuPixelSelection::Median
             | GpuPixelSelection::Percentile(_)
             | GpuPixelSelection::Iqr
+            | GpuPixelSelection::Medoid
                 if num_scenes >= 6 =>
             {
                 GpuOp::DemHornLanczos3
@@ -2425,13 +2426,14 @@ impl GpuBackend {
             GpuPixelSelection::Median
             | GpuPixelSelection::Percentile(_)
             | GpuPixelSelection::Iqr
+            | GpuPixelSelection::Medoid
             | GpuPixelSelection::Stdev => GpuOp::DemHornCubic,
             _ => GpuOp::FusedColormapBilinear,
         }
     }
 
     /// Unified GPU-accelerated multi-scene mosaic pixel-selection compositing (`First`, `Highest`,
-    /// `Lowest`, `Mean`, `Median`, `Stdev`, `Count`, `Percentile`, `Iqr`) over `2..=32` aligned `f32` scenes.
+    /// `Lowest`, `Mean`, `Median`, `Stdev`, `Count`, `Percentile`, `Iqr`, `Medoid`) over `2..=32` aligned `f32` scenes.
     ///
     /// Collapses the single-band `f32`, multi-band `f32`, fused single-band styled (PNG `IndexedU8`
     /// / GPU JPEG FDCT / WebP / RawRgba), and fused 3-band RGB styled paths behind one dispatch

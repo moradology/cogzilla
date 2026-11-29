@@ -3,13 +3,13 @@ struct MosaicParams {
     height: u32,
     plane_stride: u32,
     num_scenes: u32,
-    /// 0=First, 1=Highest, 2=Lowest, 3=Mean, 4=Median, 5=Stdev, 6=Count, 7=Percentile, 8=Iqr
+    /// 0=First, 1=Highest, 2=Lowest, 3=Mean, 4=Median, 5=Stdev, 6=Count, 7=Percentile, 8=Iqr, 9=Medoid
     method: u32,
-    /// For 3-band RGB entry point: element stride between R, G, and B stacks (`num_scenes * plane_stride`).
+    /// For multi-band entries: element stride between band stacks (`num_scenes * plane_stride`, aligned for DirectBands).
     band_stride: u32,
     /// Normalized quantile `q` in `[0, 1]` for `method == 7u` (`Percentile`).
     quantile: f32,
-    _pad2: u32,
+    num_bands: u32,
     rescale_min: f32,
     inv_range_255: f32,
     inv_range_254: f32,
@@ -99,8 +99,8 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
         return select(nan_f32(), sum / f32(count), count > 0u);
     }
 
-    if (params.method == 4u || params.method == 7u || params.method == 8u) {
-        // Median / Percentile / IQR (in-register insertion sort over up to 32 valid values)
+    if (params.method == 4u || params.method == 7u || params.method == 8u || params.method == 9u) {
+        // Median / Percentile / IQR / 1-band Medoid (in-register insertion sort over up to 32 valid values)
         var vals: array<f32, 32>;
         var count: u32 = 0u;
         for (var s: u32 = 0u; s < n; s = s + 1u) {
@@ -133,6 +133,24 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
             let p75 = interp_sorted_quantile(&vals, count, 0.75);
             return max(p75 - p25, 0.0);
         }
+        // params.method == 9u (1-band Medoid): earliest scene closest to median
+        let m = interp_sorted_quantile(&vals, count, 0.5);
+        var best_d = 0.0;
+        var best_v = vals[0];
+        var found = false;
+        for (var s: u32 = 0u; s < n; s = s + 1u) {
+            let v = scene_planes[base_off + s * params.plane_stride + px_idx];
+            if (is_finite_f32(v)) {
+                let diff = v - m;
+                let d = diff * diff;
+                if (!found || d < best_d) {
+                    best_d = d;
+                    best_v = v;
+                    found = true;
+                }
+            }
+        }
+        return best_v;
     }
 
     if (params.method == 5u) {
@@ -229,6 +247,100 @@ fn mosaic_select_indexed_u8(@builtin(global_invocation_id) gid: vec3<u32>) {
     dst_words[py * words_per_row + word_x] = packed;
 }
 
+fn medoid_select_scene(px_idx: u32, nb: u32) -> i32 {
+    let n = min(params.num_scenes, 32u);
+    if (n == 0u || nb == 0u) {
+        return -1;
+    }
+    // All-B-band validity: a scene participates in marginal medians and candidate selection
+    // only when every band at this pixel is finite.
+    var valid_mask: u32 = 0u;
+    for (var s: u32 = 0u; s < n; s = s + 1u) {
+        var all_ok = true;
+        for (var b: u32 = 0u; b < nb; b = b + 1u) {
+            let v = scene_planes[b * params.band_stride + s * params.plane_stride + px_idx];
+            if (!is_finite_f32(v)) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (all_ok) {
+            valid_mask = valid_mask | (1u << s);
+        }
+    }
+    if (valid_mask == 0u) {
+        return -1;
+    }
+    var dists: array<f32, 32>;
+    for (var s: u32 = 0u; s < n; s = s + 1u) {
+        dists[s] = 0.0;
+    }
+    // Reuse a single 32-float sort register array across all B bands.
+    var vals: array<f32, 32>;
+    for (var b: u32 = 0u; b < nb; b = b + 1u) {
+        let band_off = b * params.band_stride;
+        var count: u32 = 0u;
+        for (var s: u32 = 0u; s < n; s = s + 1u) {
+            if ((valid_mask & (1u << s)) != 0u) {
+                let v = scene_planes[band_off + s * params.plane_stride + px_idx];
+                var j = count;
+                while (j > 0u && vals[j - 1u] > v) {
+                    vals[j] = vals[j - 1u];
+                    j -= 1u;
+                }
+                vals[j] = v;
+                count += 1u;
+            }
+        }
+        let med = interp_sorted_quantile(&vals, count, 0.5);
+        for (var s: u32 = 0u; s < n; s = s + 1u) {
+            if ((valid_mask & (1u << s)) != 0u) {
+                let diff = scene_planes[band_off + s * params.plane_stride + px_idx] - med;
+                dists[s] = dists[s] + diff * diff;
+            }
+        }
+    }
+    var best_d = 0.0;
+    var best_s: u32 = 0u;
+    var found = false;
+    for (var s: u32 = 0u; s < n; s = s + 1u) {
+        if ((valid_mask & (1u << s)) != 0u) {
+            let d = dists[s];
+            // Strict `<` ensures earliest scene in stack order wins exact distance ties.
+            if (!found || d < best_d) {
+                best_d = d;
+                best_s = s;
+                found = true;
+            }
+        }
+    }
+    return select(-1, i32(best_s), found);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn mosaic_select_medoid_bands(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.width || py >= params.height) {
+        return;
+    }
+    let idx = py * params.width + px;
+    let nb = params.num_bands;
+    let best_s = medoid_select_scene(idx, nb);
+    if (best_s < 0) {
+        let nan_bits = bitcast<u32>(nan_f32());
+        for (var b: u32 = 0u; b < nb; b = b + 1u) {
+            dst_words[b * params.plane_stride + idx] = nan_bits;
+        }
+        return;
+    }
+    let s = u32(best_s);
+    for (var b: u32 = 0u; b < nb; b = b + 1u) {
+        let v = scene_planes[b * params.band_stride + s * params.plane_stride + idx];
+        dst_words[b * params.plane_stride + idx] = bitcast<u32>(v);
+    }
+}
+
 @compute @workgroup_size(16, 16, 1)
 fn mosaic_select_rgb_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px = gid.x;
@@ -237,6 +349,22 @@ fn mosaic_select_rgb_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let idx = py * params.width + px;
+    if (params.method == 9u) {
+        let best_s = medoid_select_scene(idx, 3u);
+        if (best_s < 0) {
+            dst_words[idx] = 0u;
+            return;
+        }
+        let s = u32(best_s);
+        let r = scene_planes[s * params.plane_stride + idx];
+        let g = scene_planes[params.band_stride + s * params.plane_stride + idx];
+        let b = scene_planes[2u * params.band_stride + s * params.plane_stride + idx];
+        let r8 = u32(clamp((r - params.rescale_min) * params.inv_range_255, 0.0, 255.0));
+        let g8 = u32(clamp((g - params.rescale_min_g) * params.inv_range_255_g, 0.0, 255.0));
+        let b8 = u32(clamp((b - params.rescale_min_b) * params.inv_range_255_b, 0.0, 255.0));
+        dst_words[idx] = r8 | (g8 << 8u) | (b8 << 16u) | 0xff000000u;
+        return;
+    }
     let r = select_pixel_at(0u, idx);
     let g = select_pixel_at(params.band_stride, idx);
     let b = select_pixel_at(2u * params.band_stride, idx);

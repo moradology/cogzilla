@@ -8358,3 +8358,241 @@ async fn issue_728_mosaic_percentiles_and_iqr_end_to_end() {
     srv_task.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+fn write_synthetic_u16_3band_4326_geotiff(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    bounds: [f64; 4],
+    rgb: [u16; 3],
+) {
+    let mut pixels = Vec::<u16>::with_capacity((width * height * 3) as usize);
+    for _ in 0..(width * height) {
+        pixels.extend_from_slice(&rgb);
+    }
+    let mut buf = Vec::<u8>::new();
+    buf.extend_from_slice(b"II");
+    buf.extend_from_slice(&42u16.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+
+    let num_entries: u16 = 14;
+    let ifd_size = 2 + (num_entries as usize) * 12 + 4;
+    let bps_off = (8 + ifd_size) as u32;
+    let scale_off = bps_off + 6;
+    let tiepoint_off = scale_off + 24;
+    let geokey_off = tiepoint_off + 48;
+    let pixel_off = geokey_off + 24;
+    let pixel_bytes = (pixels.len() * 2) as u32;
+
+    let push_entry = |b: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+        b.extend_from_slice(&tag.to_le_bytes());
+        b.extend_from_slice(&ty.to_le_bytes());
+        b.extend_from_slice(&count.to_le_bytes());
+        b.extend_from_slice(&val.to_le_bytes());
+    };
+
+    buf.extend_from_slice(&num_entries.to_le_bytes());
+    push_entry(&mut buf, 256, 4, 1, width);
+    push_entry(&mut buf, 257, 4, 1, height);
+    push_entry(&mut buf, 258, 3, 3, bps_off);
+    push_entry(&mut buf, 259, 3, 1, 1);
+    push_entry(&mut buf, 262, 3, 1, 1);
+    push_entry(&mut buf, 273, 4, 1, pixel_off);
+    push_entry(&mut buf, 277, 3, 1, 3);
+    push_entry(&mut buf, 278, 4, 1, height);
+    push_entry(&mut buf, 279, 4, 1, pixel_bytes);
+    push_entry(&mut buf, 284, 3, 1, 1);
+    push_entry(&mut buf, 33550, 12, 3, scale_off);
+    push_entry(&mut buf, 33922, 12, 6, tiepoint_off);
+    push_entry(&mut buf, 34735, 3, 12, geokey_off);
+    push_entry(&mut buf, 42113, 2, 2, u32::from_le_bytes([b'0', 0, 0, 0]));
+    buf.extend_from_slice(&0u32.to_le_bytes());
+
+    for _ in 0..3 {
+        buf.extend_from_slice(&16u16.to_le_bytes());
+    }
+    let sx = (bounds[2] - bounds[0]) / width as f64;
+    let sy = (bounds[3] - bounds[1]) / height as f64;
+    for v in [sx, sy, 0.0f64] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [0.0f64, 0.0, 0.0, bounds[0], bounds[3], 0.0] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [1u16, 1, 0, 2, 1024, 0, 1, 2, 2048, 0, 1, 4326] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for &p in &pixels {
+        buf.extend_from_slice(&p.to_le_bytes());
+    }
+    std::fs::write(path, &buf).unwrap();
+}
+
+/// Issue #727: multi-band `medoid` eliminates RGB spectral chimeras (100% tuple membership,
+/// GPU==CPU parity), plus streaming O(1)-memory `max_ndvi` & `quality_high`/`quality_low` + `?quality_expr=`.
+#[tokio::test]
+async fn issue_727_mosaic_medoid_and_quality_expr_end_to_end() {
+    let tmp = std::env::temp_dir().join(format!("cogzilla_727_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let bounds = [-122.6953125, 37.71859032558816, -122.34375, 37.996162679728116];
+    let rgb_tuples: [[u16; 3]; 6] = [
+        [900, 910, 920],
+        [52, 152, 15],
+        [50, 900, 10],
+        [10, 150, 900],
+        [15, 20, 15],
+        [50, 152, 0],
+    ];
+    let mut rgb_paths = Vec::new();
+    for (idx, &rgb) in rgb_tuples.iter().enumerate() {
+        let p = tmp.join(format!("rgb_{idx}.tif"));
+        write_synthetic_u16_3band_4326_geotiff(&p, 32, 32, bounds, rgb);
+        rgb_paths.push(p.to_string_lossy().into_owned());
+    }
+    let rgb_mj = tmp.join("rgb_mosaic.json");
+    std::fs::write(
+        &rgb_mj,
+        serde_json::json!({
+            "mosaicjson": "0.0.3",
+            "minzoom": 8,
+            "maxzoom": 12,
+            "quadkey_zoom": 10,
+            "bounds": bounds,
+            "center": [(bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0, 10],
+            "tiles": { "0230102033": rgb_paths }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ndvi_pairs: [(u16, u16); 3] = [(900, 900), (100, 500), (200, 250)];
+    let mut ndvi_paths = Vec::new();
+    for (idx, &(r, nir)) in ndvi_pairs.iter().enumerate() {
+        let p = tmp.join(format!("rn_{idx}.tif"));
+        write_synthetic_u16_2band_4326_geotiff(&p, 32, 32, bounds, r, nir, None);
+        ndvi_paths.push(p.to_string_lossy().into_owned());
+    }
+    let ndvi_mj = tmp.join("ndvi_mosaic.json");
+    std::fs::write(
+        &ndvi_mj,
+        serde_json::json!({
+            "mosaicjson": "0.0.3",
+            "minzoom": 8,
+            "maxzoom": 12,
+            "quadkey_zoom": 10,
+            "bounds": bounds,
+            "center": [(bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0, 10],
+            "tiles": { "0230102033": ndvi_paths }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let _ = serve_listener(engine, listener).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+    let rgb_mp = rgb_mj.to_string_lossy().to_string();
+    let ndvi_mp = ndvi_mj.to_string_lossy().to_string();
+    let bbox_str = format!("{},{},{},{}", bounds[0], bounds[1], bounds[2], bounds[3]);
+
+    // 1. Compare median (creates chimera [50, 152, 15]) vs medoid (exact tuple [52, 152, 15])
+    let r_med = client
+        .get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={rgb_mp}&pixel_selection=median&return_mask=false"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_med.status(), 200);
+    let (_, v_med) = decode_npy_any(&r_med.bytes().await.unwrap());
+    let med_tuple = [v_med[0] as u16, v_med[1024] as u16, v_med[2048] as u16];
+
+    let r_medoid = client
+        .get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={rgb_mp}&pixel_selection=medoid&return_mask=false"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_medoid.status(), 200);
+    let (_, v_medoid) = decode_npy_any(&r_medoid.bytes().await.unwrap());
+    let medoid_tuple = [v_medoid[0] as u16, v_medoid[1024] as u16, v_medoid[2048] as u16];
+    assert_eq!(medoid_tuple, [52, 152, 15]);
+    assert!(!rgb_tuples[..5].contains(&med_tuple), "expected chimera {med_tuple:?}");
+    assert!(rgb_tuples[..5].contains(&medoid_tuple), "100% tuple membership");
+
+    let r_tile = client
+        .get(format!("{base}/mosaicjson/tiles/WebMercatorQuad/10/163/395.f32?url={rgb_mp}&pixel_selection=medoid"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_tile.status(), 200);
+    let tb = r_tile.bytes().await.unwrap();
+    let tile_rgb = [
+        f32::from_le_bytes(tb[0..4].try_into().unwrap()) as u16,
+        f32::from_le_bytes(tb[256 * 256 * 4..256 * 256 * 4 + 4].try_into().unwrap()) as u16,
+        f32::from_le_bytes(tb[2 * 256 * 256 * 4..2 * 256 * 256 * 4 + 4].try_into().unwrap()) as u16,
+    ];
+    assert_eq!(tile_rgb, [52, 152, 15]);
+
+    // 2. Streaming O(1) max_ndvi & quality_high / quality_low
+    let r_ndvi = client
+        .get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={ndvi_mp}&pixel_selection=max_ndvi&return_mask=false"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ndvi.status(), 200);
+    let (_, v_ndvi) = decode_npy_any(&r_ndvi.bytes().await.unwrap());
+    assert_eq!([v_ndvi[0] as u16, v_ndvi[1024] as u16], [100, 500]);
+
+    let r_qhigh = client
+        .get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={ndvi_mp}&pixel_selection=quality_high&quality_expr=(b2-b1)/(b2%2Bb1)&return_mask=false"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_qhigh.status(), 200);
+    let (_, v_qhigh) = decode_npy_any(&r_qhigh.bytes().await.unwrap());
+    assert_eq!([v_qhigh[0] as u16, v_qhigh[1024] as u16], [100, 500]);
+
+    let r_qlow = client
+        .get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={ndvi_mp}&pixel_selection=quality_low&quality_expr=b1&return_mask=false"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_qlow.status(), 200);
+    let (_, v_qlow) = decode_npy_any(&r_qlow.bytes().await.unwrap());
+    assert_eq!([v_qlow[0] as u16, v_qlow[1024] as u16], [100, 500]);
+
+    // 3. Semantic 400 validation errors for quality_expr misuse
+    let r_missing_qexpr = client
+        .get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={ndvi_mp}&pixel_selection=quality_high"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_missing_qexpr.status(), 400);
+
+    let r_bad_method = client
+        .get(format!("{base}/mosaicjson/bbox/{bbox_str}/32x32.npy?url={ndvi_mp}&pixel_selection=mean&quality_expr=b1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad_method.status(), 400);
+
+    let r_cog_qexpr = client
+        .get(format!("{base}/cog/info?url={}&quality_expr=b1", ndvi_paths[0]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cog_qexpr.status(), 400);
+
+    println!(
+        "[#727 demo] 5-scene RGB stack -> median={med_tuple:?} (chimera!), medoid={medoid_tuple:?} (100% authentic scene s1 tuple), max_ndvi/quality_high=({}, {}), quality_low=({}, {})",
+        v_ndvi[0], v_ndvi[1024], v_qlow[0], v_qlow[1024]
+    );
+
+    srv_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}

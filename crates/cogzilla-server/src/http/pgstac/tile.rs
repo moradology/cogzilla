@@ -179,7 +179,7 @@ pub(super) async fn render_non_mercator_tms_tile(
                     };
                     let integer = crate::http::reads_whole_numbers(pq.unscale, &bands, full.sample_type);
                     selecting = Some((
-                        fold_within_limits(method, scenes.len(), count, dim * dim, integer, false)?,
+                        fold_within_limits(method, query.quality_expr.as_deref(), scenes.len(), count, dim * dim, integer, false)?,
                         paint,
                         count,
                     ));
@@ -444,6 +444,7 @@ pub(super) async fn tile(
     let (resampling, reproject) = (query.resampling, query.reproject);
     let asset_as_band = query.asset_as_band;
     let selection = query.selection;
+    let quality_expr = query.quality_expr;
     let return_mask = pq.return_mask;
     let jpeg_quality = pq.jpeg_quality;
     let engine = ctx.engine;
@@ -538,6 +539,7 @@ pub(super) async fn tile(
                     as_band: asset_as_band,
                     expression: expression.clone(),
                     selection: selection.unwrap_or(Selection::First),
+                    quality_expr: quality_expr.clone(),
                     resampling,
                     reproject,
                     nodata,
@@ -736,7 +738,7 @@ pub(super) async fn tile(
                 let bands = TileEngine::value_bands(&treq.bands);
                 // The median has to hold every scene, so it is refused before anything is
                 // read when that would be too much.
-                let mut fold = fold_within_limits::<f32>(method, scenes.len(), bands, dim * dim, integer, true)?;
+                let mut fold = fold_within_limits::<f32>(method, quality_expr.as_deref(), scenes.len(), bands, dim * dim, integer, true)?;
                 // For an array each scene's values are brought to whole numbers first, where
                 // the raster's are: rio-tiler's scenes are in the raster's type before the
                 // method sees them, and a mean cut off after is otherwise half a level low.
@@ -752,7 +754,9 @@ pub(super) async fn tile(
                 } else {
                     engine.mosaic_scene_values(&scenes, &treq, |scene| fold.add_le_bytes(scene)).await?;
                 }
-                let selected = fold.finish();
+                let selected = fold
+                    .try_gpu_composite(engine, dim as u32, dim as u32)
+                    .or_else(|| fold.finish());
                 if array {
                     // A count is of bytes and a deviation of doubles; the rest are in the
                     // type that holds every asset read, rounded where that is of whole numbers.

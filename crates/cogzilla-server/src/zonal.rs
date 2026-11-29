@@ -3502,6 +3502,7 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats(
     unscale: bool,
     nodata_override: Option<f32>,
     method: crate::http::pixel_selection::Selection,
+    quality_expr: Option<&str>,
     max_fold_bytes: usize,
     opts: &StatsOptions,
 ) -> Result<Option<(serde_json::Value, Vec<String>)>, EngineError> {
@@ -3513,7 +3514,8 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats(
     let crs = engine.get_or_build_crs(primary)?;
 
     // Single-asset fast path: exact parity with POST /cog/statistics for identity methods.
-    // Exclude non-identity aggregations (count, dispersion stdev/iqr, last-band selectors).
+    // Exclude non-identity aggregations (`count`, dispersion `stdev`/`iqr`, last-band selectors)
+    // and defer `quality_*` / `max_ndvi` validation until band count is known below when needed.
     if assets.len() == 1
         && !matches!(
             method,
@@ -3522,6 +3524,9 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats(
                 | Selection::Iqr
                 | Selection::LastBandHigh
                 | Selection::LastBandLow
+                | Selection::MaxNdvi
+                | Selection::QualityHigh
+                | Selection::QualityLow
         )
     {
         let Some(stats) = compute_native_exact_polygon_stats(
@@ -3715,7 +3720,9 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats(
                 | cogzilla_raster::SampleType::Int64
         );
     let absent = nodata_override.or(primary.index.nodata).unwrap_or(0.0);
-    let mut fold = Fold::<f32>::new(method, nb, n_px, integer).absent_as(absent);
+    let mut fold = Fold::<f32>::new(method, nb, n_px, integer)
+        .absent_as(absent)
+        .with_quality_expr(quality_expr)?;
     let mut taken = 0usize;
     let mut used_assets: Vec<String> = Vec::new();
     let mut scene_buf = vec![f32::NAN; scene_samples];
