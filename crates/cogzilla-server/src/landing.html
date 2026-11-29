@@ -1102,7 +1102,15 @@ async function tilejson(urls, params, kind) {
       ? 'The server refused that source (403). It is outside COGZILLA_ALLOWED_URL_PREFIXES.'
       : 'Could not open that source (' + r.status + '): ' + body);
   }
-  return r.json();
+  const tj = await r.json();
+  // Defensive: on HTTPS pages, upgrade same-host `http://` tile URLs to `https://` so
+  // browsers never block tiles as mixed content (even behind proxy changes or stale caches).
+  if (location.protocol === 'https:' && Array.isArray(tj.tiles)) {
+    tj.tiles = tj.tiles.map((u) =>
+      u.startsWith('http://' + location.host + '/') ? 'https://' + u.slice(7) : u
+    );
+  }
+  return tj;
 }
 
 let generation = 0;
