@@ -478,7 +478,7 @@ pub async fn read_sparse_chunks_for_band_with_caps(
     max_concurrency: usize,
     caps: &ZarrCaps,
 ) -> Result<ZarrSparseChunks, ZarrError> {
-    let probe = ChunkWindow::from_pixel_bounds(meta, 0, 0, 1, 1)?;
+    let probe = ChunkWindow::from_pixel_window(meta, 0, 0, 1, 1)?;
     let scale_offset = meta.scale_offset();
     if chunks.is_empty() {
         return Ok(ZarrSparseChunks {

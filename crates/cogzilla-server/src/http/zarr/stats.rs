@@ -270,7 +270,14 @@ pub(super) async fn handle_post_points(
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
-    let band_idx = resolve_band_index(&store, &group, &sel_var, q).await?;
+    let band_idx = match resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await? {
+        ZarrBandSelection::Single(idx) => idx,
+        ZarrBandSelection::Temporal(_) => {
+            return Err(ZarrError::InvalidSelection {
+                detail: "temporal reducers are not supported on POST /zarr/points".into(),
+            });
+        }
+    };
     let coord_crs_model = match q.coord_crs {
         Some(code) => Some(CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
             crs: format!("EPSG:{code}"),
@@ -300,7 +307,7 @@ pub(super) async fn handle_post_points(
             detail: other.to_string(),
         },
     })?;
-    Ok(json_ok(&doc, "application/json"))
+    Ok(super::json_ok(&doc, "application/json"))
 }
 
 #[allow(clippy::too_many_arguments)]
