@@ -65,8 +65,6 @@ pub enum ParamKind {
     FloatSchemaInt,
     /// Optional floating-point number (`number | null`).
     OptionalFloat,
-    /// Boolean flag (`"type": "boolean"` in JSON schema, lax bool coercion).
-    Bool,
 }
 
 /// Default value advertised in `/algorithms/{id}` JSON schema.
@@ -234,14 +232,6 @@ impl AlgorithmDef {
                     obj.insert("minimum".into(), json!(p.min));
                     obj.insert("title".into(), Value::String(p.title.into()));
                     obj.insert("type".into(), Value::String("number".into()));
-                }
-                ParamKind::Bool => {
-                    obj.insert("default".into(), default_to_json(p.default));
-                    if let Some(desc) = p.description {
-                        obj.insert("description".into(), Value::String(desc.into()));
-                    }
-                    obj.insert("title".into(), Value::String(p.title.into()));
-                    obj.insert("type".into(), Value::String("boolean".into()));
                 }
             }
             parameters.insert(p.name.into(), Value::Object(obj));
@@ -966,6 +956,8 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[18].name,
     ALGORITHMS[19].name,
     ALGORITHMS[20].name,
+    ALGORITHMS[21].name,
+    ALGORITHMS[22].name,
 ];
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).

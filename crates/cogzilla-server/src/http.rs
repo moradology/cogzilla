@@ -1728,12 +1728,12 @@ fn build_band_request(
                     }
                 };
                 let (rescale_min, rescale_max) = if matches!(post, Some(SpectralExpr::SarRgb)) {
-                    match pq.rescale.len() {
+                    match rescale_vals.len() {
                         0 => ([-20.0, -25.0, 0.0], [0.0, -5.0, 15.0]),
-                        1 => ([pq.rescale[0].0; 3], [pq.rescale[0].1; 3]),
+                        1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
                         3 => (
-                            [pq.rescale[0].0, pq.rescale[1].0, pq.rescale[2].0],
-                            [pq.rescale[0].1, pq.rescale[1].1, pq.rescale[2].1],
+                            [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
+                            [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
                         ),
                         n => {
                             return Err(EngineError::BadRequest(format!(
@@ -1742,27 +1742,27 @@ fn build_band_request(
                         }
                     }
                 } else if matches!(post, Some(SpectralExpr::Db)) || pq.speckle_to_db {
-                    let r = pq.rescale.first().copied().unwrap_or((-25.0, 0.0));
+                    let r = rescale_vals.first().copied().unwrap_or((-25.0, 0.0));
                     ([r.0; 3], [r.1; 3])
                 } else if matches!(post, Some(SpectralExpr::Evi)) {
-                    let r = pq.rescale.first().copied().unwrap_or((-0.2, 0.8));
+                    let r = rescale_vals.first().copied().unwrap_or((-0.2, 0.8));
                     ([r.0; 3], [r.1; 3])
                 } else if post.is_some() {
-                    let r = pq.rescale.first().copied().unwrap_or((-1.0, 1.0));
+                    let r = rescale_vals.first().copied().unwrap_or((-1.0, 1.0));
                     ([r.0; 3], [r.1; 3])
                 } else if bands_1based.len() == 3 {
                     let dr = default_rescale_for_dtype(sample_type, true);
-                    match pq.rescale.len() {
+                    match rescale_vals.len() {
                         0 => ([dr.0; 3], [dr.1; 3]),
-                        1 => ([pq.rescale[0].0; 3], [pq.rescale[0].1; 3]),
+                        1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
                         3 => (
-                            [pq.rescale[0].0, pq.rescale[1].0, pq.rescale[2].0],
-                            [pq.rescale[0].1, pq.rescale[1].1, pq.rescale[2].1],
+                            [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
+                            [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
                         ),
                         _ => ([dr.0; 3], [dr.1; 3]),
                     }
                 } else {
-                    let r = pq.rescale.first().copied().unwrap_or((0.0, 0.5));
+                    let r = rescale_vals.first().copied().unwrap_or((0.0, 0.5));
                     ([r.0; 3], [r.1; 3])
                 };
                 return Ok(BandRequest::Speckle {

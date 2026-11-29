@@ -141,6 +141,7 @@ impl BandRequest {
             | Self::SarRgb { .. }
             | Self::Terrain { .. }
             | Self::CustomExprRgb { .. } => 3,
+            Self::Dem { algorithm, .. } => algorithm.output_channels(),
             Self::MultiBand { bands_1based } => bands_1based.len().max(1),
             Self::CustomExprMulti { progs } => progs.len().max(1),
             Self::Speckle {
