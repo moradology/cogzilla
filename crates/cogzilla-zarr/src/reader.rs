@@ -492,65 +492,84 @@ async fn read_chunk_coords_for_band_with_caps(
         .map(|(slot, &(tx, ty))| (slot, tx, ty))
         .collect();
 
-    let results: Vec<Result<(usize, Option<DecodedBand>), ZarrError>> = stream::iter(jobs)
-        .map(|(slot, tx, ty)| {
-            let sharding = sharding.clone();
-            let index_cache = Arc::clone(&index_cache);
-            async move {
-                let decoded_opt = if let Some(ref scfg) = sharding {
+    let mut blocks: Vec<Option<DecodedBand>> = (0..count).map(|_| None).collect();
+
+    if let Some(ref scfg) = sharding {
+        let results: Vec<Result<(usize, Option<DecodedBand>), ZarrError>> = stream::iter(jobs)
+            .map(|(slot, tx, ty)| {
+                let scfg = Arc::clone(scfg);
+                let index_cache = Arc::clone(&index_cache);
+                async move {
                     let idx: Vec<u64> = match tz {
                         Some(z) => vec![z, ty as u64, tx as u64],
                         None => vec![ty as u64, tx as u64],
                     };
-                    read_sharded_inner_chunk(store, prefix, meta, scfg, &index_cache, &idx).await?
+                    let decoded_opt =
+                        read_sharded_inner_chunk(store, prefix, meta, &scfg, &index_cache, &idx)
+                            .await?;
+                    let Some(decoded_bytes) = decoded_opt else {
+                        return Ok((slot, None));
+                    };
+                    let plane_bytes =
+                        extract_2d_plane(meta, tile_h as usize, tile_w as usize, &decoded_bytes, lz)?;
+                    let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
+                    let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
+                    let band = bytes_to_decoded_band(
+                        plane_bytes,
+                        meta.dtype,
+                        tile_w,
+                        tile_h,
+                        valid_w,
+                        valid_h,
+                        nodata,
+                    );
+                    Ok((slot, Some(band)))
+                }
+            })
+            .buffer_unordered(concurrency)
+            .collect()
+            .await;
+
+        for res in results {
+            let (slot, band_opt) = res?;
+            blocks[slot] = band_opt;
+        }
+    } else {
+        let keys: Vec<String> = jobs
+            .iter()
+            .map(|&(_, tx, ty)| {
+                let rel_key = match tz {
+                    Some(z) => meta.chunk_key(&[z, ty as u64, tx as u64]),
+                    None => meta.chunk_key(&[ty as u64, tx as u64]),
+                };
+                if prefix.is_empty() {
+                    rel_key
                 } else {
-                    let rel_key = match tz {
-                        Some(z) => meta.chunk_key(&[z, ty as u64, tx as u64]),
-                        None => meta.chunk_key(&[ty as u64, tx as u64]),
-                    };
-                    let full_key = if prefix.is_empty() {
-                        rel_key
-                    } else {
-                        format!("{prefix}/{rel_key}")
-                    };
-                    let Some(raw) = store.get(&full_key).await? else {
-                        if has_fill {
-                            return Ok((slot, None));
-                        }
-                        return Err(ZarrError::MissingChunk {
-                            chunk_key: full_key,
-                        });
-                    };
-                    Some(decode_chunk_bytes(meta, &raw, &full_key)?)
-                };
-
-                let Some(decoded_bytes) = decoded_opt else {
-                    return Ok((slot, None));
-                };
-                let plane_bytes =
-                    extract_2d_plane(meta, tile_h as usize, tile_w as usize, &decoded_bytes, lz)?;
-                let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
-                let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
-                let band = bytes_to_decoded_band(
-                    plane_bytes,
-                    meta.dtype,
-                    tile_w,
-                    tile_h,
-                    valid_w,
-                    valid_h,
-                    nodata,
-                );
-                Ok((slot, Some(band)))
-            }
-        })
-        .buffer_unordered(concurrency)
-        .collect()
-        .await;
-
-    let mut blocks: Vec<Option<DecodedBand>> = (0..count).map(|_| None).collect();
-    for res in results {
-        let (slot, band_opt) = res?;
-        blocks[slot] = band_opt;
+                    format!("{prefix}/{rel_key}")
+                }
+            })
+            .collect();
+        let payloads =
+            crate::virtual_store::fetch_chunk_payloads(store, &keys, has_fill, concurrency).await?;
+        for (((slot, tx, ty), key), raw_opt) in jobs.into_iter().zip(keys).zip(payloads) {
+            let Some(raw) = raw_opt else {
+                continue;
+            };
+            let decoded_bytes = decode_chunk_bytes(meta, &raw, &key)?;
+            let plane_bytes =
+                extract_2d_plane(meta, tile_h as usize, tile_w as usize, &decoded_bytes, lz)?;
+            let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
+            let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
+            blocks[slot] = Some(bytes_to_decoded_band(
+                plane_bytes,
+                meta.dtype,
+                tile_w,
+                tile_h,
+                valid_w,
+                valid_h,
+                nodata,
+            ));
+        }
     }
 
     Ok(blocks)

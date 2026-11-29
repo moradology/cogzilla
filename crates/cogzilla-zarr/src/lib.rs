@@ -41,12 +41,17 @@ pub mod reader;
 pub mod sel;
 pub mod select;
 pub mod sharding;
+pub mod virtual_store;
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-pub use codecs::{MAX_DECODED_CHUNK_BYTES, SUPPORTED_CODECS, decode_chunk_bytes};
+pub use codecs::{MAX_DECODED_CHUNK_BYTES, SUPPORTED_CODECS, decode_chunk_bytes, hdf5_fletcher32};
+pub use virtual_store::{
+    ChunkLocation, VirtualChunkResolver, VirtualZarrStore, fetch_chunk_payloads,
+    is_local_or_non_remote_uri,
+};
 pub use crs::{ZarrCrs, resolve_crs};
 pub use geo::{ZarrGeo, read_coord_1d, resolve_geo};
 pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode, ZarrStore};

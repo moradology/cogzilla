@@ -293,8 +293,7 @@ pub async fn read_coord_1d(
     }
     let n_chunks = len.div_ceil(c);
     let prefix = array_prefix.trim_matches('/');
-    let mut out = Vec::with_capacity(len);
-
+    let mut keys = Vec::with_capacity(n_chunks);
     for ci in 0..n_chunks {
         let rel = meta.chunk_key(&[ci as u64]);
         let full_key = if prefix.is_empty() {
@@ -302,8 +301,20 @@ pub async fn read_coord_1d(
         } else {
             format!("{prefix}/{rel}")
         };
+        keys.push(full_key);
+    }
+    let payloads = crate::virtual_store::fetch_chunk_payloads(
+        store,
+        &keys,
+        meta.fill_value.is_some(),
+        16,
+    )
+    .await?;
+
+    let mut out = Vec::with_capacity(len);
+    for (ci, (full_key, raw_opt)) in keys.into_iter().zip(payloads).enumerate() {
         let valid_elems = (len - ci * c).min(c);
-        let Some(raw) = store.get(&full_key).await? else {
+        let Some(raw) = raw_opt else {
             if let Some(fv) = meta.fill_value {
                 out.extend(std::iter::repeat_n(fv, valid_elems));
                 continue;

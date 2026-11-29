@@ -92,6 +92,16 @@ impl RemoteRangeCoalescer {
         !self.window.is_zero()
     }
 
+    #[inline]
+    pub fn gap_threshold(&self) -> u64 {
+        self.gap_threshold
+    }
+
+    #[inline]
+    pub fn max_span_bytes(&self) -> u64 {
+        self.max_span_bytes
+    }
+
     /// Submit a set of `(offset, len)` remote byte ranges for `dataset_id`, coalescing with any
     /// concurrent requests arriving within `self.window`. Returns one `Result<Bytes, Arc<IoError>>`
     /// per input range in the exact input order.
