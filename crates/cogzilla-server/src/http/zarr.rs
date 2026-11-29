@@ -2300,6 +2300,20 @@ async fn maybe_upgrade_kerchunk_parquet(
     Ok((hierarchy, None))
 }
 
+async fn open_hdf5_with_single_object(
+    backing: SingleObjectZarrStore,
+    uri: &str,
+    prefetched_head: Option<Vec<u8>>,
+) -> Result<(Arc<ZarrHierarchy>, Option<Arc<dyn ZarrStore>>), ZarrError> {
+    let hstore = match prefetched_head {
+        Some(head) => cogzilla_zarr::Hdf5Store::open_with_head(backing, "", uri, head).await?,
+        None => cogzilla_zarr::Hdf5Store::open(backing, uri).await?,
+    };
+    let hierarchy = Arc::new(hstore.hierarchy().clone());
+    let vs: Arc<dyn ZarrStore> = Arc::new(hstore);
+    Ok((hierarchy, Some(vs)))
+}
+
 async fn open_remote_hierarchy(
     store: &ServerZarrStore,
     base_uri: &str,
@@ -2328,8 +2342,30 @@ async fn open_remote_hierarchy(
         let vs: Arc<dyn ZarrStore> = Arc::new(kstore);
         return Ok((hierarchy, Some(vs)));
     }
-    let hierarchy = Arc::new(ZarrHierarchy::open(store).await?);
-    maybe_upgrade_kerchunk_parquet(store, base_uri, hierarchy).await
+    if cogzilla_zarr::is_hdf5_path(base_uri) {
+        let backing = SingleObjectZarrStore::remote(base_uri.to_string(), Arc::clone(io));
+        return open_hdf5_with_single_object(backing, base_uri, None).await;
+    }
+    match ZarrHierarchy::open(store).await {
+        Ok(h) => {
+            let hierarchy = Arc::new(h);
+            maybe_upgrade_kerchunk_parquet(store, base_uri, hierarchy).await
+        }
+        Err(orig_err @ ZarrError::NotAZarrStore { .. }) => {
+            // Extensionless remote URL fallback: sniff speculative head for HDF5 / NetCDF-3 magic.
+            let backing = SingleObjectZarrStore::remote(base_uri.to_string(), Arc::clone(io));
+            if let Ok(Some(head)) = backing
+                .get_range("", 0, cogzilla_zarr::hdf5::SPECULATIVE_HEAD_BYTES)
+                .await
+                && (cogzilla_zarr::is_netcdf3_magic(&head)
+                    || cogzilla_zarr::has_hdf5_magic(&head))
+            {
+                return open_hdf5_with_single_object(backing, base_uri, Some(head)).await;
+            }
+            Err(orig_err)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 async fn open_icechunk_store(
@@ -2498,23 +2534,42 @@ async fn open_store_and_hierarchy_with_ref(
                     url.to_string(),
                     Arc::clone(io),
                 );
-                let bytes = read_local_file_capped(
-                    file_path.to_path_buf(),
-                    url.to_string(),
-                    cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES,
-                )
-                .await?
-                .ok_or_else(|| ZarrError::NotFound {
-                    key: url.to_string(),
-                })?;
-                let kstore = cogzilla_zarr::KerchunkStore::from_json_bytes(
-                    backing,
-                    url,
-                    &bytes,
-                )?;
-                let h = Arc::new(kstore.open_hierarchy().await?);
-                let vs: Arc<dyn ZarrStore> = Arc::new(kstore);
-                (ServerZarrStore::Virtual(Arc::clone(&vs)), h, Some(vs))
+                let head = backing
+                    .get_range("", 0, cogzilla_zarr::hdf5::SPECULATIVE_HEAD_BYTES)
+                    .await?
+                    .ok_or_else(|| ZarrError::NotFound {
+                        key: url.to_string(),
+                    })?;
+                if cogzilla_zarr::is_netcdf3_magic(&head)
+                    || cogzilla_zarr::has_hdf5_magic(&head)
+                    || cogzilla_zarr::is_hdf5_path(url)
+                {
+                    let (h, vs_opt) =
+                        open_hdf5_with_single_object(backing, url, Some(head)).await?;
+                    let out_s = match &vs_opt {
+                        Some(vs) => ServerZarrStore::Virtual(Arc::clone(vs)),
+                        None => store,
+                    };
+                    (out_s, h, vs_opt)
+                } else {
+                    let bytes = read_local_file_capped(
+                        file_path.to_path_buf(),
+                        url.to_string(),
+                        cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES,
+                    )
+                    .await?
+                    .ok_or_else(|| ZarrError::NotFound {
+                        key: url.to_string(),
+                    })?;
+                    let kstore = cogzilla_zarr::KerchunkStore::from_json_bytes(
+                        backing,
+                        url,
+                        &bytes,
+                    )?;
+                    let h = Arc::new(kstore.open_hierarchy().await?);
+                    let vs: Arc<dyn ZarrStore> = Arc::new(kstore);
+                    (ServerZarrStore::Virtual(Arc::clone(&vs)), h, Some(vs))
+                }
             } else {
                 let h = Arc::new(ZarrHierarchy::open(&store).await?);
                 let (h, vs_opt) = maybe_upgrade_kerchunk_parquet(&store, url, h).await?;
@@ -2575,9 +2630,16 @@ async fn open_store_and_hierarchy_with_ref(
 
             // Probe root metadata validator cheaply via shared CogStore HEAD (ETag / Last-Modified)
             let mut remote_validator = String::new();
-            if cogzilla_zarr::is_kerchunk_json_path(base_uri) {
+            if cogzilla_zarr::is_kerchunk_json_path(base_uri)
+                || cogzilla_zarr::is_hdf5_path(base_uri)
+            {
                 if let Some(v) = io.head_uri_validator(base_uri).await {
-                    remote_validator = format!("kerchunk:{v}");
+                    let prefix = if cogzilla_zarr::is_hdf5_path(base_uri) {
+                        "hdf5"
+                    } else {
+                        "kerchunk"
+                    };
+                    remote_validator = format!("{prefix}:{v}");
                 }
             } else {
                 for meta_name in ["zarr.json", ".zmetadata"] {
@@ -6929,6 +6991,711 @@ mod tests {
             eprintln!("ICECHUNK_T1_STATS={}", s1_json["b1"]);
         }
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn native_hdf5_netcdf4_serves_local_remote_zarr_and_stac_with_filter_mask_and_501s() {
+        use cogzilla_zarr::hdf5_fletcher32;
+        use http_body_util::BodyExt;
+        use std::collections::HashMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Build a complete, valid HDF5 / NetCDF-4 file in pure Rust:
+        // - Superblock v2
+        // - 1D contiguous coords: lat (16 elems, 31.0 -> 1.0 step -2), lon (16 elems, -31.0 -> -1.0 step +2)
+        // - 2D chunked variable `temp` [16, 16] with [8, 8] chunks (Fixed Array client_id=1 filtered)
+        //   - Filter pipeline: [shuffle(2), zlib(6), fletcher32]
+        //   - Chunk (0,0): filter_mask=0 (all 3 filters active)
+        //   - Chunk (0,1): filter_mask=0b010 (zlib bypassed -> shuffle+fletcher32 only!)
+        //   - Chunk (1,0): filter_mask=0 (all 3 filters active)
+        //   - Chunk (1,1): unallocated sparse chunk -> _FillValue (-9999i16) -> nodata!
+        //   - NetCDF-4 DIMENSION_LIST -> ["lat", "lon"], scale_factor=0.1, add_offset=273.15
+        fn build_nc4_test_blob() -> Vec<u8> {
+            let align8 = |n: usize| (n + 7) & !7;
+            let mut buf = vec![0u8; 64];
+            let alloc = |buf: &mut Vec<u8>, data: &[u8]| -> u64 {
+                let off = align8(buf.len());
+                buf.resize(off, 0);
+                buf.extend_from_slice(data);
+                off as u64
+            };
+            let msg_ds = |dims: &[u64]| -> Vec<u8> {
+                let mut v = vec![2, dims.len() as u8, 0, if dims.is_empty() { 0 } else { 1 }];
+                for &d in dims {
+                    v.extend_from_slice(&d.to_le_bytes());
+                }
+                v
+            };
+            let msg_f64 = || -> Vec<u8> {
+                let mut v = vec![0x11, 0x20, 0x3F, 0x00];
+                v.extend_from_slice(&8u32.to_le_bytes());
+                v.extend_from_slice(&[0u8; 12]);
+                v
+            };
+            let msg_i16 = || -> Vec<u8> {
+                let mut v = vec![0x10, 0x08, 0x00, 0x00];
+                v.extend_from_slice(&2u32.to_le_bytes());
+                v.extend_from_slice(&[0u8; 4]);
+                v
+            };
+            let msg_ref = || -> Vec<u8> {
+                let mut v = vec![0x17, 0x00, 0x00, 0x00];
+                v.extend_from_slice(&8u32.to_le_bytes());
+                v
+            };
+            let msg_vlen_seq = |base: &[u8]| -> Vec<u8> {
+                let mut v = vec![0x19, 0x00, 0x00, 0x00];
+                v.extend_from_slice(&16u32.to_le_bytes());
+                v.extend_from_slice(base);
+                v
+            };
+            let msg_attr = |name: &str, dt: &[u8], ds: &[u8], data: &[u8]| -> Vec<u8> {
+                let mut n = name.as_bytes().to_vec();
+                n.push(0);
+                let mut v = vec![2, 0];
+                v.extend_from_slice(&(n.len() as u16).to_le_bytes());
+                v.extend_from_slice(&(dt.len() as u16).to_le_bytes());
+                v.extend_from_slice(&(ds.len() as u16).to_le_bytes());
+                v.extend_from_slice(&n);
+                v.extend_from_slice(dt);
+                v.extend_from_slice(ds);
+                v.extend_from_slice(data);
+                v
+            };
+            let msg_link = |name: &str, addr: u64| -> Vec<u8> {
+                let nb = name.as_bytes();
+                let mut v = vec![1, 0x00, nb.len() as u8];
+                v.extend_from_slice(nb);
+                v.extend_from_slice(&addr.to_le_bytes());
+                v
+            };
+            let ohdr_v2 = |msgs: &[(u8, Vec<u8>)]| -> Vec<u8> {
+                let mut body = Vec::new();
+                for (ty, data) in msgs {
+                    body.push(*ty);
+                    body.extend_from_slice(&(data.len() as u16).to_le_bytes());
+                    body.push(0);
+                    body.extend_from_slice(data);
+                }
+                let mut hdr = Vec::with_capacity(8 + body.len() + 4);
+                hdr.extend_from_slice(b"OHDR");
+                hdr.push(2);
+                hdr.push(0x01);
+                hdr.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                hdr.extend_from_slice(&body);
+                hdr.extend_from_slice(&0u32.to_le_bytes());
+                hdr
+            };
+
+            let lat_bytes: Vec<u8> = (0..16)
+                .map(|r| 31.0f64 - (r as f64) * 2.0)
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let lon_bytes: Vec<u8> = (0..16)
+                .map(|c| -31.0f64 + (c as f64) * 2.0)
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let lat_addr = alloc(&mut buf, &lat_bytes);
+            let lon_addr = alloc(&mut buf, &lon_bytes);
+
+            let mut lat_lay = vec![4, 1];
+            lat_lay.extend_from_slice(&lat_addr.to_le_bytes());
+            lat_lay.extend_from_slice(&(lat_bytes.len() as u64).to_le_bytes());
+            let mut lon_lay = vec![4, 1];
+            lon_lay.extend_from_slice(&lon_addr.to_le_bytes());
+            lon_lay.extend_from_slice(&(lon_bytes.len() as u64).to_le_bytes());
+
+            let lat_ohdr = alloc(
+                &mut buf,
+                &ohdr_v2(&[
+                    (0x0001, msg_ds(&[16])),
+                    (0x0003, msg_f64()),
+                    (0x0008, lat_lay),
+                ]),
+            );
+            let lon_ohdr = alloc(
+                &mut buf,
+                &ohdr_v2(&[
+                    (0x0001, msg_ds(&[16])),
+                    (0x0003, msg_f64()),
+                    (0x0008, lon_lay),
+                ]),
+            );
+
+            // Global heap holding DIMENSION_LIST object references
+            let mut gcol = Vec::new();
+            let mut gbody = Vec::new();
+            for (idx, addr) in [(1u16, lat_ohdr), (2u16, lon_ohdr)] {
+                gbody.extend_from_slice(&idx.to_le_bytes());
+                gbody.extend_from_slice(&1u16.to_le_bytes());
+                gbody.extend_from_slice(&0u32.to_le_bytes());
+                gbody.extend_from_slice(&8u64.to_le_bytes());
+                gbody.extend_from_slice(&addr.to_le_bytes());
+            }
+            let gsz = 16 + gbody.len();
+            gcol.extend_from_slice(b"GCOL\x01\x00\x00\x00");
+            gcol.extend_from_slice(&(gsz as u64).to_le_bytes());
+            gcol.extend_from_slice(&gbody);
+            let gcol_addr = alloc(&mut buf, &gcol);
+
+            let mut dim_list = Vec::new();
+            for idx in [1u32, 2u32] {
+                dim_list.extend_from_slice(&1u32.to_le_bytes());
+                dim_list.extend_from_slice(&gcol_addr.to_le_bytes());
+                dim_list.extend_from_slice(&idx.to_le_bytes());
+            }
+
+            let shuffle2 = |raw: &[u8]| -> Vec<u8> {
+                let cnt = raw.len() / 2;
+                let mut out = vec![0u8; raw.len()];
+                for i in 0..cnt {
+                    out[i] = raw[i * 2];
+                    out[cnt + i] = raw[i * 2 + 1];
+                }
+                out
+            };
+            let mk_chunk = |vals: &[i16], bypass_zlib: bool| -> Vec<u8> {
+                let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let shuf = shuffle2(&raw);
+                let body = if bypass_zlib {
+                    shuf
+                } else {
+                    cogzilla_codec::compress_zlib(&shuf).unwrap()
+                };
+                let mut out = body.clone();
+                out.extend_from_slice(&hdf5_fletcher32(&body).to_le_bytes());
+                out
+            };
+
+            // 8x8 chunks: (0,0) = 100..163, (0,1) = 200..263 (zlib bypassed!), (1,0) = 300..363
+            // At (lon=-15.0, lat=15.0) -> col=8 (chunk 0,1 col 0), row=8? Wait:
+            // lat[r] = 31 - 2*r -> lat=15.0 is r=8 (chunk (1,0) row 0), lon=-15.0 is c=8 (chunk (1,1) sparse)!
+            // Let's check (lon=-17.0, lat=15.0) -> lon=-17 is c=7 (chunk (1,0) col 7), lat=15 is r=8 (chunk (1,0) row 0) -> value at c10[0*8 + 7]!
+            let v00: Vec<i16> = (0..64).map(|i| 100 + i).collect();
+            let mut v01: Vec<i16> = (0..64).map(|i| 200 + i).collect();
+            v01[7 * 8] = 350; // row=7 (lat=17.0), col=0 (lon=-15.0) -> physical = 350*0.1 + 273.15 = 308.15!
+            let v10: Vec<i16> = (0..64).map(|i| 300 + i).collect();
+
+            let c00 = mk_chunk(&v00, false);
+            let c01 = mk_chunk(&v01, true);
+            let c10 = mk_chunk(&v10, false);
+            let a00 = alloc(&mut buf, &c00);
+            let a01 = alloc(&mut buf, &c01);
+            let a10 = alloc(&mut buf, &c10);
+
+            let mut fadb = Vec::new();
+            fadb.extend_from_slice(b"FADB\x00\x01");
+            fadb.extend_from_slice(&0u64.to_le_bytes());
+            for (addr, len, fm) in [
+                (a00, c00.len() as u32, 0u32),
+                (a01, c01.len() as u32, 0b010u32),
+                (a10, c10.len() as u32, 0u32),
+                (u64::MAX, 0u32, 0u32), // sparse unallocated chunk (1,1)
+            ] {
+                fadb.extend_from_slice(&addr.to_le_bytes());
+                fadb.extend_from_slice(&len.to_le_bytes());
+                fadb.extend_from_slice(&fm.to_le_bytes());
+            }
+            fadb.extend_from_slice(&0u32.to_le_bytes());
+            let fadb_addr = alloc(&mut buf, &fadb);
+
+            let mut fahd = Vec::new();
+            fahd.extend_from_slice(b"FAHD\x00\x01\x10\x04");
+            fahd.extend_from_slice(&4u64.to_le_bytes());
+            fahd.extend_from_slice(&fadb_addr.to_le_bytes());
+            fahd.extend_from_slice(&0u32.to_le_bytes());
+            let fahd_addr = alloc(&mut buf, &fahd);
+
+            let mut temp_lay = vec![4, 2, 0, 2, 1, 8, 8, 3, 4];
+            temp_lay.extend_from_slice(&fahd_addr.to_le_bytes());
+
+            let mut fv_msg = vec![2, 2, 2, 1];
+            fv_msg.extend_from_slice(&2u32.to_le_bytes());
+            fv_msg.extend_from_slice(&(-9999i16).to_le_bytes());
+
+            // Filter pipeline v2: [shuffle(2), zlib(6), fletcher32]
+            let mut fp = vec![2, 3];
+            fp.extend_from_slice(&2u16.to_le_bytes()); // shuffle
+            fp.extend_from_slice(&0u16.to_le_bytes());
+            fp.extend_from_slice(&1u16.to_le_bytes());
+            fp.extend_from_slice(&2u32.to_le_bytes());
+            fp.extend_from_slice(&1u16.to_le_bytes()); // zlib
+            fp.extend_from_slice(&0u16.to_le_bytes());
+            fp.extend_from_slice(&1u16.to_le_bytes());
+            fp.extend_from_slice(&6u32.to_le_bytes());
+            fp.extend_from_slice(&3u16.to_le_bytes()); // fletcher32
+            fp.extend_from_slice(&0u16.to_le_bytes());
+            fp.extend_from_slice(&0u16.to_le_bytes());
+
+            let temp_ohdr = alloc(
+                &mut buf,
+                &ohdr_v2(&[
+                    (0x0001, msg_ds(&[16, 16])),
+                    (0x0003, msg_i16()),
+                    (0x0005, fv_msg),
+                    (0x0008, temp_lay),
+                    (0x000B, fp),
+                    (
+                        0x000C,
+                        msg_attr(
+                            "DIMENSION_LIST",
+                            &msg_vlen_seq(&msg_ref()),
+                            &msg_ds(&[2]),
+                            &dim_list,
+                        ),
+                    ),
+                    (
+                        0x000C,
+                        msg_attr("_FillValue", &msg_i16(), &msg_ds(&[1]), &(-9999i16).to_le_bytes()),
+                    ),
+                    (
+                        0x000C,
+                        msg_attr("scale_factor", &msg_f64(), &msg_ds(&[1]), &0.1f64.to_le_bytes()),
+                    ),
+                    (
+                        0x000C,
+                        msg_attr("add_offset", &msg_f64(), &msg_ds(&[1]), &273.15f64.to_le_bytes()),
+                    ),
+                ]),
+            );
+
+            let root_ohdr = alloc(
+                &mut buf,
+                &ohdr_v2(&[
+                    (0x0006, msg_link("lat", lat_ohdr)),
+                    (0x0006, msg_link("lon", lon_ohdr)),
+                    (0x0006, msg_link("temp", temp_ohdr)),
+                ]),
+            );
+
+            let eof = buf.len() as u64;
+            let mut sb = Vec::with_capacity(48);
+            sb.extend_from_slice(b"\x89HDF\r\n\x1a\n");
+            sb.push(2);
+            sb.push(8);
+            sb.push(8);
+            sb.push(0);
+            sb.extend_from_slice(&0u64.to_le_bytes());
+            sb.extend_from_slice(&u64::MAX.to_le_bytes());
+            sb.extend_from_slice(&eof.to_le_bytes());
+            sb.extend_from_slice(&root_ohdr.to_le_bytes());
+            sb.extend_from_slice(&0u32.to_le_bytes());
+            buf[0..sb.len()].copy_from_slice(&sb);
+            buf
+        }
+
+        let nc4_blob = build_nc4_test_blob();
+        let nc3_blob = b"CDF\x01\x00\x00\x00\x00".to_vec();
+
+        // Write local .nc and NetCDF-3 files to temp dir
+        let tmp_dir = std::env::temp_dir().join("cogzilla_hdf5_e2e_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let local_nc4 = tmp_dir.join("sst.nc4");
+        let local_nc3 = tmp_dir.join("classic.nc");
+        std::fs::write(&local_nc4, &nc4_blob).unwrap();
+        std::fs::write(&local_nc3, &nc3_blob).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let stac_item = serde_json::json!({
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": "nc4-item",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[-32.0, 0.0], [0.0, 0.0], [0.0, 32.0], [-32.0, 32.0], [-32.0, 0.0]]]
+            },
+            "bbox": [-32.0, 0.0, 0.0, 32.0],
+            "properties": { "datetime": "2024-01-01T00:00:00Z" },
+            "assets": {
+                "sst": {
+                    "href": format!("http://{addr}/granule.nc"),
+                    "type": "application/x-netcdf",
+                    "roles": ["data"]
+                },
+                "hdf": {
+                    "href": format!("http://{addr}/granule_no_ext"),
+                    "type": "application/x-hdf5",
+                    "roles": ["data"]
+                }
+            }
+        });
+
+        let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
+        routes.insert("/granule.nc".into(), nc4_blob.clone());
+        routes.insert("/granule_no_ext".into(), nc4_blob.clone());
+        routes.insert("/classic.nc".into(), nc3_blob);
+        routes.insert("/item.json".into(), serde_json::to_vec(&stac_item).unwrap());
+        let routes = Arc::new(routes);
+        let head_probe_gets = Arc::new(AtomicU64::new(0));
+        let granule_range_gets = Arc::new(AtomicU64::new(0));
+
+        let routes_srv = Arc::clone(&routes);
+        let hp_srv = Arc::clone(&head_probe_gets);
+        let gr_srv = Arc::clone(&granule_range_gets);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes_h = Arc::clone(&routes_srv);
+                let hp_h = Arc::clone(&hp_srv);
+                let gr_h = Arc::clone(&gr_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let mut lines = req_str.lines();
+                        let first = lines.next().unwrap_or("");
+                        let mut parts = first.split_whitespace();
+                        let method = parts.next().unwrap_or("GET");
+                        let path = parts.next().unwrap_or("/");
+                        let mut range_hdr = None;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("range")
+                            {
+                                range_hdr = Some(v.trim().to_string());
+                            }
+                        }
+                        let (hdr, body) = if let Some(blob) = routes_h.get(path) {
+                            if method == "HEAD" {
+                                (
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"nc4-v1\"\r\n\r\n",
+                                        blob.len()
+                                    ),
+                                    Vec::new(),
+                                )
+                            } else if let Some(r) = range_hdr {
+                                let spec = r.strip_prefix("bytes=").unwrap();
+                                let (s_str, e_str) = spec.split_once('-').unwrap();
+                                let s: usize = s_str.parse().unwrap();
+                                let e: usize = e_str.parse::<usize>().unwrap().min(blob.len() - 1);
+                                if path == "/granule.nc" {
+                                    if s == 0 {
+                                        hp_h.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        gr_h.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                (
+                                    format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n\r\n",
+                                        blob.len(),
+                                        e - s + 1
+                                    ),
+                                    blob[s..=e].to_vec(),
+                                )
+                            } else {
+                                (
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"nc4-v1\"\r\n\r\n",
+                                        blob.len()
+                                    ),
+                                    blob.clone(),
+                                )
+                            }
+                        } else {
+                            (
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(),
+                                Vec::new(),
+                            )
+                        };
+                        if sock.write_all(hdr.as_bytes()).await.is_err()
+                            || (!body.is_empty() && sock.write_all(&body).await.is_err())
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+        let remote_url = format!("http://{addr}/granule.nc");
+        let local_url = local_nc4.to_string_lossy().to_string();
+
+        // 1. Remote & local /zarr/info parity + ZarrHierarchyCache reuse
+        let r_rem_info = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/info?url={remote_url}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_rem_info.status(), StatusCode::OK);
+        let rem_info: Value =
+            serde_json::from_slice(&r_rem_info.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+
+        let r_loc_info = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/info?url={local_url}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_loc_info.status(), StatusCode::OK);
+        let loc_info: Value =
+            serde_json::from_slice(&r_loc_info.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(rem_info["variable"], "temp");
+        assert_eq!(rem_info["bounds"], loc_info["bounds"]);
+        assert_eq!(rem_info["dimensions"], serde_json::json!(["lat", "lon"]));
+
+        // 2. /zarr/point (reads filter_mask != 0 chunk (0,1) at lon=-15, lat=17 -> 350*0.1+273.15 = 308.15)
+        let r_pt_rem = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/point/-15.0,17.0?url={remote_url}&unscale=true"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_pt_rem.status(), StatusCode::OK);
+        let pt_rem: Value =
+            serde_json::from_slice(&r_pt_rem.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let val_rem = pt_rem["values"][0].as_f64().unwrap();
+        assert!((val_rem - 308.15).abs() < 1e-3, "got {val_rem}");
+
+        // 3b. /zarr/tiles/WebMercatorQuad/3/3/3.png (covers [-45..0, 0..40.98])
+        let r_tile = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!(
+                    "/zarr/tiles/WebMercatorQuad/3/3/3.png?url={remote_url}&rescale=273,315"
+                ))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_tile.status(), StatusCode::OK);
+        let tile_bytes = r_tile.into_body().collect().await.unwrap().to_bytes();
+        assert!(tile_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 3c. /zarr/preview & /zarr/statistics parity between local and remote
+        let r_prev = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/preview/64x64.png?url={remote_url}&rescale=273,315"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_prev.status(), StatusCode::OK);
+        let prev_bytes = r_prev.into_body().collect().await.unwrap().to_bytes();
+        assert!(prev_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let r_st_rem = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/statistics?url={remote_url}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let r_st_loc = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/statistics?url={local_url}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_st_rem.status(), StatusCode::OK);
+        assert_eq!(r_st_loc.status(), StatusCode::OK);
+        let st_rem: Value =
+            serde_json::from_slice(&r_st_rem.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let st_loc: Value =
+            serde_json::from_slice(&r_st_loc.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(st_rem["b1"]["count"], serde_json::json!(192)); // 3 * 64 valid pixels, 1 sparse nodata chunk!
+        assert_eq!(st_rem["b1"]["mean"], st_loc["b1"]["mean"]);
+        assert_eq!(
+            head_probe_gets.load(Ordering::Relaxed),
+            1,
+            "ZarrHierarchyCache must open remote NetCDF-4 header only once across info/point/preview/stats"
+        );
+
+        // 4. Extensionless remote HDF5 fallback works seamlessly
+        let r_noext = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/info?url=http://{addr}/granule_no_ext"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_noext.status(), StatusCode::OK);
+
+        // 5. NetCDF-3 classic returns 501 Not Implemented (both local and remote)
+        for nc3_url in [
+            local_nc3.to_string_lossy().to_string(),
+            format!("http://{addr}/classic.nc"),
+        ] {
+            let r_501 = super::super::handle_request(
+                engine.clone(),
+                Request::builder()
+                    .uri(format!("/zarr/info?url={nc3_url}"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(r_501.status(), StatusCode::NOT_IMPLEMENTED);
+            let body = r_501.into_body().collect().await.unwrap().to_bytes();
+            assert!(
+                String::from_utf8_lossy(&body).contains("NetCDF-3"),
+                "{}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        // 6. Polymorphic /stac/* serving NetCDF-4 (`application/x-netcdf`) & HDF5 (`application/x-hdf5`)
+        let item_url = format!("http://{addr}/item.json");
+        for asset in ["sst", "hdf"] {
+            let r_stac_info = super::super::handle_request(
+                engine.clone(),
+                Request::builder()
+                    .uri(format!("/stac/info?url={item_url}&assets={asset}"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(r_stac_info.status(), StatusCode::OK);
+
+            let r_stac_pt = super::super::handle_request(
+                engine.clone(),
+                Request::builder()
+                    .uri(format!("/stac/point/-15.0,17.0?url={item_url}&assets={asset}&unscale=true"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(r_stac_pt.status(), StatusCode::OK);
+            let stac_pt: Value = serde_json::from_slice(
+                &r_stac_pt.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            let v = stac_pt["values"][0].as_f64().unwrap();
+            assert!((v - 308.15).abs() < 1e-3, "stac {asset} point got {v}");
+
+            let r_stac_tile = super::super::handle_request(
+                engine.clone(),
+                Request::builder()
+                    .uri(format!(
+                        "/stac/tiles/WebMercatorQuad/3/3/3.png?url={item_url}&assets={asset}&rescale=273,315"
+                    ))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(r_stac_tile.status(), StatusCode::OK);
+
+            let r_stac_stats = super::super::handle_request(
+                engine.clone(),
+                Request::builder()
+                    .uri(format!("/stac/statistics?url={item_url}&assets={asset}"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(r_stac_stats.status(), StatusCode::OK);
+        }
+
+        // 7. Unsupported HDF5 filter (SZIP id 4) returns 501 Not Implemented naming szip
+        let szip_h5 = {
+            let mut b = vec![0u8; 64];
+            let mut oh = Vec::new();
+            let msgs: Vec<(u8, Vec<u8>)> = vec![
+                (0x0001, vec![2, 2, 0, 1, 4, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]),
+                (0x0003, vec![0x11, 0x20, 0x3F, 0x00, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                (0x0008, vec![4, 2, 0, 2, 1, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0]),
+                (0x000B, vec![2, 1, 4, 0, 0, 0, 0, 0]), // filter id 4 = SZIP
+            ];
+            let mut body = Vec::new();
+            for (ty, data) in msgs {
+                body.push(ty);
+                body.extend_from_slice(&(data.len() as u16).to_le_bytes());
+                body.push(0);
+                body.extend_from_slice(&data);
+            }
+            oh.extend_from_slice(b"OHDR\x02\x01");
+            oh.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            oh.extend_from_slice(&body);
+            oh.extend_from_slice(&0u32.to_le_bytes());
+            let ds_addr = b.len() as u64;
+            b.extend_from_slice(&oh);
+
+            let mut root_body = vec![1, 0, 2, b's', b'z'];
+            root_body.extend_from_slice(&ds_addr.to_le_bytes());
+            let mut root_oh = Vec::new();
+            root_oh.push(0x0006);
+            root_oh.extend_from_slice(&(root_body.len() as u16).to_le_bytes());
+            root_oh.push(0);
+            root_oh.extend_from_slice(&root_body);
+            let mut root_full = Vec::new();
+            root_full.extend_from_slice(b"OHDR\x02\x01");
+            root_full.extend_from_slice(&(root_oh.len() as u16).to_le_bytes());
+            root_full.extend_from_slice(&root_oh);
+            root_full.extend_from_slice(&0u32.to_le_bytes());
+            let root_addr = b.len() as u64;
+            b.extend_from_slice(&root_full);
+
+            let eof = b.len() as u64;
+            let mut sb = Vec::with_capacity(48);
+            sb.extend_from_slice(b"\x89HDF\r\n\x1a\n\x02\x08\x08\x00");
+            sb.extend_from_slice(&0u64.to_le_bytes());
+            sb.extend_from_slice(&u64::MAX.to_le_bytes());
+            sb.extend_from_slice(&eof.to_le_bytes());
+            sb.extend_from_slice(&root_addr.to_le_bytes());
+            sb.extend_from_slice(&0u32.to_le_bytes());
+            b[0..sb.len()].copy_from_slice(&sb);
+            b
+        };
+        let szip_path = tmp_dir.join("szip.h5");
+        std::fs::write(&szip_path, &szip_h5).unwrap();
+        let r_szip = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/info?url={}", szip_path.display()))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_szip.status(), StatusCode::NOT_IMPLEMENTED);
+        let szip_body = r_szip.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            String::from_utf8_lossy(&szip_body).contains("szip"),
+            "{}",
+            String::from_utf8_lossy(&szip_body)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         srv.abort();
     }
 }

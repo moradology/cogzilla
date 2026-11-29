@@ -180,7 +180,7 @@ impl Superblock {
     }
 
     #[inline]
-    fn to_phys(&self, rel_addr: u64) -> Result<u64, ZarrError> {
+    fn to_phys(self, rel_addr: u64) -> Result<u64, ZarrError> {
         self.base_address
             .checked_add(rel_addr)
             .ok_or_else(|| ZarrError::Io {
@@ -1685,10 +1685,8 @@ fn dispatch_message(
         0x0003 => {
             out.datatype = Some(Hdf5Datatype::parse(data, sb)?);
         }
-        0x0004 => {
-            if out.fill_value.is_none() {
-                out.fill_value = parse_fill_value_old(data);
-            }
+        0x0004 if out.fill_value.is_none() => {
+            out.fill_value = parse_fill_value_old(data);
         }
         0x0005 => {
             out.fill_value = parse_fill_value_new(data)?;
@@ -3725,7 +3723,7 @@ impl<S: ZarrStore> Hdf5Store<S> {
         while cur < max_elmts && s < 128 {
             let s_ndblks = 1usize.checked_shl((s / 2) as u32).unwrap_or(usize::MAX);
             let s_nelmts = dblk_min_elmts
-                .checked_shl(((s + 1) / 2) as u32)
+                .checked_shl(s.div_ceil(2) as u32)
                 .unwrap_or(usize::MAX);
             sblk_table.push((cur, s_ndblks, s_nelmts, s));
             if s_ndblks >= sblk_min_dptrs {
@@ -4407,7 +4405,7 @@ fn choose_contiguous_chunk_shape(shape: &[u64], elem_bytes: usize) -> Vec<u64> {
     // Prefer an exact divisor of `height` near `max_rows` so trailing strips match `ByteRange`
     let strip_rows = (1..=max_rows)
         .rev()
-        .find(|&d| height % d == 0 && d * row_bytes <= MAX_DECODED_CHUNK_BYTES as u64)
+        .find(|&d| height.is_multiple_of(d) && d * row_bytes <= MAX_DECODED_CHUNK_BYTES as u64)
         .unwrap_or_else(|| {
             if height * row_bytes <= 16 * 1024 * 1024 {
                 height

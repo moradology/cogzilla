@@ -184,7 +184,13 @@ fn classify_raster_asset(key: &str, asset: &serde_json::Value) -> Option<AssetFo
         .to_ascii_lowercase();
     if let Some(ty) = asset.get("type").and_then(|v| v.as_str()) {
         let lower = ty.to_ascii_lowercase();
-        if lower.contains("zarr") {
+        let mime = lower.split(';').next().unwrap_or(&lower).trim();
+        if lower.contains("zarr")
+            || lower.contains("netcdf")
+            || lower.contains("hdf5")
+            || mime == "application/x-hdf"
+            || mime == "application/hdf"
+        {
             return Some(AssetFormat::Zarr);
         }
         if lower.contains("tiff") || lower.contains("geotiff") {
@@ -199,7 +205,13 @@ fn classify_raster_asset(key: &str, asset: &serde_json::Value) -> Option<AssetFo
             return None;
         }
     }
-    if path_only.ends_with(".zarr") || asset.get("xarray:open_kwargs").is_some() {
+    if path_only.ends_with(".zarr")
+        || path_only.ends_with(".nc")
+        || path_only.ends_with(".nc4")
+        || path_only.ends_with(".h5")
+        || path_only.ends_with(".he5")
+        || asset.get("xarray:open_kwargs").is_some()
+    {
         return Some(AssetFormat::Zarr);
     }
     let is_tiff = path_only.ends_with(".tif")
@@ -1113,6 +1125,37 @@ mod tests {
         assert_eq!(remap("b2+b2", &["b2"]), "b2+b2");
         // Without names every `bN` is positional, and other words are left whole.
         assert_eq!(remap("b2*where(b1>0,b1,0)", &[]), "b1*where(b2>0,b2,0)");
+    }
+
+    #[test]
+    fn classify_raster_asset_maps_netcdf4_and_hdf5_to_zarr() {
+        for (ty, href) in [
+            (Some("application/x-netcdf"), "https://example.com/granule"),
+            (Some("application/netcdf; version=4"), "https://example.com/g"),
+            (Some("application/x-hdf5"), "https://example.com/granule"),
+            (Some("application/x-hdf"), "https://example.com/granule"),
+            (None, "https://example.com/sst.nc?sig=abc"),
+            (None, "s3://bucket/data/sst.nc4"),
+            (None, "s3://bucket/data/modis.h5"),
+            (None, "https://example.com/aura.he5"),
+        ] {
+            let asset = match ty {
+                Some(t) => serde_json::json!({ "href": href, "type": t }),
+                None => serde_json::json!({ "href": href }),
+            };
+            assert_eq!(
+                classify_raster_asset("data", &asset),
+                Some(AssetFormat::Zarr),
+                "failed for type={ty:?} href={href}"
+            );
+        }
+        assert_eq!(
+            classify_raster_asset(
+                "thumb",
+                &serde_json::json!({ "href": "thumb.png", "type": "image/png" })
+            ),
+            None
+        );
     }
 
     #[test]
