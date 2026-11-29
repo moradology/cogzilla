@@ -71,12 +71,12 @@ pub fn wgs84_geographic_cell_area_m2(lon0_deg: f64, lon1_deg: f64, lat0_deg: f64
 }
 
 /// Minimum per-pixel weight to accumulate into weighted sums (`count`, `sum`, `area`, `mean`).
-const COV_EPS: f64 = 1e-12;
+pub(crate) const COV_EPS: f64 = 1e-12;
 
 /// Minimum per-pixel weight for pixel-set statistics (`valid_pixels`, `masked_pixels`,
 /// `valid_percent`, `min`, `max`, `unique`, `majority`, `minority`, categorical keys) so
 /// `1e-9..1e-8 px²` CRS round-trip residue on aligned boundaries never admits neighbor pixels.
-const PIXEL_SET_EPS: f64 = 1e-6;
+pub(crate) const PIXEL_SET_EPS: f64 = 1e-6;
 
 /// Ordered finite `f64` wrapper for exact categorical keying (normalizing `-0.0` to `+0.0`).
 #[derive(Debug, Clone, Copy)]
@@ -1714,6 +1714,187 @@ fn weighted_valid_percent_and_masked(
             0.0
         };
         (vp, masked_pixels as f64)
+    }
+}
+
+/// Lightweight single-pass `f64` streaming zonal statistics accumulator (#797).
+///
+/// Computes exact weighted `min`, `max`, `mean`, `std`, `sum`, `count`, `area`, `valid_pixels`,
+/// `masked_pixels`, and `valid_percent` over pre-computed `(cov, area_model)` weights for one
+/// timestep without per-slice heap allocations or geometry re-rasterization.
+#[derive(Debug, Clone)]
+pub(crate) struct StreamingZonalAcc {
+    valid_pixels: usize,
+    masked_pixels: usize,
+    valid_pixels_all: usize,
+    masked_pixels_all: usize,
+    count_cov: f64,
+    sum_cov: f64,
+    area_valid_m2: f64,
+    w_total: f64,
+    w_mean: f64,
+    w_m2: f64,
+    min_v: f64,
+    max_v: f64,
+    min_v_all: f64,
+    max_v_all: f64,
+}
+
+impl StreamingZonalAcc {
+    pub(crate) fn new() -> Self {
+        Self {
+            valid_pixels: 0,
+            masked_pixels: 0,
+            valid_pixels_all: 0,
+            masked_pixels_all: 0,
+            count_cov: 0.0,
+            sum_cov: 0.0,
+            area_valid_m2: 0.0,
+            w_total: 0.0,
+            w_mean: 0.0,
+            w_m2: 0.0,
+            min_v: f64::INFINITY,
+            max_v: f64::NEG_INFINITY,
+            min_v_all: f64::INFINITY,
+            max_v_all: f64::NEG_INFINITY,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.valid_pixels = 0;
+        self.masked_pixels = 0;
+        self.valid_pixels_all = 0;
+        self.masked_pixels_all = 0;
+        self.count_cov = 0.0;
+        self.sum_cov = 0.0;
+        self.area_valid_m2 = 0.0;
+        self.w_total = 0.0;
+        self.w_mean = 0.0;
+        self.w_m2 = 0.0;
+        self.min_v = f64::INFINITY;
+        self.max_v = f64::NEG_INFINITY;
+        self.min_v_all = f64::INFINITY;
+        self.max_v_all = f64::NEG_INFINITY;
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_masked(&mut self, all_count: usize, in_set_count: usize) {
+        self.masked_pixels_all += all_count;
+        self.masked_pixels += in_set_count;
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(
+        &mut self,
+        v: f64,
+        cov: f64,
+        weight: f64,
+        area_m2: f64,
+        in_pixel_set: bool,
+    ) {
+        if !v.is_finite() {
+            self.masked_pixels_all += 1;
+            if in_pixel_set {
+                self.masked_pixels += 1;
+            }
+            return;
+        }
+        self.valid_pixels_all += 1;
+        self.count_cov += cov;
+        self.sum_cov += cov * v;
+        self.area_valid_m2 += area_m2;
+        if v < self.min_v_all {
+            self.min_v_all = v;
+        }
+        if v > self.max_v_all {
+            self.max_v_all = v;
+        }
+        if in_pixel_set {
+            self.valid_pixels += 1;
+            if v < self.min_v {
+                self.min_v = v;
+            }
+            if v > self.max_v {
+                self.max_v = v;
+            }
+        }
+        if weight > 0.0 {
+            let new_w = self.w_total + weight;
+            let delta = v - self.w_mean;
+            self.w_mean += (weight / new_w) * delta;
+            self.w_m2 += weight * delta * (v - self.w_mean);
+            self.w_total = new_w;
+        }
+    }
+
+    pub(crate) fn finalize_json(
+        &self,
+        geom_kind: ZonalGeomKind,
+        total_geom_area_px: Option<f64>,
+        description: &str,
+    ) -> serde_json::Value {
+        let mut valid_pixels = self.valid_pixels;
+        let mut masked_pixels = self.masked_pixels;
+        let mut min_v = self.min_v;
+        let mut max_v = self.max_v;
+        if valid_pixels == 0 {
+            valid_pixels = self.valid_pixels_all;
+            masked_pixels = self.masked_pixels_all;
+            min_v = self.min_v_all;
+            max_v = self.max_v_all;
+        }
+        let mut obj = serde_json::Map::new();
+        if valid_pixels == 0 || self.w_total <= 0.0 {
+            let masked_out = total_geom_area_px
+                .filter(|&a| a > COV_EPS)
+                .unwrap_or(masked_pixels as f64);
+            obj.insert("min".into(), serde_json::Value::Null);
+            obj.insert("max".into(), serde_json::Value::Null);
+            obj.insert("mean".into(), serde_json::Value::Null);
+            obj.insert("count".into(), serde_json::json!(0));
+            obj.insert("sum".into(), serde_json::json!(0.0));
+            obj.insert("std".into(), serde_json::Value::Null);
+            obj.insert("valid_percent".into(), serde_json::json!(0.0));
+            obj.insert("masked_pixels".into(), serde_json::json!(masked_out));
+            obj.insert("valid_pixels".into(), serde_json::json!(0));
+            obj.insert(
+                "area".into(),
+                match geom_kind {
+                    ZonalGeomKind::Polygon => serde_json::json!(0.0),
+                    ZonalGeomKind::Line | ZonalGeomKind::Point => serde_json::Value::Null,
+                },
+            );
+        } else {
+            let std = (self.w_m2 / self.w_total).max(0.0).sqrt();
+            let (valid_percent, masked_pixels_out) = weighted_valid_percent_and_masked(
+                self.count_cov,
+                valid_pixels,
+                masked_pixels,
+                total_geom_area_px,
+            );
+            let count_out = snap_near_int(self.count_cov);
+            obj.insert("min".into(), serde_json::json!(min_v));
+            obj.insert("max".into(), serde_json::json!(max_v));
+            obj.insert("mean".into(), serde_json::json!(self.w_mean));
+            obj.insert("count".into(), serde_json::json!(count_out));
+            obj.insert("sum".into(), serde_json::json!(self.sum_cov));
+            obj.insert("std".into(), serde_json::json!(std));
+            obj.insert("valid_percent".into(), serde_json::json!(valid_percent));
+            obj.insert("masked_pixels".into(), serde_json::json!(masked_pixels_out));
+            obj.insert("valid_pixels".into(), serde_json::json!(valid_pixels as f64));
+            obj.insert(
+                "area".into(),
+                match geom_kind {
+                    ZonalGeomKind::Polygon => serde_json::json!(self.area_valid_m2),
+                    ZonalGeomKind::Line | ZonalGeomKind::Point => serde_json::Value::Null,
+                },
+            );
+        }
+        if !description.is_empty() {
+            obj.insert("description".into(), serde_json::json!(description));
+        }
+        serde_json::Value::Object(obj)
     }
 }
 

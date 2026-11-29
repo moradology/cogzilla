@@ -18,12 +18,12 @@ use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
 use cogzilla_raster::SampleType;
 use cogzilla_zarr::hierarchy::BoxFuture;
 use cogzilla_zarr::{
-    CfTimeUnits, CoordValues, FsStore, IcechunkRef, IcechunkStore, MultiscalePyramid, TemporalOp,
-    TemporalSlice, ZarrCaps, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore, ZarrWindowBlocks,
-    normalize_temporal_slices, parse_sel_params, read_chunk_window_with_slices_and_caps,
-    read_coord_1d, read_coord_1d_values, read_temporal_window_with_caps, resolve_geo,
-    resolve_sel_indices, resolve_sel_indices_values, resolve_sel_range_indices, resolve_trend_unit,
-    select_variable,
+    CfTimeUnits, CoordValues, FsStore, IcechunkRef, IcechunkStore, MAX_THEIL_SEN_SLICES,
+    MultiscalePyramid, TemporalOp, TemporalParams, TemporalSlice, ZarrCaps, ZarrError, ZarrGeo,
+    ZarrHierarchy, ZarrStore, ZarrWindowBlocks, harmonic_angular_freq, normalize_temporal_slices,
+    parse_sel_params, read_chunk_window_with_slices_and_caps, read_coord_1d_values,
+    read_temporal_window_nd_with_caps, resolve_geo, resolve_sel_indices,
+    resolve_sel_indices_values, resolve_sel_range_indices, resolve_trend_unit, select_variable,
 };
 use dashmap::DashMap;
 use http_body_util::Full;
@@ -39,6 +39,7 @@ use super::{parse_u8_like, parse_u32_like, parse_y_scale_ext, percent_decode};
 
 mod metadata;
 mod stats;
+mod timeseries;
 use self::metadata::{
     handle_bounds, handle_dataset_coordinate, handle_dataset_dict, handle_dataset_dimensions,
     handle_dataset_keys, handle_info, handle_map_html, handle_tilejson, handle_tileset,
@@ -633,6 +634,24 @@ fn record_window_metrics(wb: &cogzilla_zarr::ZarrWindowBlocks) {
     ZARR_METRICS.bytes_decoded.fetch_add(bytes, Ordering::Relaxed);
 }
 
+fn record_timeseries_slab_metrics(slab: &cogzilla_zarr::TimeseriesTzSlab) {
+    let mut fetched = 0u64;
+    let mut holes = 0u64;
+    let mut bytes = 0u64;
+    for blk in &slab.chunks {
+        match blk {
+            Some(b) => {
+                fetched += 1;
+                bytes += b.len() as u64;
+            }
+            None => holes += 1,
+        }
+    }
+    ZARR_METRICS.chunks_fetched.fetch_add(fetched, Ordering::Relaxed);
+    ZARR_METRICS.chunk_holes.fetch_add(holes, Ordering::Relaxed);
+    ZARR_METRICS.bytes_decoded.fetch_add(bytes, Ordering::Relaxed);
+}
+
 /// Unified failure -> HTTP status table for every `/zarr/*` route (#388), delegating to the
 /// server-wide [`super::HttpErrorClass`] rule.
 ///
@@ -1201,6 +1220,7 @@ struct ZarrQuery {
     show_times: bool,
     temporal_op: Option<String>,
     trend_unit: Option<String>,
+    threshold_explicit: Option<f64>,
     rescale: Option<super::query::RescaleSpec>,
     colormap: ColormapName,
     resample: ResampleMode,
@@ -1274,6 +1294,7 @@ impl ZarrQuery {
             show_times: zp.show_times,
             temporal_op: zp.temporal_op,
             trend_unit: zp.trend_unit,
+            threshold_explicit: zp.threshold_explicit,
             rescale: common.rescale.last().copied(),
             colormap: common.colormap,
             resample: zp.resample,
@@ -1699,6 +1720,49 @@ where
             &q,
             accept_hdr.as_deref(),
             post_body.unwrap_or_default(),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => super::error_to_http_response(&e),
+        };
+        if is_head {
+            use hyper::body::Body as _;
+            if let Some(len) = resp.body().size_hint().exact()
+                && !resp.headers().contains_key(hyper::header::CONTENT_LENGTH)
+            {
+                resp.headers_mut()
+                    .insert(hyper::header::CONTENT_LENGTH, HeaderValue::from(len));
+            }
+            *resp.body_mut() = super::RespBody::empty();
+        }
+        return resp;
+    }
+    if sub == ["timeseries"] {
+        if dispatch_method != Method::POST {
+            return super::method_not_allowed_resp("POST");
+        }
+        return match timeseries::handle_post_timeseries(
+            engine,
+            &q,
+            accept_hdr.as_deref(),
+            post_body.unwrap_or_default(),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => super::error_to_http_response(&e),
+        };
+    }
+    if let ["timeseries", coords] = sub {
+        if dispatch_method != Method::GET {
+            return super::method_not_allowed_resp("GET, HEAD");
+        }
+        let mut resp = match timeseries::handle_get_timeseries_point(
+            engine,
+            &q,
+            &percent_decode(coords),
+            accept_hdr.as_deref(),
         )
         .await
         {
@@ -2279,7 +2343,19 @@ async fn open_store_and_hierarchy_with_ref(
 
 struct TemporalPlan {
     op: TemporalOp,
+    params: TemporalParams,
+    time_axis: usize,
+    pinned: Vec<(usize, u64)>,
     slices: Vec<TemporalSlice>,
+}
+
+struct ResolvedTemporalAxis {
+    time_axis: usize,
+    time_dim_name: String,
+    pinned: Vec<(usize, u64)>,
+    raw_slices: Vec<(usize, f64)>,
+    time_labels: std::collections::HashMap<usize, Value>,
+    cf_time: Option<CfTimeUnits>,
 }
 
 enum ZarrBandSelection {
@@ -2484,6 +2560,289 @@ async fn resolve_non_spatial_slices_parts(
     Ok(pinned)
 }
 
+fn find_coord_meta<'a>(
+    hierarchy: &'a ZarrHierarchy,
+    group: &'a cogzilla_zarr::GroupView<'a>,
+    dim_name: &str,
+) -> (Option<&'a cogzilla_zarr::ArrayMeta>, String) {
+    if let Some(cm) = group.array(dim_name) {
+        (Some(cm), group.child_prefix(dim_name))
+    } else if let Ok(root_g) = hierarchy.group(None)
+        && let Some(cm) = root_g.array(dim_name)
+    {
+        (Some(cm), root_g.child_prefix(dim_name))
+    } else {
+        (None, String::new())
+    }
+}
+
+async fn resolve_temporal_axis_and_slices(
+    store: &ServerZarrStore,
+    hierarchy: &ZarrHierarchy,
+    group: &cogzilla_zarr::GroupView<'_>,
+    sel_var: &cogzilla_zarr::SelectedVariable<'_>,
+    q: &ZarrQuery,
+    require_numeric_time: bool,
+) -> Result<ResolvedTemporalAxis, ZarrError> {
+    if sel_var.meta.rank() < 3 || sel_var.dims.non_spatial.is_empty() {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "temporal selection requires at least a 3-D array with a temporal/extra dimension, got {}D",
+                sel_var.meta.rank()
+            ),
+        });
+    }
+    let specs = if q.sel.is_empty() {
+        Vec::new()
+    } else {
+        parse_sel_params(&q.sel)?
+    };
+    let selectable: Vec<&str> = sel_var
+        .dims
+        .non_spatial
+        .iter()
+        .filter_map(|ns| ns.name.as_deref())
+        .collect();
+    for spec in &specs {
+        if !selectable.contains(&spec.dim.as_str()) {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "unknown or spatial dimension {:?} in sel (selectable non-spatial dimensions: {:?})",
+                    spec.dim, selectable
+                ),
+            });
+        }
+    }
+
+    // Identify the single unpinned temporal axis for 3-D and N-D (`rank >= 3`) arrays.
+    let time_axis = if sel_var.dims.non_spatial.len() == 1 {
+        sel_var.dims.non_spatial[0].axis
+    } else {
+        let mut range_or_multi_axes = Vec::new();
+        for ns in &sel_var.dims.non_spatial {
+            if let Some(name) = ns.name.as_deref()
+                && let Some(spec) = specs.iter().find(|s| s.dim == name)
+                && (spec.values.iter().any(|v| v.contains("..")) || spec.values.len() > 1)
+            {
+                range_or_multi_axes.push(ns.axis);
+            }
+        }
+        if range_or_multi_axes.len() > 1 {
+            return Err(ZarrError::InvalidSelection {
+                detail: "temporal selection can only vary along a single non-spatial dimension".into(),
+            });
+        }
+        if let Some(&ax) = range_or_multi_axes.first() {
+            ax
+        } else {
+            let is_time_name = |n: Option<&str>| {
+                n.is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "time" | "t"))
+            };
+            let unpinned_time = sel_var.dims.non_spatial.iter().find(|ns| {
+                is_time_name(ns.name.as_deref())
+                    && ns
+                        .name
+                        .as_deref()
+                        .is_none_or(|n| !specs.iter().any(|s| s.dim == n))
+            });
+            let unpinned_multi = sel_var.dims.non_spatial.iter().find(|ns| {
+                ns.len > 1
+                    && ns
+                        .name
+                        .as_deref()
+                        .is_none_or(|n| !specs.iter().any(|s| s.dim == n))
+            });
+            let named_time = sel_var
+                .dims
+                .non_spatial
+                .iter()
+                .find(|ns| is_time_name(ns.name.as_deref()));
+            unpinned_time
+                .or(unpinned_multi)
+                .or(named_time)
+                .unwrap_or(&sel_var.dims.non_spatial[0])
+                .axis
+        }
+    };
+
+    let time_ns = sel_var
+        .dims
+        .non_spatial
+        .iter()
+        .find(|ns| ns.axis == time_axis)
+        .expect("resolved time_axis in non_spatial");
+    let time_dim_name = time_ns
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("axis_{time_axis}"));
+    let depth = sel_var.meta.shape[time_axis] as usize;
+    if depth == 0 {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("temporal dimension {time_dim_name:?} has length 0"),
+        });
+    }
+
+    // Pin all non-temporal, non-spatial dimensions.
+    let mut pinned = Vec::with_capacity(sel_var.dims.non_spatial.len().saturating_sub(1));
+    let mut missing: Vec<(String, u64)> = Vec::new();
+    for ns in &sel_var.dims.non_spatial {
+        if ns.axis == time_axis {
+            continue;
+        }
+        let matched_spec = ns
+            .name
+            .as_deref()
+            .and_then(|dname| specs.iter().find(|s| s.dim == dname));
+        if let Some(spec) = matched_spec {
+            let dim = &spec.dim;
+            let (coord_meta, coord_prefix) = find_coord_meta(hierarchy, group, dim);
+            let coord_meta = coord_meta.ok_or_else(|| ZarrError::InvalidSelection {
+                detail: format!(
+                    "dimension {dim:?} has no 1D coordinate array; cannot resolve sel={:?}",
+                    spec.values
+                ),
+            })?;
+            let vals = read_coord_1d_values(store, &coord_prefix, coord_meta).await?;
+            let cf = if q.decode_times && !coord_meta.is_string() {
+                CfTimeUnits::from_meta(coord_meta)?
+            } else {
+                None
+            };
+            let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
+            if idxs.len() > 1 {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!(
+                        "dimension {dim:?} matched {} slices via sel=; non-temporal dimensions require a single pinned value",
+                        idxs.len()
+                    ),
+                });
+            }
+            pinned.push((ns.axis, idxs[0] as u64));
+        } else if ns.len == 1 {
+            pinned.push((ns.axis, 0));
+        } else {
+            let label = ns
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("axis_{}", ns.axis));
+            missing.push((label, ns.len));
+        }
+    }
+    if !missing.is_empty() {
+        let mut parts = Vec::with_capacity(missing.len());
+        for (dim, len) in &missing {
+            let range = coord_range_hint(store, group, dim, *len, q.decode_times).await;
+            parts.push(format!("{dim} {range}"));
+        }
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "{}D variable {:?} requires ?sel= pinning for all non-temporal dimensions; missing: {}",
+                sel_var.meta.rank(),
+                sel_var.name,
+                parts.join(", ")
+            ),
+        });
+    }
+
+    let matching_spec = specs.iter().find(|spec| {
+        time_ns.name.as_deref() == Some(spec.dim.as_str())
+            || (time_ns.name.is_none() && specs.len() == 1)
+    });
+    let (coord_meta, coord_prefix) = match time_ns.name.as_deref() {
+        Some(name) => find_coord_meta(hierarchy, group, name),
+        None => (None, String::new()),
+    };
+
+    let mut time_labels = std::collections::HashMap::new();
+    let (raw_slices, cf_time) = if let Some(cm) = coord_meta {
+        let vals = read_coord_1d_values(store, &coord_prefix, cm).await?;
+        match vals {
+            CoordValues::Numeric(nums) => {
+                let cf = if q.decode_times {
+                    CfTimeUnits::from_meta(cm)?
+                } else {
+                    None
+                };
+                let pairs: Vec<(usize, f64)> = if let Some(spec) = matching_spec {
+                    if spec.values.iter().any(|v| v.contains("..")) {
+                        resolve_sel_range_indices(spec, &nums, cf.as_ref())?
+                    } else {
+                        let idxs = resolve_sel_indices(spec, &nums, cf.as_ref())?;
+                        idxs.into_iter().map(|i| (i, nums[i])).collect()
+                    }
+                } else {
+                    nums.iter().copied().enumerate().collect()
+                };
+                for &(idx, val) in &pairs {
+                    let lbl = match &cf {
+                        Some(cft) => json!(cft.decode_to_iso(val)),
+                        None => json!(val),
+                    };
+                    time_labels.insert(idx, lbl);
+                }
+                (pairs, cf)
+            }
+            CoordValues::String(strs) => {
+                if require_numeric_time {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: format!(
+                            "temporal_op requires a numeric or CF time axis, got string coordinate {:?}",
+                            time_dim_name
+                        ),
+                    });
+                }
+                let idxs = if let Some(spec) = matching_spec {
+                    if spec.values.iter().any(|v| v.contains("..")) {
+                        return Err(ZarrError::InvalidSel {
+                            detail: format!(
+                                "range '..' is not supported on string coordinate {:?}",
+                                time_dim_name
+                            ),
+                        });
+                    }
+                    resolve_sel_indices_values(spec, &CoordValues::String(strs.clone()), None)?
+                } else {
+                    (0..strs.len()).collect()
+                };
+                let pairs: Vec<(usize, f64)> = idxs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(rank, idx)| {
+                        time_labels.insert(idx, json!(strs[idx]));
+                        (idx, rank as f64)
+                    })
+                    .collect();
+                (pairs, None)
+            }
+        }
+    } else {
+        if let Some(spec) = matching_spec {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "dimension {:?} has no 1D coordinate array; cannot resolve sel={:?}",
+                    time_dim_name, spec.values
+                ),
+            });
+        }
+        let pairs: Vec<(usize, f64)> = (0..depth)
+            .map(|i| {
+                time_labels.insert(i, json!(i));
+                (i, i as f64)
+            })
+            .collect();
+        (pairs, None)
+    };
+
+    Ok(ResolvedTemporalAxis {
+        time_axis,
+        time_dim_name,
+        pinned,
+        raw_slices,
+        time_labels,
+        cf_time,
+    })
+}
+
 async fn resolve_zarr_selection(
     store: &ServerZarrStore,
     hierarchy: &ZarrHierarchy,
@@ -2512,73 +2871,29 @@ async fn resolve_zarr_selection(
         return Ok(ZarrBandSelection::Single(pinned));
     };
 
-    if sel_var.meta.rank() != 3 || sel_var.dims.extra_axis().is_none() {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!(
-                "temporal_op={} requires a 3-D array with a temporal/extra dimension",
-                op.as_str()
-            ),
-        });
-    }
-    let extra_axis = sel_var.dims.extra_axis().unwrap();
-    let depth = sel_var.meta.shape[extra_axis] as usize;
-    if depth == 0 {
-        return Err(ZarrError::InvalidSelection {
-            detail: "3-D temporal dimension has length 0".into(),
-        });
-    }
-
-    let specs = if q.sel.is_empty() {
-        Vec::new()
+    let resolved =
+        resolve_temporal_axis_and_slices(store, hierarchy, group, sel_var, q, true).await?;
+    let unit = resolve_trend_unit(parsed_unit, resolved.cf_time.as_ref())?;
+    let harmonic_omega = if op.is_harmonic() {
+        Some(harmonic_angular_freq(unit, resolved.cf_time.as_ref())?)
     } else {
-        parse_sel_params(&q.sel)?
+        None
     };
-    let matching_spec = specs.iter().find(|spec| {
-        sel_var.dims.extra_name() == Some(spec.dim.as_str())
-            || (sel_var.dims.extra_name().is_none() && specs.len() == 1)
-    });
-
-    let (coord_meta, coord_prefix) = match sel_var.dims.extra_name() {
-        Some(name) => {
-            if let Some(cm) = group.array(name) {
-                (Some(cm), group.child_prefix(name))
-            } else if let Ok(root_g) = hierarchy.group(None)
-                && let Some(cm) = root_g.array(name)
-            {
-                (Some(cm), root_g.child_prefix(name))
-            } else {
-                (None, String::new())
-            }
-        }
-        None => (None, String::new()),
+    let params = TemporalParams {
+        threshold: q.threshold_explicit,
+        max_theil_sen_slices: MAX_THEIL_SEN_SLICES,
+        harmonic_omega,
     };
+    params.validate_for_op(op, resolved.raw_slices.len())?;
 
-    let (coords, cf_time) = if let Some(cm) = coord_meta {
-        let vals = read_coord_1d(store, &coord_prefix, cm).await?;
-        let cf = if q.decode_times {
-            CfTimeUnits::from_meta(cm)?
-        } else {
-            None
-        };
-        (vals, cf)
-    } else {
-        ((0..depth).map(|i| i as f64).collect(), None)
-    };
-
-    let raw_slices: Vec<(usize, f64)> = if let Some(spec) = matching_spec {
-        if spec.values.iter().any(|v| v.contains("..")) {
-            resolve_sel_range_indices(spec, &coords, cf_time.as_ref())?
-        } else {
-            let idxs = resolve_sel_indices(spec, &coords, cf_time.as_ref())?;
-            idxs.into_iter().map(|i| (i, coords[i])).collect()
-        }
-    } else {
-        coords.iter().copied().enumerate().collect()
-    };
-
-    let unit = resolve_trend_unit(parsed_unit, cf_time.as_ref())?;
-    let slices = normalize_temporal_slices(&raw_slices, unit, cf_time.as_ref())?;
-    Ok(ZarrBandSelection::Temporal(TemporalPlan { op, slices }))
+    let slices = normalize_temporal_slices(&resolved.raw_slices, unit, resolved.cf_time.as_ref())?;
+    Ok(ZarrBandSelection::Temporal(TemporalPlan {
+        op,
+        params,
+        time_axis: resolved.time_axis,
+        pinned: resolved.pinned,
+        slices,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2612,12 +2927,15 @@ async fn read_zarr_window_for_query(
             .await?
         }
         ZarrBandSelection::Temporal(plan) => {
-            read_temporal_window_with_caps(
+            read_temporal_window_nd_with_caps(
                 store,
                 &sel_var.store_prefix,
                 sel_var.meta,
                 &sel_var.dims,
+                plan.time_axis,
+                &plan.pinned,
                 plan.op,
+                &plan.params,
                 &plan.slices,
                 x0,
                 y0,
@@ -3833,37 +4151,37 @@ async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &s
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
-    let (mut sx, sy) = if let Some(epsg) = q.coord_crs {
+    let (lon, lat) = if let Some(epsg) = q.coord_crs {
         let src_crs = CrsModel::from_epsg(epsg).map_err(|e| ZarrError::UnsupportedCrs {
             crs: format!("EPSG:{epsg}"),
             detail: e.to_string(),
         })?;
         let (lon, lat) = src_crs.to_lonlat_deg(px, py);
-        geo.crs.model.from_lonlat_deg(lon, lat)
+        let norm = normalize_geographic_lon(lon).ok_or_else(|| ZarrError::NotFound {
+            key: format!("longitude {px} out of range"),
+        })?;
+        (norm, lat)
     } else {
         let lon = normalize_geographic_lon(px).ok_or_else(|| ZarrError::NotFound {
             key: format!("longitude {px} out of range"),
         })?;
-        geo.crs.model.from_lonlat_deg(lon, py)
+        (lon, py)
     };
 
-    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as i32;
-    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as i32;
-    if let Some(min_lon) = geo.crs.model.geographic_0_360_min_lon(&geo.affine, ifd_w as u32)
-        && sx < min_lon
-    {
-        sx += 360.0;
-    }
-
-    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-        dim: geo.x_dim.clone(),
-        index: 0,
-        detail: "singular affine transform".into(),
-    })?;
-    let (col_f, row_f) = crs_to_pixel.forward(sx, sy);
+    let proj = crate::stats::point_batch::ZarrPointProjection::new(
+        sel_var.meta,
+        sel_var.dims.x_axis,
+        sel_var.dims.y_axis,
+        &geo,
+    )?;
+    let Some((col_f, row_f)) = proj.project_lonlat(lon, lat) else {
+        return Err(ZarrError::NotFound {
+            key: format!("point ({px}, {py}) outside Zarr dataset bounds"),
+        });
+    };
     let col = col_f.floor() as i32;
     let row = row_f.floor() as i32;
-    if col < 0 || row < 0 || col >= ifd_w || row >= ifd_h {
+    if col < 0 || row < 0 || (col as i64) >= proj.ifd_w || (row as i64) >= proj.ifd_h {
         return Err(ZarrError::NotFound {
             key: format!("point ({px}, {py}) outside Zarr dataset bounds"),
         });

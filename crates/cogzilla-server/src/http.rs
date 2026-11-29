@@ -67,6 +67,7 @@ pub struct StreamBody {
         Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>,
     >,
     permit: Option<crate::aimd::OwnedAimdPermit>,
+    ignore_rtt: bool,
 }
 
 impl StreamBody {
@@ -77,7 +78,13 @@ impl StreamBody {
         Self {
             stream: Box::pin(stream),
             permit: None,
+            ignore_rtt: false,
         }
+    }
+
+    pub(super) fn with_ignore_rtt(mut self) -> Self {
+        self.ignore_rtt = true;
+        self
     }
 
     pub(super) fn attach_permit(&mut self, permit: crate::aimd::OwnedAimdPermit) {
@@ -5819,9 +5826,12 @@ where
     }
     if !is_head
         && !resp.body().is_full()
-        && let Some(permit) = aimd_permit.take()
+        && let Some(mut permit) = aimd_permit.take()
         && let RespBody::Stream(sb) = resp.body_mut()
     {
+        if sb.ignore_rtt {
+            permit.ignore_rtt();
+        }
         sb.attach_permit(permit.into_owned(Arc::clone(&engine)));
     }
     drop(aimd_permit);
