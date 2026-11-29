@@ -15,10 +15,10 @@ pub mod metadata;
 
 pub use encoding::{DecodedColumn, TypedValues, decode_column_chunk};
 pub use metadata::{
-    ColumnChunkMetaData, ColumnMetaData, ColumnStats, CompressionCodec, Encoding, FileMetaData,
-    FooterParse, LeafColumn, MAX_FOOTER_METADATA_BYTES, PARQUET_MAGIC, PhysicalType, Repetition,
-    RowGroupMetaData, SPECULATIVE_FOOTER_BYTES, SchemaElement, parse_file_metadata,
-    parse_footer_from_tail,
+    ColumnChunkMetaData, ColumnMetaData, ColumnOrder, ColumnStats, CompressionCodec, Encoding,
+    FileMetaData, FooterParse, LeafColumn, LogicalType, MAX_FOOTER_METADATA_BYTES, PARQUET_MAGIC,
+    PhysicalType, Repetition, RowGroupMetaData, SPECULATIVE_FOOTER_BYTES, SchemaElement, TimeUnit,
+    parse_file_metadata, parse_footer_from_tail,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -251,5 +251,179 @@ mod tests {
         let (s1, e1) = cm1.byte_range(fsize).unwrap();
         let dc1 = decode_column_chunk(parsed.leaf_by_path(&["offset"]).unwrap(), cm1, &file[s1 as usize..e1 as usize]).unwrap();
         assert_eq!(dc1.into_flat_i64().unwrap(), vec![Some(100), None]);
+    }
+
+    #[test]
+    fn parses_logical_types_column_orders_and_typed_stats_safety() {
+        let mut fmd = CompactWriter::new();
+        let mut fl = 0i16;
+        fmd.write_i32_field(&mut fl, 1, 2); // version
+        // schema: root + 5 leaves: ts_ns (TIMESTAMP NANOS), dt (DATE), label (STRING), cloud (DOUBLE), flag (BOOLEAN)
+        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 6);
+        // root
+        let mut sl = 0;
+        fmd.write_str_field(&mut sl, 4, "schema");
+        fmd.write_i32_field(&mut sl, 5, 5);
+        fmd.write_stop();
+
+        // 0: ts_ns (INT64, TIMESTAMP(isAdjustedToUTC=true, NANOS))
+        let mut sl = 0;
+        fmd.write_i32_field(&mut sl, 1, PhysicalType::Int64 as i32);
+        fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
+        fmd.write_str_field(&mut sl, 4, "ts_ns");
+        fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
+        let mut lt = 0;
+        fmd.write_field_hdr(&mut lt, 8, CompactType::Struct); // TIMESTAMP
+        let mut ts = 0;
+        fmd.write_field_hdr(&mut ts, 1, CompactType::BoolTrue);
+        fmd.write_field_hdr(&mut ts, 2, CompactType::Struct);
+        let mut unit = 0;
+        fmd.write_field_hdr(&mut unit, 3, CompactType::Struct); // NANOS
+        fmd.write_stop(); // NanoSeconds {}
+        fmd.write_stop(); // TimeUnit
+        fmd.write_stop(); // TimestampType
+        fmd.write_stop(); // LogicalType
+        fmd.write_stop(); // SchemaElement
+
+        // 1: dt (INT32, DATE)
+        let mut sl = 0;
+        fmd.write_i32_field(&mut sl, 1, PhysicalType::Int32 as i32);
+        fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
+        fmd.write_str_field(&mut sl, 4, "dt");
+        fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
+        let mut lt = 0;
+        fmd.write_field_hdr(&mut lt, 6, CompactType::Struct); // DATE
+        fmd.write_stop();
+        fmd.write_stop();
+        fmd.write_stop();
+
+        // 2: label (BYTE_ARRAY, STRING)
+        let mut sl = 0;
+        fmd.write_i32_field(&mut sl, 1, PhysicalType::ByteArray as i32);
+        fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
+        fmd.write_str_field(&mut sl, 4, "label");
+        fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
+        let mut lt = 0;
+        fmd.write_field_hdr(&mut lt, 1, CompactType::Struct); // STRING
+        fmd.write_stop();
+        fmd.write_stop();
+        fmd.write_stop();
+
+        // 3: cloud (DOUBLE)
+        let mut sl = 0;
+        fmd.write_i32_field(&mut sl, 1, PhysicalType::Double as i32);
+        fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
+        fmd.write_str_field(&mut sl, 4, "cloud");
+        fmd.write_stop();
+
+        // 4: flag (BOOLEAN)
+        let mut sl = 0;
+        fmd.write_i32_field(&mut sl, 1, PhysicalType::Boolean as i32);
+        fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
+        fmd.write_str_field(&mut sl, 4, "flag");
+        fmd.write_stop();
+
+        fmd.write_i64_field(&mut fl, 3, 2); // num_rows
+
+        // column_orders (field 7): [TypeDefinedOrder, TypeDefinedOrder, TypeDefinedOrder, TypeDefinedOrder, Undefined]
+        fmd.write_field_hdr(&mut fl, 7, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 5);
+        for i in 0..5 {
+            if i < 4 {
+                let mut col_ord = 0;
+                fmd.write_field_hdr(&mut col_ord, 1, CompactType::Struct); // TypeDefinedOrder
+                fmd.write_stop();
+                fmd.write_stop();
+            } else {
+                // Empty ColumnOrder struct -> Undefined
+                fmd.write_stop();
+            }
+        }
+        fmd.write_stop();
+
+        let meta = parse_file_metadata(&fmd.buf).unwrap();
+        assert_eq!(meta.leaves.len(), 5);
+        assert_eq!(
+            meta.leaves[0].logical_type,
+            Some(LogicalType::Timestamp {
+                is_adjusted_to_utc: true,
+                unit: TimeUnit::Nanos,
+            })
+        );
+        assert_eq!(meta.leaves[0].timestamp_unit(), Some((TimeUnit::Nanos, true)));
+        assert_eq!(meta.leaves[1].logical_type, Some(LogicalType::Date));
+        assert!(meta.leaves[1].is_date());
+        assert_eq!(meta.leaves[2].logical_type, Some(LogicalType::String));
+        assert!(meta.leaves[2].is_string());
+        assert_eq!(meta.column_order(0), ColumnOrder::TypeDefinedOrder);
+        assert_eq!(meta.column_order(2), ColumnOrder::TypeDefinedOrder);
+        assert_eq!(meta.column_order(4), ColumnOrder::Undefined);
+
+        // Negative pre-1970 INT64 bounds decode cleanly with signed i64::from_le_bytes
+        let st_ts = ColumnStats {
+            min_value: Some((-86_400_000_000_000i64).to_le_bytes().to_vec()),
+            max_value: Some(1_000_000_000i64.to_le_bytes().to_vec()),
+            null_count: Some(0),
+            is_legacy_min_max: false,
+        };
+        assert_eq!(
+            st_ts.min_max_i64(&meta.leaves[0], meta.column_order(0)),
+            Some((-86_400_000_000_000, 1_000_000_000))
+        );
+
+        // Legacy min/max (fields 1/2) must conservatively return None
+        let st_legacy = ColumnStats {
+            is_legacy_min_max: true,
+            ..st_ts.clone()
+        };
+        assert_eq!(
+            st_legacy.min_max_i64(&meta.leaves[0], meta.column_order(0)),
+            None
+        );
+
+        // BYTE_ARRAY string stats require TypeDefinedOrder and valid UTF-8
+        let st_str = ColumnStats {
+            min_value: Some(b"sentinel-2a".to_vec()),
+            max_value: Some(b"sentinel-2b".to_vec()),
+            null_count: Some(0),
+            is_legacy_min_max: false,
+        };
+        assert_eq!(
+            st_str.min_max_str(&meta.leaves[2], ColumnOrder::TypeDefinedOrder),
+            Some(("sentinel-2a", "sentinel-2b"))
+        );
+        assert_eq!(
+            st_str.min_max_str(&meta.leaves[2], ColumnOrder::Undefined),
+            None
+        );
+
+        // NaN float/double bounds must return None
+        let st_nan = ColumnStats {
+            min_value: Some(f64::NAN.to_le_bytes().to_vec()),
+            max_value: Some(15.0f64.to_le_bytes().to_vec()),
+            null_count: Some(0),
+            is_legacy_min_max: false,
+        };
+        assert_eq!(
+            st_nan.min_max_f64(&meta.leaves[3], meta.column_order(3)),
+            None
+        );
+
+        // ColumnOrder::Undefined rejects bool stats
+        let st_bool = ColumnStats {
+            min_value: Some(vec![0]),
+            max_value: Some(vec![1]),
+            null_count: Some(0),
+            is_legacy_min_max: false,
+        };
+        assert_eq!(
+            st_bool.min_max_bool(&meta.leaves[4], meta.column_order(4)),
+            None
+        );
+        assert_eq!(
+            st_bool.min_max_bool(&meta.leaves[4], ColumnOrder::TypeDefinedOrder),
+            Some((false, true))
+        );
     }
 }

@@ -4,6 +4,7 @@ pub mod aimd;
 pub mod algorithms;
 pub mod catalog;
 pub mod config;
+pub mod cql2_eval;
 pub mod engine;
 pub mod geoparquet_catalog;
 #[cfg(feature = "gpu")]

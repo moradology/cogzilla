@@ -636,8 +636,7 @@ pub(super) fn parse_histogram_range_strict(
 }
 
 /// Whether `s` is a date, or a date and a time, as RFC 3339 writes them.
-#[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
-pub(super) fn looks_like_rfc3339_datetime(s: &str) -> bool {
+pub(crate) fn looks_like_rfc3339_datetime(s: &str) -> bool {
     let b = s.as_bytes();
     let digits = |from: usize, n: usize| {
         b.get(from..from + n)

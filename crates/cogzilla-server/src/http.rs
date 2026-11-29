@@ -43,8 +43,7 @@ mod paint;
 mod pmtiles;
 mod html;
 pub(crate) mod pixel_selection;
-#[cfg(feature = "pgstac")]
-mod cql2_text;
+pub(crate) mod cql2_text;
 pub(crate) mod geo;
 #[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
 mod point_expr;
