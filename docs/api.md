@@ -230,7 +230,7 @@ GET http://localhost:8080/cog/tiles/WebMercatorQuad/{z}/{x}/{y}.png?url=s3://you
 
 ## Zarr (`/zarr/*`)
 
-Native Zarr v2 and v3 serving (consolidated `.zmetadata` / inline `consolidated_metadata`, v3 `sharding_indexed` ranged reads, pure-Rust Blosc 1.x + BloscLZ/lz4/zstd/zlib/gzip/shuffle/bitshuffle/transpose/big-endian, CF `grid_mapping` + `spatial_ref` WKT CRS, regular 1-D coordinate affine with `0..360` longitude normalization, CF time decoding, and GeoZarr/OME-Zarr `multiscales`).
+Native Zarr v2 and v3 serving (consolidated `.zmetadata` / inline `consolidated_metadata`, v3 `sharding_indexed` ranged reads, pure-Rust Blosc 1.x + BloscLZ/lz4/zstd/zlib/gzip/shuffle/bitshuffle/transpose/big-endian, scientific filter & compressor suite `bitround`/`quantize`/`fixedscaleoffset`/`delta`/`astype`/`pcodec`, CF `grid_mapping` + `spatial_ref` WKT CRS, regular 1-D coordinate affine with `0..360` longitude normalization, CF time decoding, and GeoZarr/OME-Zarr `multiscales`).
 
 ### Routes
 
