@@ -120,13 +120,16 @@ pub(super) async fn handle_statistics(
         let owned_var = Arc::new(OwnedSelectedVariable::from_selected(&sel_var));
         let sel_c = Arc::clone(&selection);
         let q_owned = q.clone();
-        return super::super::statistics::execute_fgb_zones_statistics(
+        return super::super::statistics::execute_zones_statistics(
             engine,
             zones_url,
             q.id_field.as_deref(),
+            q.columns.as_deref(),
             q.return_geometry,
             coord_crs_model.as_ref(),
             Some(ds_bounds),
+            q.bbox_param,
+            q.bbox_crs.as_ref().map(|(c, _)| c),
             ndjson,
             move |mask, _| {
                 let store_c = Arc::clone(&store);

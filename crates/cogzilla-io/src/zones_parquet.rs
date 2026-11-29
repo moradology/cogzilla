@@ -1047,9 +1047,9 @@ impl GeoparquetFeatureStream {
             let mut id_val: Option<ZoneValue> = None;
             for (pc, vals) in &decoded_props {
                 let v = vals.get(r).cloned().unwrap_or(ZoneValue::Null);
-                if self.id_leaf_index == Some(pc.leaf_index) {
-                    id_val = Some(v.clone());
-                } else if self.id_field.as_deref() == Some(pc.name.as_str()) && id_val.is_none() {
+                if self.id_leaf_index == Some(pc.leaf_index)
+                    || (self.id_field.as_deref() == Some(pc.name.as_str()) && id_val.is_none())
+                {
                     id_val = Some(v.clone());
                 }
                 if pc.include_in_props {

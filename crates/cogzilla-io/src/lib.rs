@@ -9,9 +9,7 @@ pub mod limiter;
 pub mod retry;
 pub mod s3;
 pub mod store;
-#[forbid(unsafe_code)]
 pub mod zones;
-#[forbid(unsafe_code)]
 pub mod zones_parquet;
 
 pub use allowlist::{

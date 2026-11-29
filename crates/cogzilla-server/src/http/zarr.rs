@@ -1253,6 +1253,7 @@ struct ZarrQuery {
     buffer: f32,
     zones_url: Option<String>,
     id_field: Option<String>,
+    columns: Option<Vec<String>>,
     return_geometry: bool,
 }
 
@@ -1327,6 +1328,7 @@ impl ZarrQuery {
             buffer: common.buffer,
             zones_url: common.zones_url,
             id_field: common.id_field,
+            columns: common.columns,
             return_geometry: common.return_geometry,
         }
     }

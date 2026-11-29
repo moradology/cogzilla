@@ -849,6 +849,7 @@ fn parse_feature_bytes(
 
 /// Unified cloud-native zone source dispatching FlatGeobuf (`.fgb`) and GeoParquet
 /// (`.parquet` / `.geoparquet` / `.parq` / `PAR1` magic bytes).
+#[allow(clippy::large_enum_variant)]
 pub enum ZoneSource {
     Fgb(FgbZoneSource),
     Geoparquet(GeoparquetZoneSource),
@@ -979,6 +980,7 @@ impl ZoneSource {
 }
 
 /// Format-agnostic async batch stream of zone features across FlatGeobuf and GeoParquet.
+#[allow(clippy::large_enum_variant)]
 pub enum ZoneFeatureStream {
     Fgb(FgbFeatureStream),
     Geoparquet(GeoparquetFeatureStream),
