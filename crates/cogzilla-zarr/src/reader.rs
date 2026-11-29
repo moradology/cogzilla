@@ -1337,7 +1337,7 @@ pub fn stream_timeseries_chunks(
 /// Stream-reduce a 3-D Zarr temporal window in `O(W * H)` pixel memory, fetching and decoding each
 /// unique `(tz, ty, tx)` chunk at most once after validating `caps` up front (#729).
 /// Per-request streaming GPU accumulator handle returned by [`TemporalCubeGpu::start_session`].
-pub trait TemporalGpuSession: Send {
+pub trait TemporalGpuSession: crate::hierarchy::MaybeSend {
     #[allow(clippy::too_many_arguments)]
     fn push_slot_batch(
         &mut self,
@@ -1355,7 +1355,7 @@ pub trait TemporalGpuSession: Send {
 }
 
 /// Optional GPU accelerator hook for streaming 3D `(T, Y, X)` temporal reductions.
-pub trait TemporalCubeGpu: Sync {
+pub trait TemporalCubeGpu: crate::hierarchy::MaybeSync {
     fn should_use_gpu(
         &self,
         op: TemporalOp,

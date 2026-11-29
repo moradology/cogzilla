@@ -11,8 +11,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_proj::{CrsModel, normalize_geographic_lon};
 use cogzilla_zarr::{
-    ArrayMeta, SelectedVariable, TemporalChunkPlan, TrendUnit, ZarrCaps, ZarrError, ZarrGeo,
-    ZarrStore, normalize_temporal_slices, resolve_geo, select_variable, stream_timeseries_chunks,
+    SelectedVariable, TemporalChunkPlan, TrendUnit, ZarrCaps, ZarrError, ZarrGeo, ZarrStore,
+    normalize_temporal_slices, select_variable, stream_timeseries_chunks,
 };
 use futures_util::StreamExt;
 use http_body_util::Full;
@@ -21,22 +21,18 @@ use hyper::{Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::engine::{EngineError, TileEngine};
-use crate::stats::PolygonMask;
 use crate::stats::point_batch::{PointResample, ZarrPointProjection, morton2d, normalize_batch_coords};
-use crate::zonal::{StreamingZonalAcc, ZonalGeomKind};
+use crate::zonal::StreamingZonalAcc;
 
-use super::stats::{PreparedZarrZone, ZoneChunkSlot, resolve_eff_group};
-use super::{
-    ServerZarrStore, ZarrQuery, open_store_and_hierarchy, record_timeseries_slab_metrics,
-    resolve_temporal_axis_and_slices, zarr_err_to_engine_err,
+use cogzilla_tiler::zarr::timeseries::{
+    PreparedFeatureSlots, eval_zone_slice_stats, prepare_feature_slots, slice_time_label,
 };
 
-fn slice_time_label(labels: &HashMap<usize, Value>, slice_idx: usize) -> Value {
-    labels
-        .get(&slice_idx)
-        .cloned()
-        .unwrap_or_else(|| json!(slice_idx))
-}
+use super::stats::resolve_eff_group;
+use super::{
+    ServerZarrStore, ZarrQuery, open_store_and_hierarchy, record_timeseries_slab_metrics,
+    resolve_geo_cached, resolve_temporal_axis_and_slices, zarr_err_to_engine_err,
+};
 
 #[inline]
 fn f64_to_json(v: f64) -> Value {
@@ -133,7 +129,7 @@ pub(super) async fn handle_get_timeseries_point(
     }
     let mode = PointResample::from_mode(q.resample)?;
 
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(&engine.store, q)
+    let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q)
         .await
         .map_err(zarr_err_to_engine_err)?;
     let eff_group = resolve_eff_group(&hierarchy, q);
@@ -142,9 +138,17 @@ pub(super) async fn handle_get_timeseries_point(
     let group = hierarchy
         .group(eff_group.as_deref())
         .map_err(zarr_err_to_engine_err)?;
-    let geo = resolve_geo(&store, &group, sel_var.meta)
-        .await
-        .map_err(zarr_err_to_engine_err)?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        eff_group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await
+    .map_err(zarr_err_to_engine_err)?;
     let resolved = resolve_temporal_axis_and_slices(&store, &hierarchy, &group, &sel_var, q, false)
         .await
         .map_err(zarr_err_to_engine_err)?;
@@ -333,7 +337,7 @@ pub(super) async fn handle_post_timeseries(
     let body_json: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| EngineError::BadRequest(format!("invalid JSON body: {e}")))?;
 
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(&engine.store, q)
+    let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q)
         .await
         .map_err(zarr_err_to_engine_err)?;
     let eff_group = resolve_eff_group(&hierarchy, q);
@@ -342,9 +346,17 @@ pub(super) async fn handle_post_timeseries(
     let group = hierarchy
         .group(eff_group.as_deref())
         .map_err(zarr_err_to_engine_err)?;
-    let geo = resolve_geo(&store, &group, sel_var.meta)
-        .await
-        .map_err(zarr_err_to_engine_err)?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        eff_group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await
+    .map_err(zarr_err_to_engine_err)?;
     let resolved = resolve_temporal_axis_and_slices(&store, &hierarchy, &group, &sel_var, q, false)
         .await
         .map_err(zarr_err_to_engine_err)?;
@@ -539,83 +551,6 @@ async fn handle_post_timeseries_points(
         "series": series,
     });
     Ok(json_full_response(&body, "application/json"))
-}
-
-struct PreparedFeatureSlots {
-    geom_kind: ZonalGeomKind,
-    /// `(slab_slot_idx, ZoneChunkSlot)`
-    slots: Vec<(usize, ZoneChunkSlot)>,
-    is_empty: bool,
-}
-
-fn prepare_feature_slots(
-    meta: &ArrayMeta,
-    sel_var: &SelectedVariable<'_>,
-    geo: &ZarrGeo,
-    geojson: &Value,
-    coord_crs_model: Option<&CrsModel>,
-    area_weighted: bool,
-    empty_if_outside: bool,
-    tile_w: usize,
-    tile_h: usize,
-    active_map: &mut BTreeMap<(u32, u32), usize>,
-    active_chunks: &mut Vec<(u32, u32)>,
-) -> Result<PreparedFeatureSlots, EngineError> {
-    let (mask, _bbox) = PolygonMask::from_geojson_in_crs(geojson, coord_crs_model)?;
-    let Some(zone) = PreparedZarrZone::prepare(meta, &sel_var.dims, geo, &mask, empty_if_outside)
-        .map_err(zarr_err_to_engine_err)?
-    else {
-        return Ok(PreparedFeatureSlots {
-            geom_kind: ZonalGeomKind::Polygon,
-            slots: Vec::new(),
-            is_empty: true,
-        });
-    };
-    let geom_kind = zone.geom_kind;
-    let chunk_slots = zone.active_chunk_slots(tile_w, tile_h, area_weighted);
-    let mut mapped = Vec::with_capacity(chunk_slots.len());
-    for cs in chunk_slots {
-        let key = (cs.ty, cs.tx);
-        let slab_slot = if let Some(&idx) = active_map.get(&key) {
-            idx
-        } else {
-            let idx = active_chunks.len();
-            active_chunks.push((cs.tx, cs.ty));
-            active_map.insert(key, idx);
-            idx
-        };
-        mapped.push((slab_slot, cs));
-    }
-    Ok(PreparedFeatureSlots {
-        geom_kind,
-        slots: mapped,
-        is_empty: false,
-    })
-}
-
-fn eval_zone_slice_stats(
-    feat: &PreparedFeatureSlots,
-    slab: &cogzilla_zarr::TimeseriesTzSlab,
-    plan: &TemporalChunkPlan,
-    lz: usize,
-    var_name: &str,
-    acc: &mut StreamingZonalAcc,
-) -> Value {
-    acc.reset();
-    if feat.is_empty {
-        return acc.finalize_json(feat.geom_kind, None, var_name);
-    }
-    for (slab_slot, slot) in &feat.slots {
-        let Some(bytes) = slab.chunks[*slab_slot].as_deref() else {
-            acc.push_masked(slot.all_count, slot.in_set_count);
-            continue;
-        };
-        for px in &slot.pixels {
-            let y = plan.decode_sample(bytes, lz, px.ly, px.lx);
-            acc.push(y, px.cov, px.weight, px.area_m2, px.in_pixel_set);
-        }
-    }
-    acc.finalize_json(feat.geom_kind, None, var_name)
 }
 
 #[allow(clippy::too_many_arguments)]

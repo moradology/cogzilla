@@ -11,6 +11,26 @@ use serde_json::Value;
 
 use crate::{ArrayMeta, ZarrError, ZarrVersion, object_map};
 
+/// Marker trait requiring `Send` on native targets and relaxed on single-threaded `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSend: Send {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Send + ?Sized> MaybeSend for T {}
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSend {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSend for T {}
+
+/// Marker trait requiring `Sync` on native targets and relaxed on single-threaded `wasm32`.
+#[cfg(not(target_arch = "wasm32"))]
+pub trait MaybeSync: Sync {}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: Sync + ?Sized> MaybeSync for T {}
+#[cfg(target_arch = "wasm32")]
+pub trait MaybeSync {}
+#[cfg(target_arch = "wasm32")]
+impl<T: ?Sized> MaybeSync for T {}
+
 /// Boxed future type for object-safe async [`ZarrStore`] implementations.
 #[cfg(not(target_arch = "wasm32"))]
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -22,7 +42,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 ///
 /// `cogzilla-zarr` does not own HTTP/S3/GCS/Azure transport; the server passes an implementation
 /// backed by `cogzilla-io`, while unit and integration tests use [`MemoryStore`] or [`FsStore`].
-pub trait ZarrStore: Send + Sync {
+pub trait ZarrStore: MaybeSend + MaybeSync {
     /// Fetch raw bytes at `key` (relative to the store root, forward-slash separated, no leading
     /// `/`). Returns `Ok(None)` when the key does not exist.
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>>;
