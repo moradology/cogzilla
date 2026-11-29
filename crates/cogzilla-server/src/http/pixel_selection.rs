@@ -31,7 +31,6 @@ pub(crate) enum Selection {
     Percentile(u8),
     Iqr,
     Medoid,
-    MaxNdvi,
     QualityHigh,
     QualityLow,
 }
@@ -52,7 +51,6 @@ impl Selection {
             "count" => Self::Count,
             "iqr" => Self::Iqr,
             "medoid" => Self::Medoid,
-            "max_ndvi" | "maxndvi" => Self::MaxNdvi,
             "quality_high" | "qualityhigh" => Self::QualityHigh,
             "quality_low" | "qualitylow" => Self::QualityLow,
             other => {
@@ -87,7 +85,6 @@ impl Selection {
             Self::Percentile(p) => Cow::Owned(format!("p{p}")),
             Self::Iqr => Cow::Borrowed("iqr"),
             Self::Medoid => Cow::Borrowed("medoid"),
-            Self::MaxNdvi => Cow::Borrowed("max_ndvi"),
             Self::QualityHigh => Cow::Borrowed("quality_high"),
             Self::QualityLow => Cow::Borrowed("quality_low"),
         }
@@ -105,7 +102,7 @@ impl Selection {
 
     /// Whether `?quality_expr=` may accompany this selection method.
     pub(crate) const fn accepts_quality_expr(self) -> bool {
-        matches!(self, Self::QualityHigh | Self::QualityLow | Self::MaxNdvi)
+        matches!(self, Self::QualityHigh | Self::QualityLow)
     }
 
     /// Whether the method buffers all scene planes in memory before finishing (`State::All`).
@@ -128,7 +125,7 @@ impl Selection {
         matches!(self, Self::Count | Self::Stdev | Self::Iqr)
     }
 
-    /// Matching GPU shader mode, or `None` for CPU-only methods (`LastBand*`, `MaxNdvi`, `Quality*`).
+    /// Matching GPU shader mode, or `None` for CPU-only methods (`LastBand*`, `Quality*`).
     pub(crate) const fn gpu(self) -> Option<cogzilla_raster::GpuPixelSelection> {
         use cogzilla_raster::GpuPixelSelection as G;
         match self {
@@ -142,7 +139,7 @@ impl Selection {
             Self::Percentile(p) => Some(G::Percentile(p)),
             Self::Iqr => Some(G::Iqr),
             Self::Medoid => Some(G::Medoid),
-            Self::LastBandLow | Self::LastBandHigh | Self::MaxNdvi | Self::QualityHigh | Self::QualityLow => None,
+            Self::LastBandLow | Self::LastBandHigh | Self::QualityHigh | Self::QualityLow => None,
         }
     }
 }
@@ -207,7 +204,7 @@ pub(crate) struct Fold<T = f32> {
     scenes: usize,
     /// What a last band holds where it has no data: see [`Fold::absent_as`].
     absent: T,
-    /// Compiled quality-score program for `quality_high`, `quality_low`, or `max_ndvi`.
+    /// Compiled quality-score program for `quality_high` or `quality_low`.
     quality_program: Option<crate::http::point_expr::Program>,
     state: State<T>,
 }
@@ -215,7 +212,7 @@ pub(crate) struct Fold<T = f32> {
 enum State<T> {
     /// `first`, `highest`, `lowest` and the last-band methods: the value kept so far.
     Kept(Vec<T>),
-    /// `quality_high`, `quality_low`, and `max_ndvi`: full scene tuple for the highest/lowest
+    /// `quality_high` and `quality_low`: full scene tuple for the highest/lowest
     /// quality score seen so far at each pixel (`scores` initialized to `f64::NAN`).
     Scored { kept: Vec<T>, scores: Vec<f64> },
     /// `mean` and `stdev`: the sum, the sum of squared distances from the mean and how many
@@ -286,7 +283,7 @@ impl<T: Sample> Fold<T> {
             | Selection::Lowest
             | Selection::LastBandLow
             | Selection::LastBandHigh => State::Kept(vec![T::NAN; len]),
-            Selection::MaxNdvi | Selection::QualityHigh | Selection::QualityLow => State::Scored {
+            Selection::QualityHigh | Selection::QualityLow => State::Scored {
                 kept: vec![T::NAN; len],
                 scores: vec![f64::NAN; pixels],
             },
@@ -313,8 +310,8 @@ impl<T: Sample> Fold<T> {
         }
     }
 
-    /// Attach or infer the scalar per-pixel quality expression for `quality_high`,
-    /// `quality_low`, or `max_ndvi`, validating compatibility with `self.method` and `self.bands`.
+    /// Attach the scalar per-pixel quality expression for `quality_high` or `quality_low`,
+    /// validating compatibility with `self.method` and `self.bands`.
     pub(crate) fn with_quality_expr(
         mut self,
         quality_expr: Option<&str>,
@@ -324,32 +321,19 @@ impl<T: Sample> Fold<T> {
         if !self.method.accepts_quality_expr() {
             if quality_expr.is_some() {
                 return Err(EngineError::BadRequest(format!(
-                    "quality_expr requires pixel_selection=quality_high, quality_low, or max_ndvi (got {})",
+                    "quality_expr requires pixel_selection=quality_high or quality_low (got {})",
                     self.method.name()
                 )));
             }
             return Ok(self);
         }
-        let expr_str: std::borrow::Cow<'_, str> = match quality_expr {
-            Some(e) => std::borrow::Cow::Borrowed(e),
-            None if self.method.requires_quality_expr() => {
-                return Err(EngineError::BadRequest(format!(
-                    "pixel_selection={} requires ?quality_expr=...",
-                    self.method.name()
-                )));
-            }
-            None => match self.bands {
-                2 => std::borrow::Cow::Borrowed("(b2-b1)/(b2+b1)"),
-                4.. => std::borrow::Cow::Borrowed("(b4-b3)/(b4+b3)"),
-                _ => {
-                    return Err(EngineError::BadRequest(
-                        "pixel_selection=max_ndvi requires 2 bands (Red, NIR), 4+ BGRN bands, or ?quality_expr=..."
-                            .into(),
-                    ));
-                }
-            },
+        let Some(expr_str) = quality_expr else {
+            return Err(EngineError::BadRequest(format!(
+                "pixel_selection={} requires ?quality_expr=...",
+                self.method.name()
+            )));
         };
-        let program = crate::http::point_expr::Program::parse(&expr_str, self.bands)
+        let program = crate::http::point_expr::Program::parse(expr_str, self.bands)
             .map_err(EngineError::BadRequest)?;
         if program.len() != 1 {
             return Err(EngineError::BadRequest(
@@ -389,7 +373,7 @@ impl<T: Sample> Fold<T> {
             Selection::Mean => std::mem::size_of::<f64>() + std::mem::size_of::<u32>(),
             Selection::Stdev => 2 * std::mem::size_of::<f64>() + std::mem::size_of::<u32>(),
             Selection::Median | Selection::Percentile(_) | Selection::Iqr | Selection::Medoid => 0,
-            Selection::MaxNdvi | Selection::QualityHigh | Selection::QualityLow => {
+            Selection::QualityHigh | Selection::QualityLow => {
                 return bands
                     .saturating_mul(pixels)
                     .saturating_mul(std::mem::size_of::<T>())
@@ -833,8 +817,6 @@ mod tests {
             ("percentile_25", Selection::Percentile(25)),
             ("iqr", Selection::Iqr),
             ("medoid", Selection::Medoid),
-            ("max_ndvi", Selection::MaxNdvi),
-            ("maxndvi", Selection::MaxNdvi),
             ("quality_high", Selection::QualityHigh),
             ("qualityhigh", Selection::QualityHigh),
             ("quality_low", Selection::QualityLow),
@@ -1010,7 +992,6 @@ mod tests {
             Selection::Mean,
             Selection::Stdev,
             Selection::Count,
-            Selection::MaxNdvi,
             Selection::QualityHigh,
             Selection::QualityLow,
         ] {
@@ -1050,7 +1031,6 @@ mod tests {
             Selection::Medoid,
             Selection::LastBandLow,
             Selection::LastBandHigh,
-            Selection::MaxNdvi,
             Selection::QualityHigh,
             Selection::QualityLow,
         ];
@@ -1062,7 +1042,6 @@ mod tests {
         );
         assert!(Selection::LastBandLow.gpu().is_none());
         assert!(Selection::LastBandHigh.gpu().is_none());
-        assert!(Selection::MaxNdvi.gpu().is_none());
         assert!(Selection::QualityHigh.gpu().is_none());
         assert!(Selection::QualityLow.gpu().is_none());
         assert_eq!(Selection::Percentile(20).gpu(), Some(GpuPixelSelection::Percentile(20)));
@@ -1200,7 +1179,7 @@ mod tests {
     }
 
     #[test]
-    fn quality_high_low_and_max_ndvi_stream_in_o1_and_validate_expr() {
+    fn quality_high_and_low_stream_in_o1_and_validate_expr() {
         // 2 bands [Red, NIR], 2 pixels, 3 scenes:
         // Pixel 0:
         //   s0: (Red=100, NIR=110) -> NDVI = 10/210 = 0.0476
@@ -1215,17 +1194,17 @@ mod tests {
             scene(&[50.0,  40.0, 250.0,  80.0]),
             scene(&[900.0, 40.0, 900.0,  80.0]),
         ];
-        let mut fold = Fold::<f32>::new(Selection::MaxNdvi, 2, 2, true)
-            .with_quality_expr(None)
+        let mut fold = Fold::<f32>::new(Selection::QualityHigh, 2, 2, true)
+            .with_quality_expr(Some("(b2-b1)/(b2+b1)"))
             .unwrap();
         for s in &scenes {
             fold.add_le_bytes(s);
         }
-        let max_ndvi = fold.finish().unwrap();
-        assert_eq!([max_ndvi.values[0], max_ndvi.values[2]], [50.0, 250.0]);
-        assert_eq!([max_ndvi.values[1], max_ndvi.values[3]], [40.0, 80.0]);
+        let got_high = fold.finish().unwrap();
+        assert_eq!([got_high.values[0], got_high.values[2]], [50.0, 250.0]);
+        assert_eq!([got_high.values[1], got_high.values[3]], [40.0, 80.0]);
 
-        // quality_low picks scene 2 (brightest / highest cloud index b1) -> s1 has min b1=50!
+        // quality_low picks scene with min b1=50!
         let mut qlow = Fold::<f32>::new(Selection::QualityLow, 2, 2, true)
             .with_quality_expr(Some("b1"))
             .unwrap();
@@ -1238,7 +1217,6 @@ mod tests {
         // Validation guards: missing quality_expr, mismatched selection, out-of-range band, multi-part expr.
         assert!(Fold::<f32>::new(Selection::QualityHigh, 2, 1, false).with_quality_expr(None).is_err());
         assert!(Fold::<f32>::new(Selection::Mean, 2, 1, false).with_quality_expr(Some("b1")).is_err());
-        assert!(Fold::<f32>::new(Selection::MaxNdvi, 3, 1, false).with_quality_expr(None).is_err());
         assert!(
             Fold::<f32>::new(Selection::QualityHigh, 2, 1, false)
                 .with_quality_expr(Some("b3"))

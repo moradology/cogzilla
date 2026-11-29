@@ -3515,7 +3515,7 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats(
 
     // Single-asset fast path: exact parity with POST /cog/statistics for identity methods.
     // Exclude non-identity aggregations (`count`, dispersion `stdev`/`iqr`, last-band selectors)
-    // and defer `quality_*` / `max_ndvi` validation until band count is known below when needed.
+    // and defer `quality_*` validation until band count is known below when needed.
     if assets.len() == 1
         && !matches!(
             method,
@@ -3524,7 +3524,6 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats(
                 | Selection::Iqr
                 | Selection::LastBandHigh
                 | Selection::LastBandLow
-                | Selection::MaxNdvi
                 | Selection::QualityHigh
                 | Selection::QualityLow
         )
