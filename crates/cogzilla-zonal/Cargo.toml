@@ -1,0 +1,20 @@
+[package]
+name = "cogzilla-zonal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-tiff = { path = "../cogzilla-tiff" }
+cogzilla-codec = { path = "../cogzilla-codec" }
+cogzilla-proj = { path = "../cogzilla-proj" }
+cogzilla-kernel = { path = "../cogzilla-kernel" }
+cogzilla-zarr = { path = "../cogzilla-zarr" }
+cogzilla-io = { path = "../cogzilla-io" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

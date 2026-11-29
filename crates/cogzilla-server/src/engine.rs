@@ -56,6 +56,18 @@ pub enum EngineError {
     Shared(Arc<EngineError>),
 }
 
+impl From<cogzilla_zonal::ZonalError> for EngineError {
+    fn from(err: cogzilla_zonal::ZonalError) -> Self {
+        match err {
+            cogzilla_zonal::ZonalError::Io(e) => EngineError::Io(e),
+            cogzilla_zonal::ZonalError::AllocationLimitExceeded { .. } => {
+                EngineError::PayloadTooLarge(err.to_string())
+            }
+            other => EngineError::BadRequest(other.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum BandRequest {
     Single {

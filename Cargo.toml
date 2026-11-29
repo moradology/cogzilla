@@ -10,6 +10,7 @@ members = [
     "crates/cogzilla-io",
     "crates/cogzilla-parquet",
     "crates/cogzilla-zarr",
+    "crates/cogzilla-zonal",
     "crates/cogzilla-pmtiles",
     "crates/cogzilla-pgstac",
     "crates/cogzilla-server",

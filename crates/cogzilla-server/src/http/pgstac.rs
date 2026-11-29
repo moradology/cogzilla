@@ -4019,7 +4019,7 @@ async fn feature_image(
     }
     let (mask, bbox) = match PolygonMask::from_geojson(&polygons_of_collection(&geojson)) {
         Ok(m) => m,
-        Err(e) => return engine_error(&e),
+        Err(e) => return engine_error(&e.into()),
     };
     // As in titiler-pgstac, the items are those of the feature's bounding box.
     part_image(ctx, pg, hash, &bbox_polygon(bbox), bbox, Some(&mask), size, ext, pq, pairs).await
@@ -5652,7 +5652,7 @@ async fn feature_statistics(
     feature: &Value,
     req: &StatsRequest<'_>,
 ) -> Result<Option<(Value, Vec<String>)>, Resp> {
-    let (mask, bbox) = PolygonMask::from_geojson(&polygons_of_collection(feature)).map_err(|e| engine_error(&e))?;
+    let (mask, bbox) = PolygonMask::from_geojson(&polygons_of_collection(feature)).map_err(|e| engine_error(&e.into()))?;
     // As in titiler-pgstac, the items are those of the feature's bounding box. Each raster
     // is read on a grid of its own, which no one set of sample points stands for, so the
     // numbers come from pgSTAC's list unless the request asks for the lean one.

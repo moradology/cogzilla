@@ -940,12 +940,12 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
                 };
                 let body_crs = match extract_geojson_crs(&geojson) {
                     Ok(c) => c,
-                    Err(e) => return engine_error(&e),
+                    Err(e) => return engine_error(&e.into()),
                 };
                 let eff_crs = pq.coord_crs.as_ref().or(body_crs.as_ref());
                 let (mask, wgs_b) = match PolygonMask::from_geojson_in_crs(&geojson, eff_crs) {
                     Ok(v) => v,
-                    Err(e) => return engine_error(&e),
+                    Err(e) => return engine_error(&e.into()),
                 };
                 (geojson["geometry"].clone(), wgs_b, pq.shape_mask.then_some(mask), size, ext_opt)
             }
@@ -1115,12 +1115,12 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
         for (nth, feature) in features.iter().enumerate() {
             let body_crs = match extract_geojson_crs(feature) {
                 Ok(c) => c,
-                Err(e) => return engine_error(&e),
+                Err(e) => return engine_error(&e.into()),
             };
             let eff_crs = pq.coord_crs.as_ref().or(body_crs.as_ref());
             let (mask, mut wgs_b) = match PolygonMask::from_geojson_in_crs(feature, eff_crs) {
                 Ok(v) => v,
-                Err(e) => return engine_error(&e),
+                Err(e) => return engine_error(&e.into()),
             };
             if wgs_b[2] <= wgs_b[0] {
                 wgs_b[0] -= 1e-4;
