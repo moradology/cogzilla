@@ -620,6 +620,7 @@ dependencies = [
  "cogzilla-tiff",
  "cogzilla-tms",
  "cogzilla-zarr",
+ "cogzilla-zonal",
  "dashmap",
  "futures-util",
  "http-body-util",
@@ -694,6 +695,22 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "cogzilla-zonal"
+version = "0.14.0"
+dependencies = [
+ "cogzilla-codec",
+ "cogzilla-io",
+ "cogzilla-kernel",
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "cogzilla-tiff",
+ "cogzilla-zarr",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -19,6 +19,7 @@ cogzilla-kernel = { path = "../cogzilla-kernel" }
 cogzilla-io = { path = "../cogzilla-io" }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
 cogzilla-zarr = { path = "../cogzilla-zarr" }
+cogzilla-zonal = { path = "../cogzilla-zonal" }
 cogzilla-pmtiles = { path = "../cogzilla-pmtiles" }
 cogzilla-catalog = { path = "../cogzilla-catalog" }
 cogzilla-pgstac = { path = "../cogzilla-pgstac", optional = true }

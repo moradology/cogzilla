@@ -6004,7 +6004,7 @@ fn parse_feature_mask_or_null(
     if is_null_geometry_feature(feat) {
         return Ok((PolygonMask::empty(), [0.0; 4]));
     }
-    PolygonMask::from_geojson_in_crs(feat, coord_crs)
+    Ok(PolygonMask::from_geojson_in_crs(feat, coord_crs)?)
 }
 
 fn wrap_feature_error(idx: usize, feat: &serde_json::Value, err: EngineError) -> EngineError {

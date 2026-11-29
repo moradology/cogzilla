@@ -482,7 +482,7 @@ where
             None
         };
         let (mask, bbox) = PolygonMask::from_zone_geometry_in_crs(&zf.geometry, srid_crs)
-            .map_err(|e| match e {
+            .map_err(|e| match EngineError::from(e) {
                 EngineError::BadRequest(msg) => {
                     EngineError::BadRequest(format!("zone feature[{idx}]: {msg}"))
                 }
