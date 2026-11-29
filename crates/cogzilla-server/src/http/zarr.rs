@@ -130,6 +130,9 @@ pub(crate) fn zarr_stats_json() -> Value {
 
 struct CachedZarrStore {
     hierarchy: Arc<ZarrHierarchy>,
+    /// Pre-opened layered virtual store (Kerchunk JSON/Parquet, Icechunk) cached alongside
+    /// `hierarchy` so subsequent chunk/tile/point requests avoid re-parsing the manifest.
+    virtual_store: Option<Arc<dyn ZarrStore>>,
     /// Store freshness validator (local `mtime_ns:size` or remote `ETag`/`Last-Modified`).
     validator: String,
     fetched_at: Instant,
@@ -550,6 +553,19 @@ fn zarr_cache_control_header() -> &'static HeaderValue {
     crate::config::Config::global().zarr_cache_control_header()
 }
 
+fn local_file_validator(path: &std::path::Path) -> String {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        return format!("fs:file:{}:{mtime_ns}", meta.len());
+    }
+    "fs:none".into()
+}
+
 fn local_store_validator(root: &std::path::Path) -> String {
     // Hash mtime + len of whichever root metadata file exists (plus root dir mtime if present).
     for name in ["zarr.json", ".zmetadata", ".zgroup", ".zarray"] {
@@ -653,11 +669,37 @@ fn json_ok(val: &Value, content_type: &'static str) -> Response<Full<Bytes>> {
 /// `abfss://`, `/vsi*`) into [`ZarrStore`] using the shared [`cogzilla_io::CogStore`] client pool,
 /// cloud credential chain, allowlist, AIMD concurrency limiter, and `IoMetrics`.
 pub enum ServerZarrStore {
-    Local(FsStore),
+    Local {
+        fs: FsStore,
+        io: Arc<cogzilla_io::CogStore>,
+        single_file: Option<PathBuf>,
+    },
     Remote {
         base_uri: String,
         io: Arc<cogzilla_io::CogStore>,
     },
+    Virtual(Arc<dyn ZarrStore>),
+}
+
+impl Clone for ServerZarrStore {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Local {
+                fs,
+                io,
+                single_file,
+            } => Self::Local {
+                fs: FsStore::new(fs.root()),
+                io: Arc::clone(io),
+                single_file: single_file.clone(),
+            },
+            Self::Remote { base_uri, io } => Self::Remote {
+                base_uri: base_uri.clone(),
+                io: Arc::clone(io),
+            },
+            Self::Virtual(vs) => Self::Virtual(Arc::clone(vs)),
+        }
+    }
 }
 
 fn is_remote_zarr_uri(uri: &str) -> bool {
@@ -685,6 +727,13 @@ fn map_io_err<T>(key: String, err: cogzilla_io::IoError) -> Result<Option<T>, Za
             status: *status,
         }),
         cogzilla_io::IoError::Forbidden(_) => Err(ZarrError::UpstreamRefused { key, status: 403 }),
+        cogzilla_io::IoError::ResponseTooLarge { limit, actual } => Err(ZarrError::CapExceeded {
+            kind: "remote_response_bytes",
+            computed: actual
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or_else(|| limit.saturating_add(1)),
+            cap: *limit,
+        }),
         cogzilla_io::IoError::Http(e) if e.is_timeout() => Err(ZarrError::UpstreamTimeout {
             key,
             detail: e.to_string(),
@@ -695,6 +744,69 @@ fn map_io_err<T>(key: String, err: cogzilla_io::IoError) -> Result<Option<T>, Za
             detail: other.to_string(),
         }),
     }
+}
+
+async fn remote_get_ranges(
+    io: &cogzilla_io::CogStore,
+    uri: &str,
+    ranges: &[(u64, u64)],
+) -> Result<Vec<Option<Vec<u8>>>, ZarrError> {
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; ranges.len()];
+    let mut misses: Vec<(usize, u64, u64)> = Vec::new();
+    for (idx, &(start, len)) in ranges.iter().enumerate() {
+        if len == 0 {
+            out[idx] = Some(Vec::new());
+            continue;
+        }
+        let end = start.checked_add(len).ok_or_else(|| ZarrError::Codec {
+            codec: "byte_range".into(),
+            chunk_key: uri.to_string(),
+            detail: format!("byte range {start}+{len} overflows u64"),
+        })?;
+        let cache_key = format!("{uri}#r:{start}-{end}");
+        if let Some(hit) = zarr_remote_chunk_cache().get(&cache_key) {
+            out[idx] = Some(hit.to_vec());
+        } else {
+            misses.push((idx, start, len));
+        }
+    }
+    if !misses.is_empty() {
+        let reqs: Vec<(u64, u64)> = misses.iter().map(|&(_, s, l)| (s, l)).collect();
+        match io.fetch_uri_ranges(uri, &reqs).await {
+            Ok(fetched) => {
+                for ((idx, start, len), data) in misses.into_iter().zip(fetched) {
+                    let end = start + len;
+                    let cache_key = format!("{uri}#r:{start}-{end}");
+                    zarr_remote_chunk_cache().put(Arc::from(cache_key), data.clone());
+                    out[idx] = Some(data.to_vec());
+                }
+            }
+            Err(err) => match map_io_err::<Vec<u8>>(uri.to_string(), err) {
+                Ok(None) => return Ok(vec![None; ranges.len()]),
+                Err(e) => return Err(e),
+                Ok(Some(_)) => unreachable!(),
+            },
+        }
+    }
+    Ok(out)
+}
+
+async fn remote_get_object(
+    io: &cogzilla_io::CogStore,
+    uri: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ZarrError> {
+    zarr_remote_chunk_cache()
+        .get_or_fetch(uri, || async {
+            match io.fetch_uri_bytes(uri, max_bytes).await {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(err) => map_io_err(uri.to_string(), err),
+            }
+        })
+        .await
 }
 
 impl ServerZarrStore {
@@ -741,14 +853,29 @@ impl ServerZarrStore {
                 key: trimmed.to_string(),
             });
         }
-        Ok(Self::Local(FsStore::new(p)))
+        if p.is_file() {
+            let root = p
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            return Ok(Self::Local {
+                fs: FsStore::new(root),
+                io,
+                single_file: Some(p),
+            });
+        }
+        Ok(Self::Local {
+            fs: FsStore::new(p),
+            io,
+            single_file: None,
+        })
     }
 }
 
 impl ZarrStore for ServerZarrStore {
     fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         match self {
-            Self::Local(fs) => fs.get(key),
+            Self::Local { fs, .. } => fs.get(key),
             Self::Remote { base_uri, io } => {
                 let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
                 let io = Arc::clone(io);
@@ -767,6 +894,7 @@ impl ZarrStore for ServerZarrStore {
                         .await
                 })
             }
+            Self::Virtual(vs) => vs.get(key),
         }
     }
 
@@ -777,7 +905,7 @@ impl ZarrStore for ServerZarrStore {
         end: u64,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         match self {
-            Self::Local(fs) => fs.get_range(key, start, end),
+            Self::Local { fs, .. } => fs.get_range(key, start, end),
             Self::Remote { base_uri, io } => {
                 let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
                 let io = Arc::clone(io);
@@ -797,12 +925,13 @@ impl ZarrStore for ServerZarrStore {
                         .await
                 })
             }
+            Self::Virtual(vs) => vs.get_range(key, start, end),
         }
     }
 
     fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
         match self {
-            Self::Local(fs) => fs.size(key),
+            Self::Local { fs, .. } => fs.size(key),
             Self::Remote { base_uri, io } => {
                 let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
                 let io = Arc::clone(io);
@@ -818,6 +947,7 @@ impl ZarrStore for ServerZarrStore {
                         .await
                 })
             }
+            Self::Virtual(vs) => vs.size(key),
         }
     }
 
@@ -827,7 +957,7 @@ impl ZarrStore for ServerZarrStore {
         suffix_bytes: u64,
     ) -> BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
         match self {
-            Self::Local(fs) => fs.get_suffix_with_size(key, suffix_bytes),
+            Self::Local { fs, .. } => fs.get_suffix_with_size(key, suffix_bytes),
             Self::Remote { base_uri, io } => {
                 let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
                 let io = Arc::clone(io);
@@ -880,6 +1010,7 @@ impl ZarrStore for ServerZarrStore {
                         .await
                 })
             }
+            Self::Virtual(vs) => vs.get_suffix_with_size(key, suffix_bytes),
         }
     }
 
@@ -888,13 +1019,25 @@ impl ZarrStore for ServerZarrStore {
         prefix: &'a str,
     ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
         match self {
-            Self::Local(fs) => fs.list_dir(prefix),
+            Self::Local { fs, .. } => fs.list_dir(prefix),
             Self::Remote { .. } => Box::pin(async { Ok(None) }),
+            Self::Virtual(vs) => vs.list_dir(prefix),
+        }
+    }
+
+    fn virtual_resolver(&self) -> Option<&dyn cogzilla_zarr::VirtualChunkResolver> {
+        match self {
+            Self::Virtual(vs) => vs.virtual_resolver(),
+            _ => None,
         }
     }
 
     fn is_remote_store(&self) -> bool {
-        matches!(self, Self::Remote { .. })
+        match self {
+            Self::Remote { .. } => true,
+            Self::Local { .. } => false,
+            Self::Virtual(vs) => vs.is_remote_store(),
+        }
     }
 
     fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
@@ -919,61 +1062,25 @@ impl ZarrStore for ServerZarrStore {
         ranges: &'a [(u64, u64)],
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
         match self {
-            Self::Local(fs) => Box::pin(async move {
-                self.check_external_uri(uri)?;
-                fs.get_external_ranges(uri, ranges).await
-            }),
+            Self::Local { fs, io, .. } => {
+                let io = Arc::clone(io);
+                Box::pin(async move {
+                    self.check_external_uri(uri)?;
+                    if is_remote_zarr_uri(uri) {
+                        remote_get_ranges(&io, uri, ranges).await
+                    } else {
+                        fs.get_external_ranges(uri, ranges).await
+                    }
+                })
+            }
             Self::Remote { io, .. } => {
                 let io = Arc::clone(io);
                 Box::pin(async move {
                     self.check_external_uri(uri)?;
-                    if ranges.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                    let mut out: Vec<Option<Vec<u8>>> = vec![None; ranges.len()];
-                    let mut misses: Vec<(usize, u64, u64)> = Vec::new();
-                    for (idx, &(start, len)) in ranges.iter().enumerate() {
-                        if len == 0 {
-                            out[idx] = Some(Vec::new());
-                            continue;
-                        }
-                        let end = start.checked_add(len).ok_or_else(|| ZarrError::Codec {
-                            codec: "byte_range".into(),
-                            chunk_key: uri.to_string(),
-                            detail: format!("byte range {start}+{len} overflows u64"),
-                        })?;
-                        let cache_key = format!("{uri}#r:{start}-{end}");
-                        if let Some(hit) = zarr_remote_chunk_cache().get(&cache_key) {
-                            out[idx] = Some(hit.to_vec());
-                        } else {
-                            misses.push((idx, start, len));
-                        }
-                    }
-                    if !misses.is_empty() {
-                        let reqs: Vec<(u64, u64)> =
-                            misses.iter().map(|&(_, s, l)| (s, l)).collect();
-                        match io.fetch_uri_ranges(uri, &reqs).await {
-                            Ok(fetched) => {
-                                for ((idx, start, len), data) in
-                                    misses.into_iter().zip(fetched)
-                                {
-                                    let end = start + len;
-                                    let cache_key = format!("{uri}#r:{start}-{end}");
-                                    zarr_remote_chunk_cache()
-                                        .put(Arc::from(cache_key), data.clone());
-                                    out[idx] = Some(data.to_vec());
-                                }
-                            }
-                            Err(err) => match map_io_err::<Vec<u8>>(uri.to_string(), err) {
-                                Ok(None) => return Ok(vec![None; ranges.len()]),
-                                Err(e) => return Err(e),
-                                Ok(Some(_)) => unreachable!(),
-                            },
-                        }
-                    }
-                    Ok(out)
+                    remote_get_ranges(&io, uri, ranges).await
                 })
             }
+            Self::Virtual(vs) => vs.get_external_ranges(uri, ranges),
         }
     }
 
@@ -983,24 +1090,25 @@ impl ZarrStore for ServerZarrStore {
         max_bytes: usize,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
         match self {
-            Self::Local(fs) => Box::pin(async move {
-                self.check_external_uri(uri)?;
-                fs.get_external_object(uri, max_bytes).await
-            }),
+            Self::Local { fs, io, .. } => {
+                let io = Arc::clone(io);
+                Box::pin(async move {
+                    self.check_external_uri(uri)?;
+                    if is_remote_zarr_uri(uri) {
+                        remote_get_object(&io, uri, max_bytes).await
+                    } else {
+                        fs.get_external_object(uri, max_bytes).await
+                    }
+                })
+            }
             Self::Remote { io, .. } => {
                 let io = Arc::clone(io);
                 Box::pin(async move {
                     self.check_external_uri(uri)?;
-                    zarr_remote_chunk_cache()
-                        .get_or_fetch(uri, || async {
-                            match io.fetch_uri_bytes(uri, max_bytes).await {
-                                Ok(bytes) => Ok(Some(bytes)),
-                                Err(err) => map_io_err(uri.to_string(), err),
-                            }
-                        })
-                        .await
+                    remote_get_object(&io, uri, max_bytes).await
                 })
             }
+            Self::Virtual(vs) => vs.get_external_object(uri, max_bytes),
         }
     }
 }
@@ -1580,6 +1688,37 @@ fn split_bbox_ext(seg: &str) -> (String, Option<String>) {
     (seg.to_string(), None)
 }
 
+async fn open_remote_hierarchy(
+    store: &ServerZarrStore,
+    base_uri: &str,
+    io: &cogzilla_io::CogStore,
+) -> Result<(Arc<ZarrHierarchy>, Option<Arc<dyn ZarrStore>>), ZarrError> {
+    if cogzilla_zarr::is_kerchunk_json_path(base_uri) {
+        let bytes = match io
+            .fetch_uri_bytes(base_uri, cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES)
+            .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                let _ = map_io_err::<()>(base_uri.to_string(), err)?;
+                return Err(ZarrError::NotFound {
+                    key: base_uri.to_string(),
+                });
+            }
+        };
+        let kstore = cogzilla_zarr::KerchunkStore::from_json_bytes(
+            store.clone(),
+            base_uri,
+            &bytes,
+        )?;
+        let hierarchy = Arc::new(kstore.open_hierarchy().await?);
+        let vs: Arc<dyn ZarrStore> = Arc::new(kstore);
+        return Ok((hierarchy, Some(vs)));
+    }
+    let hierarchy = Arc::new(ZarrHierarchy::open(store).await?);
+    Ok((hierarchy, None))
+}
+
 async fn open_store_and_hierarchy(
     io: &Arc<cogzilla_io::CogStore>,
     q: &ZarrQuery,
@@ -1589,28 +1728,80 @@ async fn open_store_and_hierarchy(
     let cache = zarr_hierarchy_cache();
 
     match &store {
-        ServerZarrStore::Local(fs) => {
-            let validator = local_store_validator(fs.root());
+        ServerZarrStore::Virtual(vs) => {
+            let hierarchy = Arc::new(ZarrHierarchy::open(vs.as_ref()).await?);
+            Ok((store, hierarchy, "virtual".into()))
+        }
+        ServerZarrStore::Local {
+            fs,
+            single_file,
+            ..
+        } => {
+            let validator = match single_file {
+                Some(file_path) => local_file_validator(file_path),
+                None => local_store_validator(fs.root()),
+            };
             if let Some(entry) = cache.map.get(url)
                 && entry.validator == validator
             {
                 cache.touch(&entry);
-                return Ok((store, Arc::clone(&entry.hierarchy), validator));
+                let out_store = match &entry.virtual_store {
+                    Some(vs) => ServerZarrStore::Virtual(Arc::clone(vs)),
+                    None => store,
+                };
+                return Ok((out_store, Arc::clone(&entry.hierarchy), validator));
             }
-            let hierarchy = Arc::new(ZarrHierarchy::open(&store).await?);
+            let (out_store, hierarchy, virtual_store) = if let Some(file_path) = single_file {
+                let path_owned = file_path.to_path_buf();
+                let url_owned = url.to_string();
+                let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ZarrError> {
+                    let meta = std::fs::metadata(&path_owned).map_err(|e| ZarrError::Io {
+                        key: url_owned.clone(),
+                        message: e.to_string(),
+                    })?;
+                    if meta.len() > cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES as u64 {
+                        return Err(ZarrError::CapExceeded {
+                            kind: "kerchunk_manifest_bytes",
+                            computed: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+                            cap: cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES,
+                        });
+                    }
+                    std::fs::read(&path_owned).map_err(|e| ZarrError::Io {
+                        key: url_owned,
+                        message: e.to_string(),
+                    })
+                })
+                .await
+                .map_err(|e| ZarrError::Io {
+                    key: url.to_string(),
+                    message: e.to_string(),
+                })??;
+                let kstore = cogzilla_zarr::KerchunkStore::from_json_bytes(
+                    store.clone(),
+                    url,
+                    &bytes,
+                )?;
+                let h = Arc::new(kstore.open_hierarchy().await?);
+                let vs: Arc<dyn ZarrStore> = Arc::new(kstore);
+                (ServerZarrStore::Virtual(Arc::clone(&vs)), h, Some(vs))
+            } else {
+                let h = Arc::new(ZarrHierarchy::open(&store).await?);
+                (store, h, None)
+            };
             ZARR_METRICS.stores_opened.fetch_add(1, Ordering::Relaxed);
             let stamp = cache.budget.touch();
             cache.insert_and_evict(
                 url.to_string(),
                 CachedZarrStore {
                     hierarchy: Arc::clone(&hierarchy),
+                    virtual_store,
                     validator: validator.clone(),
                     fetched_at: Instant::now(),
                     last_used: AtomicU64::new(stamp),
                 },
                 io.max_open_uris(),
             );
-            Ok((store, hierarchy, validator))
+            Ok((out_store, hierarchy, validator))
         }
         ServerZarrStore::Remote { base_uri, io } => {
             let ttl = io.remote_cache_ttl();
@@ -1619,7 +1810,11 @@ async fn open_store_and_hierarchy(
                 && entry.fetched_at.elapsed() < ttl
             {
                 cache.touch(&entry);
-                return Ok((store, Arc::clone(&entry.hierarchy), entry.validator.clone()));
+                let out_store = match &entry.virtual_store {
+                    Some(vs) => ServerZarrStore::Virtual(Arc::clone(vs)),
+                    None => store,
+                };
+                return Ok((out_store, Arc::clone(&entry.hierarchy), entry.validator.clone()));
             }
 
             // Singleflight cold open / TTL revalidation per remote Zarr URL so concurrent viewport
@@ -1632,7 +1827,11 @@ async fn open_store_and_hierarchy(
                 && entry.fetched_at.elapsed() < ttl
             {
                 cache.touch(&entry);
-                let res = (store, Arc::clone(&entry.hierarchy), entry.validator.clone());
+                let out_store = match &entry.virtual_store {
+                    Some(vs) => ServerZarrStore::Virtual(Arc::clone(vs)),
+                    None => store,
+                };
+                let res = (out_store, Arc::clone(&entry.hierarchy), entry.validator.clone());
                 drop(_guard);
                 cache.release_lock(url, &open_lock);
                 return Ok(res);
@@ -1640,10 +1839,16 @@ async fn open_store_and_hierarchy(
 
             // Probe root metadata validator cheaply via shared CogStore HEAD (ETag / Last-Modified)
             let mut remote_validator = String::new();
-            for meta_name in ["zarr.json", ".zmetadata"] {
-                if let Some(v) = io.head_uri_validator(&format!("{base_uri}/{meta_name}")).await {
-                    remote_validator = format!("{meta_name}:{v}");
-                    break;
+            if cogzilla_zarr::is_kerchunk_json_path(base_uri) {
+                if let Some(v) = io.head_uri_validator(base_uri).await {
+                    remote_validator = format!("kerchunk:{v}");
+                }
+            } else {
+                for meta_name in ["zarr.json", ".zmetadata"] {
+                    if let Some(v) = io.head_uri_validator(&format!("{base_uri}/{meta_name}")).await {
+                        remote_validator = format!("{meta_name}:{v}");
+                        break;
+                    }
                 }
             }
 
@@ -1653,15 +1858,19 @@ async fn open_store_and_hierarchy(
             {
                 entry.fetched_at = Instant::now();
                 cache.touch(&entry);
-                let res = (store, Arc::clone(&entry.hierarchy), remote_validator);
+                let out_store = match &entry.virtual_store {
+                    Some(vs) => ServerZarrStore::Virtual(Arc::clone(vs)),
+                    None => store,
+                };
+                let res = (out_store, Arc::clone(&entry.hierarchy), remote_validator);
                 drop(_guard);
                 cache.release_lock(url, &open_lock);
                 return Ok(res);
             }
 
-            let open_res = ZarrHierarchy::open(&store).await;
-            let hierarchy = match open_res {
-                Ok(h) => Arc::new(h),
+            let open_res = open_remote_hierarchy(&store, base_uri, io).await;
+            let (hierarchy, virtual_store) = match open_res {
+                Ok(pair) => pair,
                 Err(e) => {
                     drop(_guard);
                     cache.release_lock(url, &open_lock);
@@ -1674,20 +1883,26 @@ async fn open_store_and_hierarchy(
             } else {
                 remote_validator
             };
+            let max_open = io.max_open_uris();
+            let out_store = match &virtual_store {
+                Some(vs) => ServerZarrStore::Virtual(Arc::clone(vs)),
+                None => store,
+            };
             let stamp = cache.budget.touch();
             cache.insert_and_evict(
                 url.to_string(),
                 CachedZarrStore {
                     hierarchy: Arc::clone(&hierarchy),
+                    virtual_store,
                     validator: validator.clone(),
                     fetched_at: Instant::now(),
                     last_used: AtomicU64::new(stamp),
                 },
-                io.max_open_uris(),
+                max_open,
             );
             drop(_guard);
             cache.release_lock(url, &open_lock);
-            Ok((store, hierarchy, validator))
+            Ok((out_store, hierarchy, validator))
         }
     }
 }
@@ -3264,6 +3479,7 @@ mod tests {
         });
         let mk = |stamp: u64| CachedZarrStore {
             hierarchy: Arc::clone(&dummy),
+            virtual_store: None,
             validator: "v1".into(),
             fetched_at: Instant::now(),
             last_used: AtomicU64::new(stamp),
@@ -3700,6 +3916,269 @@ mod tests {
         assert_eq!(classify_zarr_error(&err).status(), StatusCode::FORBIDDEN);
         let err_local = vstore.get_external_ranges("/etc/passwd", &[(0, 16)]).await.unwrap_err();
         assert_eq!(classify_zarr_error(&err_local).status(), StatusCode::FORBIDDEN);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn kerchunk_json_serves_info_tiles_point_with_fletcher32_and_range_coalescing() {
+        use cogzilla_zarr::hdf5_fletcher32;
+        use http_body_util::BodyExt;
+        use std::collections::HashMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn b64(data: &[u8]) -> String {
+            const TAB: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+            for chunk in data.chunks(3) {
+                let b0 = chunk[0] as usize;
+                let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+                let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TAB[(n >> 18) & 63] as char);
+                out.push(TAB[(n >> 12) & 63] as char);
+                out.push(if chunk.len() > 1 { TAB[(n >> 6) & 63] as char } else { '=' });
+                out.push(if chunk.len() > 2 { TAB[n & 63] as char } else { '=' });
+            }
+            out
+        }
+
+        let mk_f32_fletcher_zlib = |vals: &[f32]| {
+            let mut raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            raw.extend_from_slice(&hdf5_fletcher32(&raw).to_le_bytes());
+            cogzilla_codec::compress_zlib(&raw).unwrap()
+        };
+        // 32x32 virtual NetCDF4/HDF5 SST field tiled into four 16x16 chunks with varied Kerchunk
+        // backing forms (2x coalesced ByteRange in granule.nc, 1x inline base64, 1x WholeObject).
+        let mut q0 = Vec::with_capacity(256);
+        let mut q1 = Vec::with_capacity(256);
+        let mut q2 = Vec::with_capacity(256);
+        let mut q3 = Vec::with_capacity(256);
+        for r in 0..32usize {
+            for c in 0..32usize {
+                let x = (c as f32) / 31.0;
+                let y = (r as f32) / 31.0;
+                let v = 10.0
+                    + 70.0 * (0.5 + 0.5 * ((x * 4.5).sin() * (y * 3.8).cos()))
+                    + 20.0 * (1.0 - y);
+                match (r < 16, c < 16) {
+                    (true, true) => q0.push(v),
+                    (true, false) => q1.push(v),
+                    (false, true) => q2.push(v),
+                    (false, false) => q3.push(v),
+                }
+            }
+        }
+        // Known sample at (lon=1.0, lat=1.0) -> col=16, row=15 -> q1[15*16 + 0] = q1[240].
+        q1[15 * 16] = 35.0;
+
+        let c0 = mk_f32_fletcher_zlib(&q0);
+        let c1 = mk_f32_fletcher_zlib(&q1);
+        let c2_inline = mk_f32_fletcher_zlib(&q2);
+        let c3_whole = mk_f32_fletcher_zlib(&q3);
+
+        let mut nc_blob = Vec::new();
+        nc_blob.extend_from_slice(&c0);
+        nc_blob.extend_from_slice(&c1);
+
+        let lat_bytes: Vec<u8> = (0..32)
+            .map(|r| 31.0f64 - (r as f64) * 2.0)
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let lon_bytes: Vec<u8> = (0..32)
+            .map(|c| -31.0f64 + (c as f64) * 2.0)
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let manifest = serde_json::json!({
+            "version": 1,
+            "templates": {
+                "cdn": format!("http://{addr}/netcdf")
+            },
+            "refs": {
+                ".zgroup": r#"{"zarr_format":2}"#,
+                "lat/.zarray": r#"{"zarr_format":2,"shape":[32],"chunks":[32],"dtype":"<f8","fill_value":null,"order":"C","compressor":null}"#,
+                "lat/.zattrs": r#"{"_ARRAY_DIMENSIONS":["lat"],"units":"degrees_north"}"#,
+                "lat/0": format!("base64:{}", b64(&lat_bytes)),
+                "lon/.zarray": r#"{"zarr_format":2,"shape":[32],"chunks":[32],"dtype":"<f8","fill_value":null,"order":"C","compressor":null}"#,
+                "lon/.zattrs": r#"{"_ARRAY_DIMENSIONS":["lon"],"units":"degrees_east"}"#,
+                "lon/0": format!("base64:{}", b64(&lon_bytes)),
+                "temp/.zarray": r#"{"zarr_format":2,"shape":[32,32],"chunks":[16,16],"dtype":"<f4","fill_value":"NaN","order":"C","dimension_separator":".","filters":[{"id":"fletcher32"}],"compressor":{"id":"zlib","level":6}}"#,
+                "temp/.zattrs": r#"{"_ARRAY_DIMENSIONS":["lat","lon"],"units":"K"}"#,
+                "temp/0.0": ["{{cdn}}/granule.nc", 0, c0.len()],
+                "temp/0.1": ["{{cdn}}/granule.nc", c0.len(), c1.len()],
+                "temp/1.0": format!("base64:{}", b64(&c2_inline)),
+                "temp/1.1": ["./whole_c3.bin"]
+            }
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+
+        let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
+        routes.insert("/refs.json".into(), manifest_bytes);
+        routes.insert("/netcdf/granule.nc".into(), nc_blob);
+        routes.insert("/whole_c3.bin".into(), c3_whole);
+        let routes = Arc::new(routes);
+
+        let manifest_gets = Arc::new(AtomicU64::new(0));
+        let granule_range_gets = Arc::new(AtomicU64::new(0));
+
+        let routes_srv = Arc::clone(&routes);
+        let mg_srv = Arc::clone(&manifest_gets);
+        let gr_srv = Arc::clone(&granule_range_gets);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes_h = Arc::clone(&routes_srv);
+                let mg_h = Arc::clone(&mg_srv);
+                let gr_h = Arc::clone(&gr_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let mut lines = req_str.lines();
+                        let first = lines.next().unwrap_or("");
+                        let mut parts = first.split_whitespace();
+                        let method = parts.next().unwrap_or("GET");
+                        let path = parts.next().unwrap_or("/");
+                        let mut range_hdr = None;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("range")
+                            {
+                                range_hdr = Some(v.trim().to_string());
+                            }
+                        }
+                        let (hdr, body) = if let Some(blob) = routes_h.get(path) {
+                            if path == "/refs.json" && method == "GET" {
+                                mg_h.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if method == "HEAD" {
+                                (
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"kc-v1\"\r\n\r\n",
+                                        blob.len()
+                                    ),
+                                    Vec::new(),
+                                )
+                            } else if let Some(r) = range_hdr {
+                                if path == "/netcdf/granule.nc" {
+                                    gr_h.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let spec = r.strip_prefix("bytes=").unwrap();
+                                let (s_str, e_str) = spec.split_once('-').unwrap();
+                                let s: usize = s_str.parse().unwrap();
+                                let e: usize = e_str.parse::<usize>().unwrap().min(blob.len() - 1);
+                                (
+                                    format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n\r\n",
+                                        blob.len(),
+                                        e - s + 1
+                                    ),
+                                    blob[s..=e].to_vec(),
+                                )
+                            } else {
+                                (
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"kc-v1\"\r\n\r\n",
+                                        blob.len()
+                                    ),
+                                    blob.clone(),
+                                )
+                            }
+                        } else {
+                            (
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(),
+                                Vec::new(),
+                            )
+                        };
+                        if sock.write_all(hdr.as_bytes()).await.is_err()
+                            || (!body.is_empty() && sock.write_all(&body).await.is_err())
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+        let manifest_url = format!("http://{addr}/refs.json");
+
+        // 1) /zarr/info (cold open parses refs.json once)
+        let r_info = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/info?url={manifest_url}&variable=temp"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_info.status(), StatusCode::OK);
+        let info_bytes = r_info.into_body().collect().await.unwrap().to_bytes();
+        let info_json: Value = serde_json::from_slice(&info_bytes).unwrap();
+        assert_eq!(info_json["width"], serde_json::json!(32));
+        assert_eq!(info_json["height"], serde_json::json!(32));
+        assert_eq!(info_json["dtype"], "float32");
+
+        // 2) /zarr/tiles/WebMercatorQuad/1/0/0.png -> hits ZarrHierarchyCache (0 manifest re-GETs!)
+        // and coalesces granule.nc [c0, c1] adjacent byte ranges into 1 HTTP Range GET!
+        let r_tile = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!(
+                    "/zarr/preview/256x256.png?url={manifest_url}&variable=temp&colormap=viridis&rescale=0,100"
+                ))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_tile.status(), StatusCode::OK);
+        let tile_bytes = r_tile.into_body().collect().await.unwrap().to_bytes();
+        assert!(tile_bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "valid PNG preview");
+        if let Ok(demo_path) = std::env::var("COGZILLA_WRITE_KERCHUNK_PREVIEW") {
+            let _ = std::fs::write(demo_path, &tile_bytes);
+        }
+
+        // 3) /zarr/point/1.0,1.0 -> reads pixel temp[lat=1.0, lon=1.0] = q1[15, 0] = 35.0
+        let r_pt = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/point/1.0,1.0?url={manifest_url}&variable=temp"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_pt.status(), StatusCode::OK);
+        let pt_bytes = r_pt.into_body().collect().await.unwrap().to_bytes();
+        let pt_json: Value = serde_json::from_slice(&pt_bytes).unwrap();
+        assert_eq!(pt_json["values"][0], serde_json::json!(35.0));
+
+        assert_eq!(
+            manifest_gets.load(Ordering::Relaxed),
+            1,
+            "refs.json must be downloaded and parsed only once across info + tile + point"
+        );
+        assert_eq!(
+            granule_range_gets.load(Ordering::Relaxed),
+            1,
+            "adjacent granule.nc chunks must coalesce into 1 Range GET and stay cached for point"
+        );
+
+        eprintln!("KERCHUNK_INFO_JSON={info_json}");
+        eprintln!("KERCHUNK_POINT_JSON={pt_json}");
+        eprintln!("KERCHUNK_PNG_BYTES={}", tile_bytes.len());
 
         srv.abort();
     }

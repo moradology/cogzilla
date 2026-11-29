@@ -29,6 +29,7 @@ type_complexity = "allow"
 
 [workspace.dependencies]
 thiserror = "2"
+base64 = "0.22"
 bytes = "1"
 crc32fast = "1"
 libdeflater = "1.22"
