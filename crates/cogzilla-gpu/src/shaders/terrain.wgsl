@@ -6,7 +6,7 @@ struct TerrainParams {
     dst_h: u32,
     /// Resample mode: 0 = Bilinear, 1 = Cubic, 2 = Lanczos3
     resample_mode: u32,
-    /// Algorithm: 0 = Hillshade, 1 = Slope, 2 = Aspect, 3 = Terrarium, 4 = TerrainRgb, 5 = MultidirectionalHillshade
+    /// Algorithm: 0 = Hillshade, 1 = Slope, 2 = Aspect, 3 = Terrarium, 4 = TerrainRgb, 5 = MultidirectionalHillshade, 6 = ShadedRelief
     alg_mode: u32,
     /// Coordinate mode: 0 = Separable1D, 1 = Grid2D (17x17), 2 = Exact2D (dst_w * dst_h)
     coord_mode: u32,
@@ -84,6 +84,126 @@ fn dem_gradient(lo: f32, c: f32, hi: f32) -> f32 {
     return 0.0;
 }
 
+fn eval_multidir_dot(gx: f32, gy: f32) -> f32 {
+    let nx = -params.z_factor * gx;
+    let ny = params.z_factor * gy;
+    let r_sq = nx * nx + ny * ny;
+    var weighted_p: f32 = 0.0;
+    if (r_sq > 1e-24) {
+        let s2: f32 = 0.7071067811865475;
+        let inv_r_sq = 1.0 / r_sq;
+        let p0 = -s2 * (nx + ny);
+        let p1 = -nx;
+        let p2 = s2 * (ny - nx);
+        let p3 = ny;
+        let w0 = 1.0 - p0 * p0 * inv_r_sq;
+        let w1 = 1.0 - p1 * p1 * inv_r_sq;
+        let w2 = 1.0 - p2 * p2 * inv_r_sq;
+        let w3 = 1.0 - p3 * p3 * inv_r_sq;
+        weighted_p = 0.5 * (w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3);
+    }
+    return (weighted_p * params.sun_e + params.sun_u) / sqrt(r_sq + 1.0);
+}
+
+fn srgb_to_linear_ch(u: u32) -> f32 {
+    let c = f32(u) * (1.0 / 255.0);
+    if (c <= 0.04045) {
+        return c * (1.0 / 12.92);
+    }
+    return pow((c + 0.055) * (1.0 / 1.055), 2.4);
+}
+
+fn linear_to_srgb_ch(c_in: f32) -> u32 {
+    let c = clamp(c_in, 0.0, 1.0);
+    var s: f32;
+    if (c <= 0.0031308) {
+        s = c * 12.92;
+    } else {
+        s = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    }
+    return u32(clamp(s * 255.0 + 0.5, 0.0, 255.0));
+}
+
+fn oklab_modulate_rgba8(word: u32, dot: f32, flat_dot: f32, blend_in: f32) -> u32 {
+    let blend = clamp(blend_in, 0.0, 1.0);
+    if (blend <= 0.0) {
+        return word;
+    }
+    let lr = srgb_to_linear_ch(word & 0xffu);
+    let lg = srgb_to_linear_ch((word >> 8u) & 0xffu);
+    let lb = srgb_to_linear_ch((word >> 16u) & 0xffu);
+
+    let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
+    let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
+    let s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
+
+    let l_ = pow(max(l, 0.0), 1.0 / 3.0);
+    let m_ = pow(max(m, 0.0), 1.0 / 3.0);
+    let s_ = pow(max(s, 0.0), 1.0 / 3.0);
+
+    let l_ok = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
+    let a_ok = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
+    let b_ok = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
+
+    let delta = dot - flat_dot;
+    var rel: f32;
+    if (delta >= 0.0) {
+        rel = delta / max(1.0 - flat_dot, 1e-4);
+    } else {
+        rel = delta / max(1.0 + flat_dot, 1e-4);
+    }
+    rel = clamp(rel, -1.0, 1.0);
+
+    var l_new: f32;
+    if (rel >= 0.0) {
+        l_new = l_ok + (1.0 - l_ok) * rel * blend * 0.65;
+    } else {
+        l_new = l_ok * (1.0 + rel * blend * 0.85);
+    }
+    l_new = clamp(l_new, 0.0, 1.0);
+
+    let l_p = l_new + 0.3963377774 * a_ok + 0.2158037573 * b_ok;
+    let m_p = l_new - 0.1055613458 * a_ok - 0.0638541728 * b_ok;
+    let s_p = l_new - 0.0894841775 * a_ok - 1.2914855480 * b_ok;
+
+    let l3 = l_p * l_p * l_p;
+    let m3 = m_p * m_p * m_p;
+    let s3 = s_p * s_p * s_p;
+
+    var or_ = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+    var og = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+    var ob = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
+
+    let g_gray = clamp(l_new * l_new * l_new, 0.0, 1.0);
+    var t: f32 = 1.0;
+    if (or_ < 0.0) {
+        t = min(t, g_gray / max(g_gray - or_, 1e-6));
+    } else if (or_ > 1.0) {
+        t = min(t, (1.0 - g_gray) / max(or_ - g_gray, 1e-6));
+    }
+    if (og < 0.0) {
+        t = min(t, g_gray / max(g_gray - og, 1e-6));
+    } else if (og > 1.0) {
+        t = min(t, (1.0 - g_gray) / max(og - g_gray, 1e-6));
+    }
+    if (ob < 0.0) {
+        t = min(t, g_gray / max(g_gray - ob, 1e-6));
+    } else if (ob > 1.0) {
+        t = min(t, (1.0 - g_gray) / max(ob - g_gray, 1e-6));
+    }
+    if (t < 1.0) {
+        let tc = max(t, 0.0);
+        or_ = g_gray + tc * (or_ - g_gray);
+        og = g_gray + tc * (og - g_gray);
+        ob = g_gray + tc * (ob - g_gray);
+    }
+
+    let r8 = linear_to_srgb_ch(or_);
+    let g8 = linear_to_srgb_ch(og);
+    let b8 = linear_to_srgb_ch(ob);
+    return r8 | (g8 << 8u) | (b8 << 16u) | 0xff000000u;
+}
+
 fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
     let cx = lx + 1u;
     let cy = ly + 1u;
@@ -127,24 +247,7 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
     } else if (params.alg_mode == 5u) {
         // Four-azimuth aspect-weighted multidirectional hillshade (225, 270, 315, 360 deg).
         // Aspect-free closed form w_i = 1 - p_i^2 / r^2 avoids 0/0 NaN on flat terrain.
-        let nx = -params.z_factor * gx;
-        let ny = params.z_factor * gy;
-        let r_sq = nx * nx + ny * ny;
-        var weighted_p: f32 = 0.0;
-        if (r_sq > 1e-24) {
-            let s2: f32 = 0.7071067811865475;
-            let inv_r_sq = 1.0 / r_sq;
-            let p0 = -s2 * (nx + ny);
-            let p1 = -nx;
-            let p2 = s2 * (ny - nx);
-            let p3 = ny;
-            let w0 = 1.0 - p0 * p0 * inv_r_sq;
-            let w1 = 1.0 - p1 * p1 * inv_r_sq;
-            let w2 = 1.0 - p2 * p2 * inv_r_sq;
-            let w3 = 1.0 - p3 * p3 * inv_r_sq;
-            weighted_p = 0.5 * (w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3);
-        }
-        let dot = (weighted_p * params.sun_e + params.sun_u) / sqrt(r_sq + 1.0);
+        let dot = eval_multidir_dot(gx, gy);
         return trunc(clamp(dot * 127.5 + 127.5, 0.0, 255.0));
     } else {
         return nan_f32();
@@ -169,6 +272,50 @@ fn load_shared_tile(wg_id: vec3<u32>, lid: vec3<u32>) {
         idx += 256u;
     }
     workgroupBarrier();
+}
+
+/// Fused resample + 18x18 shared-memory Horn 3x3 + hypsometric colormap + OKLab shading -> RGBA8.
+@compute @workgroup_size(16, 16, 1)
+fn dem_shaded_relief_rgba8(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    load_shared_tile(wg_id, lid);
+
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+
+    let cx = lid.x + 1u;
+    let cy = lid.y + 1u;
+    let z_c = shared_elev[cy * 18u + cx];
+    if (!is_finite_f32(z_c)) {
+        dst_words[py * params.dst_w + px] = 0u;
+        return;
+    }
+
+    let scaled = clamp((z_c - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
+    let base_rgba = cmap_lut[u32(scaled)];
+
+    let n = shared_elev[(cy - 1u) * 18u + cx];
+    let w = shared_elev[cy * 18u + cx - 1u];
+    let e = shared_elev[cy * 18u + cx + 1u];
+    let s = shared_elev[(cy + 1u) * 18u + cx];
+    let gx = dem_gradient(w, z_c, e);
+    let gy = dem_gradient(n, z_c, s);
+
+    var dot: f32;
+    if (params.alg_mode == 6u && params._pad2 > 0.5) {
+        dot = eval_multidir_dot(gx, gy);
+    } else {
+        let nx = -params.z_factor * gx;
+        let ny = params.z_factor * gy;
+        dot = (nx * params.sun_e + ny * params.sun_n + params.sun_u) / sqrt(nx * nx + ny * ny + 1.0);
+    }
+    dst_words[py * params.dst_w + px] = oklab_modulate_rgba8(base_rgba, dot, params.sun_u, params._pad1);
 }
 
 /// Fused resample + 18x18 shared-memory Horn 3x3 (Hillshade / Slope / Aspect) -> RGBA8.

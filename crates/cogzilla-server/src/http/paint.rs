@@ -62,8 +62,13 @@ impl Paint {
             | BandRequest::Spectral1 { rescale, colormap, .. }
             | BandRequest::Spectral2 { rescale, colormap, .. }
             | BandRequest::Spectral3 { rescale, colormap, .. }
-            | BandRequest::CustomExpr { rescale, colormap, .. }
-            | BandRequest::Dem { rescale, colormap, .. } => Self::Gray { min: rescale.0, max: rescale.1, colormap: *colormap },
+            | BandRequest::CustomExpr { rescale, colormap, .. } => Self::Gray { min: rescale.0, max: rescale.1, colormap: *colormap },
+            BandRequest::Dem { algorithm, rescale, colormap, .. } => {
+                if algorithm.is_colorized_rgba() {
+                    return None;
+                }
+                Self::Gray { min: rescale.0, max: rescale.1, colormap: *colormap }
+            }
             BandRequest::Rgb { rescale_min, rescale_max, .. }
             | BandRequest::SarRgb { rescale_min, rescale_max, .. } => Self::Rgb { min: *rescale_min, max: *rescale_max },
             BandRequest::Terrain { .. }

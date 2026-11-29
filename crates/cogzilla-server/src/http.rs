@@ -1563,6 +1563,29 @@ fn build_band_request(
                     math: dem_math,
                 });
             }
+            AlgorithmId::ShadedRelief => {
+                let rescale = pq.rescale.first().copied().unwrap_or_else(|| {
+                    (pq.minz_opt.unwrap_or(0.0), pq.maxz_opt.unwrap_or(4000.0))
+                });
+                let colormap = if pq.colormap_explicit {
+                    pq.colormap
+                } else {
+                    ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
+                };
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::ShadedRelief {
+                        azimuth_deg: pq.azimuth,
+                        altitude_deg: pq.altitude.unwrap_or(45.0),
+                        z_factor: pq.z_factor,
+                        blend_intensity: pq.blend_intensity,
+                        multidirectional: pq.multidirectional,
+                    },
+                    rescale,
+                    colormap,
+                    math: dem_math,
+                });
+            }
             AlgorithmId::Slope => {
                 let rescale = pq.rescale.first().copied().unwrap_or((0.0, 90.0));
                 return Ok(BandRequest::Dem {

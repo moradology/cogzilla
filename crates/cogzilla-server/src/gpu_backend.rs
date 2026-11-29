@@ -218,9 +218,13 @@ fn is_rgba_format(format: OutputFormat) -> bool {
     )
 }
 
-fn styled_pixel_output(format: OutputFormat, return_mask: bool) -> Option<GpuPixelOutput> {
+fn styled_pixel_output(
+    format: OutputFormat,
+    return_mask: bool,
+    force_rgba: bool,
+) -> Option<GpuPixelOutput> {
     match format {
-        OutputFormat::Png if return_mask => Some(GpuPixelOutput::IndexedU8),
+        OutputFormat::Png if return_mask && !force_rgba => Some(GpuPixelOutput::IndexedU8),
         OutputFormat::Png
         | OutputFormat::Webp { .. }
         | OutputFormat::Jpeg { .. }
@@ -995,7 +999,7 @@ impl GpuBackend {
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
-        let out_kind = styled_pixel_output(style.format, return_mask)?;
+        let out_kind = styled_pixel_output(style.format, return_mask, false)?;
         let readback_bytes = match out_kind {
             GpuPixelOutput::IndexedU8 => dst_w * dst_h,
             GpuPixelOutput::Rgba8 => dst_w * dst_h * 4,
@@ -1730,7 +1734,7 @@ impl GpuBackend {
             return None;
         }
         let gpu_alg = alg.gpu_mode().map(|_| alg)?;
-        let out_kind = styled_pixel_output(style.format, return_mask)?;
+        let out_kind = styled_pixel_output(style.format, return_mask, alg.is_colorized_rgba())?;
         let readback_bytes = match out_kind {
             GpuPixelOutput::IndexedU8 => dst_w * dst_h,
             GpuPixelOutput::Rgba8 => dst_w * dst_h * 4,
@@ -2178,7 +2182,7 @@ impl GpuBackend {
         if dst_w == 0 || dst_h == 0 || srcs.is_empty() || srcs.len() > 8 {
             return None;
         }
-        let out_kind = styled_pixel_output(style.format, return_mask)?;
+        let out_kind = styled_pixel_output(style.format, return_mask, false)?;
         let readback_bytes = match out_kind {
             GpuPixelOutput::IndexedU8 => dst_w * dst_h,
             GpuPixelOutput::Rgba8 => dst_w * dst_h * 4,
@@ -2945,7 +2949,7 @@ impl GpuBackend {
         percentiles: &[f64],
     ) -> Option<GpuBandStats> {
         let gpu_mode = map_resample_on(resample, &coords)?;
-        if alg.is_terrain_rgb_encoding() {
+        if alg.is_terrain_rgb_encoding() || alg.output_channels() != 1 {
             return None;
         }
         let gpu_alg = alg.gpu_mode().map(|_| alg)?;
@@ -2994,7 +2998,7 @@ impl GpuBackend {
         resample: ResampleMode,
     ) -> Option<Bytes> {
         let gpu_mode = map_resample_on(resample, &coords)?;
-        if alg.is_terrain_rgb_encoding() {
+        if alg.is_terrain_rgb_encoding() || alg.output_channels() != 1 {
             return None;
         }
         let gpu_alg = alg.gpu_mode().map(|_| alg)?;
@@ -5197,5 +5201,91 @@ mod tests {
             after.entries, before.entries,
             "source_id = None must not insert derived planes into slab_cache"
         );
+    }
+
+    #[tokio::test]
+    async fn shaded_relief_cpu_gpu_parity() {
+        let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+            return;
+        };
+        const N: usize = 256;
+        let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(N * N);
+        for y in 0..N {
+            for x in 0..N {
+                let cx = x as f32 - 128.0;
+                let cy = y as f32 - 128.0;
+                slab.as_mut_slice()[y * N + x] = 400.0 + 3600.0 * (-(cx * cx + cy * cy) / 3200.0).exp();
+            }
+        }
+        let band = cogzilla_codec::DecodedBand {
+            width: N as u32,
+            height: N as u32,
+            data: cogzilla_codec::BandData::F32(slab),
+            stats: cogzilla_codec::BlockStats {
+                all_nodata: false,
+                no_nodata: true,
+                min: 400.0,
+                max: 4000.0,
+            },
+        };
+        let blocks = [Some(&band)];
+        let src = BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &blocks);
+        let mut u = Box::new([0.0f32; N]);
+        let mut v = Box::new([0.0f32; N]);
+        for i in 0..N {
+            u[i] = i as f32;
+            v[i] = i as f32;
+        }
+        let plan = CoordPlan::<N>::Separable1D {
+            u,
+            v,
+            src_min_col: 0,
+            src_max_col: (N - 1) as i32,
+            src_min_row: 0,
+            src_max_row: (N - 1) as i32,
+            all_in_bounds: true,
+        };
+        let style = SingleBandStyle {
+            rescale_min: 0.0,
+            rescale_max: 4000.0,
+            colormap: ColormapName::from_str_opt("terrain").unwrap(),
+            resample: ResampleMode::Lanczos,
+            format: OutputFormat::RawRgba,
+        };
+        for multi in [false, true] {
+            let alg = DemAlgorithm::ShadedRelief {
+                azimuth_deg: 315.0,
+                altitude_deg: 45.0,
+                z_factor: 1.5,
+                blend_intensity: 0.6,
+                multidirectional: multi,
+            };
+            let gpu_rgba = gpu
+                .try_render_dem::<N>(Some((77, 0, 0)), 0, 0, &plan, &src, alg, 30.0, &style)
+                .await
+                .expect("GPU must execute ShadedRelief with Lanczos3");
+            let cpu_rgba = cogzilla_kernel::render_dem_algorithm::<N>(&plan, &src, alg, 30.0, &style);
+            assert_eq!(gpu_rgba.len(), cpu_rgba.len());
+            let mut max_diff = 0u8;
+            let mut mse = 0.0f64;
+            let mut mask_mismatches = 0usize;
+            for i in (0..gpu_rgba.len()).step_by(4) {
+                if (gpu_rgba[i + 3] > 0) != (cpu_rgba[i + 3] > 0) {
+                    mask_mismatches += 1;
+                }
+                for c in 0..4 {
+                    let d = gpu_rgba[i + c].abs_diff(cpu_rgba[i + c]);
+                    max_diff = max_diff.max(d);
+                    let df = f64::from(gpu_rgba[i + c]) - f64::from(cpu_rgba[i + c]);
+                    mse += df * df;
+                }
+            }
+            mse /= gpu_rgba.len() as f64;
+            let psnr = if mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / mse).log10() };
+            eprintln!("ShadedRelief (multidirectional={multi}) GPU vs CPU: max_diff={max_diff}, PSNR={psnr:.2} dB");
+            assert_eq!(mask_mismatches, 0);
+            assert!(max_diff <= 1, "ShadedRelief CPU/GPU max_diff={max_diff} > 1");
+            assert!(psnr > 55.0, "ShadedRelief PSNR={psnr:.2} <= 55 dB");
+        }
     }
 }

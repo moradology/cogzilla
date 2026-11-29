@@ -613,6 +613,7 @@ enum PipeKind {
     TrIndexed,
     TrF32,
     TrRgb,
+    TrShadedRelief,
     ExprRgba8,
     ExprIndexed,
     ExprF32,
@@ -683,6 +684,7 @@ struct WorkerState {
     tr_indexed: wgpu::ComputePipeline,
     tr_f32: wgpu::ComputePipeline,
     tr_rgb: wgpu::ComputePipeline,
+    tr_shaded_relief: wgpu::ComputePipeline,
     expr_rgba8: wgpu::ComputePipeline,
     expr_indexed: wgpu::ComputePipeline,
     expr_f32: wgpu::ComputePipeline,
@@ -757,6 +759,7 @@ impl WorkerState {
         let tr_indexed = mk_pipe("coal-tr-idx", &tr_shader, "dem_horn_indexed_u8");
         let tr_f32 = mk_pipe("coal-tr-f32", &tr_shader, "dem_horn_f32");
         let tr_rgb = mk_pipe("coal-tr-rgb", &tr_shader, "dem_terrain_rgb");
+        let tr_shaded_relief = mk_pipe("coal-tr-shaded-relief", &tr_shader, "dem_shaded_relief_rgba8");
 
         // 7-binding layout for expr.wgsl:
         // 0: uniform ExprParams, 1: multi-band slab, 2: u, 3: v, 4: instrs, 5: lut, 6: dst_words
@@ -875,6 +878,7 @@ impl WorkerState {
             tr_indexed,
             tr_f32,
             tr_rgb,
+            tr_shaded_relief,
             expr_rgba8,
             expr_indexed,
             expr_f32,
@@ -1086,7 +1090,7 @@ impl WorkerState {
                         )));
                         continue;
                     };
-                    let (sun_e, sun_n, sun_u, z_factor) = match alg {
+                    let (sun_e, sun_n, sun_u, z_factor, pad1, pad2) = match alg {
                         DemAlgorithm::Hillshade {
                             azimuth_deg,
                             altitude_deg,
@@ -1099,6 +1103,8 @@ impl WorkerState {
                                 alt.cos() * az.cos(),
                                 alt.sin(),
                                 z_factor,
+                                0.0,
+                                0.0,
                             )
                         }
                         DemAlgorithm::MultidirectionalHillshade {
@@ -1106,18 +1112,42 @@ impl WorkerState {
                             z_factor,
                         } => {
                             let alt = altitude_deg.to_radians();
-                            (alt.cos(), 0.0, alt.sin(), z_factor)
+                            (alt.cos(), 0.0, alt.sin(), z_factor, 0.0, 0.0)
                         }
-                        DemAlgorithm::Slope { z_factor } => (0.0, 0.0, 1.0, z_factor),
+                        DemAlgorithm::ShadedRelief {
+                            azimuth_deg,
+                            altitude_deg,
+                            z_factor,
+                            blend_intensity,
+                            multidirectional,
+                        } => {
+                            let alt = altitude_deg.to_radians();
+                            let (se, sn) = if multidirectional {
+                                (alt.cos(), 0.0)
+                            } else {
+                                let az = azimuth_deg.to_radians();
+                                (alt.cos() * az.sin(), alt.cos() * az.cos())
+                            };
+                            (
+                                se,
+                                sn,
+                                alt.sin(),
+                                z_factor,
+                                blend_intensity.clamp(0.0, 1.0),
+                                if multidirectional { 1.0 } else { 0.0 },
+                            )
+                        }
+                        DemAlgorithm::Slope { z_factor } => (0.0, 0.0, 1.0, z_factor, 0.0, 0.0),
                         DemAlgorithm::Aspect
                         | DemAlgorithm::Terrarium
                         | DemAlgorithm::TerrainRgb
-                        | DemAlgorithm::Contours { .. } => (0.0, 0.0, 1.0, 1.0),
+                        | DemAlgorithm::Contours { .. } => (0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
                     };
                     let is_terrain_rgb = alg.is_terrain_rgb_encoding();
-                    if is_terrain_rgb && output != CoalescedOutput::Rgba8 {
+                    let is_shaded_relief = matches!(alg, DemAlgorithm::ShadedRelief { .. });
+                    if (is_terrain_rgb || is_shaded_relief) && output != CoalescedOutput::Rgba8 {
                         reply(Err(GpuError::InvalidDimensions(
-                            "terrain RGB encoding requires CoalescedOutput::Rgba8".into(),
+                            "colorized terrain encoding requires CoalescedOutput::Rgba8".into(),
                         )));
                         continue;
                     }
@@ -1150,8 +1180,8 @@ impl WorkerState {
                         rescale_min,
                         inv_range_255,
                         inv_range_254,
-                        _pad1: 0.0,
-                        _pad2: 0.0,
+                        _pad1: pad1,
+                        _pad2: pad2,
                         _pad3: 0.0,
                     };
                     self.queue
@@ -1196,6 +1226,8 @@ impl WorkerState {
 
                     let pipe_kind = if is_terrain_rgb {
                         PipeKind::TrRgb
+                    } else if is_shaded_relief {
+                        PipeKind::TrShadedRelief
                     } else {
                         match eff_output {
                             CoalescedOutput::Rgba8 => PipeKind::TrRgba8,
@@ -2040,6 +2072,7 @@ impl WorkerState {
                     PipeKind::TrIndexed => &self.tr_indexed,
                     PipeKind::TrF32 => &self.tr_f32,
                     PipeKind::TrRgb => &self.tr_rgb,
+                    PipeKind::TrShadedRelief => &self.tr_shaded_relief,
                     PipeKind::ExprRgba8 => &self.expr_rgba8,
                     PipeKind::ExprIndexed => &self.expr_indexed,
                     PipeKind::ExprF32 => &self.expr_f32,
@@ -3022,6 +3055,17 @@ mod tests {
                     z_factor: 1.0,
                 },
                 Some(5),
+            ),
+            (
+                "ShadedRelief",
+                DemAlgorithm::ShadedRelief {
+                    azimuth_deg: 315.0,
+                    altitude_deg: 45.0,
+                    z_factor: 1.0,
+                    blend_intensity: 0.6,
+                    multidirectional: false,
+                },
+                Some(6),
             ),
             (
                 "Contours",

@@ -225,10 +225,16 @@ where
             {
                 pgstac::check_item_band_math_names(expression)?;
             }
-            let is_dem_alg = pq.algorithm.as_deref().is_some_and(|a| {
-                crate::algorithms::lookup_algorithm(a)
-                    .is_some_and(|d| d.kind == crate::algorithms::AlgorithmKind::Dem)
-            });
+            let dem_def = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
+            if let Some(def) = dem_def
+                && def.is_visual_only()
+            {
+                return Err(EngineError::BadRequest(format!(
+                    "algorithm '{}' produces visual colorized RGB and is not supported on /statistics",
+                    def.name
+                )));
+            }
+            let is_dem_alg = dem_def.is_some_and(|d| d.kind == crate::algorithms::AlgorithmKind::Dem);
             if is_dem_alg {
                 // Band math reads the stack the image routes read: asset names rewritten and
                 // each asset's bands in its own slots.
@@ -480,10 +486,16 @@ where
             let mut geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
                 .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
 
-            let is_dem_alg = pq.algorithm.as_deref().is_some_and(|a| {
-                crate::algorithms::lookup_algorithm(a)
-                    .is_some_and(|d| d.kind == crate::algorithms::AlgorithmKind::Dem)
-            });
+            let dem_def = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
+            if let Some(def) = dem_def
+                && def.is_visual_only()
+            {
+                return Err(EngineError::BadRequest(format!(
+                    "algorithm '{}' produces visual colorized RGB and is not supported on /statistics",
+                    def.name
+                )));
+            }
+            let is_dem_alg = dem_def.is_some_and(|d| d.kind == crate::algorithms::AlgorithmKind::Dem);
             let mut post_hist = None;
             // Band math reads the assets stacked band by band, as the GET statistics do.
             let (cogs, post_slots, math) = if is_dem_alg {

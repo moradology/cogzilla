@@ -103,10 +103,16 @@ where
             let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
             let full = cogs[0].index.full_res();
             let db = data_band_count(full);
-            let is_dem_alg = pq.algorithm.as_deref().is_some_and(|a| {
-                crate::algorithms::lookup_algorithm(a)
-                    .is_some_and(|d| d.kind == crate::algorithms::AlgorithmKind::Dem)
-            });
+            let dem_def = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
+            if let Some(def) = dem_def
+                && def.is_visual_only()
+            {
+                return Err(EngineError::BadRequest(format!(
+                    "algorithm '{}' produces visual colorized RGB and is not supported on /statistics",
+                    def.name
+                )));
+            }
+            let is_dem_alg = dem_def.is_some_and(|d| d.kind == crate::algorithms::AlgorithmKind::Dem);
             if is_dem_alg {
                 let crs = engine.get_or_build_crs(&cogs[0])?;
                 let bbox = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);

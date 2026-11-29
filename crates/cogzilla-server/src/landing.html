@@ -153,6 +153,8 @@ const ELEV_ZONES_CMAP = encodeURIComponent(JSON.stringify(Object.fromEntries(
 const DEMOS = [
   { name: 'Hillshade', desc: 'Mt. Rainier, Copernicus 30 m DEM', urls: [DEM],
     params: 'algorithm=hillshade&azimuth=315&altitude=45&z_factor=1.5&reproject=cubic', view: RAINIER },
+  { name: 'Shaded relief', desc: 'Fused hypsometric + OKLab hillshade', urls: [DEM],
+    params: 'algorithm=shaded_relief&rescale=0,4400&z_factor=1.5&blend_intensity=0.6&multidirectional=true&reproject=cubic', view: RAINIER },
   { name: '3D terrain', desc: 'Terrarium elevation tiles drive the mesh', urls: [DEM],
     params: 'algorithm=hillshade&azimuth=315&altitude=45&z_factor=1.5&reproject=cubic',
     terrain: true, view: { ...RAINIER, zoom: 11.5, pitch: 65, bearing: 20 } },

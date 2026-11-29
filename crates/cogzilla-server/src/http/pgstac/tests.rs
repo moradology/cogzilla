@@ -1504,6 +1504,20 @@ fn algorithms_on_a_mosaic_s_bands() {
         cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { altitude_deg: 30.0, z_factor: 1.5 },
     );
     assert_eq!(m_out[0][4], f64::from(m_stencil));
+    assert_eq!(
+        BandAlgorithm::parse("shaded_relief", Some(r#"{"multidirectional":true,"blend_intensity":0.5,"minz":0,"maxz":100}"#)),
+        Ok(Some(BandAlgorithm::ShadedRelief {
+            azimuth: 45.0,
+            altitude: 45.0,
+            buffer: 3,
+            z: 1.0,
+            blend_intensity: 0.5,
+            multidirectional: true,
+            minz: 0.0,
+            maxz: 100.0,
+        }))
+    );
+    assert!(BandAlgorithm::parse("shaded_relief", Some(r#"{"blend_intensity":2.0}"#)).is_err());
     assert!(BandAlgorithm::parse("hillshade", Some(r#"{"azimuth":400}"#)).is_err());
     // A fractional increment is taken, as on the shared routes; one past TiTiler's bound is not.
     assert!(matches!(BandAlgorithm::parse("contours", Some(r#"{"increment":2.5}"#)), Ok(Some(BandAlgorithm::Contours { increment, .. })) if increment == 2.5));

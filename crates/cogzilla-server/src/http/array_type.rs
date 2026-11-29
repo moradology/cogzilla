@@ -289,7 +289,12 @@ impl ArrayRule {
     /// picture's bytes (a rescale, a colour map, a colour formula), or does band math on
     /// single assets: those arrays are written as they are.
     pub(super) fn of(pq: &ParsedQuery) -> Option<Self> {
-        if shown(pq) || !pq.asset_exprs.is_empty() {
+        let emits_color_bytes = pq
+            .algorithm
+            .as_deref()
+            .and_then(crate::algorithms::lookup_algorithm)
+            .is_some_and(|def| def.emits_color_bytes());
+        if (!emits_color_bytes && shown(pq)) || !pq.asset_exprs.is_empty() {
             return None;
         }
         let resampled = pq.resample != ResampleMode::Nearest || pq.reproject != ResampleMode::Nearest;
