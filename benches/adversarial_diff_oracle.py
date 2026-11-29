@@ -5159,6 +5159,18 @@ def run_wave28_wms_and_mosaic_checks(
         "W106 MOSAIC OGC /tiles & /tiles/WebMercatorQuad",
         "W106 MOSAIC POST /validate (valid -> 200, malformed -> 400)",
         "W106 MOSAIC GET /statistics (full mosaic + X-Assets)",
+        "W107 DYN-MOSAIC /mosaic/tiles 3-CRS first .npy (+ X-Assets & Content-Crs)",
+        "W107 DYN-MOSAIC /mosaic/tiles 3-CRS mean .npy",
+        "W107 DYN-MOSAIC /mosaic/tiles 3-CRS count .npy (uint8 native dtype)",
+        "W107 DYN-MOSAIC /mosaic/tiles same-dtype u16 first .npy (uint16)",
+        "W107 DYN-MOSAIC /mosaic/tiles missing ?url= -> 400 & >16 urls -> 400",
+        "W107 DYN-MOSAIC /mosaic/{nonexistent}/tiles -> 404",
+        "W107 DISCOVERY GET /tileMatrixSets (all 13 OGC TMSs)",
+        "W107 DISCOVERY GET /tileMatrixSets/{id} (3857, CRS84, UPS + 404)",
+        "W107 DISCOVERY GET /algorithms/{id} (hillshade, slope, ndvi + 404)",
+        "W107 DISCOVERY GET /openapi.json (OpenAPI 3.x + all route families)",
+        "W107 DISCOVERY GET /docs (HTML OpenAPI UI)",
+        "W107 DISCOVERY GET /colorMaps & /colorMaps/bogus -> 404",
     ]
     if not any(wanted(lb) for lb in labels):
         return 0
@@ -5834,7 +5846,7 @@ def run_wave28_wms_and_mosaic_checks(
             rec(lb, False, f"HTTP {r.status_code} {r.text[:80]!r}", p)
 
     # --- Wave 102: MosaicJSON Deep Stress (heterogeneous 3-CRS/3-dtype stack, all pixel_selection, TMS, buffer, dst_crs, shape_mask, unscale, DEM algorithms) ---
-    w102_labels = [l for l in labels if l.startswith("W102 ")]
+    w102_labels = [l for l in labels if l.startswith("W102 ") or l.startswith("W107 DYN-MOSAIC")]
     if any(wanted(l) for l in w102_labels):
         from rasterio.warp import transform_bounds as _tb102
         w102_dir = tmp_dir / "w102_mosaic"
@@ -6177,6 +6189,80 @@ def run_wave28_wms_and_mosaic_checks(
             else:
                 rec(lb, False, f"HTTP {r.status_code}", p)
 
+        # --- Wave 107 (Part A): Dynamic /mosaic/tiles?url=a&url=b&... parity & error contracts ---
+        lb = "W107 DYN-MOSAIC /mosaic/tiles 3-CRS first .npy (+ X-Assets & Content-Crs)"
+        if wanted(lb):
+            p = f"/mosaic/tiles/WebMercatorQuad/10/164/396.npy?url={q(s1_p)}&url={q(s2_p)}&url={q(s3_p)}&pixel_selection=first"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                low = np.finfo(a.dtype).min
+                v = a[0][a[1] > low]
+                n100 = int(np.isclose(v, 100.0, atol=0.5).sum())
+                n200 = int(np.isclose(v, 200.0, atol=0.5).sum())
+                n300 = int(np.isclose(v, 300.5, atol=0.5).sum())
+                xa = r.headers.get("x-assets", "")
+                ccrs = r.headers.get("content-crs", "")
+                ok = n100 > 1000 and n200 > 1000 and n300 > 1000 and "s1_utm32610_u16.tif" in xa and "EPSG/0/3857" in ccrs
+                rec(lb, ok, f"dtype={a.dtype} n100={n100} n200={n200} n300.5={n300} x_assets={len(xa.split(','))}", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W107 DYN-MOSAIC /mosaic/tiles 3-CRS mean .npy"
+        if wanted(lb):
+            p = f"/mosaic/tiles/WebMercatorQuad/10/164/396.npy?url={q(s1_p)}&url={q(s2_p)}&url={q(s3_p)}&pixel_selection=mean"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                low = np.finfo(a.dtype).min
+                v = a[0][a[1] > low]
+                m3 = int(np.isclose(v, 200.1667, atol=0.5).sum())
+                m2 = int(np.isclose(v, 250.25, atol=0.5).sum())
+                m1 = int(np.isclose(v, 300.5, atol=0.5).sum())
+                ok = m3 > 1000 and m2 > 1000 and m1 > 1000
+                rec(lb, ok, f"m3={m3} m2={m2} m1={m1}", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W107 DYN-MOSAIC /mosaic/tiles 3-CRS count .npy (uint8 native dtype)"
+        if wanted(lb):
+            p = f"/mosaic/tiles/WebMercatorQuad/10/164/396.npy?url={q(s1_p)}&url={q(s2_p)}&url={q(s3_p)}&pixel_selection=count"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                v = a[0][a[1] > 0]
+                ok = a.dtype == np.uint8 and int((v == 3).sum()) > 1000 and int((v == 2).sum()) > 1000 and int((v == 1).sum()) > 1000
+                rec(lb, ok, f"dtype={a.dtype} c3={int((v==3).sum())} c2={int((v==2).sum())} c1={int((v==1).sum())}", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W107 DYN-MOSAIC /mosaic/tiles same-dtype u16 first .npy (uint16)"
+        if wanted(lb):
+            p = f"/mosaic/tiles/WebMercatorQuad/10/164/396.npy?url={q(s1_p)}&url={q(s1_p)}&pixel_selection=first"
+            r = client.get(cw_base + p)
+            if r.status_code == 200:
+                a = np.load(io.BytesIO(r.content))
+                ok = a.dtype == np.uint16 and a.shape == (2, 256, 256) and int((a[1] > 0).sum()) > 40000
+                rec(lb, ok, f"dtype={a.dtype} valid={int((a[1]>0).sum())}", p)
+                _check_gpu_npy_w102(lb, p, r.content)
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p)
+
+        lb = "W107 DYN-MOSAIC /mosaic/tiles missing ?url= -> 400 & >16 urls -> 400"
+        if wanted(lb):
+            r0 = client.get(cw_base + "/mosaic/tiles/WebMercatorQuad/10/164/396.png")
+            qs17 = "&".join(f"url={q(s1_p)}" for _ in range(17))
+            r17 = client.get(cw_base + f"/mosaic/tiles/WebMercatorQuad/10/164/396.png?{qs17}")
+            rec(lb, r0.status_code == 400 and r17.status_code == 400, f"missing={r0.status_code} 17urls={r17.status_code}", "/mosaic/tiles")
+
+        lb = "W107 DYN-MOSAIC /mosaic/{nonexistent}/tiles -> 404"
+        if wanted(lb):
+            r = client.get(cw_base + "/mosaic/no_such_catalog/tiles/WebMercatorQuad/10/164/396.png")
+            rec(lb, r.status_code == 404, f"status={r.status_code}", "/mosaic/no_such_catalog/tiles")
+
     # --- Wave 106: Unprobed MosaicJSON metadata, validation, assets, OGC tilesets & GET /statistics endpoints ---
     lb = "W106 MOSAIC GET /mosaicjson & /viewer (raw JSON + HTML)"
     if wanted(lb):
@@ -6257,6 +6343,66 @@ def run_wave28_wms_and_mosaic_checks(
         xa = r.headers.get("x-assets", "")
         ok = r.status_code == 200 and "b1" in j and 80.0 < float(j["b1"].get("valid_percent", 0)) < 99.0 and "wms_hole.tif" in xa
         rec(lb, ok, f"bands={sorted(j.keys())} b1_vp={j.get('b1', {}).get('valid_percent')} x_assets={bool(xa)}", p)
+
+    # --- Wave 107 (Part B): OGC Discovery & Schema APIs (/tileMatrixSets/{id}, /algorithms/{id}, /openapi.json, /docs, /colorMaps) ---
+    lb = "W107 DISCOVERY GET /tileMatrixSets (all 13 OGC TMSs)"
+    if wanted(lb):
+        r = client.get(cw_base + "/tileMatrixSets")
+        ids = [t.get("id") for t in r.json().get("tileMatrixSets", [])] if r.status_code == 200 else []
+        ok = r.status_code == 200 and len(ids) == 13 and "WebMercatorQuad" in ids and "WorldCRS84Quad" in ids and "UPSArcticWGS84Quad" in ids
+        rec(lb, ok, f"count={len(ids)}", "/tileMatrixSets")
+
+    lb = "W107 DISCOVERY GET /tileMatrixSets/{id} (3857, CRS84, UPS + 404)"
+    if wanted(lb):
+        r1 = client.get(cw_base + "/tileMatrixSets/WebMercatorQuad")
+        r2 = client.get(cw_base + "/tileMatrixSets/WorldCRS84Quad")
+        r3 = client.get(cw_base + "/tileMatrixSets/UPSArcticWGS84Quad")
+        r4 = client.get(cw_base + "/tileMatrixSets/NotATms")
+        ok = (
+            r1.status_code == 200 and r1.json().get("id") == "WebMercatorQuad" and len(r1.json().get("tileMatrices", [])) >= 20
+            and r2.status_code == 200 and r2.json().get("id") == "WorldCRS84Quad"
+            and r3.status_code == 200 and r3.json().get("id") == "UPSArcticWGS84Quad"
+            and r4.status_code == 404
+        )
+        rec(lb, ok, f"3857={r1.status_code} crs84={r2.status_code} ups={r3.status_code} bogus={r4.status_code}", "/tileMatrixSets/{id}")
+
+    lb = "W107 DISCOVERY GET /algorithms/{id} (hillshade, slope, ndvi + 404)"
+    if wanted(lb):
+        r1 = client.get(cw_base + "/algorithms/hillshade")
+        r2 = client.get(cw_base + "/algorithms/slope")
+        r3 = client.get(cw_base + "/algorithms/normalizedIndex")
+        r4 = client.get(cw_base + "/algorithms/not_an_alg")
+        ok = r1.status_code == 200 and r2.status_code == 200 and r3.status_code == 200 and r4.status_code == 404
+        rec(lb, ok, f"hillshade={r1.status_code} slope={r2.status_code} ndvi={r3.status_code} bogus={r4.status_code}", "/algorithms/{id}")
+
+    lb = "W107 DISCOVERY GET /openapi.json (OpenAPI 3.x + all route families)"
+    if wanted(lb):
+        r = client.get(cw_base + "/openapi.json")
+        j = r.json() if r.status_code == 200 else {}
+        paths = j.get("paths", {})
+        ok = (
+            r.status_code == 200 and str(j.get("openapi", "")).startswith("3.")
+            and any(p.startswith("/cog/") for p in paths)
+            and any(p.startswith("/stac/") for p in paths)
+            and any(p.startswith("/mosaicjson/") for p in paths)
+            and any(p.startswith("/zarr/") for p in paths)
+        )
+        rec(lb, ok, f"openapi={j.get('openapi')} paths={len(paths)}", "/openapi.json")
+
+    lb = "W107 DISCOVERY GET /docs (HTML OpenAPI UI)"
+    if wanted(lb):
+        r = client.get(cw_base + "/docs")
+        ok = r.status_code == 200 and "text/html" in r.headers.get("content-type", "") and "/openapi.json" in r.text
+        rec(lb, ok, f"status={r.status_code} len={len(r.text)}", "/docs")
+
+    lb = "W107 DISCOVERY GET /colorMaps & /colorMaps/bogus -> 404"
+    if wanted(lb):
+        r1 = client.get(cw_base + "/colorMaps")
+        r2 = client.get(cw_base + "/colorMaps/definitely_not_a_colormap")
+        cmaps = r1.json().get("colormaps", []) if r1.status_code == 200 else []
+        has_vir = any((c == "viridis" if isinstance(c, str) else c.get("id") == "viridis") for c in cmaps)
+        ok = r1.status_code == 200 and has_vir and len(cmaps) >= 50 and r2.status_code == 404
+        rec(lb, ok, f"count={len(cmaps)} bogus={r2.status_code}", "/colorMaps")
 
     return ran
 
