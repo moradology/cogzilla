@@ -586,7 +586,7 @@ const DEMOS = [
     urls: [S2_SEA_CLEAR + '/B03.tif', S2_SEA_CLEAR + '/B11.tif'],
     params: 'expression=(b1-b2)/(b1+b2)&rescale=-0.3,0.8&colormap_name=ice&reproject=bilinear',
     compareBaseline: { label: 'True Color (TCI)', urls: [S2_SEA_CLEAR + '/TCI.tif'], params: 'reproject=bilinear' },
-    view: { center: [-121.76, 46.85], zoom: 10.8 },
+    view: { center: [-121.72, 46.96], zoom: 11 },
     tags: ['sentinel-2', 'ndsi', 'snow', 'glacier', 'cascades', 'rainier'],
   },
   {
@@ -843,7 +843,7 @@ const DEMOS = [
     requiresTemporalOp: 'trend_slope',
     name: 'ERA5 Welford Warming Trend', desc: 'Single-pass O(W×H) OLS slope (°C/yr) over time slice',
     kind: 'zarr', urls: [ERA5_ZARR],
-    params: 'variable=2m_temperature&sel=time=2018-01-01T00:00:00..2022-12-31T18:00:00&temporal_op=trend_slope&trend_unit=year&rescale=-0.6,0.6&colormap_name=rdbu_r&reproject=bilinear',
+    params: 'variable=2m_temperature&sel=time=2022-07-01T00:00:00..2022-07-31T18:00:00&temporal_op=trend_slope&trend_unit=year&rescale=-0.6,0.6&colormap_name=rdbu_r&reproject=bilinear',
     view: { center: [-40, 28], zoom: 2.2 },
     tags: ['zarr', 'temporal_op', 'trend_slope', 'welford', 'climate'],
   },
@@ -1148,8 +1148,9 @@ async function applyCompareState(enabled) {
   $('split-curtain').classList.toggle('active', compareActive);
   if (!compareActive) {
     if (compareMap) {
+      compareMap.setTerrain(null);
       if (compareMap.getLayer('cog-base')) compareMap.removeLayer('cog-base');
-      if (compareMap.getSource('cog-base')) compareMap.removeSource('cog-base');
+      for (const id of ['cog-base', 'dem-base']) if (compareMap.getSource(id)) compareMap.removeSource(id);
     }
     return;
   }
@@ -1163,10 +1164,21 @@ async function applyCompareState(enabled) {
   try {
     const resolvedBaseParams = await resolveLayerParams(base);
     const baseTj = await tilejson(base.urls, resolvedBaseParams, base.kind);
+    const baseDem = activeLayer.terrain ? await tilejson(activeLayer.urls, 'algorithm=terrarium', activeLayer.kind) : null;
     if (mine !== generation || !compareActive) return;
     const renderBase = () => {
       if (mine !== generation || !compareActive) return;
+      cm.setTerrain(null);
+      if (cm.getSource('dem-base')) cm.removeSource('dem-base');
       setLayerOnMap(cm, 'cog-base', 'cog-base', baseTj, base.minzoom);
+      if (baseDem) {
+        cm.addSource('dem-base', {
+          type: 'raster-dem', tiles: baseDem.tiles, tileSize: 256, encoding: 'terrarium',
+          bounds: baseDem.bounds, minzoom: Math.max(baseDem.minzoom || 8, 8), maxzoom: 12,
+        });
+        cm.setTerrain({ source: 'dem-base', exaggeration: 1.5 });
+      }
+      syncCompareCamera();
     };
     if (cm.isStyleLoaded()) renderBase();
     else cm.once('load', renderBase);
@@ -1308,11 +1320,20 @@ async function show(layer, button) {
       ? 'Profile mode: click start point on map.'
       : 'Click the map to sample raw source bands.';
 
+    // Position camera BEFORE attaching the new tile/DEM sources so MapLibre does not fire and
+    // abort dozens of intermediate zoom-level tile requests across a flyTo animation.
+    if (layer.view) {
+      map.jumpTo({ pitch: 0, bearing: 0, ...layer.view });
+    } else if (Array.isArray(tj.bounds) && tj.bounds.length === 4) {
+      map.fitBounds([[tj.bounds[0], tj.bounds[1]], [tj.bounds[2], tj.bounds[3]]],
+                    { padding: 40, pitch: 0, bearing: 0, animate: false });
+    }
+
     setLayerOnMap(map, 'cog', 'cog', tj, layer.minzoom);
     if (dem) {
       map.addSource('dem', {
         type: 'raster-dem', tiles: dem.tiles, tileSize: 256, encoding: 'terrarium',
-        bounds: dem.bounds, maxzoom: 12,
+        bounds: dem.bounds, minzoom: Math.max(dem.minzoom || 8, 8), maxzoom: 12,
       });
       map.setTerrain({ source: 'dem', exaggeration: 1.5 });
     }
@@ -1323,13 +1344,7 @@ async function show(layer, button) {
     if (!hasCmp && compareActive) applyCompareState(false);
     else if (compareActive) applyCompareState(true);
 
-    if (layer.view) {
-      map.flyTo({ pitch: 0, bearing: 0, ...layer.view, duration: 800 });
-    } else if (Array.isArray(tj.bounds) && tj.bounds.length === 4) {
-      map.fitBounds([[tj.bounds[0], tj.bounds[1]], [tj.bounds[2], tj.bounds[3]]],
-                    { padding: 40, pitch: 0, bearing: 0, duration: 800 });
-    }
-    if (contoursEnabled) setTimeout(refreshContoursOverlay, 850);
+    if (contoursEnabled) setTimeout(refreshContoursOverlay, 100);
   } catch (err) {
     if (mine === generation) status(err.message);
   }
