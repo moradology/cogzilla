@@ -923,7 +923,7 @@ struct ZarrQuery {
     algorithm_error: Option<String>,
     algorithm_params_unread: Option<String>,
     azimuth: f32,
-    altitude: f32,
+    altitude: Option<f32>,
     z_factor: f32,
     threshold: f32,
     contour_increment: f32,
@@ -1060,7 +1060,15 @@ impl ZarrRenderSpec {
                     AlgorithmId::Hillshade => ZarrAlg::DemStencil {
                         alg: DemAlgorithm::Hillshade {
                             azimuth_deg: q.azimuth,
-                            altitude_deg: q.altitude,
+                            altitude_deg: q.altitude.unwrap_or(45.0),
+                            z_factor: q.z_factor,
+                        },
+                        default_rescale: (0.0, 255.0),
+                        default_gray: true,
+                    },
+                    AlgorithmId::MultidirectionalHillshade => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::MultidirectionalHillshade {
+                            altitude_deg: q.altitude.unwrap_or(30.0).clamp(0.0, 90.0),
                             z_factor: q.z_factor,
                         },
                         default_rescale: (0.0, 255.0),
@@ -2881,6 +2889,11 @@ mod tests {
         let spec_hs = ZarrRenderSpec::from_query(&q_hs).unwrap();
         let png_hs = encode_zarr_plane(&ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, &q_hs, &spec_hs, OutputFormat::Png);
         assert_ne!(png_raw, png_hs, "hillshade PNG must differ from raw unshaded PNG");
+
+        let q_mhs = parse_q("url=/tmp/a.zarr&algorithm=multidirectional_hillshade");
+        let spec_mhs = ZarrRenderSpec::from_query(&q_mhs).unwrap();
+        let png_mhs = encode_zarr_plane(&ramp, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, &q_mhs, &spec_mhs, OutputFormat::Png);
+        assert_ne!(png_raw, png_mhs, "multidirectional_hillshade PNG must differ from raw PNG");
 
         // 5. Rescaled custom JSON colormap must scale [rmin, rmax] -> [0, 255] (inv_range = 255 / denom),
         // producing the exact same PNG as direct lookup on [0.0, 255.0].

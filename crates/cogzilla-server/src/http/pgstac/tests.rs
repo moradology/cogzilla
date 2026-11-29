@@ -1490,6 +1490,20 @@ fn algorithms_on_a_mosaic_s_bands() {
         .apply(vec![vec![5.0; 9]], false, 3, (1.0, 1.0))
         .unwrap();
     assert!(flat[0][4].is_nan());
+    assert_eq!(
+        BandAlgorithm::parse("multidirectional_hillshade", None),
+        Ok(Some(BandAlgorithm::MultidirectionalHillshade { altitude: 30.0, buffer: 3, z: 1.0 }))
+    );
+    assert!(BandAlgorithm::parse("multidirectional_hillshade", Some(r#"{"altitude":120}"#)).is_err());
+    let (m_out, m_names) = BandAlgorithm::MultidirectionalHillshade { altitude: 30.0, buffer: 0, z: 1.5 }
+        .apply(vec![vec![100.0, 110.0, 120.0, 95.0, 105.0, 118.0, 90.0, 100.0, 112.0]], false, 3, (1.0, 1.0))
+        .unwrap();
+    assert_eq!(m_names, ["multidirectional_hillshade"]);
+    let m_stencil = cogzilla_kernel::eval_dem_stencil(
+        110.0, 95.0, 105.0, 118.0, 100.0, 1.0, 1.0,
+        cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { altitude_deg: 30.0, z_factor: 1.5 },
+    );
+    assert_eq!(m_out[0][4], f64::from(m_stencil));
     assert!(BandAlgorithm::parse("hillshade", Some(r#"{"azimuth":400}"#)).is_err());
     // A fractional increment is taken, as on the shared routes; one past TiTiler's bound is not.
     assert!(matches!(BandAlgorithm::parse("contours", Some(r#"{"increment":2.5}"#)), Ok(Some(BandAlgorithm::Contours { increment, .. })) if increment == 2.5));

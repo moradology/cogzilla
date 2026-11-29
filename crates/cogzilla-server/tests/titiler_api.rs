@@ -1003,7 +1003,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
         // --------------------------------------------------------------------
         // 21. On-the-Fly DEM Hillshade, Slope, Aspect (?algorithm=...)
         // --------------------------------------------------------------------
-        for alg in ["hillshade", "slope", "aspect"] {
+        for alg in ["hillshade", "multidirectional_hillshade", "slope", "aspect"] {
             let resp = client
                 .get(format!(
                     "{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&algorithm={alg}&azimuth=315&altitude=45&z_factor=2.0"
@@ -1020,6 +1020,30 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
                 "expected grayscale, gray+alpha, or indexed PNG for algorithm={alg}, got color_type={}",
                 bytes[25]
             );
+        }
+        {
+            let meta = client
+                .get(format!("{base}/algorithms/multidirectional_hillshade"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(meta.status(), 200);
+            let meta_bytes = meta.bytes().await.unwrap();
+            let meta_json: serde_json::Value = serde_json::from_slice(&meta_bytes).unwrap();
+            assert_eq!(meta_json["outputs"]["dtype"], "uint8");
+            assert_eq!(meta_json["parameters"]["altitude"]["default"], 30.0);
+
+            let st_resp = client
+                .get(format!(
+                    "{base}/cog/statistics?url={merc_url}&algorithm=multidirectional_hillshade"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(st_resp.status(), 200);
+            let st_bytes = st_resp.bytes().await.unwrap();
+            let st_json: serde_json::Value = serde_json::from_slice(&st_bytes).unwrap();
+            eprintln!("DEM multidirectional_hillshade statistics demo on mercator_4k: {st_json}");
         }
 
         // Verify TiTiler-compatible JSON ?algorithm_params={"azimuth":180,"angle_altitude":30}

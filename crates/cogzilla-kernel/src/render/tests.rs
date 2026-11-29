@@ -494,6 +494,126 @@ fn dem_anisotropic_spacing_matches_exact_slope() {
 }
 
 #[test]
+fn multidirectional_hillshade_flat_contrast_and_seamless() {
+    // 1. Flat ground at altitude=30° must produce sin(30°)*127.5 + 127.5 = 191.25 -> 191.0 (no 0/0 NaN).
+    let flat = eval_dem_stencil(
+        500.0, 500.0, 500.0, 500.0, 500.0, 1.0, 1.0,
+        DemAlgorithm::MultidirectionalHillshade { altitude_deg: 30.0, z_factor: 1.0 },
+    );
+    assert_eq!(flat, 191.0, "flat terrain at 30° altitude should yield 191, got {flat}");
+
+    // 2. NW-SE Gaussian ridge (crest along c == r, height=12 m, slopes facing 45° NE and 225° SW):
+    // single-azimuth 315° hillshade hits parallel to the ridge (0 contrast across opposing flanks),
+    // while multidirectional_hillshade illuminates the SW flank and shadows the NE flank strongly.
+    let mut gentle = vec![0.0f32; 32 * 32];
+    for r in 0..32 {
+        for c in 0..32 {
+            let x = (c as f32) - 15.5;
+            gentle[r * 32 + c] = 12.0 * (-x * x / 18.0).exp();
+        }
+    }
+    let sample_at = |grid_buf: &[f32], r: usize, c: usize, alg: DemAlgorithm| {
+        eval_dem_stencil(
+            grid_buf[(r - 1) * 32 + c],
+            grid_buf[r * 32 + c - 1],
+            grid_buf[r * 32 + c],
+            grid_buf[r * 32 + c + 1],
+            grid_buf[(r + 1) * 32 + c],
+            1.0,
+            1.0,
+            alg,
+        )
+    };
+    let single_n = DemAlgorithm::Hillshade { azimuth_deg: 0.0, altitude_deg: 30.0, z_factor: 1.0 };
+    let multi = DemAlgorithm::MultidirectionalHillshade { altitude_deg: 30.0, z_factor: 1.0 };
+    let s_w = sample_at(&gentle, 16, 13, single_n);
+    let s_e = sample_at(&gentle, 16, 18, single_n);
+    let m_w = sample_at(&gentle, 16, 13, multi);
+    let m_e = sample_at(&gentle, 16, 18, multi);
+    eprintln!(
+        "multidirectional demo: flat(alt=30)={flat}, N-S ridge W/E single_0=({s_w},{s_e}), multi=({m_w},{m_e})"
+    );
+    assert!(
+        (s_w - s_e).abs() <= 1.0,
+        "N-S ridge flanks should have ~0 contrast under 0° North light, got W={s_w} vs E={s_e}"
+    );
+    assert!(
+        m_w - m_e >= 60.0,
+        "multidirectional hillshade must resolve E/W ridge flanks strongly, got W={m_w} vs E={m_e}"
+    );
+    let alt = 30.0f64.to_radians();
+    for deg in (0..360).step_by(15) {
+        let a = (deg as f64).to_radians();
+        let gx = -a.sin() as f32;
+        let gy = a.cos() as f32;
+        let got = eval_dem_stencil(100.0 - gy, 100.0 - gx, 100.0, 100.0 + gx, 100.0 + gy, 1.0, 1.0, multi);
+        let slope = std::f64::consts::FRAC_PI_2 - (gx as f64 * gx as f64 + gy as f64 * gy as f64).sqrt().atan();
+        let mut explicit = 0.0f64;
+        for &theta_deg in &[225.0f64, 270.0, 315.0, 360.0] {
+            let th = theta_deg.to_radians();
+            let w = (a - th).sin().powi(2);
+            let dot = alt.sin() * slope.sin() + alt.cos() * slope.cos() * (th - a).cos();
+            explicit += 0.5 * w * (dot * 127.5 + 127.5);
+        }
+        let want = explicit.clamp(0.0, 255.0).trunc() as f32;
+        assert!((got - want).abs() <= 1.0, "bearing {deg}°: got {got} vs explicit {want}");
+    }
+
+    // 3. Adjacent tiles over a smooth tilted ramp must have zero boundary seam.
+    let tw = 64u32;
+    let th = 64u32;
+    let mut slab = AlignedF32Slab::filled((tw * th) as usize, 0.0);
+    for r in 0..th {
+        for c in 0..tw {
+            slab.as_mut_slice()[(r * tw + c) as usize] = 1000.0 - 10.0 * (c as f32) - 5.0 * (r as f32);
+        }
+    }
+    let band = DecodedBand {
+        width: tw,
+        height: th,
+        data: BandData::F32(slab),
+        stats: BlockStats { all_nodata: false, no_nodata: true, min: 0.0, max: 1000.0 },
+    };
+    let blks = [Some(&band)];
+    let src = BandSource::new(tw, th, tw, th, 0, 0, 1, 1, &blks);
+    let make_plan = |u0: f32, v0: f32| -> CoordPlan<32> {
+        let mut u = [0.0f32; 32];
+        let mut v = [0.0f32; 32];
+        for i in 0..32 {
+            u[i] = u0 + (i as f32) * 0.25;
+            v[i] = v0 + (i as f32) * 0.25;
+        }
+        CoordPlan::Separable1D {
+            u: Box::new(u),
+            v: Box::new(v),
+            src_min_col: 2,
+            src_max_col: 50,
+            src_min_row: 2,
+            src_max_row: 50,
+            all_in_bounds: true,
+        }
+    };
+    let style = SingleBandStyle {
+        rescale_min: 0.0,
+        rescale_max: 255.0,
+        colormap: ColormapName::from_str_opt("gray").unwrap(),
+        resample: ResampleMode::Bilinear,
+        format: OutputFormat::RawF32,
+    };
+    let left_bytes = render_dem_algorithm(&make_plan(10.0, 10.0), &src, multi, 2.5, &style);
+    let right_bytes = render_dem_algorithm(&make_plan(18.0, 10.0), &src, multi, 2.5, &style);
+    let read_f32 = |b: &[u8], py: usize, px: usize| {
+        let off = (py * 32 + px) * 4;
+        f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    };
+    let expected = read_f32(&left_bytes, 16, 16);
+    for py in 0..32 {
+        assert_eq!(read_f32(&left_bytes, py, 31), expected, "left tile seam at py={py}");
+        assert_eq!(read_f32(&right_bytes, py, 0), expected, "right tile seam at py={py}");
+    }
+}
+
+#[test]
 fn npy_v1_header_is_64_byte_aligned_and_valid() {
     let raw = Bytes::from_iter([1.0f32, 2.0, 3.0, 4.0].iter().flat_map(|v| v.to_le_bytes()));
     let npy = wrap_raw_f32_as_npy(raw.clone(), 1, 2, 2);

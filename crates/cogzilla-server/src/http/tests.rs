@@ -500,8 +500,9 @@ fn xyz_bounds_and_http_error_status_mapping() {
     // AlgorithmFactory JSON responses (/algorithms and /algorithms/{id})
     let algs = list_algorithms_json("http://localhost:8080");
     let list = algs["algorithms"].as_array().unwrap();
-    assert_eq!(list.len(), 19);
+    assert_eq!(list.len(), 20);
     assert_eq!(list[0]["id"], "hillshade");
+    assert_eq!(get_algorithm_json("multidirectional_hillshade").unwrap()["title"], "Multidirectional Hillshade");
     assert_eq!(get_algorithm_json("contours").unwrap()["title"], "Contours");
     assert_eq!(
         list[0]["links"][0]["href"],

@@ -287,7 +287,7 @@ pub(super) struct ParsedQuery {
     pub(super) tile_scale: Option<u32>,
     pub(super) algorithm: Option<String>,
     pub(super) azimuth: f32,
-    pub(super) altitude: f32,
+    pub(super) altitude: Option<f32>,
     pub(super) z_factor: f32,
     pub(super) threshold: f32,
     pub(super) contour_increment: f32,
@@ -581,7 +581,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         tile_scale: None,
         algorithm: None,
         azimuth: 315.0,
-        altitude: 45.0,
+        altitude: None,
         z_factor: 1.0,
         threshold: 127.0,
         contour_increment: 35.0,
@@ -745,10 +745,10 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                             pq.azimuth = (a as f32 - 90.0).rem_euclid(360.0);
                         }
                         if let Some(a) = number("angle_altitude").or_else(|| number("altitude")).or_else(|| number("angle")) {
-                            pq.altitude = (a as f32).clamp(-90.0, 90.0);
+                            pq.altitude = Some((a as f32).clamp(-90.0, 90.0));
                         }
                         if let Some(z) = number("z_exaggeration").or_else(|| number("z_factor")).or_else(|| number("zfactor")) {
-                            pq.z_factor = (z as f32).max(1e-4);
+                            pq.z_factor = (z as f32).max(1e-6);
                         }
                         if let Some(t) = number("threshold") {
                             pq.threshold = t as f32;
@@ -795,7 +795,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                 if let Ok(a) = v.parse::<f32>()
                     && a.is_finite()
                 {
-                    pq.altitude = a.clamp(-90.0, 90.0);
+                    pq.altitude = Some(a.clamp(-90.0, 90.0));
                 } else {
                     bad("expected a finite number");
                 }
@@ -804,7 +804,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                 if let Ok(z) = v.parse::<f32>()
                     && z.is_finite()
                 {
-                    pq.z_factor = z.max(1e-4);
+                    pq.z_factor = z.max(1e-6);
                 } else {
                     bad("expected a finite number");
                 }

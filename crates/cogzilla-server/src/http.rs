@@ -646,11 +646,19 @@ fn wants_f32_geotiff(
     }
     match bands {
         BandRequest::Terrain { .. } => false,
-        BandRequest::Dem { algorithm, .. } => !matches!(
-            algorithm,
-            cogzilla_kernel::DemAlgorithm::Hillshade { .. }
-                | cogzilla_kernel::DemAlgorithm::Contours { .. }
-        ),
+        BandRequest::Dem { algorithm, .. } => {
+            if let Some(name) = pq.algorithm.as_deref()
+                && let Some(def) = crate::algorithms::lookup_algorithm(name)
+            {
+                return !def.out_dtype.is_uint8();
+            }
+            !matches!(
+                algorithm,
+                cogzilla_kernel::DemAlgorithm::Hillshade { .. }
+                    | cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { .. }
+                    | cogzilla_kernel::DemAlgorithm::Contours { .. }
+            )
+        }
         BandRequest::Single { .. } => {
             pq.unscale
                 || (source_cog.is_none_or(|c| c.index.color_map.is_none())
@@ -1529,7 +1537,25 @@ fn build_band_request(
                     band_1based,
                     algorithm: DemAlgorithm::Hillshade {
                         azimuth_deg: pq.azimuth,
-                        altitude_deg: pq.altitude,
+                        altitude_deg: pq.altitude.unwrap_or(45.0),
+                        z_factor: pq.z_factor,
+                    },
+                    rescale,
+                    colormap,
+                    math: dem_math,
+                });
+            }
+            AlgorithmId::MultidirectionalHillshade => {
+                let rescale = pq.rescale.first().copied().unwrap_or((0.0, 255.0));
+                let colormap = if pq.colormap_explicit {
+                    pq.colormap
+                } else {
+                    ColormapName::from_str_opt("gray").unwrap_or(ColormapName::Viridis)
+                };
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::MultidirectionalHillshade {
+                        altitude_deg: pq.altitude.unwrap_or(30.0).clamp(0.0, 90.0),
                         z_factor: pq.z_factor,
                     },
                     rescale,
