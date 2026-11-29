@@ -21,6 +21,9 @@ x-cogzilla-common: &cogzilla-common
     # dataset land on the same replica, collapsing adjacent block misses into 2x-8x fewer GETs.
     COGZILLA_RANGE_COALESCE_MS: "${COGZILLA_RANGE_COALESCE_MS:-1}"
     COGZILLA_RANGE_GAP_KB: "${COGZILLA_RANGE_GAP_KB:-32}"
+    # Keep AIMD floor high enough for single-viewport 3D terrain / mosaic tile bursts (30-64 tiles).
+    COGZILLA_AIMD_MIN_LIMIT: "${COGZILLA_AIMD_MIN_LIMIT:-64}"
+    COGZILLA_AIMD_TARGET_MS: "${COGZILLA_AIMD_TARGET_MS:-500}"
     # Set this in production when exposed to untrusted clients (comma-separated URL prefixes).
     COGZILLA_ALLOWED_URL_PREFIXES: "${COGZILLA_ALLOWED_URL_PREFIXES:-}"
     # Optional cloud storage credentials passthrough

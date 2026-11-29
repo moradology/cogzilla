@@ -747,10 +747,10 @@ const DEMOS = [
   {
     id: 'mosaic-puget-max-ndvi', cat: 'mosaic',
     requiresPixelSelection: 'max_ndvi',
-    name: 'Greenest-Pixel Composite (max_ndvi)', desc: 'Streaming max-NDVI pixel selection across 4-date stack',
+    name: 'Greenest-Pixel Composite (max_ndvi)', desc: 'Streaming max_ndvi + quality_expr across 4-date stack',
     kind: 'mosaic',
     urls: [S2_SEA_CLOUDY + '/TCI.tif', S2_SEA_SEP01 + '/TCI.tif', S2_SEA_CLEAR + '/TCI.tif', S2_SEA_SEP06 + '/TCI.tif'],
-    params: 'pixel_selection=max_ndvi&reproject=bilinear',
+    params: 'pixel_selection=max_ndvi&quality_expr=(b2-b1)/(b2%2Bb1%2B1)&reproject=bilinear',
     compareBaseline: {
       label: 'Cloudy Pass First (first)',
       kind: 'mosaic',
