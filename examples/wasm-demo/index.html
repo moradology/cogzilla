@@ -157,7 +157,7 @@ const S2_CO         = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel
 const S1_SEA_BASE   = 'https://sentinel-s1-rtc-indigo.s3.us-west-2.amazonaws.com/tiles/RTC/1/IW/10/T/ET/2020/S1B_20200111_10TET_ASC';
 const S1_SEA_VV     = S1_SEA_BASE + '/Gamma0_VV.tif';
 const S1_SEA_VH     = S1_SEA_BASE + '/Gamma0_VH.tif';
-const GFS_ZARR      = 'https://data.dynamical.org/noaa/gfs/analysis/latest.zarr';
+const GFS_ZARR      = 'https://data.dynamical.org/noaa/gfs/forecast/latest.zarr';
 
 const PUGET_MOSAIC_URLS = [
   S2_SEA_CLOUDY + '/TCI.tif',
@@ -185,44 +185,44 @@ const DEMOS = [
   {
     id: 'zarr-gfs-t2m', cat: 'zarr', kind: 'zarr', badge: 'Zarr v3',
     name: 'Live NOAA GFS 2m Temperature', desc: 'Sharded Zarr v3 (Blosc-Zstd) direct from dynamical.org',
-    url: GFS_ZARR, variable: 'temperature_2m', sel: ['time=latest'],
-    opts: { variable: 'temperature_2m', sel: ['time=latest'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
+    url: GFS_ZARR, variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'],
+    opts: { variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
     compareBaseline: {
-      label: 'Precipitable Water', kind: 'zarr', url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['time=latest'],
-      opts: { variable: 'precipitable_water_atmosphere', sel: ['time=latest'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
+      label: 'Precipitable Water', kind: 'zarr', url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'],
+      opts: { variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
     },
     view: US_GFS, tags: 'zarr v3 noaa gfs temperature weather live sharded',
   },
   {
     id: 'zarr-gfs-pwat', cat: 'zarr', kind: 'zarr', badge: 'Zarr v3',
     name: 'Live NOAA GFS Precipitable Water', desc: 'Total column water vapour (kg/m²), sharded Zarr v3',
-    url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['time=latest'],
-    opts: { variable: 'precipitable_water_atmosphere', sel: ['time=latest'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
+    url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'],
+    opts: { variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
     compareBaseline: {
-      label: '2m Temperature (°C)', kind: 'zarr', url: GFS_ZARR, variable: 'temperature_2m', sel: ['time=latest'],
-      opts: { variable: 'temperature_2m', sel: ['time=latest'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
+      label: '2m Temperature (°C)', kind: 'zarr', url: GFS_ZARR, variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'],
+      opts: { variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
     },
     view: { center: [-90, 32], zoom: 4.2 }, tags: 'zarr v3 noaa gfs moisture pwat weather',
   },
   {
     id: 'zarr-gfs-rh2m', cat: 'zarr', kind: 'zarr', badge: 'Zarr v3',
     name: 'Live NOAA GFS 2m Relative Humidity', desc: 'Surface relative humidity (0–100%), sharded Zarr v3',
-    url: GFS_ZARR, variable: 'relative_humidity_2m', sel: ['time=latest'],
-    opts: { variable: 'relative_humidity_2m', sel: ['time=latest'], rescale: [0, 100], colormap_name: 'gnbu', reproject: 'bilinear' },
+    url: GFS_ZARR, variable: 'relative_humidity_2m', sel: ['init_time=latest', 'lead_time=first'],
+    opts: { variable: 'relative_humidity_2m', sel: ['init_time=latest', 'lead_time=first'], rescale: [0, 100], colormap_name: 'gnbu', reproject: 'bilinear' },
     compareBaseline: {
-      label: '2m Temperature (°C)', kind: 'zarr', url: GFS_ZARR, variable: 'temperature_2m', sel: ['time=latest'],
-      opts: { variable: 'temperature_2m', sel: ['time=latest'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
+      label: '2m Temperature (°C)', kind: 'zarr', url: GFS_ZARR, variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'],
+      opts: { variable: 'temperature_2m', sel: ['init_time=latest', 'lead_time=first'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
     },
     view: US_GFS, tags: 'zarr v3 noaa gfs humidity weather',
   },
   {
     id: 'zarr-gfs-mslp', cat: 'zarr', kind: 'zarr', badge: 'Zarr v3',
     name: 'Live NOAA GFS Sea-Level Pressure', desc: 'Mean sea-level pressure (980–1,040 hPa), sharded Zarr v3',
-    url: GFS_ZARR, variable: 'pressure_reduced_to_mean_sea_level', sel: ['time=latest'],
-    opts: { variable: 'pressure_reduced_to_mean_sea_level', sel: ['time=latest'], rescale: [98000, 104000], colormap_name: 'coolwarm', reproject: 'bilinear' },
+    url: GFS_ZARR, variable: 'pressure_reduced_to_mean_sea_level', sel: ['init_time=latest', 'lead_time=first'],
+    opts: { variable: 'pressure_reduced_to_mean_sea_level', sel: ['init_time=latest', 'lead_time=first'], rescale: [98000, 104000], colormap_name: 'coolwarm', reproject: 'bilinear' },
     compareBaseline: {
-      label: 'Precipitable Water', kind: 'zarr', url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['time=latest'],
-      opts: { variable: 'precipitable_water_atmosphere', sel: ['time=latest'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
+      label: 'Precipitable Water', kind: 'zarr', url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'],
+      opts: { variable: 'precipitable_water_atmosphere', sel: ['init_time=latest', 'lead_time=first'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
     },
     view: { center: [-95, 40], zoom: 4.2 }, tags: 'zarr v3 noaa gfs pressure mslp weather',
   },

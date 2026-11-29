@@ -105,16 +105,18 @@ pub(crate) mod browser_zarr {
     use std::collections::{HashMap, VecDeque};
     use std::sync::Arc;
 
+    use cogzilla_codec::DecodedBand;
     use cogzilla_kernel::{
-        ColormapName, OutputFormat, SingleBandStyle, empty_tile_bytes, render_single_band,
+        BandSource, ColormapName, OutputFormat, SingleBandStyle, empty_tile_bytes,
+        render_single_band,
     };
     use cogzilla_proj::{CoordPlan, TileCoord};
     use cogzilla_raster::Affine2D;
     use cogzilla_zarr::hierarchy::BoxFuture;
     use cogzilla_zarr::{
-        ArrangedDims, ArrayMeta, CfTimeUnits, ZarrCaps, ZarrError, ZarrGeo, ZarrHierarchy,
-        ZarrStore, parse_sel_params, read_chunk_window_with_slices_and_caps, read_coord_1d_values,
-        resolve_geo, resolve_sel_indices_values, select_variable,
+        ArrangedDims, ArrayMeta, CfTimeUnits, ChunkWindow, ZarrCaps, ZarrError, ZarrGeo,
+        ZarrHierarchy, ZarrStore, parse_sel_params, read_chunk_window_with_slices_and_caps,
+        read_coord_1d_values, resolve_geo, resolve_sel_indices_values, select_variable,
     };
     use wasm_bindgen::JsCast;
     use wasm_bindgen::prelude::*;
@@ -126,8 +128,11 @@ pub(crate) mod browser_zarr {
     };
     use crate::{parse_colormap, parse_resample};
 
-    const MAX_CACHED_RANGES: usize = 512;
+    const MAX_CACHED_RANGES: usize = 256;
+    const MAX_CACHED_DECODED: usize = 512;
     const MAX_CACHED_OBJECT_BYTES: usize = 2 * 1024 * 1024;
+
+    type DecodedChunkKey = (String, String, Vec<(usize, u64)>, u32, u32);
 
     struct OpenedZarr {
         store: BrowserZarrStore,
@@ -153,6 +158,9 @@ pub(crate) mod browser_zarr {
         range_order: VecDeque<(String, String, u64, u64)>,
         in_flight_ranges: HashMap<(String, String, u64, u64), js_sys::Promise>,
         in_flight_suffixes: HashMap<(String, String, u64), js_sys::Promise>,
+        decoded_chunks: HashMap<DecodedChunkKey, Option<Arc<DecodedBand>>>,
+        decoded_order: VecDeque<DecodedChunkKey>,
+        in_flight_decoded: HashMap<DecodedChunkKey, js_sys::Promise>,
     }
 
     thread_local! {
@@ -166,7 +174,7 @@ pub(crate) mod browser_zarr {
     pub fn cached_zarr_ranges() -> usize {
         ZARR_STATE.with(|s| {
             let st = s.borrow();
-            st.ranges.len() + st.suffixes.len() + st.objects.len()
+            st.decoded_chunks.len() + st.ranges.len() + st.suffixes.len() + st.objects.len()
         })
     }
 
@@ -606,15 +614,20 @@ pub(crate) mod browser_zarr {
         let width = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
         let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
 
-        // Parse explicit `sel` params (excluding `dim=latest` shorthand which maps to len - 1).
+        // Parse explicit `sel` params (excluding `dim=latest` / `dim=first` shorthands).
         let mut latest_dims: Vec<String> = Vec::new();
+        let mut first_dims: Vec<String> = Vec::new();
         let mut explicit_sel: Vec<String> = Vec::new();
         for s in sel {
-            if let Some((d, v)) = s.split_once('=')
-                && v.trim().eq_ignore_ascii_case("latest")
-            {
-                latest_dims.push(d.trim().to_string());
-                continue;
+            if let Some((d, v)) = s.split_once('=') {
+                if v.trim().eq_ignore_ascii_case("latest") {
+                    latest_dims.push(d.trim().to_string());
+                    continue;
+                }
+                if v.trim().eq_ignore_ascii_case("first") {
+                    first_dims.push(d.trim().to_string());
+                    continue;
+                }
             }
             explicit_sel.push(s.clone());
         }
@@ -627,12 +640,15 @@ pub(crate) mod browser_zarr {
 
         for ns in &sel_var.dims.non_spatial {
             let dim_name = ns.name.as_deref().unwrap_or("");
-            let is_time = dim_name.contains("time");
+            let is_lead_time = dim_name.contains("lead");
+            let is_time = dim_name.contains("time") && !is_lead_time;
             if is_time {
                 time_steps = ns.len;
             }
             let idx = if latest_dims.iter().any(|d| d == dim_name) {
                 ns.len.saturating_sub(1)
+            } else if first_dims.iter().any(|d| d == dim_name) {
+                0
             } else if let Some(spec) = specs.iter().find(|sp| sp.dim == dim_name) {
                 if let Some(coord_meta) = group.array(dim_name) {
                     let vals = read_coord_1d_values(&store, &group.child_prefix(dim_name), coord_meta)
@@ -651,7 +667,7 @@ pub(crate) mod browser_zarr {
                         .min(ns.len.saturating_sub(1))
                 }
             } else if is_time {
-                // Default to latest timestep when caller didn't pin time.
+                // Default to latest init/analysis timestep when caller didn't pin time.
                 ns.len.saturating_sub(1)
             } else {
                 0
@@ -744,6 +760,94 @@ pub(crate) mod browser_zarr {
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
     }
 
+    /// Fetch and Blosc/Zstd-decode a single 2-D spatial slice `(tx, ty)` at `oz.pinned`,
+    /// caching the tiny decoded `DecodedBand` in RAM and coalescing concurrent tiles via
+    /// single-flight Promises so each multi-MB sharded chunk is decompressed at most once.
+    async fn get_or_decode_zarr_chunk(
+        oz: Arc<OpenedZarr>,
+        win: ChunkWindow,
+        tx: u32,
+        ty: u32,
+    ) -> Result<Option<Arc<DecodedBand>>, String> {
+        let cache_key: DecodedChunkKey = (
+            oz.store.base_url.clone(),
+            oz.store_prefix.clone(),
+            oz.pinned.clone(),
+            tx,
+            ty,
+        );
+        if let Some(hit) = ZARR_STATE.with(|s| s.borrow().decoded_chunks.get(&cache_key).cloned()) {
+            record_cache_hit();
+            return Ok(hit);
+        }
+        if let Some(existing_p) =
+            ZARR_STATE.with(|s| s.borrow().in_flight_decoded.get(&cache_key).cloned())
+        {
+            let _ = JsFuture::from(existing_p).await;
+            if let Some(hit) =
+                ZARR_STATE.with(|s| s.borrow().decoded_chunks.get(&cache_key).cloned())
+            {
+                record_cache_hit();
+                return Ok(hit);
+            }
+        }
+
+        let ck_spawn = cache_key.clone();
+        let px0 = tx.saturating_mul(win.tile_w);
+        let py0 = ty.saturating_mul(win.tile_h);
+        let px1 = px0.saturating_add(win.tile_w).min(win.ifd_w);
+        let py1 = py0.saturating_add(win.tile_h).min(win.ifd_h);
+
+        let p = wasm_bindgen_futures::future_to_promise(async move {
+            let res = read_chunk_window_with_slices_and_caps(
+                &oz.store,
+                &oz.store_prefix,
+                &oz.meta,
+                &oz.dims,
+                &oz.pinned,
+                px0,
+                py0,
+                px1,
+                py1,
+                4,
+                &ZarrCaps::default(),
+            )
+            .await
+            .map(|wb| wb.blocks.into_iter().next().flatten().map(Arc::new));
+
+            ZARR_STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.in_flight_decoded.remove(&ck_spawn);
+                if let Ok(val) = &res
+                    && !st.decoded_chunks.contains_key(&ck_spawn)
+                {
+                    if st.decoded_order.len() >= MAX_CACHED_DECODED
+                        && let Some(old) = st.decoded_order.pop_front()
+                    {
+                        st.decoded_chunks.remove(&old);
+                    }
+                    st.decoded_order.push_back(ck_spawn.clone());
+                    st.decoded_chunks.insert(ck_spawn.clone(), val.clone());
+                }
+            });
+            match res {
+                Ok(_) => Ok(JsValue::UNDEFINED),
+                Err(e) => Err(JsValue::from_str(&format!("read_chunk_window failed: {e}"))),
+            }
+        });
+        ZARR_STATE.with(|s| {
+            s.borrow_mut()
+                .in_flight_decoded
+                .insert(cache_key.clone(), p.clone());
+        });
+        JsFuture::from(p)
+            .await
+            .map_err(|e| format!("decode zarr chunk ({tx},{ty}) failed: {e:?}"))?;
+        Ok(ZARR_STATE
+            .with(|s| s.borrow().decoded_chunks.get(&cache_key).cloned())
+            .flatten())
+    }
+
     async fn render_zarr_tile_inner(
         url: &str,
         tile: TileCoord,
@@ -768,24 +872,41 @@ pub(crate) mod browser_zarr {
             return Ok(empty_tile_bytes(256, OutputFormat::Png, 1));
         }
 
-        let wb = read_chunk_window_with_slices_and_caps(
-            &oz.store,
-            &oz.store_prefix,
-            &oz.meta,
-            &oz.dims,
-            &oz.pinned,
-            wx0,
-            wy0,
-            wx1,
-            wy1,
-            16,
-            &ZarrCaps::default(),
-        )
-        .await
-        .map_err(|e| format!("read_chunk_window failed: {e}"))?;
+        let win = ChunkWindow::from_pixel_window_dims(&oz.meta, &oz.dims, wx0, wy0, wx1, wy1)
+            .map_err(|e| format!("ChunkWindow failed: {e}"))?;
+        if win.grid_w == 0 || win.grid_h == 0 {
+            return Ok(empty_tile_bytes(256, OutputFormat::Png, 1));
+        }
 
-        let refs = wb.block_refs();
-        let src = wb.as_band_source(&refs);
+        let mut futs = Vec::with_capacity((win.grid_w * win.grid_h) as usize);
+        for dy in 0..win.grid_h {
+            for dx in 0..win.grid_w {
+                let tx = win.tx0 + dx;
+                let ty = win.ty0 + dy;
+                let oz_c = Arc::clone(&oz);
+                futs.push(async move { get_or_decode_zarr_chunk(oz_c, win, tx, ty).await });
+            }
+        }
+        let results = futures_join_all(futs).await;
+        let mut blocks: Vec<Option<Arc<DecodedBand>>> = Vec::with_capacity(results.len());
+        for res in results {
+            blocks.push(res?);
+        }
+        let refs: Vec<Option<&DecodedBand>> = blocks.iter().map(|b| b.as_deref()).collect();
+        let mut src = BandSource::new(
+            win.ifd_w,
+            win.ifd_h,
+            win.tile_w,
+            win.tile_h,
+            win.tx0,
+            win.ty0,
+            win.grid_w,
+            win.grid_h,
+            &refs,
+        );
+        if let Some((scale, offset)) = oz.meta.scale_offset() {
+            src = src.with_scale_offset(scale, offset);
+        }
         let (rmin, rmax) = opts.rescale.map(|[a, b]| (a, b)).unwrap_or((0.0, 1.0));
         let style = SingleBandStyle {
             rescale_min: rmin,
