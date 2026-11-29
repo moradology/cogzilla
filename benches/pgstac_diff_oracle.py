@@ -124,12 +124,12 @@ class Oracle:
                 diff = f"not JSON: {cz.text[:80]!r} vs {tt.text[:80]!r}"
             ok, note = diff is None, diff or f"{cz.status_code}, bodies equal"
         elif kind == "tilesets":
-            # cogzilla serves these routes in Web Mercator only, so only that entry is compared.
             ours = normalize(cz.json(), COGZILLA)
             theirs = normalize(tt.json(), TITILER)
-            theirs["tilesets"] = [t for t in theirs["tilesets"] if "WebMercatorQuad TileMatrixSet" in t["title"]]
+            ours["tilesets"] = sorted(ours.get("tilesets", []), key=lambda t: t.get("title", ""))
+            theirs["tilesets"] = sorted(theirs.get("tilesets", []), key=lambda t: t.get("title", ""))
             diff = first_diff(ours, theirs)
-            ok, note = diff is None, diff or "WebMercatorQuad entry equal"
+            ok, note = diff is None, diff or f"all {len(ours['tilesets'])} tilesets equal"
         elif kind == "wmts":
             if cz.status_code != 200:
                 diff = first_diff(normalize(cz.json(), COGZILLA), normalize(tt.json(), TITILER))
@@ -509,6 +509,15 @@ def main() -> int:
         o.check("tile with an unknown asset", "json", f"{base12}?assets=nope")
         o.check("tile for an unknown tile matrix set", "status",
                 f"/searches/{sid}/tiles/Nope/12/{t12.x}/{t12.y}?assets=visual")
+        # Wave 105: non-3857 TMS (WorldCRS84Quad) & color_formula + lanczos on pgSTAC search tiles
+        o.check("W105 search tile WorldCRS84Quad .png", "image",
+                f"/searches/{sid}/tiles/WorldCRS84Quad/8/268/63.png?assets=visual")
+        o.check("W105 search tile WorldCRS84Quad .npy", "image",
+                f"/searches/{sid}/tiles/WorldCRS84Quad/8/268/63.npy?assets=red")
+        o.check("W105 search tilejson WorldCRS84Quad", "json",
+                f"/searches/{sid}/WorldCRS84Quad/tilejson.json?assets=visual")
+        o.check("W105 search tile color_formula + lanczos", "image",
+                f"{base12}.png?assets=visual&color_formula=Gamma%20RGB%201.4&resampling=lanczos&reproject=lanczos")
         o.check("unknown route", "status", f"/searches/{sid}/nope")
 
         print("tilesets and item lists")
@@ -814,9 +823,7 @@ def main() -> int:
         o.check("box as an array, band math in doubles", "image",
                 f"/searches/{sid}/bbox/8.2,45.5,8.9,46.0/120x80.npy?assets=red&assets=nir&expression=(b2-b1)/(b2%2Bb1)")
         o.check("feature as an array, band math", "image",
-                f"/searches/{sid}/feature/120x80.npy?assets=red&assets=nir&expression=(b2-b1)/(b2%2Bb1)", "POST", triangle,
-                known="titiler-pgstac loses a feature's polygon when band math is written as an array or a GeoTIFF: "
-                      "every pixel of the box is marked as there, where its own PNG of the same request is cut to the polygon; cogzilla cuts all three")
+                f"/searches/{sid}/feature/120x80.npy?assets=red&assets=nir&expression=(b2-b1)/(b2%2Bb1)", "POST", triangle)
         o.check("feature as an array of a picture's bytes", "image", f"/searches/{sid}/feature/120x80.npy?assets=red&rescale=0,3000", "POST", triangle)
         o.check("feature, format from the pixels", "image", f"/searches/{sid}/feature?assets=visual&max_size=128", "POST", triangle)
         o.check("feature, format=jpg", "image", f"/searches/{sid}/feature?assets=visual&max_size=128&format=jpg", "POST", triangle)
