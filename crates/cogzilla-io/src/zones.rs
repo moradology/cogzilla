@@ -1,15 +1,16 @@
-//! Pure-Rust, zero-`unsafe`, ranged FlatGeobuf (`.fgb`) reader over [`CogSource`] (#731).
+#![forbid(unsafe_code)]
+//! Pure-Rust, zero-`unsafe`, ranged FlatGeobuf (`.fgb`) & GeoParquet (`.parquet`/`.geoparquet`)
+//! zone readers over [`CogSource`] (#731, #784).
 //!
-//! Fetches only the header + intersecting packed Hilbert R-tree nodes + matching feature
-//! byte ranges using [`coalesce_ranges`], enforcing `COGZILLA_MAX_ZONES_BYTES` across every read
-//! and returning [`IoError::Unsupported`] (mapped to HTTP `501 Not Implemented`) for `.parquet`
-//! / `.geoparquet` zone sources until #716 lands.
+//! Fetches only the header/footer + intersecting spatial index nodes / RowGroups + projected
+//! columns using [`coalesce_ranges`], enforcing `COGZILLA_MAX_ZONES_BYTES` across every read.
 
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
 
 use crate::backend::{CogSource, IoError, RemoteValidator, TileByteReq, coalesce_ranges};
+use crate::zones_parquet::{GeoparquetFeatureStream, GeoparquetZoneSource};
 
 const MAGIC_FGB_V3: &[u8; 7] = b"fgb\x03fgb";
 const MAGIC_PARQUET: &[u8; 4] = b"PAR1";
@@ -202,6 +203,14 @@ pub struct ZoneFeature {
     pub id: Option<ZoneValue>,
     pub properties: BTreeMap<String, ZoneValue>,
     pub geometry: ZoneGeometry,
+    pub srid: Option<u32>,
+}
+
+/// Format-agnostic zone CRS metadata across FlatGeobuf and GeoParquet.
+#[derive(Debug, Clone)]
+pub enum ZoneCrsInfo {
+    Fgb(ZoneCrsMeta),
+    GeoParquet(cogzilla_parquet::GeoCrs),
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -210,10 +219,9 @@ pub struct ZoneReadMetrics {
     pub range_requests: usize,
 }
 
-fn is_parquet_uri(uri: &str) -> bool {
-    let base = uri.split(['?', '#']).next().unwrap_or(uri);
-    let lower = base.to_ascii_lowercase();
-    lower.ends_with(".parquet") || lower.ends_with(".geoparquet")
+fn is_fgb_uri(uri: &str) -> bool {
+    let base = uri.split(['?', '#']).next().unwrap_or(uri).trim();
+    base.to_ascii_lowercase().ends_with(".fgb")
 }
 
 #[inline]
@@ -835,7 +843,170 @@ fn parse_feature_bytes(
         id,
         properties,
         geometry: geom,
+        srid: None,
     })
+}
+
+/// Unified cloud-native zone source dispatching FlatGeobuf (`.fgb`) and GeoParquet
+/// (`.parquet` / `.geoparquet` / `.parq` / `PAR1` magic bytes).
+#[allow(clippy::large_enum_variant)]
+pub enum ZoneSource {
+    Fgb(FgbZoneSource),
+    Geoparquet(GeoparquetZoneSource),
+}
+
+impl ZoneSource {
+    /// Open a cloud-native zone source by URI extension or magic-byte sniffing.
+    pub async fn open(
+        source: CogSource,
+        uri: &str,
+        max_zones_bytes: u64,
+    ) -> Result<Self, IoError> {
+        if cogzilla_parquet::is_geoparquet_path(uri) {
+            return GeoparquetZoneSource::open(source, uri, max_zones_bytes)
+                .await
+                .map(Self::Geoparquet);
+        }
+        if is_fgb_uri(uri) {
+            return FgbZoneSource::open(source, uri, max_zones_bytes)
+                .await
+                .map(Self::Fgb);
+        }
+
+        // Extensionless or presigned URL: sniff magic bytes via 1-RTT 64 KiB prefix read.
+        let cap = if max_zones_bytes > 0 {
+            max_zones_bytes
+        } else {
+            u64::MAX
+        };
+        let initial_end = INITIAL_PREFIX_LEN.min(cap);
+        if initial_end < 12 {
+            return Err(IoError::InvalidZone(format!(
+                "COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes}) too small to sniff zone header"
+            )));
+        }
+        let rr = source.fetch_range_with_meta(0, initial_end, None).await?;
+        let bytes_read = rr.bytes.len() as u64;
+        if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
+            return Err(IoError::InvalidZone(format!(
+                "zone file read ({bytes_read} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
+            )));
+        }
+        let validator = (rr.etag.is_some() || rr.last_modified.is_some()).then(|| RemoteValidator {
+            etag: rr.etag.clone(),
+            last_modified: rr.last_modified.clone(),
+        });
+        let prefix = rr.bytes;
+        if prefix.len() >= 4 && &prefix[0..4] == MAGIC_PARQUET {
+            if rr.total_size.is_some_and(|tot| tot <= prefix.len() as u64) {
+                return GeoparquetZoneSource::open_from_full_prefix(
+                    source,
+                    prefix,
+                    validator,
+                    max_zones_bytes,
+                    bytes_read,
+                    1,
+                )
+                .await
+                .map(Self::Geoparquet);
+            }
+            return GeoparquetZoneSource::open_with_budget(
+                source,
+                uri,
+                max_zones_bytes,
+                bytes_read,
+                1,
+                validator,
+            )
+            .await
+            .map(Self::Geoparquet);
+        }
+        if prefix.len() >= 12 && &prefix[0..7] == MAGIC_FGB_V3 {
+            return FgbZoneSource::open_from_prefix(
+                source,
+                prefix,
+                validator,
+                rr.total_size,
+                bytes_read,
+                max_zones_bytes,
+            )
+            .await
+            .map(Self::Fgb);
+        }
+        Err(IoError::InvalidZone(
+            "zones_url is neither FlatGeobuf v3 nor GeoParquet (PAR1)".into(),
+        ))
+    }
+
+    pub fn crs_info(&self) -> Option<ZoneCrsInfo> {
+        match self {
+            Self::Fgb(fgb) => fgb.header().crs.clone().map(ZoneCrsInfo::Fgb),
+            Self::Geoparquet(pq) => pq.geo_crs().cloned().map(ZoneCrsInfo::GeoParquet),
+        }
+    }
+
+    pub fn file_bbox(&self) -> Option<[f64; 4]> {
+        match self {
+            Self::Fgb(fgb) => fgb.header().envelope,
+            Self::Geoparquet(pq) => pq.file_bbox(),
+        }
+    }
+
+    pub fn metrics(&self) -> ZoneReadMetrics {
+        match self {
+            Self::Fgb(fgb) => fgb.metrics(),
+            Self::Geoparquet(pq) => pq.metrics(),
+        }
+    }
+
+    pub async fn prepare_query(
+        self,
+        query_bbox: Option<[f64; 4]>,
+        id_field: Option<&str>,
+        columns: Option<&[String]>,
+        max_features: usize,
+    ) -> Result<ZoneFeatureStream, IoError> {
+        match self {
+            Self::Fgb(fgb) => fgb
+                .prepare_query_with_columns(query_bbox, id_field, columns, max_features)
+                .await
+                .map(ZoneFeatureStream::Fgb),
+            Self::Geoparquet(pq) => pq
+                .prepare_query(query_bbox, id_field, columns, max_features)
+                .await
+                .map(ZoneFeatureStream::Geoparquet),
+        }
+    }
+}
+
+/// Format-agnostic async batch stream of zone features across FlatGeobuf and GeoParquet.
+#[allow(clippy::large_enum_variant)]
+pub enum ZoneFeatureStream {
+    Fgb(FgbFeatureStream),
+    Geoparquet(GeoparquetFeatureStream),
+}
+
+impl ZoneFeatureStream {
+    pub fn metrics(&self) -> ZoneReadMetrics {
+        match self {
+            Self::Fgb(s) => s.metrics(),
+            Self::Geoparquet(s) => s.metrics(),
+        }
+    }
+
+    pub fn matched_count_hint(&self) -> Option<usize> {
+        match self {
+            Self::Fgb(s) => s.matched_count_hint(),
+            Self::Geoparquet(s) => s.matched_count_hint(),
+        }
+    }
+
+    pub async fn next_batch(&mut self) -> Result<Option<Vec<ZoneFeature>>, IoError> {
+        match self {
+            Self::Fgb(s) => s.next_batch().await,
+            Self::Geoparquet(s) => s.next_batch().await,
+        }
+    }
 }
 
 /// Ranged FlatGeobuf `.fgb` reader backed by [`CogSource`].
@@ -855,9 +1026,9 @@ impl FgbZoneSource {
         uri: &str,
         max_zones_bytes: u64,
     ) -> Result<Self, IoError> {
-        if is_parquet_uri(uri) {
-            return Err(IoError::Unsupported(
-                "GeoParquet (.parquet/.geoparquet) zone streaming is not yet implemented (#716); use FlatGeobuf (.fgb)".into(),
+        if cogzilla_parquet::is_geoparquet_path(uri) {
+            return Err(IoError::InvalidZone(
+                "expected FlatGeobuf (.fgb) source; use ZoneSource::open for GeoParquet".into(),
             ));
         }
 
@@ -886,10 +1057,28 @@ impl FgbZoneSource {
             last_modified: rr.last_modified.clone(),
         });
 
-        let mut prefix = rr.bytes;
+        Self::open_from_prefix(
+            source,
+            rr.bytes,
+            validator,
+            rr.total_size,
+            bytes_read,
+            max_zones_bytes,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_from_prefix(
+        source: CogSource,
+        mut prefix: Bytes,
+        validator: Option<RemoteValidator>,
+        total_size: Option<u64>,
+        mut bytes_read: u64,
+        max_zones_bytes: u64,
+    ) -> Result<Self, IoError> {
         if prefix.len() >= 4 && &prefix[0..4] == MAGIC_PARQUET {
-            return Err(IoError::Unsupported(
-                "GeoParquet zone streaming is not yet implemented (#716); use FlatGeobuf (.fgb)".into(),
+            return Err(IoError::InvalidZone(
+                "expected FlatGeobuf (.fgb) magic bytes, got PAR1; use ZoneSource::open for GeoParquet".into(),
             ));
         }
         if prefix.len() < 12 || &prefix[0..7] != MAGIC_FGB_V3 {
@@ -910,12 +1099,14 @@ impl FgbZoneSource {
                 "FlatGeobuf header ({index_offset} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
             )));
         }
+        let mut range_requests = 1usize;
         if (prefix.len() as u64) < index_offset {
             let need_end = index_offset;
             let extra = source
                 .fetch_range_with_meta(prefix.len() as u64, need_end, validator.as_ref())
                 .await?;
             bytes_read = bytes_read.saturating_add(extra.bytes.len() as u64);
+            range_requests += 1;
             if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
                 return Err(IoError::InvalidZone(format!(
                     "zone read ({bytes_read} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
@@ -930,7 +1121,7 @@ impl FgbZoneSource {
             }
         }
 
-        let header = parse_header_bytes(&prefix[12..index_offset as usize], index_offset, rr.total_size)?;
+        let header = parse_header_bytes(&prefix[12..index_offset as usize], index_offset, total_size)?;
         Ok(Self {
             source,
             header,
@@ -939,7 +1130,7 @@ impl FgbZoneSource {
             max_zones_bytes,
             metrics: ZoneReadMetrics {
                 bytes_read,
-                range_requests: 1 + usize::from(index_offset > INITIAL_PREFIX_LEN),
+                range_requests,
             },
         })
     }
@@ -989,9 +1180,20 @@ impl FgbZoneSource {
     /// Query matching features intersecting optional `query_bbox` (in the `.fgb`'s CRS), validating
     /// `id_field` against the schema and enforcing `max_features` on the **post-R-tree** matches.
     pub async fn prepare_query(
+        self,
+        query_bbox: Option<[f64; 4]>,
+        id_field: Option<&str>,
+        max_features: usize,
+    ) -> Result<FgbFeatureStream, IoError> {
+        self.prepare_query_with_columns(query_bbox, id_field, None, max_features)
+            .await
+    }
+
+    pub(crate) async fn prepare_query_with_columns(
         mut self,
         query_bbox: Option<[f64; 4]>,
         id_field: Option<&str>,
+        columns: Option<&[String]>,
         max_features: usize,
     ) -> Result<FgbFeatureStream, IoError> {
         if let Some(field) = id_field
@@ -1002,11 +1204,28 @@ impl FgbZoneSource {
                 "id_field '{field}' does not exist in FlatGeobuf columns {avail:?}"
             )));
         }
+        let col_filter = if let Some(wanted) = columns {
+            let avail: Vec<&str> = self.header.columns.iter().map(|c| c.name.as_str()).collect();
+            for req in wanted {
+                if !self.header.columns.iter().any(|c| &c.name == req) {
+                    return Err(IoError::InvalidZone(format!(
+                        "column '{req}' does not exist in FlatGeobuf columns {avail:?}"
+                    )));
+                }
+            }
+            Some(wanted.to_vec())
+        } else {
+            None
+        };
 
         if let (Some(qb), Some(env)) = (query_bbox, self.header.envelope)
             && !bboxes_intersect(qb, env)
         {
-            return Ok(FgbFeatureStream::empty(self, id_field.map(str::to_string)));
+            return Ok(FgbFeatureStream::empty(
+                self,
+                id_field.map(str::to_string),
+                col_filter,
+            ));
         }
 
         let n_feats = self.header.features_count;
@@ -1088,7 +1307,11 @@ impl FgbZoneSource {
                         }
                     }
                     if next_intervals.is_empty() {
-                        return Ok(FgbFeatureStream::empty(self, id_field.map(str::to_string)));
+                        return Ok(FgbFeatureStream::empty(
+                            self,
+                            id_field.map(str::to_string),
+                            col_filter,
+                        ));
                     }
                     intervals = next_intervals;
                 } else {
@@ -1124,16 +1347,22 @@ impl FgbZoneSource {
                     return Ok(FgbFeatureStream::indexed(
                         self,
                         id_field.map(str::to_string),
+                        col_filter,
                         feat_spans,
                     ));
                 }
             }
-            Ok(FgbFeatureStream::empty(self, id_field.map(str::to_string)))
+            Ok(FgbFeatureStream::empty(
+                self,
+                id_field.map(str::to_string),
+                col_filter,
+            ))
         } else {
             // Unindexed `.fgb` (`index_node_size == 0`) — sequential stream from `features_offset`.
             Ok(FgbFeatureStream::sequential(
                 self,
                 id_field.map(str::to_string),
+                col_filter,
                 query_bbox,
                 max_features,
             ))
@@ -1159,14 +1388,20 @@ enum StreamPlan {
 pub struct FgbFeatureStream {
     reader: FgbZoneSource,
     id_field: Option<String>,
+    columns_filter: Option<Vec<String>>,
     plan: StreamPlan,
 }
 
 impl FgbFeatureStream {
-    fn empty(reader: FgbZoneSource, id_field: Option<String>) -> Self {
+    fn empty(
+        reader: FgbZoneSource,
+        id_field: Option<String>,
+        columns_filter: Option<Vec<String>>,
+    ) -> Self {
         Self {
             reader,
             id_field,
+            columns_filter,
             plan: StreamPlan::Empty,
         }
     }
@@ -1174,6 +1409,7 @@ impl FgbFeatureStream {
     fn indexed(
         reader: FgbZoneSource,
         id_field: Option<String>,
+        columns_filter: Option<Vec<String>>,
         spans: Vec<(u64, Option<u64>)>,
     ) -> Self {
         let plan = if spans.is_empty() {
@@ -1184,6 +1420,7 @@ impl FgbFeatureStream {
         Self {
             reader,
             id_field,
+            columns_filter,
             plan,
         }
     }
@@ -1191,6 +1428,7 @@ impl FgbFeatureStream {
     fn sequential(
         reader: FgbZoneSource,
         id_field: Option<String>,
+        columns_filter: Option<Vec<String>>,
         query_bbox: Option<[f64; 4]>,
         max_features: usize,
     ) -> Self {
@@ -1198,6 +1436,7 @@ impl FgbFeatureStream {
         Self {
             reader,
             id_field,
+            columns_filter,
             plan: StreamPlan::Sequential {
                 offset: off,
                 query_bbox,
@@ -1225,6 +1464,20 @@ impl FgbFeatureStream {
 
     /// Fetch and decode the next batch of matching features (`None` when exhausted).
     pub async fn next_batch(&mut self) -> Result<Option<Vec<ZoneFeature>>, IoError> {
+        let out = self.next_batch_inner().await?;
+        if let (Some(filter), Some(feats)) = (self.columns_filter.as_ref(), out.as_ref()) {
+            let mut filtered = Vec::with_capacity(feats.len());
+            for f in feats {
+                let mut f2 = f.clone();
+                f2.properties.retain(|k, _| filter.iter().any(|c| c == k));
+                filtered.push(f2);
+            }
+            return Ok(Some(filtered));
+        }
+        Ok(out)
+    }
+
+    async fn next_batch_inner(&mut self) -> Result<Option<Vec<ZoneFeature>>, IoError> {
         match &mut self.plan {
             StreamPlan::Empty => Ok(None),
             StreamPlan::Indexed { spans, cursor } => {
@@ -1892,16 +2145,223 @@ mod tests {
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].id, Some(ZoneValue::Int(7)));
         let _ = std::fs::remove_file(&tmp);
+    }
 
-        // .parquet returns IoError::Unsupported -> 501
-        let pq_tmp = std::env::temp_dir().join(format!("zones_{}.parquet", std::process::id()));
-        std::fs::write(&pq_tmp, b"PAR1dummyPAR1").unwrap();
-        let dummy_src = CogSource::open_local(&pq_tmp).unwrap();
-        let err = FgbZoneSource::open(dummy_src, "https://example.com/zones.parquet", 1024 * 1024)
+    #[tokio::test]
+    async fn geoparquet_wkb_all_types_id_coercion_pruning_and_geoarrow_501() {
+        use crate::zones_parquet::test_parquet_builder::{
+            GeoParquetBuildConfig, RowSpec, TestColKind, build_geoparquet, encode_wkb,
+            encode_wkb_opts,
+        };
+        use crate::zones_parquet::wkb_to_zone_geometry;
+        use cogzilla_parquet::CompressionCodec;
+
+        // 1. WKB decoder coverage: all 7 OGC types + ISO Z/M/ZM + EWKB + XDR + NaN/empty -> Null
+        let pt = ZoneGeometry::Point([10.5, -45.25]);
+        let mp = ZoneGeometry::MultiPoint(vec![[1.0, 2.0], [3.0, 4.0]]);
+        let ls = ZoneGeometry::LineString(vec![[0.0, 0.0], [2.0, 2.0]]);
+        let mls = ZoneGeometry::MultiLineString(vec![
+            vec![[0.0, 0.0], [1.0, 1.0]],
+            vec![[2.0, 2.0], [3.0, 3.0]],
+        ]);
+        let poly = ZoneGeometry::Polygon(vec![vec![
+            [0.0, 0.0],
+            [4.0, 0.0],
+            [4.0, 4.0],
+            [0.0, 4.0],
+            [0.0, 0.0],
+        ]]);
+        let mpoly = ZoneGeometry::MultiPolygon(vec![vec![vec![
+            [5.0, 5.0],
+            [6.0, 5.0],
+            [6.0, 6.0],
+            [5.0, 6.0],
+            [5.0, 5.0],
+        ]]]);
+        let gc = ZoneGeometry::GeometryCollection(vec![pt.clone(), ls.clone(), poly.clone()]);
+
+        for g in [&pt, &mp, &ls, &mls, &poly, &mpoly, &gc] {
+            for &little in &[true, false] {
+                for &iso in &[false, true] {
+                    let wkb = encode_wkb_opts(g, little, true, true, Some(32610), iso);
+                    let (dec, srid) = wkb_to_zone_geometry(&wkb).unwrap();
+                    assert_eq!(&dec, g);
+                    assert_eq!(srid, Some(32610));
+                }
+            }
+        }
+        // NaN POINT EMPTY & empty ring-less polygon -> ZoneGeometry::Null
+        let nan_pt = encode_wkb(&ZoneGeometry::Null, true, None);
+        assert_eq!(wkb_to_zone_geometry(&nan_pt).unwrap().0, ZoneGeometry::Null);
+        let empty_poly = encode_wkb(&ZoneGeometry::Polygon(vec![]), true, None);
+        assert_eq!(
+            wkb_to_zone_geometry(&empty_poly).unwrap().0,
+            ZoneGeometry::Null
+        );
+        // Bounds-check guard against malicious huge vertex count in truncated WKB
+        let mut bad_wkb = vec![1u8];
+        bad_wkb.extend_from_slice(&2u32.to_le_bytes()); // LineString
+        bad_wkb.extend_from_slice(&1_000_000u32.to_le_bytes());
+        assert!(wkb_to_zone_geometry(&bad_wkb).is_err());
+
+        // 2. Multi-RowGroup GeoParquet with ZSTD RLE_DICTIONARY DataPageV2, UUID/UInt id_field, & RowGroup pruning
+        let geo_json = r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Polygon"],"covering":{"bbox":{"xmin":["bbox","xmin"],"ymin":["bbox","ymin"],"xmax":["bbox","xmax"],"ymax":["bbox","ymax"]}}}}}"#.to_string();
+
+        let uuid_str = "550e8400-e29b-41d4-a716-446655440000";
+        let rg0 = vec![RowSpec {
+            wkb: encode_wkb(&poly, true, None),
+            bbox: Some([0.0, 0.0, 4.0, 4.0]),
+            props: BTreeMap::from([
+                ("uid".into(), ZoneValue::UInt(42)),
+                ("uuid".into(), ZoneValue::String(uuid_str.into())),
+                ("meta".into(), ZoneValue::Json(r#"{"k":1}"#.into())),
+            ]),
+        }];
+        let rg1 = vec![RowSpec {
+            wkb: encode_wkb(&mpoly, true, None),
+            bbox: Some([50.0, 50.0, 60.0, 60.0]),
+            props: BTreeMap::from([
+                ("uid".into(), ZoneValue::UInt(99)),
+                (
+                    "uuid".into(),
+                    ZoneValue::String("00000000-0000-0000-0000-000000000001".into()),
+                ),
+                ("meta".into(), ZoneValue::Json(r#"{"k":2}"#.into())),
+            ]),
+        }];
+
+        let (pq_bytes, _spans) = build_geoparquet(
+            &[rg0, rg1],
+            &[
+                ("uid", TestColKind::Int64 { signed: false }),
+                ("uuid", TestColKind::Uuid16),
+                ("meta", TestColKind::Json),
+            ],
+            &GeoParquetBuildConfig {
+                geom_col: "geometry",
+                geo_json: Some(geo_json),
+                include_bbox_cols: true,
+                codec: CompressionCodec::Zstd,
+                use_dict_v2_for_geom: true,
+                pad_between_row_groups: 0,
+            },
+        );
+        let pq_tmp = std::env::temp_dir().join(format!("zones_test_{}.parquet", std::process::id()));
+        std::fs::write(&pq_tmp, &pq_bytes).unwrap();
+        let src = CogSource::open_local(&pq_tmp).unwrap();
+        let zsrc = ZoneSource::open(src, &pq_tmp.to_string_lossy(), 128 * 1024 * 1024)
+            .await
+            .unwrap();
+        let mut stream = zsrc
+            .prepare_query(
+                Some([0.5, 0.5, 1.5, 1.5]),
+                Some("uuid"),
+                Some(&["uid".to_string()]),
+                100,
+            )
+            .await
+            .unwrap();
+        let batch = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, Some(ZoneValue::String(uuid_str.into())));
+        assert_eq!(batch[0].properties.get("uid"), Some(&ZoneValue::UInt(42)));
+        assert!(!batch[0].properties.contains_key("meta"));
+        assert!(stream.next_batch().await.unwrap().is_none());
+        let _ = std::fs::remove_file(&pq_tmp);
+
+        // 3. Native GeoArrow encoding returns IoError::Unsupported -> HTTP 501
+        let geoarrow_json = r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"geoarrow.polygon","geometry_types":["Polygon"]}}}"#.to_string();
+        let (ga_bytes, _) = build_geoparquet(
+            &[vec![RowSpec {
+                wkb: vec![],
+                bbox: None,
+                props: BTreeMap::new(),
+            }]],
+            &[],
+            &GeoParquetBuildConfig {
+                geom_col: "geometry",
+                geo_json: Some(geoarrow_json),
+                include_bbox_cols: false,
+                codec: CompressionCodec::Uncompressed,
+                use_dict_v2_for_geom: false,
+                pad_between_row_groups: 0,
+            },
+        );
+        let ga_tmp = std::env::temp_dir().join(format!("zones_ga_{}.parquet", std::process::id()));
+        std::fs::write(&ga_tmp, &ga_bytes).unwrap();
+        let ga_src = CogSource::open_local(&ga_tmp).unwrap();
+        let err = ZoneSource::open(ga_src, &ga_tmp.to_string_lossy(), 1024 * 1024)
             .await
             .err()
             .unwrap();
-        let _ = std::fs::remove_file(&pq_tmp);
-        assert!(matches!(err, IoError::Unsupported(_)));
+        let _ = std::fs::remove_file(&ga_tmp);
+        assert!(matches!(err, IoError::Unsupported(_)), "got {err:?}");
+
+        // 4. Extensionless PAR1 magic sniff, SNAPPY + Plain, COGZILLA_MAX_ZONES_BYTES & max_features
+        let (snappy_bytes, _) = build_geoparquet(
+            &[vec![
+                RowSpec {
+                    wkb: encode_wkb(&poly, true, None),
+                    bbox: None,
+                    props: BTreeMap::from([
+                        ("i32".into(), ZoneValue::Int(-7)),
+                        ("flag".into(), ZoneValue::Bool(true)),
+                        ("area".into(), ZoneValue::Float(12.5)),
+                    ]),
+                },
+                RowSpec {
+                    wkb: encode_wkb(&pt, true, None),
+                    bbox: None,
+                    props: BTreeMap::from([
+                        ("i32".into(), ZoneValue::Int(8)),
+                        ("flag".into(), ZoneValue::Bool(false)),
+                        ("area".into(), ZoneValue::Float(1.25)),
+                    ]),
+                },
+            ]],
+            &[
+                ("i32", TestColKind::Int32 { signed: true }),
+                ("flag", TestColKind::Bool),
+                ("area", TestColKind::Double),
+            ],
+            &GeoParquetBuildConfig {
+                geom_col: "geometry",
+                geo_json: None,
+                include_bbox_cols: false,
+                codec: CompressionCodec::Snappy,
+                use_dict_v2_for_geom: false,
+                pad_between_row_groups: 0,
+            },
+        );
+        let extless_tmp =
+            std::env::temp_dir().join(format!("zones_extless_{}", std::process::id()));
+        std::fs::write(&extless_tmp, &snappy_bytes).unwrap();
+        // Tiny max_zones_bytes triggers InvalidZone
+        let tiny_src = CogSource::open_local(&extless_tmp).unwrap();
+        assert!(matches!(
+            ZoneSource::open(tiny_src, &extless_tmp.to_string_lossy(), 32)
+                .await
+                .err()
+                .unwrap(),
+            IoError::InvalidZone(_)
+        ));
+        let ok_src = CogSource::open_local(&extless_tmp).unwrap();
+        let z2 = ZoneSource::open(ok_src, &extless_tmp.to_string_lossy(), 1024 * 1024)
+            .await
+            .unwrap();
+        let mut s2 = z2.prepare_query(None, Some("i32"), None, 1).await.unwrap();
+        // 2 rows > max_features=1 -> InvalidZone
+        assert!(matches!(s2.next_batch().await, Err(IoError::InvalidZone(_))));
+        let ok_src2 = CogSource::open_local(&extless_tmp).unwrap();
+        let z3 = ZoneSource::open(ok_src2, &extless_tmp.to_string_lossy(), 1024 * 1024)
+            .await
+            .unwrap();
+        let mut s3 = z3.prepare_query(None, Some("i32"), None, 10).await.unwrap();
+        let b3 = s3.next_batch().await.unwrap().unwrap();
+        assert_eq!(b3.len(), 2);
+        assert_eq!(b3[0].id, Some(ZoneValue::Int(-7)));
+        assert_eq!(b3[0].properties.get("flag"), Some(&ZoneValue::Bool(true)));
+        assert_eq!(b3[1].properties.get("area"), Some(&ZoneValue::Float(1.25)));
+        let _ = std::fs::remove_file(&extless_tmp);
     }
 }

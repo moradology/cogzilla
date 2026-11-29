@@ -521,10 +521,13 @@ fn add_family_routes(
         let mut sp = extra_family();
         sp.extend(common_band_render_params());
         sp.extend(stats_params());
-        sp.push(q_str("coord_crs", false, "CRS of incoming GeoJSON or external FlatGeobuf zones geometry (overrides FlatGeobuf header CRS)"));
+        sp.push(q_str("coord_crs", false, "CRS of incoming GeoJSON or external FlatGeobuf/GeoParquet zones geometry (overrides header / 'geo' CRS metadata)"));
         sp.push(q_bool("area_weighted", false, "Weight statistics by exact WGS84 ellipsoidal pixel ground area (default true; pass area_weighted=false for unweighted CRS-plane TiTiler parity)"));
-        sp.push(q_str("zones_url", false, "Cloud-native FlatGeobuf (.fgb) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree bbox pruning (.parquet returns 501 Not Implemented until GeoParquet lands)"));
+        sp.push(q_str("zones_url", false, "Cloud-native FlatGeobuf (.fgb) or GeoParquet (.parquet / .geoparquet) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree / RowGroup bbox pruning (native GeoArrow geometry encodings return 501 Not Implemented)"));
         sp.push(q_str("id_field", false, "Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)"));
+        sp.push(q_str("columns", false, "Comma-separated zone attribute columns to project from zones_url (by default projects flat scalar columns; nested LIST/MAP columns are skipped unless requested)"));
+        sp.push(q_str("bbox", false, "Optional spatial filter bbox (minx,miny,maxx,maxy) intersected with dataset bounds when pruning zones_url"));
+        sp.push(q_str("bbox_crs", false, "CRS of optional ?bbox= filter (default WGS84)"));
         sp.push(q_bool("return_geometry", false, "Include feature geometries in GeoJSON FeatureCollection / NDJSON statistics responses (default true; pass false for geometry-free lightweight responses)"));
         sp.push(q_str("f", false, "Optional response format override ('ndjson' for application/x-ndjson streaming, or use Accept: application/x-ndjson)"));
         let mut post_sp = sp.clone();
@@ -533,8 +536,8 @@ fn add_family_routes(
         paths.insert(
             format!("{prefix}/statistics"),
             json!({
-                "get": op(tag, &format!("{tag} raster statistics (supports ?zones_url= FlatGeobuf & Accept: application/x-ndjson)"), sp, "application/json"),
-                "post": post_op(tag, &format!("Polygon-clipped {tag} statistics (GeoJSON body or ?zones_url= FlatGeobuf; supports Accept: application/x-ndjson)"), post_sp, "#/components/schemas/GeoJSONFeature", "application/geo+json")
+                "get": op(tag, &format!("{tag} raster statistics (supports ?zones_url= FlatGeobuf/GeoParquet & Accept: application/x-ndjson)"), sp, "application/json"),
+                "post": post_op(tag, &format!("Polygon-clipped {tag} statistics (GeoJSON body or ?zones_url= FlatGeobuf/GeoParquet; supports Accept: application/x-ndjson)"), post_sp, "#/components/schemas/GeoJSONFeature", "application/geo+json")
             }),
         );
 

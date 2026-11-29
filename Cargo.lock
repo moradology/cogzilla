@@ -481,6 +481,7 @@ dependencies = [
  "ahash",
  "bytes",
  "cogzilla-codec",
+ "cogzilla-parquet",
  "cogzilla-raster",
  "cogzilla-tiff",
  "crc32fast",
@@ -536,6 +537,7 @@ name = "cogzilla-parquet"
 version = "0.14.0"
 dependencies = [
  "cogzilla-codec",
+ "serde_json",
  "snap",
  "thiserror 2.0.21",
 ]
