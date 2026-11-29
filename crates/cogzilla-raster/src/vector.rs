@@ -194,10 +194,10 @@ impl VectorFieldAlgorithm {
             Self::Divergence { .. } | Self::Vorticity { .. } | Self::ShearStrain { .. } => 1,
             Self::WindPng { .. } => 0,
             Self::WindBarbs { barb_size_px, .. } => {
-                (((barb_size_px as f32) * 1.25).ceil() as u32).max(24)
+                (((barb_size_px as f32) * 1.25).ceil() as u32 + 2).max(26)
             }
             Self::Quiver { max_len_px, .. } => {
-                (((max_len_px as f32) * 1.25).ceil() as u32).max(24)
+                (((max_len_px as f32) * 1.25).ceil() as u32 + 2).max(26)
             }
         }
     }

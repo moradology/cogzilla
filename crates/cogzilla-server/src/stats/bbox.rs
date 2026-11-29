@@ -3617,6 +3617,32 @@ async fn render_bbox_core(
                         out.put_slice(&g_p);
                         out.put_slice(&b_p);
                         out.put_slice(&a_p);
+                    } else {
+                        let packed = cogzilla_kernel::eval_vector_glyphs_from_ring(
+                            &u_ring,
+                            &v_ring,
+                            w,
+                            h,
+                            halo,
+                            &vec_dst_crs,
+                            vec_eff_bbox,
+                            *algorithm,
+                        );
+                        let n = w * h;
+                        let mut g_p = Vec::with_capacity(n * 4);
+                        let mut b_p = Vec::with_capacity(n * 4);
+                        let mut a_p = Vec::with_capacity(n * 4);
+                        out.reserve(n * 12);
+                        for i in 0..n {
+                            let off = i * 4;
+                            out.put_slice(&f32::from(packed[off]).to_le_bytes());
+                            g_p.extend_from_slice(&f32::from(packed[off + 1]).to_le_bytes());
+                            b_p.extend_from_slice(&f32::from(packed[off + 2]).to_le_bytes());
+                            a_p.extend_from_slice(&f32::from(packed[off + 3]).to_le_bytes());
+                        }
+                        out.put_slice(&g_p);
+                        out.put_slice(&b_p);
+                        out.put_slice(&a_p);
                     }
                 }
             }
@@ -4508,6 +4534,31 @@ async fn render_bbox_core(
                         encode_rgba_output_colour(w, h, &rgba, format, return_mask),
                         Some(hdrs),
                     );
+                } else {
+                    let glyphs = cogzilla_kernel::eval_vector_glyphs_from_ring(
+                        &u_ring,
+                        &v_ring,
+                        w,
+                        h,
+                        halo,
+                        &vec_dst_crs,
+                        vec_eff_bbox,
+                        *algorithm,
+                    );
+                    rgba.copy_from_slice(&glyphs);
+                    if let Some(cf) = color_formula {
+                        cf.apply_buffer_in_place(&mut rgba, 4);
+                    }
+                    if let Some(ref alpha) = continuous_alpha {
+                        cogzilla_kernel::apply_continuous_alpha_to_rgba(&mut rgba, alpha);
+                    }
+                    return BboxRenderOutput::Bytes(encode_rgba_output_colour(
+                        w,
+                        h,
+                        &rgba,
+                        format,
+                        return_mask,
+                    ));
                 }
             }
         }

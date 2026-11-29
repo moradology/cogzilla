@@ -1638,3 +1638,265 @@ async fn jxl_cog_serves_info_tiles_point_statistics_and_501_502_mapping() {
 
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[tokio::test]
+async fn vector_fields_cog_stac_algorithms_headers_stats_and_refusals() {
+    fn write_f32_geotiff(path: &std::path::Path, w: u32, h: u32, planes: &[&[f32]]) {
+        let bands = planes.len() as u16;
+        let mut raw_bands: Vec<Vec<u8>> = Vec::with_capacity(planes.len());
+        for plane in planes {
+            let mut buf = Vec::with_capacity(plane.len() * 4);
+            for v in *plane {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            raw_bands.push(buf);
+        }
+
+        let entries_count: u16 = if bands > 1 { 15 } else { 14 };
+        let ifd_end = 8usize + 2 + (entries_count as usize) * 12 + 4;
+        let mut extra = Vec::new();
+        let alloc_extra = |buf: &mut Vec<u8>, bytes: &[u8]| -> u32 {
+            let off = (ifd_end + buf.len()) as u32;
+            buf.extend_from_slice(bytes);
+            off
+        };
+
+        let mut scale_b = Vec::new();
+        for v in [360.0 / w as f64, 180.0 / h as f64, 0.0] {
+            scale_b.extend_from_slice(&v.to_le_bytes());
+        }
+        let scale_off = alloc_extra(&mut extra, &scale_b);
+
+        let mut tie_b = Vec::new();
+        for v in [0.0f64, 0.0, 0.0, -180.0, 90.0, 0.0] {
+            tie_b.extend_from_slice(&v.to_le_bytes());
+        }
+        let tie_off = alloc_extra(&mut extra, &tie_b);
+
+        let mut geo_b = Vec::new();
+        for v in [1u16, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326] {
+            geo_b.extend_from_slice(&v.to_le_bytes());
+        }
+        let geokey_off = alloc_extra(&mut extra, &geo_b);
+
+        let offsets_pos = ifd_end + extra.len();
+        let mut counts_b = Vec::new();
+        for b in &raw_bands {
+            counts_b.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        }
+        let counts_off = if bands > 1 {
+            extra.extend(std::iter::repeat_n(0u8, raw_bands.len() * 4));
+            alloc_extra(&mut extra, &counts_b)
+        } else {
+            0
+        };
+
+        let mut tile_offs = Vec::new();
+        for b in &raw_bands {
+            tile_offs.push(alloc_extra(&mut extra, b));
+        }
+        if bands > 1 {
+            let rel = offsets_pos - ifd_end;
+            for (i, toff) in tile_offs.iter().enumerate() {
+                extra[rel + i * 4..rel + i * 4 + 4].copy_from_slice(&toff.to_le_bytes());
+            }
+        }
+
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&entries_count.to_le_bytes());
+        let mut put_ifd = |tag: u16, ty: u16, cnt: u32, val: u32| {
+            tiff.extend_from_slice(&tag.to_le_bytes());
+            tiff.extend_from_slice(&ty.to_le_bytes());
+            tiff.extend_from_slice(&cnt.to_le_bytes());
+            tiff.extend_from_slice(&val.to_le_bytes());
+        };
+        put_ifd(256, 4, 1, w);
+        put_ifd(257, 4, 1, h);
+        if bands > 1 {
+            put_ifd(258, 3, 2, 32 | (32 << 16));
+        } else {
+            put_ifd(258, 3, 1, 32);
+        }
+        put_ifd(259, 3, 1, 1); // Compression = None
+        put_ifd(262, 3, 1, 1); // MinIsBlack
+        put_ifd(277, 3, 1, bands as u32);
+        if bands > 1 {
+            put_ifd(284, 3, 1, 2); // Planar
+        }
+        put_ifd(322, 4, 1, w);
+        put_ifd(323, 4, 1, h);
+        if bands > 1 {
+            put_ifd(324, 4, bands as u32, offsets_pos as u32);
+            put_ifd(325, 4, bands as u32, counts_off);
+            put_ifd(339, 3, 2, 3 | (3 << 16));
+        } else {
+            put_ifd(324, 4, 1, tile_offs[0]);
+            put_ifd(325, 4, 1, raw_bands[0].len() as u32);
+            put_ifd(339, 3, 1, 3);
+        }
+        put_ifd(33550, 12, 3, scale_off);
+        put_ifd(33922, 12, 6, tie_off);
+        put_ifd(34735, 3, 16, geokey_off);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&extra);
+        std::fs::write(path, &tiff).unwrap();
+    }
+
+    let dir = std::env::temp_dir().join(format!("cogzilla_vec_http_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let (gw, gh) = (16usize, 8usize);
+    let mut u_plane = Vec::with_capacity(gw * gh);
+    let mut v_plane = Vec::with_capacity(gw * gh);
+    for py in 0..gh {
+        for px in 0..gw {
+            u_plane.push(-10.0 + 25.0 * (px as f32 / (gw - 1) as f32));
+            v_plane.push(12.0 - 20.0 * (py as f32 / (gh - 1) as f32));
+        }
+    }
+    let cog_uv = dir.join("uv.tif");
+    let cog_u = dir.join("u.tif");
+    let cog_v = dir.join("v.tif");
+    write_f32_geotiff(&cog_uv, gw as u32, gh as u32, &[&u_plane, &v_plane]);
+    write_f32_geotiff(&cog_u, gw as u32, gh as u32, &[&u_plane]);
+    write_f32_geotiff(&cog_v, gw as u32, gh as u32, &[&v_plane]);
+
+    let stac_item = dir.join("item.json");
+    std::fs::write(
+        &stac_item,
+        serde_json::json!({
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": "wind-item",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[-180.0, -90.0], [180.0, -90.0], [180.0, 90.0], [-180.0, 90.0], [-180.0, -90.0]]]
+            },
+            "bbox": [-180.0, -90.0, 180.0, 90.0],
+            "properties": {"datetime": "2026-01-01T00:00:00Z"},
+            "assets": {
+                "u": {"href": cog_u.display().to_string(), "type": "image/tiff"},
+                "v": {"href": cog_v.display().to_string(), "type": "image/tiff"}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let call = |uri: String| {
+        let eng = engine.clone();
+        async move {
+            let resp = handle_request(
+                eng,
+                Request::builder().uri(uri).body(Full::new(Bytes::new())).unwrap(),
+            )
+            .await
+            .unwrap();
+            let st = resp.status();
+            let hdrs = resp.headers().clone();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (st, hdrs, body)
+        }
+    };
+
+    // 1. All 35 algorithms advertised and all 6 vector algorithms queryable.
+    let algs = list_algorithms_json("http://localhost:8080");
+    assert_eq!(algs["algorithms"].as_array().unwrap().len(), 35);
+    for id in ["divergence", "vorticity", "shear_strain", "wind_png", "wind_barbs", "quiver"] {
+        assert!(get_algorithm_json(id).is_ok(), "missing {id}");
+    }
+
+    // 2. Invalid algorithm_params rejected cleanly with 400.
+    let uv_url = cog_uv.display().to_string();
+    let (st_bad_bd, _, _) = call(format!(
+        "/cog/tiles/WebMercatorQuad/0/0/0.png?url={uv_url}&algorithm=wind_png&algorithm_params=%7B%22bit_depth%22%3A12%7D"
+    ))
+    .await;
+    assert_eq!(st_bad_bd, StatusCode::BAD_REQUEST);
+    let (st_bad_uf, _, _) = call(format!(
+        "/cog/tiles/WebMercatorQuad/0/0/0.png?url={uv_url}&algorithm=divergence&algorithm_params=%7B%22uv_frame%22%3A%22bogus%22%7D"
+    ))
+    .await;
+    assert_eq!(st_bad_uf, StatusCode::BAD_REQUEST);
+    let (st_bad_range, _, _) = call(format!(
+        "/cog/tiles/WebMercatorQuad/0/0/0.png?url={uv_url}&algorithm=wind_png&algorithm_params=%7B%22u_range%22%3A%5B10%2C5%5D%7D"
+    ))
+    .await;
+    assert_eq!(st_bad_range, StatusCode::BAD_REQUEST);
+
+    // 3. Raw 2-band PNG without an algorithm STILL returns 400.
+    let (st_raw2, _, _) = call(format!(
+        "/cog/tiles/WebMercatorQuad/0/0/0.png?url={uv_url}&bidx=1&bidx=2"
+    ))
+    .await;
+    assert_eq!(st_raw2, StatusCode::BAD_REQUEST);
+
+    // 4. wind_png cold miss & warm TileCache hit both preserve X-Vector-Range + X-Vector-Encoding.
+    let wind_uri = format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={uv_url}&algorithm=wind_png");
+    let (st1, h1, b1) = call(wind_uri.clone()).await;
+    assert_eq!(st1, StatusCode::OK);
+    assert!(b1.starts_with(b"\x89PNG"));
+    let xr1 = h1.get("x-vector-range").unwrap().to_str().unwrap().to_string();
+    assert_eq!(h1.get("x-vector-encoding").unwrap().to_str().unwrap(), "uint8");
+    let (st2, h2, b2) = call(wind_uri).await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(b1, b2);
+    assert_eq!(h2.get("x-vector-range").unwrap().to_str().unwrap(), xr1);
+    assert_eq!(h2.get("x-vector-encoding").unwrap().to_str().unwrap(), "uint8");
+
+    // 5. wind_png 16-bit emits RGBA16 PNG and X-Vector-Encoding: uint16.
+    let (st16, h16, b16) = call(format!(
+        "/cog/tiles/WebMercatorQuad/0/0/0.png?url={uv_url}&algorithm=wind_png&algorithm_params=%7B%22bit_depth%22%3A16%7D"
+    ))
+    .await;
+    assert_eq!(st16, StatusCode::OK);
+    assert!(b16.starts_with(b"\x89PNG"));
+    assert_eq!(b16[24], 16);
+    assert_eq!(h16.get("x-vector-encoding").unwrap().to_str().unwrap(), "uint16");
+
+    // 6. Kinematics render tiles & compute /cog/statistics, while visual-only algorithms reject /statistics with 400.
+    for alg in ["divergence", "vorticity", "shear_strain", "wind_barbs", "quiver"] {
+        let (st, _, body) = call(format!(
+            "/cog/tiles/WebMercatorQuad/0/0/0.png?url={uv_url}&algorithm={alg}"
+        ))
+        .await;
+        assert_eq!(st, StatusCode::OK, "cog tile failed for {alg}");
+        assert!(body.starts_with(b"\x89PNG"));
+    }
+    let (st_div_stats, _, div_stats_b) = call(format!("/cog/statistics?url={uv_url}&algorithm=divergence")).await;
+    assert_eq!(st_div_stats, StatusCode::OK);
+    let div_json: serde_json::Value = serde_json::from_slice(&div_stats_b).unwrap();
+    assert!(div_json.as_object().unwrap().values().next().unwrap()["min"].is_number());
+    for vis in ["wind_png", "wind_barbs", "quiver"] {
+        let (st_vis, _, _) = call(format!("/cog/statistics?url={uv_url}&algorithm={vis}")).await;
+        assert_eq!(st_vis, StatusCode::BAD_REQUEST, "{vis} must 400 on /cog/statistics");
+    }
+
+    // 7. STAC multi-asset vector fields (?assets=u&assets=v) on tiles, bbox, and /statistics.
+    let stac_url = stac_item.display().to_string();
+    let (st_stac_barb, _, stac_barb_b) = call(format!(
+        "/stac/tiles/WebMercatorQuad/0/0/0.png?url={stac_url}&assets=u&assets=v&algorithm=wind_barbs&algorithm_params=%7B%22units%22%3A%22kt%22%2C%22color%22%3A%22%23FF0000%22%7D"
+    ))
+    .await;
+    assert_eq!(st_stac_barb, StatusCode::OK);
+    assert!(stac_barb_b.starts_with(b"\x89PNG"));
+    let (st_stac_bbox, h_stac_bbox, stac_bbox_b) = call(format!(
+        "/stac/bbox/-10,-10,10,10/64x64.png?url={stac_url}&assets=u&assets=v&algorithm=wind_png"
+    ))
+    .await;
+    assert_eq!(st_stac_bbox, StatusCode::OK);
+    assert!(stac_bbox_b.starts_with(b"\x89PNG"));
+    assert!(h_stac_bbox.contains_key("x-vector-range"));
+    let (st_stac_vis, _, _) = call(format!(
+        "/stac/statistics?url={stac_url}&assets=u&assets=v&algorithm=quiver"
+    ))
+    .await;
+    assert_eq!(st_stac_vis, StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

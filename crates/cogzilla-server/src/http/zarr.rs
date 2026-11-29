@@ -1549,7 +1549,9 @@ impl ZarrRenderSpec {
                     AlgorithmId::Divergence
                     | AlgorithmId::Vorticity
                     | AlgorithmId::ShearStrain
-                    | AlgorithmId::WindPng => {
+                    | AlgorithmId::WindPng
+                    | AlgorithmId::WindBarbs
+                    | AlgorithmId::Quiver => {
                         let empty_map = serde_json::Map::new();
                         let params_map = q.algorithm_params.as_ref().unwrap_or(&empty_map);
                         let (alg, default_rescale, default_cmap) =
@@ -3688,15 +3690,6 @@ async fn render_zarr_vector_rect_with_headers(
         return Ok((bytes, None));
     }
 
-    if let Some(keep) = poly_mask_bits {
-        for ((u, v), &ok) in u_ring.iter_mut().zip(v_ring.iter_mut()).zip(keep.iter()) {
-            if !ok {
-                *u = f32::NAN;
-                *v = f32::NAN;
-            }
-        }
-    }
-
     if let cogzilla_kernel::VectorFieldAlgorithm::WindPng {
         bit_depth,
         u_range,
@@ -3704,6 +3697,14 @@ async fn render_zarr_vector_rect_with_headers(
         ..
     } = alg
     {
+        if let Some(keep) = poly_mask_bits {
+            for ((u, v), &ok) in u_ring.iter_mut().zip(v_ring.iter_mut()).zip(keep.iter()) {
+                if !ok {
+                    *u = f32::NAN;
+                    *v = f32::NAN;
+                }
+            }
+        }
         let range = cogzilla_kernel::resolve_vector_ranges(&u_ring, &v_ring, u_range, v_range);
         let hdrs = crate::engine::wind_png_headers(range, bit_depth);
         if bit_depth == 16 && matches!(fmt, OutputFormat::Png) && spec.color_formula.is_none() {
@@ -3741,7 +3742,51 @@ async fn render_zarr_vector_rect_with_headers(
         return Ok((bytes, Some(hdrs)));
     }
 
-    Ok((Bytes::new(), None))
+    let mut rgba = cogzilla_kernel::eval_vector_glyphs_from_ring(
+        &u_ring,
+        &v_ring,
+        w,
+        h,
+        halo,
+        dst_crs,
+        dst_bounds,
+        alg,
+    );
+    if let Some(keep) = poly_mask_bits {
+        for (i, &ok) in keep.iter().enumerate() {
+            if !ok {
+                rgba[i * 4..i * 4 + 4].fill(0);
+            }
+        }
+    }
+    if let Some(ref cf) = spec.color_formula {
+        cf.apply_buffer_in_place(&mut rgba, 4);
+    }
+    let bytes = match fmt {
+        OutputFormat::Npy => {
+            let n = w * h;
+            let mut planar = vec![f32::NAN; n * 4];
+            for i in 0..n {
+                if rgba[i * 4 + 3] > 0 {
+                    planar[i] = f32::from(rgba[i * 4]);
+                    planar[n + i] = f32::from(rgba[i * 4 + 1]);
+                    planar[2 * n + i] = f32::from(rgba[i * 4 + 2]);
+                    planar[3 * n + i] = f32::from(rgba[i * 4 + 3]);
+                }
+            }
+            encode_npy_typed(&planar, 4, h, w, SampleType::Uint8, None, q.return_mask)
+        }
+        OutputFormat::RawF32 => crate::geotiff::encode_geotiff_rgba(
+            out_w,
+            out_h,
+            &rgba,
+            dst_bounds,
+            dst_epsg,
+            q.return_mask,
+        ),
+        _ => crate::stats::encode_rgba_output_colour(w, h, &rgba, fmt, q.return_mask),
+    };
+    Ok((bytes, None))
 }
 
 fn zarr_contour_spec(q: &ZarrQuery) -> Result<crate::stats::contours::ContourExtractSpec, ZarrError> {
@@ -7194,6 +7239,154 @@ mod tests {
             .err()
             .expect("mismatched grids must fail");
         assert!(matches!(err, ZarrError::InvalidSelection { .. }), "got {err:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn zarr_vector_fields_http_end_to_end_and_cache_headers() {
+        let dir = std::env::temp_dir().join(format!("cogzilla_zarr_vec_e2e_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for name in ["u10", "v10", "bad_v", "lat", "lon", "lat_bad", "lon_bad"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        std::fs::write(dir.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        std::fs::write(dir.join(".zattrs"), "{}").unwrap();
+
+        let write_1d = |name: &str, vals: &[f64], axis: &str| {
+            let mut bytes = Vec::with_capacity(vals.len() * 8);
+            for v in vals {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            std::fs::write(
+                dir.join(name).join(".zarray"),
+                format!(
+                    r#"{{"chunks":[{}],"compressor":null,"dtype":"<f8","fill_value":null,"filters":null,"order":"C","shape":[{}],"zarr_format":2}}"#,
+                    vals.len(),
+                    vals.len()
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(name).join(".zattrs"),
+                format!(r#"{{"_ARRAY_DIMENSIONS":["{axis}"]}}"#),
+            )
+            .unwrap();
+            std::fs::write(dir.join(name).join("0"), bytes).unwrap();
+        };
+        let lons: Vec<f64> = (-180..=180).step_by(30).take(12).map(|v| v as f64 + 15.0).collect();
+        let lats: Vec<f64> = (0..6).map(|i| 75.0 - i as f64 * 30.0).collect();
+        write_1d("lon", &lons, "lon");
+        write_1d("lat", &lats, "lat");
+        write_1d("lon_bad", &[-10.0, 0.0, 10.0], "lon_bad");
+        write_1d("lat_bad", &[50.0, 40.0], "lat_bad");
+
+        let write_2d = |name: &str, h: usize, w: usize, dims: [&str; 2], std_name: &str, val_fn: fn(usize, usize) -> f32| {
+            std::fs::write(
+                dir.join(name).join(".zarray"),
+                format!(
+                    r#"{{"chunks":[{h},{w}],"compressor":null,"dtype":"<f4","fill_value":null,"filters":null,"order":"C","shape":[{h},{w}],"zarr_format":2}}"#
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join(name).join(".zattrs"),
+                format!(
+                    r#"{{"_ARRAY_DIMENSIONS":["{}","{}"],"standard_name":"{std_name}"}}"#,
+                    dims[0], dims[1]
+                ),
+            )
+            .unwrap();
+            let mut raw = Vec::with_capacity(h * w * 4);
+            for py in 0..h {
+                for px in 0..w {
+                    raw.extend_from_slice(&val_fn(px, py).to_le_bytes());
+                }
+            }
+            std::fs::write(dir.join(name).join("0.0"), raw).unwrap();
+        };
+        write_2d("u10", 6, 12, ["lat", "lon"], "eastward_wind", |px, _| -8.0 + (px as f32) * 2.0);
+        write_2d("v10", 6, 12, ["lat", "lon"], "northward_wind", |_, py| 6.0 - (py as f32) * 2.0);
+        write_2d("bad_v", 2, 3, ["lat_bad", "lon_bad"], "northward_wind", |_, _| 1.0);
+
+        let engine = Arc::new(crate::engine::TileEngine::new(16 * 1024 * 1024));
+        let url_str = dir.display().to_string();
+        let call = |uri: String| {
+            let eng = engine.clone();
+            async move {
+                let resp = super::super::handle_request(
+                    eng,
+                    hyper::Request::builder()
+                        .uri(uri)
+                        .body(http_body_util::Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+                let st = resp.status();
+                let hdrs = resp.headers().clone();
+                let body = http_body_util::BodyExt::collect(resp.into_body())
+                    .await
+                    .unwrap()
+                    .to_bytes();
+                (st, hdrs, body)
+            }
+        };
+
+        // 1. Mismatched grid rejected with 400.
+        let (st_mis, _, _) = call(format!(
+            "/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url_str}&variables=u10,bad_v&algorithm=wind_png"
+        ))
+        .await;
+        assert_eq!(st_mis, hyper::StatusCode::BAD_REQUEST);
+
+        // 2. wind_png cold miss & warm cache hit preserve X-Vector-Range + X-Vector-Encoding.
+        let uri_wind = format!(
+            "/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url_str}&variables=u10&variables=v10&algorithm=wind_png"
+        );
+        let (st1, h1, b1) = call(uri_wind.clone()).await;
+        assert_eq!(st1, hyper::StatusCode::OK);
+        assert!(b1.starts_with(b"\x89PNG"));
+        let xr = h1.get("x-vector-range").unwrap().to_str().unwrap().to_string();
+        assert_eq!(h1.get("x-vector-encoding").unwrap().to_str().unwrap(), "uint8");
+        let (st2, h2, b2) = call(uri_wind).await;
+        assert_eq!(st2, hyper::StatusCode::OK);
+        assert_eq!(b1, b2);
+        assert_eq!(h2.get("x-vector-range").unwrap().to_str().unwrap(), xr);
+        assert_eq!(h2.get("x-vector-encoding").unwrap().to_str().unwrap(), "uint8");
+
+        // 3. All remaining vector algorithms work on /zarr/tiles and /zarr/bbox.
+        for alg in ["divergence", "vorticity", "shear_strain", "wind_barbs", "quiver"] {
+            let (st, _, b) = call(format!(
+                "/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url_str}&variables=u10,v10&algorithm={alg}"
+            ))
+            .await;
+            assert_eq!(st, hyper::StatusCode::OK, "zarr tile failed for {alg}");
+            assert!(b.starts_with(b"\x89PNG"));
+        }
+        let (st_bbox, h_bbox, b_bbox) = call(format!(
+            "/zarr/bbox/-20,-20,20,20/64x64.png?url={url_str}&variables=u10,v10&algorithm=wind_png"
+        ))
+        .await;
+        assert_eq!(st_bbox, hyper::StatusCode::OK);
+        assert!(b_bbox.starts_with(b"\x89PNG"));
+        assert!(h_bbox.contains_key("x-vector-range"));
+
+        // 4. Quantitative divergence /zarr/statistics returns 200; visual-only algorithms return 400.
+        let (st_zdiv, _, zdiv_b) = call(format!(
+            "/zarr/statistics?url={url_str}&variables=u10,v10&algorithm=divergence"
+        ))
+        .await;
+        assert_eq!(st_zdiv, hyper::StatusCode::OK);
+        let zdiv_j: serde_json::Value = serde_json::from_slice(&zdiv_b).unwrap();
+        assert!(zdiv_j["statistics"]["b1"]["min"].is_number() || zdiv_j["b1"]["min"].is_number());
+        for vis in ["wind_png", "wind_barbs", "quiver"] {
+            let (st_vis, _, _) = call(format!(
+                "/zarr/statistics?url={url_str}&variables=u10,v10&algorithm={vis}"
+            ))
+            .await;
+            assert_eq!(st_vis, hyper::StatusCode::BAD_REQUEST, "{vis} must 400 on /zarr/statistics");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

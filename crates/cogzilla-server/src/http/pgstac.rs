@@ -4798,7 +4798,9 @@ impl BandAlgorithm {
             AlgorithmId::Divergence
             | AlgorithmId::Vorticity
             | AlgorithmId::ShearStrain
-            | AlgorithmId::WindPng => {
+            | AlgorithmId::WindPng
+            | AlgorithmId::WindBarbs
+            | AlgorithmId::Quiver => {
                 let (alg, _, _) = super::algorithm_params::build_vector_field_algorithm(def.id, params)?;
                 Self::VectorField(alg)
             }
@@ -5320,14 +5322,62 @@ impl BandAlgorithm {
                         .collect();
                     return one(out_f64, desc);
                 }
-                let (u_range, v_range) = match *alg {
-                    cogzilla_kernel::VectorFieldAlgorithm::WindPng {
-                        u_range, v_range, ..
-                    } => (u_range, v_range),
-                    _ => (None, None),
+                let rgba = if let cogzilla_kernel::VectorFieldAlgorithm::WindPng {
+                    u_range,
+                    v_range,
+                    ..
+                } = *alg
+                {
+                    let range = cogzilla_kernel::resolve_vector_ranges(&u_f32, &v_f32, u_range, v_range);
+                    cogzilla_kernel::pack_wind_rgba8(&u_f32, &v_f32, range).0
+                } else {
+                    let buf = alg.halo_pixels() as usize;
+                    if width <= 2 * buf || height <= 2 * buf {
+                        return Ok((
+                            vec![vec![f64::NAN; len]; 4],
+                            ["wind_r", "wind_g", "wind_b", "wind_a"].map(String::from).to_vec(),
+                        ));
+                    }
+                    let inner_w = width - 2 * buf;
+                    let inner_h = height - 2 * buf;
+                    let bounds = [
+                        0.0,
+                        0.0,
+                        (inner_w as f64) * pixel.0.abs().max(1e-6),
+                        (inner_h as f64) * pixel.1.abs().max(1e-6),
+                    ];
+                    let cropped_rgba = cogzilla_kernel::eval_vector_glyphs_from_ring(
+                        &u_f32,
+                        &v_f32,
+                        inner_w,
+                        inner_h,
+                        buf,
+                        &cogzilla_proj::CrsModel::Epsg3857,
+                        bounds,
+                        *alg,
+                    );
+                    let mut r_out = Vec::with_capacity(inner_w * inner_h);
+                    let mut g_out = Vec::with_capacity(inner_w * inner_h);
+                    let mut b_out = Vec::with_capacity(inner_w * inner_h);
+                    let mut a_out = Vec::with_capacity(inner_w * inner_h);
+                    for px in cropped_rgba.chunks_exact(4) {
+                        if px[3] == 0 {
+                            r_out.push(f64::NAN);
+                            g_out.push(f64::NAN);
+                            b_out.push(f64::NAN);
+                            a_out.push(f64::NAN);
+                        } else {
+                            r_out.push(f64::from(px[0]));
+                            g_out.push(f64::from(px[1]));
+                            b_out.push(f64::from(px[2]));
+                            a_out.push(f64::from(px[3]));
+                        }
+                    }
+                    return Ok((
+                        vec![r_out, g_out, b_out, a_out],
+                        ["wind_r", "wind_g", "wind_b", "wind_a"].map(String::from).to_vec(),
+                    ));
                 };
-                let range = cogzilla_kernel::resolve_vector_ranges(&u_f32, &v_f32, u_range, v_range);
-                let (rgba, _) = cogzilla_kernel::pack_wind_rgba8(&u_f32, &v_f32, range);
                 let mut r_out = Vec::with_capacity(len);
                 let mut g_out = Vec::with_capacity(len);
                 let mut b_out = Vec::with_capacity(len);

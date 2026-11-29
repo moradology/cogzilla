@@ -2259,7 +2259,9 @@ fn build_band_request(
             AlgorithmId::Divergence
             | AlgorithmId::Vorticity
             | AlgorithmId::ShearStrain
-            | AlgorithmId::WindPng => {
+            | AlgorithmId::WindPng
+            | AlgorithmId::WindBarbs
+            | AlgorithmId::Quiver => {
                 return build_vector_field_request(def.id, def.name, pq, default_bands, &rescale_vals);
             }
             AlgorithmId::NormalizedIndex

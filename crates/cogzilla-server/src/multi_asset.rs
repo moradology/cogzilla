@@ -1212,6 +1212,38 @@ pub(crate) async fn render_mixed_raster_bbox_with_headers(
                     out.put_slice(&b_p);
                     out.put_slice(&a_p);
                     4
+                } else if let Some((u_plane, v_plane)) = vector_rotated_uv.as_ref() {
+                    let packed = cogzilla_kernel::eval_vector_glyphs_from_ring(
+                        u_plane,
+                        v_plane,
+                        w,
+                        h,
+                        algorithm.halo_pixels() as usize,
+                        eff_crs,
+                        eff_bbox,
+                        *algorithm,
+                    );
+                    let mut g_p = Vec::with_capacity(npix * 4);
+                    let mut b_p = Vec::with_capacity(npix * 4);
+                    let mut a_p = Vec::with_capacity(npix * 4);
+                    out.reserve(npix * 12);
+                    for i in 0..npix {
+                        let off = i * 4;
+                        let keep = speckle_poly_keep.as_ref().is_none_or(|k| k[i]);
+                        let (r, g, b, a) = if keep {
+                            (packed[off], packed[off + 1], packed[off + 2], packed[off + 3])
+                        } else {
+                            (0, 0, 0, 0)
+                        };
+                        out.put_slice(&f32::from(r).to_le_bytes());
+                        g_p.extend_from_slice(&f32::from(g).to_le_bytes());
+                        b_p.extend_from_slice(&f32::from(b).to_le_bytes());
+                        a_p.extend_from_slice(&f32::from(a).to_le_bytes());
+                    }
+                    out.put_slice(&g_p);
+                    out.put_slice(&b_p);
+                    out.put_slice(&a_p);
+                    4
                 } else {
                     1
                 }
@@ -1562,6 +1594,32 @@ pub(crate) async fn render_mixed_raster_bbox_with_headers(
                 return Ok((
                     encode_rgba_output_colour(w, h, &rgba, format, return_mask),
                     Some(hdrs),
+                ));
+            } else if let Some((u_plane, v_plane)) = vector_rotated_uv.as_ref() {
+                let mut glyphs = cogzilla_kernel::eval_vector_glyphs_from_ring(
+                    u_plane,
+                    v_plane,
+                    w,
+                    h,
+                    algorithm.halo_pixels() as usize,
+                    eff_crs,
+                    eff_bbox,
+                    *algorithm,
+                );
+                if let Some(ref keep) = speckle_poly_keep {
+                    for (i, &ok) in keep.iter().enumerate() {
+                        if !ok {
+                            glyphs[i * 4..i * 4 + 4].fill(0);
+                        }
+                    }
+                }
+                rgba.copy_from_slice(&glyphs);
+                if let Some(cf) = color_formula {
+                    cf.apply_buffer_in_place(&mut rgba, 4);
+                }
+                return Ok((
+                    encode_rgba_output_colour(w, h, &rgba, format, return_mask),
+                    None,
                 ));
             }
         }

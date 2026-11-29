@@ -40,9 +40,10 @@ pub use self::speckle::{
 };
 pub use self::vector::{
     UvFrame, VectorFieldAlgorithm, VectorFrameGrid, VectorKinematicsKind, VectorUnits,
-    encode_wind_png_16, encode_wind_png_output, eval_vector_kinematics,
-    format_vector_range_header, pack_wind_rgba8, render_vector_tile, resolve_vector_ranges,
-    vector_direction, vector_from_bearing_deg, vector_magnitude,
+    encode_vector_glyph_output, encode_wind_png_16, encode_wind_png_output,
+    eval_vector_glyphs_from_ring, eval_vector_kinematics, format_vector_range_header,
+    pack_wind_rgba8, render_vector_tile, resolve_vector_ranges, vector_direction,
+    vector_from_bearing_deg, vector_magnitude,
 };
 pub use self::npy::{
     encode_npy_f32_header, encode_npy_header, encode_npy_typed, encode_npy_typed_f64,

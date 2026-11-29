@@ -122,8 +122,8 @@ fn common_band_render_params() -> Vec<Value> {
         q_str("colormap", false, "JSON-encoded custom discrete or interval colormap"),
         q_str("colormap_type", false, "Colormap type (explicit or linear)"),
         q_bool("return_mask", false, "Include alpha/validity mask in output"),
-        q_str("algorithm", false, "Raster algorithm (hillshade, slope, aspect, contours, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, ...)"),
-        q_str("algorithm_params", false, "JSON-encoded algorithm parameters"),
+        q_str("algorithm", false, "Raster algorithm (hillshade, slope, aspect, contours, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, divergence, vorticity, shear_strain, wind_png, wind_barbs, quiver, ...)"),
+        q_str("algorithm_params", false, "JSON-encoded algorithm parameters (including uv_frame, bit_depth, u_range, v_range, spacing_px, barb_size_px, units, color, max_len_px, max_speed)"),
     ]
 }
 

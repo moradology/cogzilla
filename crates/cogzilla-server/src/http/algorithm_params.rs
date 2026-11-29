@@ -397,7 +397,6 @@ pub(crate) fn parse_rgba_color_value(v: &Value) -> Option<[u8; 4]> {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn rgba_color(params: &serde_json::Map<String, Value>, key: &str) -> Option<[u8; 4]> {
     parse_rgba_color_value(params.get(key)?)
 }
@@ -415,7 +414,7 @@ pub(crate) fn build_vector_field_algorithm(
     params: &serde_json::Map<String, Value>,
 ) -> Result<(cogzilla_kernel::VectorFieldAlgorithm, (f32, f32), Option<cogzilla_kernel::ColormapName>), String> {
     use crate::algorithms::AlgorithmId;
-    use cogzilla_kernel::{ColormapName, VectorFieldAlgorithm};
+    use cogzilla_kernel::{ColormapName, VectorFieldAlgorithm, VectorUnits};
     let frame = parse_uv_frame(params)?;
     let rdbu_r = ColormapName::from_str_opt("rdbu_r").or(Some(ColormapName::Viridis));
     match id {
@@ -432,6 +431,54 @@ pub(crate) fn build_vector_field_algorithm(
                     u_range,
                     v_range,
                     frame,
+                },
+                (0.0, 255.0),
+                None,
+            ))
+        }
+        AlgorithmId::WindBarbs => {
+            let spacing_px = number(params, "spacing_px")
+                .map(|v| v.round().clamp(8.0, 256.0) as u16)
+                .unwrap_or(32);
+            let barb_size_px = number(params, "barb_size_px")
+                .map(|v| v.round().clamp(8.0, 128.0) as u16)
+                .unwrap_or(24);
+            let units = match string(params, "units") {
+                Some(raw) => VectorUnits::from_str_opt(raw)
+                    .ok_or_else(|| format!("unknown wind_barbs units '{raw}' (expected 'm/s' or 'kt')"))?,
+                None => VectorUnits::MetersPerSecond,
+            };
+            let color = rgba_color(params, "color").unwrap_or([255, 255, 255, 255]);
+            Ok((
+                VectorFieldAlgorithm::WindBarbs {
+                    frame,
+                    spacing_px,
+                    barb_size_px,
+                    units,
+                    color,
+                },
+                (0.0, 255.0),
+                None,
+            ))
+        }
+        AlgorithmId::Quiver => {
+            let spacing_px = number(params, "spacing_px")
+                .map(|v| v.round().clamp(8.0, 256.0) as u16)
+                .unwrap_or(32);
+            let max_len_px = number(params, "max_len_px")
+                .map(|v| v.round().clamp(4.0, 256.0) as u16)
+                .unwrap_or(24);
+            let max_speed = number(params, "max_speed")
+                .map(|v| (v as f32).clamp(0.1, 1000.0))
+                .unwrap_or(30.0);
+            let color = rgba_color(params, "color").unwrap_or([255, 255, 255, 255]);
+            Ok((
+                VectorFieldAlgorithm::Quiver {
+                    frame,
+                    spacing_px,
+                    max_len_px,
+                    max_speed,
+                    color,
                 },
                 (0.0, 255.0),
                 None,

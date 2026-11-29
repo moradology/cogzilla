@@ -49,6 +49,8 @@ pub enum AlgorithmId {
     Vorticity,
     ShearStrain,
     WindPng,
+    WindBarbs,
+    Quiver,
 }
 
 /// Dispatch family for an algorithm: neighbourhood/terrain DEM kernel, spatial windowed
@@ -178,7 +180,13 @@ impl AlgorithmDef {
     /// True for visual cartographic RGB/RGBA outputs that are not quantitative scalar inputs
     /// for `/statistics` (`shaded_relief`, `wind_png`, `wind_barbs`, `quiver`).
     pub const fn is_visual_only(&self) -> bool {
-        matches!(self.id, AlgorithmId::ShadedRelief | AlgorithmId::WindPng)
+        matches!(
+            self.id,
+            AlgorithmId::ShadedRelief
+                | AlgorithmId::WindPng
+                | AlgorithmId::WindBarbs
+                | AlgorithmId::Quiver
+        )
     }
 }
 
@@ -824,6 +832,102 @@ const WIND_PNG_PARAMS: &[ParamDef] = &[
     },
 ];
 
+const WIND_BARBS_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "uv_frame",
+        title: "UV Reference Frame",
+        description: Some("Input (U, V) orientation: auto, earth, or grid"),
+        kind: ParamKind::Enum(&["auto", "earth", "grid"]),
+        default: ParamDefault::Str("auto"),
+        min: 0.0,
+        max: 0.0,
+    },
+    ParamDef {
+        name: "spacing_px",
+        title: "Lattice Spacing",
+        description: Some("Deterministic global anchor lattice spacing in output pixels"),
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(32),
+        min: 8.0,
+        max: 256.0,
+    },
+    ParamDef {
+        name: "barb_size_px",
+        title: "Barb Size",
+        description: Some("Wind barb staff length in output pixels"),
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(24),
+        min: 8.0,
+        max: 128.0,
+    },
+    ParamDef {
+        name: "units",
+        title: "Speed Units",
+        description: Some("Input velocity units ('m/s' or 'kt')"),
+        kind: ParamKind::StringEnum(&["m/s", "kt"]),
+        default: ParamDefault::Str("m/s"),
+        min: 0.0,
+        max: 0.0,
+    },
+    ParamDef {
+        name: "color",
+        title: "Color",
+        description: Some("Glyph RGBA color (#RRGGBB, #RRGGBBAA, CSS name, or [r,g,b[,a]])"),
+        kind: ParamKind::Color,
+        default: ParamDefault::Str("#FFFFFF"),
+        min: 0.0,
+        max: 255.0,
+    },
+];
+
+const QUIVER_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "uv_frame",
+        title: "UV Reference Frame",
+        description: Some("Input (U, V) orientation: auto, earth, or grid"),
+        kind: ParamKind::Enum(&["auto", "earth", "grid"]),
+        default: ParamDefault::Str("auto"),
+        min: 0.0,
+        max: 0.0,
+    },
+    ParamDef {
+        name: "spacing_px",
+        title: "Lattice Spacing",
+        description: Some("Deterministic global anchor lattice spacing in output pixels"),
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(32),
+        min: 8.0,
+        max: 256.0,
+    },
+    ParamDef {
+        name: "max_len_px",
+        title: "Maximum Arrow Length",
+        description: Some("Arrow shaft length at max_speed in output pixels"),
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(24),
+        min: 4.0,
+        max: 256.0,
+    },
+    ParamDef {
+        name: "max_speed",
+        title: "Maximum Speed",
+        description: Some("Reference speed corresponding to max_len_px"),
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(30.0),
+        min: 0.1,
+        max: 1000.0,
+    },
+    ParamDef {
+        name: "color",
+        title: "Color",
+        description: Some("Glyph RGBA color (#RRGGBB, #RRGGBBAA, CSS name, or [r,g,b[,a]])"),
+        kind: ParamKind::Color,
+        default: ParamDefault::Str("#FFFFFF"),
+        min: 0.0,
+        max: 255.0,
+    },
+];
+
 /// The single authoritative table of all supported algorithms.
 pub const ALGORITHMS: &[AlgorithmDef] = &[
     AlgorithmDef {
@@ -1354,6 +1458,38 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         kind: AlgorithmKind::VectorField,
         params: WIND_PNG_PARAMS,
     },
+    AlgorithmDef {
+        id: AlgorithmId::WindBarbs,
+        name: "wind_barbs",
+        aliases: &["windbarbs"],
+        title: "WMO Wind Barbs",
+        pydantic_name: Some("WindBarbs"),
+        description: "Meteorological WMO wind barbs on a cross-tile global lattice with 5/10/50 kt symbols and hemisphere flip.",
+        input_bands: Some(2),
+        out_bands: Some(4),
+        out_dtype: OutputDtype::Fixed(SampleType::Uint8),
+        out_min: Some(0.0),
+        out_max: Some(255.0),
+        dem_margin: None,
+        kind: AlgorithmKind::VectorField,
+        params: WIND_BARBS_PARAMS,
+    },
+    AlgorithmDef {
+        id: AlgorithmId::Quiver,
+        name: "quiver",
+        aliases: &[],
+        title: "Quiver Vector Arrows",
+        pydantic_name: Some("Quiver"),
+        description: "Anti-aliased SDF downstream quiver arrows on a cross-tile global lattice.",
+        input_bands: Some(2),
+        out_bands: Some(4),
+        out_dtype: OutputDtype::Fixed(SampleType::Uint8),
+        out_min: Some(0.0),
+        out_max: Some(255.0),
+        dem_margin: None,
+        kind: AlgorithmKind::VectorField,
+        params: QUIVER_PARAMS,
+    },
 ];
 
 /// Canonical list of advertised algorithm names, derived from [`ALGORITHMS`].
@@ -1391,6 +1527,8 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[30].name,
     ALGORITHMS[31].name,
     ALGORITHMS[32].name,
+    ALGORITHMS[33].name,
+    ALGORITHMS[34].name,
 ];
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).

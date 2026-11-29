@@ -11,7 +11,10 @@ use crate::source::BandSource;
 use crate::webp_fast::encode_webp_rgba;
 
 use super::dem::{encode_scalar_plane, sample_halo_plane_into};
-use super::{OutputFormat, SingleBandStyle, empty_tile_bytes, encode_rgba_tile};
+use super::{
+    OutputFormat, ResampleMode, SingleBandStyle, empty_tile_bytes, encode_rgba_tile, fill_uv_row,
+    sample_bilinear, sample_nearest,
+};
 
 pub use cogzilla_raster::vector::{
     UvFrame, VectorFieldAlgorithm, VectorKinematicsKind, VectorUnits,
@@ -314,6 +317,25 @@ impl VectorFrameGrid {
         ((c * uf + s * vf) as f32, (-s * uf + c * vf) as f32)
     }
 
+    /// Rotate a single `(u, v)` sample directly at world coordinates `(wx, wy)` in `dst_crs`.
+    #[inline]
+    pub fn rotate_sample_at_world(
+        &self,
+        wx: f64,
+        wy: f64,
+        rw: usize,
+        rh: usize,
+        u: f32,
+        v: f32,
+    ) -> (f32, f32) {
+        if self.identity || !u.is_finite() || !v.is_finite() {
+            return (u, v);
+        }
+        let px_g = (wx - self.pad_min_x) / self.step_x - 0.5;
+        let py_g = (self.pad_max_y - wy) / self.step_y - 0.5;
+        self.rotate_sample(px_g, py_g, rw, rh, u, v)
+    }
+
     /// Rotate paired `(u_plane, v_plane)` buffers of dimension `rw x rh` in place.
     pub fn rotate_planes_in_place(&self, u_plane: &mut [f32], v_plane: &mut [f32], rw: usize, rh: usize) {
         if self.identity {
@@ -556,24 +578,15 @@ pub fn format_vector_range_header(range: [f32; 4]) -> String {
     format!("{},{},{},{}", range[0], range[1], range[2], range[3])
 }
 
-/// Encode `wind_png` (`bit_depth=8` or `16`) into the requested output format, returning
-/// `(encoded_bytes, resolved_range)`.
-pub fn encode_wind_png_output(
-    u_plane: &[f32],
-    v_plane: &[f32],
+#[inline]
+fn encode_rgba_bytes(
+    rgba: Vec<u8>,
+    all_opaque: bool,
     w: u32,
     h: u32,
-    bit_depth: u8,
-    u_range: Option<(f32, f32)>,
-    v_range: Option<(f32, f32)>,
     fmt: OutputFormat,
-) -> (Bytes, [f32; 4]) {
-    let range = resolve_vector_ranges(u_plane, v_plane, u_range, v_range);
-    if bit_depth == 16 && matches!(fmt, OutputFormat::Png) {
-        return (encode_wind_png_16(u_plane, v_plane, w, h, range), range);
-    }
-    let (rgba, all_opaque) = pack_wind_rgba8(u_plane, v_plane, range);
-    let bytes = match fmt {
+) -> Bytes {
+    match fmt {
         OutputFormat::RawRgba => Bytes::from(rgba),
         OutputFormat::Png if w == h => encode_rgba_tile(&rgba, w, all_opaque, fmt),
         OutputFormat::Png => {
@@ -605,8 +618,495 @@ pub fn encode_wind_png_output(
             }
             Bytes::from(planes)
         }
+    }
+}
+
+/// Encode `wind_png` (`bit_depth=8` or `16`) into the requested output format, returning
+/// `(encoded_bytes, resolved_range)`.
+pub fn encode_wind_png_output(
+    u_plane: &[f32],
+    v_plane: &[f32],
+    w: u32,
+    h: u32,
+    bit_depth: u8,
+    u_range: Option<(f32, f32)>,
+    v_range: Option<(f32, f32)>,
+    fmt: OutputFormat,
+) -> (Bytes, [f32; 4]) {
+    let range = resolve_vector_ranges(u_plane, v_plane, u_range, v_range);
+    if bit_depth == 16 && matches!(fmt, OutputFormat::Png) {
+        return (encode_wind_png_16(u_plane, v_plane, w, h, range), range);
+    }
+    let (rgba, all_opaque) = pack_wind_rgba8(u_plane, v_plane, range);
+    (encode_rgba_bytes(rgba, all_opaque, w, h, fmt), range)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VectorGlyphSample {
+    ax_edge: f64,
+    ay_edge: f64,
+    lat_deg: f64,
+    u_screen: f32,
+    v_screen: f32,
+}
+
+/// Enumerate deterministic global lattice glyph anchors `(ax_edge, ay_edge, wx, wy)` inside
+/// `[-halo .. w + halo, -halo .. h + halo]`, invariant across adjacent tiles and stitched bboxes.
+fn global_lattice_anchors(
+    dst_bounds: [f64; 4],
+    w: usize,
+    h: usize,
+    halo: f64,
+    spacing_px: u16,
+) -> Vec<(f64, f64, f64, f64)> {
+    let step_px = (spacing_px as i64).max(8);
+    let step_x = ((dst_bounds[2] - dst_bounds[0]) / (w.max(1) as f64)).abs().max(1e-12);
+    let step_y = ((dst_bounds[3] - dst_bounds[1]) / (h.max(1) as f64)).abs().max(1e-12);
+    let half_step = step_px / 2;
+
+    let gx_min = (dst_bounds[0] / step_x) - halo;
+    let gx_max = (dst_bounds[0] / step_x) + (w as f64) + halo;
+    let ix_start = ((gx_min - 0.5 - half_step as f64) / step_px as f64).floor() as i64;
+    let ix_end = ((gx_max - 0.5 - half_step as f64) / step_px as f64).ceil() as i64;
+
+    let gy_max = (dst_bounds[3] / step_y) + halo;
+    let gy_min = (dst_bounds[3] / step_y) - (h as f64) - halo;
+    let iy_start = ((gy_min + 0.5 - half_step as f64) / step_px as f64).floor() as i64;
+    let iy_end = ((gy_max + 0.5 - half_step as f64) / step_px as f64).ceil() as i64;
+
+    let xs: Vec<(f64, f64)> = (ix_start..=ix_end)
+        .filter_map(|ix| {
+            let col_g = ix * step_px + half_step;
+            let wx = (col_g as f64 + 0.5) * step_x;
+            let ax_edge = (wx - dst_bounds[0]) / step_x;
+            (ax_edge >= -halo && ax_edge <= (w as f64) + halo).then_some((ax_edge, wx))
+        })
+        .collect();
+    let ys: Vec<(f64, f64)> = (iy_start..=iy_end)
+        .filter_map(|iy| {
+            let row_g = iy * step_px + half_step;
+            let wy = (row_g as f64 - 0.5) * step_y;
+            let ay_edge = (dst_bounds[3] - wy) / step_y;
+            (ay_edge >= -halo && ay_edge <= (h as f64) + halo).then_some((ay_edge, wy))
+        })
+        .collect();
+
+    let mut anchors = Vec::with_capacity(xs.len() * ys.len());
+    for &(ay_edge, wy) in &ys {
+        for &(ax_edge, wx) in &xs {
+            anchors.push((ax_edge, ay_edge, wx, wy));
+        }
+    }
+    anchors
+}
+
+#[inline(always)]
+fn sd_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let vx = bx - ax;
+    let vy = by - ay;
+    let wx = px - ax;
+    let wy = py - ay;
+    let denom = vx * vx + vy * vy;
+    if denom <= 1e-18 {
+        return wx.hypot(wy);
+    }
+    let t = ((wx * vx + wy * vy) / denom).clamp(0.0, 1.0);
+    (wx - vx * t).hypot(wy - vy * t)
+}
+
+#[inline(always)]
+fn sd_triangle(px: f64, py: f64, a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    let dot2 = |x: f64, y: f64| x * x + y * y;
+    let cross = |ux: f64, uy: f64, vx: f64, vy: f64| ux * vy - uy * vx;
+    let (e0x, e0y) = (b.0 - a.0, b.1 - a.1);
+    let (e1x, e1y) = (c.0 - b.0, c.1 - b.1);
+    let (e2x, e2y) = (a.0 - c.0, a.1 - c.1);
+    let (v0x, v0y) = (px - a.0, py - a.1);
+    let (v1x, v1y) = (px - b.0, py - b.1);
+    let (v2x, v2y) = (px - c.0, py - c.1);
+    let t0 = ((v0x * e0x + v0y * e0y) / dot2(e0x, e0y).max(1e-18)).clamp(0.0, 1.0);
+    let t1 = ((v1x * e1x + v1y * e1y) / dot2(e1x, e1y).max(1e-18)).clamp(0.0, 1.0);
+    let t2 = ((v2x * e2x + v2y * e2y) / dot2(e2x, e2y).max(1e-18)).clamp(0.0, 1.0);
+    let (pq0x, pq0y) = (v0x - e0x * t0, v0y - e0y * t0);
+    let (pq1x, pq1y) = (v1x - e1x * t1, v1y - e1y * t1);
+    let (pq2x, pq2y) = (v2x - e2x * t2, v2y - e2y * t2);
+    let s = cross(e0x, e0y, e2x, e2y).signum();
+    let d0 = (dot2(pq0x, pq0y), s * cross(v0x, v0y, e0x, e0y));
+    let d1 = (dot2(pq1x, pq1y), s * cross(v1x, v1y, e1x, e1y));
+    let d2 = (dot2(pq2x, pq2y), s * cross(v2x, v2y, e2x, e2y));
+    let min_sq = d0.0.min(d1.0).min(d2.0);
+    let min_side = d0.1.min(d1.1).min(d2.1);
+    -min_sq.sqrt() * min_side.signum()
+}
+
+fn render_glyphs_from_samples(
+    samples: &[VectorGlyphSample],
+    w: usize,
+    h: usize,
+    alg: VectorFieldAlgorithm,
+) -> (Vec<u8>, bool) {
+    let mut cov = vec![0.0f32; w * h];
+    let hw = 0.75_f64;
+
+    let color = match alg {
+        VectorFieldAlgorithm::WindBarbs {
+            barb_size_px,
+            units,
+            color,
+            ..
+        } => {
+            let l = (barb_size_px as f64).max(8.0);
+            let flen = 0.42 * l;
+            let pen_w = 0.18 * l;
+            let fstep = (0.14 * l).max(2.6_f64);
+            let margin = (l * 1.25 + 2.5).ceil() as isize;
+
+            for s in samples {
+                if !s.u_screen.is_finite() || !s.v_screen.is_finite() {
+                    continue;
+                }
+                let speed = s.u_screen.hypot(s.v_screen);
+                let speed_kt = speed * units.to_knots_scale();
+                let kt5 = ((speed_kt + 2.5) / 5.0).floor().max(0.0) as u32 * 5;
+
+                let x0 = ((s.ax_edge - margin as f64).floor() as isize).max(0) as usize;
+                let x1 = ((s.ax_edge + margin as f64).ceil() as isize).min(w as isize - 1);
+                let y0 = ((s.ay_edge - margin as f64).floor() as isize).max(0) as usize;
+                let y1 = ((s.ay_edge + margin as f64).ceil() as isize).min(h as isize - 1);
+                if x1 < x0 as isize || y1 < y0 as isize {
+                    continue;
+                }
+
+                if kt5 == 0 {
+                    let r = (0.18 * l).max(2.5_f64);
+                    for py in y0..=y1 as usize {
+                        let fy = py as f64 + 0.5;
+                        for px in x0..=x1 as usize {
+                            let fx = px as f64 + 0.5;
+                            let d = ((fx - s.ax_edge).hypot(fy - s.ay_edge) - r).abs();
+                            let a = (hw + 0.5 - d).clamp(0.0, 1.0) as f32;
+                            if a > cov[py * w + px] {
+                                cov[py * w + px] = a;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let inv_sp = 1.0 / (speed as f64).max(1e-12);
+                // Staff extends INTO the wind ("from") in screen coords (+x right, -y up).
+                let sdir = (-(s.u_screen as f64) * inv_sp, (s.v_screen as f64) * inv_sp);
+                // NH feathers point left when facing downstream; flip across staff for SH (lat < 0).
+                let sh = s.lat_deg.is_finite() && s.lat_deg < 0.0;
+                let perp = if sh {
+                    (sdir.1, -sdir.0)
+                } else {
+                    (-sdir.1, sdir.0)
+                };
+
+                let tip = (s.ax_edge + sdir.0 * l, s.ay_edge + sdir.1 * l);
+
+                let mut rem = kt5;
+                let n50 = rem / 50;
+                rem %= 50;
+                let n10 = rem / 10;
+                rem %= 10;
+                let n5 = rem / 5;
+
+                let mut tris: [((f64, f64), (f64, f64), (f64, f64)); 8] =
+                    [((0.0, 0.0), (0.0, 0.0), (0.0, 0.0)); 8];
+                let mut n_tris = 0usize;
+                let mut segs: [(f64, f64, f64, f64); 16] = [(0.0, 0.0, 0.0, 0.0); 16];
+                let mut n_segs = 0usize;
+
+                // Staff segment
+                segs[n_segs] = (s.ax_edge, s.ay_edge, tip.0, tip.1);
+                n_segs += 1;
+
+                let mut pos = 0.0_f64;
+                for _ in 0..n50.min(7) {
+                    let b0 = (tip.0 - sdir.0 * pos, tip.1 - sdir.1 * pos);
+                    let b1 = (
+                        tip.0 - sdir.0 * (pos + pen_w),
+                        tip.1 - sdir.1 * (pos + pen_w),
+                    );
+                    let apex = (
+                        b0.0 + perp.0 * flen + sdir.0 * (0.12 * l),
+                        b0.1 + perp.1 * flen + sdir.1 * (0.12 * l),
+                    );
+                    tris[n_tris] = (b0, b1, apex);
+                    n_tris += 1;
+                    pos += pen_w + 0.06 * l;
+                }
+                for _ in 0..n10.min(9) {
+                    let base = (tip.0 - sdir.0 * pos, tip.1 - sdir.1 * pos);
+                    let end = (
+                        base.0 + perp.0 * flen + sdir.0 * (0.28 * flen),
+                        base.1 + perp.1 * flen + sdir.1 * (0.28 * flen),
+                    );
+                    segs[n_segs] = (base.0, base.1, end.0, end.1);
+                    n_segs += 1;
+                    pos += fstep;
+                }
+                if n5 > 0 {
+                    if n50 == 0 && n10 == 0 {
+                        pos += fstep;
+                    }
+                    let half_flen = 0.52 * flen;
+                    let base = (tip.0 - sdir.0 * pos, tip.1 - sdir.1 * pos);
+                    let end = (
+                        base.0 + perp.0 * half_flen + sdir.0 * (0.28 * half_flen),
+                        base.1 + perp.1 * half_flen + sdir.1 * (0.28 * half_flen),
+                    );
+                    segs[n_segs] = (base.0, base.1, end.0, end.1);
+                    n_segs += 1;
+                }
+
+                for py in y0..=y1 as usize {
+                    let fy = py as f64 + 0.5;
+                    for px in x0..=x1 as usize {
+                        let fx = px as f64 + 0.5;
+                        let mut d_stroke = f64::INFINITY;
+                        for &(sx0, sy0, sx1, sy1) in &segs[..n_segs] {
+                            d_stroke = d_stroke.min(sd_segment(fx, fy, sx0, sy0, sx1, sy1));
+                        }
+                        let mut a = (hw + 0.5 - d_stroke).clamp(0.0, 1.0);
+                        // Small station anchor dot for crisp alignment feedback.
+                        let d_dot = (fx - s.ax_edge).hypot(fy - s.ay_edge) - 1.5;
+                        a = a.max((0.5 - d_dot).clamp(0.0, 1.0));
+                        for &(ta, tb, tc) in &tris[..n_tris] {
+                            let d_tri = sd_triangle(fx, fy, ta, tb, tc);
+                            a = a.max((0.5 - d_tri).clamp(0.0, 1.0));
+                        }
+                        let af = a as f32;
+                        if af > cov[py * w + px] {
+                            cov[py * w + px] = af;
+                        }
+                    }
+                }
+            }
+            color
+        }
+        VectorFieldAlgorithm::Quiver {
+            max_len_px,
+            max_speed,
+            color,
+            ..
+        } => {
+            let l_max = (max_len_px as f64).max(4.0);
+            let denom = (max_speed as f64).max(1e-6);
+            let margin = (l_max * 1.25 + 2.5).ceil() as isize;
+
+            for s in samples {
+                if !s.u_screen.is_finite() || !s.v_screen.is_finite() {
+                    continue;
+                }
+                let speed = s.u_screen.hypot(s.v_screen) as f64;
+                if speed <= 1e-6 {
+                    continue;
+                }
+                let len = (speed / denom).clamp(0.0, 1.0) * l_max;
+                let x0 = ((s.ax_edge - margin as f64).floor() as isize).max(0) as usize;
+                let x1 = ((s.ax_edge + margin as f64).ceil() as isize).min(w as isize - 1);
+                let y0 = ((s.ay_edge - margin as f64).floor() as isize).max(0) as usize;
+                let y1 = ((s.ay_edge + margin as f64).ceil() as isize).min(h as isize - 1);
+                if x1 < x0 as isize || y1 < y0 as isize {
+                    continue;
+                }
+
+                if len < 1.2 {
+                    for py in y0..=y1 as usize {
+                        let fy = py as f64 + 0.5;
+                        for px in x0..=x1 as usize {
+                            let fx = px as f64 + 0.5;
+                            let d = (fx - s.ax_edge).hypot(fy - s.ay_edge) - 1.2;
+                            let a = (0.5 - d).clamp(0.0, 1.0) as f32;
+                            if a > cov[py * w + px] {
+                                cov[py * w + px] = a;
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                let inv_sp = 1.0 / speed;
+                let qdir = ((s.u_screen as f64) * inv_sp, -(s.v_screen as f64) * inv_sp);
+                let perp = (-qdir.1, qdir.0);
+                let tip = (s.ax_edge + qdir.0 * len, s.ay_edge + qdir.1 * len);
+                let head = (len * 0.38).clamp(3.0, 8.5);
+                let w1 = (
+                    tip.0 - qdir.0 * head + perp.0 * (head * 0.55),
+                    tip.1 - qdir.1 * head + perp.1 * (head * 0.55),
+                );
+                let w2 = (
+                    tip.0 - qdir.0 * head - perp.0 * (head * 0.55),
+                    tip.1 - qdir.1 * head - perp.1 * (head * 0.55),
+                );
+                let segs = [
+                    (s.ax_edge, s.ay_edge, tip.0, tip.1),
+                    (tip.0, tip.1, w1.0, w1.1),
+                    (tip.0, tip.1, w2.0, w2.1),
+                ];
+
+                for py in y0..=y1 as usize {
+                    let fy = py as f64 + 0.5;
+                    for px in x0..=x1 as usize {
+                        let fx = px as f64 + 0.5;
+                        let mut d = f64::INFINITY;
+                        for &(sx0, sy0, sx1, sy1) in &segs {
+                            d = d.min(sd_segment(fx, fy, sx0, sy0, sx1, sy1));
+                        }
+                        let a = (hw + 0.5 - d).clamp(0.0, 1.0) as f32;
+                        if a > cov[py * w + px] {
+                            cov[py * w + px] = a;
+                        }
+                    }
+                }
+            }
+            color
+        }
+        _ => [255, 255, 255, 255],
     };
-    (bytes, range)
+
+    let mut rgba = vec![0u8; w * h * 4];
+    let mut all_opaque = color[3] == 255;
+    let alpha_scale = color[3] as f64;
+    for (i, &c) in cov.iter().enumerate() {
+        let a = ((c as f64) * alpha_scale).round().clamp(0.0, 255.0) as u8;
+        if a > 0 {
+            rgba[i * 4] = color[0];
+            rgba[i * 4 + 1] = color[1];
+            rgba[i * 4 + 2] = color[2];
+            rgba[i * 4 + 3] = a;
+        } else {
+            all_opaque = false;
+        }
+        if a < 255 {
+            all_opaque = false;
+        }
+    }
+    (rgba, all_opaque)
+}
+
+#[inline]
+fn sample_ring_bilinear(plane: &[f32], rw: usize, rh: usize, rx: f64, ry: f64) -> f32 {
+    if rw == 0 || rh == 0 || !rx.is_finite() || !ry.is_finite() {
+        return f32::NAN;
+    }
+    if rx < -0.5 || ry < -0.5 || rx > (rw as f64 - 0.5) || ry > (rh as f64 - 0.5) {
+        return f32::NAN;
+    }
+    let rx_c = rx.clamp(0.0, (rw - 1) as f64);
+    let ry_c = ry.clamp(0.0, (rh - 1) as f64);
+    let x0 = rx_c.floor() as usize;
+    let y0 = ry_c.floor() as usize;
+    let fx = rx_c - x0 as f64;
+    let fy = ry_c - y0 as f64;
+    if fx.abs() < 1e-6 && fy.abs() < 1e-6 {
+        return plane[y0 * rw + x0];
+    }
+    let x1 = (x0 + 1).min(rw - 1);
+    let y1 = (y0 + 1).min(rh - 1);
+    let v00 = plane[y0 * rw + x0] as f64;
+    let v10 = plane[y0 * rw + x1] as f64;
+    let v01 = plane[y1 * rw + x0] as f64;
+    let v11 = plane[y1 * rw + x1] as f64;
+    if v00.is_finite() && v10.is_finite() && v01.is_finite() && v11.is_finite() {
+        let top = v00 * (1.0 - fx) + v10 * fx;
+        let bot = v01 * (1.0 - fx) + v11 * fx;
+        (top * (1.0 - fy) + bot * fy) as f32
+    } else {
+        let nx = (rx_c.round() as usize).min(rw - 1);
+        let ny = (ry_c.round() as usize).min(rh - 1);
+        plane[ny * rw + nx]
+    }
+}
+
+/// Rasterize `wind_barbs` or `quiver` glyphs into `RGBA8` (`w * h * 4`) from already-rotated
+/// `(u_ring, v_ring)` screen-aligned planes of dimensions `(w + 2*halo) x (h + 2*halo)`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_vector_glyphs_from_ring(
+    u_ring: &[f32],
+    v_ring: &[f32],
+    w: usize,
+    h: usize,
+    halo: usize,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+    alg: VectorFieldAlgorithm,
+) -> Vec<u8> {
+    let spacing_px = match alg {
+        VectorFieldAlgorithm::WindBarbs { spacing_px, .. }
+        | VectorFieldAlgorithm::Quiver { spacing_px, .. } => spacing_px,
+        _ => return vec![0u8; w * h * 4],
+    };
+    let rw = w + 2 * halo;
+    let rh = h + 2 * halo;
+    if u_ring.len() < rw * rh || v_ring.len() < rw * rh {
+        return vec![0u8; w * h * 4];
+    }
+    let anchors = global_lattice_anchors(dst_bounds, w, h, halo as f64, spacing_px);
+    let mut samples = Vec::with_capacity(anchors.len());
+    for (ax_edge, ay_edge, wx, wy) in anchors {
+        let rx = ax_edge - 0.5 + halo as f64;
+        let ry = ay_edge - 0.5 + halo as f64;
+        let u = sample_ring_bilinear(u_ring, rw, rh, rx, ry);
+        let v = sample_ring_bilinear(v_ring, rw, rh, rx, ry);
+        if u.is_finite() && v.is_finite() {
+            let (_, lat_deg) = dst_crs.to_lonlat_deg(wx, wy);
+            samples.push(VectorGlyphSample {
+                ax_edge,
+                ay_edge,
+                lat_deg,
+                u_screen: u,
+                v_screen: v,
+            });
+        }
+    }
+    render_glyphs_from_samples(&samples, w, h, alg).0
+}
+
+/// Encode rendered `wind_barbs` or `quiver` glyphs directly into the requested [`OutputFormat`].
+#[allow(clippy::too_many_arguments)]
+pub fn encode_vector_glyph_output(
+    u_ring: &[f32],
+    v_ring: &[f32],
+    w: usize,
+    h: usize,
+    halo: usize,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+    alg: VectorFieldAlgorithm,
+    fmt: OutputFormat,
+) -> Bytes {
+    let rgba = eval_vector_glyphs_from_ring(u_ring, v_ring, w, h, halo, dst_crs, dst_bounds, alg);
+    let all_opaque = rgba.chunks_exact(4).all(|px| px[3] == 255);
+    encode_rgba_bytes(rgba, all_opaque, w as u32, h as u32, fmt)
+}
+
+#[inline]
+fn sample_plan_uv_at<const N: usize>(plan: &CoordPlan<N>, px_c: f64, py_c: f64) -> (f32, f32) {
+    let x0 = (px_c.floor() as isize).clamp(0, N as isize - 1) as usize;
+    let y0 = (py_c.floor() as isize).clamp(0, N as isize - 1) as usize;
+    let x1 = (x0 + 1).min(N - 1);
+    let y1 = (y0 + 1).min(N - 1);
+    let fx = (px_c - x0 as f64).clamp(0.0, 1.0) as f32;
+    let fy = (py_c - y0 as f64).clamp(0.0, 1.0) as f32;
+    let mut u0 = [0.0f32; N];
+    let mut v0 = [0.0f32; N];
+    let mut u1 = [0.0f32; N];
+    let mut v1 = [0.0f32; N];
+    fill_uv_row(plan, y0, &mut u0, &mut v0);
+    if y1 == y0 {
+        u1 = u0;
+        v1 = v0;
+    } else {
+        fill_uv_row(plan, y1, &mut u1, &mut v1);
+    }
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let u = lerp(lerp(u0[x0], u0[x1], fx), lerp(u1[x0], u1[x1], fx), fy);
+    let v = lerp(lerp(v0[x0], v0[x1], fx), lerp(v1[x0], v1[x1], fx), fy);
+    (u, v)
 }
 
 /// Render a 2-band `(U, V)` vector-field tile over `plan` (`N x N`), returning
@@ -633,12 +1133,6 @@ pub fn render_vector_tile<const N: usize>(
 
     let halo = alg.halo_pixels() as usize;
     let pad = N + 2 * halo;
-    let mut u_ring = vec![f32::NAN; pad * pad];
-    let mut v_ring = vec![f32::NAN; pad * pad];
-    let (clean_u, _) = sample_halo_plane_into::<N>(plan, src_u, style.resample, halo, &mut u_ring);
-    let (clean_v, _) = sample_halo_plane_into::<N>(plan, src_v, style.resample, halo, &mut v_ring);
-    let clean = clean_u && clean_v;
-
     let rotate_to_dst = matches!(
         alg,
         VectorFieldAlgorithm::WindBarbs { .. } | VectorFieldAlgorithm::Quiver { .. }
@@ -655,6 +1149,75 @@ pub fn render_vector_tile<const N: usize>(
         cf_standard_names,
         rotate_to_dst,
     );
+
+    if let VectorFieldAlgorithm::WindBarbs { spacing_px, .. }
+    | VectorFieldAlgorithm::Quiver { spacing_px, .. } = alg
+    {
+        let src_crs_to_px = src_pixel_to_crs.invert();
+        let anchors = global_lattice_anchors(dst_bounds, N, N, halo as f64, spacing_px);
+        let mut samples = Vec::with_capacity(anchors.len());
+        for (ax_edge, ay_edge, wx, wy) in anchors {
+            let (su, sv) = if let Some(ref c2p) = src_crs_to_px
+                && !matches!(plan, CoordPlan::Exact2D { .. })
+            {
+                let (sx, sy) = if matches!(
+                    (src_crs, dst_crs),
+                    (CrsModel::Epsg3857, CrsModel::Epsg3857)
+                        | (CrsModel::Geographic, CrsModel::Geographic)
+                ) {
+                    (wx, wy)
+                } else {
+                    let (lon, lat) = dst_crs.to_lonlat_deg(wx, wy);
+                    if !lon.is_finite() || !lat.is_finite() {
+                        continue;
+                    }
+                    src_crs.from_lonlat_deg(lon, lat)
+                };
+                if !sx.is_finite() || !sy.is_finite() {
+                    continue;
+                }
+                let (col, row) = c2p.forward(sx, sy);
+                ((col - 0.5) as f32, (row - 0.5) as f32)
+            } else {
+                let px_c = (ax_edge - 0.5).clamp(0.0, N.saturating_sub(1) as f64);
+                let py_c = (ay_edge - 0.5).clamp(0.0, N.saturating_sub(1) as f64);
+                sample_plan_uv_at(plan, px_c, py_c)
+            };
+            if !su.is_finite() || !sv.is_finite() {
+                continue;
+            }
+            let u_raw = match style.resample {
+                ResampleMode::Nearest => sample_nearest::<false>(src_u, su, sv),
+                _ => sample_bilinear::<false>(src_u, su, sv),
+            };
+            let v_raw = match style.resample {
+                ResampleMode::Nearest => sample_nearest::<false>(src_v, su, sv),
+                _ => sample_bilinear::<false>(src_v, su, sv),
+            };
+            if !u_raw.is_finite() || !v_raw.is_finite() {
+                continue;
+            }
+            let (u_screen, v_screen) =
+                frame_grid.rotate_sample_at_world(wx, wy, pad, pad, u_raw, v_raw);
+            let (_, lat_deg) = dst_crs.to_lonlat_deg(wx, wy);
+            samples.push(VectorGlyphSample {
+                ax_edge,
+                ay_edge,
+                lat_deg,
+                u_screen,
+                v_screen,
+            });
+        }
+        let (rgba, all_opaque) = render_glyphs_from_samples(&samples, N, N, alg);
+        return (encode_rgba_bytes(rgba, all_opaque, N as u32, N as u32, style.format), None);
+    }
+
+    let mut u_ring = vec![f32::NAN; pad * pad];
+    let mut v_ring = vec![f32::NAN; pad * pad];
+    let (clean_u, _) = sample_halo_plane_into::<N>(plan, src_u, style.resample, halo, &mut u_ring);
+    let (clean_v, _) = sample_halo_plane_into::<N>(plan, src_v, style.resample, halo, &mut v_ring);
+    let clean = clean_u && clean_v;
+
     frame_grid.rotate_planes_in_place(&mut u_ring, &mut v_ring, pad, pad);
 
     match alg {
@@ -695,7 +1258,7 @@ pub fn render_vector_tile<const N: usize>(
             (bytes, Some(range))
         }
         VectorFieldAlgorithm::WindBarbs { .. } | VectorFieldAlgorithm::Quiver { .. } => {
-            (empty_tile_bytes(N as u32, style.format, 4), None)
+            unreachable!("handled by sparse lattice branch above")
         }
     }
 }
@@ -920,6 +1483,300 @@ mod tests {
                     (dir - 90.0).abs() < 0.05,
                     "py={py},px={px},lon={lon:.1}: dir={dir:.3} (u={u_east:.3},v={v_north:.3})"
                 );
+            }
+        }
+    }
+
+    fn count_opaque_in_quadrant(rgba: &[u8], w: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> usize {
+        let mut count = 0;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                if rgba[(py * w + px) * 4 + 3] > 20 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn wind_barbs_wmo_pennant_feathers_calm_and_hemisphere_flip() {
+        let w = 64usize;
+        let h = 64usize;
+        // 1. 25.72 m/s pure East wind in Northern Hemisphere (lat +45):
+        //    50 kt pennant, staff extends WEST (-x) from anchor, NH pennant points NORTH (-py).
+        let ax = 32.5_f64;
+        let ay = 32.5_f64;
+        let sample_50_nh = VectorGlyphSample {
+            ax_edge: ax,
+            ay_edge: ay,
+            lat_deg: 45.0,
+            u_screen: 25.72,
+            v_screen: 0.0,
+        };
+        let (rgba_nh, _) = render_glyphs_from_samples(
+            &[sample_50_nh],
+            w,
+            h,
+            VectorFieldAlgorithm::WindBarbs {
+                frame: UvFrame::Auto,
+                spacing_px: 32,
+                barb_size_px: 24,
+                units: VectorUnits::MetersPerSecond,
+                color: [255, 255, 255, 255],
+            },
+        );
+        // Staff extends WEST -> left side (x < 30) has ink, right side (x > 36) is empty.
+        assert!(count_opaque_in_quadrant(&rgba_nh, w, 6, 30, 15, 45) > 20);
+        assert_eq!(count_opaque_in_quadrant(&rgba_nh, w, 36, 60, 0, h), 0);
+        // NH pennant is NORTH of staff (py < 30), while SOUTH of staff (py > 35) has no feather/pennant.
+        let north_ink = count_opaque_in_quadrant(&rgba_nh, w, 6, 26, 15, 30);
+        let south_ink = count_opaque_in_quadrant(&rgba_nh, w, 6, 26, 36, 52);
+        assert!(north_ink > 15 && south_ink == 0, "NH north={north_ink}, south={south_ink}");
+
+        // 2. Flip to Southern Hemisphere (lat -45): pennant flips SOUTH (py > 35), zero on North!
+        let mut sample_50_sh = sample_50_nh;
+        sample_50_sh.lat_deg = -45.0;
+        let (rgba_sh, _) = render_glyphs_from_samples(
+            &[sample_50_sh],
+            w,
+            h,
+            VectorFieldAlgorithm::WindBarbs {
+                frame: UvFrame::Auto,
+                spacing_px: 32,
+                barb_size_px: 24,
+                units: VectorUnits::MetersPerSecond,
+                color: [255, 255, 255, 255],
+            },
+        );
+        let sh_north = count_opaque_in_quadrant(&rgba_sh, w, 6, 26, 15, 30);
+        let sh_south = count_opaque_in_quadrant(&rgba_sh, w, 6, 26, 35, 50);
+        assert!(sh_south > 15 && sh_north == 0, "SH north={sh_north}, south={sh_south}");
+
+        // 3. Calm wind (1.0 m/s < 2.5 kt) renders small centered ring around (32, 32), empty far away.
+        let sample_calm = VectorGlyphSample {
+            ax_edge: ax,
+            ay_edge: ay,
+            lat_deg: 45.0,
+            u_screen: 1.0,
+            v_screen: 0.0,
+        };
+        let (rgba_calm, _) = render_glyphs_from_samples(
+            &[sample_calm],
+            w,
+            h,
+            VectorFieldAlgorithm::WindBarbs {
+                frame: UvFrame::Auto,
+                spacing_px: 32,
+                barb_size_px: 24,
+                units: VectorUnits::MetersPerSecond,
+                color: [255, 255, 255, 255],
+            },
+        );
+        assert_eq!(rgba_calm[(32 * w + 32) * 4 + 3], 0); // Ring center hollow
+        assert!(count_opaque_in_quadrant(&rgba_calm, w, 26, 39, 26, 39) >= 12);
+        assert_eq!(count_opaque_in_quadrant(&rgba_calm, w, 0, 20, 0, h), 0);
+
+        // 4. Units="kt": 50.0 kt matches 25.72 m/s; 7.5 kt full feather has more ink than 2.6 kt half feather.
+        let sample_75_kt = VectorGlyphSample {
+            ax_edge: ax,
+            ay_edge: ay,
+            lat_deg: 45.0,
+            u_screen: 7.5,
+            v_screen: 0.0,
+        };
+        let sample_26_kt = VectorGlyphSample {
+            ax_edge: ax,
+            ay_edge: ay,
+            lat_deg: 45.0,
+            u_screen: 2.6,
+            v_screen: 0.0,
+        };
+        let barb_kt = VectorFieldAlgorithm::WindBarbs {
+            frame: UvFrame::Auto,
+            spacing_px: 32,
+            barb_size_px: 24,
+            units: VectorUnits::Knots,
+            color: [255, 255, 255, 255],
+        };
+        let (rgba_75, _) = render_glyphs_from_samples(&[sample_75_kt], w, h, barb_kt);
+        let (rgba_26, _) = render_glyphs_from_samples(&[sample_26_kt], w, h, barb_kt);
+        let ink_75 = count_opaque_in_quadrant(&rgba_75, w, 0, w, 15, 31);
+        let ink_26 = count_opaque_in_quadrant(&rgba_26, w, 0, w, 15, 31);
+        assert!(ink_75 > ink_26 && ink_26 > 0, "ink_75={ink_75}, ink_26={ink_26}");
+    }
+
+    #[test]
+    fn quiver_arrow_points_downstream_and_scales_with_speed() {
+        let w = 64usize;
+        let h = 64usize;
+        let s_east = VectorGlyphSample {
+            ax_edge: 24.5,
+            ay_edge: 32.5,
+            lat_deg: 0.0,
+            u_screen: 30.0,
+            v_screen: 0.0,
+        };
+        let (rgba, _) = render_glyphs_from_samples(
+            &[s_east],
+            w,
+            h,
+            VectorFieldAlgorithm::Quiver {
+                frame: UvFrame::Auto,
+                spacing_px: 32,
+                max_len_px: 24,
+                max_speed: 30.0,
+                color: [255, 100, 0, 255],
+            },
+        );
+        // Downstream East points right (+x > 26); west of anchor (x < 22) has zero ink.
+        assert!(count_opaque_in_quadrant(&rgba, w, 26, 52, 24, 41) > 18);
+        assert_eq!(count_opaque_in_quadrant(&rgba, w, 0, 22, 0, h), 0);
+    }
+
+    #[test]
+    fn cross_tile_wind_barbs_and_quiver_match_stitched_bbox_pixel_for_pixel() {
+        // Two horizontally adjacent WebMercatorQuad tiles z=2, x=1, y=1 and z=2, x=2, y=1 (32x32)
+        // vs one stitched 64x32 bbox over a smooth varying (U, V) field anchored in EPSG:3857.
+        let t_l = cogzilla_proj::TileCoord { z: 2, x: 1, y: 1 };
+        let t_r = cogzilla_proj::TileCoord { z: 2, x: 2, y: 1 };
+        let bl = cogzilla_proj::tile_bounds_3857(t_l);
+        let br = cogzilla_proj::tile_bounds_3857(t_r);
+        let bbox = [bl.0, bl.1, br.2, bl.3];
+
+        let src_w = 512u32;
+        let src_h = 256u32;
+        let dx = (bbox[2] - bbox[0]) / src_w as f64;
+        let dy = (bbox[3] - bbox[1]) / src_h as f64;
+        let src_crs_to_px = Affine2D {
+            a: dx,
+            b: 0.0,
+            c: bbox[0],
+            d: 0.0,
+            e: -dy,
+            f: bbox[3],
+        };
+        let crs_to_px = src_crs_to_px.invert().unwrap();
+        let mut u_slab = cogzilla_codec::AlignedF32Slab::filled((src_w * src_h) as usize, 0.0);
+        let mut v_slab = cogzilla_codec::AlignedF32Slab::filled((src_w * src_h) as usize, 0.0);
+        for py in 0..src_h {
+            for px in 0..src_w {
+                let idx = (py * src_w + px) as usize;
+                u_slab.as_mut_slice()[idx] = 12.0 * ((px as f32) * 0.03).cos() + 5.0;
+                v_slab.as_mut_slice()[idx] = 8.0 * ((py as f32) * 0.04).sin() - 3.0;
+            }
+        }
+        let stats = cogzilla_codec::BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: -30.0,
+            max: 30.0,
+        };
+        let u_tile = cogzilla_codec::DecodedBand {
+            width: src_w,
+            height: src_h,
+            data: cogzilla_codec::BandData::F32(u_slab),
+            stats,
+        };
+        let v_tile = cogzilla_codec::DecodedBand {
+            width: src_w,
+            height: src_h,
+            data: cogzilla_codec::BandData::F32(v_slab),
+            stats,
+        };
+        let u_grid = vec![Some(&u_tile)];
+        let v_grid = vec![Some(&v_tile)];
+        let src_u = BandSource::new(src_w, src_h, src_w, src_h, 0, 0, 1, 1, &u_grid);
+        let src_v = BandSource::new(src_w, src_h, src_w, src_h, 0, 0, 1, 1, &v_grid);
+
+        const N: usize = 32;
+        let plan_l = CoordPlan::<N>::build(&CrsModel::Epsg3857, &crs_to_px, None, src_w, src_h, t_l).unwrap();
+        let plan_r = CoordPlan::<N>::build(&CrsModel::Epsg3857, &crs_to_px, None, src_w, src_h, t_r).unwrap();
+
+        let alg = VectorFieldAlgorithm::WindBarbs {
+            frame: UvFrame::Earth,
+            spacing_px: 16,
+            barb_size_px: 20,
+            units: VectorUnits::MetersPerSecond,
+            color: [255, 255, 255, 255],
+        };
+        let style = SingleBandStyle {
+            rescale_min: 0.0,
+            rescale_max: 255.0,
+            colormap: crate::ColormapName::Viridis,
+            resample: ResampleMode::Bilinear,
+            format: OutputFormat::RawRgba,
+        };
+        let (left_bytes, _) = render_vector_tile::<N>(
+            &plan_l,
+            &src_u,
+            &src_v,
+            &CrsModel::Epsg3857,
+            &src_crs_to_px,
+            &CrsModel::Epsg3857,
+            [bl.0, bl.1, bl.2, bl.3],
+            alg,
+            &style,
+            None,
+        );
+        let (right_bytes, _) = render_vector_tile::<N>(
+            &plan_r,
+            &src_u,
+            &src_v,
+            &CrsModel::Epsg3857,
+            &src_crs_to_px,
+            &CrsModel::Epsg3857,
+            [br.0, br.1, br.2, br.3],
+            alg,
+            &style,
+            None,
+        );
+
+        // Stitched 64x32 ring evaluated via eval_vector_glyphs_from_ring
+        let halo = alg.halo_pixels() as usize;
+        let rw = 64 + 2 * halo;
+        let rh = 32 + 2 * halo;
+        let mut u_ring = vec![f32::NAN; rw * rh];
+        let mut v_ring = vec![f32::NAN; rw * rh];
+        let step_x = (bbox[2] - bbox[0]) / 64.0;
+        let step_y = (bbox[3] - bbox[1]) / 32.0;
+        for ry in 0..rh {
+            let py = ry as isize - halo as isize;
+            let wy = bbox[3] - (py as f64 + 0.5) * step_y;
+            for rx in 0..rw {
+                let px = rx as isize - halo as isize;
+                let wx = bbox[0] + (px as f64 + 0.5) * step_x;
+                let (col, row) = crs_to_px.forward(wx, wy);
+                let su = (col - 0.5) as f32;
+                let sv = (row - 0.5) as f32;
+                u_ring[ry * rw + rx] = sample_bilinear::<false>(&src_u, su, sv);
+                v_ring[ry * rw + rx] = sample_bilinear::<false>(&src_v, su, sv);
+            }
+        }
+        let stitched = eval_vector_glyphs_from_ring(
+            &u_ring,
+            &v_ring,
+            64,
+            32,
+            halo,
+            &CrsModel::Epsg3857,
+            bbox,
+            alg,
+        );
+        // Must have non-empty ink right across the x=31|32 seam AND match pixel-for-pixel!
+        let seam_ink: usize = (0..N)
+            .filter(|&py| stitched[(py * 64 + 31) * 4 + 3] > 0 || stitched[(py * 64 + 32) * 4 + 3] > 0)
+            .count();
+        assert!(seam_ink > 0, "expected glyph crossing tile seam");
+        for py in 0..N {
+            for px in 0..N {
+                let l_px = &left_bytes[(py * N + px) * 4..(py * N + px) * 4 + 4];
+                let s_l = &stitched[(py * 64 + px) * 4..(py * 64 + px) * 4 + 4];
+                assert_eq!(l_px, s_l, "left mismatch at ({px},{py})");
+
+                let r_px = &right_bytes[(py * N + px) * 4..(py * N + px) * 4 + 4];
+                let s_r = &stitched[(py * 64 + N + px) * 4..(py * 64 + N + px) * 4 + 4];
+                assert_eq!(r_px, s_r, "right mismatch at ({px},{py})");
             }
         }
     }
