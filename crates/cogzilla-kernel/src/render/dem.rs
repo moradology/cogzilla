@@ -123,8 +123,8 @@ pub fn encode_terrain_pixel(algorithm: DemAlgorithm, elev_m: f32) -> [u8; 3] {
         | DemAlgorithm::Slope { .. }
         | DemAlgorithm::Aspect
         | DemAlgorithm::Curvature { .. }
-        | DemAlgorithm::Tri
-        | DemAlgorithm::Roughness
+        | DemAlgorithm::Tri { .. }
+        | DemAlgorithm::Roughness { .. }
         | DemAlgorithm::Tpi { .. } => [0, 0, 0],
     }
 }
@@ -735,7 +735,7 @@ pub fn eval_dem_stencil(
             };
             val as f32
         }
-        DemAlgorithm::Tri => {
+        DemAlgorithm::Tri { normalize } => {
             // Riley (1999) / gdaldem TRI: sqrt(sum_{i=1..8} (z_i - z_c)^2); scales by 8 / cnt on partial coastline windows.
             let z0 = z_c as f64;
             let mut sum_sq = 0.0_f64;
@@ -749,13 +749,17 @@ pub fn eval_dem_stencil(
             }
             if cnt == 0 {
                 0.0
-            } else if cnt == 8 {
-                sum_sq.sqrt() as f32
             } else {
-                (sum_sq * (8.0 / cnt as f64)).sqrt() as f32
+                let raw = if cnt == 8 {
+                    sum_sq.sqrt()
+                } else {
+                    (sum_sq * (8.0 / cnt as f64)).sqrt()
+                };
+                let scale = if normalize { 0.5 * (inv_dx + inv_dy) as f64 } else { 1.0 };
+                (raw * scale) as f32
             }
         }
-        DemAlgorithm::Roughness => {
+        DemAlgorithm::Roughness { normalize } => {
             // GDALRoughnessAlg: max - min over all finite cells in the 3x3 window (including z_c).
             let mut lo = z_c;
             let mut hi = z_c;
@@ -769,9 +773,14 @@ pub fn eval_dem_stencil(
                     }
                 }
             }
-            hi - lo
+            let raw = hi - lo;
+            if normalize {
+                raw * (0.5 * (inv_dx + inv_dy))
+            } else {
+                raw
+            }
         }
-        DemAlgorithm::Tpi { .. } => {
+        DemAlgorithm::Tpi { normalize, .. } => {
             // GDALTPIAlg: z_c - mean(8 neighbors), excluding z_c and non-finite neighbors.
             let mut sum = 0.0_f64;
             let mut cnt = 0u32;
@@ -784,7 +793,9 @@ pub fn eval_dem_stencil(
             if cnt == 0 {
                 0.0
             } else {
-                ((z_c as f64) - sum / (cnt as f64)) as f32
+                let raw = (z_c as f64) - sum / (cnt as f64);
+                let scale = if normalize { 0.5 * (inv_dx + inv_dy) as f64 } else { 1.0 };
+                (raw * scale) as f32
             }
         }
         DemAlgorithm::Contours {
@@ -1492,6 +1503,7 @@ pub fn render_dem_algorithm<const N: usize>(
     if src.all_nodata {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
+    let alg = alg.resolve_for_pixel_size(pixel_size as f64);
     let halo = alg.halo_pixels().max(1) as usize;
     let pad = N + 2 * halo;
     SCRATCH.with(|cell| {
@@ -1614,8 +1626,18 @@ pub fn render_dem_algorithm<const N: usize>(
             return encode_indexed_png(N as u32, N as u32, plte, None, &sc.img_buf[..total]);
         }
 
-        if matches!(alg, DemAlgorithm::Tpi { radius } if radius > 1) {
-            let plane = eval_tpi_windowed(&sc.dem_elev[..pad * pad], N, N, halo);
+        if let DemAlgorithm::Tpi {
+            radius, normalize, ..
+        } = alg
+            && radius > 1
+        {
+            let mut plane = eval_tpi_windowed(&sc.dem_elev[..pad * pad], N, N, halo);
+            if normalize {
+                let inv_r = 1.0 / ((radius as f32) * pixel_size.max(1e-9));
+                for v in &mut plane {
+                    *v *= inv_r;
+                }
+            }
             encode_dem_plane(
                 N,
                 style,

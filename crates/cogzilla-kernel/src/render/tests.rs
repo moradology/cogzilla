@@ -923,17 +923,23 @@ fn tri_roughness_and_tpi_match_gdal_and_brute_force_multiscale() {
     );
     let nbrs = [10.0f64, 12.0, 14.0, 8.0, 11.0, 6.0, 9.0, 15.0];
     let want_tri = nbrs.iter().map(|&v| (v - 25.0).powi(2)).sum::<f64>().sqrt() as f32;
-    let got_tri = eval_dem_stencil(s, 1.0, 1.0, DemAlgorithm::Tri);
+    let got_tri = eval_dem_stencil(s, 1.0, 1.0, DemAlgorithm::Tri { normalize: false });
     assert!((got_tri - want_tri).abs() < 1e-5, "TRI: got={got_tri} want={want_tri}");
+    let got_tri_norm = eval_dem_stencil(s, 0.02, 0.02, DemAlgorithm::Tri { normalize: true });
+    assert!((got_tri_norm - want_tri * 0.02).abs() < 1e-5, "TRI norm: got={got_tri_norm}");
 
     // Roughness includes center z_c (=25): max_9 - min_9 = 25 - 6 = 19 (NOT max_8 - min_8 = 9!).
-    let got_rough = eval_dem_stencil(s, 1.0, 1.0, DemAlgorithm::Roughness);
+    let got_rough = eval_dem_stencil(s, 1.0, 1.0, DemAlgorithm::Roughness { normalize: false });
     assert!((got_rough - 19.0).abs() < 1e-6, "Roughness: got={got_rough}");
+    let got_rough_norm = eval_dem_stencil(s, 0.02, 0.02, DemAlgorithm::Roughness { normalize: true });
+    assert!((got_rough_norm - 19.0 * 0.02).abs() < 1e-6, "Roughness norm: got={got_rough_norm}");
 
     // TPI(r=1) excludes center z_c (=25): 25 - mean(8 neighbors) = 25 - 85/8 = 14.375.
     let want_tpi = (25.0 - nbrs.iter().sum::<f64>() / 8.0) as f32;
-    let got_tpi = eval_dem_stencil(s, 1.0, 1.0, DemAlgorithm::Tpi { radius: 1 });
+    let got_tpi = eval_dem_stencil(s, 1.0, 1.0, DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false });
     assert!((got_tpi - want_tpi).abs() < 1e-5, "TPI(r=1): got={got_tpi} want={want_tpi}");
+    let got_tpi_norm = eval_dem_stencil(s, 0.02, 0.02, DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: true });
+    assert!((got_tpi_norm - want_tpi * 0.02).abs() < 1e-5, "TPI(r=1) norm: got={got_tpi_norm}");
 
     // ±Inf and NaN neighbors must stay ignored cleanly without poisoning TRI/Roughness/TPI.
     let s_inf = DemStencil3x3::new(
@@ -942,9 +948,12 @@ fn tri_roughness_and_tpi_match_gdal_and_brute_force_multiscale() {
         f32::NAN,      9.0,  15.0,
     );
     for alg in [
-        DemAlgorithm::Tri,
-        DemAlgorithm::Roughness,
-        DemAlgorithm::Tpi { radius: 1 },
+        DemAlgorithm::Tri { normalize: false },
+        DemAlgorithm::Tri { normalize: true },
+        DemAlgorithm::Roughness { normalize: false },
+        DemAlgorithm::Roughness { normalize: true },
+        DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false },
+        DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: true },
     ] {
         let v = eval_dem_stencil(s_inf, 1.0, 1.0, alg);
         assert!(v.is_finite(), "{alg:?} poisoned by Inf/NaN neighbor: {v}");
@@ -1057,7 +1066,7 @@ fn tpi_radius_16_adjacent_tiles_have_zero_boundary_seam() {
         resample: ResampleMode::Bilinear,
         format: OutputFormat::RawF32,
     };
-    let alg = DemAlgorithm::Tpi { radius: 16 };
+    let alg = DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false };
     // Right tile starts at u=64; reference overlap tile starts at u=48 (col 64 is interior index 16).
     let left_raw = render_dem_algorithm(&make_plan(32.0, 48.0), &src, alg, 30.0, &style);
     let right_raw = render_dem_algorithm(&make_plan(64.0, 48.0), &src, alg, 30.0, &style);

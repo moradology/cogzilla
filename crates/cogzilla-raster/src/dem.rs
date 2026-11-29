@@ -91,11 +91,19 @@ pub enum DemAlgorithm {
         z_factor: f32,
     },
     /// Terrain Ruggedness Index (Riley 1999): `sqrt(sum_{i != c}(z_i - z_c)^2)` over 3x3 window.
-    Tri,
+    /// When `normalize` is true, divides by ground pixel size `dx` for zoom-invariant dimensionless relief.
+    Tri { normalize: bool },
     /// Terrain roughness (`max_9 - min_9`) over all 9 cells of the 3x3 window (including center).
-    Roughness,
+    /// When `normalize` is true, divides by ground pixel size `dx` for zoom-invariant dimensionless relief.
+    Roughness { normalize: bool },
     /// Multi-scale Topographic Position Index: `z_c - mean(neighbors)` over `(2*r+1)x(2*r+1)` window (`r=1..=32`).
-    Tpi { radius: u8 },
+    /// When `radius_m` is set, `radius` is resolved from `round(radius_m / pixel_size_m).clamp(1, 32)` per render.
+    /// When `normalize` is true, divides by `effective_radius * pixel_size_m` for zoom-invariant prominence.
+    Tpi {
+        radius: u8,
+        radius_m: Option<f32>,
+        normalize: bool,
+    },
     /// Elevation contour lines at multiples of `increment` overlaid on `[minz, maxz]`.
     Contours {
         increment: f32,
@@ -123,10 +131,43 @@ impl DemAlgorithm {
             Self::MultidirectionalHillshade { .. } => Some(5),
             Self::ShadedRelief { .. } => Some(6),
             Self::Curvature { .. } => Some(7),
-            Self::Tri => Some(8),
-            Self::Roughness => Some(9),
-            Self::Tpi { radius: 1 } => Some(10),
+            Self::Tri { .. } => Some(8),
+            Self::Roughness { .. } => Some(9),
+            Self::Tpi {
+                radius: 1,
+                radius_m: None,
+                ..
+            } => Some(10),
             Self::Tpi { .. } | Self::Contours { .. } => None,
+        }
+    }
+
+    /// Resolve world-space parameters (such as `Tpi { radius_m: Some(_) }`) into concrete pixel-space
+    /// parameters for a destination grid whose ground pixel size is `pixel_size_m` metres.
+    #[inline]
+    pub fn resolve_for_pixel_size(self, pixel_size_m: f64) -> Self {
+        match self {
+            Self::Tpi {
+                radius,
+                radius_m: Some(rm),
+                normalize,
+            } => {
+                let resolved_radius = if rm.is_finite()
+                    && rm > 0.0
+                    && pixel_size_m.is_finite()
+                    && pixel_size_m > 0.0
+                {
+                    ((rm as f64) / pixel_size_m).round().clamp(1.0, 32.0) as u8
+                } else {
+                    radius.clamp(1, 32)
+                };
+                Self::Tpi {
+                    radius: resolved_radius,
+                    radius_m: None,
+                    normalize,
+                }
+            }
+            other => other,
         }
     }
 
@@ -136,16 +177,22 @@ impl DemAlgorithm {
     pub const fn halo_pixels(self) -> u32 {
         match self {
             Self::Terrarium | Self::TerrainRgb | Self::Contours { .. } => 0,
-            Self::Tpi { radius } => radius as u32,
+            Self::Tpi { radius, .. } => radius as u32,
             Self::Hillshade { .. }
             | Self::MultidirectionalHillshade { .. }
             | Self::ShadedRelief { .. }
             | Self::Slope { .. }
             | Self::Aspect
             | Self::Curvature { .. }
-            | Self::Tri
-            | Self::Roughness => 1,
+            | Self::Tri { .. }
+            | Self::Roughness { .. } => 1,
         }
+    }
+
+    /// Output-pixel halo radius after resolving any world-space parameters against `pixel_size_m`.
+    #[inline]
+    pub fn halo_pixels_for_pixel_size(self, pixel_size_m: f64) -> u32 {
+        self.resolve_for_pixel_size(pixel_size_m).halo_pixels()
     }
 
     /// Number of value channels produced (`3` for RGB-encoded/colorized algorithms, `1` for scalars).
@@ -158,8 +205,8 @@ impl DemAlgorithm {
             | Self::Slope { .. }
             | Self::Aspect
             | Self::Curvature { .. }
-            | Self::Tri
-            | Self::Roughness
+            | Self::Tri { .. }
+            | Self::Roughness { .. }
             | Self::Tpi { .. } => 1,
         }
     }
@@ -176,6 +223,9 @@ impl DemAlgorithm {
     pub const fn gpu_submode(self) -> u32 {
         match self {
             Self::Curvature { kind, .. } => kind.gpu_submode(),
+            Self::Tri { normalize }
+            | Self::Roughness { normalize }
+            | Self::Tpi { normalize, .. } => normalize as u32,
             _ => 0,
         }
     }

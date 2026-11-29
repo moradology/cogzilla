@@ -555,15 +555,45 @@ const CURVATURE_PARAMS: &[ParamDef] = &[
     },
 ];
 
-const TPI_PARAMS: &[ParamDef] = &[ParamDef {
-    name: "radius",
-    title: "Radius",
-    description: Some("Window radius in pixels (1 = 3x3 GDAL TPI; 2..=32 = multi-scale TPI)"),
-    kind: ParamKind::Int,
-    default: ParamDefault::Int(1),
-    min: 1.0,
-    max: 32.0,
+const NORMALIZE_DEM_PARAMS: &[ParamDef] = &[ParamDef {
+    name: "normalize",
+    title: "Normalize by Pixel Size",
+    description: Some("Divide output by ground pixel spacing (dx) for zoom-invariant dimensionless relief"),
+    kind: ParamKind::Bool,
+    default: ParamDefault::Bool(false),
+    min: 0.0,
+    max: 1.0,
 }];
+
+const TPI_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "radius",
+        title: "Radius",
+        description: Some("Window radius in pixels (1 = 3x3 GDAL TPI; 2..=32 = multi-scale TPI)"),
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(1),
+        min: 1.0,
+        max: 32.0,
+    },
+    ParamDef {
+        name: "radius_m",
+        title: "Radius (metres)",
+        description: Some("World-space window radius in metres (overrides pixel radius via round(radius_m / dx).clamp(1, 32))"),
+        kind: ParamKind::OptionalFloat,
+        default: ParamDefault::Null,
+        min: 1.0,
+        max: 100_000.0,
+    },
+    ParamDef {
+        name: "normalize",
+        title: "Normalize by Window Radius",
+        description: Some("Divide TPI by effective window radius in metres (radius * dx) for zoom-invariant prominence"),
+        kind: ParamKind::Bool,
+        default: ParamDefault::Bool(false),
+        min: 0.0,
+        max: 1.0,
+    },
+];
 
 const TERRARIUM_PARAMS: &[ParamDef] = &[ParamDef {
     name: "nodata_height",
@@ -1113,7 +1143,7 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         out_max: None,
         dem_margin: None,
         kind: AlgorithmKind::Dem,
-        params: &[],
+        params: NORMALIZE_DEM_PARAMS,
     },
     AlgorithmDef {
         id: AlgorithmId::Roughness,
@@ -1129,7 +1159,7 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         out_max: None,
         dem_margin: None,
         kind: AlgorithmKind::Dem,
-        params: &[],
+        params: NORMALIZE_DEM_PARAMS,
     },
     AlgorithmDef {
         id: AlgorithmId::Tpi,

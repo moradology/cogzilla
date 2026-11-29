@@ -2996,18 +2996,26 @@ async fn render_bbox_core(
                         }
                         out.put_slice(&g_plane);
                         out.put_slice(&b_plane);
-                    } else if let cogzilla_raster::DemAlgorithm::Tpi { radius } = *algorithm
+                    } else if let cogzilla_raster::DemAlgorithm::Tpi { radius, normalize, .. } =
+                        algorithm.resolve_for_pixel_size(dem_dxy(*algorithm).0 as f64)
                         && radius > 1
                     {
                         let halo = usize::from(radius);
                         let ring = sample_halo_ring(&src, &coord_map, halo);
+                        let (dx_m, dy_m) = dem_dxy(*algorithm);
+                        let inv_r = if normalize {
+                            1.0 / ((radius as f32) * (0.5 * (dx_m + dy_m)).max(1e-9))
+                        } else {
+                            1.0
+                        };
                         for val in cogzilla_kernel::eval_tpi_windowed(&ring, w, h, halo) {
-                            out.put_slice(&val.to_le_bytes());
+                            out.put_slice(&(val * inv_r).to_le_bytes());
                         }
                     } else {
                         let ring = sample_halo_ring(&src, &coord_map, 1);
                         let rw = w + 2;
                         let (dx_m, dy_m) = dem_dxy(*algorithm);
+                        let resolved = algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
                         let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
                         for py in 0..h {
                             let r0 = py * rw;
@@ -3018,7 +3026,7 @@ async fn render_bbox_core(
                                     cogzilla_kernel::DemStencil3x3::from_ring(&ring, r0, r1, r2, px + 1),
                                     inv_dx,
                                     inv_dy,
-                                    *algorithm,
+                                    resolved,
                                 );
                                 out.put_slice(&val.to_le_bytes());
                             }
@@ -3787,15 +3795,22 @@ async fn render_bbox_core(
                             rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
                         }
                     }
-                } else if let cogzilla_raster::DemAlgorithm::Tpi { radius } = *algorithm
+                } else if let cogzilla_raster::DemAlgorithm::Tpi { radius, normalize, .. } =
+                    algorithm.resolve_for_pixel_size(dem_dxy(*algorithm).0 as f64)
                     && radius > 1
                 {
                     let halo = usize::from(radius);
                     let ring = sample_halo_ring(&src, &coord_map, halo);
+                    let (dx_m, dy_m) = dem_dxy(*algorithm);
+                    let inv_r = if normalize {
+                        1.0 / ((radius as f32) * (0.5 * (dx_m + dy_m)).max(1e-9))
+                    } else {
+                        1.0
+                    };
                     let plane = cogzilla_kernel::eval_tpi_windowed(&ring, w, h, halo);
                     for (i, v) in plane.into_iter().enumerate() {
                         if !v.is_nan() {
-                            let [r, g, b, a] = map_color(v, rescale.0, inv, *colormap);
+                            let [r, g, b, a] = map_color(v * inv_r, rescale.0, inv, *colormap);
                             rgba[i * 4] = r;
                             rgba[i * 4 + 1] = g;
                             rgba[i * 4 + 2] = b;
@@ -3806,6 +3821,7 @@ async fn render_bbox_core(
                     let ring = sample_halo_ring(&src, &coord_map, 1);
                     let rw = w + 2;
                     let (dx_m, dy_m) = dem_dxy(*algorithm);
+                    let resolved = algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
                     let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
                     for py in 0..h {
                         let r0 = py * rw;
@@ -3816,7 +3832,7 @@ async fn render_bbox_core(
                                 cogzilla_kernel::DemStencil3x3::from_ring(&ring, r0, r1, r2, px + 1),
                                 inv_dx,
                                 inv_dy,
-                                *algorithm,
+                                resolved,
                             );
                             if !v.is_nan() {
                                 let i = py * w + px;
