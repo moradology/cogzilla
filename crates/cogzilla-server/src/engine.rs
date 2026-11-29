@@ -343,6 +343,7 @@ pub struct TileEngine {
     pub stac_cache: DashMap<String, Arc<crate::stac::StacItem>, ahash::RandomState>,
     pub mosaicjson_cache: DashMap<String, Arc<MosaicJsonCatalog>, ahash::RandomState>,
     pub tile_cache: Arc<TileCache>,
+    pub auto_rescale_cache: Arc<crate::stats::AutoRescaleCache>,
     tile_cache_epoch: AtomicU64,
     pub stats: Arc<EngineStats>,
     pgstac: std::sync::OnceLock<Arc<cogzilla_pgstac::PgStac>>,
@@ -510,6 +511,7 @@ impl TileEngine {
             stac_cache: DashMap::with_hasher(ahash::RandomState::new()),
             mosaicjson_cache: DashMap::with_hasher(ahash::RandomState::new()),
             tile_cache: Arc::new(TileCache::new(tile_cache_max_bytes)),
+            auto_rescale_cache: Arc::new(crate::stats::AutoRescaleCache::new()),
             tile_cache_epoch: AtomicU64::new(0),
             stats: Arc::new(EngineStats::default()),
             pgstac: std::sync::OnceLock::new(),
@@ -595,6 +597,7 @@ impl TileEngine {
         let seen = self.tile_cache_epoch.load(Ordering::Relaxed);
         if cur != seen && self.tile_cache_epoch.swap(cur, Ordering::AcqRel) != cur {
             self.tile_cache.clear();
+            self.auto_rescale_cache.clear();
             self.clear_gpu_caches();
         }
     }

@@ -439,7 +439,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
     let pq_nd = parse_query(Some("nodata=nan&rescale=[0,%201000]&algorithm_params=%7B%22z_exaggeration%22:2.5%7D"));
     assert!(pq_nd.errors.is_empty());
     assert!(pq_nd.nodata.unwrap().is_nan());
-    assert_eq!(pq_nd.rescale, vec![(0.0, 1000.0)]);
+    assert_eq!(pq_nd.rescale, vec![RescaleSpec::Numeric(0.0, 1000.0)]);
     assert!((pq_nd.z_factor - 2.5).abs() < 1e-6);
 
     let pq_cm = parse_query(Some("colormap=%7B%220%22:[0,0,0,255]%7D&colormap_name=viridis"));
@@ -1363,10 +1363,10 @@ fn a_cast_to_float_over_band_math_keeps_the_band_math_s_range() {
     // without the expression.
     let pq = parse_query(Some("expression=b1&algorithm=cast&algorithm_params=%7B%22dtype%22%3A%22float32%22%7D"));
     let composed = algorithm_over_expression(&pq, Some(T::Float32)).unwrap().expect("composed");
-    assert_eq!(composed.rescale, [default_rescale_for_dtype(T::Float32, true)]);
+    assert_eq!(composed.rescale, [RescaleSpec::Numeric(default_rescale_for_dtype(T::Float32, true).0, default_rescale_for_dtype(T::Float32, true).1)]);
     let pq = parse_query(Some("expression=b1&algorithm=cast&algorithm_params=%7B%22dtype%22%3A%22int16%22%7D"));
     let composed = algorithm_over_expression(&pq, Some(T::Float32)).unwrap().expect("composed");
-    assert_eq!(composed.rescale, [(-32768.0, 32767.0)]);
+    assert_eq!(composed.rescale, [RescaleSpec::Numeric(-32768.0, 32767.0)]);
 }
 
 #[tokio::test]

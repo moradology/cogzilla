@@ -26,8 +26,8 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 
 use super::{
-    ParsedQuery, apply_unscale_cogs, build_band_request, build_tile_request, parse_bbox4,
-    parse_ext_format, parse_y_scale_ext, percent_decode, read_limited_body,
+    ParsedQuery, RescaleSpec, apply_unscale_cogs, build_band_request, build_tile_request,
+    parse_bbox4, parse_ext_format, parse_y_scale_ext, percent_decode, read_limited_body,
     to_http_response_cached,
 };
 use super::array_type::{ArrayRule, wider_type};
@@ -1892,6 +1892,12 @@ fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<Mo
     if let Some(e) = pq.errors.iter().find(|e| !own_error(e)) {
         return Err(parse_error(e));
     }
+    if pq.has_percentile_rescale() {
+        return Err(detail(
+            StatusCode::BAD_REQUEST,
+            "rescale=auto / percentile rescale is not supported on multi-scene pgSTAC mosaic routes; supply numeric min,max",
+        ));
+    }
     // The shared parser reads any word as a flag; FastAPI reads only the ones that are.
     for flag in ["unscale", "return_mask"] {
         if query_value(pairs, flag).is_some_and(|v| parse_bool(v).is_none()) {
@@ -3584,8 +3590,9 @@ async fn part_image_of(
                 pool: true,
                 index,
             };
+            let numeric_rescale = pq.numeric_rescales()?;
             let look = Look {
-                rescale: &pq.rescale,
+                rescale: &numeric_rescale,
                 colormap: pq.colormap,
                 mapped: pq.colormap_explicit,
                 custom: custom.as_ref(),
@@ -5640,7 +5647,7 @@ fn normalized_index_as_band_math(pq: &mut ParsedQuery, ext: Option<&str>) -> boo
     pq.algorithm = None;
     pq.expr_raw = Some("(b2-b1)/(b2+b1)".into());
     if pq.rescale.is_empty() && !matches!(asked, Some("npy" | "tif" | "tiff")) {
-        pq.rescale.push((-1.0, 1.0));
+        pq.rescale.push(RescaleSpec::Numeric(-1.0, 1.0));
     }
     true
 }

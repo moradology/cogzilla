@@ -53,8 +53,8 @@ pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHi
 pub use multiscales::{MultiscaleLevel, MultiscalePyramid};
 pub use reader::{
     ChunkWindow, DEFAULT_MAX_CHUNKS_PER_REQUEST, DEFAULT_MAX_DECODED_WINDOW_BYTES, ZarrCaps,
-    ZarrWindowBlocks, read_chunk_window, read_chunk_window_for_band,
-    read_chunk_window_for_band_with_caps,
+    ZarrSampledBlocks, ZarrWindowBlocks, read_chunk_window, read_chunk_window_for_band,
+    read_chunk_window_for_band_with_caps, read_strided_chunk_sample_for_band_with_caps,
 };
 pub use sel::{
     CfCalendar, CfTimeUnits, SelDimSpec, SelMethod, parse_sel_params, resolve_sel_indices,

@@ -116,7 +116,7 @@ fn common_band_render_params() -> Vec<Value> {
         q_bool("unscale", false, "Apply dataset internal scale/offset"),
         q_str("resampling", false, "Resampling method (nearest, bilinear, cubic, lanczos)"),
         q_str("reproject", false, "Warp resampling method"),
-        q_arr("rescale", "string", false, "Comma-separated min,max rescale range(s)"),
+        q_arr("rescale", "string", false, "Numeric min,max rescale range(s), or overview-backed quantile stretch 'auto' / p<lo>,p<hi> (e.g. p2,p98) on /cog, /stac, and /zarr"),
         q_str("color_formula", false, "rio-color formula (e.g. Gamma RGB 1.5)"),
         q_str("colormap_name", false, "Named rio-tiler colormap"),
         q_str("colormap", false, "JSON-encoded custom discrete or interval colormap"),

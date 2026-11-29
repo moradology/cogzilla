@@ -28,4 +28,4 @@ pub use cloud::{
 pub use disk_cache::{DiskBlockCache, DiskCacheStats};
 pub use limiter::{AimdLimiter, AimdPermit};
 pub use s3::{AwsCredentials, DynamicCredsCache, S3Config, fetch_s3_object, parse_s3_uri};
-pub use store::{CogStore, OpenedCog, ifd_has_alpha_or_mask};
+pub use store::{CoarseBlockSample, CogStore, OpenedCog, ifd_has_alpha_or_mask, pick_strided_coords};

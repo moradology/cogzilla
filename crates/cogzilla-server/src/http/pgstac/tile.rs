@@ -553,8 +553,9 @@ pub(super) async fn tile(
                     pool: scenes.len() * specs.len() > 1,
                     index,
                 };
+                let numeric_rescale = pq.numeric_rescales()?;
                 let look = Look {
-                    rescale: &pq.rescale,
+                    rescale: &numeric_rescale,
                     colormap: pq.colormap,
                     mapped: pq.colormap_explicit,
                     custom: custom.as_ref(),
@@ -676,10 +677,11 @@ pub(super) async fn tile(
                     // With `rescale` the array is of the bytes a picture would show, band by
                     // band, in the ranges the picture's bands were given.
                     if !pq.rescale.is_empty() {
+                        let fallback = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
                         let range = |band: usize| match &treq.bands {
                             BandRequest::Rgb { rescale_min, rescale_max, .. } => (rescale_min[band.min(2)], rescale_max[band.min(2)]),
                             BandRequest::Single { rescale, .. } => *rescale,
-                            _ => pq.rescale[0],
+                            _ => fallback,
                         };
                         let values: Vec<f32> = read
                             .enumerate()
@@ -776,10 +778,11 @@ pub(super) async fn tile(
                     // With `rescale` the array is of the bytes a picture would show, in the
                     // ranges the picture's bands were given.
                     if !pq.rescale.is_empty() {
+                        let fallback = pq.first_numeric_rescale()?.unwrap_or((0.0, 255.0));
                         let range = |band: usize| match &treq.bands {
                             BandRequest::Rgb { rescale_min, rescale_max, .. } => (rescale_min[band.min(2)], rescale_max[band.min(2)]),
                             BandRequest::Single { rescale, .. } => *rescale,
-                            _ => pq.rescale[0],
+                            _ => fallback,
                         };
                         let bytes: Vec<f32> = values
                             .iter()

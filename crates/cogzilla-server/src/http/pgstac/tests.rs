@@ -1415,11 +1415,11 @@ fn a_normalized_index_over_assets_is_band_math() {
     let math = (None, Some("(b2-b1)/(b2+b1)".to_string()));
     let (algorithm, expression, rescale) = asked("assets=red&assets=nir&algorithm=normalizedIndex", Some("png"));
     assert_eq!((algorithm, expression), math.clone());
-    assert_eq!(rescale, vec![(-1.0, 1.0)]);
+    assert_eq!(rescale, vec![crate::http::RescaleSpec::Numeric(-1.0, 1.0)]);
     // A range asked for is kept; without an extension the picture is still a picture.
     let (algorithm, expression, rescale) = asked("assets=red&assets=nir&algorithm=normalizedIndex&rescale=0,1", None);
     assert_eq!((algorithm, expression), math.clone());
-    assert_eq!(rescale, vec![(0.0, 1.0)]);
+    assert_eq!(rescale, vec![crate::http::RescaleSpec::Numeric(0.0, 1.0)]);
     // An array is the values as they are, with no range put in.
     for (query, ext) in [
         ("assets=red&assets=nir&algorithm=normalizedIndex", Some("npy")),

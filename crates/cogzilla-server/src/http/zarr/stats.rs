@@ -300,7 +300,7 @@ async fn compute_zarr_feature_stats(
 }
 
 pub(super) async fn handle_post_feature(
-    io: &Arc<cogzilla_io::CogStore>,
+    engine: &Arc<crate::engine::TileEngine>,
     q: &ZarrQuery,
     dims: Option<(u32, u32)>,
     ext: Option<&str>,
@@ -322,11 +322,30 @@ pub(super) async fn handle_post_feature(
         })?;
 
     let spec = ZarrRenderSpec::from_query(q)?;
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let band_idx = resolve_band_index(&store, &group, &sel_var, q).await?;
+    let mut q_res = q.clone();
+    let _ = crate::stats::auto_rescale::resolve_zarr_rescale(
+        engine,
+        &store,
+        &hierarchy,
+        &sel_var,
+        q.group.as_deref(),
+        q.variable.as_deref(),
+        band_idx,
+        &mut q_res.rescale,
+        q.expression.as_deref(),
+        q.algorithm.as_deref(),
+        q.threshold,
+        q.unscale,
+        q.nodata,
+        &validator,
+    )
+    .await?;
+    let q = &q_res;
 
     let (out_w, out_h) = dims.unwrap_or((256, 256));
     let dst_epsg = q.dst_crs.or(q.coord_crs).unwrap_or(4326);

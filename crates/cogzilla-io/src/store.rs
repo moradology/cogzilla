@@ -266,6 +266,76 @@ impl SourceFreshness {
     }
 }
 
+pub struct CoarseBlockSample {
+    pub ifd_idx: usize,
+    pub tile_coords: Vec<(u32, u32)>,
+    pub planar: bool,
+    pub planes: Vec<u16>,
+    pub tiles: Vec<Option<Arc<DecodedTile>>>,
+}
+
+impl CoarseBlockSample {
+    /// Look up the decoded band for `(coord_pos, band_1based)`.
+    pub fn band_at(&self, coord_pos: usize, band_1based: u16) -> Option<&cogzilla_codec::DecodedBand> {
+        let per_plane = self.tile_coords.len();
+        if coord_pos >= per_plane || band_1based == 0 {
+            return None;
+        }
+        if self.planar {
+            let plane = band_1based - 1;
+            let p_idx = self.planes.iter().position(|&p| p == plane)?;
+            let tile = self.tiles.get(p_idx * per_plane + coord_pos)?.as_ref()?;
+            tile.bands.first()
+        } else {
+            let tile = self.tiles.get(coord_pos)?.as_ref()?;
+            tile.bands.get(usize::from(band_1based - 1))
+        }
+    }
+}
+
+/// Choose at most `max_tiles` evenly spaced `(tx, ty)` coordinates across a `(tiles_across x tiles_down)` grid.
+pub fn pick_strided_coords(tiles_across: u32, tiles_down: u32, max_tiles: usize) -> Vec<(u32, u32)> {
+    if tiles_across == 0 || tiles_down == 0 || max_tiles == 0 {
+        return Vec::new();
+    }
+    let total = (tiles_across as usize).saturating_mul(tiles_down as usize);
+    if total <= max_tiles {
+        let mut out = Vec::with_capacity(total);
+        for ty in 0..tiles_down {
+            for tx in 0..tiles_across {
+                out.push((tx, ty));
+            }
+        }
+        return out;
+    }
+    let pick_axis = |len: u32, count: usize| -> Vec<u32> {
+        if count <= 1 {
+            return vec![len / 2];
+        }
+        let max_idx = (len - 1) as usize;
+        (0..count).map(|i| ((i * max_idx) / (count - 1)) as u32).collect()
+    };
+    let ratio = (tiles_across as f64) / (tiles_down as f64);
+    let mut ny = ((max_tiles as f64 / ratio).sqrt().round() as usize)
+        .clamp(1, (tiles_down as usize).min(max_tiles));
+    let mut nx = (max_tiles / ny).clamp(1, tiles_across as usize);
+    if nx * ny < max_tiles && (nx as u32) < tiles_across {
+        nx = (max_tiles / ny).clamp(1, tiles_across as usize);
+    }
+    if nx * ny < max_tiles && (ny as u32) < tiles_down {
+        ny = (max_tiles / nx).clamp(1, tiles_down as usize);
+    }
+    let xs = pick_axis(tiles_across, nx);
+    let ys = pick_axis(tiles_down, ny);
+    let mut out = Vec::with_capacity(xs.len() * ys.len());
+    for &ty in &ys {
+        for &tx in &xs {
+            out.push((tx, ty));
+        }
+    }
+    out
+}
+
 pub struct OpenedCog {
     /// Identity of these decoded blocks in the block and GPU caches.
     pub id: u64,
@@ -1395,6 +1465,71 @@ impl CogStore {
         tile_indices: &[Option<u32>],
     ) -> Result<Vec<Option<Arc<DecodedTile>>>, IoError> {
         self.get_blocks_inner::<false>(cog, ifd_idx, tile_indices).await
+    }
+
+    /// Sample at most `max_tiles` (clamped to `1..=64`) evenly distributed `(tx, ty)` blocks from
+    /// the coarsest overview IFD (`ifds.last()`, falling back to `ifds[0]` on overview-less COGs)
+    /// in a single coalesced `get_blocks` batch.
+    pub async fn sample_coarse_blocks(
+        &self,
+        cog: &OpenedCog,
+        bands_1based: &[u16],
+        max_tiles: usize,
+        apply_mask: bool,
+    ) -> Result<CoarseBlockSample, IoError> {
+        let ifd_idx = cog.index.ifds.len().saturating_sub(1);
+        let ifd = &cog.index.ifds[ifd_idx];
+        let tile_coords = pick_strided_coords(ifd.tiles_across, ifd.tiles_down, max_tiles.clamp(1, 64));
+        if tile_coords.is_empty() || bands_1based.is_empty() {
+            return Ok(CoarseBlockSample {
+                ifd_idx,
+                tile_coords: Vec::new(),
+                planar: matches!(ifd.planar_config, cogzilla_tiff::PlanarConfig::Planar),
+                planes: Vec::new(),
+                tiles: Vec::new(),
+            });
+        }
+        let planar = matches!(ifd.planar_config, cogzilla_tiff::PlanarConfig::Planar);
+        let planes: Vec<u16> = if planar {
+            let mut p: Vec<u16> = bands_1based
+                .iter()
+                .filter_map(|&b| {
+                    (b >= 1 && b <= ifd.samples_per_pixel).then_some(b - 1)
+                })
+                .collect();
+            p.sort_unstable();
+            p.dedup();
+            p
+        } else {
+            vec![0]
+        };
+        if planes.is_empty() {
+            return Ok(CoarseBlockSample {
+                ifd_idx,
+                tile_coords: Vec::new(),
+                planar,
+                planes: Vec::new(),
+                tiles: Vec::new(),
+            });
+        }
+        let mut indices = Vec::with_capacity(planes.len() * tile_coords.len());
+        for &plane in &planes {
+            for &(tx, ty) in &tile_coords {
+                indices.push(Some(ifd.tile_index(tx, ty, plane) as u32));
+            }
+        }
+        let tiles = if apply_mask {
+            self.get_blocks(cog, ifd_idx, &indices).await?
+        } else {
+            self.get_blocks_unmasked(cog, ifd_idx, &indices).await?
+        };
+        Ok(CoarseBlockSample {
+            ifd_idx,
+            tile_coords,
+            planar,
+            planes,
+            tiles,
+        })
     }
 
     async fn get_blocks_inner<const APPLY_MASK: bool>(

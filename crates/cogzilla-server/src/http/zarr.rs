@@ -896,7 +896,7 @@ impl ZarrStore for ServerZarrStore {
 /// Parsed `/zarr/*` query parameters, projected from the shared [`super::query::parse_zarr_request`]
 /// parser so all 12 common parameters follow the exact same rules as `/cog`, `/stac`,
 /// `/mosaicjson`, and `/searches`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ZarrQuery {
     url: Option<String>,
     variable: Option<String>,
@@ -905,7 +905,7 @@ struct ZarrQuery {
     bidx: Option<u64>,
     decode_times: bool,
     show_times: bool,
-    rescale: Option<(f32, f32)>,
+    rescale: Option<super::query::RescaleSpec>,
     colormap: ColormapName,
     resample: ResampleMode,
     nodata: Option<f32>,
@@ -1001,6 +1001,10 @@ impl ZarrQuery {
 
     fn colormap(&self) -> ColormapName {
         self.colormap
+    }
+
+    fn numeric_rescale(&self) -> Option<(f32, f32)> {
+        self.rescale.and_then(|r| r.as_numeric())
     }
 }
 
@@ -1101,6 +1105,15 @@ impl ZarrRenderSpec {
                         });
                     }
                 };
+                if matches!(parsed, ZarrAlg::DemStencil { .. } | ZarrAlg::TerrainRgb(_))
+                    && q.rescale.is_some_and(|r| r.is_percentile())
+                {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: format!(
+                            "rescale=auto / percentile rescale is not supported with DEM algorithm '{name}'"
+                        ),
+                    });
+                }
                 Some(parsed)
             }
             None => None,
@@ -1289,23 +1302,23 @@ where
             .await
         }
         (Method::GET, ["point", coords]) => handle_point(io, &q, &percent_decode(coords)).await,
-        (Method::GET, ["preview"]) => handle_preview(io, &q, None, None, raw_query, if_none_match).await,
+        (Method::GET, ["preview"]) => handle_preview(engine, &q, None, None, raw_query, if_none_match).await,
         (Method::GET, [seg]) if seg.starts_with("preview.") => {
             let ext = seg.strip_prefix("preview.");
-            handle_preview(io, &q, None, ext, raw_query, if_none_match).await
+            handle_preview(engine, &q, None, ext, raw_query, if_none_match).await
         }
         (Method::GET, ["preview", dims_seg]) => match parse_dims_ext(dims_seg) {
-            Ok((dims, ext)) => handle_preview(io, &q, Some(dims), ext, raw_query, if_none_match).await,
+            Ok((dims, ext)) => handle_preview(engine, &q, Some(dims), ext, raw_query, if_none_match).await,
             Err(e) => Err(e),
         },
         (Method::GET, ["bbox", bbox_seg]) => {
             let (bbox_str, ext) = split_bbox_ext(&percent_decode(bbox_seg));
-            handle_bbox(io, &q, &bbox_str, None, ext.as_deref(), raw_query, if_none_match).await
+            handle_bbox(engine, &q, &bbox_str, None, ext.as_deref(), raw_query, if_none_match).await
         }
         (Method::GET, ["bbox", bbox_seg, dims_seg]) => match parse_dims_ext(dims_seg) {
             Ok((dims, ext)) => {
                 handle_bbox(
-                    io,
+                    engine,
                     &q,
                     &percent_decode(bbox_seg),
                     Some(dims),
@@ -1324,15 +1337,15 @@ where
             handle_post_statistics(io, &q, post_body.unwrap_or_default()).await
         }
         (Method::POST, ["feature"]) => {
-            handle_post_feature(io, &q, None, None, post_body.unwrap_or_default()).await
+            handle_post_feature(engine, &q, None, None, post_body.unwrap_or_default()).await
         }
         (Method::POST, [seg]) if seg.starts_with("feature.") => {
             let ext = seg.strip_prefix("feature.");
-            handle_post_feature(io, &q, None, ext, post_body.unwrap_or_default()).await
+            handle_post_feature(engine, &q, None, ext, post_body.unwrap_or_default()).await
         }
         (Method::POST, ["feature", dims_seg]) => match parse_dims_ext(dims_seg) {
             Ok((dims, ext)) => {
-                handle_post_feature(io, &q, Some(dims), ext, post_body.unwrap_or_default()).await
+                handle_post_feature(engine, &q, Some(dims), ext, post_body.unwrap_or_default()).await
             }
             Err(e) => Err(e),
         },
@@ -1772,14 +1785,6 @@ async fn handle_tile(
     })?;
 
     let (fmt, content_type) = parse_output_format(ext_opt, q.format.as_deref());
-    let (rmin, rmax) = q.rescale.unwrap_or((0.0, 255.0));
-    let style = SingleBandStyle {
-        rescale_min: rmin,
-        rescale_max: rmax,
-        colormap: q.colormap(),
-        resample: q.resample_mode(),
-        format: fmt,
-    };
 
     let caps = ZarrCaps::from_env();
     // Key on the full request path + query (which carries extension, format, tilesize, TMS, etc.)
@@ -1788,7 +1793,35 @@ async fn handle_tile(
 
     let rendered = engine
         .tile_cache
-        .get_or_render(cache_key, || async {
+        .get_or_render_with_etag(cache_key, || async {
+            let mut q_res = q.clone();
+            let auto_etag = crate::stats::auto_rescale::resolve_zarr_rescale(
+                engine,
+                &store,
+                &hierarchy,
+                &sel_var,
+                q.group.as_deref(),
+                q.variable.as_deref(),
+                band_idx,
+                &mut q_res.rescale,
+                q.expression.as_deref(),
+                q.algorithm.as_deref(),
+                q.threshold,
+                q.unscale,
+                q.nodata,
+                &validator,
+            )
+            .await
+            .map_err(zarr_err_to_engine_err)?;
+            let q = &q_res;
+            let (rmin, rmax) = q.numeric_rescale().unwrap_or((0.0, 255.0));
+            let style = SingleBandStyle {
+                rescale_min: rmin,
+                rescale_max: rmax,
+                colormap: q.colormap(),
+                resample: q.resample_mode(),
+                format: fmt,
+            };
             let body = if tile_size == 256 && !q.needs_general_render() {
                 let plan = if tms_id == "WebMercatorQuad" {
                     CoordPlan::<256>::build(
@@ -1883,7 +1916,7 @@ async fn handle_tile(
                 .await
                 .map_err(zarr_err_to_engine_err)?
             };
-            Ok((body, content_type))
+            Ok((body, content_type, auto_etag))
         })
         .await;
 
@@ -2164,7 +2197,7 @@ fn encode_zarr_plane(
                     }
                 }
             } else {
-                let (rmin, rmax) = q.rescale.unwrap_or(default_rescale);
+                let (rmin, rmax) = q.numeric_rescale().unwrap_or(default_rescale);
                 let denom = if (rmax - rmin).abs() < 1e-12 {
                     1.0
                 } else {
@@ -2302,18 +2335,38 @@ async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &s
 }
 
 async fn handle_preview(
-    io: &Arc<cogzilla_io::CogStore>,
+    engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     dims: Option<(u32, u32)>,
     ext: Option<&str>,
     raw_query: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let _spec = ZarrRenderSpec::from_query(q)?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let band_idx = resolve_band_index(&store, &group, &sel_var, q).await?;
+    let mut q_res = q.clone();
+    let auto_etag = crate::stats::auto_rescale::resolve_zarr_rescale(
+        engine,
+        &store,
+        &hierarchy,
+        &sel_var,
+        q.group.as_deref(),
+        q.variable.as_deref(),
+        band_idx,
+        &mut q_res.rescale,
+        q.expression.as_deref(),
+        q.algorithm.as_deref(),
+        q.threshold,
+        q.unscale,
+        q.nodata,
+        &validator,
+    )
+    .await?;
+    let q = &q_res;
 
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
@@ -2334,7 +2387,10 @@ async fn handle_preview(
     };
 
     let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
-    let etag_key = format!("zarr:preview:{out_w}x{out_h}?{raw_query}");
+    let etag_key = match auto_etag {
+        Some(tag) => format!("zarr:preview:{out_w}x{out_h}?{raw_query}|{tag}"),
+        None => format!("zarr:preview:{out_w}x{out_h}?{raw_query}"),
+    };
     render_zarr_rect(
         &store,
         &sel_var,
@@ -2369,8 +2425,9 @@ fn reproject_bbox_between_crs(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_bbox(
-    io: &Arc<cogzilla_io::CogStore>,
+    engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     bbox_str: &str,
     dims: Option<(u32, u32)>,
@@ -2378,6 +2435,7 @@ async fn handle_bbox(
     raw_query: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
+    let _spec = ZarrRenderSpec::from_query(q)?;
     let parts: Vec<f64> = bbox_str
         .split(',')
         .filter_map(|s| s.trim().parse::<f64>().ok())
@@ -2418,15 +2476,37 @@ async fn handle_bbox(
         reproject_bbox_between_crs([minx, miny, maxx, maxy], &coord_crs, &dst_crs)?
     };
 
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let band_idx = resolve_band_index(&store, &group, &sel_var, q).await?;
+    let mut q_res = q.clone();
+    let auto_etag = crate::stats::auto_rescale::resolve_zarr_rescale(
+        engine,
+        &store,
+        &hierarchy,
+        &sel_var,
+        q.group.as_deref(),
+        q.variable.as_deref(),
+        band_idx,
+        &mut q_res.rescale,
+        q.expression.as_deref(),
+        q.algorithm.as_deref(),
+        q.threshold,
+        q.unscale,
+        q.nodata,
+        &validator,
+    )
+    .await?;
+    let q = &q_res;
 
     let (out_w, out_h) = dims.unwrap_or((256, 256));
     let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
-    let etag_key = format!("zarr:bbox:{bbox_str}:{out_w}x{out_h}?{raw_query}");
+    let etag_key = match auto_etag {
+        Some(tag) => format!("zarr:bbox:{bbox_str}:{out_w}x{out_h}?{raw_query}|{tag}"),
+        None => format!("zarr:bbox:{bbox_str}:{out_w}x{out_h}?{raw_query}"),
+    };
     render_zarr_rect(
         &store,
         &sel_var,

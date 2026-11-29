@@ -12,7 +12,7 @@ use cogzilla_raster::SampleType;
 use super::array_type::cast_type;
 
 /// The type `whole` asks for: `source` when its bands are read as its own whole numbers.
-pub(super) fn whole_numbers(source: SampleType, unscale: bool) -> Option<SampleType> {
+pub(crate) fn whole_numbers(source: SampleType, unscale: bool) -> Option<SampleType> {
     (!unscale && source.storable_range().is_some()).then_some(source)
 }
 
@@ -21,7 +21,7 @@ pub(super) fn whole_numbers(source: SampleType, unscale: bool) -> Option<SampleT
 /// to 16 bits as [`super::array_type::astype`] wraps, and the type's range, which a picture
 /// of it spans. A `cast` to a float type, or to a name that is not a type, leaves the band
 /// as it is, with no range of its own.
-pub(super) fn integer_band(alg: &str, band: u16, whole: Option<SampleType>, dtype: Option<&str>) -> (String, Option<(f32, f32)>) {
+pub(crate) fn integer_band(alg: &str, band: u16, whole: Option<SampleType>, dtype: Option<&str>) -> (String, Option<(f32, f32)>) {
     let b = format!("b{band}");
     let kind = if alg == "cast" { cast_type(dtype) } else { Some(SampleType::Uint8) };
     let Some((kind, (lo, hi))) = kind.and_then(|kind| Some((kind, kind.storable_range()?))) else {
@@ -49,7 +49,7 @@ pub(super) fn integer_band(alg: &str, band: u16, whole: Option<SampleType>, dtyp
 /// The band math of TiTiler's one-output algorithm `alg` (lowercase) over `bands`, its
 /// `cast` to `cast_dtype` and its `bitonal` split at `threshold`; an error for an algorithm
 /// that is not band math, or `normalizedIndex` over fewer than two bands.
-pub(super) fn band_math(
+pub(crate) fn band_math(
     alg: &str,
     bands: &[u16],
     whole: Option<SampleType>,
