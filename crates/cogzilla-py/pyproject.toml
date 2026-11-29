@@ -1,0 +1,24 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "cogzilla"
+version = "0.14.0"
+description = "Zero-copy, GIL-free Python bindings for the Cogzilla geospatial raster and vector engine"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.21",
+]
+
+[project.optional-dependencies]
+torch = ["torch>=2.0"]
+xarray = ["xarray>=2023.1"]
+arrow = ["pyarrow>=14.0"]
+dev = ["pytest>=7.0", "numpy>=1.21"]
+
+[tool.maturin]
+features = ["extension-module"]
+python-source = "python"
+module-name = "cogzilla._cogzilla"

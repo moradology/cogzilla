@@ -19,6 +19,7 @@ members = [
     "crates/cogzilla-server",
     "crates/cogzilla-lambda",
     "crates/cogzilla-wasm",
+    "crates/cogzilla-py",
     "benches/cogmark",
 ]
 
