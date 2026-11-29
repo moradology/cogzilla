@@ -3131,6 +3131,142 @@ impl CogStore {
         source.fetch_range(start, end).await
     }
 
+    /// Fetch multiple `(offset, length)` byte ranges from `uri` in caller order, coalescing
+    /// nearby ranges into fewer upstream `Range` GETs via [`crate::backend::coalesce_ranges`]
+    /// even when cross-request `COGZILLA_RANGE_COALESCE_MS` is disabled (`0`).
+    pub async fn fetch_uri_ranges(
+        &self,
+        uri: &str,
+        ranges: &[(u64, u64)],
+    ) -> Result<Vec<bytes::Bytes>, IoError> {
+        use crate::backend::{TileByteReq, coalesce_ranges};
+
+        crate::allowlist::check_uri_allowed(uri)?;
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let source = CogSource::open_remote_limited(
+            uri,
+            if is_cloud_scheme(uri) {
+                self.cloud_client.clone()
+            } else {
+                self.client.clone()
+            },
+            self.s3_cfg.clone(),
+            self.metrics.clone(),
+            self.upstream_limiter.clone(),
+        )?;
+
+        if ranges.len() == 1 && self.range_coalescer.is_enabled() {
+            let (start, len) = ranges[0];
+            if len == 0 {
+                return Ok(vec![bytes::Bytes::new()]);
+            }
+            if len <= u32::MAX as u64 && start.checked_add(len).is_some() {
+                let key = ahash::RandomState::with_seeds(
+                    0x9e37_79b9_7f4a_7c15,
+                    0xbf58_476d_1ce4_e5b9,
+                    0x94d0_49bb_1331_11eb,
+                    0x517c_c1b7_2722_0a95,
+                )
+                .hash_one(uri)
+                    | (1u64 << 63);
+                let mut results = self
+                    .range_coalescer
+                    .fetch_ranges(key, source, None, &[(start, len as u32)], None)
+                    .await;
+                let res = results
+                    .pop()
+                    .unwrap_or_else(|| Ok(bytes::Bytes::new()))
+                    .map_err(IoError::Shared)?;
+                return Ok(vec![res]);
+            }
+        }
+
+        let mut reqs = Vec::with_capacity(ranges.len());
+        let mut oversized = Vec::new();
+        for (slot, &(offset, len)) in ranges.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            if offset.checked_add(len).is_none() {
+                return Err(IoError::InvalidUri(format!(
+                    "byte range {offset}+{len} overflows u64 for {uri}"
+                )));
+            }
+            if let Ok(len32) = u32::try_from(len) {
+                reqs.push(TileByteReq {
+                    slot,
+                    offset,
+                    len: len32,
+                });
+            } else {
+                oversized.push((slot, offset, len));
+            }
+        }
+
+        let spans = coalesce_ranges(
+            reqs,
+            self.range_coalescer.gap_threshold(),
+            self.range_coalescer.max_span_bytes(),
+        );
+        let mut out = vec![bytes::Bytes::new(); ranges.len()];
+
+        let mut fetched_spans = Vec::with_capacity(spans.len());
+        if spans.len() <= 1 {
+            for span in spans {
+                let bytes = source.fetch_range(span.start, span.end).await?;
+                fetched_spans.push((span, bytes));
+            }
+        } else {
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+            let mut join_set = tokio::task::JoinSet::new();
+            for span in spans {
+                let src = source.clone();
+                let sem_cloned = std::sync::Arc::clone(&sem);
+                join_set.spawn(async move {
+                    let _permit = sem_cloned.acquire_owned().await.map_err(|_| {
+                        IoError::Fs(std::io::Error::other("range batch semaphore closed"))
+                    })?;
+                    let bytes = src.fetch_range(span.start, span.end).await?;
+                    Ok::<_, IoError>((span, bytes))
+                });
+            }
+            while let Some(res) = join_set.join_next().await {
+                let item = res.map_err(|e| {
+                    IoError::Fs(std::io::Error::other(format!("range task failed: {e}")))
+                })??;
+                fetched_spans.push(item);
+            }
+        }
+
+        for (span, data) in fetched_spans {
+            for req in span.items {
+                let rel_start = (req.offset - span.start) as usize;
+                let rel_end = rel_start.saturating_add(req.len as usize);
+                if rel_end > data.len() {
+                    return Err(IoError::Fs(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "truncated range response for {uri}: needed {}..{}, got {} bytes",
+                            req.offset,
+                            req.offset + req.len as u64,
+                            data.len()
+                        ),
+                    )));
+                }
+                out[req.slot] = data.slice(rel_start..rel_end);
+            }
+        }
+
+        for (slot, offset, len) in oversized {
+            out[slot] = source.fetch_range(offset, offset + len).await?;
+        }
+
+        Ok(out)
+    }
+
     /// Fetch the last `suffix_bytes` of a URI AND its total byte size in a single round-trip
     /// using HTTP `Range: bytes=-{suffix_bytes}` + `Content-Range` (eliminating a separate `HEAD`
     /// RTT for Zarr v3 `sharding_indexed` footers on HTTP(S) and S3).

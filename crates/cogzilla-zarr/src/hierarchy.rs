@@ -91,6 +91,68 @@ pub trait ZarrStore: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
         Box::pin(async { Ok(None) })
     }
+
+    /// Optional resolver for virtual Zarr stores (Kerchunk, Icechunk) translating logical chunk
+    /// keys to inline bytes, store keys, or external byte ranges.
+    fn virtual_resolver(&self) -> Option<&dyn crate::virtual_store::VirtualChunkResolver> {
+        None
+    }
+
+    /// Whether this store came from a non-local origin (`http://`, `s3://`, etc.).
+    fn is_remote_store(&self) -> bool {
+        false
+    }
+
+    /// Pre-flight SSRF & allowlist check for an external URI resolved from a virtual manifest.
+    fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
+        if self.is_remote_store() && crate::virtual_store::is_local_or_non_remote_uri(uri) {
+            return Err(ZarrError::UpstreamRefused {
+                key: uri.to_string(),
+                status: 403,
+            });
+        }
+        Ok(())
+    }
+
+    /// Fetch multiple `(offset, length)` byte ranges from an external `uri` in caller order.
+    fn get_external_ranges<'a>(
+        &'a self,
+        uri: &'a str,
+        ranges: &'a [(u64, u64)],
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            let mut out = Vec::with_capacity(ranges.len());
+            for &(offset, len) in ranges {
+                let end = offset.checked_add(len).ok_or_else(|| ZarrError::Codec {
+                    codec: "byte_range".into(),
+                    chunk_key: uri.to_string(),
+                    detail: format!("byte range {offset}+{len} overflows u64"),
+                })?;
+                out.push(self.get_range(uri, offset, end).await?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Fetch an entire external object `uri` up to `max_bytes`.
+    fn get_external_object<'a>(
+        &'a self,
+        uri: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            match self.get(uri).await? {
+                Some(bytes) if bytes.len() > max_bytes => Err(ZarrError::ChunkTooLarge {
+                    chunk_key: uri.to_string(),
+                    bytes: bytes.len(),
+                    cap: max_bytes,
+                }),
+                other => Ok(other),
+            }
+        })
+    }
 }
 
 /// Group metadata (attributes attached to a Zarr group node).
@@ -840,6 +902,93 @@ impl ZarrStore for FsStore {
             }
             dirs.sort();
             Ok(Some(dirs))
+        })
+    }
+
+    fn get_external_ranges<'a>(
+        &'a self,
+        uri: &'a str,
+        ranges: &'a [(u64, u64)],
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        use std::io::{Read, Seek, SeekFrom};
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            let raw = crate::virtual_store::local_path_from_uri(uri)?;
+            let p = Path::new(raw);
+            let path = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.root.join(p)
+            };
+            let mut f = match std::fs::File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(vec![None; ranges.len()]);
+                }
+                Err(e) => {
+                    return Err(ZarrError::Io {
+                        key: uri.to_string(),
+                        message: e.to_string(),
+                    });
+                }
+            };
+            let mut out = Vec::with_capacity(ranges.len());
+            for &(offset, len) in ranges {
+                let len_usize = usize::try_from(len).map_err(|_| ZarrError::Io {
+                    key: uri.to_string(),
+                    message: format!("external byte range {offset}+{len} too large"),
+                })?;
+                f.seek(SeekFrom::Start(offset)).map_err(|e| ZarrError::Io {
+                    key: uri.to_string(),
+                    message: e.to_string(),
+                })?;
+                let mut buf = vec![0u8; len_usize];
+                f.read_exact(&mut buf).map_err(|e| ZarrError::Io {
+                    key: uri.to_string(),
+                    message: e.to_string(),
+                })?;
+                out.push(Some(buf));
+            }
+            Ok(out)
+        })
+    }
+
+    fn get_external_object<'a>(
+        &'a self,
+        uri: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            let raw = crate::virtual_store::local_path_from_uri(uri)?;
+            let p = Path::new(raw);
+            let path = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.root.join(p)
+            };
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(ZarrError::Io {
+                        key: uri.to_string(),
+                        message: e.to_string(),
+                    });
+                }
+            };
+            if meta.len() > max_bytes as u64 {
+                return Err(ZarrError::ChunkTooLarge {
+                    chunk_key: uri.to_string(),
+                    bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+                    cap: max_bytes,
+                });
+            }
+            let bytes = std::fs::read(&path).map_err(|e| ZarrError::Io {
+                key: uri.to_string(),
+                message: e.to_string(),
+            })?;
+            Ok(Some(bytes))
         })
     }
 }

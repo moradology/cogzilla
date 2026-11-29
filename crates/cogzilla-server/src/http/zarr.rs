@@ -891,6 +891,117 @@ impl ZarrStore for ServerZarrStore {
             Self::Remote { .. } => Box::pin(async { Ok(None) }),
         }
     }
+
+    fn is_remote_store(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+
+    fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
+        if self.is_remote_store() && cogzilla_zarr::is_local_or_non_remote_uri(uri) {
+            return Err(ZarrError::UpstreamRefused {
+                key: uri.to_string(),
+                status: 403,
+            });
+        }
+        if cogzilla_io::check_uri_allowed(uri).is_err() {
+            return Err(ZarrError::UpstreamRefused {
+                key: uri.to_string(),
+                status: 403,
+            });
+        }
+        Ok(())
+    }
+
+    fn get_external_ranges<'a>(
+        &'a self,
+        uri: &'a str,
+        ranges: &'a [(u64, u64)],
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        match self {
+            Self::Local(fs) => Box::pin(async move {
+                self.check_external_uri(uri)?;
+                fs.get_external_ranges(uri, ranges).await
+            }),
+            Self::Remote { io, .. } => {
+                let io = Arc::clone(io);
+                Box::pin(async move {
+                    self.check_external_uri(uri)?;
+                    if ranges.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let mut out: Vec<Option<Vec<u8>>> = vec![None; ranges.len()];
+                    let mut misses: Vec<(usize, u64, u64)> = Vec::new();
+                    for (idx, &(start, len)) in ranges.iter().enumerate() {
+                        if len == 0 {
+                            out[idx] = Some(Vec::new());
+                            continue;
+                        }
+                        let end = start.checked_add(len).ok_or_else(|| ZarrError::Codec {
+                            codec: "byte_range".into(),
+                            chunk_key: uri.to_string(),
+                            detail: format!("byte range {start}+{len} overflows u64"),
+                        })?;
+                        let cache_key = format!("{uri}#r:{start}-{end}");
+                        if let Some(hit) = zarr_remote_chunk_cache().get(&cache_key) {
+                            out[idx] = Some(hit.to_vec());
+                        } else {
+                            misses.push((idx, start, len));
+                        }
+                    }
+                    if !misses.is_empty() {
+                        let reqs: Vec<(u64, u64)> =
+                            misses.iter().map(|&(_, s, l)| (s, l)).collect();
+                        match io.fetch_uri_ranges(uri, &reqs).await {
+                            Ok(fetched) => {
+                                for ((idx, start, len), data) in
+                                    misses.into_iter().zip(fetched)
+                                {
+                                    let end = start + len;
+                                    let cache_key = format!("{uri}#r:{start}-{end}");
+                                    zarr_remote_chunk_cache()
+                                        .put(Arc::from(cache_key), data.clone());
+                                    out[idx] = Some(data.to_vec());
+                                }
+                            }
+                            Err(err) => match map_io_err::<Vec<u8>>(uri.to_string(), err) {
+                                Ok(None) => return Ok(vec![None; ranges.len()]),
+                                Err(e) => return Err(e),
+                                Ok(Some(_)) => unreachable!(),
+                            },
+                        }
+                    }
+                    Ok(out)
+                })
+            }
+        }
+    }
+
+    fn get_external_object<'a>(
+        &'a self,
+        uri: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        match self {
+            Self::Local(fs) => Box::pin(async move {
+                self.check_external_uri(uri)?;
+                fs.get_external_object(uri, max_bytes).await
+            }),
+            Self::Remote { io, .. } => {
+                let io = Arc::clone(io);
+                Box::pin(async move {
+                    self.check_external_uri(uri)?;
+                    zarr_remote_chunk_cache()
+                        .get_or_fetch(uri, || async {
+                            match io.fetch_uri_bytes(uri, max_bytes).await {
+                                Ok(bytes) => Ok(Some(bytes)),
+                                Err(err) => map_io_err(uri.to_string(), err),
+                            }
+                        })
+                        .await
+                })
+            }
+        }
+    }
 }
 
 /// Parsed `/zarr/*` query parameters, projected from the shared [`super::query::parse_zarr_request`]
@@ -3013,5 +3124,169 @@ mod tests {
         let png_base = encode_zarr_plane(&[64.0, 128.0], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, &q_raw, &spec_raw, OutputFormat::Png);
         let png_cf = encode_zarr_plane(&[64.0, 128.0], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, &q_cf, &spec_cf, OutputFormat::Png);
         assert_ne!(png_base, png_cf, "color_formula must alter rendered PNG");
+    }
+
+    #[tokio::test]
+    async fn virtual_zarr_coalesces_adjacent_http_byteranges_under_default_config_and_blocks_file_pivot() {
+        use cogzilla_zarr::{
+            ArrayMeta, ChunkKeyEncoding, ChunkLocation, CodecSpec, Endianness,
+            VirtualChunkResolver, VirtualZarrStore, ZarrError, ZarrStore, ZarrVersion,
+            hdf5_fletcher32, read_chunk_window,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Construct a single NetCDF4-like remote payload with two contiguous fletcher32-protected chunks.
+        let c0_vals: [f32; 4] = [11.0, 22.0, 33.0, 44.0];
+        let c1_vals: [f32; 4] = [55.0, 66.0, 77.0, 88.0];
+        let mk = |vs: [f32; 4]| {
+            let mut b: Vec<u8> = vs.iter().flat_map(|v| v.to_le_bytes()).collect();
+            b.extend_from_slice(&hdf5_fletcher32(&b).to_le_bytes());
+            b
+        };
+        let c0 = mk(c0_vals);
+        let c1 = mk(c1_vals);
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&c0);
+        blob.extend_from_slice(&c1);
+        let blob = Arc::new(blob);
+
+        let range_requests = Arc::new(AtomicU64::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let blob_srv = Arc::clone(&blob);
+        let rr_srv = Arc::clone(&range_requests);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let blob_h = Arc::clone(&blob_srv);
+                let rr_h = Arc::clone(&rr_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let mut range_hdr = None;
+                        for line in req_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("range")
+                            {
+                                range_hdr = Some(v.trim().to_string());
+                            }
+                        }
+                        let (status, body) = if let Some(r) = range_hdr {
+                            rr_h.fetch_add(1, Ordering::Relaxed);
+                            let spec = r.strip_prefix("bytes=").unwrap();
+                            let (s_str, e_str) = spec.split_once('-').unwrap();
+                            let s: usize = s_str.parse().unwrap();
+                            let e: usize = e_str.parse::<usize>().unwrap().min(blob_h.len() - 1);
+                            (
+                                format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n\r\n",
+                                    blob_h.len(),
+                                    e - s + 1
+                                ),
+                                blob_h[s..=e].to_vec(),
+                            )
+                        } else {
+                            (
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", blob_h.len()),
+                                blob_h.as_ref().clone(),
+                            )
+                        };
+                        if sock.write_all(status.as_bytes()).await.is_err()
+                            || sock.write_all(&body).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        struct RemoteResolver {
+            data_uri: Arc<str>,
+            c0_len: u64,
+            c1_len: u64,
+        }
+        impl VirtualChunkResolver for RemoteResolver {
+            fn resolve_chunk<'a>(
+                &'a self,
+                key: &'a str,
+            ) -> BoxFuture<'a, Result<Option<ChunkLocation>, ZarrError>> {
+                let loc = match key {
+                    "t/0.0" => Some(ChunkLocation::ByteRange {
+                        uri: Arc::clone(&self.data_uri),
+                        offset: 0,
+                        length: self.c0_len,
+                    }),
+                    "t/0.1" => Some(ChunkLocation::ByteRange {
+                        uri: Arc::clone(&self.data_uri),
+                        offset: self.c0_len,
+                        length: self.c1_len,
+                    }),
+                    "t/evil" => Some(ChunkLocation::ByteRange {
+                        uri: Arc::from("file:///etc/passwd"),
+                        offset: 0,
+                        length: 16,
+                    }),
+                    _ => None,
+                };
+                Box::pin(async move { Ok(loc) })
+            }
+        }
+
+        // Default CogStore (COGZILLA_RANGE_COALESCE_MS = 0): batch coalescing still collapses adjacent chunks!
+        let io = Arc::new(cogzilla_io::CogStore::new(8 * 1024 * 1024));
+        let server_store = ServerZarrStore::from_url(&format!("http://{addr}/manifest.json"), io).unwrap();
+        let data_uri: Arc<str> = Arc::from(format!("http://{addr}/granule.nc"));
+        let vstore = VirtualZarrStore::new(
+            server_store,
+            RemoteResolver {
+                data_uri,
+                c0_len: c0.len() as u64,
+                c1_len: c1.len() as u64,
+            },
+            true,
+        );
+
+        let meta = ArrayMeta {
+            version: ZarrVersion::V2,
+            shape: vec![2, 4],
+            chunk_shape: vec![2, 2],
+            dtype: cogzilla_raster::SampleType::Float32,
+            endianness: Endianness::Little,
+            fill_value: None,
+            codecs: vec![CodecSpec {
+                name: "fletcher32".into(),
+                configuration: Value::Null,
+            }],
+            chunk_key: ChunkKeyEncoding::V2 { separator: '.' },
+            dimension_names: None,
+            attributes: std::collections::BTreeMap::new(),
+            order_f: false,
+        };
+
+        let blocks = read_chunk_window(&vstore, "t", &meta, 0, 0, 4, 2).await.unwrap();
+        assert_eq!(blocks.blocks.len(), 2);
+        assert_eq!(blocks.blocks[0].as_ref().unwrap().data.get_f32(0), 11.0);
+        assert_eq!(blocks.blocks[1].as_ref().unwrap().data.get_f32(3), 88.0);
+        assert_eq!(
+            range_requests.load(Ordering::Relaxed),
+            1,
+            "adjacent virtual ByteRange chunks must coalesce into 1 HTTP Range GET even with default COGZILLA_RANGE_COALESCE_MS=0"
+        );
+
+        // Remote->local SSRF pivot must return 403 even when COGZILLA_ALLOWED_URL_PREFIXES is unset.
+        let err = vstore.get_external_ranges("file:///etc/passwd", &[(0, 16)]).await.unwrap_err();
+        assert_eq!(classify_zarr_error(&err).status(), StatusCode::FORBIDDEN);
+        let err_local = vstore.get_external_ranges("/etc/passwd", &[(0, 16)]).await.unwrap_err();
+        assert_eq!(classify_zarr_error(&err_local).status(), StatusCode::FORBIDDEN);
+
+        srv.abort();
     }
 }
