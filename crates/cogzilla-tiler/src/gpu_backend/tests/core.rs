@@ -1,0 +1,733 @@
+use super::super::*;
+use cogzilla_codec::{BandData, BlockStats, DecodedBand};
+use cogzilla_gpu::CoalescedOutput;
+use cogzilla_kernel::expr_vm::Op;
+use cogzilla_kernel::{ColormapName, ExprProgram, RgbStyle, sample_cubic};
+
+#[test]
+fn multiblock_u16_stitch_and_crop_matches_cpu() {
+    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+        eprintln!("skipping GPU multi-block test (no adapter)");
+        return;
+    };
+
+    // 2x2 grid of 256x256 U16 blocks = 512x512 virtual raster
+    let tw = 256u32;
+    let th = 256u32;
+    let mut bands = Vec::new();
+    for ty in 0..2u32 {
+        for tx in 0..2u32 {
+            let mut data = vec![0u16; (tw * th) as usize];
+            for y in 0..th {
+                for x in 0..tw {
+                    let gx = tx * tw + x;
+                    let gy = ty * th + y;
+                    data[(y * tw + x) as usize] = (500 + (gx * 2 + gy * 3) % 2000) as u16;
+                }
+            }
+            bands.push(DecodedBand {
+                data: BandData::U16 { data: data.into_boxed_slice(), nodata: None },
+                width: tw,
+                height: th,
+                stats: BlockStats {
+                    all_nodata: false,
+                    no_nodata: true,
+                    min: 500.0,
+                    max: 2500.0,
+                },
+            });
+        }
+    }
+    let refs: Vec<Option<&DecodedBand>> = bands.iter().map(Some).collect();
+    let src = BandSource::new(512, 512, tw, th, 0, 0, 2, 2, &refs);
+
+    // Force GPU via 1024x1024 Lanczos3 crop spanning all 4 blocks
+    let n = 1024usize;
+    let u_coords: Vec<f32> = (0..n).map(|i| 4.0 + i as f32 * (504.0 / n as f32)).collect();
+    let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + i as f32 * (504.0 / n as f32)).collect();
+    let style = SingleBandStyle {
+        rescale_min: 500.0,
+        rescale_max: 2500.0,
+        colormap: ColormapName::Viridis,
+        resample: ResampleMode::Cubic,
+        format: OutputFormat::RawRgba,
+    };
+
+    // Verify stitch matches BandSource::sample_inbounds at block boundaries
+    let (stitched, bc, br, sw, sh) = stitch_band_source(&src).unwrap();
+    assert_eq!((bc, br, sw, sh), (0, 0, 512, 512));
+    for &(x, y) in &[(0u32, 0u32), (255, 255), (256, 256), (511, 511)] {
+        assert_eq!(stitched[(y * sw + x) as usize], src.sample_inbounds(x, y));
+    }
+
+    // Verify GPU RawRgba crop output against CPU sample_cubic on a 1024x1024 crop
+    if let Some(rgba) = gpu.try_render_bbox_single_band_with_lut(
+        GpuBackend::cog_slab_key(99, 0, 0, &src),
+        BboxCoordSource::Separable {
+            u: &u_coords,
+            v: &v_coords,
+        },
+        &src,
+        &style,
+        &style.colormap.lut().rgb,
+        true,
+    ) {
+        assert_eq!(rgba.len(), n * n * 4);
+        let lut = ColormapName::Viridis.lut();
+        let inv255 = 255.0 / 2000.0;
+        let mut max_diff = 0i32;
+        for py in (0..n).step_by(17) {
+            for px in (0..n).step_by(17) {
+                let v = sample_cubic(&src, u_coords[px], v_coords[py]);
+                let ci = ((v - 500.0) * inv255).clamp(0.0, 255.0) as usize;
+                let off = (py * n + px) * 4;
+                assert_eq!(rgba[off + 3], 255);
+                for ch in 0..3 {
+                    max_diff = max_diff.max((lut.rgb[ci][ch] as i32 - rgba[off + ch] as i32).abs());
+                }
+            }
+        }
+        assert!(max_diff <= 4, "multi-block U16 crop max channel diff {max_diff} > 4");
+    }
+}
+
+#[test]
+fn gpu_expr_vm_translator_and_render_match_cpu() {
+    let prog = ExprProgram::compile("db(b1)-db(b2)+sqrt(b3)").unwrap();
+    let instrs = GpuBackend::compile_expr_to_gpu(&prog).expect("should translate to GPU VM");
+    assert_eq!(instrs.len(), prog.ops.len());
+
+    // All 16 scalar opcodes unlocked in #435 + #723 bitwise/QA opcodes must translate to GPU VM
+    for expr in [
+        "b1 % b2",
+        "b1 % 4",
+        "(b1 & b2) | (~b1)",
+        "xor(b1, b2) + bitnot(b1)",
+        "(b1 << 2) | (b2 >> 1)",
+        "where(~bit(b2, 3) & ~in(b2, 3, 8, 9, 10), b1, 0)",
+        "log1p(b1) + expm1(b2) + sign(b1 - b2)",
+        "arcsin(b1) + arccos(b2) + arctan(b1) + arctan2(b1, b2)",
+        "sinh(b1) + cosh(b2) + tanh(b1) + trunc(b2)",
+    ] {
+        let p = ExprProgram::compile(expr).unwrap_or_else(|e| panic!("compile {expr}: {e}"));
+        assert!(
+            GpuBackend::compile_expr_to_gpu(&p).is_some(),
+            "expected {expr} to compile to GPU VM"
+        );
+    }
+
+    // Unsupported multi-band reductions and staged focal/gradient ops must cleanly return None for CPU fallback
+    for expr in [
+        "median(b1, b2, b3)",
+        "std(b1, b2, b3)",
+        "var(b1, b2, b3)",
+        "focal_max(b1, 2)",
+        "where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)",
+        "grad(b1)",
+    ] {
+        let p = ExprProgram::compile(expr).unwrap();
+        assert!(GpuBackend::compile_expr_to_gpu(&p).is_none(), "expected None for {expr}");
+    }
+}
+
+#[test]
+fn gpu_expr_vm_scalar_opcodes_match_cpu_numerically() {
+    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+        eprintln!("skipping GPU expr parity test (no adapter)");
+        return;
+    };
+    let w = 256u32;
+    let h = 256u32;
+    let n = (w * h) as usize;
+    let mut b1_vals = vec![0.0f32; n];
+    let mut b2_vals = vec![0.0f32; n];
+    for i in 0..n {
+        // Mix positive, negative, fractional, and [-1, 1] values
+        b1_vals[i] = -0.8 + (i as f32 / n as f32) * 1.6;
+        b2_vals[i] = 0.25 + (i as f32 / n as f32) * 3.5;
+    }
+    // Inject edge-case pixels: NaN, 0.0, -1.0, out-of-domain ±1.5, small ±1e-5.
+    let edge_b1 = [f32::NAN, 0.0, -1.0, 1.5, -1.5, 1e-5, -1e-5, 0.0];
+    let edge_b2 = [1.0, 0.0, 2.0, f32::NAN, -2.5, 1e-5, -1e-5, -1.0];
+    for (idx, (&x, &y)) in edge_b1.iter().zip(edge_b2.iter()).enumerate() {
+        b1_vals[idx] = x;
+        b2_vals[idx] = y;
+    }
+    let slab = Arc::new(
+        cogzilla_gpu::GpuMultiBandSlab::upload_bands(
+            &gpu.ctx.device,
+            &[b1_vals.as_slice(), b2_vals.as_slice()],
+            w,
+            h,
+            w,
+        )
+        .unwrap(),
+    );
+
+    let u: Vec<f32> = (0..w).map(|x| x as f32).collect();
+    let v: Vec<f32> = (0..h).map(|y| y as f32).collect();
+
+    for expr in [
+        "b2 % 3.0",
+        "b1 % 3.0",
+        "b2 % 4",
+        "(floor(b2 * 10) & 7) | 1",
+        "~where(b1 > 0, 1, 0)",
+        "log1p(b2)",
+        "log1p(b1)",
+        "expm1(b1)",
+        "sign(b1)",
+        "arcsin(b1)",
+        "arccos(b1)",
+        "arctan(b1)",
+        "arctan2(b1, b2)",
+        "arctan2(b1, b1)",
+        "sinh(b1)",
+        "cosh(b1)",
+        "tanh(b1)",
+        "trunc(b2 * 3.0 - 5.0)",
+    ] {
+        let prog = ExprProgram::compile(expr).unwrap();
+        let mut instrs = GpuBackend::compile_expr_to_gpu(&prog).unwrap();
+        // Map prog.used_bands slots directly into our 2-band slab (b1 -> 0, b2 -> 1)
+        for ins in &mut instrs {
+            if ins.opcode == Op::LoadBand(0).wire_opcode().unwrap() {
+                ins.imm_u32 = (prog.used_bands[ins.imm_u32 as usize] - 1) as u32;
+            }
+        }
+        let gpu_bytes = gpu
+            .coalescer
+            .submit(CoalescedJob::Expr {
+                slab: Arc::clone(&slab),
+                plan: OwnedCoordPlan::Separable1D {
+                    u: u.clone(),
+                    v: v.clone(),
+                },
+                mode: map_resample(ResampleMode::Nearest).unwrap(),
+                instrs,
+                rescale_min: 0.0,
+                rescale_max: 1.0,
+                lut_u32: [0u32; 256],
+                output: CoalescedOutput::RawF32,
+            })
+            .unwrap_or_else(|e| panic!("GPU failed to render {expr}: {e}"));
+        let gpu_f32: Vec<f32> = gpu_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let mut max_err = 0.0f32;
+        for i in 0..n {
+            let slot_vals: Vec<f32> = prog
+                .used_bands
+                .iter()
+                .map(|&bidx| if bidx == 1 { b1_vals[i] } else { b2_vals[i] })
+                .collect();
+            let cpu_v = prog.eval(&slot_vals);
+            let gpu_v = gpu_f32[i];
+            if cpu_v.is_nan() {
+                assert!(gpu_v.is_nan(), "{expr} px {i}: cpu=NaN gpu={gpu_v}");
+            } else {
+                max_err = max_err.max((cpu_v - gpu_v).abs());
+            }
+        }
+        assert!(
+            max_err < 1e-4,
+            "{expr}: CPU vs GPU max_err={max_err} exceeded 1e-4"
+        );
+    }
+}
+
+#[test]
+fn gpu_expr_vm_bitwise_qa_matches_cpu() {
+    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+        eprintln!("skipping GPU QA bitwise parity test (no adapter)");
+        return;
+    };
+    let w = 64u32;
+    let h = 64u32;
+    let n = (w * h) as usize;
+    let mut b1_vals = vec![0.0f32; n];
+    let mut b2_vals = vec![0.0f32; n];
+    let qa_cases = [
+        21824.0f32, // clear Landsat C2 QA_PIXEL
+        21832.0,    // cloud (bit 3)
+        21840.0,    // cloud shadow (bit 4)
+        (1u32 << 30) as f32,
+        4_294_967_040.0,
+        -7.0,
+        0.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for i in 0..n {
+        b1_vals[i] = qa_cases[i % qa_cases.len()];
+        b2_vals[i] = ((i % 20) as f32) - 2.0;
+    }
+    let slab = Arc::new(
+        cogzilla_gpu::GpuMultiBandSlab::upload_bands(
+            &gpu.ctx.device,
+            &[b1_vals.as_slice(), b2_vals.as_slice()],
+            w,
+            h,
+            w,
+        )
+        .unwrap(),
+    );
+    let u: Vec<f32> = (0..w).map(|x| x as f32).collect();
+    let v: Vec<f32> = (0..h).map(|y| y as f32).collect();
+
+    for expr in [
+        "b1 & 24",
+        "bitand(b1, 24) | b2",
+        "xor(b1, b2)",
+        "~b1",
+        "bitnot(b1)",
+        "~(b1 > 0)",
+        "b1 << 2",
+        "b1 >> 3",
+        "shl(b2, 4)",
+        "shr(b1, 8) & 3",
+        "bit(b1, 3)",
+        "bit(b1, 30)",
+        "~bit(b1, 3) & ~bit(b1, 4)",
+        "in(b2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)",
+        "where(~in(b2, 3, 8, 9, 10), b1, 0/0)",
+    ] {
+        let prog = ExprProgram::compile(expr).unwrap();
+        let mut instrs = GpuBackend::compile_expr_to_gpu(&prog).unwrap();
+        for ins in &mut instrs {
+            if ins.opcode == Op::LoadBand(0).wire_opcode().unwrap() {
+                ins.imm_u32 = (prog.used_bands[ins.imm_u32 as usize] - 1) as u32;
+            }
+        }
+        let gpu_bytes = gpu
+            .coalescer
+            .submit(CoalescedJob::Expr {
+                slab: Arc::clone(&slab),
+                plan: OwnedCoordPlan::Separable1D {
+                    u: u.clone(),
+                    v: v.clone(),
+                },
+                mode: map_resample(ResampleMode::Nearest).unwrap(),
+                instrs,
+                rescale_min: 0.0,
+                rescale_max: 1.0,
+                lut_u32: [0u32; 256],
+                output: CoalescedOutput::RawF32,
+            })
+            .unwrap_or_else(|e| panic!("GPU failed to render {expr}: {e}"));
+        let gpu_f32: Vec<f32> = gpu_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for i in 0..n {
+            let slot_vals: Vec<f32> = prog
+                .used_bands
+                .iter()
+                .map(|&bidx| if bidx == 1 { b1_vals[i] } else { b2_vals[i] })
+                .collect();
+            let cpu_v = prog.eval(&slot_vals);
+            let gpu_v = gpu_f32[i];
+            if cpu_v.is_nan() {
+                assert!(gpu_v.is_nan(), "{expr} px {i}: cpu=NaN gpu={gpu_v}");
+            } else {
+                assert_eq!(cpu_v, gpu_v, "{expr} px {i}: cpu={cpu_v} gpu={gpu_v}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bbox_exact2d_masked_single_and_dem_match_cpu() {
+    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+        eprintln!("skipping GPU bbox Exact2D test (no adapter)");
+        return;
+    };
+
+    let w = 256u32;
+    let h = 256u32;
+    let mut vals = vec![0u16; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            vals[(y * w + x) as usize] = (100.0
+                + 50.0 * (x as f32 * 0.04).sin()
+                + 40.0 * (y as f32 * 0.05).cos()) as u16;
+        }
+    }
+    let b0 = DecodedBand {
+        width: w,
+        height: h,
+        data: BandData::U16 {
+            data: vals.into_boxed_slice(),
+            nodata: None,
+        },
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: 0.0,
+            max: 200.0,
+        },
+    };
+    let blocks = [Some(&b0)];
+    let src = BandSource::new(w, h, w, h, 0, 0, 1, 1, &blocks);
+
+    // Non-square 640x480 curved Exact2D map with a circular polygon mask (outside = NaN)
+    let dst_w = 640usize;
+    let dst_h = 480usize;
+    let mut u_map = vec![f32::NAN; dst_w * dst_h];
+    let mut v_map = vec![f32::NAN; dst_w * dst_h];
+    let cx = dst_w as f32 * 0.5;
+    let cy = dst_h as f32 * 0.5;
+    for py in 0..dst_h {
+        for px in 0..dst_w {
+            let dx = (px as f32 - cx) / cx;
+            let dy = (py as f32 - cy) / cy;
+            if dx * dx + dy * dy <= 0.85 {
+                let u = 8.0 + (px as f32 / dst_w as f32) * 238.0 + 3.0 * dy.sin();
+                let v = 8.0 + (py as f32 / dst_h as f32) * 238.0 + 3.0 * dx.cos();
+                u_map[py * dst_w + px] = u;
+                v_map[py * dst_w + px] = v;
+            }
+        }
+    }
+
+    let style = SingleBandStyle {
+        rescale_min: 0.0,
+        rescale_max: 200.0,
+        colormap: ColormapName::Viridis,
+        resample: ResampleMode::Lanczos,
+        format: OutputFormat::RawRgba,
+    };
+    if let Some(rgba) = gpu.try_render_bbox_single_band_with_lut(
+        GpuBackend::cog_slab_key(777, 0, 0, &src),
+        BboxCoordSource::Exact2D {
+            dst_w,
+            dst_h,
+            u_map: &u_map,
+            v_map: &v_map,
+        },
+        &src,
+        &style,
+        &style.colormap.lut().rgb,
+        true,
+    ) {
+        assert_eq!(rgba.len(), dst_w * dst_h * 4);
+        let lut = ColormapName::Viridis.lut();
+        let inv255 = 255.0 / 200.0;
+        let mut checked_inside = 0usize;
+        let mut checked_outside = 0usize;
+        let mut max_diff = 0i32;
+        for py in (0..dst_h).step_by(11) {
+            for px in (0..dst_w).step_by(11) {
+                let i = py * dst_w + px;
+                let off = i * 4;
+                if u_map[i].is_nan() {
+                    assert_eq!(rgba[off + 3], 0, "masked outside pixel must be transparent");
+                    checked_outside += 1;
+                } else {
+                    assert_eq!(rgba[off + 3], 255);
+                    let v = cogzilla_kernel::sample_general_scaled(
+                        &src,
+                        u_map[i],
+                        v_map[i],
+                        1.0,
+                        1.0,
+                        ResampleMode::Lanczos,
+                    );
+                    let ci = (v * inv255).clamp(0.0, 255.0) as usize;
+                    for ch in 0..3 {
+                        max_diff = max_diff.max((lut.rgb[ci][ch] as i32 - rgba[off + ch] as i32).abs());
+                    }
+                    checked_inside += 1;
+                }
+            }
+        }
+        assert!(checked_inside > 100 && checked_outside > 50);
+        assert!(max_diff <= 4, "Exact2D masked bbox max channel diff {max_diff} > 4");
+    }
+}
+
+#[test]
+fn rgb_color_formula_and_multiband_cache_match_cpu() {
+    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+        eprintln!("skipping GPU RGB color_formula test (no adapter)");
+        return;
+    };
+    let cf = ColorFormula::parse("Gamma RGB 1.5 Sigmoidal RGB 15 0.35 Saturation 1.2").unwrap();
+    assert!(cf.as_lut_then_saturation().is_some());
+    // Multi-stage post-saturation LUT must fall back cleanly to CPU
+    let cf_complex = ColorFormula::parse("Saturation 1.2 Gamma RGB 1.5").unwrap();
+    assert!(cf_complex.as_lut_then_saturation().is_none());
+
+    let w = 256u32;
+    let h = 256u32;
+    let mk_band = |offset: f32| -> DecodedBand {
+        let mut vals = vec![0u16; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                vals[(y * w + x) as usize] = (offset
+                    + 400.0 * (x as f32 * 0.03).sin()
+                    + 300.0 * (y as f32 * 0.04).cos())
+                    .max(0.0) as u16;
+            }
+        }
+        DecodedBand {
+            width: w,
+            height: h,
+            data: BandData::U16 {
+                data: vals.into_boxed_slice(),
+                nodata: None,
+            },
+            stats: BlockStats {
+                all_nodata: false,
+                no_nodata: true,
+                min: 0.0,
+                max: 2000.0,
+            },
+        }
+    };
+    let b0 = mk_band(900.0);
+    let b1 = mk_band(700.0);
+    let b2 = mk_band(500.0);
+    let bl0 = [Some(&b0)];
+    let bl1 = [Some(&b1)];
+    let bl2 = [Some(&b2)];
+    let srcs = [
+        BandSource::new(w, h, w, h, 0, 0, 1, 1, &bl0),
+        BandSource::new(w, h, w, h, 0, 0, 1, 1, &bl1),
+        BandSource::new(w, h, w, h, 0, 0, 1, 1, &bl2),
+    ];
+
+    let n = 512usize;
+    let u_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
+    let v_coords: Vec<f32> = (0..n).map(|i| 4.0 + (i as f32 / n as f32) * 246.0).collect();
+    let style = RgbStyle {
+        rescale_min: [0.0; 3],
+        rescale_max: [2000.0; 3],
+        resample: ResampleMode::Lanczos,
+        format: OutputFormat::RawRgba,
+    };
+    let key = GpuBackend::multiband_key(999, 0, &[1, 2, 3], &srcs);
+    assert!(key.is_some());
+
+    // First call populates multi_slab_cache; second call hits VRAM cache with 0 upload
+    let first = gpu.try_render_bbox_rgb(
+        key,
+        BboxCoordSource::Separable {
+            u: &u_coords,
+            v: &v_coords,
+        },
+        &srcs,
+        &style,
+        Some(&cf),
+        true,
+    );
+    if let Some(rgba1) = first {
+        let st1 = gpu.multi_slab_cache.stats();
+        assert_eq!(st1.entries, 1);
+        let rgba2 = gpu
+            .try_render_bbox_rgb(
+                key,
+                BboxCoordSource::Separable {
+                    u: &u_coords,
+                    v: &v_coords,
+                },
+                &srcs,
+                &style,
+                Some(&cf),
+                true,
+            )
+            .expect("warm cached RGB render should use GPU");
+        assert_eq!(rgba1, rgba2, "cached multi-band slab output must be bit-identical");
+        assert!(gpu.multi_slab_cache.stats().hits >= 1);
+
+        let inv = 255.0 / 2000.0;
+        let mut max_diff = 0i32;
+        for py in (0..n).step_by(19) {
+            for px in (0..n).step_by(19) {
+                let sr = cogzilla_kernel::sample_general_scaled(
+                    &srcs[0], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                );
+                let sg = cogzilla_kernel::sample_general_scaled(
+                    &srcs[1], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                );
+                let sb = cogzilla_kernel::sample_general_scaled(
+                    &srcs[2], u_coords[px], v_coords[py], 1.0, 1.0, ResampleMode::Lanczos,
+                );
+                let (cr, cg, cb) = cf.apply_rgb(
+                    (sr * inv).clamp(0.0, 255.0) as u8,
+                    (sg * inv).clamp(0.0, 255.0) as u8,
+                    (sb * inv).clamp(0.0, 255.0) as u8,
+                );
+                let off = (py * n + px) * 4;
+                assert_eq!(rgba1[off + 3], 255);
+                max_diff = max_diff
+                    .max((cr as i32 - rgba1[off] as i32).abs())
+                    .max((cg as i32 - rgba1[off + 1] as i32).abs())
+                    .max((cb as i32 - rgba1[off + 2] as i32).abs());
+            }
+        }
+        assert!(max_diff <= 4, "RGB ColorFormula max channel diff {max_diff} > 4");
+    }
+}
+
+#[test]
+fn mosaic_median_and_styled_match_cpu() {
+    let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+        eprintln!("skipping GPU mosaic test (no adapter)");
+        return;
+    };
+
+    let w = 512u32;
+    let h = 512u32;
+    let n_px = (w * h) as usize;
+    let n_scenes = 12usize;
+    let mut scenes: Vec<Vec<f32>> = Vec::with_capacity(n_scenes);
+    for s in 0..n_scenes {
+        let mut plane = vec![f32::NAN; n_px];
+        for i in 0..n_px {
+            // Sprinkle 15% nodata holes across scenes
+            if (i + s * 37) % 7 != 0 {
+                plane[i] = 100.0
+                    + 50.0 * ((i as f32) * 0.001 + (s as f32) * 0.7).sin()
+                    + (s as f32) * 8.0;
+            }
+        }
+        scenes.push(plane);
+    }
+    let refs: Vec<&[f32]> = scenes.iter().map(Vec::as_slice).collect();
+
+    if let Some(gpu_med) = gpu
+        .try_composite_mosaic(&MosaicCompositeRequest {
+            width: w,
+            height: h,
+            input: MosaicCompositeInput::Single(&refs),
+            method: GpuPixelSelection::Median,
+            output: MosaicCompositeOutput::F32,
+        })
+        .and_then(MosaicCompositeResult::into_f32)
+    {
+        assert_eq!(gpu_med.len(), n_px);
+        let mut scratch = Vec::with_capacity(n_scenes);
+        let mut max_err = 0.0f32;
+        for i in (0..n_px).step_by(31) {
+            scratch.clear();
+            for s in &scenes {
+                if s[i].is_finite() {
+                    scratch.push(s[i]);
+                }
+            }
+            if scratch.is_empty() {
+                assert!(gpu_med[i].is_nan());
+            } else {
+                scratch.sort_unstable_by(|a, b| a.total_cmp(b));
+                let k = scratch.len();
+                let cpu_v = if k % 2 == 1 {
+                    scratch[k / 2]
+                } else {
+                    0.5 * (scratch[k / 2 - 1] + scratch[k / 2])
+                };
+                max_err = max_err.max((cpu_v - gpu_med[i]).abs());
+            }
+        }
+        assert!(max_err < 1e-4, "GPU mosaic median max err {max_err} >= 1e-4");
+    }
+
+    if let Some(png) = gpu
+        .try_composite_mosaic(&MosaicCompositeRequest {
+            width: w,
+            height: h,
+            input: MosaicCompositeInput::Single(&refs),
+            method: GpuPixelSelection::Median,
+            output: MosaicCompositeOutput::Styled {
+                rescale: (50.0, 250.0),
+                colormap: ColormapName::Viridis,
+                format: OutputFormat::Png,
+                return_mask: true,
+            },
+        })
+        .and_then(MosaicCompositeResult::into_bytes)
+    {
+        assert!(png.starts_with(b"\x89PNG"), "fused mosaic styled output must be valid PNG");
+    }
+
+    // 1-pass fused Mosaic -> GPU JPEG
+    if let Some(jpg) = gpu
+        .try_composite_mosaic(&MosaicCompositeRequest {
+            width: w,
+            height: h,
+            input: MosaicCompositeInput::Single(&refs),
+            method: GpuPixelSelection::Median,
+            output: MosaicCompositeOutput::Styled {
+                rescale: (50.0, 250.0),
+                colormap: ColormapName::Viridis,
+                format: OutputFormat::Jpeg { quality: 85 },
+                return_mask: false,
+            },
+        })
+        .and_then(MosaicCompositeResult::into_bytes)
+    {
+        assert!(
+            jpg.starts_with(&[0xff, 0xd8]) && jpg.ends_with(&[0xff, 0xd9]),
+            "fused mosaic styled JPEG must be valid JFIF"
+        );
+    }
+
+    // 1-submit batched 3-band RGB median must be bit-exact vs per-band GPU median
+    let band_planes: Vec<Vec<&[f32]>> = vec![refs.clone(), refs.clone(), refs.clone()];
+    if let (Some(single), Some(batched)) = (
+        gpu.try_composite_mosaic(&MosaicCompositeRequest {
+            width: w,
+            height: h,
+            input: MosaicCompositeInput::Single(&refs),
+            method: GpuPixelSelection::Median,
+            output: MosaicCompositeOutput::F32,
+        })
+        .and_then(MosaicCompositeResult::into_f32),
+        gpu.try_composite_mosaic(&MosaicCompositeRequest {
+            width: w,
+            height: h,
+            input: MosaicCompositeInput::Bands(&band_planes),
+            method: GpuPixelSelection::Median,
+            output: MosaicCompositeOutput::F32,
+        })
+        .and_then(MosaicCompositeResult::into_f32_bands),
+    ) {
+        assert_eq!(batched.len(), 3);
+        for (b, got) in batched.iter().enumerate() {
+            assert_eq!(got.len(), single.len());
+            for i in 0..n_px {
+                assert_eq!(
+                    got[i].to_bits(),
+                    single[i].to_bits(),
+                    "batched band {b} px {i} mismatch"
+                );
+            }
+        }
+    }
+
+    // 1-pass fused 3-band RGB Mosaic -> GPU JPEG & RawRgba
+    let rgb_planes: [&[&[f32]]; 3] = [&refs, &refs, &refs];
+    if let Some(rgb_jpg) = gpu
+        .try_composite_mosaic(&MosaicCompositeRequest {
+            width: w,
+            height: h,
+            input: MosaicCompositeInput::Rgb(&rgb_planes),
+            method: GpuPixelSelection::Median,
+            output: MosaicCompositeOutput::RgbStyled {
+                rescale_min: [50.0, 50.0, 50.0],
+                rescale_max: [250.0, 250.0, 250.0],
+                format: OutputFormat::Jpeg { quality: 85 },
+                return_mask: false,
+            },
+        })
+        .and_then(MosaicCompositeResult::into_bytes)
+    {
+        assert!(
+            rgb_jpg.starts_with(&[0xff, 0xd8]) && rgb_jpg.ends_with(&[0xff, 0xd9]),
+            "fused RGB mosaic JPEG must be valid JFIF"
+        );
+    }
+}
+
