@@ -31,6 +31,8 @@ pub use render::{
     speckle_filter_plane_into, speckle_filter_unpadded, widened_kernel_radius,
     wrap_raw_f32_as_npy, WidenedSampler, separable_axes,
     wrap_raw_f32_as_npy_with_alpha_mask, wrap_raw_f32_as_npy_with_mask,
+    USTAR_EOF_BYTES, compute_nodata_pct, compute_valid_mask_and_nodata_pct, encode_safetensors_f32,
+    encode_ustar_header, encode_ustar_sample_pair, ustar_eof_trailer, write_ustar_entry,
 };
 pub use source::{
     BandSource, alpha_full_opaque, apply_continuous_alpha_to_rgba, band_math_blocks,

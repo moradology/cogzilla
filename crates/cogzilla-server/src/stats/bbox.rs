@@ -2875,10 +2875,8 @@ async fn render_bbox_core(
                         .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
                     }
                     BandRequest::MultiBand { bands_1based } => {
-                        if bands_1based.is_empty() || bands_1based.len() > 8 {
-                            None
-                        } else {
-                            let ref_vecs: Vec<_> = bands_1based
+                        let render_mb_chunk = |chunk: &[u16]| -> Option<Bytes> {
+                            let ref_vecs: Vec<_> = chunk
                                 .iter()
                                 .enumerate()
                                 .map(|(slot, &b)| get_band_refs(b, slot))
@@ -2887,12 +2885,29 @@ async fn render_bbox_core(
                             gpu.try_render_bbox(
                                 coords,
                                 &crate::gpu_backend::GpuBboxBands::MultiBand {
-                                    cache_key: mb_key(bands_1based, &srcs),
+                                    cache_key: mb_key(chunk, &srcs),
                                     srcs: &srcs,
                                 },
                                 &f32_out,
                             )
                             .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                        };
+                        if bands_1based.is_empty() {
+                            None
+                        } else if bands_1based.len() <= 8 {
+                            render_mb_chunk(bands_1based)
+                        } else {
+                            let mut combined = BytesMut::with_capacity(w * h * bands_1based.len() * 4);
+                            let mut ok = true;
+                            for chunk in bands_1based.chunks(8) {
+                                if let Some(part) = render_mb_chunk(chunk) {
+                                    combined.extend_from_slice(&part);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            ok.then(|| combined.freeze())
                         }
                     }
                     BandRequest::CustomExprRgb { progs, .. } => {

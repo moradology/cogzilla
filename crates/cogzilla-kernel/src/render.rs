@@ -22,6 +22,7 @@ mod pansharpen;
 mod rgb;
 mod single_band;
 mod speckle;
+mod tensor;
 mod widened;
 
 pub use self::dem::{
@@ -42,6 +43,10 @@ pub use self::npy::{
     f32_npy_shape, is_valid_mask_sample, npy_descr, retype_f32_npy, retype_f32_npy_with,
     retype_value_with_mask, wrap_raw_f32_as_npy, wrap_raw_f32_as_npy_with_alpha_mask,
     wrap_raw_f32_as_npy_with_mask,
+};
+pub use self::tensor::{
+    USTAR_EOF_BYTES, compute_nodata_pct, compute_valid_mask_and_nodata_pct, encode_safetensors_f32,
+    encode_ustar_header, encode_ustar_sample_pair, ustar_eof_trailer, write_ustar_entry,
 };
 use self::widened::{
     AxisTapTable, lanczos3_lut, plan_separable_conv_scale, widened_plane_separable_into_with_tables,
