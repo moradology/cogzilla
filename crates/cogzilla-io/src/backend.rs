@@ -572,7 +572,130 @@ impl CogSource {
                     Err(e) => Err(e),
                 }
             }
-            Self::RemoteGcs { .. } | Self::RemoteAzure { .. } => Ok(None),
+            Self::RemoteGcs {
+                bucket,
+                key,
+                client,
+                cfg,
+                token_cache,
+                metrics,
+                limiter,
+            } => {
+                let res = crate::cloud::fetch_gcs_suffix_with_size(
+                    client,
+                    bucket,
+                    key,
+                    cfg,
+                    token_cache,
+                    suffix_bytes,
+                    metrics,
+                    limiter,
+                )
+                .await;
+                match res {
+                    Ok((tail, Some(tot))) => Ok(Some((tail, tot))),
+                    Ok((_, None))
+                    | Err(IoError::HttpStatus { status: 416, .. })
+                    | Err(IoError::RangeNotSupported { .. })
+                    | Err(IoError::ResponseTooLarge { .. }) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+            Self::RemoteAzure {
+                target,
+                client,
+                cfg,
+                metrics,
+                limiter,
+            } => {
+                let res = crate::cloud::fetch_azure_suffix_with_size(
+                    client,
+                    target,
+                    cfg,
+                    suffix_bytes,
+                    metrics,
+                    limiter,
+                )
+                .await;
+                match res {
+                    Ok((tail, Some(tot))) => Ok(Some((tail, tot))),
+                    Ok((_, None))
+                    | Err(IoError::HttpStatus { status: 416, .. })
+                    | Err(IoError::RangeNotSupported { .. })
+                    | Err(IoError::ResponseTooLarge { .. }) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+        }
+    }
+
+    /// Return the total byte length of this source (`Ok(None)` on `404`), using a 1-byte
+    /// `Range: bytes=0-0` GET on S3/GCS/Azure/HTTP when total size is needed.
+    pub async fn fetch_size(&self) -> Result<Option<u64>, IoError> {
+        match self {
+            Self::LocalMmap { mmap } => Ok(Some(mmap.len() as u64)),
+            Self::RemoteHttp { .. } => {
+                let res = self.fetch_range_with_meta(0, 1, None).await;
+                match res {
+                    Ok(rr) => Ok(rr.total_size),
+                    Err(IoError::HttpStatus { status: 404, .. }) => Ok(None),
+                    Err(IoError::HttpStatus { status: 416, .. }) => Ok(Some(0)),
+                    Err(e) => Err(e),
+                }
+            }
+            Self::RemoteS3 {
+                bucket,
+                key,
+                client,
+                s3_cfg,
+                dynamic_creds,
+                metrics,
+                limiter,
+            } => {
+                let res = crate::s3::fetch_s3_suffix_with_size(
+                    client,
+                    bucket,
+                    key,
+                    s3_cfg,
+                    Some(dynamic_creds),
+                    "bytes=0-0",
+                    1,
+                    Some(limiter),
+                    Some(metrics),
+                )
+                .await;
+                match res {
+                    Ok((_, tot)) => Ok(tot),
+                    Err(IoError::HttpStatus { status: 404, .. }) => Ok(None),
+                    Err(IoError::HttpStatus { status: 416, .. }) => Ok(Some(0)),
+                    Err(e) => Err(e),
+                }
+            }
+            Self::RemoteGcs {
+                bucket,
+                key,
+                client,
+                cfg,
+                token_cache,
+                metrics,
+                limiter,
+            } => crate::cloud::fetch_gcs_size(
+                client,
+                bucket,
+                key,
+                cfg,
+                token_cache,
+                metrics,
+                limiter,
+            )
+            .await,
+            Self::RemoteAzure {
+                target,
+                client,
+                cfg,
+                metrics,
+                limiter,
+            } => crate::cloud::fetch_azure_size(client, target, cfg, metrics, limiter).await,
         }
     }
 

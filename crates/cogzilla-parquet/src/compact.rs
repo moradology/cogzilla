@@ -1,0 +1,363 @@
+//! Safe, zero-allocation Thrift `TCompactProtocol` decoder for Parquet footers and page headers.
+
+use crate::ParquetError;
+
+/// CompactProtocol wire field types (low 4 bits of field header).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CompactType {
+    Stop = 0,
+    BoolTrue = 1,
+    BoolFalse = 2,
+    Byte = 3,
+    I16 = 4,
+    I32 = 5,
+    I64 = 6,
+    Double = 7,
+    Binary = 8,
+    List = 9,
+    Set = 10,
+    Map = 11,
+    Struct = 12,
+}
+
+impl CompactType {
+    pub fn from_nibble(n: u8) -> Result<Self, ParquetError> {
+        match n & 0x0f {
+            0 => Ok(Self::Stop),
+            1 => Ok(Self::BoolTrue),
+            2 => Ok(Self::BoolFalse),
+            3 => Ok(Self::Byte),
+            4 => Ok(Self::I16),
+            5 => Ok(Self::I32),
+            6 => Ok(Self::I64),
+            7 => Ok(Self::Double),
+            8 => Ok(Self::Binary),
+            9 => Ok(Self::List),
+            10 => Ok(Self::Set),
+            11 => Ok(Self::Map),
+            12 => Ok(Self::Struct),
+            other => Err(ParquetError::Thrift(format!(
+                "invalid CompactProtocol wire type {other}"
+            ))),
+        }
+    }
+}
+
+/// Bounds-checked slice cursor for Thrift `TCompactProtocol`.
+pub struct CompactReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CompactReader<'a> {
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    #[inline]
+    pub fn pos(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
+    pub fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    #[inline]
+    pub fn read_u8(&mut self) -> Result<u8, ParquetError> {
+        let b = *self
+            .buf
+            .get(self.pos)
+            .ok_or_else(|| ParquetError::Thrift("unexpected EOF reading byte".into()))?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    #[inline]
+    pub fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], ParquetError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .filter(|&e| e <= self.buf.len())
+            .ok_or_else(|| {
+                ParquetError::Thrift(format!(
+                    "unexpected EOF reading {len} bytes at offset {}",
+                    self.pos
+                ))
+            })?;
+        let slice = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    pub fn read_varint_u64(&mut self) -> Result<u64, ParquetError> {
+        let mut out = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let b = self.read_u8()?;
+            out |= ((b & 0x7f) as u64) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(out);
+            }
+            shift += 7;
+        }
+        Err(ParquetError::Thrift("varint overflows u64".into()))
+    }
+
+    #[inline]
+    pub fn read_varint_u32(&mut self) -> Result<u32, ParquetError> {
+        let v = self.read_varint_u64()?;
+        u32::try_from(v).map_err(|_| ParquetError::Thrift("varint overflows u32".into()))
+    }
+
+    #[inline]
+    pub fn read_i16(&mut self) -> Result<i16, ParquetError> {
+        let v = self.read_i32()?;
+        i16::try_from(v).map_err(|_| ParquetError::Thrift("zigzag i16 overflow".into()))
+    }
+
+    #[inline]
+    pub fn read_i32(&mut self) -> Result<i32, ParquetError> {
+        let u = self.read_varint_u32()?;
+        Ok(((u >> 1) as i32) ^ (-((u & 1) as i32)))
+    }
+
+    #[inline]
+    pub fn read_i64(&mut self) -> Result<i64, ParquetError> {
+        let u = self.read_varint_u64()?;
+        Ok(((u >> 1) as i64) ^ (-((u & 1) as i64)))
+    }
+
+    #[inline]
+    pub fn read_f64(&mut self) -> Result<f64, ParquetError> {
+        let raw = self.read_bytes(8)?;
+        Ok(f64::from_le_bytes(raw.try_into().unwrap()))
+    }
+
+    pub fn read_binary(&mut self) -> Result<&'a [u8], ParquetError> {
+        let len = self.read_varint_u32()? as usize;
+        self.read_bytes(len)
+    }
+
+    pub fn read_string(&mut self) -> Result<String, ParquetError> {
+        let raw = self.read_binary()?;
+        std::str::from_utf8(raw)
+            .map(|s| s.to_string())
+            .map_err(|e| ParquetError::Thrift(format!("invalid UTF-8 string: {e}")))
+    }
+
+    /// Read the next struct field header. Returns `Ok(None)` on `Stop` (`0x00`), otherwise
+    /// `Ok(Some((field_id, wire_type)))`.
+    pub fn read_field_header(
+        &mut self,
+        last_field_id: &mut i16,
+    ) -> Result<Option<(i16, CompactType)>, ParquetError> {
+        let hdr = self.read_u8()?;
+        if hdr == 0 {
+            return Ok(None);
+        }
+        let wire = CompactType::from_nibble(hdr)?;
+        let delta = (hdr >> 4) as i16;
+        let field_id = if delta == 0 {
+            self.read_i16()?
+        } else {
+            last_field_id
+                .checked_add(delta)
+                .ok_or_else(|| ParquetError::Thrift("field id overflow".into()))?
+        };
+        *last_field_id = field_id;
+        Ok(Some((field_id, wire)))
+    }
+
+    /// Read a `LIST` or `SET` header, returning `(elem_wire_type, count)`.
+    pub fn read_list_header(&mut self) -> Result<(CompactType, usize), ParquetError> {
+        let b = self.read_u8()?;
+        let elem = CompactType::from_nibble(b)?;
+        let n = (b >> 4) as usize;
+        let count = if n == 15 {
+            self.read_varint_u32()? as usize
+        } else {
+            n
+        };
+        Ok((elem, count))
+    }
+
+    /// Read a `MAP` header, returning `(key_type, val_type, count)`.
+    pub fn read_map_header(&mut self) -> Result<(CompactType, CompactType, usize), ParquetError> {
+        let count = self.read_varint_u32()? as usize;
+        if count == 0 {
+            return Ok((CompactType::Stop, CompactType::Stop, 0));
+        }
+        let kv = self.read_u8()?;
+        let k = CompactType::from_nibble(kv >> 4)?;
+        let v = CompactType::from_nibble(kv & 0x0f)?;
+        Ok((k, v, count))
+    }
+
+    /// Skip a value of `wire_type` (with bounded recursion depth).
+    pub fn skip_value(&mut self, wire_type: CompactType) -> Result<(), ParquetError> {
+        self.skip_value_depth(wire_type, 0)
+    }
+
+    fn skip_value_depth(&mut self, wire_type: CompactType, depth: u8) -> Result<(), ParquetError> {
+        if depth > 32 {
+            return Err(ParquetError::Thrift("Thrift nesting depth limit exceeded".into()));
+        }
+        match wire_type {
+            CompactType::Stop => {}
+            CompactType::BoolTrue | CompactType::BoolFalse => {}
+            CompactType::Byte => {
+                let _ = self.read_u8()?;
+            }
+            CompactType::I16 => {
+                let _ = self.read_i16()?;
+            }
+            CompactType::I32 => {
+                let _ = self.read_i32()?;
+            }
+            CompactType::I64 => {
+                let _ = self.read_i64()?;
+            }
+            CompactType::Double => {
+                let _ = self.read_bytes(8)?;
+            }
+            CompactType::Binary => {
+                let _ = self.read_binary()?;
+            }
+            CompactType::List | CompactType::Set => {
+                let (elem, count) = self.read_list_header()?;
+                for _ in 0..count {
+                    match elem {
+                        CompactType::BoolTrue | CompactType::BoolFalse => {
+                            let _ = self.read_u8()?;
+                        }
+                        other => self.skip_value_depth(other, depth + 1)?,
+                    }
+                }
+            }
+            CompactType::Map => {
+                let (k, v, count) = self.read_map_header()?;
+                for _ in 0..count {
+                    self.skip_value_depth(k, depth + 1)?;
+                    self.skip_value_depth(v, depth + 1)?;
+                }
+            }
+            CompactType::Struct => {
+                let mut last = 0i16;
+                while let Some((_, w)) = self.read_field_header(&mut last)? {
+                    self.skip_value_depth(w, depth + 1)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Minimal `TCompactProtocol` writer used across workspace unit tests for building spec-compliant
+/// Parquet test fixtures without external `arrow`/`parquet` dependencies.
+#[doc(hidden)]
+pub struct CompactWriter {
+    pub buf: Vec<u8>,
+}
+
+impl Default for CompactWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompactWriter {
+    pub fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    pub fn write_varint_u64(&mut self, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            self.buf.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    pub fn write_field_hdr(&mut self, last_id: &mut i16, id: i16, wire: CompactType) {
+        let delta = id - *last_id;
+        if delta > 0 && delta <= 15 {
+            self.buf.push(((delta as u8) << 4) | (wire as u8));
+        } else {
+            self.buf.push(wire as u8);
+            self.write_i16(id);
+        }
+        *last_id = id;
+    }
+
+    pub fn write_stop(&mut self) {
+        self.buf.push(0);
+    }
+
+    pub fn write_bool_field(&mut self, last_id: &mut i16, id: i16, v: bool) {
+        self.write_field_hdr(
+            last_id,
+            id,
+            if v {
+                CompactType::BoolTrue
+            } else {
+                CompactType::BoolFalse
+            },
+        );
+    }
+
+    pub fn write_i16(&mut self, v: i16) {
+        self.write_i32(v as i32);
+    }
+
+    pub fn write_i32(&mut self, v: i32) {
+        let zz = ((v << 1) ^ (v >> 31)) as u32;
+        self.write_varint_u64(zz as u64);
+    }
+
+    pub fn write_i64(&mut self, v: i64) {
+        let zz = ((v << 1) ^ (v >> 63)) as u64;
+        self.write_varint_u64(zz);
+    }
+
+    pub fn write_i32_field(&mut self, last_id: &mut i16, id: i16, v: i32) {
+        self.write_field_hdr(last_id, id, CompactType::I32);
+        self.write_i32(v);
+    }
+
+    pub fn write_i64_field(&mut self, last_id: &mut i16, id: i16, v: i64) {
+        self.write_field_hdr(last_id, id, CompactType::I64);
+        self.write_i64(v);
+    }
+
+    pub fn write_binary(&mut self, b: &[u8]) {
+        self.write_varint_u64(b.len() as u64);
+        self.buf.extend_from_slice(b);
+    }
+
+    pub fn write_binary_field(&mut self, last_id: &mut i16, id: i16, b: &[u8]) {
+        self.write_field_hdr(last_id, id, CompactType::Binary);
+        self.write_binary(b);
+    }
+
+    pub fn write_str_field(&mut self, last_id: &mut i16, id: i16, s: &str) {
+        self.write_binary_field(last_id, id, s.as_bytes());
+    }
+
+    pub fn write_list_header(&mut self, elem: CompactType, len: usize) {
+        if len < 15 {
+            self.buf.push(((len as u8) << 4) | (elem as u8));
+        } else {
+            self.buf.push(0xf0 | (elem as u8));
+            self.write_varint_u64(len as u64);
+        }
+    }
+}

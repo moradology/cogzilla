@@ -53,7 +53,8 @@ pub trait ZarrStore: Send + Sync {
 
     /// Fetch the last `suffix_bytes` of `key` AND return `(bytes, total_size)` in a single
     /// round-trip when supported (e.g. HTTP/S3 `Range: bytes=-N` + `Content-Range`).
-    /// Default falls back to `size()` + `get_range()`.
+    /// Clamps `start = total_size.saturating_sub(suffix_bytes)` when the object is smaller than
+    /// `suffix_bytes`.
     fn get_suffix_with_size<'a>(
         &'a self,
         key: &'a str,
@@ -63,22 +64,31 @@ pub trait ZarrStore: Send + Sync {
             let Some(total_size) = self.size(key).await? else {
                 return Ok(None);
             };
-            if total_size < suffix_bytes {
-                return Err(ZarrError::Codec {
-                    codec: "sharding_indexed".into(),
-                    chunk_key: key.into(),
-                    detail: format!(
-                        "shard size {total_size} smaller than index size {suffix_bytes}"
-                    ),
-                });
-            }
-            let Some(raw) = self
-                .get_range(key, total_size - suffix_bytes, total_size)
-                .await?
-            else {
+            let start = total_size.saturating_sub(suffix_bytes);
+            let Some(raw) = self.get_range(key, start, total_size).await? else {
                 return Ok(None);
             };
             Ok(Some((raw, total_size)))
+        })
+    }
+
+    /// Fetch multiple `(offset, length)` byte ranges from a single store `key` in caller order.
+    /// Remote backends override this to coalesce adjacent column/chunk reads into fewer HTTP GETs.
+    fn get_ranges_for_key<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [(u64, u64)],
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(ranges.len());
+            for &(offset, len) in ranges {
+                let end = offset.checked_add(len).ok_or_else(|| ZarrError::Io {
+                    key: key.to_string(),
+                    message: format!("range {offset}+{len} overflows u64"),
+                })?;
+                out.push(self.get_range(key, offset, end).await?);
+            }
+            Ok(out)
         })
     }
 

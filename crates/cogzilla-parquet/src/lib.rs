@@ -1,0 +1,255 @@
+#![forbid(unsafe_code)]
+//! Minimal, pure-Rust Apache Parquet reader shared by `#713` (Kerchunk Parquet reference stores)
+//! and `#716` (serverless STAC-GeoParquet catalog).
+//!
+//! Avoids pulling heavy `arrow` / `parquet` / `thrift` crate trees while supporting:
+//! - Ranged footer open (`PAR1` + 4-byte metadata length) via 1-RTT speculative suffix reads
+//! - Row-group column byte-range calculation and statistics-based pruning
+//! - `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `BROTLI`, `ZSTD` pages (`DataPage` v1, `DataPageV2`, `DictionaryPage`)
+//! - `PLAIN`, `RLE_DICTIONARY` / `PLAIN_DICTIONARY`, `RLE`, and `DELTA_*` encodings
+//! - Flat scalar columns, nested `STRUCT`s (`bbox.{xmin,ymin,xmax,ymax}`), and `MAP<K, V>` (`assets`)
+
+pub mod compact;
+pub mod encoding;
+pub mod metadata;
+
+pub use encoding::{DecodedColumn, TypedValues, decode_column_chunk};
+pub use metadata::{
+    ColumnChunkMetaData, ColumnMetaData, ColumnStats, CompressionCodec, Encoding, FileMetaData,
+    FooterParse, LeafColumn, MAX_FOOTER_METADATA_BYTES, PARQUET_MAGIC, PhysicalType, Repetition,
+    RowGroupMetaData, SPECULATIVE_FOOTER_BYTES, SchemaElement, parse_file_metadata,
+    parse_footer_from_tail,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ParquetError {
+    #[error("invalid Parquet format: {0}")]
+    Format(String),
+    #[error("Thrift CompactProtocol decode error: {0}")]
+    Thrift(String),
+    #[error("Parquet page codec error: {0}")]
+    Codec(String),
+    #[error("unsupported Parquet feature: {0}")]
+    Unsupported(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compact::{CompactType, CompactWriter};
+
+    fn write_plain_bytes_page(strings: &[&[u8]], codec: CompressionCodec) -> (Vec<u8>, usize, usize) {
+        let mut raw = Vec::new();
+        for s in strings {
+            raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            raw.extend_from_slice(s);
+        }
+        let uncomp = raw.len();
+        let comp = match codec {
+            CompressionCodec::Snappy => snap::raw::Encoder::new().compress_vec(&raw).unwrap(),
+            CompressionCodec::Zstd => cogzilla_codec::compress_zstd(&raw, 3).unwrap(),
+            CompressionCodec::Gzip => cogzilla_codec::compress_gzip(&raw).unwrap(),
+            CompressionCodec::Uncompressed => raw,
+            CompressionCodec::Brotli => unreachable!(),
+        };
+
+        let mut hdr = CompactWriter::new();
+        let mut last = 0i16;
+        hdr.write_i32_field(&mut last, 1, 0); // DATA_PAGE
+        hdr.write_i32_field(&mut last, 2, uncomp as i32);
+        hdr.write_i32_field(&mut last, 3, comp.len() as i32);
+        hdr.write_field_hdr(&mut last, 5, CompactType::Struct);
+        let mut dh = 0i16;
+        hdr.write_i32_field(&mut dh, 1, strings.len() as i32);
+        hdr.write_i32_field(&mut dh, 2, Encoding::Plain as i32);
+        hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
+        hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
+        hdr.write_stop();
+        hdr.write_stop();
+
+        let mut out = hdr.buf;
+        out.extend_from_slice(&comp);
+        let clen = out.len();
+        (out, uncomp, clen)
+    }
+
+    #[test]
+    fn parses_footer_and_decodes_snappy_zstd_dict_and_nullable_columns() {
+        // Construct a valid minimal Parquet file with:
+        // col0: "path" (REQUIRED BYTE_ARRAY, SNAPPY, PLAIN)
+        // col1: "offset" (OPTIONAL INT64, ZSTD, RLE_DICTIONARY)
+        let mut file = Vec::from(*PARQUET_MAGIC);
+
+        let path_off = file.len() as i64;
+        let (path_page, p_uncomp, p_comp) = write_plain_bytes_page(
+            &[b"https://cdn/granule.nc", b"https://cdn/granule.nc"],
+            CompressionCodec::Snappy,
+        );
+        file.extend_from_slice(&path_page);
+
+        // col1 dictionary page: [100i64, 500i64]
+        let dict_off = file.len() as i64;
+        let mut dict_raw = Vec::new();
+        dict_raw.extend_from_slice(&100i64.to_le_bytes());
+        dict_raw.extend_from_slice(&500i64.to_le_bytes());
+        let dict_comp = cogzilla_codec::compress_zstd(&dict_raw, 3).unwrap();
+        let mut d_hdr = CompactWriter::new();
+        let mut l = 0;
+        d_hdr.write_i32_field(&mut l, 1, 2); // DICTIONARY_PAGE
+        d_hdr.write_i32_field(&mut l, 2, dict_raw.len() as i32);
+        d_hdr.write_i32_field(&mut l, 3, dict_comp.len() as i32);
+        d_hdr.write_field_hdr(&mut l, 7, CompactType::Struct);
+        let mut dl = 0;
+        d_hdr.write_i32_field(&mut dl, 1, 2);
+        d_hdr.write_i32_field(&mut dl, 2, Encoding::Plain as i32);
+        d_hdr.write_stop();
+        d_hdr.write_stop();
+        file.extend_from_slice(&d_hdr.buf);
+        file.extend_from_slice(&dict_comp);
+
+        // col1 data page: row 0 present (def=1, dict[0]=100), row 1 null (def=0)
+        let data_off = file.len() as i64;
+        let mut dp_raw = Vec::new();
+        // def_levels (bit_width=1, 2 values [1, 0] -> bit-packed 1 group = 8 values = byte 0x01; len=3: varint(3), 0x01)
+        let def_rle = [0x03u8, 0x01u8];
+        dp_raw.extend_from_slice(&(def_rle.len() as u32).to_le_bytes());
+        dp_raw.extend_from_slice(&def_rle);
+        // RLE_DICTIONARY: bit_width = 1, 1 value (index 0) -> RLE repeat (count 1 -> hdr=2, byte 0x00)
+        dp_raw.push(1);
+        dp_raw.extend_from_slice(&[0x02, 0x00]);
+        let dp_comp = cogzilla_codec::compress_zstd(&dp_raw, 3).unwrap();
+
+        let mut dp_hdr = CompactWriter::new();
+        let mut l = 0;
+        dp_hdr.write_i32_field(&mut l, 1, 0); // DATA_PAGE
+        dp_hdr.write_i32_field(&mut l, 2, dp_raw.len() as i32);
+        dp_hdr.write_i32_field(&mut l, 3, dp_comp.len() as i32);
+        dp_hdr.write_field_hdr(&mut l, 5, CompactType::Struct);
+        let mut dh = 0;
+        dp_hdr.write_i32_field(&mut dh, 1, 2);
+        dp_hdr.write_i32_field(&mut dh, 2, Encoding::RleDictionary as i32);
+        dp_hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
+        dp_hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
+        dp_hdr.write_stop();
+        dp_hdr.write_stop();
+        file.extend_from_slice(&dp_hdr.buf);
+        file.extend_from_slice(&dp_comp);
+        let col1_total_comp = file.len() as i64 - dict_off;
+
+        // Build FileMetaData
+        let mut fmd = CompactWriter::new();
+        let mut fl = 0;
+        fmd.write_i32_field(&mut fl, 1, 2); // version
+        // schema list
+        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 3);
+        // root
+        let mut sl = 0;
+        fmd.write_str_field(&mut sl, 4, "schema");
+        fmd.write_i32_field(&mut sl, 5, 2);
+        fmd.write_stop();
+        // path
+        let mut sl = 0;
+        fmd.write_i32_field(&mut sl, 1, PhysicalType::ByteArray as i32);
+        fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
+        fmd.write_str_field(&mut sl, 4, "path");
+        fmd.write_stop();
+        // offset
+        let mut sl = 0;
+        fmd.write_i32_field(&mut sl, 1, PhysicalType::Int64 as i32);
+        fmd.write_i32_field(&mut sl, 3, Repetition::Optional as i32);
+        fmd.write_str_field(&mut sl, 4, "offset");
+        fmd.write_stop();
+
+        fmd.write_i64_field(&mut fl, 3, 2); // num_rows
+
+        // row_groups
+        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 1);
+        let mut rl = 0;
+        fmd.write_field_hdr(&mut rl, 1, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 2);
+        // cc0
+        let mut cc = 0;
+        fmd.write_i64_field(&mut cc, 2, path_off);
+        fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
+        let mut cm = 0;
+        fmd.write_i32_field(&mut cm, 1, PhysicalType::ByteArray as i32);
+        fmd.write_field_hdr(&mut cm, 2, CompactType::List);
+        fmd.write_list_header(CompactType::I32, 1);
+        fmd.write_i32(Encoding::Plain as i32);
+        fmd.write_field_hdr(&mut cm, 3, CompactType::List);
+        fmd.write_list_header(CompactType::Binary, 1);
+        fmd.write_binary(b"path");
+        fmd.write_i32_field(&mut cm, 4, CompressionCodec::Snappy as i32);
+        fmd.write_i64_field(&mut cm, 5, 2);
+        fmd.write_i64_field(&mut cm, 6, p_uncomp as i64);
+        fmd.write_i64_field(&mut cm, 7, p_comp as i64);
+        fmd.write_i64_field(&mut cm, 9, path_off);
+        fmd.write_stop();
+        fmd.write_stop();
+
+        // cc1
+        let mut cc = 0;
+        fmd.write_i64_field(&mut cc, 2, dict_off);
+        fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
+        let mut cm = 0;
+        fmd.write_i32_field(&mut cm, 1, PhysicalType::Int64 as i32);
+        fmd.write_field_hdr(&mut cm, 2, CompactType::List);
+        fmd.write_list_header(CompactType::I32, 1);
+        fmd.write_i32(Encoding::RleDictionary as i32);
+        fmd.write_field_hdr(&mut cm, 3, CompactType::List);
+        fmd.write_list_header(CompactType::Binary, 1);
+        fmd.write_binary(b"offset");
+        fmd.write_i32_field(&mut cm, 4, CompressionCodec::Zstd as i32);
+        fmd.write_i64_field(&mut cm, 5, 2);
+        fmd.write_i64_field(&mut cm, 6, (dict_raw.len() + dp_raw.len()) as i64);
+        fmd.write_i64_field(&mut cm, 7, col1_total_comp);
+        fmd.write_i64_field(&mut cm, 9, data_off);
+        fmd.write_i64_field(&mut cm, 11, dict_off);
+        fmd.write_stop();
+        fmd.write_stop();
+
+        fmd.write_i64_field(&mut rl, 2, 64);
+        fmd.write_i64_field(&mut rl, 3, 2);
+        fmd.write_stop();
+
+        // kv metadata
+        fmd.write_field_hdr(&mut fl, 5, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 1);
+        let mut kl = 0;
+        fmd.write_str_field(&mut kl, 1, "geo");
+        fmd.write_str_field(&mut kl, 2, r#"{"primary_column":"geometry"}"#);
+        fmd.write_stop();
+        fmd.write_stop();
+
+        let meta_bytes = fmd.buf;
+        file.extend_from_slice(&meta_bytes);
+        file.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+        file.extend_from_slice(PARQUET_MAGIC);
+
+        let fsize = file.len() as u64;
+        let FooterParse::Complete(parsed) = parse_footer_from_tail(&file, fsize).unwrap() else {
+            panic!("expected complete footer");
+        };
+        assert_eq!(parsed.num_rows, 2);
+        assert_eq!(parsed.key_value_metadata.get("geo").unwrap(), r#"{"primary_column":"geometry"}"#);
+
+        let rg = &parsed.row_groups[0];
+        let cm0 = rg.columns[0].meta_data.as_ref().unwrap();
+        let (s0, e0) = cm0.byte_range(fsize).unwrap();
+        let dc0 = decode_column_chunk(parsed.leaf_by_path(&["path"]).unwrap(), cm0, &file[s0 as usize..e0 as usize]).unwrap();
+        assert_eq!(
+            dc0.into_flat_strings().unwrap(),
+            vec![
+                Some("https://cdn/granule.nc".to_string()),
+                Some("https://cdn/granule.nc".to_string()),
+            ]
+        );
+
+        let cm1 = rg.columns[1].meta_data.as_ref().unwrap();
+        let (s1, e1) = cm1.byte_range(fsize).unwrap();
+        let dc1 = decode_column_chunk(parsed.leaf_by_path(&["offset"]).unwrap(), cm1, &file[s1 as usize..e1 as usize]).unwrap();
+        assert_eq!(dc1.into_flat_i64().unwrap(), vec![Some(100), None]);
+    }
+}

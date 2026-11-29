@@ -990,19 +990,8 @@ impl ZarrStore for ServerZarrStore {
                             else {
                                 return Ok(None);
                             };
-                            if total_size < suffix_bytes {
-                                return Err(ZarrError::Codec {
-                                    codec: "sharding_indexed".into(),
-                                    chunk_key: key_owned,
-                                    detail: format!(
-                                        "shard size {total_size} smaller than index size {suffix_bytes}"
-                                    ),
-                                });
-                            }
-                            match io
-                                .fetch_uri_range(&uri, total_size - suffix_bytes, total_size)
-                                .await
-                            {
+                            let start = total_size.saturating_sub(suffix_bytes);
+                            match io.fetch_uri_range(&uri, start, total_size).await {
                                 Ok(bytes) => Ok(Some((bytes, total_size))),
                                 Err(err) => map_io_err(key_owned, err),
                             }
@@ -1011,6 +1000,22 @@ impl ZarrStore for ServerZarrStore {
                 })
             }
             Self::Virtual(vs) => vs.get_suffix_with_size(key, suffix_bytes),
+        }
+    }
+
+    fn get_ranges_for_key<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [(u64, u64)],
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        match self {
+            Self::Local { fs, .. } => fs.get_ranges_for_key(key, ranges),
+            Self::Remote { base_uri, io } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let io = Arc::clone(io);
+                Box::pin(async move { remote_get_ranges(&io, &uri, ranges).await })
+            }
+            Self::Virtual(vs) => vs.get_ranges_for_key(key, ranges),
         }
     }
 
@@ -1704,6 +1709,27 @@ fn split_bbox_ext(seg: &str) -> (String, Option<String>) {
     (seg.to_string(), None)
 }
 
+async fn maybe_upgrade_kerchunk_parquet(
+    store: &ServerZarrStore,
+    manifest_uri: &str,
+    hierarchy: Arc<ZarrHierarchy>,
+) -> Result<(Arc<ZarrHierarchy>, Option<Arc<dyn ZarrStore>>), ZarrError> {
+    if hierarchy.open_mode == cogzilla_zarr::OpenMode::V2Consolidated
+        && let Some(zmeta_bytes) = store.get(".zmetadata").await?
+        && cogzilla_zarr::is_kerchunk_parquet_store(manifest_uri, &zmeta_bytes)
+    {
+        let pstore = cogzilla_zarr::ParquetRefStore::from_zmetadata_bytes(
+            store.clone(),
+            manifest_uri,
+            &zmeta_bytes,
+        )?;
+        let h = Arc::new(pstore.hierarchy().clone());
+        let vs: Arc<dyn ZarrStore> = Arc::new(pstore);
+        return Ok((h, Some(vs)));
+    }
+    Ok((hierarchy, None))
+}
+
 async fn open_remote_hierarchy(
     store: &ServerZarrStore,
     base_uri: &str,
@@ -1732,7 +1758,7 @@ async fn open_remote_hierarchy(
         return Ok((hierarchy, Some(vs)));
     }
     let hierarchy = Arc::new(ZarrHierarchy::open(store).await?);
-    Ok((hierarchy, None))
+    maybe_upgrade_kerchunk_parquet(store, base_uri, hierarchy).await
 }
 
 async fn open_store_and_hierarchy(
@@ -1802,7 +1828,12 @@ async fn open_store_and_hierarchy(
                 (ServerZarrStore::Virtual(Arc::clone(&vs)), h, Some(vs))
             } else {
                 let h = Arc::new(ZarrHierarchy::open(&store).await?);
-                (store, h, None)
+                let (h, vs_opt) = maybe_upgrade_kerchunk_parquet(&store, url, h).await?;
+                let out_s = match &vs_opt {
+                    Some(vs) => ServerZarrStore::Virtual(Arc::clone(vs)),
+                    None => store,
+                };
+                (out_s, h, vs_opt)
             };
             ZARR_METRICS.stores_opened.fetch_add(1, Ordering::Relaxed);
             let stamp = cache.budget.touch();
@@ -4246,6 +4277,381 @@ mod tests {
         eprintln!("KERCHUNK_INFO_JSON={info_json}");
         eprintln!("KERCHUNK_POINT_JSON={pt_json}");
         eprintln!("KERCHUNK_PNG_BYTES={}", tile_bytes.len());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn kerchunk_parquet_serves_info_preview_and_coalesces_single_rowgroup() {
+        use cogzilla_parquet::compact::{CompactType, CompactWriter};
+        use cogzilla_parquet::{CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition};
+        use cogzilla_zarr::hdf5_fletcher32;
+        use http_body_util::BodyExt;
+        use std::collections::HashMap;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn wrap_v1(num_values: usize, raw: &[u8], comp: &[u8]) -> (Vec<u8>, usize, usize) {
+            let mut hdr = CompactWriter::new();
+            let mut last = 0;
+            hdr.write_i32_field(&mut last, 1, 0);
+            hdr.write_i32_field(&mut last, 2, raw.len() as i32);
+            hdr.write_i32_field(&mut last, 3, comp.len() as i32);
+            hdr.write_field_hdr(&mut last, 5, CompactType::Struct);
+            let mut dh = 0;
+            hdr.write_i32_field(&mut dh, 1, num_values as i32);
+            hdr.write_i32_field(&mut dh, 2, Encoding::Plain as i32);
+            hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
+            hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
+            hdr.write_stop();
+            hdr.write_stop();
+            let mut page = hdr.buf;
+            page.extend_from_slice(comp);
+            let clen = page.len();
+            (page, raw.len(), clen)
+        }
+
+        fn opt_bytes(vals: &[Option<&[u8]>]) -> (Vec<u8>, usize, usize) {
+            let mut raw = Vec::new();
+            let mut bits = 0u8;
+            for (i, v) in vals.iter().enumerate() {
+                if v.is_some() {
+                    bits |= 1 << i;
+                }
+            }
+            let def_rle = [0x03u8, bits];
+            raw.extend_from_slice(&(def_rle.len() as u32).to_le_bytes());
+            raw.extend_from_slice(&def_rle);
+            for v in vals.iter().flatten() {
+                raw.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                raw.extend_from_slice(v);
+            }
+            let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
+            wrap_v1(vals.len(), &raw, &comp)
+        }
+
+        fn req_i64(vals: &[i64]) -> (Vec<u8>, usize, usize) {
+            let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let comp = cogzilla_codec::compress_zstd(&raw, 3).unwrap();
+            wrap_v1(vals.len(), &raw, &comp)
+        }
+
+        // Build 32x32 field into four 16x16 fletcher32+zlib chunks across 2 Parquet RowGroups:
+        // RG0 = [0.0, 0.1] (padded far away from RG1 so we assert RG0 byte range is NEVER touched),
+        // RG1 = [1.0, 1.1] stored inside granule.nc!
+        let mk_chunk = |r0: usize, c0: usize| {
+            let mut vals = Vec::with_capacity(256);
+            for dr in 0..16usize {
+                for dc in 0..16usize {
+                    let x = (c0 + dc) as f32 / 31.0;
+                    let y = (r0 + dr) as f32 / 31.0;
+                    vals.push(20.0 + 60.0 * (0.5 + 0.5 * ((x * 5.0).cos() * (y * 4.0).sin())));
+                }
+            }
+            let mut raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            raw.extend_from_slice(&hdf5_fletcher32(&raw).to_le_bytes());
+            cogzilla_codec::compress_zlib(&raw).unwrap()
+        };
+        let q0 = mk_chunk(0, 0);
+        let q1 = mk_chunk(0, 16);
+        let q2 = mk_chunk(16, 0);
+        let q3 = mk_chunk(16, 16);
+
+        let mut nc_blob = Vec::new();
+        let off_q0 = 0i64;
+        nc_blob.extend_from_slice(&q0);
+        let off_q1 = nc_blob.len() as i64;
+        nc_blob.extend_from_slice(&q1);
+        let off_q2 = nc_blob.len() as i64;
+        nc_blob.extend_from_slice(&q2);
+        let off_q3 = nc_blob.len() as i64;
+        nc_blob.extend_from_slice(&q3);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let nc_uri = format!("http://{addr}/netcdf/pq_granule.nc");
+
+        let rows = [
+            (nc_uri.as_str(), off_q0, q0.len() as i64, None),
+            (nc_uri.as_str(), off_q1, q1.len() as i64, None),
+            (nc_uri.as_str(), off_q2, q2.len() as i64, None),
+            (nc_uri.as_str(), off_q3, q3.len() as i64, None),
+        ];
+        let mut pfile = Vec::from(*PARQUET_MAGIC);
+        let mut rgs_meta = Vec::new();
+        let mut rg0_end = 0usize;
+        for (rg_i, rg_slice) in rows.chunks(2).enumerate() {
+            let mut cols_meta = Vec::new();
+            let p_off = pfile.len() as i64;
+            let p_page = opt_bytes(&[Some(rg_slice[0].0.as_bytes()), Some(rg_slice[1].0.as_bytes())]);
+            pfile.extend_from_slice(&p_page.0);
+            cols_meta.push((PhysicalType::ByteArray, "path", p_off, p_page.1, p_page.2));
+
+            let o_off = pfile.len() as i64;
+            let o_page = req_i64(&[rg_slice[0].1, rg_slice[1].1]);
+            pfile.extend_from_slice(&o_page.0);
+            cols_meta.push((PhysicalType::Int64, "offset", o_off, o_page.1, o_page.2));
+
+            let s_off = pfile.len() as i64;
+            let s_page = req_i64(&[rg_slice[0].2, rg_slice[1].2]);
+            pfile.extend_from_slice(&s_page.0);
+            cols_meta.push((PhysicalType::Int64, "size", s_off, s_page.1, s_page.2));
+
+            let r_off = pfile.len() as i64;
+            let r_page = opt_bytes(&[rg_slice[0].3, rg_slice[1].3]);
+            pfile.extend_from_slice(&r_page.0);
+            cols_meta.push((PhysicalType::ByteArray, "raw", r_off, r_page.1, r_page.2));
+
+            if rg_i == 0 {
+                rg0_end = pfile.len();
+                // Pad 96 KiB between RG0 and RG1 so speculative 64 KiB suffix open stays strictly
+                // above RG0 and only covers RG1 + footer (or proves RG0 bytes are never requested!).
+                pfile.resize(pfile.len() + 96 * 1024, 0u8);
+            }
+            rgs_meta.push(cols_meta);
+        }
+
+        let mut fmd = CompactWriter::new();
+        let mut fl = 0;
+        fmd.write_i32_field(&mut fl, 1, 2);
+        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, 5);
+        let mut sl = 0;
+        fmd.write_str_field(&mut sl, 4, "schema");
+        fmd.write_i32_field(&mut sl, 5, 4);
+        fmd.write_stop();
+        for (name, pt, rep) in [
+            ("path", PhysicalType::ByteArray, Repetition::Optional),
+            ("offset", PhysicalType::Int64, Repetition::Required),
+            ("size", PhysicalType::Int64, Repetition::Required),
+            ("raw", PhysicalType::ByteArray, Repetition::Optional),
+        ] {
+            let mut sl = 0;
+            fmd.write_i32_field(&mut sl, 1, pt as i32);
+            fmd.write_i32_field(&mut sl, 3, rep as i32);
+            fmd.write_str_field(&mut sl, 4, name);
+            fmd.write_stop();
+        }
+        fmd.write_i64_field(&mut fl, 3, 4);
+        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, rgs_meta.len());
+        for rg_cols in &rgs_meta {
+            let mut rl = 0;
+            fmd.write_field_hdr(&mut rl, 1, CompactType::List);
+            fmd.write_list_header(CompactType::Struct, rg_cols.len());
+            for &(pt, name, off, uncomp, comp) in rg_cols {
+                let mut cc = 0;
+                fmd.write_i64_field(&mut cc, 2, off);
+                fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
+                let mut cm = 0;
+                fmd.write_i32_field(&mut cm, 1, pt as i32);
+                fmd.write_field_hdr(&mut cm, 2, CompactType::List);
+                fmd.write_list_header(CompactType::I32, 1);
+                fmd.write_i32(Encoding::Plain as i32);
+                fmd.write_field_hdr(&mut cm, 3, CompactType::List);
+                fmd.write_list_header(CompactType::Binary, 1);
+                fmd.write_binary(name.as_bytes());
+                fmd.write_i32_field(&mut cm, 4, CompressionCodec::Zstd as i32);
+                fmd.write_i64_field(&mut cm, 5, 2);
+                fmd.write_i64_field(&mut cm, 6, uncomp as i64);
+                fmd.write_i64_field(&mut cm, 7, comp as i64);
+                fmd.write_i64_field(&mut cm, 9, off);
+                fmd.write_stop();
+                fmd.write_stop();
+            }
+            fmd.write_i64_field(&mut rl, 2, 128);
+            fmd.write_i64_field(&mut rl, 3, 2);
+            fmd.write_stop();
+        }
+        fmd.write_stop();
+        pfile.extend_from_slice(&fmd.buf);
+        pfile.extend_from_slice(&(fmd.buf.len() as u32).to_le_bytes());
+        pfile.extend_from_slice(PARQUET_MAGIC);
+
+        let lat_bytes: Vec<u8> = (0..32)
+            .map(|r| 31.0f64 - (r as f64) * 2.0)
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let lon_bytes: Vec<u8> = (0..32)
+            .map(|c| -31.0f64 + (c as f64) * 2.0)
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut c_lat = Vec::new();
+        for &b in &lat_bytes { c_lat.push(b); }
+        let mut c_lon = Vec::new();
+        for &b in &lon_bytes { c_lon.push(b); }
+
+        let zmeta = serde_json::json!({
+            "zarr_consolidated_format": 1,
+            "record_size": 100000,
+            "metadata": {
+                ".zgroup": { "zarr_format": 2 },
+                "lat/.zarray": { "zarr_format": 2, "shape": [32], "chunks": [32], "dtype": "<f8", "fill_value": null, "order": "C", "compressor": null },
+                "lat/.zattrs": { "_ARRAY_DIMENSIONS": ["lat"], "units": "degrees_north" },
+                "lon/.zarray": { "zarr_format": 2, "shape": [32], "chunks": [32], "dtype": "<f8", "fill_value": null, "order": "C", "compressor": null },
+                "lon/.zattrs": { "_ARRAY_DIMENSIONS": ["lon"], "units": "degrees_east" },
+                "sst/.zarray": {
+                    "zarr_format": 2, "shape": [32, 32], "chunks": [16, 16],
+                    "dtype": "<f4", "fill_value": "NaN", "order": "C", "dimension_separator": ".",
+                    "filters": [{"id": "fletcher32"}], "compressor": {"id": "zlib", "level": 6}
+                },
+                "sst/.zattrs": { "_ARRAY_DIMENSIONS": ["lat", "lon"], "units": "degC" }
+            }
+        });
+
+        let mut routes: HashMap<String, Vec<u8>> = HashMap::new();
+        routes.insert("/store.parq/.zmetadata".into(), serde_json::to_vec(&zmeta).unwrap());
+        routes.insert("/store.parq/lat/0".into(), c_lat);
+        routes.insert("/store.parq/lon/0".into(), c_lon);
+        routes.insert("/store.parq/sst/refs.0.parq".into(), pfile);
+        routes.insert("/netcdf/pq_granule.nc".into(), nc_blob);
+        let routes = Arc::new(routes);
+
+        let parq_reqs = Arc::new(AtomicU64::new(0));
+        let parq_rg0_touched = Arc::new(AtomicU64::new(0));
+        let routes_srv = Arc::clone(&routes);
+        let pq_srv = Arc::clone(&parq_reqs);
+        let rg0_srv = Arc::clone(&parq_rg0_touched);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes_h = Arc::clone(&routes_srv);
+                let pq_h = Arc::clone(&pq_srv);
+                let rg0_h = Arc::clone(&rg0_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        let req_str = String::from_utf8_lossy(&buf[..n]);
+                        let mut lines = req_str.lines();
+                        let first = lines.next().unwrap_or("");
+                        let mut parts = first.split_whitespace();
+                        let method = parts.next().unwrap_or("GET");
+                        let path = parts.next().unwrap_or("/");
+                        let mut range_hdr = None;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("range")
+                            {
+                                range_hdr = Some(v.trim().to_string());
+                            }
+                        }
+                        let (hdr, body) = if let Some(blob) = routes_h.get(path) {
+                            if method == "HEAD" {
+                                (
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"pq-v1\"\r\n\r\n",
+                                        blob.len()
+                                    ),
+                                    Vec::new(),
+                                )
+                            } else if let Some(r) = range_hdr {
+                                if path.contains("/sst/") && path.ends_with(".parq") {
+                                    pq_h.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let spec = r.strip_prefix("bytes=").unwrap();
+                                let (s, e) = if let Some(suf) = spec.strip_prefix('-') {
+                                    let tail_len: usize = suf.parse().unwrap();
+                                    (blob.len().saturating_sub(tail_len), blob.len() - 1)
+                                } else {
+                                    let (s_str, e_str) = spec.split_once('-').unwrap();
+                                    let s: usize = s_str.parse().unwrap();
+                                    let e: usize = e_str.parse::<usize>().unwrap().min(blob.len() - 1);
+                                    (s, e)
+                                };
+                                if path.ends_with(".parq") && s < rg0_end {
+                                    rg0_h.fetch_add(1, Ordering::Relaxed);
+                                }
+                                (
+                                    format!(
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {s}-{e}/{}\r\nContent-Length: {}\r\n\r\n",
+                                        blob.len(),
+                                        e - s + 1
+                                    ),
+                                    blob[s..=e].to_vec(),
+                                )
+                            } else {
+                                if path.ends_with(".parq") {
+                                    pq_h.fetch_add(1, Ordering::Relaxed);
+                                    rg0_h.fetch_add(1, Ordering::Relaxed);
+                                }
+                                (
+                                    format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"pq-v1\"\r\n\r\n",
+                                        blob.len()
+                                    ),
+                                    blob.clone(),
+                                )
+                            }
+                        } else {
+                            (
+                                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into(),
+                                Vec::new(),
+                            )
+                        };
+                        if sock.write_all(hdr.as_bytes()).await.is_err()
+                            || (!body.is_empty() && sock.write_all(&body).await.is_err())
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+        let store_url = format!("http://{addr}/store.parq");
+
+        // 1) /zarr/info (opens .zmetadata with ZERO Parquet file reads!)
+        let r_info = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/info?url={store_url}&variable=sst"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_info.status(), StatusCode::OK);
+        assert_eq!(
+            parq_reqs.load(Ordering::Relaxed),
+            0,
+            "opening Kerchunk Parquet /info must fetch 0 Parquet files"
+        );
+
+        // 2) Render southern-half bbox (-32,-32,32,-6) strictly inside RowGroup 1 (chunks 1.0 & 1.1)!
+        let r_bbox = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!(
+                    "/zarr/bbox/-32,-32,32,-6/256x104.png?url={store_url}&variable=sst&colormap=plasma&rescale=20,80"
+                ))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_bbox.status(), StatusCode::OK);
+        let bbox_png = r_bbox.into_body().collect().await.unwrap().to_bytes();
+        assert!(bbox_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        if let Ok(p) = std::env::var("COGZILLA_WRITE_PARQUET_PREVIEW") {
+            let _ = std::fs::write(p, &bbox_png);
+        }
+
+        // Only 1 suffix footer GET + 1 coalesced RowGroup 1 GET on refs.0.parq, and RG0 untouched!
+        assert_eq!(parq_rg0_touched.load(Ordering::Relaxed), 0, "RowGroup 0 must NOT be read");
+        assert!(
+            parq_reqs.load(Ordering::Relaxed) <= 2,
+            "expected <= 2 Range GETs (1 suffix footer + 1 coalesced RowGroup), got {}",
+            parq_reqs.load(Ordering::Relaxed)
+        );
+
+        eprintln!("PARQUET_ZARR_RANGE_GETS={}", parq_reqs.load(Ordering::Relaxed));
+        eprintln!("PARQUET_ZARR_PNG_BYTES={}", bbox_png.len());
 
         srv.abort();
     }

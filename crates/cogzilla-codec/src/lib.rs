@@ -405,6 +405,29 @@ pub fn zstd_to_vec(src: &[u8], expected: usize) -> Result<Vec<u8>, CodecError> {
     Ok(dst)
 }
 
+/// Decompress a Brotli stream into an owned `Vec<u8>`, enforcing an upper cap of `max_bytes`.
+pub fn brotli_to_vec(src: &[u8], max_bytes: usize) -> Result<Vec<u8>, CodecError> {
+    use std::io::Read;
+    let mut decoder = brotli::Decompressor::new(src, 4096);
+    let mut out = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| CodecError::Deflate(format!("brotli decompress error: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_bytes {
+            return Err(CodecError::Deflate(format!(
+                "brotli output exceeded cap of {max_bytes} bytes"
+            )));
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
 /// Hard upper bound on a single decoded TIFF tile/strip (128 MiB) to prevent integer wrap
 /// overflows and zip-bomb OOMs on hostile remote GeoTIFFs.
 const MAX_DECODED_TILE_BYTES: usize = 128 * 1024 * 1024;

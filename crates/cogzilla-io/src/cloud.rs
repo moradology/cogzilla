@@ -791,6 +791,72 @@ pub async fn fetch_gcs_range(
     .await
 }
 
+/// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Google Cloud Storage and return
+/// `(tail_bytes, total_size)` when `Content-Range` includes the object length.
+pub async fn fetch_gcs_suffix_with_size(
+    client: &reqwest::Client,
+    bucket: &str,
+    key: &str,
+    cfg: &GcsConfig,
+    token_cache: &GcsTokenCache,
+    suffix_bytes: u64,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<(Bytes, Option<u64>), IoError> {
+    let range_hdr = format!("bytes=-{suffix_bytes}");
+    let resp = fetch_gcs_inner_with_header(
+        client,
+        bucket,
+        key,
+        cfg,
+        token_cache,
+        None,
+        Some(&range_hdr),
+        Some(usize::try_from(suffix_bytes).unwrap_or(usize::MAX)),
+        metrics,
+        limiter,
+    )
+    .await?;
+    let bytes = if resp.bytes.len() as u64 > suffix_bytes {
+        resp.bytes
+            .slice((resp.bytes.len() - suffix_bytes as usize)..)
+    } else {
+        resp.bytes
+    };
+    Ok((bytes, resp.total_size))
+}
+
+/// Fetch `[0, 1)` from Google Cloud Storage to obtain the total object size from `Content-Range`.
+pub async fn fetch_gcs_size(
+    client: &reqwest::Client,
+    bucket: &str,
+    key: &str,
+    cfg: &GcsConfig,
+    token_cache: &GcsTokenCache,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<Option<u64>, IoError> {
+    match fetch_gcs_inner_with_header(
+        client,
+        bucket,
+        key,
+        cfg,
+        token_cache,
+        Some((0, 1)),
+        None,
+        Some(1),
+        metrics,
+        limiter,
+    )
+    .await
+    {
+        Ok(resp) => Ok(resp.total_size),
+        Err(IoError::HttpStatus { status: 404, .. }) => Ok(None),
+        Err(IoError::HttpStatus { status: 416, .. }) => Ok(Some(0)),
+        Err(e) => Err(e),
+    }
+}
+
 /// Fetch a full object from Google Cloud Storage with AIMD concurrency control, retry, and a hard byte cap.
 pub async fn fetch_gcs_object_capped(
     client: &reqwest::Client,
@@ -828,9 +894,31 @@ async fn fetch_gcs_inner(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
+    Ok(fetch_gcs_inner_with_header(
+        client, bucket, key, cfg, token_cache, range, None, max_bytes, metrics, limiter,
+    )
+    .await?
+    .bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_gcs_inner_with_header(
+    client: &reqwest::Client,
+    bucket: &str,
+    key: &str,
+    cfg: &GcsConfig,
+    token_cache: &GcsTokenCache,
+    range: Option<(u64, u64)>,
+    range_hdr_override: Option<&str>,
+    max_bytes: Option<usize>,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<crate::backend::RangeResponse, IoError> {
     let canonical_uri = format!("/{}/{}", bucket, encode_path(key));
     let url = format!("{}{}", cfg.endpoint, canonical_uri);
-    let range_hdr = range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1)));
+    let range_hdr = range_hdr_override
+        .map(str::to_string)
+        .or_else(|| range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1))));
     let hmac_pair = (!cfg.no_sign)
         .then(|| cfg.hmac_access_key.as_deref().zip(cfg.hmac_secret_key.as_deref()))
         .flatten();
@@ -845,7 +933,7 @@ async fn fetch_gcs_inner(
     };
 
     let redacted_url = crate::backend::redact_http_url(&url);
-    crate::retry::execute_get_bytes_with_retry(
+    crate::retry::execute_get_with_retry(
         || {
             let mut req = client.get(&url);
             if let Some(rh) = &range_hdr {
@@ -946,6 +1034,64 @@ pub async fn fetch_azure_range(
     fetch_azure_inner(client, target, cfg, Some((start, end)), None, metrics, limiter).await
 }
 
+/// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Azure Blob Storage and return
+/// `(tail_bytes, total_size)` when `Content-Range` includes the blob length.
+pub async fn fetch_azure_suffix_with_size(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    suffix_bytes: u64,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<(Bytes, Option<u64>), IoError> {
+    let range_hdr = format!("bytes=-{suffix_bytes}");
+    let resp = fetch_azure_inner_with_header(
+        client,
+        target,
+        cfg,
+        None,
+        Some(&range_hdr),
+        Some(usize::try_from(suffix_bytes).unwrap_or(usize::MAX)),
+        metrics,
+        limiter,
+    )
+    .await?;
+    let bytes = if resp.bytes.len() as u64 > suffix_bytes {
+        resp.bytes
+            .slice((resp.bytes.len() - suffix_bytes as usize)..)
+    } else {
+        resp.bytes
+    };
+    Ok((bytes, resp.total_size))
+}
+
+/// Fetch `[0, 1)` from Azure Blob Storage to obtain total blob size from `Content-Range`.
+pub async fn fetch_azure_size(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<Option<u64>, IoError> {
+    match fetch_azure_inner_with_header(
+        client,
+        target,
+        cfg,
+        Some((0, 1)),
+        None,
+        Some(1),
+        metrics,
+        limiter,
+    )
+    .await
+    {
+        Ok(resp) => Ok(resp.total_size),
+        Err(IoError::HttpStatus { status: 404, .. }) => Ok(None),
+        Err(IoError::HttpStatus { status: 416, .. }) => Ok(Some(0)),
+        Err(e) => Err(e),
+    }
+}
+
 /// Fetch a full object from Azure Blob Storage with AIMD concurrency control, retry, and a hard byte cap.
 pub async fn fetch_azure_object_capped(
     client: &reqwest::Client,
@@ -967,6 +1113,24 @@ async fn fetch_azure_inner(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
+    Ok(fetch_azure_inner_with_header(
+        client, target, cfg, range, None, max_bytes, metrics, limiter,
+    )
+    .await?
+    .bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_azure_inner_with_header(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    range: Option<(u64, u64)>,
+    range_hdr_override: Option<&str>,
+    max_bytes: Option<usize>,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<crate::backend::RangeResponse, IoError> {
     let base = cfg
         .endpoint_override
         .clone()
@@ -978,7 +1142,9 @@ async fn fetch_azure_inner(
             url.push('?');
             url.push_str(sas);
         }
-    let range_hdr = range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1)));
+    let range_hdr = range_hdr_override
+        .map(str::to_string)
+        .or_else(|| range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1))));
     let managed_bearer = if !cfg.no_sign
         && cfg.sas_token.is_none()
         && cfg.bearer_token.is_none()
@@ -992,7 +1158,7 @@ async fn fetch_azure_inner(
         None
     };
 
-    crate::retry::execute_get_bytes_with_retry(
+    crate::retry::execute_get_with_retry(
         || {
             let mut req = client.get(&url).header("x-ms-version", AZURE_API_VERSION);
             if let Some(rh) = &range_hdr {
