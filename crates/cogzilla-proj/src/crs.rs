@@ -12,6 +12,7 @@ use crate::mercator::{
     ORIGIN_SHIFT, TileCoord, lonlat_deg_to_mercator, mercator_to_lonlat_deg,
     mercator_to_lonlat_rad, tile_bounds_3857,
 };
+use crate::shift_grid::DatumShift;
 
 #[derive(Debug, Error)]
 pub enum ProjError {
@@ -43,10 +44,11 @@ pub enum CrsModel {
     Mercator(Mercator),
     ObliqueStereographic(ObliqueStereographic),
     SwissObliqueMercator(SwissObliqueMercator),
-    /// Any CRS defined on a non-WGS84 datum, bridged to WGS84 via a 7-parameter Helmert shift.
+    /// Any CRS defined on a non-WGS84 datum, bridged to WGS84 via a 7-parameter Helmert shift
+    /// or a PROJ GTG deformation/geodetic translation grid.
     DatumShifted {
         inner: Box<CrsModel>,
-        helmert: HelmertTransform,
+        shift: DatumShift,
     },
 }
 
@@ -90,7 +92,7 @@ fn well_known_special_projected_epsg(code: u16) -> Option<CrsModel> {
                 400_000.0,
                 -100_000.0,
             ))),
-            helmert: HelmertTransform::OSGB36_TO_WGS84,
+            shift: DatumShift::Helmert(HelmertTransform::OSGB36_TO_WGS84),
         }),
         // Amersfoort / RD New (Dutch Oblique Stereographic + EPSG:15934 Helmert)
         28992 => Some(CrsModel::DatumShifted {
@@ -102,7 +104,7 @@ fn well_known_special_projected_epsg(code: u16) -> Option<CrsModel> {
                 155_000.0,
                 463_000.0,
             ))),
-            helmert: HelmertTransform::AMERSFOORT_TO_WGS84,
+            shift: DatumShift::Helmert(HelmertTransform::AMERSFOORT_TO_WGS84),
         }),
         // CH1903+ / LV95 (Swiss Oblique Mercator + EPSG:1676 Helmert)
         2056 => Some(CrsModel::DatumShifted {
@@ -113,7 +115,7 @@ fn well_known_special_projected_epsg(code: u16) -> Option<CrsModel> {
                 2_600_000.0,
                 1_200_000.0,
             ))),
-            helmert: HelmertTransform::CH1903_TO_WGS84,
+            shift: DatumShift::Helmert(HelmertTransform::CH1903_TO_WGS84),
         }),
         // CH1903 / LV03 (Swiss Oblique Mercator + EPSG:1676 Helmert)
         21781 => Some(CrsModel::DatumShifted {
@@ -124,7 +126,7 @@ fn well_known_special_projected_epsg(code: u16) -> Option<CrsModel> {
                 600_000.0,
                 200_000.0,
             ))),
-            helmert: HelmertTransform::CH1903_TO_WGS84,
+            shift: DatumShift::Helmert(HelmertTransform::CH1903_TO_WGS84),
         }),
         // NAD27 / UTM zones 1N–23N
         26701..=26723 => {
@@ -135,7 +137,7 @@ fn well_known_special_projected_epsg(code: u16) -> Option<CrsModel> {
                     zone,
                     false,
                 ))),
-                helmert: HelmertTransform::NAD27_TO_WGS84,
+                shift: DatumShift::Helmert(HelmertTransform::NAD27_TO_WGS84),
             })
         }
         _ => None,
@@ -148,22 +150,22 @@ fn well_known_special_geographic_epsg(code: u16) -> Option<CrsModel> {
         // OSGB36 Geographic
         4277 => Some(CrsModel::DatumShifted {
             inner: Box::new(CrsModel::Geographic),
-            helmert: HelmertTransform::OSGB36_TO_WGS84,
+            shift: DatumShift::Helmert(HelmertTransform::OSGB36_TO_WGS84),
         }),
         // Amersfoort Geographic
         4289 => Some(CrsModel::DatumShifted {
             inner: Box::new(CrsModel::Geographic),
-            helmert: HelmertTransform::AMERSFOORT_TO_WGS84,
+            shift: DatumShift::Helmert(HelmertTransform::AMERSFOORT_TO_WGS84),
         }),
         // CH1903 / CH1903+ Geographic
         4149 | 4150 => Some(CrsModel::DatumShifted {
             inner: Box::new(CrsModel::Geographic),
-            helmert: HelmertTransform::CH1903_TO_WGS84,
+            shift: DatumShift::Helmert(HelmertTransform::CH1903_TO_WGS84),
         }),
         // NAD27 Geographic (Clarke 1866 + EPSG:1173 CONUS Helmert)
         4267 => Some(CrsModel::DatumShifted {
             inner: Box::new(CrsModel::Geographic),
-            helmert: HelmertTransform::NAD27_TO_WGS84,
+            shift: DatumShift::Helmert(HelmertTransform::NAD27_TO_WGS84),
         }),
         _ => None,
     }
@@ -194,11 +196,35 @@ impl CrsModel {
 
     /// Unwrap any outer `DatumShifted` wrapper to inspect the underlying projection model.
     #[inline]
-    pub(crate) fn unshifted(&self) -> &Self {
+    pub fn unshifted(&self) -> &Self {
         match self {
             Self::DatumShifted { inner, .. } => inner.unshifted(),
             other => other,
         }
+    }
+
+    /// Attach or replace the [`DatumShift`] (e.g. upgrading a Helmert or WGS84-like CRS
+    /// with a prefetched PROJ GTG shift grid).
+    pub fn with_datum_shift(self, shift: DatumShift) -> Self {
+        match self {
+            Self::DatumShifted { inner, .. } => Self::DatumShifted { inner, shift },
+            other => Self::DatumShifted {
+                inner: Box::new(other),
+                shift,
+            },
+        }
+    }
+
+    /// Pure metadata lookup: return the PROJ GTG grid specification for an EPSG code, if any.
+    #[inline]
+    pub fn grid_spec_for_epsg(code: u16) -> Option<crate::shift_grid::DatumGridSpec> {
+        crate::shift_grid::grid_spec_for_epsg(code)
+    }
+
+    /// Pure metadata lookup: return the PROJ GTG grid specification for GeoTIFF `GeoKeys`, if any.
+    #[inline]
+    pub fn grid_spec_for_geo_keys(gk: &GeoKeys) -> Option<crate::shift_grid::DatumGridSpec> {
+        crate::shift_grid::grid_spec_for_geo_keys(gk)
     }
 
     /// Construct a `CrsModel` directly from an EPSG code (supporting `4326`, `3857`, all 270+
@@ -724,9 +750,9 @@ impl CrsModel {
                 let (lon, lat) = mercator_to_lonlat_rad(mx, my);
                 p.forward(lon, lat)
             }
-            Self::DatumShifted { inner, helmert } => {
+            Self::DatumShifted { inner, shift } => {
                 let (lon, lat) = mercator_to_lonlat_deg(mx, my);
-                let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon, lat);
+                let (dlon, dlat) = shift.wgs84_to_datum_deg(lon, lat);
                 inner.from_lonlat_deg(dlon, dlat)
             }
         }
@@ -787,8 +813,8 @@ impl CrsModel {
             Self::Mercator(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
             Self::ObliqueStereographic(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
             Self::SwissObliqueMercator(p) => p.forward(lon_deg.to_radians(), lat_deg.to_radians()),
-            Self::DatumShifted { inner, helmert } => {
-                let (dlon, dlat) = helmert.wgs84_to_datum_deg(lon_deg, lat_deg);
+            Self::DatumShifted { inner, shift } => {
+                let (dlon, dlat) = shift.wgs84_to_datum_deg(lon_deg, lat_deg);
                 inner.from_lonlat_deg(dlon, dlat)
             }
         }
@@ -849,9 +875,9 @@ impl CrsModel {
                 let (lon, lat) = p.inverse(x, y);
                 (lon.to_degrees(), lat.to_degrees())
             }
-            Self::DatumShifted { inner, helmert } => {
+            Self::DatumShifted { inner, shift } => {
                 let (dlon, dlat) = inner.to_lonlat_deg(x, y);
-                helmert.datum_to_wgs84_deg(dlon, dlat)
+                shift.datum_to_wgs84_deg(dlon, dlat)
             }
         };
         let norm_lon = if lon.is_finite() && !(-180.0..=180.0).contains(&lon) {

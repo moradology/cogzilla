@@ -7,8 +7,14 @@ pub mod epsg_table;
 pub mod geodesic;
 pub mod mercator;
 pub mod plan;
+pub mod shift_grid;
 
 pub use crs::{CrsModel, ProjError};
+pub use shift_grid::{
+    DatumGridSpec, DatumShift, GtgChannel, GtgGrid, GtgSubgrid, GtgUnit, ShiftGrid, VerticalDatum,
+    base_model_for_grid_only_epsg, base_model_for_grid_only_geo_keys, fixed_point_inverse,
+    grid_spec_for_epsg, grid_spec_for_geo_keys, required_gtg_tiles_for_bounds,
+};
 pub use geodesic::{
     GeodesicDirect, GeodesicInverse, WGS84_A, WGS84_B, WGS84_E2, WGS84_F, geodesic_direct,
     geodesic_inverse, unwrap_lon_near,
