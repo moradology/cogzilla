@@ -597,8 +597,10 @@ pub(crate) mod browser_zarr {
             .await
             .map_err(|e| format!("resolve_geo failed: {e}"))?;
 
-        let crs_to_pixel = geo
-            .affine
+        let affine = *geo
+            .regular_affine()
+            .ok_or_else(|| "Zarr array does not have a regular affine grid".to_string())?;
+        let crs_to_pixel = affine
             .invert()
             .ok_or_else(|| "singular Zarr affine transform".to_string())?;
         let width = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
@@ -663,11 +665,11 @@ pub(crate) mod browser_zarr {
         let bounds = geo
             .crs
             .model
-            .wgs84_bounds(&geo.affine, None, width, height);
+            .wgs84_bounds(&affine, None, width, height);
         let (minzoom, maxzoom) =
             geo.crs
                 .model
-                .web_mercator_zoom_range(&geo.affine, width, height, 256.0);
+                .web_mercator_zoom_range(&affine, width, height, 256.0);
 
         let js_meta = ZarrMetadata {
             bounds,
