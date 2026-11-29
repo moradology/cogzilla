@@ -14,7 +14,7 @@ pub use geodesic::{
     geodesic_inverse, unwrap_lon_near,
 };
 pub use plan::{CoordPlan, GRID_DIM};
-pub use epsg::{EpsgDef, lookup as lookup_epsg};
+pub use epsg::{EpsgDef, epsg_has_inverted_axes, lookup as lookup_epsg};
 pub use ellipsoid::{
     AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular,
     HelmertTransform, LambertAzimuthalEqualArea, LambertConformalConic, Mercator,

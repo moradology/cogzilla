@@ -190,7 +190,6 @@ use self::geo::{
 };
 #[cfg(test)]
 use self::geo::cog_standard_epsg;
-use self::wms::handle_cog_wms;
 #[cfg(test)]
 use self::wms::{build_wms_capabilities, parse_wms_format};
 
@@ -230,7 +229,7 @@ pub(crate) fn query_key(k: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn percent_decode_opts(input: &str, plus_as_space: bool) -> String {
+pub(super) fn percent_decode_opts(input: &str, plus_as_space: bool) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -466,6 +465,8 @@ fn route_supports_pixel_selection(segs: &[&str]) -> bool {
         ["mosaicjson", "points"] => true,
         ["mosaicjson", "profile"] => true,
         ["mosaicjson", "viewer"] => true,
+        ["mosaicjson", "wms"] => true,
+        ["mosaic", _, "wms"] => true,
         ["mosaicjson", _, "tilejson.json" | "map.html" | "WMTSCapabilities.xml"]
         | ["mosaicjson", "tilejson.json" | "map.html" | "WMTSCapabilities.xml"] => true,
         _ => false,
@@ -475,6 +476,11 @@ fn route_supports_pixel_selection(segs: &[&str]) -> bool {
 /// Whether a route applies `algorithm`, as TiTiler's do that take its post-processing:
 /// tiles and what points at them, pictures of a box, a feature or the whole, statistics.
 fn route_applies_algorithm(segs: &[&str]) -> bool {
+    if segs.last() == Some(&"wms")
+        && matches!(segs.first(), Some(&("cog" | "stac" | "mosaicjson" | "mosaic")))
+    {
+        return true;
+    }
     if !matches!(segs.first(), Some(&("cog" | "stac" | "mosaicjson"))) {
         return false;
     }
@@ -482,6 +488,10 @@ fn route_applies_algorithm(segs: &[&str]) -> bool {
     matches!(segs.last(), Some(&("tilejson.json" | "map.html" | "WMTSCapabilities.xml")))
         || (segs.get(1) == Some(&"tiles") && segs.len() > 3)
         || ["preview", "bbox", "feature", "statistics"].iter().any(|r| named(r))
+}
+
+fn is_wms_route(segs: &[&str]) -> bool {
+    segs.last() == Some(&"wms")
 }
 
 fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
@@ -543,6 +553,7 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
     };
     let is_ogc_map =
         matches!(segs[0], "cog" | "stac" | "mosaicjson") && segs.get(1) == Some(&"map");
+    let is_wms = is_wms_route(segs);
     let is_tileset_meta = matches!(segs[0], "cog" | "stac" | "mosaicjson")
         && segs.get(1) == Some(&"tiles")
         && segs.len() <= 3;
@@ -552,7 +563,7 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
         && let Some(k) = has(&["orientation"]) {
             return Err(format!("parameter '{k}' is only supported on /colorMaps routes"));
         }
-    if !(route("preview") || route("bbox") || route("feature") || route("contours") || is_ogc_map || route("wms") || route("statistics") || family == "colorMaps")
+    if !(route("preview") || route("bbox") || route("feature") || route("contours") || is_ogc_map || is_wms || route("statistics") || family == "colorMaps")
         && let Some(k) = has(&["width", "height"]) {
             return Err(format!(
                 "parameter '{k}' is only supported on preview, bbox, feature, contours, map, wms, statistics, and colorMaps routes"
@@ -564,7 +575,7 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
                 "parameter '{k}' is only supported on preview, bbox, feature, contours, map, and statistics routes"
             ));
         }
-    if !(route("bounds") || route("info") || route("contours") || is_ogc_map || route("wms") || is_tileset_meta)
+    if !(route("bounds") || route("info") || route("contours") || is_ogc_map || is_wms || is_tileset_meta)
         && let Some(k) = has(&["crs"]) {
             return Err(format!(
                 "parameter '{k}' is only supported on bounds, info, contours, tiles, map, and wms routes"
@@ -6370,6 +6381,13 @@ where
     let segs = item_rest.unwrap_or(segs);
 
     if let Err(msg) = validate_query(&segs, &pq) {
+        if is_wms_route(&segs) {
+            return Ok(wms::wms_validation_error_response(
+                &raw_query,
+                StatusCode::BAD_REQUEST,
+                &msg,
+            ));
+        }
         if pgstac_item.is_none() {
             let param = msg
                 .strip_prefix("invalid query parameter '")
@@ -6428,40 +6446,51 @@ where
         ));
     }
     if pq.keys.iter().any(|k| k == "pixel_selection") && !route_supports_pixel_selection(&segs) {
-        return Ok(json_error_resp(
-            StatusCode::BAD_REQUEST,
-            "parameter 'pixel_selection' is only supported on mosaic tiles, bbox, feature, and statistics routes",
-        ));
+        let msg = "parameter 'pixel_selection' is only supported on mosaic tiles, bbox, feature, wms, and statistics routes";
+        if is_wms_route(&segs) {
+            return Ok(wms::wms_validation_error_response(&raw_query, StatusCode::BAD_REQUEST, msg));
+        }
+        return Ok(json_error_resp(StatusCode::BAD_REQUEST, msg));
     }
     if pq.keys.iter().any(|k| k == "quality_expr") {
         if !route_supports_pixel_selection(&segs) {
-            return Ok(json_error_resp(
-                StatusCode::BAD_REQUEST,
-                "parameter 'quality_expr' is only supported on mosaic tiles, bbox, feature, and statistics routes",
-            ));
+            let msg = "parameter 'quality_expr' is only supported on mosaic tiles, bbox, feature, wms, and statistics routes";
+            if is_wms_route(&segs) {
+                return Ok(wms::wms_validation_error_response(&raw_query, StatusCode::BAD_REQUEST, msg));
+            }
+            return Ok(json_error_resp(StatusCode::BAD_REQUEST, msg));
         }
         if !pq.pixel_selection.accepts_quality_expr() {
-            return Ok(json_error_resp(
-                StatusCode::BAD_REQUEST,
-                &format!(
-                    "quality_expr requires pixel_selection=quality_high or quality_low (got {})",
-                    pq.pixel_selection.name()
-                ),
-            ));
+            let msg = format!(
+                "quality_expr requires pixel_selection=quality_high or quality_low (got {})",
+                pq.pixel_selection.name()
+            );
+            if is_wms_route(&segs) {
+                return Ok(wms::wms_validation_error_response(&raw_query, StatusCode::BAD_REQUEST, &msg));
+            }
+            return Ok(json_error_resp(StatusCode::BAD_REQUEST, &msg));
         }
     } else if pq.pixel_selection.requires_quality_expr() && route_supports_pixel_selection(&segs) {
-        return Ok(json_error_resp(
-            StatusCode::BAD_REQUEST,
-            &format!(
-                "pixel_selection={} requires ?quality_expr=...",
-                pq.pixel_selection.name()
-            ),
-        ));
+        let msg = format!(
+            "pixel_selection={} requires ?quality_expr=...",
+            pq.pixel_selection.name()
+        );
+        if is_wms_route(&segs) {
+            return Ok(wms::wms_validation_error_response(&raw_query, StatusCode::BAD_REQUEST, &msg));
+        }
+        return Ok(json_error_resp(StatusCode::BAD_REQUEST, &msg));
     }
     // Parameters the algorithm's model refuses, as TiTiler answers them, on the routes that
     // apply an algorithm.
     if route_applies_algorithm(&segs) {
         if let Some(input) = &pq.algorithm_params_unread {
+            if is_wms_route(&segs) {
+                return Ok(wms::wms_validation_error_response(
+                    &raw_query,
+                    StatusCode::BAD_REQUEST,
+                    "invalid JSON content in algorithm_params",
+                ));
+            }
             let body = serde_json::json!({"detail": [{
                 "type": "value_error",
                 "loc": ["query", "algorithm_params"],
@@ -6471,6 +6500,9 @@ where
             return Ok(plain_resp(StatusCode::UNPROCESSABLE_ENTITY, Bytes::from(body.to_string()), "application/json"));
         }
         if let Some(msg) = pq.algorithm_error.as_deref() {
+            if is_wms_route(&segs) {
+                return Ok(wms::wms_validation_error_response(&raw_query, StatusCode::BAD_REQUEST, msg));
+            }
             return Ok(json_error_resp(StatusCode::BAD_REQUEST, msg));
         }
     }

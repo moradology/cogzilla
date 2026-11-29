@@ -43,7 +43,7 @@ pub(super) fn stac_zarr_slot_opts(pq: &ParsedQuery, names: &[String]) -> Vec<Sta
         .collect()
 }
 
-async fn resolve_stac_poly(
+pub(super) async fn resolve_stac_poly(
     engine: &TileEngine,
     item: &StacItem,
     pq: &ParsedQuery,
@@ -69,7 +69,7 @@ async fn resolve_stac_poly(
     .await
 }
 
-fn asset_crs_and_bounds(
+pub(super) fn asset_crs_and_bounds(
     engine: &TileEngine,
     asset: &StacRasterAsset,
 ) -> Result<(cogzilla_proj::CrsModel, cogzilla_raster::Affine2D, u32, u32, [f64; 4], f64, Option<u16>, Option<[f64; 4]>), EngineError> {
@@ -136,7 +136,7 @@ fn primary_query_dims(
     }
 }
 
-fn primary_resample(
+pub(super) fn primary_resample(
     engine: &TileEngine,
     pq: &ParsedQuery,
     asset: &StacRasterAsset,
@@ -148,7 +148,7 @@ fn primary_resample(
     }
 }
 
-fn target_grid_asset<'a>(
+pub(super) fn target_grid_asset<'a>(
     assets: &'a [StacRasterAsset],
     bands: &BandRequest,
 ) -> &'a StacRasterAsset {
@@ -167,7 +167,7 @@ fn target_grid_asset<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn build_resolved_band_request_for_assets(
+pub(super) async fn build_resolved_band_request_for_assets(
     engine: &TileEngine,
     pq: &mut ParsedQuery,
     assets: &[StacRasterAsset],
@@ -317,6 +317,18 @@ where
         };
         attach_resolved_stac_assets(&mut resp);
         return resp;
+    }
+    if method == Method::GET && sub == ["wms"] {
+        return super::wms::handle_stac_wms(
+            &engine,
+            &stac_source,
+            stac_prefix,
+            host,
+            raw_query,
+            &pq,
+            if_none_match,
+        )
+        .await;
     }
     let res: Result<(Bytes, &'static str), EngineError> = match (method.clone(), sub) {
         // GET /stac/assets?url=item.json
@@ -1713,233 +1725,11 @@ where
         }
         .await,
         (Method::GET, ["point", coord]) => async {
-            let item = stac_source.load(&engine).await?;
-            let (names, resolved, rewritten_expr) =
-                resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
             let Some((x, y)) = parse_point_coord(coord) else {
                 return Err(EngineError::BadRequest("expected /stac/point/{lon},{lat}".into()));
             };
             let (lon, lat) = coord_to_lonlat(x, y, pq.coord_crs.as_ref())?;
-            let assets = resolved.as_polymorphic();
-            let n = names.len();
-            let mut set = tokio::task::JoinSet::new();
-            for (idx, asset) in assets.into_iter().enumerate() {
-                let eng = engine.clone();
-                let unscale = pq.unscale;
-                let nodata = pq.nodata;
-                set.spawn(async move {
-                    let pt = match asset {
-                        StacRasterAsset::Cog(cog) => query_point(&eng, &cog, lon, lat, unscale, nodata).await?,
-                        StacRasterAsset::Zarr(zarr) => {
-                            crate::http::zarr::query_zarr_point_value(&zarr, lon, lat, x, y, unscale, nodata).await?
-                        }
-                    };
-                    Ok::<_, EngineError>((idx, pt))
-                });
-            }
-            let mut ordered: Vec<Option<serde_json::Value>> = vec![None; n];
-            while let Some(res) = set.join_next().await {
-                let (idx, pt) = res.map_err(|e| EngineError::BadRequest(format!("join error: {e}")))??;
-                ordered[idx] = Some(pt);
-            }
-            let mut all_vals = Vec::new();
-            let mut all_names = Vec::new();
-            let entry_opts = stac_entry_options(&pq, &names);
-            // One plain asset's band math reads its bands as they are; with its own band
-            // math or bands chosen, the request's is over those, as over several assets.
-            // One asset's band pick under band math: every band is read, and the expression
-            // is read over the pick as the statistics read it (`bN` the Nth chosen).
-            let single_pick: Option<Vec<u16>> = match entry_opts.as_slice() {
-                [(None, Some(sel))] if rewritten_expr.is_some() => Some(sel.clone()),
-                _ => None,
-            };
-            let single_asset_expr = names.len() == 1
-                && rewritten_expr.is_some()
-                && (single_pick.is_some() || entry_opts.iter().all(|(own, sel)| own.is_none() && sel.is_none()));
-            // Band math over several assets reads every band of each, stacked as rio-tiler
-            // stacks them (or the bands each `|bidx=` picks); `asset_as_band` reads one.
-            let single_band_per_asset = pq.asset_as_band;
-            let mut used_asset_bidx = false;
-            // Asset names in `/stac` band math read the asset's place in the stack.
-            let named = stac_prefix == "stac"
-                && names.len() > 1
-                && pq.expr_raw.as_deref().is_some_and(|expr| names_in_expression(expr, &names));
-            if named && entry_opts.iter().any(|(own, _)| own.is_some()) {
-                return Err(EngineError::BadRequest(
-                    "an expression over the results of the assets' own band math takes b1..bn, not asset names".into(),
-                ));
-            }
-            let asset_names = names.clone();
-            let mut stacked: Vec<Vec<u16>> = Vec::with_capacity(names.len());
-            for ((name, pt), (own, sel)) in names.into_iter().zip(ordered).zip(entry_opts) {
-                // The bands this asset puts on the stack, by number (0 for band math).
-                let mut on_stack: Vec<u16> = Vec::new();
-                if let Some(vs) = pt.as_ref().and_then(|p| p["values"].as_array()) {
-                    if pq.asset_as_band {
-                        let gives = match (own.as_deref(), sel.as_deref()) {
-                            (Some(own), _) => expression_parts(own).count(),
-                            (None, Some(sel)) => sel.len(),
-                            (None, None) => vs.len(),
-                        };
-                        if gives > 1 {
-                            return Err(EngineError::BadRequest(format!(
-                                "Can't use `asset_as_band` for multibands asset ('{name}' gives {gives} bands)"
-                            )));
-                        }
-                    }
-                    if !single_asset_expr
-                        && let Some(expr_str) = own.as_deref()
-                    {
-                        let parts: Vec<&str> = expr_str
-                            .split(';')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        for expr in parts {
-                            let prog =
-                                ExprProgram::compile(expr).map_err(EngineError::BadRequest)?;
-                            let mut slot_vals = Vec::with_capacity(prog.used_bands.len());
-                            for &b in &prog.used_bands {
-                                if b == 0 || (b as usize) > vs.len() {
-                                    return Err(EngineError::BadRequest(format!(
-                                        "expression references b{b} out of range for asset '{name}' (dataset has {} bands)",
-                                        vs.len()
-                                    )));
-                                }
-                                let f = vs[(b - 1) as usize]
-                                    .as_f64()
-                                    .map(|x| x as f32)
-                                    .unwrap_or(f32::NAN);
-                                slot_vals.push(f);
-                            }
-                            let res = prog.eval(&slot_vals);
-                            all_vals.push(if res.is_finite() {
-                                serde_json::json!(res)
-                            } else {
-                                serde_json::Value::Null
-                            });
-                            all_names.push(format!("{name}_{expr}"));
-                            on_stack.push(0);
-                        }
-                    } else if !single_asset_expr
-                        && let Some(sel) = sel.as_deref()
-                    {
-                        used_asset_bidx = true;
-                        let iter_sel = if single_band_per_asset {
-                            &sel[..sel.len().min(1)]
-                        } else {
-                            sel
-                        };
-                        for &b in iter_sel {
-                            if b == 0 || (b as usize) > vs.len() {
-                                return Err(EngineError::BadRequest(format!(
-                                    "band {b} out of range for asset '{name}' (dataset has {} bands)",
-                                    vs.len()
-                                )));
-                            }
-                            all_vals.push(vs[(b as usize) - 1].clone());
-                            all_names.push(if pq.asset_as_band {
-                                name.clone()
-                            } else {
-                                format!("{name}_b{b}")
-                            });
-                            on_stack.push(b);
-                        }
-                    } else if single_band_per_asset && single_pick.is_none() {
-                        if let Some(v) = vs.first() {
-                            all_vals.push(v.clone());
-                            all_names.push(if pq.asset_as_band {
-                                name.clone()
-                            } else {
-                                format!("{name}_b1")
-                            });
-                            on_stack.push(1);
-                        }
-                    } else {
-                        for (i, v) in vs.iter().enumerate() {
-                            all_vals.push(v.clone());
-                            // (Every band of one asset read for its pick: the asset names
-                            // the band it gives under `asset_as_band`.)
-                            all_names.push(if pq.asset_as_band { name.clone() } else { format!("{name}_b{}", i + 1) });
-                            on_stack.push((i + 1) as u16);
-                        }
-                    }
-                }
-                stacked.push(on_stack);
-            }
-            let stack_names = all_names.clone();
-            let rewritten_expr = match pq.expr_raw.as_deref() {
-                Some(expr) if named => {
-                    let mut at = 0usize;
-                    let offsets: Vec<usize> = stacked
-                        .iter()
-                        .map(|bands| {
-                            let first = at;
-                            at += bands.len();
-                            first
-                        })
-                        .collect();
-                    Some(crate::stac::rewrite_stac_expr_to(expr, &asset_names, |asset, name, band| {
-                        let place = match band {
-                            None => Some(0),
-                            Some(k) => stacked[asset - 1].iter().position(|&b| usize::from(b) == k),
-                        };
-                        place.map(|p| offsets[asset - 1] + p + 1).ok_or_else(|| {
-                            EngineError::BadRequest(format!("band {} of asset '{name}' is not read", band.unwrap_or(0)))
-                        })
-                    })?)
-                }
-                Some(expr) if single_pick.is_some() => {
-                    let sel = single_pick.as_deref().unwrap_or_default();
-                    let read: &[String] = if stac_prefix == "stac" { &asset_names } else { &[] };
-                    Some(crate::stac::rewrite_stac_expr_with(
-                        expr,
-                        read,
-                        |_, _, band| Ok(band.unwrap_or_else(|| sel.first().map_or(1, |&b| usize::from(b)))),
-                        |k| match sel.get(k.wrapping_sub(1)) {
-                            Some(&b) => Ok(Some(usize::from(b))),
-                            None => Err(EngineError::BadRequest(format!(
-                                "band {k} out of range for asset '{}' ({} bands chosen)",
-                                asset_names[0],
-                                sel.len()
-                            ))),
-                        },
-                    )?)
-                }
-                _ => rewritten_expr,
-            };
-            let band_names: Vec<String> =
-                (1..=all_vals.len()).map(|i| format!("b{i}")).collect();
-            let mut pt_json = serde_json::json!({
-                "coordinates": [x, y],
-                "values": all_vals,
-                "band_names": band_names,
-                "band_descriptions": all_names,
-            });
-            let point_bidx: &[u16] = if used_asset_bidx && rewritten_expr.is_none() {
-                &[]
-            } else {
-                &pq.bidx
-            };
-            apply_point_filters(&mut pt_json, rewritten_expr.as_deref(), point_bidx)?;
-            // Band math is described, as TiTiler describes it, in the names of the stacked
-            // bands (an asset named in it, on `/stac`, stays as written); over one asset's
-            // pick, from the bands it reads.
-            let describe = if single_pick.is_some() { rewritten_expr.as_deref() } else { pq.expr_raw.as_deref() };
-            if let Some(request) = describe {
-                let described: Vec<serde_json::Value> = expression_parts(request)
-                    .map(|part| {
-                        serde_json::json!(substitute_band_tokens(part, |k| {
-                            let token = format!("b{k}");
-                            if single_pick.is_none() && stac_prefix == "stac" && asset_names.contains(&token) {
-                                return None;
-                            }
-                            stack_names.get(k.wrapping_sub(1)).cloned()
-                        }))
-                    })
-                    .collect();
-                pt_json["band_descriptions"] = serde_json::Value::Array(described);
-            }
+            let pt_json = sample_stac_point(&engine, &stac_source, stac_prefix, &pq, lon, lat, x, y).await?;
             Ok((Bytes::from(pt_json.to_string()), "application/json"))
         }
         .await,
@@ -2427,7 +2217,7 @@ where
         (_, ["feature", _]) | (_, ["points"]) | (_, ["profile"]) => {
             Err(EngineError::MethodNotAllowed("POST"))
         }
-        (_, ["info"] | ["info.geojson"] | ["bounds"] | ["assets"] | ["asset_statistics"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["viewer"] | ["renders"] | ["renders", _] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
+        (_, ["info"] | ["info.geojson"] | ["bounds"] | ["assets"] | ["asset_statistics"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["viewer"] | ["renders"] | ["renders", _] | ["wms"] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
             Err(EngineError::MethodNotAllowed("GET, HEAD"))
         }
 
@@ -3007,4 +2797,228 @@ where
             None,
         ))
     }
+}
+
+/// Sample a STAC item at WGS84 `(lon, lat)` (reporting `coordinates: [x, y]` in the caller's CRS),
+/// shared between `GET /stac/point/{lon},{lat}` and `GET /stac/wms?REQUEST=GetFeatureInfo`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn sample_stac_point(
+    engine: &Arc<TileEngine>,
+    stac_source: &StacSource,
+    stac_prefix: &str,
+    pq: &ParsedQuery,
+    lon: f64,
+    lat: f64,
+    x: f64,
+    y: f64,
+) -> Result<serde_json::Value, EngineError> {
+    let item = stac_source.clone().load(engine).await?;
+    let (names, resolved, rewritten_expr) =
+        resolve_stac_poly(engine, &item, pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
+    let assets = resolved.as_polymorphic();
+    let n = names.len();
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, asset) in assets.into_iter().enumerate() {
+        let eng = engine.clone();
+        let unscale = pq.unscale;
+        let nodata = pq.nodata;
+        set.spawn(async move {
+            let pt = match asset {
+                StacRasterAsset::Cog(cog) => query_point(&eng, &cog, lon, lat, unscale, nodata).await?,
+                StacRasterAsset::Zarr(zarr) => {
+                    crate::http::zarr::query_zarr_point_value(&zarr, lon, lat, x, y, unscale, nodata).await?
+                }
+            };
+            Ok::<_, EngineError>((idx, pt))
+        });
+    }
+    let mut ordered: Vec<Option<serde_json::Value>> = vec![None; n];
+    while let Some(res) = set.join_next().await {
+        let (idx, pt) = res.map_err(|e| EngineError::BadRequest(format!("join error: {e}")))??;
+        ordered[idx] = Some(pt);
+    }
+    let mut all_vals = Vec::new();
+    let mut all_names = Vec::new();
+    let entry_opts = stac_entry_options(pq, &names);
+    let single_pick: Option<Vec<u16>> = match entry_opts.as_slice() {
+        [(None, Some(sel))] if rewritten_expr.is_some() => Some(sel.clone()),
+        _ => None,
+    };
+    let single_asset_expr = names.len() == 1
+        && rewritten_expr.is_some()
+        && (single_pick.is_some() || entry_opts.iter().all(|(own, sel)| own.is_none() && sel.is_none()));
+    let single_band_per_asset = pq.asset_as_band;
+    let mut used_asset_bidx = false;
+    let named = stac_prefix == "stac"
+        && names.len() > 1
+        && pq.expr_raw.as_deref().is_some_and(|expr| names_in_expression(expr, &names));
+    if named && entry_opts.iter().any(|(own, _)| own.is_some()) {
+        return Err(EngineError::BadRequest(
+            "an expression over the results of the assets' own band math takes b1..bn, not asset names".into(),
+        ));
+    }
+    let asset_names = names.clone();
+    let mut stacked: Vec<Vec<u16>> = Vec::with_capacity(names.len());
+    for ((name, pt), (own, sel)) in names.into_iter().zip(ordered).zip(entry_opts) {
+        let mut on_stack: Vec<u16> = Vec::new();
+        if let Some(vs) = pt.as_ref().and_then(|p| p["values"].as_array()) {
+            if pq.asset_as_band {
+                let gives = match (own.as_deref(), sel.as_deref()) {
+                    (Some(own), _) => expression_parts(own).count(),
+                    (None, Some(sel)) => sel.len(),
+                    (None, None) => vs.len(),
+                };
+                if gives > 1 {
+                    return Err(EngineError::BadRequest(format!(
+                        "Can't use `asset_as_band` for multibands asset ('{name}' gives {gives} bands)"
+                    )));
+                }
+            }
+            if !single_asset_expr
+                && let Some(expr_str) = own.as_deref()
+            {
+                let parts: Vec<&str> = expr_str
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                for expr in parts {
+                    let prog = ExprProgram::compile(expr).map_err(EngineError::BadRequest)?;
+                    let mut slot_vals = Vec::with_capacity(prog.used_bands.len());
+                    for &b in &prog.used_bands {
+                        if b == 0 || (b as usize) > vs.len() {
+                            return Err(EngineError::BadRequest(format!(
+                                "expression references b{b} out of range for asset '{name}' (dataset has {} bands)",
+                                vs.len()
+                            )));
+                        }
+                        let f = vs[(b - 1) as usize]
+                            .as_f64()
+                            .map(|x| x as f32)
+                            .unwrap_or(f32::NAN);
+                        slot_vals.push(f);
+                    }
+                    let res = prog.eval(&slot_vals);
+                    all_vals.push(if res.is_finite() {
+                        serde_json::json!(res)
+                    } else {
+                        serde_json::Value::Null
+                    });
+                    all_names.push(format!("{name}_{expr}"));
+                    on_stack.push(0);
+                }
+            } else if !single_asset_expr
+                && let Some(sel) = sel.as_deref()
+            {
+                used_asset_bidx = true;
+                let iter_sel = if single_band_per_asset {
+                    &sel[..sel.len().min(1)]
+                } else {
+                    sel
+                };
+                for &b in iter_sel {
+                    if b == 0 || (b as usize) > vs.len() {
+                        return Err(EngineError::BadRequest(format!(
+                            "band {b} out of range for asset '{name}' (dataset has {} bands)",
+                            vs.len()
+                        )));
+                    }
+                    all_vals.push(vs[(b as usize) - 1].clone());
+                    all_names.push(if pq.asset_as_band {
+                        name.clone()
+                    } else {
+                        format!("{name}_b{b}")
+                    });
+                    on_stack.push(b);
+                }
+            } else if single_band_per_asset && single_pick.is_none() {
+                if let Some(v) = vs.first() {
+                    all_vals.push(v.clone());
+                    all_names.push(if pq.asset_as_band {
+                        name.clone()
+                    } else {
+                        format!("{name}_b1")
+                    });
+                    on_stack.push(1);
+                }
+            } else {
+                for (i, v) in vs.iter().enumerate() {
+                    all_vals.push(v.clone());
+                    all_names.push(if pq.asset_as_band { name.clone() } else { format!("{name}_b{}", i + 1) });
+                    on_stack.push((i + 1) as u16);
+                }
+            }
+        }
+        stacked.push(on_stack);
+    }
+    let stack_names = all_names.clone();
+    let rewritten_expr = match pq.expr_raw.as_deref() {
+        Some(expr) if named => {
+            let mut at = 0usize;
+            let offsets: Vec<usize> = stacked
+                .iter()
+                .map(|bands| {
+                    let first = at;
+                    at += bands.len();
+                    first
+                })
+                .collect();
+            Some(crate::stac::rewrite_stac_expr_to(expr, &asset_names, |asset, name, band| {
+                let place = match band {
+                    None => Some(0),
+                    Some(k) => stacked[asset - 1].iter().position(|&b| usize::from(b) == k),
+                };
+                place.map(|p| offsets[asset - 1] + p + 1).ok_or_else(|| {
+                    EngineError::BadRequest(format!("band {} of asset '{name}' is not read", band.unwrap_or(0)))
+                })
+            })?)
+        }
+        Some(expr) if single_pick.is_some() => {
+            let sel = single_pick.as_deref().unwrap_or_default();
+            let read: &[String] = if stac_prefix == "stac" { &asset_names } else { &[] };
+            Some(crate::stac::rewrite_stac_expr_with(
+                expr,
+                read,
+                |_, _, band| Ok(band.unwrap_or_else(|| sel.first().map_or(1, |&b| usize::from(b)))),
+                |k| match sel.get(k.wrapping_sub(1)) {
+                    Some(&b) => Ok(Some(usize::from(b))),
+                    None => Err(EngineError::BadRequest(format!(
+                        "band {k} out of range for asset '{}' ({} bands chosen)",
+                        asset_names[0],
+                        sel.len()
+                    ))),
+                },
+            )?)
+        }
+        _ => rewritten_expr,
+    };
+    let band_names: Vec<String> = (1..=all_vals.len()).map(|i| format!("b{i}")).collect();
+    let mut pt_json = serde_json::json!({
+        "coordinates": [x, y],
+        "values": all_vals,
+        "band_names": band_names,
+        "band_descriptions": all_names,
+    });
+    let point_bidx: &[u16] = if used_asset_bidx && rewritten_expr.is_none() {
+        &[]
+    } else {
+        &pq.bidx
+    };
+    apply_point_filters(&mut pt_json, rewritten_expr.as_deref(), point_bidx)?;
+    let describe = if single_pick.is_some() { rewritten_expr.as_deref() } else { pq.expr_raw.as_deref() };
+    if let Some(request) = describe {
+        let described: Vec<serde_json::Value> = expression_parts(request)
+            .map(|part| {
+                serde_json::json!(substitute_band_tokens(part, |k| {
+                    let token = format!("b{k}");
+                    if single_pick.is_none() && stac_prefix == "stac" && asset_names.contains(&token) {
+                        return None;
+                    }
+                    stack_names.get(k.wrapping_sub(1)).cloned()
+                }))
+            })
+            .collect();
+        pt_json["band_descriptions"] = serde_json::Value::Array(described);
+    }
+    Ok(pt_json)
 }

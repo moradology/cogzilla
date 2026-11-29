@@ -122,3 +122,55 @@ pub fn lookup(code: u16) -> Option<&'static EpsgDef> {
         .ok()
         .map(|i| &EPSG_TABLE[i])
 }
+
+/// Returns `true` if EPSG defines axis 1 as Northing/Latitude and axis 2 as Easting/Longitude
+/// (OGC WMS 1.3.0 CRS-native axis order, unlike WMS 1.1.1 / `CRS:84` `(x, y)` / `(lon, lat)`).
+///
+/// Covers all EPSG geographic 2D CRSes (including `4326`, `4269`, `4258`, `4267`, `4277`, `4289`,
+/// `4149`, `4150`) as well as Northing-Easting projected EPSG CRSes (`2193`, `3006..=3018`,
+/// `3034`, `3035`, `3038..=3051`, `5482`, `31254..=31259`, `31284..=31287`, `31466..=31469`,
+/// `3301`).
+pub fn epsg_has_inverted_axes(code: u16) -> bool {
+    if code == 4326
+        || crate::epsg_table::WGS84_LIKE_GCS.binary_search(&code).is_ok()
+        || matches!(code, 4149 | 4150 | 4267 | 4277 | 4289)
+    {
+        return true;
+    }
+    matches!(
+        code,
+        2193
+            | 3006..=3018
+            | 3034
+            | 3035
+            | 3038..=3051
+            | 3301
+            | 5482
+            | 31254..=31259
+            | 31284..=31287
+            | 31466..=31469
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::epsg_has_inverted_axes;
+
+    #[test]
+    fn epsg_axis_order_covers_geographic_and_northing_easting_projected() {
+        assert!(epsg_has_inverted_axes(4326));
+        assert!(epsg_has_inverted_axes(4269));
+        assert!(epsg_has_inverted_axes(4258));
+        assert!(epsg_has_inverted_axes(4267));
+        assert!(epsg_has_inverted_axes(2193));
+        assert!(epsg_has_inverted_axes(3034));
+        assert!(epsg_has_inverted_axes(3035));
+        assert!(epsg_has_inverted_axes(3044));
+        assert!(epsg_has_inverted_axes(5482));
+        assert!(!epsg_has_inverted_axes(3857));
+        assert!(!epsg_has_inverted_axes(32610));
+        assert!(!epsg_has_inverted_axes(32631));
+        assert!(!epsg_has_inverted_axes(3978));
+        assert!(!epsg_has_inverted_axes(3395));
+    }
+}

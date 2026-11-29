@@ -118,6 +118,46 @@ pub(crate) fn encode_auto_image(
     }
 }
 
+/// Composite an RGBA8 buffer over a solid RGB background color in-place (making every pixel opaque).
+pub(crate) fn composite_rgba_bgcolor(rgba: &mut [u8], bg: [u8; 3]) {
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            px[0] = bg[0];
+            px[1] = bg[1];
+            px[2] = bg[2];
+            px[3] = 255;
+        } else if a < 255 {
+            let alpha = u16::from(a);
+            let inv = 255 - alpha;
+            px[0] = ((u16::from(px[0]) * alpha + u16::from(bg[0]) * inv + 127) / 255) as u8;
+            px[1] = ((u16::from(px[1]) * alpha + u16::from(bg[1]) * inv + 127) / 255) as u8;
+            px[2] = ((u16::from(px[2]) * alpha + u16::from(bg[2]) * inv + 127) / 255) as u8;
+            px[3] = 255;
+        }
+    }
+}
+
+/// Encode an RGBA8 buffer to the requested `OutputFormat`, optionally compositing onto `bg` first.
+#[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
+pub(crate) fn encode_rgba_output_with_bg(
+    w: usize,
+    h: usize,
+    rgba: &[u8],
+    format: OutputFormat,
+    return_mask: bool,
+    grey_if_grey: bool,
+    bg: Option<[u8; 3]>,
+) -> Bytes {
+    if let Some(rgb) = bg {
+        let mut buf = rgba.to_vec();
+        composite_rgba_bgcolor(&mut buf, rgb);
+        encode_rgba_output_as(w, h, &buf, format, false, grey_if_grey)
+    } else {
+        encode_rgba_output_as(w, h, rgba, format, return_mask, grey_if_grey)
+    }
+}
+
 /// Encode an RGBA8 buffer to the requested `OutputFormat`, optionally stripping the alpha mask.
 pub(crate) fn encode_rgba_output(
     w: usize,

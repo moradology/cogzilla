@@ -691,5 +691,22 @@ mod tests {
         let (c0b, c1b, _, _) = tms.tile_limits_for_wgs84_bounds(m1, [170.0, -20.0, 190.0, 0.0]);
         assert_eq!((c0b, c1b), (0, m1.matrix_width - 1));
     }
+
+    #[test]
+    fn tms_invert_axis_matches_epsg_axis_order() {
+        for tms in ALL_TMS {
+            if tms.id == "WorldCRS84Quad" {
+                assert!(!tms.invert_axis);
+            } else {
+                assert_eq!(
+                    tms.invert_axis,
+                    cogzilla_proj::epsg_has_inverted_axes(tms.epsg),
+                    "TMS {} (EPSG:{}) invert_axis mismatch",
+                    tms.id,
+                    tms.epsg
+                );
+            }
+        }
+    }
 }
 

@@ -32,6 +32,9 @@ where
         };
         return resp;
     }
+    if method == Method::GET && sub == ["wms"] {
+        return super::wms::handle_cog_wms_resp(&engine, host, raw_query, &pq, if_none_match).await;
+    }
     let res: Result<(Bytes, &'static str), EngineError> = match (method.clone(), sub) {
         // 1. GET /cog/info
         (Method::GET, ["info"]) => async {
@@ -807,10 +810,7 @@ where
             Ok((data, ct))
         }
         .await,
-        (Method::GET, ["wms"]) => {
-            handle_cog_wms(&engine, host, raw_query, &pq, &mut geo_meta).await
-        }
-        (Method::GET, [_, "WMTSCapabilities.xml"]) | (Method::GET, ["WMTSCapabilities.xml"]) => {
+        (Method::GET, ["WMTSCapabilities.xml"]) | (Method::GET, [_, "WMTSCapabilities.xml"]) => {
             async {
                 let explicit_tms = (sub.len() == 2).then_some(sub[0]);
                 if let Some(tms) = explicit_tms
@@ -909,60 +909,10 @@ where
                 return Err(EngineError::BadRequest("expected /cog/point/{lon},{lat}".into()));
             };
             let (lon, lat) = coord_to_lonlat(x, y, pq.coord_crs.as_ref())?;
-            let mut json = if cogs.len() == 1 {
-                query_point(&engine, &cogs[0], lon, lat, pq.unscale, pq.nodata).await?
-            } else {
-                let n = cogs.len();
-                let mut set = tokio::task::JoinSet::new();
-                for (idx, cog) in cogs.into_iter().enumerate() {
-                    let eng = engine.clone();
-                    let unscale = pq.unscale;
-                    let nodata = pq.nodata;
-                    set.spawn(async move {
-                        let res = query_point(&eng, &cog, lon, lat, unscale, nodata).await;
-                        (idx, res)
-                    });
-                }
-                let mut vals = vec![serde_json::Value::Null; n];
-                let mut any_ok = false;
-                let mut first_oob: Option<EngineError> = None;
-                while let Some(joined) = set.join_next().await {
-                    let (idx, res) = joined
-                        .map_err(|e| EngineError::BadRequest(format!("join error: {e}")))?;
-                    match res {
-                        Ok(pt) => {
-                            any_ok = true;
-                            if let Some(v) = pt["values"].as_array().and_then(|a| a.first()) {
-                                vals[idx] = v.clone();
-                            }
-                        }
-                        Err(e @ EngineError::NotFound(_)) => {
-                            if first_oob.is_none() {
-                                first_oob = Some(e);
-                            }
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
-                if !any_ok {
-                    return Err(first_oob.unwrap_or_else(|| {
-                        EngineError::NotFound(format!(
-                            "point ({lon}, {lat}) is outside dataset bounds"
-                        ))
-                    }));
-                }
-                let names: Vec<String> = (1..=n).map(|i| format!("b{i}")).collect();
-                serde_json::json!({
-                    "coordinates": [lon, lat],
-                    "values": vals,
-                    "band_names": names,
-                    "band_descriptions": names,
-                })
-            };
+            let mut json = sample_cog_point(&engine, &cogs, &pq, lon, lat).await?;
             if pq.coord_crs.is_some() {
                 json["coordinates"] = serde_json::json!([x, y]);
             }
-            apply_point_filters(&mut json, pq.expr_raw.as_deref(), &pq.bidx)?;
             Ok((Bytes::from(json.to_string()), "application/json"))
         }
         .await,
@@ -1783,4 +1733,67 @@ where
             ))
         }
     }
+}
+
+/// Sample one or more stacked COGs at WGS84 `(lon, lat)` with `pq.expr_raw` and `pq.bidx` filters,
+/// shared between `GET /cog/point/{lon},{lat}` and `GET /cog/wms?REQUEST=GetFeatureInfo`.
+pub(super) async fn sample_cog_point(
+    engine: &Arc<TileEngine>,
+    cogs: &[Arc<cogzilla_io::OpenedCog>],
+    pq: &ParsedQuery,
+    lon: f64,
+    lat: f64,
+) -> Result<serde_json::Value, EngineError> {
+    let mut json = if cogs.len() == 1 {
+        query_point(engine, &cogs[0], lon, lat, pq.unscale, pq.nodata).await?
+    } else {
+        let n = cogs.len();
+        let mut set = tokio::task::JoinSet::new();
+        for (idx, cog) in cogs.iter().cloned().enumerate() {
+            let eng = engine.clone();
+            let unscale = pq.unscale;
+            let nodata = pq.nodata;
+            set.spawn(async move {
+                let res = query_point(&eng, &cog, lon, lat, unscale, nodata).await;
+                (idx, res)
+            });
+        }
+        let mut vals = vec![serde_json::Value::Null; n];
+        let mut any_ok = false;
+        let mut first_oob: Option<EngineError> = None;
+        while let Some(joined) = set.join_next().await {
+            let (idx, res) = joined
+                .map_err(|e| EngineError::BadRequest(format!("join error: {e}")))?;
+            match res {
+                Ok(pt) => {
+                    any_ok = true;
+                    if let Some(v) = pt["values"].as_array().and_then(|a| a.first()) {
+                        vals[idx] = v.clone();
+                    }
+                }
+                Err(e @ EngineError::NotFound(_)) => {
+                    if first_oob.is_none() {
+                        first_oob = Some(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !any_ok {
+            return Err(first_oob.unwrap_or_else(|| {
+                EngineError::NotFound(format!(
+                    "point ({lon}, {lat}) is outside dataset bounds"
+                ))
+            }));
+        }
+        let names: Vec<String> = (1..=n).map(|i| format!("b{i}")).collect();
+        serde_json::json!({
+            "coordinates": [lon, lat],
+            "values": vals,
+            "band_names": names,
+            "band_descriptions": names,
+        })
+    };
+    apply_point_filters(&mut json, pq.expr_raw.as_deref(), &pq.bidx)?;
+    Ok(json)
 }
