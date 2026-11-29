@@ -1,8 +1,8 @@
 //! Bbox and native-preview renderers (extracted from `stats.rs` for #419).
 
 use super::*;
+use cogzilla_proj::ElevationSampler;
 use cogzilla_tiff::PlanarConfig;
-use crate::multi_asset::render_mixed_grid_bbox;
 
 async fn fetch_blocks_for_mask_mode(
     store: &cogzilla_io::CogStore,
@@ -26,6 +26,47 @@ async fn fetch_blocks_for_mask_mode(
 pub async fn render_exact_f64_array(
     engine: &TileEngine,
     cog: &OpenedCog,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    width: u32,
+    height: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands_1based: &[u16],
+    resample: ResampleMode,
+    nodata_override: Option<f32>,
+    unscale: bool,
+    out_kind: cogzilla_raster::SampleType,
+    return_mask: bool,
+    as_raw_f64: bool,
+    allow_empty: bool,
+) -> Result<Bytes, EngineError> {
+    render_exact_f64_array_with_ortho(
+        engine,
+        cog,
+        bbox,
+        dst_crs,
+        native_preview,
+        width,
+        height,
+        poly_mask,
+        bands_1based,
+        resample,
+        nodata_override,
+        unscale,
+        out_kind,
+        return_mask,
+        as_raw_f64,
+        allow_empty,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_exact_f64_array_with_ortho(
+    engine: &TileEngine,
+    cog: &OpenedCog,
     mut bbox: [f64; 4],
     dst_crs: &cogzilla_proj::CrsModel,
     native_preview: bool,
@@ -40,6 +81,7 @@ pub async fn render_exact_f64_array(
     return_mask: bool,
     as_raw_f64: bool,
     allow_empty: bool,
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<Bytes, EngineError> {
     if !native_preview {
         if !bbox.iter().all(|v| v.is_finite()) || bbox[1] >= bbox[3] {
@@ -67,6 +109,11 @@ pub async fn render_exact_f64_array(
     };
     let dlx = (bbox[2] - bbox[0]) / (w as f64);
     let dly = (bbox[3] - bbox[1]) / (h as f64);
+    let rpc_ctx = if !native_preview {
+        crate::ortho::resolve_cog_rpc(cog, ortho)?
+    } else {
+        None
+    };
     let mut target_res: Option<(f64, f64)> = None;
     let ifd_idx = if native_preview {
         let full = cog.index.full_res();
@@ -74,6 +121,10 @@ pub async fn render_exact_f64_array(
         let ry0 = full.pixel_to_crs.b.hypot(full.pixel_to_crs.e);
         cog.index
             .select_ifd(rx0 * (full.width as f64) / (w as f64), ry0 * (full.height as f64) / (h as f64))
+    } else if let Some(ref resolved) = rpc_ctx {
+        let (rx, ry) = crate::ortho::target_deg_res_for_bbox(dst_crs, bbox, w, h);
+        target_res = Some((rx, ry));
+        crate::ortho::select_rpc_ifd(&cog.index, &resolved.model, rx, ry)
     } else {
         let cx = 0.5 * (bbox[0] + bbox[2]);
         let cy = 0.5 * (bbox[1] + bbox[3]);
@@ -160,6 +211,57 @@ pub async fn render_exact_f64_array(
         }
         let touched_mask: Option<Vec<bool>> =
             poly_mask.map(|pm| pm.rasterize_all_touched(w, h, bbox, dst_crs));
+        if let Some(ref resolved) = rpc_ctx {
+            let full = cog.index.full_res();
+            let scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
+            let scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
+            let dem = if let Some(ref dem_url) = ortho.dem_url {
+                let wgs_b = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
+                let tres = target_res.unwrap_or((1e-5, 1e-5));
+                Some(
+                    crate::ortho::prefetch_dem_for_wgs84_bounds(
+                        engine,
+                        dem_url,
+                        wgs_b,
+                        tres,
+                        ortho.rpc_height_offset,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            for py in 0..h {
+                let y = bbox[3] - (py as f64 + 0.5) * dly;
+                for px in 0..w {
+                    if let Some(ref mask) = touched_mask
+                        && !mask[py * w + px]
+                    {
+                        continue;
+                    }
+                    let x = bbox[0] + (px as f64 + 0.5) * dlx;
+                    let (lon, lat) = crate::ortho::dst_xy_to_lonlat_deg(dst_crs, x, y);
+                    if !lon.is_finite() || !lat.is_finite() {
+                        continue;
+                    }
+                    let elev = match dem.as_ref() {
+                        Some(d) => d.sample_lonlat(lon, lat).unwrap_or(resolved.base_height),
+                        None => resolved.base_height,
+                    };
+                    let (u, v) = resolved.model.forward_to_ifd_uv(lon, lat, elev, scale_x, scale_y);
+                    if u.is_finite() && v.is_finite() {
+                        us[py * w + px] = u;
+                        vs[py * w + px] = v;
+                        if u >= -1.0 && v >= -1.0 && u <= ifd.width as f64 && v <= ifd.height as f64 {
+                            min_u = min_u.min(u);
+                            max_u = max_u.max(u);
+                            min_v = min_v.min(v);
+                            max_v = max_v.max(v);
+                        }
+                    }
+                }
+            }
+        } else {
         let wrap_lo = crs.geographic_0_360_min_lon(&ifd.pixel_to_crs, ifd.width);
         let wrap_hi = crs.geographic_neg_180_max_lon(&ifd.pixel_to_crs, ifd.width);
         for py in 0..h {
@@ -225,12 +327,22 @@ pub async fn render_exact_f64_array(
                 }
             }
         }
+        }
     }
 
     let pixels = w * h;
     if !native_preview && !allow_empty && (!min_u.is_finite() || !min_v.is_finite()) {
         let full = cog.index.full_res();
-        if !crate::http::tile_box_intersects_cog(&crs, full, dst_crs, bbox) {
+        let outside = if let Some(ref resolved) = rpc_ctx {
+            let [cw, cs, ce, cn] = resolved
+                .model
+                .wgs84_bounds(full.width, full.height, resolved.base_height);
+            let [bw, bs, be, bn] = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
+            be < cw || bw > ce || bn < cs || bs > cn
+        } else {
+            !crate::http::tile_box_intersects_cog(&crs, full, dst_crs, bbox)
+        };
+        if outside {
             return Err(EngineError::NotFound(format!(
                 "bbox [{}, {}, {}, {}] is outside dataset bounds",
                 bbox[0], bbox[1], bbox[2], bbox[3]
@@ -403,7 +515,46 @@ pub async fn render_wgs84_bbox(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
-    render_bbox_impl(
+    render_wgs84_bbox_with_ortho(
+        engine,
+        cogs,
+        bbox,
+        width,
+        height,
+        poly_mask,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+/// [`render_wgs84_bbox`] with explicit RPC00B height / DEM orthorectification options.
+#[allow(clippy::too_many_arguments)]
+pub async fn render_wgs84_bbox_with_ortho(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4], // [min_lon, min_lat, max_lon, max_lat]
+    width: u32,
+    height: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<Bytes, EngineError> {
+    render_bbox_impl_with_ortho(
         engine,
         cogs,
         bbox,
@@ -420,6 +571,7 @@ pub async fn render_wgs84_bbox(
         color_formula,
         return_mask,
         unscale,
+        ortho,
     )
     .await
 }
@@ -443,7 +595,48 @@ pub async fn render_crs_bbox(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
-    render_bbox_impl(
+    render_crs_bbox_with_ortho(
+        engine,
+        cogs,
+        bbox,
+        dst_crs,
+        width,
+        height,
+        poly_mask,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+/// [`render_crs_bbox`] with explicit RPC00B height / DEM orthorectification options.
+#[allow(clippy::too_many_arguments)]
+pub async fn render_crs_bbox_with_ortho(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    width: u32,
+    height: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<Bytes, EngineError> {
+    render_bbox_impl_with_ortho(
         engine,
         cogs,
         bbox,
@@ -460,6 +653,7 @@ pub async fn render_crs_bbox(
         color_formula,
         return_mask,
         unscale,
+        ortho,
     )
     .await
 }
@@ -482,7 +676,44 @@ pub async fn render_mercator_bbox(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
-    render_bbox_impl(
+    render_mercator_bbox_with_ortho(
+        engine,
+        cogs,
+        bbox_3857,
+        width,
+        height,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+/// [`render_mercator_bbox`] with explicit RPC00B height / DEM orthorectification options.
+#[allow(clippy::too_many_arguments)]
+pub async fn render_mercator_bbox_with_ortho(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox_3857: [f64; 4],
+    width: u32,
+    height: u32,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<Bytes, EngineError> {
+    render_bbox_impl_with_ortho(
         engine,
         cogs,
         bbox_3857,
@@ -499,6 +730,7 @@ pub async fn render_mercator_bbox(
         color_formula,
         return_mask,
         unscale,
+        ortho,
     )
     .await
 }
@@ -752,7 +984,7 @@ pub async fn render_native_preview_stats(
     stats_opts: &StatsOptions,
 ) -> Result<serde_json::Value, EngineError> {
     let n_px = (width.clamp(1, 4096) as usize) * (height.clamp(1, 4096) as usize);
-    match Box::pin(render_bbox_core(
+    match Box::pin(render_bbox_core_with_ortho(
         engine,
         cogs,
         bbox,
@@ -770,6 +1002,7 @@ pub async fn render_native_preview_stats(
         true,
         unscale,
         Some((stats_opts, description)),
+        &crate::ortho::OrthoOptions::default(),
     ))
     .await?
     {
@@ -806,8 +1039,43 @@ pub async fn render_wgs84_bbox_stats(
     description: &str,
     stats_opts: &StatsOptions,
 ) -> Result<serde_json::Value, EngineError> {
+    render_wgs84_bbox_stats_with_ortho(
+        engine,
+        cogs,
+        bbox,
+        width,
+        height,
+        poly_mask,
+        bands,
+        resample,
+        nodata_override,
+        unscale,
+        description,
+        stats_opts,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+/// [`render_wgs84_bbox_stats`] with explicit RPC00B height / DEM orthorectification options.
+#[allow(clippy::too_many_arguments)]
+pub async fn render_wgs84_bbox_stats_with_ortho(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4],
+    width: u32,
+    height: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    nodata_override: Option<f32>,
+    unscale: bool,
+    description: &str,
+    stats_opts: &StatsOptions,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<serde_json::Value, EngineError> {
     let n_px = (width.clamp(1, 4096) as usize) * (height.clamp(1, 4096) as usize);
-    match Box::pin(render_bbox_core(
+    match Box::pin(render_bbox_core_with_ortho(
         engine,
         cogs,
         bbox,
@@ -825,6 +1093,7 @@ pub async fn render_wgs84_bbox_stats(
         true,
         unscale,
         Some((stats_opts, description)),
+        ortho,
     ))
     .await?
     {
@@ -921,7 +1190,49 @@ pub(crate) async fn render_bbox_impl(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
-    match Box::pin(render_bbox_core(
+    render_bbox_impl_with_ortho(
+        engine,
+        cogs,
+        bbox,
+        dst_crs,
+        native_preview,
+        width,
+        height,
+        poly_mask,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_bbox_impl_with_ortho(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    width: u32,
+    height: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<Bytes, EngineError> {
+    match Box::pin(render_bbox_core_with_ortho(
         engine,
         cogs,
         bbox,
@@ -939,6 +1250,7 @@ pub(crate) async fn render_bbox_impl(
         return_mask,
         unscale,
         None,
+        ortho,
     ))
     .await?
     {
@@ -948,7 +1260,7 @@ pub(crate) async fn render_bbox_impl(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn render_bbox_core(
+async fn render_bbox_core_with_ortho(
     engine: &TileEngine,
     cogs: &[Arc<OpenedCog>],
     mut bbox: [f64; 4],
@@ -966,6 +1278,7 @@ async fn render_bbox_core(
     return_mask: bool,
     unscale: bool,
     fused_stats: Option<(&StatsOptions, &str)>,
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<BboxRenderOutput, EngineError> {
     if cogs.is_empty() || cogs.len() > 16 {
         return Err(EngineError::BadRequest(format!(
@@ -1028,7 +1341,7 @@ async fn render_bbox_core(
         if let Some(b1) = bands_1based {
             if cogs.len() == 1 {
                 let kind = cogs[0].index.full_res().sample_type;
-                return render_exact_f64_array(
+                return render_exact_f64_array_with_ortho(
                     engine,
                     &cogs[0],
                     bbox,
@@ -1045,6 +1358,7 @@ async fn render_bbox_core(
                     return_mask,
                     matches!(format, OutputFormat::RawF64),
                     false,
+                    ortho,
                 )
                 .await
                 .map(BboxRenderOutput::Bytes);
@@ -1065,7 +1379,7 @@ async fn render_bbox_core(
                 } else {
                     kind = crate::http::array_type::wider_type(kind, st);
                 }
-                let plane_bytes = render_exact_f64_array(
+                let plane_bytes = render_exact_f64_array_with_ortho(
                     engine,
                     cog,
                     bbox,
@@ -1082,6 +1396,7 @@ async fn render_bbox_core(
                     return_mask,
                     true,
                     false,
+                    ortho,
                 )
                 .await?;
                 if plane_bytes.len() == n_px * 8 {
@@ -1132,6 +1447,12 @@ async fn render_bbox_core(
     let dlx = (bbox[2] - bbox[0]) / (w as f64);
     let dly = (bbox[3] - bbox[1]) / (h as f64);
 
+    let rpc_ctx = if !native_preview {
+        crate::ortho::resolve_cog_rpc(primary, ortho)?
+    } else {
+        None
+    };
+
     let (ifd_idx, target_rx, target_ry) = if native_preview {
         let full = primary.index.full_res();
         let rx0 = full.pixel_to_crs.a.hypot(full.pixel_to_crs.d);
@@ -1139,6 +1460,10 @@ async fn render_bbox_core(
         let target_rx = rx0 * (full.width as f64) / (w as f64);
         let target_ry = ry0 * (full.height as f64) / (h as f64);
         (primary.index.select_ifd(target_rx, target_ry), target_rx, target_ry)
+    } else if let Some(ref resolved) = rpc_ctx {
+        let (target_rx, target_ry) = crate::ortho::target_deg_res_for_bbox(dst_crs, bbox, w, h);
+        let idx = crate::ortho::select_rpc_ifd(&primary.index, &resolved.model, target_rx, target_ry);
+        (idx, target_rx, target_ry)
     } else {
         let to_src_crs = |x: f64, y: f64| -> (f64, f64) {
             match dst_crs {
@@ -1205,7 +1530,7 @@ async fn render_bbox_core(
         pm.check_work_budget(w.saturating_mul(h))?;
     }
     if cogs.len() > 1 && crate::engine::validate_multi_cog_grid(cogs, ifd_idx).is_err() {
-        return render_mixed_grid_bbox(
+        return crate::multi_asset::render_mixed_grid_bbox_with_ortho(
             engine,
             cogs,
             bbox,
@@ -1223,11 +1548,31 @@ async fn render_bbox_core(
             return_mask,
             unscale,
             None,
+            ortho,
         )
         .await
         .map(BboxRenderOutput::Bytes);
     }
     let ifd = &primary.index.ifds[ifd_idx];
+    let dem: Option<Arc<crate::ortho::PrefetchedDem>> = if rpc_ctx.is_some() {
+        if let Some(ref dem_url) = ortho.dem_url {
+            let wgs_b = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
+            Some(Arc::new(
+                crate::ortho::prefetch_dem_for_wgs84_bounds(
+                    engine,
+                    dem_url,
+                    wgs_b,
+                    (target_rx, target_ry),
+                    ortho.rpc_height_offset,
+                )
+                .await?,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     // Precompute source pixel coordinates `(u, v)`.
     // For native preview (`native_preview == true`), map directly in source pixel space without
@@ -1244,7 +1589,8 @@ async fn render_bbox_core(
         let max_v = v_rows.last().copied().unwrap_or(0.0);
         (BboxCoordMap::Separable { u_cols, v_rows }, min_u, max_u, min_v, max_v)
     } else {
-        let is_separable_fast = ifd.gcp_poly.is_none()
+        let is_separable_fast = rpc_ctx.is_none()
+            && ifd.gcp_poly.is_none()
             && ifd.crs_to_pixel.is_axis_aligned()
             && matches!(
                 dst_crs,
@@ -1357,16 +1703,37 @@ async fn render_bbox_core(
             }
         } else {
             // Try 17x17 coarse Grid2D fast path (2.3 KB vs 128 MB Exact2D!) for curved
-            // projections (UTM, Albers, LCC, Polar Stereo) when all 289 control knots are finite
-            // and 4 interior midpoint probes verify bilinear error < 0.05 source pixels.
+            // projections (UTM, Albers, LCC, Polar Stereo) and RPC00B sensor models when all
+            // 289 control knots are finite and interior probes verify bilinear error < 0.05 px.
             let grid2d_fast = if ifd.gcp_poly.is_none() {
                 let wrap_lo = crs.geographic_0_360_min_lon(&ifd.pixel_to_crs, ifd.width);
                 let crs_to_pixel = ifd.crs_to_pixel;
                 let ifd_w_f = ifd.width as f32;
                 let ifd_h_f = ifd.height as f32;
+                let full_res = primary.index.full_res();
+                let rpc_scale_x = (full_res.width as f64) / (ifd.width.max(1) as f64);
+                let rpc_scale_y = (full_res.height as f64) / (ifd.height.max(1) as f64);
                 let project_px = |px_f: f64, py_f: f64| -> (f32, f32) {
                     let x = bbox[0] + (px_f + 0.5) * dlx;
                     let y = bbox[3] - (py_f + 0.5) * dly;
+                    if let Some(ref resolved) = rpc_ctx {
+                        let (lon, lat) = crate::ortho::dst_xy_to_lonlat_deg(dst_crs, x, y);
+                        if !lon.is_finite() || !lat.is_finite() {
+                            return (f32::NAN, f32::NAN);
+                        }
+                        let elev = match dem.as_deref() {
+                            Some(d) => d.sample_lonlat(lon, lat).unwrap_or(resolved.base_height),
+                            None => resolved.base_height,
+                        };
+                        let (u, v) = resolved.model.forward_to_ifd_uv(
+                            lon,
+                            lat,
+                            elev,
+                            rpc_scale_x,
+                            rpc_scale_y,
+                        );
+                        return (u as f32, v as f32);
+                    }
                     let (mut sx, sy) = match dst_crs {
                         cogzilla_proj::CrsModel::Epsg3857 => crs.from_3857(x, y),
                         cogzilla_proj::CrsModel::Geographic => {
@@ -1414,29 +1781,65 @@ async fn render_bbox_core(
                     }
                 }
                 if all_finite {
-                    // Verify curvature accuracy at 4 interior cell midpoints (< 0.05 px).
+                    // Verify curvature / relief accuracy against bilinear interpolation (< 0.05 px).
                     let mut accurate = true;
-                    for (gx_i, gy_i) in [(3usize, 3usize), (11, 3), (3, 11), (11, 11)] {
-                        let (ex_u, ex_v) =
-                            project_px((gx_i as f64 + 0.5) * cell_x, (gy_i as f64 + 0.5) * cell_y);
-                        let i00 = gy_i * 17 + gx_i;
-                        let bi_u = 0.25
-                            * (grid_u[i00]
-                                + grid_u[i00 + 1]
-                                + grid_u[i00 + 17]
-                                + grid_u[i00 + 18]);
-                        let bi_v = 0.25
-                            * (grid_v[i00]
-                                + grid_v[i00 + 1]
-                                + grid_v[i00 + 17]
-                                + grid_v[i00 + 18]);
-                        if !ex_u.is_finite()
-                            || !ex_v.is_finite()
-                            || (ex_u - bi_u).abs() > 0.05
-                            || (ex_v - bi_v).abs() > 0.05
-                        {
-                            accurate = false;
-                            break;
+                    if rpc_ctx.is_some() {
+                        let check_subcell = dem.as_deref().is_some_and(|d| d.may_have_subcell_relief());
+                        let sample_pts: &[(f64, f64)] = if check_subcell {
+                            &[(0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)]
+                        } else {
+                            &[(0.5, 0.5)]
+                        };
+                        'rpc_acc: for gy_i in 0..16usize {
+                            for gx_i in 0..16usize {
+                                let i00 = gy_i * 17 + gx_i;
+                                for &(fx_c, fy_c) in sample_pts {
+                                    let (ex_u, ex_v) = project_px(
+                                        (gx_i as f64 + fx_c) * cell_x,
+                                        (gy_i as f64 + fy_c) * cell_y,
+                                    );
+                                    let fx = fx_c as f32;
+                                    let fy = fy_c as f32;
+                                    let u_top = grid_u[i00] + fx * (grid_u[i00 + 1] - grid_u[i00]);
+                                    let u_bot = grid_u[i00 + 17] + fx * (grid_u[i00 + 18] - grid_u[i00 + 17]);
+                                    let bi_u = u_top + fy * (u_bot - u_top);
+                                    let v_top = grid_v[i00] + fx * (grid_v[i00 + 1] - grid_v[i00]);
+                                    let v_bot = grid_v[i00 + 17] + fx * (grid_v[i00 + 18] - grid_v[i00 + 17]);
+                                    let bi_v = v_top + fy * (v_bot - v_top);
+                                    if !ex_u.is_finite()
+                                        || !ex_v.is_finite()
+                                        || (ex_u - bi_u).abs() > 0.05
+                                        || (ex_v - bi_v).abs() > 0.05
+                                    {
+                                        accurate = false;
+                                        break 'rpc_acc;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (gx_i, gy_i) in [(3usize, 3usize), (11, 3), (3, 11), (11, 11)] {
+                            let (ex_u, ex_v) =
+                                project_px((gx_i as f64 + 0.5) * cell_x, (gy_i as f64 + 0.5) * cell_y);
+                            let i00 = gy_i * 17 + gx_i;
+                            let bi_u = 0.25
+                                * (grid_u[i00]
+                                    + grid_u[i00 + 1]
+                                    + grid_u[i00 + 17]
+                                    + grid_u[i00 + 18]);
+                            let bi_v = 0.25
+                                * (grid_v[i00]
+                                    + grid_v[i00 + 1]
+                                    + grid_v[i00 + 17]
+                                    + grid_v[i00 + 18]);
+                            if !ex_u.is_finite()
+                                || !ex_v.is_finite()
+                                || (ex_u - bi_u).abs() > 0.05
+                                || (ex_v - bi_v).abs() > 0.05
+                            {
+                                accurate = false;
+                                break;
+                            }
                         }
                     }
                     if accurate {
@@ -1541,6 +1944,11 @@ async fn render_bbox_core(
         let gcp_poly = ifd.gcp_poly.clone();
         let ifd_width = ifd.width;
         let ifd_height = ifd.height;
+        let full_res = primary.index.full_res();
+        let rpc_scale_x = (full_res.width as f64) / (ifd.width.max(1) as f64);
+        let rpc_scale_y = (full_res.height as f64) / (ifd.height.max(1) as f64);
+        let rpc_ctx = rpc_ctx.clone();
+        let dem = dem.clone();
         let poly_mask = poly_mask.cloned();
         move || {
             let map_crs_to_px = |sx: f64, sy: f64| -> (f64, f64) {
@@ -1588,6 +1996,32 @@ async fn render_bbox_core(
                 }
                 (sx, sy)
             };
+            let dst_to_ifd_uv = |x_coord: f64, y_coord: f64| -> (f64, f64) {
+                if let Some(ref resolved) = rpc_ctx {
+                    let (lon, lat) = crate::ortho::dst_xy_to_lonlat_deg(&dst_crs, x_coord, y_coord);
+                    if !lon.is_finite() || !lat.is_finite() {
+                        return (f64::NAN, f64::NAN);
+                    }
+                    let elev = match dem.as_deref() {
+                        Some(d) => d.sample_lonlat(lon, lat).unwrap_or(resolved.base_height),
+                        None => resolved.base_height,
+                    };
+                    return resolved.model.forward_to_ifd_uv(
+                        lon,
+                        lat,
+                        elev,
+                        rpc_scale_x,
+                        rpc_scale_y,
+                    );
+                }
+                let (sx, sy) = to_src_crs(x_coord, y_coord);
+                if sx.is_finite() && sy.is_finite() {
+                    let (col, row) = map_crs_to_px(sx, sy);
+                    (col - 0.5, row - 0.5)
+                } else {
+                    (f64::NAN, f64::NAN)
+                }
+            };
             let mut u_map = vec![f32::NAN; w * h];
             let mut v_map = vec![f32::NAN; w * h];
             let mut min_u = f32::INFINITY;
@@ -1600,7 +2034,8 @@ async fn render_bbox_core(
             // Separable 1D fast path: when both dst_crs and src_crs are separable cylindrical/geographic
             // projections and the raster is axis-aligned, u depends only on px and v depends only on py.
             // Uses w + h exact evaluations (faster than a 16-px bilinear grid and 100% exact at every row).
-            let is_separable = gcp_poly.is_none()
+            let is_separable = rpc_ctx.is_none()
+                && gcp_poly.is_none()
                 && crs_to_pixel.is_axis_aligned()
                 && matches!(
                     dst_crs,
@@ -1694,14 +2129,16 @@ async fn render_bbox_core(
                 for gx in 0..gw {
                     let px_f = (gx * STEP).min(w) as f64;
                     let x_coord = bbox[0] + px_f * dlx;
-                    let (sx, sy) = to_src_crs(x_coord, y_coord);
-                    if sx.is_finite() && sy.is_finite() {
-                        let (col, row) = map_crs_to_px(sx, sy);
-                        grid_u[gy * gw + gx] = col - 0.5;
-                        grid_v[gy * gw + gx] = row - 0.5;
+                    let (u, v) = dst_to_ifd_uv(x_coord, y_coord);
+                    if u.is_finite() && v.is_finite() {
+                        grid_u[gy * gw + gx] = u;
+                        grid_v[gy * gw + gx] = v;
                     }
                 }
             }
+
+            let mid_tol = if rpc_ctx.is_some() { 0.05 } else { 1e-3 };
+            let check_subcell = dem.as_deref().is_some_and(|d| d.may_have_subcell_relief());
 
             for gy in 0..(gh - 1) {
                 let y0 = gy * STEP;
@@ -1737,25 +2174,32 @@ async fn render_bbox_core(
 
                     // Skip entire cell if all 4 corners + midpoint are strictly outside the source image
                     // bounds, and fall back to exact per-pixel projection if the cell has high curvature
-                    // (> 0.05 px midpoint error) or wraps across the antimeridian / pole in X or Y.
+                    // (> mid_tol midpoint error) or wraps across the antimeridian / pole in X or Y.
                     let mut use_bilinear = all_finite;
                     if all_finite {
-                        let x_mid = bbox[0] + (0.5 * (x0 + x1) as f64) * dlx;
-                        let y_mid = bbox[3] - (0.5 * (y0 + y1) as f64) * dly;
-                        let (msx, msy) = to_src_crs(x_mid, y_mid);
-                        let mid_ok = if msx.is_finite() && msy.is_finite() {
-                            let (mcol, mrow) = map_crs_to_px(msx, msy);
-                            let mu = mcol - 0.5;
-                            let mv = mrow - 0.5;
-                            let u_avg = 0.25 * (u00 + u10 + u01 + u11);
-                            let v_avg = 0.25 * (v00 + v10 + v01 + v11);
-                            mu.is_finite()
-                                && mv.is_finite()
-                                && (mu - u_avg).abs() <= 1e-3
-                                && (mv - v_avg).abs() <= 1e-3
+                        let sub_pts: &[(f64, f64)] = if check_subcell {
+                            &[(0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)]
                         } else {
-                            false
+                            &[(0.5, 0.5)]
                         };
+                        let mut mid_ok = true;
+                        for &(fx, fy) in sub_pts {
+                            let x_sub = bbox[0] + ((x0 as f64) + fx * ((x1 - x0) as f64)) * dlx;
+                            let y_sub = bbox[3] - ((y0 as f64) + fy * ((y1 - y0) as f64)) * dly;
+                            let (mu, mv) = dst_to_ifd_uv(x_sub, y_sub);
+                            let u_bi = (1.0 - fy) * ((1.0 - fx) * u00 + fx * u10)
+                                + fy * ((1.0 - fx) * u01 + fx * u11);
+                            let v_bi = (1.0 - fy) * ((1.0 - fx) * v00 + fx * v10)
+                                + fy * ((1.0 - fx) * v01 + fx * v11);
+                            if !mu.is_finite()
+                                || !mv.is_finite()
+                                || (mu - u_bi).abs() > mid_tol
+                                || (mv - v_bi).abs() > mid_tol
+                            {
+                                mid_ok = false;
+                                break;
+                            }
+                        }
                         if !mid_ok {
                             use_bilinear = false;
                         } else {
@@ -1838,13 +2282,9 @@ async fn render_bbox_core(
                                     && !tm[row_off + px] {
                                         continue;
                                     }
-                                let (sx, sy) = to_src_crs(lon, lat);
-                                if !sx.is_finite() || !sy.is_finite() {
-                                    continue;
-                                }
-                                let (col, row) = map_crs_to_px(sx, sy);
-                                let uu = (col - 0.5) as f32;
-                                let vv = (row - 0.5) as f32;
+                                let (u, v) = dst_to_ifd_uv(lon, lat);
+                                let uu = u as f32;
+                                let vv = v as f32;
                                 if uu >= -1.0 && uu <= ifd_w_f && vv >= -1.0 && vv <= ifd_h_f {
                                     u_map[row_off + px] = uu;
                                     v_map[row_off + px] = vv;
@@ -1880,7 +2320,17 @@ async fn render_bbox_core(
     // overlaps still overlap the dataset and should render an empty (all-nodata) 200 image.
     let empty_but_overlapping = if !min_u.is_finite() {
         let full = primary.index.full_res();
-        if !crate::http::tile_box_intersects_cog(&crs, full, dst_crs, bbox) {
+        if let Some(ref resolved) = rpc_ctx {
+            let rb = resolved.model.wgs84_bounds(full.width, full.height, resolved.base_height);
+            let wb = crate::ortho::wgs84_bounds_for_dst_bbox(dst_crs, bbox);
+            let overlaps = crate::ortho::wgs84_boxes_intersect(rb, wb);
+            if !overlaps {
+                return Err(EngineError::NotFound(format!(
+                    "request is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
+                    rb[0], rb[1], rb[2], rb[3]
+                )));
+            }
+        } else if !crate::http::tile_box_intersects_cog(&crs, full, dst_crs, bbox) {
             let rb = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
             return Err(EngineError::NotFound(format!(
                 "request is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
@@ -1897,6 +2347,22 @@ async fn render_bbox_core(
             (ifd.width as f64 / w as f64) as f32,
             (ifd.height as f64 / h as f64) as f32,
         )
+    } else if let Some(ref resolved) = rpc_ctx {
+        let full = primary.index.full_res();
+        let (rx0, ry0) = resolved.model.nominal_deg_per_px();
+        let ifd_rx = rx0 * (full.width as f64) / (ifd.width.max(1) as f64);
+        let ifd_ry = ry0 * (full.height as f64) / (ifd.height.max(1) as f64);
+        let sx = if target_rx.is_finite() && ifd_rx > 0.0 {
+            (target_rx / ifd_rx).max(1e-3) as f32
+        } else {
+            1.0
+        };
+        let sy = if target_ry.is_finite() && ifd_ry > 0.0 {
+            (target_ry / ifd_ry).max(1e-3) as f32
+        } else {
+            1.0
+        };
+        (sx, sy)
     } else {
         let ifd_rx = ifd.pixel_to_crs.a.hypot(ifd.pixel_to_crs.d);
         let ifd_ry = ifd.pixel_to_crs.b.hypot(ifd.pixel_to_crs.e);

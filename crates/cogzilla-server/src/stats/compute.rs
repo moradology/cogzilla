@@ -13,7 +13,7 @@ use crate::http::geo::native_bbox_dims_in_crs;
 use super::band_stats::{BandStatsAcc, BandStatsFinalize, gpu_band_stats_to_json};
 use super::{
     HistDtype, PolygonMask, StatsOptions, compute_f32_band_stats_with_engine,
-    render_native_preview, render_wgs84_bbox, render_wgs84_bbox_stats,
+    render_native_preview, render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho,
 };
 
 /// Zero-allocation 4×3 probe fast-reject before allocating per-tile polygon grids/masks.
@@ -1450,6 +1450,30 @@ pub async fn compute_statistics_with_options(
     nodata_override: Option<f32>,
     opts: &StatsOptions,
 ) -> Result<serde_json::Value, EngineError> {
+    compute_statistics_with_options_and_ortho(
+        engine,
+        cog,
+        max_size,
+        poly_mask,
+        unscale,
+        nodata_override,
+        opts,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn compute_statistics_with_options_and_ortho(
+    engine: &TileEngine,
+    cog: &Arc<OpenedCog>,
+    max_size: u32,
+    poly_mask: Option<&PolygonMask>,
+    unscale: bool,
+    nodata_override: Option<f32>,
+    opts: &StatsOptions,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<serde_json::Value, EngineError> {
     if let Some(ref bidx) = opts.bidx {
         let count = cog.index.full_res().samples_per_pixel;
         for &b in bidx {
@@ -1479,9 +1503,15 @@ pub async fn compute_statistics_with_options(
     } else {
         engine.get_or_build_crs(cog)?
     };
+    let rpc_ctx = if poly_mask.is_some() {
+        crate::ortho::resolve_cog_rpc(cog, ortho)?
+    } else {
+        None
+    };
     if let Some(pm) = poly_mask {
         let explicit_dims = opts.width.is_some() || opts.height.is_some();
-        if (pm.is_empty() || !explicit_dims)
+        if rpc_ctx.is_none()
+            && (pm.is_empty() || !explicit_dims)
             && let Some(exact) = crate::zonal::compute_native_exact_polygon_stats(
                 engine,
                 cog,
@@ -1503,7 +1533,10 @@ pub async fn compute_statistics_with_options(
         if (eff_bbox[2] - eff_bbox[0]).abs() < 1e-12 || (eff_bbox[3] - eff_bbox[1]).abs() < 1e-12 {
             let cx = 0.5 * (eff_bbox[0] + eff_bbox[2]);
             let cy = 0.5 * (eff_bbox[1] + eff_bbox[3]);
-            let (dlon, dlat) = if let Some(crs_to_px) = full.pixel_to_crs.invert() {
+            let (dlon, dlat) = if let Some(ref resolved) = rpc_ctx {
+                let (rx0, ry0) = resolved.model.nominal_deg_per_px();
+                (rx0.max(1e-6), ry0.max(1e-6))
+            } else if let Some(crs_to_px) = full.pixel_to_crs.invert() {
                 let (sx, sy) = crs.from_lonlat_deg(cx, cy);
                 let (col, row) = crs_to_px.forward(sx, sy);
                 let (sx1, sy1) = full.pixel_to_crs.forward(col + 1.0, row + 1.0);
@@ -1521,13 +1554,23 @@ pub async fn compute_statistics_with_options(
                 eff_bbox[3] = cy + 0.5 * dlat;
             }
         }
-        let (nat_w, nat_h) = native_bbox_dims_in_crs(
-            full,
-            &crs,
-            &cogzilla_proj::CrsModel::Geographic,
-            eff_bbox,
-            eff_bbox,
-        );
+        let (nat_w, nat_h) = if let Some(ref resolved) = rpc_ctx {
+            let (rx0, ry0) = resolved.model.nominal_deg_per_px();
+            let dx = (eff_bbox[2] - eff_bbox[0]).abs();
+            let dy = (eff_bbox[3] - eff_bbox[1]).abs();
+            (
+                (dx / rx0.max(1e-12)).round().clamp(1.0, 4096.0) as u32,
+                (dy / ry0.max(1e-12)).round().clamp(1.0, 4096.0) as u32,
+            )
+        } else {
+            native_bbox_dims_in_crs(
+                full,
+                &crs,
+                &cogzilla_proj::CrsModel::Geographic,
+                eff_bbox,
+                eff_bbox,
+            )
+        };
         let (out_w, out_h) = match (opts.width, opts.height) {
             (Some(w), Some(h)) => (w.clamp(1, 4096), h.clamp(1, 4096)),
             (Some(w), None) => {
@@ -1585,7 +1628,7 @@ pub async fn compute_statistics_with_options(
                         rescale: (0.0, 1.0),
                         colormap: ColormapName::Grayscale,
                     };
-                    let raw = match render_wgs84_bbox(
+                    let raw = match render_wgs84_bbox_with_ortho(
                         engine,
                         &cogs,
                         eff_bbox,
@@ -1600,6 +1643,7 @@ pub async fn compute_statistics_with_options(
                         None,
                         true,
                         unscale,
+                        ortho,
                     )
                     .await
                     {
@@ -1641,7 +1685,7 @@ pub async fn compute_statistics_with_options(
                             bands_1based: chunk.to_vec(),
                         }
                     };
-                    let raw = match render_wgs84_bbox(
+                    let raw = match render_wgs84_bbox_with_ortho(
                         engine,
                         &cogs,
                         eff_bbox,
@@ -1656,6 +1700,7 @@ pub async fn compute_statistics_with_options(
                         None,
                         true,
                         unscale,
+                        ortho,
                     )
                     .await
                     {
@@ -1739,7 +1784,7 @@ pub async fn compute_statistics_with_options(
                     ))),
                     ..opts.clone()
                 };
-                let stat = match render_wgs84_bbox_stats(
+                let stat = match render_wgs84_bbox_stats_with_ortho(
                     engine,
                     &cogs,
                     eff_bbox,
@@ -1752,6 +1797,7 @@ pub async fn compute_statistics_with_options(
                     unscale,
                     desc,
                     &expr_opts,
+                    ortho,
                 )
                 .await
                 {
@@ -1795,7 +1841,7 @@ pub async fn compute_statistics_with_options(
                     .filter(|s| !s.is_empty())
                     .map(String::from)
                     .unwrap_or_else(|| format!("b{b1}"));
-                let stat = match render_wgs84_bbox_stats(
+                let stat = match render_wgs84_bbox_stats_with_ortho(
                     engine,
                     &cogs,
                     eff_bbox,
@@ -1808,6 +1854,7 @@ pub async fn compute_statistics_with_options(
                     unscale,
                     &desc,
                     &band_opts,
+                    ortho,
                 )
                 .await
                 {
@@ -1823,7 +1870,7 @@ pub async fn compute_statistics_with_options(
             let bands_req = BandRequest::MultiBand {
                 bands_1based: chunk.to_vec(),
             };
-            let raw = match render_wgs84_bbox(
+            let raw = match render_wgs84_bbox_with_ortho(
                 engine,
                 &cogs,
                 eff_bbox,
@@ -1838,6 +1885,7 @@ pub async fn compute_statistics_with_options(
                 None,
                 true,
                 unscale,
+                ortho,
             )
             .await
             {

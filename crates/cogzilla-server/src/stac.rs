@@ -21,7 +21,7 @@ pub enum AssetFormat {
 }
 
 /// Resolved STAC asset metadata preserved alongside its href (#715).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StacAssetMeta {
     pub href: String,
     pub media_type: Option<String>,
@@ -31,6 +31,8 @@ pub struct StacAssetMeta {
     pub open_kwargs: Option<serde_json::Value>,
     /// Data variable names listed in an asset-level `cube:variables` object.
     pub cube_data_variables: Vec<String>,
+    /// Optional STAC `rpc:*` rational polynomial camera coefficients on this asset.
+    pub rpc: Option<cogzilla_tiff::RpcCoeffs>,
 }
 
 impl Hash for StacAssetMeta {
@@ -52,6 +54,7 @@ impl StacAssetMeta {
             format: AssetFormat::Cog,
             open_kwargs: None,
             cube_data_variables: Vec::new(),
+            rpc: None,
         }
     }
 }
@@ -110,17 +113,14 @@ impl StacRasterAsset {
         }
     }
 
-    pub(crate) fn wgs84_bounds(&self, engine: &TileEngine) -> Result<[f64; 4], EngineError> {
+    pub(crate) fn wgs84_bounds_with_ortho(
+        &self,
+        engine: &TileEngine,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<[f64; 4], EngineError> {
         match self {
             StacRasterAsset::Cog(cog) => {
-                let crs = engine.get_or_build_crs(cog)?;
-                let full = cog.index.full_res();
-                Ok(crs.wgs84_bounds(
-                    &full.pixel_to_crs,
-                    full.gcp_poly.as_deref(),
-                    full.width,
-                    full.height,
-                ))
+                crate::ortho::cog_wgs84_bounds_with_ortho(engine, cog, ortho)
             }
             StacRasterAsset::Zarr(z) => Ok(z.wgs84_bounds),
         }
@@ -163,6 +163,10 @@ pub struct StacItem {
     pub cube_data_variables: Vec<String>,
     /// Optional STAC Render Extension (`renders`) definitions.
     pub renders: BTreeMap<String, serde_json::Value>,
+    /// Optional item-level STAC `rpc:*` / `sat:*` rational polynomial coefficients.
+    pub item_rpc: Option<cogzilla_tiff::RpcCoeffs>,
+    /// Optional companion `.RPB` sidecar asset or link href on the item.
+    pub rpc_sidecar_href: Option<String>,
 }
 
 impl StacItem {
@@ -319,6 +323,159 @@ pub(crate) fn resolve_href(item_uri: &str, href: &str) -> String {
     }
 }
 
+fn parse_stac_rpc_scalar(
+    asset_obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    props: Option<&serde_json::Map<String, serde_json::Value>>,
+    keys: &[&str],
+) -> Option<f64> {
+    for map in [asset_obj, props].into_iter().flatten() {
+        for &k in keys {
+            if let Some(v) = map.get(k) {
+                if let Some(f) = v.as_f64() {
+                    return Some(f);
+                }
+                if let Some(s) = v.as_str()
+                    && let Ok(f) = s.trim().parse::<f64>()
+                {
+                    return Some(f);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_stac_rpc_coeffs20(
+    asset_obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    props: Option<&serde_json::Map<String, serde_json::Value>>,
+    keys: &[&str],
+) -> Option<[f64; 20]> {
+    for map in [asset_obj, props].into_iter().flatten() {
+        for &k in keys {
+            if let Some(v) = map.get(k) {
+                if let Some(arr) = v.as_array()
+                    && arr.len() == 20
+                {
+                    let mut out = [0.0f64; 20];
+                    let mut ok = true;
+                    for (dst, elem) in out.iter_mut().zip(arr) {
+                        if let Some(f) = elem.as_f64().filter(|x| x.is_finite()) {
+                            *dst = f;
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        return Some(out);
+                    }
+                } else if let Some(s) = v.as_str() {
+                    let vals: Vec<f64> = s
+                        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                        .filter(|t| !t.is_empty())
+                        .filter_map(|t| t.parse::<f64>().ok().filter(|x| x.is_finite()))
+                        .collect();
+                    if vals.len() == 20 {
+                        let mut out = [0.0f64; 20];
+                        out.copy_from_slice(&vals);
+                        return Some(out);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_stac_rpc_from_maps(
+    asset_obj: Option<&serde_json::Map<String, serde_json::Value>>,
+    props: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<cogzilla_tiff::RpcCoeffs> {
+    let line_off = parse_stac_rpc_scalar(asset_obj, props, &["rpc:line_off", "line_off"])?;
+    let samp_off = parse_stac_rpc_scalar(asset_obj, props, &["rpc:samp_off", "samp_off"])?;
+    let lat_off = parse_stac_rpc_scalar(asset_obj, props, &["rpc:lat_off", "lat_off"])?;
+    let long_off = parse_stac_rpc_scalar(
+        asset_obj,
+        props,
+        &["rpc:long_off", "rpc:lon_off", "long_off", "lon_off"],
+    )?;
+    let height_off = parse_stac_rpc_scalar(asset_obj, props, &["rpc:height_off", "height_off"])?;
+
+    let line_scale =
+        parse_stac_rpc_scalar(asset_obj, props, &["rpc:line_scale", "line_scale"])?;
+    let samp_scale =
+        parse_stac_rpc_scalar(asset_obj, props, &["rpc:samp_scale", "samp_scale"])?;
+    let lat_scale = parse_stac_rpc_scalar(asset_obj, props, &["rpc:lat_scale", "lat_scale"])?;
+    let long_scale = parse_stac_rpc_scalar(
+        asset_obj,
+        props,
+        &["rpc:long_scale", "rpc:lon_scale", "long_scale", "lon_scale"],
+    )?;
+    let height_scale =
+        parse_stac_rpc_scalar(asset_obj, props, &["rpc:height_scale", "height_scale"])?;
+
+    let line_num_coeff = parse_stac_rpc_coeffs20(
+        asset_obj,
+        props,
+        &["rpc:line_num_coeff", "line_num_coeff"],
+    )?;
+    let line_den_coeff = parse_stac_rpc_coeffs20(
+        asset_obj,
+        props,
+        &["rpc:line_den_coeff", "line_den_coeff"],
+    )?;
+    let samp_num_coeff = parse_stac_rpc_coeffs20(
+        asset_obj,
+        props,
+        &["rpc:samp_num_coeff", "samp_num_coeff"],
+    )?;
+    let samp_den_coeff = parse_stac_rpc_coeffs20(
+        asset_obj,
+        props,
+        &["rpc:samp_den_coeff", "samp_den_coeff"],
+    )?;
+
+    let err_bias = parse_stac_rpc_scalar(asset_obj, props, &["rpc:err_bias", "err_bias"])
+        .unwrap_or(0.0);
+    let err_rand = parse_stac_rpc_scalar(asset_obj, props, &["rpc:err_rand", "err_rand"])
+        .unwrap_or(0.0);
+    let pixel_is_area = ["rpc:pixel_is_area", "pixel_is_area"]
+        .iter()
+        .find_map(|k| {
+            asset_obj
+                .and_then(|m| m.get(*k))
+                .or_else(|| props.and_then(|m| m.get(*k)))
+        })
+        .and_then(|v| {
+            v.as_bool().or_else(|| {
+                v.as_str()
+                    .map(cogzilla_tiff::rpc::parse_bool_flag)
+            })
+        })
+        .unwrap_or(false);
+
+    let rpc = cogzilla_tiff::RpcCoeffs {
+        err_bias,
+        err_rand,
+        line_off,
+        samp_off,
+        lat_off,
+        long_off,
+        height_off,
+        line_scale,
+        samp_scale,
+        lat_scale,
+        long_scale,
+        height_scale,
+        line_num_coeff,
+        line_den_coeff,
+        samp_num_coeff,
+        samp_den_coeff,
+        pixel_is_area,
+    };
+    rpc.is_valid().then_some(rpc)
+}
+
 /// Build the item from its parsed JSON. Relative asset hrefs are resolved against `item_uri`.
 pub fn stac_item_from_json(val: &serde_json::Value, item_uri: &str) -> StacItem {
     let id = val
@@ -337,25 +494,48 @@ pub fn stac_item_from_json(val: &serde_json::Value, item_uri: &str) -> StacItem 
         coords.iter().all(|x| x.is_finite()).then_some(coords)
     });
     let geometry = val.get("geometry").cloned();
+    let props_obj = val.get("properties").and_then(|v| v.as_object());
+    let item_rpc = parse_stac_rpc_from_maps(None, props_obj);
+    let mut rpc_sidecar_href: Option<String> = None;
 
     let mut assets = BTreeMap::new();
     if let Some(obj) = val.get("assets").and_then(|v| v.as_object()) {
         for (k, a) in obj {
+            let asset_href_raw = a.get("href").and_then(|v| v.as_str()).unwrap_or("");
+            let roles: Vec<String> = a
+                .get("roles")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|r| r.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if rpc_sidecar_href.is_none() && !asset_href_raw.is_empty() {
+                let path_lower = asset_href_raw
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or(asset_href_raw)
+                    .to_ascii_lowercase();
+                if path_lower.ends_with(".rpb")
+                    || k.eq_ignore_ascii_case("rpc")
+                    || k.eq_ignore_ascii_case("rpb")
+                    || roles.iter().any(|r| r.eq_ignore_ascii_case("rpc"))
+                {
+                    rpc_sidecar_href = Some(resolve_href(item_uri, asset_href_raw));
+                }
+            }
             if let Some(format) = classify_raster_asset(k, a)
                 && let Some(href) = a.get("href").and_then(|v| v.as_str())
             {
                 let media_type = a.get("type").and_then(|v| v.as_str()).map(str::to_string);
-                let roles = a
-                    .get("roles")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|r| r.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 let open_kwargs = a.get("xarray:open_kwargs").cloned();
                 let asset_cube_vars = extract_cube_data_vars(a.get("cube:variables"));
+                let asset_rpc = if a.as_object().is_some_and(|m| m.keys().any(|key| key.starts_with("rpc:"))) {
+                    parse_stac_rpc_from_maps(a.as_object(), props_obj)
+                } else {
+                    None
+                };
                 assets.insert(
                     k.clone(),
                     StacAssetMeta {
@@ -365,8 +545,29 @@ pub fn stac_item_from_json(val: &serde_json::Value, item_uri: &str) -> StacItem 
                         format,
                         open_kwargs,
                         cube_data_variables: asset_cube_vars,
+                        rpc: asset_rpc,
                     },
                 );
+            }
+        }
+    }
+    if rpc_sidecar_href.is_none()
+        && let Some(links) = val.get("links").and_then(|v| v.as_array())
+    {
+        for link in links {
+            let rel = link.get("rel").and_then(|v| v.as_str()).unwrap_or("");
+            let href = link.get("href").and_then(|v| v.as_str()).unwrap_or("");
+            if href.is_empty() {
+                continue;
+            }
+            let path_lower = href
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(href)
+                .to_ascii_lowercase();
+            if rel.eq_ignore_ascii_case("rpc") || path_lower.ends_with(".rpb") {
+                rpc_sidecar_href = Some(resolve_href(item_uri, href));
+                break;
             }
         }
     }
@@ -394,6 +595,8 @@ pub fn stac_item_from_json(val: &serde_json::Value, item_uri: &str) -> StacItem 
         assets,
         cube_data_variables,
         renders,
+        item_rpc,
+        rpc_sidecar_href,
     }
 }
 
@@ -597,13 +800,25 @@ pub(crate) async fn resolve_stac_assets_poly(
         let top_grp_s = top_group.map(str::to_string);
         let top_sel_v = top_sel.to_vec();
         let cube_hint_c = cube_hint.clone();
+        let item_rpc = item.item_rpc.clone();
+        let sidecar_href = item.rpc_sidecar_href.clone();
         js.spawn(async move {
             match meta.format {
                 AssetFormat::Cog => {
-                    let cog = store
+                    let mut cog = store
                         .open_uri(&meta.href)
                         .await
                         .map_err(|e| crate::engine::asset_fetch_error(&meta.href, e))?;
+                    if cog.index.rpc.is_none() {
+                        if let Some(rpc) = meta.rpc.clone().or(item_rpc) {
+                            cog = store.with_rpc(&cog, rpc);
+                        } else if let Some(ref rpb_href) = sidecar_href
+                            && let Ok(bytes) = store.fetch_uri_bytes(rpb_href, 256 * 1024).await
+                            && let Some(rpc) = cogzilla_tiff::RpcCoeffs::from_rpb(&String::from_utf8_lossy(&bytes))
+                        {
+                            cog = store.with_rpc(&cog, rpc);
+                        }
+                    }
                     Ok::<_, EngineError>((idx, StacRasterAsset::Cog(store.with_nodata(&cog, nodata))))
                 }
                 AssetFormat::Zarr => {

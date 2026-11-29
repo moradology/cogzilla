@@ -44,6 +44,15 @@ fn infer_colorinterp(full: &cogzilla_tiff::IfdMeta, has_color_map: bool) -> Vec<
 
 /// TiTiler-compatible `/cog/info` JSON payload built directly from our `CogIndex`.
 pub fn build_cog_info(engine: &TileEngine, cog: &OpenedCog) -> Result<serde_json::Value, EngineError> {
+    build_cog_info_with_ortho(engine, cog, &crate::ortho::OrthoOptions::default())
+}
+
+/// TiTiler-compatible `/cog/info` JSON payload honouring active RPC orthorectification options.
+pub fn build_cog_info_with_ortho(
+    engine: &TileEngine,
+    cog: &OpenedCog,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<serde_json::Value, EngineError> {
     let full = cog.index.full_res();
     let count = full.samples_per_pixel as usize;
     let band_metadata: Vec<_> = (0..count)
@@ -103,6 +112,34 @@ pub fn build_cog_info(engine: &TileEngine, cog: &OpenedCog) -> Result<serde_json
             "wgs84_bounds": serde_json::Value::Null,
             "minzoom": serde_json::Value::Null,
             "maxzoom": serde_json::Value::Null,
+            "band_metadata": band_metadata,
+            "band_descriptions": band_descriptions,
+            "dtype": full.sample_type.gdal_name(),
+            "nodata_type": nodata_type,
+            "colorinterp": colorinterp,
+            "scales": scales,
+            "offsets": offsets,
+            "driver": "GTiff",
+            "count": count,
+            "width": full.width,
+            "height": full.height,
+            "overviews": overviews,
+        })
+    } else if let Some(resolved_rpc) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
+        let bounds = resolved_rpc
+            .model
+            .wgs84_bounds(full.width, full.height, resolved_rpc.base_height);
+        let (minzoom, maxzoom) = resolved_rpc.model.web_mercator_zoom_range(
+            full.width,
+            full.height,
+            resolved_rpc.base_height,
+        );
+        serde_json::json!({
+            "bounds": bounds,
+            "crs": "http://www.opengis.net/def/crs/EPSG/0/4326",
+            "wgs84_bounds": bounds,
+            "minzoom": minzoom,
+            "maxzoom": maxzoom,
             "band_metadata": band_metadata,
             "band_descriptions": band_descriptions,
             "dtype": full.sample_type.gdal_name(),
@@ -209,8 +246,17 @@ pub fn build_cog_info_geojson(
     engine: &TileEngine,
     cog: &OpenedCog,
 ) -> Result<serde_json::Value, EngineError> {
+    build_cog_info_geojson_with_ortho(engine, cog, &crate::ortho::OrthoOptions::default())
+}
+
+/// TiTiler-compatible `/cog/info.geojson` Feature honouring active RPC orthorectification options.
+pub fn build_cog_info_geojson_with_ortho(
+    engine: &TileEngine,
+    cog: &OpenedCog,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<serde_json::Value, EngineError> {
     let _ = engine.get_or_build_crs(cog)?;
-    let info = build_cog_info(engine, cog)?;
+    let info = build_cog_info_with_ortho(engine, cog, ortho)?;
     let b = info["wgs84_bounds"]
         .as_array()
         .ok_or_else(|| EngineError::BadRequest("invalid wgs84_bounds".into()))?;
@@ -272,9 +318,19 @@ pub fn build_cog_validate(
         None
     };
 
-    let zoom_range = crs_opt
-        .as_ref()
-        .map(|crs| crs.web_mercator_zoom_range(&full.pixel_to_crs, full.width, full.height, ov_factor));
+    let zoom_range = if let Ok(Some(resolved_rpc)) =
+        crate::ortho::resolve_cog_rpc(cog, &crate::ortho::OrthoOptions::default())
+    {
+        Some(resolved_rpc.model.web_mercator_zoom_range(
+            full.width,
+            full.height,
+            resolved_rpc.base_height,
+        ))
+    } else {
+        crs_opt
+            .as_ref()
+            .map(|crs| crs.web_mercator_zoom_range(&full.pixel_to_crs, full.width, full.height, ov_factor))
+    };
 
     if full.is_stripped && (full.width > 512 || full.height > 512) {
         errors.push(
@@ -416,7 +472,12 @@ pub fn build_cog_validate(
         let (x11, y11) = full
             .pixel_to_crs
             .forward(full.width as f64, full.height as f64);
-        let native_bounds = if is_user_defined_projected {
+        let native_bounds = if !cog.index.has_geo_transform
+            && let Some(ref rpc_coeffs) = cog.index.rpc
+            && let Some(model) = cogzilla_proj::RpcModel::new((**rpc_coeffs).clone())
+        {
+            model.wgs84_bounds(full.width, full.height, model.default_height())
+        } else if is_user_defined_projected {
             cogzilla_proj::CrsModel::from_geo_keys(gk)
                 .map(|c| c.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height))
                 .unwrap_or([
@@ -780,19 +841,29 @@ pub fn build_tilejson(
     tms: &str,
     raw_query: &str,
 ) -> Result<serde_json::Value, EngineError> {
-    let crs = engine.get_or_build_crs(cog)?;
+    build_tilejson_with_ortho(
+        engine,
+        cog,
+        host,
+        tms,
+        raw_query,
+        &crate::ortho::OrthoOptions::default(),
+    )
+}
+
+/// TiTiler-compatible TileJSON 3.0.0 (`/cog/{tms}/tilejson.json`) honouring RPC orthorectification.
+pub fn build_tilejson_with_ortho(
+    engine: &TileEngine,
+    cog: &OpenedCog,
+    host: &str,
+    tms: &str,
+    raw_query: &str,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<serde_json::Value, EngineError> {
+    let _ = engine.get_or_build_crs(cog)?;
     let full = cog.index.full_res();
-    let bounds = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
-    let coarsest = cog.index.ifds.last().unwrap();
-    let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
-        .max(full.height as f64 / coarsest.height.max(1) as f64);
-    let (minzoom, maxzoom) = if let Some(def) = crate::tms::lookup_tms(tms) {
-        def.zoom_range_for_cog(&crs, &full.pixel_to_crs, full.width, full.height, ov_factor)
-    } else if tms == "WorldCRS84Quad" {
-        crs.world_crs84_zoom_range(&full.pixel_to_crs, full.width, full.height, ov_factor)
-    } else {
-        crs.web_mercator_zoom_range(&full.pixel_to_crs, full.width, full.height, ov_factor)
-    };
+    let bounds = crate::ortho::cog_wgs84_bounds_with_ortho(engine, cog, ortho)?;
+    let (minzoom, maxzoom) = crate::ortho::cog_tms_zoom_range_with_ortho(engine, cog, tms, ortho)?;
     let center = serde_json::json!([
         0.5 * (bounds[0] + bounds[2]),
         0.5 * (bounds[1] + bounds[3]),

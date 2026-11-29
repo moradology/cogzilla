@@ -136,6 +136,15 @@ fn stac_asset_params() -> Vec<Value> {
     ]
 }
 
+fn ortho_params() -> Vec<Value> {
+    vec![
+        q_bool("rpc", false, "Use RPC00B sensor model instead of GeoTransform/GCPs when both exist"),
+        q_num("rpc_height", "Constant ellipsoidal height in metres for RPC00B orthorectification (overrides RPC HEIGHT_OFF)"),
+        q_str("dem_url", false, "DEM COG/GeoTIFF URL for live per-pixel DEM-assisted RPC00B orthorectification"),
+        q_num("rpc_height_offset", "Additive elevation offset in metres applied to sampled DEM or constant height"),
+    ]
+}
+
 fn stats_params() -> Vec<Value> {
     vec![
         q_bool("categorical", false, "Return categorical pixel counts"),
@@ -203,10 +212,14 @@ fn add_family_routes(
     caps: FamilyCaps,
 ) {
     let url_p = q_str("url", true, url_desc);
+    let supports_ortho = matches!(prefix, "/cog" | "/stac");
     let extra_family = || -> Vec<Value> {
         let mut v = vec![url_p.clone()];
         if caps.assets {
             v.extend(stac_asset_params());
+        }
+        if supports_ortho {
+            v.extend(ortho_params());
         }
         if caps.mosaic {
             v.push(q_str("pixel_selection", false, "Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, lastbandlow, lastbandhigh, count, iqr, medoid, quality_high, quality_low, p10..p90, p<N>, percentile_<N>)"));
@@ -228,6 +241,9 @@ fn add_family_routes(
             json!({ "get": op(tag, &format!("{tag} GeoJSON metadata"), p, "application/geo+json") }),
         );
         let mut bp = vec![url_p.clone()];
+        if supports_ortho {
+            bp.extend(ortho_params());
+        }
         bp.push(q_str("crs", false, "Target CRS for bounds"));
         paths.insert(
             format!("{prefix}/bounds"),
@@ -1109,6 +1125,12 @@ mod tests {
         assert!(tile_params.iter().any(|p| p["name"] == "url"));
         assert!(tile_params.iter().any(|p| p["name"] == "rescale"));
         assert!(tile_params.iter().any(|p| p["name"] == "colormap_name"));
+        for ortho_p in ["rpc", "rpc_height", "dem_url", "rpc_height_offset"] {
+            assert!(
+                tile_params.iter().any(|p| p["name"] == ortho_p),
+                "missing OpenAPI ortho parameter {ortho_p}"
+            );
+        }
     }
 
     fn fill_path_params(path: &str) -> String {

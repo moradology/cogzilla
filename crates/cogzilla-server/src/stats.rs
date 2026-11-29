@@ -20,10 +20,12 @@ mod band_stats;
 mod bbox;
 pub mod contours;
 pub use self::bbox::{
-    render_crs_bbox, render_exact_f64_array, render_mercator_bbox, render_native_preview,
-    render_native_preview_stats, render_wgs84_bbox, render_wgs84_bbox_stats,
+    render_crs_bbox, render_crs_bbox_with_ortho, render_exact_f64_array,
+    render_exact_f64_array_with_ortho, render_mercator_bbox, render_mercator_bbox_with_ortho,
+    render_native_preview, render_native_preview_stats, render_wgs84_bbox,
+    render_wgs84_bbox_stats, render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho,
 };
-pub(crate) use self::bbox::render_bbox_impl;
+pub(crate) use self::bbox::render_bbox_impl_with_ortho;
 mod compute;
 mod metadata;
 pub mod point_batch;
@@ -31,15 +33,19 @@ pub mod profile;
 mod polygon;
 
 use self::band_stats::gpu_band_stats_to_json;
-pub use self::compute::{compute_statistics, compute_statistics_with_options};
+pub use self::compute::{
+    compute_statistics, compute_statistics_with_options,
+    compute_statistics_with_options_and_ortho,
+};
 pub(crate) use self::band_stats::format_category_key;
 pub use self::band_stats::{
     BandHistogram, BandStats, StatCount, StatScalar, StatsOptions, compute_f32_band_stats,
     compute_f32_band_stats_with_engine,
 };
 pub use self::metadata::{
-    build_cog_info, build_cog_info_geojson, build_cog_validate, build_map_html, build_tilejson,
-    build_wmts_capabilities, build_wmts_capabilities_multi,
+    build_cog_info, build_cog_info_geojson, build_cog_info_geojson_with_ortho,
+    build_cog_info_with_ortho, build_cog_validate, build_map_html, build_tilejson,
+    build_tilejson_with_ortho, build_wmts_capabilities, build_wmts_capabilities_multi,
 };
 pub(crate) use self::metadata::xml_escape;
 pub use self::polygon::{
@@ -58,12 +64,34 @@ pub async fn query_point(
     unscale: bool,
     nodata_override: Option<f32>,
 ) -> Result<serde_json::Value, EngineError> {
+    query_point_with_ortho(
+        engine,
+        cog,
+        lon,
+        lat,
+        unscale,
+        nodata_override,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+/// [`query_point`] with explicit RPC00B height / DEM orthorectification options.
+pub async fn query_point_with_ortho(
+    engine: &TileEngine,
+    cog: &OpenedCog,
+    lon: f64,
+    lat: f64,
+    unscale: bool,
+    nodata_override: Option<f32>,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<serde_json::Value, EngineError> {
     let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
         return Err(EngineError::NotFound(format!(
             "point ({lon}, {lat}) is outside dataset bounds"
         )));
     };
-    let sampled = point_batch::sample_cog_points_at_ifd(
+    let sampled = point_batch::sample_cog_points_at_ifd_with_ortho(
         engine,
         cog,
         0,
@@ -73,6 +101,7 @@ pub async fn query_point(
         unscale,
         nodata_override,
         0,
+        ortho,
     )
     .await?;
     if sampled.blocks_fetched == 0 {

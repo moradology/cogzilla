@@ -453,6 +453,11 @@ pub(crate) struct ParsedQuery {
     pub(super) zarr_group: Option<String>,
     pub(super) zarr_sel: Vec<String>,
     pub(super) zarr_decode_times: bool,
+    /// Optional RPC00B sensor-model & live DEM orthorectification parameters (#787).
+    pub(crate) rpc_override: Option<bool>,
+    pub(crate) rpc_height: Option<f64>,
+    pub(crate) dem_url: Option<String>,
+    pub(crate) rpc_height_offset: f64,
     /// Parameter names present in the query, for per-route validation.
     pub(super) keys: Vec<String>,
     /// Values that could not be parsed or name something unsupported.
@@ -470,6 +475,16 @@ impl ParsedQuery {
 }
 
 impl ParsedQuery {
+    #[inline]
+    pub(crate) fn ortho_options(&self) -> crate::ortho::OrthoOptions {
+        crate::ortho::OrthoOptions {
+            rpc_override: self.rpc_override,
+            rpc_height: self.rpc_height,
+            dem_url: self.dem_url.clone(),
+            rpc_height_offset: self.rpc_height_offset,
+        }
+    }
+
     pub(super) fn parse_color_formula(&self) -> Result<Option<ColorFormula>, EngineError> {
         self.color_formula
             .as_deref()
@@ -814,6 +829,10 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         zarr_group: None,
         zarr_sel: Vec::new(),
         zarr_decode_times: true,
+        rpc_override: None,
+        rpc_height: None,
+        dem_url: None,
+        rpc_height_offset: 0.0,
         keys: Vec::new(),
         errors: Vec::new(),
     };
@@ -1550,6 +1569,33 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
             "decode_times" => {
                 if let Some(b) = parse_bool_encoded(v) {
                     pq.zarr_decode_times = b;
+                }
+            }
+            "rpc" => match parse_bool_encoded(v) {
+                Some(b) => pq.rpc_override = Some(b),
+                None => bad("expected boolean"),
+            },
+            "rpc_height" => {
+                let dec = percent_decode(v);
+                match dec.trim().parse::<f64>() {
+                    Ok(h) if h.is_finite() => pq.rpc_height = Some(h),
+                    _ => bad("expected finite elevation in metres"),
+                }
+            }
+            "dem_url" => {
+                let dec = percent_decode(v);
+                let trimmed = dec.trim();
+                if trimmed.is_empty() {
+                    bad("expected non-empty DEM URI");
+                } else {
+                    pq.dem_url = Some(trimmed.to_string());
+                }
+            }
+            "rpc_height_offset" => {
+                let dec = percent_decode(v);
+                match dec.trim().parse::<f64>() {
+                    Ok(off) if off.is_finite() => pq.rpc_height_offset = off,
+                    _ => bad("expected finite height offset in metres"),
                 }
             }
             _ => {}

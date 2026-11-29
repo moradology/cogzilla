@@ -14,14 +14,14 @@ use cogzilla_raster::ContourGrid;
 use crate::engine::{BandRequest, EngineError, TileEngine};
 use crate::stats::contours::{
     ContourExtractSpec, DEFAULT_CONTOUR_MAX_SIZE, expanded_corner_bbox, extract_contours_geojson,
-    sample_cog_scalar_grid,
+    sample_cog_scalar_grid_with_ortho,
 };
 
 use super::{
     ParsedQuery, apply_unscale_cogs, bbox_to_wgs84, build_band_request_for_output,
     data_band_count, expand_stac_asset_bidx, normalize_render_bbox, open_query_urls,
-    render_stac_bbox_opt, reproject_wgs84_bounds, resolve_bbox_query_dims, resolve_input_bbox,
-    tile_intersects_cog, widest_sample_type,
+    render_stac_bbox_opt_with_ortho, reproject_wgs84_bounds, resolve_bbox_query_dims_with_ortho,
+    resolve_input_bbox, tile_intersects_cog_with_ortho, widest_sample_type,
 };
 
 pub(super) fn contour_spec_from_query(pq: &ParsedQuery) -> Result<ContourExtractSpec, EngineError> {
@@ -75,14 +75,9 @@ fn resolve_contour_bbox_dims(
     primary_cog: &OpenedCog,
     pq: &ParsedQuery,
 ) -> Result<([f64; 4], CrsModel, CrsModel, u32, u32), EngineError> {
+    let ortho = pq.ortho_options();
     let crs = engine.get_or_build_crs(primary_cog)?;
-    let full = primary_cog.index.full_res();
-    let ds_wgs = crs.wgs84_bounds(
-        &full.pixel_to_crs,
-        full.gcp_poly.as_deref(),
-        full.width,
-        full.height,
-    );
+    let ds_wgs = crate::ortho::cog_wgs84_bounds_with_ortho(engine, primary_cog, &ortho)?;
     let (dst_crs, dst_epsg) = pq
         .dst_crs
         .clone()
@@ -121,7 +116,7 @@ fn resolve_contour_bbox_dims(
         (ds_wgs, dst_b)
     };
 
-    let (raw_w, raw_h) = resolve_bbox_query_dims(
+    let (raw_w, raw_h) = resolve_bbox_query_dims_with_ortho(
         engine,
         primary_cog,
         &dst_crs,
@@ -130,6 +125,7 @@ fn resolve_contour_bbox_dims(
         max_dim,
         pq.width,
         pq.height,
+        &ortho,
     );
     let (out_w, out_h) = validate_contour_dims(pq, raw_w, raw_h)?;
     Ok((dst_bbox, dst_crs, crs, out_w, out_h))
@@ -186,8 +182,18 @@ pub(super) async fn handle_cog_contours(
     let bands = scalar_band_request_for_contours(pq, db, st, &cogs, None)?;
     let rs = contour_resample(pq);
 
-    let values = sample_cog_scalar_grid(
-        engine, &cogs, dst_bbox, &dst_crs, out_w, out_h, &bands, rs, pq.nodata, pq.unscale,
+    let values = sample_cog_scalar_grid_with_ortho(
+        engine,
+        &cogs,
+        dst_bbox,
+        &dst_crs,
+        out_w,
+        out_h,
+        &bands,
+        rs,
+        pq.nodata,
+        pq.unscale,
+        &pq.ortho_options(),
     )
     .await?;
     let grid = ContourGrid::from_pixel_centers(dst_bbox, out_w as usize, out_h as usize, values)
@@ -224,7 +230,8 @@ pub(super) async fn handle_stac_contours(
         scalar_band_request_for_contours(&pq_stac, db, st, &cogs, slot_bands.as_deref())?;
     let rs = contour_resample(&pq_stac);
 
-    let raw = render_stac_bbox_opt(
+    let ortho = pq_stac.ortho_options();
+    let raw = render_stac_bbox_opt_with_ortho(
         engine,
         &cogs,
         slot_bands.as_deref(),
@@ -242,6 +249,7 @@ pub(super) async fn handle_stac_contours(
         None,
         true,
         pq_stac.unscale,
+        &ortho,
     )
     .await?;
 
@@ -302,10 +310,11 @@ pub(super) async fn handle_cog_contour_tile(
         .map(|(c, _)| c.clone())
         .unwrap_or(CrsModel::Geographic);
 
+    let ortho = pq.ortho_options();
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
     let mut any_intersects = false;
     for c in &cogs {
-        if tile_intersects_cog(engine, c, tms, coord, pq.buffer, base_ts)? {
+        if tile_intersects_cog_with_ortho(engine, c, tms, coord, pq.buffer, base_ts, &ortho)? {
             any_intersects = true;
             break;
         }
@@ -325,7 +334,7 @@ pub(super) async fn handle_cog_contour_tile(
     let rs = contour_resample(pq);
 
     let (expanded_bbox, n_plus_1) = expanded_corner_bbox(tb, n_cells);
-    let values = sample_cog_scalar_grid(
+    let values = sample_cog_scalar_grid_with_ortho(
         engine,
         &cogs,
         expanded_bbox,
@@ -336,6 +345,7 @@ pub(super) async fn handle_cog_contour_tile(
         rs,
         pq.nodata,
         pq.unscale,
+        &ortho,
     )
     .await?;
     let grid =
@@ -385,9 +395,10 @@ pub(super) async fn handle_stac_contour_tile(
     let (cogs, slot_bands) =
         expand_stac_asset_bidx(&mut pq_stac, &names, cogs, rewritten_expr, true)?;
 
+    let ortho = pq.ortho_options();
     let mut any_intersects = false;
     for c in &cogs {
-        if tile_intersects_cog(engine, c, tms, coord, pq_stac.buffer, base_ts)? {
+        if tile_intersects_cog_with_ortho(engine, c, tms, coord, pq_stac.buffer, base_ts, &ortho)? {
             any_intersects = true;
             break;
         }
@@ -408,7 +419,7 @@ pub(super) async fn handle_stac_contour_tile(
     let rs = contour_resample(&pq_stac);
 
     let (expanded_bbox, n_plus_1) = expanded_corner_bbox(tb, n_cells);
-    let raw = render_stac_bbox_opt(
+    let raw = render_stac_bbox_opt_with_ortho(
         engine,
         &cogs,
         slot_bands.as_deref(),
@@ -426,6 +437,7 @@ pub(super) async fn handle_stac_contour_tile(
         None,
         true,
         pq_stac.unscale,
+        &ortho,
     )
     .await?;
 

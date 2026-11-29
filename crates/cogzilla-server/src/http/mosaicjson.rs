@@ -528,7 +528,7 @@ if method == Method::GET
                         continue;
                     }
                 };
-                match query_point(&engine, &cog, lon, lat, pq.unscale, pq.nodata).await {
+                match query_point_with_ortho(&engine, &cog, lon, lat, pq.unscale, pq.nodata, &pq.ortho_options()).await {
                     Ok(mut pt) => {
                         apply_point_filters(&mut pt, pq.expr_raw.as_deref(), &pq.bidx)?;
                         let vals = pt["values"].clone();

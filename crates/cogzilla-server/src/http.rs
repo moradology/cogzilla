@@ -184,9 +184,10 @@ pub(super) struct RequestCtx<'a> {
 pub use self::server::{serve, serve_listener, serve_listener_with_shutdown};
 pub(crate) use self::geo::{parse_coord_crs_with_epsg, tile_box_intersects_cog};
 use self::geo::{
-    bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds,
-    native_bbox_dims_in_crs, native_bbox_dims_in_crs_f64, normalize_render_bbox, query_mosaicjson_wgs84_bbox,
-    reproject_wgs84_bounds, tile_intersects_cog, wgs84_bboxes_intersect,
+    bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat,
+    dataset_native_crs_and_bounds_with_ortho, native_bbox_dims_in_crs, native_bbox_dims_in_crs_f64,
+    normalize_render_bbox, query_mosaicjson_wgs84_bbox, reproject_wgs84_bounds,
+    tile_intersects_cog_with_ortho, wgs84_bboxes_intersect,
 };
 #[cfg(test)]
 use self::geo::cog_standard_epsg;
@@ -203,17 +204,16 @@ use crate::stac::{
     list_colormaps_json, list_tms_json,
 };
 use crate::geotiff::{encode_geotiff_f32, encode_geotiff_rgba};
-use crate::multi_asset::render_multi_asset_bbox;
+use crate::multi_asset::render_multi_asset_bbox_with_ortho;
 use crate::stats::{
-    PolygonMask, StatsOptions, build_cog_info, build_cog_info_geojson, build_cog_validate,
-    build_map_html, build_tilejson, build_wmts_capabilities, build_wmts_capabilities_multi,
-    compute_f32_band_stats, compute_f32_band_stats_with_engine,
-    compute_statistics_with_options,
-    encode_auto_image, encode_rgba_output,
-    get_algorithm_json,
-    list_algorithms_json, query_point,
-    render_crs_bbox, render_mercator_bbox, render_native_preview,
-    render_native_preview_stats, render_wgs84_bbox, render_wgs84_bbox_stats,
+    PolygonMask, StatsOptions, build_cog_info_geojson_with_ortho, build_cog_info_with_ortho,
+    build_cog_validate, build_map_html, build_tilejson_with_ortho, build_wmts_capabilities,
+    build_wmts_capabilities_multi, compute_f32_band_stats, compute_f32_band_stats_with_engine,
+    compute_statistics_with_options, compute_statistics_with_options_and_ortho, encode_auto_image,
+    encode_rgba_output, get_algorithm_json, list_algorithms_json, query_point_with_ortho,
+    render_crs_bbox, render_crs_bbox_with_ortho, render_mercator_bbox,
+    render_mercator_bbox_with_ortho, render_native_preview, render_native_preview_stats,
+    render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho,
 };
 
 fn percent_decode(input: &str) -> String {
@@ -1724,6 +1724,55 @@ fn resolve_bbox_query_dims(
     q_w: Option<u32>,
     q_h: Option<u32>,
 ) -> (u32, u32) {
+    resolve_bbox_query_dims_with_ortho(
+        engine,
+        cog,
+        dst_crs,
+        wgs_bbox,
+        dst_bbox,
+        max_dim,
+        q_w,
+        q_h,
+        &crate::ortho::OrthoOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_bbox_query_dims_with_ortho(
+    engine: &TileEngine,
+    cog: &cogzilla_io::OpenedCog,
+    dst_crs: &cogzilla_proj::CrsModel,
+    wgs_bbox: [f64; 4],
+    dst_bbox: [f64; 4],
+    max_dim: u32,
+    q_w: Option<u32>,
+    q_h: Option<u32>,
+    ortho: &crate::ortho::OrthoOptions,
+) -> (u32, u32) {
+    if let Ok(Some(resolved)) = crate::ortho::resolve_cog_rpc(cog, ortho) {
+        let cap = max_dim.clamp(1, 4096);
+        let (rx0, ry0) = resolved.model.nominal_deg_per_px();
+        let [w, s, mut e, n] = wgs_bbox;
+        if e < w {
+            e += 360.0;
+        }
+        let nat_w_f = ((e - w).abs() / rx0.max(1e-12)).max(1.0);
+        let nat_h_f = ((n - s).abs() / ry0.max(1e-12)).max(1.0);
+        return match (q_w, q_h) {
+            (Some(w), Some(h)) => (w.clamp(1, 4096), h.clamp(1, 4096)),
+            (None, None) => {
+                let max_d = nat_w_f.max(nat_h_f);
+                if max_d <= cap as f64 {
+                    (nat_w_f.round().clamp(1.0, cap as f64) as u32, nat_h_f.round().clamp(1.0, cap as f64) as u32)
+                } else if nat_w_f >= nat_h_f {
+                    (cap, ((nat_h_f / nat_w_f) * cap as f64).ceil().clamp(1.0, cap as f64) as u32)
+                } else {
+                    (((nat_w_f / nat_h_f) * cap as f64).ceil().clamp(1.0, cap as f64) as u32, cap)
+                }
+            }
+            _ => resolve_query_dims_f64(nat_w_f, nat_h_f, q_w, q_h),
+        };
+    }
     match (q_w, q_h) {
         (Some(w), Some(h)) => (w.clamp(1, 4096), h.clamp(1, 4096)),
         (None, None) => capped_native_bbox_dims(engine, cog, dst_crs, wgs_bbox, dst_bbox, max_dim),
@@ -4303,12 +4352,56 @@ async fn render_stac_raster_bbox_opt(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
+    render_stac_raster_bbox_opt_with_ortho(
+        engine,
+        assets,
+        slot_bands,
+        bbox,
+        dst_crs,
+        native_preview,
+        out_w,
+        out_h,
+        poly_mask,
+        bands,
+        resample,
+        fmt,
+        nodata,
+        custom_lut,
+        cf,
+        return_mask,
+        unscale,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_stac_raster_bbox_opt_with_ortho(
+    engine: &TileEngine,
+    assets: &[crate::stac::StacRasterAsset],
+    slot_bands: Option<&[u16]>,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    fmt: OutputFormat,
+    nodata: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    cf: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<Bytes, EngineError> {
     if assets.iter().all(|a| matches!(a, crate::stac::StacRasterAsset::Cog(_))) {
         let cogs: Vec<Arc<cogzilla_io::OpenedCog>> = assets
             .iter()
             .filter_map(|a| a.as_cog().cloned())
             .collect();
-        return render_stac_bbox_opt(
+        return render_stac_bbox_opt_with_ortho(
             engine,
             &cogs,
             slot_bands,
@@ -4326,10 +4419,11 @@ async fn render_stac_raster_bbox_opt(
             cf,
             return_mask,
             unscale,
+            ortho,
         )
         .await;
     }
-    crate::multi_asset::render_mixed_raster_bbox(
+    crate::multi_asset::render_mixed_raster_bbox_with_ortho(
         engine,
         assets,
         bbox,
@@ -4347,6 +4441,7 @@ async fn render_stac_raster_bbox_opt(
         return_mask,
         unscale,
         slot_bands,
+        ortho,
     )
     .await
 }
@@ -4371,8 +4466,52 @@ async fn render_stac_bbox_opt(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
+    render_stac_bbox_opt_with_ortho(
+        engine,
+        cogs,
+        slot_bands,
+        bbox,
+        dst_crs,
+        native_preview,
+        out_w,
+        out_h,
+        poly_mask,
+        bands,
+        resample,
+        fmt,
+        nodata,
+        custom_lut,
+        cf,
+        return_mask,
+        unscale,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_stac_bbox_opt_with_ortho(
+    engine: &TileEngine,
+    cogs: &[Arc<cogzilla_io::OpenedCog>],
+    slot_bands: Option<&[u16]>,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    fmt: OutputFormat,
+    nodata: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    cf: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<Bytes, EngineError> {
     if let Some(ab) = slot_bands {
-        render_multi_asset_bbox(
+        render_multi_asset_bbox_with_ortho(
             engine,
             cogs,
             ab,
@@ -4390,6 +4529,7 @@ async fn render_stac_bbox_opt(
             cf,
             return_mask,
             unscale,
+            ortho,
         )
         .await
     } else if native_preview {
@@ -4410,7 +4550,7 @@ async fn render_stac_bbox_opt(
         )
         .await
     } else {
-        render_crs_bbox(
+        render_crs_bbox_with_ortho(
             engine,
             cogs,
             bbox,
@@ -4426,6 +4566,7 @@ async fn render_stac_bbox_opt(
             cf,
             return_mask,
             unscale,
+            ortho,
         )
         .await
     }
