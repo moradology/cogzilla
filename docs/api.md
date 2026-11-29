@@ -13,12 +13,12 @@
     - 4-band: `bsi` (`((b1+b2)-(b3+b4))/((b1+b2)+(b3+b4))` over `[SWIR, RED, NIR, BLUE]`, `-1,1`)
   - Highlight-preserving Lupton RGB: `algorithm=lupton_rgb` (aliases `lupton`, `asinh_rgb`, `asinh`) with `algorithm_params={"q": 8.0, "stretch": 0.5, "minimum": 0.0}` (`minimum` accepts a scalar or `[r, g, b]` triple) stretches unclipped linear `f32` channels prior to `uint8` quantization and optional `color_formula` post-processing.
 - Metadata & OGC: `GET /conformance`, `/cog/info`, `/cog/info.geojson`, `/cog/bounds`, `/cog/validate`, `/cog/{tms}/tilejson.json`, `/cog/{tms}/WMTSCapabilities.xml`, `/cog/tiles`, `/cog/tiles/{tms}`, `/cog/{tms}/map.html`, `/cog/map`.
-- Point and statistics: `GET /cog/point/{lon},{lat}` (with `coord_crs`), `POST /cog/points` (Morton-ordered batch multi-point sampling up to `COGZILLA_MAX_BATCH_POINTS`, supporting `nearest`/`bilinear`/`cubic`, `coord_crs`, `bidx`, and `;`-separated `expression`), `POST /cog/profile` (WGS84 geodesic elevation/spectral transect along `LineString`/`MultiLineString` with `samples=`, `step_m=`, `mode=native`, automatic overview selection, default `bilinear`), `GET|POST /cog/statistics` (POST clips to a GeoJSON `Feature`, `FeatureCollection`, or geometry).
+- Point and statistics: `GET /cog/point/{lon},{lat}` (with `coord_crs`), `POST /cog/points` (Morton-ordered batch multi-point sampling up to `COGZILLA_MAX_BATCH_POINTS`, supporting `nearest`/`bilinear`/`cubic`, `coord_crs`, `bidx`, and `;`-separated `expression`), `POST /cog/profile` (WGS84 geodesic elevation/spectral transect along `LineString`/`MultiLineString` with `samples=`, `step_m=`, `mode=native`, automatic overview selection, default `bilinear`), `GET|POST /cog/statistics` (POST clips to a GeoJSON `Feature`, `FeatureCollection`, or geometry), `GET /cog/contours` (pure-Rust marching-squares GeoJSON `MultiLineString` isolines over optional `bbox=` or full bounds, plus `GET /cog/tiles/{tms}/{z}/{x}/{y}.geojson?algorithm=contours`).
 - Crops: `GET /cog/preview[/{w}x{h}][.{ext}]`, `GET /cog/bbox/{minx},{miny},{maxx},{maxy}[/{w}x{h}][.{ext}]`, `POST /cog/feature[/{w}x{h}][.{ext}]` (supports `?width=`, `?height=`, `?max_size=0` for full native resolution, `?coord_crs=`, `?dst_crs=`, `?crs=`).
 
 **`/stac/*`** (TiTiler's `MultiBaseTilerFactory` with `STACReader`)
 
-- `GET /stac/assets`, `/stac/bounds`, `/stac/info`, `/stac/info.geojson`, `/stac/asset_statistics`, `/stac/tiles`, `/stac/tiles/{tms}`, `/stac/tiles/{tms}/{z}/{x}/{y}[@{scale}x][.{ext}]`, `/stac/{tms}/tilejson.json`, `/stac/{tms}/WMTSCapabilities.xml`, `/stac/{tms}/map.html`, `/stac/map`, `/stac/point/{lon},{lat}`, `/stac/preview[/{w}x{h}][.{ext}]`, `/stac/bbox/...`; `GET|POST /stac/statistics`; `POST /stac/points`; `POST /stac/profile`; `POST /stac/feature[/{w}x{h}][.{ext}]`.
+- `GET /stac/assets`, `/stac/bounds`, `/stac/info`, `/stac/info.geojson`, `/stac/asset_statistics`, `/stac/tiles`, `/stac/tiles/{tms}`, `/stac/tiles/{tms}/{z}/{x}/{y}[@{scale}x][.{ext}]`, `/stac/{tms}/tilejson.json`, `/stac/{tms}/WMTSCapabilities.xml`, `/stac/{tms}/map.html`, `/stac/map`, `/stac/contours`, `/stac/point/{lon},{lat}`, `/stac/preview[/{w}x{h}][.{ext}]`, `/stac/bbox/...`; `GET|POST /stac/statistics`; `POST /stac/points`; `POST /stac/profile`; `POST /stac/feature[/{w}x{h}][.{ext}]`.
 - Supports per-asset `?asset_bidx=name|1,2,3`, mixed-resolution & mixed-CRS multi-asset compositing (e.g. Sentinel-2 10 m + 20 m bands), and `X-Assets` response headers.
 - The STAC item can be a local path, an HTTP(S) URL or an `s3://` URI. Its JSON is cached, and assets named with `?assets=red&assets=green&assets=blue` are opened concurrently.
 - Expressions can use band positions, `(b1-b2)/(b1+b2)`, or asset names, `(red-green)/(red+green)` or `{asset}_b{k}`.
@@ -242,7 +242,7 @@ Native Zarr v2 and v3 serving (consolidated `.zmetadata` / inline `consolidated_
   - `GET /zarr/{tileMatrixSetId}/tilejson.json`, `GET /zarr/{tileMatrixSetId}/map.html`, `GET /zarr/{tileMatrixSetId}/WMTSCapabilities.xml`
   - `GET /zarr/point/{lon},{lat}`, `POST /zarr/points`, `POST /zarr/profile`, `GET /zarr/preview[/{w}x{h}][.{format}]`, `GET /zarr/bbox/{minx},{miny},{maxx},{maxy}[/{w}x{h}][.{format}]`
 - **Statistics & features:**
-  - `GET /zarr/statistics`, `POST /zarr/statistics` (exact analytical coverage-weighted & ellipsoidal area-weighted zonal stats), `POST /zarr/feature[/{w}x{h}][.{format}]`
+  - `GET /zarr/statistics`, `POST /zarr/statistics` (exact analytical coverage-weighted & ellipsoidal area-weighted zonal stats), `GET /zarr/contours` (marching-squares GeoJSON isolines + `.geojson` tiles when `algorithm=contours`), `POST /zarr/feature[/{w}x{h}][.{format}]`
 
 ### Zarr-specific query parameters
 

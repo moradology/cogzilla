@@ -1191,6 +1191,10 @@ struct ZarrQuery {
     unscale: bool,
     return_mask: bool,
     max_size: Option<u32>,
+    width: Option<u32>,
+    height: Option<u32>,
+    bbox_param: Option<[f64; 4]>,
+    bbox_crs: Option<(CrsModel, u16)>,
     tilesize: Option<u32>,
     format: Option<String>,
     coord_crs: Option<u16>,
@@ -1218,6 +1222,9 @@ struct ZarrQuery {
     speckle_window: u8,
     speckle_looks: f32,
     speckle_to_db: bool,
+    contour_increment_f64: Option<f64>,
+    contour_minz_f64: Option<f64>,
+    contour_maxz_f64: Option<f64>,
     expression: Option<String>,
     color_formula: Option<String>,
     custom_colormap_json: Option<String>,
@@ -1256,6 +1263,10 @@ impl ZarrQuery {
             return_mask: common.return_mask,
             max_size: has_key(&["max_size"])
                 .then_some(if common.max_size_zero { 0 } else { common.max_size }),
+            width: common.width,
+            height: common.height,
+            bbox_param: common.bbox_param,
+            bbox_crs: common.bbox_crs,
             tilesize: zp.tilesize,
             format: common.format_param,
             coord_crs: zp.coord_crs_raw_epsg,
@@ -1283,6 +1294,9 @@ impl ZarrQuery {
             speckle_window: common.speckle_window,
             speckle_looks: common.speckle_looks,
             speckle_to_db: common.speckle_to_db,
+            contour_increment_f64: common.contour_increment_f64,
+            contour_minz_f64: common.contour_minz_f64,
+            contour_maxz_f64: common.contour_maxz_f64,
             expression: common.expr_raw,
             color_formula: common.color_formula,
             custom_colormap_json: common.custom_colormap_json,
@@ -1749,6 +1763,9 @@ where
             }
             Err(e) => Err(e),
         },
+        (Method::GET, ["contours"]) => {
+            handle_get_contours(io, &q, raw_query, if_none_match).await
+        }
         // POST batch points (#733) & feature route (#374)
         (Method::POST, ["points"]) => {
             handle_post_points(io, &q, post_body.unwrap_or_default()).await
@@ -2647,6 +2664,78 @@ async fn handle_tile(
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
+    if ext_opt == Some("geojson") {
+        if q.algorithm.as_deref() != Some("contours") {
+            return Err(ZarrError::InvalidSelection {
+                detail: ".geojson tile output is only supported when algorithm=contours".into(),
+            });
+        }
+        let spec = zarr_contour_spec(q)?;
+        let out_epsg = q.dst_crs.unwrap_or(4326);
+        let out_crs = CrsModel::from_epsg(out_epsg).map_err(|e| ZarrError::UnsupportedCrs {
+            crs: format!("EPSG:{out_epsg}"),
+            detail: e.to_string(),
+        })?;
+        let n_cells = tile_size.clamp(16, 256);
+        let (expanded_bbox, n_plus_1) =
+            crate::stats::contours::expanded_corner_bbox(tile_bounds, n_cells);
+        let cache_key = format!("{path}?{raw_query}#{validator}");
+        let mode = if q.resample_explicit {
+            q.resample_mode()
+        } else {
+            ResampleMode::Bilinear
+        };
+        let rendered = engine
+            .tile_cache
+            .get_or_render(cache_key, || async {
+                let (plane, render_spec, _halo) = render_zarr_rect_scalar_plane(
+                    &store,
+                    &sel_var,
+                    &geo,
+                    &selection,
+                    &dst_crs,
+                    expanded_bbox,
+                    n_plus_1,
+                    n_plus_1,
+                    q,
+                    Some(mode),
+                )
+                .await
+                .map_err(zarr_err_to_engine_err)?;
+                let vals: Vec<f64> = if let Some(prog) = render_spec.expr.as_ref() {
+                    plane
+                        .into_iter()
+                        .map(|v| {
+                            if v.is_finite() {
+                                prog.eval(&[v]) as f64
+                            } else {
+                                f64::NAN
+                            }
+                        })
+                        .collect()
+                } else {
+                    plane.into_iter().map(f64::from).collect()
+                };
+                let grid = cogzilla_raster::ContourGrid::from_vertex_corners(
+                    tile_bounds,
+                    n_plus_1 as usize,
+                    n_plus_1 as usize,
+                    vals,
+                )
+                .map_err(crate::engine::EngineError::BadRequest)?;
+                let bytes = crate::stats::contours::extract_contours_geojson(
+                    &grid, &dst_crs, &out_crs, &spec,
+                )?;
+                Ok((Bytes::from(bytes), "application/geo+json"))
+            })
+            .await;
+        engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
+        return match rendered {
+            Ok(cached) => Ok(binary_ok_from_cached_tile(cached, if_none_match)),
+            Err(e) => Ok(super::error_to_full_http_response(&e)),
+        };
+    }
+
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
     let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
@@ -2816,19 +2905,18 @@ async fn handle_tile(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn render_zarr_rect_bytes(
+async fn render_zarr_rect_scalar_plane(
     store: &ServerZarrStore,
     sel_var: &cogzilla_zarr::SelectedVariable<'_>,
     geo: &ZarrGeo,
     selection: &ZarrBandSelection,
     dst_crs: &CrsModel,
     dst_bounds: [f64; 4],
-    dst_epsg: u16,
     out_w: u32,
     out_h: u32,
     q: &ZarrQuery,
-    fmt: OutputFormat,
-) -> Result<Bytes, ZarrError> {
+    mode_override: Option<ResampleMode>,
+) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
     let spec = ZarrRenderSpec::from_query(q)?;
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
@@ -2926,7 +3014,7 @@ async fn render_zarr_rect_bytes(
     let refs = wb.block_refs();
     let src = configure_band_source(&wb, &refs, q, selection);
 
-    let mode = q.resample_mode();
+    let mode = mode_override.unwrap_or_else(|| q.resample_mode());
     let mut plane = vec![f32::NAN; n_px];
     for i in 0..n_px {
         let u = u_coords[i];
@@ -2936,7 +3024,199 @@ async fn render_zarr_rect_bytes(
         }
     }
 
+    Ok((plane, spec, halo))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_zarr_rect_bytes(
+    store: &ServerZarrStore,
+    sel_var: &cogzilla_zarr::SelectedVariable<'_>,
+    geo: &ZarrGeo,
+    selection: &ZarrBandSelection,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    out_w: u32,
+    out_h: u32,
+    q: &ZarrQuery,
+    fmt: OutputFormat,
+) -> Result<Bytes, ZarrError> {
+    let (plane, spec, halo) = render_zarr_rect_scalar_plane(
+        store,
+        sel_var,
+        geo,
+        selection,
+        dst_crs,
+        dst_bounds,
+        out_w,
+        out_h,
+        q,
+        None,
+    )
+    .await?;
     Ok(encode_zarr_plane_with_halo(&plane, out_w, out_h, halo, dst_bounds, dst_epsg, q, &spec, fmt))
+}
+
+fn zarr_contour_spec(q: &ZarrQuery) -> Result<crate::stats::contours::ContourExtractSpec, ZarrError> {
+    if let Some(msg) = q.algorithm_error.as_deref() {
+        return Err(ZarrError::InvalidSelection {
+            detail: msg.to_string(),
+        });
+    }
+    crate::stats::contours::ContourExtractSpec::from_opts(
+        q.contour_increment_f64,
+        q.contour_minz_f64,
+        q.contour_maxz_f64,
+    )
+    .map_err(|e| ZarrError::InvalidSelection {
+        detail: e.to_string(),
+    })
+}
+
+async fn handle_get_contours(
+    io: &Arc<cogzilla_io::CogStore>,
+    q: &ZarrQuery,
+    raw_query: &str,
+    if_none_match: Option<&str>,
+) -> Result<Response<Full<Bytes>>, ZarrError> {
+    let spec = zarr_contour_spec(q)?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
+    let eff_group = if q.group.is_none()
+        && let Ok(root_g) = hierarchy.group(None)
+        && let Ok(Some(pyr)) = MultiscalePyramid::discover(&hierarchy, &root_g, q.variable.as_deref())
+    {
+        Some(pyr.levels[0].group_path.clone())
+    } else {
+        q.group.clone()
+    };
+    let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())?;
+    let group = hierarchy.group(eff_group.as_deref())?;
+    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
+
+    let dst_epsg = q.dst_crs.unwrap_or(4326);
+    let dst_crs = CrsModel::from_epsg(dst_epsg).map_err(|e| ZarrError::UnsupportedCrs {
+        crs: format!("EPSG:{dst_epsg}"),
+        detail: e.to_string(),
+    })?;
+
+    let dst_bounds = if let Some(raw_bbox) = q.bbox_param {
+        let (in_crs, in_epsg) = match q.bbox_crs.as_ref() {
+            Some((c, e)) => (c.clone(), *e),
+            None => match q.coord_crs {
+                Some(code) => (
+                    CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
+                        crs: format!("EPSG:{code}"),
+                        detail: e.to_string(),
+                    })?,
+                    code,
+                ),
+                None => (CrsModel::Geographic, 4326),
+            },
+        };
+        let norm_bbox = super::resolve_input_bbox(raw_bbox, Some(&in_crs))
+            .map_err(|e| ZarrError::InvalidSelection { detail: e.to_string() })?;
+        if in_epsg == dst_epsg {
+            norm_bbox
+        } else {
+            reproject_bbox_between_crs(norm_bbox, &in_crs, &dst_crs)?
+        }
+    } else if dst_epsg == geo.crs.epsg.unwrap_or(4326)
+        && ((dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees())
+            || (dst_crs.is_web_mercator() && geo.crs.model.is_web_mercator()))
+    {
+        geo.bounds
+    } else {
+        reproject_bbox_between_crs(geo.bounds, &geo.crs.model, &dst_crs)?
+    };
+
+    if q.width.is_some_and(|w| w < 2) || q.height.is_some_and(|h| h < 2) {
+        return Err(ZarrError::InvalidSelection {
+            detail: "contour grid width and height must be >= 2".into(),
+        });
+    }
+    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis].max(2) as u32;
+    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis].max(2) as u32;
+    let max_dim = match q.max_size {
+        Some(0) => 4096,
+        Some(m) => m.clamp(2, 4096),
+        None => crate::stats::contours::DEFAULT_CONTOUR_MAX_SIZE,
+    };
+    let (out_w, out_h) = match (q.width, q.height) {
+        (Some(w), Some(h)) => (w.clamp(2, 4096), h.clamp(2, 4096)),
+        (w_opt, h_opt) => {
+            let aspect = ((dst_bounds[2] - dst_bounds[0]).abs()
+                / (dst_bounds[3] - dst_bounds[1]).abs().max(1e-12))
+            .clamp(0.05, 20.0);
+            match (w_opt, h_opt) {
+                (Some(w), None) => (
+                    w.clamp(2, 4096),
+                    (((w as f64) / aspect).round() as u32).clamp(2, 4096),
+                ),
+                (None, Some(h)) => (
+                    (((h as f64) * aspect).round() as u32).clamp(2, 4096),
+                    h.clamp(2, 4096),
+                ),
+                _ => {
+                    let nat_max = ifd_w.max(ifd_h).max(2);
+                    let scale = (max_dim as f64 / nat_max as f64).min(1.0);
+                    let w = ((ifd_w as f64 * scale).round() as u32).clamp(2, 4096);
+                    let h = ((ifd_h as f64 * scale).round() as u32).clamp(2, 4096);
+                    (w, h)
+                }
+            }
+        }
+    };
+
+    let mode = if q.resample_explicit {
+        q.resample_mode()
+    } else {
+        ResampleMode::Bilinear
+    };
+    let (plane, render_spec, _halo) = render_zarr_rect_scalar_plane(
+        &store,
+        &sel_var,
+        &geo,
+        &selection,
+        &dst_crs,
+        dst_bounds,
+        out_w,
+        out_h,
+        q,
+        Some(mode),
+    )
+    .await?;
+
+    let vals: Vec<f64> = if let Some(prog) = render_spec.expr.as_ref() {
+        plane
+            .into_iter()
+            .map(|v| {
+                if v.is_finite() {
+                    prog.eval(&[v]) as f64
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect()
+    } else {
+        plane.into_iter().map(f64::from).collect()
+    };
+
+    let grid = cogzilla_raster::ContourGrid::from_pixel_centers(
+        dst_bounds,
+        out_w as usize,
+        out_h as usize,
+        vals,
+    )
+    .map_err(|e| ZarrError::InvalidSelection { detail: e })?;
+    let bytes = crate::stats::contours::extract_contours_geojson(&grid, &dst_crs, &dst_crs, &spec)
+        .map_err(|e| ZarrError::InvalidSelection {
+            detail: e.to_string(),
+        })?;
+    let etag_key = format!("zarr:contours:{out_w}x{out_h}?{raw_query}#{validator}");
+    let mut resp = binary_ok_with_etag(Bytes::from(bytes), "application/geo+json", &etag_key, if_none_match);
+    super::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
+    Ok(resp)
 }
 
 #[allow(clippy::too_many_arguments)]

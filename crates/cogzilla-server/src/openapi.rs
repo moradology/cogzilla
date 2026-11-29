@@ -565,6 +565,24 @@ fn add_family_routes(
                 "post": post_op(tag, &format!("Geodesic elevation/band transect profile along LineString or MultiLineString on {tag}"), prof_p, "#/components/schemas/GeoJSONFeature", "application/json")
             }),
         );
+
+        let mut cp = extra_family();
+        cp.extend(common_band_render_params());
+        cp.push(q_str("bbox", false, "Optional bounding box `minx,miny,maxx,maxy` (defaults to full dataset bounds)"));
+        cp.push(q_str("coord_crs", false, "CRS of `bbox` coordinates (default WGS84)"));
+        cp.push(q_str("dst_crs", false, "Output GeoJSON coordinate CRS (default EPSG:4326 per RFC 7946)"));
+        cp.push(q_int("max_size", "Maximum grid dimension for contour marching (default 512)"));
+        cp.push(q_int("width", "Explicit contour sampling grid width (>= 2)"));
+        cp.push(q_int("height", "Explicit contour sampling grid height (>= 2)"));
+        cp.push(q_str("increment", false, "Contour elevation interval (> 0; supports fractional floats; active levels capped at 256)"));
+        cp.push(q_str("minz", false, "Minimum contour elevation (clamped to dataset range)"));
+        cp.push(q_str("maxz", false, "Maximum contour elevation (clamped to dataset range)"));
+        paths.insert(
+            format!("{prefix}/contours"),
+            json!({
+                "get": op(tag, &format!("Marching-squares vector GeoJSON MultiLineString contours on {tag}"), cp, "application/geo+json")
+            }),
+        );
     }
 }
 
