@@ -286,9 +286,9 @@ Cloud-native PMTiles v3 raster and terrain archive serving over local files, HTT
 
 | Feature | Behavior |
 | :--- | :--- |
-| **Zero-decode fast path** | When no `algorithm`, `rescale`, `colormap_name`/`colormap`, `expression`, `color_formula`, `bidx`, `nodata`, `return_mask`, `tilesize`/`@{scale}x` resize, or format conversion is requested (and `tile_compression == none`), raw PNG/JPEG/WebP/AVIF tile bytes are streamed unmodified. |
+| **Zero-decode fast path** | When no `algorithm`, `rescale`, `colormap_name`/`colormap`, `expression`, `color_formula`, `bidx`, `nodata`, `return_mask`, `tilesize`/`@{scale}x` resize, or format conversion is requested, raw PNG/JPEG/WebP/AVIF/MVT tile bytes are streamed via the zero-decode pass-through path (decompressing archive `gzip`/`brotli`/`zstd` payloads once for canonical caching and clean HTTP `Accept-Encoding` negotiation). |
 | **Terrain rendering (`terrarium` / `terrainrgb`)** | Auto-detected from archive metadata (`encoding` / `terrain_encoding` / `format`) or set via `?terrain_encoding=terrarium\|terrainrgb` (alias `encoding`). Decodes tiles into `Float32` elevation (meters) and fetches up to a `3×3` neighbor tile halo for seamless tile-edge `algorithm=hillshade\|slope\|aspect\|contours` and elevation interpolation (`resampling`). |
-| **Vector archives (`MVT`)** | Return `501 Not Implemented` (`cogzilla` serves raster and terrain archives only). |
+| **Vector archives (`MVT`)** | Supported across `/pmtiles/info`, `/pmtiles/info.geojson`, `/pmtiles/bounds`, `/pmtiles/tilejson.json` (forwarding `vector_layers` and `.mvt` tile URLs), `/pmtiles/WMTSCapabilities.xml`, and `/pmtiles/tiles[/{tms}]/{z}/{x}/{y}[.{mvt,pbf}]` (`application/vnd.mapbox-vector-tile`). Raster-only queries (`/pmtiles/point`, `algorithm=`, format conversion to `.png`/`.tif`, etc.) return `400 Bad Request`. |
 | **Zoom / bounds / holes** | Outside `min_zoom..=max_zoom` or archive bounds returns `404`; interior sparse holes return `204 No Content`. |
 
 Example requests:

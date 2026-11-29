@@ -635,7 +635,7 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         {
             let mut p = tile_coords(with_tms);
             p.extend(tile_query());
-            p.push(q_str("format", false, "Output image format override (png, jpg, webp, tif, npy)"));
+            p.push(q_str("format", false, "Output tile format override (png, jpg, webp, tif, npy, mvt, pbf)"));
             paths.insert(
                 format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}"),
                 json!({ "get": op(tag, "Serve or dynamically render PMTiles tile (auto format)", p, "image/png") }),
@@ -643,7 +643,7 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         }
         {
             let mut p = tile_coords(with_tms);
-            p.push(path_param("format", "string", "Output image format (png, jpg, webp, tif, npy)"));
+            p.push(path_param("format", "string", "Output tile format (png, jpg, webp, tif, npy, mvt, pbf)"));
             p.extend(tile_query());
             paths.insert(
                 format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}.{{format}}"),
@@ -654,7 +654,7 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
             let mut p = tile_coords(with_tms);
             p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
             p.extend(tile_query());
-            p.push(q_str("format", false, "Output image format override (png, jpg, webp, tif, npy)"));
+            p.push(q_str("format", false, "Output tile format override (png, jpg, webp, tif, npy, mvt, pbf)"));
             paths.insert(
                 format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}@{{scale}}x"),
                 json!({ "get": op(tag, "Serve or dynamically render scaled PMTiles tile (auto format)", p, "image/png") }),
@@ -663,7 +663,7 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         {
             let mut p = tile_coords(with_tms);
             p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
-            p.push(path_param("format", "string", "Output image format (png, jpg, webp, tif, npy)"));
+            p.push(path_param("format", "string", "Output tile format (png, jpg, webp, tif, npy, mvt, pbf)"));
             p.extend(tile_query());
             paths.insert(
                 format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}@{{scale}}x.{{format}}"),
