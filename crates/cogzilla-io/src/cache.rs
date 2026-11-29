@@ -1,13 +1,281 @@
+use std::future::Future;
+use std::hash::Hash;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use cogzilla_codec::DecodedTile;
-use dashmap::DashMap;
-use tokio::sync::Notify;
 
 use crate::backend::IoError;
 use crate::budget::{ByteBudget, EvictTarget};
+
+/// Target-agnostic singleflight notifier: delegates to `tokio::sync::Notify` under `native-io`
+/// and uses a lightweight generation counter + waker list under `!native-io` / `wasm32`.
+pub struct SingleflightNotify {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    inner: tokio::sync::Notify,
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    state: Mutex<(u64, Vec<std::task::Waker>)>,
+}
+
+impl SingleflightNotify {
+    pub fn new() -> Self {
+        Self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            inner: tokio::sync::Notify::new(),
+            #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+            state: Mutex::new((0, Vec::new())),
+        }
+    }
+
+    pub fn notify_waiters(&self) {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.inner.notify_waiters();
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            let wakers = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.0 = guard.0.wrapping_add(1);
+                std::mem::take(&mut guard.1)
+            };
+            for w in wakers {
+                w.wake();
+            }
+        }
+    }
+
+    pub fn notified(&self) -> SingleflightNotified<'_> {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            SingleflightNotified {
+                inner: self.inner.notified(),
+            }
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            let start_gen = self.state.lock().unwrap_or_else(|e| e.into_inner()).0;
+            SingleflightNotified {
+                notify: self,
+                start_gen,
+            }
+        }
+    }
+}
+
+impl Default for SingleflightNotify {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct SingleflightNotified<'a> {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    inner: tokio::sync::futures::Notified<'a>,
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    notify: &'a SingleflightNotify,
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    start_gen: u64,
+}
+
+impl SingleflightNotified<'_> {
+    pub fn enable(self: Pin<&mut Self>) -> bool {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            // SAFETY: structural projection to pinned `inner` field.
+            let inner = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
+            inner.enable()
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            // `start_gen` is captured eagerly in `notified()`.
+            false
+        }
+    }
+}
+
+impl Future for SingleflightNotified<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            // SAFETY: structural projection to pinned `inner` field.
+            let inner = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
+            inner.poll(cx)
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            let mut guard = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.0 != self.start_gen {
+                Poll::Ready(())
+            } else {
+                guard.1.push(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// Target-agnostic concurrent map backend: sharded `DashMap` with `ahash` on `native-io`,
+/// and `std::sync::RwLock<HashMap>` on `!native-io` / `wasm32` (avoiding `ahash` -> `getrandom`).
+struct MapBackend<K, V> {
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    inner: dashmap::DashMap<K, V, ahash::RandomState>,
+    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+    inner: std::sync::RwLock<std::collections::HashMap<K, V>>,
+}
+
+impl<K: Eq + Hash, V> MapBackend<K, V> {
+    fn new() -> Self {
+        Self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            inner: dashmap::DashMap::with_hasher(ahash::RandomState::new()),
+            #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+            inner: std::sync::RwLock::new(std::collections::HashMap::new()),
+        }
+    }
+
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            inner: dashmap::DashMap::with_capacity_and_hasher(cap, ahash::RandomState::new()),
+            #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+            inner: std::sync::RwLock::new(std::collections::HashMap::with_capacity(cap)),
+        }
+    }
+
+    #[inline(always)]
+    fn get_with<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.inner.get(key).map(|entry| f(entry.value()))
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(key).map(f)
+        }
+    }
+
+    #[inline(always)]
+    fn acquire_or_insert<R>(
+        &self,
+        key: K,
+        on_occupied: impl FnOnce(&V) -> R,
+        make_vacant: impl FnOnce() -> (V, R),
+    ) -> R {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            use dashmap::mapref::entry::Entry;
+            match self.inner.entry(key) {
+                Entry::Occupied(occ) => on_occupied(occ.get()),
+                Entry::Vacant(vac) => {
+                    let (v, res) = make_vacant();
+                    vac.insert(v);
+                    res
+                }
+            }
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            use std::collections::hash_map::Entry;
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            match guard.entry(key) {
+                Entry::Occupied(occ) => on_occupied(occ.get()),
+                Entry::Vacant(vac) => {
+                    let (v, res) = make_vacant();
+                    vac.insert(v);
+                    res
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&self, key: K, val: V) -> Option<V> {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.inner.insert(key, val)
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            self.inner.write().unwrap_or_else(|e| e.into_inner()).insert(key, val)
+        }
+    }
+
+    #[inline(always)]
+    fn remove(&self, key: &K) -> Option<(K, V)> {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.inner.remove(key)
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            self.inner.write().unwrap_or_else(|e| e.into_inner()).remove_entry(key)
+        }
+    }
+
+    #[inline(always)]
+    fn remove_if(&self, key: &K, pred: impl FnOnce(&K, &V) -> bool) -> Option<(K, V)> {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.inner.remove_if(key, pred)
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let should_remove = guard.get_key_value(key).is_some_and(|(k, v)| pred(k, v));
+            if should_remove {
+                guard.remove_entry(key)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn retain(&self, mut f: impl FnMut(&K, &mut V) -> bool) {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.inner.retain(|k, v| f(k, v));
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            self.inner.write().unwrap_or_else(|e| e.into_inner()).retain(|k, v| f(k, v));
+        }
+    }
+
+    fn for_each(&self, mut f: impl FnMut(&K, &V)) {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            for item in self.inner.iter() {
+                f(item.key(), item.value());
+            }
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+            for (k, v) in guard.iter() {
+                f(k, v);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &K) -> bool {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            self.inner.contains_key(key)
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            self.inner.read().unwrap_or_else(|e| e.into_inner()).contains_key(key)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockKey {
@@ -24,19 +292,19 @@ pub struct BlockKey {
 ///   in 1 RTT instead of triggering `K` serialized retry storms).
 /// - `None`: leader was cancelled/dropped before completing (waiters retry and elect a new leader).
 pub struct InFlightBlock {
-    pub notify: Notify,
+    pub notify: SingleflightNotify,
     outcome: Mutex<Option<Result<Arc<DecodedTile>, Arc<IoError>>>>,
 }
 
 impl InFlightBlock {
     fn new() -> Self {
         Self {
-            notify: Notify::new(),
+            notify: SingleflightNotify::new(),
             outcome: Mutex::new(None),
         }
     }
 
-    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+    pub fn notified(&self) -> SingleflightNotified<'_> {
         self.notify.notified()
     }
 
@@ -73,7 +341,7 @@ fn tile_bytes(tile: &DecodedTile) -> usize {
 /// stamps the entry from a shared counter, and eviction removes the entries with the oldest stamps.
 /// Hits stay lock-free (one relaxed store into the entry).
 pub struct SingleflightBlockCache {
-    map: DashMap<BlockKey, CacheEntry, ahash::RandomState>,
+    map: MapBackend<BlockKey, CacheEntry>,
     budget: ByteBudget,
     /// Optional peer L2 compressed-block cache sharing the same total `--cache-mb` RAM budget.
     peer_raw: Option<Arc<RawBlockCache>>,
@@ -97,7 +365,7 @@ impl SingleflightBlockCache {
 
     pub fn new_with_peer(max_bytes: usize, peer_raw: Option<Arc<RawBlockCache>>) -> Self {
         Self {
-            map: DashMap::with_capacity_and_hasher(2048, ahash::RandomState::new()),
+            map: MapBackend::with_capacity(2048),
             budget: ByteBudget::new(max_bytes as u64),
             peer_raw,
             hits: AtomicU64::new(0),
@@ -127,7 +395,7 @@ impl SingleflightBlockCache {
     /// in-flight (returning the live owner's `InFlightBlock`), or `None` if removed/aborted.
     #[inline(always)]
     pub fn peek_state(&self, key: &BlockKey) -> Option<Result<Arc<DecodedTile>, Arc<InFlightBlock>>> {
-        self.map.get(key).map(|entry| match entry.value() {
+        self.map.get_with(key, |val| match val {
             CacheEntry::Ready { tile, last_used } => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 self.budget.touch_hit(last_used);
@@ -139,13 +407,16 @@ impl SingleflightBlockCache {
 
     #[inline(always)]
     pub fn try_get_fast(&self, key: &BlockKey) -> Option<Arc<DecodedTile>> {
-        if let Some(entry) = self.map.get(key)
-            && let CacheEntry::Ready { tile, last_used } = entry.value() {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                self.budget.touch_hit(last_used);
-                return Some(tile.clone());
-            }
-        None
+        self.map
+            .get_with(key, |val| match val {
+                CacheEntry::Ready { tile, last_used } => {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    self.budget.touch_hit(last_used);
+                    Some(tile.clone())
+                }
+                CacheEntry::InFlight(_) => None,
+            })
+            .flatten()
     }
 
     /// Acquire either a cached tile, singleflight ownership to fetch it, or a waiter handle.
@@ -154,9 +425,9 @@ impl SingleflightBlockCache {
             return LookupResult::Hit(tile);
         }
 
-        use dashmap::mapref::entry::Entry;
-        match self.map.entry(key) {
-            Entry::Occupied(occ) => match occ.get() {
+        self.map.acquire_or_insert(
+            key,
+            |val| match val {
                 CacheEntry::Ready { tile, last_used } => {
                     self.hits.fetch_add(1, Ordering::Relaxed);
                     self.budget.touch_hit(last_used);
@@ -167,12 +438,14 @@ impl SingleflightBlockCache {
                     LookupResult::Wait(flight.clone())
                 }
             },
-            Entry::Vacant(vac) => {
+            || {
                 self.misses.fetch_add(1, Ordering::Relaxed);
-                vac.insert(CacheEntry::InFlight(Arc::new(InFlightBlock::new())));
-                LookupResult::Owner
-            }
-        }
+                (
+                    CacheEntry::InFlight(Arc::new(InFlightBlock::new())),
+                    LookupResult::Owner,
+                )
+            },
+        )
     }
 
     /// Complete an in-flight fetch, storing the decoded tile and waking all singleflight waiters.
@@ -260,21 +533,24 @@ impl SingleflightBlockCache {
 
     /// Recompute actual Ready bytes in the map (for diagnostics and invariant tests).
     pub fn exact_ready_bytes(&self) -> usize {
-        self.map
-            .iter()
-            .map(|item| match item.value() {
-                CacheEntry::Ready { tile, .. } => tile_bytes(tile),
-                CacheEntry::InFlight(_) => 0,
-            })
-            .sum()
+        let mut total = 0usize;
+        self.map.for_each(|_, val| {
+            if let CacheEntry::Ready { tile, .. } = val {
+                total += tile_bytes(tile);
+            }
+        });
+        total
     }
 
     /// Number of currently in-flight entries (should be 0 when idle).
     pub fn in_flight_count(&self) -> usize {
-        self.map
-            .iter()
-            .filter(|item| matches!(item.value(), CacheEntry::InFlight(_)))
-            .count()
+        let mut count = 0usize;
+        self.map.for_each(|_, val| {
+            if matches!(val, CacheEntry::InFlight(_)) {
+                count += 1;
+            }
+        });
+        count
     }
 }
 
@@ -282,15 +558,13 @@ impl EvictTarget for SingleflightBlockCache {
     type Key = BlockKey;
 
     fn candidates(&self) -> Vec<(u64, BlockKey)> {
-        self.map
-            .iter()
-            .filter_map(|item| match item.value() {
-                CacheEntry::Ready { last_used, .. } => {
-                    Some((last_used.load(Ordering::Relaxed), *item.key()))
-                }
-                CacheEntry::InFlight(_) => None,
-            })
-            .collect()
+        let mut out = Vec::new();
+        self.map.for_each(|k, val| {
+            if let CacheEntry::Ready { last_used, .. } = val {
+                out.push((last_used.load(Ordering::Relaxed), *k));
+            }
+        });
+        out
     }
 
     fn remove_if_cold(&self, key: &BlockKey, expected_stamp: u64) -> Option<u64> {
@@ -359,7 +633,7 @@ struct RawEntry {
 /// pressure, L2 serves the compressed block in ~0.2ms of local CPU instead of a 10-150ms remote
 /// Range request, multiplying effective RAM cache capacity 2-10x within the same `--cache-mb`.
 pub struct RawBlockCache {
-    map: DashMap<BlockKey, RawEntry, ahash::RandomState>,
+    map: MapBackend<BlockKey, RawEntry>,
     budget: ByteBudget,
     pub hits: AtomicU64,
     pub misses: AtomicU64,
@@ -368,7 +642,7 @@ pub struct RawBlockCache {
 impl RawBlockCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
-            map: DashMap::with_hasher(ahash::RandomState::new()),
+            map: MapBackend::new(),
             budget: ByteBudget::new(max_bytes as u64),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -380,10 +654,12 @@ impl RawBlockCache {
         if self.budget.max_bytes() == 0 {
             return None;
         }
-        if let Some(entry) = self.map.get(key) {
+        if let Some(bytes) = self.map.get_with(key, |entry| {
             self.hits.fetch_add(1, Ordering::Relaxed);
             self.budget.touch_hit(&entry.last_used);
-            return Some(entry.bytes.clone());
+            entry.bytes.clone()
+        }) {
+            return Some(bytes);
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         None
@@ -434,10 +710,11 @@ impl EvictTarget for RawBlockCache {
     type Key = BlockKey;
 
     fn candidates(&self) -> Vec<(u64, BlockKey)> {
-        self.map
-            .iter()
-            .map(|item| (item.value().last_used.load(Ordering::Relaxed), *item.key()))
-            .collect()
+        let mut out = Vec::new();
+        self.map.for_each(|k, v| {
+            out.push((v.last_used.load(Ordering::Relaxed), *k));
+        });
+        out
     }
 
     fn remove_if_cold(&self, key: &BlockKey, expected_stamp: u64) -> Option<u64> {

@@ -1,7 +1,11 @@
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::collections::HashMap;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use std::time::Duration;
 
 use cogzilla_codec::{
@@ -34,7 +38,10 @@ fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
         decode_tile_rows_unmasked(compressed, ifd, byte_order, nodata_f64, actual_rows)
     }
 }
-use cogzilla_tiff::{CogIndex, IfdMeta, PlanarConfig, TiffError, parse_cog, parse_cog_sparse};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use cogzilla_tiff::parse_cog;
+use cogzilla_tiff::{CogIndex, IfdMeta, PlanarConfig, TiffError, parse_cog_sparse};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use dashmap::DashMap;
 
 /// Return the 0-based alpha plane index if this IFD is a `PlanarConfig::Planar` COG with an
@@ -104,6 +111,7 @@ fn mask_tile_range(mask_ifd: &cogzilla_tiff::MaskIfdMeta, mask_idx: usize) -> Si
 /// Lightweight `'static` clone of `IfdMeta` carrying only the fields `decode_tile` reads
 /// (omitting large `tile_offsets`/`tile_byte_counts` vectors) so multi-block decodes can fan out
 /// across Tokio worker threads with negligible allocation.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 fn clone_for_decode(ifd: &IfdMeta) -> IfdMeta {
     IfdMeta {
         width: ifd.width,
@@ -130,16 +138,25 @@ fn clone_for_decode(ifd: &IfdMeta) -> IfdMeta {
     }
 }
 
-use crate::backend::{CogSource, IoError, IoMetrics, TileByteReq, coalesce_ranges};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+use crate::backend::{CogSource, IoMetrics, coalesce_ranges};
+use crate::backend::{IoError, TileByteReq};
+use crate::byte_store::ByteStore;
 use crate::cache::{BlockKey, InFlightGuard, LookupResult, SingleflightBlockCache};
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::disk_cache::DiskBlockCache;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::limiter::AimdLimiter;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 use crate::s3::S3Config;
 
 const INITIAL_HEADER_FETCH_BYTES: u64 = 128 * 1024;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 const DEFAULT_RANGE_GAP_KB: u64 = 32;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 const MAX_COALESCED_SPAN: u64 = 4 * 1024 * 1024;
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 fn range_gap_threshold_bytes() -> u64 {
     std::env::var("COGZILLA_RANGE_GAP_KB")
         .ok()
@@ -155,6 +172,7 @@ fn range_gap_threshold_bytes() -> u64 {
 /// Copies each gap block's exact compressed bytes into a tight `Bytes` (never pinning the full
 /// coalesced span buffer) so subsequent pan/zoom tiles hit RAM in ~0.2 ms with zero extra
 /// blobstore GETs and zero extra decode CPU.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 fn stash_gap_blocks_in_span(
     raw_cache: &crate::cache::RawBlockCache,
     dataset_id: u64,
@@ -208,23 +226,26 @@ fn stash_gap_blocks_in_span(
         }
     }
 }
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 const DEFAULT_MAX_OPEN_URIS: usize = 4096;
 /// Default remote cache revalidation TTL in seconds (`COGZILLA_CACHE_TTL_SECS`).
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 const DEFAULT_REMOTE_CACHE_TTL_SECS: u64 = 5;
 
-#[cfg(unix)]
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32"), unix))]
 fn file_inode(meta: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     meta.ino()
 }
 
-#[cfg(not(unix))]
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32"), not(unix)))]
 fn file_inode(_meta: &std::fs::Metadata) -> u64 {
     0
 }
 
 /// Source freshness metadata used to detect overwritten/deleted local files and replaced remote
 /// objects (`ETag` / `Last-Modified` / bounded TTL).
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub enum SourceFreshness {
     Local {
         path: std::path::PathBuf,
@@ -245,6 +266,7 @@ pub enum SourceFreshness {
     Cloud,
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl SourceFreshness {
     /// Independent copy of these validators (fresh atomics and lock) for a derived view.
     fn snapshot(&self) -> Self {
@@ -348,8 +370,12 @@ pub struct OpenedCog {
     pub sparse_fill: Option<f64>,
     pub uri: String,
     pub index: CogIndex,
-    pub source: CogSource,
-    pub freshness: SourceFreshness,
+    /// HTTP cache validators (`ETag` / `Last-Modified`) captured when opening a remote source.
+    pub validator: Option<crate::backend::RemoteValidator>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) source: Option<CogSource>,
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub(crate) freshness: Option<SourceFreshness>,
 }
 
 /// Per GDAL `SPARSE_OK` semantics, an unwritten sparse tile (`TileByteCounts == 0`) is filled
@@ -371,18 +397,43 @@ fn default_sparse_fill(index: &CogIndex) -> Option<f64> {
 }
 
 impl OpenedCog {
-    pub fn remote_validator(&self) -> Option<&crate::backend::RemoteValidator> {
-        match &self.freshness {
-            SourceFreshness::Remote { validator, .. } => Some(validator),
-            SourceFreshness::Local { .. } | SourceFreshness::Cloud => None,
+    /// Construct a store-agnostic [`OpenedCog`] from an already-parsed [`CogIndex`].
+    pub fn from_index(id: u64, uri: impl Into<String>, index: CogIndex) -> Self {
+        let sparse_fill = default_sparse_fill(&index);
+        Self {
+            id,
+            source_id: id,
+            sparse_fill,
+            uri: uri.into(),
+            index,
+            validator: None,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            source: None,
+            #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+            freshness: None,
         }
+    }
+
+    pub fn with_validator(mut self, validator: Option<crate::backend::RemoteValidator>) -> Self {
+        self.validator = validator;
+        self
+    }
+
+    pub fn remote_validator(&self) -> Option<&crate::backend::RemoteValidator> {
+        self.validator.as_ref()
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    pub fn source(&self) -> Option<&CogSource> {
+        self.source.as_ref()
     }
 
     /// Key for tier-2 `DiskBlockCache`: incorporates the HTTP `ETag`/`Last-Modified` validator
     /// when present so replaced remote objects never serve stale disk-cached blocks; returns
     /// `None` for local files.
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     pub fn disk_cache_uri(&self) -> Option<std::borrow::Cow<'_, str>> {
-        match &self.freshness {
+        match self.freshness.as_ref()? {
             SourceFreshness::Local { .. } => None,
             SourceFreshness::Cloud => Some(std::borrow::Cow::Borrowed(self.uri.as_str())),
             SourceFreshness::Remote { validator, .. } => {
@@ -415,11 +466,473 @@ impl OpenedCog {
     }
 }
 
+/// Build or fetch from `cache` the shared fill tile for an unwritten (`byte_count == 0`) sparse
+/// tile of `cog`'s IFD `ifd_idx`.
+pub(crate) fn sparse_tile_for_cog(
+    cache: &SingleflightBlockCache,
+    cog: &OpenedCog,
+    ifd_idx: usize,
+) -> Option<Arc<DecodedTile>> {
+    let fill = cog.sparse_fill?;
+    let key = BlockKey {
+        dataset_id: cog.source_id,
+        ifd_idx: ifd_idx as u16,
+        tile_idx: u32::MAX,
+    };
+    if let Some(t) = cache.try_get_fast(&key) {
+        return Some(t);
+    }
+    let ifd = &cog.index.ifds[ifd_idx];
+    let bands = match ifd.planar_config {
+        PlanarConfig::Chunky => ifd.samples_per_pixel.max(1) as usize,
+        _ => 1,
+    };
+    let px = (ifd.tile_width as usize) * (ifd.tile_height as usize);
+    let wide = ifd.sample_type.needs_f64();
+    let complex = ifd.sample_type.is_complex();
+    let band = || cogzilla_codec::DecodedBand {
+        data: if complex && wide {
+            BandData::ComplexF64 {
+                re: vec![fill; px].into_boxed_slice(),
+                im: vec![0.0; px].into_boxed_slice(),
+            }
+        } else if complex {
+            BandData::ComplexF32 {
+                re: cogzilla_codec::AlignedF32Slab::filled(px, fill as f32),
+                im: cogzilla_codec::AlignedF32Slab::filled(px, 0.0),
+            }
+        } else if wide {
+            BandData::F64(vec![fill; px].into_boxed_slice())
+        } else {
+            BandData::F32(cogzilla_codec::AlignedF32Slab::filled(px, fill as f32))
+        },
+        width: ifd.tile_width,
+        height: ifd.tile_height,
+        stats: cogzilla_codec::BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: fill.abs() as f32,
+            max: fill.abs() as f32,
+        },
+    };
+    let tile = Arc::new(DecodedTile {
+        bands: (0..bands).map(|_| band()).collect(),
+    });
+    cache.complete(key, tile.clone());
+    Some(tile)
+}
+
+/// Open a COG from any [`ByteStore`] (native or `wasm32`) via a speculative 128 KiB header read
+/// and incremental sparse range fetches (`parse_cog_sparse`).
+pub async fn open_cog_with_store<S: ByteStore>(
+    store: &S,
+    uri: &str,
+    id: u64,
+) -> Result<OpenedCog, IoError> {
+    const MAX_HEADER_FETCH_BYTES: u64 = 32 * 1024 * 1024;
+    const MAX_HEADER_FETCH_ITERS: u32 = 64;
+    const MIN_SEEK_WINDOW: u64 = 32 * 1024;
+
+    let first_resp = store.get_range(uri, 0, INITIAL_HEADER_FETCH_BYTES).await?;
+    let validator = if first_resp.etag.is_some() || first_resp.last_modified.is_some() {
+        Some(crate::backend::RemoteValidator {
+            etag: first_resp.etag,
+            last_modified: first_resp.last_modified,
+        })
+    } else {
+        None
+    };
+
+    let first_chunk = first_resp.bytes.to_vec();
+    let mut total_fetched = first_chunk.len() as u64;
+    let mut chunks: Vec<(u64, Vec<u8>)> = vec![(0, first_chunk)];
+    let mut header_fetches = 0u32;
+
+    let index = loop {
+        match parse_cog_sparse(&chunks) {
+            Ok(idx) => break idx,
+            Err(TiffError::NeedRange { offset, end }) => {
+                let needed_len = end.saturating_sub(offset);
+                if needed_len > MAX_HEADER_FETCH_BYTES {
+                    return Err(IoError::Tiff(TiffError::Corrupt(
+                        "TIFF header/IFD exceeds 32 MiB limit",
+                    )));
+                }
+                header_fetches += 1;
+                if header_fetches > MAX_HEADER_FETCH_ITERS {
+                    return Err(IoError::Tiff(TiffError::Corrupt(
+                        "TIFF header required too many incremental range fetches",
+                    )));
+                }
+                let extend_idx = chunks.iter().position(|(base, data)| {
+                    let cend = base.saturating_add(data.len() as u64);
+                    *base <= offset && offset <= cend && end > cend
+                });
+                let seek_window =
+                    (MIN_SEEK_WINDOW << header_fetches.min(5)).min(1024 * 1024);
+                let (fetch_start, fetch_end) = if let Some(idx) = extend_idx {
+                    let cend = chunks[idx]
+                        .0
+                        .saturating_add(chunks[idx].1.len() as u64);
+                    let want_end = end.max(cend.saturating_add(seek_window));
+                    (cend, want_end)
+                } else {
+                    let want_end = end.max(offset.saturating_add(seek_window));
+                    (offset, want_end)
+                };
+                let fetch_len = fetch_end.saturating_sub(fetch_start);
+                if total_fetched.saturating_add(fetch_len) > MAX_HEADER_FETCH_BYTES {
+                    return Err(IoError::Tiff(TiffError::Corrupt(
+                        "TIFF header/IFD exceeds 32 MiB limit",
+                    )));
+                }
+                let more = store
+                    .get_range_validated(uri, fetch_start, fetch_len, validator.as_ref())
+                    .await?
+                    .bytes;
+                if more.is_empty() || fetch_start.saturating_add(more.len() as u64) < end {
+                    return Err(IoError::Tiff(TiffError::NeedMoreBytes {
+                        required: end,
+                        available: fetch_start.saturating_add(more.len() as u64),
+                    }));
+                }
+                total_fetched = total_fetched.saturating_add(more.len() as u64);
+                if let Some(idx) = extend_idx {
+                    chunks[idx].1.extend_from_slice(&more);
+                } else {
+                    chunks.push((fetch_start, more.to_vec()));
+                }
+            }
+            Err(e) => return Err(IoError::Tiff(e)),
+        }
+    };
+
+    Ok(OpenedCog::from_index(id, uri, index).with_validator(validator))
+}
+
+/// Target-agnostic COG block fetch & decode over any [`ByteStore`], using L1
+/// [`SingleflightBlockCache`], optional L2 [`crate::cache::RawBlockCache`], sparse fill tiles,
+/// internal `mask_ifd`, and `planar_alpha_plane` sidecar ranges via [`ByteStore::get_ranges`].
+pub async fn fetch_cog_blocks_with_store<S: ByteStore, const APPLY_MASK: bool>(
+    store: &S,
+    cache: &Arc<SingleflightBlockCache>,
+    raw_cache: Option<&Arc<crate::cache::RawBlockCache>>,
+    cog: &OpenedCog,
+    ifd_idx: usize,
+    tile_indices: &[u32],
+    max_concurrency: usize,
+) -> Result<Vec<Option<Arc<DecodedTile>>>, IoError> {
+    let Some(ifd) = cog.index.ifds.get(ifd_idx) else {
+        return Err(IoError::Tiff(TiffError::Corrupt("IFD index out of range")));
+    };
+    let mut results: Vec<Option<Arc<DecodedTile>>> = vec![None; tile_indices.len()];
+    let mut owned: Vec<(usize, Option<InFlightGuard>, u64, u32)> = Vec::new();
+    let mut waiting: Vec<(usize, BlockKey, Arc<crate::cache::InFlightBlock>)> = Vec::new();
+
+    for (slot, &tile_idx) in tile_indices.iter().enumerate() {
+        let idx = tile_idx as usize;
+        if idx >= ifd.tile_offsets.len() || idx >= ifd.tile_byte_counts.len() {
+            continue;
+        }
+        let offset = ifd.tile_offsets[idx];
+        let count = ifd.tile_byte_counts[idx];
+        if count == 0 {
+            results[slot] = sparse_tile_for_cog(cache, cog, ifd_idx);
+            continue;
+        }
+        if !APPLY_MASK {
+            owned.push((slot, None, offset, count));
+            continue;
+        }
+        let key = BlockKey {
+            dataset_id: cog.id,
+            ifd_idx: ifd_idx as u16,
+            tile_idx,
+        };
+        match cache.acquire(key) {
+            LookupResult::Hit(hit) => {
+                results[slot] = Some(hit);
+            }
+            LookupResult::Owner => {
+                owned.push((slot, Some(cache.guard(key)), offset, count));
+            }
+            LookupResult::Wait(flight) => {
+                waiting.push((slot, key, flight));
+            }
+        }
+    }
+
+    if !owned.is_empty() {
+        let mask_ifd = if APPLY_MASK {
+            ifd.mask_ifd.as_deref()
+        } else {
+            None
+        };
+        let alpha_plane = if APPLY_MASK {
+            planar_alpha_plane(ifd)
+        } else {
+            None
+        };
+        let decoded_block_bytes = (ifd.tile_width as usize)
+            .saturating_mul(ifd.tile_height as usize)
+            .saturating_mul(ifd.samples_per_pixel.max(1) as usize)
+            .saturating_mul(ifd.sample_type.bytes_per_sample().max(1));
+
+        let mut primary_bytes: Vec<Option<bytes::Bytes>> = vec![None; owned.len()];
+        let mut reqs: Vec<TileByteReq> = Vec::new();
+        let mut req_targets: Vec<(usize, u8)> = Vec::new();
+        let mut sparse_transparent: Vec<bool> = vec![false; owned.len()];
+
+        for (oi, &(slot, _, offset, count)) in owned.iter().enumerate() {
+            let tile_idx = tile_indices[slot];
+            let bkey = BlockKey {
+                dataset_id: cog.id,
+                ifd_idx: ifd_idx as u16,
+                tile_idx,
+            };
+
+            if let Some(mifd) = mask_ifd {
+                let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
+                let mask_idx = (tile_idx as usize) % per_plane;
+                match mask_tile_range(mifd, mask_idx) {
+                    SidecarTileRange::SparseTransparent => {
+                        sparse_transparent[oi] = true;
+                        continue;
+                    }
+                    SidecarTileRange::Present(moff, mlen) => {
+                        req_targets.push((oi, 1));
+                        reqs.push(TileByteReq {
+                            slot: req_targets.len() - 1,
+                            offset: moff,
+                            len: mlen,
+                        });
+                    }
+                    SidecarTileRange::NotApplicable => {}
+                }
+            } else if let Some(ap) = alpha_plane {
+                match planar_alpha_tile_range(ifd, tile_idx, ap) {
+                    SidecarTileRange::SparseTransparent => {
+                        sparse_transparent[oi] = true;
+                        continue;
+                    }
+                    SidecarTileRange::Present(aoff, alen) => {
+                        req_targets.push((oi, 2));
+                        reqs.push(TileByteReq {
+                            slot: req_targets.len() - 1,
+                            offset: aoff,
+                            len: alen,
+                        });
+                    }
+                    SidecarTileRange::NotApplicable => {}
+                }
+            }
+
+            if let Some(rc) = raw_cache
+                && let Some(hit) = rc.get(&bkey)
+            {
+                primary_bytes[oi] = Some(hit);
+            } else {
+                req_targets.push((oi, 0));
+                reqs.push(TileByteReq {
+                    slot: req_targets.len() - 1,
+                    offset,
+                    len: count,
+                });
+            }
+        }
+
+        let mut mask_bytes: Vec<Option<bytes::Bytes>> = vec![None; owned.len()];
+        let mut alpha_bytes: Vec<Option<bytes::Bytes>> = vec![None; owned.len()];
+
+        if !reqs.is_empty() {
+            match store.get_ranges(&cog.uri, &reqs, max_concurrency).await {
+                Ok(fetched) => {
+                    for (ri, bytes) in fetched.into_iter().enumerate() {
+                        let (oi, kind) = req_targets[ri];
+                        match kind {
+                            0 => primary_bytes[oi] = Some(bytes),
+                            1 => mask_bytes[oi] = Some(bytes),
+                            2 => alpha_bytes[oi] = Some(bytes),
+                            _ => {}
+                        }
+                    }
+                }
+                Err(err) => {
+                    let shared = Arc::new(err);
+                    for (_, guard, _, _) in owned {
+                        if let Some(g) = guard {
+                            g.fail(shared.clone());
+                        }
+                    }
+                    return Err(IoError::Shared(shared));
+                }
+            }
+        }
+
+        for (oi, (slot, guard, _, _)) in owned.into_iter().enumerate() {
+            let tile_idx = tile_indices[slot];
+            let actual_rows = ifd.block_height(tile_idx);
+
+            if sparse_transparent[oi] {
+                let bands = match ifd.planar_config {
+                    PlanarConfig::Chunky => ifd.samples_per_pixel.max(1) as usize,
+                    _ => 1,
+                };
+                let px = (ifd.tile_width as usize) * (actual_rows as usize);
+                let mut tile = DecodedTile {
+                    bands: (0..bands)
+                        .map(|_| cogzilla_codec::DecodedBand {
+                            data: if ifd.sample_type.needs_f64() {
+                                BandData::F64(vec![f64::NAN; px].into_boxed_slice())
+                            } else {
+                                BandData::F32(cogzilla_codec::AlignedF32Slab::filled(px, f32::NAN))
+                            },
+                            width: ifd.tile_width,
+                            height: actual_rows,
+                            stats: cogzilla_codec::BlockStats::ALL_NODATA,
+                        })
+                        .collect(),
+                };
+                mark_tile_all_nodata(&mut tile);
+                let arc = Arc::new(tile);
+                if let Some(g) = guard {
+                    g.complete(arc.clone());
+                }
+                results[slot] = Some(arc);
+                continue;
+            }
+
+            let Some(raw) = primary_bytes[oi].take() else {
+                continue;
+            };
+            if let Some(rc) = raw_cache {
+                let bkey = BlockKey {
+                    dataset_id: cog.id,
+                    ifd_idx: ifd_idx as u16,
+                    tile_idx,
+                };
+                rc.put(bkey, raw.clone(), decoded_block_bytes);
+            }
+
+            let decoded_res = decode_tile_rows_for_mode::<APPLY_MASK>(
+                &raw,
+                ifd,
+                cog.index.byte_order,
+                cog.index.nodata_f64,
+                actual_rows,
+            )
+            .map_err(IoError::Codec)
+            .and_then(|mut tile| {
+                if let (Some(mifd), Some(mraw)) = (mask_ifd, mask_bytes[oi].as_deref()) {
+                    let per_plane = ((ifd.tiles_across as usize) * (ifd.tiles_down as usize)).max(1);
+                    let mask_idx = (tile_idx as usize) % per_plane;
+                    let mask = decode_mask_tile_rows(mraw, mifd, mifd.block_height(mask_idx))
+                        .map_err(IoError::Codec)?;
+                    apply_mask_to_tile(&mut tile, &mask);
+                } else if let (Some(_), Some(araw)) = (alpha_plane, alpha_bytes[oi].as_deref()) {
+                    let alpha_tile = decode_tile_rows_unmasked(
+                        araw,
+                        ifd,
+                        cog.index.byte_order,
+                        None,
+                        actual_rows,
+                    )
+                    .map_err(IoError::Codec)?;
+                    if let Some(ab) = alpha_tile.bands.first() {
+                        apply_alpha_band_to_tile(&mut tile, ab);
+                    }
+                }
+                Ok(tile)
+            });
+
+            match decoded_res {
+                Ok(tile) => {
+                    let arc = Arc::new(tile);
+                    if let Some(g) = guard {
+                        g.complete(arc.clone());
+                    }
+                    results[slot] = Some(arc);
+                }
+                Err(err) => {
+                    let shared = Arc::new(err);
+                    if let Some(g) = guard {
+                        g.fail(shared.clone());
+                    }
+                    return Err(IoError::Shared(shared));
+                }
+            }
+        }
+    }
+
+    for (slot, key, mut flight) in waiting {
+        loop {
+            if let Some(outcome) = flight.take_outcome() {
+                match outcome {
+                    Ok(hit) => {
+                        results[slot] = Some(hit);
+                        break;
+                    }
+                    Err(err) => return Err(IoError::Shared(err)),
+                }
+            }
+            let switch_to = {
+                let fut = flight.notify.notified();
+                let mut fut = std::pin::pin!(fut);
+                fut.as_mut().enable();
+                if let Some(outcome) = flight.take_outcome() {
+                    match outcome {
+                        Ok(hit) => {
+                            results[slot] = Some(hit);
+                            break;
+                        }
+                        Err(err) => return Err(IoError::Shared(err)),
+                    }
+                }
+                match cache.peek_state(&key) {
+                    Some(Ok(hit)) => {
+                        results[slot] = Some(hit);
+                        break;
+                    }
+                    Some(Err(live_flight)) => {
+                        if !Arc::ptr_eq(&flight, &live_flight) {
+                            Some(live_flight)
+                        } else {
+                            fut.await;
+                            None
+                        }
+                    }
+                    None => {
+                        let retry = Box::pin(fetch_cog_blocks_with_store::<S, APPLY_MASK>(
+                            store,
+                            cache,
+                            raw_cache,
+                            cog,
+                            ifd_idx,
+                            &[key.tile_idx],
+                            1,
+                        ))
+                        .await?;
+                        results[slot] = retry.into_iter().next().flatten();
+                        break;
+                    }
+                }
+            };
+            if let Some(next_flight) = switch_to {
+                flight = next_flight;
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 struct OpenFlight {
     notify: tokio::sync::Notify,
     outcome: std::sync::Mutex<Option<Result<Arc<OpenedCog>, Arc<IoError>>>>,
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl OpenFlight {
     fn new() -> Self {
         Self {
@@ -440,6 +953,7 @@ impl OpenFlight {
     }
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 enum OpenSlot {
     Ready {
         cog: Arc<OpenedCog>,
@@ -448,15 +962,27 @@ enum OpenSlot {
     InFlight(Arc<OpenFlight>),
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct CogStoreInner {
+    next_id: AtomicU64,
+    datasets_by_name: DashMap<String, Arc<OpenedCog>, ahash::RandomState>,
+    datasets_by_uri: DashMap<String, OpenSlot, ahash::RandomState>,
+    /// `?nodata=` views keyed by `(parent OpenedCog::id, override bits)`; see [`CogStore::with_nodata`].
+    nodata_views: DashMap<(u64, u32), Arc<OpenedCog>, ahash::RandomState>,
+    uri_budget: crate::budget::ByteBudget,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl crate::budget::EvictTarget for CogStore {
     type Key = String;
 
     fn current_usage(&self) -> Option<u64> {
-        Some(self.datasets_by_uri.len() as u64)
+        Some(self.inner.datasets_by_uri.len() as u64)
     }
 
     fn candidates(&self) -> Vec<(u64, Self::Key)> {
-        self.datasets_by_uri
+        self.inner
+            .datasets_by_uri
             .iter()
             .filter_map(|item| match item.value() {
                 OpenSlot::Ready { last_used, .. } => {
@@ -468,7 +994,8 @@ impl crate::budget::EvictTarget for CogStore {
     }
 
     fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
-        self.datasets_by_uri
+        self.inner
+            .datasets_by_uri
             .remove_if(key, |_, v| {
                 matches!(v, OpenSlot::Ready { last_used, .. }
                     if last_used.load(Ordering::Relaxed) == expected_stamp)
@@ -477,20 +1004,18 @@ impl crate::budget::EvictTarget for CogStore {
     }
 
     fn remove_now(&self, key: &Self::Key) -> Option<u64> {
-        self.datasets_by_uri
+        self.inner
+            .datasets_by_uri
             .remove_if(key, |_, v| matches!(v, OpenSlot::Ready { .. }))
             .map(|_| 1)
     }
 }
 
 /// Manages opened COGs (local mmap + remote HTTP/S3) and the shared singleflight block cache.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+#[derive(Clone)]
 pub struct CogStore {
-    next_id: AtomicU64,
-    datasets_by_name: DashMap<String, Arc<OpenedCog>, ahash::RandomState>,
-    datasets_by_uri: DashMap<String, OpenSlot, ahash::RandomState>,
-    /// `?nodata=` views keyed by `(parent OpenedCog::id, override bits)`; see [`CogStore::with_nodata`].
-    nodata_views: DashMap<(u64, u32), Arc<OpenedCog>, ahash::RandomState>,
-    uri_budget: crate::budget::ByteBudget,
+    inner: Arc<CogStoreInner>,
     pub cache: Arc<SingleflightBlockCache>,
     pub raw_cache: Arc<crate::cache::RawBlockCache>,
     pub disk_cache: Option<Arc<DiskBlockCache>>,
@@ -509,13 +1034,14 @@ pub struct CogStore {
     pub remote_cache_ttl: Duration,
     /// Monotonic counter incremented whenever any cached source is invalidated or deleted,
     /// allowing downstream caches (e.g. rendered tile cache) to flush stale entries in O(1).
-    pub invalidation_epoch: AtomicU64,
+    pub invalidation_epoch: Arc<AtomicU64>,
 }
 
 /// Build default outbound HTTP headers from standard GDAL environment variables:
 /// `GDAL_HTTP_BEARER`, `GDAL_HTTP_USERPWD`, `GDAL_HTTP_HEADERS`, and `GDAL_HTTP_HEADER_FILE`.
 /// Only attached when `COGZILLA_ALLOWED_URL_PREFIXES` is explicitly set so credentials can
 /// never be exfiltrated to arbitrary attacker-controlled origins via SSRF.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 fn build_gdal_http_headers() -> reqwest::header::HeaderMap {
     use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 
@@ -561,7 +1087,8 @@ fn build_gdal_http_headers() -> reqwest::header::HeaderMap {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
-        let b64 = crate::cloud::base64_encode(userpwd.as_bytes());
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(userpwd.as_bytes());
         if let Ok(mut val) = HeaderValue::from_str(&format!("Basic {b64}")) {
             val.set_sensitive(true);
             headers.insert(AUTHORIZATION, val);
@@ -570,7 +1097,102 @@ fn build_gdal_http_headers() -> reqwest::header::HeaderMap {
     headers
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl ByteStore for CogStore {
+    fn get_range(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+    ) -> impl std::future::Future<Output = Result<crate::backend::RangeResponse, IoError>>
+    + crate::byte_store::MaybeSend {
+        self.get_range_validated(uri, offset, len, None)
+    }
+
+    fn get_range_validated(
+        &self,
+        uri: &str,
+        offset: u64,
+        len: u64,
+        validator: Option<&crate::backend::RemoteValidator>,
+    ) -> impl std::future::Future<Output = Result<crate::backend::RangeResponse, IoError>>
+    + crate::byte_store::MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        let val = validator.cloned();
+        async move {
+            let src = store.cached_or_open_source(&uri_owned)?;
+            src.fetch_range_with_meta(offset, offset.saturating_add(len), val.as_ref())
+                .await
+        }
+    }
+
+    fn get_suffix(
+        &self,
+        uri: &str,
+        suffix_len: u64,
+    ) -> impl std::future::Future<Output = Result<Option<crate::backend::RangeResponse>, IoError>>
+    + crate::byte_store::MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            let src = store.cached_or_open_source(&uri_owned)?;
+            match src.fetch_suffix_with_size(suffix_len).await? {
+                Some((bytes, total)) => Ok(Some(crate::backend::RangeResponse {
+                    bytes,
+                    etag: None,
+                    last_modified: None,
+                    total_size: Some(total),
+                })),
+                None => Ok(None),
+            }
+        }
+    }
+
+    fn get_size(
+        &self,
+        uri: &str,
+    ) -> impl std::future::Future<Output = Result<Option<u64>, IoError>>
+    + crate::byte_store::MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move {
+            let src = store.cached_or_open_source(&uri_owned)?;
+            src.fetch_size().await
+        }
+    }
+
+    fn get_bytes_capped(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+    ) -> impl std::future::Future<Output = Result<bytes::Bytes, IoError>>
+    + crate::byte_store::MaybeSend {
+        let store = self.clone();
+        let uri_owned = uri.to_string();
+        async move { store.fetch_uri_bytes(&uri_owned, max_bytes).await }
+    }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl CogStore {
+    fn cached_or_open_source(&self, uri: &str) -> Result<CogSource, IoError> {
+        if let Some(slot) = self.inner.datasets_by_uri.get(uri)
+            && let OpenSlot::Ready { cog, .. } = &*slot
+            && let Some(src) = &cog.source
+        {
+            return Ok(src.clone());
+        }
+        self.open_source(uri)
+    }
+
+    fn resolve_cog_source(&self, cog: &OpenedCog) -> Result<CogSource, IoError> {
+        if let Some(src) = &cog.source {
+            return Ok(src.clone());
+        }
+        self.open_source(&cog.uri)
+    }
+
     pub fn new(cache_max_bytes: usize) -> Self {
         let max_open_uris = match std::env::var("COGZILLA_MAX_OPEN_URIS") {
             Ok(raw) if !raw.trim().is_empty() => match raw.trim().parse::<usize>() {
@@ -589,7 +1211,7 @@ impl CogStore {
 
     /// Configured maximum number of cached open URIs (`COGZILLA_MAX_OPEN_URIS`, default 4096).
     pub fn max_open_uris(&self) -> usize {
-        self.uri_budget.max_bytes() as usize
+        self.inner.uri_budget.max_bytes() as usize
     }
 
     /// Configured remote cache revalidation TTL (`COGZILLA_CACHE_TTL_SECS`, default 5s).
@@ -661,11 +1283,13 @@ impl CogStore {
         };
         let raw_cache = Arc::new(crate::cache::RawBlockCache::new(cache_max_bytes / 2));
         Self {
-            next_id: AtomicU64::new(1),
-            datasets_by_name: DashMap::with_hasher(ahash::RandomState::new()),
-            datasets_by_uri: DashMap::with_hasher(ahash::RandomState::new()),
-            nodata_views: DashMap::with_hasher(ahash::RandomState::new()),
-            uri_budget: crate::budget::ByteBudget::new(max_open_uris.max(1) as u64),
+            inner: Arc::new(CogStoreInner {
+                next_id: AtomicU64::new(1),
+                datasets_by_name: DashMap::with_hasher(ahash::RandomState::new()),
+                datasets_by_uri: DashMap::with_hasher(ahash::RandomState::new()),
+                nodata_views: DashMap::with_hasher(ahash::RandomState::new()),
+                uri_budget: crate::budget::ByteBudget::new(max_open_uris.max(1) as u64),
+            }),
             cache: Arc::new(SingleflightBlockCache::new_with_peer(
                 cache_max_bytes,
                 Some(raw_cache.clone()),
@@ -683,7 +1307,7 @@ impl CogStore {
             s3_cfg: Some(S3Config::from_env_full()),
             metrics: Arc::new(IoMetrics::default()),
             remote_cache_ttl,
-            invalidation_epoch: AtomicU64::new(0),
+            invalidation_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -725,12 +1349,12 @@ impl CogStore {
 
     #[inline(always)]
     fn uri_tick(&self) -> u64 {
-        self.uri_budget.touch()
+        self.inner.uri_budget.touch()
     }
 
     /// Number of currently cached opened-COG URI entries.
     pub fn open_uri_count(&self) -> usize {
-        self.datasets_by_uri.len()
+        self.inner.datasets_by_uri.len()
     }
 
     pub fn register_local(
@@ -745,7 +1369,7 @@ impl CogStore {
             CogSource::LocalMmap { mmap } => parse_cog(mmap)?,
             _ => unreachable!(),
         };
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let sparse_fill = default_sparse_fill(&index);
         let cog = Arc::new(OpenedCog {
             id,
@@ -753,16 +1377,17 @@ impl CogStore {
             sparse_fill,
             uri: uri.clone(),
             index,
-            source,
-            freshness: SourceFreshness::Local {
+            validator: None,
+            source: Some(source),
+            freshness: Some(SourceFreshness::Local {
                 path: path.as_ref().to_path_buf(),
                 len: meta.len(),
                 mtime: meta.modified().ok(),
                 inode: file_inode(&meta),
-            },
+            }),
         });
-        self.datasets_by_name.insert(name.into(), cog.clone());
-        self.datasets_by_uri.insert(
+        self.inner.datasets_by_name.insert(name.into(), cog.clone());
+        self.inner.datasets_by_uri.insert(
             uri,
             OpenSlot::Ready {
                 cog: cog.clone(),
@@ -790,11 +1415,11 @@ impl CogStore {
             return cog.clone();
         }
         let key = (cog.id, if nd.is_nan() { f32::NAN.to_bits() } else { nd.to_bits() });
-        if let Some(v) = self.nodata_views.get(&key) {
+        if let Some(v) = self.inner.nodata_views.get(&key) {
             return v.clone();
         }
-        if self.nodata_views.len() >= MAX_NODATA_VIEWS {
-            self.nodata_views.clear();
+        if self.inner.nodata_views.len() >= MAX_NODATA_VIEWS {
+            self.inner.nodata_views.clear();
         }
         // GDAL fills an unwritten tile with the file's nodata (0 with none); under the override
         // that is data unless it is NaN or the override itself. A mask or alpha band still
@@ -809,15 +1434,16 @@ impl CogStore {
         index.nodata = Some(nd);
         index.nodata_f64 = Some(f64::from(nd));
         let view = Arc::new(OpenedCog {
-            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            id: self.inner.next_id.fetch_add(1, Ordering::Relaxed),
             source_id: cog.source_id,
             sparse_fill,
             uri: cog.uri.clone(),
             index,
+            validator: cog.validator.clone(),
             source: cog.source.clone(),
-            freshness: cog.freshness.snapshot(),
+            freshness: cog.freshness.as_ref().map(SourceFreshness::snapshot),
         });
-        self.nodata_views.entry(key).or_insert(view).clone()
+        self.inner.nodata_views.entry(key).or_insert(view).clone()
     }
 
     /// Return a view of `cog` with an external RPC00B sensor model attached (e.g. from STAC
@@ -837,70 +1463,23 @@ impl CogStore {
         let mut index = cog.index.clone();
         index.attach_rpc(rpc);
         Arc::new(OpenedCog {
-            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            id: self.inner.next_id.fetch_add(1, Ordering::Relaxed),
             source_id: cog.source_id,
             sparse_fill: cog.sparse_fill,
             uri: cog.uri.clone(),
             index,
+            validator: cog.validator.clone(),
             source: cog.source.clone(),
-            freshness: cog.freshness.snapshot(),
+            freshness: cog.freshness.as_ref().map(SourceFreshness::snapshot),
         })
     }
 
-    /// The block of an unwritten tile of `cog`'s IFD `ifd_idx`: `None` (no data), or for a
-    /// `?nodata=` view with a [`OpenedCog::sparse_fill`], a tile of that value. The fill is the
-    /// parent's, so one tile per parent and IFD serves every view of it; it is kept in the block
-    /// cache, under its byte budget, at a tile index no tile has.
     fn sparse_tile(&self, cog: &OpenedCog, ifd_idx: usize) -> Option<Arc<DecodedTile>> {
-        let fill = cog.sparse_fill?;
-        let key = BlockKey {
-            dataset_id: cog.source_id,
-            ifd_idx: ifd_idx as u16,
-            tile_idx: u32::MAX,
-        };
-        if let Some(t) = self.cache.try_get_fast(&key) {
-            return Some(t);
-        }
-        let ifd = &cog.index.ifds[ifd_idx];
-        let bands = match ifd.planar_config {
-            PlanarConfig::Chunky => ifd.samples_per_pixel.max(1) as usize,
-            _ => 1,
-        };
-        let px = (ifd.tile_width as usize) * (ifd.tile_height as usize);
-        let wide = ifd.sample_type.needs_f64();
-        let complex = ifd.sample_type.is_complex();
-        let band = || cogzilla_codec::DecodedBand {
-            data: if complex && wide {
-                BandData::ComplexF64 {
-                    re: vec![fill; px].into_boxed_slice(),
-                    im: vec![0.0; px].into_boxed_slice(),
-                }
-            } else if complex {
-                BandData::ComplexF32 {
-                    re: cogzilla_codec::AlignedF32Slab::filled(px, fill as f32),
-                    im: cogzilla_codec::AlignedF32Slab::filled(px, 0.0),
-                }
-            } else if wide {
-                BandData::F64(vec![fill; px].into_boxed_slice())
-            } else {
-                BandData::F32(cogzilla_codec::AlignedF32Slab::filled(px, fill as f32))
-            },
-            width: ifd.tile_width,
-            height: ifd.tile_height,
-            stats: cogzilla_codec::BlockStats {
-                all_nodata: false,
-                no_nodata: true,
-                min: fill.abs() as f32,
-                max: fill.abs() as f32,
-            },
-        };
-        let tile = Arc::new(DecodedTile { bands: (0..bands).map(|_| band()).collect() });
-        self.cache.complete(key, tile.clone());
-        Some(tile)
+        sparse_tile_for_cog(&self.cache, cog, ifd_idx)
     }
 
     pub fn get_registered(&self, name: &str) -> Option<Arc<OpenedCog>> {
-        self.datasets_by_name.get(name).map(|v| v.clone())
+        self.inner.datasets_by_name.get(name).map(|v| v.clone())
     }
 
     /// Evict a cached URI (optionally only if its `OpenedCog::id` matches `expected_id`) and
@@ -909,10 +1488,12 @@ impl CogStore {
     pub fn invalidate_uri(&self, uri: &str, expected_id: Option<u64>) {
         let removed = match expected_id {
             Some(id) => self
+                .inner
                 .datasets_by_uri
                 .remove_if(uri, |_, slot| matches!(slot, OpenSlot::Ready { cog, .. } if cog.id == id))
                 .is_some(),
             None => self
+                .inner
                 .datasets_by_uri
                 .remove_if(uri, |_, slot| matches!(slot, OpenSlot::Ready { .. }))
                 .is_some(),
@@ -926,9 +1507,10 @@ impl CogStore {
     /// advance `invalidation_epoch`. Called by `POST /admin/clear-cache` so overwritten Cloud COGs
     /// (`s3://`, `gs://`, `az://`) re-read fresh IFD headers on the next request.
     pub fn clear_open_uris(&self) {
-        self.datasets_by_uri
+        self.inner
+            .datasets_by_uri
             .retain(|_, slot| matches!(slot, OpenSlot::InFlight(_)));
-        self.nodata_views.clear();
+        self.inner.nodata_views.clear();
         self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(ref dc) = self.disk_cache {
             dc.clear();
@@ -941,7 +1523,10 @@ impl CogStore {
     /// - Remote HTTP files: zero network calls within `remote_cache_ttl`; once TTL elapses, sends
     ///   conditional `If-None-Match` / `If-Modified-Since` (or expires if the origin sent no validator).
     async fn is_cached_cog_fresh(&self, uri: &str, cog: &Arc<OpenedCog>) -> Result<bool, IoError> {
-        match &cog.freshness {
+        let Some(freshness) = cog.freshness.as_ref() else {
+            return Ok(true);
+        };
+        match freshness {
             SourceFreshness::Local {
                 path,
                 len,
@@ -983,6 +1568,7 @@ impl CogStore {
                     return Ok(true);
                 }
                 let still_cached = self
+                    .inner
                     .datasets_by_uri
                     .get(uri)
                     .is_some_and(|slot| matches!(&*slot, OpenSlot::Ready { cog: c, .. } if c.id == cog.id));
@@ -990,7 +1576,8 @@ impl CogStore {
                     return Ok(false);
                 }
                 if validator.etag.is_some() || validator.last_modified.is_some() {
-                    match cog.source.revalidate_remote(validator).await {
+                    let src = self.resolve_cog_source(cog)?;
+                    match src.revalidate_remote(validator).await {
                         Ok(true) => {
                             last_checked_ms.store(
                                 opened_at.elapsed().as_millis() as u64,
@@ -1021,7 +1608,7 @@ impl CogStore {
     /// overwritten/deleted local files and TTL-expired remote changes.
     pub async fn ensure_uris_fresh(&self, uris: &[String]) -> Result<(), IoError> {
         for uri in uris {
-            let cached_hit = self.datasets_by_uri.get(uri).and_then(|existing| {
+            let cached_hit = self.inner.datasets_by_uri.get(uri).and_then(|existing| {
                 if let OpenSlot::Ready { cog, .. } = existing.value() {
                     Some(cog.clone())
                 } else {
@@ -1057,7 +1644,7 @@ impl CogStore {
     pub async fn open_uri(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {
         crate::allowlist::check_uri_allowed(uri)?;
         loop {
-            let cached_hit = self.datasets_by_uri.get(uri).and_then(|existing| {
+            let cached_hit = self.inner.datasets_by_uri.get(uri).and_then(|existing| {
                 if let OpenSlot::Ready { cog, last_used } = existing.value() {
                     last_used.store(self.uri_tick(), Ordering::Relaxed);
                     Some(cog.clone())
@@ -1074,7 +1661,7 @@ impl CogStore {
 
             let (wait_flight, ready_hit, own_flight) = {
                 use dashmap::mapref::entry::Entry;
-                match self.datasets_by_uri.entry(uri.to_string()) {
+                match self.inner.datasets_by_uri.entry(uri.to_string()) {
                     Entry::Occupied(occ) => match occ.get() {
                         OpenSlot::Ready { cog, last_used } => {
                             last_used.store(self.uri_tick(), Ordering::Relaxed);
@@ -1103,7 +1690,7 @@ impl CogStore {
                 if let Some(outcome) = flight.take_outcome() {
                     return outcome.map_err(IoError::Shared);
                 }
-                match self.datasets_by_uri.get(uri) {
+                match self.inner.datasets_by_uri.get(uri) {
                     Some(existing) => match existing.value() {
                         OpenSlot::Ready { cog, last_used } => {
                             last_used.store(self.uri_tick(), Ordering::Relaxed);
@@ -1147,7 +1734,7 @@ impl CogStore {
             }
             let my_flight = own_flight.expect("owner branch always allocates OpenFlight");
             let mut open_guard = OpenAbortGuard {
-                map: &self.datasets_by_uri,
+                map: &self.inner.datasets_by_uri,
                 uri: uri.to_string(),
                 flight: my_flight.clone(),
                 done: false,
@@ -1289,16 +1876,21 @@ impl CogStore {
                     }
                 };
 
-                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
                 let sparse_fill = default_sparse_fill(&index);
+                let validator = match &freshness {
+                    SourceFreshness::Remote { validator, .. } => Some(validator.clone()),
+                    SourceFreshness::Local { .. } | SourceFreshness::Cloud => None,
+                };
                 Ok(Arc::new(OpenedCog {
                     id,
                     source_id: id,
                     sparse_fill,
                     uri: uri.to_string(),
                     index,
-                    source,
-                    freshness,
+                    validator,
+                    source: Some(source),
+                    freshness: Some(freshness),
                 }))
             }
             .await;
@@ -1307,7 +1899,7 @@ impl CogStore {
             match open_res {
                 Ok(cog) => {
                     my_flight.set_outcome(Ok(cog.clone()));
-                    let prev = self.datasets_by_uri.insert(
+                    let prev = self.inner.datasets_by_uri.insert(
                         uri.to_string(),
                         OpenSlot::Ready {
                             cog: cog.clone(),
@@ -1321,8 +1913,8 @@ impl CogStore {
                         f.set_outcome(Ok(cog.clone()));
                         f.notify.notify_waiters();
                     }
-                    if self.datasets_by_uri.len() > self.max_open_uris() {
-                        self.uri_budget.evict_to_budget(self);
+                    if self.inner.datasets_by_uri.len() > self.max_open_uris() {
+                        self.inner.uri_budget.evict_to_budget(self);
                     }
                     return Ok(cog);
                 }
@@ -1331,7 +1923,7 @@ impl CogStore {
                     // Set outcome before removing the InFlight entry so no waiter can observe
                     // `None` in both the map and `take_outcome()`.
                     my_flight.set_outcome(Err(shared.clone()));
-                    let removed = self.datasets_by_uri.remove_if(uri, |_, v| {
+                    let removed = self.inner.datasets_by_uri.remove_if(uri, |_, v| {
                         matches!(v, OpenSlot::InFlight(cur) if Arc::ptr_eq(cur, &my_flight))
                     });
                     my_flight.notify.notify_waiters();
@@ -1389,7 +1981,10 @@ impl CogStore {
                 .get(tile_idx as usize)
                 .copied()
                 .ok_or_else(|| IoError::Tiff(TiffError::Corrupt("tile index out of bounds")))?;
-            if let Some(slice) = cog.source.local_slice(offset, count) {
+            let Some(cog_src) = cog.source.as_ref() else {
+                return Ok(None);
+            };
+            if let Some(slice) = cog_src.local_slice(offset, count) {
                 // If >= 2 local blocks missed, hand off to `get_blocks` so they decode in parallel!
                 if single_local_miss.is_some() {
                     return Ok(None);
@@ -1402,6 +1997,9 @@ impl CogStore {
         }
 
         if let Some((slot, tile_idx, key, slice)) = single_local_miss {
+            let Some(cog_src) = cog.source.as_ref() else {
+                return Ok(None);
+            };
             match self.cache.acquire(key) {
                 LookupResult::Hit(hit) => out[slot] = Some(hit),
                 LookupResult::Owner => {
@@ -1424,7 +2022,7 @@ impl CogStore {
                                 let mask_idx = (tile_idx as usize) % per_plane.max(1);
                                 match mask_tile_range(mask_ifd, mask_idx) {
                                     SidecarTileRange::Present(moff, mlen) => {
-                                        let Some(mslice) = cog.source.local_slice(moff, mlen) else {
+                                        let Some(mslice) = cog_src.local_slice(moff, mlen) else {
                                             return Err(IoError::Tiff(TiffError::NeedMoreBytes {
                                                 required: moff.saturating_add(mlen as u64),
                                                 available: 0,
@@ -1446,7 +2044,7 @@ impl CogStore {
                         if let Some(alpha_plane) = planar_alpha_plane(ifd) {
                             match planar_alpha_tile_range(ifd, tile_idx, alpha_plane) {
                                 SidecarTileRange::Present(aoff, alen) => {
-                                    let Some(aslice) = cog.source.local_slice(aoff, alen) else {
+                                    let Some(aslice) = cog_src.local_slice(aoff, alen) else {
                                         return Err(IoError::Tiff(TiffError::NeedMoreBytes {
                                             required: aoff.saturating_add(alen as u64),
                                             available: 0,
@@ -1713,7 +2311,8 @@ impl CogStore {
 
         // Fetch & decode all owned misses (bounded multi-core decode when beneficial)
         if !owned.is_empty() {
-            let is_local = matches!(cog.source, CogSource::LocalMmap { .. });
+            let cog_source = self.resolve_cog_source(cog)?;
+            let is_local = matches!(cog_source, CogSource::LocalMmap { .. });
             let num_workers = tokio::runtime::Handle::current()
                 .metrics()
                 .num_workers()
@@ -1751,7 +2350,7 @@ impl CogStore {
                             .map(|tidx| ifd.block_height(tidx))
                             .unwrap_or(ifd.tile_height);
                         let sem = self.heavy_cpu_sem.clone();
-                        let src = cog.source.clone();
+                        let src = cog_source.clone();
                         let meta = decode_meta.clone();
                         decode_set.spawn(async move {
                             let res: Result<DecodedTile, IoError> = async {
@@ -1839,7 +2438,7 @@ impl CogStore {
                         let rows = tile_indices[orig_slot]
                             .map(|tidx| ifd.block_height(tidx))
                             .unwrap_or(ifd.tile_height);
-                        let src = cog.source.clone();
+                        let src = cog_source.clone();
                         let meta = decode_meta.clone();
                         decode_set.spawn(async move {
                             let res: Result<DecodedTile, IoError> = (|| {
@@ -1895,7 +2494,7 @@ impl CogStore {
                     let nodata = cog.index.nodata_f64;
                     for (orig_slot, guard_opt, offset, count) in owned.drain(..) {
                         let decode_res: Result<DecodedTile, IoError> = (|| {
-                            let Some(slice) = cog.source.local_slice(offset, count) else {
+                            let Some(slice) = cog_source.local_slice(offset, count) else {
                                 return Err(IoError::Tiff(TiffError::NeedMoreBytes {
                                     required: offset.saturating_add(count as u64),
                                     available: 0,
@@ -1918,7 +2517,7 @@ impl CogStore {
                                         match mask_tile_range(mask_ifd, mask_idx) {
                                             SidecarTileRange::Present(moff, mlen) => {
                                                 let Some(mslice) =
-                                                    cog.source.local_slice(moff, mlen)
+                                                    cog_source.local_slice(moff, mlen)
                                                 else {
                                                     return Err(IoError::Tiff(
                                                         TiffError::NeedMoreBytes {
@@ -1945,7 +2544,7 @@ impl CogStore {
                                 && let Some(Some(tidx)) = tile_indices.get(orig_slot) {
                                     match planar_alpha_tile_range(ifd, *tidx, ap) {
                                         SidecarTileRange::Present(aoff, alen) => {
-                                            let Some(aslice) = cog.source.local_slice(aoff, alen)
+                                            let Some(aslice) = cog_source.local_slice(aoff, alen)
                                             else {
                                                 return Err(IoError::Tiff(
                                                     TiffError::NeedMoreBytes {
@@ -2153,7 +2752,7 @@ impl CogStore {
                         .range_coalescer
                         .fetch_ranges(
                             cog.id,
-                            cog.source.clone(),
+                            cog_source.clone(),
                             remote_val,
                             &ranges,
                             gap_stash,
@@ -2292,8 +2891,7 @@ impl CogStore {
                     // broadcasts the error to all parked singleflight waiters in 1 RTT.
                     let mut single_span = if spans.len() == 1 {
                         let span = spans.pop().unwrap();
-                        match cog
-                            .source
+                        match cog_source
                             .fetch_range_with_meta(span.start, span.end, remote_val.as_ref())
                             .await
                         {
@@ -2313,7 +2911,7 @@ impl CogStore {
                     let mut join_set = tokio::task::JoinSet::new();
                     if single_span.is_none() && fetch_err.is_none() {
                         for span in spans {
-                            let src = cog.source.clone();
+                            let src = cog_source.clone();
                             let rv = remote_val.clone();
                             join_set.spawn(async move {
                                 let resp = src
@@ -2552,7 +3150,7 @@ impl CogStore {
                                                 );
                                                 let mut mset = tokio::task::JoinSet::new();
                                                 for ms in mspans {
-                                                    let src = cog.source.clone();
+                                                    let src = cog_source.clone();
                                                     let rv = remote_val.clone();
                                                     mset.spawn(async move {
                                                         let b = src
@@ -2640,7 +3238,7 @@ impl CogStore {
                                             );
                                             let mut aset = tokio::task::JoinSet::new();
                                             for aspan in aspans {
-                                                let src = cog.source.clone();
+                                                let src = cog_source.clone();
                                                 let rv = remote_val.clone();
                                                 aset.spawn(async move {
                                                     let b = src
@@ -2979,8 +3577,8 @@ impl CogStore {
                 available: 0,
             })
         })?;
-        let raw = match cog
-            .source
+        let cog_source = self.resolve_cog_source(cog)?;
+        let raw = match cog_source
             .fetch_range_with_meta(offset, end, cog.remote_validator())
             .await
         {
@@ -3582,6 +4180,7 @@ impl CogStore {
     }
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 fn is_cloud_scheme(uri: &str) -> bool {
     uri.starts_with("s3://")
         || uri.starts_with("/vsis3/")
@@ -3593,7 +4192,7 @@ fn is_cloud_scheme(uri: &str) -> bool {
         || uri.starts_with("/vsiaz/")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
 
