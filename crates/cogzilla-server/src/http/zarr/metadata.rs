@@ -27,6 +27,140 @@ pub(super) fn wgs84_bounds_for_geo(geo: &cogzilla_zarr::ZarrGeo, width: u32, hei
     geo.crs.model.wgs84_bounds(&geo.affine, None, width, height)
 }
 
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(in crate::http) struct ZarrDimensionExtent {
+    pub(in crate::http) name: String,
+    pub(in crate::http) axis: usize,
+    pub(in crate::http) len: u64,
+    pub(in crate::http) is_time: bool,
+    pub(in crate::http) is_elevation: bool,
+    pub(in crate::http) units: Option<String>,
+    pub(in crate::http) iso_values: Option<Vec<String>>,
+    pub(in crate::http) numeric_values: Vec<f64>,
+    pub(in crate::http) string_values: Option<Vec<String>>,
+}
+
+/// Read CF time, vertical/elevation, and non-spatial coordinate metadata for a Zarr variable,
+/// shared by `/zarr/info?show_times=true`, `/zarr/wms` `GetCapabilities`, and OGC Coverages `domainset`.
+pub(in crate::http) async fn zarr_dimension_extents(
+    store: &super::ServerZarrStore,
+    hierarchy: &cogzilla_zarr::ZarrHierarchy,
+    group: &cogzilla_zarr::GroupView<'_>,
+    sel_var: &cogzilla_zarr::SelectedVariable<'_>,
+    decode_times: bool,
+) -> Result<Vec<ZarrDimensionExtent>, ZarrError> {
+    let mut out = Vec::with_capacity(sel_var.dims.non_spatial.len());
+    for ns in &sel_var.dims.non_spatial {
+        let Some(ref dname) = ns.name else {
+            out.push(ZarrDimensionExtent {
+                name: format!("axis_{}", ns.axis),
+                axis: ns.axis,
+                len: ns.len,
+                is_time: false,
+                is_elevation: false,
+                units: None,
+                iso_values: None,
+                numeric_values: (0..ns.len).map(|i| i as f64).collect(),
+                string_values: None,
+            });
+            continue;
+        };
+        let (meta_opt, prefix) = if let Some(m) = group.array(dname) {
+            (Some(m), group.child_prefix(dname))
+        } else if let Ok(root_g) = hierarchy.group(None)
+            && let Some(m) = root_g.array(dname)
+        {
+            (Some(m), root_g.child_prefix(dname))
+        } else {
+            (None, String::new())
+        };
+        let Some(meta) = meta_opt else {
+            out.push(ZarrDimensionExtent {
+                name: dname.clone(),
+                axis: ns.axis,
+                len: ns.len,
+                is_time: false,
+                is_elevation: false,
+                units: None,
+                iso_values: None,
+                numeric_values: (0..ns.len).map(|i| i as f64).collect(),
+                string_values: None,
+            });
+            continue;
+        };
+        let cf = if !meta.is_string() {
+            CfTimeUnits::from_meta(meta)?
+        } else {
+            None
+        };
+        let axis_attr = meta
+            .attributes
+            .get("axis")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_uppercase);
+        let std_name = meta
+            .attributes
+            .get("standard_name")
+            .and_then(Value::as_str)
+            .map(str::to_ascii_lowercase);
+        let units = meta
+            .attributes
+            .get("units")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let is_time = cf.is_some()
+            || matches!(dname.as_str(), "time" | "valid_time" | "t")
+            || axis_attr.as_deref() == Some("T");
+        let is_elevation = !is_time
+            && (matches!(
+                dname.to_ascii_lowercase().as_str(),
+                "elevation" | "z" | "lev" | "level" | "depth" | "height" | "pressure" | "plev" | "vertical"
+            ) || axis_attr.as_deref() == Some("Z")
+                || meta.attributes.get("positive").is_some()
+                || matches!(
+                    std_name.as_deref(),
+                    Some("height" | "altitude" | "depth" | "air_pressure" | "geopotential_height")
+                ));
+        let coord_vals = read_coord_1d_values(store, &prefix, meta).await?;
+        match coord_vals {
+            CoordValues::Numeric(raw_vals) => {
+                let iso_values = if decode_times {
+                    cf.as_ref()
+                        .map(|c| raw_vals.iter().map(|&v| c.decode_to_iso(v)).collect())
+                } else {
+                    None
+                };
+                out.push(ZarrDimensionExtent {
+                    name: dname.clone(),
+                    axis: ns.axis,
+                    len: ns.len,
+                    is_time,
+                    is_elevation,
+                    units,
+                    iso_values,
+                    numeric_values: raw_vals,
+                    string_values: None,
+                });
+            }
+            CoordValues::String(strs) => {
+                out.push(ZarrDimensionExtent {
+                    name: dname.clone(),
+                    axis: ns.axis,
+                    len: ns.len,
+                    is_time,
+                    is_elevation,
+                    units,
+                    iso_values: is_time.then(|| strs.clone()),
+                    numeric_values: Vec::new(),
+                    string_values: Some(strs),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(super) async fn handle_info(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, as_geojson: bool) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
@@ -163,39 +297,28 @@ pub(super) async fn handle_info(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, 
     }
 
     if q.show_times {
-        let mut chosen_time: Option<(String, &ArrayMeta, CfTimeUnits)> = None;
-        for ns in &sel_var.dims.non_spatial {
-            if let Some(ref dname) = ns.name
-                && let Some(t_meta) = group.array(dname)
-                && !t_meta.is_string()
-                && let Some(cf) = CfTimeUnits::from_meta(t_meta)?
-            {
-                let prefer = dname == "time" || dname == "valid_time";
-                if prefer || chosen_time.is_none() {
-                    chosen_time = Some((dname.clone(), t_meta, cf));
-                    if prefer {
-                        break;
-                    }
-                }
+        let extents = zarr_dimension_extents(&store, &hierarchy, &group, &sel_var, q.decode_times).await?;
+        let chosen_time = extents
+            .iter()
+            .find(|e| e.iso_values.is_some() && (e.name == "time" || e.name == "valid_time"))
+            .or_else(|| extents.iter().find(|e| e.iso_values.is_some()))
+            .or_else(|| {
+                extents
+                    .iter()
+                    .find(|e| e.is_time && !e.numeric_values.is_empty())
+            })
+            .or_else(|| {
+                sel_var
+                    .dims
+                    .extra_name()
+                    .and_then(|ed| extents.iter().find(|e| e.name == ed && !e.numeric_values.is_empty()))
+            });
+        if let Some(ext) = chosen_time {
+            if let Some(ref iso) = ext.iso_values {
+                info["times"] = json!(iso);
+            } else if !ext.numeric_values.is_empty() {
+                info["times"] = json!(ext.numeric_values);
             }
-        }
-        if let Some((t_dim, t_meta, cf)) = chosen_time {
-            if let CoordValues::Numeric(raw_vals) =
-                read_coord_1d_values(&store, &group.child_prefix(&t_dim), t_meta).await?
-            {
-                if q.decode_times {
-                    let iso: Vec<String> = raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
-                    info["times"] = json!(iso);
-                } else {
-                    info["times"] = json!(raw_vals);
-                }
-            }
-        } else if let Some(extra_dim) = sel_var.dims.extra_name()
-            && let Some(t_meta) = group.array(extra_dim)
-            && let CoordValues::Numeric(raw_vals) =
-                read_coord_1d_values(&store, &group.child_prefix(extra_dim), t_meta).await?
-        {
-            info["times"] = json!(raw_vals);
         }
     }
 

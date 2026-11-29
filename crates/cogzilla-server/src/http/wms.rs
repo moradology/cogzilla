@@ -9,6 +9,7 @@ use cogzilla_kernel::OutputFormat;
 use hyper::StatusCode;
 use serde_json::{Value, json};
 
+use crate::catalog::SceneCatalog;
 use crate::engine::{EngineError, TileEngine};
 use crate::stac::StacSource;
 use crate::stats::{encode_rgba_output_with_bg, render_crs_bbox};
@@ -18,10 +19,11 @@ use super::stac::{
     resolve_stac_poly, sample_stac_point, target_grid_asset,
 };
 use super::{
-    ParsedQuery, Resp, apply_unscale_cogs, attach_geo_headers, data_band_count,
+    ParsedQuery, Resp, apply_unscale_cogs, attach_geo_headers, bbox_to_wgs84, data_band_count,
     error_to_full_http_response, expand_stac_asset_bidx, geotiff_render_format, json_error_resp,
-    open_query_urls, parse_bbox4, parse_bool_param, parse_coord_crs_with_epsg, parse_ext_format,
-    percent_decode, percent_decode_opts, plain_resp, query_key, reproject_wgs84_bounds,
+    load_mosaicjson, lonlat_deg_to_mercator, open_query_urls, parse_bbox4, parse_bool_param,
+    parse_coord_crs_with_epsg, parse_ext_format, percent_decode, percent_decode_opts, plain_resp,
+    query_key, query_mosaicjson_wgs84_bbox, render_mosaic_bbox_composite, reproject_wgs84_bounds,
     resolve_custom_lut, resolve_custom_lut_opt, resolve_input_bbox, resolve_resample,
     to_http_response, widest_sample_type, wrap_geotiff_fmt,
 };
@@ -1468,6 +1470,285 @@ async fn handle_stac_wms_inner(
                 params.feature_count,
                 point_opt,
             ))
+        }
+        other => Err(WmsError::bad_request(
+            WmsExceptionCode::OperationNotSupported,
+            format!("unsupported WMS REQUEST '{other}' (use GetCapabilities, GetMap, or GetFeatureInfo)"),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_mosaic_wms_map(
+    engine: &TileEngine,
+    urls: &[String],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    dst_epsg: u16,
+    is_crs84: bool,
+    out_w: u32,
+    out_h: u32,
+    pq: &ParsedQuery,
+    params: &WmsParams,
+    geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
+) -> Result<(Bytes, &'static str), WmsError> {
+    let (fmt, ct) = parse_wms_format(
+        params.format_raw.as_deref(),
+        pq.webp_quality,
+        pq.jpeg_quality,
+    )
+    .map_err(|e| WmsError::bad_request(WmsExceptionCode::InvalidFormat, e.to_string()))?;
+    let bgcolor = params.effective_bgcolor(pq);
+    let return_mask = params.transparent.unwrap_or(pq.return_mask);
+    let mut pq_wms = pq.clone();
+    let render_fmt = if bgcolor.is_some()
+        && !matches!(fmt, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64)
+    {
+        pq_wms.return_mask = true;
+        OutputFormat::RawRgba
+    } else {
+        pq_wms.return_mask = return_mask;
+        fmt
+    };
+    let (data, _used) = render_mosaic_bbox_composite(
+        engine,
+        urls,
+        bbox,
+        dst_crs,
+        out_w,
+        out_h,
+        None,
+        &pq_wms,
+        render_fmt,
+        ct,
+        dst_epsg,
+    )
+    .await?;
+    let (data, ct) = finalize_wms_image(
+        data, fmt, ct, out_w, out_h, bbox, dst_epsg, return_mask, bgcolor,
+    );
+    *geo_meta = Some((bbox, Some(dst_epsg), is_crs84));
+    Ok((data, ct))
+}
+
+async fn sample_mosaic_wms_feature_info(
+    engine: &TileEngine,
+    layer_name: &str,
+    urls: &[String],
+    lon: f64,
+    lat: f64,
+    col: u32,
+    row: u32,
+    info_fmt: WmsInfoFormat,
+    pq: &ParsedQuery,
+    feature_count: usize,
+) -> Result<(Bytes, &'static str), WmsError> {
+    let point_opt = if urls.is_empty() {
+        None
+    } else {
+        match super::mosaicjson::sample_mosaic_urls_point(
+            engine,
+            urls,
+            lon,
+            lat,
+            pq,
+            feature_count.min(16),
+        )
+        .await
+        {
+            Ok(assets) => Some(json!({ "coordinates": [lon, lat], "assets": assets })),
+            Err(EngineError::NoContent) | Err(EngineError::NotFound(_)) => None,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    Ok(format_feature_info(
+        layer_name,
+        lon,
+        lat,
+        col,
+        row,
+        info_fmt,
+        feature_count,
+        point_opt,
+    ))
+}
+
+/// Handle `GET /mosaicjson/wms`.
+pub(super) async fn handle_mosaicjson_wms_resp(
+    engine: &TileEngine,
+    host: &str,
+    raw_query: &str,
+    pq: &ParsedQuery,
+    if_none_match: Option<&str>,
+) -> Resp {
+    let params = match WmsParams::parse(raw_query) {
+        Ok(p) => p,
+        Err(e) => return finish_wms_response(engine, None, raw_query, Err(e), None, if_none_match),
+    };
+    let mut geo_meta = None;
+    let res = handle_mosaicjson_wms_inner(engine, host, raw_query, pq, &params, &mut geo_meta).await;
+    finish_wms_response(engine, Some(&params), raw_query, res, geo_meta, if_none_match)
+}
+
+async fn handle_mosaicjson_wms_inner(
+    engine: &TileEngine,
+    host: &str,
+    raw_query: &str,
+    pq: &ParsedQuery,
+    params: &WmsParams,
+    geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
+) -> Result<(Bytes, &'static str), WmsError> {
+    let mj_url = pq
+        .urls
+        .first()
+        .cloned()
+        .ok_or_else(|| WmsError::bad_request(WmsExceptionCode::MissingParameterValue, "missing ?url="))?;
+    let mj = load_mosaicjson(engine, &mj_url).await?;
+    match params.request.as_str() {
+        "getcapabilities" => {
+            let title = mj
+                .raw_json
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("MosaicJSON")
+                .to_string();
+            let meta = WmsCapabilitiesMeta {
+                service_title: "cogzilla MosaicJSON WMS".to_string(),
+                layers: vec![WmsLayerMeta {
+                    name: "mosaicjson".to_string(),
+                    title,
+                    bounds: mj.bounds,
+                    extra_crs: Vec::new(),
+                    dimensions: Vec::new(),
+                }],
+            };
+            let xml = build_wms_capabilities_for(host, "mosaicjson", raw_query, &meta);
+            Ok((Bytes::from(xml), "application/xml"))
+        }
+        "getmap" => {
+            let (bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h) = params.resolve_map_grid()?;
+            let wgs_bbox = bbox_to_wgs84(bbox, Some(&dst_crs))?;
+            let urls = query_mosaicjson_wgs84_bbox(&mj, wgs_bbox);
+            render_mosaic_wms_map(
+                engine, &urls, bbox, &dst_crs, dst_epsg, is_crs84, out_w, out_h, pq, params, geo_meta,
+            )
+            .await
+        }
+        "getfeatureinfo" => {
+            let (bbox, dst_crs, _, _, out_w, out_h) = params.resolve_map_grid()?;
+            let (col, row, info_fmt) = params.resolve_feature_info_pixel(out_w, out_h)?;
+            let (lon, lat) = wms_pixel_to_lonlat(bbox, out_w, out_h, &dst_crs, col, row)?;
+            let (mx, my) = lonlat_deg_to_mercator(lon, lat);
+            let urls = mj.query_bbox_3857(mx, my, mx, my);
+            sample_mosaic_wms_feature_info(
+                engine,
+                "mosaicjson",
+                &urls,
+                lon,
+                lat,
+                col,
+                row,
+                info_fmt,
+                pq,
+                params.feature_count,
+            )
+            .await
+        }
+        other => Err(WmsError::bad_request(
+            WmsExceptionCode::OperationNotSupported,
+            format!("unsupported WMS REQUEST '{other}' (use GetCapabilities, GetMap, or GetFeatureInfo)"),
+        )),
+    }
+}
+
+/// Handle `GET /mosaic/{name}/wms`.
+/// Validates WMS query parameters before catalog lookup so unparameterized OpenAPI checks
+/// return `400` rather than `404`.
+pub(super) async fn handle_catalog_wms_resp(
+    engine: &TileEngine,
+    cat_name: &str,
+    host: &str,
+    raw_query: &str,
+    pq: &ParsedQuery,
+    if_none_match: Option<&str>,
+) -> Resp {
+    let params = match WmsParams::parse(raw_query) {
+        Ok(p) => p,
+        Err(e) => return finish_wms_response(engine, None, raw_query, Err(e), None, if_none_match),
+    };
+    let mut geo_meta = None;
+    let res =
+        handle_catalog_wms_inner(engine, cat_name, host, raw_query, pq, &params, &mut geo_meta).await;
+    finish_wms_response(engine, Some(&params), raw_query, res, geo_meta, if_none_match)
+}
+
+async fn handle_catalog_wms_inner(
+    engine: &TileEngine,
+    cat_name: &str,
+    host: &str,
+    raw_query: &str,
+    pq: &ParsedQuery,
+    params: &WmsParams,
+    geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
+) -> Result<(Bytes, &'static str), WmsError> {
+    let catalog = engine.get_catalog(cat_name).ok_or_else(|| {
+        WmsError::not_found(
+            WmsExceptionCode::LayerNotDefined,
+            format!("mosaic catalog '{cat_name}' not found"),
+        )
+    })?;
+    match params.request.as_str() {
+        "getcapabilities" => {
+            let bounds = catalog.bounds_wgs84().unwrap_or([-180.0, -90.0, 180.0, 90.0]);
+            let meta = WmsCapabilitiesMeta {
+                service_title: format!("cogzilla Mosaic '{cat_name}' WMS"),
+                layers: vec![WmsLayerMeta {
+                    name: cat_name.to_string(),
+                    title: cat_name.to_string(),
+                    bounds,
+                    extra_crs: Vec::new(),
+                    dimensions: Vec::new(),
+                }],
+            };
+            let prefix = format!("mosaic/{cat_name}");
+            let xml = build_wms_capabilities_for(host, &prefix, raw_query, &meta);
+            Ok((Bytes::from(xml), "application/xml"))
+        }
+        "getmap" => {
+            let (bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h) = params.resolve_map_grid()?;
+            let wgs_bbox = bbox_to_wgs84(bbox, Some(&dst_crs))?;
+            let b3857 = crate::catalog::wgs84_bbox_to_3857(wgs_bbox);
+            let grid = cogzilla_raster::coverage::SampleGrid::for_image(out_w, out_h, true);
+            let urls = catalog
+                .query_bbox_3857_async(b3857[0], b3857[1], b3857[2], b3857[3], grid)
+                .await?;
+            render_mosaic_wms_map(
+                engine, &urls, bbox, &dst_crs, dst_epsg, is_crs84, out_w, out_h, pq, params, geo_meta,
+            )
+            .await
+        }
+        "getfeatureinfo" => {
+            let (bbox, dst_crs, _, _, out_w, out_h) = params.resolve_map_grid()?;
+            let (col, row, info_fmt) = params.resolve_feature_info_pixel(out_w, out_h)?;
+            let (lon, lat) = wms_pixel_to_lonlat(bbox, out_w, out_h, &dst_crs, col, row)?;
+            let (mx, my) = lonlat_deg_to_mercator(lon, lat);
+            let urls = catalog
+                .query_bbox_3857_async(mx, my, mx, my, None)
+                .await?;
+            sample_mosaic_wms_feature_info(
+                engine,
+                cat_name,
+                &urls,
+                lon,
+                lat,
+                col,
+                row,
+                info_fmt,
+                pq,
+                params.feature_count,
+            )
+            .await
         }
         other => Err(WmsError::bad_request(
             WmsExceptionCode::OperationNotSupported,

@@ -23,10 +23,30 @@ where
     } = ctx;
     let engine = Arc::clone(engine);
     if pq.has_percentile_rescale() {
-        return error_to_http_response(&EngineError::BadRequest(
-            "rescale=auto / percentile rescale is not supported on multi-scene /mosaicjson or /mosaic routes; supply numeric min,max"
-                .into(),
-        ));
+        let msg = "rescale=auto / percentile rescale is not supported on multi-scene /mosaicjson or /mosaic routes; supply numeric min,max";
+        if segs.last() == Some(&"wms") {
+            return super::wms::wms_validation_error_response(
+                raw_query,
+                StatusCode::BAD_REQUEST,
+                msg,
+            );
+        }
+        return error_to_http_response(&EngineError::BadRequest(msg.into()));
+    }
+    if method == Method::GET && segs == ["mosaicjson", "wms"] {
+        return super::wms::handle_mosaicjson_wms_resp(&engine, host, raw_query, &pq, if_none_match)
+            .await;
+    }
+    if method == Method::GET && segs.len() == 3 && segs[0] == "mosaic" && segs[2] == "wms" {
+        return super::wms::handle_catalog_wms_resp(
+            &engine,
+            segs[1],
+            host,
+            raw_query,
+            &pq,
+            if_none_match,
+        )
+        .await;
     }
 // ------------------------------------------------------------------------
 // Dynamic registration of spatial catalogs (MosaicJSON, STAC FeatureCollection,
@@ -511,51 +531,7 @@ if method == Method::GET
                 lonlat_deg_to_mercator(lon, lat)
             };
             let urls = mj.query_bbox_3857(mx, my, mx, my);
-            let mut assets_out = Vec::new();
-            let mut opened_any = false;
-            let mut last_open_err: Option<EngineError> = None;
-            for asset_url in urls.into_iter().take(16) {
-                let cog = match engine.store.open_uri(&asset_url).await.map(|c| engine.store.with_nodata(&c, pq.nodata)) {
-                    Ok(c) => {
-                        opened_any = true;
-                        c
-                    }
-                    Err(e) if e.is_fatal() => {
-                        return Err(EngineError::Io(e));
-                    }
-                    Err(e) => {
-                        last_open_err = Some(crate::engine::asset_fetch_error(&asset_url, e));
-                        continue;
-                    }
-                };
-                match query_point(&engine, &cog, lon, lat, pq.unscale, pq.nodata).await {
-                    Ok(mut pt) => {
-                        apply_point_filters(&mut pt, pq.expr_raw.as_deref(), &pq.bidx)?;
-                        let vals = pt["values"].clone();
-                        let names = pt["band_names"].clone();
-                        let descs = pt
-                            .get("band_descriptions")
-                            .cloned()
-                            .unwrap_or_else(|| names.clone());
-                        assets_out.push(serde_json::json!({
-                            "name": asset_url,
-                            "values": vals,
-                            "band_names": names,
-                            "band_descriptions": descs,
-                        }));
-                    }
-                    Err(EngineError::NotFound(_)) => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-            if assets_out.is_empty() {
-                if !opened_any
-                    && let Some(err) = last_open_err
-                {
-                    return Err(err);
-                }
-                return Err(EngineError::NoContent);
-            }
+            let assets_out = sample_mosaic_urls_point(&engine, &urls, lon, lat, &pq, 16).await?;
             let body = serde_json::json!({
                 "coordinates": [x, y],
                 "assets": assets_out,
@@ -1227,11 +1203,74 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == So
     } else {
         "GET, HEAD"
     };
-    if segs.first() == Some(&"mosaicjson") {
+    if segs.first() == Some(&"mosaicjson") || segs.last() == Some(&"wms") {
         method_not_allowed_resp(allow)
     } else {
         json_error_resp(StatusCode::NOT_FOUND, path)
     }
+}
+
+/// Sample up to `max_assets` mosaic scene URLs at `(lon, lat)` (WGS84), shared by
+/// `GET /mosaicjson/point/{lon},{lat}` and `/mosaicjson/wms` + `/mosaic/{name}/wms` `GetFeatureInfo`.
+pub(super) async fn sample_mosaic_urls_point(
+    engine: &TileEngine,
+    urls: &[String],
+    lon: f64,
+    lat: f64,
+    pq: &ParsedQuery,
+    max_assets: usize,
+) -> Result<Vec<serde_json::Value>, EngineError> {
+    let mut assets_out = Vec::new();
+    let mut opened_any = false;
+    let mut last_open_err: Option<EngineError> = None;
+    for asset_url in urls.iter().take(max_assets.max(1)) {
+        let cog = match engine
+            .store
+            .open_uri(asset_url)
+            .await
+            .map(|c| engine.store.with_nodata(&c, pq.nodata))
+        {
+            Ok(c) => {
+                opened_any = true;
+                c
+            }
+            Err(e) if e.is_fatal() => {
+                return Err(EngineError::Io(e));
+            }
+            Err(e) => {
+                last_open_err = Some(crate::engine::asset_fetch_error(asset_url, e));
+                continue;
+            }
+        };
+        match query_point(engine, &cog, lon, lat, pq.unscale, pq.nodata).await {
+            Ok(mut pt) => {
+                apply_point_filters(&mut pt, pq.expr_raw.as_deref(), &pq.bidx)?;
+                let vals = pt["values"].clone();
+                let names = pt["band_names"].clone();
+                let descs = pt
+                    .get("band_descriptions")
+                    .cloned()
+                    .unwrap_or_else(|| names.clone());
+                assets_out.push(serde_json::json!({
+                    "name": asset_url,
+                    "values": vals,
+                    "band_names": names,
+                    "band_descriptions": descs,
+                }));
+            }
+            Err(EngineError::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    if assets_out.is_empty() {
+        if !opened_any
+            && let Some(err) = last_open_err
+        {
+            return Err(err);
+        }
+        return Err(EngineError::NoContent);
+    }
+    Ok(assets_out)
 }
 
 async fn handle_mosaic_statistics<B>(

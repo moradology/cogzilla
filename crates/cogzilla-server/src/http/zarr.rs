@@ -1717,6 +1717,23 @@ where
         }
         return resp;
     }
+    if dispatch_method == Method::GET && sub == ["wms"] {
+        let mut resp = handle_zarr_wms_resp(engine, host, raw_query, &q, if_none_match).await;
+        if is_head {
+            use hyper::body::Body as _;
+            if let Some(len) = resp.body().size_hint().exact()
+                && !resp.headers().contains_key(hyper::header::CONTENT_LENGTH)
+            {
+                resp.headers_mut()
+                    .insert(hyper::header::CONTENT_LENGTH, HeaderValue::from(len));
+            }
+            *resp.body_mut() = super::RespBody::empty();
+        }
+        return resp;
+    }
+    if sub == ["wms"] {
+        return super::method_not_allowed_resp("GET, HEAD");
+    }
     let result = match (dispatch_method, sub) {
         // Metadata & introspection family (#372)
         (Method::GET, ["info"]) => handle_info(io, &q, false).await,
@@ -3816,6 +3833,81 @@ fn encode_zarr_plane_with_halo(
     }
 }
 
+async fn sample_zarr_point_at_lonlat(
+    store: &ServerZarrStore,
+    sel_var: &cogzilla_zarr::SelectedVariable<'_>,
+    geo: &ZarrGeo,
+    selection: &ZarrBandSelection,
+    q: &ZarrQuery,
+    lon: f64,
+    lat: f64,
+    orig_x: f64,
+    orig_y: f64,
+) -> Result<Value, ZarrError> {
+    let norm_lon = normalize_geographic_lon(lon).ok_or_else(|| ZarrError::NotFound {
+        key: format!("longitude {lon} out of range"),
+    })?;
+    let (mut sx, sy) = geo.crs.model.from_lonlat_deg(norm_lon, lat);
+    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as i32;
+    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as i32;
+    if let Some(min_lon) = geo.crs.model.geographic_0_360_min_lon(&geo.affine, ifd_w as u32)
+        && sx < min_lon
+    {
+        sx += 360.0;
+    }
+
+    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
+        dim: geo.x_dim.clone(),
+        index: 0,
+        detail: "singular affine transform".into(),
+    })?;
+    let (col_f, row_f) = crs_to_pixel.forward(sx, sy);
+    let col = col_f.floor() as i32;
+    let row = row_f.floor() as i32;
+    if !col_f.is_finite()
+        || !row_f.is_finite()
+        || col < 0
+        || row < 0
+        || col >= ifd_w
+        || row >= ifd_h
+    {
+        return Err(ZarrError::NotFound {
+            key: format!("point ({orig_x}, {orig_y}) outside Zarr dataset bounds"),
+        });
+    }
+
+    let caps = ZarrCaps::from_env();
+    let wb = read_zarr_window_for_query(
+        store,
+        sel_var,
+        selection,
+        col as u32,
+        row as u32,
+        (col as u32) + 1,
+        (row as u32) + 1,
+        1,
+        &caps,
+        q,
+    )
+    .await?;
+    let refs = wb.block_refs();
+    let src = configure_band_source(&wb, &refs, q, selection);
+
+    let val_json = if sel_var.meta.dtype.needs_f64() || selection.is_temporal() {
+        let v = src.sample_f64_checked(col, row);
+        if v.is_nan() { Value::Null } else { json!(v) }
+    } else {
+        let v = src.sample_checked(col, row);
+        if v.is_nan() { Value::Null } else { json!(v) }
+    };
+
+    Ok(json!({
+        "coordinates": [orig_x, orig_y],
+        "values": [val_json],
+        "band_names": ["b1"],
+    }))
+}
+
 async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &str) -> Result<Response<Full<Bytes>>, ZarrError> {
     let Some((xs, ys)) = coords.split_once(',') else {
         return Err(ZarrError::InvalidSelection {
@@ -3833,72 +3925,16 @@ async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &s
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
-    let (mut sx, sy) = if let Some(epsg) = q.coord_crs {
+    let (lon, lat) = if let Some(epsg) = q.coord_crs {
         let src_crs = CrsModel::from_epsg(epsg).map_err(|e| ZarrError::UnsupportedCrs {
             crs: format!("EPSG:{epsg}"),
             detail: e.to_string(),
         })?;
-        let (lon, lat) = src_crs.to_lonlat_deg(px, py);
-        geo.crs.model.from_lonlat_deg(lon, lat)
+        src_crs.to_lonlat_deg(px, py)
     } else {
-        let lon = normalize_geographic_lon(px).ok_or_else(|| ZarrError::NotFound {
-            key: format!("longitude {px} out of range"),
-        })?;
-        geo.crs.model.from_lonlat_deg(lon, py)
+        (px, py)
     };
-
-    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as i32;
-    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as i32;
-    if let Some(min_lon) = geo.crs.model.geographic_0_360_min_lon(&geo.affine, ifd_w as u32)
-        && sx < min_lon
-    {
-        sx += 360.0;
-    }
-
-    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-        dim: geo.x_dim.clone(),
-        index: 0,
-        detail: "singular affine transform".into(),
-    })?;
-    let (col_f, row_f) = crs_to_pixel.forward(sx, sy);
-    let col = col_f.floor() as i32;
-    let row = row_f.floor() as i32;
-    if col < 0 || row < 0 || col >= ifd_w || row >= ifd_h {
-        return Err(ZarrError::NotFound {
-            key: format!("point ({px}, {py}) outside Zarr dataset bounds"),
-        });
-    }
-
-    let caps = ZarrCaps::from_env();
-    let wb = read_zarr_window_for_query(
-        &store,
-        &sel_var,
-        &selection,
-        col as u32,
-        row as u32,
-        (col as u32) + 1,
-        (row as u32) + 1,
-        1,
-        &caps,
-        q,
-    )
-    .await?;
-    let refs = wb.block_refs();
-    let src = configure_band_source(&wb, &refs, q, &selection);
-
-    let val_json = if sel_var.meta.dtype.needs_f64() || selection.is_temporal() {
-        let v = src.sample_f64_checked(col, row);
-        if v.is_nan() { Value::Null } else { json!(v) }
-    } else {
-        let v = src.sample_checked(col, row);
-        if v.is_nan() { Value::Null } else { json!(v) }
-    };
-
-    let body = json!({
-        "coordinates": [px, py],
-        "values": [val_json],
-        "band_names": ["b1"],
-    });
+    let body = sample_zarr_point_at_lonlat(&store, &sel_var, &geo, &selection, q, lon, lat, px, py).await?;
     Ok(json_ok(&body, "application/json"))
 }
 
@@ -4660,6 +4696,483 @@ pub(crate) async fn compute_zarr_asset_stats(
     };
     let stats = crate::stats::compute_f32_band_stats_with_engine(engine, &plane, &z.variable, opts);
     Ok(json!({ "b1": stats }))
+}
+
+async fn apply_zarr_wms_dim_param(
+    store: &ServerZarrStore,
+    hierarchy: &ZarrHierarchy,
+    group: &cogzilla_zarr::GroupView<'_>,
+    dim: &str,
+    raw_val: &str,
+    temporal_op: Option<&str>,
+    decode_times: bool,
+    sel_out: &mut Vec<String>,
+) -> Result<(), super::wms::WmsError> {
+    use super::wms::{WmsError, WmsExceptionCode};
+    use cogzilla_zarr::{SelDimSpec, SelMethod, resolve_sel_range_indices};
+
+    sel_out.retain(|s| s.split(['=', '~']).next().map(str::trim) != Some(dim));
+    let (coord_meta, coord_prefix) = if let Some(cm) = group.array(dim) {
+        (Some(cm), group.child_prefix(dim))
+    } else if let Ok(root_g) = hierarchy.group(None)
+        && let Some(cm) = root_g.array(dim)
+    {
+        (Some(cm), root_g.child_prefix(dim))
+    } else {
+        (None, String::new())
+    };
+    let trimmed = raw_val.trim();
+    if trimmed.eq_ignore_ascii_case("current") {
+        let Some(cm) = coord_meta else {
+            return Err(WmsError::bad_request(
+                WmsExceptionCode::InvalidDimensionValue,
+                format!("dimension {dim:?} has no coordinate array"),
+            ));
+        };
+        let vals = read_coord_1d_values(store, &coord_prefix, cm)
+            .await
+            .map_err(|e| WmsError::from_engine_err(&zarr_err_to_engine_err(e)))?;
+        let cf = if decode_times && !cm.is_string() {
+            CfTimeUnits::from_meta(cm)
+                .map_err(|e| WmsError::from_engine_err(&zarr_err_to_engine_err(e)))?
+        } else {
+            None
+        };
+        let picked = match vals {
+            CoordValues::String(strs) => strs.last().cloned().ok_or_else(|| {
+                WmsError::bad_request(WmsExceptionCode::InvalidDimensionValue, "empty coordinate array")
+            })?,
+            CoordValues::Numeric(nums) => {
+                let &last = nums.last().ok_or_else(|| {
+                    WmsError::bad_request(WmsExceptionCode::InvalidDimensionValue, "empty coordinate array")
+                })?;
+                if let Some(ref c) = cf {
+                    c.decode_to_iso(last)
+                } else {
+                    format!("{last}")
+                }
+            }
+        };
+        sel_out.push(format!("{dim}={picked}"));
+        return Ok(());
+    }
+    if let Some((start_raw, end_raw)) = trimmed.split_once('/') {
+        if end_raw.contains('/') {
+            return Err(WmsError::bad_request(
+                WmsExceptionCode::InvalidDimensionValue,
+                format!("invalid WMS dimension interval '{trimmed}'"),
+            ));
+        }
+        fn norm_bound(b: &str) -> &str {
+            let t = b.trim();
+            if t.is_empty() || t == ".." { "" } else { t }
+        }
+        let start_s = norm_bound(start_raw);
+        let end_s = norm_bound(end_raw);
+        if start_s.is_empty() && end_s.is_empty() {
+            return Err(WmsError::bad_request(
+                WmsExceptionCode::InvalidDimensionValue,
+                format!("empty WMS dimension interval '{trimmed}'"),
+            ));
+        }
+        if temporal_op.is_some() {
+            sel_out.push(format!("{dim}={start_s}..{end_s}"));
+            return Ok(());
+        }
+        let Some(cm) = coord_meta else {
+            return Err(WmsError::bad_request(
+                WmsExceptionCode::InvalidDimensionValue,
+                format!("dimension {dim:?} has no coordinate array"),
+            ));
+        };
+        let vals = read_coord_1d(store, &coord_prefix, cm)
+            .await
+            .map_err(|e| WmsError::from_engine_err(&zarr_err_to_engine_err(e)))?;
+        let cf = if decode_times && !cm.is_string() {
+            CfTimeUnits::from_meta(cm)
+                .map_err(|e| WmsError::from_engine_err(&zarr_err_to_engine_err(e)))?
+        } else {
+            None
+        };
+        let spec = SelDimSpec {
+            dim: dim.to_string(),
+            method: SelMethod::Exact,
+            values: vec![format!("{start_s}..{end_s}")],
+        };
+        let matched = resolve_sel_range_indices(&spec, &vals, cf.as_ref())
+            .map_err(|e| WmsError::bad_request(WmsExceptionCode::InvalidDimensionValue, e.to_string()))?;
+        let &(_, chosen_val) = matched.last().ok_or_else(|| {
+            WmsError::bad_request(
+                WmsExceptionCode::InvalidDimensionValue,
+                format!("no slices in interval '{trimmed}' for dimension {dim:?}"),
+            )
+        })?;
+        let sel_str = if let Some(ref c) = cf {
+            c.decode_to_iso(chosen_val)
+        } else {
+            format!("{chosen_val}")
+        };
+        sel_out.push(format!("{dim}={sel_str}"));
+        return Ok(());
+    }
+    sel_out.push(format!("{dim}={trimmed}"));
+    Ok(())
+}
+
+async fn apply_zarr_wms_dimensions(
+    store: &ServerZarrStore,
+    hierarchy: &ZarrHierarchy,
+    group: &cogzilla_zarr::GroupView<'_>,
+    sel_var: &cogzilla_zarr::SelectedVariable<'_>,
+    q: &ZarrQuery,
+    params: &super::wms::WmsParams,
+) -> Result<ZarrQuery, super::wms::WmsError> {
+    use super::wms::{WmsError, WmsExceptionCode};
+    let mut out = q.clone();
+    if params.time.is_none() && params.elevation.is_none() {
+        return Ok(out);
+    }
+    let extents = metadata::zarr_dimension_extents(store, hierarchy, group, sel_var, q.decode_times)
+        .await
+        .map_err(|e| WmsError::from_engine_err(&zarr_err_to_engine_err(e)))?;
+    if let Some(ref t_raw) = params.time {
+        let time_ext = extents
+            .iter()
+            .find(|e| e.is_time && (e.name == "time" || e.name == "valid_time"))
+            .or_else(|| extents.iter().find(|e| e.is_time))
+            .ok_or_else(|| {
+                WmsError::bad_request(
+                    WmsExceptionCode::InvalidDimensionValue,
+                    "Zarr variable has no time dimension",
+                )
+            })?;
+        apply_zarr_wms_dim_param(
+            store,
+            hierarchy,
+            group,
+            &time_ext.name,
+            t_raw,
+            q.temporal_op.as_deref(),
+            q.decode_times,
+            &mut out.sel,
+        )
+        .await?;
+    }
+    if let Some(ref e_raw) = params.elevation {
+        let elev_ext = extents.iter().find(|e| e.is_elevation).ok_or_else(|| {
+            WmsError::bad_request(
+                WmsExceptionCode::InvalidDimensionValue,
+                "Zarr variable has no elevation/vertical dimension",
+            )
+        })?;
+        apply_zarr_wms_dim_param(
+            store,
+            hierarchy,
+            group,
+            &elev_ext.name,
+            e_raw,
+            q.temporal_op.as_deref(),
+            q.decode_times,
+            &mut out.sel,
+        )
+        .await?;
+    }
+    Ok(out)
+}
+
+async fn handle_zarr_wms_resp(
+    engine: &Arc<TileEngine>,
+    host: &str,
+    raw_query: &str,
+    q: &ZarrQuery,
+    if_none_match: Option<&str>,
+) -> super::Resp {
+    let params = match super::wms::WmsParams::parse(raw_query) {
+        Ok(p) => p,
+        Err(e) => {
+            return super::wms::finish_wms_response(engine, None, raw_query, Err(e), None, if_none_match);
+        }
+    };
+    let mut geo_meta = None;
+    let res = handle_zarr_wms_inner(engine, host, raw_query, q, &params, &mut geo_meta).await;
+    super::wms::finish_wms_response(engine, Some(&params), raw_query, res, geo_meta, if_none_match)
+}
+
+async fn handle_zarr_wms_inner(
+    engine: &Arc<TileEngine>,
+    host: &str,
+    raw_query: &str,
+    q: &ZarrQuery,
+    params: &super::wms::WmsParams,
+    geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
+) -> Result<(Bytes, &'static str), super::wms::WmsError> {
+    use super::wms::{
+        WmsCapabilitiesMeta, WmsDimensionMeta, WmsError, WmsExceptionCode, WmsLayerMeta,
+        build_wms_capabilities_for, finalize_wms_image, format_feature_info, parse_wms_format,
+        wms_pixel_to_lonlat,
+    };
+    let map_zarr = |e: ZarrError| WmsError::from_engine_err(&zarr_err_to_engine_err(e));
+
+    match params.request.as_str() {
+        "getcapabilities" => {
+            let (store, hierarchy, _validator) =
+                open_store_and_hierarchy(&engine.store, q).await.map_err(map_zarr)?;
+            let eff_group = if q.group.is_none()
+                && let Ok(root_g) = hierarchy.group(None)
+                && let Ok(Some(pyr)) = MultiscalePyramid::discover(&hierarchy, &root_g, q.variable.as_deref())
+            {
+                Some(pyr.levels[0].group_path.clone())
+            } else {
+                q.group.clone()
+            };
+            let sel_var =
+                select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref()).map_err(map_zarr)?;
+            let group = hierarchy.group(eff_group.as_deref()).map_err(map_zarr)?;
+            let geo = resolve_geo(&store, &group, sel_var.meta).await.map_err(map_zarr)?;
+            let w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
+            let h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
+            let bounds = metadata::wgs84_bounds_for_geo(&geo, w, h);
+            let extra_crs = geo
+                .crs
+                .epsg
+                .filter(|&c| c != 4326 && c != 3857)
+                .into_iter()
+                .collect();
+
+            let extents =
+                metadata::zarr_dimension_extents(&store, &hierarchy, &group, &sel_var, q.decode_times)
+                    .await
+                    .map_err(map_zarr)?;
+            let mut dimensions = Vec::new();
+            for ext in extents {
+                if ext.is_time {
+                    if let Some(ref iso) = ext.iso_values
+                        && !iso.is_empty()
+                    {
+                        let extent = if iso.len() <= 1024 {
+                            iso.join(",")
+                        } else {
+                            format!("{}/{}", iso.first().unwrap(), iso.last().unwrap())
+                        };
+                        dimensions.push(WmsDimensionMeta {
+                            name: "time".to_string(),
+                            units: "ISO8601".to_string(),
+                            unit_symbol: None,
+                            default: iso.last().cloned(),
+                            nearest_value: true,
+                            extent,
+                        });
+                    } else if !ext.numeric_values.is_empty() {
+                        let vals: Vec<String> =
+                            ext.numeric_values.iter().map(|v| format!("{v}")).collect();
+                        let extent = if vals.len() <= 1024 {
+                            vals.join(",")
+                        } else {
+                            format!("{}/{}", vals.first().unwrap(), vals.last().unwrap())
+                        };
+                        dimensions.push(WmsDimensionMeta {
+                            name: "time".to_string(),
+                            units: ext.units.unwrap_or_else(|| "1".to_string()),
+                            unit_symbol: None,
+                            default: vals.last().cloned(),
+                            nearest_value: true,
+                            extent,
+                        });
+                    }
+                } else if ext.is_elevation && !ext.numeric_values.is_empty() {
+                    let vals: Vec<String> =
+                        ext.numeric_values.iter().map(|v| format!("{v}")).collect();
+                    let extent = if vals.len() <= 1024 {
+                        vals.join(",")
+                    } else {
+                        format!("{}/{}", vals.first().unwrap(), vals.last().unwrap())
+                    };
+                    dimensions.push(WmsDimensionMeta {
+                        name: "elevation".to_string(),
+                        units: ext.units.unwrap_or_else(|| "m".to_string()),
+                        unit_symbol: None,
+                        default: vals.first().cloned(),
+                        nearest_value: true,
+                        extent,
+                    });
+                }
+            }
+            let meta = WmsCapabilitiesMeta {
+                service_title: "cogzilla Zarr WMS".to_string(),
+                layers: vec![WmsLayerMeta {
+                    name: sel_var.name.clone(),
+                    title: sel_var.name.clone(),
+                    bounds,
+                    extra_crs,
+                    dimensions,
+                }],
+            };
+            let xml = build_wms_capabilities_for(host, "zarr", raw_query, &meta);
+            Ok((Bytes::from(xml), "application/xml"))
+        }
+        "getmap" => {
+            let (bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h) = params.resolve_map_grid()?;
+            let (fmt, ct) = parse_wms_format(params.format_raw.as_deref(), Some(80.0), 85)
+                .map_err(|e| WmsError::bad_request(WmsExceptionCode::InvalidFormat, e.to_string()))?;
+            let (store, hierarchy, validator) =
+                open_store_and_hierarchy(&engine.store, q).await.map_err(map_zarr)?;
+            let eff_group = if q.group.is_none()
+                && let Ok(root_g) = hierarchy.group(None)
+                && let Ok(Some(pyr)) = MultiscalePyramid::discover(&hierarchy, &root_g, q.variable.as_deref())
+            {
+                Some(pyr.levels[0].group_path.clone())
+            } else {
+                q.group.clone()
+            };
+            let sel_var =
+                select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref()).map_err(map_zarr)?;
+            let group = hierarchy.group(eff_group.as_deref()).map_err(map_zarr)?;
+            let geo = resolve_geo(&store, &group, sel_var.meta).await.map_err(map_zarr)?;
+            let mut q_eff =
+                apply_zarr_wms_dimensions(&store, &hierarchy, &group, &sel_var, q, params).await?;
+            if let Some(t) = params.transparent {
+                q_eff.return_mask = t;
+            }
+            let selection =
+                resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, &q_eff)
+                    .await
+                    .map_err(map_zarr)?;
+            let mut q_res = q_eff.clone();
+            match &selection {
+                ZarrBandSelection::Single(_) => {
+                    crate::stats::auto_rescale::resolve_zarr_rescale(
+                        engine,
+                        &store,
+                        &hierarchy,
+                        &sel_var,
+                        eff_group.as_deref(),
+                        q_eff.variable.as_deref(),
+                        selection.single_band_idx(),
+                        &mut q_res.rescale,
+                        q_eff.expression.as_deref(),
+                        q_eff.algorithm.as_deref(),
+                        q_eff.threshold,
+                        q_eff.unscale,
+                        q_eff.nodata,
+                        &validator,
+                    )
+                    .await
+                    .map_err(map_zarr)?;
+                }
+                ZarrBandSelection::Temporal(_) => {
+                    if q_eff.rescale.as_ref().is_some_and(|r| r.is_percentile()) {
+                        return Err(WmsError::bad_request(
+                            WmsExceptionCode::InvalidParameterValue,
+                            "rescale=auto / percentile rescale is not supported with temporal_op",
+                        ));
+                    }
+                }
+            }
+            let return_mask = q_res.return_mask;
+            let bgcolor = if !return_mask {
+                Some(params.bgcolor.unwrap_or([255, 255, 255]))
+            } else {
+                None
+            };
+            let is_geotiff = ct == super::GEOTIFF_CONTENT_TYPE;
+            let zarr_fmt = if is_geotiff {
+                OutputFormat::RawF32
+            } else if bgcolor.is_some() {
+                q_res.return_mask = true;
+                OutputFormat::RawRgba
+            } else {
+                fmt
+            };
+            let data = render_zarr_rect_bytes(
+                &store,
+                &sel_var,
+                &geo,
+                &selection,
+                &dst_crs,
+                bbox,
+                dst_epsg,
+                out_w,
+                out_h,
+                &q_res,
+                zarr_fmt,
+            )
+            .await
+            .map_err(map_zarr)?;
+            let (data, ct) = if is_geotiff {
+                (data, ct)
+            } else {
+                finalize_wms_image(
+                    data,
+                    fmt,
+                    ct,
+                    out_w,
+                    out_h,
+                    bbox,
+                    dst_epsg,
+                    return_mask,
+                    bgcolor,
+                )
+            };
+            *geo_meta = Some((bbox, Some(dst_epsg), is_crs84));
+            Ok((data, ct))
+        }
+        "getfeatureinfo" => {
+            let (bbox, dst_crs, _, _, out_w, out_h) = params.resolve_map_grid()?;
+            let (col, row, info_fmt) = params.resolve_feature_info_pixel(out_w, out_h)?;
+            let (lon, lat) = wms_pixel_to_lonlat(bbox, out_w, out_h, &dst_crs, col, row)?;
+            let (store, hierarchy, _validator) =
+                open_store_and_hierarchy(&engine.store, q).await.map_err(map_zarr)?;
+            let eff_group = if q.group.is_none()
+                && let Ok(root_g) = hierarchy.group(None)
+                && let Ok(Some(pyr)) = MultiscalePyramid::discover(&hierarchy, &root_g, q.variable.as_deref())
+            {
+                Some(pyr.levels[0].group_path.clone())
+            } else {
+                q.group.clone()
+            };
+            let sel_var =
+                select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref()).map_err(map_zarr)?;
+            let group = hierarchy.group(eff_group.as_deref()).map_err(map_zarr)?;
+            let geo = resolve_geo(&store, &group, sel_var.meta).await.map_err(map_zarr)?;
+            let q_eff =
+                apply_zarr_wms_dimensions(&store, &hierarchy, &group, &sel_var, q, params).await?;
+            let selection =
+                resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, &q_eff)
+                    .await
+                    .map_err(map_zarr)?;
+            let point_opt = match sample_zarr_point_at_lonlat(
+                &store,
+                &sel_var,
+                &geo,
+                &selection,
+                &q_eff,
+                lon,
+                lat,
+                lon,
+                lat,
+            )
+            .await
+            {
+                Ok(pt) => Some(pt),
+                Err(ZarrError::NotFound { .. }) => None,
+                Err(e) => return Err(map_zarr(e)),
+            };
+            Ok(format_feature_info(
+                &sel_var.name,
+                lon,
+                lat,
+                col,
+                row,
+                info_fmt,
+                params.feature_count,
+                point_opt,
+            ))
+        }
+        other => Err(WmsError::bad_request(
+            WmsExceptionCode::OperationNotSupported,
+            format!("unsupported WMS REQUEST '{other}' (use GetCapabilities, GetMap, or GetFeatureInfo)"),
+        )),
+    }
 }
 
 /// Exact analytical coverage-weighted zonal statistics on a single Zarr STAC asset.

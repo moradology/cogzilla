@@ -824,7 +824,7 @@ async fn find_search(pg: &PgStac, id: &str) -> Result<Arc<SearchRecord>, Resp> {
 }
 
 /// The pgSTAC routes: path, method and summary.
-const OPENAPI_ROUTES: [(&str, &str, &str); 63] = [
+const OPENAPI_ROUTES: [(&str, &str, &str); 66] = [
     ("/searches/list", "get", "List registered pgSTAC searches"),
     ("/searches/{search_id}/tiles/{tileMatrixSetId}/{z}/{x}/{y}", "get", "Render pgSTAC search mosaic tile, format from the pixels"),
     ("/searches/{search_id}/bbox/{minx},{miny},{maxx},{maxy}/{width}x{height}.{format}", "get", "Image of a pgSTAC search mosaic over a bounding box, at a size"),
@@ -888,6 +888,9 @@ const OPENAPI_ROUTES: [(&str, &str, &str); 63] = [
     ("/collections/{collection_id}/tiles/{tileMatrixSetId}", "get", "pgSTAC collection tileset description"),
     ("/collections/{collection_id}/bbox/{minx},{miny},{maxx},{maxy}/assets", "get", "Items intersecting a bounding box"),
     ("/collections/{collection_id}/point/{lon},{lat}/assets", "get", "Items covering a point"),
+    ("/searches/{search_id}/wms", "get", "pgSTAC search OGC WMS 1.1.1 / 1.3.0"),
+    ("/collections/{collection_id}/wms", "get", "pgSTAC collection OGC WMS 1.1.1 / 1.3.0"),
+    ("/collections/{collection_id}/items/{item_id}/wms", "get", "pgSTAC item OGC WMS 1.1.1 / 1.3.0"),
 ];
 
 /// The pgSTAC routes, as entries for the OpenAPI document's `paths`.
@@ -3414,8 +3417,26 @@ async fn part_image_of(
     mask: Option<&PolygonMask>,
     size: PartSize,
     ext: Option<&str>,
+    pq: ParsedQuery,
+    pairs: &[(String, String)],
+) -> Resp {
+    part_image_of_with_bg(ctx, pg, hash, geometry, searched, bbox, mask, size, ext, pq, pairs, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn part_image_of_with_bg(
+    ctx: &Ctx<'_>,
+    pg: &PgStac,
+    hash: &str,
+    geometry: &Value,
+    searched: Option<&Value>,
+    bbox: [f64; 4],
+    mask: Option<&PolygonMask>,
+    size: PartSize,
+    ext: Option<&str>,
     mut pq: ParsedQuery,
     pairs: &[(String, String)],
+    bg: Option<[u8; 3]>,
 ) -> Resp {
     if let Some(resp) = format_error(ext) {
         return resp;
@@ -3589,6 +3610,21 @@ async fn part_image_of(
     };
 
     let engine = ctx.engine;
+    let bg_rgba_active = bg.is_some() && !tiff && !array;
+    let target_bg_fmt = if bg_rgba_active {
+        format.or_else(|| parse_ext_format("png", pq.webp_quality, pq.jpeg_quality).ok())
+    } else {
+        None
+    };
+    let mut pq = pq;
+    if bg_rgba_active {
+        pq.return_mask = true;
+    }
+    let format = if bg_rgba_active {
+        Some((OutputFormat::RawRgba, "application/octet-stream"))
+    } else {
+        format
+    };
     let rendered: Result<(Bytes, &'static str), EngineError> = async {
         let formula = pq
             .color_formula
@@ -3882,7 +3918,7 @@ async fn part_image_of(
                 parse_ext_format(if opaque { "jpg" } else { "png" }, None, pq.jpeg_quality)?
             }
         };
-        let made = if grey {
+        let made = if grey && !matches!(format, OutputFormat::RawRgba) {
             encode_picture(canvas, width, height, None, Some((format, content_type)), pq.jpeg_quality, pq.return_mask, true)?
         } else {
             (encode_rgba_output_colour(width, height, &canvas, format, pq.return_mask), content_type)
@@ -3897,6 +3933,24 @@ async fn part_image_of(
     .await;
     match rendered {
         Ok(made) => {
+            let made = if let (Some(bg_rgb), Some((tfmt, tct))) = (bg, target_bg_fmt)
+                && let PartSize::Exact(bw, bh) = size
+                && made.0.len() == (bw as usize) * (bh as usize) * 4
+            {
+                let encoded = super::super::stats::encode_rgba_output_with_bg(
+                    bw as usize,
+                    bh as usize,
+                    &made.0,
+                    tfmt,
+                    false,
+                    true,
+                    Some(bg_rgb),
+                );
+                let eff_ct = if explicit.as_deref() == Some("jpg") { "image/jpg" } else { tct };
+                (encoded, eff_ct)
+            } else {
+                made
+            };
             let (body, content_type) = as_geotiff(made, tiff, bbox, drawn_epsg, pq.return_mask);
             let mut resp = Response::new(super::RespBody::Full(Full::new(body)));
             resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -7162,16 +7216,22 @@ where
     B::Error: std::fmt::Display,
 {
     let ctx = Ctx::from_request(ctx);
-    let Some(pg) = ctx.engine.pgstac() else {
-        return detail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "pgSTAC is not configured: set DATABASE_URL, or PGHOST and the other PG* variables",
-        );
-    };
-    let pg: &PgStac = pg;
     let pairs = query_pairs(ctx.raw_query);
     let get = method == Method::GET;
     let not_found = || detail(StatusCode::NOT_FOUND, "Not Found");
+    let is_wms = matches!(segs, ["searches" | "collections", _, "wms"]);
+    let Some(pg) = ctx.engine.pgstac() else {
+        let msg = "pgSTAC is not configured: set DATABASE_URL, or PGHOST and the other PG* variables";
+        if is_wms {
+            return super::wms::wms_validation_error_response(
+                ctx.raw_query,
+                StatusCode::SERVICE_UNAVAILABLE,
+                msg,
+            );
+        }
+        return detail(StatusCode::SERVICE_UNAVAILABLE, msg);
+    };
+    let pg: &PgStac = pg;
 
     match segs {
         ["searches", "register"] if method == Method::POST => register(&ctx, pg, req).await,
@@ -7194,14 +7254,62 @@ where
             if let Some(Err(r)) = tms.map(check_tms) {
                 return r;
             }
+            let mut pairs_owned = pairs.clone();
+            if is_wms {
+                let wms_params = match super::wms::WmsParams::parse(ctx.raw_query) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return super::wms::finish_wms_response(
+                            ctx.engine,
+                            None,
+                            ctx.raw_query,
+                            Err(e),
+                            None,
+                            ctx.if_none_match,
+                        );
+                    }
+                };
+                if *family == "collections"
+                    && let Some(ref t_val) = wms_params.time
+                    && query_value(&pairs_owned, "datetime").is_none()
+                {
+                    if !valid_pgstac_datetime(t_val) {
+                        return super::wms::finish_wms_response(
+                            ctx.engine,
+                            Some(&wms_params),
+                            ctx.raw_query,
+                            Err(super::wms::WmsError::bad_request(
+                                super::wms::WmsExceptionCode::InvalidDimensionValue,
+                                format!("invalid WMS TIME '{t_val}'"),
+                            )),
+                            None,
+                            ctx.if_none_match,
+                        );
+                    }
+                    pairs_owned.push(("datetime".to_string(), t_val.clone()));
+                }
+            }
             let found = if *family == "searches" {
                 find_search(pg, id).await
             } else {
-                collection_mosaic(pg, id, &pairs).await
+                collection_mosaic(pg, id, &pairs_owned).await
             };
             let rec = match found {
                 Ok(rec) => rec,
-                Err(r) => return r,
+                Err(r) => {
+                    if is_wms {
+                        let wms_err = pgstac_resp_to_wms_error(r).await;
+                        return super::wms::finish_wms_response(
+                            ctx.engine,
+                            None,
+                            ctx.raw_query,
+                            Err(wms_err),
+                            None,
+                            ctx.if_none_match,
+                        );
+                    }
+                    return r;
+                }
             };
             let base = format!("/{family}/{id}");
             let body = if get {
@@ -7212,7 +7320,7 @@ where
                     Err(e) => return engine_error(&e),
                 }
             };
-            mosaic_route(&ctx, pg, &base, &rec, rest, body.as_ref(), pq, &pairs).await
+            mosaic_route(&ctx, pg, &base, &rec, rest, body.as_ref(), pq, &pairs_owned).await
         }
         _ => not_found(),
     }
@@ -7224,7 +7332,7 @@ fn item_route_methods(rest: &[&str]) -> Option<(bool, bool)> {
     match rest {
         ["statistics"] => Some((true, true)),
         [first, ..] if *first == "feature" || first.starts_with("feature.") => Some((false, true)),
-        ["info" | "info.geojson" | "assets" | "asset_statistics" | "renders" | "WMTSCapabilities.xml" | "preview" | "tiles"] => Some((true, false)),
+        ["info" | "info.geojson" | "assets" | "asset_statistics" | "renders" | "WMTSCapabilities.xml" | "wms" | "preview" | "tiles"] => Some((true, false)),
         [one] if one.starts_with("preview.") => Some((true, false)),
         [_, "tilejson.json" | "map.html"] | ["preview" | "renders" | "tiles" | "point" | "bbox", _] => Some((true, false)),
         ["tiles", _, _, _, _] | ["bbox", _, _] => Some((true, false)),
@@ -7295,7 +7403,7 @@ fn item_path_error(method: &Method, rest: &[&str], pq: &ParsedQuery, pairs: &[(S
 fn applies_algorithm(rest: &[&str]) -> bool {
     match rest {
         [.., "assets"] => false,
-        ["tiles", ..] | [_, "tilejson.json" | "map.html"] | ["WMTSCapabilities.xml"] | ["bbox", ..] | ["statistics"] => true,
+        ["tiles", ..] | [_, "tilejson.json" | "map.html"] | ["WMTSCapabilities.xml"] | ["wms"] | ["bbox", ..] | ["statistics"] => true,
         [one, ..] => *one == "feature" || one.starts_with("feature."),
         _ => false,
     }
@@ -7307,7 +7415,7 @@ fn route_method(rest: &[&str]) -> Option<Method> {
     match rest {
         ["statistics"] => Some(Method::POST),
         [first, ..] if *first == "feature" || first.starts_with("feature.") => Some(Method::POST),
-        ["info"] | ["WMTSCapabilities.xml"] | [_, "tilejson.json" | "map.html"] => Some(Method::GET),
+        ["info"] | ["WMTSCapabilities.xml"] | ["wms"] | [_, "tilejson.json" | "map.html"] => Some(Method::GET),
         ["tiles"] | ["tiles", _] | ["tiles", _, _, _, _] | ["tiles", _, _, _, _, "assets"] => Some(Method::GET),
         ["point", _] | ["point", _, "assets"] | ["bbox", _] | ["bbox", _, _] => Some(Method::GET),
         _ => None,
@@ -7370,6 +7478,13 @@ async fn mosaic_route(
     // not JSON is FastAPI's 422 (WMTS answers 400), what the model refuses a 400.
     if applies_algorithm(rest) {
         if let Some(input) = &pq.algorithm_params_unread {
+            if rest == ["wms"] {
+                return super::wms::wms_validation_error_response(
+                    ctx.raw_query,
+                    StatusCode::BAD_REQUEST,
+                    "invalid JSON content in algorithm_params",
+                );
+            }
             if rest == ["WMTSCapabilities.xml"] {
                 return detail(StatusCode::BAD_REQUEST, "invalid JSON content in algorithm_params");
             }
@@ -7379,6 +7494,13 @@ async fn mosaic_route(
             );
         }
         if let Some(msg) = &pq.algorithm_error {
+            if rest == ["wms"] {
+                return super::wms::wms_validation_error_response(
+                    ctx.raw_query,
+                    StatusCode::BAD_REQUEST,
+                    msg,
+                );
+            }
             return detail(StatusCode::BAD_REQUEST, msg.clone());
         }
     }
@@ -7612,7 +7734,426 @@ async fn mosaic_route(
             let point = json!({ "type": "Point", "coordinates": [lon, lat] });
             geometry_assets(pg, &rec.hash, point, limits, pairs, None).await
         }
+        ["wms"] => handle_pgstac_mosaic_wms(ctx, pg, base, rec, pq, pairs).await,
         _ => not_found(),
+    }
+}
+
+fn valid_pgstac_datetime(v: &str) -> bool {
+    let open = |part: &str| matches!(part, "" | "..");
+    let dated = |part: &str| {
+        looks_like_datetime(part) || (!part.is_empty() && part.bytes().all(|c| c.is_ascii_digit()))
+    };
+    v.split('/').all(|part| open(part) || dated(part))
+        && !v.split('/').all(open)
+        && v.split('/').count() <= 2
+}
+
+async fn pgstac_resp_to_wms_error(resp: Resp) -> super::wms::WmsError {
+    use http_body_util::BodyExt as _;
+    use super::wms::{WmsError, WmsExceptionCode};
+    let status = resp.status();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .map(|c| c.to_bytes())
+        .unwrap_or_default();
+    let msg = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| {
+            v.get("detail")
+                .and_then(|d| {
+                    d.as_str()
+                        .map(str::to_string)
+                        .or_else(|| Some(d.to_string()))
+                })
+        })
+        .unwrap_or_else(|| {
+            let s = String::from_utf8_lossy(&bytes).to_string();
+            if s.is_empty() {
+                format!("HTTP {}", status.as_u16())
+            } else {
+                s
+            }
+        });
+    let lower = msg.to_ascii_lowercase();
+    let code = if status == StatusCode::NOT_FOUND {
+        WmsExceptionCode::LayerNotDefined
+    } else if lower.contains("crs") || lower.contains("srs") || lower.contains("epsg") {
+        WmsExceptionCode::InvalidCrs
+    } else if lower.contains("format") {
+        WmsExceptionCode::InvalidFormat
+    } else if lower.contains("time") || lower.contains("datetime") {
+        WmsExceptionCode::InvalidDimensionValue
+    } else if status.is_server_error() {
+        WmsExceptionCode::InternalError
+    } else {
+        WmsExceptionCode::InvalidParameterValue
+    };
+    WmsError {
+        status: if status == StatusCode::UNPROCESSABLE_ENTITY {
+            StatusCode::BAD_REQUEST
+        } else {
+            status
+        },
+        code,
+        message: msg,
+    }
+}
+
+async fn resolve_pgstac_wms_search_for_time<'a>(
+    pg: &PgStac,
+    base: &str,
+    rec: &'a SearchRecord,
+    time_opt: Option<&str>,
+) -> Result<std::borrow::Cow<'a, SearchRecord>, super::wms::WmsError> {
+    use super::wms::{WmsError, WmsExceptionCode};
+    let Some(t_val) = time_opt else {
+        return Ok(std::borrow::Cow::Borrowed(rec));
+    };
+    if !valid_pgstac_datetime(t_val) {
+        return Err(WmsError::bad_request(
+            WmsExceptionCode::InvalidDimensionValue,
+            format!("invalid WMS TIME '{t_val}'"),
+        ));
+    }
+    if base.starts_with("/collections/") {
+        return Ok(std::borrow::Cow::Borrowed(rec));
+    }
+    let mut derived_search = match rec.search.as_object() {
+        Some(obj) => obj.clone(),
+        None => serde_json::Map::new(),
+    };
+    derived_search.insert("datetime".into(), json!(t_val));
+    let key = format!("wms_time|{}|{t_val}", rec.hash);
+    let narrowed = pg
+        .register_search_cached(&key, &Value::Object(derived_search), &rec.metadata)
+        .await
+        .map_err(|e| WmsError {
+            status: StatusCode::BAD_GATEWAY,
+            code: WmsExceptionCode::InternalError,
+            message: format!("pgSTAC search temporal narrowing failed: {e}"),
+        })?;
+    Ok(std::borrow::Cow::Owned((*narrowed).clone()))
+}
+
+async fn handle_pgstac_mosaic_wms(
+    ctx: &Ctx<'_>,
+    pg: &PgStac,
+    base: &str,
+    rec: &SearchRecord,
+    pq: ParsedQuery,
+    _pairs: &[(String, String)],
+) -> Resp {
+    let params = match super::wms::WmsParams::parse(ctx.raw_query) {
+        Ok(p) => p,
+        Err(e) => {
+            return super::wms::finish_wms_response(
+                ctx.engine,
+                None,
+                ctx.raw_query,
+                Err(e),
+                None,
+                ctx.if_none_match,
+            );
+        }
+    };
+    let mut geo_meta = None;
+    let res =
+        handle_pgstac_mosaic_wms_inner(ctx, pg, base, rec, pq, &params, &mut geo_meta).await;
+    super::wms::finish_wms_response(
+        ctx.engine,
+        Some(&params),
+        ctx.raw_query,
+        res,
+        geo_meta,
+        ctx.if_none_match,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_pgstac_mosaic_wms_inner(
+    ctx: &Ctx<'_>,
+    pg: &PgStac,
+    base: &str,
+    rec: &SearchRecord,
+    pq: ParsedQuery,
+    params: &super::wms::WmsParams,
+    geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
+) -> Result<(Bytes, &'static str), super::wms::WmsError> {
+    use http_body_util::BodyExt as _;
+    use super::wms::{
+        WmsCapabilitiesMeta, WmsDimensionMeta, WmsError, WmsExceptionCode, WmsLayerMeta,
+        build_wms_capabilities_for, finalize_wms_image, format_feature_info, parse_wms_format,
+        wms_pixel_to_lonlat,
+    };
+
+    let route_prefix = base.trim_start_matches('/');
+    let default_layer = base.rsplit('/').next().unwrap_or("mosaic").to_string();
+
+    match params.request.as_str() {
+        "getcapabilities" => {
+            let (_minz, _maxz, bounds) = match mosaic_extent(&rec.metadata, &[]) {
+                Ok(e) => e,
+                Err(resp) => return Err(pgstac_resp_to_wms_error(resp).await),
+            };
+            let mut dimensions = Vec::new();
+            let mut time_extent: Option<String> = rec
+                .search
+                .get("datetime")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if time_extent.is_none()
+                && let Some(col_id) = base.strip_prefix("/collections/")
+                && let Ok(Some(col_doc)) = pg.get_collection_cached(col_id).await
+                && let Some(interval) = col_doc
+                    .pointer("/extent/temporal/interval/0")
+                    .and_then(Value::as_array)
+            {
+                let t0 = interval.first().and_then(Value::as_str).unwrap_or("");
+                let t1 = interval.get(1).and_then(Value::as_str).unwrap_or("");
+                if !t0.is_empty() && !t1.is_empty() {
+                    time_extent = Some(format!("{t0}/{t1}"));
+                } else if !t0.is_empty() {
+                    time_extent = Some(t0.to_string());
+                } else if !t1.is_empty() {
+                    time_extent = Some(t1.to_string());
+                }
+            }
+            if let Some(ext) = time_extent {
+                dimensions.push(WmsDimensionMeta {
+                    name: "time".to_string(),
+                    units: "ISO8601".to_string(),
+                    unit_symbol: None,
+                    default: None,
+                    nearest_value: false,
+                    extent: ext,
+                });
+            }
+            let defaults = layer_queries(&rec.metadata, true);
+            let layers: Vec<WmsLayerMeta> = if defaults.is_empty() {
+                vec![WmsLayerMeta {
+                    name: default_layer.clone(),
+                    title: rec
+                        .metadata
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&default_layer)
+                        .to_string(),
+                    bounds,
+                    extra_crs: Vec::new(),
+                    dimensions: dimensions.clone(),
+                }]
+            } else {
+                defaults
+                    .into_iter()
+                    .map(|(lname, _)| WmsLayerMeta {
+                        title: lname.clone(),
+                        name: lname,
+                        bounds,
+                        extra_crs: Vec::new(),
+                        dimensions: dimensions.clone(),
+                    })
+                    .collect()
+            };
+            let meta = WmsCapabilitiesMeta {
+                service_title: format!("cogzilla pgSTAC WMS ({})", rec.hash),
+                layers,
+            };
+            let xml = build_wms_capabilities_for(ctx.host, route_prefix, ctx.raw_query, &meta);
+            Ok((Bytes::from(xml), "application/xml"))
+        }
+        "getmap" => {
+            let eff_rec =
+                resolve_pgstac_wms_search_for_time(pg, base, rec, params.time.as_deref()).await?;
+            let (bbox, dst_crs, dst_epsg, is_crs84, out_w, out_h) = params.resolve_map_grid()?;
+            let (fmt, ct) = parse_wms_format(
+                params.format_raw.as_deref(),
+                pq.webp_quality,
+                pq.jpeg_quality,
+            )
+            .map_err(|e| WmsError::bad_request(WmsExceptionCode::InvalidFormat, e.to_string()))?;
+            let ext = match ct {
+                "image/png" => "png",
+                "image/jpeg" | "image/jpg" => "jpg",
+                "image/webp" => "webp",
+                "image/tiff; application=geotiff" => "tif",
+                _ => "png",
+            };
+            let bgcolor = params.effective_bgcolor(&pq);
+            let return_mask = params.transparent.unwrap_or(pq.return_mask);
+
+            // Apply layer defaults from `metadata.defaults` when `LAYERS=` matches and `assets=` is omitted.
+            let mut effective_query = ctx.raw_query.to_string();
+            if pq.assets.is_empty()
+                && let Some(ref lname) = params.layers
+                && let Some((_, qs)) = layer_queries(&eff_rec.metadata, true)
+                    .into_iter()
+                    .find(|(n, _)| n == lname.trim())
+            {
+                if !effective_query.is_empty() {
+                    effective_query.push('&');
+                }
+                effective_query.push_str(&qs);
+            }
+            let mut pq_wms = super::query::parse_searches_request(&effective_query).common;
+            let mut pairs_wms: Vec<(String, String)> = query_pairs(&effective_query)
+                .into_iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "coord_crs" | "dst_crs" | "width" | "height"))
+                .collect();
+            let epsg_str = format!("epsg:{dst_epsg}");
+            pairs_wms.push(("coord_crs".into(), epsg_str.clone()));
+            pairs_wms.push(("dst_crs".into(), epsg_str));
+            pq_wms.coord_crs = Some(dst_crs.clone());
+            pq_wms.coord_crs_epsg = Some(dst_epsg);
+            pq_wms.coord_crs_3857 = dst_epsg == 3857;
+            pq_wms.dst_crs = Some((dst_crs, dst_epsg));
+            pq_wms.return_mask = return_mask;
+
+            let polygon = bbox_polygon(bbox);
+            let size = PartSize::Exact(out_w, out_h);
+            let resp = part_image_of_with_bg(
+                ctx,
+                pg,
+                &eff_rec.hash,
+                &polygon,
+                None,
+                bbox,
+                None,
+                size,
+                Some(ext),
+                pq_wms,
+                &pairs_wms,
+                bgcolor,
+            )
+            .await;
+
+            if resp.status() == StatusCode::NO_CONTENT {
+                let blank = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+                let (bytes, out_ct) = finalize_wms_image(
+                    Bytes::from(blank),
+                    fmt,
+                    ct,
+                    out_w,
+                    out_h,
+                    bbox,
+                    dst_epsg,
+                    return_mask,
+                    bgcolor,
+                );
+                *geo_meta = Some((bbox, Some(dst_epsg), is_crs84));
+                return Ok((bytes, out_ct));
+            }
+            if !resp.status().is_success() {
+                return Err(pgstac_resp_to_wms_error(resp).await);
+            }
+            let out_ct = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| match s {
+                    "image/jpeg" | "image/jpg" => "image/jpeg",
+                    "image/webp" => "image/webp",
+                    "image/tiff; application=geotiff" => "image/tiff; application=geotiff",
+                    _ => "image/png",
+                })
+                .unwrap_or(ct);
+            let bytes = resp
+                .into_body()
+                .collect()
+                .await
+                .map(|c| c.to_bytes())
+                .map_err(|e| WmsError {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: WmsExceptionCode::InternalError,
+                    message: format!("failed reading pgSTAC WMS response: {e}"),
+                })?;
+            *geo_meta = Some((bbox, Some(dst_epsg), is_crs84));
+            Ok((bytes, out_ct))
+        }
+        "getfeatureinfo" => {
+            let eff_rec =
+                resolve_pgstac_wms_search_for_time(pg, base, rec, params.time.as_deref()).await?;
+            let (bbox, dst_crs, _, _, out_w, out_h) = params.resolve_map_grid()?;
+            let (col, row, info_fmt) = params.resolve_feature_info_pixel(out_w, out_h)?;
+            let (lon, lat) = wms_pixel_to_lonlat(bbox, out_w, out_h, &dst_crs, col, row)?;
+
+            let mut effective_query = ctx.raw_query.to_string();
+            let layer_ref = params
+                .query_layers
+                .as_deref()
+                .or(params.layers.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if pq.assets.is_empty()
+                && let Some(lname) = layer_ref
+                && let Some((_, qs)) = layer_queries(&eff_rec.metadata, true)
+                    .into_iter()
+                    .find(|(n, _)| n == lname)
+            {
+                if !effective_query.is_empty() {
+                    effective_query.push('&');
+                }
+                effective_query.push_str(&qs);
+            }
+            let mut pq_pt = super::query::parse_searches_request(&effective_query).common;
+            pq_pt.coord_crs = None;
+            pq_pt.coord_crs_epsg = None;
+            pq_pt.coord_crs_3857 = false;
+            pq_pt.errors.retain(|e| !own_size_error(e));
+            let pairs_pt: Vec<(String, String)> = query_pairs(&effective_query)
+                .into_iter()
+                .filter(|(k, _)| k != "coord_crs")
+                .collect();
+
+            let resp = point_values(
+                ctx,
+                pg,
+                &eff_rec.hash,
+                &format!("{lon},{lat}"),
+                &pq_pt,
+                &pairs_pt,
+            )
+            .await;
+            let point_opt = if resp.status() == StatusCode::NO_CONTENT {
+                None
+            } else if !resp.status().is_success() {
+                return Err(pgstac_resp_to_wms_error(resp).await);
+            } else {
+                let bytes = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map(|c| c.to_bytes())
+                    .map_err(|e| WmsError {
+                        status: StatusCode::INTERNAL_SERVER_ERROR,
+                        code: WmsExceptionCode::InternalError,
+                        message: format!("failed reading pgSTAC point response: {e}"),
+                    })?;
+                let val: Value = serde_json::from_slice(&bytes).map_err(|e| WmsError {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    code: WmsExceptionCode::InternalError,
+                    message: format!("invalid JSON from pgSTAC point: {e}"),
+                })?;
+                Some(val)
+            };
+            let lname = layer_ref.unwrap_or(&default_layer);
+            Ok(format_feature_info(
+                lname,
+                lon,
+                lat,
+                col,
+                row,
+                info_fmt,
+                params.feature_count,
+                point_opt,
+            ))
+        }
+        other => Err(WmsError::bad_request(
+            WmsExceptionCode::OperationNotSupported,
+            format!("unsupported WMS REQUEST '{other}' (use GetCapabilities, GetMap, or GetFeatureInfo)"),
+        )),
     }
 }
 
