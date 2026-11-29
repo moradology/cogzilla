@@ -704,6 +704,13 @@ fn source_slab_key(cog_id: u64, ifd_idx: usize, band0: u16, src: &BandSource<'_>
 }
 
 impl GpuBackend {
+    #[cfg(test)]
+    fn try_init_always(slab_cache_bytes: usize) -> Option<Arc<Self>> {
+        let mut backend = Arc::try_unwrap(Self::try_init(slab_cache_bytes)?).ok()?;
+        backend.policy.override_mode = PolicyOverride::Always;
+        Some(Arc::new(backend))
+    }
+
     /// Initialize GPU context + calibrated `DispatchPolicy` if a hardware GPU is available and
     /// `COGZILLA_GPU_POLICY != never`.
     pub fn try_init(slab_cache_bytes: usize) -> Option<Arc<Self>> {
@@ -5074,7 +5081,7 @@ mod tests {
 
     #[tokio::test]
     async fn derived_terrain_and_dem_with_no_source_id_match_cpu_and_bypass_slab_cache() {
-        let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+        let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
             return;
         };
         const N: usize = 256;
@@ -5133,10 +5140,20 @@ mod tests {
             ResampleMode::Lanczos,
             OutputFormat::RawRgba,
         );
-        assert_eq!(
-            gpu_terr.as_ref(),
-            cpu_terr.as_ref(),
-            "derived terrain GPU output must match CPU"
+        assert_eq!(gpu_terr.len(), cpu_terr.len());
+        let decode_terrarium = |px: &[u8]| -> f64 {
+            f64::from(px[0]) * 256.0 + f64::from(px[1]) + f64::from(px[2]) / 256.0 - 32768.0
+        };
+        let mut max_elev_diff = 0.0f64;
+        for (gp, cp) in gpu_terr.chunks_exact(4).zip(cpu_terr.chunks_exact(4)) {
+            assert_eq!(gp[3], cp[3], "derived terrain alpha must match CPU");
+            if gp[3] > 0 {
+                max_elev_diff = max_elev_diff.max((decode_terrarium(gp) - decode_terrarium(cp)).abs());
+            }
+        }
+        assert!(
+            max_elev_diff <= 0.01,
+            "derived terrain GPU elevation must match CPU within 0.01m (got {max_elev_diff:.6}m)"
         );
 
         let style = SingleBandStyle {

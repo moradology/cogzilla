@@ -9504,6 +9504,297 @@ def run_wave110_live_xarray_mosaic_diff_checks(
     return ran
 
 
+
+def run_wave111_blind_spot_checks(
+    client: httpx.Client,
+    cw_base: str,
+    tt_base: str,
+    gpu_base: str | None,
+    bin_path: Path,
+    tmp_dir: Path,
+    only: str,
+    failures: list[dict],
+    gpu_diffs: list[dict],
+) -> int:
+    """Wave 111: Custom WKT2-no-EPSG, compound CRS, Zarr Point/LineString/MultiPolygon-hole & 4D, populated /mosaic/{name}."""
+    def wanted(lb: str) -> bool:
+        return not only or only.lower() in lb.lower()
+
+    labels = [
+        "W111 DIFF custom WKT2-no-EPSG (Transverse Mercator) /cog/tiles .png",
+        "W111 DIFF custom WKT2-no-EPSG (Transverse Mercator) /cog/point",
+        "W111 DIFF compound CRS (EPSG:32610+5703) /cog/tiles .png",
+        "W111 DIFF compound CRS (EPSG:32610+5703) /cog/point",
+        "W111 ZARR POST /zarr/statistics Point geometry",
+        "W111 ZARR POST /zarr/statistics LineString geometry",
+        "W111 ZARR POST /zarr/statistics MultiPolygon with hole",
+        "W111 ZARR 4D variable (time x depth x y x x) -> 400",
+        "W111 CATALOG populated /mosaic/demo/tiles (.png, .npy, X-Assets)",
+    ]
+    if not any(wanted(l) for l in labels):
+        return 0
+
+    ran = 0
+
+    def rec(label: str, ok: bool, detail: str, path: str, method: str = "GET"):
+        nonlocal ran
+        ran += 1
+        if not ok:
+            failures.append({"label": label, "method": method, "path": path, "kind": "wave111", "detail": detail})
+        print(f"{'PASS' if ok else 'FAIL'} | {label:54s} | {detail}")
+
+    def check_gpu_img(label: str, path: str, cw_bytes: bytes):
+        if not gpu_base:
+            return
+        rg = client.get(gpu_base + path)
+        if rg.status_code != 200:
+            gpu_diffs.append({"label": label, "detail": f"GPU HTTP {rg.status_code}"})
+        else:
+            ok_g, det_g = compare_images(cw_bytes, rg.content)
+            if not ok_g:
+                gpu_diffs.append({"label": label, "detail": det_g})
+
+    w111_dir = tmp_dir / "w111_blind_spots"
+    w111_dir.mkdir(exist_ok=True)
+    yy, xx = np.mgrid[0:128, 0:128]
+    arr = ((xx * 2 + yy) % 256).astype(np.uint8)
+
+    # 1. Pure custom WKT2-without-EPSG Transverse Mercator GeoTIFF
+    if any(wanted(l) for l in labels[:2]):
+        crs_custom = rasterio.crs.CRS.from_proj4("+proj=tmerc +lat_0=37.5 +lon_0=-122.25 +k=0.9996 +x_0=500000 +y_0=0 +datum=WGS84 +units=m +no_defs")
+        p_tmerc = w111_dir / "w111_custom_tmerc.tif"
+        with rasterio.open(
+            p_tmerc, "w", driver="GTiff", height=128, width=128, count=1, dtype="uint8",
+            crs=crs_custom, transform=from_bounds(480000.0, 0.0, 520000.0, 40000.0, 128, 128),
+            tiled=True, blockxsize=128, blockysize=128,
+        ) as dst:
+            dst.write(arr, 1)
+
+        lb = labels[0]
+        if wanted(lb):
+            p = f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(p_tmerc)}"
+            rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+            if rc.status_code == 200 and rt.status_code == 200:
+                ok, det = compare_images(rc.content, rt.content)
+                rec(lb, ok, det, p)
+                check_gpu_img(lb, p, rc.content)
+            else:
+                rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+        lb = labels[1]
+        if wanted(lb):
+            p = f"/cog/point/-122.25,37.68?url={q(p_tmerc)}"
+            rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+            if rc.status_code == 200 and rt.status_code == 200:
+                ok, det = compare_point_strict(rc.json(), rt.json())
+                rec(lb, ok, det, p)
+            else:
+                rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+    # 2. Compound horizontal+vertical CRS (EPSG:32610 + NAVD88 EPSG:5703)
+    if any(wanted(l) for l in labels[2:4]):
+        crs_comp = rasterio.crs.CRS.from_string("EPSG:32610+5703")
+        p_comp = w111_dir / "w111_compound_32610_5703.tif"
+        with rasterio.open(
+            p_comp, "w", driver="GTiff", height=128, width=128, count=1, dtype="uint8",
+            crs=crs_comp, transform=from_bounds(540000.0, 4150000.0, 580000.0, 4190000.0, 128, 128),
+            tiled=True, blockxsize=128, blockysize=128,
+        ) as dst:
+            dst.write(arr, 1)
+
+        lb = labels[2]
+        if wanted(lb):
+            p = f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(p_comp)}"
+            rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+            if rc.status_code == 200 and rt.status_code == 200:
+                ok, det = compare_images(rc.content, rt.content)
+                rec(lb, ok, det, p)
+                check_gpu_img(lb, p, rc.content)
+            else:
+                rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+        lb = labels[3]
+        if wanted(lb):
+            p = f"/cog/point/-122.3,37.65?url={q(p_comp)}"
+            rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+            if rc.status_code == 200 and rt.status_code == 200:
+                ok, det = compare_point_strict(rc.json(), rt.json())
+                rec(lb, ok, det, p)
+            else:
+                rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+    # 3. Zarr POST /zarr/statistics on Point, LineString, MultiPolygon-with-hole, and 4D refusal
+    if any(wanted(l) for l in labels[4:8]):
+        z_geom = w111_dir / "w111_zarr_geom.zarr"
+        z_geom.mkdir(parents=True, exist_ok=True)
+        (z_geom / "zarr.json").write_text(json.dumps({
+            "zarr_format": 3, "node_type": "group", "attributes": {},
+        }))
+        lons = np.linspace(-122.5 + 0.5 / 128, -122.0 - 0.5 / 128, 64, dtype=np.float64)
+        lats = np.linspace(38.0 - 0.5 / 128, 37.5 + 0.5 / 128, 64, dtype=np.float64)
+        for cname, carr in [("lon", lons), ("lat", lats)]:
+            cd = z_geom / cname
+            cd.mkdir(parents=True, exist_ok=True)
+            (cd / "zarr.json").write_text(json.dumps({
+                "zarr_format": 3, "node_type": "array", "shape": [64], "data_type": "float64",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": [cname], "attributes": {"_ARRAY_DIMENSIONS": [cname]},
+            }))
+            (cd / "c").mkdir(exist_ok=True)
+            (cd / "c" / "0").write_bytes(carr.tobytes())
+        yy64, xx64 = np.mgrid[0:64, 0:64]
+        v_arr = (10.0 + xx64.astype(np.float32) * 2.0 + yy64.astype(np.float32)).astype(np.float32)
+        vd = z_geom / "val"
+        vd.mkdir(parents=True, exist_ok=True)
+        (vd / "zarr.json").write_text(json.dumps({
+            "zarr_format": 3, "node_type": "array", "shape": [64, 64], "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 64]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN",
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["lat", "lon"], "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]},
+        }))
+        (vd / "c" / "0").mkdir(parents=True, exist_ok=True)
+        (vd / "c" / "0" / "0").write_bytes(v_arr.tobytes())
+
+        p_st = f"/zarr/statistics?url={q(z_geom)}&variable=val"
+
+        lb = labels[4]
+        if wanted(lb):
+            pt = {"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [-122.25, 37.75]}}
+            r = client.post(cw_base + p_st, json=pt)
+            if r.status_code == 200:
+                st = r.json()["properties"]["statistics"]["b1"]
+                ok = st["count"] == 1.0 and abs(st["min"] - st["max"]) < 1e-6 and abs(st["mean"] - 106.0) < 1e-4
+                rec(lb, ok, f"count={st['count']} mean={st['mean']:.2f}", p_st, "POST")
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p_st, "POST")
+
+        lb = labels[5]
+        if wanted(lb):
+            ln = {"type": "Feature", "properties": {}, "geometry": {"type": "LineString", "coordinates": [[-122.45, 37.75], [-122.05, 37.75]]}}
+            r = client.post(cw_base + p_st, json=ln)
+            if r.status_code == 200:
+                st = r.json()["properties"]["statistics"]["b1"]
+                ok = st["count"] >= 45.0 and st["max"] > st["min"] + 50.0
+                rec(lb, ok, f"count={st['count']:.1f} min={st['min']:.1f} max={st['max']:.1f}", p_st, "POST")
+            else:
+                rec(lb, False, f"HTTP {r.status_code}", p_st, "POST")
+
+        lb = labels[6]
+        if wanted(lb):
+            outer = [[-122.45, 37.55], [-122.05, 37.55], [-122.05, 37.95], [-122.45, 37.95], [-122.45, 37.55]]
+            hole = [[-122.35, 37.65], [-122.35, 37.85], [-122.15, 37.85], [-122.15, 37.65], [-122.35, 37.65]]
+            mp_no_hole = {"type": "Feature", "properties": {}, "geometry": {"type": "MultiPolygon", "coordinates": [[outer]]}}
+            mp_hole = {"type": "Feature", "properties": {}, "geometry": {"type": "MultiPolygon", "coordinates": [[outer, hole]]}}
+            r0 = client.post(cw_base + p_st, json=mp_no_hole)
+            r1 = client.post(cw_base + p_st, json=mp_hole)
+            if r0.status_code == 200 and r1.status_code == 200:
+                c0 = r0.json()["properties"]["statistics"]["b1"]["count"]
+                c1 = r1.json()["properties"]["statistics"]["b1"]["count"]
+                ok = c0 > c1 > 100.0 and (c0 - c1) > 400.0
+                rec(lb, ok, f"solid_count={c0:.1f} donut_count={c1:.1f}", p_st, "POST")
+            else:
+                rec(lb, False, f"HTTP solid={r0.status_code} donut={r1.status_code}", p_st, "POST")
+
+        lb = labels[7]
+        if wanted(lb):
+            z4d = w111_dir / "w111_zarr_4d.zarr"
+            z4d.mkdir(parents=True, exist_ok=True)
+            (z4d / "zarr.json").write_text(json.dumps({"zarr_format": 3, "node_type": "group", "attributes": {}}))
+            v4 = z4d / "temp4d"
+            v4.mkdir(parents=True, exist_ok=True)
+            (v4 / "zarr.json").write_text(json.dumps({
+                "zarr_format": 3, "node_type": "array", "shape": [2, 2, 16, 16], "data_type": "float32",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1, 16, 16]}},
+                "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                "fill_value": "NaN",
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "dimension_names": ["time", "depth", "lat", "lon"],
+                "attributes": {"_ARRAY_DIMENSIONS": ["time", "depth", "lat", "lon"]},
+            }))
+            p4 = f"/zarr/info?url={q(z4d)}&variable=temp4d"
+            r4 = client.get(cw_base + p4)
+            ok4 = r4.status_code == 400 and ("4" in r4.text or "rank" in r4.text.lower())
+            rec(lb, ok4, f"status={r4.status_code} body={r4.text[:60]}", p4)
+
+    # 4. Populated indexed spatial catalog (/mosaic/demo/tiles)
+    lb = labels[8]
+    if wanted(lb):
+        c_cat1, c_cat2 = w111_dir / "cat1.tif", w111_dir / "cat2.tif"
+        for cp, val, bnd in [
+            (c_cat1, 77, (-122.5, 37.5, -122.15, 38.0)),
+            (c_cat2, 188, (-122.3, 37.5, -122.0, 38.0)),
+        ]:
+            with rasterio.open(
+                cp, "w", driver="GTiff", height=64, width=64, count=1, dtype="uint8",
+                crs="EPSG:4326", transform=from_bounds(*bnd, 64, 64),
+                tiled=True, blockxsize=64, blockysize=64,
+            ) as dst:
+                dst.write(np.full((64, 64), val, dtype=np.uint8), 1)
+        cat_json = w111_dir / "demo_catalog.json"
+        cat_json.write_text(json.dumps({
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature", "id": "scene1",
+                    "bbox": [-122.5, 37.5, -122.15, 38.0],
+                    "geometry": {"type": "Polygon", "coordinates": [[[-122.5, 37.5], [-122.15, 37.5], [-122.15, 38.0], [-122.5, 38.0], [-122.5, 37.5]]]},
+                    "properties": {"datetime": "2026-01-01T00:00:00Z"},
+                    "assets": {"data": {"href": str(c_cat1)}},
+                },
+                {
+                    "type": "Feature", "id": "scene2",
+                    "bbox": [-122.3, 37.5, -122.0, 38.0],
+                    "geometry": {"type": "Polygon", "coordinates": [[[-122.3, 37.5], [-122.0, 37.5], [-122.0, 38.0], [-122.3, 38.0], [-122.3, 37.5]]]},
+                    "properties": {"datetime": "2026-01-02T00:00:00Z"},
+                    "assets": {"data": {"href": str(c_cat2)}},
+                },
+            ],
+        }))
+        port_cat = pick_free_port()
+        env_cat = os.environ.copy()
+        env_cat["COGZILLA_GPU_POLICY"] = "never"
+        proc_cat = subprocess.Popen(
+            [str(bin_path), "--bind", f"127.0.0.1:{port_cat}", "--mosaic", f"demo={cat_json}"],
+            env=env_cat, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            import time as _time
+            cat_base = f"http://127.0.0.1:{port_cat}"
+            for _ in range(50):
+                try:
+                    if client.get(f"{cat_base}/healthz").status_code == 200:
+                        break
+                except Exception:
+                    pass
+                _time.sleep(0.1)
+            p_png = "/mosaic/demo/tiles/WebMercatorQuad/10/164/396.png"
+            p_npy = "/mosaic/demo/tiles/WebMercatorQuad/10/164/396.npy"
+            rp, rn = client.get(cat_base + p_png), client.get(cat_base + p_npy)
+            if rp.status_code == 200 and rn.status_code == 200:
+                im = np.array(Image.open(io.BytesIO(rp.content)).convert("RGBA"))
+                an = np.load(io.BytesIO(rn.content))
+                vals = set(np.unique(an[0][an[1] > 0]).tolist())
+                ok = im.shape == (256, 256, 4) and int((im[:, :, 3] > 0).sum()) > 10000 and an.shape == (2, 256, 256) and vals == {77, 188}
+                rec(lb, ok, f"png_valid={int((im[:,:,3]>0).sum())} vals={sorted(vals)}", p_png)
+            else:
+                rec(lb, False, f"HTTP png={rp.status_code} npy={rn.status_code}", p_png)
+        finally:
+            proc_cat.terminate()
+            try:
+                proc_cat.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_cat.kill()
+                proc_cat.wait(timeout=5)
+
+    return ran
+
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Adversarial differential oracle proving cogzilla is equal or intentionally better than TiTiler 2.4.1.")
     parser.add_argument("--cpu-only", action="store_true", help="Run cogzilla with COGZILLA_GPU_POLICY=never")
@@ -12008,6 +12299,7 @@ def main() -> int:
                 w29_ran = run_wave29_http_protocol_checks(client, cw_base, s, args.only, failures)
                 w30_ran = run_wave30_zarr_codecs_multiurl_rpc_checks(client, cw_base, gpu_base, tmp_dir, args.only, failures, gpu_diffs)
                 w110_ran = run_wave110_live_xarray_mosaic_diff_checks(client, cw_base, tt_base, gpu_base, tmp_dir, args.only, failures, gpu_diffs)
+                w111_ran = run_wave111_blind_spot_checks(client, cw_base, tt_base, gpu_base, bin_path, tmp_dir, args.only, failures, gpu_diffs)
                 w18_extra = 0
                 lb_wmts = "W18 WMTS Capabilities XML WebMercatorQuad"
                 if not args.only or args.only.lower() in lb_wmts.lower():
@@ -12024,7 +12316,7 @@ def main() -> int:
                         failures.append({"label": lb_wmts, "method": "GET", "path": wmts_path, "kind": "w18_wmts", "detail": det_w})
                     print(f"{'PASS' if ok_w else 'FAIL'} | {lb_wmts:54s} | {det_w}")
 
-            total_checks = len(cases) + w7_ran + w8_ran + w14_ran + w15_ran + w17_ran + w26_ran + w28_ran + w29_ran + w30_ran + w110_ran + w18_extra
+            total_checks = len(cases) + w7_ran + w8_ran + w14_ran + w15_ran + w17_ran + w26_ran + w28_ran + w29_ran + w30_ran + w110_ran + w111_ran + w18_extra
 
             if gpu_diffs:
                 print("\nCPU-vs-GPU differences:")
