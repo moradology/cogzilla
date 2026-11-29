@@ -17,6 +17,7 @@ use crate::engine::EngineError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AlgorithmId {
     Hillshade,
+    MultidirectionalHillshade,
     Slope,
     Aspect,
     Terrarium,
@@ -121,6 +122,11 @@ impl OutputDtype {
             Self::MedianWiden => Some(if matches!(read, T::Float32) { T::Float32 } else { T::Float64 }),
             Self::AspectNative => None,
         }
+    }
+
+    /// Whether raw/GeoTIFF outputs emit 8-bit unsigned integers instead of floating-point arrays.
+    pub const fn is_uint8(self) -> bool {
+        matches!(self, Self::Fixed(SampleType::Uint8))
     }
 }
 
@@ -241,6 +247,36 @@ const HILLSHADE_PARAMS: &[ParamDef] = &[
         kind: ParamKind::Float,
         default: ParamDefault::Float(45.0),
         min: -90.0,
+        max: 90.0,
+    },
+    ParamDef {
+        name: "buffer",
+        title: "Buffer",
+        description: None,
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(3),
+        min: 0.0,
+        max: 99.0,
+    },
+    ParamDef {
+        name: "z_exaggeration",
+        title: "Z Exaggeration",
+        description: None,
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(1.0),
+        min: 1e-6,
+        max: 1_000_000.0,
+    },
+];
+
+const MULTIDIRECTIONAL_HILLSHADE_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "altitude",
+        title: "Altitude",
+        description: Some("Solar elevation angle in degrees [0, 90]."),
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(30.0),
+        min: 0.0,
         max: 90.0,
     },
     ParamDef {
@@ -403,6 +439,22 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         dem_margin: Some(3.0),
         kind: AlgorithmKind::Dem,
         params: HILLSHADE_PARAMS,
+    },
+    AlgorithmDef {
+        id: AlgorithmId::MultidirectionalHillshade,
+        name: "multidirectional_hillshade",
+        aliases: &[],
+        title: "Multidirectional Hillshade",
+        pydantic_name: Some("MultidirectionalHillshade"),
+        description: "Create 4-azimuth weighted multidirectional hillshade from DEM dataset.",
+        input_bands: Some(1),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Uint8),
+        out_min: Some(0.0),
+        out_max: Some(255.0),
+        dem_margin: Some(3.0),
+        kind: AlgorithmKind::Dem,
+        params: MULTIDIRECTIONAL_HILLSHADE_PARAMS,
     },
     AlgorithmDef {
         id: AlgorithmId::Slope,
@@ -715,6 +767,7 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[16].name,
     ALGORITHMS[17].name,
     ALGORITHMS[18].name,
+    ALGORITHMS[19].name,
 ];
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).

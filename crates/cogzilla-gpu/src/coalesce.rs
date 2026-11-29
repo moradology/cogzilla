@@ -1101,6 +1101,13 @@ impl WorkerState {
                                 z_factor,
                             )
                         }
+                        DemAlgorithm::MultidirectionalHillshade {
+                            altitude_deg,
+                            z_factor,
+                        } => {
+                            let alt = altitude_deg.to_radians();
+                            (alt.cos(), 0.0, alt.sin(), z_factor)
+                        }
                         DemAlgorithm::Slope { z_factor } => (0.0, 0.0, 1.0, z_factor),
                         DemAlgorithm::Aspect
                         | DemAlgorithm::Terrarium
@@ -3008,6 +3015,14 @@ mod tests {
             ("Aspect", DemAlgorithm::Aspect, Some(2)),
             ("Terrarium", DemAlgorithm::Terrarium, Some(3)),
             ("TerrainRgb", DemAlgorithm::TerrainRgb, Some(4)),
+            (
+                "MultidirectionalHillshade",
+                DemAlgorithm::MultidirectionalHillshade {
+                    altitude_deg: 30.0,
+                    z_factor: 1.0,
+                },
+                Some(5),
+            ),
             (
                 "Contours",
                 DemAlgorithm::Contours {

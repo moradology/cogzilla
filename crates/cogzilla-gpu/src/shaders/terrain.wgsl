@@ -6,7 +6,7 @@ struct TerrainParams {
     dst_h: u32,
     /// Resample mode: 0 = Bilinear, 1 = Cubic, 2 = Lanczos3
     resample_mode: u32,
-    /// Algorithm: 0 = Hillshade, 1 = Slope, 2 = Aspect, 3 = Terrarium, 4 = TerrainRgb
+    /// Algorithm: 0 = Hillshade, 1 = Slope, 2 = Aspect, 3 = Terrarium, 4 = TerrainRgb, 5 = MultidirectionalHillshade
     alg_mode: u32,
     /// Coordinate mode: 0 = Separable1D, 1 = Grid2D (17x17), 2 = Exact2D (dst_w * dst_h)
     coord_mode: u32,
@@ -124,6 +124,28 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
             bearing += 360.0;
         }
         return bearing;
+    } else if (params.alg_mode == 5u) {
+        // Four-azimuth aspect-weighted multidirectional hillshade (225, 270, 315, 360 deg).
+        // Aspect-free closed form w_i = 1 - p_i^2 / r^2 avoids 0/0 NaN on flat terrain.
+        let nx = -params.z_factor * gx;
+        let ny = params.z_factor * gy;
+        let r_sq = nx * nx + ny * ny;
+        var weighted_p: f32 = 0.0;
+        if (r_sq > 1e-24) {
+            let s2: f32 = 0.7071067811865475;
+            let inv_r_sq = 1.0 / r_sq;
+            let p0 = -s2 * (nx + ny);
+            let p1 = -nx;
+            let p2 = s2 * (ny - nx);
+            let p3 = ny;
+            let w0 = 1.0 - p0 * p0 * inv_r_sq;
+            let w1 = 1.0 - p1 * p1 * inv_r_sq;
+            let w2 = 1.0 - p2 * p2 * inv_r_sq;
+            let w3 = 1.0 - p3 * p3 * inv_r_sq;
+            weighted_p = 0.5 * (w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3);
+        }
+        let dot = (weighted_p * params.sun_e + params.sun_u) / sqrt(r_sq + 1.0);
+        return trunc(clamp(dot * 127.5 + 127.5, 0.0, 255.0));
     } else {
         return nan_f32();
     }

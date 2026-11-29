@@ -501,6 +501,10 @@ mod tests {
         assert_eq!(DemAlgorithm::Terrarium.gpu_mode(), Some(3));
         assert_eq!(DemAlgorithm::TerrainRgb.gpu_mode(), Some(4));
         assert_eq!(
+            DemAlgorithm::MultidirectionalHillshade { altitude_deg: 30.0, z_factor: 1.0 }.gpu_mode(),
+            Some(5)
+        );
+        assert_eq!(
             DemAlgorithm::Contours { increment: 10.0, thickness: 1, minz: 0.0, maxz: 100.0 }.gpu_mode(),
             None
         );

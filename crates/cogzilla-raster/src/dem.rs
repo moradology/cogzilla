@@ -13,6 +13,11 @@ pub enum DemAlgorithm {
         altitude_deg: f32,
         z_factor: f32,
     },
+    /// Four-azimuth aspect-weighted multidirectional hillshade (`225°`, `270°`, `315°`, `360°`) in `[0.0, 255.0]`.
+    MultidirectionalHillshade {
+        altitude_deg: f32,
+        z_factor: f32,
+    },
     /// Terrain slope in degrees `[0.0, 90.0]`, over the grid's pixel size in its own units.
     Slope { z_factor: f32 },
     /// Compass aspect in degrees `[0.0, 360.0)` clockwise from North (`0=N, 90=E, 180=S, 270=W`).
@@ -41,6 +46,7 @@ impl DemAlgorithm {
             Self::Aspect => Some(2),
             Self::Terrarium => Some(3),
             Self::TerrainRgb => Some(4),
+            Self::MultidirectionalHillshade { .. } => Some(5),
             Self::Contours { .. } => None,
         }
     }

@@ -34,7 +34,10 @@ pub fn encode_terrain_pixel(algorithm: DemAlgorithm, elev_m: f32) -> [u8; 3] {
             minz,
             maxz,
         } => encode_contours_rgb(elev_m, increment, thickness, minz, maxz),
-        DemAlgorithm::Hillshade { .. } | DemAlgorithm::Slope { .. } | DemAlgorithm::Aspect => {
+        DemAlgorithm::Hillshade { .. }
+        | DemAlgorithm::MultidirectionalHillshade { .. }
+        | DemAlgorithm::Slope { .. }
+        | DemAlgorithm::Aspect => {
             [0, 0, 0]
         }
     }
@@ -373,6 +376,35 @@ pub fn eval_dem_stencil(
             let nx = -z_factor * gx;
             let ny = z_factor * gy;
             let dot = (nx * sun_e + ny * sun_n + sun_u) / (nx * nx + ny * ny + 1.0).sqrt();
+            (dot * 127.5 + 127.5).clamp(0.0, 255.0).trunc()
+        }
+        DemAlgorithm::MultidirectionalHillshade {
+            altitude_deg,
+            z_factor,
+        } => {
+            // Four-azimuth aspect-weighted hillshade (225°, 270°, 315°, 360°) in closed form:
+            // w_i = sin²(aspect - θ_i) = 1 - p_i² / r², summing to 2.0, with flat terrain
+            // guarded cleanly (r² <= 1e-24 => weighted_p = 0, no 0/0 NaN).
+            let nx = -z_factor * gx;
+            let ny = z_factor * gy;
+            let r_sq = nx * nx + ny * ny;
+            let alt = altitude_deg.to_radians();
+            let weighted_p = if r_sq > 1e-24 {
+                const S2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+                let inv_r_sq = 1.0 / r_sq;
+                let p0 = -S2 * (nx + ny); // 225°
+                let p1 = -nx; // 270°
+                let p2 = S2 * (ny - nx); // 315°
+                let p3 = ny; // 360°
+                let w0 = 1.0 - p0 * p0 * inv_r_sq;
+                let w1 = 1.0 - p1 * p1 * inv_r_sq;
+                let w2 = 1.0 - p2 * p2 * inv_r_sq;
+                let w3 = 1.0 - p3 * p3 * inv_r_sq;
+                0.5 * (w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3)
+            } else {
+                0.0
+            };
+            let dot = (weighted_p * alt.cos() + alt.sin()) / (r_sq + 1.0).sqrt();
             (dot * 127.5 + 127.5).clamp(0.0, 255.0).trunc()
         }
         DemAlgorithm::Slope { z_factor } => {

@@ -4472,6 +4472,8 @@ enum BandAlgorithm {
     /// bytes. It looks at a pixel's neighbours, so the grid is read `buffer` pixels larger
     /// on every side and that border taken off after.
     Hillshade { azimuth: f64, altitude: f64, buffer: usize, z: f64 },
+    /// 4-azimuth weighted multidirectional hillshade (`225°`, `270°`, `315°`, `360°`).
+    MultidirectionalHillshade { altitude: f64, buffer: usize, z: f64 },
     /// Degrees of slope of the first band, the gradient over the grid's pixel size, as float32.
     Slope { buffer: usize, z: f64 },
     /// Compass aspect in degrees `[0, 360)` of the first band, as float32 (NaN where flat).
@@ -4521,6 +4523,11 @@ impl BandAlgorithm {
                 buffer: number("buffer", 3.0) as usize,
                 z: number("z_exaggeration", 1.0),
             },
+            AlgorithmId::MultidirectionalHillshade => Self::MultidirectionalHillshade {
+                altitude: number("altitude", 30.0).clamp(0.0, 90.0),
+                buffer: number("buffer", 3.0) as usize,
+                z: number("z_exaggeration", 1.0),
+            },
             AlgorithmId::Slope => Self::Slope {
                 buffer: number("buffer", 3.0) as usize,
                 z: number("z_exaggeration", 1.0),
@@ -4543,14 +4550,23 @@ impl BandAlgorithm {
     /// The pixels read around the grid on every side, and taken off after.
     fn buffer(&self) -> usize {
         match self {
-            Self::Hillshade { buffer, .. } | Self::Slope { buffer, .. } | Self::Aspect { buffer, .. } => *buffer,
+            Self::Hillshade { buffer, .. }
+            | Self::MultidirectionalHillshade { buffer, .. }
+            | Self::Slope { buffer, .. }
+            | Self::Aspect { buffer, .. } => *buffer,
             _ => 0,
         }
     }
 
-    /// Whether a pixel's value comes from its neighbours too (`hillshade`, `slope`, `aspect`).
+    /// Whether a pixel's value comes from its neighbours too (`hillshade`, `slope`, `aspect`, ...).
     fn looks_around(&self) -> bool {
-        matches!(self, Self::Hillshade { .. } | Self::Slope { .. } | Self::Aspect { .. })
+        matches!(
+            self,
+            Self::Hillshade { .. }
+                | Self::MultidirectionalHillshade { .. }
+                | Self::Slope { .. }
+                | Self::Aspect { .. }
+        )
     }
 
     /// Whether the values are float32, as rio-tiler's statistics then count them.
@@ -4661,6 +4677,41 @@ impl BandAlgorithm {
                     })
                     .collect();
                 one(crop(shaded, width, height, *buffer), "hillshade")
+            }
+            Self::MultidirectionalHillshade { altitude, buffer, z } => {
+                let (down, across) = gradient(&bands[0], width, height)?;
+                let alt = altitude.to_radians();
+                let (sin_alt, cos_alt) = (alt.sin(), alt.cos());
+                let shaded: Vec<f64> = down
+                    .iter()
+                    .zip(&across)
+                    .map(|(gy, gx)| {
+                        let nx = -gx * z;
+                        let ny = gy * z;
+                        let r_sq = nx * nx + ny * ny;
+                        if !r_sq.is_finite() {
+                            return f64::NAN;
+                        }
+                        let weighted_p = if r_sq > 1e-24 {
+                            let s2 = std::f64::consts::FRAC_1_SQRT_2;
+                            let inv_r_sq = 1.0 / r_sq;
+                            let p0 = -s2 * (nx + ny);
+                            let p1 = -nx;
+                            let p2 = s2 * (ny - nx);
+                            let p3 = ny;
+                            let w0 = 1.0 - p0 * p0 * inv_r_sq;
+                            let w1 = 1.0 - p1 * p1 * inv_r_sq;
+                            let w2 = 1.0 - p2 * p2 * inv_r_sq;
+                            let w3 = 1.0 - p3 * p3 * inv_r_sq;
+                            0.5 * (w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3)
+                        } else {
+                            0.0
+                        };
+                        let dot = (weighted_p * cos_alt + sin_alt) / (r_sq + 1.0).sqrt();
+                        (dot * 127.5 + 127.5).clamp(0.0, 255.0).trunc()
+                    })
+                    .collect();
+                one(crop(shaded, width, height, *buffer), "multidirectional_hillshade")
             }
             Self::Slope { buffer, z } => {
                 let (down, across) = gradient(&bands[0], width, height)?;

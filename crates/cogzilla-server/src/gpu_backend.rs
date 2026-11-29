@@ -4164,6 +4164,15 @@ mod tests {
                 1.0,
                 1.0,
             ),
+            (
+                DemAlgorithm::MultidirectionalHillshade {
+                    altitude_deg: 30.0,
+                    z_factor: 1.5,
+                },
+                1.0,
+                1.0,
+                1.0,
+            ),
             (DemAlgorithm::Aspect, 30.0, 45.0, 5e-2),
         ];
         for &(alg, dx, dy, tol) in dem_cases {
