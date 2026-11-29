@@ -706,11 +706,15 @@ struct ZarrQuery {
     coord_crs: Option<u16>,
     dst_crs: Option<u16>,
     shape_mask: bool,
+    area_weighted: bool,
+    stats_opts: Result<crate::stats::StatsOptions, String>,
 }
 
 impl ZarrQuery {
     fn from_parts(common: super::query::RequestParams, zp: super::query::ZarrParams) -> Self {
         let has_key = |names: &[&str]| common.keys.iter().any(|k| names.contains(&k.as_str()));
+        let stats_opts = super::build_stats_options(&common, false).map_err(|e| e.to_string());
+        let area_weighted = common.area_weighted;
         Self {
             url: common.urls.last().cloned(),
             variable: zp.variable,
@@ -732,6 +736,8 @@ impl ZarrQuery {
             coord_crs: zp.coord_crs_raw_epsg,
             dst_crs: zp.dst_crs_raw_epsg.or_else(|| common.dst_crs.map(|(_, epsg)| epsg)),
             shape_mask: common.shape_mask,
+            area_weighted,
+            stats_opts,
         }
     }
 
@@ -2247,6 +2253,22 @@ mod tests {
         let q_bad = ZarrQuery::from_parts(bad.common, zp_bad);
         assert_eq!(q_bad.dst_crs, Some(9999));
         assert!(q_bad.shape_mask, "shape_mask defaults to true");
+        assert!(q_bad.area_weighted, "area_weighted defaults to true");
+
+        let st = super::super::query::parse_zarr_request(
+            "categorical=true&c=10&c=20&p=10&p=90&histogram_bins=5&histogram_range=0,100&area_weighted=false",
+        );
+        let super::super::query::FamilyParams::Zarr(zp_st) = st.family else {
+            unreachable!()
+        };
+        let q_st = ZarrQuery::from_parts(st.common, zp_st);
+        assert!(!q_st.area_weighted);
+        let opts = q_st.stats_opts.expect("valid stats opts");
+        assert!(opts.categorical);
+        assert_eq!(opts.categories, Some(vec![10.0, 20.0]));
+        assert_eq!(opts.percentiles, vec![10.0, 90.0]);
+        assert_eq!(opts.histogram_bins, 5);
+        assert_eq!(opts.histogram_range, Some((0.0, 100.0)));
     }
 
     #[test]

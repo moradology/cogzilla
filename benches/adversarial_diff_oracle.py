@@ -7113,6 +7113,16 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
         "W104 ZARR OGC /tiles & /tiles/WebMercatorQuad",
         "W104 ZARR /WebMercatorQuad/tilejson.json & /map.html",
         "W104 ZARR /WebMercatorQuad/WMTSCapabilities.xml",
+        "W108 ZARR GET /statistics categorical=true & c=10,20",
+        "W108 ZARR GET /statistics p=10,90 & histogram_bins=5 & range",
+        "W108 ZARR POST /statistics area_weighted=false vs true (40N..60N)",
+        "W108 ZARR POST /statistics categorical=true (category_areas == area)",
+        "W108 ZARR /tiles @2x (512x512) & tilesize=128 .npy",
+        "W108 ZARR /tiles resampling=bilinear vs nearest .npy",
+        "W108 ZARR /tiles return_mask=false .npy (1-band no mask)",
+        "W108 ZARR /tiles ?nodata= override .npy",
+        "W108 ZARR 3D ?bidx=1 integer time slice /point",
+        "W108 ZARR /tiles/WGS1984Quad non-3857 TMS .npy (+ Content-Crs)",
     ]
     if not any(wanted(lb) for lb in labels):
         return 0
@@ -7481,6 +7491,16 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
         "W104 ZARR OGC /tiles & /tiles/WebMercatorQuad",
         "W104 ZARR /WebMercatorQuad/tilejson.json & /map.html",
         "W104 ZARR /WebMercatorQuad/WMTSCapabilities.xml",
+        "W108 ZARR GET /statistics categorical=true & c=10,20",
+        "W108 ZARR GET /statistics p=10,90 & histogram_bins=5 & range",
+        "W108 ZARR POST /statistics area_weighted=false vs true (40N..60N)",
+        "W108 ZARR POST /statistics categorical=true (category_areas == area)",
+        "W108 ZARR /tiles @2x (512x512) & tilesize=128 .npy",
+        "W108 ZARR /tiles resampling=bilinear vs nearest .npy",
+        "W108 ZARR /tiles return_mask=false .npy (1-band no mask)",
+        "W108 ZARR /tiles ?nodata= override .npy",
+        "W108 ZARR 3D ?bidx=1 integer time slice /point",
+        "W108 ZARR /tiles/WGS1984Quad non-3857 TMS .npy (+ Content-Crs)",
     ]
     if any(wanted(l) for l in w44_labels):
         def _crc32c_w44(data: bytes) -> int:
@@ -8856,6 +8876,184 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
                     root = ET.fromstring(r.content)
                     ok = root.tag.endswith("Capabilities") and "WebMercatorQuad" in r.text
                     rec(lb, ok, f"root={root.tag.split('}')[-1]} len={len(r.text)}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+        # --- Wave 108: Zarr StatsOptions (categorical, percentiles, histogram, area_weighted) & deep tile/bidx/TMS params ---
+        w108_labels = [l for l in w44_labels if l.startswith("W108 ")]
+        if any(wanted(l) for l in w108_labels):
+            z_cat = w30_dir / "w108_cat.zarr"
+            _mk_z3_coords_w86(z_cat)
+            yy108, xx108 = np.mgrid[0:64, 0:64]
+            cat_arr = np.where(xx108 < 20, 10.0, np.where(xx108 < 44, 20.0, 30.0)).astype(np.float32)
+            ramp_arr = (10.0 + xx108.astype(np.float32) * 2.0 + yy108.astype(np.float32) * 0.5)
+            for vname, varr in [("cls", cat_arr), ("ramp", ramp_arr)]:
+                vd = z_cat / vname
+                vd.mkdir(parents=True, exist_ok=True)
+                (vd / "zarr.json").write_text(json.dumps({
+                    "zarr_format": 3, "node_type": "array", "shape": [64, 64], "data_type": "float32",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 64]}},
+                    "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                    "fill_value": "NaN", "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "dimension_names": ["lat", "lon"], "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]},
+                }))
+                (vd / "c" / "0").mkdir(parents=True, exist_ok=True)
+                (vd / "c" / "0" / "0").write_bytes(np.ascontiguousarray(varr).tobytes())
+
+            lb = "W108 ZARR GET /statistics categorical=true & c=10,20"
+            if wanted(lb):
+                p = f"/zarr/statistics?url={q(z_cat)}&variable=cls&categorical=true&c=10&c=20"
+                r = client.get(cw_base + p)
+                b1 = r.json().get("b1", {}) if r.status_code == 200 else {}
+                hist = b1.get("histogram", [[], []])
+                ok = r.status_code == 200 and hist == [[20 * 64, 24 * 64], [10.0, 20.0]]
+                rec(lb, ok, f"hist={hist}", p)
+
+            lb = "W108 ZARR GET /statistics p=10,90 & histogram_bins=5 & range"
+            if wanted(lb):
+                p = f"/zarr/statistics?url={q(z_cat)}&variable=ramp&p=10&p=90&histogram_bins=5&histogram_range=0,200"
+                r = client.get(cw_base + p)
+                b1 = r.json().get("b1", {}) if r.status_code == 200 else {}
+                hist = b1.get("histogram", [[], []])
+                ok = (
+                    r.status_code == 200 and "percentile_10" in b1 and "percentile_90" in b1
+                    and len(hist[0]) == 5 and len(hist[1]) == 6
+                    and abs(hist[1][0] - 0.0) < 1e-4 and abs(hist[1][-1] - 200.0) < 1e-4
+                )
+                rec(lb, ok, f"p10={b1.get('percentile_10')} p90={b1.get('percentile_90')} bins={len(hist[0])}", p)
+
+            lb = "W108 ZARR POST /statistics area_weighted=false vs true (40N..60N)"
+            if wanted(lb):
+                z_lat = w30_dir / "w108_lat40_60.zarr"
+                z_lat.mkdir(parents=True, exist_ok=True)
+                (z_lat / "zarr.json").write_text(json.dumps({"zarr_format": 3, "node_type": "group", "attributes": {}}))
+                lons_l = np.linspace(0.0 + 0.5 / 64, 1.0 - 0.5 / 64, 64, dtype=np.float64)
+                lats_l = np.linspace(60.0 - 10.0 / 64, 40.0 + 10.0 / 64, 64, dtype=np.float64)
+                for cname, carr in [("lon", lons_l), ("lat", lats_l)]:
+                    cd = z_lat / cname
+                    cd.mkdir(parents=True, exist_ok=True)
+                    (cd / "zarr.json").write_text(json.dumps({
+                        "zarr_format": 3, "node_type": "array", "shape": [64], "data_type": "float64",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64]}},
+                        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                        "fill_value": "NaN", "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                        "dimension_names": [cname], "attributes": {"_ARRAY_DIMENSIONS": [cname]},
+                    }))
+                    (cd / "c").mkdir(parents=True, exist_ok=True)
+                    (cd / "c" / "0").write_bytes(carr.tobytes())
+                vd_l = z_lat / "latval"
+                vd_l.mkdir(parents=True, exist_ok=True)
+                (vd_l / "zarr.json").write_text(json.dumps({
+                    "zarr_format": 3, "node_type": "array", "shape": [64, 64], "data_type": "float32",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [64, 64]}},
+                    "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                    "fill_value": "NaN", "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "dimension_names": ["lat", "lon"], "attributes": {"_ARRAY_DIMENSIONS": ["lat", "lon"]},
+                }))
+                (vd_l / "c" / "0").mkdir(parents=True, exist_ok=True)
+                lat_grid = np.broadcast_to(lats_l[:, None].astype(np.float32), (64, 64)).copy()
+                (vd_l / "c" / "0" / "0").write_bytes(lat_grid.tobytes())
+                poly_l = {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[0.0, 40.0], [1.0, 40.0], [1.0, 60.0], [0.0, 60.0], [0.0, 40.0]]]}}
+                pf = f"/zarr/statistics?url={q(z_lat)}&variable=latval&area_weighted=false"
+                pt = f"/zarr/statistics?url={q(z_lat)}&variable=latval&area_weighted=true"
+                rf, rt = client.post(cw_base + pf, json=poly_l), client.post(cw_base + pt, json=poly_l)
+                mf = rf.json()["properties"]["statistics"]["b1"]["mean"] if rf.status_code == 200 else None
+                mt = rt.json()["properties"]["statistics"]["b1"]["mean"] if rt.status_code == 200 else None
+                ok = mf is not None and mt is not None and abs(mf - 50.0) < 0.05 and 49.2 < mt < 49.5
+                rec(lb, ok, f"unweighted={mf} area_weighted={mt}", pt)
+
+            lb = "W108 ZARR POST /statistics categorical=true (category_areas == area)"
+            if wanted(lb):
+                poly_c = {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[[-122.48, 37.52], [-122.02, 37.52], [-122.02, 37.98], [-122.48, 37.98], [-122.48, 37.52]]]}}
+                p = f"/zarr/statistics?url={q(z_cat)}&variable=cls&categorical=true"
+                r = client.post(cw_base + p, json=poly_c)
+                b1 = r.json().get("properties", {}).get("statistics", {}).get("b1", {}) if r.status_code == 200 else {}
+                ca = b1.get("category_areas", {})
+                area = b1.get("area")
+                ok = r.status_code == 200 and area is not None and area > 0 and set(ca.keys()) == {"10", "20", "30"} and abs(sum(ca.values()) - area) / area < 1e-6
+                rec(lb, ok, f"cats={sorted(ca.keys())} rel_err={(abs(sum(ca.values())-area)/area) if area else None}", p)
+
+            lb = "W108 ZARR /tiles @2x (512x512) & tilesize=128 .npy"
+            if wanted(lb):
+                p2 = f"/zarr/tiles/WebMercatorQuad/10/164/396@2x.npy?url={q(z_cat)}&variable=ramp"
+                p1 = f"/zarr/tiles/WebMercatorQuad/10/164/396.npy?url={q(z_cat)}&variable=ramp&tilesize=128"
+                r2, r1 = client.get(cw_base + p2), client.get(cw_base + p1)
+                a2 = np.load(io.BytesIO(r2.content)) if r2.status_code == 200 else None
+                a1 = np.load(io.BytesIO(r1.content)) if r1.status_code == 200 else None
+                ok = a2 is not None and a1 is not None and a2.shape == (2, 512, 512) and a1.shape == (2, 128, 128)
+                rec(lb, ok, f"@2x={a2.shape if a2 is not None else r2.status_code} ts128={a1.shape if a1 is not None else r1.status_code}", p2)
+
+            lb = "W108 ZARR /tiles resampling=bilinear vs nearest .npy"
+            if wanted(lb):
+                pn = f"/zarr/tiles/WebMercatorQuad/10/164/396.npy?url={q(z_cat)}&variable=ramp&resampling=nearest"
+                pb = f"/zarr/tiles/WebMercatorQuad/10/164/396.npy?url={q(z_cat)}&variable=ramp&resampling=bilinear"
+                rn, rb = client.get(cw_base + pn), client.get(cw_base + pb)
+                if rn.status_code == 200 and rb.status_code == 200:
+                    an, ab = np.load(io.BytesIO(rn.content)), np.load(io.BytesIO(rb.content))
+                    low = np.finfo(an.dtype).min
+                    m = (an[1] > low) & (ab[1] > low)
+                    diff_px = int((np.abs(an[0][m] - ab[0][m]) > 1e-3).sum())
+                    ok = diff_px > 10000 and abs(float(an[0][m].mean()) - float(ab[0][m].mean())) < 2.0
+                    rec(lb, ok, f"diff_px={diff_px} mean_n={float(an[0][m].mean()):.2f} mean_b={float(ab[0][m].mean()):.2f}", pb)
+                else:
+                    rec(lb, False, f"HTTP {rn.status_code}/{rb.status_code}", pb)
+
+            lb = "W108 ZARR /tiles return_mask=false .npy (1-band no mask)"
+            if wanted(lb):
+                p = f"/zarr/tiles/WebMercatorQuad/10/164/396.npy?url={q(z_cat)}&variable=ramp&return_mask=false"
+                r = client.get(cw_base + p)
+                a = np.load(io.BytesIO(r.content)) if r.status_code == 200 else None
+                ok = a is not None and a.shape == (1, 256, 256)
+                rec(lb, ok, f"shape={a.shape if a is not None else r.status_code}", p)
+
+            lb = "W108 ZARR /tiles ?nodata= override .npy"
+            if wanted(lb):
+                p0 = f"/zarr/tiles/WebMercatorQuad/10/164/396.npy?url={q(z_cat)}&variable=cls"
+                p1 = f"/zarr/tiles/WebMercatorQuad/10/164/396.npy?url={q(z_cat)}&variable=cls&nodata=20"
+                r0, r1 = client.get(cw_base + p0), client.get(cw_base + p1)
+                if r0.status_code == 200 and r1.status_code == 200:
+                    a0, a1 = np.load(io.BytesIO(r0.content)), np.load(io.BytesIO(r1.content))
+                    low = np.finfo(a0.dtype).min
+                    v0, v1 = int((a0[1] > low).sum()), int((a1[1] > low).sum())
+                    ok = v0 > 40000 and v1 < v0 - 5000
+                    rec(lb, ok, f"valid_base={v0} valid_nd20={v1}", p1)
+                else:
+                    rec(lb, False, f"HTTP {r0.status_code}/{r1.status_code}", p1)
+
+            lb = "W108 ZARR 3D ?bidx=1 integer time slice /point"
+            if wanted(lb):
+                z_bidx = w30_dir / "w108_3d_bidx.zarr"
+                _mk_z3_coords_w86(z_bidx)
+                vd3 = z_bidx / "stack"
+                vd3.mkdir(parents=True, exist_ok=True)
+                (vd3 / "zarr.json").write_text(json.dumps({
+                    "zarr_format": 3, "node_type": "array", "shape": [2, 64, 64], "data_type": "float32",
+                    "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 64, 64]}},
+                    "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+                    "fill_value": "NaN", "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "dimension_names": ["time", "lat", "lon"], "attributes": {"_ARRAY_DIMENSIONS": ["time", "lat", "lon"]},
+                }))
+                for ti, sv in [(0, 111.0), (1, 222.0)]:
+                    (vd3 / "c" / str(ti) / "0").mkdir(parents=True, exist_ok=True)
+                    (vd3 / "c" / str(ti) / "0" / "0").write_bytes(np.full((64, 64), sv, dtype=np.float32).tobytes())
+                p0 = f"/zarr/point/-122.25,37.75?url={q(z_bidx)}&variable=stack&bidx=1"
+                p1 = f"/zarr/point/-122.25,37.75?url={q(z_bidx)}&variable=stack&bidx=2"
+                r0, r1 = client.get(cw_base + p0), client.get(cw_base + p1)
+                v0 = r0.json()["values"][0] if r0.status_code == 200 else None
+                v1 = r1.json()["values"][0] if r1.status_code == 200 else None
+                rec(lb, v0 == 111.0 and v1 == 222.0, f"bidx1={v0} bidx2={v1}", p1)
+
+            lb = "W108 ZARR /tiles/WGS1984Quad non-3857 TMS .npy (+ Content-Crs)"
+            if wanted(lb):
+                p = f"/zarr/tiles/WGS1984Quad/8/82/74.npy?url={q(z_cat)}&variable=ramp"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    a = np.load(io.BytesIO(r.content))
+                    low = np.finfo(a.dtype).min
+                    v = a[0][a[1] > low]
+                    ccrs = r.headers.get("content-crs", "")
+                    ok = a.shape == (2, 256, 256) and len(v) > 5000 and ccrs == "<http://www.opengis.net/def/crs/EPSG/0/4326>"
+                    rec(lb, ok, f"valid={len(v)} crs={ccrs}", p)
                 else:
                     rec(lb, False, f"HTTP {r.status_code}", p)
 
