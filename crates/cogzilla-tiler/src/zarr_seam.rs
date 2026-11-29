@@ -52,6 +52,33 @@ pub trait ZarrAssetHandle: MaybeSend + MaybeSync {
         &'a self,
         opts: &'a DatasetStatsOpts,
     ) -> BoxZarrFuture<'a, Result<DatasetStatistics, TilerError>>;
+
+    /// Native grid `(bounds, crs)` for `native_preview` rendering (defaults to `None`).
+    fn native_grid(&self) -> Option<([f64; 4], cogzilla_proj::CrsModel)> {
+        None
+    }
+
+    /// Footprint validity mask without fetching data chunks (defaults to `None`, falling back
+    /// to `read`).
+    fn footprint(
+        &self,
+        _bbox: [f64; 4],
+        _crs: &cogzilla_proj::CrsModel,
+        _w: u32,
+        _h: u32,
+        _poly_mask: Option<&cogzilla_zonal::PolygonMask>,
+    ) -> Option<Vec<bool>> {
+        None
+    }
+
+    /// Read a native-preview plane (defaults to `read`).
+    fn read_native_preview<'a>(
+        &'a self,
+        geobox: &'a GeoBox,
+        opts: &'a ReadOpts,
+    ) -> BoxZarrFuture<'a, Result<RasterBuffer, TilerError>> {
+        self.read(geobox, opts)
+    }
 }
 
 /// Optional Zarr opener registered on [`crate::cog::TilerContext`] by `#855`.

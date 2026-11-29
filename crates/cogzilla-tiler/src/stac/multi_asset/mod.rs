@@ -1,13 +1,14 @@
 //! Format-polymorphic multi-asset co-registration and rendering (mixed-resolution COG+COG,
 //! Zarr+Zarr, and mixed COG+Zarr via [`crate::zarr_seam::ZarrAssetHandle`]).
 
+mod dem;
+mod encode;
+mod pansharpen;
+mod render;
+
 use std::sync::Arc;
 
-use bytes::Bytes;
-use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, ExprProgram, OutputFormat, ResampleMode,
-    SpectralExpr,
-};
+use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
@@ -18,11 +19,16 @@ use crate::bbox::render_bbox_impl_with_ortho;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStorage};
 use crate::cog::{BandRequest, TilerContext, block_in_place_if_multithread};
-use crate::encode::{encode_npy_f32_planes, encode_rgba_output};
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
 use crate::plan::{BandSelection, ReadOpts};
 use crate::stac::assets::StacRasterAsset;
+use crate::stac::item::EpochFootprintMode;
+
+pub use self::render::{
+    render_mixed_grid_bbox_with_ortho, render_mixed_raster_bbox_with_ortho,
+    render_multi_asset_bbox, render_multi_asset_bbox_with_ortho,
+};
 
 /// Sample one slot (`Cog` or `Zarr`) into a `(w * h)` `f32` plane in `(eff_bbox, eff_crs)`.
 #[allow(clippy::too_many_arguments)]
@@ -132,7 +138,11 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore>(
                 return_mask: true,
                 ortho: ortho.clone(),
             };
-            let buf = zarr.read(&geobox, &read_opts).await?;
+            let buf = if native_preview {
+                zarr.read_native_preview(&geobox, &read_opts).await?
+            } else {
+                zarr.read(&geobox, &read_opts).await?
+            };
             let n = w * h;
             let mut vals = buf.band_to_f32(0).unwrap_or_else(|| vec![f32::NAN; n]);
             vals.resize(n, f32::NAN);
@@ -144,16 +154,10 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore>(
                 }
             }
             if let Some(pm) = poly_mask {
-                let dx = (eff_bbox[2] - eff_bbox[0]) / (w as f64);
-                let dy = (eff_bbox[3] - eff_bbox[1]) / (h as f64);
-                for row in 0..h {
-                    let cy = eff_bbox[3] - (row as f64 + 0.5) * dy;
-                    for col in 0..w {
-                        let cx = eff_bbox[0] + (col as f64 + 0.5) * dx;
-                        let (lon, lat) = eff_crs.to_lonlat_deg(cx, cy);
-                        if !pm.contains(lon, lat) {
-                            vals[row * w + col] = f32::NAN;
-                        }
+                let keep = pm.rasterize_all_touched(w, h, eff_bbox, eff_crs);
+                for (v, &ok) in vals.iter_mut().zip(keep.iter()) {
+                    if !ok {
+                        *v = f32::NAN;
                     }
                 }
             }
@@ -163,6 +167,9 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore>(
 }
 
 /// Sample footprint mask (`true` where pixel lands inside `asset` and optional `poly_mask`).
+///
+/// Uses `CustomExpr("1")` for COGs so pixels inside the raster footprint return `true` even on
+/// nodata pixels, and delegates to [`ZarrAssetHandle::footprint`] (with `read` fallback) for Zarr.
 #[allow(clippy::too_many_arguments)]
 pub async fn sample_slot_footprint<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -174,11 +181,30 @@ pub async fn sample_slot_footprint<S: CogBlockStore>(
     poly_mask: Option<&PolygonMask>,
     ortho: &OrthoOptions,
 ) -> Result<Vec<bool>, TilerError> {
-    let mask_band = BandRequest::Single {
-        band_1based: 1,
+    let one_prog = ExprProgram::compile("1").map_err(TilerError::BadRequest)?;
+    let mask_band = BandRequest::CustomExpr {
+        prog: one_prog,
         rescale: (0.0, 1.0),
         colormap: ColormapName::Grayscale,
     };
+    sample_slot_footprint_with_mask_band(
+        ctx, asset, eff_bbox, eff_crs, w, h, poly_mask, &mask_band, ortho,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn sample_slot_footprint_with_mask_band<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    asset: &StacRasterAsset,
+    eff_bbox: [f64; 4],
+    eff_crs: &CrsModel,
+    w: usize,
+    h: usize,
+    poly_mask: Option<&PolygonMask>,
+    mask_band: &BandRequest,
+    ortho: &OrthoOptions,
+) -> Result<Vec<bool>, TilerError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
             let single_cog = [Arc::clone(cog)];
@@ -191,7 +217,7 @@ pub async fn sample_slot_footprint<S: CogBlockStore>(
                 w as u32,
                 h as u32,
                 poly_mask,
-                &mask_band,
+                mask_band,
                 ResampleMode::Nearest,
                 OutputFormat::RawF32,
                 None,
@@ -209,6 +235,9 @@ pub async fn sample_slot_footprint<S: CogBlockStore>(
                 .collect())
         }
         StacRasterAsset::Zarr(zarr) => {
+            if let Some(mask) = zarr.footprint(eff_bbox, eff_crs, w as u32, h as u32, poly_mask) {
+                return Ok(mask);
+            }
             let geobox = GeoBox::from_bbox(eff_bbox, eff_crs.clone(), w as u32, h as u32)?;
             let read_opts = ReadOpts {
                 bands: BandSelection::Indices(vec![1]),
@@ -220,10 +249,117 @@ pub async fn sample_slot_footprint<S: CogBlockStore>(
             };
             let buf = zarr.read(&geobox, &read_opts).await?;
             let n = w * h;
-            let alpha = buf.mask.to_alpha_vec(n);
-            Ok(alpha.into_iter().map(|a| a != 0).collect())
+            let mut mask: Vec<bool> = buf.mask.to_alpha_vec(n).into_iter().map(|a| a != 0).collect();
+            if let Some(pm) = poly_mask {
+                let keep = pm.rasterize_all_touched(w, h, eff_bbox, eff_crs);
+                for (m, &ok) in mask.iter_mut().zip(keep.iter()) {
+                    *m &= ok;
+                }
+            }
+            Ok(mask)
         }
     }
+}
+
+/// Combined slot footprint mask across all bands referenced by `prog`, using
+/// [`EpochFootprintMode::Union`] (OR) or [`EpochFootprintMode::Intersection`] (AND).
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_expr_footprint_mask_with_mode<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    assets: &[StacRasterAsset],
+    prog: &ExprProgram,
+    eff_bbox: [f64; 4],
+    eff_crs: &CrsModel,
+    w: usize,
+    h: usize,
+    poly_mask: Option<&PolygonMask>,
+    mask_band: &BandRequest,
+    ortho: &OrthoOptions,
+    mode: EpochFootprintMode,
+    cache: &mut Vec<(usize, Vec<bool>)>,
+) -> Result<Vec<bool>, TilerError> {
+    let slots: Vec<usize> = if prog.used_bands.is_empty() {
+        vec![0]
+    } else {
+        let mut s = Vec::new();
+        for &b in &prog.used_bands {
+            let idx = (b - 1) as usize;
+            if !s.contains(&idx) {
+                s.push(idx);
+            }
+        }
+        s
+    };
+    let mut combined = match mode {
+        EpochFootprintMode::Union => vec![false; w * h],
+        EpochFootprintMode::Intersection => vec![true; w * h],
+    };
+    for slot in slots {
+        let cached_idx = if let Some(pos) = cache.iter().position(|(k, _)| *k == slot) {
+            pos
+        } else {
+            let mask_vec = sample_slot_footprint_with_mask_band(
+                ctx,
+                &assets[slot],
+                eff_bbox,
+                eff_crs,
+                w,
+                h,
+                poly_mask,
+                mask_band,
+                ortho,
+            )
+            .await?;
+            cache.push((slot, mask_vec));
+            cache.len() - 1
+        };
+        let mask_vec = &cache[cached_idx].1;
+        match mode {
+            EpochFootprintMode::Union => {
+                for (dst, &v) in combined.iter_mut().zip(mask_vec.iter()) {
+                    *dst |= v;
+                }
+            }
+            EpochFootprintMode::Intersection => {
+                for (dst, &v) in combined.iter_mut().zip(mask_vec.iter()) {
+                    *dst &= v;
+                }
+            }
+        }
+    }
+    Ok(combined)
+}
+
+/// Combined slot footprint OR-mask across all bands referenced by `prog`.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_expr_footprint_mask<S: CogBlockStore>(
+    ctx: &TilerContext<S>,
+    assets: &[StacRasterAsset],
+    prog: &ExprProgram,
+    eff_bbox: [f64; 4],
+    eff_crs: &CrsModel,
+    w: usize,
+    h: usize,
+    poly_mask: Option<&PolygonMask>,
+    mask_band: &BandRequest,
+    ortho: &OrthoOptions,
+    cache: &mut Vec<(usize, Vec<bool>)>,
+) -> Result<Vec<bool>, TilerError> {
+    resolve_expr_footprint_mask_with_mode(
+        ctx,
+        assets,
+        prog,
+        eff_bbox,
+        eff_crs,
+        w,
+        h,
+        poly_mask,
+        mask_band,
+        ortho,
+        EpochFootprintMode::Union,
+        cache,
+    )
+    .await
 }
 
 /// Evaluate an [`ExprProgram`] over planar `f32` slot planes, respecting `Op::Where` NaN-propagation.
@@ -450,7 +586,6 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore>(
                 block_in_place_if_multithread(n >= 65_536, || {
                     prog.eval_plane_with_halo(&input_slices, w, h, &mut cropped);
                 });
-                // Re-pad into `(w, h)` so the common crop step below is uniform.
                 let mut padded = vec![f32::NAN; n];
                 for r in 0..dst_h {
                     let src_off = r * dst_w;
@@ -539,447 +674,88 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore>(
     })
 }
 
-/// Format-polymorphic multi-asset renderer supporting COG+COG, Zarr+Zarr, and mixed COG+Zarr
-/// compositing, band math, Lupton asinh RGB (CPU + GPU), and HPM pansharpening (#715, #856).
-#[allow(clippy::too_many_arguments)]
-pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore>(
-    ctx: &TilerContext<S>,
-    assets: &[StacRasterAsset],
-    bbox: [f64; 4],
-    dst_crs: &CrsModel,
-    native_preview: bool,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    bands: &BandRequest,
-    resample: ResampleMode,
-    format: OutputFormat,
-    nodata_override: Option<f32>,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    return_mask: bool,
-    unscale: bool,
-    asset_bands: Option<&[u16]>,
-    ortho: &OrthoOptions,
-) -> Result<Bytes, TilerError> {
-    let w = w.clamp(1, 4096);
-    let h = h.clamp(1, 4096);
-    if let Some(pm) = poly_mask {
-        pm.check_work_budget(w.saturating_mul(h))?;
-    }
-    let max_b = assets.len() as u16;
-    let (eff_bbox, eff_crs) = (bbox, dst_crs.clone());
-    let n = w * h;
-    let slot_band_for = |slot_0based: usize| -> u16 {
-        asset_bands
-            .and_then(|sb| sb.get(slot_0based).copied())
-            .unwrap_or(1)
-    };
-    let check_band = |b1: u16| -> Result<usize, TilerError> {
-        if b1 == 0 || b1 > max_b {
-            Err(TilerError::BadRequest(format!(
-                "band b{b1} out of range (dataset has {max_b} assets)"
-            )))
-        } else {
-            Ok((b1 - 1) as usize)
+pub(super) fn collect_needed_bands(bands: &BandRequest, max_b: u16) -> Result<Vec<u16>, TilerError> {
+    let mut needed: Vec<u16> = Vec::new();
+    let mut push_b = |b: u16| -> Result<(), TilerError> {
+        if b == 0 || b > max_b {
+            return Err(TilerError::BadRequest(format!(
+                "band {b} out of range (dataset has {max_b} assets)"
+            )));
         }
+        if !needed.contains(&b) {
+            needed.push(b);
+        }
+        Ok(())
     };
-
-    let sample = |slot: usize| {
-        let asset = &assets[slot];
-        let src_b = slot_band_for(slot);
-        sample_slot_plane(
-            ctx,
-            asset,
-            src_b,
-            eff_bbox,
-            &eff_crs,
-            w,
-            h,
-            poly_mask,
-            resample,
-            nodata_override,
-            return_mask,
-            unscale,
-            ortho,
-            native_preview,
-        )
-    };
-
     match bands {
-        BandRequest::Single {
-            band_1based,
-            rescale,
-            colormap,
-        } => {
-            let slot = check_band(*band_1based)?;
-            let plane = sample(slot).await?;
-            encode_single_plane(&plane, w, h, *rescale, *colormap, custom_lut, color_formula, format, return_mask)
+        BandRequest::Terrain {
+            math: Some(prog), ..
         }
-        BandRequest::Rgb {
-            bands_1based,
-            rescale_min,
-            rescale_max,
+        | BandRequest::Dem {
+            math: Some(prog), ..
         } => {
-            let s0 = check_band(bands_1based[0])?;
-            let s1 = check_band(bands_1based[1])?;
-            let s2 = check_band(bands_1based[2])?;
-            let planes = try_join_all([sample(s0), sample(s1), sample(s2)]).await?;
-            encode_rgb_planes(
-                [&planes[0], &planes[1], &planes[2]],
-                w,
-                h,
-                *rescale_min,
-                *rescale_max,
-                color_formula,
-                format,
-                return_mask,
-            )
+            for &b in &prog.used_bands {
+                push_b(b)?;
+            }
         }
-        BandRequest::LuptonRgb {
-            bands_1based,
-            params,
-        } => {
-            let s0 = check_band(bands_1based[0])?;
-            let s1 = check_band(bands_1based[1])?;
-            let s2 = check_band(bands_1based[2])?;
-            let planes = try_join_all([sample(s0), sample(s1), sample(s2)]).await?;
-            let (p0, p1, p2) = (&planes[0], &planes[1], &planes[2]);
-            if let Some(gpu) = ctx.gpu.as_ref()
-                && let Some(bytes) = gpu.try_eval_lupton_rgb_planes(
-                    [p0.as_slice(), p1.as_slice(), p2.as_slice()],
-                    w,
-                    h,
-                    params,
-                    format,
-                    color_formula,
-                    return_mask,
-                )
-            {
-                ctx.stats
-                    .gpu_dispatches
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok(bytes);
-            }
-            let mut rgba = vec![0u8; n * 4];
-            for i in 0..n {
-                let (r, g, b) = (p0[i], p1[i], p2[i]);
-                if !r.is_finite() || !g.is_finite() || !b.is_finite() {
-                    continue;
-                }
-                let [ro, go, bo] = cogzilla_kernel::lupton_rgb_u8(r, g, b, params);
-                rgba[i * 4] = ro;
-                rgba[i * 4 + 1] = go;
-                rgba[i * 4 + 2] = bo;
-                rgba[i * 4 + 3] = 255;
-            }
-            if let Some(cf) = color_formula {
-                apply_color_formula_rgba(cf, &mut rgba);
-            }
-            Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
+        BandRequest::Single { band_1based, .. }
+        | BandRequest::Complex { band_1based, .. }
+        | BandRequest::Terrain { band_1based, .. }
+        | BandRequest::Dem { band_1based, .. } => push_b(*band_1based)?,
+        BandRequest::ComplexCoherence { bands_1based, .. } => {
+            push_b(bands_1based[0])?;
+            push_b(bands_1based[1])?;
         }
         BandRequest::Spectral {
-            expr,
-            bands_1based,
-            rescale,
-            colormap,
+            expr, bands_1based, ..
         } => {
-            let needed = match expr {
-                SpectralExpr::Evi => 3,
-                _ => 2,
-            };
-            let mut slots = Vec::with_capacity(needed);
-            for &b1 in &bands_1based[..needed] {
-                slots.push(check_band(b1)?);
+            for &b in &bands_1based[..expr.required_bands()] {
+                push_b(b)?;
             }
-            let planes = try_join_all(slots.into_iter().map(sample)).await?;
-            let mut out = vec![f32::NAN; n];
-            for i in 0..n {
-                if planes.iter().any(|p| !p[i].is_finite()) {
-                    continue;
-                }
-                let a = planes[0][i];
-                let b = planes[1][i];
-                let v = match expr {
-                    SpectralExpr::Evi => {
-                        let c = planes[2][i];
-                        let d = a + 6.0 * b - 7.5 * c + 1.0;
-                        if d.abs() > 1e-12 {
-                            2.5 * (a - b) / d
-                        } else {
-                            f32::NAN
-                        }
-                    }
-                    SpectralExpr::Evi2 => {
-                        let d = a + 2.4 * b + 1.0;
-                        if d.abs() > 1e-12 {
-                            2.5 * (a - b) / d
-                        } else {
-                            f32::NAN
-                        }
-                    }
-                    _ => {
-                        let d = a + b;
-                        if d.abs() > 1e-12 {
-                            (a - b) / d
-                        } else {
-                            f32::NAN
-                        }
-                    }
-                };
-                if v.is_finite() {
-                    out[i] = v;
-                }
-            }
-            encode_single_plane(&out, w, h, *rescale, *colormap, custom_lut, color_formula, format, return_mask)
         }
-        BandRequest::CustomExpr {
-            prog,
-            rescale,
-            colormap,
-        } => {
-            let mut needed = Vec::new();
-            for &b1 in &prog.used_bands {
-                let s = check_band(b1)?;
-                if !needed.contains(&s) {
-                    needed.push(s);
-                }
-            }
-            let sampled = try_join_all(needed.iter().map(|&s| async move {
-                Ok::<_, TilerError>((s, sample(s).await?))
-            }))
-            .await?;
-            let mut full = vec![Vec::new(); assets.len()];
-            for (s, p) in sampled {
-                full[s] = p;
-            }
-            let out = eval_expr_on_planes(prog, &full, n)?;
-            encode_single_plane(&out, w, h, *rescale, *colormap, custom_lut, color_formula, format, return_mask)
+        BandRequest::SarRgb { bands_1based, .. } => {
+            push_b(bands_1based[0])?;
+            push_b(bands_1based[1])?;
         }
-        BandRequest::CustomExprRgb {
-            progs,
-            rescale_min,
-            rescale_max,
-        } => {
-            let mut needed = Vec::new();
-            for prog in progs {
-                for &b1 in &prog.used_bands {
-                    let s = check_band(b1)?;
-                    if !needed.contains(&s) {
-                        needed.push(s);
-                    }
+        BandRequest::Rgb { bands_1based, .. }
+        | BandRequest::LuptonRgb { bands_1based, .. } => {
+            push_b(bands_1based[0])?;
+            push_b(bands_1based[1])?;
+            push_b(bands_1based[2])?;
+        }
+        BandRequest::CustomExpr { prog, .. } => {
+            for &b in &prog.used_bands {
+                push_b(b)?;
+            }
+        }
+        BandRequest::CustomExprRgb { progs, .. } => {
+            for p in progs {
+                for &b in &p.used_bands {
+                    push_b(b)?;
                 }
             }
-            let sampled = try_join_all(needed.iter().map(|&s| async move {
-                Ok::<_, TilerError>((s, sample(s).await?))
-            }))
-            .await?;
-            let mut full = vec![Vec::new(); assets.len()];
-            for (s, p) in sampled {
-                full[s] = p;
-            }
-            let p0 = eval_expr_on_planes(&progs[0], &full, n)?;
-            let p1 = eval_expr_on_planes(&progs[1], &full, n)?;
-            let p2 = eval_expr_on_planes(&progs[2], &full, n)?;
-            encode_rgb_planes(
-                [&p0, &p1, &p2],
-                w,
-                h,
-                *rescale_min,
-                *rescale_max,
-                color_formula,
-                format,
-                return_mask,
-            )
         }
         BandRequest::CustomExprMulti { progs } => {
-            let mut needed = Vec::new();
-            for prog in progs {
-                for &b1 in &prog.used_bands {
-                    let s = check_band(b1)?;
-                    if !needed.contains(&s) {
-                        needed.push(s);
-                    }
+            for p in progs {
+                for &b in &p.used_bands {
+                    push_b(b)?;
                 }
             }
-            let sampled = try_join_all(needed.iter().map(|&s| async move {
-                Ok::<_, TilerError>((s, sample(s).await?))
-            }))
-            .await?;
-            let mut full = vec![Vec::new(); assets.len()];
-            for (s, p) in sampled {
-                full[s] = p;
-            }
-            let mut outs = Vec::with_capacity(progs.len());
-            for prog in progs {
-                outs.push(eval_expr_on_planes(prog, &full, n)?);
-            }
-            encode_multi_planes(&outs, w, h, format)
         }
-        BandRequest::MultiBand { bands_1based } => {
-            let mut slots = Vec::with_capacity(bands_1based.len());
-            for &b1 in bands_1based {
-                slots.push(check_band(b1)?);
+        BandRequest::MultiBand { bands_1based } | BandRequest::Speckle { bands_1based, .. } => {
+            for &b in bands_1based {
+                push_b(b)?;
             }
-            let planes = try_join_all(slots.into_iter().map(sample)).await?;
-            encode_multi_planes(&planes, w, h, format)
         }
-        _ => {
-            // Fallback for Dem/Terrain/Pansharpen/Speckle/Complex/SarRgb: delegate single-band or first 3 bands.
-            let s0 = check_band(1)?;
-            let p0 = sample(s0).await?;
-            encode_single_plane(
-                &p0,
-                w,
-                h,
-                (0.0, 255.0),
-                ColormapName::Grayscale,
-                custom_lut,
-                color_formula,
-                format,
-                return_mask,
-            )
+        BandRequest::Pansharpen {
+            bands_1based,
+            band_count,
+            ..
+        } => {
+            for &b in &bands_1based[..usize::from(*band_count)] {
+                push_b(b)?;
+            }
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_single_plane(
-    plane: &[f32],
-    w: usize,
-    h: usize,
-    rescale: (f32, f32),
-    colormap: ColormapName,
-    custom_lut: Option<&CustomColormap>,
-    color_formula: Option<&ColorFormula>,
-    format: OutputFormat,
-    return_mask: bool,
-) -> Result<Bytes, TilerError> {
-    match format {
-        OutputFormat::RawF32 => {
-            let mut out = Vec::with_capacity(plane.len() * 4);
-            for &v in plane {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Ok(Bytes::from(out))
-        }
-        OutputFormat::Npy => Ok(encode_npy_f32_planes(&[plane], w, h)),
-        _ => {
-            let lut = colormap.lut().rgb;
-            let (lo, hi) = rescale;
-            let inv = if (hi - lo).abs() > 1e-12 {
-                1.0 / (hi - lo)
-            } else {
-                0.0
-            };
-            let mut rgba = vec![0u8; plane.len() * 4];
-            for (i, &v) in plane.iter().enumerate() {
-                if !v.is_finite() {
-                    continue;
-                }
-                if let Some(cmap) = custom_lut {
-                    let [r, g, b, a] = cmap.lookup(v, lo, inv);
-                    rgba[i * 4] = r;
-                    rgba[i * 4 + 1] = g;
-                    rgba[i * 4 + 2] = b;
-                    rgba[i * 4 + 3] = a;
-                } else {
-                    let idx = (((v - lo) * inv).clamp(0.0, 1.0) * 255.0).round() as usize;
-                    let rgb = lut[idx.min(255)];
-                    rgba[i * 4] = rgb[0];
-                    rgba[i * 4 + 1] = rgb[1];
-                    rgba[i * 4 + 2] = rgb[2];
-                    rgba[i * 4 + 3] = 255;
-                }
-            }
-            if let Some(cf) = color_formula {
-                apply_color_formula_rgba(cf, &mut rgba);
-            }
-            Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
-        }
-    }
-}
-
-fn apply_color_formula_rgba(cf: &ColorFormula, rgba: &mut [u8]) {
-    for px in rgba.chunks_exact_mut(4) {
-        if px[3] != 0 {
-            let (r, g, b) = cf.apply_rgb(px[0], px[1], px[2]);
-            px[0] = r;
-            px[1] = g;
-            px[2] = b;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_rgb_planes(
-    planes: [&[f32]; 3],
-    w: usize,
-    h: usize,
-    rescale_min: [f32; 3],
-    rescale_max: [f32; 3],
-    color_formula: Option<&ColorFormula>,
-    format: OutputFormat,
-    return_mask: bool,
-) -> Result<Bytes, TilerError> {
-    let n = w * h;
-    match format {
-        OutputFormat::RawF32 => {
-            let mut out = Vec::with_capacity(n * 3 * 4);
-            for p in planes {
-                for &v in p {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            Ok(Bytes::from(out))
-        }
-        OutputFormat::Npy => Ok(encode_npy_f32_planes(&planes, w, h)),
-        _ => {
-            let mut rgba = vec![0u8; n * 4];
-            for i in 0..n {
-                if !planes[0][i].is_finite()
-                    || !planes[1][i].is_finite()
-                    || !planes[2][i].is_finite()
-                {
-                    continue;
-                }
-                for k in 0..3 {
-                    let lo = rescale_min[k];
-                    let hi = rescale_max[k];
-                    let t = if (hi - lo).abs() > 1e-12 {
-                        ((planes[k][i] - lo) / (hi - lo)).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    rgba[i * 4 + k] = (t * 255.0).round() as u8;
-                }
-                rgba[i * 4 + 3] = 255;
-            }
-            if let Some(cf) = color_formula {
-                apply_color_formula_rgba(cf, &mut rgba);
-            }
-            Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
-        }
-    }
-}
-
-fn encode_multi_planes(
-    planes: &[Vec<f32>],
-    w: usize,
-    h: usize,
-    format: OutputFormat,
-) -> Result<Bytes, TilerError> {
-    let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-    match format {
-        OutputFormat::Npy => Ok(encode_npy_f32_planes(&refs, w, h)),
-        _ => {
-            let mut out = Vec::with_capacity(planes.len() * w * h * 4);
-            for p in planes {
-                for &v in p {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            Ok(Bytes::from(out))
-        }
-    }
+    Ok(needed)
 }

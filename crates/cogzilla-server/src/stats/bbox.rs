@@ -8,7 +8,6 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
-use cogzilla_tiler::bbox::ResolvedCogGrid;
 
 use crate::engine::{BandRequest, EngineError, TileEngine};
 use super::{PolygonMask, StatsOptions};
@@ -486,8 +485,8 @@ pub(crate) async fn render_bbox_impl_with_ortho(
     ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<Bytes, EngineError> {
     if cogs.len() > 1 && !crate::engine::cogs_share_base_grid(cogs) {
-        return Box::pin(crate::multi_asset::render_mixed_grid_bbox_with_ortho(
-            engine,
+        return Box::pin(cogzilla_tiler::stac::multi_asset::render_mixed_grid_bbox_with_ortho(
+            &engine.tiler,
             cogs,
             bbox,
             dst_crs,
@@ -506,7 +505,8 @@ pub(crate) async fn render_bbox_impl_with_ortho(
             None,
             ortho,
         ))
-        .await;
+        .await
+        .map_err(Into::into);
     }
     Box::pin(cogzilla_tiler::bbox::render_bbox_impl_with_ortho(
         &engine.tiler,
@@ -527,35 +527,6 @@ pub(crate) async fn render_bbox_impl_with_ortho(
         unscale,
         ortho,
     ))
-    .await
-    .map_err(Into::into)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn resolve_cog_grid_for_bbox(
-    engine: &TileEngine,
-    cogs: &[Arc<OpenedCog>],
-    src_bands_1based: &[u16],
-    bbox: [f64; 4],
-    dst_crs: &CrsModel,
-    w: usize,
-    h: usize,
-    poly_mask: Option<&PolygonMask>,
-    resample: ResampleMode,
-    return_mask: bool,
-) -> Result<Option<ResolvedCogGrid>, EngineError> {
-    cogzilla_tiler::bbox::resolve_cog_grid_for_bbox(
-        &engine.tiler,
-        cogs,
-        src_bands_1based,
-        bbox,
-        dst_crs,
-        w,
-        h,
-        poly_mask,
-        resample,
-        return_mask,
-    )
     .await
     .map_err(Into::into)
 }

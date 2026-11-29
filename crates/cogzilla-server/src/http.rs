@@ -213,7 +213,7 @@ use crate::stac::{
 use cogzilla_kernel::geotiff::{
     GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
 };
-use crate::multi_asset::render_multi_asset_bbox_with_ortho;
+use cogzilla_tiler::stac::multi_asset::render_multi_asset_bbox_with_ortho;
 use crate::stats::{
     PolygonMask, StatsOptions, build_cog_info_geojson_with_ortho, build_cog_info_with_ortho,
     build_cog_validate, build_map_html, build_tilejson_with_ortho, build_wmts_capabilities,
@@ -3640,8 +3640,8 @@ async fn render_scene_crs_bbox(
 ) -> Result<Bytes, EngineError> {
     if cogs.len() > 1 && !TileEngine::on_one_grid(cogs) {
         let slot_bands = vec![1u16; cogs.len()];
-        return crate::multi_asset::render_multi_asset_bbox(
-            engine,
+        return cogzilla_tiler::stac::multi_asset::render_multi_asset_bbox(
+            &engine.tiler,
             cogs,
             &slot_bands,
             bbox,
@@ -3659,7 +3659,8 @@ async fn render_scene_crs_bbox(
             return_mask,
             unscale,
         )
-        .await;
+        .await
+        .map_err(Into::into);
     }
     render_crs_bbox(
         engine,
@@ -4742,9 +4743,13 @@ async fn render_stac_raster_bbox_opt_with_ortho(
         )
         .await;
     }
-    crate::multi_asset::render_mixed_raster_bbox_with_ortho(
-        engine,
-        assets,
+    let tiler_assets: Vec<cogzilla_tiler::stac::StacRasterAsset> = assets
+        .iter()
+        .map(crate::stac::StacRasterAsset::to_tiler_asset)
+        .collect();
+    cogzilla_tiler::stac::multi_asset::render_mixed_raster_bbox_with_ortho(
+        &engine.tiler,
+        &tiler_assets,
         bbox,
         dst_crs,
         native_preview,
@@ -4763,6 +4768,7 @@ async fn render_stac_raster_bbox_opt_with_ortho(
         ortho,
     )
     .await
+    .map_err(Into::into)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4831,7 +4837,7 @@ async fn render_stac_bbox_opt_with_ortho(
 ) -> Result<Bytes, EngineError> {
     if let Some(ab) = slot_bands {
         render_multi_asset_bbox_with_ortho(
-            engine,
+            &engine.tiler,
             cogs,
             ab,
             bbox,
@@ -4851,6 +4857,7 @@ async fn render_stac_bbox_opt_with_ortho(
             ortho,
         )
         .await
+        .map_err(Into::into)
     } else if native_preview {
         render_native_preview(
             engine,

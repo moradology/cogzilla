@@ -7,7 +7,6 @@ pub mod http;
 pub mod openapi;
 pub mod stac;
 pub mod tile_cache;
-pub mod multi_asset;
 pub mod stats;
 pub mod tms;
 pub mod zonal;
