@@ -102,6 +102,17 @@ pub trait ZarrStore: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
+    /// List object/entry names (relative to `prefix`, sorted lexicographically, capped at
+    /// `max_keys`) including leaf objects/files (used for Icechunk branch sequence resolution
+    /// under `refs/branch.<name>/`).
+    fn list_prefix_objects<'a>(
+        &'a self,
+        _prefix: &'a str,
+        _max_keys: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Optional resolver for virtual Zarr stores (Kerchunk, Icechunk) translating logical chunk
     /// keys to inline bytes, store keys, or external byte ranges.
     fn virtual_resolver(&self) -> Option<&dyn crate::virtual_store::VirtualChunkResolver> {
@@ -199,6 +210,16 @@ pub struct ZarrHierarchy {
 }
 
 impl ZarrHierarchy {
+    /// Construct a [`ZarrHierarchy`] from already-parsed Zarr v3 nodes (e.g. an Icechunk
+    /// repository snapshot).
+    pub fn from_v3_nodes(nodes: BTreeMap<String, ZarrNode>) -> Self {
+        Self {
+            version: ZarrVersion::V3,
+            open_mode: OpenMode::V3Consolidated,
+            nodes,
+        }
+    }
+
     /// Open a Zarr store by inspecting its root metadata keys rather than trusting the URL.
     ///
     /// Order of probes:
@@ -792,6 +813,34 @@ impl ZarrStore for MemoryStore {
         let list: Vec<String> = children.into_iter().collect();
         Box::pin(async move { Ok(Some(list)) })
     }
+
+    fn list_prefix_objects<'a>(
+        &'a self,
+        prefix: &'a str,
+        max_keys: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
+        let norm = normalize_path(prefix);
+        let capped = max_keys.clamp(1, 1000);
+        let mut out = BTreeSet::new();
+        for key in self.entries.keys() {
+            let rest = if norm.is_empty() {
+                key.as_str()
+            } else if let Some(r) = key.strip_prefix(&norm).and_then(|s| s.strip_prefix('/')) {
+                r
+            } else if prefix.ends_with('/') {
+                continue;
+            } else if let Some(r) = key.strip_prefix(&norm) {
+                r
+            } else {
+                continue;
+            };
+            if !rest.is_empty() {
+                out.insert(rest.to_string());
+            }
+        }
+        let list: Vec<String> = out.into_iter().take(capped).collect();
+        Box::pin(async move { Ok(Some(list)) })
+    }
 }
 
 /// Local filesystem [`ZarrStore`] rooted at a directory.
@@ -921,6 +970,62 @@ impl ZarrStore for FsStore {
             }
             dirs.sort();
             Ok(Some(dirs))
+        })
+    }
+
+    fn list_prefix_objects<'a>(
+        &'a self,
+        prefix: &'a str,
+        max_keys: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<String>>, ZarrError>> {
+        let ends_slash = prefix.ends_with('/') || prefix.is_empty();
+        let norm = normalize_path(prefix);
+        let dir = self.root.join(&norm);
+        let capped = max_keys.clamp(1, 1000);
+        Box::pin(async move {
+            let (search_dir, name_prefix) = if ends_slash || dir.is_dir() {
+                (dir.clone(), String::new())
+            } else {
+                let parent = dir
+                    .parent()
+                    .unwrap_or(&self.root)
+                    .to_path_buf();
+                let stem = dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                (parent, stem)
+            };
+            let entries = match std::fs::read_dir(&search_dir) {
+                Ok(r) => r,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(Vec::new())),
+                Err(e) => {
+                    return Err(ZarrError::Io {
+                        key: norm,
+                        message: e.to_string(),
+                    });
+                }
+            };
+            let mut out = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|e| ZarrError::Io {
+                    key: norm.clone(),
+                    message: e.to_string(),
+                })?;
+                if let Some(name) = entry.file_name().to_str()
+                    && (name_prefix.is_empty() || name.starts_with(&name_prefix))
+                {
+                    let rel = name.strip_prefix(&name_prefix).unwrap_or(name);
+                    if !rel.is_empty() {
+                        out.push(rel.to_string());
+                    }
+                }
+            }
+            out.sort();
+            out.dedup();
+            out.truncate(capped);
+            Ok(Some(out))
         })
     }
 

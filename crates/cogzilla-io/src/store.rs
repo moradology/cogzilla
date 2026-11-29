@@ -3397,6 +3397,151 @@ impl CogStore {
             Err(e) => Err(IoError::Fs(e)),
         }
     }
+
+    /// List object keys (relative to `uri_prefix`, sorted lexicographically, capped at
+    /// `max_keys`) across local directories, `s3://`, `gs://`, and `az://`/`abfs://`.
+    ///
+    /// Plain `http://`/`https://` origins return [`IoError::Unsupported`] (`501`) because
+    /// static HTTP has no standard object-listing API.
+    pub async fn list_uri_prefix(
+        &self,
+        uri_prefix: &str,
+        max_keys: usize,
+    ) -> Result<Vec<String>, IoError> {
+        crate::allowlist::check_uri_allowed(uri_prefix)?;
+        let capped = max_keys.clamp(1, 1000);
+        let http_uri = uri_prefix.strip_prefix("/vsicurl/").unwrap_or(uri_prefix);
+        if http_uri.starts_with("http://") || http_uri.starts_with("https://") {
+            return Err(IoError::Unsupported(
+                "prefix listing is unavailable on plain HTTP(S) origins (use s3://, gs://, az://, local filesystem, or ?snapshot= / ?tag=)".into(),
+            ));
+        }
+
+        let ends_slash = uri_prefix.ends_with('/');
+        let probe = if ends_slash {
+            format!("{uri_prefix}__probe__")
+        } else {
+            uri_prefix.to_string()
+        };
+        let strip_probe = |k: &str| -> String {
+            if ends_slash {
+                k.strip_suffix("__probe__").unwrap_or(k).to_string()
+            } else {
+                k.to_string()
+            }
+        };
+        let normalize_relative = |keys: Vec<String>, prefix: &str| -> Vec<String> {
+            let mut rel: Vec<String> = keys
+                .into_iter()
+                .filter_map(|k| {
+                    let s = k.strip_prefix(prefix).unwrap_or(&k).trim_start_matches('/');
+                    (!s.is_empty()).then(|| s.to_string())
+                })
+                .collect();
+            rel.sort();
+            rel.dedup();
+            rel.truncate(capped);
+            rel
+        };
+
+        if let Some((bucket, raw_key)) = crate::s3::parse_s3_uri(&probe) {
+            let prefix = strip_probe(raw_key);
+            let cfg = self
+                .s3_cfg
+                .clone()
+                .unwrap_or_else(crate::s3::S3Config::from_env_full);
+            let keys = crate::s3::list_s3_prefix(
+                &self.cloud_client,
+                bucket,
+                &prefix,
+                &cfg,
+                Some(&crate::backend::shared_dynamic_creds()),
+                capped,
+                Some(&self.upstream_limiter),
+                Some(&self.metrics),
+            )
+            .await?;
+            return Ok(normalize_relative(keys, &prefix));
+        }
+        if uri_prefix.starts_with("s3://") || uri_prefix.starts_with("/vsis3/") {
+            return Err(IoError::InvalidUri(uri_prefix.to_string()));
+        }
+
+        if let Some((bucket, raw_key)) = crate::cloud::parse_gcs_uri(&probe) {
+            let prefix = strip_probe(raw_key);
+            let keys = crate::cloud::list_gcs_prefix(
+                &self.cloud_client,
+                bucket,
+                &prefix,
+                &crate::cloud::GcsConfig::from_env(),
+                &crate::backend::shared_gcs_token_cache(),
+                capped,
+                &self.metrics,
+                &self.upstream_limiter,
+            )
+            .await?;
+            return Ok(normalize_relative(keys, &prefix));
+        }
+        if uri_prefix.starts_with("gs://") || uri_prefix.starts_with("/vsigs/") {
+            return Err(IoError::InvalidUri(uri_prefix.to_string()));
+        }
+
+        if let Some(mut target) = crate::cloud::parse_azure_uri(&probe, None) {
+            let prefix = strip_probe(&target.blob);
+            target.blob = prefix.clone();
+            let keys = crate::cloud::list_azure_prefix(
+                &self.cloud_client,
+                &target,
+                &crate::cloud::AzureConfig::from_env(),
+                capped,
+                &self.metrics,
+                &self.upstream_limiter,
+            )
+            .await?;
+            return Ok(normalize_relative(keys, &prefix));
+        }
+        if uri_prefix.starts_with("az://")
+            || uri_prefix.starts_with("abfs://")
+            || uri_prefix.starts_with("abfss://")
+            || uri_prefix.starts_with("/vsiaz/")
+        {
+            return Err(IoError::InvalidUri(uri_prefix.to_string()));
+        }
+
+        let local_raw = crate::backend::resolve_local_or_reject_scheme(uri_prefix)?;
+        let path = std::path::Path::new(local_raw);
+        let (dir, name_prefix) = if ends_slash || path.is_dir() {
+            (path, "")
+        } else {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let stem = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            (parent, stem)
+        };
+        let rd = match std::fs::read_dir(dir) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(IoError::Fs(e)),
+        };
+        let mut names = Vec::new();
+        for entry in rd {
+            let entry = entry?;
+            let fname = entry.file_name();
+            let s = fname.to_string_lossy();
+            if name_prefix.is_empty() || s.starts_with(name_prefix) {
+                let rel = s.strip_prefix(name_prefix).unwrap_or(&s).to_string();
+                if !rel.is_empty() {
+                    names.push(rel);
+                }
+            }
+        }
+        names.sort();
+        names.dedup();
+        names.truncate(capped);
+        Ok(names)
+    }
 }
 
 fn is_cloud_scheme(uri: &str) -> bool {

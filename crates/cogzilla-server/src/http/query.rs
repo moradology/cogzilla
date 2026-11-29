@@ -28,6 +28,9 @@ pub(super) struct ZarrParams {
     pub(super) variable: Option<String>,
     pub(super) group: Option<String>,
     pub(super) sel: Vec<String>,
+    pub(super) snapshot: Option<String>,
+    pub(super) branch: Option<String>,
+    pub(super) tag: Option<String>,
     pub(super) decode_times: bool,
     pub(super) show_times: bool,
     /// Optional `?temporal_op=` reduction across a time slice range (`mean`, `std`, `min`, `max`, `trend_slope`, `anomaly`, `zscore`).
@@ -52,6 +55,9 @@ impl Default for ZarrParams {
             variable: None,
             group: None,
             sel: Vec::new(),
+            snapshot: None,
+            branch: None,
+            tag: None,
             decode_times: true,
             show_times: false,
             temporal_op: None,
@@ -72,7 +78,7 @@ pub(super) enum FamilyParams {
     Stac,
     MosaicJson,
     Searches,
-    Zarr(ZarrParams),
+    Zarr(Box<ZarrParams>),
 }
 
 /// Unified request parameters: shared [`RequestParams`] + per-family extension.
@@ -138,6 +144,9 @@ pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
             "variable" => zp.variable = Some(percent_decode(v)),
             "group" => zp.group = Some(percent_decode(v)),
             "sel" => zp.sel.push(percent_decode(v)),
+            "snapshot" => zp.snapshot = Some(percent_decode(v)),
+            "branch" => zp.branch = Some(percent_decode(v)),
+            "tag" => zp.tag = Some(percent_decode(v)),
             "decode_times" => {
                 if let Some(b) = parse_bool_encoded(v) {
                     zp.decode_times = b;
@@ -217,7 +226,7 @@ pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
     }
     FamilyRequestParams {
         common,
-        family: FamilyParams::Zarr(zp),
+        family: FamilyParams::Zarr(Box::new(zp)),
     }
 }
 

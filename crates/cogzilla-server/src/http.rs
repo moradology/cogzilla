@@ -6598,7 +6598,7 @@ where
     // ------------------------------------------------------------------------
     if let query::FamilyParams::Zarr(zp) = req_family {
         let sub = &segs[1..];
-        return Ok(Box::pin(zarr::handle(req_ctx, method, sub, pq, zp, req)).await);
+        return Ok(Box::pin(zarr::handle(req_ctx, method, sub, pq, *zp, req)).await);
     }
 
     // ------------------------------------------------------------------------

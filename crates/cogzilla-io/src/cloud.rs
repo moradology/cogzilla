@@ -766,6 +766,178 @@ pub async fn read_response_capped(
 }
 
 /// Fetch a byte range `[start, end)` from Google Cloud Storage with AIMD concurrency control and retry.
+pub async fn list_gcs_prefix(
+    client: &reqwest::Client,
+    bucket: &str,
+    prefix: &str,
+    cfg: &GcsConfig,
+    token_cache: &GcsTokenCache,
+    max_keys: usize,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<Vec<String>, IoError> {
+    let capped = max_keys.clamp(1, 1000);
+    let canonical_uri = format!("/{bucket}");
+    let query = format!("max-keys={capped}&prefix={}", encode_query_value(prefix));
+    let url = format!("{}{canonical_uri}?{query}", cfg.endpoint);
+    let hmac_pair = (!cfg.no_sign)
+        .then(|| cfg.hmac_access_key.as_deref().zip(cfg.hmac_secret_key.as_deref()))
+        .flatten();
+    let bearer = if cfg.no_sign {
+        None
+    } else if let Some(t) = &cfg.bearer_token {
+        Some(t.clone())
+    } else if hmac_pair.is_some() {
+        None
+    } else {
+        token_cache.get_bearer(client).await
+    };
+    let redacted = crate::backend::redact_http_url(&url);
+    let body = crate::retry::execute_get_bytes_with_retry(
+        || {
+            let mut req = client.get(&url);
+            if let Some(tok) = &bearer {
+                req = req.header("Authorization", format!("Bearer {tok}"));
+            } else if let Some((ak, sk)) = hmac_pair {
+                let (scheme, after_scheme) = cfg
+                    .endpoint
+                    .split_once("://")
+                    .unwrap_or(("https", cfg.endpoint.as_str()));
+                let (raw_host, ep_path) = match after_scheme.find('/') {
+                    Some(i) => (&after_scheme[..i], after_scheme[i..].trim_end_matches('/')),
+                    None => (after_scheme, ""),
+                };
+                let host_lower = raw_host.to_ascii_lowercase();
+                let norm_host = if (scheme.eq_ignore_ascii_case("https") && host_lower.ends_with(":443"))
+                    || (scheme.eq_ignore_ascii_case("http") && host_lower.ends_with(":80"))
+                {
+                    host_lower.rsplit_once(':').map(|(h, _)| h).unwrap_or(&host_lower)
+                } else {
+                    host_lower.as_str()
+                };
+                let full_canonical = format!("{ep_path}{canonical_uri}");
+                for (k, v) in crate::s3::sign_s3_get_with_query(
+                    ak,
+                    sk,
+                    None,
+                    "auto",
+                    norm_host,
+                    &full_canonical,
+                    &query,
+                    None,
+                    false,
+                ) {
+                    req = req.header(k, v);
+                }
+            }
+            if hmac_pair.is_none()
+                && let Some(proj) = &cfg.user_project
+            {
+                req = req.header("x-goog-user-project", proj);
+            }
+            Ok((req, redacted.clone()))
+        },
+        crate::retry::FetchSpec {
+            range: None,
+            max_bytes: Some(4 * 1024 * 1024),
+            validator: None,
+            max_retries: cfg.max_retries,
+        },
+        limiter,
+        metrics,
+    )
+    .await?;
+    let text = String::from_utf8_lossy(&body);
+    let mut keys = crate::s3::extract_xml_tag_values(&text, "Key");
+    keys.sort();
+    keys.dedup();
+    keys.truncate(capped);
+    Ok(keys)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn list_azure_prefix(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    max_keys: usize,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<Vec<String>, IoError> {
+    let capped = max_keys.clamp(1, 1000);
+    let base = cfg
+        .endpoint_override
+        .clone()
+        .unwrap_or_else(|| format!("https://{}.blob.core.windows.net", target.account));
+    let clean_url = format!("{base}/{}", target.container);
+    let mut url = format!(
+        "{clean_url}?comp=list&maxresults={capped}&prefix={}&restype=container",
+        encode_query_value(&target.blob)
+    );
+    if !cfg.no_sign
+        && let Some(sas) = &cfg.sas_token
+    {
+        url.push('&');
+        url.push_str(sas);
+    }
+    let managed_bearer = if !cfg.no_sign
+        && cfg.sas_token.is_none()
+        && cfg.bearer_token.is_none()
+        && cfg.access_key.is_none()
+    {
+        GLOBAL_AZURE_TOKEN_CACHE
+            .get_or_init(AzureTokenCache::default)
+            .get_bearer(client)
+            .await
+    } else {
+        None
+    };
+    let body = crate::retry::execute_get_bytes_with_retry(
+        || {
+            let mut req = client.get(&url).header("x-ms-version", AZURE_API_VERSION);
+            if !cfg.no_sign && cfg.sas_token.is_none() {
+                if let Some(tok) = cfg.bearer_token.as_deref().or(managed_bearer.as_deref()) {
+                    req = req.header("Authorization", format!("Bearer {tok}"));
+                } else if let Some(key) = &cfg.access_key {
+                    let date_hdr = format_rfc1123_now();
+                    req = req.header("x-ms-date", &date_hdr);
+                    let key_bytes = base64_decode(key).ok_or_else(|| {
+                        IoError::InvalidUri("invalid base64 AZURE_STORAGE_ACCESS_KEY".to_string())
+                    })?;
+                    let canon_hdrs = format!("x-ms-date:{date_hdr}\nx-ms-version:{AZURE_API_VERSION}\n");
+                    let canon_res = format!(
+                        "/{}/{}\ncomp:list\nmaxresults:{capped}\nprefix:{}\nrestype:container",
+                        target.account, target.container, target.blob
+                    );
+                    let sts = format!("GET\n\n\n\n\n\n\n\n\n\n\n\n{canon_hdrs}{canon_res}");
+                    let mut mac = HmacSha256::new_from_slice(&key_bytes).map_err(|_| {
+                        IoError::InvalidUri("invalid AZURE_STORAGE_ACCESS_KEY".to_string())
+                    })?;
+                    mac.update(sts.as_bytes());
+                    let sig = base64_encode(&mac.finalize().into_bytes());
+                    req = req.header("Authorization", format!("SharedKey {}:{sig}", target.account));
+                }
+            }
+            Ok((req, clean_url.clone()))
+        },
+        crate::retry::FetchSpec {
+            range: None,
+            max_bytes: Some(4 * 1024 * 1024),
+            validator: None,
+            max_retries: cfg.max_retries,
+        },
+        limiter,
+        metrics,
+    )
+    .await?;
+    let text = String::from_utf8_lossy(&body);
+    let mut keys = crate::s3::extract_xml_tag_values(&text, "Name");
+    keys.sort();
+    keys.dedup();
+    keys.truncate(capped);
+    Ok(keys)
+}
+
 pub async fn fetch_gcs_range(
     client: &reqwest::Client,
     bucket: &str,

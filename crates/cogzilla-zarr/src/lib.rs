@@ -36,6 +36,7 @@ pub mod codecs;
 pub mod crs;
 pub mod geo;
 pub mod hierarchy;
+pub mod icechunk;
 pub mod kerchunk;
 pub mod kerchunk_parquet;
 pub mod multiscales;
@@ -51,6 +52,7 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 pub use codecs::{MAX_DECODED_CHUNK_BYTES, SUPPORTED_CODECS, decode_chunk_bytes, hdf5_fletcher32};
+pub use icechunk::{IcechunkRef, IcechunkStore};
 pub use virtual_store::{
     ChunkLocation, VirtualChunkResolver, VirtualZarrStore, fetch_chunk_payloads,
     is_local_or_non_remote_uri,
@@ -151,6 +153,8 @@ pub enum ZarrError {
     UnsupportedCalendar { calendar: String, detail: String },
     #[error("store or key {key:?} not found at origin")]
     NotFound { key: String },
+    #[error("unsupported store operation: {detail}")]
+    UnsupportedOperation { detail: String },
     #[error("origin refused access to {key:?} (HTTP {status})")]
     UpstreamRefused { key: String, status: u16 },
     #[error("origin timed out reading {key:?}: {detail}")]

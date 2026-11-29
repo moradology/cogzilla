@@ -39,7 +39,7 @@ pub enum IoError {
     InvalidUri(String),
     #[error("location is not in COGZILLA_ALLOWED_URL_PREFIXES: {0}")]
     Forbidden(String),
-    #[error("unsupported format: {0}")]
+    #[error("unsupported: {0}")]
     Unsupported(String),
     #[error("invalid zone source: {0}")]
     InvalidZone(String),
