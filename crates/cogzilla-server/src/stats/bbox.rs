@@ -2090,7 +2090,12 @@ async fn render_bbox_core(
         && fused_stats.is_none()
         && matches!(
             format,
-            OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::RawRgba | OutputFormat::Npy
+            OutputFormat::Png
+                | OutputFormat::Webp { .. }
+                | OutputFormat::Avif { .. }
+                | OutputFormat::Jxl { .. }
+                | OutputFormat::RawRgba
+                | OutputFormat::Npy
         )
         && let Some(alpha_idx) =
             cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples)
@@ -3357,6 +3362,8 @@ async fn render_bbox_core(
                 OutputFormat::Png
                     | OutputFormat::Webp { .. }
                     | OutputFormat::Jpeg { .. }
+                    | OutputFormat::Avif { .. }
+                    | OutputFormat::Jxl { .. }
                     | OutputFormat::RawRgba
             )
             && let Some((ref gpu, ref stats, primary_id, ref asset_ids)) = gpu_ctx

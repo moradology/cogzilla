@@ -27,8 +27,8 @@ use serde_json::{Value, json};
 
 use super::{
     ParsedQuery, RescaleSpec, apply_unscale_cogs, build_band_request, build_tile_request,
-    parse_bbox4, parse_ext_format, parse_y_scale_ext, percent_decode, read_limited_body,
-    to_http_response_cached,
+    parse_bbox4, parse_ext_format, parse_ext_format_pq, parse_y_scale_ext, percent_decode,
+    read_limited_body, to_http_response_cached,
 };
 use super::array_type::{ArrayRule, wider_type};
 use super::paint::{Paint, formula_levels, rescale_byte};
@@ -3554,7 +3554,7 @@ async fn part_image_of(
     let explicit = ext.map(str::to_string).or_else(|| pq.format_param.clone());
     let format = match explicit.as_deref() {
         None => None,
-        Some(e) => match parse_ext_format(e, pq.webp_quality, pq.jpeg_quality) {
+        Some(e) => match parse_ext_format_pq(e, &pq) {
             Ok(f) => Some(f),
             Err(e) => return engine_error(&e),
         },

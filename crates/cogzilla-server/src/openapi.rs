@@ -154,7 +154,7 @@ fn tms_tilejson_params() -> Vec<Value> {
     vec![
         q_int("minzoom", "Override minimum zoom level"),
         q_int("maxzoom", "Override maximum zoom level"),
-        q_str("tile_format", false, "Tile image format (png, jpg, webp, tif, npy)"),
+        q_str("tile_format", false, "Tile image format (png, jpg, webp, avif, jxl, tif, npy)"),
         q_int("tile_scale", "Tile scale factor (1..4)"),
         q_int("tilesize", "Tile pixel dimension"),
         q_num("buffer", "Tile buffer in pixels"),
@@ -167,7 +167,7 @@ fn wmts_params() -> Vec<Value> {
         q_int("minzoom", "Override minimum zoom level"),
         q_int("maxzoom", "Override maximum zoom level"),
         q_arr("zooms", "string", false, "Per-TMS zoom overrides"),
-        q_str("tile_format", false, "Tile image format (png, jpg, webp, tif)"),
+        q_str("tile_format", false, "Tile image format (png, jpg, webp, avif, jxl, tif)"),
         q_int("tile_scale", "Tile scale factor (1..4)"),
         q_num("buffer", "Tile buffer in pixels"),
         q_int("padding", "Source read padding in pixels"),
@@ -183,7 +183,7 @@ fn map_params() -> Vec<Value> {
         q_int("width", "Output image width in pixels"),
         q_int("height", "Output image height in pixels"),
         q_int("max_size", "Maximum output dimension"),
-        q_str("f", false, "Output image format (png, jpeg, webp, tif, npy)"),
+        q_str("f", false, "Output image format (png, jpeg, webp, avif, jxl, tif, npy)"),
     ]
 }
 
@@ -280,7 +280,7 @@ fn add_family_routes(
     {
         let mut p = tile_path_base();
         p.extend(tile_query());
-        p.push(q_str("format", false, "Output image format override (png, jpg, webp, tif, npy)"));
+        p.push(q_str("format", false, "Output image format override (auto, png, jpg, webp, avif, jxl, tif, npy)"));
         paths.insert(
             format!("{prefix}/tiles/{{tileMatrixSetId}}/{{z}}/{{x}}/{{y}}"),
             json!({ "get": op(tag, &format!("Render {tag} tile (auto format)"), p, "image/png") }),
@@ -288,7 +288,7 @@ fn add_family_routes(
     }
     {
         let mut p = tile_path_base();
-        p.push(path_param("format", "string", "Output image format (png, jpg, webp, tif, npy)"));
+        p.push(path_param("format", "string", "Output image format (png, jpg, webp, avif, jxl, tif, npy)"));
         p.extend(tile_query());
         paths.insert(
             format!("{prefix}/tiles/{{tileMatrixSetId}}/{{z}}/{{x}}/{{y}}.{{format}}"),
@@ -299,7 +299,7 @@ fn add_family_routes(
         let mut p = tile_path_base();
         p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
         p.extend(tile_query());
-        p.push(q_str("format", false, "Output image format override (png, jpg, webp, tif, npy)"));
+        p.push(q_str("format", false, "Output image format override (auto, png, jpg, webp, avif, jxl, tif, npy)"));
         paths.insert(
             format!("{prefix}/tiles/{{tileMatrixSetId}}/{{z}}/{{x}}/{{y}}@{{scale}}x"),
             json!({ "get": op(tag, &format!("Render scaled {tag} tile (auto format)"), p, "image/png") }),
@@ -308,7 +308,7 @@ fn add_family_routes(
     {
         let mut p = tile_path_base();
         p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
-        p.push(path_param("format", "string", "Output image format (png, jpg, webp, tif, npy)"));
+        p.push(path_param("format", "string", "Output image format (png, jpg, webp, avif, jxl, tif, npy)"));
         p.extend(tile_query());
         paths.insert(
             format!("{prefix}/tiles/{{tileMatrixSetId}}/{{z}}/{{x}}/{{y}}@{{scale}}x.{{format}}"),
@@ -370,7 +370,7 @@ fn add_family_routes(
             wms_q.push(q_str("BBOX", false, "Bounding box minx,miny,maxx,maxy"));
             wms_q.push(q_int("WIDTH", "Output image width (1..4096)"));
             wms_q.push(q_int("HEIGHT", "Output image height (1..4096)"));
-            wms_q.push(q_str("FORMAT", false, "Output format (image/png, image/jpeg, image/webp, image/tiff)"));
+            wms_q.push(q_str("FORMAT", false, "Output format (image/png, image/jpeg, image/webp, image/avif, image/jxl, image/tiff)"));
             paths.insert(
                 "/cog/wms".to_string(),
                 json!({ "get": op(tag, "COG OGC WMS 1.1.1 / 1.3.0 (GetCapabilities & GetMap)", wms_q, "image/png") }),
@@ -634,7 +634,7 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         {
             let mut p = tile_coords(with_tms);
             p.extend(tile_query());
-            p.push(q_str("format", false, "Output image format override (png, jpg, webp, tif, npy)"));
+            p.push(q_str("format", false, "Output image format override (auto, png, jpg, webp, avif, jxl, tif, npy)"));
             paths.insert(
                 format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}"),
                 json!({ "get": op(tag, "Serve or dynamically render PMTiles tile (auto format)", p, "image/png") }),
@@ -642,7 +642,7 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         }
         {
             let mut p = tile_coords(with_tms);
-            p.push(path_param("format", "string", "Output image format (png, jpg, webp, tif, npy)"));
+            p.push(path_param("format", "string", "Output image format (png, jpg, webp, avif, jxl, tif, npy)"));
             p.extend(tile_query());
             paths.insert(
                 format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}.{{format}}"),
@@ -653,7 +653,7 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
             let mut p = tile_coords(with_tms);
             p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
             p.extend(tile_query());
-            p.push(q_str("format", false, "Output image format override (png, jpg, webp, tif, npy)"));
+            p.push(q_str("format", false, "Output image format override (auto, png, jpg, webp, avif, jxl, tif, npy)"));
             paths.insert(
                 format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}@{{scale}}x"),
                 json!({ "get": op(tag, "Serve or dynamically render scaled PMTiles tile (auto format)", p, "image/png") }),
@@ -662,7 +662,7 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         {
             let mut p = tile_coords(with_tms);
             p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
-            p.push(path_param("format", "string", "Output image format (png, jpg, webp, tif, npy)"));
+            p.push(path_param("format", "string", "Output image format (png, jpg, webp, avif, jxl, tif, npy)"));
             p.extend(tile_query());
             paths.insert(
                 format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}@{{scale}}x.{{format}}"),
@@ -791,7 +791,7 @@ pub fn build_openapi_spec() -> Value {
         "/colorMaps/{colorMapId}".into(),
         json!({ "get": op("ColorMaps", "Get colormap RGBA LUT or colorbar image", vec![
             path_param("colorMapId", "string", "Colormap identifier"),
-            q_str("f", false, "Response format (json, png, jpg, webp)"),
+            q_str("f", false, "Response format (json, png, jpg, webp, avif, jxl)"),
             q_str("format", false, "Alias for f"),
             q_str("orientation", false, "Colorbar orientation (horizontal or vertical)"),
             q_int("width", "Colorbar width"),

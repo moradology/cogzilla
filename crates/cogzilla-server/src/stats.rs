@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_io::OpenedCog;
+use cogzilla_kernel::avif_fast::{encode_avif_rgb, encode_avif_rgba};
 use cogzilla_kernel::jpeg_fast::encode_jpeg_rgba;
+use cogzilla_kernel::jxl_fast::{encode_jxl_grey_rgba, encode_jxl_rgb, encode_jxl_rgba};
 use cogzilla_kernel::png_fast::{encode_filtered_png, filter_sub_rgb_row, filter_sub_rgba_row};
 use cogzilla_kernel::webp_fast::{encode_webp_rgb, encode_webp_rgba};
 use cogzilla_kernel::{
@@ -265,6 +267,46 @@ fn encode_rgba_output_as(
         OutputFormat::Jpeg { quality } if grey_if_grey => encode_jpeg_rgba(w as u32, h as u32, rgba, quality),
         OutputFormat::Jpeg { quality } => {
             cogzilla_kernel::jpeg_fast::encode_jpeg_rgba_colour(w as u32, h as u32, rgba, quality)
+        }
+        OutputFormat::Avif { quality, speed } => {
+            if !return_mask {
+                let mut rgb = vec![0u8; w * h * 3];
+                for i in 0..(w * h) {
+                    if rgba[i * 4 + 3] != 0 {
+                        rgb[i * 3] = rgba[i * 4];
+                        rgb[i * 3 + 1] = rgba[i * 4 + 1];
+                        rgb[i * 3 + 2] = rgba[i * 4 + 2];
+                    }
+                }
+                encode_avif_rgb(w as u32, h as u32, &rgb, quality, speed)
+            } else {
+                encode_avif_rgba(w as u32, h as u32, rgba, quality, speed)
+            }
+        }
+        OutputFormat::Jxl { quality, lossless } => {
+            let pixels = w.saturating_mul(h);
+            let is_gray = grey_if_grey
+                && rgba
+                    .chunks_exact(4)
+                    .take(pixels)
+                    .all(|p| p[3] == 0 || (p[0] == p[1] && p[1] == p[2]));
+            if is_gray {
+                let all_opaque = !return_mask
+                    || rgba.chunks_exact(4).take(pixels).all(|p| p[3] == 255);
+                encode_jxl_grey_rgba(w as u32, h as u32, rgba, all_opaque, quality, lossless)
+            } else if !return_mask {
+                let mut rgb = vec![0u8; pixels * 3];
+                for i in 0..pixels {
+                    if rgba[i * 4 + 3] != 0 {
+                        rgb[i * 3] = rgba[i * 4];
+                        rgb[i * 3 + 1] = rgba[i * 4 + 1];
+                        rgb[i * 3 + 2] = rgba[i * 4 + 2];
+                    }
+                }
+                encode_jxl_rgb(w as u32, h as u32, &rgb, quality, lossless)
+            } else {
+                encode_jxl_rgba(w as u32, h as u32, rgba, quality, lossless)
+            }
         }
         OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 | OutputFormat::RawRgba => {
             Bytes::copy_from_slice(rgba)

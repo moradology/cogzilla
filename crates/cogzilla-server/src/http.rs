@@ -192,7 +192,9 @@ use self::geo::{
 use self::geo::cog_standard_epsg;
 use self::wms::handle_cog_wms;
 #[cfg(test)]
-use self::wms::{build_wms_capabilities, parse_wms_format};
+use self::wms::build_wms_capabilities;
+#[cfg(test)]
+use self::wms::parse_wms_format;
 
 use crate::catalog::{MosaicJsonCatalog, SceneCatalog, load_catalog_json_str};
 use crate::engine::{BandRequest, EngineError, TileEngine, TileRequest};
@@ -924,7 +926,9 @@ fn geotiff_render_format(
         } else {
             OutputFormat::RawF32
         }
-    } else if fmt == OutputFormat::Npy && can_exact_f64 {
+    } else if scientific_jxl_kind(fmt, ct, pq, source_cog, bands, sample_type).is_some() {
+        OutputFormat::Npy
+    } else if fmt == OutputFormat::Npy && ct != "image/jxl" && can_exact_f64 {
         OutputFormat::NpyF64
     } else {
         fmt
@@ -959,6 +963,218 @@ fn wants_u16_png(
         && (TileEngine::value_bands(bands) + usize::from(pq.return_mask)) <= 4
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScientificJxlKind {
+    Uint16,
+    Float32,
+}
+
+fn scientific_jxl_kind(
+    fmt: OutputFormat,
+    ct: &str,
+    pq: &ParsedQuery,
+    source_cog: Option<&cogzilla_io::OpenedCog>,
+    bands: &BandRequest,
+    sample_type: cogzilla_raster::SampleType,
+) -> Option<ScientificJxlKind> {
+    if !matches!(fmt, OutputFormat::Jxl { .. }) || ct != "image/jxl" {
+        return None;
+    }
+    if !pq.rescale.is_empty()
+        || pq.colormap_explicit
+        || pq.custom_colormap_json.is_some()
+        || pq.color_formula.is_some()
+    {
+        return None;
+    }
+    match bands {
+        BandRequest::Terrain { .. } | BandRequest::LuptonRgb { .. } => None,
+        BandRequest::Dem { algorithm, .. } => {
+            if let Some(name) = pq.algorithm.as_deref()
+                && let Some(def) = crate::algorithms::lookup_algorithm(name)
+            {
+                return (!def.out_dtype.is_uint8()).then_some(ScientificJxlKind::Float32);
+            }
+            (!matches!(
+                algorithm,
+                cogzilla_kernel::DemAlgorithm::Hillshade { .. }
+                    | cogzilla_kernel::DemAlgorithm::MultidirectionalHillshade { .. }
+                    | cogzilla_kernel::DemAlgorithm::Contours { .. }
+            ))
+            .then_some(ScientificJxlKind::Float32)
+        }
+        BandRequest::Single { .. } => {
+            if pq.unscale {
+                Some(ScientificJxlKind::Float32)
+            } else if source_cog.is_some_and(|c| c.index.color_map.is_some()) {
+                None
+            } else {
+                match sample_type {
+                    cogzilla_raster::SampleType::Uint12 | cogzilla_raster::SampleType::Uint16 => {
+                        Some(ScientificJxlKind::Uint16)
+                    }
+                    cogzilla_raster::SampleType::Uint8 => None,
+                    _ => Some(ScientificJxlKind::Float32),
+                }
+            }
+        }
+        BandRequest::Rgb { .. } | BandRequest::Pansharpen { .. } => {
+            if pq.unscale {
+                Some(ScientificJxlKind::Float32)
+            } else {
+                match sample_type {
+                    cogzilla_raster::SampleType::Uint12 | cogzilla_raster::SampleType::Uint16 => {
+                        Some(ScientificJxlKind::Uint16)
+                    }
+                    cogzilla_raster::SampleType::Uint8 => None,
+                    _ => Some(ScientificJxlKind::Float32),
+                }
+            }
+        }
+        BandRequest::MultiBand { .. } => {
+            if pq.unscale {
+                Some(ScientificJxlKind::Float32)
+            } else {
+                match sample_type {
+                    cogzilla_raster::SampleType::Uint12 | cogzilla_raster::SampleType::Uint16 => {
+                        Some(ScientificJxlKind::Uint16)
+                    }
+                    _ => Some(ScientificJxlKind::Float32),
+                }
+            }
+        }
+        BandRequest::CustomExpr { .. }
+        | BandRequest::CustomExprRgb { .. }
+        | BandRequest::CustomExprMulti { .. }
+        | BandRequest::Speckle { .. }
+        | BandRequest::Spectral { .. }
+        | BandRequest::SarRgb { .. } => Some(ScientificJxlKind::Float32),
+    }
+}
+
+fn encode_scientific_jxl_from_npy(
+    npy: &[u8],
+    out_bands: usize,
+    w: u32,
+    h: u32,
+    kind: ScientificJxlKind,
+    nodata: Option<f32>,
+) -> Bytes {
+    let data_start = if npy.starts_with(b"\x93NUMPY") && npy.len() >= 10 {
+        let major = npy[6];
+        if major == 1 {
+            let hlen = u16::from_le_bytes([npy[8], npy[9]]) as usize;
+            10 + hlen
+        } else if major >= 2 && npy.len() >= 12 {
+            let hlen = u32::from_le_bytes([npy[8], npy[9], npy[10], npy[11]]) as usize;
+            12 + hlen
+        } else {
+            return Bytes::new();
+        }
+    } else {
+        0
+    };
+    let payload = npy.get(data_start..).unwrap_or(&[]);
+    let npix = (w as usize).saturating_mul(h as usize);
+    let plane_bytes = npix.saturating_mul(4);
+    if npix == 0 || out_bands == 0 || payload.len() < out_bands.saturating_mul(plane_bytes) {
+        return Bytes::new();
+    }
+    match kind {
+        ScientificJxlKind::Uint16 => {
+            let nd_u16 = nodata
+                .filter(|nd| nd.is_finite() && *nd >= 0.0 && *nd <= 65535.0)
+                .map(|nd| nd.round() as u16)
+                .unwrap_or(0);
+            let planes: Vec<Vec<u16>> = (0..out_bands)
+                .map(|b| {
+                    let slice = &payload[b * plane_bytes..(b + 1) * plane_bytes];
+                    slice
+                        .chunks_exact(4)
+                        .map(|c| {
+                            let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                            if v.is_nan() {
+                                nd_u16
+                            } else {
+                                v.round().clamp(0.0, 65535.0) as u16
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let refs: Vec<&[u16]> = planes.iter().map(Vec::as_slice).collect();
+            Bytes::from(cogzilla_codec::jxl_encode::encode_jxl_u16_bands(w, h, &refs))
+        }
+        ScientificJxlKind::Float32 => {
+            let planes: Vec<Vec<f32>> = (0..out_bands)
+                .map(|b| {
+                    let slice = &payload[b * plane_bytes..(b + 1) * plane_bytes];
+                    slice
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect()
+                })
+                .collect();
+            let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+            Bytes::from(cogzilla_codec::jxl_encode::encode_jxl_f32_bands(w, h, &refs))
+        }
+    }
+}
+
+async fn finalize_scientific_jxl(
+    engine: &TileEngine,
+    data: Bytes,
+    spec: Option<(usize, ScientificJxlKind, Option<f32>)>,
+    w: u32,
+    h: u32,
+) -> Result<Bytes, EngineError> {
+    let Some((out_bands, kind, nodata)) = spec else {
+        return Ok(data);
+    };
+    if (w as usize).saturating_mul(h as usize) > 512 * 512 {
+        Ok(engine
+            .store
+            .run_heavy_cpu(move || {
+                encode_scientific_jxl_from_npy(&data, out_bands, w, h, kind, nodata)
+            })
+            .await?)
+    } else {
+        Ok(encode_scientific_jxl_from_npy(&data, out_bands, w, h, kind, nodata))
+    }
+}
+
+async fn encode_rgba_output_heavy(
+    engine: &TileEngine,
+    w: usize,
+    h: usize,
+    rgba: Bytes,
+    format: OutputFormat,
+    return_mask: bool,
+) -> Result<Bytes, EngineError> {
+    if w.saturating_mul(h) > 512 * 512
+        && matches!(format, OutputFormat::Avif { .. } | OutputFormat::Jxl { .. })
+    {
+        Ok(engine
+            .store
+            .run_heavy_cpu(move || encode_rgba_output(w, h, &rgba, format, return_mask))
+            .await?)
+    } else {
+        Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
+    }
+}
+
+fn make_jxl_spec(
+    orig_fmt: OutputFormat,
+    ct: &str,
+    pq: &ParsedQuery,
+    source_cog: Option<&cogzilla_io::OpenedCog>,
+    bands: &BandRequest,
+    st: cogzilla_raster::SampleType,
+) -> Option<(usize, ScientificJxlKind, Option<f32>)> {
+    scientific_jxl_kind(orig_fmt, ct, pq, source_cog, bands, st)
+        .map(|kind| (bands.output_bands(), kind, pq.nodata.or(source_cog.and_then(|c| c.index.nodata))))
+}
+
 fn render_output_format(
     fmt: OutputFormat,
     ct: &str,
@@ -970,6 +1186,8 @@ fn render_output_format(
 ) -> OutputFormat {
     if wants_u16_png(fmt, ct, pq, source_cog, bands, sample_type) {
         OutputFormat::RawF32
+    } else if scientific_jxl_kind(fmt, ct, pq, source_cog, bands, sample_type).is_some() {
+        OutputFormat::Npy
     } else {
         geotiff_render_format(fmt, ct, pq, source_cog, bands, sample_type, allow_f64)
     }
@@ -1560,6 +1778,37 @@ fn finalize_image_output(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn finalize_image_output_with_jxl(
+    engine: &TileEngine,
+    data: Bytes,
+    ct: &'static str,
+    fmt: OutputFormat,
+    auto_fmt: bool,
+    jxl_spec: Option<(usize, ScientificJxlKind, Option<f32>)>,
+    out_w: u32,
+    out_h: u32,
+    bbox: [f64; 4],
+    epsg: u16,
+    jpeg_quality: u8,
+    return_mask: bool,
+) -> Result<(Bytes, &'static str), EngineError> {
+    let (data, out_ct) = finalize_image_output(
+        data,
+        ct,
+        fmt,
+        auto_fmt,
+        out_w,
+        out_h,
+        bbox,
+        epsg,
+        jpeg_quality,
+        return_mask,
+    );
+    let data = finalize_scientific_jxl(engine, data, jxl_spec, out_w, out_h).await?;
+    Ok((data, out_ct))
+}
+
 fn attach_x_assets<B>(resp: &mut Response<B>, assets: &[String]) {
     if assets.is_empty() || !resp.status().is_success() {
         return;
@@ -1588,27 +1837,66 @@ fn attach_x_failed_assets<B>(resp: &mut Response<B>, failed: &[String]) {
     }
 }
 
-fn parse_ext_format(
+fn parse_ext_format_with_quality(
     ext: &str,
     webp_quality: Option<f32>,
     jpeg_quality: u8,
+    avif_quality: u8,
+    jxl_quality: Option<f32>,
+    quality_lossless: bool,
 ) -> Result<(OutputFormat, &'static str), EngineError> {
     match ext {
         "png" | "pngraw" | "" => Ok((OutputFormat::Png, "image/png")),
         "tif" | "tiff" => Ok((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE)),
         "webp" => Ok((
             OutputFormat::Webp {
-                quality: webp_quality,
+                quality: if quality_lossless { None } else { webp_quality },
             },
             "image/webp",
         )),
         "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: jpeg_quality }, "image/jpeg")),
+        "avif" => Ok((
+            OutputFormat::Avif {
+                quality: if quality_lossless { 100 } else { avif_quality },
+                speed: crate::config::Config::global().avif_speed,
+            },
+            "image/avif",
+        )),
+        "jxl" => Ok((
+            OutputFormat::Jxl {
+                quality: if quality_lossless { None } else { jxl_quality },
+                lossless: quality_lossless || jxl_quality.is_none(),
+            },
+            "image/jxl",
+        )),
         "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
         "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
         other => Err(EngineError::BadRequest(format!(
-            "unsupported format '.{other}' (use .png, .webp, .jpg, or .f32)"
+            "unsupported format '.{other}' (use .png, .webp, .jpg, .avif, .jxl, or .f32)"
         ))),
     }
+}
+
+fn parse_ext_format(
+    ext: &str,
+    webp_quality: Option<f32>,
+    jpeg_quality: u8,
+) -> Result<(OutputFormat, &'static str), EngineError> {
+    parse_ext_format_with_quality(ext, webp_quality, jpeg_quality, 75, None, false)
+}
+
+fn parse_ext_format_pq(
+    ext: &str,
+    pq: &ParsedQuery,
+) -> Result<(OutputFormat, &'static str), EngineError> {
+    parse_ext_format_with_quality(
+        ext,
+        pq.webp_quality,
+        pq.jpeg_quality,
+        pq.avif_quality,
+        pq.jxl_quality,
+        pq.quality_lossless,
+    )
 }
 
 /// Fold GDAL `scale`/`offset` into rescale bounds when `?unscale=true` (zero per-pixel cost!).
@@ -2877,7 +3165,7 @@ async fn build_resolved_tile_request_for_tms(
     typed_arrays: bool,
 ) -> Result<(TileRequest, &'static str, Option<String>), EngineError> {
     let eff_ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-    let (format, content_type) = parse_ext_format(eff_ext, pq.webp_quality, pq.jpeg_quality)?;
+    let (format, content_type) = parse_ext_format_pq(eff_ext, pq)?;
     let source_cog = cogs.first().map(Arc::as_ref);
     let eff_default_bands = match source_cog {
         Some(c) if default_bands == c.index.full_res().samples_per_pixel => {
@@ -2996,7 +3284,7 @@ fn build_tile_request_for_tms(
         )));
     }
     let eff_ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-    let (format, content_type) = parse_ext_format(eff_ext, pq.webp_quality, pq.jpeg_quality)?;
+    let (format, content_type) = parse_ext_format_pq(eff_ext, pq)?;
     let eff_default_bands = match source_cog {
         Some(c) if default_bands == c.index.full_res().samples_per_pixel => {
             data_band_count(c.index.full_res())
@@ -4481,6 +4769,7 @@ async fn render_mosaic_bbox_composite(
     let mut any_ok = false;
     let mut last_err: Option<EngineError> = None;
     let mut used_assets: Vec<String> = Vec::new();
+    let mut first_jxl_spec: Option<(usize, ScientificJxlKind, Option<f32>)> = None;
 
     for (scene_i, u) in urls.iter().enumerate() {
         if scene_i > 0 {
@@ -4504,6 +4793,9 @@ async fn render_mosaic_bbox_composite(
         let scene_fmt = *eff_fmt.get_or_insert_with(|| {
             geotiff_render_format(fmt, ct, pq, Some(&cogs[0]), &bands, full.sample_type, false)
         });
+        if first_jxl_spec.is_none() {
+            first_jxl_spec = make_jxl_spec(fmt, ct, pq, Some(&cogs[0]), &bands, full.sample_type);
+        }
         let is_f32_out = matches!(scene_fmt, OutputFormat::RawF32 | OutputFormat::Npy);
         if !is_f32_out {
             match bands {
@@ -4574,17 +4866,18 @@ async fn render_mosaic_bbox_composite(
                 pq.unscale,
             )
             .await?;
+            let out = wrap_geotiff_fmt(
+                d,
+                ct,
+                scene_fmt,
+                out_w,
+                out_h,
+                bbox,
+                epsg,
+                pq.return_mask,
+            );
             return Ok((
-                wrap_geotiff_fmt(
-                    d,
-                    ct,
-                    scene_fmt,
-                    out_w,
-                    out_h,
-                    bbox,
-                    epsg,
-                    pq.return_mask,
-                ),
+                finalize_scientific_jxl(engine, out, first_jxl_spec, out_w, out_h).await?,
                 vec![u.clone()],
             ));
         }
@@ -4741,7 +5034,7 @@ async fn render_mosaic_bbox_composite(
                 raw_buf.extend_from_slice(&v.to_le_bytes());
             }
             let raw = raw_buf.freeze();
-            if matches!(final_fmt, OutputFormat::Npy) && ct != GEOTIFF_CONTENT_TYPE {
+            if matches!(final_fmt, OutputFormat::Npy) && ct != GEOTIFF_CONTENT_TYPE && ct != "image/jxl" {
                 return Ok((
                     cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
                         raw,
@@ -4752,6 +5045,17 @@ async fn render_mosaic_bbox_composite(
                     ),
                     used_assets,
                 ));
+            }
+            if matches!(final_fmt, OutputFormat::Npy) && ct == "image/jxl" {
+                let npy = cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
+                    raw,
+                    out_nb,
+                    out_h,
+                    out_w,
+                    pq.return_mask,
+                );
+                let jxl = finalize_scientific_jxl(engine, npy, first_jxl_spec, out_w, out_h).await?;
+                return Ok((jxl, used_assets));
             }
             return Ok((
                 wrap_geotiff_fmt(
@@ -4783,7 +5087,15 @@ async fn render_mosaic_bbox_composite(
             pq,
             first_lut.as_ref(),
         )?;
-        let data = encode_rgba_output(out_w as usize, out_h as usize, &rgba, final_fmt, pq.return_mask);
+        let data = encode_rgba_output_heavy(
+            engine,
+            out_w as usize,
+            out_h as usize,
+            Bytes::from(rgba),
+            final_fmt,
+            pq.return_mask,
+        )
+        .await?;
         return Ok((
             wrap_geotiff_fmt(
                 data,
@@ -4799,7 +5111,19 @@ async fn render_mosaic_bbox_composite(
         ));
     }
     let acc = acc_rgba.unwrap_or_else(|| vec![0u8; total_px * 4]);
-    let data = if let Some(gpu) = engine.accelerated() {
+    let data = if (out_w as usize).saturating_mul(out_h as usize) > 512 * 512
+        && matches!(final_fmt, OutputFormat::Avif { .. } | OutputFormat::Jxl { .. })
+    {
+        encode_rgba_output_heavy(
+            engine,
+            out_w as usize,
+            out_h as usize,
+            Bytes::from(acc),
+            final_fmt,
+            pq.return_mask,
+        )
+        .await?
+    } else if let Some(gpu) = engine.accelerated() {
         gpu.encode_rgba_output(out_w as usize, out_h as usize, &acc, final_fmt, pq.return_mask)
     } else {
         encode_rgba_output(out_w as usize, out_h as usize, &acc, final_fmt, pq.return_mask)
@@ -6521,8 +6845,7 @@ where
                             let mut pq_tile = pq.clone();
                             let auto_etag = if pq_tile.has_percentile_rescale() {
                                 let ext_eff = ext.or(pq_tile.format_param.as_deref()).unwrap_or("png");
-                                let (fmt_probe, ct_probe) =
-                                    parse_ext_format(ext_eff, pq_tile.webp_quality, pq_tile.jpeg_quality)?;
+                                let (fmt_probe, ct_probe) = parse_ext_format_pq(ext_eff, &pq_tile)?;
                                 crate::stats::auto_rescale::resolve_cog_rescale(
                                     &engine,
                                     &mut pq_tile,
@@ -6538,6 +6861,8 @@ where
                                 None
                             };
                             let pq = &pq_tile;
+                            let eff_ext = ext.or(pq.format_param.as_deref()).unwrap_or("png");
+                            let (orig_fmt, orig_ct) = parse_ext_format_pq(eff_ext, pq)?;
                             let (mut treq, ct) = build_tile_request(
                                 Some(&engine),
                                 TileCoord { z, x, y },
@@ -6549,6 +6874,14 @@ where
                                 false,
                                 Some(&cogs[0]),
                             )?;
+                            let jxl_spec = make_jxl_spec(
+                                orig_fmt,
+                                orig_ct,
+                                pq,
+                                Some(&cogs[0]),
+                                &treq.bands,
+                                st,
+                            );
                             if pq.unscale {
                                 apply_unscale_cogs(&mut treq.bands, &cogs, None);
                             }
@@ -6615,6 +6948,7 @@ where
                                     3857,
                                     pq.return_mask,
                                 );
+                                let data = finalize_scientific_jxl(&engine, data, jxl_spec, out_dim, out_dim).await?;
                                 Ok((data, ct, auto_etag))
                             } else if (pq.color_formula.is_some() || !pq.return_mask)
                                 && !matches!(treq.format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64)
@@ -6656,6 +6990,7 @@ where
                                     3857,
                                     pq.return_mask,
                                 );
+                                let b = finalize_scientific_jxl(&engine, b, jxl_spec, treq.tile_size, treq.tile_size).await?;
                                 Ok((b, ct, auto_etag))
                             }
                         })
@@ -6718,14 +7053,38 @@ where
                     .map(|b| (b, "image/jpeg")),
                     Some("webp") => get_colormap_image(
                         id,
-                        OutputFormat::Webp { quality: pq.webp_quality },
+                        OutputFormat::Webp {
+                            quality: if pq.quality_lossless { None } else { pq.webp_quality },
+                        },
                         pq.orientation_vertical,
                         pq.width,
                         pq.height,
                     )
                     .map(|b| (b, "image/webp")),
+                    Some("avif") => get_colormap_image(
+                        id,
+                        OutputFormat::Avif {
+                            quality: if pq.quality_lossless { 100 } else { pq.avif_quality },
+                            speed: crate::config::Config::global().avif_speed,
+                        },
+                        pq.orientation_vertical,
+                        pq.width,
+                        pq.height,
+                    )
+                    .map(|b| (b, "image/avif")),
+                    Some("jxl") => get_colormap_image(
+                        id,
+                        OutputFormat::Jxl {
+                            quality: if pq.quality_lossless { None } else { pq.jxl_quality },
+                            lossless: pq.quality_lossless || pq.jxl_quality.is_none(),
+                        },
+                        pq.orientation_vertical,
+                        pq.width,
+                        pq.height,
+                    )
+                    .map(|b| (b, "image/jxl")),
                     Some(other) => Err(EngineError::BadRequest(format!(
-                        "unsupported colormap format '{other}' (use json, html, npy, png, jpg, or webp)"
+                        "unsupported colormap format '{other}' (use json, html, npy, png, jpg, webp, avif, or jxl)"
                     ))),
                 }
             }

@@ -1329,6 +1329,14 @@ pub(crate) async fn render_mixed_raster_bbox(
     {
         cf.apply_buffer_in_place(&mut rgba, 4);
     }
+    if w.saturating_mul(h) > 512 * 512
+        && matches!(format, OutputFormat::Avif { .. } | OutputFormat::Jxl { .. })
+    {
+        return Ok(engine
+            .store
+            .run_heavy_cpu(move || encode_rgba_output(w, h, &rgba, format, return_mask))
+            .await?);
+    }
     Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
 }
 
@@ -1493,6 +1501,14 @@ async fn render_pansharpen_strips(
 
     if let Some(cf) = color_formula {
         cf.apply_buffer_in_place(&mut rgba, 4);
+    }
+    if w.saturating_mul(h) > 512 * 512
+        && matches!(format, OutputFormat::Avif { .. } | OutputFormat::Jxl { .. })
+    {
+        return Ok(engine
+            .store
+            .run_heavy_cpu(move || encode_rgba_output(w, h, &rgba, format, return_mask))
+            .await?);
     }
     Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
 }

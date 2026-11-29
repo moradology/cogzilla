@@ -1101,10 +1101,11 @@ where
             let (out_w, out_h) = resolve_query_dims(def_w, def_h, pq_stac.width, pq_stac.height);
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
             let ext = pq_stac.format_param.as_deref().unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq_stac.webp_quality, pq_stac.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq_stac)?;
             let st = widest_sample_type(&assets);
             let mut bands =
                 build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
+            let jxl_spec = make_jxl_spec(fmt, ct, &pq_stac, first_cog, &bands, st);
             let fmt = render_output_format(
                 fmt,
                 ct,
@@ -1126,6 +1127,7 @@ where
             )
             .await?;
             let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, dst_epsg, pq_stac.return_mask);
+            let data = finalize_scientific_jxl(&engine, data, jxl_spec, out_w, out_h).await?;
             geo_meta = Some((out_bbox, Some(dst_epsg), false));
             Ok((data, ct))
         }
@@ -1335,8 +1337,13 @@ where
                     if pq_stac.unscale {
                         apply_unscale_cogs(&mut treq.bands, &cogs, slot_bands.as_deref());
                     }
+                    let jxl_spec = if slot_bands.is_none() {
+                        make_jxl_spec(treq.format, ct, &pq_stac, Some(&cogs[0]), &treq.bands, st)
+                    } else {
+                        None
+                    };
                     if slot_bands.is_none()
-                        && matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy)
+                        && matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy | OutputFormat::Jxl { .. })
                     {
                         treq.format = geotiff_render_format(
                             treq.format,
@@ -1487,7 +1494,21 @@ where
                             let (w, h) = (out_dim as usize, out_dim as usize);
                             return Ok((encode_rgba_output(w, h, &data, OutputFormat::Png, false), "image/png", auto_etag));
                         }
-                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, out_dim, out_dim, bbox, epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+                        let (out_bytes, out_ct) = finalize_image_output_with_jxl(
+                            &engine,
+                            data,
+                            ct,
+                            treq.format,
+                            auto_fmt,
+                            jxl_spec,
+                            out_dim,
+                            out_dim,
+                            bbox,
+                            epsg,
+                            pq_stac.jpeg_quality,
+                            pq_stac.return_mask,
+                        )
+                        .await?;
                         Ok((out_bytes, out_ct, auto_etag))
                     } else if item_auto_format {
                         #[cfg(feature = "pgstac")]
@@ -1533,7 +1554,21 @@ where
                     } else {
                         let data = engine.render_multi_cog_tile(&cogs, &treq).await?;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
-                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, treq.tile_size, treq.tile_size, bbox, 3857, pq_stac.jpeg_quality, pq_stac.return_mask);
+                        let (out_bytes, out_ct) = finalize_image_output_with_jxl(
+                            &engine,
+                            data,
+                            ct,
+                            treq.format,
+                            auto_fmt,
+                            jxl_spec,
+                            treq.tile_size,
+                            treq.tile_size,
+                            bbox,
+                            3857,
+                            pq_stac.jpeg_quality,
+                            pq_stac.return_mask,
+                        )
+                        .await?;
                         Ok((out_bytes, out_ct, auto_etag))
                     }
                         }
@@ -1562,8 +1597,13 @@ where
                             if pq_stac.unscale {
                                 apply_unscale_cogs(&mut treq.bands, &assets, slot_bands.as_deref());
                             }
+                            let jxl_spec = if slot_bands.is_none() {
+                                make_jxl_spec(treq.format, ct, &pq_stac, first_cog, &treq.bands, st)
+                            } else {
+                                None
+                            };
                             if slot_bands.is_none()
-                                && matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy)
+                                && matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy | OutputFormat::Jxl { .. })
                             {
                                 treq.format = geotiff_render_format(
                                     treq.format,
@@ -1650,18 +1690,21 @@ where
                                 let (w, h) = (out_dim as usize, out_dim as usize);
                                 return Ok((encode_rgba_output(w, h, &data, OutputFormat::Png, false), "image/png", None));
                             }
-                            let (out_bytes, out_ct) = finalize_image_output(
+                            let (out_bytes, out_ct) = finalize_image_output_with_jxl(
+                                &engine,
                                 data,
                                 ct,
                                 treq.format,
                                 auto_fmt,
+                                jxl_spec,
                                 out_dim,
                                 out_dim,
                                 bbox,
                                 tms_def.epsg,
                                 pq_stac.jpeg_quality,
                                 pq_stac.return_mask,
-                            );
+                            )
+                            .await?;
                             Ok((out_bytes, out_ct, None))
                         }
                     }
@@ -1956,7 +1999,7 @@ where
             let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, stac_prefix == "stac")?;
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq_stac.webp_quality, pq_stac.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq_stac)?;
             let st = widest_sample_type(&assets);
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
             let grid_asset = target_grid_asset(&assets, &bands);
@@ -1964,6 +2007,11 @@ where
             let (crs, _, full_w, full_h, bbox, _, nat_epsg, nat_bbox_opt) =
                 asset_crs_and_bounds(&engine, grid_asset)?;
             let nat_bbox = nat_bbox_opt.unwrap_or(bbox);
+            let jxl_spec = if !auto_fmt && slot_bands.is_none() {
+                make_jxl_spec(fmt, ct, &pq_stac, first_cog, &bands, st)
+            } else {
+                None
+            };
             let fmt = if auto_fmt {
                 OutputFormat::RawRgba
             } else {
@@ -2029,7 +2077,21 @@ where
                     (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
                 }
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+            let (data, ct) = finalize_image_output_with_jxl(
+                &engine,
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                jxl_spec,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq_stac.jpeg_quality,
+                pq_stac.return_mask,
+            )
+            .await?;
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -2044,7 +2106,7 @@ where
             let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, stac_prefix == "stac")?;
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq_stac.webp_quality, pq_stac.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq_stac)?;
             let st = widest_sample_type(&assets);
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
             let grid_asset = target_grid_asset(&assets, &bands);
@@ -2052,6 +2114,11 @@ where
             let (crs, _, _, _, bbox, _, nat_epsg, nat_bbox_opt) =
                 asset_crs_and_bounds(&engine, grid_asset)?;
             let nat_bbox = nat_bbox_opt.unwrap_or(bbox);
+            let jxl_spec = if slot_bands.is_none() {
+                make_jxl_spec(fmt, ct, &pq_stac, first_cog, &bands, st)
+            } else {
+                None
+            };
             let fmt = render_output_format(
                 fmt,
                 ct,
@@ -2109,6 +2176,7 @@ where
                 }
             };
             let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.return_mask);
+            let data = finalize_scientific_jxl(&engine, data, jxl_spec, out_w, out_h).await?;
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -2128,13 +2196,17 @@ where
             let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, true)?;
             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
-            let (fmt, ct) = parse_ext_format(
+            let (fmt, ct) = parse_ext_format_pq(
                 ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png"),
-                pq_stac.webp_quality,
-                pq_stac.jpeg_quality,
+                &pq_stac,
             )?;
             let st = widest_sample_type(&assets);
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
+            let jxl_spec = if !auto_fmt && slot_bands.is_none() {
+                make_jxl_spec(fmt, ct, &pq_stac, first_cog, &bands, st)
+            } else {
+                None
+            };
             let fmt = if auto_fmt {
                 OutputFormat::RawRgba
             } else {
@@ -2206,7 +2278,21 @@ where
                 .await?;
                 (d, wgs_bbox_src, out_w, out_h, 4326u16)
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+            let (data, ct) = finalize_image_output_with_jxl(
+                &engine,
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                jxl_spec,
+                out_w,
+                out_h,
+                out_bbox,
+                epsg,
+                pq_stac.jpeg_quality,
+                pq_stac.return_mask,
+            )
+            .await?;
             geo_meta = Some((out_bbox, Some(epsg), false));
             Ok((data, ct))
         }
@@ -2225,9 +2311,14 @@ where
             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq_stac.webp_quality, pq_stac.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq_stac)?;
             let st = widest_sample_type(&assets);
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
+            let jxl_spec = if slot_bands.is_none() {
+                make_jxl_spec(fmt, ct, &pq_stac, first_cog, &bands, st)
+            } else {
+                None
+            };
             let fmt = render_output_format(
                 fmt,
                 ct,
@@ -2289,6 +2380,7 @@ where
                 (d, wgs_bbox, 4326u16)
             };
             let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, epsg, pq_stac.return_mask);
+            let data = finalize_scientific_jxl(&engine, data, jxl_spec, out_w, out_h).await?;
             geo_meta = Some((out_bbox, Some(epsg), false));
             Ok((data, ct))
         }
@@ -2309,9 +2401,14 @@ where
             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq_stac.webp_quality, pq_stac.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq_stac)?;
             let st = widest_sample_type(&assets);
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
+            let jxl_spec = if slot_bands.is_none() {
+                make_jxl_spec(fmt, ct, &pq_stac, first_cog, &bands, st)
+            } else {
+                None
+            };
             let fmt = render_output_format(
                 fmt,
                 ct,
@@ -2348,6 +2445,7 @@ where
                 (d, bbox, 4326u16)
             };
             let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.return_mask);
+            let data = finalize_scientific_jxl(&engine, data, jxl_spec, out_w, out_h).await?;
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -2370,9 +2468,14 @@ where
             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq_stac.webp_quality, pq_stac.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq_stac)?;
             let st = widest_sample_type(&assets);
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
+            let jxl_spec = if !auto_fmt && slot_bands.is_none() {
+                make_jxl_spec(fmt, ct, &pq_stac, first_cog, &bands, st)
+            } else {
+                None
+            };
             let fmt = if auto_fmt {
                 OutputFormat::RawRgba
             } else {
@@ -2414,7 +2517,21 @@ where
                 .await?;
                 (d, bbox, out_w, out_h, 4326u16)
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+            let (data, ct) = finalize_image_output_with_jxl(
+                &engine,
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                jxl_spec,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq_stac.jpeg_quality,
+                pq_stac.return_mask,
+            )
+            .await?;
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }

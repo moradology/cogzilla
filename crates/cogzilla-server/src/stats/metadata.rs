@@ -582,6 +582,8 @@ pub fn build_wmts_capabilities_multi(
     let media_type = match tile_format {
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "avif" => "image/avif",
+        "jxl" => "image/jxl",
         "tif" | "tiff" => "image/tiff; application=geotiff",
         "npy" => "application/x-binary",
         "f32" | "bin" | "raw" => "application/octet-stream",

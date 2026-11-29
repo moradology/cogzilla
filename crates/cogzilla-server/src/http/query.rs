@@ -388,6 +388,10 @@ pub(crate) struct ParsedQuery {
     pub(super) area_weighted: bool,
     pub(super) webp_quality: Option<f32>,
     pub(super) jpeg_quality: u8,
+    pub(super) avif_quality: u8,
+    pub(super) jxl_quality: Option<f32>,
+    pub(super) quality_lossless: bool,
+    pub(super) format_auto: bool,
     pub(crate) expr_raw: Option<String>,
     pub(crate) nodata: Option<f32>,
     pub(crate) unscale: bool,
@@ -756,6 +760,10 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         area_weighted: true,
         webp_quality: None,
         jpeg_quality: 85,
+        avif_quality: 75,
+        jxl_quality: None,
+        quality_lossless: false,
+        format_auto: false,
         expr_raw: None,
         nodata: None,
         unscale: false,
@@ -960,7 +968,16 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                 Some(b) => pq.asset_as_band = b,
                 None => bad("expected boolean"),
             },
-            "format" | "f" => pq.format_param = Some(percent_decode(v).to_ascii_lowercase()),
+            "format" | "f" => {
+                let fmt = percent_decode(v).to_ascii_lowercase();
+                if fmt == "auto" {
+                    pq.format_auto = true;
+                    pq.format_param = None;
+                } else {
+                    pq.format_auto = false;
+                    pq.format_param = Some(fmt);
+                }
+            }
             "bbox" => {
                 let dec = percent_decode(v);
                 if let Some((b, None)) = parse_bbox4(&dec) {
@@ -1348,12 +1365,23 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                     bad("expected a number");
                 }
             }
-            "quality" if v != "lossless" => {
-                if let Ok(qual) = v.parse::<f32>()
+            "quality" => {
+                let dec = percent_decode(v);
+                let trimmed = dec.trim();
+                if trimmed.eq_ignore_ascii_case("lossless") {
+                    pq.quality_lossless = true;
+                    pq.webp_quality = None;
+                    pq.avif_quality = 100;
+                    pq.jxl_quality = None;
+                } else if let Ok(qual) = trimmed.parse::<f32>()
                     && qual.is_finite()
                 {
-                    pq.webp_quality = Some(qual.clamp(1.0, 100.0));
-                    pq.jpeg_quality = qual.round().clamp(1.0, 100.0) as u8;
+                    let clamped = qual.clamp(1.0, 100.0);
+                    pq.quality_lossless = false;
+                    pq.webp_quality = Some(clamped);
+                    pq.jpeg_quality = clamped.round() as u8;
+                    pq.avif_quality = clamped.round() as u8;
+                    pq.jxl_quality = Some(clamped);
                 } else {
                     bad("expected a finite quality in 1..=100 or 'lossless'");
                 }
@@ -1459,7 +1487,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                 if parse_ext_format(&fmt, None, 85).is_ok() {
                     pq.tile_format = Some(fmt);
                 } else {
-                    bad("unsupported tile_format (use png, webp, jpg, f32, or npy)");
+                    bad("unsupported tile_format (use png, webp, jpg, avif, jxl, f32, or npy)");
                 }
             }
             "width" => match parse_u32_like(v) {

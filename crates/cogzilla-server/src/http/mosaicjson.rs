@@ -196,7 +196,7 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
                 .strip_prefix("feature.")
                 .or(pq.format_param.as_deref())
                 .unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let (dst_crs, dst_epsg) = resolve_bbox_dst_crs(&pq)
                 .unwrap_or((cogzilla_proj::CrsModel::Geographic, 4326));
             let out_bbox = if pq.coord_crs_epsg == Some(dst_epsg) {
@@ -236,7 +236,7 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
             let (mask, bbox) = PolygonMask::from_geojson_in_crs(&geojson, pq.coord_crs.as_ref())?;
             let urls = query_mosaicjson_wgs84_bbox(&mj, bbox);
             let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let (dst_crs, dst_epsg) = resolve_bbox_dst_crs(&pq)
                 .unwrap_or((cogzilla_proj::CrsModel::Geographic, 4326));
             let out_bbox = if pq.coord_crs_epsg == Some(dst_epsg) {
@@ -358,7 +358,7 @@ if method == Method::GET
             let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
             let urls = query_mosaicjson_wgs84_bbox(&mj, wgs_bbox);
             let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let (dst_crs, dst_epsg) = resolve_bbox_dst_crs(&pq).unwrap_or({
                 if pq.coord_crs_3857 {
                     (cogzilla_proj::CrsModel::Epsg3857, 3857)
@@ -413,7 +413,7 @@ if method == Method::GET
             let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
             let urls = query_mosaicjson_wgs84_bbox(&mj, wgs_bbox);
             let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let (dst_crs, dst_epsg) = resolve_bbox_dst_crs(&pq).unwrap_or({
                 if pq.coord_crs_3857 {
                     (cogzilla_proj::CrsModel::Epsg3857, 3857)
@@ -903,7 +903,12 @@ if method == Method::GET
                             Some(&first_cog),
                         )?;
                         validate_mosaic_tile_params(&pq, treq.tile_size)?;
-                        if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
+                        let jxl_spec = if auto_fmt {
+                            None
+                        } else {
+                            make_jxl_spec(treq.format, ct, &pq, Some(&first_cog), &treq.bands, st)
+                        };
+                        if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy | OutputFormat::Jxl { .. }) {
                             treq.format = geotiff_render_format(
                                 treq.format,
                                 ct,
@@ -934,18 +939,21 @@ if method == Method::GET
                         if !failed.is_empty() {
                             *failed_assets_inner.lock().unwrap_or_else(|e| e.into_inner()) = failed;
                         }
-                        let (data, ct) = finalize_image_output(
+                        let (data, ct) = finalize_image_output_with_jxl(
+                            &engine,
                             b,
                             ct,
                             fmt,
                             auto_fmt,
+                            jxl_spec,
                             out_dim,
                             out_dim,
                             buf_bbox,
                             3857,
                             pq.jpeg_quality,
                             pq.return_mask,
-                        );
+                        )
+                        .await?;
                         let data = mosaic_array_in_its_type(
                             &engine,
                             array_asked(&pq, segs.last()),
@@ -1091,7 +1099,8 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == So
                             Some(&first_cog),
                         )?;
                         validate_mosaic_tile_params(&pq, treq.tile_size)?;
-                        if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
+                        let jxl_spec = make_jxl_spec(treq.format, ct, &pq, Some(&first_cog), &treq.bands, st);
+                        if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy | OutputFormat::Jxl { .. }) {
                             treq.format = geotiff_render_format(
                                 treq.format,
                                 ct,
@@ -1129,6 +1138,7 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == So
                             3857,
                             pq.return_mask,
                         );
+                        let b = finalize_scientific_jxl(&engine, b, jxl_spec, out_dim, out_dim).await?;
                         let b = mosaic_array_in_its_type(
                             &engine,
                             array_asked(&pq, segs.last()),
@@ -1632,7 +1642,8 @@ async fn render_scene_catalog_tile(
                     Some(&first_cog),
                 )?;
                 validate_mosaic_tile_params(pq, treq.tile_size)?;
-                if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
+                let jxl_spec = make_jxl_spec(treq.format, ct, pq, Some(&first_cog), &treq.bands, st);
+                if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy | OutputFormat::Jxl { .. }) {
                     treq.format = geotiff_render_format(
                         treq.format,
                         ct,
@@ -1671,6 +1682,7 @@ async fn render_scene_catalog_tile(
                     3857,
                     pq.return_mask,
                 );
+                let b = finalize_scientific_jxl(engine, b, jxl_spec, out_dim, out_dim).await?;
                 Ok((b, ct))
             }
         })

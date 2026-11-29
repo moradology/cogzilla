@@ -91,7 +91,7 @@ pub(super) async fn render_non_mercator_tms_tile(
     let tiff = matches!(explicit.as_deref(), Some("tif" | "tiff"));
     let format = match explicit.as_deref() {
         None => None,
-        Some(e) => match parse_ext_format(e, pq.webp_quality, pq.jpeg_quality) {
+        Some(e) => match parse_ext_format_pq(e, &pq) {
             Ok(f) => Some(f),
             Err(e) => return engine_error(&e),
         },
@@ -526,7 +526,7 @@ pub(super) async fn tile(
                 let asked = if auto_format {
                     None
                 } else {
-                    let (format, content_type) = parse_ext_format(&explicit, pq.webp_quality, jpeg_quality)?;
+                    let (format, content_type) = parse_ext_format_pq(&explicit, &pq)?;
                     if matches!(format, OutputFormat::RawF32) {
                         return Err(EngineError::BadRequest(
                             "raw array formats are not supported with these assets and options yet".into(),

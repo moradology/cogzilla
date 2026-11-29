@@ -21,6 +21,8 @@ pub const AIMD_TARGET_MS_ENV: &str = "COGZILLA_AIMD_TARGET_MS";
 pub const AIMD_MIN_LIMIT_ENV: &str = "COGZILLA_AIMD_MIN_LIMIT";
 pub const AIMD_MAX_LIMIT_ENV: &str = "COGZILLA_AIMD_MAX_LIMIT";
 pub const MAX_TILESIZE_ENV: &str = "COGZILLA_MAX_TILESIZE";
+pub const ACCEPT_NEGOTIATION_ENV: &str = "COGZILLA_ACCEPT_NEGOTIATION";
+pub const AVIF_SPEED_ENV: &str = "COGZILLA_AVIF_SPEED";
 
 /// Default `Cache-Control: public, max-age=<N>` seconds on raster & pgSTAC responses.
 pub const DEFAULT_CACHE_CONTROL_MAX_AGE_SECS: u64 = 3600;
@@ -44,6 +46,8 @@ pub const DEFAULT_AIMD_MAX_LIMIT: usize = 4096;
 pub const DEFAULT_MAX_TILESIZE: u32 = 2048;
 /// Hard ceiling on `COGZILLA_MAX_TILESIZE` matching the bbox renderer's 4096 px cap.
 pub const HARD_MAX_TILESIZE: u32 = 4096;
+/// Default AVIF speed preset (`1..=10`; `8` yields low-single-digit ms tiles).
+pub const DEFAULT_AVIF_SPEED: u8 = 8;
 
 /// Warning emitted when a `COGZILLA_*` environment variable is set to an unparseable value
 /// and falls back to its default.
@@ -76,6 +80,8 @@ pub struct Config {
     pub aimd_min_limit: Option<usize>,
     pub aimd_max_limit: usize,
     pub max_tilesize: u32,
+    pub accept_negotiation: bool,
+    pub avif_speed: u8,
     cache_control: HeaderValue,
     zarr_cache_control: HeaderValue,
 }
@@ -314,6 +320,21 @@ impl Config {
             }
             clamped
         };
+        let accept_negotiation = parse_bool_enabled(get, ACCEPT_NEGOTIATION_ENV, false, &mut warnings);
+        let raw_avif_speed = parse_usize(get, AVIF_SPEED_ENV, DEFAULT_AVIF_SPEED as usize, &mut warnings);
+        let avif_speed = if (1..=10).contains(&raw_avif_speed) {
+            raw_avif_speed as u8
+        } else {
+            let clamped = raw_avif_speed.clamp(1, 10) as u8;
+            if let Some(raw) = get(AVIF_SPEED_ENV) {
+                warnings.push(ConfigWarning {
+                    var: AVIF_SPEED_ENV,
+                    raw,
+                    reason: format!("clamped to allowed range 1..=10 (using {clamped})"),
+                });
+            }
+            clamped
+        };
 
         let cfg = Self {
             cache_control_max_age_secs,
@@ -329,6 +350,8 @@ impl Config {
             aimd_min_limit,
             aimd_max_limit,
             max_tilesize,
+            accept_negotiation,
+            avif_speed,
             cache_control: format_cache_control(cache_control_max_age_secs),
             zarr_cache_control: format_cache_control(zarr_cache_control_max_age_secs),
         };
@@ -378,6 +401,8 @@ impl Config {
             ),
             (AIMD_MAX_LIMIT_ENV, self.aimd_max_limit.to_string()),
             (MAX_TILESIZE_ENV, self.max_tilesize.to_string()),
+            (ACCEPT_NEGOTIATION_ENV, self.accept_negotiation.to_string()),
+            (AVIF_SPEED_ENV, self.avif_speed.to_string()),
         ]
     }
 }
@@ -403,6 +428,8 @@ mod tests {
         assert_eq!(cfg.cache_control_max_age_secs, DEFAULT_CACHE_CONTROL_MAX_AGE_SECS);
         assert_eq!(cfg.zarr_cache_control_max_age_secs, DEFAULT_CACHE_CONTROL_MAX_AGE_SECS);
         assert_eq!(cfg.cache_control_header(), "public, max-age=3600");
+        assert!(!cfg.accept_negotiation);
+        assert_eq!(cfg.avif_speed, DEFAULT_AVIF_SPEED);
         assert_eq!(cfg.zarr_cache_control_header(), "public, max-age=3600");
         assert_eq!(cfg.max_statistics_features, DEFAULT_MAX_STATISTICS_FEATURES);
         assert_eq!(cfg.max_zones_bytes, DEFAULT_MAX_ZONES_BYTES);
@@ -414,7 +441,26 @@ mod tests {
         assert_eq!(cfg.aimd_target_ms, DEFAULT_AIMD_TARGET_MS);
         assert_eq!(cfg.aimd_min_limit, None);
         assert_eq!(cfg.aimd_max_limit, DEFAULT_AIMD_MAX_LIMIT);
-        assert_eq!(cfg.effective_entries().len(), 13);
+        assert_eq!(cfg.effective_entries().len(), 15);
+    }
+
+    #[test]
+    fn accept_negotiation_and_avif_speed_overrides() {
+        let (cfg, warnings) = lookup(&[
+            (ACCEPT_NEGOTIATION_ENV, "true"),
+            (AVIF_SPEED_ENV, "10"),
+        ]);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert!(cfg.accept_negotiation);
+        assert_eq!(cfg.avif_speed, 10);
+
+        let (cfg_clamped, warnings_clamp) = lookup(&[
+            (ACCEPT_NEGOTIATION_ENV, "invalid"),
+            (AVIF_SPEED_ENV, "0"),
+        ]);
+        assert!(!cfg_clamped.accept_negotiation);
+        assert_eq!(cfg_clamped.avif_speed, 1);
+        assert_eq!(warnings_clamp.len(), 2);
     }
 
     #[test]

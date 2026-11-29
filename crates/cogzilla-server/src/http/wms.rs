@@ -7,10 +7,10 @@ use crate::engine::{EngineError, TileEngine};
 use crate::stats::render_crs_bbox;
 
 use super::{
-    ParsedQuery, apply_unscale_cogs, data_band_count, geotiff_render_format, open_query_urls,
-    parse_bbox4, parse_bool_param, parse_coord_crs_with_epsg, parse_ext_format, percent_decode,
-    query_key, resolve_custom_lut, resolve_input_bbox, resolve_resample, widest_sample_type,
-    wrap_geotiff_fmt,
+    ParsedQuery, apply_unscale_cogs, data_band_count, finalize_scientific_jxl,
+    geotiff_render_format, make_jxl_spec, open_query_urls, parse_bbox4, parse_bool_param,
+    parse_coord_crs_with_epsg, parse_ext_format, parse_ext_format_pq, percent_decode, query_key,
+    resolve_custom_lut, resolve_input_bbox, resolve_resample, widest_sample_type, wrap_geotiff_fmt,
 };
 
 /// Strip WMS protocol parameters (case-insensitively) from a query string so `OnlineResource`
@@ -82,6 +82,8 @@ pub(super) fn build_wms_capabilities(
         <Format>image/png</Format>
         <Format>image/jpeg</Format>
         <Format>image/webp</Format>
+        <Format>image/avif</Format>
+        <Format>image/jxl</Format>
         <Format>image/tiff</Format>
         <DCPType><HTTP><Get><OnlineResource xlink:type="simple" xlink:href="{href_esc}"/></Get></HTTP></DCPType>
       </GetMap>
@@ -110,26 +112,39 @@ pub(super) fn build_wms_capabilities(
     )
 }
 
-/// Parse an OGC WMS `FORMAT` parameter (`image/png`, `image/jpeg`, `image/webp`, `image/tiff`,
-/// or short extensions) into `(OutputFormat, content_type)`.
+/// Parse an OGC WMS `FORMAT` parameter (`image/png`, `image/jpeg`, `image/webp`, `image/avif`,
+/// `image/jxl`, `image/tiff`, or short extensions) into `(OutputFormat, content_type)`.
+fn wms_format_ext(raw: Option<&str>) -> Result<&'static str, EngineError> {
+    let norm = raw.map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase());
+    match norm.as_deref() {
+        None | Some("") | Some("image/png") | Some("png") => Ok("png"),
+        Some("image/jpeg") | Some("image/jpg") | Some("jpeg") | Some("jpg") => Ok("jpg"),
+        Some("image/webp") | Some("webp") => Ok("webp"),
+        Some("image/avif") | Some("avif") => Ok("avif"),
+        Some("image/jxl") | Some("jxl") => Ok("jxl"),
+        Some("image/tiff") | Some("image/geotiff") | Some("tif") | Some("tiff") => Ok("tif"),
+        Some(other) => Err(EngineError::BadRequest(format!(
+            "unsupported WMS FORMAT '{other}' (use image/png, image/jpeg, image/webp, image/avif, image/jxl, or image/tiff)"
+        ))),
+    }
+}
+
+#[cfg(test)]
 pub(super) fn parse_wms_format(
     raw: Option<&str>,
     webp_quality: Option<f32>,
     jpeg_quality: u8,
 ) -> Result<(OutputFormat, &'static str), EngineError> {
-    let norm = raw.map(|s| s.split(';').next().unwrap_or(s).trim().to_ascii_lowercase());
-    let ext = match norm.as_deref() {
-        None | Some("") | Some("image/png") | Some("png") => "png",
-        Some("image/jpeg") | Some("image/jpg") | Some("jpeg") | Some("jpg") => "jpg",
-        Some("image/webp") | Some("webp") => "webp",
-        Some("image/tiff") | Some("image/geotiff") | Some("tif") | Some("tiff") => "tif",
-        Some(other) => {
-            return Err(EngineError::BadRequest(format!(
-                "unsupported WMS FORMAT '{other}' (use image/png, image/jpeg, image/webp, or image/tiff)"
-            )));
-        }
-    };
+    let ext = wms_format_ext(raw)?;
     parse_ext_format(ext, webp_quality, jpeg_quality)
+}
+
+fn parse_wms_format_pq(
+    raw: Option<&str>,
+    pq: &ParsedQuery,
+) -> Result<(OutputFormat, &'static str), EngineError> {
+    let ext = wms_format_ext(raw)?;
+    parse_ext_format_pq(ext, pq)
 }
 
 /// Handle OGC WMS 1.1.1 / 1.3.0 (`GET /cog/wms`) `GetCapabilities` and `GetMap` requests.
@@ -240,11 +255,7 @@ pub(super) async fn handle_cog_wms(
                 bbox = [bbox[1], bbox[0], bbox[3], bbox[2]];
             }
             let bbox = resolve_input_bbox(bbox, Some(&dst_crs))?;
-            let (fmt, ct) = parse_wms_format(
-                wms_format_raw.as_deref(),
-                pq.webp_quality,
-                pq.jpeg_quality,
-            )?;
+            let (orig_fmt, ct) = parse_wms_format_pq(wms_format_raw.as_deref(), pq)?;
             // Default transparent nodata mask for COG overlays unless TRANSPARENT=FALSE is passed.
             let return_mask = wms_transparent.unwrap_or(pq.return_mask);
             let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
@@ -253,11 +264,12 @@ pub(super) async fn handle_cog_wms(
             let st = widest_sample_type(&cogs);
             let mut pq_wms = pq.clone();
             let mut bands = super::build_resolved_band_request_for_output(
-                engine, &mut pq_wms, &cogs, None, db, st, fmt, ct,
+                engine, &mut pq_wms, &cogs, None, db, st, orig_fmt, ct,
             )
             .await?;
             let pq = &pq_wms;
-            let fmt = geotiff_render_format(fmt, ct, pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
+            let jxl_spec = make_jxl_spec(orig_fmt, ct, pq, Some(&cogs[0]), &bands, st);
+            let fmt = geotiff_render_format(orig_fmt, ct, pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);
             }
@@ -283,6 +295,7 @@ pub(super) async fn handle_cog_wms(
             )
             .await?;
             let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, bbox, dst_epsg, return_mask);
+            let data = finalize_scientific_jxl(engine, data, jxl_spec, out_w, out_h).await?;
             *geo_meta = Some((bbox, Some(dst_epsg), is_crs84));
             Ok((data, ct))
         }

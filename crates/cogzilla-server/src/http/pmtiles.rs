@@ -47,7 +47,7 @@ use super::query::{ParsedQuery, PmTilesParams};
 use super::{
     GEOTIFF_CONTENT_TYPE, apply_point_filters, apply_tilejson_overrides, attach_tile_geo_headers,
     build_band_request, cache_control_header, etag_matches, geotiff_render_format,
-    json_error_resp, parse_ext_format, parse_point_coord, parse_u8_like, parse_u32_like,
+    json_error_resp, parse_ext_format_pq, parse_point_coord, parse_u8_like, parse_u32_like,
     parse_y_scale_ext, percent_decode, plain_resp, reproject_wgs84_bounds, wrap_geotiff_fmt,
 };
 
@@ -1857,7 +1857,7 @@ async fn handle_tile(
     }
 
     let req_ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-    let (base_fmt, content_type) = parse_ext_format(req_ext, pq.webp_quality, pq.jpeg_quality)?;
+    let (base_fmt, content_type) = parse_ext_format_pq(req_ext, pq)?;
     let use_terrain_decode = terrain_encoding.is_some()
         && (pq.algorithm.is_some()
             || !pq.rescale.is_empty()

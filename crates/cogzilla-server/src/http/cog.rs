@@ -245,7 +245,8 @@ where
                     if pq.unscale {
                         apply_unscale_cogs(&mut treq.bands, &cogs, None);
                     }
-                    if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
+                    let jxl_spec = make_jxl_spec(treq.format, ct, &pq, Some(&cogs[0]), &treq.bands, st);
+                    if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy | OutputFormat::Jxl { .. }) {
                         treq.format = geotiff_render_format(
                             treq.format,
                             ct,
@@ -381,7 +382,21 @@ where
                             .await?;
                             (d, bbox_3857, 3857u16)
                         };
-                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, out_dim, out_dim, bbox, epsg, pq.jpeg_quality, pq.return_mask);
+                        let (out_bytes, out_ct) = finalize_image_output_with_jxl(
+                            &engine,
+                            data,
+                            ct,
+                            treq.format,
+                            auto_fmt,
+                            jxl_spec,
+                            out_dim,
+                            out_dim,
+                            bbox,
+                            epsg,
+                            pq.jpeg_quality,
+                            pq.return_mask,
+                        )
+                        .await?;
                         Ok((out_bytes, out_ct, auto_etag))
                     } else if (pq.color_formula.is_some() || !pq.return_mask)
                         && !matches!(treq.format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64)
@@ -416,7 +431,21 @@ where
                     } else {
                         let data = engine.render_multi_cog_tile(&cogs, &treq).await?;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
-                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, treq.tile_size, treq.tile_size, bbox, 3857, pq.jpeg_quality, pq.return_mask);
+                        let (out_bytes, out_ct) = finalize_image_output_with_jxl(
+                            &engine,
+                            data,
+                            ct,
+                            treq.format,
+                            auto_fmt,
+                            jxl_spec,
+                            treq.tile_size,
+                            treq.tile_size,
+                            bbox,
+                            3857,
+                            pq.jpeg_quality,
+                            pq.return_mask,
+                        )
+                        .await?;
                         Ok((out_bytes, out_ct, auto_etag))
                     }
                 }))
@@ -696,7 +725,7 @@ where
                 dataset_native_crs_and_bounds(&engine, &cogs[0])?;
             let full = cogs[0].index.full_res();
             let ext = pq.format_param.as_deref().unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let explicit_crs = pq.dst_crs.clone().or_else(|| pq.bounds_crs.clone());
             let (dst_crs, dst_epsg, used_native_crs) = match explicit_crs {
                 Some((c, e)) => (c, Some(e), native_epsg == Some(e)),
@@ -781,6 +810,7 @@ where
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
             let st = widest_sample_type(&cogs);
             let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
+            let jxl_spec = make_jxl_spec(fmt, ct, &pq, Some(&cogs[0]), &bands, st);
             let fmt = render_output_format(fmt, ct, &pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);
@@ -803,6 +833,7 @@ where
                 dst_epsg.unwrap_or(4326),
                 pq.return_mask,
             );
+            let data = finalize_scientific_jxl(&engine, data, jxl_spec, out_w, out_h).await?;
             geo_meta = Some((out_bbox, dst_epsg, false));
             Ok((data, ct))
         }
@@ -976,9 +1007,14 @@ where
                 .unwrap_or("png");
             let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
-            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let st = widest_sample_type(&cogs);
             let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
+            let jxl_spec = if auto_fmt {
+                None
+            } else {
+                make_jxl_spec(fmt, ct, &pq, Some(&cogs[0]), &bands, st)
+            };
             let grid_cog = target_grid_cog(&cogs, &bands);
             let full = grid_cog.index.full_res();
             let is_georef = grid_cog.index.is_georeferenced;
@@ -1066,7 +1102,21 @@ where
                     (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
                 }
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg, pq.jpeg_quality, pq.return_mask);
+            let (data, ct) = finalize_image_output_with_jxl(
+                &engine,
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                jxl_spec,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq.jpeg_quality,
+                pq.return_mask,
+            )
+            .await?;
             if is_georef {
                 geo_meta = Some((out_bbox, Some(out_epsg), false));
             }
@@ -1078,9 +1128,10 @@ where
             let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
             let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let st = widest_sample_type(&cogs);
             let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
+            let jxl_spec = make_jxl_spec(fmt, ct, &pq, Some(&cogs[0]), &bands, st);
             let grid_cog = target_grid_cog(&cogs, &bands);
             let full = grid_cog.index.full_res();
             let is_georef = grid_cog.index.is_georeferenced;
@@ -1160,6 +1211,7 @@ where
                 }
             };
             let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, out_epsg, pq.return_mask);
+            let data = finalize_scientific_jxl(&engine, data, jxl_spec, out_w, out_h).await?;
             if is_georef {
                 geo_meta = Some((out_bbox, Some(out_epsg), false));
             }
@@ -1177,13 +1229,17 @@ where
             let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
             let full = cogs[0].index.full_res();
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
-            let (fmt, ct) = parse_ext_format(
+            let (fmt, ct) = parse_ext_format_pq(
                 ext_opt.or(pq.format_param.as_deref()).unwrap_or("png"),
-                pq.webp_quality,
-                pq.jpeg_quality,
+                &pq,
             )?;
             let st = widest_sample_type(&cogs);
             let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
+            let jxl_spec = if auto_fmt {
+                None
+            } else {
+                make_jxl_spec(fmt, ct, &pq, Some(&cogs[0]), &bands, st)
+            };
             let fmt = if auto_fmt {
                 OutputFormat::RawRgba
             } else {
@@ -1244,7 +1300,21 @@ where
                 .await?;
                 (d, wgs_bbox_src, out_w, out_h, 4326u16)
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, epsg, pq.jpeg_quality, pq.return_mask);
+            let (data, ct) = finalize_image_output_with_jxl(
+                &engine,
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                jxl_spec,
+                out_w,
+                out_h,
+                out_bbox,
+                epsg,
+                pq.jpeg_quality,
+                pq.return_mask,
+            )
+            .await?;
             geo_meta = Some((out_bbox, Some(epsg), false));
             Ok((data, ct))
         }
@@ -1259,9 +1329,10 @@ where
             let full = cogs[0].index.full_res();
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
             let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let st = widest_sample_type(&cogs);
             let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
+            let jxl_spec = make_jxl_spec(fmt, ct, &pq, Some(&cogs[0]), &bands, st);
             let fmt = render_output_format(fmt, ct, &pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);
@@ -1315,6 +1386,7 @@ where
                 (d, wgs_bbox, 4326u16)
             };
             let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, epsg, pq.return_mask);
+            let data = finalize_scientific_jxl(&engine, data, jxl_spec, out_w, out_h).await?;
             geo_meta = Some((out_bbox, Some(epsg), false));
             Ok((data, ct))
         }
@@ -1334,9 +1406,14 @@ where
             let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
             let full = cogs[0].index.full_res();
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
-            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let st = widest_sample_type(&cogs);
             let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
+            let jxl_spec = if auto_fmt {
+                None
+            } else {
+                make_jxl_spec(fmt, ct, &pq, Some(&cogs[0]), &bands, st)
+            };
             let fmt = if auto_fmt {
                 OutputFormat::RawRgba
             } else {
@@ -1377,7 +1454,21 @@ where
                 .await?;
                 (d, bbox, out_w, out_h, 4326u16)
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg, pq.jpeg_quality, pq.return_mask);
+            let (data, ct) = finalize_image_output_with_jxl(
+                &engine,
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                jxl_spec,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq.jpeg_quality,
+                pq.return_mask,
+            )
+            .await?;
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -1392,9 +1483,10 @@ where
             let full = cogs[0].index.full_res();
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
             let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+            let (fmt, ct) = parse_ext_format_pq(ext, &pq)?;
             let st = widest_sample_type(&cogs);
             let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
+            let jxl_spec = make_jxl_spec(fmt, ct, &pq, Some(&cogs[0]), &bands, st);
             let fmt = render_output_format(fmt, ct, &pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);
@@ -1429,6 +1521,7 @@ where
                 (d, bbox, 4326u16)
             };
             let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, out_epsg, pq.return_mask);
+            let data = finalize_scientific_jxl(&engine, data, jxl_spec, out_w, out_h).await?;
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }

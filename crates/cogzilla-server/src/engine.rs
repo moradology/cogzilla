@@ -837,7 +837,11 @@ impl TileEngine {
         if has_alpha_channel
             && matches!(
                 req.format,
-                OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::RawRgba
+                OutputFormat::Png
+                    | OutputFormat::Webp { .. }
+                    | OutputFormat::Avif { .. }
+                    | OutputFormat::Jxl { .. }
+                    | OutputFormat::RawRgba
             )
         {
             let continuous_alpha = match req.tile_size {

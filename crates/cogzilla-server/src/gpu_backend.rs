@@ -214,6 +214,8 @@ fn is_rgba_format(format: OutputFormat) -> bool {
         OutputFormat::Png
             | OutputFormat::Webp { .. }
             | OutputFormat::Jpeg { .. }
+            | OutputFormat::Avif { .. }
+            | OutputFormat::Jxl { .. }
             | OutputFormat::RawRgba
     )
 }
@@ -228,6 +230,8 @@ fn styled_pixel_output(
         OutputFormat::Png
         | OutputFormat::Webp { .. }
         | OutputFormat::Jpeg { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
         | OutputFormat::RawRgba => Some(GpuPixelOutput::Rgba8),
         _ => None,
     }
@@ -2613,6 +2617,8 @@ impl GpuBackend {
                         OutputFormat::Png
                         | OutputFormat::Webp { .. }
                         | OutputFormat::Jpeg { .. }
+                        | OutputFormat::Avif { .. }
+                        | OutputFormat::Jxl { .. }
                         | OutputFormat::RawRgba => GpuPixelOutput::Rgba8,
                         _ => return None,
                     };
@@ -2648,6 +2654,8 @@ impl GpuBackend {
                         OutputFormat::Png
                             | OutputFormat::Webp { .. }
                             | OutputFormat::Jpeg { .. }
+                            | OutputFormat::Avif { .. }
+                            | OutputFormat::Jxl { .. }
                             | OutputFormat::RawRgba
                     ) {
                         return None;
@@ -3235,7 +3243,11 @@ impl GpuBackend {
         let gpu_mode = map_resample_on(style.resample, &BboxCoordSource::Separable { u: u0, v: v0 })?;
         let out_kind = match style.format {
             OutputFormat::Png => GpuPixelOutput::IndexedU8,
-            OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+            OutputFormat::Webp { .. }
+            | OutputFormat::Jpeg { .. }
+            | OutputFormat::Avif { .. }
+            | OutputFormat::Jxl { .. }
+            | OutputFormat::RawRgba => {
                 GpuPixelOutput::Rgba8
             }
             _ => return None,
