@@ -257,7 +257,7 @@ fn eval_refined_lee_pixel(
     // For W >= 5 (h >= 2): 3x3 sub-windows (sub_k = 1) at offset sub_s = max(1, (h + 1) / 2).
     // For W == 3 (h == 1): 1x1 sub-windows (sub_k = 0) at offset sub_s = 1.
     let (sub_s, sub_k): (isize, isize) = if h >= 2 {
-        (isize::try_from((h + 1) / 2).unwrap_or(1), 1)
+        (isize::try_from(h.div_ceil(2)).unwrap_or(1), 1)
     } else {
         (1, 0)
     };
@@ -1078,7 +1078,7 @@ mod tests {
             }
         }
         let fallback_mean = if full_cnt > 0 { full_sum / full_cnt as f64 } else { z };
-        let (sub_s, sub_k): (isize, isize) = if h >= 2 { (((h + 1) / 2) as isize, 1) } else { (1, 0) };
+        let (sub_s, sub_k): (isize, isize) = if h >= 2 { (h.div_ceil(2) as isize, 1) } else { (1, 0) };
         let mut m = [[fallback_mean; 3]; 3];
         for (ri, dr) in (-1isize..=1).enumerate() {
             for (ci, dc) in (-1isize..=1).enumerate() {
@@ -1188,7 +1188,7 @@ mod tests {
                 for x in 0..pw {
                     let i = y * pw + x;
                     let jitter = lcg(&mut rng) as f32;
-                    plane[i] = if i % 19 == 0 {
+                    plane[i] = if i.is_multiple_of(19) {
                         f32::NAN
                     } else if x + y < (pw + ph) / 2 {
                         0.15 + jitter * 0.2

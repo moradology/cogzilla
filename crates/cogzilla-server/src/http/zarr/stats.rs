@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_kernel::sample_general;
 use cogzilla_proj::CrsModel;
 use cogzilla_zarr::{
     ArrayMeta, ArrangedDims, SelectedVariable, ZarrCaps, ZarrError, ZarrGeo, resolve_geo,
@@ -24,7 +23,7 @@ use crate::zonal::{
 use super::{
     ServerZarrStore, ZarrBandSelection, ZarrQuery, ZarrRenderSpec, configure_band_source,
     encode_zarr_plane, open_store_and_hierarchy, parse_output_format, read_zarr_window_for_query,
-    resolve_zarr_selection, zarr_err_to_engine_err,
+    resolve_zarr_selection, sample_zarr_scalar, zarr_err_to_engine_err,
 };
 
 #[derive(Clone)]
@@ -797,10 +796,15 @@ pub(super) async fn handle_post_feature(
         None
     };
     let mut plane = vec![f32::NAN; n_px];
+    let effective_cm = if matches!(spec.alg, Some(super::ZarrAlg::Speckle(_))) {
+        Some(cogzilla_raster::ComplexMode::Intensity)
+    } else {
+        q.complex_mode
+    };
     for i in 0..n_px {
         let keep = poly_mask.as_ref().is_none_or(|pm| pm[i]);
         if keep && u_coords[i].is_finite() && v_coords[i].is_finite() {
-            plane[i] = sample_general(&src, u_coords[i], v_coords[i], mode);
+            plane[i] = sample_zarr_scalar(&src, u_coords[i], v_coords[i], 1.0, 1.0, mode, effective_cm);
         }
     }
 

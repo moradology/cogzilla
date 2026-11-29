@@ -15,6 +15,7 @@ fn build_plte_opaque(lut: &ColormapLut) -> &[u8] {
     lut.rgb.as_flattened()
 }
 
+mod complex;
 mod dem;
 mod expr;
 mod npy;
@@ -23,6 +24,12 @@ mod rgb;
 mod single_band;
 mod speckle;
 mod widened;
+
+pub use self::complex::{
+    ComplexMode, eval_coherence_plane, project_complex, project_complex_f64,
+    render_complex_coherence_tile, render_complex_tile, sample_complex_f64_general_scaled,
+    sample_complex_general_scaled, sample_complex_pair_scaled,
+};
 
 pub use self::dem::{
     CurvatureKind, DemAlgorithm, DemStencil3x3, dem_gradient, encode_contours_rgb,

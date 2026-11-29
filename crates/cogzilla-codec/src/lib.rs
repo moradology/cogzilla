@@ -1144,7 +1144,10 @@ pub const fn decoded_bytes_per_sample(st: SampleType) -> usize {
         | SampleType::Int32
         | SampleType::Uint64
         | SampleType::Int64
-        | SampleType::Float64 => 8,
+        | SampleType::Float64
+        | SampleType::CInt16
+        | SampleType::CFloat32 => 8,
+        SampleType::CInt32 | SampleType::CFloat64 => 16,
     }
 }
 
@@ -2054,6 +2057,80 @@ fn reconstruct_bands(
         (SampleType::Float64, _, RawTileBuf::Shared(_)) => {
             unreachable!("Float64 with predictor always uses scratch buffer")
         }
+        (SampleType::CInt16, _, r) => predictor::reconstruct_complex_int(
+            r.as_slice(),
+            ifd.tile_width,
+            tile_h,
+            bands_in_tile,
+            false,
+            byte_order,
+            horiz,
+            recon_nodata_f64,
+        ),
+        (SampleType::CInt32, _, r) => predictor::reconstruct_complex_int(
+            r.as_slice(),
+            ifd.tile_width,
+            tile_h,
+            bands_in_tile,
+            true,
+            byte_order,
+            horiz,
+            recon_nodata_f64,
+        ),
+        (SampleType::CFloat32, Predictor::FloatingPoint, RawTileBuf::Mut(r)) => {
+            predictor::reconstruct_complex_float(
+                &[],
+                Some(r),
+                ifd.tile_width,
+                tile_h,
+                bands_in_tile,
+                false,
+                byte_order,
+                Predictor::FloatingPoint,
+                recon_nodata_f64,
+            )
+        }
+        (SampleType::CFloat32, Predictor::FloatingPoint, RawTileBuf::Shared(_)) => {
+            unreachable!("CFloat32 Predictor::FloatingPoint always uses scratch buffer")
+        }
+        (SampleType::CFloat32, p, r) => predictor::reconstruct_complex_float(
+            r.as_slice(),
+            None,
+            ifd.tile_width,
+            tile_h,
+            bands_in_tile,
+            false,
+            byte_order,
+            p,
+            recon_nodata_f64,
+        ),
+        (SampleType::CFloat64, Predictor::FloatingPoint, RawTileBuf::Mut(r)) => {
+            predictor::reconstruct_complex_float(
+                &[],
+                Some(r),
+                ifd.tile_width,
+                tile_h,
+                bands_in_tile,
+                true,
+                byte_order,
+                Predictor::FloatingPoint,
+                recon_nodata_f64,
+            )
+        }
+        (SampleType::CFloat64, Predictor::FloatingPoint, RawTileBuf::Shared(_)) => {
+            unreachable!("CFloat64 Predictor::FloatingPoint always uses scratch buffer")
+        }
+        (SampleType::CFloat64, p, r) => predictor::reconstruct_complex_float(
+            r.as_slice(),
+            None,
+            ifd.tile_width,
+            tile_h,
+            bands_in_tile,
+            true,
+            byte_order,
+            p,
+            recon_nodata_f64,
+        ),
         (SampleType::Bool, _, _) => {
             unreachable!("TIFF IFDs never produce Bool sample types")
         }
@@ -2063,6 +2140,62 @@ fn reconstruct_bands(
 /// Mask pixels in `b` where `is_masked(i, value)` returns `true` (setting them to `NaN`)
 /// and recompute `b.stats` in a single pass across both `BandData::F64` and `f32` storage.
 fn mask_band_where(b: &mut DecodedBand, limit: usize, mut is_masked: impl FnMut(usize, f64) -> bool) {
+    if let BandData::ComplexF32 { ref mut re, ref mut im } = b.data {
+        let n = re.len().min(limit);
+        let mut all_nd = true;
+        let mut no_nd = true;
+        let mut mn = f32::INFINITY;
+        let mut mx = f32::NEG_INFINITY;
+        for i in 0..n {
+            let rv = re[i];
+            let iv = im[i];
+            let amp = if rv.is_finite() && iv.is_finite() { rv.hypot(iv) } else { f32::NAN };
+            if amp.is_nan() || is_masked(i, f64::from(amp)) {
+                re[i] = f32::NAN;
+                im[i] = f32::NAN;
+                no_nd = false;
+            } else {
+                all_nd = false;
+                if amp < mn { mn = amp; }
+                if amp > mx { mx = amp; }
+            }
+        }
+        b.stats = BlockStats {
+            all_nodata: all_nd,
+            no_nodata: no_nd,
+            min: if all_nd { f32::NAN } else { mn },
+            max: if all_nd { f32::NAN } else { mx },
+        };
+        return;
+    }
+    if let BandData::ComplexF64 { ref mut re, ref mut im } = b.data {
+        let n = re.len().min(limit);
+        let mut all_nd = true;
+        let mut no_nd = true;
+        let mut mn = f64::INFINITY;
+        let mut mx = f64::NEG_INFINITY;
+        for i in 0..n {
+            let rv = re[i];
+            let iv = im[i];
+            let amp = if rv.is_finite() && iv.is_finite() { rv.hypot(iv) } else { f64::NAN };
+            if amp.is_nan() || is_masked(i, amp) {
+                re[i] = f64::NAN;
+                im[i] = f64::NAN;
+                no_nd = false;
+            } else {
+                all_nd = false;
+                if amp < mn { mn = amp; }
+                if amp > mx { mx = amp; }
+            }
+        }
+        b.stats = BlockStats {
+            all_nodata: all_nd,
+            no_nodata: no_nd,
+            min: if all_nd { f32::NAN } else { (mn as f32).clamp(f32::MIN, f32::MAX) },
+            max: if all_nd { f32::NAN } else { (mx as f32).clamp(f32::MIN, f32::MAX) },
+        };
+        return;
+    }
     if let BandData::F64(ref mut slice) = b.data {
         let n = slice.len().min(limit);
         let mut all_nd = true;

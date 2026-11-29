@@ -2079,6 +2079,11 @@ async fn render_bbox_core(
                     check_band(b)?;
                 }
             }
+            BandRequest::Complex { band_1based, .. } => check_band(*band_1based)?,
+            BandRequest::ComplexCoherence { bands_1based, .. } => {
+                check_band(bands_1based[0])?;
+                check_band(bands_1based[1])?;
+            }
         }
     }
 
@@ -2295,6 +2300,17 @@ async fn render_bbox_core(
         let sample_mode = |src: &BandSource<'_>, u: f32, v: f32, mode: ResampleMode| -> f32 {
             if !u.is_finite() || !v.is_finite() {
                 return f32::NAN;
+            }
+            if src.is_complex() {
+                return cogzilla_kernel::sample_complex_general_scaled(
+                    src,
+                    u,
+                    v,
+                    footprint_sx,
+                    footprint_sy,
+                    mode,
+                    cogzilla_raster::ComplexMode::Amplitude,
+                );
             }
             match mode {
                 ResampleMode::Nearest => {
@@ -2521,16 +2537,22 @@ async fn render_bbox_core(
         }
 
         // Sample a (w + 2*halo) x (h + 2*halo) ring by linearly extrapolating (u, v) `halo` px past
-        // each edge so spatial stencils (3x3 DEM, multi-scale TPI, and up to 15x15 SAR speckle)
+        // each edge so spatial stencils (3x3 DEM, multi-scale TPI, and up to 15x15 SAR speckle / coherence)
         // stay seamless across adjacent tiles and non-square bboxes.
-        let sample_halo_ring = |src: &BandSource<'_>, coord_map: &BboxCoordMap, halo: usize| -> Vec<f32> {
+        fn sample_halo_ring_with(
+            w: usize,
+            h: usize,
+            coord_map: &BboxCoordMap,
+            halo: usize,
+            mut eval: impl FnMut(f32, f32) -> f32,
+        ) -> Vec<f32> {
             let rw = w + 2 * halo;
             let rh = h + 2 * halo;
             let mut ring = vec![f32::NAN; rw * rh];
             coord_map.for_each_uv(w, h, |i, u, v| {
                 let py = i / w;
                 let px = i % w;
-                ring[(py + halo) * rw + px + halo] = sample(src, u, v);
+                ring[(py + halo) * rw + px + halo] = eval(u, v);
             });
             for py in 0..h {
                 let rrow = (py + halo) * rw;
@@ -2550,8 +2572,8 @@ async fn render_bbox_core(
                 };
                 for k in 1..=halo {
                     let kf = k as f32;
-                    ring[rrow + halo - k] = sample(src, u0 - kf * du_l, v0 - kf * dv_l);
-                    ring[rrow + halo + w - 1 + k] = sample(src, ur0 + kf * du_r, vr0 + kf * dv_r);
+                    ring[rrow + halo - k] = eval(u0 - kf * du_l, v0 - kf * dv_l);
+                    ring[rrow + halo + w - 1 + k] = eval(ur0 + kf * du_r, vr0 + kf * dv_r);
                 }
             }
             let extrap_col_uv = |rx: usize, src_y0: usize, src_y1: usize| -> (f32, f32, f32, f32) {
@@ -2592,12 +2614,83 @@ async fn render_bbox_core(
                     let kf = k as f32;
                     let (du_t, dv_t) = if h >= 2 { (ut1 - ut0, vt1 - vt0) } else { (0.0, 0.0) };
                     let (du_b, dv_b) = if h >= 2 { (ub0 - ub1, vb0 - vb1) } else { (0.0, 0.0) };
-                    ring[(halo - k) * rw + rx] = sample(src, ut0 - kf * du_t, vt0 - kf * dv_t);
-                    ring[(halo + h - 1 + k) * rw + rx] = sample(src, ub0 + kf * du_b, vb0 + kf * dv_b);
+                    ring[(halo - k) * rw + rx] = eval(ut0 - kf * du_t, vt0 - kf * dv_t);
+                    ring[(halo + h - 1 + k) * rw + rx] = eval(ub0 + kf * du_b, vb0 + kf * dv_b);
                 }
             }
             ring
+        }
+        let sample_halo_ring = |src: &BandSource<'_>, coord_map: &BboxCoordMap, halo: usize| -> Vec<f32> {
+            sample_halo_ring_with(w, h, coord_map, halo, |u, v| {
+                if src.is_complex() {
+                    cogzilla_kernel::sample_complex_general_scaled(
+                        src,
+                        u,
+                        v,
+                        footprint_sx,
+                        footprint_sy,
+                        resample,
+                        cogzilla_raster::ComplexMode::Intensity,
+                    )
+                } else {
+                    sample(src, u, v)
+                }
+            })
         };
+        let eval_complex_plane =
+            |band_1based: u16, mode: cogzilla_raster::ComplexMode| -> Vec<f32> {
+                let refs = get_band_refs(band_1based, 0);
+                let src = make_src!(&refs);
+                let mut plane = vec![f32::NAN; w * h];
+                coord_map.for_each_uv(w, h, |i, u, v| {
+                    plane[i] = cogzilla_kernel::sample_complex_general_scaled(
+                        &src,
+                        u,
+                        v,
+                        footprint_sx,
+                        footprint_sy,
+                        resample,
+                        mode,
+                    );
+                });
+                plane
+            };
+        let eval_complex_coherence_plane =
+            |bands_1based: [u16; 2], window: u8| -> Vec<f32> {
+                let halo = usize::from(window) / 2;
+                let r1 = get_band_refs(bands_1based[0], 0);
+                let r2 = get_band_refs(bands_1based[1], 1);
+                let s1 = make_src!(&r1);
+                let s2 = make_src!(&r2);
+                let sample_complex_ring = |src: &BandSource<'_>| -> (Vec<f32>, Vec<f32>) {
+                    let re_only = sample_halo_ring_with(w, h, &coord_map, halo, |u, v| {
+                        cogzilla_kernel::sample_complex_pair_scaled(
+                            src,
+                            u,
+                            v,
+                            footprint_sx,
+                            footprint_sy,
+                            resample,
+                        )
+                        .0
+                    });
+                    let im_only = sample_halo_ring_with(w, h, &coord_map, halo, |u, v| {
+                        cogzilla_kernel::sample_complex_pair_scaled(
+                            src,
+                            u,
+                            v,
+                            footprint_sx,
+                            footprint_sy,
+                            resample,
+                        )
+                        .1
+                    });
+                    (re_only, im_only)
+                };
+                let (re1, im1) = sample_complex_ring(&s1);
+                let (re2, im2) = sample_complex_ring(&s2);
+                cogzilla_kernel::eval_coherence_plane(&re1, &im1, &re2, &im2, w, h, halo)
+            };
         let eval_speckle_planes =
             |bands_1based: &[u16],
              algorithm: cogzilla_kernel::SpeckleAlgorithm,
@@ -3359,6 +3452,26 @@ async fn render_bbox_core(
                         out.put_slice(&b_plane);
                     }
                 }
+                BandRequest::Complex {
+                    band_1based,
+                    mode,
+                    ..
+                } => {
+                    let plane = eval_complex_plane(*band_1based, *mode);
+                    for &v in &plane[..w * h] {
+                        out.put_slice(&v.to_le_bytes());
+                    }
+                }
+                BandRequest::ComplexCoherence {
+                    bands_1based,
+                    window,
+                    ..
+                } => {
+                    let plane = eval_complex_coherence_plane(*bands_1based, *window);
+                    for &v in &plane[..w * h] {
+                        out.put_slice(&v.to_le_bytes());
+                    }
+                }
             }
             let raw = out.freeze();
             if format == OutputFormat::Npy {
@@ -3381,6 +3494,8 @@ async fn render_bbox_core(
             && (matches!(
                 bands,
                 BandRequest::Single { .. }
+                    | BandRequest::Complex { .. }
+                    | BandRequest::ComplexCoherence { .. }
                     | BandRequest::CustomExpr { .. }
                     | BandRequest::Spectral { .. }
                     | BandRequest::Speckle { .. }
@@ -4205,6 +4320,42 @@ async fn render_bbox_core(
                             rgba[i * 4 + 2] = if b.is_nan() { 0 } else { ((b - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8 };
                             rgba[i * 4 + 3] = 255;
                         }
+                    }
+                }
+            }
+            BandRequest::Complex {
+                band_1based,
+                mode,
+                rescale,
+                colormap,
+            } => {
+                let plane = eval_complex_plane(*band_1based, *mode);
+                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+                for (i, &v) in plane[..w * h].iter().enumerate() {
+                    if !v.is_nan() {
+                        let [r, g, b, a] = map_color(v, rescale.0, inv, *colormap);
+                        rgba[i * 4] = r;
+                        rgba[i * 4 + 1] = g;
+                        rgba[i * 4 + 2] = b;
+                        rgba[i * 4 + 3] = a;
+                    }
+                }
+            }
+            BandRequest::ComplexCoherence {
+                bands_1based,
+                window,
+                rescale,
+                colormap,
+            } => {
+                let plane = eval_complex_coherence_plane(*bands_1based, *window);
+                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+                for (i, &v) in plane[..w * h].iter().enumerate() {
+                    if !v.is_nan() {
+                        let [r, g, b, a] = map_color(v, rescale.0, inv, *colormap);
+                        rgba[i * 4] = r;
+                        rgba[i * 4 + 1] = g;
+                        rgba[i * 4 + 2] = b;
+                        rgba[i * 4 + 3] = a;
                     }
                 }
             }

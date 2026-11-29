@@ -402,6 +402,52 @@ pub(crate) fn decode_sample_f64(
             let v = f64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap());
             if nodata == Some(v) { f64::NAN } else { v }
         }
+        SampleType::CInt16 => {
+            let off = elem_idx * 4;
+            let re = f64::from(i16::from_ne_bytes([bytes[off], bytes[off + 1]]));
+            let im = f64::from(i16::from_ne_bytes([bytes[off + 2], bytes[off + 3]]));
+            if nodata.is_some_and(|nd| re == nd && (im == 0.0 || im == nd)) {
+                f64::NAN
+            } else {
+                re.hypot(im)
+            }
+        }
+        SampleType::CInt32 => {
+            let off = elem_idx * 8;
+            let re = f64::from(i32::from_ne_bytes(bytes[off..off + 4].try_into().unwrap()));
+            let im = f64::from(i32::from_ne_bytes(bytes[off + 4..off + 8].try_into().unwrap()));
+            if nodata.is_some_and(|nd| re == nd && (im == 0.0 || im == nd)) {
+                f64::NAN
+            } else {
+                re.hypot(im)
+            }
+        }
+        SampleType::CFloat32 => {
+            let off = elem_idx * 8;
+            let re = f64::from(f32::from_ne_bytes(bytes[off..off + 4].try_into().unwrap()));
+            let im = f64::from(f32::from_ne_bytes(bytes[off + 4..off + 8].try_into().unwrap()));
+            if !re.is_finite()
+                || !im.is_finite()
+                || nodata.is_some_and(|nd| re == nd && (im == 0.0 || im == nd))
+            {
+                f64::NAN
+            } else {
+                re.hypot(im)
+            }
+        }
+        SampleType::CFloat64 => {
+            let off = elem_idx * 16;
+            let re = f64::from_ne_bytes(bytes[off..off + 8].try_into().unwrap());
+            let im = f64::from_ne_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+            if !re.is_finite()
+                || !im.is_finite()
+                || nodata.is_some_and(|nd| re == nd && (im == 0.0 || im == nd))
+            {
+                f64::NAN
+            } else {
+                re.hypot(im)
+            }
+        }
         SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12 => f64::NAN,
     };
     if !raw.is_finite() {

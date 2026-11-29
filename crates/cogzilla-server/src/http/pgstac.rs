@@ -2928,6 +2928,8 @@ impl MapAfterFormula {
     fn take(formula: &cogzilla_kernel::ColorFormula, bands: &mut BandRequest) -> Option<Self> {
         let colormap = match bands {
             BandRequest::Single { colormap, .. }
+            | BandRequest::Complex { colormap, .. }
+            | BandRequest::ComplexCoherence { colormap, .. }
             | BandRequest::Spectral { colormap, .. }
             | BandRequest::CustomExpr { colormap, .. } => colormap,
             BandRequest::Dem { algorithm, colormap, .. } if !algorithm.is_colorized_rgba() => colormap,
@@ -2969,6 +2971,8 @@ fn one_grey_band(bands: &BandRequest) -> bool {
     matches!(
         bands,
         BandRequest::Single { colormap: ColormapName::Grayscale, .. }
+            | BandRequest::Complex { colormap: ColormapName::Grayscale, .. }
+            | BandRequest::ComplexCoherence { colormap: ColormapName::Grayscale, .. }
             | BandRequest::Spectral { colormap: ColormapName::Grayscale, .. }
             | BandRequest::CustomExpr { colormap: ColormapName::Grayscale, .. }
             | BandRequest::Speckle {

@@ -337,8 +337,8 @@ pub(crate) fn geotiff_sample(kind: cogzilla_raster::SampleType) -> GeoTiffSample
         T::Int32 => GeoTiffSample::I32,
         T::Uint64 => GeoTiffSample::U64,
         T::Int64 => GeoTiffSample::I64,
-        T::Float16 | T::Float32 => GeoTiffSample::F32,
-        T::Float64 => GeoTiffSample::F64,
+        T::Float16 | T::Float32 | T::CInt16 | T::CFloat32 => GeoTiffSample::F32,
+        T::Float64 | T::CInt32 | T::CFloat64 => GeoTiffSample::F64,
     }
 }
 
@@ -545,8 +545,8 @@ pub(crate) fn retype_f32_geotiff_with(
             T::Int32 => put!(i32, |v: f64| v as i32),
             T::Uint64 => put!(u64, |v: f64| v as u64),
             T::Int64 => put!(i64, |v: f64| v as i64),
-            T::Float16 | T::Float32 => put!(f32, |v: f64| v as f32),
-            T::Float64 => put!(f64, |v: f64| v),
+            T::Float16 | T::Float32 | T::CInt16 | T::CFloat32 => put!(f32, |v: f64| v as f32),
+            T::Float64 | T::CInt32 | T::CFloat64 => put!(f64, |v: f64| v),
         }
     }))
 }
@@ -624,8 +624,8 @@ pub(crate) fn write_geotiff_typed_f64(
             T::Int32 => put_planes!(i32, |v: f64| v as i32, true),
             T::Uint64 => put_planes!(u64, |v: f64| v as u64, true),
             T::Int64 => put_planes!(i64, |v: f64| v as i64, true),
-            T::Float16 | T::Float32 => put_planes!(f32, |v: f64| v as f32, false),
-            T::Float64 => put_planes!(f64, |v: f64| v, false),
+            T::Float16 | T::Float32 | T::CInt16 | T::CFloat32 => put_planes!(f32, |v: f64| v as f32, false),
+            T::Float64 | T::CInt32 | T::CFloat64 => put_planes!(f64, |v: f64| v, false),
         }
     })
 }

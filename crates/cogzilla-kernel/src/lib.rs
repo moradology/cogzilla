@@ -14,9 +14,12 @@ pub use color_formula::ColorFormula;
 pub use colormap::{ColormapLut, ColormapName, CustomColormap};
 pub use expr_vm::ExprProgram;
 pub use render::{
-    CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams, OutputFormat, PansharpenMethod,
-    PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm,
-    apply_speckle_post_planes, coord_plan_scale, exact_coord_scale, grid_coord_scale,
+    ComplexMode, CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams, OutputFormat,
+    PansharpenMethod, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle,
+    SpeckleAlgorithm, apply_speckle_post_planes, coord_plan_scale, eval_coherence_plane,
+    exact_coord_scale, grid_coord_scale, project_complex, project_complex_f64,
+    render_complex_coherence_tile, render_complex_tile, sample_complex_f64_general_scaled,
+    sample_complex_general_scaled, sample_complex_pair_scaled,
     separable_coord_scale, empty_tile_bytes, encode_npy_f32_header, encode_npy_header,
     encode_npy_typed, encode_npy_typed_f64, f32_npy_shape, is_valid_mask_sample, retype_f32_npy,
     retype_f32_npy_with, retype_value_with_mask, encode_grey_rgba_tile, encode_rgba_tile,

@@ -158,6 +158,8 @@ fn scalar_band_request_for_contours(
     }
     match &bands {
         BandRequest::Single { .. }
+        | BandRequest::Complex { .. }
+        | BandRequest::ComplexCoherence { .. }
         | BandRequest::Spectral { .. }
         | BandRequest::CustomExpr { .. } => Ok(bands),
         other => Err(EngineError::BadRequest(format!(

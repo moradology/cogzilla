@@ -219,7 +219,7 @@ pub fn decode_chunk_with_shape(
                     })
                     .unwrap_or(Endianness::Little);
                 ensure_exact_len(&buf, expected, "bytes", chunk_key)?;
-                convert_endian_to_native(&mut buf, meta.dtype.bytes_per_sample(), endian);
+                convert_endian_to_native(&mut buf, meta.dtype.component_bytes(), endian);
                 endian_handled = true;
             }
             "transpose" => {
@@ -242,7 +242,7 @@ pub fn decode_chunk_with_shape(
 
     // Zarr v2 carries endianness in dtype (not a `bytes` codec) and optional Fortran order.
     if meta.version == ZarrVersion::V2 && !endian_handled {
-        convert_endian_to_native(&mut buf, meta.dtype.bytes_per_sample(), meta.endianness);
+        convert_endian_to_native(&mut buf, meta.dtype.component_bytes(), meta.endianness);
     }
     if meta.order_f && chunk_shape.len() > 1 {
         let f_order: Vec<usize> = (0..chunk_shape.len()).rev().collect();
@@ -1390,5 +1390,48 @@ mod tests {
             decode_string_chunk(&v_meta, &v_comp, "0", 2).unwrap(),
             vec!["historical", "ssp245"]
         );
+    }
+
+    #[test]
+    fn complex_big_endian_swaps_per_component_not_across_re_im() {
+        // >c8 (big-endian complex64): byteswapping must use component width 4 (keeping re then im),
+        // NOT 8 (which would swap re and im).
+        let meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2,2],"chunks":[2,2],"dtype":">c8"}"#,
+            None,
+        )
+        .unwrap();
+        let pairs: [(f32, f32); 4] = [(1.25, -3.5), (-7.0, 0.25), (10.0, 20.0), (-0.5, -1.5)];
+        let mut raw = Vec::with_capacity(32);
+        for (r, i) in pairs {
+            raw.extend_from_slice(&r.to_be_bytes());
+            raw.extend_from_slice(&i.to_be_bytes());
+        }
+        let decoded = decode_chunk_bytes(&meta, &raw, "0.0").unwrap();
+        for (idx, (want_r, want_i)) in pairs.iter().enumerate() {
+            let r = f32::from_ne_bytes(decoded[idx * 8..idx * 8 + 4].try_into().unwrap());
+            let i = f32::from_ne_bytes(decoded[idx * 8 + 4..idx * 8 + 8].try_into().unwrap());
+            assert_eq!(r, *want_r);
+            assert_eq!(i, *want_i);
+        }
+
+        // v3 complex128 with big-endian bytes codec + transpose
+        let meta_v3 = ArrayMeta::from_v3(
+            br#"{"zarr_format":3,"shape":[2,2],"data_type":"complex128","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":[{"name":"bytes","configuration":{"endian":"big"}}]}"#,
+        )
+        .unwrap();
+        let dpairs: [(f64, f64); 4] = [(1.5, -2.5), (3.25, -4.75), (5.5, 6.5), (-7.25, 8.125)];
+        let mut raw_v3 = Vec::with_capacity(64);
+        for (r, i) in dpairs {
+            raw_v3.extend_from_slice(&r.to_be_bytes());
+            raw_v3.extend_from_slice(&i.to_be_bytes());
+        }
+        let dec_v3 = decode_chunk_bytes(&meta_v3, &raw_v3, "c/0/0").unwrap();
+        for (idx, (want_r, want_i)) in dpairs.iter().enumerate() {
+            let r = f64::from_ne_bytes(dec_v3[idx * 16..idx * 16 + 8].try_into().unwrap());
+            let i = f64::from_ne_bytes(dec_v3[idx * 16 + 8..idx * 16 + 16].try_into().unwrap());
+            assert_eq!(r, *want_r);
+            assert_eq!(i, *want_i);
+        }
     }
 }

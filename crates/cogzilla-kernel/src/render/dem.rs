@@ -1027,6 +1027,17 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
     let wide = widen.then(|| WidenedSampler::new(resample, scale_x, scale_y));
 
     let sample_px = |u: f32, v: f32| -> f32 {
+        if src.is_complex() {
+            return super::complex::sample_complex_general_scaled(
+                src,
+                u,
+                v,
+                scale_x,
+                scale_y,
+                resample,
+                cogzilla_raster::ComplexMode::Intensity,
+            );
+        }
         match (resample, clean) {
             (
                 ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos,
@@ -1041,6 +1052,17 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
         }
     };
     let sample_border = |u: f32, v: f32| -> f32 {
+        if src.is_complex() {
+            return super::complex::sample_complex_general_scaled(
+                src,
+                u,
+                v,
+                scale_x,
+                scale_y,
+                resample,
+                cogzilla_raster::ComplexMode::Intensity,
+            );
+        }
         match resample {
             ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos
                 if widen =>

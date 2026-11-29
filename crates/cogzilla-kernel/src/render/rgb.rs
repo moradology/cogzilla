@@ -1054,6 +1054,15 @@ pub(super) fn sample_rgb_bilinear_row_clean<const N: usize>(
                         *rgb.get_unchecked((p01 + 1) * 3 + ch) as f32,
                     )
                 },
+                cogzilla_codec::BandData::ComplexF32 { .. }
+                | cogzilla_codec::BandData::ComplexF64 { .. } => unsafe {
+                    (
+                        blk.data.get_f32_unchecked(p00),
+                        blk.data.get_f32_unchecked(p00 + 1),
+                        blk.data.get_f32_unchecked(p01),
+                        blk.data.get_f32_unchecked(p01 + 1),
+                    )
+                },
             };
             let top = v00 + (v10 - v00) * fx;
             let bot = v01 + (v11 - v01) * fx;

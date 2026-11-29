@@ -704,6 +704,47 @@ impl TileEngine {
                 })
                 .await)
             }
+            BandRequest::Complex {
+                band_1based,
+                mode,
+                rescale,
+                colormap,
+            } => {
+                let src = make_src(*band_1based)?;
+                let style = SingleBandStyle {
+                    rescale_min: rescale.0,
+                    rescale_max: rescale.1,
+                    colormap: *colormap,
+                    resample: req.resample,
+                    format: req.format,
+                };
+                let mode = *mode;
+                Ok(run_cpu_render(N, req.resample, || {
+                    super::render_complex_tile::<N>(&plan, &src, &style, mode)
+                })
+                .await)
+            }
+            BandRequest::ComplexCoherence {
+                bands_1based,
+                window,
+                rescale,
+                colormap,
+            } => {
+                let src0 = make_src(bands_1based[0])?;
+                let src1 = make_src(bands_1based[1])?;
+                let style = SingleBandStyle {
+                    rescale_min: rescale.0,
+                    rescale_max: rescale.1,
+                    colormap: *colormap,
+                    resample: req.resample,
+                    format: req.format,
+                };
+                let window = *window;
+                Ok(run_cpu_render(N, cogzilla_kernel::ResampleMode::Cubic, || {
+                    super::render_complex_coherence_tile::<N>(&plan, &src0, &src1, window, &style)
+                })
+                .await)
+            }
         }
     }
 }

@@ -164,7 +164,8 @@ impl OutputDtype {
             Self::SumWiden => Some(match read {
                 T::Bool | T::Uint1 | T::Uint4 | T::Uint8 | T::Uint12 | T::Uint16 | T::Uint32 | T::Uint64 => T::Uint64,
                 T::Int8 | T::Int16 | T::Int32 | T::Int64 => T::Int64,
-                T::Float16 => T::Float32,
+                T::Float16 | T::CInt16 | T::CFloat32 => T::Float32,
+                T::CInt32 | T::CFloat64 => T::Float64,
                 T::Float32 | T::Float64 => read,
             }),
             Self::MedianWiden => Some(if matches!(read, T::Float32) { T::Float32 } else { T::Float64 }),

@@ -1328,6 +1328,109 @@ pub(crate) fn bytes_to_decoded_band(
                 stats,
             }
         }
+        SampleType::CInt16 | SampleType::CFloat32 => {
+            let mut re_slab = AlignedF32Slab::new_uninit(total);
+            let mut im_slab = AlignedF32Slab::new_uninit(total);
+            let re_dst = re_slab.as_mut_slice();
+            let im_dst = im_slab.as_mut_slice();
+            let nd_f32 = nodata.filter(|v| !v.is_nan()).map(|v| v as f32);
+            match dtype {
+                SampleType::CFloat32 => {
+                    for ((r_slot, i_slot), c) in re_dst
+                        .iter_mut()
+                        .zip(im_dst.iter_mut())
+                        .zip(bytes[..total * 8].chunks_exact(8))
+                    {
+                        let rv = f32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+                        let iv = f32::from_ne_bytes([c[4], c[5], c[6], c[7]]);
+                        if !rv.is_finite()
+                            || !iv.is_finite()
+                            || nd_f32.is_some_and(|nd| rv == nd && (iv == 0.0 || iv == nd))
+                        {
+                            *r_slot = f32::NAN;
+                            *i_slot = f32::NAN;
+                        } else {
+                            *r_slot = rv;
+                            *i_slot = iv;
+                        }
+                    }
+                }
+                SampleType::CInt16 => {
+                    for ((r_slot, i_slot), c) in re_dst
+                        .iter_mut()
+                        .zip(im_dst.iter_mut())
+                        .zip(bytes[..total * 4].chunks_exact(4))
+                    {
+                        let rv = i16::from_ne_bytes([c[0], c[1]]) as f32;
+                        let iv = i16::from_ne_bytes([c[2], c[3]]) as f32;
+                        if nd_f32.is_some_and(|nd| rv == nd && (iv == 0.0 || iv == nd)) {
+                            *r_slot = f32::NAN;
+                            *i_slot = f32::NAN;
+                        } else {
+                            *r_slot = rv;
+                            *i_slot = iv;
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let stats = compute_stats_complex_f32(re_slab.as_slice(), im_slab.as_slice(), tw, vw, vh);
+            DecodedBand {
+                data: BandData::ComplexF32 {
+                    re: re_slab,
+                    im: im_slab,
+                },
+                width: valid_w,
+                height: valid_h,
+                stats,
+            }
+        }
+        SampleType::CInt32 | SampleType::CFloat64 => {
+            let mut re_vec = Vec::with_capacity(total);
+            let mut im_vec = Vec::with_capacity(total);
+            let nd_f64 = nodata.filter(|v| !v.is_nan());
+            match dtype {
+                SampleType::CFloat64 => {
+                    for c in bytes[..total * 16].chunks_exact(16) {
+                        let rv = f64::from_ne_bytes(c[0..8].try_into().unwrap());
+                        let iv = f64::from_ne_bytes(c[8..16].try_into().unwrap());
+                        if !rv.is_finite()
+                            || !iv.is_finite()
+                            || nd_f64.is_some_and(|nd| rv == nd && (iv == 0.0 || iv == nd))
+                        {
+                            re_vec.push(f64::NAN);
+                            im_vec.push(f64::NAN);
+                        } else {
+                            re_vec.push(rv);
+                            im_vec.push(iv);
+                        }
+                    }
+                }
+                SampleType::CInt32 => {
+                    for c in bytes[..total * 8].chunks_exact(8) {
+                        let rv = f64::from(i32::from_ne_bytes(c[0..4].try_into().unwrap()));
+                        let iv = f64::from(i32::from_ne_bytes(c[4..8].try_into().unwrap()));
+                        if nd_f64.is_some_and(|nd| rv == nd && (iv == 0.0 || iv == nd)) {
+                            re_vec.push(f64::NAN);
+                            im_vec.push(f64::NAN);
+                        } else {
+                            re_vec.push(rv);
+                            im_vec.push(iv);
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let re = re_vec.into_boxed_slice();
+            let im = im_vec.into_boxed_slice();
+            let stats = compute_stats_complex_f64(&re, &im, tw, vw, vh);
+            DecodedBand {
+                data: BandData::ComplexF64 { re, im },
+                width: valid_w,
+                height: valid_h,
+                stats,
+            }
+        }
         SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12 => {
             unreachable!("Zarr stores never produce bit-packed TIFF sample types")
         }
@@ -1470,6 +1573,90 @@ pub(crate) fn compute_stats_f64(data: &[f64], stride: usize, vw: usize, vh: usiz
             no_nodata,
             min: min as f32,
             max: max as f32,
+        }
+    }
+}
+
+fn compute_stats_complex_f32(
+    re: &[f32],
+    im: &[f32],
+    stride: usize,
+    vw: usize,
+    vh: usize,
+) -> BlockStats {
+    let mut all_nodata = true;
+    let mut no_nodata = true;
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    for r in 0..vh {
+        let off = r * stride;
+        for c in 0..vw {
+            let rv = re[off + c];
+            let iv = im[off + c];
+            if !rv.is_finite() || !iv.is_finite() {
+                no_nodata = false;
+            } else {
+                all_nodata = false;
+                let amp = rv.hypot(iv);
+                if amp < min {
+                    min = amp;
+                }
+                if amp > max {
+                    max = amp;
+                }
+            }
+        }
+    }
+    if all_nodata {
+        BlockStats::ALL_NODATA
+    } else {
+        BlockStats {
+            all_nodata,
+            no_nodata,
+            min,
+            max,
+        }
+    }
+}
+
+fn compute_stats_complex_f64(
+    re: &[f64],
+    im: &[f64],
+    stride: usize,
+    vw: usize,
+    vh: usize,
+) -> BlockStats {
+    let mut all_nodata = true;
+    let mut no_nodata = true;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for r in 0..vh {
+        let off = r * stride;
+        for c in 0..vw {
+            let rv = re[off + c];
+            let iv = im[off + c];
+            if !rv.is_finite() || !iv.is_finite() {
+                no_nodata = false;
+            } else {
+                all_nodata = false;
+                let amp = rv.hypot(iv);
+                if amp < min {
+                    min = amp;
+                }
+                if amp > max {
+                    max = amp;
+                }
+            }
+        }
+    }
+    if all_nodata {
+        BlockStats::ALL_NODATA
+    } else {
+        BlockStats {
+            all_nodata,
+            no_nodata,
+            min: (min as f32).clamp(f32::MIN, f32::MAX),
+            max: (max as f32).clamp(f32::MIN, f32::MAX),
         }
     }
 }
