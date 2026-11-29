@@ -350,7 +350,7 @@ fn extract_vertical_unit_metres(vert: &WktNode) -> f64 {
     // Check known vertical EPSG codes when UNIT/LENGTHUNIT is omitted.
     if let Some(code) = direct_epsg(vert) {
         match code {
-            6360 | 6357 | 6358 | 6359 => return 1200.0 / 3937.0,
+            6357..=6360 => return 1200.0 / 3937.0,
             8228 => return 0.3048,
             _ => {}
         }
@@ -487,9 +487,9 @@ fn resolve_ellipsoid_and_datum(geog: &WktNode, sphere_ok: bool) -> Result<(Ellip
         let mut nums = en.numbers();
         let a = nums.next().unwrap_or(6_378_137.0);
         let rf = nums.next().unwrap_or(298.257_223_563);
-        if helmert.is_some() {
-            Ellipsoid::new(a, rf)
-        } else if (a - 6_378_137.0).abs() < 0.5 && (rf - 298.257_22).abs() < 1e-3 {
+        if helmert.is_some()
+            || ((a - 6_378_137.0).abs() < 0.5 && (rf - 298.257_22).abs() < 1e-3)
+        {
             Ellipsoid::new(a, rf)
         } else if sphere_ok && rf == 0.0 && (6.35e6..6.40e6).contains(&a) {
             Ellipsoid::sphere(a)

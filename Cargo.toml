@@ -11,6 +11,7 @@ members = [
     "crates/cogzilla-parquet",
     "crates/cogzilla-zarr",
     "crates/cogzilla-pmtiles",
+    "crates/cogzilla-copc",
     "crates/cogzilla-pgstac",
     "crates/cogzilla-server",
     "crates/cogzilla-lambda",
