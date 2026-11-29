@@ -37,12 +37,16 @@ pub enum AlgorithmId {
     Grayscale,
     Bitonal,
     Contours,
+    Lee,
+    GammaMap,
 }
 
-/// Dispatch family for an algorithm: neighbourhood/terrain DEM kernel vs per-pixel band math.
+/// Dispatch family for an algorithm: neighbourhood/terrain DEM kernel, spatial windowed
+/// filter (e.g. SAR speckle), or per-pixel band math.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlgorithmKind {
     Dem,
+    Windowed,
     BandMath,
 }
 
@@ -51,14 +55,16 @@ pub enum AlgorithmKind {
 pub enum ParamKind {
     /// Strict integer in both validation and JSON schema (`"type": "integer"`).
     Int,
+    /// Strict odd integer in `[min, max]` (`"type": "integer"` in JSON schema).
+    OddInt,
+    /// Boolean flag (`"type": "boolean"` in JSON schema).
+    Bool,
     /// Floating-point number in both validation and JSON schema (`"type": "number"`).
     Float,
     /// Accepts fractional numbers in validation (wider than TiTiler), advertised as `"integer"` in JSON schema.
     FloatSchemaInt,
     /// Optional floating-point number (`number | null`).
     OptionalFloat,
-    /// Boolean flag (`"type": "boolean"` in JSON schema, lax bool coercion).
-    Bool,
 }
 
 /// Default value advertised in `/algorithms/{id}` JSON schema.
@@ -199,7 +205,7 @@ impl AlgorithmDef {
                     obj.insert("default".into(), default_to_json(p.default));
                     obj.insert("title".into(), Value::String(p.title.into()));
                 }
-                ParamKind::Int | ParamKind::FloatSchemaInt => {
+                ParamKind::Int | ParamKind::OddInt | ParamKind::FloatSchemaInt => {
                     obj.insert("default".into(), default_to_json(p.default));
                     if let Some(desc) = p.description {
                         obj.insert("description".into(), Value::String(desc.into()));
@@ -208,6 +214,14 @@ impl AlgorithmDef {
                     obj.insert("minimum".into(), json!(p.min as i64));
                     obj.insert("title".into(), Value::String(p.title.into()));
                     obj.insert("type".into(), Value::String("integer".into()));
+                }
+                ParamKind::Bool => {
+                    obj.insert("default".into(), default_to_json(p.default));
+                    if let Some(desc) = p.description {
+                        obj.insert("description".into(), Value::String(desc.into()));
+                    }
+                    obj.insert("title".into(), Value::String(p.title.into()));
+                    obj.insert("type".into(), Value::String("boolean".into()));
                 }
                 ParamKind::Float => {
                     obj.insert("default".into(), default_to_json(p.default));
@@ -218,14 +232,6 @@ impl AlgorithmDef {
                     obj.insert("minimum".into(), json!(p.min));
                     obj.insert("title".into(), Value::String(p.title.into()));
                     obj.insert("type".into(), Value::String("number".into()));
-                }
-                ParamKind::Bool => {
-                    obj.insert("default".into(), default_to_json(p.default));
-                    if let Some(desc) = p.description {
-                        obj.insert("description".into(), Value::String(desc.into()));
-                    }
-                    obj.insert("title".into(), Value::String(p.title.into()));
-                    obj.insert("type".into(), Value::String("boolean".into()));
                 }
             }
             parameters.insert(p.name.into(), Value::Object(obj));
@@ -257,6 +263,36 @@ fn default_to_json(d: ParamDefault) -> Value {
         ParamDefault::Null => Value::Null,
     }
 }
+
+const SPECKLE_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "window",
+        title: "Window Size",
+        description: Some("Odd local window width in pixels (3..=15)."),
+        kind: ParamKind::OddInt,
+        default: ParamDefault::Int(7),
+        min: 3.0,
+        max: 15.0,
+    },
+    ParamDef {
+        name: "looks",
+        title: "Number of Looks",
+        description: Some("Equivalent number of looks (ENL) >= 0.25."),
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(1.0),
+        min: 0.25,
+        max: 256.0,
+    },
+    ParamDef {
+        name: "to_db",
+        title: "Convert to dB",
+        description: Some("Apply 10*log10 decibel conversion after filtering in linear power."),
+        kind: ParamKind::Bool,
+        default: ParamDefault::Bool(false),
+        min: 0.0,
+        max: 1.0,
+    },
+];
 
 const HILLSHADE_PARAMS: &[ParamDef] = &[
     ParamDef {
@@ -863,6 +899,38 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         kind: AlgorithmKind::Dem,
         params: CONTOURS_PARAMS,
     },
+    AlgorithmDef {
+        id: AlgorithmId::Lee,
+        name: "lee",
+        aliases: &[],
+        title: "Lee Speckle Filter",
+        pydantic_name: Some("LeeFilter"),
+        description: "Edge-preserving O(1)/px Lee MMSE SAR speckle filter in linear power domain.",
+        input_bands: None,
+        out_bands: None,
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: None,
+        out_max: None,
+        dem_margin: None,
+        kind: AlgorithmKind::Windowed,
+        params: SPECKLE_PARAMS,
+    },
+    AlgorithmDef {
+        id: AlgorithmId::GammaMap,
+        name: "gamma_map",
+        aliases: &["gammamap", "gamma-map"],
+        title: "Gamma-MAP Speckle Filter",
+        pydantic_name: Some("GammaMapFilter"),
+        description: "Edge-preserving O(1)/px Gamma-MAP SAR speckle filter in linear power domain.",
+        input_bands: None,
+        out_bands: None,
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: None,
+        out_max: None,
+        dem_margin: None,
+        kind: AlgorithmKind::Windowed,
+        params: SPECKLE_PARAMS,
+    },
 ];
 
 /// Canonical list of advertised algorithm names, derived from [`ALGORITHMS`].
@@ -888,6 +956,8 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[18].name,
     ALGORITHMS[19].name,
     ALGORITHMS[20].name,
+    ALGORITHMS[21].name,
+    ALGORITHMS[22].name,
 ];
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).
@@ -975,5 +1045,11 @@ mod tests {
         let ni = get_algorithm_json("normalizedIndex").unwrap();
         assert_eq!(ni["title"], "Normalized Difference Index");
         assert_eq!(get_algorithm_json("normalizedindex").unwrap(), ni);
+
+        let lee = get_algorithm_json("lee").unwrap();
+        assert_eq!(lee["title"], "Lee Speckle Filter");
+        assert_eq!(lee["outputs"]["dtype"], "float32");
+        assert_eq!(lee["parameters"]["window"]["default"], 7);
+        assert_eq!(lee["parameters"]["to_db"]["type"], "boolean");
     }
 }

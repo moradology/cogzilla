@@ -7,7 +7,9 @@
 //! and DEM algorithm descriptors.
 
 pub mod dem;
+pub mod speckle;
 pub use dem::DemAlgorithm;
+pub use speckle::SpeckleAlgorithm;
 
 /// Pixel sample type shared by TIFF/COG, Zarr, kernel, codec, and server layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

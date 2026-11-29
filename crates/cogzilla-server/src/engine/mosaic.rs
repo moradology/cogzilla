@@ -300,16 +300,7 @@ impl TileEngine {
     /// How many bands of values a request's scenes hold: three for a colour composite or terrain
     /// encoding, N for multi-band / multi-expression requests, else one.
     pub fn value_bands(bands: &BandRequest) -> usize {
-        match bands {
-            BandRequest::Rgb { .. }
-            | BandRequest::SarRgb { .. }
-            | BandRequest::Terrain { .. }
-            | BandRequest::CustomExprRgb { .. } => 3,
-            BandRequest::Dem { algorithm, .. } => algorithm.output_channels(),
-            BandRequest::MultiBand { bands_1based } => bands_1based.len().max(1),
-            BandRequest::CustomExprMulti { progs } => progs.len().max(1),
-            _ => 1,
-        }
+        bands.output_bands()
     }
 
     /// Every scene of a mosaic as the values its bands hold over the tile, before any
@@ -394,15 +385,7 @@ impl TileEngine {
         }
         let n = req.tile_size as usize;
         let total_pixels = n * n;
-        let f32_bands: usize = match req.bands {
-            BandRequest::Rgb { .. }
-            | BandRequest::SarRgb { .. }
-            | BandRequest::Terrain { .. }
-            | BandRequest::CustomExprRgb { .. } => 3,
-            BandRequest::MultiBand { ref bands_1based } => bands_1based.len().max(1),
-            BandRequest::CustomExprMulti { ref progs } => progs.len().max(1),
-            _ => 1,
-        };
+        let f32_bands: usize = req.bands.output_bands();
 
         // Helper to fold a scene's GDAL scale/offset into Single/Rgb rescale bounds when `?unscale=true`.
         let fold_scene_unscale = |cog: &OpenedCog, base: &TileRequest| -> TileRequest {

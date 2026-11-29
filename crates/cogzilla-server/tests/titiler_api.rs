@@ -8849,3 +8849,210 @@ async fn issue_727_mosaic_medoid_and_quality_expr_end_to_end() {
     srv_task.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn sar_speckle_lee_and_gamma_map_opera_rtc_and_stac_sar_rgb() {
+    let vv_path = fixture("opera_rtc_s1_VV.tif");
+    let vh_path = fixture("opera_rtc_s1_VH.tif");
+    if !vv_path.exists() || !vh_path.exists() {
+        eprintln!("OPERA RTC-S1 fixtures missing; skipping SAR speckle E2E test");
+        return;
+    }
+    let vv_url = vv_path.canonicalize().unwrap().to_string_lossy().to_string();
+    let vh_url = vh_path.canonicalize().unwrap().to_string_lossy().to_string();
+
+    // Synthesize a minimal STAC Item referencing both OPERA RTC-S1 VV and VH COGs.
+    let tmp = std::env::temp_dir().join(format!("cogzilla_sar_speckle_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let engine = Arc::new(TileEngine::new(128 * 1024 * 1024));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_listener(engine, listener).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Query /cog/bounds to extract WGS84 STAC bounds.
+    let info: serde_json::Value = serde_json::from_slice(
+        &client
+            .get(format!("{base}/cog/bounds?url={vv_url}"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let bounds = info["bounds"].as_array().unwrap();
+    let minx = bounds[0].as_f64().unwrap();
+    let miny = bounds[1].as_f64().unwrap();
+    let maxx = bounds[2].as_f64().unwrap();
+    let maxy = bounds[3].as_f64().unwrap();
+
+    let stac_path = tmp.join("opera_rtc_item.json");
+    let item_json = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "opera-rtc-s1-test",
+        "bbox": [minx, miny, maxx, maxy],
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[minx, miny], [maxx, miny], [maxx, maxy], [minx, maxy], [minx, miny]]]
+        },
+        "properties": {"datetime": "2024-06-01T00:00:00Z"},
+        "assets": {
+            "vv": {"href": vv_url, "type": "image/tiff; application=geotiff"},
+            "vh": {"href": vh_url, "type": "image/tiff; application=geotiff"}
+        }
+    });
+    std::fs::write(&stac_path, item_json.to_string()).unwrap();
+
+    // 1. Validation: even window must fail cleanly with 400 (pydantic model check).
+    let bad_win = client
+        .get(format!(
+            "{base}/cog/preview.png?url={vv_url}&algorithm=lee&algorithm_params=%7B%22window%22%3A6%7D"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_win.status(), 400);
+
+    // 2. Compare raw OPERA VV statistics vs Lee & Gamma-MAP filtered linear backscatter.
+    let raw_stats: serde_json::Value = serde_json::from_slice(
+        &client
+            .get(format!("{base}/cog/statistics?url={vv_url}"))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let lee_stats: serde_json::Value = serde_json::from_slice(
+        &client
+            .get(format!(
+                "{base}/cog/statistics?url={vv_url}&algorithm=lee&algorithm_params=%7B%22window%22%3A7%2C%22looks%22%3A4.0%7D"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let gamma_stats: serde_json::Value = serde_json::from_slice(
+        &client
+            .get(format!(
+                "{base}/cog/statistics?url={vv_url}&algorithm=gamma_map&algorithm_params=%7B%22window%22%3A7%2C%22looks%22%3A4.0%7D"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    let s_raw = &raw_stats["b1"];
+    let s_lee = &lee_stats["b1"];
+    let s_gamma = &gamma_stats["b1"];
+    assert!(
+        s_lee["std"].as_f64().unwrap() < s_raw["std"].as_f64().unwrap(),
+        "Lee filter must reduce speckle std: lee={} vs raw={}",
+        s_lee["std"],
+        s_raw["std"]
+    );
+    assert!(
+        s_gamma["std"].as_f64().unwrap() < s_raw["std"].as_f64().unwrap(),
+        "Gamma-MAP filter must reduce speckle std: gamma={} vs raw={}",
+        s_gamma["std"],
+        s_raw["std"]
+    );
+    assert!(
+        (s_lee["mean"].as_f64().unwrap() - s_raw["mean"].as_f64().unwrap()).abs() < 0.02,
+        "Lee mean must remain unbiased"
+    );
+
+    // 3. Preview & .npy output with `to_db=true` and `expression=db` + GeoTIFF export.
+    let preview_db = client
+        .get(format!(
+            "{base}/cog/preview.png?url={vv_url}&algorithm=lee&expression=db&max_size=128"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preview_db.status(), 200);
+    let preview_bytes = preview_db.bytes().await.unwrap();
+    assert_eq!(&preview_bytes[0..4], b"\x89PNG");
+
+    let npy_resp = client
+        .get(format!(
+            "{base}/cog/preview.npy?url={vv_url}&algorithm=gamma_map&algorithm_params=%7B%22window%22%3A5%2C%22looks%22%3A4%2C%22to_db%22%3Atrue%7D&max_size=64"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(npy_resp.status(), 200);
+    let npy_bytes = npy_resp.bytes().await.unwrap();
+    let hlen = u16::from_le_bytes(npy_bytes[8..10].try_into().unwrap()) as usize;
+    let hdr = std::str::from_utf8(&npy_bytes[10..10 + hlen]).unwrap();
+    assert!(hdr.contains("'<f4'"), "expected float32 .npy header, got {hdr}");
+
+    // 4. Multi-asset STAC `/stac/bbox` & `/stac/statistics` with `algorithm=lee&expression=sar_rgb`.
+    let cx = 0.5 * (minx + maxx);
+    let cy = 0.5 * (miny + maxy);
+    let dx = (maxx - minx) * 0.25;
+    let dy = (maxy - miny) * 0.25;
+    let stac_rgb = client
+        .get(format!(
+            "{base}/stac/bbox/{},{},{},{}/64x64.png?url={}&assets=vv&assets=vh&algorithm=lee&expression=sar_rgb",
+            cx - dx, cy - dy, cx + dx, cy + dy, stac_path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    let st_rgb = stac_rgb.status();
+    let stac_png = stac_rgb.bytes().await.unwrap();
+    assert_eq!(st_rgb, 200, "stac/bbox body={}", String::from_utf8_lossy(&stac_png));
+    assert_eq!(&stac_png[0..4], b"\x89PNG");
+
+    let stac_npy = client
+        .get(format!(
+            "{base}/stac/bbox/{},{},{},{}/64x64.npy?url={}&assets=vv&assets=vh&algorithm=lee&expression=sar_rgb",
+            cx - dx, cy - dy, cx + dx, cy + dy, stac_path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stac_npy.status(), 200);
+    let stac_npy_b = stac_npy.bytes().await.unwrap();
+    let shlen = u16::from_le_bytes(stac_npy_b[8..10].try_into().unwrap()) as usize;
+    let shdr = std::str::from_utf8(&stac_npy_b[10..10 + shlen]).unwrap();
+    assert!(shdr.contains("(4, 64, 64)"), "expected 3 RGB bands + 1 mask band in .npy, got {shdr}");
+
+    let stac_stats = client
+        .get(format!(
+            "{base}/stac/statistics?url={}&assets=vv&assets=vh&algorithm=lee&expression=sar_rgb&max_size=128",
+            stac_path.display()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stac_stats.status(), 200);
+    let stac_stats_json: serde_json::Value =
+        serde_json::from_slice(&stac_stats.bytes().await.unwrap()).unwrap();
+    assert!(stac_stats_json.get("b1").is_some() && stac_stats_json.get("b3").is_some());
+
+    eprintln!(
+        "DEMO_724_OPERA_RAW={}\nDEMO_724_OPERA_LEE={}\nDEMO_724_OPERA_GAMMA={}\nDEMO_724_STAC_SAR_RGB_STATS={}",
+        s_raw, s_lee, s_gamma, stac_stats_json
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

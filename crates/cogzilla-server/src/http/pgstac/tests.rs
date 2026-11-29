@@ -1557,6 +1557,7 @@ fn every_advertised_algorithm_is_applied_on_both_route_stacks() {
                     | BandRequest::Terrain { .. }
                     | BandRequest::CustomExpr { .. }
                     | BandRequest::CustomExprRgb { .. }
+                    | BandRequest::Speckle { .. }
             ),
             "algorithm '{}' fell through to raw BandRequest: {req:?}",
             def.name

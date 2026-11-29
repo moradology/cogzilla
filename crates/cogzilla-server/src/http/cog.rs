@@ -112,7 +112,13 @@ where
                     def.name
                 )));
             }
-            let is_dem_alg = dem_def.is_some_and(|d| d.kind == crate::algorithms::AlgorithmKind::Dem);
+            let is_dem_alg = dem_def.is_some_and(|d| {
+                matches!(
+                    d.kind,
+                    crate::algorithms::AlgorithmKind::Dem
+                        | crate::algorithms::AlgorithmKind::Windowed
+                )
+            });
             if is_dem_alg {
                 let crs = engine.get_or_build_crs(&cogs[0])?;
                 let bbox = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
@@ -126,15 +132,18 @@ where
                 }
                 let stats_opts = build_stats_options(&pq, false)?;
                 let alg_name = pq.algorithm.as_deref().unwrap_or("algorithm");
-                if matches!(
-                    bands,
-                    BandRequest::Single { .. }
-                        | BandRequest::Dem { .. }
-                        | BandRequest::CustomExpr { .. }
-                        | BandRequest::Spectral1 { .. }
-                        | BandRequest::Spectral2 { .. }
-                        | BandRequest::Spectral3 { .. }
-                ) {
+                if bands.output_bands() == 1
+                    && matches!(
+                        bands,
+                        BandRequest::Single { .. }
+                            | BandRequest::Dem { .. }
+                            | BandRequest::CustomExpr { .. }
+                            | BandRequest::Spectral1 { .. }
+                            | BandRequest::Spectral2 { .. }
+                            | BandRequest::Spectral3 { .. }
+                            | BandRequest::Speckle { .. }
+                    )
+                {
                     let stat = render_native_preview_stats(
                         &engine,
                         &cogs,

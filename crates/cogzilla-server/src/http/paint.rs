@@ -71,6 +71,22 @@ impl Paint {
             }
             BandRequest::Rgb { rescale_min, rescale_max, .. }
             | BandRequest::SarRgb { rescale_min, rescale_max, .. } => Self::Rgb { min: *rescale_min, max: *rescale_max },
+            BandRequest::Speckle {
+                post,
+                bands_1based,
+                rescale_min,
+                rescale_max,
+                colormap,
+                ..
+            } => {
+                if matches!(post, Some(cogzilla_kernel::SpectralExpr::SarRgb))
+                    || (post.is_none() && bands_1based.len() >= 3)
+                {
+                    Self::Rgb { min: *rescale_min, max: *rescale_max }
+                } else {
+                    Self::Gray { min: rescale_min[0], max: rescale_max[0], colormap: *colormap }
+                }
+            }
             BandRequest::Terrain { .. }
             | BandRequest::CustomExprRgb { .. }
             | BandRequest::CustomExprMulti { .. }
