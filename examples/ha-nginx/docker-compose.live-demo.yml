@@ -1,0 +1,37 @@
+# Live public demo override for `docker-compose.yml`.
+#
+# Tracks `ghcr.io/moradology/cogzilla:main` with zero-downtime rolling updates via Watchtower
+# and locks `COGZILLA_ALLOWED_URL_PREFIXES` to the public cloud demo buckets so it is safe to
+# expose publicly via Tailscale Funnel (`tailscale funnel --bg 8080`) or Cloudflare Tunnel.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.live-demo.yml up -d
+#   tailscale funnel --bg 8080
+
+x-live-demo-cogzilla: &live-demo-cogzilla
+  image: ${COGZILLA_IMAGE:-ghcr.io/moradology/cogzilla:main}
+  labels:
+    com.centurylinklabs.watchtower.enable: "true"
+  environment:
+    # Restricts public visitors to the verified public demo buckets (blocks file://, private IPs,
+    # and arbitrary SSRF targets when exposed on the public internet).
+    COGZILLA_ALLOWED_URL_PREFIXES: "${COGZILLA_ALLOWED_URL_PREFIXES:-https://copernicus-dem-30m.s3.amazonaws.com/,https://sentinel-cogs.s3.us-west-2.amazonaws.com/,https://sentinel-s1-rtc-indigo.s3.us-west-2.amazonaws.com/,https://data.dynamical.org/,https://storage.googleapis.com/gcp-public-data-arco-era5/}"
+
+services:
+  cogzilla-1:
+    <<: *live-demo-cogzilla
+
+  cogzilla-2:
+    <<: *live-demo-cogzilla
+
+  watchtower:
+    image: containrrr/watchtower:latest
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    command:
+      - "--label-enable"
+      - "--rolling-restart"
+      - "--cleanup"
+      - "--interval"
+      - "${WATCHTOWER_INTERVAL_SECS:-300}"
