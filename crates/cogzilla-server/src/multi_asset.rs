@@ -180,12 +180,13 @@ pub(crate) async fn render_mixed_grid_bbox(
     }
 
     // When `native_preview` is requested on a mixed-grid multi-COG / STAC composite, sample all
-    // assets into `cogs[0]`'s native CRS and native full-resolution bounds so output pixels match
-    // the native GeoTIFF georeferencing header stamped by `/{cog,stac}/preview.tif`.
+    // assets into the anchor COG's (`cogs[0]`, or `PAN` for pansharpen) native CRS and native
+    // full-resolution bounds so output pixels match the native GeoTIFF georeferencing header.
+    let grid_cog = crate::http::target_grid_cog(cogs, bands);
     let native_crs_owned;
     let (eff_bbox, eff_crs) = if native_preview {
-        native_crs_owned = cogzilla_proj::CrsModel::from_geo_keys(&cogs[0].index.geo_keys)?;
-        let full = cogs[0].index.full_res();
+        native_crs_owned = cogzilla_proj::CrsModel::from_geo_keys(&grid_cog.index.geo_keys)?;
+        let full = grid_cog.index.full_res();
         let a = &full.pixel_to_crs;
         let corners = [
             a.forward(0.0, 0.0),
@@ -263,6 +264,49 @@ pub(crate) async fn render_mixed_grid_bbox(
                 push_b(b)?;
             }
         }
+        BandRequest::Pansharpen {
+            bands_1based,
+            band_count,
+            ..
+        } => {
+            for &b in &bands_1based[..usize::from(*band_count)] {
+                push_b(b)?;
+            }
+        }
+    }
+
+    if let BandRequest::Pansharpen {
+        bands_1based,
+        band_count,
+        params,
+        ms_resample,
+        rescale_min,
+        rescale_max,
+    } = bands
+    {
+        return render_pansharpen_strips(
+            engine,
+            cogs,
+            asset_bands,
+            eff_bbox,
+            eff_crs,
+            w,
+            h,
+            poly_mask,
+            bands_1based,
+            *band_count,
+            params,
+            *ms_resample,
+            resample,
+            *rescale_min,
+            *rescale_max,
+            format,
+            nodata_override,
+            color_formula,
+            return_mask,
+            unscale,
+        )
+        .await;
     }
 
     // Sample each needed COG independently into a w*h f32 plane in target CRS.
@@ -785,6 +829,7 @@ pub(crate) async fn render_mixed_grid_bbox(
                 }
                 outs.len().max(1)
             }
+            BandRequest::Pansharpen { .. } => unreachable!("handled by render_pansharpen_strips"),
         };
         let raw = out.freeze();
         if format == OutputFormat::Npy {
@@ -1074,10 +1119,176 @@ pub(crate) async fn render_mixed_grid_bbox(
                 )));
             }
         }
+        BandRequest::Pansharpen { .. } => unreachable!("handled by render_pansharpen_strips"),
     }
     if cf_single_lut.is_none()
         && let Some(cf) = color_formula
     {
+        cf.apply_buffer_in_place(&mut rgba, 4);
+    }
+    Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_pansharpen_strips(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    asset_bands: Option<&[u16]>,
+    eff_bbox: [f64; 4],
+    eff_crs: &cogzilla_proj::CrsModel,
+    w: usize,
+    h: usize,
+    poly_mask: Option<&PolygonMask>,
+    bands_1based: &[u16; 5],
+    band_count: u8,
+    params: &cogzilla_kernel::PansharpenParams,
+    ms_resample: ResampleMode,
+    pan_resample: ResampleMode,
+    rescale_min: [f32; 3],
+    rescale_max: [f32; 3],
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+) -> Result<Bytes, EngineError> {
+    let count = usize::from(band_count);
+    let strip_h = if w.saturating_mul(h) > 512 * 512 { 256 } else { h };
+    let dly = (eff_bbox[3] - eff_bbox[1]) / (h as f64);
+    let is_float = matches!(format, OutputFormat::RawF32 | OutputFormat::Npy);
+    let inv = [
+        255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
+        255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
+        255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
+    ];
+
+    let npix = w * h;
+    let mut out_r_plane = if is_float { vec![0.0f32; npix] } else { Vec::new() };
+    let mut out_g_plane = if is_float { vec![0.0f32; npix] } else { Vec::new() };
+    let mut out_b_plane = if is_float { vec![0.0f32; npix] } else { Vec::new() };
+    let mut rgba = if is_float { Vec::new() } else { vec![0u8; npix * 4] };
+
+    let mut row_r = vec![0.0f32; w];
+    let mut row_g = vec![0.0f32; w];
+    let mut row_b = vec![0.0f32; w];
+
+    let bytes_to_f32s = |raw: &[u8], expected: usize| -> Vec<f32> {
+        let mut vals = vec![f32::NAN; expected];
+        for (dst, chunk) in vals.iter_mut().zip(raw.chunks_exact(4)) {
+            *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        vals
+    };
+
+    for row0 in (0..h).step_by(strip_h) {
+        let sh = (h - row0).min(strip_h);
+        let strip_px = w * sh;
+        let sub_ymax = eff_bbox[3] - (row0 as f64) * dly;
+        let sub_ymin = if row0 + sh == h {
+            eff_bbox[1]
+        } else {
+            eff_bbox[3] - ((row0 + sh) as f64) * dly
+        };
+        let sub_bbox = [eff_bbox[0], sub_ymin, eff_bbox[2], sub_ymax];
+
+        let mut band_strips: Vec<Vec<f32>> = Vec::with_capacity(count);
+        for (slot_idx, &b1) in bands_1based[..count].iter().enumerate() {
+            let single_cog = [cogs[(b1 - 1) as usize].clone()];
+            let src_band = asset_bands
+                .and_then(|ab| ab.get((b1 - 1) as usize).copied())
+                .unwrap_or(1);
+            let single_band = BandRequest::Single {
+                band_1based: src_band,
+                rescale: (0.0, 1.0),
+                colormap: ColormapName::Grayscale,
+            };
+            let slot_resample = if slot_idx + 1 == count {
+                pan_resample
+            } else {
+                ms_resample
+            };
+            let raw = Box::pin(render_bbox_impl(
+                engine,
+                &single_cog,
+                sub_bbox,
+                eff_crs,
+                false,
+                w as u32,
+                sh as u32,
+                poly_mask,
+                &single_band,
+                slot_resample,
+                OutputFormat::RawF32,
+                nodata_override,
+                None,
+                None,
+                return_mask,
+                unscale,
+            ))
+            .await?;
+            band_strips.push(bytes_to_f32s(&raw, strip_px));
+        }
+
+        let nir_strip = (count == 5).then(|| band_strips[3].as_slice());
+        let pan_strip = band_strips[count - 1].as_slice();
+        for sy in 0..sh {
+            let s_off = sy * w;
+            let dst_off = (row0 + sy) * w;
+            cogzilla_kernel::pansharpen_scanline(
+                &band_strips[0][s_off..s_off + w],
+                &band_strips[1][s_off..s_off + w],
+                &band_strips[2][s_off..s_off + w],
+                nir_strip.map(|n| &n[s_off..s_off + w]),
+                &pan_strip[s_off..s_off + w],
+                params,
+                &mut row_r,
+                &mut row_g,
+                &mut row_b,
+            );
+            if is_float {
+                out_r_plane[dst_off..dst_off + w].copy_from_slice(&row_r);
+                out_g_plane[dst_off..dst_off + w].copy_from_slice(&row_g);
+                out_b_plane[dst_off..dst_off + w].copy_from_slice(&row_b);
+            } else {
+                for x in 0..w {
+                    let (ro, go, bo) = (row_r[x], row_g[x], row_b[x]);
+                    if !(ro.is_nan() || go.is_nan() || bo.is_nan()) {
+                        let px = (dst_off + x) * 4;
+                        rgba[px] = ((ro - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
+                        rgba[px + 1] = ((go - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
+                        rgba[px + 2] = ((bo - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                        rgba[px + 3] = 255;
+                    }
+                }
+            }
+        }
+    }
+
+    if is_float {
+        let mut out = BytesMut::with_capacity(npix * 12);
+        for &v in &out_r_plane {
+            out.put_slice(&v.to_le_bytes());
+        }
+        for &v in &out_g_plane {
+            out.put_slice(&v.to_le_bytes());
+        }
+        for &v in &out_b_plane {
+            out.put_slice(&v.to_le_bytes());
+        }
+        let raw = out.freeze();
+        if format == OutputFormat::Npy {
+            return Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
+                raw,
+                3,
+                h as u32,
+                w as u32,
+                return_mask,
+            ));
+        }
+        return Ok(raw);
+    }
+
+    if let Some(cf) = color_formula {
         cf.apply_buffer_in_place(&mut rgba, 4);
     }
     Ok(encode_rgba_output(w, h, &rgba, format, return_mask))

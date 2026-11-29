@@ -444,6 +444,11 @@ impl ArrayRule {
             Self::Algorithm { name, unscale: false, resampled: true, .. } if matches!(name.as_str(), "min" | "max") => {
                 Some(round_into(kind))
             }
+            Self::Algorithm { name, unscale: false, .. }
+                if matches!(name.to_ascii_lowercase().as_str(), "pansharpen" | "pan_sharpen") =>
+            {
+                Some(round_into(kind))
+            }
             Self::Algorithm { name, .. } => match name.as_str() {
                 "cast" => Some(f64::trunc),
                 "ceil" => Some(f64::ceil),

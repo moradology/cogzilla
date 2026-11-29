@@ -44,6 +44,7 @@ pub enum AlgorithmId {
     Lee,
     GammaMap,
     LuptonRgb,
+    Pansharpen,
 }
 
 /// Dispatch family for an algorithm: neighbourhood/terrain DEM kernel, spatial windowed
@@ -74,6 +75,10 @@ pub enum ParamKind {
     Enum(&'static [&'static str]),
     /// Single float or 3-element float array (`minimum` in Lupton RGB).
     FloatOrFloat3,
+    /// Case-insensitive string matching one of `choices`.
+    StringEnum(&'static [&'static str]),
+    /// Optional list of numbers (`number[] | null`).
+    FloatList,
 }
 
 /// Default value advertised in `/algorithms/{id}` JSON schema.
@@ -251,6 +256,24 @@ impl AlgorithmDef {
                     obj.insert("enum".into(), json!(variants));
                     obj.insert("title".into(), Value::String(p.title.into()));
                     obj.insert("type".into(), Value::String("string".into()));
+                }
+                ParamKind::StringEnum(choices) => {
+                    obj.insert("default".into(), default_to_json(p.default));
+                    if let Some(desc) = p.description {
+                        obj.insert("description".into(), Value::String(desc.into()));
+                    }
+                    obj.insert("enum".into(), json!(choices));
+                    obj.insert("title".into(), Value::String(p.title.into()));
+                    obj.insert("type".into(), Value::String("string".into()));
+                }
+                ParamKind::FloatList => {
+                    obj.insert("default".into(), default_to_json(p.default));
+                    if let Some(desc) = p.description {
+                        obj.insert("description".into(), Value::String(desc.into()));
+                    }
+                    obj.insert("items".into(), json!({"type": "number", "minimum": p.min, "maximum": p.max}));
+                    obj.insert("title".into(), Value::String(p.title.into()));
+                    obj.insert("type".into(), Value::String("array".into()));
                 }
             }
             parameters.insert(p.name.into(), Value::Object(obj));
@@ -650,6 +673,27 @@ const LUPTON_PARAMS: &[ParamDef] = &[
         default: ParamDefault::Float(0.0),
         min: -1e6,
         max: 1e6,
+    },
+];
+
+const PANSHARPEN_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "method",
+        title: "Method",
+        description: Some("Pansharpening intensity-injection method"),
+        kind: ParamKind::StringEnum(&["brovey", "ihs", "weighted", "vey"]),
+        default: ParamDefault::Str("brovey"),
+        min: 0.0,
+        max: 0.0,
+    },
+    ParamDef {
+        name: "weights",
+        title: "Weights",
+        description: Some("Optional per-MS-band pseudo-pan weights [w_r, w_g, w_b[, w_nir]]"),
+        kind: ParamKind::FloatList,
+        default: ParamDefault::Null,
+        min: -10.0,
+        max: 10.0,
     },
 ];
 
@@ -1103,6 +1147,22 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         kind: AlgorithmKind::Dem,
         params: TPI_PARAMS,
     },
+    AlgorithmDef {
+        id: AlgorithmId::Pansharpen,
+        name: "pansharpen",
+        aliases: &["pan_sharpen"],
+        title: "Pansharpening",
+        pydantic_name: Some("Pansharpen"),
+        description: "Multi-resolution RGB pansharpening over [R, G, B, PAN] or [R, G, B, NIR, PAN].",
+        input_bands: None,
+        out_bands: Some(3),
+        out_dtype: OutputDtype::SameAsInput,
+        out_min: None,
+        out_max: None,
+        dem_margin: None,
+        kind: AlgorithmKind::BandMath,
+        params: PANSHARPEN_PARAMS,
+    },
 ];
 
 /// Canonical list of advertised algorithm names, derived from [`ALGORITHMS`].
@@ -1135,6 +1195,7 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[25].name,
     ALGORITHMS[26].name,
     ALGORITHMS[27].name,
+    ALGORITHMS[28].name,
 ];
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).

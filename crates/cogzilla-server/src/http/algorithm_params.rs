@@ -105,6 +105,67 @@ pub(crate) fn check(name: &str, params: &serde_json::Map<String, Value>) -> Resu
             _ => None,
         });
         let Some(v) = v else { continue };
+        match kind {
+            ParamKind::StringEnum(choices) => {
+                let refused = match v {
+                    Value::String(s) => {
+                        if choices.iter().any(|c| c.eq_ignore_ascii_case(s.trim())) {
+                            None
+                        } else {
+                            Some((format!("Input should be one of: {}", choices.join(", ")), "enum"))
+                        }
+                    }
+                    _ => Some(("Input should be a valid string".into(), "string_type")),
+                };
+                if let Some((msg, err_kind)) = refused {
+                    let (value, ty) = python(v);
+                    errors.push(format!("{key}\n  {msg} [type={err_kind}, input_value={value}, input_type={ty}]"));
+                }
+                continue;
+            }
+            ParamKind::FloatList => {
+                match v {
+                    Value::Null => {}
+                    Value::Array(arr) => {
+                        if !(3..=4).contains(&arr.len()) {
+                            let (value, ty) = python(v);
+                            errors.push(format!("{key}\n  Input list must have 3 or 4 weights [type=too_short, input_value={value}, input_type={ty}]"));
+                            continue;
+                        }
+                        let mut sum = 0.0f64;
+                        let mut all_ok = true;
+                        for item in arr {
+                            let refused = match lax(ParamKind::Float, item) {
+                                Err(refused) => Some(refused),
+                                Ok(Some(n)) if !n.is_finite() => Some(("Input should be a finite number".into(), "finite_number")),
+                                Ok(Some(n)) if n < *lo => Some((format!("Input should be greater than or equal to {}", bound(*lo)), "greater_than_equal")),
+                                Ok(Some(n)) if n > *hi => Some((format!("Input should be less than or equal to {}", bound(*hi)), "less_than_equal")),
+                                Ok(Some(n)) => {
+                                    sum += n;
+                                    None
+                                }
+                                Ok(None) => Some(("Input should be a valid number".into(), "float_type")),
+                            };
+                            if let Some((msg, err_kind)) = refused {
+                                all_ok = false;
+                                let (value, ty) = python(item);
+                                errors.push(format!("{key}\n  {msg} [type={err_kind}, input_value={value}, input_type={ty}]"));
+                            }
+                        }
+                        if all_ok && sum <= 1e-6 {
+                            let (value, ty) = python(v);
+                            errors.push(format!("{key}\n  Sum of weights must be strictly positive [type=value_error, input_value={value}, input_type={ty}]"));
+                        }
+                    }
+                    _ => {
+                        let (value, ty) = python(v);
+                        errors.push(format!("{key}\n  Input should be a valid list [type=list_type, input_value={value}, input_type={ty}]"));
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
         if matches!(kind, ParamKind::FloatOrFloat3)
             && let Value::Array(arr) = v
         {
@@ -180,7 +241,7 @@ pub(crate) fn boolean(params: &serde_json::Map<String, Value>, key: &str) -> Opt
 
 /// A string parameter value when present as a JSON string.
 pub(crate) fn string<'a>(params: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
-    params.get(key)?.as_str()
+    params.get(key)?.as_str().map(str::trim)
 }
 
 /// Read `[f32; 3]` from either a scalar number `[v; 3]` or a 3-element JSON array.
@@ -197,6 +258,16 @@ pub(crate) fn float3(params: &serde_json::Map<String, Value>, key: &str) -> Opti
     }
     let s = lax(ParamKind::Float, v).ok().flatten()? as f32;
     Some([s; 3])
+}
+
+pub(crate) fn float_list(params: &serde_json::Map<String, Value>, key: &str) -> Option<Vec<f32>> {
+    let arr = params.get(key)?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        let f = lax(ParamKind::Float, v).ok().flatten()?;
+        out.push(f as f32);
+    }
+    Some(out)
 }
 
 #[cfg(test)]

@@ -4702,6 +4702,8 @@ enum BandAlgorithm {
     Speckle(cogzilla_kernel::SpeckleAlgorithm),
     /// Lupton (2004) intensity-coupled `asinh` highlight-preserving 3-band RGB stretch.
     LuptonRgb { q: f32, stretch: f32, minimum: [f32; 3] },
+    /// Multi-resolution pansharpening over `[R, G, B, PAN]` (`4` bands) or `[R, G, B, NIR, PAN]` (`5` bands).
+    Pansharpen { method: cogzilla_kernel::PansharpenMethod, weights: Option<Vec<f32>> },
 }
 
 impl BandAlgorithm {
@@ -4797,6 +4799,13 @@ impl BandAlgorithm {
                     .or_else(|| super::algorithm_params::float3(params, "min"))
                     .unwrap_or([0.0; 3]);
                 Self::LuptonRgb { q, stretch, minimum }
+            }
+            AlgorithmId::Pansharpen => {
+                let method_str = super::algorithm_params::string(params, "method").unwrap_or("brovey");
+                let method = cogzilla_kernel::PansharpenMethod::from_str_opt(method_str)
+                    .ok_or_else(|| format!("unknown pansharpen method '{method_str}'"))?;
+                let weights = super::algorithm_params::float_list(params, "weights");
+                Self::Pansharpen { method, weights }
             }
             // Handled out-of-band as `(b2 - b1) / (b2 + b1)` band math when `expression` is absent.
             AlgorithmId::NormalizedIndex => return Ok(None),
@@ -5260,6 +5269,35 @@ impl BandAlgorithm {
                     }
                 }
                 Ok((out, ["lupton_r", "lupton_g", "lupton_b"].map(String::from).to_vec()))
+            }
+            Self::Pansharpen { method, weights } => {
+                if n != 4 && n != 5 {
+                    return Err(format!("pansharpen requires 4 or 5 bands (got {n})"));
+                }
+                let has_nir = n == 5;
+                let params = cogzilla_kernel::PansharpenParams::from_weights(*method, weights.as_deref(), has_nir)?;
+                let mut r_out = vec![f64::NAN; len];
+                let mut g_out = vec![f64::NAN; len];
+                let mut b_out = vec![f64::NAN; len];
+                for i in 0..len {
+                    let nir = if has_nir { Some(bands[3][i] as f32) } else { None };
+                    let pan = bands[n - 1][i] as f32;
+                    let [ro, go, bo] = cogzilla_kernel::pansharpen_pixel(
+                        bands[0][i] as f32,
+                        bands[1][i] as f32,
+                        bands[2][i] as f32,
+                        nir,
+                        pan,
+                        &params,
+                    );
+                    r_out[i] = f64::from(ro);
+                    g_out[i] = f64::from(go);
+                    b_out[i] = f64::from(bo);
+                }
+                Ok((
+                    vec![r_out, g_out, b_out],
+                    ["pansharpen_r", "pansharpen_g", "pansharpen_b"].map(String::from).to_vec(),
+                ))
             }
         }
     }

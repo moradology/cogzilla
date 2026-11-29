@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use cogzilla_io::{CogStore, IoError, OpenedCog};
 use cogzilla_kernel::{
-    BandSource, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat, ResampleMode,
-    RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr, empty_tile_bytes, render_bandmath,
-    render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands, render_sar_rgb,
-    render_single_band, render_speckle_tile, render_terrain_tile,
+    BandSource, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
+    PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr,
+    empty_tile_bytes, render_bandmath, render_dem_algorithm, render_expr_vm, render_lupton_rgb,
+    render_rgb_bands, render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
 };
 use cogzilla_proj::{
     CoordPlan, CrsModel, ProjError, TileCoord, tile_bounds_3857,
@@ -111,6 +111,15 @@ pub enum BandRequest {
     /// for scientific `.tif`/`.npy`/`.npz`/`.f32` output.
     CustomExprMulti {
         progs: Vec<ExprProgram>,
+    },
+    /// Multi-resolution pansharpening over `[R, G, B, PAN]` (`4` bands) or `[R, G, B, NIR, PAN]` (`5` bands).
+    Pansharpen {
+        bands_1based: [u16; 5],
+        band_count: u8,
+        params: PansharpenParams,
+        ms_resample: ResampleMode,
+        rescale_min: [f32; 3],
+        rescale_max: [f32; 3],
     },
     /// Arbitrary N-band selection (e.g. 2-band or 4..=15-band) for scientific `.tif`/`.npy`/`.f32` output.
     MultiBand {
@@ -2064,8 +2073,9 @@ impl TileEngine {
             }
             BandRequest::CustomExprRgb { .. }
             | BandRequest::CustomExprMulti { .. }
+            | BandRequest::Pansharpen { .. }
             | BandRequest::MultiBand { .. } => Err(EngineError::BadRequest(
-                "multi-band custom expressions are rendered via bbox pipeline".into(),
+                "multi-band custom expressions and pansharpening are rendered via bbox pipeline".into(),
             )),
             BandRequest::CustomExpr {
                 prog,

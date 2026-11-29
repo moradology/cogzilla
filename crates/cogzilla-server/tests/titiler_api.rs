@@ -9700,3 +9700,445 @@ async fn lupton_rgb_highlight_preservation_and_spectral_presets() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[allow(clippy::too_many_arguments)]
+fn write_synthetic_u16_projected_geotiff(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    epsg: u16,
+    origin_x: f64,
+    origin_y: f64,
+    pixel_size: f64,
+    pixels: &[u16],
+) {
+    assert_eq!(pixels.len(), (width * height) as usize);
+    let mut buf = Vec::<u8>::new();
+    buf.extend_from_slice(b"II");
+    buf.extend_from_slice(&42u16.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+
+    let num_entries: u16 = 13;
+    let ifd_size = 2 + (num_entries as usize) * 12 + 4;
+    let data_start = 8 + ifd_size;
+    let scale_off = data_start as u32;
+    let tiepoint_off = scale_off + 24;
+    let geokey_off = tiepoint_off + 48;
+    let pixel_off = geokey_off + 24;
+    let pixel_bytes = (pixels.len() * 2) as u32;
+
+    let push_entry = |b: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+        b.extend_from_slice(&tag.to_le_bytes());
+        b.extend_from_slice(&ty.to_le_bytes());
+        b.extend_from_slice(&count.to_le_bytes());
+        b.extend_from_slice(&val.to_le_bytes());
+    };
+
+    buf.extend_from_slice(&num_entries.to_le_bytes());
+    push_entry(&mut buf, 256, 4, 1, width); // ImageWidth
+    push_entry(&mut buf, 257, 4, 1, height); // ImageLength
+    push_entry(&mut buf, 258, 3, 1, 16); // BitsPerSample = 16
+    push_entry(&mut buf, 259, 3, 1, 1); // Compression = None
+    push_entry(&mut buf, 262, 3, 1, 1); // Photometric = MinIsBlack
+    push_entry(&mut buf, 273, 4, 1, pixel_off); // StripOffsets
+    push_entry(&mut buf, 277, 3, 1, 1); // SamplesPerPixel = 1
+    push_entry(&mut buf, 278, 4, 1, height); // RowsPerStrip
+    push_entry(&mut buf, 279, 4, 1, pixel_bytes); // StripByteCounts
+    push_entry(&mut buf, 339, 3, 1, 1); // SampleFormat = unsigned int (1)
+    push_entry(&mut buf, 33550, 12, 3, scale_off); // ModelPixelScaleTag
+    push_entry(&mut buf, 33922, 12, 6, tiepoint_off); // ModelTiepointTag
+    push_entry(&mut buf, 34735, 3, 12, geokey_off); // GeoKeyDirectoryTag
+    buf.extend_from_slice(&0u32.to_le_bytes());
+
+    for v in [pixel_size, pixel_size, 0.0f64] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [0.0f64, 0.0, 0.0, origin_x, origin_y, 0.0] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [1u16, 1, 0, 2, 1024, 0, 1, 1, 3072, 0, 1, epsg] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for &p in pixels {
+        buf.extend_from_slice(&p.to_le_bytes());
+    }
+    std::fs::write(path, &buf).unwrap();
+}
+
+#[tokio::test]
+async fn stac_multi_res_pansharpening_and_strip_chunking() {
+    let tmp = std::env::temp_dir().join(format!("cogzilla_pansharpen_726_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Synthesize a co-registered 2x UTM Zone 10N (EPSG:32610) scene:
+    // 15 m truth + PAN (128x128) and 30 m MS bands [R, G, B, NIR] (64x64) sharing identical corner bounds.
+    let pan_w = 128usize;
+    let pan_h = 128usize;
+    let ms_w = 64usize;
+    let ms_h = 64usize;
+    let ox = 500_000.0f64;
+    let oy = 4_180_000.0f64;
+
+    let mut truth_r = vec![0.0f64; pan_w * pan_h];
+    let mut truth_g = vec![0.0f64; pan_w * pan_h];
+    let mut truth_b = vec![0.0f64; pan_w * pan_h];
+    let mut truth_nir = vec![0.0f64; pan_w * pan_h];
+    let mut pan_u16 = vec![0u16; pan_w * pan_h];
+
+    for y in 0..pan_h {
+        for x in 0..pan_w {
+            let idx = y * pan_w + x;
+            // Base terrain gradient + coastal water bay on the left/bottom.
+            let coast_x = 34.0 + 10.0 * (y as f64 / 18.0).sin();
+            let (mut r, mut g, mut b, mut nir) = if (x as f64) < coast_x {
+                // Deep coastal water + harbor pier sticking out at 15 m width
+                if (54..=56).contains(&y) && (14..=38).contains(&x) {
+                    (19_500.0, 18_500.0, 17_000.0, 18_000.0)
+                } else {
+                    (2_400.0, 4_900.0, 8_400.0, 1_400.0)
+                }
+            } else if x < 84 {
+                // Urban grid: bright buildings separated by narrow 1-2 px (15-30 m) streets
+                let block_r = y % 12;
+                let block_c = x % 12;
+                if block_r <= 2 || block_c <= 2 {
+                    // Narrow dark asphalt road grid
+                    (5_500.0, 5_700.0, 6_100.0, 6_000.0)
+                } else {
+                    let shade = (((x / 12) * 3 + (y / 12) * 5) % 4) as f64;
+                    (14_000.0 + shade * 2_200.0, 12_800.0 + shade * 1_900.0, 11_500.0 + shade * 1_600.0, 14_500.0)
+                }
+            } else {
+                // Agricultural / forest parcels with a crisp 15 m diagonal road + bright rooftop
+                let diag = (x as isize - (y as isize / 2 + 76)).abs();
+                if diag <= 1 {
+                    (20_500.0, 19_800.0, 18_800.0, 19_500.0)
+                } else if (28..=46).contains(&y) && (94..=114).contains(&x) {
+                    (16_500.0, 9_500.0, 7_200.0, 21_000.0)
+                } else {
+                    (4_800.0 + ((y % 16) as f64) * 180.0, 11_800.0 + ((x % 16) as f64) * 220.0, 4_200.0, 25_000.0)
+                }
+            };
+            // Fine high-frequency roof glint + edge detail
+            if (72..=96).contains(&y) && (48..=76).contains(&x) && ((x + y) % 4 == 0) {
+                r += 3_200.0;
+                g += 3_200.0;
+                b += 3_200.0;
+                nir += 3_200.0;
+            }
+            truth_r[idx] = r;
+            truth_g[idx] = g;
+            truth_b[idx] = b;
+            truth_nir[idx] = nir;
+            pan_u16[idx] = ((r + g + b) / 3.0).round().clamp(1.0, 65_000.0) as u16;
+        }
+    }
+
+    let downsample_2x = |src: &[f64]| -> Vec<u16> {
+        let mut out = vec![0u16; ms_w * ms_h];
+        for my in 0..ms_h {
+            for mx in 0..ms_w {
+                let mut sum = 0.0;
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        sum += src[(my * 2 + dy) * pan_w + (mx * 2 + dx)];
+                    }
+                }
+                out[my * ms_w + mx] = (sum * 0.25).round().clamp(1.0, 65_000.0) as u16;
+            }
+        }
+        out
+    };
+
+    let red_p = tmp.join("red_30m.tif");
+    let green_p = tmp.join("green_30m.tif");
+    let blue_p = tmp.join("blue_30m.tif");
+    let nir_p = tmp.join("nir_30m.tif");
+    let pan_p = tmp.join("pan_15m.tif");
+    write_synthetic_u16_projected_geotiff(&red_p, ms_w as u32, ms_h as u32, 32610, ox, oy, 30.0, &downsample_2x(&truth_r));
+    write_synthetic_u16_projected_geotiff(&green_p, ms_w as u32, ms_h as u32, 32610, ox, oy, 30.0, &downsample_2x(&truth_g));
+    write_synthetic_u16_projected_geotiff(&blue_p, ms_w as u32, ms_h as u32, 32610, ox, oy, 30.0, &downsample_2x(&truth_b));
+    write_synthetic_u16_projected_geotiff(&nir_p, ms_w as u32, ms_h as u32, 32610, ox, oy, 30.0, &downsample_2x(&truth_nir));
+    write_synthetic_u16_projected_geotiff(&pan_p, pan_w as u32, pan_h as u32, 32610, ox, oy, 15.0, &pan_u16);
+
+    let asset_json = |p: &PathBuf| {
+        serde_json::json!({
+            "href": p.to_string_lossy(),
+            "type": "image/tiff; application=geotiff",
+            "roles": ["data"],
+        })
+    };
+
+    let engine = Arc::new(TileEngine::new(64 * 1024 * 1024));
+    let pan_cog = engine.store.open_uri(&pan_p.to_string_lossy()).await.unwrap();
+    let pan_crs = engine.get_or_build_crs(&pan_cog).unwrap();
+    let pan_full = pan_cog.index.full_res();
+    let wgs_bounds = pan_crs.wgs84_bounds(&pan_full.pixel_to_crs, None, pan_full.width, pan_full.height);
+
+    let item = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "pansharpen-2x-32610",
+        "bbox": wgs_bounds,
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[
+                [wgs_bounds[0], wgs_bounds[1]],
+                [wgs_bounds[2], wgs_bounds[1]],
+                [wgs_bounds[2], wgs_bounds[3]],
+                [wgs_bounds[0], wgs_bounds[3]],
+                [wgs_bounds[0], wgs_bounds[1]]
+            ]]
+        },
+        "properties": {"datetime": "2024-06-01T00:00:00Z"},
+        "assets": {
+            "red": asset_json(&red_p),
+            "green": asset_json(&green_p),
+            "blue": asset_json(&blue_p),
+            "nir": asset_json(&nir_p),
+            "pan": asset_json(&pan_p),
+            "extra": asset_json(&red_p),
+        }
+    });
+    let item_p = tmp.join("item.json");
+    std::fs::write(&item_p, item.to_string()).unwrap();
+    let item_url = item_p.to_string_lossy().to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = serve_listener(engine, listener).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Metadata endpoint & validation rejections (wrong band counts -> 400; invalid params -> 422).
+    let meta = client.get(format!("{base}/algorithms/pansharpen")).send().await.unwrap();
+    assert_eq!(meta.status().as_u16(), 200);
+    let meta_json: serde_json::Value = serde_json::from_slice(&meta.bytes().await.unwrap()).unwrap();
+    assert_eq!(meta_json["title"], "Pansharpening");
+
+    for bad_q in [
+        format!("{base}/stac/preview.png?url={item_url}&assets=red&assets=green&assets=blue&algorithm=pansharpen"),
+        format!("{base}/stac/preview.png?url={item_url}&assets=red&assets=green&assets=blue&assets=nir&assets=pan&assets=extra&algorithm=pansharpen"),
+    ] {
+        let r = client.get(&bad_q).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 400, "wrong band count should return 400: {bad_q}");
+    }
+    for invalid_params in [
+        r#"{"method":"invalid"}"#,
+        r#"{"weights":[0,0,0]}"#,
+        r#"{"weights":[1,-2,0.5]}"#,
+    ] {
+        let r = client
+            .get(format!(
+                "{base}/stac/preview.png?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params={invalid_params}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 400, "invalid params {invalid_params} should return 400");
+        let body = r.text().await.unwrap();
+        assert!(body.contains("Pansharpen"), "400 detail should cite Pydantic model name: {body}");
+    }
+    let bad_json = client
+        .get(format!(
+            "{base}/stac/preview.png?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=not_json"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_json.status().as_u16(), 422);
+
+    // 2. Unsized preview anchors onto the 128x128 PAN grid (both /stac and /cog) and preserves <u2 dtype.
+    let png_dims = |bytes: &[u8]| -> (u32, u32) {
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        (w, h)
+    };
+    let stac_png = client
+        .get(format!(
+            "{base}/stac/preview.png?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&rescale=0,25000"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stac_png.status().as_u16(), 200);
+    assert_eq!(png_dims(&stac_png.bytes().await.unwrap()), (128, 128));
+
+    let cog_png = client
+        .get(format!(
+            "{base}/cog/preview.png?url={}&url={}&url={}&url={}&algorithm=pansharpen&rescale=0,25000",
+            red_p.display(),
+            green_p.display(),
+            blue_p.display(),
+            pan_p.display(),
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cog_png.status().as_u16(), 200);
+    assert_eq!(png_dims(&cog_png.bytes().await.unwrap()), (128, 128));
+
+    // 3. Spatial sharpness PSNR recovery against 15 m ground truth across brovey / ihs / weighted / vey.
+    let mut truth_flat = Vec::with_capacity(3 * pan_w * pan_h);
+    truth_flat.extend_from_slice(&truth_r);
+    truth_flat.extend_from_slice(&truth_g);
+    truth_flat.extend_from_slice(&truth_b);
+    let psnr_vs_truth = |vals: &[f64]| -> f64 {
+        let npix = pan_w * pan_h;
+        assert_eq!(vals.len(), 4 * npix);
+        assert!(vals[3 * npix..].iter().all(|&m| m == 65_535.0), "valid mask must be full");
+        let mse = vals[..3 * npix]
+            .iter()
+            .zip(&truth_flat)
+            .map(|(&a, &b)| {
+                let d = a - b;
+                d * d
+            })
+            .sum::<f64>()
+            / ((3 * npix) as f64);
+        let peak = 25_000.0f64;
+        10.0 * ((peak * peak) / mse.max(1e-12)).log10()
+    };
+
+    let fetch_npy = |query: String| {
+        let client = client.clone();
+        async move {
+            let r = client.get(&query).send().await.unwrap();
+            assert_eq!(r.status().as_u16(), 200, "failed query: {query}");
+            let bytes = r.bytes().await.unwrap();
+            let hlen = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+            let hdr = std::str::from_utf8(&bytes[10..10 + hlen]).unwrap().to_string();
+            let (shape, vals) = decode_npy_any(&bytes);
+            (hdr, shape, vals)
+        }
+    };
+
+    let (_, ms_shape, ms_vals) = fetch_npy(format!(
+        "{base}/stac/preview.npy?url={item_url}&assets=red&assets=green&assets=blue&width=128&height=128&resampling=bilinear"
+    ))
+    .await;
+    assert_eq!(ms_shape, vec![4, 128, 128]);
+    let psnr_coarse = psnr_vs_truth(&ms_vals);
+
+    let (hdr_brovey, sh_brovey, vals_brovey) = fetch_npy(format!(
+        "{base}/stac/preview.npy?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen"
+    ))
+    .await;
+    assert!(hdr_brovey.contains("'<u2'"), "uint16 inputs should preserve <u2 .npy dtype: {hdr_brovey}");
+    assert_eq!(sh_brovey, vec![4, 128, 128]);
+    let psnr_brovey = psnr_vs_truth(&vals_brovey);
+
+    let (_, _, vals_ihs) = fetch_npy(format!(
+        "{base}/stac/preview.npy?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22ihs%22%7D"
+    ))
+    .await;
+    let psnr_ihs = psnr_vs_truth(&vals_ihs);
+
+    let (_, _, vals_weighted) = fetch_npy(format!(
+        "{base}/stac/preview.npy?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22weighted%22,%22weights%22:[0.34,0.33,0.33]%7D"
+    ))
+    .await;
+    let psnr_weighted = psnr_vs_truth(&vals_weighted);
+
+    let (_, _, vals_vey) = fetch_npy(format!(
+        "{base}/stac/preview.npy?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22vey%22,%22weights%22:[0.34,0.33,0.33]%7D"
+    ))
+    .await;
+    assert_eq!(vals_weighted, vals_vey, "vey alias must match weighted bit-for-bit");
+
+    // Verify MS bands keep bilinear upsampling by default even if resampling=nearest is requested unless explicit
+    let (_, _, vals_explicit_bilinear) = fetch_npy(format!(
+        "{base}/stac/preview.npy?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&resampling=bilinear"
+    ))
+    .await;
+    assert_eq!(vals_brovey, vals_explicit_bilinear);
+
+    let gain_db = psnr_brovey - psnr_coarse;
+    println!(
+        "DEMO_726_PSNR: coarse_bilinear={psnr_coarse:.2} dB brovey={psnr_brovey:.2} dB ihs={psnr_ihs:.2} dB weighted={psnr_weighted:.2} dB gain=+{gain_db:.2} dB"
+    );
+    assert!(psnr_brovey > 33.0, "brovey PSNR {psnr_brovey:.2} dB <= 33 dB");
+    assert!(psnr_ihs > 33.0, "ihs PSNR {psnr_ihs:.2} dB <= 33 dB");
+    assert!(psnr_weighted > 33.0, "weighted PSNR {psnr_weighted:.2} dB <= 33 dB");
+    assert!(gain_db > 8.0, "expected >8 dB sharpness gain over bilinear MS, got {gain_db:.2} dB");
+
+    // 4. 5-band [R, G, B, NIR, PAN] with 4 weights.
+    let (_, sh_5b, vals_5b) = fetch_npy(format!(
+        "{base}/stac/preview.npy?url={item_url}&assets=red&assets=green&assets=blue&assets=nir&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22weighted%22,%22weights%22:[0.25,0.25,0.25,0.25]%7D"
+    ))
+    .await;
+    assert_eq!(sh_5b, vec![4, 128, 128]);
+    assert!(vals_5b.iter().any(|&v| v > 5_000.0));
+
+    // 5. Statistics, GeoTIFF, WebMercatorQuad tile, and 600x600 strip-chunked bbox render (> 512x512).
+    let stats_resp = client
+        .get(format!(
+            "{base}/stac/statistics?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stats_resp.status().as_u16(), 200);
+    let stats_json: serde_json::Value = serde_json::from_slice(&stats_resp.bytes().await.unwrap()).unwrap();
+    assert!(stats_json["b1"]["mean"].as_f64().is_some());
+    assert!(stats_json["b2"]["mean"].as_f64().is_some());
+    assert!(stats_json["b3"]["mean"].as_f64().is_some());
+    println!("DEMO_726_STATS_B1={}", stats_json["b1"]);
+
+    let tif_resp = client
+        .get(format!(
+            "{base}/stac/preview.tif?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tif_resp.status().as_u16(), 200);
+    assert!(tif_resp.headers()["content-type"].to_str().unwrap().contains("image/tiff"));
+
+    let cx = 0.5 * (wgs_bounds[0] + wgs_bounds[2]);
+    let cy = 0.5 * (wgs_bounds[1] + wgs_bounds[3]);
+    let z = 14u32;
+    let n = (1u64 << z) as f64;
+    let tx = (((cx + 180.0) / 360.0) * n).floor() as u32;
+    let lat_rad = cy.to_radians();
+    let ty = (((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0) * n).floor() as u32;
+    let tile_resp = client
+        .get(format!(
+            "{base}/stac/tiles/WebMercatorQuad/{z}/{tx}/{ty}.png?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&rescale=0,25000"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tile_resp.status().as_u16(), 200);
+    assert_eq!(png_dims(&tile_resp.bytes().await.unwrap()), (256, 256));
+
+    // Strip-chunked render (> 512x512 = 600x600 across row 256 & 512 seams)
+    let bbox_str = format!("{:.8},{:.8},{:.8},{:.8}", ox + 60.0, oy - 1860.0, ox + 1860.0, oy - 60.0);
+    let (_, sh_600, vals_600) = fetch_npy(format!(
+        "{base}/stac/bbox/{bbox_str}/600x600.npy?coord_crs=EPSG:32610&dst_crs=EPSG:32610&url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen"
+    ))
+    .await;
+    assert_eq!(sh_600, vec![4, 600, 600]);
+    assert!(vals_600[3 * 600 * 600..].iter().all(|&m| m == 65_535.0));
+
+    // Optional export for visual PR comparison panel.
+    if let Some(dir) = std::env::var_os("COGZILLA_WRITE_DEMO_DIR") {
+        let out_dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&out_dir).unwrap();
+        for (name, query) in [
+            ("coarse_ms.png", format!("{base}/stac/preview.png?url={item_url}&assets=red&assets=green&assets=blue&width=128&height=128&resampling=bilinear&rescale=2000,22000")),
+            ("pan.png", format!("{base}/stac/preview.png?url={item_url}&assets=pan&rescale=2000,22000")),
+            ("brovey.png", format!("{base}/stac/preview.png?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&rescale=2000,22000")),
+            ("ihs.png", format!("{base}/stac/preview.png?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22ihs%22%7D&rescale=2000,22000")),
+            ("weighted.png", format!("{base}/stac/preview.png?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22weighted%22,%22weights%22:[0.34,0.33,0.33]%7D&rescale=2000,22000")),
+        ] {
+            let b = client.get(query).send().await.unwrap().bytes().await.unwrap();
+            std::fs::write(out_dir.join(name), &b).unwrap();
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

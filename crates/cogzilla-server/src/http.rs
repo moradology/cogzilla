@@ -737,6 +737,29 @@ fn widest_sample_type(cogs: &[Arc<cogzilla_io::OpenedCog>]) -> cogzilla_raster::
         .unwrap_or(cogzilla_raster::SampleType::Uint8)
 }
 
+/// Return the COG whose resolution, CRS, and bounds anchor the output target grid.
+///
+/// For `BandRequest::Pansharpen`, returns the PAN asset (`bands_1based[band_count - 1]`) so unsized
+/// previews, native GeoTIFFs, and mixed-resolution STAC composites render onto the high-resolution
+/// panchromatic grid rather than upsampling PAN onto the coarse first RGB band.
+pub(crate) fn target_grid_cog<'a>(
+    cogs: &'a [Arc<cogzilla_io::OpenedCog>],
+    bands: &BandRequest,
+) -> &'a Arc<cogzilla_io::OpenedCog> {
+    if let BandRequest::Pansharpen {
+        bands_1based,
+        band_count,
+        ..
+    } = bands
+        && cogs.len() > 1
+    {
+        let last_idx = usize::from(*band_count).saturating_sub(1).min(4);
+        let pan_slot = usize::from(bands_1based[last_idx].saturating_sub(1)).min(cogs.len() - 1);
+        return &cogs[pan_slot];
+    }
+    &cogs[0]
+}
+
 /// Return true when a `.tif`/`.tiff` request should emit a native IEEE Float32 GeoTIFF
 /// (`SampleFormat=3`, `GDAL_NODATA="nan"`) instead of an 8-bit visual RGB/RGBA GeoTIFF.
 fn wants_f32_geotiff(
@@ -776,7 +799,7 @@ fn wants_f32_geotiff(
                 || (source_cog.is_none_or(|c| c.index.color_map.is_none())
                     && !matches!(sample_type, cogzilla_raster::SampleType::Uint8))
         }
-        BandRequest::Rgb { .. } => {
+        BandRequest::Rgb { .. } | BandRequest::Pansharpen { .. } => {
             pq.unscale || !matches!(sample_type, cogzilla_raster::SampleType::Uint8)
         }
         BandRequest::CustomExpr { .. }
@@ -2024,6 +2047,62 @@ fn build_band_request(
                         stretch,
                         minimum,
                     },
+                });
+            }
+            AlgorithmId::Pansharpen => {
+                let bands: Vec<u16> = if !pq.bidx.is_empty() {
+                    pq.bidx.clone()
+                } else {
+                    (1..=default_bands).collect()
+                };
+                if bands.len() != 4 && bands.len() != 5 {
+                    return Err(EngineError::BadRequest(format!(
+                        "algorithm 'pansharpen' requires 4 ([R, G, B, PAN]) or 5 ([R, G, B, NIR, PAN]) bands (got {})",
+                        bands.len()
+                    )));
+                }
+                let has_nir = bands.len() == 5;
+                let mut bands_1based = [0u16; 5];
+                bands_1based[..bands.len()].copy_from_slice(&bands);
+                let empty_params = serde_json::Map::new();
+                let params_map = pq.algorithm_params.as_ref().unwrap_or(&empty_params);
+                let method_str = self::algorithm_params::string(params_map, "method").unwrap_or("brovey");
+                let method = cogzilla_kernel::PansharpenMethod::from_str_opt(method_str).ok_or_else(|| {
+                    EngineError::BadRequest(format!(
+                        "unknown pansharpen method '{method_str}' (expected 'brovey', 'ihs', or 'weighted')"
+                    ))
+                })?;
+                let weights = self::algorithm_params::float_list(params_map, "weights");
+                let params = cogzilla_kernel::PansharpenParams::from_weights(method, weights.as_deref(), has_nir)
+                    .map_err(EngineError::BadRequest)?;
+                let ms_resample = if pq.keys.iter().any(|k| k == "resampling" || k == "reproject") {
+                    pq.resample
+                } else {
+                    ResampleMode::Bilinear
+                };
+                let (rmin, rmax) = match rescale_vals.len() {
+                    0 => {
+                        let (lo, hi) = default_rescale_for_dtype(sample_type, false);
+                        ([lo; 3], [hi; 3])
+                    }
+                    1 => ([rescale_vals[0].0; 3], [rescale_vals[0].1; 3]),
+                    3 => (
+                        [rescale_vals[0].0, rescale_vals[1].0, rescale_vals[2].0],
+                        [rescale_vals[0].1, rescale_vals[1].1, rescale_vals[2].1],
+                    ),
+                    n => {
+                        return Err(EngineError::BadRequest(format!(
+                            "rescale count ({n}) does not match output band count (3); expected 1 or 3 rescale ranges"
+                        )));
+                    }
+                };
+                return Ok(BandRequest::Pansharpen {
+                    bands_1based,
+                    band_count: bands.len() as u8,
+                    params,
+                    ms_resample,
+                    rescale_min: rmin,
+                    rescale_max: rmax,
                 });
             }
             AlgorithmId::NormalizedIndex
@@ -3445,12 +3524,14 @@ async fn render_mosaic_tile_styled(
                     | BandRequest::LuptonRgb { .. }
                     | BandRequest::CustomExprRgb { .. }
                     | BandRequest::Terrain { .. }
+                    | BandRequest::Pansharpen { .. }
             ))
         || (matches!(
             treq.bands,
             BandRequest::CustomExprRgb { .. }
                 | BandRequest::CustomExprMulti { .. }
                 | BandRequest::MultiBand { .. }
+                | BandRequest::Pansharpen { .. }
         ) && !matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64))
         || matches!(treq.bands, BandRequest::Speckle { .. })
         || (treq.tile_size != 256 && treq.tile_size != 512);
@@ -6294,6 +6375,7 @@ where
                                             | BandRequest::LuptonRgb { .. }
                                             | BandRequest::CustomExprRgb { .. }
                                             | BandRequest::Terrain { .. }
+                                            | BandRequest::Pansharpen { .. }
                                     ))
                                 || (treq.tile_size != 256 && treq.tile_size != 512)
                                 || (matches!(
@@ -6301,6 +6383,7 @@ where
             BandRequest::CustomExprRgb { .. }
                 | BandRequest::CustomExprMulti { .. }
                 | BandRequest::MultiBand { .. }
+                | BandRequest::Pansharpen { .. }
         ) && !matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64))
                                 || matches!(treq.bands, BandRequest::Speckle { .. })
                                 || has_embedded_palette(pq, &cogs[0], &treq.bands)
