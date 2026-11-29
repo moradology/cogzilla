@@ -443,6 +443,9 @@ impl PixelAreaModel {
                 }
                 Self::build_zarr_per_cell(geo, c0, r0, win_w, win_h)
             }
+            cogzilla_zarr::ZarrGrid::Curvilinear2D(_) => {
+                Self::build_zarr_per_cell(geo, c0, r0, win_w, win_h)
+            }
         }
     }
 

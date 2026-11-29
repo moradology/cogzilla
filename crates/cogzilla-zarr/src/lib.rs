@@ -34,6 +34,7 @@
 pub mod blosc;
 pub mod codecs;
 pub mod crs;
+pub mod curvilinear;
 pub mod geo;
 pub mod hierarchy;
 pub mod icechunk;
@@ -61,9 +62,10 @@ pub use virtual_store::{
     is_local_or_non_remote_uri,
 };
 pub use crs::{ZarrCrs, resolve_crs};
+pub use curvilinear::CurvilinearGrid2D;
 pub use geo::{
     CoordValues, RectilinearAxis, RectilinearGrid, ZarrGeo, ZarrGrid, read_coord_1d,
-    read_coord_1d_values, resolve_geo, resolve_geo_with_caps,
+    read_coord_1d_values, read_coord_2d, resolve_geo, resolve_geo_with_caps,
 };
 pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode, ZarrStore};
 pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};

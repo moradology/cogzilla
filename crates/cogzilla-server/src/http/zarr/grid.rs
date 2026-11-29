@@ -5,7 +5,7 @@
 //! `Rectilinear1D`, and `Curvilinear2D` grids identically.
 
 use cogzilla_kernel::{BandSource, ResampleMode, sample_general};
-use cogzilla_proj::{CoordPlan, CrsModel, TileCoord};
+use cogzilla_proj::{CoordPlan, CrsModel, GRID_DIM, TileCoord};
 use cogzilla_zarr::{ZarrGeo, ZarrGrid};
 
 use crate::stats::PolygonMask;
@@ -159,6 +159,7 @@ fn map_separable_x_val(geo: &ZarrGeo, dst_crs: &CrsModel, dx: f64) -> Option<f64
             inv.a * sx + inv.c
         }
         ZarrGrid::Rectilinear1D(rect) => rect.x.coord_to_pixel(sx),
+        ZarrGrid::Curvilinear2D(_) => return None,
     })
 }
 
@@ -190,6 +191,7 @@ fn map_separable_y_val(geo: &ZarrGeo, dst_crs: &CrsModel, mid_x: f64, dy: f64) -
             inv.e * sy + inv.f
         }
         ZarrGrid::Rectilinear1D(rect) => rect.y.coord_to_pixel(sy),
+        ZarrGrid::Curvilinear2D(_) => return None,
     })
 }
 
@@ -243,6 +245,7 @@ pub(crate) fn plan_zarr_rect_uv(
     // Zero-2D-allocation Separable fast path for Regular & Rectilinear1D when dst_crs -> src_crs
     // is axis-separable and unmasked.
     if poly_mask.is_none()
+        && !matches!(geo.grid, ZarrGrid::Curvilinear2D(_))
         && is_separable_crs_pair(dst_crs, &geo.crs.model)
         && !straddles_src_branch_cut(&geo.crs.model, dst_crs, dst_bounds)
     {
@@ -298,6 +301,27 @@ pub(crate) fn plan_zarr_rect_uv(
         return Some(ZarrRectPlan::Separable {
             u_cols,
             v_rows,
+            wx0,
+            wy0,
+            wx1,
+            wy1,
+        });
+    }
+
+    // Adaptive error-bounded quadtree for Curvilinear2D and non-separable grids when unmasked.
+    if poly_mask.is_none() {
+        let (u_coords, v_coords, min_u, max_u, min_v, max_v, any_in) =
+            fill_adaptive_uv_grid(geo, dst_crs, dst_bounds, out_w, out_h, halo);
+        if !any_in {
+            return None;
+        }
+        let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
+        let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
+        let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
+        let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
+        return Some(ZarrRectPlan::Dense {
+            u_coords,
+            v_coords,
             wx0,
             wy0,
             wx1,
@@ -380,6 +404,352 @@ pub(crate) fn plan_zarr_rect_uv(
     })
 }
 
+/// Adaptive error-bounded quadtree filling `(u, v)` coordinates across `(out_w + 2*halo) x (out_h + 2*halo)`.
+#[allow(clippy::type_complexity)]
+fn fill_adaptive_uv_grid(
+    geo: &ZarrGeo,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+    out_w: u32,
+    out_h: u32,
+    halo: usize,
+) -> (Vec<f32>, Vec<f32>, f32, f32, f32, f32, bool) {
+    let grid_w = (out_w as usize) + 2 * halo;
+    let grid_h = (out_h as usize) + 2 * halo;
+    let [min_x, min_y, max_x, max_y] = dst_bounds;
+    let step_x = (max_x - min_x) / (out_w.max(1) as f64);
+    let step_y = (max_y - min_y) / (out_h.max(1) as f64);
+    let same_3857 =
+        matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
+    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
+
+    let fw = geo.width as f32;
+    let fh = geo.height as f32;
+    let n_px = grid_w * grid_h;
+    let mut u = vec![f32::NAN; n_px];
+    let mut v = vec![f32::NAN; n_px];
+    let mut min_u = f32::INFINITY;
+    let mut max_u = f32::NEG_INFINITY;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    let mut any_in = false;
+
+    let project_px = |px_g: usize, py_g: usize| -> (f32, f32) {
+        let px_s = px_g as isize - halo as isize;
+        let py_s = py_g as isize - halo as isize;
+        let dx = min_x + (px_s as f64 + 0.5) * step_x;
+        let dy = max_y - (py_s as f64 + 0.5) * step_y;
+        let (sx, sy) = if same_3857 || same_geo {
+            (dx, dy)
+        } else {
+            let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
+            if !lon.is_finite() || !lat.is_finite() {
+                return (f32::NAN, f32::NAN);
+            }
+            geo.crs.model.from_lonlat_deg(lon, lat)
+        };
+        let Some((col, row)) = geo.crs_to_pixel(sx, sy) else {
+            return (f32::NAN, f32::NAN);
+        };
+        ((col - 0.5) as f32, (row - 0.5) as f32)
+    };
+
+    let block_could_intersect = |x0: usize, y0: usize, x1: usize, y1: usize| -> bool {
+        if geo.is_regular() {
+            return true;
+        }
+        let bx0 = min_x + ((x0 as isize - halo as isize) as f64) * step_x;
+        let bx1 = min_x + ((x1 as isize - halo as isize + 1) as f64) * step_x;
+        let by1 = max_y - ((y0 as isize - halo as isize) as f64) * step_y;
+        let by0 = max_y - ((y1 as isize - halo as isize + 1) as f64) * step_y;
+        if same_3857 || same_geo {
+            geo.covering_pixel_bounds_for_crs_bbox(bx0.min(bx1), by0.min(by1), bx0.max(bx1), by0.max(by1))
+                .is_some()
+        } else {
+            let mut sx_min = f64::INFINITY;
+            let mut sx_max = f64::NEG_INFINITY;
+            let mut sy_min = f64::INFINITY;
+            let mut sy_max = f64::NEG_INFINITY;
+            for (dx, dy) in [
+                (bx0, by0),
+                (bx1, by0),
+                (bx0, by1),
+                (bx1, by1),
+                (0.5 * (bx0 + bx1), 0.5 * (by0 + by1)),
+            ] {
+                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
+                if lon.is_finite() && lat.is_finite() {
+                    let (sx, sy) = geo.crs.model.from_lonlat_deg(lon, lat);
+                    if sx.is_finite() && sy.is_finite() {
+                        sx_min = sx_min.min(sx);
+                        sx_max = sx_max.max(sx);
+                        sy_min = sy_min.min(sy);
+                        sy_max = sy_max.max(sy);
+                    }
+                }
+            }
+            if !sx_min.is_finite() {
+                return false;
+            }
+            geo.covering_pixel_bounds_for_crs_bbox(sx_min, sy_min, sx_max, sy_max)
+                .is_some()
+        }
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_cell<F, G>(
+        x0: usize,
+        y0: usize,
+        x1: usize,
+        y1: usize,
+        c00: (f32, f32),
+        c10: (f32, f32),
+        c01: (f32, f32),
+        c11: (f32, f32),
+        grid_w: usize,
+        halo: usize,
+        out_w: usize,
+        out_h: usize,
+        fw: f32,
+        fh: f32,
+        project_px: &F,
+        block_could_intersect: &G,
+        u: &mut [f32],
+        v: &mut [f32],
+        any_in: &mut bool,
+        min_u: &mut f32,
+        max_u: &mut f32,
+        min_v: &mut f32,
+        max_v: &mut f32,
+    ) where
+        F: Fn(usize, usize) -> (f32, f32),
+        G: Fn(usize, usize, usize, usize) -> bool,
+    {
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if w <= 2 || h <= 2 {
+            for py in y0..=y1 {
+                let row_off = py * grid_w;
+                let row_in_interior = py >= halo && py < halo + out_h;
+                for px in x0..=x1 {
+                    let (uu, vv) = project_px(px, py);
+                    u[row_off + px] = uu;
+                    v[row_off + px] = vv;
+                    if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
+                        if row_in_interior && px >= halo && px < halo + out_w {
+                            *any_in = true;
+                        }
+                        *min_u = (*min_u).min(uu);
+                        *max_u = (*max_u).max(uu);
+                        *min_v = (*min_v).min(vv);
+                        *max_v = (*max_v).max(vv);
+                    }
+                }
+            }
+            return;
+        }
+
+        let all_finite = c00.0.is_finite()
+            && c00.1.is_finite()
+            && c10.0.is_finite()
+            && c10.1.is_finite()
+            && c01.0.is_finite()
+            && c01.1.is_finite()
+            && c11.0.is_finite()
+            && c11.1.is_finite();
+
+        let xm = (x0 + x1) / 2;
+        let ym = (y0 + y1) / 2;
+
+        if all_finite {
+            let max_span_u = (c10.0 - c00.0)
+                .abs()
+                .max((c11.0 - c01.0).abs())
+                .max((c01.0 - c00.0).abs());
+            let max_span_v = (c01.1 - c00.1)
+                .abs()
+                .max((c11.1 - c10.1).abs())
+                .max((c10.1 - c00.1).abs());
+            let jump_guard = max_span_u <= 0.35 * fw.max(4.0) && max_span_v <= 0.35 * fh.max(4.0);
+
+            if jump_guard {
+                let tx = (xm - x0) as f32 / (w as f32);
+                let ty = (ym - y0) as f32 / (h as f32);
+                let interp = |fx: f32, fy: f32| -> (f32, f32) {
+                    let top_u = c00.0 + (c10.0 - c00.0) * fx;
+                    let bot_u = c01.0 + (c11.0 - c01.0) * fx;
+                    let top_v = c00.1 + (c10.1 - c00.1) * fx;
+                    let bot_v = c01.1 + (c11.1 - c01.1) * fx;
+                    (top_u + (bot_u - top_u) * fy, top_v + (bot_v - top_v) * fy)
+                };
+
+                let cm = project_px(xm, ym);
+                if cm.0.is_finite() && cm.1.is_finite() {
+                    let est_m = interp(tx, ty);
+                    let err_m = (cm.0 - est_m.0).abs().max((cm.1 - est_m.1).abs());
+
+                    let margin = 2.0 + err_m * 2.0;
+                    let all_left = c00.0 < -margin
+                        && c10.0 < -margin
+                        && c01.0 < -margin
+                        && c11.0 < -margin
+                        && cm.0 < -margin;
+                    let all_right = c00.0 > fw + margin
+                        && c10.0 > fw + margin
+                        && c01.0 > fw + margin
+                        && c11.0 > fw + margin
+                        && cm.0 > fw + margin;
+                    let all_above = c00.1 < -margin
+                        && c10.1 < -margin
+                        && c01.1 < -margin
+                        && c11.1 < -margin
+                        && cm.1 < -margin;
+                    let all_below = c00.1 > fh + margin
+                        && c10.1 > fh + margin
+                        && c01.1 > fh + margin
+                        && c11.1 > fh + margin
+                        && cm.1 > fh + margin;
+                    if (all_left || all_right || all_above || all_below) && err_m < 4.0 {
+                        return;
+                    }
+
+                    if err_m <= 0.05 {
+                        let ct = project_px(xm, y0);
+                        let cl = project_px(x0, ym);
+                        let est_t = interp(tx, 0.0);
+                        let est_l = interp(0.0, ty);
+                        let err_t = (ct.0 - est_t.0).abs().max((ct.1 - est_t.1).abs());
+                        let err_l = (cl.0 - est_l.0).abs().max((cl.1 - est_l.1).abs());
+                        if ct.0.is_finite()
+                            && cl.0.is_finite()
+                            && err_t <= 0.05
+                            && err_l <= 0.05
+                        {
+                            let inv_w = 1.0f32 / (w as f32);
+                            let inv_h = 1.0f32 / (h as f32);
+                            for py in y0..=y1 {
+                                let fy = (py - y0) as f32 * inv_h;
+                                let lu = c00.0 + (c01.0 - c00.0) * fy;
+                                let ru = c10.0 + (c11.0 - c10.0) * fy;
+                                let lv = c00.1 + (c01.1 - c00.1) * fy;
+                                let rv = c10.1 + (c11.1 - c10.1) * fy;
+                                let du = (ru - lu) * inv_w;
+                                let dv = (rv - lv) * inv_w;
+                                let row_off = py * grid_w;
+                                let row_in_interior = py >= halo && py < halo + out_h;
+                                let mut uu = lu;
+                                let mut vv = lv;
+                                for px in x0..=x1 {
+                                    u[row_off + px] = uu;
+                                    v[row_off + px] = vv;
+                                    if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
+                                        if row_in_interior && px >= halo && px < halo + out_w {
+                                            *any_in = true;
+                                        }
+                                        *min_u = (*min_u).min(uu);
+                                        *max_u = (*max_u).max(uu);
+                                        *min_v = (*min_v).min(vv);
+                                        *max_v = (*max_v).max(vv);
+                                    }
+                                    uu += du;
+                                    vv += dv;
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        } else if !c00.0.is_finite()
+            && !c10.0.is_finite()
+            && !c01.0.is_finite()
+            && !c11.0.is_finite()
+            && !block_could_intersect(x0, y0, x1, y1)
+        {
+            return;
+        }
+
+        let q00_10 = project_px(xm, y0);
+        let q00_01 = project_px(x0, ym);
+        let q00_11 = project_px(xm, ym);
+        fill_cell(
+            x0, y0, xm, ym, c00, q00_10, q00_01, q00_11, grid_w, halo, out_w, out_h, fw, fh,
+            project_px, block_could_intersect, u, v, any_in, min_u, max_u, min_v, max_v,
+        );
+        if xm < x1 {
+            let q10_00 = project_px(xm + 1, y0);
+            let q10_01 = project_px(xm + 1, ym);
+            let q10_11 = project_px(x1, ym);
+            fill_cell(
+                xm + 1, y0, x1, ym, q10_00, c10, q10_01, q10_11, grid_w, halo, out_w, out_h, fw,
+                fh, project_px, block_could_intersect, u, v, any_in, min_u, max_u, min_v, max_v,
+            );
+        }
+        if ym < y1 {
+            let q01_00 = project_px(x0, ym + 1);
+            let q01_10 = project_px(xm, ym + 1);
+            let q01_11 = project_px(xm, y1);
+            fill_cell(
+                x0, ym + 1, xm, y1, q01_00, q01_10, c01, q01_11, grid_w, halo, out_w, out_h, fw,
+                fh, project_px, block_could_intersect, u, v, any_in, min_u, max_u, min_v, max_v,
+            );
+        }
+        if xm < x1 && ym < y1 {
+            let q11_00 = project_px(xm + 1, ym + 1);
+            let q11_10 = project_px(x1, ym + 1);
+            let q11_01 = project_px(xm + 1, y1);
+            fill_cell(
+                xm + 1, ym + 1, x1, y1, q11_00, q11_10, q11_01, c11, grid_w, halo, out_w, out_h,
+                fw, fh, project_px, block_could_intersect, u, v, any_in, min_u, max_u, min_v,
+                max_v,
+            );
+        }
+    }
+
+    let step = 16usize;
+    let mut y0 = 0usize;
+    while y0 < grid_h {
+        let y1 = (y0 + step - 1).min(grid_h - 1);
+        let mut x0 = 0usize;
+        while x0 < grid_w {
+            let x1 = (x0 + step - 1).min(grid_w - 1);
+            let c00 = project_px(x0, y0);
+            let c10 = project_px(x1, y0);
+            let c01 = project_px(x0, y1);
+            let c11 = project_px(x1, y1);
+            fill_cell(
+                x0,
+                y0,
+                x1,
+                y1,
+                c00,
+                c10,
+                c01,
+                c11,
+                grid_w,
+                halo,
+                out_w as usize,
+                out_h as usize,
+                fw,
+                fh,
+                &project_px,
+                &block_could_intersect,
+                &mut u,
+                &mut v,
+                &mut any_in,
+                &mut min_u,
+                &mut max_u,
+                &mut min_v,
+                &mut max_v,
+            );
+            x0 += step;
+        }
+        y0 += step;
+    }
+
+    (u, v, min_u, max_u, min_v, max_v, any_in)
+}
+
 /// Build an exact `CoordPlan<N>` from TMS bounds `[minx, miny, maxx, maxy]` in `dst_crs` into
 /// the Zarr array's pixel grid (`geo`).
 pub(crate) fn build_zarr_tile_plan<const N: usize>(
@@ -412,7 +782,168 @@ pub(crate) fn build_zarr_tile_plan<const N: usize>(
             }
             build_general_tile_plan_from_fn::<N>(dst_crs, dst_bounds, geo)
         }
+        ZarrGrid::Curvilinear2D(_) => {
+            if let Some(grid_plan) = try_build_grid2d_plan::<N>(dst_crs, dst_bounds, geo) {
+                return Some(grid_plan);
+            }
+            build_general_tile_plan_from_fn::<N>(dst_crs, dst_bounds, geo)
+        }
     }
+}
+
+fn try_build_grid2d_plan<const N: usize>(
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+    geo: &ZarrGeo,
+) -> Option<CoordPlan<N>> {
+    if N < 16 || straddles_src_branch_cut(&geo.crs.model, dst_crs, dst_bounds) {
+        return None;
+    }
+    let ifd_w = geo.width;
+    let ifd_h = geo.height;
+    let [min_x, min_y, max_x, max_y] = dst_bounds;
+    let step_x = (max_x - min_x) / (N as f64);
+    let step_y = (max_y - min_y) / (N as f64);
+    let same_3857 =
+        matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
+    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
+
+    let eval_px = |px_f: f64, py_f: f64| -> (f32, f32) {
+        let dx = min_x + (px_f + 0.5) * step_x;
+        let dy = max_y - (py_f + 0.5) * step_y;
+        let (sx, sy) = if same_3857 || same_geo {
+            (dx, dy)
+        } else {
+            let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
+            if !lon.is_finite() || !lat.is_finite() {
+                return (f32::NAN, f32::NAN);
+            }
+            geo.crs.model.from_lonlat_deg(lon, lat)
+        };
+        let Some((col, row)) = geo.crs_to_pixel(sx, sy) else {
+            return (f32::NAN, f32::NAN);
+        };
+        ((col - 0.5) as f32, (row - 0.5) as f32)
+    };
+
+    let mut grid_u = [0.0f32; GRID_DIM * GRID_DIM];
+    let mut grid_v = [0.0f32; GRID_DIM * GRID_DIM];
+    let cell_px = (N as f64) / ((GRID_DIM - 1) as f64);
+    for gy in 0..GRID_DIM {
+        let py_f = (gy as f64) * cell_px;
+        for gx in 0..GRID_DIM {
+            let px_f = (gx as f64) * cell_px;
+            let (uu, vv) = eval_px(px_f, py_f);
+            if !uu.is_finite() || !vv.is_finite() {
+                return None;
+            }
+            grid_u[gy * GRID_DIM + gx] = uu;
+            grid_v[gy * GRID_DIM + gx] = vv;
+        }
+    }
+
+    // Verify bilinear error at cell centers across a 4x4 sub-sample of the 16x16 grid cells.
+    let fw = ifd_w as f32;
+    let fh = ifd_h as f32;
+    for gy in (0..GRID_DIM - 1).step_by(4) {
+        for gx in (0..GRID_DIM - 1).step_by(4) {
+            let i00 = gy * GRID_DIM + gx;
+            let i10 = i00 + 1;
+            let i01 = i00 + GRID_DIM;
+            let i11 = i01 + 1;
+            let span_u = (grid_u[i10] - grid_u[i00])
+                .abs()
+                .max((grid_u[i01] - grid_u[i00]).abs());
+            let span_v = (grid_v[i01] - grid_v[i00])
+                .abs()
+                .max((grid_v[i10] - grid_v[i00]).abs());
+            if span_u > 0.25 * fw.max(4.0) || span_v > 0.25 * fh.max(4.0) {
+                return None;
+            }
+            let est_u = 0.25 * (grid_u[i00] + grid_u[i10] + grid_u[i01] + grid_u[i11]);
+            let est_v = 0.25 * (grid_v[i00] + grid_v[i10] + grid_v[i01] + grid_v[i11]);
+            let (eu, ev) = eval_px((gx as f64 + 0.5) * cell_px, (gy as f64 + 0.5) * cell_px);
+            if !eu.is_finite()
+                || !ev.is_finite()
+                || (eu - est_u).abs() > 0.08
+                || (ev - est_v).abs() > 0.08
+            {
+                return None;
+            }
+        }
+    }
+
+    let mut min_u = f32::INFINITY;
+    let mut max_u = f32::NEG_INFINITY;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    let last = GRID_DIM - 1;
+    let t_edge = ((cell_px - 1.0) / cell_px) as f32;
+    let mut track = |uu: f32, vv: f32| {
+        min_u = min_u.min(uu);
+        max_u = max_u.max(uu);
+        min_v = min_v.min(vv);
+        max_v = max_v.max(vv);
+    };
+    for gy in 0..last {
+        for gx in 0..last {
+            track(grid_u[gy * GRID_DIM + gx], grid_v[gy * GRID_DIM + gx]);
+        }
+        let i0 = gy * GRID_DIM + (last - 1);
+        let i1 = gy * GRID_DIM + last;
+        track(
+            grid_u[i0] + t_edge * (grid_u[i1] - grid_u[i0]),
+            grid_v[i0] + t_edge * (grid_v[i1] - grid_v[i0]),
+        );
+    }
+    for gx in 0..last {
+        let i0 = (last - 1) * GRID_DIM + gx;
+        let i1 = last * GRID_DIM + gx;
+        track(
+            grid_u[i0] + t_edge * (grid_u[i1] - grid_u[i0]),
+            grid_v[i0] + t_edge * (grid_v[i1] - grid_v[i0]),
+        );
+    }
+    let c00 = (last - 1) * GRID_DIM + (last - 1);
+    let c10 = (last - 1) * GRID_DIM + last;
+    let c01 = last * GRID_DIM + (last - 1);
+    let c11 = last * GRID_DIM + last;
+    let u_top = grid_u[c00] + t_edge * (grid_u[c10] - grid_u[c00]);
+    let u_bot = grid_u[c01] + t_edge * (grid_u[c11] - grid_u[c01]);
+    let v_top = grid_v[c00] + t_edge * (grid_v[c10] - grid_v[c00]);
+    let v_bot = grid_v[c01] + t_edge * (grid_v[c11] - grid_v[c01]);
+    track(u_top + t_edge * (u_bot - u_top), v_top + t_edge * (v_bot - v_top));
+
+    if !min_u.is_finite()
+        || max_u < -0.5
+        || min_u > (ifd_w as f32 - 0.5)
+        || max_v < -0.5
+        || min_v > (ifd_h as f32 - 0.5)
+    {
+        return None;
+    }
+
+    let src_min_col = (min_u.floor() as i32).max(0);
+    let src_max_col = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
+    let src_min_row = (min_v.floor() as i32).max(0);
+    let src_max_row = (max_v.floor() as i32).saturating_add(1).min(ifd_h as i32 - 1);
+    if src_min_col > src_max_col || src_min_row > src_max_row {
+        return None;
+    }
+    let all_in_bounds = min_u >= 0.0
+        && min_v >= 0.0
+        && (max_u.floor() as i32).saturating_add(1) < ifd_w as i32
+        && (max_v.floor() as i32).saturating_add(1) < ifd_h as i32;
+
+    Some(CoordPlan::Grid2D {
+        grid_u,
+        grid_v,
+        src_min_col,
+        src_max_col,
+        src_min_row,
+        src_max_row,
+        all_in_bounds,
+    })
 }
 
 fn build_rectilinear_separable_plan<const N: usize>(
@@ -492,53 +1023,8 @@ fn build_general_tile_plan_from_fn<const N: usize>(
 ) -> Option<CoordPlan<N>> {
     let ifd_w = geo.width;
     let ifd_h = geo.height;
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let step_x = (max_x - min_x) / (N as f64);
-    let step_y = (max_y - min_y) / (N as f64);
-
-    let mut u = vec![f32::NAN; N * N].into_boxed_slice();
-    let mut v = vec![f32::NAN; N * N].into_boxed_slice();
-    let mut min_u = f32::INFINITY;
-    let mut max_u = f32::NEG_INFINITY;
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    let mut any_in = false;
-    let fw = ifd_w as f32;
-    let fh = ifd_h as f32;
-
-    let same_3857 =
-        matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
-
-    for py in 0..N {
-        let dy = max_y - (py as f64 + 0.5) * step_y;
-        let row_off = py * N;
-        for px in 0..N {
-            let dx = min_x + (px as f64 + 0.5) * step_x;
-            let (sx, sy) = if same_3857 || same_geo {
-                (dx, dy)
-            } else {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() {
-                    continue;
-                }
-                geo.crs.model.from_lonlat_deg(lon, lat)
-            };
-            if let Some((col, row)) = geo.crs_to_pixel(sx, sy) {
-                let uu = (col - 0.5) as f32;
-                let vv = (row - 0.5) as f32;
-                u[row_off + px] = uu;
-                v[row_off + px] = vv;
-                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                    any_in = true;
-                    min_u = min_u.min(uu);
-                    max_u = max_u.max(uu);
-                    min_v = min_v.min(vv);
-                    max_v = max_v.max(vv);
-                }
-            }
-        }
-    }
+    let (u_vec, v_vec, min_u, max_u, min_v, max_v, any_in) =
+        fill_adaptive_uv_grid(geo, dst_crs, dst_bounds, N as u32, N as u32, 0);
     if !any_in {
         return None;
     }
@@ -554,8 +1040,8 @@ fn build_general_tile_plan_from_fn<const N: usize>(
         return None;
     }
     Some(CoordPlan::Exact2D {
-        u,
-        v,
+        u: u_vec.into_boxed_slice(),
+        v: v_vec.into_boxed_slice(),
         src_min_col,
         src_max_col,
         src_min_row,
@@ -570,7 +1056,9 @@ pub(crate) fn zoom_range_for_zarr_geo(tms: &TmsDef, geo: &ZarrGeo) -> (u8, u8) {
         ZarrGrid::Regular(aff) => {
             tms.zoom_range_for_cog(&geo.crs.model, aff, geo.width, geo.height, 1.0)
         }
-        ZarrGrid::Rectilinear1D(_) => zoom_range_for_non_regular_zarr(tms, geo),
+        ZarrGrid::Rectilinear1D(_) | ZarrGrid::Curvilinear2D(_) => {
+            zoom_range_for_non_regular_zarr(tms, geo)
+        }
     }
 }
 

@@ -2011,7 +2011,10 @@ where
                 let north_up_aligned = first_cog.is_none_or(|c| {
                     let f = c.index.full_res();
                     f.pixel_to_crs.is_axis_aligned() && f.pixel_to_crs.a > 0.0 && f.pixel_to_crs.e < 0.0
-                });
+                }) && match grid_asset {
+                    StacRasterAsset::Cog(_) => true,
+                    StacRasterAsset::Zarr(z) => z.geo.is_regular(),
+                };
                 if ct == GEOTIFF_CONTENT_TYPE && nat_epsg.is_none() {
                     let rs = primary_resample(&engine, &pq_stac, grid_asset, 4326);
                     let d = render_stac_raster_bbox_opt(
@@ -2090,7 +2093,10 @@ where
                 let north_up_aligned = first_cog.is_none_or(|c| {
                     let f = c.index.full_res();
                     f.pixel_to_crs.is_axis_aligned() && f.pixel_to_crs.a > 0.0 && f.pixel_to_crs.e < 0.0
-                });
+                }) && match grid_asset {
+                    StacRasterAsset::Cog(_) => true,
+                    StacRasterAsset::Zarr(z) => z.geo.is_regular(),
+                };
                 if ct == GEOTIFF_CONTENT_TYPE && nat_epsg.is_none() {
                     let rs = primary_resample(&engine, &pq_stac, grid_asset, 4326);
                     let d = render_stac_raster_bbox_opt(

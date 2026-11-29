@@ -130,6 +130,20 @@ pub(crate) fn zarr_stats_json() -> Value {
     })
 }
 
+struct ZarrGeoCache {
+    map: DashMap<(String, String), Arc<ZarrGeo>>,
+    inflight: DashMap<(String, String), Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl ZarrGeoCache {
+    fn new() -> Self {
+        Self {
+            map: DashMap::new(),
+            inflight: DashMap::new(),
+        }
+    }
+}
+
 struct CachedZarrStore {
     hierarchy: Arc<ZarrHierarchy>,
     /// Pre-opened layered virtual store (Kerchunk JSON/Parquet, Icechunk) cached alongside
@@ -140,6 +154,9 @@ struct CachedZarrStore {
     validator: String,
     fetched_at: Instant,
     last_used: AtomicU64,
+    /// Per-(group_path, variable) resolved georeferencing (including `Rectilinear1D` tables
+    /// and `Curvilinear2D` BVH), cached for the lifetime of this store validator (#783).
+    geo_cache: Arc<ZarrGeoCache>,
 }
 
 #[derive(Clone)]
@@ -206,6 +223,75 @@ impl ZarrHierarchyCache {
             self.budget.evict_to_limit(self, limit);
         }
     }
+
+    fn geo_cache_for(&self, url: &str, validator: &str) -> Option<Arc<ZarrGeoCache>> {
+        if let Some(entry) = self.map.get(url)
+            && entry.validator == validator
+        {
+            return Some(Arc::clone(&entry.geo_cache));
+        }
+        if let Some(sid) = validator.strip_prefix("icechunk:") {
+            let hkey = format!("{url}#snap:{sid}");
+            if let Some(entry) = self.map.get(&hkey)
+                && entry.validator == validator
+            {
+                return Some(Arc::clone(&entry.geo_cache));
+            }
+        }
+        None
+    }
+}
+
+/// Resolve [`ZarrGeo`] for `(group_path, variable)` using the per-store [`ZarrGeoCache`]
+/// inside [`ZarrHierarchyCache`] so 1D tables and 2D curvilinear BVHs are built once per
+/// store validator (#783).
+pub(super) async fn resolve_geo_cached(
+    url: Option<&str>,
+    validator: &str,
+    store: &ServerZarrStore,
+    group: &cogzilla_zarr::GroupView<'_>,
+    group_path: Option<&str>,
+    variable: &str,
+    meta: &cogzilla_zarr::ArrayMeta,
+) -> Result<Arc<ZarrGeo>, ZarrError> {
+    let Some(gc) = url.and_then(|u| zarr_hierarchy_cache().geo_cache_for(u, validator)) else {
+        return Ok(Arc::new(resolve_geo(store, group, meta).await?));
+    };
+    let key = (
+        group_path.unwrap_or("").trim_matches('/').to_string(),
+        variable.to_string(),
+    );
+    if let Some(hit) = gc.map.get(&key) {
+        return Ok(Arc::clone(&hit));
+    }
+    let lock = gc
+        .inflight
+        .entry(key.clone())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let _guard = lock.lock().await;
+    if let Some(hit) = gc.map.get(&key) {
+        drop(_guard);
+        gc.inflight
+            .remove_if(&key, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
+        return Ok(Arc::clone(&hit));
+    }
+    let resolved = resolve_geo(store, group, meta).await;
+    let out = match resolved {
+        Ok(geo) => {
+            let arc = Arc::new(geo);
+            if gc.map.len() >= 256 {
+                gc.map.clear();
+            }
+            gc.map.insert(key.clone(), Arc::clone(&arc));
+            Ok(arc)
+        }
+        Err(e) => Err(e),
+    };
+    drop(_guard);
+    gc.inflight
+        .remove_if(&key, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
+    out
 }
 
 impl cogzilla_io::EvictTarget for ZarrHierarchyCache {
@@ -2036,6 +2122,7 @@ async fn open_icechunk_store(
             validator: validator.clone(),
             fetched_at: Instant::now(),
             last_used: AtomicU64::new(stamp),
+            geo_cache: Arc::new(ZarrGeoCache::new()),
         },
         io.max_open_uris(),
     );
@@ -2157,6 +2244,7 @@ async fn open_store_and_hierarchy_with_ref(
                     validator: validator.clone(),
                     fetched_at: Instant::now(),
                     last_used: AtomicU64::new(stamp),
+                    geo_cache: Arc::new(ZarrGeoCache::new()),
                 },
                 io.max_open_uris(),
             );
@@ -2264,6 +2352,7 @@ async fn open_store_and_hierarchy_with_ref(
                     validator: validator.clone(),
                     fetched_at: Instant::now(),
                     last_used: AtomicU64::new(stamp),
+                    geo_cache: Arc::new(ZarrGeoCache::new()),
                 },
                 max_open,
             );
@@ -2764,7 +2853,16 @@ async fn handle_tile(
         let base_lvl = &pyr.levels[0];
         if let Ok(base_g) = hierarchy.group(Some(&base_lvl.group_path))
             && let Some(base_meta) = base_g.array(&base_lvl.variable)
-            && let Ok(base_geo) = resolve_geo(&store, &base_g, base_meta).await
+            && let Ok(base_geo) = resolve_geo_cached(
+                q.url.as_deref(),
+                &validator,
+                &store,
+                &base_g,
+                Some(&base_lvl.group_path),
+                &base_lvl.variable,
+                base_meta,
+            )
+            .await
         {
             let base_res = base_geo.nominal_resolution();
             let req_downsample = multiscale_downsample_factor(
@@ -2780,7 +2878,16 @@ async fn handle_tile(
     }
     let sel_var = select_variable(&hierarchy, effective_group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(effective_group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        effective_group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
     if ext_opt == Some("geojson") {
@@ -2818,6 +2925,7 @@ async fn handle_tile(
                     n_plus_1,
                     q,
                     Some(mode),
+                    false,
                 )
                 .await
                 .map_err(zarr_err_to_engine_err)?;
@@ -2987,6 +3095,7 @@ async fn handle_tile(
                     out_dim,
                     q,
                     fmt,
+                    false,
                 )
                 .await
                 .map_err(zarr_err_to_engine_err)?
@@ -3025,6 +3134,7 @@ async fn render_zarr_rect_scalar_plane(
     out_h: u32,
     q: &ZarrQuery,
     mode_override: Option<ResampleMode>,
+    native_preview: bool,
 ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
     let spec = ZarrRenderSpec::from_query(q)?;
     let [min_x, _min_y, max_x, _max_y] = dst_bounds;
@@ -3046,7 +3156,7 @@ async fn render_zarr_rect_scalar_plane(
         out_h,
         halo,
         None,
-        false,
+        native_preview && halo == 0,
         2,
     )
     .ok_or_else(|| ZarrError::NotFound {
@@ -3090,6 +3200,7 @@ async fn render_zarr_rect_bytes(
     out_h: u32,
     q: &ZarrQuery,
     fmt: OutputFormat,
+    native_preview: bool,
 ) -> Result<Bytes, ZarrError> {
     let (plane, spec, halo) = render_zarr_rect_scalar_plane(
         store,
@@ -3102,6 +3213,7 @@ async fn render_zarr_rect_bytes(
         out_h,
         q,
         None,
+        native_preview,
     )
     .await?;
     Ok(encode_zarr_plane_with_halo(&plane, out_w, out_h, halo, dst_bounds, dst_epsg, q, &spec, fmt))
@@ -3141,7 +3253,16 @@ async fn handle_get_contours(
     };
     let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(eff_group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        eff_group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
     let dst_epsg = q.dst_crs.unwrap_or(4326);
@@ -3234,6 +3355,7 @@ async fn handle_get_contours(
         out_h,
         q,
         Some(mode),
+        false,
     )
     .await?;
 
@@ -3285,6 +3407,7 @@ async fn render_zarr_rect(
     content_type: &'static str,
     etag_key: &str,
     if_none_match: Option<&str>,
+    native_preview: bool,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let body = render_zarr_rect_bytes(
         store,
@@ -3298,6 +3421,7 @@ async fn render_zarr_rect(
         out_h,
         q,
         fmt,
+        native_preview,
     )
     .await?;
     let mut resp = binary_ok_with_etag(body, content_type, etag_key, if_none_match);
@@ -3675,10 +3799,19 @@ async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &s
             detail: format!("invalid coordinates {coords:?}"),
         });
     };
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        q.group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
     let (sx, sy) = if let Some(epsg) = q.coord_crs {
@@ -3755,7 +3888,16 @@ async fn handle_preview(
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        q.group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
     let auto_etag = match &selection {
@@ -3812,6 +3954,8 @@ async fn handle_preview(
         Some(tag) => format!("zarr:preview:{out_w}x{out_h}?{raw_query}#{validator}|{tag}"),
         None => format!("zarr:preview:{out_w}x{out_h}?{raw_query}#{validator}"),
     };
+    let native_preview =
+        matches!(geo.grid, cogzilla_zarr::ZarrGrid::Curvilinear2D(_)) && fmt != OutputFormat::RawF32;
     render_zarr_rect(
         &store,
         &sel_var,
@@ -3827,6 +3971,7 @@ async fn handle_preview(
         content_type,
         &etag_key,
         if_none_match,
+        native_preview,
     )
     .await
 }
@@ -3900,7 +4045,16 @@ async fn handle_bbox(
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        q.group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
     let auto_etag = match &selection {
@@ -3955,6 +4109,7 @@ async fn handle_bbox(
         content_type,
         &etag_key,
         if_none_match,
+        false,
     )
     .await
 }
@@ -3977,7 +4132,7 @@ pub(crate) struct OpenedZarrAsset {
     pub(crate) valid_min: Option<f64>,
     pub(crate) valid_max: Option<f64>,
     pub(crate) dtype: SampleType,
-    pub(crate) geo: ZarrGeo,
+    pub(crate) geo: Arc<ZarrGeo>,
     pub(crate) wgs84_bounds: [f64; 4],
 }
 
@@ -3994,7 +4149,7 @@ pub(crate) async fn open_zarr_asset(
     cube_vars_hint: Option<&[String]>,
     require_pinned: bool,
 ) -> Result<Arc<OpenedZarrAsset>, crate::engine::EngineError> {
-    let (store, hierarchy, _) = open_store_and_hierarchy_url(io, href)
+    let (store, hierarchy, validator) = open_store_and_hierarchy_url(io, href)
         .await
         .map_err(zarr_err_to_engine_err)?;
     let group = hierarchy
@@ -4025,9 +4180,17 @@ pub(crate) async fn open_zarr_asset(
 
     let sel_var = select_variable(&hierarchy, group_hint, effective_var.as_deref())
         .map_err(zarr_err_to_engine_err)?;
-    let geo = resolve_geo(&store, &group, sel_var.meta)
-        .await
-        .map_err(zarr_err_to_engine_err)?;
+    let geo = resolve_geo_cached(
+        Some(href),
+        &validator,
+        &store,
+        &group,
+        group_hint,
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await
+    .map_err(zarr_err_to_engine_err)?;
 
     let pinned = if require_pinned {
         resolve_non_spatial_slices_parts(
@@ -4135,8 +4298,11 @@ pub(crate) async fn sample_zarr_plane(
     resample: ResampleMode,
     nodata_override: Option<f32>,
     unscale: bool,
+    native_preview: bool,
 ) -> Result<Vec<f32>, crate::engine::EngineError> {
     let n_px = (out_w as usize) * (out_h as usize);
+    let use_native_swath =
+        native_preview && matches!(z.geo.grid, cogzilla_zarr::ZarrGrid::Curvilinear2D(_));
     let Some(plan) = grid::plan_zarr_rect_uv(
         &z.geo,
         dst_crs,
@@ -4145,7 +4311,7 @@ pub(crate) async fn sample_zarr_plane(
         out_h,
         0,
         poly_mask,
-        false,
+        use_native_swath,
         2,
     ) else {
         return Ok(vec![f32::NAN; n_px]);
@@ -4292,6 +4458,7 @@ pub(crate) async fn compute_zarr_asset_stats(
             ResampleMode::Nearest,
             nodata_override,
             unscale,
+            false,
         )
         .await?
     } else {
@@ -4600,6 +4767,7 @@ mod tests {
             validator: "v1".into(),
             fetched_at: Instant::now(),
             last_used: AtomicU64::new(stamp),
+            geo_cache: Arc::new(ZarrGeoCache::new()),
         };
 
         for name in ["store_a", "store_b", "store_c"] {

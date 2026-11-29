@@ -25,6 +25,7 @@ async fn sample_slot_plane(
     nodata_override: Option<f32>,
     return_mask: bool,
     sub_unscale: bool,
+    native_preview: bool,
 ) -> Result<Vec<f32>, EngineError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
@@ -70,6 +71,7 @@ async fn sample_slot_plane(
                 resample,
                 nodata_override,
                 sub_unscale,
+                native_preview,
             )
             .await
         }
@@ -606,6 +608,7 @@ pub(crate) async fn render_mixed_raster_bbox(
                 nodata_override,
                 return_mask,
                 sub_unscale,
+                false,
             )
             .await?;
             let mut filtered = cogzilla_kernel::speckle_filter_plane(&padded, w, h, filter_alg);
@@ -631,6 +634,7 @@ pub(crate) async fn render_mixed_raster_bbox(
                 nodata_override,
                 return_mask,
                 sub_unscale,
+                native_preview && assets.len() == 1,
             )
             .await?
         };

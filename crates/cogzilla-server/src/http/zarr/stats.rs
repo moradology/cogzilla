@@ -5,8 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_proj::CrsModel;
 use cogzilla_zarr::{
-    ArrayMeta, ArrangedDims, SelectedVariable, ZarrCaps, ZarrError, ZarrGeo, resolve_geo,
-    select_variable,
+    ArrayMeta, ArrangedDims, SelectedVariable, ZarrCaps, ZarrError, ZarrGeo, select_variable,
 };
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
@@ -23,7 +22,7 @@ use crate::zonal::{
 use super::{
     ServerZarrStore, ZarrBandSelection, ZarrQuery, ZarrRenderSpec, configure_band_source,
     encode_zarr_plane, open_store_and_hierarchy, parse_output_format, read_zarr_window_for_query,
-    resolve_zarr_selection, zarr_err_to_engine_err,
+    resolve_geo_cached, resolve_zarr_selection, zarr_err_to_engine_err,
 };
 
 #[derive(Clone)]
@@ -82,7 +81,7 @@ pub(super) async fn handle_statistics(
     let ndjson = super::super::statistics::wants_ndjson(accept_hdr, q.format.as_deref());
     super::super::statistics::reject_zones_url_with_body(q.zones_url.as_deref(), &body_bytes)?;
 
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(&engine.store, q)
+    let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q)
         .await
         .map_err(zarr_err_to_engine_err)?;
     let eff_group = resolve_eff_group(&hierarchy, q);
@@ -105,9 +104,17 @@ pub(super) async fn handle_statistics(
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
 
     if let Some(zones_url) = q.zones_url.as_deref() {
-        let geo = resolve_geo(&store, &group, sel_var.meta)
-            .await
-            .map_err(zarr_err_to_engine_err)?;
+        let geo = resolve_geo_cached(
+            q.url.as_deref(),
+            &validator,
+            &store,
+            &group,
+            eff_group.as_deref(),
+            &sel_var.name,
+            sel_var.meta,
+        )
+        .await
+        .map_err(zarr_err_to_engine_err)?;
         let ds_bounds = super::metadata::wgs84_bounds_for_geo(&geo, ifd_w, ifd_h);
         let coord_crs_model = match q.coord_crs {
             Some(code) => Some(CrsModel::from_epsg(code).map_err(|e| {
@@ -187,9 +194,17 @@ pub(super) async fn handle_statistics(
         ));
     }
 
-    let geo = resolve_geo(&store, &group, sel_var.meta)
-        .await
-        .map_err(zarr_err_to_engine_err)?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        eff_group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await
+    .map_err(zarr_err_to_engine_err)?;
     let mut geojson: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
     let coord_crs_model = match q.coord_crs {
@@ -278,11 +293,20 @@ pub(super) async fn handle_post_points(
     q: &ZarrQuery,
     body: Bytes,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
     let eff_group = resolve_eff_group(&hierarchy, q);
     let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(eff_group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        eff_group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let band_idx = match resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await? {
         sel @ ZarrBandSelection::Single(_) => sel.single_band_idx(),
         ZarrBandSelection::Temporal(_) => {
@@ -329,11 +353,20 @@ pub(super) async fn handle_post_profile(
     raw_query: &str,
     body: Bytes,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
     let eff_group = resolve_eff_group(&hierarchy, q);
     let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(eff_group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        eff_group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let band_idx = match resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await? {
         sel @ ZarrBandSelection::Single(_) => sel.single_band_idx(),
         ZarrBandSelection::Temporal(_) => {
@@ -393,7 +426,16 @@ pub(super) async fn handle_post_profile(
         && let Ok(lvl_var) =
             select_variable(&hierarchy, Some(&lvl.group_path), Some(&lvl.variable))
         && let Ok(lvl_group) = hierarchy.group(Some(&lvl.group_path))
-        && let Ok(lvl_geo) = resolve_geo(&store, &lvl_group, lvl_var.meta).await
+        && let Ok(lvl_geo) = resolve_geo_cached(
+            q.url.as_deref(),
+            &validator,
+            &store,
+            &lvl_group,
+            Some(&lvl.group_path),
+            &lvl_var.name,
+            lvl_var.meta,
+        )
+        .await
     {
         eff_prefix = lvl_var.store_prefix.clone();
         eff_meta = lvl_var.meta;
@@ -636,7 +678,16 @@ pub(super) async fn handle_post_feature(
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        q.group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
     let _ = match &selection {
