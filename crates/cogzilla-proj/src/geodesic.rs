@@ -242,6 +242,56 @@ pub fn geodesic_direct(
     }
 }
 
+/// Compute a safe WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounding box enclosing a geodesic
+/// disk of `radius_m` metres around `(lon_deg, lat_deg)`.
+///
+/// Samples `64` perimeter bearings via [`geodesic_direct`], unwraps longitudes near `lon_deg`
+/// across the ±180° antimeridian, and checks North/South pole containment via
+/// [`geodesic_inverse`] so polar circles span `[-180, 180]` and clamp to `±90°`.
+/// When crossing the antimeridian without enclosing a pole, returns `min_lon > max_lon`
+/// (`[west, south, east, north]`), matching `cogzilla`'s antimeridian bbox convention.
+pub fn geodesic_circle_wgs84_bbox(lon_deg: f64, lat_deg: f64, radius_m: f64) -> [f64; 4] {
+    let obs_lon = normalize_geographic_lon(lon_deg).unwrap_or(lon_deg.clamp(-180.0, 180.0));
+    let obs_lat = lat_deg.clamp(-90.0, 90.0);
+    let r = radius_m.max(0.0);
+    if r == 0.0 {
+        return [obs_lon, obs_lat, obs_lon, obs_lat];
+    }
+
+    const SAMPLES: usize = 64;
+    let mut min_lon = obs_lon;
+    let mut max_lon = obs_lon;
+    let mut min_lat = obs_lat;
+    let mut max_lat = obs_lat;
+
+    for i in 0..SAMPLES {
+        let az = (i as f64) * (360.0 / (SAMPLES as f64));
+        let pt = geodesic_direct(obs_lon, obs_lat, az, r);
+        let u_lon = unwrap_lon_near(pt.lon_deg, obs_lon);
+        min_lon = min_lon.min(u_lon);
+        max_lon = max_lon.max(u_lon);
+        min_lat = min_lat.min(pt.lat_deg);
+        max_lat = max_lat.max(pt.lat_deg);
+    }
+
+    let north_pole_contained = geodesic_inverse(obs_lon, obs_lat, obs_lon, 90.0).distance_m <= r + 1.0;
+    let south_pole_contained = geodesic_inverse(obs_lon, obs_lat, obs_lon, -90.0).distance_m <= r + 1.0;
+
+    if north_pole_contained {
+        max_lat = 90.0;
+    }
+    if south_pole_contained {
+        min_lat = -90.0;
+    }
+    if north_pole_contained || south_pole_contained || (max_lon - min_lon) >= 360.0 - 1e-6 {
+        return [-180.0, min_lat.clamp(-90.0, 90.0), 180.0, max_lat.clamp(-90.0, 90.0)];
+    }
+
+    let w = normalize_geographic_lon(min_lon).unwrap_or(min_lon.clamp(-180.0, 180.0));
+    let e = normalize_geographic_lon(max_lon).unwrap_or(max_lon.clamp(-180.0, 180.0));
+    [w, min_lat.clamp(-90.0, 90.0), e, max_lat.clamp(-90.0, 90.0)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,5 +342,19 @@ mod tests {
         // Near-antipodal pair finishes cleanly with finite distance near half-Earth circumference
         let anti = geodesic_inverse(-120.0, 35.0, 59.999, -35.0);
         assert!(anti.distance_m.is_finite() && anti.distance_m > 19_900_000.0);
+    }
+
+    #[test]
+    fn circle_bbox_handles_antimeridian_and_pole_containment() {
+        // Antimeridian crossing: 179.8°E + 50 km -> west > east ([west, south, east, north])
+        let anti = geodesic_circle_wgs84_bbox(179.8, 20.0, 50_000.0);
+        assert!(anti[0] > 179.0 && anti[2] < -179.0, "anti={anti:?}");
+        assert!(anti[1] < 20.0 && anti[3] > 20.0);
+
+        // North pole containment: 89.7°N + 60 km -> spans [-180, 180] and reaches 90.0
+        let pole = geodesic_circle_wgs84_bbox(15.0, 89.7, 60_000.0);
+        assert_eq!(pole[0], -180.0);
+        assert_eq!(pole[2], 180.0);
+        assert_eq!(pole[3], 90.0);
     }
 }

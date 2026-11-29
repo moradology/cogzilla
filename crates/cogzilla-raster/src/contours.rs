@@ -116,6 +116,31 @@ impl ContourGrid {
             self.origin_y + (row as f64) * self.step_y,
         ]
     }
+
+    /// Wrap this grid in a 1-pixel `0.0` exterior collar (`(width + 2) x (height + 2)`),
+    /// replacing any non-finite cells with `0.0` so marching-squares isolines at positive
+    /// thresholds (such as `0.5` for binary viewshed masks) always form closed loops.
+    pub fn with_zero_collar(&self) -> Self {
+        let cw = self.width + 2;
+        let ch = self.height + 2;
+        let mut out = vec![0.0_f64; cw * ch];
+        for r in 0..self.height {
+            let src_row = &self.values[r * self.width..(r + 1) * self.width];
+            let dst_row = &mut out[(r + 1) * cw + 1..(r + 1) * cw + 1 + self.width];
+            for (d, &s) in dst_row.iter_mut().zip(src_row.iter()) {
+                *d = if s.is_finite() { s } else { 0.0 };
+            }
+        }
+        Self {
+            width: cw,
+            height: ch,
+            origin_x: self.origin_x - self.step_x,
+            origin_y: self.origin_y - self.step_y,
+            step_x: self.step_x,
+            step_y: self.step_y,
+            values: out,
+        }
+    }
 }
 
 /// Extracted contour polylines/rings for a single elevation level `z`.
@@ -471,6 +496,117 @@ fn chain_segments(
     Ok(chains)
 }
 
+/// Signed shoelace area of a closed ring (`> 0` is CCW, `< 0` is CW).
+#[inline]
+pub fn ring_signed_area(ring: &[[f64; 2]]) -> f64 {
+    if ring.len() < 4 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for w in ring.windows(2) {
+        sum += w[0][0] * w[1][1] - w[1][0] * w[0][1];
+    }
+    0.5 * sum
+}
+
+#[inline]
+fn point_in_ring(pt: [f64; 2], ring: &[[f64; 2]]) -> bool {
+    let mut inside = false;
+    let x = pt[0];
+    let y = pt[1];
+    for w in ring.windows(2) {
+        let x1 = w[0][0];
+        let y1 = w[0][1];
+        let x2 = w[1][0];
+        let y2 = w[1][1];
+        if ((y1 > y) != (y2 > y)) && (x < (x2 - x1) * (y - y1) / (y2 - y1) + x1) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// Extract closed exterior/hole RFC 7946 polygons (`[exterior, hole1, ...]`) at `level`
+/// by wrapping `grid` in a 1-pixel `0.0` collar and nesting closed `march_contours` rings
+/// by Jordan depth (CCW exteriors, CW holes).
+pub fn contours_to_multipolygon(
+    grid: &ContourGrid,
+    level: f64,
+    max_vertices: usize,
+) -> Result<Vec<Vec<Vec<[f64; 2]>>>, String> {
+    let collared = grid.with_zero_collar();
+    let levels = march_contours(&collared, &[level], max_vertices)?;
+    let Some(lvl) = levels.into_iter().next() else {
+        return Ok(Vec::new());
+    };
+
+    let mut rings: Vec<(f64, Vec<[f64; 2]>)> = Vec::new();
+    for mut ring in lvl.lines {
+        if ring.len() < 4 {
+            continue;
+        }
+        if ring.first() != ring.last() {
+            ring.push(ring[0]);
+        }
+        let area = ring_signed_area(&ring);
+        if area.abs() > 0.0 {
+            rings.push((area, ring));
+        }
+    }
+    if rings.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Sort descending by absolute enclosed area so every parent ring precedes its children.
+    rings.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
+
+    let mut polygons: Vec<Vec<Vec<[f64; 2]>>> = Vec::new();
+    // Map ring index -> Some(polygon_index) if that ring is an exterior ring.
+    let mut ring_poly_idx: Vec<Option<usize>> = vec![None; rings.len()];
+    let mut assignments: Vec<(usize, Option<usize>)> = Vec::with_capacity(rings.len());
+
+    for i in 0..rings.len() {
+        let probe = rings[i].1[0];
+        let mut depth = 0usize;
+        let mut innermost_ext: Option<usize> = None;
+        for j in 0..i {
+            if point_in_ring(probe, &rings[j].1) {
+                depth += 1;
+                if let Some(poly_i) = ring_poly_idx[j] {
+                    innermost_ext = Some(poly_i);
+                }
+            }
+        }
+        if depth % 2 == 0 {
+            let poly_idx = polygons.len();
+            ring_poly_idx[i] = Some(poly_idx);
+            polygons.push(Vec::new());
+            assignments.push((poly_idx, None));
+        } else {
+            assignments.push((depth, innermost_ext));
+        }
+    }
+
+    for (i, (area, mut ring)) in rings.into_iter().enumerate() {
+        let (tag, parent_opt) = assignments[i];
+        if ring_poly_idx[i].is_some() {
+            // Exterior ring: RFC 7946 requires CCW (positive signed area).
+            if area < 0.0 {
+                ring.reverse();
+            }
+            polygons[tag].insert(0, ring);
+        } else if let Some(poly_idx) = parent_opt {
+            // Hole ring: RFC 7946 requires CW (negative signed area).
+            if area > 0.0 {
+                ring.reverse();
+            }
+            polygons[poly_idx].push(ring);
+        }
+    }
+
+    Ok(polygons)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,5 +721,25 @@ mod tests {
             .expect("crossing on shared edge x=1.0 in right tile");
         assert!((left_seam[0] - right_seam[0]).abs() < 1e-12);
         assert!((left_seam[1] - right_seam[1]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn binary_visibility_collar_produces_closed_ccw_exterior_and_cw_hole_polygons() {
+        // 9x9 binary square touching the border with a 3x3 hole in the middle.
+        let n = 9usize;
+        let mut vals = vec![1.0_f64; n * n];
+        for r in 3..=5 {
+            for c in 3..=5 {
+                vals[r * n + c] = 0.0;
+            }
+        }
+        let grid = ContourGrid::from_pixel_centers([0.0, 0.0, 9.0, 9.0], n, n, vals).unwrap();
+        let polys = contours_to_multipolygon(&grid, 0.5, DEFAULT_MAX_CONTOUR_VERTICES).unwrap();
+        assert_eq!(polys.len(), 1, "expected 1 outer polygon with 1 hole");
+        assert_eq!(polys[0].len(), 2, "expected 1 exterior + 1 hole ring");
+        assert_eq!(polys[0][0].first(), polys[0][0].last());
+        assert_eq!(polys[0][1].first(), polys[0][1].last());
+        assert!(ring_signed_area(&polys[0][0]) > 0.0, "exterior must be CCW");
+        assert!(ring_signed_area(&polys[0][1]) < 0.0, "hole must be CW");
     }
 }

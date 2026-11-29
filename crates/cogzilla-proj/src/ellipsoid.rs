@@ -61,6 +61,16 @@ impl Ellipsoid {
         let m_lat = rad_per_deg * self.a * (1.0 - self.e2) / (denom_sq * denom);
         (m_lon, m_lat)
     }
+
+    /// Local Gaussian radius of curvature at geodetic latitude `lat_deg` in metres:
+    /// `R_local(lat) = sqrt(M(lat) * N(lat)) = a * sqrt(1 - e^2) / (1 - e^2 * sin^2(lat))`.
+    #[inline]
+    pub fn gaussian_radius_m(&self, lat_deg: f64) -> f64 {
+        let lat_rad = lat_deg.clamp(-90.0, 90.0).to_radians();
+        let sin_lat = lat_rad.sin();
+        let denom = (1.0 - self.e2 * sin_lat * sin_lat).max(1e-12);
+        self.a * (1.0 - self.e2).sqrt() / denom
+    }
 }
 
 /// Wrap a longitude difference into `[-pi, pi]`, so a projection whose central
@@ -1754,5 +1764,28 @@ mod tests {
         let (lon90, lat90) = Ellipsoid::WGS84.meters_per_degree(90.0);
         assert!(lon90.is_finite() && lon90 > 100.0);
         assert!(lat90.is_finite() && lat90 > 111_000.0);
+    }
+
+    #[test]
+    fn gaussian_radius_matches_meridional_and_prime_vertical_product() {
+        let sph = Ellipsoid::sphere(6_371_000.0);
+        assert!((sph.gaussian_radius_m(0.0) - 6_371_000.0).abs() < 1e-6);
+        assert!((sph.gaussian_radius_m(60.0) - 6_371_000.0).abs() < 1e-6);
+
+        let r_eq = Ellipsoid::WGS84.gaussian_radius_m(0.0);
+        let b_wgs84 = Ellipsoid::WGS84.a * (1.0 - Ellipsoid::WGS84.f);
+        assert!((r_eq - b_wgs84).abs() < 1e-3, "r_eq={r_eq} vs b={b_wgs84}");
+
+        let r_pole = Ellipsoid::WGS84.gaussian_radius_m(90.0);
+        let polar_c = Ellipsoid::WGS84.a / (1.0 - Ellipsoid::WGS84.f);
+        assert!((r_pole - polar_c).abs() < 1e-3, "r_pole={r_pole} vs c={polar_c}");
+
+        // Verify R_local(45°) == sqrt(M(45°) * N(45°)) via meters_per_degree.
+        let (m_lon, m_lat) = Ellipsoid::WGS84.meters_per_degree(45.0);
+        let deg_to_rad = std::f64::consts::PI / 180.0;
+        let n45 = m_lon / (deg_to_rad * 45.0_f64.to_radians().cos());
+        let m45 = m_lat / deg_to_rad;
+        let r45 = Ellipsoid::WGS84.gaussian_radius_m(45.0);
+        assert!((r45 - (m45 * n45).sqrt()).abs() < 1e-4, "r45={r45}");
     }
 }

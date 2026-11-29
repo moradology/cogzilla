@@ -9,13 +9,21 @@
 pub mod contours;
 pub mod coverage;
 pub mod dem;
+pub mod los;
 pub mod speckle;
+pub mod viewshed;
 pub use contours::{
-    ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, march_contours,
+    ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, contours_to_multipolygon,
+    march_contours, ring_signed_area,
 };
 pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb};
 pub use dem::{CurvatureKind, DemAlgorithm};
+pub use los::{FRESNEL_CLEAR_THRESHOLD, ProfileLosResult, SPEED_OF_LIGHT_MPS, eval_profile_los_fresnel};
 pub use speckle::SpeckleAlgorithm;
+pub use viewshed::{
+    DEFAULT_REFRACTION_K, ViewshedError, ViewshedMode, ViewshedOutput, ViewshedParams,
+    compute_viewshed,
+};
 
 /// Pixel sample type shared by TIFF/COG, Zarr, kernel, codec, and server layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -10,8 +10,8 @@ pub mod plan;
 
 pub use crs::{CrsModel, ProjError};
 pub use geodesic::{
-    GeodesicDirect, GeodesicInverse, WGS84_A, WGS84_B, WGS84_E2, WGS84_F, geodesic_direct,
-    geodesic_inverse, unwrap_lon_near,
+    GeodesicDirect, GeodesicInverse, WGS84_A, WGS84_B, WGS84_E2, WGS84_F,
+    geodesic_circle_wgs84_bbox, geodesic_direct, geodesic_inverse, unwrap_lon_near,
 };
 pub use plan::{CoordPlan, GRID_DIM};
 pub use epsg::{EpsgDef, lookup as lookup_epsg};
