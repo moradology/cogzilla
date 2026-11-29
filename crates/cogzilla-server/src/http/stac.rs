@@ -72,7 +72,7 @@ async fn resolve_stac_poly(
 fn asset_crs_and_bounds(
     engine: &TileEngine,
     asset: &StacRasterAsset,
-) -> Result<(cogzilla_proj::CrsModel, cogzilla_raster::Affine2D, u32, u32, [f64; 4], f64, Option<u16>, Option<[f64; 4]>), EngineError> {
+) -> Result<(cogzilla_proj::CrsModel, u32, u32, [f64; 4], f64, Option<u16>, Option<[f64; 4]>), EngineError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
             let crs = engine.get_or_build_crs(cog)?;
@@ -89,7 +89,6 @@ fn asset_crs_and_bounds(
             let (nat_epsg, nat_bbox) = cog_native_epsg_and_bounds(cog);
             Ok((
                 crs,
-                full.pixel_to_crs,
                 full.width,
                 full.height,
                 wgs84,
@@ -103,7 +102,6 @@ fn asset_crs_and_bounds(
             let h = z.meta.shape[z.dims.y_axis] as u32;
             Ok((
                 z.geo.crs.model.clone(),
-                z.geo.affine,
                 w,
                 h,
                 z.wgs84_bounds,
@@ -112,6 +110,24 @@ fn asset_crs_and_bounds(
                 Some(z.geo.bounds),
             ))
         }
+    }
+}
+
+fn asset_zoom_range(
+    engine: &TileEngine,
+    asset: &StacRasterAsset,
+    tms: &crate::tms::TmsDef,
+) -> Result<(u8, u8), EngineError> {
+    match asset {
+        StacRasterAsset::Cog(cog) => {
+            let crs = engine.get_or_build_crs(cog)?;
+            let full = cog.index.full_res();
+            let coarsest = cog.index.ifds.last().unwrap();
+            let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
+                .max(full.height as f64 / coarsest.height.max(1) as f64);
+            Ok(tms.zoom_range_for_cog(&crs, &full.pixel_to_crs, full.width, full.height, ov_factor))
+        }
+        StacRasterAsset::Zarr(z) => Ok(crate::http::zarr::zarr_zoom_range(tms, z)),
     }
 }
 
@@ -766,7 +782,7 @@ where
                     if is_dem_alg {
                         let mut pq_dem = pq.clone();
                         let (assets, dem_slots) = expand_stac_asset_bidx(&mut pq_dem, &names, assets, rewritten_expr, stac_prefix == "stac")?;
-                        let (_, _, w, h, bbox, _, _, _) = asset_crs_and_bounds(&engine, &assets[0])?;
+                        let (_, w, h, bbox, _, _, _) = asset_crs_and_bounds(&engine, &assets[0])?;
                         let scale = (pq_dem.max_size as f64) / (w.max(h) as f64);
                         let def_w = ((w as f64 * scale.min(1.0)).ceil() as u32).max(1);
                         let def_h = ((h as f64 * scale.min(1.0)).ceil() as u32).max(1);
@@ -831,7 +847,7 @@ where
                         expr_progs = build_stats_options_with_bands(&pq, true, db, Some(reads_type(&assets)))?.expressions;
                     }
                     if let Some(compiled) = expr_progs {
-                        let (_, _, w, h, bbox, _, _, _) = asset_crs_and_bounds(&engine, &assets[0])?;
+                        let (_, w, h, bbox, _, _, _) = asset_crs_and_bounds(&engine, &assets[0])?;
                         let scale = (pq.max_size as f64) / (w.max(h) as f64);
                         let def_w = ((w as f64 * scale.min(1.0)).ceil() as u32).max(1);
                         let def_h = ((h as f64 * scale.min(1.0)).ceil() as u32).max(1);
@@ -1076,7 +1092,7 @@ where
             let mut pq_stac = pq;
             let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, true)?;
             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
-            let (_, _, _, _, prim_wgs, _, _, _) = asset_crs_and_bounds(&engine, &assets[0])?;
+            let (_, _, _, prim_wgs, _, _, _) = asset_crs_and_bounds(&engine, &assets[0])?;
             let (dst_crs, dst_epsg) = pq_stac
                 .dst_crs
                 .clone()
@@ -1143,7 +1159,7 @@ where
                     resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), None, false)
                         .await?;
                 let assets = resolved.as_polymorphic();
-                let (crs, affine, width, height, wgs84, ov_factor, _, _) =
+                let (_, _, _, wgs84, _, _, _) =
                     asset_crs_and_bounds(&engine, &assets[0])?;
                 let bounds = item.bbox.unwrap_or(wgs84);
                 let fmt = pq.tile_format.as_deref().unwrap_or("png");
@@ -1151,9 +1167,11 @@ where
                 let tile_q = filter_tile_template_query(raw_query);
                 let xml = if let Some(tms) = explicit_tms {
                     let (def_min, def_max) = if let Some(tms_def) = crate::tms::lookup_tms(tms) {
-                        tms_def.zoom_range_for_cog(&crs, &affine, width, height, ov_factor)
+                        asset_zoom_range(&engine, &assets[0], tms_def)?
+                    } else if let Some(tms_def) = crate::tms::lookup_tms("WebMercatorQuad") {
+                        asset_zoom_range(&engine, &assets[0], tms_def)?
                     } else {
-                        crs.web_mercator_zoom_range(&affine, width, height, ov_factor)
+                        (0, 24)
                     };
                     let (minz, maxz) =
                         resolve_zoom_range(def_min, def_max, pq.minzoom, pq.maxzoom);
@@ -1172,20 +1190,12 @@ where
                         pq.use_epsg,
                     )
                 } else {
-                    let entries: Vec<(&str, u8, u8)> = crate::tms::ALL_TMS
-                        .iter()
-                        .map(|t| {
-                            let (dmin, dmax) = t.zoom_range_for_cog(
-                                &crs,
-                                &affine,
-                                width,
-                                height,
-                                ov_factor,
-                            );
-                            let (z0, z1) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
-                            (t.id, z0, z1)
-                        })
-                        .collect();
+                    let mut entries: Vec<(&str, u8, u8)> = Vec::with_capacity(crate::tms::ALL_TMS.len());
+                    for t in crate::tms::ALL_TMS {
+                        let (dmin, dmax) = asset_zoom_range(&engine, &assets[0], t)?;
+                        let (z0, z1) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
+                        entries.push((t.id, z0, z1));
+                    }
                     build_wmts_capabilities_multi(
                         host,
                         "stac",
@@ -1961,7 +1971,7 @@ where
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
             let grid_asset = target_grid_asset(&assets, &bands);
             let first_cog = grid_asset.as_cog().map(|c| c.as_ref());
-            let (crs, _, full_w, full_h, bbox, _, nat_epsg, nat_bbox_opt) =
+            let (crs, full_w, full_h, bbox, _, nat_epsg, nat_bbox_opt) =
                 asset_crs_and_bounds(&engine, grid_asset)?;
             let nat_bbox = nat_bbox_opt.unwrap_or(bbox);
             let fmt = if auto_fmt {
@@ -2049,7 +2059,7 @@ where
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
             let grid_asset = target_grid_asset(&assets, &bands);
             let first_cog = grid_asset.as_cog().map(|c| c.as_ref());
-            let (crs, _, _, _, bbox, _, nat_epsg, nat_bbox_opt) =
+            let (crs, _, _, bbox, _, nat_epsg, nat_bbox_opt) =
                 asset_crs_and_bounds(&engine, grid_asset)?;
             let nat_bbox = nat_bbox_opt.unwrap_or(bbox);
             let fmt = render_output_format(
@@ -2608,7 +2618,7 @@ where
     let ds_bounds = item.bbox.or_else(|| {
         let mut acc = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         for asset in &assets {
-            if let Ok((_, _, _, _, b, _, _, _)) = asset_crs_and_bounds(engine, asset) {
+            if let Ok((_, _, _, b, _, _, _)) = asset_crs_and_bounds(engine, asset) {
                 acc[0] = acc[0].min(b[0]);
                 acc[1] = acc[1].min(b[1]);
                 acc[2] = acc[2].max(b[2]);
@@ -2789,7 +2799,7 @@ where
                 let mut eff_bbox = poly_bbox;
                 if eff_bbox[2] <= eff_bbox[0] || eff_bbox[3] <= eff_bbox[1] {
                     let (px_dx, px_dy) = if let Some(first) = assets_c.first()
-                        && let Ok((_, _, fw, fh, b, _, _, _)) = asset_crs_and_bounds(&eng, first)
+                        && let Ok((_, fw, fh, b, _, _, _)) = asset_crs_and_bounds(&eng, first)
                     {
                         (
                             ((b[2] - b[0]).abs() / fw.max(1) as f64).max(1e-6),

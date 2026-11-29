@@ -592,21 +592,6 @@ pub async fn sample_zarr_points(
     let chunk_w = eff_chunk_shape[x_axis] as u32;
     let chunk_h = eff_chunk_shape[y_axis] as u32;
 
-    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-        dim: geo.x_dim.clone(),
-        index: 0,
-        detail: "singular affine transform".into(),
-    })?;
-
-    let min_0_360 = geo
-        .crs
-        .model
-        .geographic_0_360_min_lon(&geo.affine, ifd_w as u32);
-    let max_neg_180 = geo
-        .crs
-        .model
-        .geographic_neg_180_max_lon(&geo.affine, ifd_w as u32);
-
     let mut pixel_coords: Vec<Option<(f64, f64)>> = Vec::with_capacity(lonlat_pts.len());
     let mut touched_chunks: HashSet<(u32, u32)> = HashSet::new();
 
@@ -615,19 +600,10 @@ pub async fn sample_zarr_points(
             pixel_coords.push(None);
             continue;
         }
-        let q_lon = if let Some(lo) = min_0_360
-            && norm_lon < lo
-        {
-            norm_lon + 360.0
-        } else if let Some(hi) = max_neg_180
-            && norm_lon > hi
-        {
-            norm_lon - 360.0
-        } else {
-            norm_lon
+        let Some((col_f, row_f)) = geo.lonlat_to_pixel(norm_lon, lat) else {
+            pixel_coords.push(None);
+            continue;
         };
-        let (sx, sy) = geo.crs.model.from_lonlat_deg(q_lon, lat);
-        let (col_f, row_f) = crs_to_pixel.forward(sx, sy);
         if collect_stencil_tiles(
             col_f,
             row_f,

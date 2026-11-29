@@ -11,10 +11,10 @@ use bytes::Bytes;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemAlgorithm, DemStencil3x3, ExprProgram,
     OutputFormat, ResampleMode, SingleBandStyle, encode_npy_typed, encode_terrain_pixel,
-    eval_dem_stencil, eval_tpi_windowed, render_single_band, sample_general,
+    eval_dem_stencil, eval_tpi_windowed, render_single_band,
 };
 use cogzilla_io::{ByteBudget, EvictTarget};
-use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
+use cogzilla_proj::{CrsModel, TileCoord, normalize_geographic_lon};
 use cogzilla_raster::SampleType;
 use cogzilla_zarr::hierarchy::BoxFuture;
 use cogzilla_zarr::{
@@ -37,6 +37,7 @@ use crate::stats::encode_rgba_output;
 use super::html::append_vary_accept;
 use super::{parse_u8_like, parse_u32_like, parse_y_scale_ext, percent_decode};
 
+mod grid;
 mod metadata;
 mod stats;
 use self::metadata::{
@@ -2653,88 +2654,6 @@ fn configure_band_source<'a>(
     src
 }
 
-/// Build an exact `CoordPlan<N>` from any TMS bounds `[minx, miny, maxx, maxy]` in `dst_crs` into
-/// the Zarr array's pixel grid (`geo.crs.model` + `geo.affine`).
-fn build_general_tile_plan<const N: usize>(
-    dst_crs: &CrsModel,
-    dst_bounds: [f64; 4],
-    geo: &ZarrGeo,
-    ifd_w: u32,
-    ifd_h: u32,
-) -> Option<CoordPlan<N>> {
-    let crs_to_pixel = geo.affine.invert()?;
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let step_x = (max_x - min_x) / (N as f64);
-    let step_y = (max_y - min_y) / (N as f64);
-
-    let mut u = vec![f32::NAN; N * N].into_boxed_slice();
-    let mut v = vec![f32::NAN; N * N].into_boxed_slice();
-    let mut min_u = f32::INFINITY;
-    let mut max_u = f32::NEG_INFINITY;
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    let mut any_in = false;
-    let fw = ifd_w as f32;
-    let fh = ifd_h as f32;
-
-    let same_3857 = matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
-
-    for py in 0..N {
-        let dy = max_y - (py as f64 + 0.5) * step_y;
-        let row_off = py * N;
-        for px in 0..N {
-            let dx = min_x + (px as f64 + 0.5) * step_x;
-            let (sx, sy) = if same_3857 || same_geo {
-                (dx, dy)
-            } else {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() {
-                    continue;
-                }
-                geo.crs.model.from_lonlat_deg(lon, lat)
-            };
-            if sx.is_finite() && sy.is_finite() {
-                let (col, row) = crs_to_pixel.forward(sx, sy);
-                let uu = (col - 0.5) as f32;
-                let vv = (row - 0.5) as f32;
-                u[row_off + px] = uu;
-                v[row_off + px] = vv;
-                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                    any_in = true;
-                    min_u = min_u.min(uu);
-                    max_u = max_u.max(uu);
-                    min_v = min_v.min(vv);
-                    max_v = max_v.max(vv);
-                }
-            }
-        }
-    }
-    if !any_in {
-        return None;
-    }
-    let src_min_col = (min_u.floor() as i32).max(0);
-    let src_max_col = (max_u.floor() as i32)
-        .saturating_add(1)
-        .min(ifd_w as i32 - 1);
-    let src_min_row = (min_v.floor() as i32).max(0);
-    let src_max_row = (max_v.floor() as i32)
-        .saturating_add(1)
-        .min(ifd_h as i32 - 1);
-    if src_min_col > src_max_col || src_min_row > src_max_row {
-        return None;
-    }
-    Some(CoordPlan::Exact2D {
-        u,
-        v,
-        src_min_col,
-        src_max_col,
-        src_min_row,
-        src_max_row,
-        all_in_bounds: false,
-    })
-}
-
 /// Compute the ground-resolution downsampling ratio (`tile_res_in_src_units / base_res`)
 /// for multiscale Zarr overview selection, properly projecting a 1-pixel step from `dst_crs`
 /// into `base_crs` so cross-CRS requests (e.g. `WebMercatorQuad` meters over `EPSG:4326`
@@ -2847,7 +2766,7 @@ async fn handle_tile(
             && let Some(base_meta) = base_g.array(&base_lvl.variable)
             && let Ok(base_geo) = resolve_geo(&store, &base_g, base_meta).await
         {
-            let base_res = base_geo.affine.a.abs().min(base_geo.affine.e.abs()).max(1e-9);
+            let base_res = base_geo.nominal_resolution();
             let req_downsample = multiscale_downsample_factor(
                 &dst_crs,
                 tile_bounds,
@@ -2938,11 +2857,6 @@ async fn handle_tile(
 
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-        dim: geo.x_dim.clone(),
-        index: 0,
-        detail: "singular affine transform".into(),
-    })?;
 
     let (fmt, content_type) = parse_output_format(ext_opt, q.format.as_deref());
 
@@ -2995,18 +2909,13 @@ async fn handle_tile(
                 format: fmt,
             };
             let body = if tile_size == 256 && !q.needs_general_render() {
-                let plan = if tms_id == "WebMercatorQuad" {
-                    CoordPlan::<256>::build(
-                        &geo.crs.model,
-                        &crs_to_pixel,
-                        None,
-                        ifd_w,
-                        ifd_h,
-                        TileCoord { z, x, y },
-                    )
-                } else {
-                    build_general_tile_plan::<256>(&dst_crs, tile_bounds, &geo, ifd_w, ifd_h)
-                };
+                let plan = grid::build_zarr_tile_plan::<256>(
+                    tms_id,
+                    TileCoord { z, x, y },
+                    &dst_crs,
+                    tile_bounds,
+                    &geo,
+                );
                 let Some(plan) = plan else {
                     return Err(crate::engine::EngineError::NotFound(format!(
                         "tile {tms_id}/{z}/{x}/{y} outside Zarr dataset bounds"
@@ -3118,19 +3027,8 @@ async fn render_zarr_rect_scalar_plane(
     mode_override: Option<ResampleMode>,
 ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
     let spec = ZarrRenderSpec::from_query(q)?;
-    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
-    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-        dim: geo.x_dim.clone(),
-        index: 0,
-        detail: "singular affine transform".into(),
-    })?;
-
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let step_x = (max_x - min_x) / (out_w as f64);
-    let step_y = (max_y - min_y) / (out_h as f64);
-    let same_3857 = matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
+    let [min_x, _min_y, max_x, _max_y] = dst_bounds;
+    let step_x = (max_x - min_x) / (out_w.max(1) as f64);
 
     let halo = match spec.alg {
         Some(ZarrAlg::DemStencil { alg, .. }) => {
@@ -3140,64 +3038,21 @@ async fn render_zarr_rect_scalar_plane(
     };
     let grid_w = (out_w as usize) + 2 * halo;
     let grid_h = (out_h as usize) + 2 * halo;
-    let n_px = grid_w * grid_h;
-    let mut u_coords = vec![f32::NAN; n_px];
-    let mut v_coords = vec![f32::NAN; n_px];
-    let mut min_u = f32::INFINITY;
-    let mut max_u = f32::NEG_INFINITY;
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    let mut any_in = false;
-    let fw = ifd_w as f32;
-    let fh = ifd_h as f32;
-
-    for py_g in 0..grid_h {
-        let py_s = py_g as isize - halo as isize;
-        let dy = max_y - (py_s as f64 + 0.5) * step_y;
-        let row_off = py_g * grid_w;
-        let row_in_interior = py_g >= halo && py_g < halo + (out_h as usize);
-        for px_g in 0..grid_w {
-            let px_s = px_g as isize - halo as isize;
-            let dx = min_x + (px_s as f64 + 0.5) * step_x;
-            let (sx, sy) = if same_3857 || same_geo {
-                (dx, dy)
-            } else {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() {
-                    continue;
-                }
-                geo.crs.model.from_lonlat_deg(lon, lat)
-            };
-            if sx.is_finite() && sy.is_finite() {
-                let (col, row) = crs_to_pixel.forward(sx, sy);
-                let uu = (col - 0.5) as f32;
-                let vv = (row - 0.5) as f32;
-                u_coords[row_off + px_g] = uu;
-                v_coords[row_off + px_g] = vv;
-                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                    if row_in_interior && px_g >= halo && px_g < halo + (out_w as usize) {
-                        any_in = true;
-                    }
-                    min_u = min_u.min(uu);
-                    max_u = max_u.max(uu);
-                    min_v = min_v.min(vv);
-                    max_v = max_v.max(vv);
-                }
-            }
-        }
-    }
-
-    if !any_in {
-        return Err(ZarrError::NotFound {
-            key: "requested bbox/tile lies outside Zarr dataset bounds".into(),
-        });
-    }
-
-    let pad = 2u32;
-    let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
-    let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
-    let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
-    let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
+    let plan = grid::plan_zarr_rect_uv(
+        geo,
+        dst_crs,
+        dst_bounds,
+        out_w,
+        out_h,
+        halo,
+        None,
+        false,
+        2,
+    )
+    .ok_or_else(|| ZarrError::NotFound {
+        key: "requested bbox/tile lies outside Zarr dataset bounds".into(),
+    })?;
+    let (wx0, wy0, wx1, wy1) = plan.window_bounds();
 
     let caps = ZarrCaps::from_env();
     let wb = read_zarr_window_for_query(
@@ -3217,14 +3072,7 @@ async fn render_zarr_rect_scalar_plane(
     let src = configure_band_source(&wb, &refs, q, selection);
 
     let mode = mode_override.unwrap_or_else(|| q.resample_mode());
-    let mut plane = vec![f32::NAN; n_px];
-    for i in 0..n_px {
-        let u = u_coords[i];
-        let v = v_coords[i];
-        if u.is_finite() && v.is_finite() {
-            plane[i] = sample_general(&src, u, v, mode);
-        }
-    }
+    let plane = plan.sample_plane(&src, grid_w, grid_h, mode);
 
     Ok((plane, spec, halo))
 }
@@ -3833,7 +3681,7 @@ async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &s
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
-    let (mut sx, sy) = if let Some(epsg) = q.coord_crs {
+    let (sx, sy) = if let Some(epsg) = q.coord_crs {
         let src_crs = CrsModel::from_epsg(epsg).map_err(|e| ZarrError::UnsupportedCrs {
             crs: format!("EPSG:{epsg}"),
             detail: e.to_string(),
@@ -3849,18 +3697,11 @@ async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &s
 
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as i32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as i32;
-    if let Some(min_lon) = geo.crs.model.geographic_0_360_min_lon(&geo.affine, ifd_w as u32)
-        && sx < min_lon
-    {
-        sx += 360.0;
-    }
-
-    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-        dim: geo.x_dim.clone(),
-        index: 0,
-        detail: "singular affine transform".into(),
-    })?;
-    let (col_f, row_f) = crs_to_pixel.forward(sx, sy);
+    let Some((col_f, row_f)) = geo.crs_to_pixel(sx, sy) else {
+        return Err(ZarrError::NotFound {
+            key: format!("point ({px}, {py}) outside Zarr dataset bounds"),
+        });
+    };
     let col = col_f.floor() as i32;
     let row = row_f.floor() as i32;
     if col < 0 || row < 0 || col >= ifd_w || row >= ifd_h {
@@ -4206,12 +4047,7 @@ pub(crate) async fn open_zarr_asset(
         Vec::new()
     };
 
-    let width = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
-    let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let wgs84_bounds = geo
-        .crs
-        .model
-        .wgs84_bounds(&geo.affine, None, width, height);
+    let wgs84_bounds = geo.wgs84_bounds();
 
     Ok(Arc::new(OpenedZarrAsset {
         store,
@@ -4275,9 +4111,7 @@ pub(crate) fn build_zarr_asset_info_value(z: &OpenedZarrAsset) -> Value {
 }
 
 pub(crate) fn zarr_zoom_range(tms: &crate::tms::TmsDef, z: &OpenedZarrAsset) -> (u8, u8) {
-    let w = z.meta.shape[z.dims.x_axis] as u32;
-    let h = z.meta.shape[z.dims.y_axis] as u32;
-    tms.zoom_range_for_cog(&z.geo.crs.model, &z.geo.affine, w, h, 1.0)
+    grid::zoom_range_for_zarr_geo(tms, &z.geo)
 }
 
 pub(crate) fn zarr_asset_covers_bbox(
@@ -4285,32 +4119,7 @@ pub(crate) fn zarr_asset_covers_bbox(
     dst_crs: &CrsModel,
     dst_bounds: [f64; 4],
 ) -> bool {
-    let Some(crs_to_pixel) = z.geo.affine.invert() else {
-        return false;
-    };
-    let fw = z.meta.shape[z.dims.x_axis] as f64;
-    let fh = z.meta.shape[z.dims.y_axis] as f64;
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let samples = 8usize;
-    for py in 0..=samples {
-        let fy = min_y + (max_y - min_y) * (py as f64 / samples as f64);
-        for px in 0..=samples {
-            let fx = min_x + (max_x - min_x) * (px as f64 / samples as f64);
-            let (lon, lat) = dst_crs.to_lonlat_deg(fx, fy);
-            if !lon.is_finite() || !lat.is_finite() {
-                continue;
-            }
-            let (sx, sy) = z.geo.crs.model.from_lonlat_deg(lon, lat);
-            if !sx.is_finite() || !sy.is_finite() {
-                continue;
-            }
-            let (col, row) = crs_to_pixel.forward(sx, sy);
-            if col >= -0.5 && col <= fw + 0.5 && row >= -0.5 && row <= fh + 0.5 {
-                return true;
-            }
-        }
-    }
-    false
+    grid::zarr_geo_covers_bbox(&z.geo, dst_crs, dst_bounds)
 }
 
 /// Sample an `OpenedZarrAsset` into an `(out_w * out_h)` `f32` plane over `(dst_bounds, dst_crs)`
@@ -4328,88 +4137,20 @@ pub(crate) async fn sample_zarr_plane(
     unscale: bool,
 ) -> Result<Vec<f32>, crate::engine::EngineError> {
     let n_px = (out_w as usize) * (out_h as usize);
-    let ifd_w = z.meta.shape[z.dims.x_axis] as u32;
-    let ifd_h = z.meta.shape[z.dims.y_axis] as u32;
-    let crs_to_pixel = z
-        .geo
-        .affine
-        .invert()
-        .ok_or_else(|| crate::engine::EngineError::BadRequest("singular Zarr affine transform".into()))?;
-
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let step_x = (max_x - min_x) / (out_w.max(1) as f64);
-    let step_y = (max_y - min_y) / (out_h.max(1) as f64);
-    let same_3857 =
-        matches!(dst_crs, CrsModel::Epsg3857) && matches!(z.geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && z.geo.crs.model.is_wgs84_degrees();
-
-    let mut u_coords = vec![f32::NAN; n_px];
-    let mut v_coords = vec![f32::NAN; n_px];
-    let mut min_u = f32::INFINITY;
-    let mut max_u = f32::NEG_INFINITY;
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    let mut any_in = false;
-    let fw = ifd_w as f32;
-    let fh = ifd_h as f32;
-
-    let min_lon_360 = z
-        .geo
-        .crs
-        .model
-        .geographic_0_360_min_lon(&z.geo.affine, ifd_w);
-
-    for py in 0..out_h as usize {
-        let dy = max_y - (py as f64 + 0.5) * step_y;
-        let row_off = py * (out_w as usize);
-        for px in 0..out_w as usize {
-            let dx = min_x + (px as f64 + 0.5) * step_x;
-            if let Some(pm) = poly_mask {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() || !pm.contains(lon, lat) {
-                    continue;
-                }
-            }
-            let (mut sx, sy) = if same_3857 || same_geo {
-                (dx, dy)
-            } else {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() {
-                    continue;
-                }
-                z.geo.crs.model.from_lonlat_deg(lon, lat)
-            };
-            if let Some(min_lon) = min_lon_360
-                && sx < min_lon
-            {
-                sx += 360.0;
-            }
-            if sx.is_finite() && sy.is_finite() {
-                let (col, row) = crs_to_pixel.forward(sx, sy);
-                let uu = (col - 0.5) as f32;
-                let vv = (row - 0.5) as f32;
-                u_coords[row_off + px] = uu;
-                v_coords[row_off + px] = vv;
-                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                    any_in = true;
-                    min_u = min_u.min(uu);
-                    max_u = max_u.max(uu);
-                    min_v = min_v.min(vv);
-                    max_v = max_v.max(vv);
-                }
-            }
-        }
-    }
-
-    if !any_in {
+    let Some(plan) = grid::plan_zarr_rect_uv(
+        &z.geo,
+        dst_crs,
+        dst_bounds,
+        out_w,
+        out_h,
+        0,
+        poly_mask,
+        false,
+        2,
+    ) else {
         return Ok(vec![f32::NAN; n_px]);
-    }
-
-    let pad = 2u32;
-    let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
-    let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
-    let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
-    let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
+    };
+    let (wx0, wy0, wx1, wy1) = plan.window_bounds();
 
     let caps = ZarrCaps::from_env();
     let wb = read_chunk_window_with_slices_and_caps(
@@ -4437,15 +4178,7 @@ pub(crate) async fn sample_zarr_plane(
         src = src.with_nodata_override(Some(nd));
     }
 
-    let mut plane = vec![f32::NAN; n_px];
-    for i in 0..n_px {
-        let u = u_coords[i];
-        let v = v_coords[i];
-        if u.is_finite() && v.is_finite() {
-            plane[i] = sample_general(&src, u, v, resample);
-        }
-    }
-    Ok(plane)
+    Ok(plan.sample_plane(&src, out_w as usize, out_h as usize, resample))
 }
 
 /// Footprint validity check for an `OpenedZarrAsset` without fetching chunks.
@@ -4457,59 +4190,7 @@ pub(crate) fn sample_zarr_footprint(
     out_h: u32,
     poly_mask: Option<&crate::stats::PolygonMask>,
 ) -> Vec<bool> {
-    let n_px = (out_w as usize) * (out_h as usize);
-    let mut out = vec![false; n_px];
-    let Some(crs_to_pixel) = z.geo.affine.invert() else {
-        return out;
-    };
-    let ifd_w = z.meta.shape[z.dims.x_axis] as f64;
-    let ifd_h = z.meta.shape[z.dims.y_axis] as f64;
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let step_x = (max_x - min_x) / (out_w.max(1) as f64);
-    let step_y = (max_y - min_y) / (out_h.max(1) as f64);
-    let same_3857 =
-        matches!(dst_crs, CrsModel::Epsg3857) && matches!(z.geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && z.geo.crs.model.is_wgs84_degrees();
-    let min_lon_360 = z
-        .geo
-        .crs
-        .model
-        .geographic_0_360_min_lon(&z.geo.affine, ifd_w as u32);
-
-    for py in 0..out_h as usize {
-        let dy = max_y - (py as f64 + 0.5) * step_y;
-        let row_off = py * (out_w as usize);
-        for px in 0..out_w as usize {
-            let dx = min_x + (px as f64 + 0.5) * step_x;
-            if let Some(pm) = poly_mask {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() || !pm.contains(lon, lat) {
-                    continue;
-                }
-            }
-            let (mut sx, sy) = if same_3857 || same_geo {
-                (dx, dy)
-            } else {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() {
-                    continue;
-                }
-                z.geo.crs.model.from_lonlat_deg(lon, lat)
-            };
-            if let Some(min_lon) = min_lon_360
-                && sx < min_lon
-            {
-                sx += 360.0;
-            }
-            if sx.is_finite() && sy.is_finite() {
-                let (col, row) = crs_to_pixel.forward(sx, sy);
-                if col >= 0.0 && col < ifd_w && row >= 0.0 && row < ifd_h {
-                    out[row_off + px] = true;
-                }
-            }
-        }
-    }
-    out
+    grid::sample_zarr_footprint_grid(&z.geo, dst_bounds, dst_crs, out_w, out_h, poly_mask)
 }
 
 /// Exact single-point query against an `OpenedZarrAsset`, returning `{coordinates, values, band_names}`.
@@ -4527,22 +4208,11 @@ pub(crate) async fn query_zarr_point_value(
     })?;
     let ifd_w = z.meta.shape[z.dims.x_axis] as i32;
     let ifd_h = z.meta.shape[z.dims.y_axis] as i32;
-    let (mut sx, sy) = z.geo.crs.model.from_lonlat_deg(norm_lon, lat);
-    if let Some(min_lon) = z
-        .geo
-        .crs
-        .model
-        .geographic_0_360_min_lon(&z.geo.affine, ifd_w as u32)
-        && sx < min_lon
-    {
-        sx += 360.0;
-    }
-    let crs_to_pixel = z
-        .geo
-        .affine
-        .invert()
-        .ok_or_else(|| crate::engine::EngineError::BadRequest("singular Zarr affine".into()))?;
-    let (col_f, row_f) = crs_to_pixel.forward(sx, sy);
+    let Some((col_f, row_f)) = z.geo.lonlat_to_pixel(norm_lon, lat) else {
+        return Err(crate::engine::EngineError::NotFound(format!(
+            "point ({orig_x}, {orig_y}) outside Zarr dataset bounds"
+        )));
+    };
     let col = col_f.floor() as i32;
     let row = row_f.floor() as i32;
     if !col_f.is_finite()

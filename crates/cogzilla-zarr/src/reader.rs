@@ -26,11 +26,18 @@ pub const DEFAULT_MAX_CHUNKS_PER_REQUEST: usize = 256;
 /// Default maximum total decoded bytes across all covering chunks in one Zarr request (256 MiB, #386).
 pub const DEFAULT_MAX_DECODED_WINDOW_BYTES: usize = 256 * 1024 * 1024;
 
-/// Pre-fetch fan-out and decoded-byte safety caps (#386).
+/// Default maximum combined decoded bytes for 2-D curvilinear `(lat, lon)` coordinate arrays (64 MiB, #783).
+pub const DEFAULT_MAX_CURVILINEAR_COORD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Alias for [`DEFAULT_MAX_CURVILINEAR_COORD_BYTES`].
+pub const MAX_CURVILINEAR_COORD_BYTES: usize = DEFAULT_MAX_CURVILINEAR_COORD_BYTES;
+
+/// Pre-fetch fan-out and decoded-byte safety caps (#386, #783).
 #[derive(Debug, Clone, Copy)]
 pub struct ZarrCaps {
     pub max_chunks_per_request: usize,
     pub max_decoded_window_bytes: usize,
+    pub max_curvilinear_coord_bytes: usize,
 }
 
 impl Default for ZarrCaps {
@@ -38,13 +45,15 @@ impl Default for ZarrCaps {
         Self {
             max_chunks_per_request: DEFAULT_MAX_CHUNKS_PER_REQUEST,
             max_decoded_window_bytes: DEFAULT_MAX_DECODED_WINDOW_BYTES,
+            max_curvilinear_coord_bytes: DEFAULT_MAX_CURVILINEAR_COORD_BYTES,
         }
     }
 }
 
 impl ZarrCaps {
-    /// Load caps from `COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST` and
-    /// `COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES`, falling back to defaults.
+    /// Load caps from `COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST`,
+    /// `COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES`, and `COGZILLA_ZARR_MAX_COORD_BYTES`,
+    /// falling back to defaults.
     pub fn from_env() -> Self {
         let max_chunks = std::env::var("COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST")
             .ok()
@@ -56,9 +65,15 @@ impl ZarrCaps {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_MAX_DECODED_WINDOW_BYTES);
+        let max_coord_bytes = std::env::var("COGZILLA_ZARR_MAX_COORD_BYTES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MAX_CURVILINEAR_COORD_BYTES);
         Self {
             max_chunks_per_request: max_chunks,
             max_decoded_window_bytes: max_bytes,
+            max_curvilinear_coord_bytes: max_coord_bytes,
         }
     }
 }
@@ -426,7 +441,7 @@ pub async fn read_chunk_window_with_slices_and_caps(
     caps: &ZarrCaps,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
     let _ = meta.numeric_dtype()?;
-    let window = ChunkWindow::from_pixel_window(meta, x0, y0, x1, y1)?;
+    let window = ChunkWindow::from_pixel_window_dims(meta, dims, x0, y0, x1, y1)?;
     window.check_caps(meta, caps)?;
     let scale_offset = meta.scale_offset();
     if window.chunk_count() == 0 {
@@ -1593,6 +1608,7 @@ mod tests {
         let caps = ZarrCaps {
             max_chunks_per_request: 16,
             max_decoded_window_bytes: 1024 * 1024,
+            ..ZarrCaps::default()
         };
         let err = read_chunk_window_for_band_with_caps(
             &store, "arr", &meta, None, 0, 0, 1024, 1024, 4, &caps,
@@ -1700,6 +1716,7 @@ mod tests {
         let small_caps = ZarrCaps {
             max_chunks_per_request: 2,
             max_decoded_window_bytes: 1024 * 1024,
+            ..ZarrCaps::default()
         };
         let err = read_temporal_window_with_caps(
             &store,

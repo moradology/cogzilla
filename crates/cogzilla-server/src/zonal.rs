@@ -351,6 +351,21 @@ impl PixelAreaModel {
         }
     }
 
+    /// Build a pixel area model for any [`cogzilla_zarr::ZarrGeo`] grid over `[c0..c0+win_w, r0..r0+win_h)`.
+    pub fn build_zarr(
+        geo: &cogzilla_zarr::ZarrGeo,
+        c0: usize,
+        r0: usize,
+        win_w: usize,
+        win_h: usize,
+    ) -> Self {
+        match &geo.grid {
+            cogzilla_zarr::ZarrGrid::Regular(aff) => {
+                Self::build(&geo.crs.model, aff, c0, r0, win_w, win_h)
+            }
+        }
+    }
+
     #[inline(always)]
     pub fn is_constant(&self) -> bool {
         matches!(self, Self::Constant(_))
@@ -497,6 +512,104 @@ pub fn densify_ring_lonlat_to_pixel(
     if !densify_lonlat {
         return ring.iter().map(|&(lo, la)| map_pt(lo, la)).collect();
     }
+    let max_step_deg = if total_vertices_hint > 2048 { 0.1 } else { 0.01 };
+    let mut out = Vec::with_capacity(ring.len());
+    for i in 0..ring.len() {
+        let (x0, y0) = ring[i];
+        out.push(map_pt(x0, y0));
+        if i + 1 < ring.len() {
+            let (x1, y1) = ring[i + 1];
+            let dist = (x1 - x0).hypot(y1 - y0);
+            if dist > max_step_deg {
+                let segs = ((dist / max_step_deg).ceil() as usize).clamp(1, 64);
+                for k in 1..segs {
+                    let t = k as f64 / segs as f64;
+                    out.push(map_pt(x0 + t * (x1 - x0), y0 + t * (y1 - y0)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Compute uniform `360°` longitude shifts (`0.0`, `+360.0`, `-360.0`) for a ring against a
+/// [`cogzilla_zarr::ZarrGeo`] grid without tearing rings that cross `0°` or `±180°`.
+pub fn zarr_ring_lon_shifts(ring: &[(f64, f64)], geo: &cogzilla_zarr::ZarrGeo) -> Vec<f64> {
+    let Some((x_lo, x_hi)) = geo.native_x_span() else {
+        return vec![0.0];
+    };
+    if ring.is_empty() {
+        return vec![0.0];
+    }
+    let mut r_lo = f64::INFINITY;
+    let mut r_hi = f64::NEG_INFINITY;
+    for &(lon, _) in ring {
+        if lon.is_finite() {
+            r_lo = r_lo.min(lon);
+            r_hi = r_hi.max(lon);
+        }
+    }
+    if !r_lo.is_finite() || !r_hi.is_finite() {
+        return vec![0.0];
+    }
+    let mut shifts = Vec::with_capacity(2);
+    for shift in [0.0_f64, 360.0, -360.0] {
+        if r_lo + shift < x_hi && r_hi + shift > x_lo {
+            shifts.push(shift);
+        }
+    }
+    if shifts.is_empty() {
+        shifts.push(0.0);
+    }
+    shifts
+}
+
+/// Densify and project a WGS84 `(lon, lat)` ring into native pixel coordinates for any
+/// [`cogzilla_zarr::ZarrGeo`] grid (`Regular`, `Rectilinear1D`, or `Curvilinear2D`).
+pub fn densify_ring_lonlat_to_pixel_for_zarr(
+    ring: &[(f64, f64)],
+    geo: &cogzilla_zarr::ZarrGeo,
+    lon_shift_deg: f64,
+    total_vertices_hint: usize,
+) -> Vec<(f64, f64)> {
+    if let Some(aff) = geo.regular_affine()
+        && let Some(c2p) = aff.invert()
+    {
+        let is_geo = geo.crs.model.is_geographic();
+        return densify_ring_lonlat_to_pixel(
+            ring,
+            &geo.crs.model,
+            &c2p,
+            None,
+            is_geo,
+            !is_geo,
+            lon_shift_deg,
+            total_vertices_hint,
+        );
+    }
+    if ring.len() < 2 {
+        return Vec::new();
+    }
+    let is_geo_dataset = geo.crs.model.is_geographic();
+    let is_wgs84_geo = geo.crs.model.is_wgs84_degrees();
+    let use_unwrapped = geo.native_x_span().is_some();
+    let map_pt = |lon: f64, lat: f64| -> (f64, f64) {
+        let (sx, sy) = if is_wgs84_geo {
+            (lon + lon_shift_deg, lat)
+        } else if is_geo_dataset {
+            let (gx, gy) = geo.crs.model.from_lonlat_deg(lon, lat);
+            (gx + lon_shift_deg, gy)
+        } else {
+            geo.crs.model.from_lonlat_deg(lon + lon_shift_deg, lat)
+        };
+        let mapped = if use_unwrapped {
+            geo.crs_to_pixel_unwrapped(sx, sy)
+        } else {
+            geo.crs_to_pixel(sx, sy)
+        };
+        let (col, row) = mapped.unwrap_or((f64::NAN, f64::NAN));
+        (snap_near_int(col), snap_near_int(row))
+    };
     let max_step_deg = if total_vertices_hint > 2048 { 0.1 } else { 0.01 };
     let mut out = Vec::with_capacity(ring.len());
     for i in 0..ring.len() {

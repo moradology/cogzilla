@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_kernel::sample_general;
 use cogzilla_proj::CrsModel;
 use cogzilla_zarr::{
     ArrayMeta, ArrangedDims, SelectedVariable, ZarrCaps, ZarrError, ZarrGeo, resolve_geo,
@@ -18,7 +17,7 @@ use crate::engine::{EngineError, TileEngine};
 use crate::stats::{PolygonMask, compute_f32_band_stats};
 use crate::zonal::{
     PixelAreaModel, ZonalGeomKind, compute_weighted_band_stats_with_geom,
-    densify_ring_lonlat_to_pixel, rasterize_exact_coverage,
+    densify_ring_lonlat_to_pixel_for_zarr, rasterize_exact_coverage, zarr_ring_lon_shifts,
 };
 
 use super::{
@@ -489,14 +488,8 @@ async fn compute_zarr_mask_stats(
     }
     let ifd_w = var_meta.shape[x_axis] as usize;
     let ifd_h = var_meta.shape[y_axis] as usize;
-    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-        dim: geo.x_dim.clone(),
-        index: 0,
-        detail: "singular affine transform".into(),
-    })?;
 
     // Densify polygon rings and project lines/points into Zarr native pixel space.
-    let is_geo = geo.crs.model.is_geographic();
     let mut px_polys: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
     let mut px_lines: Vec<Vec<(f64, f64)>> = Vec::new();
     let mut px_points: Vec<(f64, f64)> = Vec::new();
@@ -517,48 +510,38 @@ async fn compute_zarr_mask_stats(
         }
     };
     for poly in &mask.polygons {
-        let mut rings = Vec::with_capacity(poly.len());
-        for ring in poly {
-            let densified = densify_ring_lonlat_to_pixel(
-                ring,
-                &geo.crs.model,
-                &crs_to_pixel,
-                None,
-                is_geo,
-                !is_geo,
-                0.0,
-                ring.len(),
-            );
-            for &(c, r) in &densified {
-                include_pt(c, r, false);
+        let shifts = poly
+            .first()
+            .map(|outer| zarr_ring_lon_shifts(outer, geo))
+            .unwrap_or_else(|| vec![0.0]);
+        for shift in shifts {
+            let mut rings = Vec::with_capacity(poly.len());
+            for ring in poly {
+                let densified = densify_ring_lonlat_to_pixel_for_zarr(ring, geo, shift, ring.len());
+                for &(c, r) in &densified {
+                    include_pt(c, r, false);
+                }
+                rings.push(densified);
             }
-            rings.push(densified);
+            px_polys.push(rings);
         }
-        px_polys.push(rings);
     }
     for line in &mask.lines {
-        let densified = densify_ring_lonlat_to_pixel(
-            line,
-            &geo.crs.model,
-            &crs_to_pixel,
-            None,
-            is_geo,
-            !is_geo,
-            0.0,
-            line.len(),
-        );
-        for &(c, r) in &densified {
-            include_pt(c, r, true);
-        }
-        if !densified.is_empty() {
-            px_lines.push(densified);
+        for shift in zarr_ring_lon_shifts(line, geo) {
+            let densified = densify_ring_lonlat_to_pixel_for_zarr(line, geo, shift, line.len());
+            for &(c, r) in &densified {
+                include_pt(c, r, true);
+            }
+            if !densified.is_empty() {
+                px_lines.push(densified);
+            }
         }
     }
     for &(lon, lat) in &mask.points {
-        let (sx, sy) = geo.crs.model.from_lonlat_deg(lon, lat);
-        let (c, r) = crs_to_pixel.forward(sx, sy);
-        include_pt(c, r, true);
-        px_points.push((c, r));
+        if let Some((c, r)) = geo.lonlat_to_pixel(lon, lat) {
+            include_pt(c, r, true);
+            px_points.push((c, r));
+        }
     }
 
     if !min_c.is_finite() || max_c < 0.0 || max_r < 0.0 || min_c >= ifd_w as f64 || min_r >= ifd_h as f64 {
@@ -610,7 +593,7 @@ async fn compute_zarr_mask_stats(
     } else {
         ZonalGeomKind::Point
     };
-    let area_model = PixelAreaModel::build(&geo.crs.model, &geo.affine, c0, r0, win_w, win_h);
+    let area_model = PixelAreaModel::build_zarr(geo, c0, r0, win_w, win_h);
     let b1 = compute_weighted_band_stats_with_geom(
         &pixels,
         &cov,
@@ -706,72 +689,21 @@ pub(super) async fn handle_post_feature(
             }
         })?
     };
-    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
-    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-        dim: geo.x_dim.clone(),
-        index: 0,
-        detail: "singular affine transform".into(),
+    let plan = super::grid::plan_zarr_rect_uv(
+        &geo,
+        &dst_crs,
+        dst_bounds,
+        out_w,
+        out_h,
+        0,
+        None,
+        false,
+        2,
+    )
+    .ok_or_else(|| ZarrError::NotFound {
+        key: "GeoJSON feature does not intersect Zarr dataset bounds".into(),
     })?;
-
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let step_x = (max_x - min_x) / (out_w as f64);
-    let step_y = (max_y - min_y) / (out_h as f64);
-    let same_3857 =
-        matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
-    let n_px = (out_w as usize) * (out_h as usize);
-    let mut u_coords = vec![f32::NAN; n_px];
-    let mut v_coords = vec![f32::NAN; n_px];
-    let mut min_u = f32::INFINITY;
-    let mut max_u = f32::NEG_INFINITY;
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    let mut any_in = false;
-    let fw = ifd_w as f32;
-    let fh = ifd_h as f32;
-
-    for py in 0..out_h as usize {
-        let dy = max_y - (py as f64 + 0.5) * step_y;
-        let row_off = py * (out_w as usize);
-        for px in 0..out_w as usize {
-            let dx = min_x + (px as f64 + 0.5) * step_x;
-            let (sx, sy) = if same_3857 || same_geo {
-                (dx, dy)
-            } else {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() {
-                    continue;
-                }
-                geo.crs.model.from_lonlat_deg(lon, lat)
-            };
-            if sx.is_finite() && sy.is_finite() {
-                let (col, row) = crs_to_pixel.forward(sx, sy);
-                let uu = (col - 0.5) as f32;
-                let vv = (row - 0.5) as f32;
-                u_coords[row_off + px] = uu;
-                v_coords[row_off + px] = vv;
-                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                    any_in = true;
-                    min_u = min_u.min(uu);
-                    max_u = max_u.max(uu);
-                    min_v = min_v.min(vv);
-                    max_v = max_v.max(vv);
-                }
-            }
-        }
-    }
-    if !any_in {
-        return Err(ZarrError::NotFound {
-            key: "GeoJSON feature does not intersect Zarr dataset bounds".into(),
-        });
-    }
-
-    let pad = 2u32;
-    let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
-    let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
-    let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
-    let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
+    let (wx0, wy0, wx1, wy1) = plan.window_bounds();
 
     let caps = ZarrCaps::from_env();
     let wb = read_zarr_window_for_query(
@@ -791,16 +723,13 @@ pub(super) async fn handle_post_feature(
     let src = configure_band_source(&wb, &refs, q, &selection);
 
     let mode = q.resample_mode();
-    let poly_mask = if q.shape_mask {
-        Some(mask.rasterize_all_touched(out_w as usize, out_h as usize, dst_bounds, &dst_crs))
-    } else {
-        None
-    };
-    let mut plane = vec![f32::NAN; n_px];
-    for i in 0..n_px {
-        let keep = poly_mask.as_ref().is_none_or(|pm| pm[i]);
-        if keep && u_coords[i].is_finite() && v_coords[i].is_finite() {
-            plane[i] = sample_general(&src, u_coords[i], v_coords[i], mode);
+    let mut plane = plan.sample_plane(&src, out_w as usize, out_h as usize, mode);
+    if q.shape_mask {
+        let pm = mask.rasterize_all_touched(out_w as usize, out_h as usize, dst_bounds, &dst_crs);
+        for (px, keep) in plane.iter_mut().zip(pm) {
+            if !keep {
+                *px = f32::NAN;
+            }
         }
     }
 

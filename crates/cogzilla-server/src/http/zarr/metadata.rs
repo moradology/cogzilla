@@ -23,8 +23,8 @@ fn dtype_str(meta: &ArrayMeta) -> String {
     meta.dtype_label()
 }
 
-pub(super) fn wgs84_bounds_for_geo(geo: &cogzilla_zarr::ZarrGeo, width: u32, height: u32) -> [f64; 4] {
-    geo.crs.model.wgs84_bounds(&geo.affine, None, width, height)
+pub(super) fn wgs84_bounds_for_geo(geo: &cogzilla_zarr::ZarrGeo, _width: u32, _height: u32) -> [f64; 4] {
+    geo.wgs84_bounds()
 }
 
 pub(super) async fn handle_info(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, as_geojson: bool) -> Result<Response<Full<Bytes>>, ZarrError> {
@@ -261,9 +261,16 @@ pub(super) async fn handle_validate(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQue
         warnings.push("store has no consolidated metadata; opening requires walking groups");
     }
 
-    let (valid, regular_grid, crs_desc, bounds_val, geo_error) = match geo_res {
-        Ok(g) => (true, true, Some(g.crs.description), Some(g.bounds), None),
-        Err(e) => (false, false, None, None, Some(e.to_string())),
+    let (valid, regular_grid, grid_type, crs_desc, bounds_val, geo_error) = match geo_res {
+        Ok(g) => (
+            true,
+            g.is_regular(),
+            Some(g.grid_type_label()),
+            Some(g.crs.description),
+            Some(g.bounds),
+            None,
+        ),
+        Err(e) => (false, false, None, None, None, Some(e.to_string())),
     };
 
     let body = json!({
@@ -280,6 +287,7 @@ pub(super) async fn handle_validate(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQue
         "dtype": dtype_str(sel_var.meta),
         "codecs": codecs,
         "regular_grid": regular_grid,
+        "grid_type": grid_type,
         "crs": crs_desc,
         "bounds": bounds_val,
         "geo_error": geo_error,
@@ -382,8 +390,8 @@ pub(super) fn require_tms(tms_id: &str) -> Result<&'static TmsDef, ZarrError> {
     })
 }
 
-fn zoom_range_for_zarr(tms: &TmsDef, geo: &ZarrGeo, width: u32, height: u32) -> (u8, u8) {
-    tms.zoom_range_for_cog(&geo.crs.model, &geo.affine, width, height, 1.0)
+fn zoom_range_for_zarr(tms: &TmsDef, geo: &ZarrGeo, _width: u32, _height: u32) -> (u8, u8) {
+    super::grid::zoom_range_for_zarr_geo(tms, geo)
 }
 
 pub(super) async fn handle_tileset_list(

@@ -6,14 +6,14 @@
 //! - Half-cell-center affine derivation (handling ascending & descending Y by sign)
 //! - `0..360` longitude normalization to `-180..180` reusing `cogzilla_proj::normalize_geographic_lon`
 
-use cogzilla_proj::normalize_geographic_lon;
+use cogzilla_proj::{geodesic_inverse, normalize_geographic_lon};
 use cogzilla_raster::Affine2D;
 use serde_json::Value;
 
 use crate::crs::{ZarrCrs, resolve_crs};
 use crate::{
-    ArrayMeta, GroupView, SampleType, ZarrError, ZarrStore, arrange_dims, decode_chunk_bytes,
-    decode_string_chunk,
+    ArrayMeta, GroupView, SampleType, ZarrCaps, ZarrError, ZarrStore, arrange_dims,
+    decode_chunk_bytes, decode_string_chunk,
 };
 
 const X_NAMES: &[&str] = &["x", "X", "lon", "LON", "longitude", "LONGITUDE", "long"];
@@ -22,13 +22,24 @@ const Y_NAMES: &[&str] = &["y", "Y", "lat", "LAT", "latitude", "LATITUDE"];
 const X_STD_NAMES: &[&str] = &["longitude", "projection_x_coordinate", "grid_longitude"];
 const Y_STD_NAMES: &[&str] = &["latitude", "projection_y_coordinate", "grid_latitude"];
 
-/// Complete georeferencing derived for a 2-D or 3-D Zarr array.
+/// Spatial coordinate mapping model for a Zarr array (#369, #783).
+#[derive(Debug, Clone)]
+pub enum ZarrGrid {
+    /// Uniform affine fast path:
+    /// `affine.forward(col + 0.5, row + 0.5) == (x[col], y[row])`.
+    Regular(Affine2D),
+}
+
+/// Complete georeferencing derived for a 2-D or N-D Zarr array.
 #[derive(Debug, Clone)]
 pub struct ZarrGeo {
     pub crs: ZarrCrs,
-    /// Pixel-to-CRS affine transform using the cell-center half-cell convention:
-    /// `affine.forward(col + 0.5, row + 0.5) == (x[col], y[row])`.
-    pub affine: Affine2D,
+    /// Spatial coordinate mapping model (uniform affine, monotonic 1D, or 2D curvilinear).
+    pub grid: ZarrGrid,
+    /// Array width in pixels along `x_axis`.
+    pub width: u32,
+    /// Array height in pixels along `y_axis`.
+    pub height: u32,
     /// Outer spatial bounds `[minx, miny, maxx, maxy]` in the array's CRS (half a cell outside
     /// the first and last coordinate centers).
     pub bounds: [f64; 4],
@@ -44,11 +55,202 @@ pub struct ZarrGeo {
     pub lon_wrap_shift: u32,
 }
 
-/// Resolve CRS + regular affine + bounds for `var_name` inside `group`.
+impl ZarrGeo {
+    /// True iff the spatial grid is a uniform affine transform (`ZarrGrid::Regular`).
+    #[inline]
+    pub fn is_regular(&self) -> bool {
+        matches!(self.grid, ZarrGrid::Regular(_))
+    }
+
+    /// Borrow the underlying uniform [`Affine2D`] when `self.grid` is [`ZarrGrid::Regular`].
+    #[inline]
+    pub fn regular_affine(&self) -> Option<&Affine2D> {
+        match &self.grid {
+            ZarrGrid::Regular(aff) => Some(aff),
+        }
+    }
+
+    /// Machine-readable grid classification (`"regular"`, `"rectilinear"`, or `"curvilinear"`).
+    #[inline]
+    pub fn grid_type_label(&self) -> &'static str {
+        match &self.grid {
+            ZarrGrid::Regular(_) => "regular",
+        }
+    }
+
+    /// Map pixel coordinate `(col, row)` (where `0.5, 0.5` is pixel `(0, 0)` center) to native CRS
+    /// `(x, y)`.
+    #[inline]
+    pub fn pixel_to_crs(&self, col: f64, row: f64) -> (f64, f64) {
+        match &self.grid {
+            ZarrGrid::Regular(aff) => aff.forward(col, row),
+        }
+    }
+
+    /// Native longitudinal span `(x_lo, x_hi)` in pixel outer coordinates `[0..width]` when the
+    /// grid is geographic and 1-D (regular or rectilinear).
+    pub fn native_x_span(&self) -> Option<(f64, f64)> {
+        if !self.crs.model.is_geographic() {
+            return None;
+        }
+        match &self.grid {
+            ZarrGrid::Regular(aff) => {
+                let x0 = aff.forward(0.0, 0.0).0;
+                let x1 = aff.forward(self.width as f64, 0.0).0;
+                Some((x0.min(x1), x0.max(x1)))
+            }
+        }
+    }
+
+    /// Returns `Some(min_lon)` when this is a Geographic 1-D grid in `0..360` longitude domain.
+    pub fn geographic_0_360_min_lon(&self) -> Option<f64> {
+        match &self.grid {
+            ZarrGrid::Regular(aff) => self.crs.model.geographic_0_360_min_lon(aff, self.width),
+        }
+    }
+
+    /// Returns `Some(max_lon)` when this is a Geographic 1-D grid in negative `[-360..0]` domain.
+    pub fn geographic_neg_180_max_lon(&self) -> Option<f64> {
+        match &self.grid {
+            ZarrGrid::Regular(aff) => self.crs.model.geographic_neg_180_max_lon(aff, self.width),
+        }
+    }
+
+    /// Map native CRS `(sx, sy)` to fractional pixel coordinate `(col, row)`, wrapping `0..360` or
+    /// `-180..0` geographic longitudes automatically when needed.
+    #[inline]
+    pub fn crs_to_pixel(&self, mut sx: f64, sy: f64) -> Option<(f64, f64)> {
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        if let Some(min_lon) = self.geographic_0_360_min_lon()
+            && sx < min_lon
+        {
+            sx += 360.0;
+        } else if let Some(max_lon) = self.geographic_neg_180_max_lon()
+            && sx > max_lon
+        {
+            sx -= 360.0;
+        }
+        self.crs_to_pixel_unwrapped(sx, sy)
+    }
+
+    /// Map native CRS `(sx, sy)` to fractional pixel coordinate `(col, row)` WITHOUT applying
+    /// per-point `±360°` wrapping (used when polygon rings have already been uniformly shifted).
+    #[inline]
+    pub fn crs_to_pixel_unwrapped(&self, sx: f64, sy: f64) -> Option<(f64, f64)> {
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        match &self.grid {
+            ZarrGrid::Regular(aff) => aff.invert().map(|inv| inv.forward(sx, sy)),
+        }
+    }
+
+    /// Map WGS84 `(lon, lat)` degrees to fractional pixel coordinate `(col, row)`.
+    #[inline]
+    pub fn lonlat_to_pixel(&self, lon: f64, lat: f64) -> Option<(f64, f64)> {
+        if !lon.is_finite() || !lat.is_finite() || lat.abs() > 90.0 + 1e-9 {
+            return None;
+        }
+        let (sx, sy) = self.crs.model.from_lonlat_deg(lon, lat);
+        self.crs_to_pixel(sx, sy)
+    }
+
+    /// Compute covering pixel rectangle `[x0, y0, x1, y1]` (clamped to `[0..width, 0..height]`)
+    /// for a bounding box in this grid's native CRS.
+    pub fn covering_pixel_bounds_for_crs_bbox(
+        &self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+    ) -> Option<[u32; 4]> {
+        if !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite()) {
+            return None;
+        }
+        let mut c_min = f64::INFINITY;
+        let mut c_max = f64::NEG_INFINITY;
+        let mut r_min = f64::INFINITY;
+        let mut r_max = f64::NEG_INFINITY;
+        for (x, y) in [
+            (min_x, min_y),
+            (max_x, min_y),
+            (min_x, max_y),
+            (max_x, max_y),
+        ] {
+            if let Some((c, r)) = self.crs_to_pixel_unwrapped(x, y) {
+                c_min = c_min.min(c);
+                c_max = c_max.max(c);
+                r_min = r_min.min(r);
+                r_max = r_max.max(r);
+            }
+        }
+        if !c_min.is_finite() || !r_min.is_finite() {
+            return None;
+        }
+        let x0 = (c_min.floor().max(0.0) as u32).min(self.width);
+        let y0 = (r_min.floor().max(0.0) as u32).min(self.height);
+        let x1 = (c_max.ceil().max(0.0) as u32).min(self.width);
+        let y1 = (r_max.ceil().max(0.0) as u32).min(self.height);
+        (x0 < x1 && y0 < y1).then_some([x0, y0, x1, y1])
+    }
+
+    /// Nominal spatial step in native CRS units (used for multiscale overview selection).
+    pub fn nominal_resolution(&self) -> f64 {
+        match &self.grid {
+            ZarrGrid::Regular(aff) => aff.a.abs().min(aff.e.abs()).max(1e-9),
+        }
+    }
+
+    /// Nominal ground resolution in metres per pixel at raster center.
+    pub fn estimate_ground_m_per_px(&self) -> f64 {
+        let cx = (self.width as f64) * 0.5;
+        let cy = (self.height as f64) * 0.5;
+        let (sx0, sy0) = self.pixel_to_crs(cx, cy);
+        let (sxx, syx) = self.pixel_to_crs(cx + 1.0, cy);
+        let (sxy, syy) = self.pixel_to_crs(cx, cy + 1.0);
+        let (lo0, la0) = self.crs.model.to_lonlat_deg(sx0, sy0);
+        let (lox, lax) = self.crs.model.to_lonlat_deg(sxx, syx);
+        let (loy, lay) = self.crs.model.to_lonlat_deg(sxy, syy);
+        if !(lo0.is_finite()
+            && la0.is_finite()
+            && lox.is_finite()
+            && lax.is_finite()
+            && loy.is_finite()
+            && lay.is_finite())
+        {
+            return 0.0;
+        }
+        let dx_m = geodesic_inverse(lo0, la0, lox, lax).distance_m;
+        let dy_m = geodesic_inverse(lo0, la0, loy, lay).distance_m;
+        dx_m.min(dy_m).max(0.0)
+    }
+
+    /// Outer WGS84 geographic bounding box `[min_lon, min_lat, max_lon, max_lat]`.
+    pub fn wgs84_bounds(&self) -> [f64; 4] {
+        match &self.grid {
+            ZarrGrid::Regular(aff) => self.crs.model.wgs84_bounds(aff, None, self.width, self.height),
+        }
+    }
+}
+
+/// Resolve CRS + grid + bounds for `meta` inside `group` using environment-configured caps.
 pub async fn resolve_geo(
     store: &dyn ZarrStore,
     group: &GroupView<'_>,
     meta: &ArrayMeta,
+) -> Result<ZarrGeo, ZarrError> {
+    let caps = ZarrCaps::from_env();
+    resolve_geo_with_caps(store, group, meta, &caps).await
+}
+
+/// Resolve CRS + grid + bounds for `meta` inside `group` enforcing `caps`.
+pub async fn resolve_geo_with_caps(
+    store: &dyn ZarrStore,
+    group: &GroupView<'_>,
+    meta: &ArrayMeta,
+    _caps: &ZarrCaps,
 ) -> Result<ZarrGeo, ZarrError> {
     let dims = arrange_dims(meta)?;
     let crs = resolve_crs(group, meta)?;
@@ -185,9 +387,14 @@ fn derive_regular_geo_with_dtypes(
         [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
     };
 
+    let width = x_vals.len() as u32;
+    let height = y_vals.len() as u32;
+
     Ok(ZarrGeo {
         crs,
-        affine,
+        grid: ZarrGrid::Regular(affine),
+        width,
+        height,
         bounds,
         x_dim,
         y_dim,
@@ -572,7 +779,7 @@ mod tests {
         assert_eq!(g.bounds, [10.0, 50.25, 12.0, 51.0]);
         for (c, &xc) in x.iter().enumerate() {
             for (r, &yc) in y.iter().enumerate() {
-                let (fx, fy) = g.affine.forward(c as f64 + 0.5, r as f64 + 0.5);
+                let (fx, fy) = g.pixel_to_crs(c as f64 + 0.5, r as f64 + 0.5);
                 assert!((fx - xc).abs() < 1e-12);
                 assert!((fy - yc).abs() < 1e-12);
             }
@@ -581,9 +788,9 @@ mod tests {
         // Ascending Y (south-up): dy > 0, handled by sign without sorting data
         let y_asc = [50.375, 50.625, 50.875];
         let ga = derive_regular_geo(geo_crs(), "x".into(), &x, "y".into(), &y_asc).unwrap();
-        assert!(ga.affine.e > 0.0);
+        assert!(ga.regular_affine().unwrap().e > 0.0);
         assert_eq!(ga.bounds, [10.0, 50.25, 12.0, 51.0]);
-        let (_, fy0) = ga.affine.forward(0.5, 0.5);
+        let (_, fy0) = ga.pixel_to_crs(0.5, 0.5);
         assert!((fy0 - 50.375).abs() < 1e-12);
     }
 
