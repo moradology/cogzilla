@@ -1251,6 +1251,7 @@ struct ZarrQuery {
     colormap_explicit: bool,
     colormap_type_linear: bool,
     buffer: f32,
+    buffer_explicit: bool,
     zones_url: Option<String>,
     id_field: Option<String>,
     return_geometry: bool,
@@ -1325,6 +1326,7 @@ impl ZarrQuery {
             colormap_explicit: common.colormap_explicit,
             colormap_type_linear: common.colormap_type_linear,
             buffer: common.buffer,
+            buffer_explicit: has_key(&["buffer"]),
             zones_url: common.zones_url,
             id_field: common.id_field,
             return_geometry: common.return_geometry,
@@ -1361,6 +1363,7 @@ enum ZarrAlg {
     Floor,
     Bitonal { threshold: f32 },
     Speckle(cogzilla_kernel::SpeckleAlgorithm),
+    Vector(&'static str),
 }
 
 struct ZarrRenderSpec {
@@ -1522,6 +1525,8 @@ impl ZarrRenderSpec {
                         looks: q.speckle_looks,
                         to_db: q.speckle_to_db,
                     }),
+                    AlgorithmId::Isobands => ZarrAlg::Vector("isobands"),
+                    AlgorithmId::Polygonize => ZarrAlg::Vector("polygonize"),
                     _ => {
                         return Err(ZarrError::InvalidSelection {
                             detail: format!("algorithm '{name}' is not supported on single-band /zarr/*"),
@@ -2864,27 +2869,42 @@ async fn handle_tile(
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
-    if ext_opt == Some("geojson") {
-        if q.algorithm.as_deref() != Some("contours") {
-            return Err(ZarrError::InvalidSelection {
-                detail: ".geojson tile output is only supported when algorithm=contours".into(),
-            });
-        }
+    if let Some(vfmt) = ext_opt.and_then(crate::stats::contours::VectorTileFormat::from_ext) {
         let spec = zarr_contour_spec(q)?;
+        let mode = crate::stats::contours::VectorExtractMode::from_tile_algorithm(
+            q.algorithm.as_deref(),
+        )
+        .map_err(|e| ZarrError::InvalidSelection {
+            detail: e.to_string(),
+        })?;
         let out_epsg = q.dst_crs.unwrap_or(4326);
         let out_crs = CrsModel::from_epsg(out_epsg).map_err(|e| ZarrError::UnsupportedCrs {
             crs: format!("EPSG:{out_epsg}"),
             detail: e.to_string(),
         })?;
-        let n_cells = tile_size.clamp(16, 256);
-        let (expanded_bbox, n_plus_1) =
-            crate::stats::contours::expanded_corner_bbox(tile_bounds, n_cells);
-        let cache_key = format!("{path}?{raw_query}#{validator}");
-        let mode = if q.resample_explicit {
+        let mode_rs = if q.resample_explicit {
             q.resample_mode()
+        } else if mode == crate::stats::contours::VectorExtractMode::Polygonize {
+            ResampleMode::Nearest
         } else {
             ResampleMode::Bilinear
         };
+        let plan = super::contours::build_vector_tile_plan(
+            tms,
+            tms_id,
+            TileCoord { z, x, y },
+            tile_size,
+            q.algorithm.as_deref(),
+            spec,
+            mode_rs,
+            q.buffer_explicit,
+            q.buffer,
+            vfmt,
+        )
+        .map_err(|e| ZarrError::InvalidSelection {
+            detail: e.to_string(),
+        })?;
+        let cache_key = format!("{path}?{raw_query}#{validator}");
         let rendered = engine
             .tile_cache
             .get_or_render(cache_key, || async {
@@ -2894,11 +2914,11 @@ async fn handle_tile(
                     &geo,
                     &selection,
                     &dst_crs,
-                    expanded_bbox,
-                    n_plus_1,
-                    n_plus_1,
+                    plan.render_bbox,
+                    plan.sample_w,
+                    plan.sample_h,
                     q,
-                    Some(mode),
+                    Some(plan.resample),
                 )
                 .await
                 .map_err(zarr_err_to_engine_err)?;
@@ -2916,17 +2936,7 @@ async fn handle_tile(
                 } else {
                     plane.into_iter().map(f64::from).collect()
                 };
-                let grid = cogzilla_raster::ContourGrid::from_vertex_corners(
-                    tile_bounds,
-                    n_plus_1 as usize,
-                    n_plus_1 as usize,
-                    vals,
-                )
-                .map_err(crate::engine::EngineError::BadRequest)?;
-                let bytes = crate::stats::contours::extract_contours_geojson(
-                    &grid, &dst_crs, &out_crs, &spec,
-                )?;
-                Ok((Bytes::from(bytes), "application/geo+json"))
+                super::contours::encode_vector_tile_bytes(&plan, vals, &dst_crs, &out_crs, vfmt)
             })
             .await;
         engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
@@ -3256,6 +3266,13 @@ async fn render_zarr_rect_bytes(
         None,
     )
     .await?;
+    if let Some(ZarrAlg::Vector(name)) = spec.alg {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "algorithm '{name}' is only supported on vector outputs (.mvt, .pbf, .geojson, or /contours)"
+            ),
+        });
+    }
     Ok(encode_zarr_plane_with_halo(&plane, out_w, out_h, halo, dst_bounds, dst_epsg, q, &spec, fmt))
 }
 
@@ -3281,6 +3298,20 @@ async fn handle_get_contours(
     raw_query: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
+    let mode_extract = crate::stats::contours::VectorExtractMode::from_contours_route_algorithm(
+        q.algorithm.as_deref(),
+    )
+    .map_err(|e| ZarrError::InvalidSelection {
+        detail: e.to_string(),
+    })?;
+    let vfmt = match q.format.as_deref().map(str::trim) {
+        None | Some("") => crate::stats::contours::VectorTileFormat::GeoJson,
+        Some(ext) => crate::stats::contours::VectorTileFormat::from_ext(ext).ok_or_else(|| {
+            ZarrError::InvalidSelection {
+                detail: format!("unsupported /contours format '{ext}' (use geojson, mvt, or pbf)"),
+            }
+        })?,
+    };
     let spec = zarr_contour_spec(q)?;
     let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
     let eff_group = if q.group.is_none()
@@ -3372,6 +3403,8 @@ async fn handle_get_contours(
 
     let mode = if q.resample_explicit {
         q.resample_mode()
+    } else if mode_extract == crate::stats::contours::VectorExtractMode::Polygonize {
+        ResampleMode::Nearest
     } else {
         ResampleMode::Bilinear
     };
@@ -3411,12 +3444,25 @@ async fn handle_get_contours(
         vals,
     )
     .map_err(|e| ZarrError::InvalidSelection { detail: e })?;
-    let bytes = crate::stats::contours::extract_contours_geojson(&grid, &dst_crs, &dst_crs, &spec)
-        .map_err(|e| ZarrError::InvalidSelection {
-            detail: e.to_string(),
-        })?;
+    let bytes = match vfmt {
+        crate::stats::contours::VectorTileFormat::GeoJson => {
+            crate::stats::contours::extract_vector_geojson(
+                &grid,
+                &dst_crs,
+                &dst_crs,
+                mode_extract,
+                &spec,
+            )
+        }
+        crate::stats::contours::VectorTileFormat::Mvt => {
+            crate::stats::contours::extract_vector_mvt(&grid, dst_bounds, mode_extract, &spec, 0)
+        }
+    }
+    .map_err(|e| ZarrError::InvalidSelection {
+        detail: e.to_string(),
+    })?;
     let etag_key = format!("zarr:contours:{out_w}x{out_h}?{raw_query}#{validator}");
-    let mut resp = binary_ok_with_etag(Bytes::from(bytes), "application/geo+json", &etag_key, if_none_match);
+    let mut resp = binary_ok_with_etag(Bytes::from(bytes), vfmt.content_type(), &etag_key, if_none_match);
     super::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
     Ok(resp)
 }

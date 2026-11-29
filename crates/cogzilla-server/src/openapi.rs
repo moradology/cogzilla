@@ -122,7 +122,7 @@ fn common_band_render_params() -> Vec<Value> {
         q_str("colormap", false, "JSON-encoded custom discrete or interval colormap"),
         q_str("colormap_type", false, "Colormap type (explicit or linear)"),
         q_bool("return_mask", false, "Include alpha/validity mask in output"),
-        q_str("algorithm", false, "Raster algorithm (hillshade, slope, aspect, contours, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, ...)"),
+        q_str("algorithm", false, "Raster or vector algorithm (hillshade, slope, aspect, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, ...)"),
         q_str("algorithm_params", false, "JSON-encoded algorithm parameters"),
     ]
 }
@@ -154,7 +154,7 @@ fn tms_tilejson_params() -> Vec<Value> {
     vec![
         q_int("minzoom", "Override minimum zoom level"),
         q_int("maxzoom", "Override maximum zoom level"),
-        q_str("tile_format", false, "Tile image format (png, jpg, webp, tif, npy)"),
+        q_str("tile_format", false, "Tile output format (png, jpg, webp, tif, npy, mvt, pbf, geojson)"),
         q_int("tile_scale", "Tile scale factor (1..4)"),
         q_int("tilesize", "Tile pixel dimension"),
         q_num("buffer", "Tile buffer in pixels"),
@@ -571,16 +571,17 @@ fn add_family_routes(
         cp.push(q_str("bbox", false, "Optional bounding box `minx,miny,maxx,maxy` (defaults to full dataset bounds)"));
         cp.push(q_str("coord_crs", false, "CRS of `bbox` coordinates (default WGS84)"));
         cp.push(q_str("dst_crs", false, "Output GeoJSON coordinate CRS (default EPSG:4326 per RFC 7946)"));
-        cp.push(q_int("max_size", "Maximum grid dimension for contour marching (default 512)"));
-        cp.push(q_int("width", "Explicit contour sampling grid width (>= 2)"));
-        cp.push(q_int("height", "Explicit contour sampling grid height (>= 2)"));
-        cp.push(q_str("increment", false, "Contour elevation interval (> 0; supports fractional floats; active levels capped at 256)"));
-        cp.push(q_str("minz", false, "Minimum contour elevation (clamped to dataset range)"));
-        cp.push(q_str("maxz", false, "Maximum contour elevation (clamped to dataset range)"));
+        cp.push(q_str("format", false, "Output vector format (geojson, mvt, or pbf; default geojson)"));
+        cp.push(q_int("max_size", "Maximum grid dimension for vector extraction (default 512)"));
+        cp.push(q_int("width", "Explicit vector sampling grid width (>= 2)"));
+        cp.push(q_int("height", "Explicit vector sampling grid height (>= 2)"));
+        cp.push(q_str("increment", false, "Contour/isoband elevation interval (> 0; supports fractional floats; active levels capped at 256)"));
+        cp.push(q_str("minz", false, "Minimum contour/isoband elevation (clamped to dataset range)"));
+        cp.push(q_str("maxz", false, "Maximum contour/isoband elevation (clamped to dataset range)"));
         paths.insert(
             format!("{prefix}/contours"),
             json!({
-                "get": op(tag, &format!("Marching-squares vector GeoJSON MultiLineString contours on {tag}"), cp, "application/geo+json")
+                "get": op(tag, &format!("Pure-Rust vector contours, filled isobands, or discrete polygonize (GeoJSON or MVT) on {tag}"), cp, "application/geo+json")
             }),
         );
     }

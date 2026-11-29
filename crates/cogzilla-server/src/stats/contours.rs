@@ -1,8 +1,9 @@
-//! Vector GeoJSON contour extraction bridge over `cogzilla_raster::march_contours` (#734).
+//! Vector GeoJSON and Mapbox Vector Tile (.mvt / .pbf) extraction bridge over
+//! `cogzilla_raster` (`march_contours`, `march_isobands`, `polygonize_grid`, and `mvt`, #734 / #788).
 //!
 //! Supports both:
 //! - Pixel-center `+0.5` bounding-box / preview grids (`GET /{cog,stac,zarr}/contours`)
-//! - Vertex-aligned `(N+1) x (N+1)` tile-corner lattices (`GET /*/tiles/{tms}/{z}/{x}/{y}.geojson?algorithm=contours`)
+//! - Vertex-aligned `(N+1) x (N+1)` tile-corner lattices (`GET /*/tiles/{tms}/{z}/{x}/{y}.{mvt,pbf,geojson}`)
 //!
 //! so adjacent vector tiles match boundary crossings with zero topological gap.
 
@@ -11,7 +12,10 @@ use std::sync::Arc;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, normalize_geographic_lon};
-use cogzilla_raster::{ContourGrid, SampleType, march_contours};
+use cogzilla_raster::{
+    ContourGrid, DEFAULT_MVT_EXTENT, MvtLayer, MvtValue, SampleType, encode_mvt_tile,
+    march_contours, march_isobands, orient_ring_y_up, polygonize_grid,
+};
 
 use crate::engine::{BandRequest, EngineError, TileEngine};
 
@@ -22,6 +26,71 @@ pub const DEFAULT_CONTOUR_INCREMENT: f64 = 35.0;
 pub const DEFAULT_CONTOUR_MAX_SIZE: u32 = 512;
 pub const MAX_CONTOUR_VERTICES: usize = 500_000;
 pub const MAX_CONTOUR_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Output wire encoding for vector endpoints and tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorTileFormat {
+    GeoJson,
+    Mvt,
+}
+
+impl VectorTileFormat {
+    pub fn from_ext(ext: &str) -> Option<Self> {
+        match ext.trim().to_ascii_lowercase().as_str() {
+            "geojson" => Some(Self::GeoJson),
+            "mvt" | "pbf" => Some(Self::Mvt),
+            _ => None,
+        }
+    }
+
+    pub const fn content_type(self) -> &'static str {
+        match self {
+            Self::GeoJson => "application/geo+json",
+            Self::Mvt => "application/vnd.mapbox-vector-tile",
+        }
+    }
+}
+
+/// Vector extraction algorithm selected via `?algorithm=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VectorExtractMode {
+    Contours,
+    Isobands,
+    Polygonize,
+}
+
+impl VectorExtractMode {
+    pub fn from_tile_algorithm(alg: Option<&str>) -> Result<Self, EngineError> {
+        match alg.map(str::trim) {
+            Some(s) if s.eq_ignore_ascii_case("contours") => Ok(Self::Contours),
+            Some(s) if s.eq_ignore_ascii_case("isobands") => Ok(Self::Isobands),
+            Some(s) if s.eq_ignore_ascii_case("polygonize") => Ok(Self::Polygonize),
+            _ => Err(EngineError::BadRequest(
+                "vector tile output (.mvt, .pbf, .geojson) requires algorithm=contours, isobands, or polygonize".into(),
+            )),
+        }
+    }
+
+    pub fn from_contours_route_algorithm(alg: Option<&str>) -> Result<Self, EngineError> {
+        match alg.map(str::trim) {
+            None => Ok(Self::Contours),
+            Some(s) if s.eq_ignore_ascii_case("contours") => Ok(Self::Contours),
+            Some(s) if s.eq_ignore_ascii_case("isobands") => Ok(Self::Isobands),
+            Some(s) if s.eq_ignore_ascii_case("polygonize") => Ok(Self::Polygonize),
+            Some(other) => Err(EngineError::BadRequest(format!(
+                "unsupported vector algorithm '{other}' on /contours (expected contours, isobands, or polygonize)"
+            ))),
+        }
+    }
+
+    pub const fn layer_name(self) -> &'static str {
+        match self {
+            Self::Contours => "contours",
+            Self::Isobands => "isobands",
+            Self::Polygonize => "polygonize",
+        }
+    }
+}
 
 /// Validated contour extraction interval and elevation clamping parameters.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -143,6 +212,95 @@ fn reproject_xy(src: &CrsModel, dst: &CrsModel, p: [f64; 2]) -> Option<[f64; 2]>
     }
 }
 
+/// Resolve strictly increasing break thresholds for filled `isobands`, clamping `[minz, maxz]`
+/// to `[data_min, data_max]` and enforcing the `<= MAX_CONTOUR_LEVELS` band cap before marching.
+pub fn resolve_isoband_breaks(
+    data_min: f64,
+    data_max: f64,
+    spec: &ContourExtractSpec,
+) -> Result<Vec<f64>, EngineError> {
+    if !data_min.is_finite() || !data_max.is_finite() {
+        return Ok(Vec::new());
+    }
+    let lo = spec.minz.map_or(data_min, |m| m.max(data_min));
+    let hi = spec.maxz.map_or(data_max, |m| m.min(data_max));
+    if !lo.is_finite() || !hi.is_finite() || lo > hi {
+        return Ok(Vec::new());
+    }
+    let inc = spec.increment;
+    let est_bands = ((hi - lo) / inc).ceil() + 1.0;
+    if !est_bands.is_finite() || est_bands > (MAX_CONTOUR_LEVELS as f64) + 2.0 {
+        return Err(EngineError::BadRequest(format!(
+            "requested isoband range ({hi:.4} - {lo:.4}) / {inc} (~{est_bands:.0} bands) exceeds maximum {MAX_CONTOUR_LEVELS} bands"
+        )));
+    }
+
+    let k_start = if spec.minz.is_some_and(|m| m >= data_min) {
+        (lo / inc - 1e-9).ceil() as i64
+    } else {
+        ((lo - 1e-6 * lo.abs().max(1.0)) / inc).floor() as i64
+    };
+    let mut k_end = (hi / inc - 1e-9).ceil() as i64;
+    if k_end <= k_start {
+        k_end = k_start + 1;
+    }
+    let band_count = (k_end - k_start) as usize;
+    if band_count > MAX_CONTOUR_LEVELS {
+        return Err(EngineError::BadRequest(format!(
+            "requested isoband range ({hi:.4} - {lo:.4}) / {inc} ({band_count} bands) exceeds maximum {MAX_CONTOUR_LEVELS} bands"
+        )));
+    }
+
+    let mut breaks = Vec::with_capacity(band_count + 1);
+    for k in k_start..=k_end {
+        let raw = (k as f64) * inc;
+        breaks.push((raw * 1e12).round() / 1e12);
+    }
+    Ok(breaks)
+}
+
+#[inline]
+fn reproject_chain(
+    pts: &[[f64; 2]],
+    grid_crs: &CrsModel,
+    dst_crs: &CrsModel,
+    is_dst_geo: bool,
+) -> Vec<[f64; 2]> {
+    let mut coords: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    let mut prev_lon: Option<f64> = None;
+    for &pt in pts {
+        let Some(mut rp) = reproject_xy(grid_crs, dst_crs, pt) else {
+            continue;
+        };
+        if is_dst_geo {
+            if let Some(prev) = prev_lon {
+                rp[0] = unwrap_lon_continuously(rp[0], prev);
+            } else if let Some(nlon) = normalize_geographic_lon(rp[0]) {
+                rp[0] = nlon;
+            }
+            prev_lon = Some(rp[0]);
+        }
+        coords.push(rp);
+    }
+    coords
+}
+
+fn serialize_geojson_fc(features: Vec<serde_json::Value>) -> Result<Vec<u8>, EngineError> {
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "type": "FeatureCollection",
+        "features": features,
+    }))
+    .map_err(|e| EngineError::BadRequest(format!("failed to serialize vector GeoJSON: {e}")))?;
+
+    if bytes.len() > MAX_CONTOUR_OUTPUT_BYTES {
+        return Err(EngineError::BadRequest(format!(
+            "vector GeoJSON output size ({} bytes) exceeds cap ({MAX_CONTOUR_OUTPUT_BYTES} bytes); increase increment or reduce bbox/max_size",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
 /// Run marching squares on `grid` (`grid_crs`), transform contour polylines into `dst_crs`
 /// (default `EPSG:4326` per RFC 7946), and serialize a GeoJSON `FeatureCollection` of
 /// `MultiLineString` features (`properties.elevation = z`), omitting empty levels.
@@ -176,22 +334,7 @@ pub fn extract_contours_geojson(
             if line.len() < 2 {
                 continue;
             }
-            let mut coords: Vec<[f64; 2]> = Vec::with_capacity(line.len());
-            let mut prev_lon: Option<f64> = None;
-            for pt in line {
-                let Some(mut rp) = reproject_xy(grid_crs, dst_crs, pt) else {
-                    continue;
-                };
-                if is_dst_geo {
-                    if let Some(prev) = prev_lon {
-                        rp[0] = unwrap_lon_continuously(rp[0], prev);
-                    } else if let Some(nlon) = normalize_geographic_lon(rp[0]) {
-                        rp[0] = nlon;
-                    }
-                    prev_lon = Some(rp[0]);
-                }
-                coords.push(rp);
-            }
+            let coords = reproject_chain(&line, grid_crs, dst_crs, is_dst_geo);
             if coords.len() >= 2 {
                 out_lines.push(coords);
             }
@@ -210,15 +353,224 @@ pub fn extract_contours_geojson(
         }
     }
 
-    let bytes = serde_json::to_vec(&serde_json::json!({
-        "type": "FeatureCollection",
-        "features": features,
-    }))
-    .map_err(|e| EngineError::BadRequest(format!("failed to serialize contour GeoJSON: {e}")))?;
+    serialize_geojson_fc(features)
+}
 
+fn reproject_polygons_geojson(
+    polygons: Vec<Vec<Vec<[f64; 2]>>>,
+    grid_crs: &CrsModel,
+    dst_crs: &CrsModel,
+    is_dst_geo: bool,
+) -> Vec<Vec<Vec<[f64; 2]>>> {
+    let mut out_polys = Vec::with_capacity(polygons.len());
+    for poly in polygons {
+        let mut out_rings = Vec::with_capacity(poly.len());
+        for (ring_idx, ring) in poly.into_iter().enumerate() {
+            let mut coords = reproject_chain(&ring, grid_crs, dst_crs, is_dst_geo);
+            if coords.len() < 4 {
+                if ring_idx == 0 {
+                    out_rings.clear();
+                    break;
+                }
+                continue;
+            }
+            if coords.first() != coords.last() {
+                coords.push(coords[0]);
+            }
+            orient_ring_y_up(&mut coords, ring_idx == 0);
+            out_rings.push(coords);
+        }
+        if !out_rings.is_empty() {
+            out_polys.push(out_rings);
+        }
+    }
+    out_polys
+}
+
+/// Extract GeoJSON `FeatureCollection` for `contours`, `isobands`, or `polygonize`
+/// with RFC 7946 §3.1.6 CCW-exterior / CW-hole polygon ring winding in `dst_crs`.
+pub fn extract_vector_geojson(
+    grid: &ContourGrid,
+    grid_crs: &CrsModel,
+    dst_crs: &CrsModel,
+    mode: VectorExtractMode,
+    spec: &ContourExtractSpec,
+) -> Result<Vec<u8>, EngineError> {
+    if mode == VectorExtractMode::Contours {
+        return extract_contours_geojson(grid, grid_crs, dst_crs, spec);
+    }
+    let empty_fc = || br#"{"type":"FeatureCollection","features":[]}"#.to_vec();
+    let is_dst_geo = dst_crs.is_wgs84_degrees();
+
+    match mode {
+        VectorExtractMode::Contours => unreachable!(),
+        VectorExtractMode::Isobands => {
+            let Some((data_min, data_max)) = grid.finite_min_max() else {
+                return Ok(empty_fc());
+            };
+            let breaks = resolve_isoband_breaks(data_min, data_max, spec)?;
+            if breaks.len() < 2 {
+                return Ok(empty_fc());
+            }
+            let bands = march_isobands(grid, &breaks, MAX_CONTOUR_VERTICES)
+                .map_err(EngineError::BadRequest)?;
+            let mut features = Vec::with_capacity(bands.len());
+            for band in bands {
+                let coords =
+                    reproject_polygons_geojson(band.polygons, grid_crs, dst_crs, is_dst_geo);
+                if !coords.is_empty() {
+                    features.push(serde_json::json!({
+                        "type": "Feature",
+                        "geometry": {
+                            "type": "MultiPolygon",
+                            "coordinates": coords,
+                        },
+                        "properties": {
+                            "min_elevation": band.min_elevation,
+                            "max_elevation": band.max_elevation,
+                        }
+                    }));
+                }
+            }
+            serialize_geojson_fc(features)
+        }
+        VectorExtractMode::Polygonize => {
+            let classes = polygonize_grid(grid, MAX_CONTOUR_VERTICES)
+                .map_err(EngineError::BadRequest)?;
+            let mut features = Vec::with_capacity(classes.len());
+            for cls in classes {
+                let coords =
+                    reproject_polygons_geojson(cls.polygons, grid_crs, dst_crs, is_dst_geo);
+                if !coords.is_empty() {
+                    features.push(serde_json::json!({
+                        "type": "Feature",
+                        "geometry": {
+                            "type": "MultiPolygon",
+                            "coordinates": coords,
+                        },
+                        "properties": {
+                            "value": cls.value,
+                            "class": cls.value,
+                        }
+                    }));
+                }
+            }
+            serialize_geojson_fc(features)
+        }
+    }
+}
+
+/// Extract an MVT 2.1 protobuf vector tile directly from quantized `0..=extent` coordinates
+/// mapped over `unbuffered_tile_bounds` (with zero `serde_json::Value` allocation).
+pub fn extract_vector_mvt(
+    grid: &ContourGrid,
+    unbuffered_tile_bounds: [f64; 4],
+    mode: VectorExtractMode,
+    spec: &ContourExtractSpec,
+    buffer: i32,
+) -> Result<Vec<u8>, EngineError> {
+    let extent = DEFAULT_MVT_EXTENT;
+    let span_x = (unbuffered_tile_bounds[2] - unbuffered_tile_bounds[0]).max(1e-30);
+    let span_y = (unbuffered_tile_bounds[3] - unbuffered_tile_bounds[1]).max(1e-30);
+    let ext_f = f64::from(extent);
+    let to_tile = |p: [f64; 2]| -> [f64; 2] {
+        [
+            (p[0] - unbuffered_tile_bounds[0]) / span_x * ext_f,
+            (unbuffered_tile_bounds[3] - p[1]) / span_y * ext_f,
+        ]
+    };
+
+    let mut layer = MvtLayer::new(mode.layer_name(), extent);
+
+    if let Some((data_min, data_max)) = grid.finite_min_max() {
+        match mode {
+            VectorExtractMode::Contours => {
+                let levels = resolve_contour_levels(data_min, data_max, spec)?;
+                if !levels.is_empty() {
+                    let extracted = march_contours(grid, &levels, MAX_CONTOUR_VERTICES)
+                        .map_err(EngineError::BadRequest)?;
+                    for (idx, lvl) in extracted.into_iter().enumerate() {
+                        let tile_lines: Vec<Vec<[f64; 2]>> = lvl
+                            .lines
+                            .into_iter()
+                            .filter(|l| l.len() >= 2)
+                            .map(|l| l.into_iter().map(to_tile).collect())
+                            .collect();
+                        if !tile_lines.is_empty() {
+                            layer.add_lines_clipped(
+                                Some((idx + 1) as u64),
+                                &tile_lines,
+                                buffer,
+                                &[("elevation", MvtValue::Double(lvl.elevation))],
+                            );
+                        }
+                    }
+                }
+            }
+            VectorExtractMode::Isobands => {
+                let breaks = resolve_isoband_breaks(data_min, data_max, spec)?;
+                if breaks.len() >= 2 {
+                    let bands = march_isobands(grid, &breaks, MAX_CONTOUR_VERTICES)
+                        .map_err(EngineError::BadRequest)?;
+                    for (idx, band) in bands.into_iter().enumerate() {
+                        let tile_polys: Vec<Vec<Vec<[f64; 2]>>> = band
+                            .polygons
+                            .into_iter()
+                            .map(|poly| {
+                                poly.into_iter()
+                                    .map(|ring| ring.into_iter().map(to_tile).collect())
+                                    .collect()
+                            })
+                            .collect();
+                        if !tile_polys.is_empty() {
+                            layer.add_polygons_clipped(
+                                Some((idx + 1) as u64),
+                                &tile_polys,
+                                buffer,
+                                &[
+                                    ("min_elevation", MvtValue::Double(band.min_elevation)),
+                                    ("max_elevation", MvtValue::Double(band.max_elevation)),
+                                ],
+                            );
+                        }
+                    }
+                }
+            }
+            VectorExtractMode::Polygonize => {
+                let classes = polygonize_grid(grid, MAX_CONTOUR_VERTICES)
+                    .map_err(EngineError::BadRequest)?;
+                for (idx, cls) in classes.into_iter().enumerate() {
+                    let tile_polys: Vec<Vec<Vec<[f64; 2]>>> = cls
+                        .polygons
+                        .into_iter()
+                        .map(|poly| {
+                            poly.into_iter()
+                                .map(|ring| ring.into_iter().map(to_tile).collect())
+                                .collect()
+                        })
+                        .collect();
+                    if !tile_polys.is_empty() {
+                        let mvt_val = if cls.value >= 0 {
+                            MvtValue::Int(cls.value)
+                        } else {
+                            MvtValue::Sint(cls.value)
+                        };
+                        layer.add_polygons_clipped(
+                            Some((idx + 1) as u64),
+                            &tile_polys,
+                            buffer,
+                            &[("value", mvt_val.clone()), ("class", mvt_val)],
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let bytes = encode_mvt_tile(&[layer]);
     if bytes.len() > MAX_CONTOUR_OUTPUT_BYTES {
         return Err(EngineError::BadRequest(format!(
-            "contour GeoJSON output size ({} bytes) exceeds cap ({MAX_CONTOUR_OUTPUT_BYTES} bytes); increase increment or reduce bbox/max_size",
+            "MVT vector tile size ({} bytes) exceeds cap ({MAX_CONTOUR_OUTPUT_BYTES} bytes); increase increment or reduce bbox/max_size",
             bytes.len()
         )));
     }

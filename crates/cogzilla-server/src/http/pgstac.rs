@@ -4793,6 +4793,12 @@ impl BandAlgorithm {
                 let to_db = super::algorithm_params::boolean(params, "to_db").unwrap_or(false);
                 Self::Speckle(cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, to_db })
             }
+            AlgorithmId::Isobands | AlgorithmId::Polygonize => {
+                return Err(format!(
+                    "algorithm '{}' is only supported on vector outputs (.mvt, .pbf, .geojson, or /contours)",
+                    def.name
+                ));
+            }
         }))
     }
 

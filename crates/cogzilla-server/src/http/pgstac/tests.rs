@@ -1596,6 +1596,20 @@ fn every_advertised_algorithm_is_applied_on_both_route_stacks() {
     let one_band = vec![plane(10.0)];
 
     for def in ALGORITHMS {
+        if def.kind == crate::algorithms::AlgorithmKind::Vector {
+            let pq = super::super::parse_query(Some(&format!("algorithm={}", def.name)));
+            assert!(
+                super::super::build_band_request(&pq, 1, SampleType::Float32).is_err(),
+                "vector algorithm '{}' must be rejected on raster BandRequest",
+                def.name
+            );
+            assert!(
+                BandAlgorithm::parse(def.name, None).is_err(),
+                "vector algorithm '{}' must be rejected on raster BandAlgorithm",
+                def.name
+            );
+            continue;
+        }
         // 1. COG/STAC route stack (`http.rs::build_band_request`): never silently falls back to raw bands.
         let pq = super::super::parse_query(Some(&format!("algorithm={}", def.name)));
         let req_bands = if def.id == AlgorithmId::Pansharpen { 4 } else { 3 };
