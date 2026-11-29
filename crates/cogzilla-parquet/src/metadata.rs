@@ -113,7 +113,13 @@ impl Repetition {
     }
 }
 
-/// Parquet `LogicalType` union parsed from `SchemaElement.logicalType` (Thrift field 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeUnit {
+    Millis,
+    Micros,
+    Nanos,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogicalType {
     String,
@@ -122,15 +128,21 @@ pub enum LogicalType {
     Enum,
     Decimal { scale: i32, precision: i32 },
     Date,
-    Time,
-    Timestamp,
-    Integer { bit_width: u8, is_signed: bool },
+    Time { is_adjusted_to_utc: bool, unit: TimeUnit },
+    Timestamp { is_adjusted_to_utc: bool, unit: TimeUnit },
+    Integer { bit_width: i8, is_signed: bool },
     Unknown,
     Json,
     Bson,
     Uuid,
     Float16,
     Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnOrder {
+    TypeDefinedOrder,
+    Undefined,
 }
 
 #[derive(Debug, Clone)]
@@ -158,11 +170,152 @@ pub struct LeafColumn {
     pub logical_type: Option<LogicalType>,
 }
 
+impl LeafColumn {
+    /// Returns `(TimeUnit, is_adjusted_to_utc)` when this column is a Parquet `TIMESTAMP`.
+    pub fn timestamp_unit(&self) -> Option<(TimeUnit, bool)> {
+        if let Some(LogicalType::Timestamp {
+            is_adjusted_to_utc,
+            unit,
+        }) = self.logical_type
+        {
+            return Some((unit, is_adjusted_to_utc));
+        }
+        match self.converted_type {
+            Some(9) => Some((TimeUnit::Millis, true)),
+            Some(10) => Some((TimeUnit::Micros, true)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this column is a Parquet `DATE` (`INT32` days since 1970-01-01).
+    pub fn is_date(&self) -> bool {
+        self.logical_type == Some(LogicalType::Date) || self.converted_type == Some(6)
+    }
+
+    /// Returns `true` when this column represents UTF-8 text (`STRING` / `UTF8` / `ENUM` / `JSON`).
+    pub fn is_string(&self) -> bool {
+        matches!(
+            self.logical_type,
+            Some(LogicalType::String | LogicalType::Enum | LogicalType::Json)
+        ) || matches!(self.converted_type, Some(0 | 4 | 19))
+    }
+
+    /// Returns `true` when this column has an explicit unsigned integer logical/converted type.
+    pub fn is_unsigned_int(&self) -> bool {
+        matches!(
+            self.logical_type,
+            Some(LogicalType::Integer { is_signed: false, .. })
+        ) || matches!(self.converted_type, Some(11..=14))
+    }
+
+    /// Returns `true` when this column is a Parquet `DECIMAL` logical/converted type.
+    pub fn is_decimal(&self) -> bool {
+        matches!(self.logical_type, Some(LogicalType::Decimal { .. }))
+            || self.converted_type == Some(5)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ColumnStats {
     pub min_value: Option<Vec<u8>>,
     pub max_value: Option<Vec<u8>>,
     pub null_count: Option<i64>,
+    /// True when `min_value` or `max_value` fell back to deprecated v1 `Statistics.min`/`max`
+    /// (Thrift fields 2/1) rather than v2 `min_value`/`max_value` (fields 6/5).
+    pub is_legacy_min_max: bool,
+}
+
+impl ColumnStats {
+    /// Decode signed `i64` bounds (`INT32`, `INT64`, `DATE`, `TIMESTAMP`) when `min_value`/`max_value`
+    /// and `ColumnOrder::TypeDefinedOrder` guarantee valid ordering.
+    pub fn min_max_i64(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(i64, i64)> {
+        if self.is_legacy_min_max || order != ColumnOrder::TypeDefinedOrder || leaf.is_decimal() {
+            return None;
+        }
+        let min_b = self.min_value.as_deref()?;
+        let max_b = self.max_value.as_deref()?;
+        let decode = |raw: &[u8]| -> Option<i64> {
+            match leaf.physical_type {
+                PhysicalType::Int32 if raw.len() == 4 => {
+                    let b: [u8; 4] = raw.try_into().ok()?;
+                    if leaf.is_unsigned_int() {
+                        Some(u32::from_le_bytes(b) as i64)
+                    } else {
+                        Some(i32::from_le_bytes(b) as i64)
+                    }
+                }
+                PhysicalType::Int64 if raw.len() == 8 => {
+                    let b: [u8; 8] = raw.try_into().ok()?;
+                    if leaf.is_unsigned_int() {
+                        i64::try_from(u64::from_le_bytes(b)).ok()
+                    } else {
+                        Some(i64::from_le_bytes(b))
+                    }
+                }
+                _ => None,
+            }
+        };
+        let lo = decode(min_b)?;
+        let hi = decode(max_b)?;
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    /// Decode finite IEEE-754 `f64` bounds (`FLOAT`, `DOUBLE`) when `min_value`/`max_value` and
+    /// `ColumnOrder::TypeDefinedOrder` guarantee valid ordering and neither bound is `NaN`/infinite.
+    pub fn min_max_f64(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(f64, f64)> {
+        if self.is_legacy_min_max || order != ColumnOrder::TypeDefinedOrder {
+            return None;
+        }
+        let min_b = self.min_value.as_deref()?;
+        let max_b = self.max_value.as_deref()?;
+        let decode = |raw: &[u8]| -> Option<f64> {
+            match leaf.physical_type {
+                PhysicalType::Float if raw.len() == 4 => {
+                    Some(f32::from_le_bytes(raw.try_into().ok()?) as f64)
+                }
+                PhysicalType::Double if raw.len() == 8 => {
+                    Some(f64::from_le_bytes(raw.try_into().ok()?))
+                }
+                _ => None,
+            }
+        };
+        let lo = decode(min_b)?;
+        let hi = decode(max_b)?;
+        (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
+    }
+
+    /// Decode UTF-8 string bounds (`BYTE_ARRAY`) only when `min_value`/`max_value` and explicit
+    /// `ColumnOrder::TypeDefinedOrder` guarantee valid UTF-8 lexicographic ordering.
+    pub fn min_max_str(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(&str, &str)> {
+        if self.is_legacy_min_max
+            || order != ColumnOrder::TypeDefinedOrder
+            || leaf.physical_type != PhysicalType::ByteArray
+        {
+            return None;
+        }
+        let lo = std::str::from_utf8(self.min_value.as_deref()?).ok()?;
+        let hi = std::str::from_utf8(self.max_value.as_deref()?).ok()?;
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    /// Decode `BOOLEAN` bounds when `min_value`/`max_value` and `ColumnOrder::TypeDefinedOrder`
+    /// guarantee valid ordering.
+    pub fn min_max_bool(&self, leaf: &LeafColumn, order: ColumnOrder) -> Option<(bool, bool)> {
+        if self.is_legacy_min_max
+            || order != ColumnOrder::TypeDefinedOrder
+            || leaf.physical_type != PhysicalType::Boolean
+        {
+            return None;
+        }
+        let min_b = self.min_value.as_deref()?;
+        let max_b = self.max_value.as_deref()?;
+        if min_b.len() != 1 || max_b.len() != 1 {
+            return None;
+        }
+        let lo = min_b[0] != 0;
+        let hi = max_b[0] != 0;
+        (lo <= hi).then_some((lo, hi))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -226,6 +379,7 @@ pub struct FileMetaData {
     pub num_rows: i64,
     pub row_groups: Vec<RowGroupMetaData>,
     pub key_value_metadata: HashMap<String, String>,
+    pub column_orders: Vec<ColumnOrder>,
 }
 
 impl FileMetaData {
@@ -234,6 +388,29 @@ impl FileMetaData {
             leaf.path.len() == path.len()
                 && leaf.path.iter().zip(path).all(|(a, b)| a == b)
         })
+    }
+
+    /// Resolve effective [`ColumnOrder`] for `leaf_index`, honoring `FileMetaData.column_orders`
+    /// when present and conservatively treating `BYTE_ARRAY`/`INT96`/`FIXED_LEN_BYTE_ARRAY` as
+    /// `Undefined` when `column_orders` was omitted by the writer.
+    pub fn column_order(&self, leaf_index: usize) -> ColumnOrder {
+        if !self.column_orders.is_empty() {
+            return self
+                .column_orders
+                .get(leaf_index)
+                .copied()
+                .unwrap_or(ColumnOrder::Undefined);
+        }
+        match self.leaves.get(leaf_index).map(|l| l.physical_type) {
+            Some(
+                PhysicalType::Boolean
+                | PhysicalType::Int32
+                | PhysicalType::Int64
+                | PhysicalType::Float
+                | PhysicalType::Double,
+            ) => ColumnOrder::TypeDefinedOrder,
+            _ => ColumnOrder::Undefined,
+        }
     }
 }
 
@@ -294,6 +471,7 @@ pub fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetError> {
     let mut num_rows = 0i64;
     let mut row_groups = Vec::new();
     let mut kv = HashMap::new();
+    let mut column_orders = Vec::new();
 
     let mut last = 0i16;
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
@@ -334,6 +512,18 @@ pub fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetError> {
                     }
                 }
             }
+            (7, CompactType::List) => {
+                let (elem, count) = r.read_list_header()?;
+                if elem != CompactType::Struct {
+                    return Err(ParquetError::Thrift(
+                        "column_orders must contain structs".into(),
+                    ));
+                }
+                column_orders.reserve(count.min(4096));
+                for _ in 0..count {
+                    column_orders.push(read_column_order(&mut r)?);
+                }
+            }
             (_, w) => r.skip_value(w)?,
         }
     }
@@ -346,7 +536,23 @@ pub fn parse_file_metadata(bytes: &[u8]) -> Result<FileMetaData, ParquetError> {
         num_rows,
         row_groups,
         key_value_metadata: kv,
+        column_orders,
     })
+}
+
+fn read_column_order(r: &mut CompactReader<'_>) -> Result<ColumnOrder, ParquetError> {
+    let mut last = 0i16;
+    let mut order = ColumnOrder::Undefined;
+    while let Some((fid, wire)) = r.read_field_header(&mut last)? {
+        match (fid, wire) {
+            (1, CompactType::Struct) => {
+                r.skip_value(wire)?;
+                order = ColumnOrder::TypeDefinedOrder;
+            }
+            (_, w) => r.skip_value(w)?,
+        }
+    }
+    Ok(order)
 }
 
 fn read_schema_element(r: &mut CompactReader<'_>) -> Result<SchemaElement, ParquetError> {
@@ -389,27 +595,27 @@ fn read_logical_type(r: &mut CompactReader<'_>) -> Result<LogicalType, ParquetEr
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
             (1, CompactType::Struct) => {
-                r.skip_value(CompactType::Struct)?;
+                r.skip_value(wire)?;
                 out = LogicalType::String;
             }
             (2, CompactType::Struct) => {
-                r.skip_value(CompactType::Struct)?;
+                r.skip_value(wire)?;
                 out = LogicalType::Map;
             }
             (3, CompactType::Struct) => {
-                r.skip_value(CompactType::Struct)?;
+                r.skip_value(wire)?;
                 out = LogicalType::List;
             }
             (4, CompactType::Struct) => {
-                r.skip_value(CompactType::Struct)?;
+                r.skip_value(wire)?;
                 out = LogicalType::Enum;
             }
             (5, CompactType::Struct) => {
                 let mut dl = 0i16;
                 let mut scale = 0i32;
                 let mut precision = 0i32;
-                while let Some((df, dw)) = r.read_field_header(&mut dl)? {
-                    match (df, dw) {
+                while let Some((dfid, dwire)) = r.read_field_header(&mut dl)? {
+                    match (dfid, dwire) {
                         (1, CompactType::I32) => scale = r.read_i32()?,
                         (2, CompactType::I32) => precision = r.read_i32()?,
                         (_, w) => r.skip_value(w)?,
@@ -418,24 +624,30 @@ fn read_logical_type(r: &mut CompactReader<'_>) -> Result<LogicalType, ParquetEr
                 out = LogicalType::Decimal { scale, precision };
             }
             (6, CompactType::Struct) => {
-                r.skip_value(CompactType::Struct)?;
+                r.skip_value(wire)?;
                 out = LogicalType::Date;
             }
             (7, CompactType::Struct) => {
-                r.skip_value(CompactType::Struct)?;
-                out = LogicalType::Time;
+                let (is_adjusted_to_utc, unit) = read_time_or_timestamp_type(r)?;
+                out = LogicalType::Time {
+                    is_adjusted_to_utc,
+                    unit,
+                };
             }
             (8, CompactType::Struct) => {
-                r.skip_value(CompactType::Struct)?;
-                out = LogicalType::Timestamp;
+                let (is_adjusted_to_utc, unit) = read_time_or_timestamp_type(r)?;
+                out = LogicalType::Timestamp {
+                    is_adjusted_to_utc,
+                    unit,
+                };
             }
             (10, CompactType::Struct) => {
                 let mut il = 0i16;
-                let mut bit_width = 32u8;
+                let mut bit_width = 0i8;
                 let mut is_signed = true;
-                while let Some((inf, inw)) = r.read_field_header(&mut il)? {
-                    match (inf, inw) {
-                        (1, CompactType::Byte) => bit_width = r.read_u8()?,
+                while let Some((ifid, iwire)) = r.read_field_header(&mut il)? {
+                    match (ifid, iwire) {
+                        (1, CompactType::Byte) => bit_width = r.read_u8()? as i8,
                         (2, CompactType::BoolTrue) => is_signed = true,
                         (2, CompactType::BoolFalse) => is_signed = false,
                         (_, w) => r.skip_value(w)?,
@@ -447,29 +659,63 @@ fn read_logical_type(r: &mut CompactReader<'_>) -> Result<LogicalType, ParquetEr
                 };
             }
             (11, CompactType::Struct) => {
-                r.skip_value(CompactType::Struct)?;
+                r.skip_value(wire)?;
                 out = LogicalType::Unknown;
             }
             (12, CompactType::Struct) => {
-                r.skip_value(CompactType::Struct)?;
+                r.skip_value(wire)?;
                 out = LogicalType::Json;
             }
             (13, CompactType::Struct) => {
-                r.skip_value(CompactType::Struct)?;
+                r.skip_value(wire)?;
                 out = LogicalType::Bson;
             }
             (14, CompactType::Struct) => {
-                r.skip_value(CompactType::Struct)?;
+                r.skip_value(wire)?;
                 out = LogicalType::Uuid;
             }
             (15, CompactType::Struct) => {
-                r.skip_value(CompactType::Struct)?;
+                r.skip_value(wire)?;
                 out = LogicalType::Float16;
             }
             (_, w) => r.skip_value(w)?,
         }
     }
     Ok(out)
+}
+
+fn read_time_or_timestamp_type(r: &mut CompactReader<'_>) -> Result<(bool, TimeUnit), ParquetError> {
+    let mut last = 0i16;
+    let mut is_adjusted_to_utc = false;
+    let mut unit = TimeUnit::Millis;
+    while let Some((fid, wire)) = r.read_field_header(&mut last)? {
+        match (fid, wire) {
+            (1, CompactType::BoolTrue) => is_adjusted_to_utc = true,
+            (1, CompactType::BoolFalse) => is_adjusted_to_utc = false,
+            (2, CompactType::Struct) => {
+                let mut ul = 0i16;
+                while let Some((ufid, uwire)) = r.read_field_header(&mut ul)? {
+                    match (ufid, uwire) {
+                        (1, CompactType::Struct) => {
+                            r.skip_value(uwire)?;
+                            unit = TimeUnit::Millis;
+                        }
+                        (2, CompactType::Struct) => {
+                            r.skip_value(uwire)?;
+                            unit = TimeUnit::Micros;
+                        }
+                        (3, CompactType::Struct) => {
+                            r.skip_value(uwire)?;
+                            unit = TimeUnit::Nanos;
+                        }
+                        (_, w) => r.skip_value(w)?,
+                    }
+                }
+            }
+            (_, w) => r.skip_value(w)?,
+        }
+    }
+    Ok((is_adjusted_to_utc, unit))
 }
 
 fn read_key_value(r: &mut CompactReader<'_>) -> Result<(String, Option<String>), ParquetError> {
@@ -618,10 +864,12 @@ fn read_statistics(r: &mut CompactReader<'_>) -> Result<ColumnStats, ParquetErro
         }
     }
 
+    let is_legacy_min_max = min_value.is_none() || max_value.is_none();
     Ok(ColumnStats {
         min_value: min_value.or(old_min),
         max_value: max_value.or(old_max),
         null_count,
+        is_legacy_min_max,
     })
 }
 

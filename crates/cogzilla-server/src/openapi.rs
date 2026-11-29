@@ -210,6 +210,8 @@ struct FamilyCaps {
     mosaic: bool,
     viewer: bool,
     ogc_maps: bool,
+    requires_url: bool,
+    catalog_filters: bool,
 }
 
 fn add_family_routes(
@@ -219,11 +221,26 @@ fn add_family_routes(
     url_desc: &str,
     caps: FamilyCaps,
 ) {
+    let has_name_param = prefix.contains("{name}");
     let url_p = q_str("url", true, url_desc);
     let extra_family = || -> Vec<Value> {
-        let mut v = vec![url_p.clone()];
+        let mut v = Vec::new();
+        if has_name_param {
+            v.push(path_param("name", "string", "Registered mosaic catalog name"));
+        }
+        if caps.requires_url {
+            v.push(url_p.clone());
+        }
         if caps.assets {
             v.extend(stac_asset_params());
+        }
+        if caps.catalog_filters {
+            v.push(q_str("datetime", false, "RFC 3339 timestamp or start/end interval filter"));
+            v.push(q_str("collections", false, "Comma-separated STAC collection IDs"));
+            v.push(q_str("filter", false, "CQL2 predicate filter (cql2-text or cql2-json)"));
+            v.push(q_str("filter-lang", false, "CQL2 filter language ('cql2-text' or 'cql2-json')"));
+            v.push(q_int("scan_limit", "Maximum matching scenes to scan per query"));
+            v.push(q_bool("sort_by_datetime", false, "Sort scenes newest-first before compositing"));
         }
         if caps.mosaic {
             v.push(q_str("pixel_selection", false, "Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, lastbandlow, lastbandhigh, count, iqr, medoid, quality_high, quality_low, p10..p90, p<N>, percentile_<N>)"));
@@ -255,16 +272,26 @@ fn add_family_routes(
             format!("{prefix}/info.geojson"),
             json!({ "get": op(tag, &format!("{tag} GeoJSON metadata"), p, "application/geo+json") }),
         );
-        let mut bp = vec![url_p.clone()];
+        let mut bp = Vec::new();
+        if has_name_param {
+            bp.push(path_param("name", "string", "Registered mosaic catalog name"));
+        }
+        if caps.requires_url {
+            bp.push(url_p.clone());
+        }
         bp.push(q_str("crs", false, "Target CRS for bounds"));
         paths.insert(
             format!("{prefix}/bounds"),
             json!({ "get": op(tag, &format!("{tag} WGS84 bounds"), bp, "application/json") }),
         );
         if caps.viewer {
+            let mut vp = Vec::new();
+            if has_name_param {
+                vp.push(path_param("name", "string", "Registered mosaic catalog name"));
+            }
             paths.insert(
                 format!("{prefix}/viewer"),
-                json!({ "get": op(tag, &format!("{tag} interactive viewer"), vec![], "text/html") }),
+                json!({ "get": op(tag, &format!("{tag} interactive viewer"), vp, "text/html") }),
             );
         }
     }
@@ -502,7 +529,55 @@ fn add_family_routes(
         );
     }
 
-    // Preview + OGC Maps + Statistics (COG, STAC & Zarr)
+    // Statistics, Batch Points & Transect Profile (all families)
+    {
+        let mut sp = extra_family();
+        sp.extend(common_band_render_params());
+        sp.extend(stats_params());
+        sp.push(q_str("coord_crs", false, "CRS of incoming GeoJSON or external FlatGeobuf zones geometry (overrides FlatGeobuf header CRS)"));
+        sp.push(q_bool("area_weighted", false, "Weight statistics by exact WGS84 ellipsoidal pixel ground area (default true; pass area_weighted=false for unweighted CRS-plane TiTiler parity)"));
+        sp.push(q_str("zones_url", false, "Cloud-native FlatGeobuf (.fgb) vector zones URL read via HTTP/S3/GCS/Azure/file range requests with R-tree bbox pruning (.parquet returns 501 Not Implemented until GeoParquet lands)"));
+        sp.push(q_str("id_field", false, "Zone property attribute promoted to feature id when reading zones_url (400 if absent from schema)"));
+        sp.push(q_bool("return_geometry", false, "Include feature geometries in GeoJSON FeatureCollection / NDJSON statistics responses (default true; pass false for geometry-free lightweight responses)"));
+        sp.push(q_str("f", false, "Optional response format override ('ndjson' for application/x-ndjson streaming, or use Accept: application/x-ndjson)"));
+        let mut post_sp = sp.clone();
+        post_sp.push(q_int("cover_scale", "Accepted for TiTiler compatibility (no-op; exact analytical coverage needs no supersampling)"));
+        post_sp.push(q_bool("all_touched", false, "Accepted for TiTiler compatibility (no-op; exact analytical sub-pixel coverage already includes every touched pixel without binary overcounting)"));
+        paths.insert(
+            format!("{prefix}/statistics"),
+            json!({
+                "get": op(tag, &format!("{tag} raster statistics (supports ?zones_url= FlatGeobuf & Accept: application/x-ndjson)"), sp, "application/json"),
+                "post": post_op(tag, &format!("Polygon-clipped {tag} statistics (GeoJSON body or ?zones_url= FlatGeobuf; supports Accept: application/x-ndjson)"), post_sp, "#/components/schemas/GeoJSONFeature", "application/geo+json")
+            }),
+        );
+
+        let mut pts_p = extra_family();
+        pts_p.push(q_str("bidx", false, "Comma-separated 1-based band indices"));
+        pts_p.push(q_str("expression", false, "Band math expression(s) or spectral preset(s) separated by ';'"));
+        pts_p.push(q_str("coord_crs", false, "CRS of incoming coordinates (default WGS84; legacy GeoJSON 'crs' also supported)"));
+        pts_p.push(q_str("resampling", false, "Point interpolation method: nearest (default), bilinear, or cubic"));
+        pts_p.push(q_bool("unscale", false, "Apply TIFF/Zarr scale & offset"));
+        pts_p.push(q_str("nodata", false, "Override nodata sentinel"));
+        paths.insert(
+            format!("{prefix}/points"),
+            json!({
+                "post": post_op(tag, &format!("Morton-ordered batch multi-point sampling on {tag} (up to COGZILLA_MAX_BATCH_POINTS coordinates)"), pts_p.clone(), "#/components/schemas/GeoJSONFeature", "application/json")
+            }),
+        );
+
+        let mut prof_p = pts_p;
+        prof_p.push(q_int("samples", "Uniform geodesic sample count (2..=4096, default 256)"));
+        prof_p.push(q_str("step_m", false, "Fixed geodesic sample interval in metres (capped at 10,000 samples; always includes final endpoint)"));
+        prof_p.push(q_str("mode", false, "Set to 'native' to emit exact native grid cell intersections along the transect"));
+        paths.insert(
+            format!("{prefix}/profile"),
+            json!({
+                "post": post_op(tag, &format!("Geodesic elevation/band transect profile along LineString or MultiLineString on {tag}"), prof_p, "#/components/schemas/GeoJSONFeature", "application/json")
+            }),
+        );
+    }
+
+    // Preview + OGC Maps + Contours (COG, STAC & Zarr)
     if !caps.mosaic {
         let prev_q = || -> Vec<Value> {
             let mut v = extra_family();
@@ -852,6 +927,8 @@ pub fn build_openapi_spec() -> Value {
             mosaic: false,
             viewer: true,
             ogc_maps: true,
+            requires_url: true,
+            catalog_filters: false,
         },
     );
     paths.insert(
@@ -894,6 +971,8 @@ pub fn build_openapi_spec() -> Value {
             mosaic: false,
             viewer: true,
             ogc_maps: true,
+            requires_url: true,
+            catalog_filters: false,
         },
     );
     paths.insert(
@@ -933,6 +1012,8 @@ pub fn build_openapi_spec() -> Value {
             mosaic: true,
             viewer: true,
             ogc_maps: false,
+            requires_url: true,
+            catalog_filters: false,
         },
     );
     paths.insert(
@@ -974,6 +1055,80 @@ pub fn build_openapi_spec() -> Value {
         ], "application/json") }),
     );
 
+    // Registered Mosaic / STAC-GeoParquet Catalog family (/mosaic/register + /mosaic/{name}/*)
+    paths.insert(
+        "/mosaic/register".into(),
+        json!({ "post": post_op("Mosaic Catalog", "Register a MosaicJSON, STAC FeatureCollection, STAC API search, or single/partitioned/Hive/Iceberg STAC-GeoParquet catalog", vec![], "#/components/schemas/GeoJSONFeature", "application/json") }),
+    );
+    add_family_routes(
+        &mut paths,
+        "/mosaic/{name}",
+        "Mosaic Catalog",
+        "Catalog name",
+        FamilyCaps {
+            assets: true,
+            mosaic: true,
+            viewer: true,
+            ogc_maps: false,
+            requires_url: false,
+            catalog_filters: true,
+        },
+    );
+    paths.insert(
+        "/mosaic/{name}/assets".into(),
+        json!({ "get": op("Mosaic Catalog", "List intersecting catalog scene assets", vec![
+            path_param("name", "string", "Registered mosaic catalog name"),
+            q_str("bbox", false, "Optional bounding box minx,miny,maxx,maxy"),
+            q_str("coord_crs", false, "CRS of bbox coordinates"),
+            q_str("datetime", false, "RFC 3339 timestamp or interval"),
+            q_str("collections", false, "Comma-separated collection IDs"),
+            q_str("filter", false, "CQL2 predicate filter"),
+            q_str("filter-lang", false, "CQL2 filter language"),
+        ], "application/json") }),
+    );
+    paths.insert(
+        "/mosaic/{name}/tiles/{tileMatrixSetId}/{z}/{x}/{y}/assets".into(),
+        json!({ "get": op("Mosaic Catalog", "List mosaic assets intersecting a tile", vec![
+            path_param("name", "string", "Registered mosaic catalog name"),
+            path_param("tileMatrixSetId", "string", "TileMatrixSet identifier"),
+            path_param("z", "integer", "Tile zoom level"),
+            path_param("x", "integer", "Tile column"),
+            path_param("y", "integer", "Tile row"),
+            q_str("datetime", false, "RFC 3339 timestamp or interval"),
+            q_str("collections", false, "Comma-separated collection IDs"),
+            q_str("filter", false, "CQL2 predicate filter"),
+            q_str("filter-lang", false, "CQL2 filter language"),
+        ], "application/json") }),
+    );
+    paths.insert(
+        "/mosaic/{name}/point/{lon},{lat}/assets".into(),
+        json!({ "get": op("Mosaic Catalog", "List mosaic assets intersecting a point", vec![
+            path_param("name", "string", "Registered mosaic catalog name"),
+            path_param("lon", "number", "Longitude or X coordinate"),
+            path_param("lat", "number", "Latitude or Y coordinate"),
+            q_str("coord_crs", false, "CRS of lon,lat coordinates"),
+            q_str("datetime", false, "RFC 3339 timestamp or interval"),
+            q_str("collections", false, "Comma-separated collection IDs"),
+            q_str("filter", false, "CQL2 predicate filter"),
+            q_str("filter-lang", false, "CQL2 filter language"),
+        ], "application/json") }),
+    );
+    paths.insert(
+        "/mosaic/{name}/bbox/{minx},{miny},{maxx},{maxy}/assets".into(),
+        json!({ "get": op("Mosaic Catalog", "List mosaic assets intersecting a bounding box", vec![
+            path_param("name", "string", "Registered mosaic catalog name"),
+            path_param("minx", "number", "Minimum X"),
+            path_param("miny", "number", "Minimum Y"),
+            path_param("maxx", "number", "Maximum X"),
+            path_param("maxy", "number", "Maximum Y"),
+            q_str("coord_crs", false, "CRS of bbox coordinates"),
+            q_str("datetime", false, "RFC 3339 timestamp or interval"),
+            q_str("collections", false, "Comma-separated collection IDs"),
+            q_str("filter", false, "CQL2 predicate filter"),
+            q_str("filter-lang", false, "CQL2 filter language"),
+        ], "application/json") }),
+    );
+
     // Zarr family + Zarr-specific introspection & validation routes
     add_family_routes(
         &mut paths,
@@ -985,6 +1140,8 @@ pub fn build_openapi_spec() -> Value {
             mosaic: false,
             viewer: false,
             ogc_maps: false,
+            requires_url: true,
+            catalog_filters: false,
         },
     );
     paths.insert(
@@ -1215,6 +1372,24 @@ mod tests {
         use hyper::{Method, Request, StatusCode};
 
         let engine = Arc::new(crate::engine::TileEngine::new(8 * 1024 * 1024));
+        let tmp_tif = std::env::temp_dir().join(format!("cogzilla_openapi_x_{}.tif", std::process::id()));
+        let tif_bytes = crate::geotiff::write_geotiff_typed_f64(
+            &[1.0f64; 16],
+            1,
+            4,
+            4,
+            cogzilla_raster::SampleType::Uint8,
+            [-10.0, -10.0, 10.0, 10.0],
+            4326,
+            false,
+        );
+        std::fs::write(&tmp_tif, tif_bytes.as_ref()).unwrap();
+        let cat = crate::catalog::InMemoryCatalog::new(vec![crate::catalog::SceneEntry {
+            uri: tmp_tif.to_string_lossy().to_string(),
+            bbox_3857: crate::catalog::wgs84_bbox_to_3857([-10.0, -10.0, 10.0, 10.0]),
+            priority: 1,
+        }]);
+        engine.register_catalog("x", Arc::new(cat));
         let spec = build_openapi_spec();
         let paths = spec["paths"].as_object().unwrap();
 
@@ -1251,6 +1426,7 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_file(&tmp_tif);
         assert!(
             unrouted.is_empty(),
             "OpenAPI advertises unrouted/disallowed/5xx paths:\n{}",

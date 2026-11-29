@@ -44,8 +44,7 @@ mod paint;
 mod pmtiles;
 mod html;
 pub(crate) mod pixel_selection;
-#[cfg(feature = "pgstac")]
-mod cql2_text;
+pub(crate) mod cql2_text;
 pub(crate) mod geo;
 #[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
 mod point_expr;
@@ -193,7 +192,7 @@ pub use self::server::{serve, serve_listener, serve_listener_with_shutdown};
 pub(crate) use self::geo::{parse_coord_crs_with_epsg, tile_box_intersects_cog};
 use self::geo::{
     bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds,
-    native_bbox_dims_in_crs, native_bbox_dims_in_crs_f64, normalize_render_bbox, query_mosaicjson_wgs84_bbox,
+    native_bbox_dims_in_crs, native_bbox_dims_in_crs_f64, normalize_render_bbox,
     reproject_wgs84_bounds, tile_intersects_cog, wgs84_bboxes_intersect,
 };
 #[cfg(test)]
@@ -455,6 +454,21 @@ fn reads_whole_numbers(unscale: bool, bands: &BandRequest, sample_type: cogzilla
         )
 }
 
+/// Rewrite `/mosaic/{name}/...` (when `{name}` is neither `"tiles"` nor `"register"`) into
+/// normalized `["mosaic", ...]` segments so route validation rules apply uniformly with
+/// `/mosaicjson/...`.
+fn normalize_mosaic_segs<'a>(segs: &'a [&'a str]) -> std::borrow::Cow<'a, [&'a str]> {
+    match segs {
+        ["mosaic", name, rest @ ..] if *name != "tiles" && *name != "register" => {
+            let mut out = Vec::with_capacity(1 + rest.len());
+            out.push("mosaic");
+            out.extend_from_slice(rest);
+            std::borrow::Cow::Owned(out)
+        }
+        _ => std::borrow::Cow::Borrowed(segs),
+    }
+}
+
 /// Reject requests that ask for something this server would otherwise ignore.
 ///
 /// TiTiler answers these with a 422. Returning a 200 with the option silently
@@ -463,26 +477,20 @@ fn reads_whole_numbers(unscale: bool, bands: &BandRequest, sample_type: cogzilla
 /// or by forwarding the query parameter into generated mosaic tile URL templates). Every other route
 /// refuses `?pixel_selection=` with `400 Bad Request` instead of silently ignoring it.
 fn route_supports_pixel_selection(segs: &[&str]) -> bool {
-    match segs {
-        ["mosaic", "tiles", ..] => true,
-        ["mosaic", _, "tiles", ..] => true,
-        ["mosaic", _, "bbox", _] => true,
-        ["mosaic", _, "bbox", _, seg] if *seg != "assets" => true,
-        ["mosaic", _, s] if *s == "feature" || s.starts_with("feature.") => true,
-        ["mosaic", _, "feature", ..] => true,
-        ["mosaic", _, "statistics" | "points" | "profile"] => true,
-        ["mosaicjson", "tiles", .., "assets"] => false,
-        ["mosaicjson", "tiles", ..] => true,
-        ["mosaicjson", "bbox", _] => true,
-        ["mosaicjson", "bbox", _, seg] if *seg != "assets" => true,
-        ["mosaicjson", s] if *s == "feature" || s.starts_with("feature.") => true,
-        ["mosaicjson", "feature", ..] => true,
-        ["mosaicjson", "statistics"] => true,
-        ["mosaicjson", "points"] => true,
-        ["mosaicjson", "profile"] => true,
-        ["mosaicjson", "viewer"] => true,
-        ["mosaicjson", _, "tilejson.json" | "map.html" | "WMTSCapabilities.xml"]
-        | ["mosaicjson", "tilejson.json" | "map.html" | "WMTSCapabilities.xml"] => true,
+    let norm = normalize_mosaic_segs(segs);
+    match norm.as_ref() {
+        ["mosaic" | "mosaicjson", "tiles", .., "assets"] => false,
+        ["mosaic" | "mosaicjson", "tiles", ..] => true,
+        ["mosaic" | "mosaicjson", "bbox", _] => true,
+        ["mosaic" | "mosaicjson", "bbox", _, seg] if *seg != "assets" => true,
+        ["mosaic" | "mosaicjson", s] if *s == "feature" || s.starts_with("feature.") => true,
+        ["mosaic" | "mosaicjson", "feature", ..] => true,
+        ["mosaic" | "mosaicjson", "statistics"] => true,
+        ["mosaic" | "mosaicjson", "points"] => true,
+        ["mosaic" | "mosaicjson", "profile"] => true,
+        ["mosaic" | "mosaicjson", "viewer"] => true,
+        ["mosaic" | "mosaicjson", _, "tilejson.json" | "map.html" | "WMTSCapabilities.xml"]
+        | ["mosaic" | "mosaicjson", "tilejson.json" | "map.html" | "WMTSCapabilities.xml"] => true,
         _ => false,
     }
 }
@@ -490,7 +498,9 @@ fn route_supports_pixel_selection(segs: &[&str]) -> bool {
 /// Whether a route applies `algorithm`, as TiTiler's do that take its post-processing:
 /// tiles and what points at them, pictures of a box, a feature or the whole, statistics.
 fn route_applies_algorithm(segs: &[&str]) -> bool {
-    if !matches!(segs.first(), Some(&("cog" | "stac" | "mosaicjson"))) {
+    let norm = normalize_mosaic_segs(segs);
+    let segs = norm.as_ref();
+    if !matches!(segs.first(), Some(&("cog" | "stac" | "mosaicjson" | "mosaic"))) {
         return false;
     }
     let named = |route: &str| segs.get(1).is_some_and(|s| *s == route || s.strip_prefix(route).is_some_and(|ext| ext.starts_with('.')));
@@ -500,6 +510,8 @@ fn route_applies_algorithm(segs: &[&str]) -> bool {
 }
 
 fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
+    let norm = normalize_mosaic_segs(segs);
+    let segs = norm.as_ref();
     let family = segs.first().copied().unwrap_or("");
     if !matches!(family, "cog" | "stac" | "mosaicjson" | "mosaic" | "tiles" | "colorMaps") {
         return Ok(());
@@ -548,17 +560,17 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
     }
 
     let has = |names: &[&str]| pq.keys.iter().find(|k| names.contains(&k.as_str())).cloned();
-    // Only match route sub-endpoints on `/cog/...`, `/stac/...`, and `/mosaicjson/...` so
-    // dataset/catalog names like `/tiles/statistics/0/0/0.png` are never misclassified.
+    // Only match route sub-endpoints on `/cog/...`, `/stac/...`, `/mosaicjson/...`, and normalized
+    // `/mosaic/...` so dataset/catalog names like `/tiles/statistics/0/0/0.png` are never misclassified.
     let route = |name: &str| {
-        matches!(segs[0], "cog" | "stac" | "mosaicjson")
+        matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic")
             && segs
                 .get(1)
                 .is_some_and(|s| *s == name || s.starts_with(&format!("{name}.")))
     };
     let is_ogc_map =
-        matches!(segs[0], "cog" | "stac" | "mosaicjson") && segs.get(1) == Some(&"map");
-    let is_tileset_meta = matches!(segs[0], "cog" | "stac" | "mosaicjson")
+        matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic") && segs.get(1) == Some(&"map");
+    let is_tileset_meta = matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic")
         && segs.get(1) == Some(&"tiles")
         && segs.len() <= 3;
     let is_geojson_tile =
@@ -592,12 +604,10 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
                     "parameter '{k}' is only supported on /cog/statistics and /stac/statistics routes"
                 ));
             }
-        if !(segs[0] == "cog"
-            || (segs[0] == "stac" && route("statistics"))
-            || (segs[0] == "mosaicjson" && route("statistics") && pq.has_temporal_windows()))
+        if !(matches!(segs[0], "cog" | "mosaic" | "mosaicjson") || (segs[0] == "stac" && route("statistics")))
             && let Some(k) = has(&["expression", "expr", "index"]) {
                 return Err(format!(
-                    "parameter '{k}' is only supported on /cog/statistics and /stac/statistics routes"
+                    "parameter '{k}' is only supported on /cog/statistics, /stac/statistics, and mosaic statistics routes"
                 ));
             }
     } else if let Some(k) = has(&["p", "histogram_bins", "histogram_range", "categorical", "c"]) {
@@ -607,7 +617,7 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
         if let Some(k) = has(&["algorithm"]) {
             return Err(format!("parameter '{k}' is not supported on point/profile routes"));
         }
-    } else if !(route("bbox") || route("feature") || route("statistics") || route("contours") || (segs[0] == "mosaicjson" && route("assets")))
+    } else if !(route("bbox") || route("feature") || route("statistics") || route("contours") || (matches!(segs[0], "mosaicjson" | "mosaic") && route("assets")))
         && let Some(k) = has(&["coord_crs"]) {
             return Err(format!("parameter '{k}' is not supported on this route"));
         }
@@ -3578,14 +3588,137 @@ fn default_raw_band_count(bands: &BandRequest, pixel_selection: Selection) -> us
 /// per-scene planes in order to compute exact per-pixel medians.
 const MAX_MEDIAN_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
-async fn render_mosaic_tile_pixel_selection(
+/// Rewrite STAC asset names (e.g. `(nir-red)/(nir+red)`) in `pq.expr_raw` to positional `b1..bn`
+/// when `pq.assets` lists the requested asset order, leaving presets like `ndvi` and positional `b1` intact.
+fn prepare_mosaic_pq(pq: &ParsedQuery) -> Result<ParsedQuery, EngineError> {
+    if pq.assets.is_empty() {
+        return Ok(pq.clone());
+    }
+    let Some(raw) = pq.expr_raw.as_deref() else {
+        return Ok(pq.clone());
+    };
+    if !names_in_expression(raw, &pq.assets) {
+        return Ok(pq.clone());
+    }
+    let mut out = pq.clone();
+    out.expr_raw = Some(crate::stac::rewrite_stac_expr(raw, &pq.assets)?);
+    Ok(out)
+}
+
+async fn open_scene_cogs(
     engine: &TileEngine,
-    urls: &[String],
+    scene: &[String],
+    nodata: Option<f32>,
+) -> Result<Vec<Arc<cogzilla_io::OpenedCog>>, EngineError> {
+    match open_query_urls(engine, scene, nodata).await {
+        Ok(cogs) => Ok(cogs),
+        Err(EngineError::Io(e)) if !e.is_fatal() => Err(crate::engine::asset_fetch_error(
+            scene.first().map(String::as_str).unwrap_or(""),
+            e,
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+async fn open_first_mosaic_scene_cogs(
+    engine: &TileEngine,
+    scenes: &[Vec<String>],
+) -> Result<Vec<Arc<cogzilla_io::OpenedCog>>, EngineError> {
+    let mut last_err: Option<EngineError> = None;
+    for scene in scenes.iter().take(16) {
+        match open_scene_cogs(engine, scene, None).await {
+            Ok(cogs) => return Ok(cogs),
+            Err(e) if e.is_fatal() => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        EngineError::BadGateway("mosaic contains no readable scenes".into())
+    }))
+}
+
+fn scene_data_bands_and_dtype(
+    cogs: &[Arc<cogzilla_io::OpenedCog>],
+) -> (u16, cogzilla_raster::SampleType) {
+    if cogs.len() == 1 {
+        let full = cogs[0].index.full_res();
+        (data_band_count(full), full.sample_type)
+    } else {
+        (cogs.len().min(u16::MAX as usize) as u16, reads_type(cogs))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_scene_crs_bbox(
+    engine: &TileEngine,
+    cogs: &[Arc<cogzilla_io::OpenedCog>],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    fmt: OutputFormat,
+    nodata: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    cf: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+) -> Result<Bytes, EngineError> {
+    if cogs.len() > 1 && !TileEngine::on_one_grid(cogs) {
+        let slot_bands = vec![1u16; cogs.len()];
+        return crate::multi_asset::render_multi_asset_bbox(
+            engine,
+            cogs,
+            &slot_bands,
+            bbox,
+            dst_crs,
+            false,
+            out_w,
+            out_h,
+            poly_mask,
+            bands,
+            resample,
+            fmt,
+            nodata,
+            custom_lut,
+            cf,
+            return_mask,
+            unscale,
+        )
+        .await;
+    }
+    render_crs_bbox(
+        engine,
+        cogs,
+        bbox,
+        dst_crs,
+        out_w,
+        out_h,
+        poly_mask,
+        bands,
+        resample,
+        fmt,
+        nodata,
+        custom_lut,
+        cf,
+        return_mask,
+        unscale,
+    )
+    .await
+}
+
+async fn render_mosaic_scenes_pixel_selection(
+    engine: &TileEngine,
+    scenes: &[Vec<String>],
     treq: TileRequest,
     pq: &ParsedQuery,
     failed_out: &mut Vec<String>,
 ) -> Result<Bytes, EngineError> {
-    let urls = &urls[..urls.len().min(64)];
+    let eff_pq = prepare_mosaic_pq(pq)?;
+    let pq = &eff_pq;
+    let scenes = &scenes[..scenes.len().min(64)];
     let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
     let bbox_3857 = web_mercator_buffered_3857_bbox(
         treq.tile.z,
@@ -3605,24 +3738,21 @@ async fn render_mosaic_tile_pixel_selection(
     let mut any_ok = false;
     let mut last_err: Option<EngineError> = None;
 
-    for (scene_i, url) in urls.iter().enumerate() {
+    for (scene_i, scene) in scenes.iter().enumerate() {
         if scene_i > 0 {
             tokio::task::consume_budget().await;
         }
-        let cog = match engine.store.open_uri(url).await.map(|c| engine.store.with_nodata(&c, pq.nodata)) {
+        let cogs = match open_scene_cogs(engine, scene, pq.nodata).await {
             Ok(c) => c,
-            Err(e) if e.is_fatal() => {
-                return Err(EngineError::Io(e));
-            }
+            Err(e) if e.is_fatal() => return Err(e),
             Err(e) => {
-                failed_out.push(url.clone());
-                last_err = Some(crate::engine::asset_fetch_error(url, e));
+                failed_out.extend(scene.iter().cloned());
+                last_err = Some(e);
                 continue;
             }
         };
-        let cogs = vec![cog];
+        let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
         let mut scene_bands = treq.bands.clone();
-        let data_bands = data_band_count(cogs[0].index.full_res());
         if method.by_last_band()
             && pq.bidx.is_empty()
             && pq.expr_raw.is_none()
@@ -3644,12 +3774,14 @@ async fn render_mosaic_tile_pixel_selection(
             first_lut = resolve_custom_lut(pq, &cogs[0], &scene_bands)?;
         }
         let resample = resolve_resample(Some(engine), pq, Some(&cogs[0]), 3857);
-        let raw = match render_mercator_bbox(
+        let raw = match render_scene_crs_bbox(
             engine,
             &cogs,
             bbox_3857,
+            &cogzilla_proj::CrsModel::Epsg3857,
             out_dim,
             out_dim,
+            None,
             &scene_bands,
             resample,
             OutputFormat::RawF32,
@@ -3672,7 +3804,7 @@ async fn render_mosaic_tile_pixel_selection(
                 return Err(EngineError::Io(e));
             }
             Err(e) => {
-                failed_out.push(url.clone());
+                failed_out.extend(scene.iter().cloned());
                 last_err = Some(e);
                 continue;
             }
@@ -3700,8 +3832,7 @@ async fn render_mosaic_tile_pixel_selection(
                     MAX_MEDIAN_BUFFER_BYTES,
                     "tile_size, buffer, or band count",
                 )?;
-                let integer =
-                    reads_whole_numbers(pq.unscale, &scene_bands, cogs[0].index.full_res().sample_type);
+                let integer = reads_whole_numbers(pq.unscale, &scene_bands, sample_type);
                 let absent = pq.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
                 fold.insert(
                     Fold::new(method, nb, n_px, integer)
@@ -3852,15 +3983,31 @@ fn paint_selected(
 async fn render_mosaic_tile_styled(
     engine: &TileEngine,
     urls: &[String],
-    mut treq: TileRequest,
+    treq: TileRequest,
     pq: &ParsedQuery,
     first_has_colormap: bool,
     failed_out: &mut Vec<String>,
 ) -> Result<Bytes, EngineError> {
+    let scenes: Vec<Vec<String>> = urls.iter().map(|u| vec![u.clone()]).collect();
+    render_mosaic_scenes_styled(engine, &scenes, treq, pq, first_has_colormap, true, failed_out).await
+}
+
+async fn render_mosaic_scenes_styled(
+    engine: &TileEngine,
+    scenes: &[Vec<String>],
+    mut treq: TileRequest,
+    pq: &ParsedQuery,
+    first_has_colormap: bool,
+    first_on_one_grid: bool,
+    failed_out: &mut Vec<String>,
+) -> Result<Bytes, EngineError> {
+    let eff_pq = prepare_mosaic_pq(pq)?;
+    let pq = &eff_pq;
     if pq.pixel_selection != Selection::First {
-        return render_mosaic_tile_pixel_selection(engine, urls, treq, pq, failed_out).await;
+        return render_mosaic_scenes_pixel_selection(engine, scenes, treq, pq, failed_out).await;
     }
-    let mut needs_bbox_mosaic = pq.nodata.is_some()
+    let mut needs_bbox_mosaic = !first_on_one_grid
+        || pq.nodata.is_some()
         || pq.custom_colormap_json.is_some()
         || pq.buffer > 0.0
         || matches!(treq.format, OutputFormat::Npy)
@@ -3892,7 +4039,7 @@ async fn render_mosaic_tile_styled(
     }
 
     if needs_bbox_mosaic {
-        let urls = &urls[..urls.len().min(64)];
+        let scenes = &scenes[..scenes.len().min(64)];
         let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
         let bbox_3857 = web_mercator_buffered_3857_bbox(
             treq.tile.z,
@@ -3907,33 +4054,32 @@ async fn render_mosaic_tile_styled(
             let mut filled = 0usize;
             let mut any_ok = false;
             let mut last_err: Option<EngineError> = None;
-            for (scene_i, url) in urls.iter().enumerate() {
+            for (scene_i, scene) in scenes.iter().enumerate() {
                 if scene_i > 0 {
                     tokio::task::consume_budget().await;
                 }
-                let cog = match engine.store.open_uri(url).await.map(|c| engine.store.with_nodata(&c, pq.nodata)) {
+                let cogs = match open_scene_cogs(engine, scene, pq.nodata).await {
                     Ok(c) => c,
-                    Err(e) if e.is_fatal() => {
-                        return Err(EngineError::Io(e));
-                    }
+                    Err(e) if e.is_fatal() => return Err(e),
                     Err(e) => {
-                        failed_out.push(url.clone());
-                        last_err = Some(crate::engine::asset_fetch_error(url, e));
+                        failed_out.extend(scene.iter().cloned());
+                        last_err = Some(e);
                         continue;
                     }
                 };
-                let cogs = vec![cog];
                 let mut scene_bands = treq.bands.clone();
                 if pq.unscale {
                     apply_unscale_cogs(&mut scene_bands, &cogs, None);
                 }
                 let resample = resolve_resample(Some(engine), pq, Some(&cogs[0]), 3857);
-                let raw = match render_mercator_bbox(
+                let raw = match render_scene_crs_bbox(
                     engine,
                     &cogs,
                     bbox_3857,
+                    &cogzilla_proj::CrsModel::Epsg3857,
                     out_dim,
                     out_dim,
+                    None,
                     &scene_bands,
                     resample,
                     OutputFormat::RawF32,
@@ -3956,7 +4102,7 @@ async fn render_mosaic_tile_styled(
                         return Err(EngineError::Io(e));
                     }
                     Err(e) => {
-                        failed_out.push(url.clone());
+                        failed_out.extend(scene.iter().cloned());
                         last_err = Some(e);
                         continue;
                     }
@@ -4036,34 +4182,33 @@ async fn render_mosaic_tile_styled(
         let mut any_ok = false;
         let mut last_err: Option<EngineError> = None;
 
-        for (scene_i, url) in urls.iter().enumerate() {
+        for (scene_i, scene) in scenes.iter().enumerate() {
             if scene_i > 0 {
                 tokio::task::consume_budget().await;
             }
-            let cog = match engine.store.open_uri(url).await.map(|c| engine.store.with_nodata(&c, pq.nodata)) {
+            let cogs = match open_scene_cogs(engine, scene, pq.nodata).await {
                 Ok(c) => c,
-                Err(e) if e.is_fatal() => {
-                    return Err(EngineError::Io(e));
-                }
+                Err(e) if e.is_fatal() => return Err(e),
                 Err(e) => {
-                    failed_out.push(url.clone());
-                    last_err = Some(crate::engine::asset_fetch_error(url, e));
+                    failed_out.extend(scene.iter().cloned());
+                    last_err = Some(e);
                     continue;
                 }
             };
-            let cogs = vec![cog];
             let mut scene_bands = treq.bands.clone();
             if pq.unscale {
                 apply_unscale_cogs(&mut scene_bands, &cogs, None);
             }
             let scene_lut = resolve_custom_lut(pq, &cogs[0], &scene_bands)?;
             let resample = resolve_resample(Some(engine), pq, Some(&cogs[0]), 3857);
-            let scene_rgba = match render_mercator_bbox(
+            let scene_rgba = match render_scene_crs_bbox(
                 engine,
                 &cogs,
                 bbox_3857,
+                &cogzilla_proj::CrsModel::Epsg3857,
                 out_dim,
                 out_dim,
+                None,
                 &scene_bands,
                 resample,
                 OutputFormat::RawRgba,
@@ -4086,7 +4231,7 @@ async fn render_mosaic_tile_styled(
                     return Err(EngineError::Io(e));
                 }
                 Err(e) => {
-                    failed_out.push(url.clone());
+                    failed_out.extend(scene.iter().cloned());
                     last_err = Some(e);
                     continue;
                 }
@@ -4126,7 +4271,7 @@ async fn render_mosaic_tile_styled(
         let cf = pq.parse_color_formula()?;
         let orig_format = treq.format;
         treq.format = OutputFormat::RawRgba;
-        let (raw, failed) = engine.render_mosaic_tile_with_report(urls, &treq).await?;
+        let (raw, failed) = engine.render_mosaic_scenes_with_report(scenes, &treq).await?;
         failed_out.extend(failed);
         let dim = treq.tile_size as usize;
         let data = if let Some(cf) = cf {
@@ -4138,7 +4283,7 @@ async fn render_mosaic_tile_styled(
         };
         Ok(data)
     } else {
-        let (raw, failed) = engine.render_mosaic_tile_with_report(urls, &treq).await?;
+        let (raw, failed) = engine.render_mosaic_scenes_with_report(scenes, &treq).await?;
         failed_out.extend(failed);
         Ok(raw)
     }
@@ -4698,12 +4843,12 @@ fn stac_asset_selected_bands<'a>(pq: &'a ParsedQuery, asset_name: &str) -> Optio
         .map(|(_, bands)| bands.as_slice())
 }
 
-/// Composite up to 16 intersecting MosaicJSON scenes for `/mosaicjson/bbox` and `/mosaicjson/feature`
-/// using first-non-transparent alpha-over (or first-non-NaN for f32/npy) blending in target CRS.
+/// Composite up to 64 intersecting MosaicJSON or catalog scenes for `/mosaicjson/{bbox,feature}`,
+/// `/mosaic/{name}/{bbox,feature}`, and non-WebMercator tiles.
 #[allow(clippy::too_many_arguments)]
-async fn render_mosaic_bbox_composite(
+async fn render_mosaic_scenes_bbox_composite(
     engine: &TileEngine,
-    urls: &[String],
+    scenes: &[Vec<String>],
     bbox: [f64; 4],
     dst_crs: &cogzilla_proj::CrsModel,
     out_w: u32,
@@ -4714,12 +4859,14 @@ async fn render_mosaic_bbox_composite(
     ct: &'static str,
     epsg: u16,
 ) -> Result<(Bytes, Vec<String>), EngineError> {
-    if urls.is_empty() {
+    if scenes.is_empty() {
         return Err(EngineError::NotFound("no mosaic scenes intersect requested bounds".into()));
     }
+    let eff_pq = prepare_mosaic_pq(pq)?;
+    let pq = &eff_pq;
     let out_w = out_w.clamp(1, 4096);
     let out_h = out_h.clamp(1, 4096);
-    let urls = &urls[..urls.len().min(64)];
+    let scenes = &scenes[..scenes.len().min(64)];
     let method = pq.pixel_selection;
     let total_px = (out_w as usize).saturating_mul(out_h as usize);
     let mut eff_fmt: Option<OutputFormat> = None;
@@ -4733,27 +4880,23 @@ async fn render_mosaic_bbox_composite(
     let mut last_err: Option<EngineError> = None;
     let mut used_assets: Vec<String> = Vec::new();
 
-    for (scene_i, u) in urls.iter().enumerate() {
+    for (scene_i, scene) in scenes.iter().enumerate() {
         if scene_i > 0 {
             tokio::task::consume_budget().await;
         }
-        let cog = match engine.store.open_uri(u).await.map(|c| engine.store.with_nodata(&c, pq.nodata)) {
+        let cogs = match open_scene_cogs(engine, scene, pq.nodata).await {
             Ok(c) => c,
-            Err(e) if e.is_fatal() => {
-                return Err(EngineError::Io(e));
-            }
+            Err(e) if e.is_fatal() => return Err(e),
             Err(e) => {
-                last_err = Some(crate::engine::asset_fetch_error(u, e));
+                last_err = Some(e);
                 continue;
             }
         };
-        let cogs = [cog];
-        let full = cogs[0].index.full_res();
-        let data_bands = data_band_count(full);
+        let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
         let mut bands =
-            build_band_request_for_output(pq, data_bands, full.sample_type, fmt, ct)?;
+            build_band_request_for_output(pq, data_bands, sample_type, fmt, ct)?;
         let scene_fmt = *eff_fmt.get_or_insert_with(|| {
-            geotiff_render_format(fmt, ct, pq, Some(&cogs[0]), &bands, full.sample_type, false)
+            geotiff_render_format(fmt, ct, pq, Some(&cogs[0]), &bands, sample_type, false)
         });
         let is_f32_out = matches!(scene_fmt, OutputFormat::RawF32 | OutputFormat::Npy);
         if !is_f32_out {
@@ -4806,8 +4949,8 @@ async fn render_mosaic_bbox_composite(
         }
         let cf = pq.parse_color_formula()?;
         let resample = resolve_resample(Some(engine), pq, Some(&cogs[0]), epsg);
-        if urls.len() == 1 && method == Selection::First {
-            let d = render_crs_bbox(
+        if scenes.len() == 1 && method == Selection::First {
+            let d = render_scene_crs_bbox(
                 engine,
                 &cogs,
                 bbox,
@@ -4842,11 +4985,11 @@ async fn render_mosaic_bbox_composite(
                         matches!(array_asked(pq, None), Some(ArrayAsked::Typed(..))),
                     ),
                 ),
-                vec![u.clone()],
+                scene.clone(),
             ));
         }
         if is_f32_out || method != Selection::First {
-            let raw = match render_crs_bbox(
+            let raw = match render_scene_crs_bbox(
                 engine,
                 &cogs,
                 bbox,
@@ -4892,7 +5035,7 @@ async fn render_mosaic_bbox_composite(
                         MAX_MEDIAN_BUFFER_BYTES,
                         "width, height, or band count",
                     )?;
-                    let integer = reads_whole_numbers(pq.unscale, &bands, full.sample_type);
+                    let integer = reads_whole_numbers(pq.unscale, &bands, sample_type);
                     let absent = pq.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
                     fold.insert(
                         Fold::new(method, nb, total_px, integer)
@@ -4914,13 +5057,13 @@ async fn render_mosaic_bbox_composite(
                 "width, height, or band count",
             )?;
             fold.add_le_bytes(&raw);
-            used_assets.push(u.clone());
+            used_assets.extend(scene.iter().cloned());
             if fold.is_done() {
                 break;
             }
             continue;
         }
-        let raw = match render_crs_bbox(
+        let raw = match render_scene_crs_bbox(
             engine,
             &cogs,
             bbox,
@@ -4944,7 +5087,7 @@ async fn render_mosaic_bbox_composite(
             Err(e) => return Err(e),
         };
         any_ok = true;
-        used_assets.push(u.clone());
+        used_assets.extend(scene.iter().cloned());
         if raw.len() != total_px * 4 {
             continue;
         }
@@ -5087,35 +5230,40 @@ async fn render_mosaic_bbox_composite(
 /// Compute statistics over a mosaicked set of assets folded through `pixel_selection::Fold`
 /// (honouring all 9 `pixel_selection` methods, `bidx`, `unscale`, `nodata`, `width`/`height`,
 /// `max_size`, and optional `poly_mask`), returning `(stats_json, used_assets)`.
-async fn compute_mosaic_statistics_with_fold(
+async fn compute_mosaic_scenes_statistics_with_fold(
     engine: &TileEngine,
-    urls: &[String],
+    scenes: &[Vec<String>],
     wgs_bbox: [f64; 4],
     poly_mask: Option<&PolygonMask>,
     pq: &ParsedQuery,
     stats_opts: &crate::stats::StatsOptions,
 ) -> Result<(serde_json::Value, Vec<String>), EngineError> {
-    if urls.is_empty() {
+    if scenes.is_empty() {
         return Err(EngineError::NotFound(
             "no mosaic scenes intersect requested geometry".into(),
         ));
     }
-    let urls = &urls[..urls.len().min(64)];
+    let eff_pq = prepare_mosaic_pq(pq)?;
+    let orig_expr_raw = pq.expr_raw.as_deref();
+    let pq = &eff_pq;
+    let scenes = &scenes[..scenes.len().min(64)];
     let method = pq.pixel_selection;
     let dst_crs = cogzilla_proj::CrsModel::Geographic;
     let resample = pq.resample;
 
-    // Exact analytical native-grid path for POST /mosaicjson/statistics when no explicit
-    // output width/height resampling was requested and all contributing assets share one grid
-    // (always true for a single-asset mosaic, guaranteeing exact parity with /cog/statistics).
+    // Exact analytical native-grid path for POST statistics when no explicit width/height or
+    // band math expression was requested and each scene is a single COG sharing one grid.
     if let Some(mask) = poly_mask
         && pq.width.is_none()
         && pq.height.is_none()
+        && pq.expr_raw.is_none()
+        && scenes.iter().all(|s| s.len() == 1)
     {
         let mut opened: Vec<(String, Arc<cogzilla_io::OpenedCog>)> =
-            Vec::with_capacity(urls.len());
+            Vec::with_capacity(scenes.len());
         let mut open_err: Option<EngineError> = None;
-        for u in urls {
+        for scene in scenes {
+            let u = &scene[0];
             match engine.store.open_uri(u).await.map(|c| engine.store.with_nodata(&c, pq.nodata)) {
                 Ok(c) => opened.push((u.clone(), c)),
                 Err(e) if e.is_fatal() => {
@@ -5137,8 +5285,6 @@ async fn compute_mosaic_statistics_with_fold(
             );
             exact_opts.hist_dtype = Some(if method == Selection::Count {
                 crate::stats::histogram::HistDtype::Float64
-            } else if let Some(expr) = pq.expr_raw.as_deref() {
-                crate::stats::histogram::HistDtype::for_expression(expr, band_dtype)
             } else {
                 band_dtype
             });
@@ -5166,29 +5312,28 @@ async fn compute_mosaic_statistics_with_fold(
     let mut first_sample_type: Option<cogzilla_raster::SampleType> = None;
     let mut selected_bidx: Vec<u16> = Vec::new();
     let mut band_descs: Vec<String> = Vec::new();
+    let mut expr_bands_tmpl: Option<BandRequest> = None;
     let mut fold: Option<Fold> = None;
     let mut taken = 0usize;
     let mut any_ok = false;
     let mut last_err: Option<EngineError> = None;
     let mut used_assets: Vec<String> = Vec::new();
 
-    for (scene_i, u) in urls.iter().enumerate() {
+    for (scene_i, scene) in scenes.iter().enumerate() {
         if scene_i > 0 {
             tokio::task::consume_budget().await;
         }
-        let cog = match engine.store.open_uri(u).await.map(|c| engine.store.with_nodata(&c, pq.nodata)) {
+        let cogs = match open_scene_cogs(engine, scene, pq.nodata).await {
             Ok(c) => c,
-            Err(e) if e.is_fatal() => {
-                return Err(EngineError::Io(e));
-            }
+            Err(e) if e.is_fatal() => return Err(e),
             Err(e) => {
-                last_err = Some(crate::engine::asset_fetch_error(u, e));
+                last_err = Some(e);
                 continue;
             }
         };
-        let cogs = [cog];
         let full = cogs[0].index.full_res();
-        first_sample_type.get_or_insert(full.sample_type);
+        let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
+        first_sample_type.get_or_insert(sample_type);
         let (out_w, out_h) = match out_dims {
             Some(d) => d,
             None => {
@@ -5259,39 +5404,69 @@ async fn compute_mosaic_statistics_with_fold(
                 };
                 let dims = (w.clamp(1, 4096), h.clamp(1, 4096));
                 out_dims = Some(dims);
-                selected_bidx = if pq.bidx.is_empty() {
-                    (1..=data_band_count(full).max(1)).collect()
+                if pq.expr_raw.is_some() {
+                    let req = build_band_request_for_output(
+                        pq,
+                        data_bands,
+                        sample_type,
+                        OutputFormat::RawF32,
+                        "application/octet-stream",
+                    )?;
+                    let out_count = req.output_bands();
+                    selected_bidx = (1..=out_count as u16).collect();
+                    let raw_parts: Vec<String> = orig_expr_raw
+                        .map(|r| expression_parts(r).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    band_descs = (0..out_count)
+                        .map(|i| raw_parts.get(i).cloned().unwrap_or_else(|| format!("b{}", i + 1)))
+                        .collect();
+                    expr_bands_tmpl = Some(req);
                 } else {
-                    for &b in &pq.bidx {
-                        if b == 0 || b > full.samples_per_pixel {
-                            return Err(EngineError::BadRequest(format!(
-                                "band index b{b} out of range (dataset has {} bands)",
-                                full.samples_per_pixel
-                            )));
+                    selected_bidx = if pq.bidx.is_empty() {
+                        (1..=data_bands.max(1)).collect()
+                    } else {
+                        for &b in &pq.bidx {
+                            if b == 0 || b > data_bands {
+                                return Err(EngineError::BadRequest(format!(
+                                    "band index b{b} out of range (dataset has {data_bands} bands)"
+                                )));
+                            }
                         }
-                    }
-                    pq.bidx.clone()
-                };
-                band_descs = selected_bidx
-                    .iter()
-                    .map(|&b| {
-                        cogs[0]
-                            .index
-                            .band_descriptions
-                            .get((b - 1) as usize)
-                            .filter(|s| !s.is_empty())
-                            .cloned()
-                            .unwrap_or_else(|| format!("b{b}"))
-                    })
-                    .collect();
+                        pq.bidx.clone()
+                    };
+                    band_descs = if cogs.len() > 1 {
+                        selected_bidx
+                            .iter()
+                            .map(|&b| {
+                                pq.assets
+                                    .get((b - 1) as usize)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("b{b}"))
+                            })
+                            .collect()
+                    } else {
+                        selected_bidx
+                            .iter()
+                            .map(|&b| {
+                                cogs[0]
+                                    .index
+                                    .band_descriptions
+                                    .get((b - 1) as usize)
+                                    .filter(|s| !s.is_empty())
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("b{b}"))
+                            })
+                            .collect()
+                    };
+                }
                 dims
             }
         };
         let total_px = (out_w as usize).saturating_mul(out_h as usize);
-        let bands = BandRequest::MultiBand {
+        let bands = expr_bands_tmpl.clone().unwrap_or_else(|| BandRequest::MultiBand {
             bands_1based: selected_bidx.clone(),
-        };
-        let raw = match render_crs_bbox(
+        });
+        let raw = match render_scene_crs_bbox(
             engine,
             &cogs,
             eff_bbox,
@@ -5337,7 +5512,7 @@ async fn compute_mosaic_statistics_with_fold(
                     MAX_MEDIAN_BUFFER_BYTES,
                     "max_size, width, height, or band count",
                 )?;
-                let integer = reads_whole_numbers(pq.unscale, &bands, full.sample_type);
+                let integer = reads_whole_numbers(pq.unscale, &bands, sample_type);
                 let absent = pq.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
                 fold.insert(
                     Fold::new(method, nb, total_px, integer)
@@ -5359,7 +5534,7 @@ async fn compute_mosaic_statistics_with_fold(
             "max_size, width, height, or band count",
         )?;
         fold.add_le_bytes(&raw);
-        used_assets.push(u.clone());
+        used_assets.extend(scene.iter().cloned());
         if fold.is_done() {
             break;
         }
@@ -7161,10 +7336,13 @@ where
             | "/api.html"
     ) || matches!(
         segs.first().copied(),
-        Some("algorithms" | "colorMaps" | "tileMatrixSets" | "mosaicjson")
+        Some("algorithms" | "colorMaps" | "tileMatrixSets" | "mosaicjson" | "mosaic")
     ) {
-        let allow = if matches!(segs.as_slice(), ["mosaicjson", "validate" | "statistics" | "feature", ..]) {
+        let norm = normalize_mosaic_segs(segs.as_slice());
+        let allow = if matches!(norm.as_ref(), ["mosaic", "register"] | ["mosaicjson" | "mosaic", "validate" | "feature" | "points" | "profile", ..]) {
             "POST"
+        } else if matches!(norm.as_ref(), ["mosaicjson" | "mosaic", "statistics"]) {
+            "GET, POST, HEAD"
         } else {
             "GET, HEAD"
         };

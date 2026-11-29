@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,6 +16,87 @@ pub struct SceneEntry {
     pub bbox_3857: [f64; 4],
     /// Higher priority is composited first (front-to-back).
     pub priority: i64,
+}
+
+/// Multi-asset STAC scene returned by [`SceneCatalog::query_scenes_3857_async`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogScene {
+    pub id: Option<String>,
+    pub collection: Option<String>,
+    pub bbox_wgs84: Option<[f64; 4]>,
+    pub assets: BTreeMap<String, String>,
+}
+
+const DEFAULT_SCENE_ASSET_PRIORITY: &[&str] = &[
+    "visual",
+    "data",
+    "rendered_preview",
+    "B04",
+    "red",
+    "image",
+    "cog",
+    "tif",
+];
+
+impl CatalogScene {
+    /// Wrap a single asset URI into a `CatalogScene` under the default `"data"` key.
+    pub fn from_single_uri(uri: String) -> Self {
+        let mut assets = BTreeMap::new();
+        assets.insert("data".to_string(), uri);
+        Self {
+            id: None,
+            collection: None,
+            bbox_wgs84: None,
+            assets,
+        }
+    }
+
+    /// Resolve ordered asset hrefs for `requested` asset names.
+    ///
+    /// When `requested` is empty, returns the highest-priority single asset href.
+    /// When `requested` is non-empty, preserves `requested` order and returns `None` if any
+    /// requested asset is missing (unless `allow_flat_fallback` is true for flat single-URI
+    /// catalogs such as `InMemoryCatalog` / `MosaicJsonCatalog`).
+    pub fn resolve_hrefs(
+        &self,
+        requested: &[String],
+        allow_flat_fallback: bool,
+    ) -> Option<Vec<String>> {
+        if requested.is_empty() {
+            return self.primary_href().map(|h| vec![h.to_string()]);
+        }
+        if allow_flat_fallback && self.assets.len() == 1 && self.assets.contains_key("data") {
+            return self.assets.get("data").map(|h| vec![h.clone()]);
+        }
+        let mut out = Vec::with_capacity(requested.len());
+        for name in requested {
+            out.push(self.assets.get(name)?.clone());
+        }
+        Some(out)
+    }
+
+    pub fn primary_href(&self) -> Option<&str> {
+        for p in DEFAULT_SCENE_ASSET_PRIORITY {
+            if let Some(h) = self.assets.get(*p) {
+                return Some(h.as_str());
+            }
+        }
+        self.assets.values().next().map(String::as_str)
+    }
+}
+
+/// Dynamic query options passed to [`SceneCatalog::query_scenes_3857_async`].
+#[derive(Debug, Clone, Default)]
+pub struct CatalogQuery {
+    pub bbox_3857: [f64; 4],
+    pub grid: Option<cogzilla_raster::coverage::SampleGrid>,
+    pub assets: Vec<String>,
+    pub datetime: Option<String>,
+    pub collections: Vec<String>,
+    pub filter: Option<String>,
+    pub filter_lang: Option<String>,
+    pub scan_limit: Option<usize>,
+    pub sort_by_datetime: Option<bool>,
 }
 
 /// Inclusive nanosecond interval in UTC nanoseconds since `1970-01-01T00:00:00Z`.
@@ -277,6 +358,34 @@ pub trait SceneCatalog: Send + Sync {
         Box::pin(async move { Ok(out) })
     }
 
+    /// Multi-asset, filter-aware async query returning [`CatalogScene`] entries.
+    ///
+    /// Default blanket implementation wraps [`Self::query_bbox_3857_async`] so existing
+    /// `InMemoryCatalog` and `MosaicJsonCatalog` keep their sub-microsecond hot path.
+    fn query_scenes_3857_async<'a>(
+        &'a self,
+        q: &'a CatalogQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<CatalogScene>, crate::engine::EngineError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let uris = self
+                .query_bbox_3857_async(
+                    q.bbox_3857[0],
+                    q.bbox_3857[1],
+                    q.bbox_3857[2],
+                    q.bbox_3857[3],
+                    q.grid,
+                )
+                .await?;
+            Ok(uris.into_iter().map(CatalogScene::from_single_uri).collect())
+        })
+    }
+
     /// Query scenes whose bounding box intersects `[min_x, min_y, max_x, max_y]` AND whose
     /// acquisition timestamp intersects `range`. Catalogs without per-scene timestamps (e.g.
     /// MosaicJSON) return `Err(EngineError::BadRequest)` so dual-window differencing fails loud.
@@ -306,6 +415,39 @@ pub trait SceneCatalog: Send + Sync {
     /// Optional WGS84 `[west, south, east, north]` catalog bounds.
     fn bounds_wgs84(&self) -> Option<[f64; 4]> {
         None
+    }
+
+    fn minzoom(&self) -> u8 {
+        0
+    }
+
+    fn maxzoom(&self) -> u8 {
+        24
+    }
+
+    fn doc_version(&self) -> &str {
+        "1.0.0"
+    }
+
+    fn asset_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn supports_named_assets(&self) -> bool {
+        false
+    }
+
+    fn info_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "bounds": self.bounds_wgs84(),
+            "crs": "http://www.opengis.net/def/crs/EPSG/0/4326",
+            "minzoom": self.minzoom(),
+            "maxzoom": self.maxzoom(),
+            "mosaic_tilematrixset": "WebMercatorQuad",
+            "mosaic_minzoom": self.minzoom(),
+            "mosaic_maxzoom": self.maxzoom(),
+            "scenes": self.len(),
+        })
     }
 
     /// Total number of indexed scenes.
@@ -1078,6 +1220,22 @@ impl SceneCatalog for MosaicJsonCatalog {
         } else {
             None
         }
+    }
+
+    fn minzoom(&self) -> u8 {
+        self.minzoom
+    }
+
+    fn maxzoom(&self) -> u8 {
+        self.maxzoom
+    }
+
+    fn doc_version(&self) -> &str {
+        &self.doc_version
+    }
+
+    fn info_json(&self) -> serde_json::Value {
+        MosaicJsonCatalog::info_json(self)
     }
 
     fn len(&self) -> usize {

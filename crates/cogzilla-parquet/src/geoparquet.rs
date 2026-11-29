@@ -457,6 +457,7 @@ mod tests {
             num_rows: 1,
             row_groups: vec![],
             key_value_metadata: kv,
+            column_orders: vec![],
         };
         let parsed = parse_geo_metadata(&fmd).unwrap().unwrap();
         assert_eq!(parsed.primary_column, "geom");

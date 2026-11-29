@@ -476,6 +476,14 @@ pub(crate) struct ParsedQuery {
     pub(super) zarr_group: Option<String>,
     pub(super) zarr_sel: Vec<String>,
     pub(super) zarr_decode_times: bool,
+    /// Dynamic mosaic catalog query filters (`datetime`, `collections`, CQL2 `filter` + `filter-lang`,
+    /// `scan_limit`, `sort_by_datetime`) used by `/mosaic/{name}/*` and GeoParquet `/mosaic/tiles`.
+    pub(super) datetime: Option<String>,
+    pub(super) collections: Vec<String>,
+    pub(super) filter: Option<String>,
+    pub(super) filter_lang: Option<String>,
+    pub(super) scan_limit: Option<usize>,
+    pub(super) sort_by_datetime: Option<bool>,
     /// Bounded dual/multi-window mosaic temporal parameters (`datetime_a`..`datetime_d`,
     /// repeatable `datetime=`, and per-window `pixel_selection_{a..d}`).
     pub(super) datetime_a: Option<String>,
@@ -803,7 +811,7 @@ pub(super) fn validate_stac_datetime_range(raw: &str) -> bool {
 }
 
 /// Whether `s` is a date, or a date and a time, as RFC 3339 writes them.
-pub(super) fn looks_like_rfc3339_datetime(s: &str) -> bool {
+pub(crate) fn looks_like_rfc3339_datetime(s: &str) -> bool {
     let b = s.as_bytes();
     let digits = |from: usize, n: usize| {
         b.get(from..from + n)
@@ -988,6 +996,12 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         zarr_group: None,
         zarr_sel: Vec::new(),
         zarr_decode_times: true,
+        datetime: None,
+        collections: Vec::new(),
+        filter: None,
+        filter_lang: None,
+        scan_limit: None,
+        sort_by_datetime: None,
         datetime_a: None,
         datetime_b: None,
         datetime_c: None,
@@ -1809,6 +1823,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                 let dec = percent_decode(v);
                 let tr = dec.trim();
                 if !tr.is_empty() {
+                    pq.datetime = Some(tr.to_string());
                     pq.datetimes.push(tr.to_string());
                 }
             }
@@ -1860,6 +1875,34 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                     pq.zarr_decode_times = b;
                 }
             }
+            "collections" => {
+                for item in percent_decode(v).split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    pq.collections.push(item.to_string());
+                }
+            }
+            "filter" => {
+                let dec = percent_decode(v);
+                let tr = dec.trim();
+                if !tr.is_empty() {
+                    pq.filter = Some(tr.to_string());
+                }
+            }
+            "filter-lang" | "filter_lang" => {
+                let dec = percent_decode(v).trim().to_ascii_lowercase();
+                if matches!(dec.as_str(), "cql2-text" | "cql2-json") {
+                    pq.filter_lang = Some(dec);
+                } else if !dec.is_empty() {
+                    bad("expected 'cql2-text' or 'cql2-json'");
+                }
+            }
+            "scan_limit" => match v.trim().parse::<usize>() {
+                Ok(n) if n >= 1 => pq.scan_limit = Some(n),
+                _ => bad("expected positive integer scan_limit"),
+            },
+            "sort_by_datetime" => match parse_bool_encoded(v) {
+                Some(b) => pq.sort_by_datetime = Some(b),
+                None => bad("expected boolean"),
+            },
             "tiff_compression" => {
                 let dec = percent_decode(v).to_ascii_lowercase();
                 match dec.as_str() {

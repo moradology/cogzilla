@@ -15,7 +15,7 @@
 use serde_json::{Value, json};
 
 /// The CQL2 JSON for a CQL2 text filter.
-pub(super) fn to_json(text: &str) -> Result<Value, String> {
+pub(crate) fn to_json(text: &str) -> Result<Value, String> {
     let mut parser = Parser { src: text, pos: 0, depth: 0 };
     let expr = parser.expr()?;
     parser.skip_space();
@@ -31,7 +31,7 @@ pub(super) fn to_json(text: &str) -> Result<Value, String> {
 /// A filter given as CQL2 JSON where text was expected, as the reference's converter
 /// writes it back: operators in lower case, timestamps in UTC, every number a float, and
 /// nothing kept in an expression but what CQL2 puts there.
-pub(super) fn json_to_json(filter: &Value) -> Result<Value, String> {
+pub(crate) fn json_to_json(filter: &Value) -> Result<Value, String> {
     let expr = tidy(filter, 0)?;
     if op_of(&expr).is_none() || !is_boolean(&expr) {
         return Err("the filter is not a valid CQL2 boolean expression".into());
