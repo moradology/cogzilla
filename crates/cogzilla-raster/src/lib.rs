@@ -10,12 +10,14 @@ pub mod contours;
 pub mod coverage;
 pub mod dem;
 pub mod speckle;
+pub mod vector;
 pub use contours::{
     ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, march_contours,
 };
 pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb};
 pub use dem::{CurvatureKind, DemAlgorithm};
 pub use speckle::SpeckleAlgorithm;
+pub use vector::{UvFrame, VectorFieldAlgorithm, VectorKinematicsKind, VectorUnits};
 
 /// Pixel sample type shared by TIFF/COG, Zarr, kernel, codec, and server layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -164,7 +164,11 @@ pub(super) async fn render_non_mercator_tms_tile(
             let same_crs = cogs[0].index.geo_keys.projected_cs_type == Some(tms_def.epsg);
             let resample = if same_crs { query.resampling } else { query.reproject };
             let raw_values = ((want_array && !visual_array) || (tiff && pq.algorithm.is_none()))
-                && !matches!(bands, BandRequest::Terrain { .. });
+                && !matches!(bands, BandRequest::Terrain { .. })
+                && !matches!(
+                    bands,
+                    BandRequest::VectorField { algorithm, .. } if algorithm.is_rgba_output()
+                );
             if let Some(method) = query.selection.or((exact || raw_values).then_some(Selection::First)) {
                 let count = TileEngine::value_bands(&bands);
                 if n == 0 {

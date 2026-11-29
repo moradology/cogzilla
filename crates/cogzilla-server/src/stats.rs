@@ -17,7 +17,7 @@ pub use self::auto_rescale::AutoRescaleCache;
 pub use self::histogram::HistDtype;
 
 mod band_stats;
-mod bbox;
+pub(crate) mod bbox;
 pub mod contours;
 pub use self::bbox::{
     render_crs_bbox, render_exact_f64_array, render_mercator_bbox, render_native_preview,

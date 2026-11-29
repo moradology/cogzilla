@@ -506,7 +506,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
     // AlgorithmFactory JSON responses (/algorithms and /algorithms/{id})
     let algs = list_algorithms_json("http://localhost:8080");
     let list = algs["algorithms"].as_array().unwrap();
-    assert_eq!(list.len(), 29);
+    assert_eq!(list.len(), crate::algorithms::SUPPORTED_ALGORITHMS.len());
     assert_eq!(list[0]["id"], "hillshade");
     assert_eq!(get_algorithm_json("multidirectional_hillshade").unwrap()["title"], "Multidirectional Hillshade");
     let sr = get_algorithm_json("shaded_relief").unwrap();

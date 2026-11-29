@@ -2,7 +2,6 @@
 
 use super::*;
 use cogzilla_tiff::PlanarConfig;
-use crate::multi_asset::render_mixed_grid_bbox;
 
 async fn fetch_blocks_for_mask_mode(
     store: &cogzilla_io::CogStore,
@@ -347,6 +346,156 @@ pub async fn render_exact_f64_array(
 /// Native pixel-space preview renderer backing `/cog/preview*` and `/stac/preview*`,
 /// matching TiTiler / `rio-tiler`'s `Reader.preview()` (reads directly in source pixel space
 /// without reprojecting through an axis-aligned WGS84 bounding box).
+pub(crate) async fn render_native_preview_with_headers(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox_wgs84: [f64; 4],
+    width: u32,
+    height: u32,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+) -> Result<(Bytes, ExtraHeaders), EngineError> {
+    render_bbox_impl_with_headers(
+        engine,
+        cogs,
+        bbox_wgs84,
+        &cogzilla_proj::CrsModel::Geographic,
+        true,
+        width,
+        height,
+        None,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_wgs84_bbox_with_headers(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4],
+    width: u32,
+    height: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+) -> Result<(Bytes, ExtraHeaders), EngineError> {
+    render_bbox_impl_with_headers(
+        engine,
+        cogs,
+        bbox,
+        &cogzilla_proj::CrsModel::Geographic,
+        false,
+        width,
+        height,
+        poly_mask,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_crs_bbox_with_headers(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    width: u32,
+    height: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+) -> Result<(Bytes, ExtraHeaders), EngineError> {
+    render_bbox_impl_with_headers(
+        engine,
+        cogs,
+        bbox,
+        dst_crs,
+        false,
+        width,
+        height,
+        poly_mask,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_mercator_bbox_with_headers(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox_3857: [f64; 4],
+    width: u32,
+    height: u32,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+) -> Result<(Bytes, ExtraHeaders), EngineError> {
+    render_bbox_impl_with_headers(
+        engine,
+        cogs,
+        bbox_3857,
+        &cogzilla_proj::CrsModel::Epsg3857,
+        false,
+        width,
+        height,
+        None,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn render_native_preview(
     engine: &TileEngine,
@@ -503,8 +652,11 @@ pub async fn render_mercator_bbox(
     .await
 }
 
+pub(crate) type ExtraHeaders = Option<Box<[(hyper::header::HeaderName, hyper::header::HeaderValue)]>>;
+
 enum BboxRenderOutput {
     Bytes(Bytes),
+    BytesWithHeaders(Bytes, ExtraHeaders),
     Stats(serde_json::Value),
 }
 
@@ -774,7 +926,7 @@ pub async fn render_native_preview_stats(
     .await?
     {
         BboxRenderOutput::Stats(val) => Ok(val),
-        BboxRenderOutput::Bytes(raw) => {
+        BboxRenderOutput::Bytes(raw) | BboxRenderOutput::BytesWithHeaders(raw, _) => {
             let pixels: Vec<f32> = raw
                 .chunks_exact(4)
                 .take(n_px)
@@ -829,7 +981,7 @@ pub async fn render_wgs84_bbox_stats(
     .await?
     {
         BboxRenderOutput::Stats(val) => Ok(val),
-        BboxRenderOutput::Bytes(raw) => {
+        BboxRenderOutput::Bytes(raw) | BboxRenderOutput::BytesWithHeaders(raw, _) => {
             let pixels: Vec<f32> = raw
                 .chunks_exact(4)
                 .take(n_px)
@@ -942,7 +1094,53 @@ pub(crate) async fn render_bbox_impl(
     ))
     .await?
     {
-        BboxRenderOutput::Bytes(b) => Ok(b),
+        BboxRenderOutput::Bytes(b) | BboxRenderOutput::BytesWithHeaders(b, _) => Ok(b),
+        BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_bbox_impl_with_headers(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    width: u32,
+    height: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+) -> Result<(Bytes, ExtraHeaders), EngineError> {
+    match Box::pin(render_bbox_core(
+        engine,
+        cogs,
+        bbox,
+        dst_crs,
+        native_preview,
+        width,
+        height,
+        poly_mask,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        None,
+    ))
+    .await?
+    {
+        BboxRenderOutput::Bytes(b) => Ok((b, None)),
+        BboxRenderOutput::BytesWithHeaders(b, hdrs) => Ok((b, hdrs)),
         BboxRenderOutput::Stats(_) => unreachable!("fused_stats is None"),
     }
 }
@@ -1205,7 +1403,7 @@ async fn render_bbox_core(
         pm.check_work_budget(w.saturating_mul(h))?;
     }
     if cogs.len() > 1 && crate::engine::validate_multi_cog_grid(cogs, ifd_idx).is_err() {
-        return render_mixed_grid_bbox(
+        return crate::multi_asset::render_mixed_grid_bbox_with_headers(
             engine,
             cogs,
             bbox,
@@ -1225,7 +1423,10 @@ async fn render_bbox_core(
             None,
         )
         .await
-        .map(BboxRenderOutput::Bytes);
+        .map(|(b, hdrs)| match hdrs {
+            Some(h) => BboxRenderOutput::BytesWithHeaders(b, Some(h)),
+            None => BboxRenderOutput::Bytes(b),
+        });
     }
     let ifd = &primary.index.ifds[ifd_idx];
 
@@ -2079,6 +2280,10 @@ async fn render_bbox_core(
                     check_band(b)?;
                 }
             }
+            BandRequest::VectorField { bands_1based, .. } => {
+                check_band(bands_1based[0])?;
+                check_band(bands_1based[1])?;
+            }
         }
     }
 
@@ -2231,6 +2436,29 @@ async fn render_bbox_core(
     };
     // Shrinking convolution requests stay on the CPU, which widens the kernel like GDAL (the
     // shaders keep the fixed taps).
+    let vec_src_crs = crs.clone();
+    let vec_dst_crs = if native_preview { crs.clone() } else { dst_crs.clone() };
+    let vec_src_affine = ifd.pixel_to_crs;
+    let vec_eff_bbox = if native_preview {
+        if primary.index.is_georeferenced {
+            let corners = [
+                vec_src_affine.forward(0.0, 0.0),
+                vec_src_affine.forward(ifd.width as f64, 0.0),
+                vec_src_affine.forward(0.0, ifd.height as f64),
+                vec_src_affine.forward(ifd.width as f64, ifd.height as f64),
+            ];
+            [
+                corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min),
+                corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min),
+                corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max),
+                corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max),
+            ]
+        } else {
+            [0.0, 0.0, ifd.width as f64, ifd.height as f64]
+        }
+    } else {
+        bbox
+    };
     let gpu_ctx = engine.gpu.as_ref().filter(|_| !widen_kernel).map(|g| {
         let asset_ids: Vec<u64> = cogs.iter().map(|c| c.id).collect();
         (Arc::clone(g), Arc::clone(&engine.stats), primary.id, asset_ids)
@@ -2644,6 +2872,50 @@ async fn render_bbox_core(
                 return ((dx as f64 * mx).max(1e-6) as f32, (dy as f64 * my).max(1e-6) as f32);
             }
             (dx, dy)
+        };
+        let eval_vector_uv = |bands_1based: [u16; 2],
+                              algorithm: cogzilla_kernel::VectorFieldAlgorithm|
+         -> (Vec<f32>, Vec<f32>, usize) {
+            let halo = algorithm.halo_pixels() as usize;
+            let rw = w + 2 * halo;
+            let rh = h + 2 * halo;
+            let ru = get_band_refs(bands_1based[0], 0);
+            let rv = get_band_refs(bands_1based[1], 1);
+            let su = make_src!(&ru);
+            let sv = make_src!(&rv);
+            let mut u_ring = if halo == 0
+                && let Some(p) = plane_of(&su)
+            {
+                p[..w * h].to_vec()
+            } else {
+                sample_halo_ring(&su, &coord_map, halo)
+            };
+            let mut v_ring = if halo == 0
+                && let Some(p) = plane_of(&sv)
+            {
+                p[..w * h].to_vec()
+            } else {
+                sample_halo_ring(&sv, &coord_map, halo)
+            };
+            let rotate_to_dst = matches!(
+                algorithm,
+                cogzilla_kernel::VectorFieldAlgorithm::WindBarbs { .. }
+                    | cogzilla_kernel::VectorFieldAlgorithm::Quiver { .. }
+            );
+            let frame_grid = cogzilla_kernel::VectorFrameGrid::build(
+                &vec_src_crs,
+                &vec_src_affine,
+                &vec_dst_crs,
+                vec_eff_bbox,
+                w,
+                h,
+                halo,
+                algorithm.frame(),
+                None,
+                rotate_to_dst,
+            );
+            frame_grid.rotate_planes_in_place(&mut u_ring, &mut v_ring, rw, rh);
+            (u_ring, v_ring, halo)
         };
 
         // Real RawF32 / Npy output for single-band / expression / DEM / Terrain / RGB requests
@@ -3299,6 +3571,53 @@ async fn render_bbox_core(
                     });
                     out.put_slice(&g_plane);
                     out.put_slice(&b_plane);
+                }
+                BandRequest::VectorField {
+                    bands_1based,
+                    algorithm,
+                    ..
+                } => {
+                    let (u_ring, v_ring, halo) = eval_vector_uv(*bands_1based, *algorithm);
+                    if let Some(kind) = algorithm.kinematics_kind() {
+                        let metric_rows = vec_dst_crs.geo_metric_rows(vec_eff_bbox, w, h);
+                        let plane = cogzilla_kernel::eval_vector_kinematics(
+                            &u_ring,
+                            &v_ring,
+                            w,
+                            h,
+                            halo,
+                            &metric_rows,
+                            kind,
+                        );
+                        for v in &plane {
+                            out.put_slice(&v.to_le_bytes());
+                        }
+                    } else if let cogzilla_kernel::VectorFieldAlgorithm::WindPng {
+                        u_range,
+                        v_range,
+                        ..
+                    } = *algorithm
+                    {
+                        let range = cogzilla_kernel::resolve_vector_ranges(
+                            &u_ring, &v_ring, u_range, v_range,
+                        );
+                        let (packed, _) = cogzilla_kernel::pack_wind_rgba8(&u_ring, &v_ring, range);
+                        let n = w * h;
+                        let mut g_p = Vec::with_capacity(n * 4);
+                        let mut b_p = Vec::with_capacity(n * 4);
+                        let mut a_p = Vec::with_capacity(n * 4);
+                        out.reserve(n * 12);
+                        for i in 0..n {
+                            let off = i * 4;
+                            out.put_slice(&f32::from(packed[off]).to_le_bytes());
+                            g_p.extend_from_slice(&f32::from(packed[off + 1]).to_le_bytes());
+                            b_p.extend_from_slice(&f32::from(packed[off + 2]).to_le_bytes());
+                            a_p.extend_from_slice(&f32::from(packed[off + 3]).to_le_bytes());
+                        }
+                        out.put_slice(&g_p);
+                        out.put_slice(&b_p);
+                        out.put_slice(&a_p);
+                    }
                 }
             }
             let raw = out.freeze();
@@ -4129,6 +4448,66 @@ async fn render_bbox_core(
                             rgba[i * 4 + 3] = 255;
                         }
                     }
+                }
+            }
+            BandRequest::VectorField {
+                bands_1based,
+                algorithm,
+                rescale,
+                colormap,
+            } => {
+                let (u_ring, v_ring, halo) = eval_vector_uv(*bands_1based, *algorithm);
+                if let Some(kind) = algorithm.kinematics_kind() {
+                    let metric_rows = vec_dst_crs.geo_metric_rows(vec_eff_bbox, w, h);
+                    let plane = cogzilla_kernel::eval_vector_kinematics(
+                        &u_ring,
+                        &v_ring,
+                        w,
+                        h,
+                        halo,
+                        &metric_rows,
+                        kind,
+                    );
+                    let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+                    for (i, &v) in plane.iter().enumerate() {
+                        if !v.is_nan() {
+                            let c = map_color(v, rescale.0, inv, *colormap);
+                            rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
+                        }
+                    }
+                } else if let cogzilla_kernel::VectorFieldAlgorithm::WindPng {
+                    bit_depth,
+                    u_range,
+                    v_range,
+                    ..
+                } = *algorithm
+                {
+                    let range = cogzilla_kernel::resolve_vector_ranges(
+                        &u_ring, &v_ring, u_range, v_range,
+                    );
+                    let hdrs = crate::engine::wind_png_headers(range, bit_depth);
+                    if bit_depth == 16
+                        && matches!(format, OutputFormat::Png)
+                        && color_formula.is_none()
+                        && continuous_alpha.is_none()
+                    {
+                        let bytes = cogzilla_kernel::encode_wind_png_16(
+                            &u_ring, &v_ring, w as u32, h as u32, range,
+                        );
+                        return BboxRenderOutput::BytesWithHeaders(bytes, Some(hdrs));
+                    }
+                    let (packed, _) = cogzilla_kernel::pack_wind_rgba8(&u_ring, &v_ring, range);
+                    rgba.copy_from_slice(&packed);
+                    if let Some(cf) = color_formula {
+                        cf.apply_buffer_in_place(&mut rgba, 4);
+                    }
+                    if let Some(ref alpha) = continuous_alpha {
+                        cogzilla_kernel::apply_continuous_alpha_to_rgba(&mut rgba, alpha);
+                    }
+                    return BboxRenderOutput::BytesWithHeaders(
+                        encode_rgba_output_colour(w, h, &rgba, format, return_mask),
+                        Some(hdrs),
+                    );
                 }
             }
         }

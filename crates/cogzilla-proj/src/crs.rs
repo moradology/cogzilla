@@ -192,6 +192,22 @@ impl CrsModel {
         matches!(self.unshifted(), Self::Epsg3857)
     }
 
+    /// Returns `true` when parallels are horizontal and meridians are vertical (zero meridian
+    /// convergence everywhere: Geographic, `EPSG:3857`, World Mercator, Equirectangular, Mercator,
+    /// Cylindrical Equal Area).
+    #[inline]
+    pub fn is_cylindrical_or_geographic(&self) -> bool {
+        matches!(
+            self.unshifted(),
+            Self::Geographic
+                | Self::Epsg3857
+                | Self::WorldMercator
+                | Self::Equirectangular(_)
+                | Self::Mercator(_)
+                | Self::CylindricalEqualArea(_)
+        )
+    }
+
     /// Unwrap any outer `DatumShifted` wrapper to inspect the underlying projection model.
     #[inline]
     pub(crate) fn unshifted(&self) -> &Self {

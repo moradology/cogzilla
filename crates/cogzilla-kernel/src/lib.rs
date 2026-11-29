@@ -15,10 +15,13 @@ pub use colormap::{ColormapLut, ColormapName, CustomColormap};
 pub use expr_vm::ExprProgram;
 pub use render::{
     CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams, OutputFormat, PansharpenMethod,
-    PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm,
+    PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, UvFrame,
+    VectorFieldAlgorithm, VectorFrameGrid, VectorKinematicsKind, VectorUnits,
     apply_speckle_post_planes, coord_plan_scale, exact_coord_scale, grid_coord_scale,
     separable_coord_scale, empty_tile_bytes, encode_npy_f32_header, encode_npy_header,
-    encode_npy_typed, encode_npy_typed_f64, f32_npy_shape, is_valid_mask_sample, retype_f32_npy,
+    encode_npy_typed, encode_npy_typed_f64, encode_wind_png_16, encode_wind_png_output,
+    eval_vector_kinematics, f32_npy_shape, format_vector_range_header, is_valid_mask_sample,
+    pack_wind_rgba8, render_vector_tile, resolve_vector_ranges, retype_f32_npy,
     retype_f32_npy_with, retype_value_with_mask, encode_grey_rgba_tile, encode_rgba_tile,
     encode_terrain_pixel, encode_terrain_rgb, encode_terrarium_rgb, dem_gradient, eval_dem_stencil,
     eval_shaded_relief_pixel, eval_tpi_windowed, lupton_rgb_f32, lupton_rgb_u8, npy_descr,
@@ -28,8 +31,8 @@ pub use render::{
     render_terrain_tile, safe_rescale_denom, sample_cubic, kernel_widens, sample_f64_general,
     sample_f64_kernel_widened, sample_general, sample_general_scaled, sample_general_unwidened,
     sample_kernel_widened, speckle_filter_plane, speckle_filter_plane_f64_cropped,
-    speckle_filter_plane_into, speckle_filter_unpadded, widened_kernel_radius,
-    wrap_raw_f32_as_npy, WidenedSampler, separable_axes,
+    speckle_filter_plane_into, speckle_filter_unpadded, vector_direction, vector_from_bearing_deg,
+    vector_magnitude, widened_kernel_radius, wrap_raw_f32_as_npy, WidenedSampler, separable_axes,
     wrap_raw_f32_as_npy_with_alpha_mask, wrap_raw_f32_as_npy_with_mask,
 };
 pub use source::{

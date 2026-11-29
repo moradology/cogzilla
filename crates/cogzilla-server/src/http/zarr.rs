@@ -1222,6 +1222,7 @@ struct ZarrQuery {
     area_weighted: bool,
     stats_opts: Result<crate::stats::StatsOptions, String>,
     algorithm: Option<String>,
+    algorithm_params: Option<serde_json::Map<String, Value>>,
     algorithm_error: Option<String>,
     algorithm_params_unread: Option<String>,
     azimuth: f32,
@@ -1304,6 +1305,7 @@ impl ZarrQuery {
             area_weighted,
             stats_opts,
             algorithm: common.algorithm,
+            algorithm_params: common.algorithm_params,
             algorithm_error: common.algorithm_error,
             algorithm_params_unread: common.algorithm_params_unread,
             azimuth: common.azimuth,
@@ -1370,6 +1372,11 @@ enum ZarrAlg {
     Floor,
     Bitonal { threshold: f32 },
     Speckle(cogzilla_kernel::SpeckleAlgorithm),
+    VectorField {
+        alg: cogzilla_kernel::VectorFieldAlgorithm,
+        default_rescale: (f32, f32),
+        default_cmap: Option<ColormapName>,
+    },
 }
 
 struct ZarrRenderSpec {
@@ -1380,6 +1387,9 @@ struct ZarrRenderSpec {
 }
 
 impl ZarrRenderSpec {
+    fn is_vector_field(&self) -> bool {
+        matches!(self.alg, Some(ZarrAlg::VectorField { .. }))
+    }
     fn from_query(q: &ZarrQuery) -> Result<Self, ZarrError> {
         if !q.buffer.is_finite() || q.buffer < 0.0 || q.buffer > 256.0 {
             return Err(ZarrError::InvalidSelection {
@@ -1536,9 +1546,24 @@ impl ZarrRenderSpec {
                         looks: q.speckle_looks,
                         to_db: q.speckle_to_db,
                     }),
+                    AlgorithmId::Divergence
+                    | AlgorithmId::Vorticity
+                    | AlgorithmId::ShearStrain
+                    | AlgorithmId::WindPng => {
+                        let empty_map = serde_json::Map::new();
+                        let params_map = q.algorithm_params.as_ref().unwrap_or(&empty_map);
+                        let (alg, default_rescale, default_cmap) =
+                            super::algorithm_params::build_vector_field_algorithm(def.id, params_map)
+                                .map_err(|detail| ZarrError::InvalidSelection { detail })?;
+                        ZarrAlg::VectorField {
+                            alg,
+                            default_rescale,
+                            default_cmap,
+                        }
+                    }
                     _ => {
                         return Err(ZarrError::InvalidSelection {
-                            detail: format!("algorithm '{name}' is not supported on single-band /zarr/*"),
+                            detail: format!("algorithm '{name}' is not supported on /zarr/*"),
                         });
                     }
                 };
@@ -1548,6 +1573,14 @@ impl ZarrRenderSpec {
                     return Err(ZarrError::InvalidSelection {
                         detail: format!(
                             "rescale=auto / percentile rescale is not supported with DEM algorithm '{name}'"
+                        ),
+                    });
+                }
+                if matches!(parsed, ZarrAlg::VectorField { .. }) && q.variables.len() != 2 {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: format!(
+                            "vector field algorithm '{name}' requires 2 variables (?variables=u&variables=v), got {}",
+                            q.variables.len()
                         ),
                     });
                 }
@@ -2322,7 +2355,6 @@ impl ZarrBandSelection {
 
 /// Select two matching spatial `(U, V)` variables from `?variables=u&variables=v`
 /// (or `?variables=u,v`), verifying identical spatial dimensions, CRS, and affine geotransform.
-#[cfg_attr(not(test), allow(dead_code))]
 async fn select_zarr_variable_pair<'a>(
     store: &ServerZarrStore,
     hierarchy: &'a ZarrHierarchy,
@@ -2913,7 +2945,7 @@ async fn handle_tile(
         });
     }
 
-    let _spec = ZarrRenderSpec::from_query(q)?;
+    let spec = ZarrRenderSpec::from_query(q)?;
     let out_dim = (tile_size as f32 + 2.0 * q.buffer).round() as u32;
     let Some(tile_bounds) = tms.tile_bounds(z, x, y, q.buffer, tile_size) else {
         return Err(ZarrError::NotFound {
@@ -2928,9 +2960,14 @@ async fn handle_tile(
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     // Honour GeoZarr / OME-Zarr `multiscales` when `?group=` is not explicitly pinned (#375).
     let mut effective_group = q.group.clone();
+    let pyramid_var = if spec.is_vector_field() {
+        q.variables.first().map(String::as_str)
+    } else {
+        q.variable.as_deref()
+    };
     if effective_group.is_none()
         && let Ok(root_g) = hierarchy.group(None)
-        && let Ok(Some(pyr)) = MultiscalePyramid::discover(&hierarchy, &root_g, q.variable.as_deref())
+        && let Ok(Some(pyr)) = MultiscalePyramid::discover(&hierarchy, &root_g, pyramid_var)
     {
         let base_lvl = &pyr.levels[0];
         if let Ok(base_g) = hierarchy.group(Some(&base_lvl.group_path))
@@ -2948,6 +2985,54 @@ async fn handle_tile(
             let chosen = pyr.select_for_downsample(req_downsample);
             effective_group = Some(chosen.group_path.clone());
         }
+    }
+
+    if let Some(ZarrAlg::VectorField { .. }) = spec.alg {
+        if ext_opt == Some("geojson") {
+            return Err(ZarrError::InvalidSelection {
+                detail: ".geojson tile output is only supported when algorithm=contours".into(),
+            });
+        }
+        let (fmt, content_type) = parse_output_format(ext_opt, q.format.as_deref());
+        let cache_key = format!("{path}?{raw_query}#{validator}");
+        let rendered = engine
+            .tile_cache
+            .get_or_render_with_etag_and_headers(cache_key, || async {
+                let (body, hdrs) = render_zarr_vector_rect_with_headers(
+                    &store,
+                    &hierarchy,
+                    effective_group.as_deref(),
+                    &dst_crs,
+                    tile_bounds,
+                    tms.epsg,
+                    out_dim,
+                    out_dim,
+                    None,
+                    q,
+                    &spec,
+                    fmt,
+                )
+                .await
+                .map_err(zarr_err_to_engine_err)?;
+                Ok((body, content_type, None, hdrs))
+            })
+            .await;
+        engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
+        return match rendered {
+            Ok(mut cached) => {
+                if validator.starts_with("icechunk:") {
+                    cached.etag = Some(crate::tile_cache::compute_tile_etag(
+                        Some(&validator),
+                        &cached.bytes,
+                    ));
+                }
+                let mut resp = binary_ok_from_cached_tile(cached, if_none_match);
+                let is_crs84 = tms_id == "WorldCRS84Quad";
+                super::attach_geo_headers(&mut resp, tile_bounds, Some(tms.epsg), is_crs84);
+                Ok(resp)
+            }
+            Err(e) => Ok(super::error_to_full_http_response(&e)),
+        };
     }
     let sel_var = select_variable(&hierarchy, effective_group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(effective_group.as_deref())?;
@@ -3043,7 +3128,7 @@ async fn handle_tile(
 
     let rendered = engine
         .tile_cache
-        .get_or_render_with_etag(cache_key, || async {
+        .get_or_render_with_etag_and_headers(cache_key, || async {
             let mut q_res = q.clone();
             let auto_etag = match &selection {
                 ZarrBandSelection::Single(_) => {
@@ -3172,7 +3257,7 @@ async fn handle_tile(
                 .await
                 .map_err(zarr_err_to_engine_err)?
             };
-            Ok((body, content_type, auto_etag))
+            Ok((body, content_type, auto_etag, None))
         })
         .await;
 
@@ -3347,6 +3432,316 @@ async fn render_zarr_rect_bytes(
     )
     .await?;
     Ok(encode_zarr_plane_with_halo(&plane, out_w, out_h, halo, dst_bounds, dst_epsg, q, &spec, fmt))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sample_zarr_vector_pair_planes(
+    store: &ServerZarrStore,
+    hierarchy: &ZarrHierarchy,
+    group_path: Option<&str>,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+    out_w: u32,
+    out_h: u32,
+    alg: cogzilla_kernel::VectorFieldAlgorithm,
+    q: &ZarrQuery,
+) -> Result<(Vec<f32>, Vec<f32>, ZarrGeo, usize, Option<(String, String)>), ZarrError> {
+    let (u_var, v_var, geo, u_sel, v_sel) =
+        select_zarr_variable_pair(store, hierarchy, group_path, q).await?;
+    let ifd_w = u_var.meta.shape[u_var.dims.x_axis] as u32;
+    let ifd_h = u_var.meta.shape[u_var.dims.y_axis] as u32;
+    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
+        dim: geo.x_dim.clone(),
+        index: 0,
+        detail: "singular affine transform".into(),
+    })?;
+
+    let [min_x, min_y, max_x, max_y] = dst_bounds;
+    let step_x = (max_x - min_x) / (out_w.max(1) as f64);
+    let step_y = (max_y - min_y) / (out_h.max(1) as f64);
+    let same_3857 =
+        matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
+    let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
+
+    let halo = alg.halo_pixels() as usize;
+    let grid_w = (out_w as usize) + 2 * halo;
+    let grid_h = (out_h as usize) + 2 * halo;
+    let n_px = grid_w * grid_h;
+    let mut u_coords = vec![f32::NAN; n_px];
+    let mut v_coords = vec![f32::NAN; n_px];
+    let mut min_u = f32::INFINITY;
+    let mut max_u = f32::NEG_INFINITY;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    let mut any_in = false;
+    let fw = ifd_w as f32;
+    let fh = ifd_h as f32;
+
+    for py_g in 0..grid_h {
+        let py_s = py_g as isize - halo as isize;
+        let dy = max_y - (py_s as f64 + 0.5) * step_y;
+        let row_off = py_g * grid_w;
+        let row_in_interior = py_g >= halo && py_g < halo + (out_h as usize);
+        for px_g in 0..grid_w {
+            let px_s = px_g as isize - halo as isize;
+            let dx = min_x + (px_s as f64 + 0.5) * step_x;
+            let (sx, sy) = if same_3857 || same_geo {
+                (dx, dy)
+            } else {
+                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
+                if !lon.is_finite() || !lat.is_finite() {
+                    continue;
+                }
+                geo.crs.model.from_lonlat_deg(lon, lat)
+            };
+            if sx.is_finite() && sy.is_finite() {
+                let (col, row) = crs_to_pixel.forward(sx, sy);
+                let uu = (col - 0.5) as f32;
+                let vv = (row - 0.5) as f32;
+                u_coords[row_off + px_g] = uu;
+                v_coords[row_off + px_g] = vv;
+                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
+                    if row_in_interior && px_g >= halo && px_g < halo + (out_w as usize) {
+                        any_in = true;
+                    }
+                    min_u = min_u.min(uu);
+                    max_u = max_u.max(uu);
+                    min_v = min_v.min(vv);
+                    max_v = max_v.max(vv);
+                }
+            }
+        }
+    }
+
+    if !any_in {
+        return Err(ZarrError::NotFound {
+            key: "requested bbox/tile lies outside Zarr dataset bounds".into(),
+        });
+    }
+
+    let pad = 2u32;
+    let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
+    let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
+    let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
+    let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
+
+    let caps = ZarrCaps::from_env();
+    let wb_u =
+        read_zarr_window_for_query(store, &u_var, &u_sel, wx0, wy0, wx1, wy1, 16, &caps, q).await?;
+    let wb_v =
+        read_zarr_window_for_query(store, &v_var, &v_sel, wx0, wy0, wx1, wy1, 16, &caps, q).await?;
+    let refs_u = wb_u.block_refs();
+    let refs_v = wb_v.block_refs();
+    let src_u = configure_band_source(&wb_u, &refs_u, q, &u_sel);
+    let src_v = configure_band_source(&wb_v, &refs_v, q, &v_sel);
+
+    let mode = q.resample_mode();
+    let mut u_ring = vec![f32::NAN; n_px];
+    let mut v_ring = vec![f32::NAN; n_px];
+    for i in 0..n_px {
+        let uu = u_coords[i];
+        let vv = v_coords[i];
+        if uu.is_finite() && vv.is_finite() {
+            u_ring[i] = sample_general(&src_u, uu, vv, mode);
+            v_ring[i] = sample_general(&src_v, uu, vv, mode);
+        }
+    }
+
+    let cf_pair = u_var
+        .meta
+        .attributes
+        .get("standard_name")
+        .and_then(|v| v.as_str())
+        .zip(
+            v_var
+                .meta
+                .attributes
+                .get("standard_name")
+                .and_then(|v| v.as_str()),
+        )
+        .map(|(a, b)| (a.to_string(), b.to_string()));
+    let rotate_to_dst = matches!(
+        alg,
+        cogzilla_kernel::VectorFieldAlgorithm::WindBarbs { .. }
+            | cogzilla_kernel::VectorFieldAlgorithm::Quiver { .. }
+    );
+    let frame_grid = cogzilla_kernel::VectorFrameGrid::build(
+        &geo.crs.model,
+        &geo.affine,
+        dst_crs,
+        dst_bounds,
+        out_w as usize,
+        out_h as usize,
+        halo,
+        alg.frame(),
+        cf_pair.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+        rotate_to_dst,
+    );
+    frame_grid.rotate_planes_in_place(&mut u_ring, &mut v_ring, grid_w, grid_h);
+
+    Ok((u_ring, v_ring, geo, halo, cf_pair))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_zarr_vector_rect_with_headers(
+    store: &ServerZarrStore,
+    hierarchy: &ZarrHierarchy,
+    group_path: Option<&str>,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    out_w: u32,
+    out_h: u32,
+    poly_mask_bits: Option<&[bool]>,
+    q: &ZarrQuery,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+) -> Result<(Bytes, crate::stats::bbox::ExtraHeaders), ZarrError> {
+    let Some(ZarrAlg::VectorField {
+        alg,
+        default_rescale,
+        default_cmap,
+    }) = spec.alg
+    else {
+        return Err(ZarrError::InvalidSelection {
+            detail: "expected a vector field algorithm".into(),
+        });
+    };
+    let (mut u_ring, mut v_ring, _geo, halo, _cf_pair) = sample_zarr_vector_pair_planes(
+        store,
+        hierarchy,
+        group_path,
+        dst_crs,
+        dst_bounds,
+        out_w,
+        out_h,
+        alg,
+        q,
+    )
+    .await?;
+    let w = out_w as usize;
+    let h = out_h as usize;
+    if let Some(kind) = alg.kinematics_kind() {
+        let metric_rows = dst_crs.geo_metric_rows(dst_bounds, w, h);
+        let mut plane = cogzilla_kernel::eval_vector_kinematics(
+            &u_ring,
+            &v_ring,
+            w,
+            h,
+            halo,
+            &metric_rows,
+            kind,
+        );
+        if let Some(keep) = poly_mask_bits {
+            for (px, &ok) in plane.iter_mut().zip(keep.iter()) {
+                if !ok {
+                    *px = f32::NAN;
+                }
+            }
+        }
+        let bytes = match fmt {
+            OutputFormat::Npy => encode_zarr_npy(&plane, out_w, out_h, q.return_mask),
+            OutputFormat::RawF32 => {
+                let raw = f32_plane_to_le_bytes(&plane);
+                encode_geotiff_f32(out_w, out_h, &raw, dst_bounds, dst_epsg, q.return_mask)
+            }
+            _ => {
+                let mut rgba = vec![0u8; plane.len() * 4];
+                let (rmin, rmax) = q.numeric_rescale().unwrap_or(default_rescale);
+                let denom = if (rmax - rmin).abs() < 1e-12 {
+                    1.0
+                } else {
+                    rmax - rmin
+                };
+                if let Some(ref custom) = spec.custom_cmap {
+                    let inv_range = 255.0 / denom;
+                    for (i, &val) in plane.iter().enumerate() {
+                        if val.is_finite() {
+                            rgba[i * 4..i * 4 + 4].copy_from_slice(&custom.lookup(val, rmin, inv_range));
+                        }
+                    }
+                } else {
+                    let cmap = if !q.colormap_explicit {
+                        default_cmap.unwrap_or_else(|| q.colormap())
+                    } else {
+                        q.colormap()
+                    };
+                    let lut = cmap.lut();
+                    for (i, &val) in plane.iter().enumerate() {
+                        if val.is_finite() {
+                            let norm = ((val - rmin) / denom).clamp(0.0, 1.0);
+                            let idx = (norm * 255.0).round() as usize;
+                            let c = lut.rgb[idx];
+                            rgba[i * 4] = c[0];
+                            rgba[i * 4 + 1] = c[1];
+                            rgba[i * 4 + 2] = c[2];
+                            rgba[i * 4 + 3] = 255;
+                        }
+                    }
+                }
+                if let Some(ref cf) = spec.color_formula {
+                    cf.apply_buffer_in_place(&mut rgba, 4);
+                }
+                encode_rgba_output(w, h, &rgba, fmt, q.return_mask)
+            }
+        };
+        return Ok((bytes, None));
+    }
+
+    if let Some(keep) = poly_mask_bits {
+        for ((u, v), &ok) in u_ring.iter_mut().zip(v_ring.iter_mut()).zip(keep.iter()) {
+            if !ok {
+                *u = f32::NAN;
+                *v = f32::NAN;
+            }
+        }
+    }
+
+    if let cogzilla_kernel::VectorFieldAlgorithm::WindPng {
+        bit_depth,
+        u_range,
+        v_range,
+        ..
+    } = alg
+    {
+        let range = cogzilla_kernel::resolve_vector_ranges(&u_ring, &v_ring, u_range, v_range);
+        let hdrs = crate::engine::wind_png_headers(range, bit_depth);
+        if bit_depth == 16 && matches!(fmt, OutputFormat::Png) && spec.color_formula.is_none() {
+            let bytes = cogzilla_kernel::encode_wind_png_16(&u_ring, &v_ring, out_w, out_h, range);
+            return Ok((bytes, Some(hdrs)));
+        }
+        let (mut rgba, _) = cogzilla_kernel::pack_wind_rgba8(&u_ring, &v_ring, range);
+        if let Some(ref cf) = spec.color_formula {
+            cf.apply_buffer_in_place(&mut rgba, 4);
+        }
+        let bytes = match fmt {
+            OutputFormat::Npy => {
+                let n = w * h;
+                let mut planar = vec![f32::NAN; n * 4];
+                for i in 0..n {
+                    if rgba[i * 4 + 3] > 0 {
+                        planar[i] = f32::from(rgba[i * 4]);
+                        planar[n + i] = f32::from(rgba[i * 4 + 1]);
+                        planar[2 * n + i] = f32::from(rgba[i * 4 + 2]);
+                        planar[3 * n + i] = f32::from(rgba[i * 4 + 3]);
+                    }
+                }
+                encode_npy_typed(&planar, 4, h, w, SampleType::Uint8, None, q.return_mask)
+            }
+            OutputFormat::RawF32 => crate::geotiff::encode_geotiff_rgba(
+                out_w,
+                out_h,
+                &rgba,
+                dst_bounds,
+                dst_epsg,
+                q.return_mask,
+            ),
+            _ => crate::stats::encode_rgba_output_colour(w, h, &rgba, fmt, q.return_mask),
+        };
+        return Ok((bytes, Some(hdrs)));
+    }
+
+    Ok((Bytes::new(), None))
 }
 
 fn zarr_contour_spec(q: &ZarrQuery) -> Result<crate::stats::contours::ContourExtractSpec, ZarrError> {
@@ -4000,8 +4395,51 @@ async fn handle_preview(
     raw_query: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let _spec = ZarrRenderSpec::from_query(q)?;
+    let spec = ZarrRenderSpec::from_query(q)?;
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
+    if spec.is_vector_field() {
+        let (u_var, _v_var, geo, _, _) =
+            select_zarr_variable_pair(&store, &hierarchy, q.group.as_deref(), q).await?;
+        let ifd_w = u_var.meta.shape[u_var.dims.x_axis] as u32;
+        let ifd_h = u_var.meta.shape[u_var.dims.y_axis] as u32;
+        let (out_w, out_h) = match dims {
+            Some((w, h)) => (w, h),
+            None => {
+                let max_s = q.max_size.unwrap_or(1024);
+                if max_s == 0 || (ifd_w <= max_s && ifd_h <= max_s) {
+                    (ifd_w.min(2048), ifd_h.min(2048))
+                } else {
+                    let scale = (max_s as f64) / (ifd_w.max(ifd_h) as f64);
+                    (
+                        ((ifd_w as f64 * scale).round() as u32).max(1),
+                        ((ifd_h as f64 * scale).round() as u32).max(1),
+                    )
+                }
+            }
+        };
+        let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
+        let dst_epsg = geo.crs.epsg.unwrap_or(4326);
+        let etag_key = format!("zarr:preview:{out_w}x{out_h}?{raw_query}#{validator}");
+        let (body, hdrs) = render_zarr_vector_rect_with_headers(
+            &store,
+            &hierarchy,
+            q.group.as_deref(),
+            &geo.crs.model,
+            geo.bounds,
+            dst_epsg,
+            out_w,
+            out_h,
+            None,
+            q,
+            &spec,
+            fmt,
+        )
+        .await?;
+        let mut resp = binary_ok_with_etag(body, content_type, &etag_key, if_none_match);
+        super::attach_extra_headers(&mut resp, hdrs.as_deref());
+        super::attach_geo_headers(&mut resp, geo.bounds, Some(dst_epsg), false);
+        return Ok(resp);
+    }
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
@@ -4105,7 +4543,7 @@ async fn handle_bbox(
     raw_query: &str,
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let _spec = ZarrRenderSpec::from_query(q)?;
+    let spec = ZarrRenderSpec::from_query(q)?;
     let parts: Vec<f64> = bbox_str
         .split(',')
         .filter_map(|s| s.trim().parse::<f64>().ok())
@@ -4147,6 +4585,30 @@ async fn handle_bbox(
     };
 
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
+    if spec.is_vector_field() {
+        let (out_w, out_h) = dims.unwrap_or((256, 256));
+        let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
+        let etag_key = format!("zarr:bbox:{bbox_str}:{out_w}x{out_h}?{raw_query}#{validator}");
+        let (body, hdrs) = render_zarr_vector_rect_with_headers(
+            &store,
+            &hierarchy,
+            q.group.as_deref(),
+            &dst_crs,
+            dst_bounds,
+            dst_epsg,
+            out_w,
+            out_h,
+            None,
+            q,
+            &spec,
+            fmt,
+        )
+        .await?;
+        let mut resp = binary_ok_with_etag(body, content_type, &etag_key, if_none_match);
+        super::attach_extra_headers(&mut resp, hdrs.as_deref());
+        super::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
+        return Ok(resp);
+    }
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;

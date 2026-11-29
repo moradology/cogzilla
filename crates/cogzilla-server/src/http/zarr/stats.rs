@@ -83,10 +83,130 @@ pub(super) async fn handle_statistics(
     let ndjson = super::super::statistics::wants_ndjson(accept_hdr, q.format.as_deref());
     super::super::statistics::reject_zones_url_with_body(q.zones_url.as_deref(), &body_bytes)?;
 
+    if let Some(name) = q.algorithm.as_deref()
+        && let Some(def) = crate::algorithms::lookup_algorithm(name)
+        && def.is_visual_only()
+    {
+        return Err(EngineError::BadRequest(format!(
+            "algorithm '{}' produces visual colorized RGB and is not supported on /statistics",
+            def.name
+        )));
+    }
+    let spec = ZarrRenderSpec::from_query(q).map_err(zarr_err_to_engine_err)?;
+    let _opts = q
+        .stats_opts
+        .as_ref()
+        .map_err(|detail| EngineError::BadRequest(detail.clone()))?;
+
     let (store, hierarchy, _validator) = open_store_and_hierarchy(&engine.store, q)
         .await
         .map_err(zarr_err_to_engine_err)?;
     let eff_group = resolve_eff_group(&hierarchy, q);
+    if let Some(super::ZarrAlg::VectorField { alg, .. }) = spec.alg {
+        let kind = alg.kinematics_kind().ok_or_else(|| {
+            EngineError::BadRequest(format!(
+                "algorithm '{}' produces visual output and is not supported on /statistics",
+                q.algorithm.as_deref().unwrap_or("vector")
+            ))
+        })?;
+        let (u_var, _v_var, geo, _, _) =
+            super::select_zarr_variable_pair(&store, &hierarchy, eff_group.as_deref(), q)
+                .await
+                .map_err(zarr_err_to_engine_err)?;
+        let ifd_w = u_var.meta.shape[u_var.dims.x_axis] as u32;
+        let ifd_h = u_var.meta.shape[u_var.dims.y_axis] as u32;
+        let max_s = q.max_size.unwrap_or(1024);
+        let (out_w, out_h) = if max_s == 0 || (ifd_w <= max_s && ifd_h <= max_s) {
+            (ifd_w.min(2048), ifd_h.min(2048))
+        } else {
+            let scale = (max_s as f64) / (ifd_w.max(ifd_h) as f64);
+            (
+                ((ifd_w as f64 * scale).round() as u32).max(1),
+                ((ifd_h as f64 * scale).round() as u32).max(1),
+            )
+        };
+        let eval_kinematics_over_bounds = |dst_crs: CrsModel, bounds: [f64; 4], w: u32, h: u32, mask: Option<PolygonMask>| {
+            let store_ref = &store;
+            let hierarchy_ref = &hierarchy;
+            let eff_group_ref = eff_group.clone();
+            let alg_name = q.algorithm.clone().unwrap_or_else(|| "vector".into());
+            async move {
+                let (u_ring, v_ring, _, halo, _) = super::sample_zarr_vector_pair_planes(
+                    store_ref,
+                    hierarchy_ref,
+                    eff_group_ref.as_deref(),
+                    &dst_crs,
+                    bounds,
+                    w,
+                    h,
+                    alg,
+                    q,
+                )
+                .await
+                .map_err(zarr_err_to_engine_err)?;
+                let metric_rows = dst_crs.geo_metric_rows(bounds, w as usize, h as usize);
+                let mut plane = cogzilla_kernel::eval_vector_kinematics(
+                    &u_ring,
+                    &v_ring,
+                    w as usize,
+                    h as usize,
+                    halo,
+                    &metric_rows,
+                    kind,
+                );
+                if let Some(m) = mask {
+                    let keep = m.rasterize_all_touched(w as usize, h as usize, bounds, &dst_crs);
+                    for (px, &ok) in plane.iter_mut().zip(keep.iter()) {
+                        if !ok {
+                            *px = f32::NAN;
+                        }
+                    }
+                }
+                Ok::<_, EngineError>(json!({
+                    "b1": compute_f32_band_stats(&plane, &alg_name, _opts)
+                }))
+            }
+        };
+        if *method == Method::GET || body_bytes.is_empty() {
+            let doc = eval_kinematics_over_bounds(geo.crs.model.clone(), geo.bounds, out_w, out_h, None).await?;
+            return Ok(super::super::plain_resp(
+                StatusCode::OK,
+                Bytes::from(doc.to_string()),
+                "application/json",
+            ));
+        }
+        let mut geojson: Value = serde_json::from_slice(&body_bytes)
+            .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
+        let coord_crs_model = match q.coord_crs {
+            Some(code) => Some(CrsModel::from_epsg(code).map_err(|e| {
+                EngineError::BadRequest(format!("unsupported coord_crs EPSG:{code}: {e}"))
+            })?),
+            None => None,
+        };
+        let (mask, wgs_bbox) = PolygonMask::from_geojson_in_crs(&geojson, coord_crs_model.as_ref())?;
+        let (mw, mh) = super::super::aspect_preserving_dims(wgs_bbox, q.max_size.unwrap_or(512).clamp(1, 2048));
+        let stats = eval_kinematics_over_bounds(CrsModel::Geographic, wgs_bbox, mw, mh, Some(mask)).await?;
+        let out = if geojson.get("type").and_then(Value::as_str) == Some("Feature") {
+            if !geojson.get("properties").is_some_and(Value::is_object) {
+                geojson["properties"] = json!({});
+            }
+            geojson["properties"]["statistics"] = stats;
+            geojson
+        } else {
+            json!({
+                "type": "Feature",
+                "geometry": geojson,
+                "properties": { "statistics": stats },
+            })
+        };
+        return Ok(super::super::statistics::format_statistics_response(
+            out,
+            q.return_geometry,
+            ndjson,
+            None,
+        ));
+    }
+
     let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())
         .map_err(zarr_err_to_engine_err)?;
     let group = hierarchy
@@ -651,6 +771,56 @@ pub(super) async fn handle_post_feature(
 
     let spec = ZarrRenderSpec::from_query(q)?;
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
+    if spec.is_vector_field() {
+        let (out_w, out_h) = dims.unwrap_or((256, 256));
+        let dst_epsg = q.dst_crs.or(q.coord_crs).unwrap_or(4326);
+        let dst_crs = CrsModel::from_epsg(dst_epsg).map_err(|e| ZarrError::UnsupportedCrs {
+            crs: format!("EPSG:{dst_epsg}"),
+            detail: e.to_string(),
+        })?;
+        let dst_bounds = if q.coord_crs == Some(dst_epsg) {
+            mask.raw_bbox
+        } else if dst_crs.is_wgs84_degrees() {
+            wgs_bbox
+        } else if let Some(b) = mask.bbox_in_crs(&dst_crs) {
+            b
+        } else {
+            super::super::geo::reproject_wgs84_bounds(wgs_bbox, &dst_crs).map_err(|e| {
+                ZarrError::InvalidSelection {
+                    detail: e.to_string(),
+                }
+            })?
+        };
+        let poly_mask = q.shape_mask.then(|| {
+            mask.rasterize_all_touched(out_w as usize, out_h as usize, dst_bounds, &dst_crs)
+        });
+        let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
+        let (encoded, hdrs) = super::render_zarr_vector_rect_with_headers(
+            &store,
+            &hierarchy,
+            q.group.as_deref(),
+            &dst_crs,
+            dst_bounds,
+            dst_epsg,
+            out_w,
+            out_h,
+            poly_mask.as_deref(),
+            q,
+            &spec,
+            fmt,
+        )
+        .await?;
+        let _ = validator;
+        let mut resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, HeaderValue::from_static(content_type))
+            .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
+            .body(Full::new(encoded))
+            .unwrap();
+        super::super::attach_extra_headers(&mut resp, hdrs.as_deref());
+        super::super::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
+        return Ok(resp);
+    }
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;

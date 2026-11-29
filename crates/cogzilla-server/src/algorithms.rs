@@ -45,14 +45,19 @@ pub enum AlgorithmId {
     GammaMap,
     LuptonRgb,
     Pansharpen,
+    Divergence,
+    Vorticity,
+    ShearStrain,
+    WindPng,
 }
 
 /// Dispatch family for an algorithm: neighbourhood/terrain DEM kernel, spatial windowed
-/// filter (e.g. SAR speckle), or per-pixel band math.
+/// filter (e.g. SAR speckle), vector field kinematics/encoding, or per-pixel band math.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlgorithmKind {
     Dem,
     Windowed,
+    VectorField,
     BandMath,
 }
 
@@ -79,6 +84,12 @@ pub enum ParamKind {
     StringEnum(&'static [&'static str]),
     /// Optional list of numbers (`number[] | null`).
     FloatList,
+    /// Optional 2-element `[min, max]` float range (`[number, number] | null`).
+    FloatPair,
+    /// Discrete integer choices (e.g. `bit_depth` in `[8, 16]`).
+    IntEnum(&'static [i64]),
+    /// Color string (`#RRGGBB`, `#RRGGBBAA`, CSS name) or `[r, g, b[, a]]` byte array.
+    Color,
 }
 
 /// Default value advertised in `/algorithms/{id}` JSON schema.
@@ -156,17 +167,18 @@ impl OutputDtype {
 }
 
 impl AlgorithmDef {
-    /// True for algorithms that directly emit 3-band colorized RGB/RGBA bytes (`shaded_relief`,
-    /// `contours`, `terrarium`, `terrainrgb`), bypassing post-render `shown_array` re-rescaling.
+    /// True for algorithms that directly emit 3- or 4-band colorized RGB/RGBA bytes (`shaded_relief`,
+    /// `contours`, `terrarium`, `terrainrgb`, `wind_png`, `wind_barbs`, `quiver`), bypassing
+    /// post-render `shown_array` re-rescaling.
     pub const fn emits_color_bytes(&self) -> bool {
-        matches!(self.out_bands, Some(3))
+        matches!(self.out_bands, Some(3 | 4))
             && matches!(self.out_dtype, OutputDtype::Fixed(SampleType::Uint8))
     }
 
-    /// True for visual cartographic RGB composites whose outputs are not quantitative inputs
-    /// for `/statistics` (`shaded_relief`).
+    /// True for visual cartographic RGB/RGBA outputs that are not quantitative scalar inputs
+    /// for `/statistics` (`shaded_relief`, `wind_png`, `wind_barbs`, `quiver`).
     pub const fn is_visual_only(&self) -> bool {
-        matches!(self.id, AlgorithmId::ShadedRelief)
+        matches!(self.id, AlgorithmId::ShadedRelief | AlgorithmId::WindPng)
     }
 }
 
@@ -274,6 +286,42 @@ impl AlgorithmDef {
                     obj.insert("items".into(), json!({"type": "number", "minimum": p.min, "maximum": p.max}));
                     obj.insert("title".into(), Value::String(p.title.into()));
                     obj.insert("type".into(), Value::String("array".into()));
+                }
+                ParamKind::FloatPair => {
+                    obj.insert(
+                        "anyOf".into(),
+                        json!([
+                            {
+                                "type": "array",
+                                "items": { "type": "number", "minimum": p.min, "maximum": p.max },
+                                "minItems": 2,
+                                "maxItems": 2
+                            },
+                            { "type": "null" }
+                        ]),
+                    );
+                    obj.insert("default".into(), default_to_json(p.default));
+                    if let Some(desc) = p.description {
+                        obj.insert("description".into(), Value::String(desc.into()));
+                    }
+                    obj.insert("title".into(), Value::String(p.title.into()));
+                }
+                ParamKind::IntEnum(choices) => {
+                    obj.insert("default".into(), default_to_json(p.default));
+                    if let Some(desc) = p.description {
+                        obj.insert("description".into(), Value::String(desc.into()));
+                    }
+                    obj.insert("enum".into(), json!(choices));
+                    obj.insert("title".into(), Value::String(p.title.into()));
+                    obj.insert("type".into(), Value::String("integer".into()));
+                }
+                ParamKind::Color => {
+                    obj.insert("default".into(), default_to_json(p.default));
+                    if let Some(desc) = p.description {
+                        obj.insert("description".into(), Value::String(desc.into()));
+                    }
+                    obj.insert("title".into(), Value::String(p.title.into()));
+                    obj.insert("type".into(), Value::String("string".into()));
                 }
             }
             parameters.insert(p.name.into(), Value::Object(obj));
@@ -724,6 +772,55 @@ const PANSHARPEN_PARAMS: &[ParamDef] = &[
         default: ParamDefault::Null,
         min: -10.0,
         max: 10.0,
+    },
+];
+
+const VECTOR_KINEMATICS_PARAMS: &[ParamDef] = &[ParamDef {
+    name: "uv_frame",
+    title: "UV Reference Frame",
+    description: Some("Input (U, V) orientation: auto, earth, or grid"),
+    kind: ParamKind::Enum(&["auto", "earth", "grid"]),
+    default: ParamDefault::Str("auto"),
+    min: 0.0,
+    max: 0.0,
+}];
+
+const WIND_PNG_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "uv_frame",
+        title: "UV Reference Frame",
+        description: Some("Input (U, V) orientation: auto, earth, or grid"),
+        kind: ParamKind::Enum(&["auto", "earth", "grid"]),
+        default: ParamDefault::Str("auto"),
+        min: 0.0,
+        max: 0.0,
+    },
+    ParamDef {
+        name: "bit_depth",
+        title: "Bit Depth",
+        description: Some("Channel quantization bit depth (8 or 16)"),
+        kind: ParamKind::IntEnum(&[8, 16]),
+        default: ParamDefault::Int(8),
+        min: 8.0,
+        max: 16.0,
+    },
+    ParamDef {
+        name: "u_range",
+        title: "U Range",
+        description: Some("Optional fixed [u_min, u_max] encoding range"),
+        kind: ParamKind::FloatPair,
+        default: ParamDefault::Null,
+        min: -1e6,
+        max: 1e6,
+    },
+    ParamDef {
+        name: "v_range",
+        title: "V Range",
+        description: Some("Optional fixed [v_min, v_max] encoding range"),
+        kind: ParamKind::FloatPair,
+        default: ParamDefault::Null,
+        min: -1e6,
+        max: 1e6,
     },
 ];
 
@@ -1193,6 +1290,70 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         kind: AlgorithmKind::BandMath,
         params: PANSHARPEN_PARAMS,
     },
+    AlgorithmDef {
+        id: AlgorithmId::Divergence,
+        name: "divergence",
+        aliases: &[],
+        title: "Vector Divergence",
+        pydantic_name: Some("Divergence"),
+        description: "Physical horizontal divergence du/dx + dv/dy - v*tan(lat)/R (s^-1) from 2-band (U, V).",
+        input_bands: Some(2),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: None,
+        out_max: None,
+        dem_margin: Some(3.0),
+        kind: AlgorithmKind::VectorField,
+        params: VECTOR_KINEMATICS_PARAMS,
+    },
+    AlgorithmDef {
+        id: AlgorithmId::Vorticity,
+        name: "vorticity",
+        aliases: &[],
+        title: "Relative Vorticity",
+        pydantic_name: Some("Vorticity"),
+        description: "Physical vertical relative vorticity dv/dx - du/dy + u*tan(lat)/R (s^-1) from 2-band (U, V).",
+        input_bands: Some(2),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: None,
+        out_max: None,
+        dem_margin: Some(3.0),
+        kind: AlgorithmKind::VectorField,
+        params: VECTOR_KINEMATICS_PARAMS,
+    },
+    AlgorithmDef {
+        id: AlgorithmId::ShearStrain,
+        name: "shear_strain",
+        aliases: &[],
+        title: "Shear Strain",
+        pydantic_name: Some("ShearStrain"),
+        description: "Total horizontal deformation / shear strain rate (s^-1) from 2-band (U, V).",
+        input_bands: Some(2),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: Some(0.0),
+        out_max: None,
+        dem_margin: Some(3.0),
+        kind: AlgorithmKind::VectorField,
+        params: VECTOR_KINEMATICS_PARAMS,
+    },
+    AlgorithmDef {
+        id: AlgorithmId::WindPng,
+        name: "wind_png",
+        aliases: &[],
+        title: "Wind Texture PNG",
+        pydantic_name: Some("WindPng"),
+        description: "Mapbox/Deck.gl RGBA velocity texture (R=u, G=v, B=speed, A=mask) with X-Vector-Range header.",
+        input_bands: Some(2),
+        out_bands: Some(4),
+        out_dtype: OutputDtype::Fixed(SampleType::Uint8),
+        out_min: Some(0.0),
+        out_max: Some(255.0),
+        dem_margin: None,
+        kind: AlgorithmKind::VectorField,
+        params: WIND_PNG_PARAMS,
+    },
 ];
 
 /// Canonical list of advertised algorithm names, derived from [`ALGORITHMS`].
@@ -1226,6 +1387,10 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[26].name,
     ALGORITHMS[27].name,
     ALGORITHMS[28].name,
+    ALGORITHMS[29].name,
+    ALGORITHMS[30].name,
+    ALGORITHMS[31].name,
+    ALGORITHMS[32].name,
 ];
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).

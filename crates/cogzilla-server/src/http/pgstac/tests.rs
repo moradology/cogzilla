@@ -1611,6 +1611,7 @@ fn every_advertised_algorithm_is_applied_on_both_route_stacks() {
                     | BandRequest::CustomExpr { .. }
                     | BandRequest::CustomExprRgb { .. }
                     | BandRequest::Speckle { .. }
+                    | BandRequest::VectorField { .. }
             ),
             "algorithm '{}' fell through to raw BandRequest: {req:?}",
             def.name

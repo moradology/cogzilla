@@ -295,6 +295,7 @@ where
         }
     };
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
+    let mut vec_headers: crate::stats::bbox::ExtraHeaders = None;
     let stac_source = match pgstac_item.take() {
         Some(item) => StacSource::Item(item),
         None => StacSource::Url(pq.urls.first().cloned()),
@@ -488,6 +489,7 @@ where
             }
             let is_dem_alg = dem_def.is_some_and(|d| {
                 d.kind == crate::algorithms::AlgorithmKind::Dem
+                    || d.kind == crate::algorithms::AlgorithmKind::VectorField
                     || matches!(
                         d.id,
                         crate::algorithms::AlgorithmId::LuptonRgb
@@ -499,6 +501,7 @@ where
                     d.kind,
                     crate::algorithms::AlgorithmKind::Dem
                         | crate::algorithms::AlgorithmKind::Windowed
+                        | crate::algorithms::AlgorithmKind::VectorField
                 ) || matches!(
                     d.id,
                     crate::algorithms::AlgorithmId::LuptonRgb
@@ -543,6 +546,7 @@ where
                         | BandRequest::CustomExpr { .. }
                         | BandRequest::Spectral { .. }
                         | BandRequest::Speckle { .. }
+                        | BandRequest::VectorField { .. }
                 ) {
                     let stat = render_native_preview_stats(
                         &engine,
@@ -1279,7 +1283,7 @@ where
             }
             let cached = engine
                 .tile_cache
-                .get_or_render_with_etag(cache_key, || stac_tile_in_its_type(&engine, stac_array.clone(), stac_tile_source, async {
+                .get_or_render_with_etag_and_headers(cache_key, || stac_tile_in_its_type(&engine, stac_array.clone(), stac_tile_source, async {
                     let item = stac_source.load(&engine).await?;
                     let (names, resolved, rewritten_expr) = resolve_stac_poly(
                         &engine,
@@ -1414,7 +1418,7 @@ where
                         let custom_lut = resolve_custom_lut(&pq_stac, &cogs[0], &treq.bands)?;
                         let cf = pq_stac.parse_color_formula()?;
                         let out_dim = (treq.tile_size as f32 + 2.0 * pq_stac.buffer).round() as u32;
-                        let (data, bbox, epsg) = if tms != "WebMercatorQuad" {
+                        let (data, hdrs, bbox, epsg) = if tms != "WebMercatorQuad" {
                             let tms_def = crate::tms::lookup_tms(tms).ok_or_else(|| {
                                 EngineError::BadRequest(format!("unsupported TMS '{tms}'"))
                             })?;
@@ -1426,7 +1430,7 @@ where
                                     ))
                                 })?;
                             let dst_crs = tms_def.crs_model()?;
-                            let d = render_stac_bbox_opt(
+                            let (d, hdrs) = render_stac_bbox_opt_with_headers(
                                 &engine,
                                 &cogs,
                                 slot_bands.as_deref(),
@@ -1446,7 +1450,7 @@ where
                                 pq_stac.unscale,
                             )
                             .await?;
-                            (d, bbox, tms_def.epsg)
+                            (d, hdrs, bbox, tms_def.epsg)
                         } else {
                             let bbox_3857 = web_mercator_buffered_3857_bbox(
                                 z,
@@ -1455,7 +1459,7 @@ where
                                 pq_stac.buffer,
                                 treq.tile_size,
                             );
-                            let d = render_stac_bbox_opt(
+                            let (d, hdrs) = render_stac_bbox_opt_with_headers(
                                 &engine,
                                 &cogs,
                                 slot_bands.as_deref(),
@@ -1475,7 +1479,7 @@ where
                                 pq_stac.unscale,
                             )
                             .await?;
-                            (d, bbox_3857, 3857u16)
+                            (d, hdrs, bbox_3857, 3857u16)
                         };
                         // An item's picture with pixels missing is a PNG whether or not
                         // the mask was asked for: the format is chosen from the pixels.
@@ -1485,28 +1489,36 @@ where
                             && data.chunks_exact(4).any(|p| p[3] != 255)
                         {
                             let (w, h) = (out_dim as usize, out_dim as usize);
-                            return Ok((encode_rgba_output(w, h, &data, OutputFormat::Png, false), "image/png", auto_etag));
+                            return Ok((encode_rgba_output(w, h, &data, OutputFormat::Png, false), "image/png", auto_etag, hdrs));
                         }
                         let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, out_dim, out_dim, bbox, epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
-                        Ok((out_bytes, out_ct, auto_etag))
+                        Ok((out_bytes, out_ct, auto_etag, hdrs))
                     } else if item_auto_format {
                         #[cfg(feature = "pgstac")]
                         {
-                            let (out_bytes, out_ct) = pgstac::item_tile_auto_format(&engine, &cogs, treq, &pq_stac).await?;
-                            Ok((out_bytes, out_ct, auto_etag))
+                            let (out_bytes, out_ct, hdrs) = pgstac::item_tile_auto_format(&engine, &cogs, treq, &pq_stac).await?;
+                            Ok((out_bytes, out_ct, auto_etag, hdrs))
                         }
                         #[cfg(not(feature = "pgstac"))]
                         {
                             let _ = &auto_etag;
                             unreachable!()
                         }
-                    } else if (pq_stac.color_formula.is_some() || !pq_stac.return_mask)
+                    } else if (pq_stac.color_formula.is_some()
+                        || (!pq_stac.return_mask
+                            && !matches!(
+                                treq.bands,
+                                BandRequest::VectorField {
+                                    algorithm: cogzilla_kernel::VectorFieldAlgorithm::WindPng { .. },
+                                    ..
+                                }
+                            )))
                         && !matches!(treq.format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64)
                     {
                         let cf = pq_stac.parse_color_formula()?;
                         let orig_format = treq.format;
                         treq.format = OutputFormat::RawRgba;
-                        let raw = engine.render_multi_cog_tile(&cogs, &treq).await?;
+                        let (raw, hdrs) = engine.render_multi_cog_tile_with_headers(&cogs, &treq).await?;
                         let dim = treq.tile_size as usize;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
                         if auto_fmt {
@@ -1518,7 +1530,7 @@ where
                                 raw
                             };
                             let (out_bytes, out_ct) = encode_auto_image(dim, dim, &buf, pq_stac.jpeg_quality, pq_stac.return_mask);
-                            Ok((out_bytes, out_ct, auto_etag))
+                            Ok((out_bytes, out_ct, auto_etag, hdrs))
                         } else {
                             let data = if let Some(cf) = cf {
                                 let mut buf = raw.to_vec();
@@ -1528,13 +1540,13 @@ where
                                 encode_rgba_output(dim, dim, &raw, orig_format, pq_stac.return_mask)
                             };
                             let data = wrap_geotiff_fmt(data, ct, orig_format, treq.tile_size, treq.tile_size, bbox, 3857, pq_stac.return_mask);
-                            Ok((data, ct, auto_etag))
+                            Ok((data, ct, auto_etag, hdrs))
                         }
                     } else {
-                        let data = engine.render_multi_cog_tile(&cogs, &treq).await?;
+                        let (data, hdrs) = engine.render_multi_cog_tile_with_headers(&cogs, &treq).await?;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
                         let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, treq.tile_size, treq.tile_size, bbox, 3857, pq_stac.jpeg_quality, pq_stac.return_mask);
-                        Ok((out_bytes, out_ct, auto_etag))
+                        Ok((out_bytes, out_ct, auto_etag, hdrs))
                     }
                         }
                         ResolvedAssets::Mixed(assets) => {
@@ -1622,7 +1634,7 @@ where
                             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &treq.bands)?;
                             let cf = pq_stac.parse_color_formula()?;
                             let out_dim = (treq.tile_size as f32 + 2.0 * pq_stac.buffer).round() as u32;
-                            let data = render_stac_raster_bbox_opt(
+                            let (data, hdrs) = render_stac_raster_bbox_opt_with_headers(
                                 &engine,
                                 &assets,
                                 slot_bands.as_deref(),
@@ -1648,7 +1660,7 @@ where
                                 && data.chunks_exact(4).any(|p| p[3] != 255)
                             {
                                 let (w, h) = (out_dim as usize, out_dim as usize);
-                                return Ok((encode_rgba_output(w, h, &data, OutputFormat::Png, false), "image/png", None));
+                                return Ok((encode_rgba_output(w, h, &data, OutputFormat::Png, false), "image/png", None, hdrs));
                             }
                             let (out_bytes, out_ct) = finalize_image_output(
                                 data,
@@ -1662,7 +1674,7 @@ where
                                 pq_stac.jpeg_quality,
                                 pq_stac.return_mask,
                             );
-                            Ok((out_bytes, out_ct, None))
+                            Ok((out_bytes, out_ct, None, hdrs))
                         }
                     }
                 }))
@@ -1982,17 +1994,17 @@ where
             }
             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &bands)?;
             let cf = pq_stac.parse_color_formula()?;
-            let (data, out_bbox, out_w, out_h, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = pq_stac.dst_crs {
+            let (data, hdrs, out_bbox, out_w, out_h, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = pq_stac.dst_crs {
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
                 let (out_w, out_h) = primary_query_dims(&engine, grid_asset, dst_crs, bbox, dst_bbox, pq_stac.max_size, pq_stac.width, pq_stac.height);
                 let rs = primary_resample(&engine, &pq_stac, grid_asset, dst_epsg);
-                let d = render_stac_raster_bbox_opt(
+                let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, dst_crs, false, out_w, out_h, None, &bands,
                     rs, fmt, pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(),
                     pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, dst_bbox, out_w, out_h, dst_epsg)
+                (d, hdrs, dst_bbox, out_w, out_h, dst_epsg)
             } else {
                 let scale = (pq_stac.max_size as f64) / (full_w.max(full_h) as f64);
                 let def_w = ((full_w as f64 * scale.min(1.0)).ceil() as u32).max(1);
@@ -2004,31 +2016,32 @@ where
                 });
                 if ct == GEOTIFF_CONTENT_TYPE && nat_epsg.is_none() {
                     let rs = primary_resample(&engine, &pq_stac, grid_asset, 4326);
-                    let d = render_stac_raster_bbox_opt(
+                    let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                         &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Geographic, false, out_w, out_h, None, &bands,
                         rs, fmt, pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(),
                         pq_stac.return_mask, pq_stac.unscale,
                     )
                     .await?;
-                    (d, bbox, out_w, out_h, 4326)
+                    (d, hdrs, bbox, out_w, out_h, 4326)
                 } else if ct == GEOTIFF_CONTENT_TYPE && !north_up_aligned {
                     let epsg = nat_epsg.unwrap_or(4326);
-                    let d = render_stac_raster_bbox_opt(
+                    let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                         &engine, &assets, slot_bands.as_deref(), nat_bbox, &crs, false, out_w, out_h, None, &bands,
                         pq_stac.resample, fmt, pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(),
                         pq_stac.return_mask, pq_stac.unscale,
                     )
                     .await?;
-                    (d, nat_bbox, out_w, out_h, epsg)
+                    (d, hdrs, nat_bbox, out_w, out_h, epsg)
                 } else {
-                    let d = render_stac_raster_bbox_opt(
+                    let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                         &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Geographic, true, out_w, out_h, None, &bands, pq_stac.resample, fmt,
                         pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                     )
                     .await?;
-                    (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
+                    (d, hdrs, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
                 }
             };
+            vec_headers = hdrs;
             let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
@@ -2066,16 +2079,16 @@ where
             }
             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &bands)?;
             let cf = pq_stac.parse_color_formula()?;
-            let (data, out_bbox, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = pq_stac.dst_crs {
+            let (data, hdrs, out_bbox, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = pq_stac.dst_crs {
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
                 let rs = primary_resample(&engine, &pq_stac, grid_asset, dst_epsg);
-                let d = render_stac_raster_bbox_opt(
+                let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, dst_crs, false, out_w, out_h, None, &bands,
                     rs, fmt, pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(),
                     pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, dst_bbox, dst_epsg)
+                (d, hdrs, dst_bbox, dst_epsg)
             } else {
                 let north_up_aligned = first_cog.is_none_or(|c| {
                     let f = c.index.full_res();
@@ -2083,31 +2096,32 @@ where
                 });
                 if ct == GEOTIFF_CONTENT_TYPE && nat_epsg.is_none() {
                     let rs = primary_resample(&engine, &pq_stac, grid_asset, 4326);
-                    let d = render_stac_raster_bbox_opt(
+                    let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                         &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Geographic, false, out_w, out_h, None, &bands,
                         rs, fmt, pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(),
                         pq_stac.return_mask, pq_stac.unscale,
                     )
                     .await?;
-                    (d, bbox, 4326)
+                    (d, hdrs, bbox, 4326)
                 } else if ct == GEOTIFF_CONTENT_TYPE && !north_up_aligned {
                     let epsg = nat_epsg.unwrap_or(4326);
-                    let d = render_stac_raster_bbox_opt(
+                    let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                         &engine, &assets, slot_bands.as_deref(), nat_bbox, &crs, false, out_w, out_h, None, &bands,
                         pq_stac.resample, fmt, pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(),
                         pq_stac.return_mask, pq_stac.unscale,
                     )
                     .await?;
-                    (d, nat_bbox, epsg)
+                    (d, hdrs, nat_bbox, epsg)
                 } else {
-                    let d = render_stac_raster_bbox_opt(
+                    let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                         &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Geographic, true, out_w, out_h, None, &bands, pq_stac.resample, fmt,
                         pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                     )
                     .await?;
-                    (d, nat_bbox, nat_epsg.unwrap_or(4326))
+                    (d, hdrs, nat_bbox, nat_epsg.unwrap_or(4326))
                 }
             };
+            vec_headers = hdrs;
             let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.return_mask);
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
@@ -2155,7 +2169,7 @@ where
             let cf = pq_stac.parse_color_formula()?;
             let wgs_bbox_src = bbox_to_wgs84(bbox, pq_stac.coord_crs.as_ref())?;
             let bbox_max = effective_bbox_max_size(&pq_stac);
-            let (data, out_bbox, out_w, out_h, epsg) = if let Some((dst_crs, dst_epsg)) = resolve_bbox_dst_crs(&pq_stac).filter(|(_, e)| *e != 4326 && *e != 3857) {
+            let (data, hdrs, out_bbox, out_w, out_h, epsg) = if let Some((dst_crs, dst_epsg)) = resolve_bbox_dst_crs(&pq_stac).filter(|(_, e)| *e != 4326 && *e != 3857) {
                 let dst_bbox = if pq_stac.coord_crs_epsg == Some(dst_epsg) {
                     bbox
                 } else {
@@ -2164,12 +2178,12 @@ where
                 let grid_asset = target_grid_asset(&assets, &bands);
                 let (out_w, out_h) = primary_query_dims(&engine, grid_asset, &dst_crs, wgs_bbox_src, dst_bbox, bbox_max, pq_stac.width, pq_stac.height);
                 let resample = primary_resample(&engine, &pq_stac, grid_asset, dst_epsg);
-                let d = render_stac_raster_bbox_opt(
+                let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, &dst_crs, false, out_w, out_h, None, &bands, resample, fmt,
                     pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, dst_bbox, out_w, out_h, dst_epsg)
+                (d, hdrs, dst_bbox, out_w, out_h, dst_epsg)
             } else if let Some((ref dst_crs, dst_epsg)) = pq_stac.dst_crs {
                 let dst_bbox = if pq_stac.coord_crs_epsg == Some(dst_epsg) {
                     bbox
@@ -2179,33 +2193,34 @@ where
                 let grid_asset = target_grid_asset(&assets, &bands);
                 let (out_w, out_h) = primary_query_dims(&engine, grid_asset, dst_crs, wgs_bbox_src, dst_bbox, bbox_max, pq_stac.width, pq_stac.height);
                 let resample = primary_resample(&engine, &pq_stac, grid_asset, dst_epsg);
-                let d = render_stac_raster_bbox_opt(
+                let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, dst_crs, false, out_w, out_h, None, &bands, resample, fmt,
                     pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, dst_bbox, out_w, out_h, dst_epsg)
+                (d, hdrs, dst_bbox, out_w, out_h, dst_epsg)
             } else if pq_stac.coord_crs_3857 {
                 let grid_asset = target_grid_asset(&assets, &bands);
                 let (out_w, out_h) = primary_query_dims(&engine, grid_asset, &cogzilla_proj::CrsModel::Epsg3857, wgs_bbox_src, bbox, bbox_max, pq_stac.width, pq_stac.height);
                 let resample = primary_resample(&engine, &pq_stac, grid_asset, 3857);
-                let d = render_stac_raster_bbox_opt(
+                let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                     &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Epsg3857, false, out_w, out_h, None, &bands, resample, fmt,
                     pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, bbox, out_w, out_h, 3857u16)
+                (d, hdrs, bbox, out_w, out_h, 3857u16)
             } else {
                 let grid_asset = target_grid_asset(&assets, &bands);
                 let (out_w, out_h) = primary_query_dims(&engine, grid_asset, &cogzilla_proj::CrsModel::Geographic, wgs_bbox_src, wgs_bbox_src, bbox_max, pq_stac.width, pq_stac.height);
                 let resample = primary_resample(&engine, &pq_stac, grid_asset, 4326);
-                let d = render_stac_raster_bbox_opt(
+                let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                     &engine, &assets, slot_bands.as_deref(), wgs_bbox_src, &cogzilla_proj::CrsModel::Geographic, false, out_w, out_h, None, &bands, resample, fmt,
                     pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, wgs_bbox_src, out_w, out_h, 4326u16)
+                (d, hdrs, wgs_bbox_src, out_w, out_h, 4326u16)
             };
+            vec_headers = hdrs;
             let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
             geo_meta = Some((out_bbox, Some(epsg), false));
             Ok((data, ct))
@@ -2242,7 +2257,7 @@ where
             }
             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &bands)?;
             let cf = pq_stac.parse_color_formula()?;
-            let (data, out_bbox, epsg) = if let Some((dst_crs, dst_epsg)) = resolve_bbox_dst_crs(&pq_stac).filter(|(_, e)| *e != 4326 && *e != 3857) {
+            let (data, hdrs, out_bbox, epsg) = if let Some((dst_crs, dst_epsg)) = resolve_bbox_dst_crs(&pq_stac).filter(|(_, e)| *e != 4326 && *e != 3857) {
                 let dst_bbox = if pq_stac.coord_crs_epsg == Some(dst_epsg) {
                     bbox
                 } else {
@@ -2250,12 +2265,12 @@ where
                     reproject_wgs84_bounds(wgs_bbox, &dst_crs)?
                 };
                 let resample = primary_resample(&engine, &pq_stac, &assets[0], dst_epsg);
-                let d = render_stac_raster_bbox_opt(
+                let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, &dst_crs, false, out_w, out_h, None, &bands, resample, fmt,
                     pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, dst_bbox, dst_epsg)
+                (d, hdrs, dst_bbox, dst_epsg)
             } else if let Some((ref dst_crs, dst_epsg)) = pq_stac.dst_crs {
                 let dst_bbox = if pq_stac.coord_crs_epsg == Some(dst_epsg) {
                     bbox
@@ -2264,30 +2279,31 @@ where
                     reproject_wgs84_bounds(wgs_bbox, dst_crs)?
                 };
                 let resample = primary_resample(&engine, &pq_stac, &assets[0], dst_epsg);
-                let d = render_stac_raster_bbox_opt(
+                let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, dst_crs, false, out_w, out_h, None, &bands, resample, fmt,
                     pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, dst_bbox, dst_epsg)
+                (d, hdrs, dst_bbox, dst_epsg)
             } else if pq_stac.coord_crs_3857 {
                 let resample = primary_resample(&engine, &pq_stac, &assets[0], 3857);
-                let d = render_stac_raster_bbox_opt(
+                let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                     &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Epsg3857, false, out_w, out_h, None, &bands, resample, fmt,
                     pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, bbox, 3857u16)
+                (d, hdrs, bbox, 3857u16)
             } else {
                 let wgs_bbox = bbox_to_wgs84(bbox, pq_stac.coord_crs.as_ref())?;
                 let resample = primary_resample(&engine, &pq_stac, &assets[0], 4326);
-                let d = render_stac_raster_bbox_opt(
+                let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                     &engine, &assets, slot_bands.as_deref(), wgs_bbox, &cogzilla_proj::CrsModel::Geographic, false, out_w, out_h, None, &bands, resample, fmt,
                     pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, wgs_bbox, 4326u16)
+                (d, hdrs, wgs_bbox, 4326u16)
             };
+            vec_headers = hdrs;
             let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, epsg, pq_stac.return_mask);
             geo_meta = Some((out_bbox, Some(epsg), false));
             Ok((data, ct))
@@ -2331,22 +2347,23 @@ where
             let target_epsg = eff_dst.as_ref().map(|(_, e)| *e).unwrap_or(4326);
             let resample = primary_resample(&engine, &pq_stac, grid_asset, target_epsg);
             let mask_opt = pq_stac.shape_mask.then_some(&mask);
-            let (data, out_bbox, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = eff_dst {
+            let (data, hdrs, out_bbox, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = eff_dst {
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
-                let d = render_stac_raster_bbox_opt(
+                let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, dst_crs, false, out_w, out_h, mask_opt, &bands, resample, fmt,
                     pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, dst_bbox, dst_epsg)
+                (d, hdrs, dst_bbox, dst_epsg)
             } else {
-                let d = render_stac_raster_bbox_opt(
+                let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                     &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Geographic, false, out_w, out_h, mask_opt, &bands, resample, fmt,
                     pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, bbox, 4326u16)
+                (d, hdrs, bbox, 4326u16)
             };
+            vec_headers = hdrs;
             let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.return_mask);
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
@@ -2396,24 +2413,25 @@ where
             let target_epsg = eff_dst.as_ref().map(|(_, e)| *e).unwrap_or(4326);
             let resample = primary_resample(&engine, &pq_stac, grid_asset, target_epsg);
             let mask_opt = pq_stac.shape_mask.then_some(&mask);
-            let (data, out_bbox, out_w, out_h, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = eff_dst {
+            let (data, hdrs, out_bbox, out_w, out_h, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = eff_dst {
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
                 let (out_w, out_h) = primary_query_dims(&engine, grid_asset, dst_crs, bbox, dst_bbox, s, pq_stac.width, pq_stac.height);
-                let d = render_stac_raster_bbox_opt(
+                let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, dst_crs, false, out_w, out_h, mask_opt, &bands, resample, fmt,
                     pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, dst_bbox, out_w, out_h, dst_epsg)
+                (d, hdrs, dst_bbox, out_w, out_h, dst_epsg)
             } else {
                 let (out_w, out_h) = primary_query_dims(&engine, grid_asset, &cogzilla_proj::CrsModel::Geographic, bbox, bbox, s, pq_stac.width, pq_stac.height);
-                let d = render_stac_raster_bbox_opt(
+                let (d, hdrs) = render_stac_raster_bbox_opt_with_headers(
                     &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Geographic, false, out_w, out_h, mask_opt, &bands, resample, fmt,
                     pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, bbox, out_w, out_h, 4326u16)
+                (d, hdrs, bbox, out_w, out_h, 4326u16)
             };
+            vec_headers = hdrs;
             let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
@@ -2462,6 +2480,7 @@ where
                     Ok(fixed) => {
                         let mut resp = to_http_response(&engine, Ok(fixed), if_none_match);
                         attach_x_assets(&mut resp, &stac_x_assets);
+                        attach_extra_headers(&mut resp, vec_headers.as_deref());
                         let resp = if method == Method::GET {
                             pgstac::item_placed(resp, sub, raw_query)
                         } else {
@@ -2478,6 +2497,7 @@ where
     #[cfg(not(feature = "pgstac"))]
     let _ = (&stac_prefix, &stac_x_assets, &geo_meta);
     let mut resp = to_http_response(&engine, res, if_none_match);
+    attach_extra_headers(&mut resp, vec_headers.as_deref());
     if !matches!(
         sub,
         ["assets"]
@@ -2546,7 +2566,9 @@ where
     let is_dem_alg = dem_def.is_some_and(|d| {
         matches!(
             d.kind,
-            crate::algorithms::AlgorithmKind::Dem | crate::algorithms::AlgorithmKind::Windowed
+            crate::algorithms::AlgorithmKind::Dem
+                | crate::algorithms::AlgorithmKind::Windowed
+                | crate::algorithms::AlgorithmKind::VectorField
         ) || d.id == crate::algorithms::AlgorithmId::LuptonRgb
     });
     let mut post_hist = None;
@@ -2687,6 +2709,7 @@ where
                                 | BandRequest::CustomExpr { .. }
                                 | BandRequest::Spectral { .. }
                                 | BandRequest::Speckle { .. }
+                                | BandRequest::VectorField { .. }
                         )
                     {
                         let stat = render_wgs84_bbox_stats(

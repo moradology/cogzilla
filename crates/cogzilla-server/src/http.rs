@@ -203,7 +203,6 @@ use crate::stac::{
     list_colormaps_json, list_tms_json,
 };
 use crate::geotiff::{encode_geotiff_f32, encode_geotiff_rgba};
-use crate::multi_asset::render_multi_asset_bbox;
 use crate::stats::{
     PolygonMask, StatsOptions, build_cog_info, build_cog_info_geojson, build_cog_validate,
     build_map_html, build_tilejson, build_wmts_capabilities, build_wmts_capabilities_multi,
@@ -213,7 +212,7 @@ use crate::stats::{
     get_algorithm_json,
     list_algorithms_json, query_point,
     render_crs_bbox, render_mercator_bbox, render_native_preview,
-    render_native_preview_stats, render_wgs84_bbox, render_wgs84_bbox_stats,
+    render_native_preview_stats, render_wgs84_bbox_stats,
 };
 
 fn percent_decode(input: &str) -> String {
@@ -882,6 +881,7 @@ fn wants_f32_geotiff(
         | BandRequest::Spectral { .. }
         | BandRequest::SarRgb { .. } => true,
         BandRequest::LuptonRgb { .. } => false,
+        BandRequest::VectorField { algorithm, .. } => !algorithm.is_rgba_output(),
     }
 }
 
@@ -1516,10 +1516,12 @@ async fn cog_tile_in_its_type(
     engine: &TileEngine,
     asked: Option<ArrayAsked>,
     urls: &[String],
-    rendered: impl std::future::Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
-) -> Result<(Bytes, &'static str, Option<String>), EngineError> {
-    let (data, ct, etag_extra) = rendered.await?;
-    Ok((cog_array_in_its_type(engine, asked, urls, data).await, ct, etag_extra))
+    rendered: impl std::future::Future<
+        Output = Result<(Bytes, &'static str, Option<String>, crate::stats::bbox::ExtraHeaders), EngineError>,
+    >,
+) -> Result<(Bytes, &'static str, Option<String>, crate::stats::bbox::ExtraHeaders), EngineError> {
+    let (data, ct, etag_extra, extra_hdrs) = rendered.await?;
+    Ok((cog_array_in_its_type(engine, asked, urls, data).await, ct, etag_extra, extra_hdrs))
 }
 
 /// A rendered `/stac` tile, its array in its type: what the tile cache keeps. The item is
@@ -1528,15 +1530,27 @@ async fn stac_tile_in_its_type(
     engine: &TileEngine,
     asked: Option<ArrayAsked>,
     source: StacSource,
-    rendered: impl std::future::Future<Output = Result<(Bytes, &'static str, Option<String>), EngineError>>,
-) -> Result<(Bytes, &'static str, Option<String>), EngineError> {
-    let (data, ct, etag_extra) = rendered.await?;
+    rendered: impl std::future::Future<
+        Output = Result<(Bytes, &'static str, Option<String>, crate::stats::bbox::ExtraHeaders), EngineError>,
+    >,
+) -> Result<(Bytes, &'static str, Option<String>, crate::stats::bbox::ExtraHeaders), EngineError> {
+    let (data, ct, etag_extra, extra_hdrs) = rendered.await?;
     if asked.is_none() || !may_be_f32_array(&data) {
-        return Ok((data, ct, etag_extra));
+        return Ok((data, ct, etag_extra, extra_hdrs));
     }
     match source.load(engine).await {
-        Ok(item) => Ok((stac_array_in_its_type(engine, asked, &item, data).await, ct, etag_extra)),
-        Err(_) => Ok((data, ct, etag_extra)),
+        Ok(item) => Ok((stac_array_in_its_type(engine, asked, &item, data).await, ct, etag_extra, extra_hdrs)),
+        Err(_) => Ok((data, ct, etag_extra, extra_hdrs)),
+    }
+}
+
+fn attach_extra_headers<B>(resp: &mut Response<B>, hdrs: Option<&[(hyper::header::HeaderName, hyper::header::HeaderValue)]>) {
+    if let Some(hdrs) = hdrs
+        && resp.status().is_success()
+    {
+        for (k, v) in hdrs {
+            resp.headers_mut().insert(k.clone(), v.clone());
+        }
     }
 }
 
@@ -1800,6 +1814,47 @@ fn band_math_output_type(
     pq.band_math_type.or_else(|| {
         array_type::ArrayRule::Math { unscale: pq.unscale }
             .kind_with_exprs(&[read?], Some(parts.iter().map(|(_, text)| text)))
+    })
+}
+
+fn build_vector_field_request(
+    id: crate::algorithms::AlgorithmId,
+    name: &str,
+    pq: &ParsedQuery,
+    default_bands: u16,
+    rescale_vals: &[(f32, f32)],
+) -> Result<BandRequest, EngineError> {
+    let bands_1based: [u16; 2] = if pq.bidx.is_empty() {
+        if default_bands < 2 {
+            return Err(EngineError::BadRequest(format!(
+                "algorithm '{name}' requires 2 bands (U, V); dataset provides {default_bands}"
+            )));
+        }
+        [1, 2]
+    } else if pq.bidx.len() != 2 {
+        return Err(EngineError::BadRequest(format!(
+            "algorithm '{name}' requires exactly 2 bands (U, V), got {}",
+            pq.bidx.len()
+        )));
+    } else {
+        [pq.bidx[0], pq.bidx[1]]
+    };
+    let empty_map = serde_json::Map::new();
+    let params_map = pq.algorithm_params.as_ref().unwrap_or(&empty_map);
+    let (algorithm, default_rescale, default_cmap) =
+        self::algorithm_params::build_vector_field_algorithm(id, params_map)
+            .map_err(EngineError::BadRequest)?;
+    let rescale = rescale_vals.first().copied().unwrap_or(default_rescale);
+    let colormap = if pq.colormap_explicit {
+        pq.colormap
+    } else {
+        default_cmap.unwrap_or(pq.colormap)
+    };
+    Ok(BandRequest::VectorField {
+        bands_1based,
+        algorithm,
+        rescale,
+        colormap,
     })
 }
 
@@ -2200,6 +2255,12 @@ fn build_band_request(
                     rescale_min: rmin,
                     rescale_max: rmax,
                 });
+            }
+            AlgorithmId::Divergence
+            | AlgorithmId::Vorticity
+            | AlgorithmId::ShearStrain
+            | AlgorithmId::WindPng => {
+                return build_vector_field_request(def.id, def.name, pq, default_bands, &rescale_vals);
             }
             AlgorithmId::NormalizedIndex
             | AlgorithmId::Cast
@@ -4303,12 +4364,55 @@ async fn render_stac_raster_bbox_opt(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
+    render_stac_raster_bbox_opt_with_headers(
+        engine,
+        assets,
+        slot_bands,
+        bbox,
+        dst_crs,
+        native_preview,
+        out_w,
+        out_h,
+        poly_mask,
+        bands,
+        resample,
+        fmt,
+        nodata,
+        custom_lut,
+        cf,
+        return_mask,
+        unscale,
+    )
+    .await
+    .map(|(b, _)| b)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_stac_raster_bbox_opt_with_headers(
+    engine: &TileEngine,
+    assets: &[crate::stac::StacRasterAsset],
+    slot_bands: Option<&[u16]>,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    fmt: OutputFormat,
+    nodata: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    cf: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+) -> Result<(Bytes, crate::stats::bbox::ExtraHeaders), EngineError> {
     if assets.iter().all(|a| matches!(a, crate::stac::StacRasterAsset::Cog(_))) {
         let cogs: Vec<Arc<cogzilla_io::OpenedCog>> = assets
             .iter()
             .filter_map(|a| a.as_cog().cloned())
             .collect();
-        return render_stac_bbox_opt(
+        return render_stac_bbox_opt_with_headers(
             engine,
             &cogs,
             slot_bands,
@@ -4329,7 +4433,7 @@ async fn render_stac_raster_bbox_opt(
         )
         .await;
     }
-    crate::multi_asset::render_mixed_raster_bbox(
+    crate::multi_asset::render_mixed_raster_bbox_with_headers(
         engine,
         assets,
         bbox,
@@ -4371,8 +4475,51 @@ async fn render_stac_bbox_opt(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
+    render_stac_bbox_opt_with_headers(
+        engine,
+        cogs,
+        slot_bands,
+        bbox,
+        dst_crs,
+        native_preview,
+        out_w,
+        out_h,
+        poly_mask,
+        bands,
+        resample,
+        fmt,
+        nodata,
+        custom_lut,
+        cf,
+        return_mask,
+        unscale,
+    )
+    .await
+    .map(|(b, _)| b)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_stac_bbox_opt_with_headers(
+    engine: &TileEngine,
+    cogs: &[Arc<cogzilla_io::OpenedCog>],
+    slot_bands: Option<&[u16]>,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    fmt: OutputFormat,
+    nodata: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    cf: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+) -> Result<(Bytes, crate::stats::bbox::ExtraHeaders), EngineError> {
     if let Some(ab) = slot_bands {
-        render_multi_asset_bbox(
+        crate::multi_asset::render_multi_asset_bbox_with_headers(
             engine,
             cogs,
             ab,
@@ -4393,7 +4540,7 @@ async fn render_stac_bbox_opt(
         )
         .await
     } else if native_preview {
-        render_native_preview(
+        crate::stats::bbox::render_native_preview_with_headers(
             engine,
             cogs,
             bbox,
@@ -4410,7 +4557,7 @@ async fn render_stac_bbox_opt(
         )
         .await
     } else {
-        render_crs_bbox(
+        crate::stats::bbox::render_crs_bbox_with_headers(
             engine,
             cogs,
             bbox,

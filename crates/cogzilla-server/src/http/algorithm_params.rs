@@ -164,6 +164,74 @@ pub(crate) fn check(name: &str, params: &serde_json::Map<String, Value>) -> Resu
                 }
                 continue;
             }
+            ParamKind::FloatPair => {
+                match v {
+                    Value::Null => {}
+                    Value::Array(arr) => {
+                        if arr.len() != 2 {
+                            let (value, ty) = python(v);
+                            errors.push(format!("{key}\n  Input should be a 2-element [min, max] list [type=value_error, input_value={value}, input_type={ty}]"));
+                            continue;
+                        }
+                        let mut vals = [0.0f64; 2];
+                        let mut all_ok = true;
+                        for (idx, item) in arr.iter().enumerate() {
+                            let refused = match lax(ParamKind::Float, item) {
+                                Err(refused) => Some(refused),
+                                Ok(Some(n)) if !n.is_finite() => Some(("Input should be a finite number".into(), "finite_number")),
+                                Ok(Some(n)) if n < *lo => Some((format!("Input should be greater than or equal to {}", bound(*lo)), "greater_than_equal")),
+                                Ok(Some(n)) if n > *hi => Some((format!("Input should be less than or equal to {}", bound(*hi)), "less_than_equal")),
+                                Ok(Some(n)) => {
+                                    vals[idx] = n;
+                                    None
+                                }
+                                Ok(None) => Some(("Input should be a valid number".into(), "float_type")),
+                            };
+                            if let Some((msg, err_kind)) = refused {
+                                all_ok = false;
+                                let (value, ty) = python(item);
+                                errors.push(format!("{key}\n  {msg} [type={err_kind}, input_value={value}, input_type={ty}]"));
+                            }
+                        }
+                        if all_ok && vals[0] >= vals[1] {
+                            let (value, ty) = python(v);
+                            errors.push(format!("{key}\n  Range min must be strictly less than max [type=value_error, input_value={value}, input_type={ty}]"));
+                        }
+                    }
+                    _ => {
+                        let (value, ty) = python(v);
+                        errors.push(format!("{key}\n  Input should be a valid list [type=list_type, input_value={value}, input_type={ty}]"));
+                    }
+                }
+                continue;
+            }
+            ParamKind::IntEnum(choices) => {
+                let refused = match lax(ParamKind::Int, v) {
+                    Err(refused) => Some(refused),
+                    Ok(Some(n)) => {
+                        let iv = n as i64;
+                        if choices.contains(&iv) {
+                            None
+                        } else {
+                            let list = choices.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+                            Some((format!("Input should be one of: {list}"), "literal_error"))
+                        }
+                    }
+                    Ok(None) => Some(("Input should be a valid integer".into(), "int_type")),
+                };
+                if let Some((msg, err_kind)) = refused {
+                    let (value, ty) = python(v);
+                    errors.push(format!("{key}\n  {msg} [type={err_kind}, input_value={value}, input_type={ty}]"));
+                }
+                continue;
+            }
+            ParamKind::Color => {
+                if parse_rgba_color_value(v).is_none() {
+                    let (value, ty) = python(v);
+                    errors.push(format!("{key}\n  Input should be a hex color (#RRGGBB or #RRGGBBAA), color name, or [r,g,b[,a]] array [type=value_error, input_value={value}, input_type={ty}]"));
+                }
+                continue;
+            }
             _ => {}
         }
         if matches!(kind, ParamKind::FloatOrFloat3)
@@ -268,6 +336,109 @@ pub(crate) fn float_list(params: &serde_json::Map<String, Value>, key: &str) -> 
         out.push(f as f32);
     }
     Some(out)
+}
+
+pub(crate) fn float_pair(params: &serde_json::Map<String, Value>, key: &str) -> Option<(f32, f32)> {
+    let arr = params.get(key)?.as_array()?;
+    if arr.len() != 2 {
+        return None;
+    }
+    let lo = lax(ParamKind::Float, &arr[0]).ok().flatten()? as f32;
+    let hi = lax(ParamKind::Float, &arr[1]).ok().flatten()? as f32;
+    (lo.is_finite() && hi.is_finite() && lo < hi).then_some((lo, hi))
+}
+
+pub(crate) fn parse_rgba_color_value(v: &Value) -> Option<[u8; 4]> {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            if let Some(hex) = t.strip_prefix('#') {
+                return match hex.len() {
+                    6 => {
+                        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                        Some([r, g, b, 255])
+                    }
+                    8 => {
+                        let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                        let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                        let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                        let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                        Some([r, g, b, a])
+                    }
+                    _ => None,
+                };
+            }
+            match t.to_ascii_lowercase().as_str() {
+                "white" => Some([255, 255, 255, 255]),
+                "black" => Some([0, 0, 0, 255]),
+                "red" => Some([255, 0, 0, 255]),
+                "green" => Some([0, 200, 0, 255]),
+                "blue" => Some([0, 100, 255, 255]),
+                "yellow" => Some([255, 220, 0, 255]),
+                "cyan" => Some([0, 220, 255, 255]),
+                "orange" => Some([255, 140, 0, 255]),
+                _ => None,
+            }
+        }
+        Value::Array(arr) if arr.len() == 3 || arr.len() == 4 => {
+            let mut out = [255u8; 4];
+            for (i, item) in arr.iter().enumerate() {
+                let n = lax(ParamKind::Int, item).ok().flatten()?;
+                if !(0.0..=255.0).contains(&n) {
+                    return None;
+                }
+                out[i] = n as u8;
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn rgba_color(params: &serde_json::Map<String, Value>, key: &str) -> Option<[u8; 4]> {
+    parse_rgba_color_value(params.get(key)?)
+}
+
+pub(crate) fn parse_uv_frame(params: &serde_json::Map<String, Value>) -> Result<cogzilla_raster::UvFrame, String> {
+    match string(params, "uv_frame") {
+        Some(raw) => cogzilla_raster::UvFrame::from_str_opt(raw)
+            .ok_or_else(|| format!("unknown uv_frame '{raw}' (expected 'auto', 'earth', or 'grid')")),
+        None => Ok(cogzilla_raster::UvFrame::Auto),
+    }
+}
+
+pub(crate) fn build_vector_field_algorithm(
+    id: crate::algorithms::AlgorithmId,
+    params: &serde_json::Map<String, Value>,
+) -> Result<(cogzilla_kernel::VectorFieldAlgorithm, (f32, f32), Option<cogzilla_kernel::ColormapName>), String> {
+    use crate::algorithms::AlgorithmId;
+    use cogzilla_kernel::{ColormapName, VectorFieldAlgorithm};
+    let frame = parse_uv_frame(params)?;
+    let rdbu_r = ColormapName::from_str_opt("rdbu_r").or(Some(ColormapName::Viridis));
+    match id {
+        AlgorithmId::Divergence => Ok((VectorFieldAlgorithm::Divergence { frame }, (-1e-4, 1e-4), rdbu_r)),
+        AlgorithmId::Vorticity => Ok((VectorFieldAlgorithm::Vorticity { frame }, (-1e-4, 1e-4), rdbu_r)),
+        AlgorithmId::ShearStrain => Ok((VectorFieldAlgorithm::ShearStrain { frame }, (0.0, 1e-4), None)),
+        AlgorithmId::WindPng => {
+            let bit_depth = number(params, "bit_depth").map(|v| v as u8).unwrap_or(8);
+            let u_range = float_pair(params, "u_range");
+            let v_range = float_pair(params, "v_range");
+            Ok((
+                VectorFieldAlgorithm::WindPng {
+                    bit_depth,
+                    u_range,
+                    v_range,
+                    frame,
+                },
+                (0.0, 255.0),
+                None,
+            ))
+        }
+        other => Err(format!("algorithm '{other:?}' is not a vector-field algorithm")),
+    }
 }
 
 #[cfg(test)]

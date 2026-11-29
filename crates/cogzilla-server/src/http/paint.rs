@@ -68,6 +68,12 @@ impl Paint {
                 }
                 Self::Gray { min: rescale.0, max: rescale.1, colormap: *colormap }
             }
+            BandRequest::VectorField { algorithm, rescale, colormap, .. } => {
+                if algorithm.is_rgba_output() {
+                    return None;
+                }
+                Self::Gray { min: rescale.0, max: rescale.1, colormap: *colormap }
+            }
             BandRequest::Rgb { rescale_min, rescale_max, .. }
             | BandRequest::SarRgb { rescale_min, rescale_max, .. }
             | BandRequest::Pansharpen { rescale_min, rescale_max, .. } => Self::Rgb { min: *rescale_min, max: *rescale_max },

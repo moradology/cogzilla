@@ -4676,6 +4676,8 @@ enum BandAlgorithm {
     LuptonRgb { q: f32, stretch: f32, minimum: [f32; 3] },
     /// Multi-resolution pansharpening over `[R, G, B, PAN]` (`4` bands) or `[R, G, B, NIR, PAN]` (`5` bands).
     Pansharpen { method: cogzilla_kernel::PansharpenMethod, weights: Option<Vec<f32>> },
+    /// 2-band `(U, V)` vector-field kinematics, `wind_png` texture, or glyph overlay.
+    VectorField(cogzilla_kernel::VectorFieldAlgorithm),
 }
 
 impl BandAlgorithm {
@@ -4793,6 +4795,13 @@ impl BandAlgorithm {
                 let to_db = super::algorithm_params::boolean(params, "to_db").unwrap_or(false);
                 Self::Speckle(cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, to_db })
             }
+            AlgorithmId::Divergence
+            | AlgorithmId::Vorticity
+            | AlgorithmId::ShearStrain
+            | AlgorithmId::WindPng => {
+                let (alg, _, _) = super::algorithm_params::build_vector_field_algorithm(def.id, params)?;
+                Self::VectorField(alg)
+            }
         }))
     }
 
@@ -4806,6 +4815,7 @@ impl BandAlgorithm {
             | Self::Aspect { buffer, .. }
             | Self::Curvature { buffer, .. } => *buffer,
             Self::Speckle(alg) => alg.halo_pixels(),
+            Self::VectorField(alg) => alg.halo_pixels() as usize,
             _ => 0,
         }
     }
@@ -4824,7 +4834,7 @@ impl BandAlgorithm {
                 | Self::Roughness
                 | Self::Tpi { .. }
                 | Self::Speckle(_)
-        )
+        ) || matches!(self, Self::VectorField(alg) if alg.halo_pixels() > 0)
     }
 
     /// Whether the values are float32, as rio-tiler's statistics then count them.
@@ -4838,7 +4848,7 @@ impl BandAlgorithm {
                 | Self::Roughness
                 | Self::Tpi { .. }
                 | Self::Speckle(_)
-        )
+        ) || matches!(self, Self::VectorField(alg) if !alg.is_rgba_output())
     }
 
     /// The bands after the algorithm, and their descriptions. `whole` says the bands hold
@@ -5273,6 +5283,71 @@ impl BandAlgorithm {
                 Ok((
                     vec![r_out, g_out, b_out],
                     ["pansharpen_r", "pansharpen_g", "pansharpen_b"].map(String::from).to_vec(),
+                ))
+            }
+            Self::VectorField(alg) => {
+                if n < 2 {
+                    return Err(format!("vector field algorithm requires 2 bands (U, V), got {n}"));
+                }
+                let u_f32: Vec<f32> = bands[0].iter().map(|&v| v as f32).collect();
+                let v_f32: Vec<f32> = bands[1].iter().map(|&v| v as f32).collect();
+                if let Some(kind) = alg.kinematics_kind() {
+                    let buf = alg.halo_pixels() as usize;
+                    let desc = match kind {
+                        cogzilla_raster::VectorKinematicsKind::Divergence => "divergence",
+                        cogzilla_raster::VectorKinematicsKind::Vorticity => "vorticity",
+                        cogzilla_raster::VectorKinematicsKind::ShearStrain => "shear_strain",
+                    };
+                    if width <= 2 * buf || height <= 2 * buf {
+                        return one(vec![f64::NAN; len], desc);
+                    }
+                    let inner_w = width - 2 * buf;
+                    let inner_h = height - 2 * buf;
+                    let metric = cogzilla_proj::GeoMetricRow::projected(pixel.0.abs(), pixel.1.abs());
+                    let metric_rows = vec![metric; inner_h];
+                    let out_f32 = cogzilla_kernel::eval_vector_kinematics(
+                        &u_f32,
+                        &v_f32,
+                        inner_w,
+                        inner_h,
+                        buf,
+                        &metric_rows,
+                        kind,
+                    );
+                    let out_f64 = out_f32
+                        .into_iter()
+                        .map(|v| if v.is_nan() { f64::NAN } else { f64::from(v) })
+                        .collect();
+                    return one(out_f64, desc);
+                }
+                let (u_range, v_range) = match *alg {
+                    cogzilla_kernel::VectorFieldAlgorithm::WindPng {
+                        u_range, v_range, ..
+                    } => (u_range, v_range),
+                    _ => (None, None),
+                };
+                let range = cogzilla_kernel::resolve_vector_ranges(&u_f32, &v_f32, u_range, v_range);
+                let (rgba, _) = cogzilla_kernel::pack_wind_rgba8(&u_f32, &v_f32, range);
+                let mut r_out = Vec::with_capacity(len);
+                let mut g_out = Vec::with_capacity(len);
+                let mut b_out = Vec::with_capacity(len);
+                let mut a_out = Vec::with_capacity(len);
+                for px in rgba.chunks_exact(4) {
+                    if px[3] == 0 {
+                        r_out.push(f64::NAN);
+                        g_out.push(f64::NAN);
+                        b_out.push(f64::NAN);
+                        a_out.push(f64::NAN);
+                    } else {
+                        r_out.push(f64::from(px[0]));
+                        g_out.push(f64::from(px[1]));
+                        b_out.push(f64::from(px[2]));
+                        a_out.push(f64::from(px[3]));
+                    }
+                }
+                Ok((
+                    vec![r_out, g_out, b_out, a_out],
+                    ["wind_u", "wind_v", "wind_speed", "wind_alpha"].map(String::from).to_vec(),
                 ))
             }
         }
@@ -5731,19 +5806,29 @@ async fn mosaic_statistics(
     let index_math = match query_value(pairs, "algorithm").map(str::to_ascii_lowercase).as_deref() {
         None => None,
         Some("normalizedindex") if query_value(pairs, "expression").is_none() => Some("(b2 - b1) / (b2 + b1)"),
-        Some(name) => match BandAlgorithm::parse(name, query_value(pairs, "algorithm_params")) {
-            Ok(Some(a)) => {
-                algorithm = Some(a);
-                None
-            }
-            Ok(None) => {
+        Some(name) => {
+            if let Some(def) = crate::algorithms::lookup_algorithm(name)
+                && def.is_visual_only()
+            {
                 return detail(
                     StatusCode::BAD_REQUEST,
-                    format!("algorithm '{name}' is not supported on statistics routes (normalizedIndex is not with `expression`)"),
+                    format!("algorithm '{}' produces visual colorized RGB and is not supported on /statistics", def.name),
                 );
             }
-            Err(msg) => return detail(StatusCode::BAD_REQUEST, msg),
-        },
+            match BandAlgorithm::parse(name, query_value(pairs, "algorithm_params")) {
+                Ok(Some(a)) => {
+                    algorithm = Some(a);
+                    None
+                }
+                Ok(None) => {
+                    return detail(
+                        StatusCode::BAD_REQUEST,
+                        format!("algorithm '{name}' is not supported on statistics routes (normalizedIndex is not with `expression`)"),
+                    );
+                }
+                Err(msg) => return detail(StatusCode::BAD_REQUEST, msg),
+            }
+        }
     };
     let size = match part_size_from_query(pairs) {
         Ok(s) => s,
@@ -6447,7 +6532,7 @@ pub(super) async fn item_tile_auto_format(
     cogs: &[Arc<cogzilla_io::OpenedCog>],
     mut treq: crate::engine::TileRequest,
     pq: &ParsedQuery,
-) -> Result<(Bytes, &'static str), EngineError> {
+) -> Result<(Bytes, &'static str, crate::stats::bbox::ExtraHeaders), EngineError> {
     let formula = pq
         .color_formula
         .as_deref()
@@ -6455,7 +6540,8 @@ pub(super) async fn item_tile_auto_format(
         .transpose()
         .map_err(EngineError::BadRequest)?;
     treq.format = OutputFormat::RawRgba;
-    let mut rgba = engine.render_multi_cog_tile(cogs, &treq).await?.to_vec();
+    let (raw, hdrs) = engine.render_multi_cog_tile_with_headers(cogs, &treq).await?;
+    let mut rgba = raw.to_vec();
     if let Some(formula) = formula {
         formula.apply_buffer_in_place(&mut rgba, 4);
     }
@@ -6463,7 +6549,7 @@ pub(super) async fn item_tile_auto_format(
     let opaque = rgba.len() == dim * dim * 4 && rgba.chunks_exact(4).all(|p| p[3] == 255);
     let (format, content_type) =
         parse_ext_format(if opaque { "jpg" } else { "png" }, None, pq.jpeg_quality)?;
-    Ok((encode_rgba_output_colour(dim, dim, &rgba, format, pq.return_mask), content_type))
+    Ok((encode_rgba_output_colour(dim, dim, &rgba, format, pq.return_mask), content_type, hdrs))
 }
 
 /// The place a tile already says it lies, written as titiler-pgstac writes it: degrees

@@ -8,7 +8,8 @@ use cogzilla_kernel::{
 
 use crate::engine::{BandRequest, EngineError, TileEngine};
 use crate::stac::StacRasterAsset;
-use crate::stats::{PolygonMask, encode_rgba_output, render_bbox_impl};
+use crate::stats::bbox::ExtraHeaders;
+use crate::stats::{PolygonMask, encode_rgba_output, encode_rgba_output_colour, render_bbox_impl};
 
 /// Sample one slot (`Cog` or `Zarr`) into a `(w * h)` `f32` plane in `(eff_bbox, eff_crs)`.
 #[allow(clippy::too_many_arguments)]
@@ -205,12 +206,55 @@ pub async fn render_multi_asset_bbox(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
+    render_multi_asset_bbox_with_headers(
+        engine,
+        cogs,
+        asset_bands,
+        bbox,
+        dst_crs,
+        native_preview,
+        width,
+        height,
+        poly_mask,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+    )
+    .await
+    .map(|(b, _)| b)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_multi_asset_bbox_with_headers(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    asset_bands: &[u16],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    width: u32,
+    height: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+) -> Result<(Bytes, ExtraHeaders), EngineError> {
     let w = (width as usize).clamp(1, 4096);
     let h = (height as usize).clamp(1, 4096);
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))?;
     }
-    render_mixed_grid_bbox(
+    render_mixed_grid_bbox_with_headers(
         engine,
         cogs,
         bbox,
@@ -233,7 +277,7 @@ pub async fn render_multi_asset_bbox(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn render_mixed_grid_bbox(
+pub(crate) async fn render_mixed_grid_bbox_with_headers(
     engine: &TileEngine,
     cogs: &[Arc<OpenedCog>],
     bbox: [f64; 4],
@@ -251,9 +295,9 @@ pub(crate) async fn render_mixed_grid_bbox(
     return_mask: bool,
     unscale: bool,
     asset_bands: Option<&[u16]>,
-) -> Result<Bytes, EngineError> {
+) -> Result<(Bytes, ExtraHeaders), EngineError> {
     let assets: Vec<StacRasterAsset> = cogs.iter().cloned().map(StacRasterAsset::Cog).collect();
-    render_mixed_raster_bbox(
+    render_mixed_raster_bbox_with_headers(
         engine,
         &assets,
         bbox,
@@ -278,7 +322,7 @@ pub(crate) async fn render_mixed_grid_bbox(
 /// Format-polymorphic multi-asset renderer supporting COG+COG, Zarr+Zarr, and mixed COG+Zarr
 /// compositing / band math / DEM evaluation (#715).
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn render_mixed_raster_bbox(
+pub(crate) async fn render_mixed_raster_bbox_with_headers(
     engine: &TileEngine,
     assets: &[StacRasterAsset],
     bbox: [f64; 4],
@@ -296,7 +340,7 @@ pub(crate) async fn render_mixed_raster_bbox(
     return_mask: bool,
     unscale: bool,
     asset_bands: Option<&[u16]>,
-) -> Result<Bytes, EngineError> {
+) -> Result<(Bytes, ExtraHeaders), EngineError> {
     let w = w.clamp(1, 4096);
     let h = h.clamp(1, 4096);
     if let Some(pm) = poly_mask {
@@ -396,7 +440,8 @@ pub(crate) async fn render_mixed_raster_bbox(
             return_mask,
             unscale,
         ))
-        .await;
+        .await
+        .map(|b| (b, None));
     }
 
     // When `native_preview` is requested on a mixed-grid multi-COG / STAC composite, sample all
@@ -511,6 +556,10 @@ pub(crate) async fn render_mixed_raster_bbox(
                 push_b(b)?;
             }
         }
+        BandRequest::VectorField { bands_1based, .. } => {
+            push_b(bands_1based[0])?;
+            push_b(bands_1based[1])?;
+        }
     }
 
     if let BandRequest::Pansharpen {
@@ -551,7 +600,8 @@ pub(crate) async fn render_mixed_raster_bbox(
             return_mask,
             unscale,
         )
-        .await;
+        .await
+        .map(|b| (b, None));
     }
 
     let sub_unscale = unscale
@@ -576,23 +626,35 @@ pub(crate) async fn render_mixed_raster_bbox(
         }
         _ => None,
     };
-    let speckle_poly_keep = speckle_cfg
-        .and_then(|_| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)));
+    let vector_halo: Option<usize> = match bands {
+        BandRequest::VectorField { algorithm, .. } if algorithm.halo_pixels() > 0 => {
+            Some(algorithm.halo_pixels() as usize)
+        }
+        _ => None,
+    };
+    let speckle_poly_keep = (speckle_cfg.is_some() || vector_halo.is_some())
+        .then(|| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)))
+        .flatten();
+    let padded_bbox = |halo: usize| -> ([f64; 4], usize, usize) {
+        let step_x = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
+        let step_y = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
+        (
+            [
+                eff_bbox[0] - (halo as f64) * step_x,
+                eff_bbox[1] - (halo as f64) * step_y,
+                eff_bbox[2] + (halo as f64) * step_x,
+                eff_bbox[3] + (halo as f64) * step_y,
+            ],
+            w + 2 * halo,
+            h + 2 * halo,
+        )
+    };
     for &b1 in &needed {
         let src_band = asset_bands
             .and_then(|ab| ab.get((b1 - 1) as usize).copied())
             .unwrap_or(1);
         let vals = if let Some((halo, filter_alg)) = speckle_cfg {
-            let step_x = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
-            let step_y = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
-            let pad_bbox = [
-                eff_bbox[0] - (halo as f64) * step_x,
-                eff_bbox[1] - (halo as f64) * step_y,
-                eff_bbox[2] + (halo as f64) * step_x,
-                eff_bbox[3] + (halo as f64) * step_y,
-            ];
-            let pw = w + 2 * halo;
-            let ph = h + 2 * halo;
+            let (pad_bbox, pw, ph) = padded_bbox(halo);
             let padded = sample_slot_plane(
                 engine,
                 &assets[(b1 - 1) as usize],
@@ -617,6 +679,23 @@ pub(crate) async fn render_mixed_raster_bbox(
                 }
             }
             filtered
+        } else if let Some(halo) = vector_halo {
+            let (pad_bbox, pw, ph) = padded_bbox(halo);
+            sample_slot_plane(
+                engine,
+                &assets[(b1 - 1) as usize],
+                src_band,
+                pad_bbox,
+                eff_crs,
+                pw,
+                ph,
+                None,
+                resample,
+                nodata_override,
+                return_mask,
+                sub_unscale,
+            )
+            .await?
         } else {
             sample_slot_plane(
                 engine,
@@ -831,6 +910,83 @@ pub(crate) async fn render_mixed_raster_bbox(
         _ => None,
     };
 
+    let asset_crs_affine = |slot_1: u16| -> Result<(cogzilla_proj::CrsModel, cogzilla_raster::Affine2D, Option<String>), EngineError> {
+        match &assets[(slot_1 - 1) as usize] {
+            StacRasterAsset::Cog(cog) => Ok((
+                engine.get_or_build_crs(cog)?,
+                cog.index.full_res().pixel_to_crs,
+                None,
+            )),
+            StacRasterAsset::Zarr(z) => {
+                let std_name = z
+                    .meta
+                    .attributes
+                    .get("standard_name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                Ok((z.geo.crs.model.clone(), z.geo.affine, std_name))
+            }
+        }
+    };
+    let (vector_kinematics, vector_rotated_uv): (Option<Vec<f32>>, Option<(Vec<f32>, Vec<f32>)>) =
+        if let BandRequest::VectorField {
+            bands_1based,
+            algorithm,
+            ..
+        } = bands
+        {
+            let halo = algorithm.halo_pixels() as usize;
+            let rw = w + 2 * halo;
+            let rh = h + 2 * halo;
+            let (src_crs, src_affine, cf_u) = asset_crs_affine(bands_1based[0])?;
+            let (_, _, cf_v) = asset_crs_affine(bands_1based[1])?;
+            let cf_pair = cf_u.as_deref().zip(cf_v.as_deref());
+            let mut u_ring = get_plane(bands_1based[0]).to_vec();
+            let mut v_ring = get_plane(bands_1based[1]).to_vec();
+            let rotate_to_dst = matches!(
+                algorithm,
+                cogzilla_kernel::VectorFieldAlgorithm::WindBarbs { .. }
+                    | cogzilla_kernel::VectorFieldAlgorithm::Quiver { .. }
+            );
+            let frame_grid = cogzilla_kernel::VectorFrameGrid::build(
+                &src_crs,
+                &src_affine,
+                eff_crs,
+                eff_bbox,
+                w,
+                h,
+                halo,
+                algorithm.frame(),
+                cf_pair,
+                rotate_to_dst,
+            );
+            frame_grid.rotate_planes_in_place(&mut u_ring, &mut v_ring, rw, rh);
+            if let Some(kind) = algorithm.kinematics_kind() {
+                let metric_rows = eff_crs.geo_metric_rows(eff_bbox, w, h);
+                let mut plane = cogzilla_kernel::eval_vector_kinematics(
+                    &u_ring,
+                    &v_ring,
+                    w,
+                    h,
+                    halo,
+                    &metric_rows,
+                    kind,
+                );
+                if let Some(ref keep) = speckle_poly_keep {
+                    for (px, &ok) in plane.iter_mut().zip(keep.iter()) {
+                        if !ok {
+                            *px = f32::NAN;
+                        }
+                    }
+                }
+                (Some(plane), None)
+            } else {
+                (None, Some((u_ring, v_ring)))
+            }
+        } else {
+            (None, None)
+        };
+
     let npix = w * h;
     if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {
         let mut out = BytesMut::with_capacity(npix * 4);
@@ -1024,18 +1180,57 @@ pub(crate) async fn render_mixed_raster_bbox(
                 outs.len().max(1)
             }
             BandRequest::Pansharpen { .. } => unreachable!("handled by render_pansharpen_strips"),
+            BandRequest::VectorField { algorithm, .. } => {
+                if let Some(ref plane) = vector_kinematics {
+                    for &v in &plane[..npix] {
+                        out.put_slice(&v.to_le_bytes());
+                    }
+                    1
+                } else if let (
+                    cogzilla_kernel::VectorFieldAlgorithm::WindPng {
+                        u_range, v_range, ..
+                    },
+                    Some((u_plane, v_plane)),
+                ) = (*algorithm, vector_rotated_uv.as_ref())
+                {
+                    let range = cogzilla_kernel::resolve_vector_ranges(
+                        u_plane, v_plane, u_range, v_range,
+                    );
+                    let (packed, _) = cogzilla_kernel::pack_wind_rgba8(u_plane, v_plane, range);
+                    let mut g_p = Vec::with_capacity(npix * 4);
+                    let mut b_p = Vec::with_capacity(npix * 4);
+                    let mut a_p = Vec::with_capacity(npix * 4);
+                    out.reserve(npix * 12);
+                    for i in 0..npix {
+                        let off = i * 4;
+                        out.put_slice(&f32::from(packed[off]).to_le_bytes());
+                        g_p.extend_from_slice(&f32::from(packed[off + 1]).to_le_bytes());
+                        b_p.extend_from_slice(&f32::from(packed[off + 2]).to_le_bytes());
+                        a_p.extend_from_slice(&f32::from(packed[off + 3]).to_le_bytes());
+                    }
+                    out.put_slice(&g_p);
+                    out.put_slice(&b_p);
+                    out.put_slice(&a_p);
+                    4
+                } else {
+                    1
+                }
+            }
         };
         let raw = out.freeze();
         if format == OutputFormat::Npy {
-            return Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
-                raw,
-                nb,
-                h as u32,
-                w as u32,
-                return_mask,
+            return Ok((
+                cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
+                    raw,
+                    nb,
+                    h as u32,
+                    w as u32,
+                    return_mask,
+                ),
+                None,
             ));
         }
-        return Ok(raw);
+        return Ok((raw, None));
     }
 
     let cf_single_lut: Option<[u8; 256]> = if custom_lut.is_none()
@@ -1323,13 +1518,60 @@ pub(crate) async fn render_mixed_raster_bbox(
             }
         }
         BandRequest::Pansharpen { .. } => unreachable!("handled by render_pansharpen_strips"),
+        BandRequest::VectorField {
+            algorithm,
+            rescale,
+            colormap,
+            ..
+        } => {
+            if let Some(ref plane) = vector_kinematics {
+                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+                for (i, &v) in plane[..npix].iter().enumerate() {
+                    if !v.is_nan() {
+                        rgba[i * 4..i * 4 + 4].copy_from_slice(&map_color(v, rescale.0, inv, *colormap));
+                    }
+                }
+            } else if let (
+                cogzilla_kernel::VectorFieldAlgorithm::WindPng {
+                    bit_depth,
+                    u_range,
+                    v_range,
+                    ..
+                },
+                Some((u_plane, v_plane)),
+            ) = (*algorithm, vector_rotated_uv.as_ref())
+            {
+                let range = cogzilla_kernel::resolve_vector_ranges(
+                    u_plane, v_plane, u_range, v_range,
+                );
+                let hdrs = crate::engine::wind_png_headers(range, bit_depth);
+                if bit_depth == 16
+                    && matches!(format, OutputFormat::Png)
+                    && color_formula.is_none()
+                {
+                    let bytes = cogzilla_kernel::encode_wind_png_16(
+                        u_plane, v_plane, w as u32, h as u32, range,
+                    );
+                    return Ok((bytes, Some(hdrs)));
+                }
+                let (packed, _) = cogzilla_kernel::pack_wind_rgba8(u_plane, v_plane, range);
+                rgba.copy_from_slice(&packed);
+                if let Some(cf) = color_formula {
+                    cf.apply_buffer_in_place(&mut rgba, 4);
+                }
+                return Ok((
+                    encode_rgba_output_colour(w, h, &rgba, format, return_mask),
+                    Some(hdrs),
+                ));
+            }
+        }
     }
     if cf_single_lut.is_none()
         && let Some(cf) = color_formula
     {
         cf.apply_buffer_in_place(&mut rgba, 4);
     }
-    Ok(encode_rgba_output(w, h, &rgba, format, return_mask))
+    Ok((encode_rgba_output(w, h, &rgba, format, return_mask), None))
 }
 
 #[allow(clippy::too_many_arguments)]

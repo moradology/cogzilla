@@ -22,6 +22,7 @@ mod pansharpen;
 mod rgb;
 mod single_band;
 mod speckle;
+mod vector;
 mod widened;
 
 pub use self::dem::{
@@ -36,6 +37,12 @@ pub use self::pansharpen::{
 pub use self::speckle::{
     SpeckleAlgorithm, apply_speckle_post_planes, render_speckle_tile, speckle_filter_plane,
     speckle_filter_plane_f64_cropped, speckle_filter_plane_into, speckle_filter_unpadded,
+};
+pub use self::vector::{
+    UvFrame, VectorFieldAlgorithm, VectorFrameGrid, VectorKinematicsKind, VectorUnits,
+    encode_wind_png_16, encode_wind_png_output, eval_vector_kinematics,
+    format_vector_range_header, pack_wind_rgba8, render_vector_tile, resolve_vector_ranges,
+    vector_direction, vector_from_bearing_deg, vector_magnitude,
 };
 pub use self::npy::{
     encode_npy_f32_header, encode_npy_header, encode_npy_typed, encode_npy_typed_f64,

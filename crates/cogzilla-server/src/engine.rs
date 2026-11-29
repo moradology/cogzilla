@@ -7,8 +7,9 @@ use cogzilla_io::{CogStore, IoError, OpenedCog};
 use cogzilla_kernel::{
     BandSource, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
     PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr,
-    empty_tile_bytes, render_bandmath, render_dem_algorithm, render_expr_vm, render_lupton_rgb,
-    render_rgb_bands, render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
+    VectorFieldAlgorithm, empty_tile_bytes, format_vector_range_header, render_bandmath,
+    render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands, render_sar_rgb,
+    render_single_band, render_speckle_tile, render_terrain_tile, render_vector_tile,
 };
 use cogzilla_proj::{
     CoordPlan, CrsModel, ProjError, TileCoord, tile_bounds_3857,
@@ -134,6 +135,13 @@ pub enum BandRequest {
         rescale_max: [f32; 3],
         colormap: ColormapName,
     },
+    /// 2-band `(U, V)` vector-field kinematics, `wind_png` RGBA texture, or glyph overlay (`wind_barbs`, `quiver`).
+    VectorField {
+        bands_1based: [u16; 2],
+        algorithm: VectorFieldAlgorithm,
+        rescale: (f32, f32),
+        colormap: ColormapName,
+    },
 }
 
 impl BandRequest {
@@ -160,15 +168,17 @@ impl BandRequest {
                     bands_1based.len().max(1)
                 }
             }
+            Self::VectorField { algorithm, .. } => algorithm.output_channels(),
             _ => 1,
         }
     }
 
-    /// Extra destination pixels around each side needed for spatial neighbourhood stencils (`Dem` / `Speckle`).
-    pub const fn halo_out_px(&self) -> usize {
+    /// Extra destination pixels around each side needed for spatial neighbourhood stencils (`Dem` / `Speckle` / `VectorField`).
+    pub fn halo_out_px(&self) -> usize {
         match self {
             Self::Dem { algorithm, .. } => algorithm.halo_pixels() as usize,
             Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
+            Self::VectorField { algorithm, .. } => algorithm.halo_pixels() as usize,
             _ => 0,
         }
     }
@@ -179,6 +189,7 @@ impl BandRequest {
         match self {
             Self::Dem { algorithm, .. } => algorithm.halo_pixels_for_pixel_size(pixel_size_m) as usize,
             Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
+            Self::VectorField { algorithm, .. } => algorithm.halo_pixels() as usize,
             _ => 0,
         }
     }
@@ -291,6 +302,26 @@ pub(crate) fn needs_source_unscale(bands: &BandRequest, format: OutputFormat) ->
     ) || !matches!(bands, BandRequest::Single { .. } | BandRequest::Rgb { .. })
 }
 
+/// Build HTTP response headers (`X-Vector-Range`, `X-Vector-Encoding`) for `wind_png`.
+pub(crate) fn wind_png_headers(
+    range: [f32; 4],
+    bit_depth: u8,
+) -> Box<[(hyper::header::HeaderName, hyper::header::HeaderValue)]> {
+    let val = format_vector_range_header(range);
+    let enc = if bit_depth == 16 { "uint16" } else { "uint8" };
+    vec![
+        (
+            hyper::header::HeaderName::from_static("x-vector-range"),
+            hyper::header::HeaderValue::from_str(&val).expect("valid ASCII header"),
+        ),
+        (
+            hyper::header::HeaderName::from_static("x-vector-encoding"),
+            hyper::header::HeaderValue::from_static(enc),
+        ),
+    ]
+    .into_boxed_slice()
+}
+
 /// Whether `bands` draws one value per pixel under the grayscale map: a grey picture.
 fn draws_one_grey_band(bands: &BandRequest) -> bool {
     match bands {
@@ -298,6 +329,11 @@ fn draws_one_grey_band(bands: &BandRequest) -> bool {
         | BandRequest::Spectral { colormap: ColormapName::Grayscale, .. }
         | BandRequest::CustomExpr { colormap: ColormapName::Grayscale, .. }
         | BandRequest::Dem { colormap: ColormapName::Grayscale, .. } => true,
+        BandRequest::VectorField {
+            algorithm,
+            colormap: ColormapName::Grayscale,
+            ..
+        } => !algorithm.is_rgba_output(),
         BandRequest::Speckle {
             post,
             bands_1based,
@@ -762,6 +798,18 @@ impl TileEngine {
         cog: &OpenedCog,
         req: &TileRequest,
     ) -> Result<Bytes, EngineError> {
+        self.render_tile_with_vector_range(cog, req)
+            .await
+            .map(|(bytes, _)| bytes)
+    }
+
+    /// Render a single XYZ tile for an already-opened COG, also returning any resolved
+    /// `[u_min, u_max, v_min, v_max]` vector range for `wind_png` (`X-Vector-Range`).
+    pub async fn render_tile_with_vector_range(
+        &self,
+        cog: &OpenedCog,
+        req: &TileRequest,
+    ) -> Result<(Bytes, Option<[f32; 4]>), EngineError> {
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
             && !req.unscale
@@ -777,7 +825,7 @@ impl TileEngine {
             if let Some(b1) = bands_1based {
                 let kind = cog.index.full_res().sample_type;
                 let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(req.tile);
-                return Box::pin(crate::stats::render_exact_f64_array(
+                let bytes = Box::pin(crate::stats::render_exact_f64_array(
                     self,
                     cog,
                     [minx, miny, maxx, maxy],
@@ -795,7 +843,8 @@ impl TileEngine {
                     matches!(req.format, OutputFormat::RawF64),
                     true,
                 ))
-                .await;
+                .await?;
+                return Ok((bytes, None));
             }
         }
         let has_alpha_channel = {
@@ -806,7 +855,7 @@ impl TileEngine {
         if req.format == OutputFormat::Npy {
             let mut raw_req = req.clone();
             raw_req.format = OutputFormat::RawF32;
-            let raw = match raw_req.tile_size {
+            let (raw, vrange) = match raw_req.tile_size {
                 256 => Box::pin(self.render_tile_sized::<256>(cog, &raw_req)).await?,
                 512 => Box::pin(self.render_tile_sized::<512>(cog, &raw_req)).await?,
                 other => {
@@ -825,13 +874,16 @@ impl TileEngine {
                 None
             };
             let nb = req.bands.output_bands();
-            return Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
-                raw,
-                nb,
-                req.tile_size,
-                req.tile_size,
-                continuous_alpha.as_deref(),
-                true,
+            return Ok((
+                cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
+                    raw,
+                    nb,
+                    req.tile_size,
+                    req.tile_size,
+                    continuous_alpha.as_deref(),
+                    true,
+                ),
+                vrange,
             ));
         }
         if has_alpha_channel
@@ -852,7 +904,7 @@ impl TileEngine {
             if let Some(alpha) = continuous_alpha {
                 let mut rgba_req = req.clone();
                 rgba_req.format = OutputFormat::RawRgba;
-                let raw = match rgba_req.tile_size {
+                let (raw, vrange) = match rgba_req.tile_size {
                     256 => Box::pin(self.render_tile_sized::<256>(cog, &rgba_req)).await?,
                     512 => Box::pin(self.render_tile_sized::<512>(cog, &rgba_req)).await?,
                     _ => unreachable!(),
@@ -860,12 +912,15 @@ impl TileEngine {
                 let mut rgba = raw.to_vec();
                 cogzilla_kernel::apply_continuous_alpha_to_rgba(&mut rgba, &alpha);
                 let dim = req.tile_size as usize;
-                return Ok(crate::stats::encode_rgba_output(
-                    dim,
-                    dim,
-                    &rgba,
-                    req.format,
-                    true,
+                return Ok((
+                    crate::stats::encode_rgba_output(
+                        dim,
+                        dim,
+                        &rgba,
+                        req.format,
+                        true,
+                    ),
+                    vrange,
                 ));
             }
         }
@@ -1225,7 +1280,7 @@ impl TileEngine {
         &self,
         cog: &OpenedCog,
         req: &TileRequest,
-    ) -> Result<Bytes, EngineError> {
+    ) -> Result<(Bytes, Option<[f32; 4]>), EngineError> {
         let crs = self.get_or_build_crs(cog)?;
         let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
         let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
@@ -1239,7 +1294,7 @@ impl TileEngine {
             .try_zero_decode_passthrough::<N>(cog, &crs, ifd_idx, ifd, req)
             .await?
         {
-            return Ok(bytes);
+            return Ok((bytes, None));
         }
 
         let Some(plan) = CoordPlan::<N>::build(
@@ -1251,10 +1306,10 @@ impl TileEngine {
             req.tile,
         ) else {
             self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
-            return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
+            return Ok((empty_tile_bytes(N as u32, req.format, req.bands.output_bands()), None));
         };
 
-        let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
+        let (bx0, by0, bx1, by1) = tile_bounds_3857(req.tile);
         let tile_pixel_size_m = (bx1 - bx0) / N as f64;
         let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(
             &plan,
@@ -1266,6 +1321,137 @@ impl TileEngine {
         let grid_h = ty1 - ty0 + 1;
         let grid_len = (grid_w * grid_h) as usize;
 
+        let wrap = |res: Result<Bytes, EngineError>| {
+            res.map(|b| (b, None::<Box<[(hyper::header::HeaderName, hyper::header::HeaderValue)]>>))
+        };
+        if let BandRequest::VectorField {
+            bands_1based,
+            algorithm,
+            rescale,
+            colormap,
+        } = &req.bands
+        {
+            for &b1 in bands_1based {
+                let b0 = b1.saturating_sub(1);
+                if b1 == 0 || b0 >= ifd.samples_per_pixel {
+                    return Err(EngineError::BadRequest(format!(
+                        "band {} out of range (dataset has {} bands)",
+                        b1, ifd.samples_per_pixel
+                    )));
+                }
+            }
+            let so = |b0: u16| -> (f32, f32) {
+                if req.unscale {
+                    (
+                        cog.index.scales.get(b0 as usize).copied().unwrap_or(1.0),
+                        cog.index.offsets.get(b0 as usize).copied().unwrap_or(0.0),
+                    )
+                } else {
+                    (1.0, 0.0)
+                }
+            };
+            let (b0_u, b0_v) = (bands_1based[0] - 1, bands_1based[1] - 1);
+            let (tiles_u, tiles_v, u_idx, v_idx) = match ifd.planar_config {
+                PlanarConfig::Chunky => {
+                    let mut indices = Vec::with_capacity(grid_len);
+                    for ty in ty0..=ty1 {
+                        for tx in tx0..=tx1 {
+                            indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
+                        }
+                    }
+                    let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
+                    (tiles, None, b0_u as usize, b0_v as usize)
+                }
+                PlanarConfig::Planar => {
+                    let mut indices = Vec::with_capacity(grid_len * 2);
+                    for &b0 in &[b0_u, b0_v] {
+                        for ty in ty0..=ty1 {
+                            for tx in tx0..=tx1 {
+                                indices.push(Some(ifd.tile_index(tx, ty, b0) as u32));
+                            }
+                        }
+                    }
+                    let all_tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
+                    let u_t = all_tiles[..grid_len].to_vec();
+                    let v_t = all_tiles[grid_len..].to_vec();
+                    (u_t, Some(v_t), 0usize, 0usize)
+                }
+            };
+            let refs_u: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles_u
+                .iter()
+                .map(|o| o.as_ref().and_then(|t| t.bands.get(u_idx)))
+                .collect();
+            let refs_v: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles_v
+                .as_ref()
+                .unwrap_or(&tiles_u)
+                .iter()
+                .map(|o| o.as_ref().and_then(|t| t.bands.get(v_idx)))
+                .collect();
+            let (sc_u, off_u) = so(b0_u);
+            let (sc_v, off_v) = so(b0_v);
+            let src_u = BandSource::new(
+                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0, grid_w,
+                grid_h, &refs_u,
+            )
+            .with_scale_offset(sc_u, off_u);
+            let src_v = BandSource::new(
+                ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0, grid_w,
+                grid_h, &refs_v,
+            )
+            .with_scale_offset(sc_v, off_v);
+            let style = SingleBandStyle {
+                rescale_min: rescale.0,
+                rescale_max: rescale.1,
+                colormap: *colormap,
+                resample: req.resample,
+                format: req.format,
+            };
+            let dst_bounds = [bx0, by0, bx1, by1];
+            let dst_crs = CrsModel::Epsg3857;
+            return Ok(run_cpu_render(N, req.resample, || {
+                render_vector_tile::<N>(
+                    &plan,
+                    &src_u,
+                    &src_v,
+                    &crs,
+                    &ifd.pixel_to_crs,
+                    &dst_crs,
+                    dst_bounds,
+                    *algorithm,
+                    &style,
+                    None,
+                )
+            })
+            .await);
+        }
+        let _ = &wrap;
+        self.render_tile_sized_standard::<N>(
+            cog,
+            &crs,
+            ifd_idx,
+            ifd,
+            plan,
+            (tx0, tx1, ty0, ty1, grid_w, grid_h, grid_len),
+            tile_pixel_size_m,
+            req,
+        )
+        .await
+        .map(|b| (b, None))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn render_tile_sized_standard<const N: usize>(
+        &self,
+        cog: &OpenedCog,
+        crs: &CrsModel,
+        ifd_idx: usize,
+        ifd: &IfdMeta,
+        plan: CoordPlan<N>,
+        (tx0, tx1, ty0, ty1, grid_w, grid_h, grid_len): (u32, u32, u32, u32, u32, u32, usize),
+        tile_pixel_size_m: f64,
+        req: &TileRequest,
+    ) -> Result<Bytes, EngineError> {
+        let _ = crs;
         match &req.bands {
             BandRequest::Single {
                 band_1based,
@@ -2340,6 +2526,7 @@ impl TileEngine {
                 })
                 .await)
             }
+            BandRequest::VectorField { .. } => unreachable!("handled in render_tile_sized"),
         }
     }
 

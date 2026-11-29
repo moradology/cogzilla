@@ -128,8 +128,37 @@ impl TileEngine {
         cogs: &[Arc<OpenedCog>],
         req: &TileRequest,
     ) -> Result<Bytes, EngineError> {
+        self.render_multi_cog_tile_with_vector_range(cogs, req)
+            .await
+            .map(|(b, _)| b)
+    }
+
+    pub(crate) async fn render_multi_cog_tile_with_headers(
+        &self,
+        cogs: &[Arc<OpenedCog>],
+        req: &TileRequest,
+    ) -> Result<(Bytes, crate::stats::bbox::ExtraHeaders), EngineError> {
+        let (bytes, range) = self.render_multi_cog_tile_with_vector_range(cogs, req).await?;
+        let hdrs = match (&req.bands, range) {
+            (
+                BandRequest::VectorField {
+                    algorithm: cogzilla_kernel::VectorFieldAlgorithm::WindPng { bit_depth, .. },
+                    ..
+                },
+                Some(r),
+            ) => Some(super::wind_png_headers(r, *bit_depth)),
+            _ => None,
+        };
+        Ok((bytes, hdrs))
+    }
+
+    pub async fn render_multi_cog_tile_with_vector_range(
+        &self,
+        cogs: &[Arc<OpenedCog>],
+        req: &TileRequest,
+    ) -> Result<(Bytes, Option<[f32; 4]>), EngineError> {
         if cogs.len() == 1 {
-            return self.render_tile(&cogs[0], req).await;
+            return self.render_tile_with_vector_range(&cogs[0], req).await;
         }
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
@@ -194,16 +223,19 @@ impl TileEngine {
                     for v in vals {
                         out.extend_from_slice(&v.to_le_bytes());
                     }
-                    return Ok(out.freeze());
+                    return Ok((out.freeze(), None));
                 }
-                return Ok(cogzilla_kernel::encode_npy_typed_f64(
-                    &vals,
-                    b1.len(),
-                    ts,
-                    ts,
-                    kind,
+                return Ok((
+                    cogzilla_kernel::encode_npy_typed_f64(
+                        &vals,
+                        b1.len(),
+                        ts,
+                        ts,
+                        kind,
+                        None,
+                        true,
+                    ),
                     None,
-                    true,
                 ));
             }
         }
@@ -213,7 +245,7 @@ impl TileEngine {
         ) {
             let mut raw_req = req.clone();
             raw_req.format = OutputFormat::RawF32;
-            let raw = match raw_req.tile_size {
+            let (raw, vrange) = match raw_req.tile_size {
                 256 => self.render_multi_cog_sized::<256>(cogs, &raw_req).await?,
                 512 => self.render_multi_cog_sized::<512>(cogs, &raw_req).await?,
                 other => {
@@ -223,7 +255,7 @@ impl TileEngine {
                 }
             };
             let nb = Self::value_bands(&req.bands);
-            return Ok(format_float_tile(raw, nb, req.tile_size, req.format));
+            return Ok((format_float_tile(raw, nb, req.tile_size, req.format), vrange));
         }
         match req.tile_size {
             256 => self.render_multi_cog_sized::<256>(cogs, req).await,
@@ -238,7 +270,7 @@ impl TileEngine {
         &self,
         cogs: &[Arc<OpenedCog>],
         req: &TileRequest,
-    ) -> Result<Bytes, EngineError> {
+    ) -> Result<(Bytes, Option<[f32; 4]>), EngineError> {
         if cogs.is_empty() || cogs.len() > 16 {
             return Err(EngineError::BadRequest(format!(
                 "multi-COG compositing supports 1..=16 assets, got {}",
@@ -261,7 +293,7 @@ impl TileEngine {
             req.tile,
         ) else {
             self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
-            return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
+            return Ok((empty_tile_bytes(N as u32, req.format, req.bands.output_bands()), None));
         };
 
         let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(
@@ -342,10 +374,99 @@ impl TileEngine {
             )
             .with_scale_offset(sc, off))
         };
+        if let BandRequest::VectorField {
+            bands_1based,
+            algorithm,
+            rescale,
+            colormap,
+        } = &req.bands
+        {
+            let src_u = make_src(bands_1based[0])?;
+            let src_v = make_src(bands_1based[1])?;
+            let style = SingleBandStyle {
+                rescale_min: rescale.0,
+                rescale_max: rescale.1,
+                colormap: *colormap,
+                resample: req.resample,
+                format: req.format,
+            };
+            let (bx0, by0, bx1, by1) = tile_bounds_3857(req.tile);
+            let dst_bounds = [bx0, by0, bx1, by1];
+            let dst_crs = cogzilla_proj::CrsModel::Epsg3857;
+            return Ok(run_cpu_render(N, req.resample, || {
+                cogzilla_kernel::render_vector_tile::<N>(
+                    &plan,
+                    &src_u,
+                    &src_v,
+                    &crs,
+                    &ifd.pixel_to_crs,
+                    &dst_crs,
+                    dst_bounds,
+                    *algorithm,
+                    &style,
+                    None,
+                )
+            })
+            .await);
+        }
+        self.render_multi_cog_sized_standard::<N>(
+            cogs,
+            &crs,
+            ifd_idx,
+            ifd,
+            plan,
+            (tx0, tx1, ty0, ty1, grid_w, grid_h),
+            &all_refs,
+            apply_unscale,
+            req,
+        )
+        .await
+        .map(|b| (b, None))
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn render_multi_cog_sized_standard<const N: usize>(
+        &self,
+        cogs: &[Arc<OpenedCog>],
+        _crs: &cogzilla_proj::CrsModel,
+        ifd_idx: usize,
+        ifd: &cogzilla_tiff::IfdMeta,
+        plan: CoordPlan<N>,
+        (tx0, _tx1, ty0, _ty1, grid_w, grid_h): (u32, u32, u32, u32, u32, u32),
+        all_refs: &[Vec<Option<&cogzilla_codec::DecodedBand>>],
+        apply_unscale: bool,
+        req: &TileRequest,
+    ) -> Result<Bytes, EngineError> {
+        let make_src = |b_1based: u16| -> Result<BandSource<'_>, EngineError> {
+            let idx = b_1based.saturating_sub(1) as usize;
+            if b_1based == 0 || idx >= all_refs.len() {
+                return Err(EngineError::BadRequest(format!(
+                    "band b{b_1based} out of range (only {} assets were provided)",
+                    all_refs.len()
+                )));
+            }
+            let (sc, off) = if apply_unscale {
+                (
+                    cogs[idx].index.scales.first().copied().unwrap_or(1.0),
+                    cogs[idx].index.offsets.first().copied().unwrap_or(0.0),
+                )
+            } else {
+                (1.0, 0.0)
+            };
+            Ok(BandSource::new(
+                ifd.width,
+                ifd.height,
+                ifd.tile_width,
+                ifd.tile_height,
+                tx0,
+                ty0,
+                grid_w,
+                grid_h,
+                &all_refs[idx],
+            )
+            .with_scale_offset(sc, off))
+        };
         let scene_cog_id = |bands_1based: &[u16]| -> u64 {
-            // Deterministic FNV-1a hash with high-bit tag so multi-COG scene keys never collide
-            // with single-COG `OpenedCog::id` values in `GpuMultiBandCache`.
             let mut h: u64 = 0xcbf2_9ce4_8422_2325;
             for &b in bands_1based {
                 let cid = cogs
@@ -359,10 +480,6 @@ impl TileEngine {
             }
             h | (1u64 << 63)
         };
-
-        // Band math over the assets (`bN` the Nth), block by block, read as one band.
-        // A terrain algorithm over band math reads it over the assets (`bN` the Nth), block
-        // by block, as one band.
         let math_blocks = match &req.bands {
             BandRequest::Dem { math: Some(prog), .. } | BandRequest::Terrain { math: Some(prog), .. } => {
                 let mut inputs = Vec::with_capacity(prog.used_bands.len());
@@ -382,7 +499,6 @@ impl TileEngine {
                     });
                     inputs.push((&all_refs[idx][..], None, scale_offset));
                 }
-                // Every pixel of every block read: kept off the async I/O workers.
                 Some(super::block_in_place_if_multithread(true, || cogzilla_kernel::band_math_blocks(prog, &inputs)))
             }
             _ => None,
@@ -704,6 +820,7 @@ impl TileEngine {
                 })
                 .await)
             }
+            BandRequest::VectorField { .. } => unreachable!("handled in render_multi_cog_sized"),
         }
     }
 }

@@ -1335,11 +1335,32 @@ pub fn eval_tpi_windowed(elev: &[f32], w: usize, h: usize, halo: usize) -> Vec<f
 }
 
 #[inline(always)]
-fn encode_dem_plane<F>(
+pub(super) fn encode_dem_plane<F>(
     n: usize,
     style: &SingleBandStyle,
     clean: bool,
     alg: DemAlgorithm,
+    img_buf: &mut Vec<u8>,
+    row_buf: &mut Vec<u8>,
+    eval_px: F,
+) -> Bytes
+where
+    F: Fn(usize, usize) -> f32,
+{
+    encode_scalar_plane(
+        n,
+        style,
+        clean && !matches!(alg, DemAlgorithm::Aspect),
+        img_buf,
+        row_buf,
+        eval_px,
+    )
+}
+
+pub(super) fn encode_scalar_plane<F>(
+    n: usize,
+    style: &SingleBandStyle,
+    is_opaque: bool,
     img_buf: &mut Vec<u8>,
     row_buf: &mut Vec<u8>,
     eval_px: F,
@@ -1371,7 +1392,7 @@ where
                 row_buf.resize(n, 0);
             }
             let mut has_nodata = false;
-            let is_opaque_dem = clean && !matches!(alg, DemAlgorithm::Aspect);
+            let is_opaque_dem = is_opaque;
             let is_gray = matches!(style.colormap, crate::colormap::ColormapName::Grayscale);
             if is_gray && !is_opaque_dem {
                 let ga_stride = 1 + n * 2;
