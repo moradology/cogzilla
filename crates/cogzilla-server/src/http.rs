@@ -19,6 +19,7 @@ use hyper::{Method, Request, Response, StatusCode};
 pub(crate) mod algorithm_math;
 mod cog;
 mod algorithm_params;
+#[cfg(feature = "pgstac")]
 mod pgstac;
 pub(crate) mod array_type;
 #[cfg(test)]
@@ -927,7 +928,7 @@ fn wrap_geotiff_fmt(
                     .chunks_exact(4)
                     .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
                     .collect();
-                return pgstac::png_of_16_bits(&vals, n_bands, w as usize, h as usize, return_mask);
+                return png_of_16_bits(&vals, n_bands, w as usize, h as usize, return_mask);
             }
         }
         debug_assert!(
@@ -937,10 +938,61 @@ fn wrap_geotiff_fmt(
             w,
             h
         );
-        pgstac::png_of_16_bits(&[], 1, w.max(1) as usize, h.max(1) as usize, return_mask)
+        png_of_16_bits(&[], 1, w.max(1) as usize, h.max(1) as usize, return_mask)
     } else {
         data
     }
+}
+
+pub(super) fn png_of_16_bits(values: &[f32], bands: usize, width: usize, height: usize, alpha: bool) -> Bytes {
+    let pixels = width * height;
+    let samples = bands + usize::from(alpha);
+    let mut rows = Vec::with_capacity(height * (1 + width * samples * 2));
+    for row in 0..height {
+        rows.push(0);
+        for i in row * width..(row + 1) * width {
+            let mut there = false;
+            for band in 0..bands {
+                let v = values.get(band * pixels + i).copied().unwrap_or(f32::NAN);
+                there |= !v.is_nan();
+                let sample = if v.is_nan() { 0u16 } else { v.round().clamp(0.0, 65535.0) as u16 };
+                rows.extend_from_slice(&sample.to_be_bytes());
+            }
+            if alpha {
+                rows.extend_from_slice(&(if there { u16::MAX } else { 0 }).to_be_bytes());
+            }
+        }
+    }
+    let colour_type = match samples {
+        1 => 0,
+        2 => 4,
+        3 => 2,
+        _ => 6,
+    };
+    cogzilla_kernel::png_fast::encode_filtered_png_depth(width as u32, height as u32, colour_type, 16, &rows)
+}
+
+pub(super) fn item_stack_names(
+    names: &[String],
+    bands: &[u16],
+    options: &[(Option<String>, Option<Vec<u16>>)],
+    as_band: bool,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for ((name, &count), (own, chosen)) in names.iter().zip(bands).zip(options) {
+        if as_band {
+            out.push(name.clone());
+            continue;
+        }
+        match own {
+            Some(own) => out.extend(expression_parts(own).map(|part| format!("{name}_{part}"))),
+            None => {
+                let read: Vec<u16> = chosen.clone().unwrap_or_else(|| (1..=count).collect());
+                out.extend(read.iter().map(|k| format!("{name}_b{k}")));
+            }
+        }
+    }
+    out
 }
 
 /// Whether `data` may be an array the renderers wrote in float32: a float32 `.npy`, or a
@@ -3967,7 +4019,7 @@ fn stac_stats_band_math(
         return Ok((cogs, None, None));
     }
     let counts: Vec<u16> = cogs.iter().map(|c| data_band_count(c.index.full_res())).collect();
-    let stack_names = pgstac::item_stack_names(names, &counts, &options, pq.asset_as_band);
+    let stack_names = item_stack_names(names, &counts, &options, pq.asset_as_band);
     // One band of each asset, as read: the stack is the assets in order, and the rewritten
     // expression reads it as it is.
     let one_band_each = counts.iter().all(|&c| c == 1) && options.iter().all(|(own, sel)| own.is_none() && sel.is_none());
@@ -5721,6 +5773,7 @@ where
     let if_none_match = if is_post { None } else { if_none_match };
     let path = req.uri().path().to_string();
     let raw_query = req.uri().query().unwrap_or("").to_string();
+    #[cfg(feature = "pgstac")]
     let raw_query = if path.starts_with("/searches/") || path.starts_with("/collections/") {
         pgstac::plain_numbers(&raw_query)
     } else {
@@ -5745,6 +5798,7 @@ where
     }
 
     if method == Method::GET && path == "/readyz" {
+        #[cfg(feature = "pgstac")]
         if let Some(pg) = engine.pgstac() {
             match tokio::time::timeout(std::time::Duration::from_secs(3), pg.version()).await {
                 Ok(Ok(_)) => {}
@@ -5867,6 +5921,7 @@ where
         };
         // The shared document, with the pgSTAC routes' paths beside its own.
         let mut body = crate::openapi::openapi_json_bytes();
+        #[cfg(feature = "pgstac")]
         if let Ok(mut spec) = serde_json::from_slice::<serde_json::Value>(&body)
             && let (Some(paths), serde_json::Value::Object(extra)) =
                 (spec["paths"].as_object_mut(), pgstac::openapi_paths())
@@ -5921,6 +5976,7 @@ where
         engine.stac_cache.clear();
         engine.mosaicjson_cache.clear();
         zarr::clear_zarr_cache();
+        #[cfg(feature = "pgstac")]
         if let Some(pg) = engine.pgstac() {
             pg.clear_caches();
         }
@@ -5945,9 +6001,12 @@ where
     // titiler-pgstac's item routes, /collections/{c}/items/{i}/..., are the /stac router over
     // an item read from pgSTAC instead of from `url`.
     let mut pgstac_item: Option<Arc<StacItem>> = None;
+    #[cfg(feature = "pgstac")]
     let mut pgstac_item_extent: Option<pgstac::ItemExtent> = None;
     let mut stac_prefix = String::from("stac");
+    #[cfg(feature = "pgstac")]
     let item_preview: Option<String>;
+    #[cfg(feature = "pgstac")]
     let item_rest: Option<Vec<&str>> = match segs.as_slice() {
         ["collections", c, "items", i, rest @ ..] if !rest.is_empty() => {
             let ctx = pgstac::Ctx::from_request(req_ctx);
@@ -6027,6 +6086,8 @@ where
         }
         _ => None,
     };
+    #[cfg(not(feature = "pgstac"))]
+    let item_rest: Option<Vec<&str>> = None;
     let segs = item_rest.unwrap_or(segs);
 
     if let Err(msg) = validate_query(&segs, &pq) {
@@ -6059,22 +6120,33 @@ where
         // Item routes answer in JSON, and do band math on point values themselves.
         let point_math = segs.get(1) == Some(&"point") && msg.contains("'expression'");
         if !point_math {
+            #[cfg(feature = "pgstac")]
             return Ok(pgstac::bad_request(msg));
+            #[cfg(not(feature = "pgstac"))]
+            return Ok(json_error_resp(StatusCode::BAD_REQUEST, &msg));
         }
     }
 
     // titiler-pgstac's routes: /searches/... and /collections/...
     if matches!(segs.first(), Some(&("searches" | "collections"))) {
-        let list = matches!(segs[..], ["searches"] | ["searches", "" | "list"]);
-        let is_get = method == Method::GET;
-        let cacheable = is_get && !list;
-        let mut resp = Box::pin(pgstac::handle(req_ctx, method, &segs, pq, req)).await;
-        if list && is_get && resp.status() == StatusCode::OK {
-            // Prevent handle_request's default GET Cache-Control from caching live search listings.
-            resp.headers_mut()
-                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        #[cfg(feature = "pgstac")]
+        {
+            let list = matches!(segs[..], ["searches"] | ["searches", "" | "list"]);
+            let is_get = method == Method::GET;
+            let cacheable = is_get && !list;
+            let mut resp = Box::pin(pgstac::handle(req_ctx, method, &segs, pq, req)).await;
+            if list && is_get && resp.status() == StatusCode::OK {
+                // Prevent handle_request's default GET Cache-Control from caching live search listings.
+                resp.headers_mut()
+                    .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            }
+            return Ok(if cacheable { pgstac_cacheable(resp, &Method::GET) } else { resp });
         }
-        return Ok(if cacheable { pgstac_cacheable(resp, &Method::GET) } else { resp });
+        #[cfg(not(feature = "pgstac"))]
+        return Ok(json_error_resp(
+            StatusCode::NOT_IMPLEMENTED,
+            "pgSTAC routes (/searches, /collections) are disabled in this build (pgstac feature off)",
+        ));
     }
     if pq.keys.iter().any(|k| k == "pixel_selection") && !route_supports_pixel_selection(&segs) {
         return Ok(json_error_resp(
@@ -6423,6 +6495,7 @@ where
         let stac_ctx = stac::StacContext {
             prefix: &stac_prefix,
             pgstac_item,
+            #[cfg(feature = "pgstac")]
             pgstac_item_extent,
         };
         return Ok(Box::pin(stac::handle(req_ctx, method, sub, pq, stac_ctx, req)).await);

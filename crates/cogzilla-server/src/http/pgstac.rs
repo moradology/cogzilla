@@ -2762,7 +2762,7 @@ impl PlanesTile {
                     (look.asked, shown, selected.bands + usize::from(look.return_mask))
                     && matches!(kind(), SampleType::Uint12 | SampleType::Uint16)
                 {
-                    return Ok((png_of_16_bits(&selected.values, selected.bands, width, height, look.return_mask), content_type));
+                    return Ok((super::png_of_16_bits(&selected.values, selected.bands, width, height, look.return_mask), content_type));
                 }
                 if let (Some((OutputFormat::Npy, content_type)), false) = (look.asked, shown) {
                     let kind = kind();
@@ -6237,40 +6237,6 @@ fn encode_picture(
 /// A grey PNG of an RGBA picture whose red is the grey: one channel, or two with `alpha`.
 /// Without it a pixel that is not there is black, as it is in the RGB the renderer writes.
 /// Bands of 16-bit whole numbers as a PNG of 16 bits a sample, with `alpha` a last sample
-/// that is the largest number where any band has a value and zero elsewhere; four samples
-/// at most. What the samples are taken for goes by how many there are, as in GDAL's PNG
-/// driver: one is grey, two grey and alpha, three colour, four colour and alpha, so that
-/// two bands and their mask make a colour picture. A value that is not there is zero.
-pub(super) fn png_of_16_bits(values: &[f32], bands: usize, width: usize, height: usize, alpha: bool) -> Bytes {
-    let pixels = width * height;
-    let samples = bands + usize::from(alpha);
-    let mut rows = Vec::with_capacity(height * (1 + width * samples * 2));
-    for row in 0..height {
-        // No filter: the samples as they are. (PNG's Sub filter was tried: no smaller on
-        // Sentinel-2 and 5% slower.)
-        rows.push(0);
-        for i in row * width..(row + 1) * width {
-            let mut there = false;
-            for band in 0..bands {
-                let v = values.get(band * pixels + i).copied().unwrap_or(f32::NAN);
-                there |= !v.is_nan();
-                let sample = if v.is_nan() { 0u16 } else { v.round().clamp(0.0, 65535.0) as u16 };
-                rows.extend_from_slice(&sample.to_be_bytes());
-            }
-            if alpha {
-                rows.extend_from_slice(&(if there { u16::MAX } else { 0 }).to_be_bytes());
-            }
-        }
-    }
-    let colour_type = match samples {
-        1 => 0,
-        2 => 4,
-        3 => 2,
-        _ => 6,
-    };
-    cogzilla_kernel::png_fast::encode_filtered_png_depth(width as u32, height as u32, colour_type, 16, &rows)
-}
-
 fn grey_png(rgba: &[u8], width: usize, height: usize, alpha: bool) -> Bytes {
     let channels = if alpha { 2 } else { 1 };
     let stride = 1 + width * channels;
@@ -6610,33 +6576,6 @@ pub(super) fn item_drawn_placed(resp: Resp, sub: &[&str], drawn: Option<([f64; 4
 /// Which bands there are is the stack's to say (`expand_stac_asset_bidx`).
 pub(super) fn check_item_band_math_names(expression: &str) -> Result<(), EngineError> {
     Program::parse(expression, MAX_BANDS_PER_ITEM).map(|_| ()).map_err(EngineError::BadRequest)
-}
-
-/// The names titiler-pgstac gives an item's stacked bands, asset by asset: `{asset}_{part}`
-/// for each result of an asset's own band math, `{asset}_b{k}` for each band read of a plain
-/// asset (those its `|bidx=` picks, else all `bands` of it), and the asset itself under
-/// `asset_as_band`. `options` are each asset's own band math and bands (`stac_entry_options`).
-pub(super) fn item_stack_names(
-    names: &[String],
-    bands: &[u16],
-    options: &[(Option<String>, Option<Vec<u16>>)],
-    as_band: bool,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    for ((name, &count), (own, chosen)) in names.iter().zip(bands).zip(options) {
-        if as_band {
-            out.push(name.clone());
-            continue;
-        }
-        match own {
-            Some(own) => out.extend(super::expression_parts(own).map(|part| format!("{name}_{part}"))),
-            None => {
-                let read: Vec<u16> = chosen.clone().unwrap_or_else(|| (1..=count).collect());
-                out.extend(read.iter().map(|k| format!("{name}_b{k}")));
-            }
-        }
-    }
-    out
 }
 
 /// Make a `/stac` answer read the way titiler-pgstac's item routes do.

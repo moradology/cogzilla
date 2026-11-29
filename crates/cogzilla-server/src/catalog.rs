@@ -27,6 +27,31 @@ pub trait SceneCatalog: Send + Sync {
     /// (in EPSG:3857 meters), ordered front-to-back (descending priority).
     fn query_bbox_3857(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Vec<String>;
 
+    /// Async query variant supporting lazy remote catalogs (e.g. STAC-GeoParquet `#716`) with
+    /// optional pixel-coverage early exit via `SampleGrid`.
+    fn query_bbox_3857_async<'a>(
+        &'a self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        _grid: Option<cogzilla_raster::coverage::SampleGrid>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<String>, crate::engine::EngineError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let out = self.query_bbox_3857(min_x, min_y, max_x, max_y);
+        Box::pin(async move { Ok(out) })
+    }
+
+    /// Optional WGS84 `[west, south, east, north]` catalog bounds.
+    fn bounds_wgs84(&self) -> Option<[f64; 4]> {
+        None
+    }
+
     /// Total number of indexed scenes.
     fn len(&self) -> usize;
 

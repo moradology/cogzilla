@@ -1220,25 +1220,28 @@ async fn readyz_and_graceful_shutdown_drain() {
     assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
 
     // Unreachable pgSTAC -> 503 with Cache-Control: no-store.
-    let dead_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
-    let pg_cfg = cogzilla_pgstac::PgStacConfig::from_connection_string(&format!(
-        "postgresql://u:p@127.0.0.1:{dead_port}/db?connect_timeout=1"
-    ))
-    .unwrap();
-    let pg = Arc::new(cogzilla_pgstac::PgStac::new(pg_cfg).unwrap());
-    let pg_engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
-    pg_engine.set_pgstac(pg);
-    let unready_req = Request::builder()
-        .method(Method::GET)
-        .uri("/readyz")
-        .body(Full::new(Bytes::new()))
+    #[cfg(feature = "pgstac")]
+    {
+        let dead_port = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let pg_cfg = cogzilla_pgstac::PgStacConfig::from_connection_string(&format!(
+            "postgresql://u:p@127.0.0.1:{dead_port}/db?connect_timeout=1"
+        ))
         .unwrap();
-    let unready_resp = handle_request(pg_engine, unready_req).await.unwrap();
-    assert_eq!(unready_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        unready_resp.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
-        Some("no-store")
-    );
+        let pg = Arc::new(cogzilla_pgstac::PgStac::new(pg_cfg).unwrap());
+        let pg_engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+        pg_engine.set_pgstac(pg);
+        let unready_req = Request::builder()
+            .method(Method::GET)
+            .uri("/readyz")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let unready_resp = handle_request(pg_engine, unready_req).await.unwrap();
+        assert_eq!(unready_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            unready_resp.headers().get(CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

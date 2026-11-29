@@ -386,10 +386,12 @@ pub struct TileEngine {
     catalogs: DashMap<String, Arc<dyn SceneCatalog>, ahash::RandomState>,
     pub stac_cache: DashMap<String, Arc<crate::stac::StacItem>, ahash::RandomState>,
     pub mosaicjson_cache: DashMap<String, Arc<MosaicJsonCatalog>, ahash::RandomState>,
+    pub geoparquet_cache: DashMap<String, Arc<crate::geoparquet_catalog::GeoparquetCatalog>, ahash::RandomState>,
     pub tile_cache: Arc<TileCache>,
     pub auto_rescale_cache: Arc<crate::stats::AutoRescaleCache>,
     tile_cache_epoch: AtomicU64,
     pub stats: Arc<EngineStats>,
+    #[cfg(feature = "pgstac")]
     pgstac: std::sync::OnceLock<Arc<cogzilla_pgstac::PgStac>>,
     pub aimd: crate::aimd::AimdLimiter,
     pub gpu: Option<Arc<crate::gpu_backend::GpuBackend>>,
@@ -568,10 +570,12 @@ impl TileEngine {
             catalogs: DashMap::with_hasher(ahash::RandomState::new()),
             stac_cache: DashMap::with_hasher(ahash::RandomState::new()),
             mosaicjson_cache: DashMap::with_hasher(ahash::RandomState::new()),
+            geoparquet_cache: DashMap::with_hasher(ahash::RandomState::new()),
             tile_cache: Arc::new(TileCache::new(tile_cache_max_bytes)),
             auto_rescale_cache: Arc::new(crate::stats::AutoRescaleCache::new()),
             tile_cache_epoch: AtomicU64::new(0),
             stats: Arc::new(EngineStats::default()),
+            #[cfg(feature = "pgstac")]
             pgstac: std::sync::OnceLock::new(),
             aimd: crate::aimd::AimdLimiter::from_env(has_gpu),
             gpu,
@@ -621,11 +625,13 @@ impl TileEngine {
     }
 
     /// Attach the pgSTAC database behind the `/searches` routes. The first call wins.
+    #[cfg(feature = "pgstac")]
     pub fn set_pgstac(&self, pgstac: Arc<cogzilla_pgstac::PgStac>) -> bool {
         self.pgstac.set(pgstac).is_ok()
     }
 
     /// The pgSTAC database, when one is configured.
+    #[cfg(feature = "pgstac")]
     pub fn pgstac(&self) -> Option<&Arc<cogzilla_pgstac::PgStac>> {
         self.pgstac.get()
     }
@@ -633,12 +639,19 @@ impl TileEngine {
     /// Attach the pgSTAC database named by `DATABASE_URL` or the `PG*` variables, if any.
     /// `Ok(false)` means none is configured. No connection is opened here.
     pub fn attach_pgstac_from_env(&self) -> Result<bool, String> {
-        let Some(config) = cogzilla_pgstac::PgStacConfig::from_env().map_err(|e| e.to_string())?
-        else {
-            return Ok(false);
-        };
-        let pgstac = cogzilla_pgstac::PgStac::new(config).map_err(|e| e.to_string())?;
-        Ok(self.set_pgstac(Arc::new(pgstac)))
+        #[cfg(feature = "pgstac")]
+        {
+            let Some(config) = cogzilla_pgstac::PgStacConfig::from_env().map_err(|e| e.to_string())?
+            else {
+                return Ok(false);
+            };
+            let pgstac = cogzilla_pgstac::PgStac::new(config).map_err(|e| e.to_string())?;
+            Ok(self.set_pgstac(Arc::new(pgstac)))
+        }
+        #[cfg(not(feature = "pgstac"))]
+        {
+            Ok(false)
+        }
     }
 
     /// Replace the engine's AIMD concurrency limiter (useful for tests and custom deployments).

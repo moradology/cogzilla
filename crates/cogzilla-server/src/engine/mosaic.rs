@@ -725,7 +725,10 @@ impl TileEngine {
         req: &TileRequest,
     ) -> Result<Bytes, EngineError> {
         let (min_x, min_y, max_x, max_y) = tile_bounds_3857(req.tile);
-        let urls = catalog.query_bbox_3857(min_x, min_y, max_x, max_y);
+        let grid = cogzilla_raster::coverage::SampleGrid::for_image(req.tile_size, req.tile_size, true);
+        let urls = catalog
+            .query_bbox_3857_async(min_x, min_y, max_x, max_y, grid)
+            .await?;
         if urls.is_empty() {
             self.stats
                 .empty_short_circuits

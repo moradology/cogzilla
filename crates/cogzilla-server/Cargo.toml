@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["gpu"]
+default = ["gpu", "pgstac"]
 gpu = ["dep:cogzilla-gpu"]
+pgstac = ["dep:cogzilla-pgstac"]
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
@@ -17,7 +18,7 @@ cogzilla-kernel = { path = "../cogzilla-kernel" }
 cogzilla-io = { path = "../cogzilla-io" }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
 cogzilla-zarr = { path = "../cogzilla-zarr" }
-cogzilla-pgstac = { path = "../cogzilla-pgstac" }
+cogzilla-pgstac = { path = "../cogzilla-pgstac", optional = true }
 cogzilla-gpu = { path = "../cogzilla-gpu", optional = true }
 thiserror.workspace = true
 bytes.workspace = true

@@ -5,6 +5,7 @@ pub mod algorithms;
 pub mod catalog;
 pub mod config;
 pub mod engine;
+pub mod geoparquet_catalog;
 #[cfg(feature = "gpu")]
 pub mod gpu_backend;
 #[cfg(not(feature = "gpu"))]
