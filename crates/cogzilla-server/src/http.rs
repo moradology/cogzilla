@@ -6207,6 +6207,9 @@ pub(crate) fn classify_io_error(io_e: &cogzilla_io::IoError) -> HttpErrorClass {
     match io_e.root() {
         cogzilla_io::IoError::InvalidUri(_) => HttpErrorClass::ClientFault,
         cogzilla_io::IoError::Tiff(e) => classify_tiff_error(e),
+        cogzilla_io::IoError::Codec(cogzilla_codec::CodecError::Unsupported(_)) => {
+            HttpErrorClass::NotImplemented
+        }
         cogzilla_io::IoError::Codec(_) => HttpErrorClass::UpstreamFault,
         cogzilla_io::IoError::Forbidden(_)
         | cogzilla_io::IoError::HttpStatus {

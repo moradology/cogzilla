@@ -1411,3 +1411,198 @@ async fn landing_page_preserves_templates_and_organized_gallery_invariants() {
         assert!(html.contains(needle), "landing.html missing expected element/hook: {needle}");
     }
 }
+
+#[tokio::test]
+async fn jxl_cog_serves_info_tiles_point_statistics_and_501_502_mapping() {
+    use http_body_util::BodyExt;
+
+    // Semantic error mapping (#556 / #717): Unsupported -> 501, corrupt Jxl -> 502.
+    assert_eq!(
+        classify_io_error(&cogzilla_io::IoError::Codec(
+            cogzilla_codec::CodecError::Unsupported("CMYK JXL".into())
+        ))
+        .status(),
+        StatusCode::NOT_IMPLEMENTED
+    );
+    assert_eq!(
+        classify_io_error(&cogzilla_io::IoError::Codec(
+            cogzilla_codec::CodecError::Jxl("corrupt JXL frame".into())
+        ))
+        .status(),
+        StatusCode::BAD_GATEWAY
+    );
+
+    // Build a minimal 1-tile 2x2 Float32 GeoTIFF with COMPRESSION_JXL (50002), values [125.5, 250.25, 375.75, 500.0].
+    // Uses a valid constant/modular lossless JXL 2x2 Float32 codestream (same BitWriter grammar verified in cogzilla-codec).
+    fn pack_jxl_2x2_f32(vals: [f32; 4]) -> Vec<u8> {
+        struct Bw(Vec<u8>, u64, usize);
+        impl Bw {
+            fn w(&mut self, n: usize, v: u64) {
+                let m = if n == 64 { v } else { v & ((1u64 << n) - 1) };
+                self.1 |= m << self.2;
+                self.2 += n;
+                while self.2 >= 8 {
+                    self.0.push((self.1 & 0xFF) as u8);
+                    self.1 >>= 8;
+                    self.2 -= 8;
+                }
+            }
+            fn e(&mut self, v: u32) {
+                if v < 2 {
+                    self.w(2, v as u64);
+                } else {
+                    self.w(2, 2);
+                    self.w(4, (v - 2) as u64);
+                }
+            }
+            fn pad(&mut self) {
+                if self.2 > 0 {
+                    self.0.push((self.1 & 0xFF) as u8);
+                    self.1 = 0;
+                    self.2 = 0;
+                }
+            }
+        }
+        let mut h = Bw(Vec::new(), 0, 0);
+        h.w(16, 0x0AFF);
+        h.w(1, 0); h.w(2, 0); h.w(9, 1); h.w(3, 0); h.w(2, 0); h.w(9, 1); // 2x2
+        h.w(1, 0); h.w(1, 0); // all_default=0, extra_fields=0
+        h.w(1, 1); h.w(2, 0); h.w(4, 7); // Float32 (32 bits, exp_bits=8)
+        h.w(1, 0); // modular_16bit_buffers=false
+        h.w(2, 0); // num_extra=0
+        h.w(1, 0); // xyb_encoded=false
+        h.w(1, 0); h.w(1, 0); h.e(1); h.e(1); h.w(1, 0); h.e(13); h.e(1); // Grey D65 sRGB
+        h.w(2, 0); h.w(1, 1); h.pad(); // extensions=0, default_m=1
+
+        h.w(1, 0); h.w(2, 0); h.w(1, 1); h.w(2, 0); h.w(1, 0); // RegularFrame, Modular, flags=0, do_ycbcr=0
+        h.w(2, 0); h.w(2, 1); h.w(2, 0); h.w(1, 0); // upsamp=1, grp=1, passes=1, crop=0
+        h.w(2, 0); h.w(1, 1); h.w(2, 0); // blend=Replace, is_last=1, name=""
+        h.w(1, 0); h.w(1, 0); h.w(2, 0); h.w(2, 0); h.w(2, 0); // restoration_filter off + ext=0
+
+        let mut b = Bw(Vec::new(), 0, 0);
+        b.w(1, 1); b.w(1, 0); b.w(1, 0); b.w(1, 1); b.w(2, 0); // LfDequant, GlobalModular, WpHeader, 0 transforms
+        // MaConfig tree decoder (6 dist, single symbol 0)
+        b.w(1, 0); b.w(1, 1); b.w(2, 0); b.w(1, 1); b.w(4, 0); b.w(1, 0);
+        // Flat64 sample decoder
+        b.w(1, 0); b.w(1, 1); b.w(4, 0); b.w(1, 1); b.w(4, 5); b.w(5, 31);
+        b.w(2, 0);
+        for _ in 0..7 { b.w(2, 0); }
+        b.w(2, 3); b.w(1, 1); b.w(1, 0);
+        for _ in 0..10 { b.w(2, 0); }
+        for v in vals {
+            let s = v.to_bits() as i32;
+            let u = if s >= 0 { (s as u32) << 1 } else { ((!s as u32) << 1) | 1 };
+            if u == 0 {
+                b.w(6, 0);
+            } else {
+                let n = 31 - u.leading_zeros();
+                let rev = ((n + 1) as u8).reverse_bits() >> 2;
+                b.w(6, rev as u64);
+                if n > 0 { b.w(n as usize, (u & ((1u32 << n) - 1)) as u64); }
+            }
+        }
+        b.pad();
+        h.w(1, 0); h.pad();
+        h.w(2, 0); h.w(10, b.0.len() as u64);
+        h.pad();
+        h.0.extend_from_slice(&b.0);
+        h.0
+    }
+
+    let jxl_tile = pack_jxl_2x2_f32([125.5, 250.25, 375.75, 500.0]);
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II");
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    // Reserve space for IFD (14 entries * 12 + 6 = 174 bytes -> offset 8..182), extra arrays at 184..
+    let entries_count: u16 = 14;
+    let ifd_end = 8usize + 2 + (entries_count as usize) * 12 + 4;
+    let extra_start = ifd_end;
+    let scale_off = extra_start;
+    let tie_off = scale_off + 24;
+    let geokey_off = tie_off + 48;
+    let tile_off = geokey_off + 32;
+    let mut extra = Vec::new();
+    // ModelPixelScaleTag: [180.0, 90.0, 0.0] (2x2 spans [-180..180, -90..90])
+    for v in [180.0f64, 90.0, 0.0] { extra.extend_from_slice(&v.to_le_bytes()); }
+    // ModelTiepointTag: [0,0,0, -180, 90, 0]
+    for v in [0.0f64, 0.0, 0.0, -180.0, 90.0, 0.0] { extra.extend_from_slice(&v.to_le_bytes()); }
+    // GeoKeyDirectoryTag: EPSG:4326 (version 1, 1, 0, nkeys=3: ModelType=2, RasterType=1, Geographic=4326) -> 16 u16s = 32 bytes
+    for v in [1u16, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326] {
+        extra.extend_from_slice(&v.to_le_bytes());
+    }
+    while extra.len() < tile_off - extra_start { extra.push(0); }
+
+    tiff.extend_from_slice(&entries_count.to_le_bytes());
+    let mut put_ifd = |tag: u16, ty: u16, cnt: u32, val: u32| {
+        tiff.extend_from_slice(&tag.to_le_bytes());
+        tiff.extend_from_slice(&ty.to_le_bytes());
+        tiff.extend_from_slice(&cnt.to_le_bytes());
+        tiff.extend_from_slice(&val.to_le_bytes());
+    };
+    put_ifd(256, 4, 1, 2); // ImageWidth = 2
+    put_ifd(257, 4, 1, 2); // ImageLength = 2
+    put_ifd(258, 3, 1, 32); // BitsPerSample = 32
+    put_ifd(259, 3, 1, 50002); // Compression = JXL (50002)
+    put_ifd(262, 3, 1, 1); // Photometric = MinIsBlack
+    put_ifd(277, 3, 1, 1); // SamplesPerPixel = 1
+    put_ifd(322, 4, 1, 2); // TileWidth = 2
+    put_ifd(323, 4, 1, 2); // TileLength = 2
+    put_ifd(324, 4, 1, tile_off as u32); // TileOffsets
+    put_ifd(325, 4, 1, jxl_tile.len() as u32); // TileByteCounts
+    put_ifd(339, 3, 1, 3); // SampleFormat = IEEEFP (Float32)
+    put_ifd(33550, 12, 3, scale_off as u32); // ModelPixelScaleTag
+    put_ifd(33922, 12, 6, tie_off as u32); // ModelTiepointTag
+    put_ifd(34735, 3, 16, geokey_off as u32); // GeoKeyDirectoryTag
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+    tiff.extend_from_slice(&extra);
+    tiff.extend_from_slice(&jxl_tile);
+
+    let tmp = std::env::temp_dir().join(format!("cogzilla_jxl_http_{}.tif", std::process::id()));
+    std::fs::write(&tmp, &tiff).unwrap();
+    let url = tmp.display().to_string();
+
+    let engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let call = |uri: String| {
+        let eng = engine.clone();
+        async move {
+            let resp = handle_request(
+                eng,
+                Request::builder().uri(uri).body(Full::new(Bytes::new())).unwrap(),
+            )
+            .await
+            .unwrap();
+            let st = resp.status();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (st, body)
+        }
+    };
+
+    let (st_info, info_b) = call(format!("/cog/info?url={url}")).await;
+    assert_eq!(st_info, StatusCode::OK);
+    let info_json: serde_json::Value = serde_json::from_slice(&info_b).unwrap();
+    assert_eq!(info_json["driver"], "GTiff");
+    assert_eq!(info_json["dtype"], "float32");
+
+    let (st_val, val_b) = call(format!("/cog/validate?url={url}")).await;
+    assert_eq!(st_val, StatusCode::OK);
+    let val_json: serde_json::Value = serde_json::from_slice(&val_b).unwrap();
+    assert_eq!(val_json["Compression"], "JXL");
+
+    let (st_tile, tile_b) = call(format!("/cog/tiles/WebMercatorQuad/0/0/0.png?url={url}&rescale=0,500")).await;
+    assert_eq!(st_tile, StatusCode::OK);
+    assert!(tile_b.starts_with(b"\x89PNG"));
+
+    let (st_pt, pt_b) = call(format!("/cog/point/-90,45?url={url}")).await;
+    assert_eq!(st_pt, StatusCode::OK);
+    let pt_json: serde_json::Value = serde_json::from_slice(&pt_b).unwrap();
+    assert_eq!(pt_json["values"][0], 125.5);
+
+    let (st_stats, stats_b) = call(format!("/cog/statistics?url={url}")).await;
+    assert_eq!(st_stats, StatusCode::OK);
+    let stats_json: serde_json::Value = serde_json::from_slice(&stats_b).unwrap();
+    assert_eq!(stats_json["b1"]["min"], 125.5);
+    assert_eq!(stats_json["b1"]["max"], 500.0);
+
+    let _ = std::fs::remove_file(&tmp);
+}

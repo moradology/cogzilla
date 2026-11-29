@@ -676,6 +676,7 @@ fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
                         34887 => Compression::Lerc,
                         50000 => Compression::Zstd,
                         50001 => Compression::Webp,
+                        50002 | 52546 => Compression::Jxl,
                         other => return Err(TiffError::UnsupportedCompression(other)),
                     };
                 }
@@ -1535,5 +1536,41 @@ mod tests {
         assert_eq!(pal[0], [255, 255, 255, 255]);
         assert_eq!(pal[1], [254, 254, 254, 255]);
         assert_eq!(pal[255], [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn jxl_compression_tags_map_to_jxl_and_50000_stays_zstd() {
+        for (code, expected) in [
+            (50000u16, Compression::Zstd),
+            (50001u16, Compression::Webp),
+            (50002u16, Compression::Jxl),
+            (52546u16, Compression::Jxl),
+        ] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"II");
+            buf.extend_from_slice(&42u16.to_le_bytes());
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            let entries: &[(u16, u16, u32, u32)] = &[
+                (256, 4, 1, 4),
+                (257, 4, 1, 4),
+                (258, 3, 1, 8),
+                (259, 3, 1, code as u32),
+                (262, 3, 1, 1),
+                (273, 4, 1, 200),
+                (277, 3, 1, 1),
+                (278, 4, 1, 4),
+                (279, 4, 1, 16),
+            ];
+            buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            for &(tag, typ, cnt, val) in entries {
+                buf.extend_from_slice(&tag.to_le_bytes());
+                buf.extend_from_slice(&typ.to_le_bytes());
+                buf.extend_from_slice(&cnt.to_le_bytes());
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            let cog = parse_cog(&buf).expect("parse compression TIFF");
+            assert_eq!(cog.full_res().compression, expected, "code={code}");
+        }
     }
 }

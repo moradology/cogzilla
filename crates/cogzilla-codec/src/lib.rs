@@ -1,3 +1,4 @@
+pub mod jxl;
 pub mod lzw;
 pub mod predictor;
 pub mod slab;
@@ -187,6 +188,10 @@ pub enum CodecError {
     Webp,
     #[error("LERC decompression failed: {0}")]
     Lerc(String),
+    #[error("JPEG-XL decompression failed: {0}")]
+    Jxl(String),
+    #[error("unsupported codec feature: {0}")]
+    Unsupported(String),
     #[error("uncompressed tile size mismatch: expected {expected} bytes, got {got}")]
     SizeMismatch { expected: usize, got: usize },
 }
@@ -525,10 +530,19 @@ fn decode_tile_rows_exact_impl(
     };
     let defer_color_nodata = chunky_alpha_idx.is_some()
         && nodata.is_some()
-        && !matches!(ifd.sample_type, SampleType::Uint8 | SampleType::Uint16);
+        && !matches!(
+            ifd.sample_type,
+            SampleType::Uint8 | SampleType::Uint12 | SampleType::Uint16
+        );
     let recon_nodata = if defer_color_nodata { None } else { nodata };
     let recon_nodata_f64 = if defer_color_nodata { None } else { nodata_f64 };
     let deferred_nodata = if defer_color_nodata { nodata_f64 } else { None };
+
+    if ifd.compression == Compression::Jxl {
+        let mut bands = jxl::decode_jxl_tile(compressed, ifd, tile_h, bands_in_tile, recon_nodata)?;
+        apply_rgba_alpha_if_present(&mut bands, ifd, deferred_nodata, apply_mask);
+        return Ok(DecodedTile { bands });
+    }
 
     // Fast path: Uncompressed + Predictor::None avoids touching thread-local scratch completely!
     if ifd.compression == Compression::None
@@ -571,6 +585,7 @@ fn decode_tile_rows_exact_impl(
         let mut lerc_int_mask: Option<Vec<u8>> = None;
 
         match ifd.compression {
+            Compression::Jxl => unreachable!("Compression::Jxl handled before reconstruct_bands"),
             Compression::None => {
                 if compressed.len() < expected_bytes {
                     if ifd.is_stripped {

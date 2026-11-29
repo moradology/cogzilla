@@ -3,7 +3,7 @@ use cogzilla_tiff::ByteOrder;
 use crate::slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 
 #[inline(always)]
-fn finalize_stats(any_valid: bool, any_nodata: bool, min: f32, max: f32) -> BlockStats {
+pub(crate) fn finalize_stats(any_valid: bool, any_nodata: bool, min: f32, max: f32) -> BlockStats {
     if !any_valid {
         BlockStats::ALL_NODATA
     } else {
@@ -2713,7 +2713,7 @@ pub fn reconstruct_uint12(
 
 /// Convert IEEE 754 binary16 bit pattern to `f32`.
 #[inline(always)]
-fn f16_to_f32(bits: u16) -> f32 {
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     let sign = u32::from(bits & 0x8000) << 16;
     let exp = u32::from((bits >> 10) & 0x1F);
     let mant = u32::from(bits & 0x03FF);
