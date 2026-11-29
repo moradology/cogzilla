@@ -2037,7 +2037,14 @@ async fn render_pmtiles_decoded(
                     ))
         })
     });
-    let needs_neighbors = needs_dem_halo || pq.resample != ResampleMode::Nearest || pq.buffer > 0.0;
+    let needs_expr_halo = pq.expr_raw.as_deref().is_some_and(|raw| {
+        raw.split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|part| ExprProgram::compile(part).is_ok_and(|p| p.halo_pixels() > 0))
+    });
+    let needs_neighbors =
+        needs_dem_halo || needs_expr_halo || pq.resample != ResampleMode::Nearest || pq.buffer > 0.0;
 
     if use_terrain_decode {
         let encoding = terrain_encoding.expect("terrain encoding checked");
@@ -2223,6 +2230,7 @@ async fn render_pmtiles_decoded(
             out_dim,
             bbox_3857,
             pq.return_mask,
+            pq.geotiff_write_options(),
         );
         return Ok((final_bytes, content_type));
     }
@@ -2468,6 +2476,7 @@ async fn render_pmtiles_decoded(
         out_dim,
         bbox_3857,
         pq.return_mask,
+        pq.geotiff_write_options(),
     );
     Ok((final_bytes, content_type))
 }
@@ -2479,6 +2488,7 @@ fn finalize_pmtiles_output(
     out_dim: u32,
     bbox_3857: [f64; 4],
     return_mask: bool,
+    tiff_options: crate::geotiff::GeoTiffWriteOptions,
 ) -> Bytes {
     if content_type != GEOTIFF_CONTENT_TYPE
         && matches!(eff_fmt, OutputFormat::Npy)
@@ -2497,6 +2507,7 @@ fn finalize_pmtiles_output(
         bbox_3857,
         3857,
         return_mask,
+        tiff_options,
     )
 }
 

@@ -37,6 +37,7 @@ use super::point_expr::{Kind, Program};
 use super::zonal::{self, Bins, StatsOptions};
 use crate::engine::{BandRequest, EngineError, MOSAIC_SCENES_AHEAD, TileEngine};
 use crate::stac::{StacItem, stac_item_from_json};
+mod bitemporal;
 mod tile;
 
 use self::tile::{render_non_mercator_tms_tile, tile};
@@ -3831,10 +3832,14 @@ async fn part_image_of(
         if let Some((fold, paint, count)) = selecting {
             if let Some(selected) = fold.finish() {
                 if array && !visual_array {
-                    let raw_st = if pq.algorithm.is_none() && expression.is_none() && !pq.unscale {
-                        first[0].index.full_res().sample_type
-                    } else {
-                        SampleType::Float32
+                    let raw_reads: Vec<SampleType> =
+                        first.iter().map(|c| c.index.full_res().sample_type).collect();
+                    let raw_st = match query.selection {
+                        Some(Selection::Count) => SampleType::Uint8,
+                        Some(s) if s.is_dispersion() => SampleType::Float64,
+                        _ => super::array_type::ArrayRule::of(&pq)
+                            .and_then(|r| r.kind(&raw_reads, expression.as_deref()))
+                            .unwrap_or(SampleType::Float32),
                     };
                     let npy = npy_array(
                         &selected.values,
@@ -3889,7 +3894,15 @@ async fn part_image_of(
         };
         // The renderer's picture under `algorithm`, asked for as a GeoTIFF: its RGBA, placed.
         if made.1 == super::GEOTIFF_CONTENT_TYPE && made.0.len() == width * height * 4 {
-            let body = crate::geotiff::encode_geotiff_rgba(width as u32, height as u32, &made.0, bbox, drawn_epsg, pq.return_mask);
+            let body = crate::geotiff::encode_geotiff_rgba_with_options(
+                width as u32,
+                height as u32,
+                &made.0,
+                bbox,
+                drawn_epsg,
+                pq.return_mask,
+                pq.geotiff_write_options(),
+            );
             return Ok((body, made.1));
         }
         Ok(made)
@@ -3897,7 +3910,14 @@ async fn part_image_of(
     .await;
     match rendered {
         Ok(made) => {
-            let (body, content_type) = as_geotiff(made, tiff, bbox, drawn_epsg, pq.return_mask);
+            let (body, content_type) = as_geotiff(
+                made,
+                tiff,
+                bbox,
+                drawn_epsg,
+                pq.return_mask,
+                pq.geotiff_write_options(),
+            );
             let mut resp = Response::new(super::RespBody::Full(Full::new(body)));
             resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
             resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
@@ -6357,60 +6377,31 @@ fn placed_as(mut resp: Resp, bounds: [f64; 4], epsg: u16, spelled: Option<&str>)
 }
 
 /// The NumPy array these routes write, as a GeoTIFF of the same values in the same type:
-/// what TiTiler's `.tif` is, the array with a place on the ground. One strip to a band,
-/// which is the order the array is already in; with `mask` the last band is the alpha.
-/// `None` when the bytes are not such an array.
-fn npy_as_geotiff(npy: &[u8], bounds: [f64; 4], epsg: u16, mask: bool) -> Option<Bytes> {
-    let head_len = usize::from(u16::from_le_bytes([*npy.get(8)?, *npy.get(9)?]));
-    let head = std::str::from_utf8(npy.get(10..10 + head_len)?).ok()?;
-    let data = npy.get(10 + head_len..)?;
-    let descr = head.split("'descr': '").nth(1)?.split('\'').next()?;
-    use crate::geotiff::{GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff};
-    let sample = match descr {
-        "|u1" => GeoTiffSample::U8,
-        "|i1" => GeoTiffSample::I8,
-        "<u2" => GeoTiffSample::U16,
-        "<i2" => GeoTiffSample::I16,
-        "<u4" => GeoTiffSample::U32,
-        "<i4" => GeoTiffSample::I32,
-        "<f4" => GeoTiffSample::F32,
-        "<f8" => GeoTiffSample::F64,
-        _ => return None,
-    };
-    let mut shape = head.split("'shape': (").nth(1)?.split(')').next()?.split(',').filter_map(|n| n.trim().parse::<usize>().ok());
-    let (bands, height, width) = (shape.next()?, shape.next()?, shape.next()?);
-    let strip = width.checked_mul(height)?.checked_mul(usize::from(sample.bits() / 8))?;
-    if bands == 0 || bands > 64 || strip == 0 || data.len() != strip.checked_mul(bands)? || u32::try_from(data.len()).is_err() {
-        return None;
-    }
-    let shown = bands - usize::from(mask && bands > 1);
-    // Three bands of bytes and no more are a colour picture, as GDAL writes them; otherwise
-    // the first is grey and the rest are extra, the mask an alpha that is not multiplied in.
-    let colour = shown == 3 && descr == "|u1";
-    let extra: Vec<u16> = (if colour { 3 } else { 1 }..bands).map(|band| if mask && band + 1 == bands { 2 } else { 0 }).collect();
-    // The array is band after band already: one strip a band, written as it is.
-    let spec = GeoTiffSpec {
-        width: u32::try_from(width).ok()?,
-        height: u32::try_from(height).ok()?,
-        bands: bands as u16,
-        sample,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: if colour { GeoTiffPhotometric::Rgb } else { GeoTiffPhotometric::MinIsBlack },
-        extra_samples: &extra,
-        nodata: None,
-        bbox: bounds,
-        epsg,
-    };
-    Some(write_geotiff(&spec, |out| out.extend_from_slice(data)))
+/// Turn a planar NumPy array (any of the 10 numeric NumPy dtypes including `int64`/`uint64`)
+/// into a GeoTIFF with `bounds`, `epsg`, and `options`. `None` when `npy` is invalid.
+fn npy_as_geotiff(
+    npy: &[u8],
+    bounds: [f64; 4],
+    epsg: u16,
+    mask: bool,
+    options: crate::geotiff::GeoTiffWriteOptions,
+) -> Option<Bytes> {
+    crate::geotiff::encode_geotiff_from_npy_with_options(npy, bounds, epsg, mask, options)
 }
 
 /// [`npy_as_geotiff`] of a route's answer when a GeoTIFF was asked for: the one place a
 /// tile, a `bbox` and a `feature` become one.
-fn as_geotiff(made: (Bytes, &'static str), tiff: bool, bounds: [f64; 4], epsg: u16, mask: bool) -> (Bytes, &'static str) {
+fn as_geotiff(
+    made: (Bytes, &'static str),
+    tiff: bool,
+    bounds: [f64; 4],
+    epsg: u16,
+    mask: bool,
+    options: crate::geotiff::GeoTiffWriteOptions,
+) -> (Bytes, &'static str) {
     if tiff
         && made.1 != super::GEOTIFF_CONTENT_TYPE
-        && let Some(body) = npy_as_geotiff(&made.0, bounds, epsg, mask)
+        && let Some(body) = npy_as_geotiff(&made.0, bounds, epsg, mask, options)
     {
         return (body, super::GEOTIFF_CONTENT_TYPE);
     }
@@ -7617,6 +7608,25 @@ async fn mosaic_route(
         }
         None => (body, pairs),
     };
+    if pq.has_temporal_windows()
+        && ctx.only.is_none()
+        && matches!(
+            rest,
+            ["tiles", _, _, _, _]
+                | ["bbox", _]
+                | ["bbox", _, _]
+                | ["point", _]
+                | ["statistics"]
+        )
+        || (pq.has_temporal_windows()
+            && ctx.only.is_none()
+            && rest.first().is_some_and(|f| *f == "feature" || f.starts_with("feature.")))
+    {
+        return bitemporal::handle_pgstac_temporal_mosaic(
+            ctx, pg, base, rec, rest, body, as_posted, pq, pairs,
+        )
+        .await;
+    }
     match rest {
         ["info"] => {
             let mut search = search_json(rec);

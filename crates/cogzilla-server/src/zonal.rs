@@ -1915,7 +1915,7 @@ fn try_gpu_weighted_polygon_exprs(
         || band_bufs.len() > 8
         || exprs
             .iter()
-            .any(|(_, prog)| prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where))
+            .any(|(_, prog)| prog.contains_where())
     {
         return None;
     }
@@ -2657,7 +2657,7 @@ pub async fn compute_native_exact_polygon_stats(
                             .map(|(_, buf)| buf.as_slice())
                     })
                     .collect();
-                let allow_nan = prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where);
+                let allow_nan = prog.contains_where();
                 let eval_chunk = |start: usize, dst: &mut [f32]| {
                     let mut b_vals = vec![0.0_f32; slot_bufs.len()];
                     for (j, out_v) in dst.iter_mut().enumerate() {
@@ -3214,7 +3214,7 @@ async fn exact_multi_cog_expr_stats<const SLOTS: bool>(
                         .map(|(_, buf)| buf.as_slice())
                 })
                 .collect();
-            let allow_nan = prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where);
+            let allow_nan = prog.contains_where();
             let eval_chunk = |start: usize, dst: &mut [f32]| {
                 let mut b_vals = vec![0.0_f32; slot_bufs.len()];
                 for (j, out_v) in dst.iter_mut().enumerate() {
@@ -3335,6 +3335,28 @@ pub fn compute_exact_grid_polygon_stats(
     pm: &PolygonMask,
     opts: &StatsOptions,
 ) -> serde_json::Value {
+    compute_exact_grid_polygon_stats_in_crs(
+        planes,
+        wgs_bbox,
+        &CrsModel::Geographic,
+        win_w,
+        win_h,
+        pm,
+        opts,
+    )
+}
+
+/// [`compute_exact_grid_polygon_stats`] in an arbitrary evaluation CRS (`grid_crs` and `grid_bbox`),
+/// preserving metric pixels for cross-UTM / shifted-origin STAC statistics without degree distortion.
+pub fn compute_exact_grid_polygon_stats_in_crs(
+    planes: &[(&str, &str, &[f32])],
+    grid_bbox: [f64; 4],
+    grid_crs: &CrsModel,
+    win_w: usize,
+    win_h: usize,
+    pm: &PolygonMask,
+    opts: &StatsOptions,
+) -> serde_json::Value {
     let geom_kind = if !pm.polygons.is_empty() {
         ZonalGeomKind::Polygon
     } else if !pm.lines.is_empty() {
@@ -3342,7 +3364,7 @@ pub fn compute_exact_grid_polygon_stats(
     } else {
         ZonalGeomKind::Point
     };
-    let [w, s, e, n] = wgs_bbox;
+    let [w, s, e, n] = grid_bbox;
     let dx = (e - w) / win_w.max(1) as f64;
     let dy = (n - s) / win_h.max(1) as f64;
     let p2c = cogzilla_raster::Affine2D {
@@ -3360,8 +3382,12 @@ pub fn compute_exact_grid_polygon_stats(
         }
         return serde_json::Value::Object(out);
     };
+    let is_geo = matches!(grid_crs, CrsModel::Geographic);
     let total_verts = pm.vertex_count();
     let grid_shifts = |ring: &[(f64, f64)]| -> Vec<f64> {
+        if !is_geo {
+            return vec![0.0];
+        }
         let (mut rmin, mut rmax) = (f64::INFINITY, f64::NEG_INFINITY);
         for &(lon, _) in ring {
             if lon.is_finite() {
@@ -3396,7 +3422,7 @@ pub fn compute_exact_grid_polygon_stats(
             for ring in poly {
                 rings_px.push(densify_ring_lonlat_to_pixel(
                     ring,
-                    &CrsModel::Geographic,
+                    grid_crs,
                     &c2p,
                     None,
                     true,
@@ -3416,7 +3442,7 @@ pub fn compute_exact_grid_polygon_stats(
         for shift in grid_shifts(line) {
             lines_px.push(densify_ring_lonlat_to_pixel(
                 line,
-                &CrsModel::Geographic,
+                grid_crs,
                 &c2p,
                 None,
                 true,
@@ -3428,21 +3454,26 @@ pub fn compute_exact_grid_polygon_stats(
     }
     let mut pts_px: Vec<(f64, f64)> = Vec::with_capacity(pm.points.len());
     for &(lo, la) in &pm.points {
-        let adj_lo = if lo < w && lo + 360.0 <= e {
-            lo + 360.0
-        } else if lo > e && lo - 360.0 >= w {
-            lo - 360.0
+        if is_geo {
+            let adj_lo = if lo < w && lo + 360.0 <= e {
+                lo + 360.0
+            } else if lo > e && lo - 360.0 >= w {
+                lo - 360.0
+            } else {
+                lo
+            };
+            pts_px.push(c2p.forward(adj_lo, la));
         } else {
-            lo
-        };
-        pts_px.push(c2p.forward(adj_lo, la));
+            let (cx, cy) = grid_crs.from_lonlat_deg(lo, la);
+            pts_px.push(c2p.forward(cx, cy));
+        }
     }
 
     let cov = rasterize_exact_coverage(&polys_px, &lines_px, &pts_px, 0, 0, win_w, win_h);
     let line_len_m = if geom_kind == ZonalGeomKind::Line {
         Some(rasterize_line_geodesic_lengths_m(
             &lines_px,
-            &CrsModel::Geographic,
+            grid_crs,
             &p2c,
             0,
             0,
@@ -3453,7 +3484,7 @@ pub fn compute_exact_grid_polygon_stats(
         None
     };
     let area_model = if geom_kind == ZonalGeomKind::Polygon {
-        PixelAreaModel::build(&CrsModel::Geographic, &p2c, 0, 0, win_w, win_h)
+        PixelAreaModel::build(grid_crs, &p2c, 0, 0, win_w, win_h)
     } else {
         PixelAreaModel::Constant(1.0)
     };

@@ -2,10 +2,11 @@
 //! and `Accept: application/x-ndjson` streaming orchestrator across `/cog`, `/stac`,
 //! `/mosaicjson`, and `/zarr` `/*/statistics` routes (#731).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_io::zones::{FgbFeatureStream, FgbZoneSource, ZoneFeature};
+use cogzilla_io::zones::{ZoneCrsInfo, ZoneFeature, ZoneFeatureStream, ZoneSource};
 use cogzilla_proj::CrsModel;
 use futures_util::stream;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
@@ -138,13 +139,41 @@ fn append_geojson_feature_ndjson(
     }
 }
 
-/// Resolve the incoming zone coordinate CRS from optional explicit `?coord_crs=` (which takes
-/// precedence) or FlatGeobuf header metadata, plus the query bounding box in that CRS for R-tree
-/// leaf pruning.
-pub(super) fn resolve_fgb_crs_and_bbox(
-    explicit_coord_crs: Option<&CrsModel>,
-    fgb_crs: Option<&cogzilla_io::zones::ZoneCrsMeta>,
+/// Intersect an optional dataset WGS84 footprint with an optional `?bbox=` (in `?bbox_crs=`,
+/// defaulting to WGS84) query filter.
+pub(super) fn intersect_dataset_and_query_bbox(
     dataset_wgs84_bounds: Option<[f64; 4]>,
+    bbox_param: Option<[f64; 4]>,
+    bbox_crs: Option<&CrsModel>,
+) -> Result<Option<[f64; 4]>, EngineError> {
+    let query_wgs = match bbox_param {
+        Some(raw_bbox) => {
+            let resolved = super::resolve_input_bbox(raw_bbox, bbox_crs)?;
+            Some(super::bbox_to_wgs84(resolved, bbox_crs)?)
+        }
+        None => None,
+    };
+    Ok(match (dataset_wgs84_bounds, query_wgs) {
+        (Some(ds), Some(qb)) => Some([
+            ds[0].max(qb[0]),
+            ds[1].max(qb[1]),
+            ds[2].min(qb[2]),
+            ds[3].min(qb[3]),
+        ]),
+        (Some(ds), None) => Some(ds),
+        (None, Some(qb)) => Some(qb),
+        (None, None) => None,
+    })
+}
+
+/// Resolve the incoming zone coordinate CRS from optional explicit `?coord_crs=` (which takes
+/// precedence) or FlatGeobuf / GeoParquet header metadata, plus the query bounding box in that CRS
+/// for R-tree / GeoParquet RowGroup spatial pruning.
+pub(super) fn resolve_zone_crs_and_bbox(
+    explicit_coord_crs: Option<&CrsModel>,
+    zone_crs: Option<&ZoneCrsInfo>,
+    wgs84_bounds: Option<[f64; 4]>,
+    zone_file_bbox: Option<[f64; 4]>,
 ) -> Result<(Option<CrsModel>, Option<[f64; 4]>), EngineError> {
     let effective_crs: Option<CrsModel> = if let Some(crs) = explicit_coord_crs {
         if crs.is_wgs84_degrees() {
@@ -152,14 +181,30 @@ pub(super) fn resolve_fgb_crs_and_bbox(
         } else {
             Some(crs.clone())
         }
-    } else if let Some(meta) = fgb_crs {
-        resolve_fgb_meta_crs(meta)?
+    } else if let Some(info) = zone_crs {
+        match info {
+            ZoneCrsInfo::Fgb(meta) => resolve_fgb_meta_crs(meta)?,
+            ZoneCrsInfo::GeoParquet(geo_crs) => resolve_geoparquet_crs(geo_crs)?,
+        }
     } else {
         None
     };
 
-    let rtree_bbox = dataset_wgs84_bounds.and_then(|wb| {
-        if !wb.iter().all(|v| v.is_finite()) || wb[2] < wb[0] || (wb[2] - wb[0]) >= 359.0 {
+    let query_bbox = wgs84_bounds.and_then(|wb| {
+        if !wb.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        if wb[2] < wb[0] || wb[3] < wb[1] {
+            return Some([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY]);
+        }
+        if effective_crs.is_none()
+            && zone_crs.is_none()
+            && zone_file_bbox
+                .is_some_and(|fb| fb[0] < -360.0 || fb[2] > 360.0 || fb[1] < -90.0 || fb[3] > 90.0)
+        {
+            return None;
+        }
+        if (wb[2] - wb[0]) >= 359.0 {
             return None;
         }
         match effective_crs.as_ref() {
@@ -200,7 +245,57 @@ pub(super) fn resolve_fgb_crs_and_bbox(
         }
     });
 
-    Ok((effective_crs, rtree_bbox))
+    Ok((effective_crs, query_bbox))
+}
+
+fn resolve_geoparquet_crs(
+    geo_crs: &cogzilla_parquet::GeoCrs,
+) -> Result<Option<CrsModel>, EngineError> {
+    if geo_crs.is_wgs84() {
+        return Ok(None);
+    }
+    if let Some(auth) = geo_crs.authority.as_deref()
+        && auth.eq_ignore_ascii_case("EPSG")
+    {
+        if let Some(code_i64) = geo_crs.code
+            && let Ok(code) = u16::try_from(code_i64)
+        {
+            let model = CrsModel::from_epsg(code).map_err(|e| {
+                EngineError::BadRequest(format!("unsupported GeoParquet CRS EPSG:{code}: {e}"))
+            })?;
+            return Ok(if model.is_wgs84_degrees() {
+                None
+            } else {
+                Some(model)
+            });
+        }
+        return Err(EngineError::BadRequest(format!(
+            "unsupported GeoParquet CRS {:?}:{:?} (pass ?coord_crs=EPSG:<code>)",
+            geo_crs.authority, geo_crs.code
+        )));
+    }
+    if let Some(s) = geo_crs.raw.as_str() {
+        if let Ok((model, _)) = parse_coord_crs_with_epsg(s) {
+            return Ok(if model.is_wgs84_degrees() {
+                None
+            } else {
+                Some(model)
+            });
+        }
+        if let Ok(code) = s.trim().parse::<u16>() {
+            let model = CrsModel::from_epsg(code).map_err(|e| {
+                EngineError::BadRequest(format!("unsupported GeoParquet CRS '{s}': {e}"))
+            })?;
+            return Ok(if model.is_wgs84_degrees() {
+                None
+            } else {
+                Some(model)
+            });
+        }
+    }
+    Err(EngineError::BadRequest(
+        "GeoParquet contains CRS without a recognized EPSG code; pass ?coord_crs=EPSG:<code>".into(),
+    ))
 }
 
 fn resolve_fgb_meta_crs(
@@ -362,8 +457,31 @@ where
 {
     let n = batch.len();
     let mut prepped = Vec::with_capacity(n);
+    let mut srid_cache: HashMap<u32, Option<CrsModel>> = HashMap::new();
     for (idx, zf) in batch.into_iter().enumerate() {
-        let (mask, bbox) = PolygonMask::from_zone_geometry_in_crs(&zf.geometry, effective_crs)
+        let srid_crs: Option<&CrsModel> = if effective_crs.is_some() {
+            effective_crs
+        } else if let Some(srid) = zf.srid.filter(|&s| s > 0 && s != 4326) {
+            if let std::collections::hash_map::Entry::Vacant(e) = srid_cache.entry(srid) {
+                let resolved = if let Ok(code) = u16::try_from(srid) {
+                    let model = CrsModel::from_epsg(code).map_err(|err| {
+                        EngineError::BadRequest(format!(
+                            "unsupported zone EWKB SRID EPSG:{code}: {err}"
+                        ))
+                    })?;
+                    (!model.is_wgs84_degrees()).then_some(model)
+                } else {
+                    return Err(EngineError::BadRequest(format!(
+                        "unsupported zone EWKB SRID {srid} (pass ?coord_crs=EPSG:<code>)"
+                    )));
+                };
+                e.insert(resolved);
+            }
+            srid_cache.get(&srid).and_then(|o| o.as_ref())
+        } else {
+            None
+        };
+        let (mask, bbox) = PolygonMask::from_zone_geometry_in_crs(&zf.geometry, srid_crs)
             .map_err(|e| match e {
                 EngineError::BadRequest(msg) => {
                     EngineError::BadRequest(format!("zone feature[{idx}]: {msg}"))
@@ -371,7 +489,7 @@ where
                 other => other,
             })?;
         let geom_json = if return_geometry {
-            Some(zone_geometry_to_geojson(&zf.geometry, effective_crs))
+            Some(zone_geometry_to_geojson(&zf.geometry, srid_crs))
         } else {
             None
         };
@@ -449,24 +567,28 @@ where
 
 struct NdjsonState<F> {
     first_chunk: Option<Bytes>,
-    stream: FgbFeatureStream,
+    stream: ZoneFeatureStream,
     effective_crs: Option<CrsModel>,
     return_geometry: bool,
     compute: Arc<F>,
     finished: bool,
 }
 
-/// Read cloud-native zones from `?zones_url=` (FlatGeobuf `.fgb` with R-tree range pruning,
-/// returning `501 Not Implemented` for `.parquet`/`.geoparquet`) and compute zonal statistics
-/// across any route family, emitting GeoJSON `FeatureCollection` or streamed `application/x-ndjson`.
+/// Read cloud-native zones from `?zones_url=` (FlatGeobuf `.fgb` with R-tree range pruning or
+/// GeoParquet `.parquet` / `.geoparquet` with RowGroup/bbox pruning, returning `501 Not Implemented`
+/// for native GeoArrow encodings) and compute zonal statistics across any route family, emitting
+/// GeoJSON `FeatureCollection` or streamed `application/x-ndjson`.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn execute_fgb_zones_statistics<F, Fut>(
+pub(super) async fn execute_zones_statistics<F, Fut>(
     engine: &Arc<TileEngine>,
     zones_url: &str,
     id_field: Option<&str>,
+    columns: Option<&[String]>,
     return_geometry: bool,
     explicit_coord_crs: Option<&CrsModel>,
     dataset_wgs84_bounds: Option<[f64; 4]>,
+    bbox_param: Option<[f64; 4]>,
+    bbox_crs: Option<&CrsModel>,
     ndjson: bool,
     compute: F,
 ) -> Result<Resp, EngineError>
@@ -478,12 +600,20 @@ where
 {
     let source = engine.store.open_source(zones_url)?;
     let max_bytes = crate::config::Config::global().max_zones_bytes as u64;
-    let reader = FgbZoneSource::open(source, zones_url, max_bytes).await?;
-    let (effective_crs, rtree_bbox) =
-        resolve_fgb_crs_and_bbox(explicit_coord_crs, reader.header().crs.as_ref(), dataset_wgs84_bounds)?;
+    let reader = ZoneSource::open(source, zones_url, max_bytes).await?;
+    let intersected_wgs84 =
+        intersect_dataset_and_query_bbox(dataset_wgs84_bounds, bbox_param, bbox_crs)?;
+    let crs_info = reader.crs_info();
+    let zone_file_bbox = reader.file_bbox();
+    let (effective_crs, query_bbox) = resolve_zone_crs_and_bbox(
+        explicit_coord_crs,
+        crs_info.as_ref(),
+        intersected_wgs84,
+        zone_file_bbox,
+    )?;
     let max_feats = super::max_statistics_features();
-    let mut fgb_stream = reader
-        .prepare_query(rtree_bbox, id_field, max_feats)
+    let mut zone_stream = reader
+        .prepare_query(query_bbox, id_field, columns, max_feats)
         .await?;
     let compute = Arc::new(compute);
 
@@ -492,7 +622,7 @@ where
         // schema/CRS/raster errors still return accurate 4xx/5xx status codes.
         let mut first_chunk: Option<Bytes> = None;
         let mut x_assets = Vec::new();
-        while let Some(batch) = fgb_stream.next_batch().await? {
+        while let Some(batch) = zone_stream.next_batch().await? {
             if batch.is_empty() {
                 continue;
             }
@@ -512,7 +642,7 @@ where
         }
         let state = NdjsonState {
             first_chunk,
-            stream: fgb_stream,
+            stream: zone_stream,
             effective_crs,
             return_geometry,
             compute,
@@ -573,7 +703,7 @@ where
     } else {
         let mut features = Vec::new();
         let mut x_assets = Vec::new();
-        while let Some(batch) = fgb_stream.next_batch().await? {
+        while let Some(batch) = zone_stream.next_batch().await? {
             if batch.is_empty() {
                 continue;
             }

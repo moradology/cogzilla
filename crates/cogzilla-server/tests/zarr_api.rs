@@ -1026,3 +1026,235 @@ async fn zarr_nd_and_string_coords_http_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn zarr_scientific_codecs_http_v2_v3_sharded_and_errors() {
+    let engine = test_engine();
+    let tmp_dir = std::env::temp_dir().join(format!("cogzilla_zarr_782_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let v3_dir = tmp_dir.join("v3_sharded_fso_pco");
+    let v2_dir = tmp_dir.join("v2_delta_br_q");
+    let bad_dir = tmp_dir.join("bad_fso_scale0");
+
+    // 1. V3 sharded store with numcodecs.fixedscaleoffset + numcodecs.pcodec + zstd
+    std::fs::create_dir_all(v3_dir.join("y/c")).unwrap();
+    std::fs::create_dir_all(v3_dir.join("x/c")).unwrap();
+    std::fs::create_dir_all(v3_dir.join("temp/c/0")).unwrap();
+    std::fs::write(
+        v3_dir.join("zarr.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {"Conventions": "CF-1.8"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ys: [f64; 4] = [30.3, 30.2, 30.1, 30.0];
+    let xs: [f64; 4] = [-100.0, -99.9, -99.8, -99.7];
+    std::fs::write(
+        v3_dir.join("y/zarr.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [4], "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        v3_dir.join("x/zarr.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [4], "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["x"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        v3_dir.join("y/c/0"),
+        ys.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    std::fs::write(
+        v3_dir.join("x/c/0"),
+        xs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    std::fs::write(
+        v3_dir.join("temp/zarr.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4, 4],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 0.0,
+            "dimension_names": ["y", "x"],
+            "codecs": [{
+                "name": "sharding_indexed",
+                "configuration": {
+                    "chunk_shape": [2, 2],
+                    "codecs": [
+                        {"name": "numcodecs.fixedscaleoffset", "configuration": {"offset": 250.0, "scale": 100.0, "dtype": "float64", "astype": "int16"}},
+                        {"name": "numcodecs.pcodec", "configuration": {"level": 4}},
+                        {"name": "zstd", "configuration": {"level": 0, "checksum": false}}
+                    ],
+                    "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}],
+                    "index_location": "end"
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let shard_bytes: &[u8] = &[
+        40, 181, 47, 253, 32, 25, 201, 0, 0, 112, 99, 111, 33, 3, 0, 2, 1, 4, 1, 8, 3, 0, 0, 0, 16,
+        0, 0, 0, 60, 128, 12, 185, 15, 0, 40, 181, 47, 253, 32, 25, 201, 0, 0, 112, 99, 111, 33, 3,
+        0, 2, 1, 4, 1, 8, 3, 0, 0, 0, 16, 0, 64, 6, 60, 128, 12, 185, 15, 0, 40, 181, 47, 253, 32,
+        25, 201, 0, 0, 112, 99, 111, 33, 3, 0, 2, 1, 4, 1, 8, 3, 0, 0, 0, 16, 0, 144, 1, 60, 128,
+        12, 185, 15, 0, 40, 181, 47, 253, 32, 25, 201, 0, 0, 112, 99, 111, 33, 3, 0, 2, 1, 4, 1, 8,
+        3, 0, 0, 0, 16, 0, 208, 7, 60, 128, 12, 185, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 34, 0, 0, 0, 0,
+        0, 0, 0, 68, 0, 0, 0, 0, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0, 0, 34, 0,
+        0, 0, 0, 0, 0, 0, 102, 0, 0, 0, 0, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0, 0, 150, 122, 6, 220,
+    ];
+    std::fs::write(v3_dir.join("temp/c/0/0"), shard_bytes).unwrap();
+
+    let v3_url = v3_dir.to_string_lossy().to_string();
+    let (st_info, info) = get_json(&engine, &format!("/zarr/info?url={v3_url}&variable=temp")).await;
+    assert_eq!(st_info, StatusCode::OK, "v3 info failed: {info}");
+    assert_eq!(info["dtype"], "float64");
+
+    let (st_pt, pt) = get_json(
+        &engine,
+        &format!("/zarr/point/{},{}?url={v3_url}&variable=temp", xs[2], ys[1]),
+    )
+    .await;
+    assert_eq!(st_pt, StatusCode::OK, "v3 point failed: {pt}");
+    // row 1, col 2 => idx 6 => 250.0 + 6 * 0.25 = 251.5
+    assert!((pt["values"][0].as_f64().unwrap() - 251.5).abs() < 1e-9, "{pt}");
+
+    let (st_stats, stats) = get_json(
+        &engine,
+        &format!("/zarr/statistics?url={v3_url}&variable=temp"),
+    )
+    .await;
+    assert_eq!(st_stats, StatusCode::OK, "v3 stats failed: {stats}");
+    assert!((stats["b1"]["min"].as_f64().unwrap() - 250.0).abs() < 1e-9);
+    assert!((stats["b1"]["max"].as_f64().unwrap() - 253.75).abs() < 1e-9);
+
+    let (st_tile, _, tile_png) = get_bytes(
+        &engine,
+        &format!("/zarr/tiles/WebMercatorQuad/6/14/26.png?url={v3_url}&variable=temp&rescale=250,254"),
+        None,
+    )
+    .await;
+    assert_eq!(st_tile, StatusCode::OK);
+    assert_eq!(&tile_png[0..4], b"\x89PNG");
+
+    // 2. V2 store with bitround + quantize + astype (f64 <- f4) + zstd
+    std::fs::create_dir_all(v2_dir.join("y")).unwrap();
+    std::fs::create_dir_all(v2_dir.join("x")).unwrap();
+    std::fs::create_dir_all(v2_dir.join("precip")).unwrap();
+    std::fs::write(
+        v2_dir.join("y/0"),
+        ys.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    std::fs::write(
+        v2_dir.join("x/0"),
+        xs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let f32_wire: Vec<u8> = (0..16)
+        .flat_map(|i| (10.0_f32 + i as f32 * 0.5).to_le_bytes())
+        .collect();
+    std::fs::write(
+        v2_dir.join("precip/0.0"),
+        cogzilla_codec::compress_zstd(&f32_wire, 3).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        v2_dir.join(".zmetadata"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": {"zarr_format": 2},
+                ".zattrs": {"Conventions": "CF-1.8"},
+                "y/.zarray": {"zarr_format": 2, "shape": [4], "chunks": [4], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+                "x/.zarray": {"zarr_format": 2, "shape": [4], "chunks": [4], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+                "precip/.zarray": {
+                    "zarr_format": 2,
+                    "shape": [4, 4],
+                    "chunks": [4, 4],
+                    "dtype": "<f8",
+                    "fill_value": null,
+                    "filters": [
+                        {"id": "quantize", "digits": 2, "dtype": "<f8"},
+                        {"id": "bitround", "keepbits": 12},
+                        {"id": "astype", "encode_dtype": "<f4", "decode_dtype": "<f8"}
+                    ],
+                    "compressor": {"id": "zstd", "level": 3}
+                },
+                "precip/.zattrs": {"_ARRAY_DIMENSIONS": ["y", "x"]}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let v2_url = v2_dir.to_string_lossy().to_string();
+    let (st_v2_stats, v2_stats) = get_json(
+        &engine,
+        &format!("/zarr/statistics?url={v2_url}&variable=precip"),
+    )
+    .await;
+    assert_eq!(st_v2_stats, StatusCode::OK, "v2 stats failed: {v2_stats}");
+    assert!((v2_stats["b1"]["min"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+    assert!((v2_stats["b1"]["max"].as_f64().unwrap() - 17.5).abs() < 1e-9);
+
+    // 3. Invalid fixedscaleoffset (scale == 0.0) returns 502 Bad Gateway
+    std::fs::create_dir_all(bad_dir.join("y")).unwrap();
+    std::fs::create_dir_all(bad_dir.join("x")).unwrap();
+    std::fs::create_dir_all(bad_dir.join("bad")).unwrap();
+    std::fs::write(
+        bad_dir.join("y/0"),
+        ys.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    std::fs::write(
+        bad_dir.join("x/0"),
+        xs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    std::fs::write(bad_dir.join("bad/0.0"), vec![0u8; 32]).unwrap();
+    std::fs::write(
+        bad_dir.join(".zmetadata"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": {"zarr_format": 2},
+                "y/.zarray": {"zarr_format": 2, "shape": [4], "chunks": [4], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+                "x/.zarray": {"zarr_format": 2, "shape": [4], "chunks": [4], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+                "bad/.zarray": {
+                    "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4], "dtype": "<f8", "fill_value": null,
+                    "filters": [{"id": "fixedscaleoffset", "scale": 0.0, "offset": 0.0, "dtype": "<f8", "astype": "<i2"}],
+                    "compressor": null
+                },
+                "bad/.zattrs": {"_ARRAY_DIMENSIONS": ["y", "x"]}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bad_url = bad_dir.to_string_lossy().to_string();
+    let (st_bad, _) = get_json(&engine, &format!("/zarr/statistics?url={bad_url}&variable=bad")).await;
+    assert_eq!(st_bad, StatusCode::BAD_GATEWAY);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

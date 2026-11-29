@@ -2,6 +2,7 @@ pub mod bandmath;
 pub mod color_formula;
 pub mod colormap;
 pub mod colormap_catalog;
+pub mod expr_focal;
 pub mod expr_vm;
 pub mod jpeg_fast;
 pub mod png_fast;
@@ -12,7 +13,8 @@ pub mod webp_fast;
 pub use bandmath::{SpectralExpr, fast_db_from_power};
 pub use color_formula::ColorFormula;
 pub use colormap::{ColormapLut, ColormapName, CustomColormap};
-pub use expr_vm::ExprProgram;
+pub use expr_focal::SpatialOp;
+pub use expr_vm::{ExprProgram, ExprStage};
 pub use render::{
     CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams, OpennessKind, OutputFormat,
     PansharpenMethod, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm,

@@ -2,12 +2,14 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 
 use bytes::{BufMut, Bytes, BytesMut};
+#[cfg(not(target_arch = "wasm32"))]
 use libdeflater::{CompressionLvl, Compressor};
 
 const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const PNG_IEND: [u8; 12] = [0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82];
 
 struct ThreadPngEncoder {
+    #[cfg(not(target_arch = "wasm32"))]
     compressor: Compressor,
     zlib_buf: Vec<u8>,
 }
@@ -15,8 +17,34 @@ struct ThreadPngEncoder {
 impl ThreadPngEncoder {
     fn new() -> Self {
         Self {
+            #[cfg(not(target_arch = "wasm32"))]
             compressor: Compressor::new(CompressionLvl::new(1).expect("valid level 1")),
             zlib_buf: Vec::with_capacity(512 * 512 * 4 + 1024),
+        }
+    }
+
+    fn compress_zlib(&mut self, input: &[u8]) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let bound = self.compressor.zlib_compress_bound(input.len());
+            if self.zlib_buf.len() < bound {
+                self.zlib_buf.resize(bound, 0);
+            }
+            self.compressor
+                .zlib_compress(input, &mut self.zlib_buf[..bound])
+                .expect("libdeflate zlib compress")
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            use std::io::Write;
+            self.zlib_buf.clear();
+            let mut enc = flate2::write::ZlibEncoder::new(
+                &mut self.zlib_buf,
+                flate2::Compression::fast(),
+            );
+            enc.write_all(input).expect("flate2 zlib write");
+            enc.finish().expect("flate2 zlib finish");
+            self.zlib_buf.len()
         }
     }
 }
@@ -144,14 +172,7 @@ pub fn encode_filtered_png_depth(width: u32, height: u32, color_type: u8, bit_de
     PNG_ENC.with(|cell| {
         let mut guard = cell.borrow_mut();
         let enc = &mut *guard;
-        let bound = enc.compressor.zlib_compress_bound(filtered.len());
-        if enc.zlib_buf.len() < bound {
-            enc.zlib_buf.resize(bound, 0);
-        }
-        let written = enc
-            .compressor
-            .zlib_compress(filtered, &mut enc.zlib_buf[..bound])
-            .expect("libdeflate zlib compress");
+        let written = enc.compress_zlib(filtered);
 
         let mut out = BytesMut::with_capacity(8 + 25 + 12 + written + 12);
         out.put_slice(&PNG_SIG);
@@ -187,14 +208,7 @@ pub fn encode_indexed_png(
     PNG_ENC.with(|cell| {
         let mut guard = cell.borrow_mut();
         let enc = &mut *guard;
-        let bound = enc.compressor.zlib_compress_bound(filtered.len());
-        if enc.zlib_buf.len() < bound {
-            enc.zlib_buf.resize(bound, 0);
-        }
-        let written = enc
-            .compressor
-            .zlib_compress(filtered, &mut enc.zlib_buf[..bound])
-            .expect("libdeflate zlib compress");
+        let written = enc.compress_zlib(filtered);
 
         let extra = 12 + plte.len() + trns.map(|t| 12 + t.len()).unwrap_or(0);
         let mut out = BytesMut::with_capacity(8 + 25 + extra + 12 + written + 12);
