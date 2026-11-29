@@ -481,17 +481,18 @@ impl ZarrShardIndexCache {
             return Ok(Some((bytes.to_vec(), total_size)));
         }
         let res = fetch().await;
-        drop(_guard);
-        self.release_lock(&key_arc, &lock);
-        match res {
+        let out = match res {
             Ok(Some((bytes, total_size))) => {
-                let out = bytes.to_vec();
-                self.put(key_arc, bytes, total_size);
-                Ok(Some((out, total_size)))
+                let vec = bytes.to_vec();
+                self.put(key_arc.clone(), bytes, total_size);
+                Ok(Some((vec, total_size)))
             }
             Ok(None) => Ok(None),
             Err(e) => Err(e),
-        }
+        };
+        drop(_guard);
+        self.release_lock(&key_arc, &lock);
+        out
     }
 
     fn clear(&self) {
