@@ -273,6 +273,7 @@ def main(argv: list[str] | None = None):
         ")",
     ]
     if "mosaicjson" in active_families:
+        app_lines.append("from cogeo_mosaic.backends import MosaicBackend")
         app_lines.append("from titiler.mosaic.errors import MOSAIC_STATUS_CODES")
         app_lines.append("from titiler.mosaic.factory import MosaicTilerFactory")
     if "zarr" in active_families:
@@ -298,7 +299,7 @@ def main(argv: list[str] | None = None):
     ]
     if "mosaicjson" in active_families:
         app_lines += [
-            "mosaic = MosaicTilerFactory(router_prefix='/mosaicjson', add_ogc_maps=True, add_statistics=True)",
+            "mosaic = MosaicTilerFactory(backend=MosaicBackend, router_prefix='/mosaicjson', add_ogc_maps=True, add_statistics=True)",
             "app.include_router(mosaic.router, prefix='/mosaicjson')",
         ]
     if "zarr" in active_families:
@@ -321,6 +322,8 @@ def main(argv: list[str] | None = None):
         "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
         "VSI_CACHE": "TRUE",
     })
+    tt_stderr_path = RESULTS / "_titiler_oracle_stderr.log"
+    tt_stderr_file = open(tt_stderr_path, "wb")
     tt_proc = subprocess.Popen(
         [
             sys.executable,
@@ -340,12 +343,22 @@ def main(argv: list[str] | None = None):
         ],
         env=tt_env,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=tt_stderr_file,
     )
 
     try:
         wait_ready(f"http://127.0.0.1:{PORT_CW}/healthz")
-        wait_ready(f"http://127.0.0.1:{PORT_TT}/openapi.json")
+        try:
+            wait_ready(f"http://127.0.0.1:{PORT_TT}/openapi.json")
+        except Exception:
+            tt_stderr_file.flush()
+            if tt_stderr_path.exists():
+                sys.stderr.write(
+                    "\n--- TiTiler reference server stderr ---\n"
+                    + tt_stderr_path.read_text(errors="replace")
+                    + "\n--- end TiTiler stderr ---\n"
+                )
+            raise
 
         sat = str((FIXTURES / "satellite_utm10n_rgb_zstd_p3.tif").resolve())
         merc = str((FIXTURES / "mercator_4k_zstd_p3.tif").resolve())
