@@ -174,6 +174,14 @@ pub trait ZarrStore: Send + Sync {
             }
         })
     }
+
+    /// Return the byte length of an external URI or local path, or `Ok(None)` if missing.
+    fn external_size<'a>(&'a self, uri: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            self.size(uri).await
+        })
+    }
 }
 
 /// Group metadata (attributes attached to a Zarr group node).
@@ -1113,6 +1121,27 @@ impl ZarrStore for FsStore {
                 message: e.to_string(),
             })?;
             Ok(Some(bytes))
+        })
+    }
+
+    fn external_size<'a>(&'a self, uri: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            let raw = crate::virtual_store::local_path_from_uri(uri)?;
+            let p = Path::new(raw);
+            let path = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                self.root.join(p)
+            };
+            match std::fs::metadata(&path) {
+                Ok(m) => Ok(Some(m.len())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(ZarrError::Io {
+                    key: uri.to_string(),
+                    message: e.to_string(),
+                }),
+            }
         })
     }
 }

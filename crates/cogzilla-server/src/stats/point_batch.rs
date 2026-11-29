@@ -9,7 +9,10 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::{CrsModel, normalize_geographic_lon};
 use cogzilla_tiff::PlanarConfig;
-use cogzilla_zarr::{ZarrCaps, ZarrError, ZarrGeo, ZarrSparseChunks, ZarrStore, read_sparse_chunks_for_band_with_caps};
+use cogzilla_zarr::{
+    ZarrCaps, ZarrError, ZarrGeo, ZarrSparseChunks, ZarrStore,
+    read_sparse_chunks_with_slices_and_caps,
+};
 
 use crate::engine::{EngineError, TileEngine};
 
@@ -557,23 +560,24 @@ pub async fn sample_cog_points_at_ifd(
     })
 }
 
-/// Sample a batch of WGS84 `(lon, lat)` points against a Zarr 2-D/3-D array using sparse
-/// Morton-sorted chunks via [`read_sparse_chunks_for_band_with_caps`].
+/// Sample a batch of WGS84 `(lon, lat)` points against an N-D Zarr array pinned to `pinned`
+/// using sparse Morton-sorted chunks via [`read_sparse_chunks_with_slices_and_caps`].
 #[allow(clippy::too_many_arguments)]
 pub async fn sample_zarr_points(
     store: &dyn ZarrStore,
     array_prefix: &str,
     meta: &cogzilla_zarr::ArrayMeta,
-    x_axis: usize,
-    y_axis: usize,
+    dims: &cogzilla_zarr::ArrangedDims,
+    pinned: &[(usize, u64)],
     geo: &ZarrGeo,
-    band_idx: Option<u64>,
     lonlat_pts: &[(f64, f64)],
     resample: ResampleMode,
     unscale: bool,
     nodata_override: Option<f32>,
     max_blocks: usize,
 ) -> Result<SampledPointMatrix, cogzilla_zarr::ZarrError> {
+    let x_axis = dims.x_axis;
+    let y_axis = dims.y_axis;
     let mode = PointResample::from_mode(resample).map_err(|e| ZarrError::InvalidSelection {
         detail: e.to_string(),
     })?;
@@ -675,11 +679,12 @@ pub async fn sample_zarr_points(
         tile_h,
         scale_offset,
         chunks,
-    } = read_sparse_chunks_for_band_with_caps(
+    } = read_sparse_chunks_with_slices_and_caps(
         store,
         array_prefix,
         meta,
-        band_idx,
+        dims,
+        pinned,
         &morton_chunks,
         16,
         &caps,

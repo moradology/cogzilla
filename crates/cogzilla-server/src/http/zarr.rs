@@ -1182,6 +1182,40 @@ impl ZarrStore for ServerZarrStore {
             Self::Virtual(vs) => vs.get_external_object(uri, max_bytes),
         }
     }
+
+    fn external_size<'a>(&'a self, uri: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
+        match self {
+            Self::Local { fs, io, .. } => {
+                let io = Arc::clone(io);
+                Box::pin(async move {
+                    self.check_external_uri(uri)?;
+                    if is_remote_zarr_uri(uri) {
+                        match io.fetch_uri_size(uri).await {
+                            Ok(sz) => Ok(sz),
+                            Err(err) => map_io_err(uri.to_string(), err),
+                        }
+                    } else {
+                        fs.external_size(uri).await
+                    }
+                })
+            }
+            Self::Remote { io, .. } => {
+                let io = Arc::clone(io);
+                Box::pin(async move {
+                    self.check_external_uri(uri)?;
+                    zarr_remote_chunk_cache()
+                        .get_or_fetch_size(uri, || async {
+                            match io.fetch_uri_size(uri).await {
+                                Ok(sz) => Ok(sz),
+                                Err(err) => map_io_err(uri.to_string(), err),
+                            }
+                        })
+                        .await
+                })
+            }
+            Self::Virtual(vs) => vs.external_size(uri),
+        }
+    }
 }
 
 /// Parsed `/zarr/*` query parameters, projected from the shared [`super::query::parse_zarr_request`]
@@ -1913,11 +1947,60 @@ async fn maybe_upgrade_kerchunk_parquet(
     Ok((hierarchy, None))
 }
 
+async fn open_virtual_single_file(
+    store: &ServerZarrStore,
+    url: &str,
+    file_path: &std::path::Path,
+) -> Result<(ServerZarrStore, Arc<ZarrHierarchy>, Option<Arc<dyn ZarrStore>>), ZarrError> {
+    if cogzilla_zarr::is_grib2_path(url) {
+        let target = file_path.to_string_lossy().to_string();
+        let gstore = cogzilla_zarr::Grib2Store::open(store.clone(), &target).await?;
+        let h = Arc::new(gstore.hierarchy().clone());
+        let vs: Arc<dyn ZarrStore> = Arc::new(gstore);
+        return Ok((ServerZarrStore::Virtual(Arc::clone(&vs)), h, Some(vs)));
+    }
+
+    let path_owned = file_path.to_path_buf();
+    let url_owned = url.to_string();
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ZarrError> {
+        let meta = std::fs::metadata(&path_owned).map_err(|e| ZarrError::Io {
+            key: url_owned.clone(),
+            message: e.to_string(),
+        })?;
+        if meta.len() > cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES as u64 {
+            return Err(ZarrError::CapExceeded {
+                kind: "kerchunk_manifest_bytes",
+                computed: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+                cap: cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES,
+            });
+        }
+        std::fs::read(&path_owned).map_err(|e| ZarrError::Io {
+            key: url_owned,
+            message: e.to_string(),
+        })
+    })
+    .await
+    .map_err(|e| ZarrError::Io {
+        key: url.to_string(),
+        message: e.to_string(),
+    })??;
+    let kstore = cogzilla_zarr::KerchunkStore::from_json_bytes(store.clone(), url, &bytes)?;
+    let h = Arc::new(kstore.open_hierarchy().await?);
+    let vs: Arc<dyn ZarrStore> = Arc::new(kstore);
+    Ok((ServerZarrStore::Virtual(Arc::clone(&vs)), h, Some(vs)))
+}
+
 async fn open_remote_hierarchy(
     store: &ServerZarrStore,
     base_uri: &str,
     io: &cogzilla_io::CogStore,
 ) -> Result<(Arc<ZarrHierarchy>, Option<Arc<dyn ZarrStore>>), ZarrError> {
+    if cogzilla_zarr::is_grib2_path(base_uri) {
+        let gstore = cogzilla_zarr::Grib2Store::open(store.clone(), base_uri).await?;
+        let hierarchy = Arc::new(gstore.hierarchy().clone());
+        let vs: Arc<dyn ZarrStore> = Arc::new(gstore);
+        return Ok((hierarchy, Some(vs)));
+    }
     if cogzilla_zarr::is_kerchunk_json_path(base_uri) {
         let bytes = match io
             .fetch_uri_bytes(base_uri, cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES)
@@ -2105,38 +2188,7 @@ async fn open_store_and_hierarchy_with_ref(
                 return Ok((out_store, Arc::clone(&entry.hierarchy), validator));
             }
             let (out_store, hierarchy, virtual_store) = if let Some(file_path) = single_file {
-                let path_owned = file_path.to_path_buf();
-                let url_owned = url.to_string();
-                let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ZarrError> {
-                    let meta = std::fs::metadata(&path_owned).map_err(|e| ZarrError::Io {
-                        key: url_owned.clone(),
-                        message: e.to_string(),
-                    })?;
-                    if meta.len() > cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES as u64 {
-                        return Err(ZarrError::CapExceeded {
-                            kind: "kerchunk_manifest_bytes",
-                            computed: usize::try_from(meta.len()).unwrap_or(usize::MAX),
-                            cap: cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES,
-                        });
-                    }
-                    std::fs::read(&path_owned).map_err(|e| ZarrError::Io {
-                        key: url_owned,
-                        message: e.to_string(),
-                    })
-                })
-                .await
-                .map_err(|e| ZarrError::Io {
-                    key: url.to_string(),
-                    message: e.to_string(),
-                })??;
-                let kstore = cogzilla_zarr::KerchunkStore::from_json_bytes(
-                    store.clone(),
-                    url,
-                    &bytes,
-                )?;
-                let h = Arc::new(kstore.open_hierarchy().await?);
-                let vs: Arc<dyn ZarrStore> = Arc::new(kstore);
-                (ServerZarrStore::Virtual(Arc::clone(&vs)), h, Some(vs))
+                open_virtual_single_file(&store, url, file_path).await?
             } else {
                 let h = Arc::new(ZarrHierarchy::open(&store).await?);
                 let (h, vs_opt) = maybe_upgrade_kerchunk_parquet(&store, url, h).await?;
@@ -2197,7 +2249,11 @@ async fn open_store_and_hierarchy_with_ref(
 
             // Probe root metadata validator cheaply via shared CogStore HEAD (ETag / Last-Modified)
             let mut remote_validator = String::new();
-            if cogzilla_zarr::is_kerchunk_json_path(base_uri) {
+            if cogzilla_zarr::is_grib2_path(base_uri) {
+                if let Some(v) = io.head_uri_validator(base_uri).await {
+                    remote_validator = format!("grib2:{v}");
+                }
+            } else if cogzilla_zarr::is_kerchunk_json_path(base_uri) {
                 if let Some(v) = io.head_uri_validator(base_uri).await {
                     remote_validator = format!("kerchunk:{v}");
                 }
@@ -6550,6 +6606,331 @@ mod tests {
             eprintln!("ICECHUNK_T0_STATS={}", s0_json["b1"]);
             eprintln!("ICECHUNK_T1_STATS={}", s1_json["b1"]);
         }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn grib2_idx_serves_info_tiles_point_profile_statistics_and_501_on_5_40() {
+        use http_body_util::BodyExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn wrap_sec(sec_num: u8, body: &[u8]) -> Vec<u8> {
+            let len = (5 + body.len()) as u32;
+            let mut out = Vec::with_capacity(len as usize);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.push(sec_num);
+            out.extend_from_slice(body);
+            out
+        }
+        fn sm32(v: i64) -> [u8; 4] {
+            let raw = if v < 0 {
+                0x8000_0000 | ((-v) as u32 & 0x7FFF_FFFF)
+            } else {
+                (v as u32) & 0x7FFF_FFFF
+            };
+            raw.to_be_bytes()
+        }
+        fn grib_msg(sections: &[&[u8]]) -> Vec<u8> {
+            let body: usize = sections.iter().map(|s| s.len()).sum();
+            let total = (16 + body + 4) as u64;
+            let mut m = Vec::with_capacity(total as usize);
+            m.extend_from_slice(b"GRIB");
+            m.extend_from_slice(&[0, 0, 0, 2]);
+            m.extend_from_slice(&total.to_be_bytes());
+            for s in sections {
+                m.extend_from_slice(s);
+            }
+            m.extend_from_slice(b"7777");
+            m
+        }
+
+        // 4x4 geographic grid covering lon [-2.0 .. 1.0], lat [2.0 .. -1.0] (1 deg spacing)
+        let s1 = wrap_sec(1, &[0, 7, 0, 0, 2, 1, 1, 0x07, 0xEA, 4, 15, 0, 0, 0, 0, 1]);
+        let mut s3_b = vec![0];
+        s3_b.extend_from_slice(&16u32.to_be_bytes());
+        s3_b.extend_from_slice(&[0, 0]);
+        s3_b.extend_from_slice(&0u16.to_be_bytes());
+        s3_b.push(6);
+        s3_b.extend_from_slice(&[0; 15]);
+        s3_b.extend_from_slice(&4u32.to_be_bytes());
+        s3_b.extend_from_slice(&4u32.to_be_bytes());
+        s3_b.extend_from_slice(&0u32.to_be_bytes());
+        s3_b.extend_from_slice(&0u32.to_be_bytes());
+        s3_b.extend_from_slice(&sm32(2_000_000));
+        s3_b.extend_from_slice(&sm32(-2_000_000));
+        s3_b.push(0x30);
+        s3_b.extend_from_slice(&sm32(-1_000_000));
+        s3_b.extend_from_slice(&sm32(1_000_000));
+        s3_b.extend_from_slice(&1_000_000u32.to_be_bytes());
+        s3_b.extend_from_slice(&1_000_000u32.to_be_bytes());
+        s3_b.push(0); // -j, +i
+        let s3 = wrap_sec(3, &s3_b);
+
+        let mk_s4 = |cat: u8, num: u8, hpa: i64| {
+            let mut b = vec![0, 0, 0, 0, cat, num, 2, 0, 0, 0, 0, 0, 1];
+            b.extend_from_slice(&sm32(6));
+            b.push(100);
+            b.push(0);
+            b.extend_from_slice(&sm32(hpa * 100));
+            b.push(255);
+            b.push(0);
+            b.extend_from_slice(&[0xFF; 4]);
+            wrap_sec(4, &b)
+        };
+        let mk_s5 = |tpl: u16, r: f32| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&16u32.to_be_bytes());
+            b.extend_from_slice(&tpl.to_be_bytes());
+            b.extend_from_slice(&r.to_be_bytes());
+            b.extend_from_slice(&[0, 0, 0, 0, 8, 0]);
+            wrap_sec(5, &b)
+        };
+        let s6 = wrap_sec(6, &[255]);
+
+        // Message 0 (shared offset 0): 1.1 UGRD 500mb (r=10), 1.2 VGRD 500mb (r=20)
+        let s7_u = wrap_sec(7, &[1u8; 16]);
+        let s7_v = wrap_sec(7, &[5u8; 16]);
+        let msg_uv = grib_msg(&[
+            &s1,
+            &s3,
+            &mk_s4(2, 2, 500),
+            &mk_s5(0, 10.0),
+            &s6,
+            &s7_u,
+            &mk_s4(2, 3, 500),
+            &mk_s5(0, 20.0),
+            &s6,
+            &s7_v,
+        ]);
+        // Message 1: TMP 500mb (r=270)
+        let s7_t500 = wrap_sec(7, &[3u8; 16]);
+        let msg_t500 = grib_msg(&[&s1, &s3, &mk_s4(0, 0, 500), &mk_s5(0, 270.0), &s6, &s7_t500]);
+        // Message 2: TMP 850mb (r=290)
+        let s7_t850 = wrap_sec(7, &[2u8; 16]);
+        let msg_t850 = grib_msg(&[&s1, &s3, &mk_s4(0, 0, 850), &mk_s5(0, 290.0), &s6, &s7_t850]);
+        // Message 3: J2K Template 5.40 -> must return 501
+        let msg_j2k = grib_msg(&[&s1, &s3, &mk_s4(0, 6, 500), &mk_s5(40, 0.0), &s6, &wrap_sec(7, &[0])]);
+
+        let mut grib_blob = Vec::new();
+        grib_blob.extend_from_slice(&msg_uv);
+        let off1 = grib_blob.len();
+        grib_blob.extend_from_slice(&msg_t500);
+        let off2 = grib_blob.len();
+        grib_blob.extend_from_slice(&msg_t850);
+        let off3 = grib_blob.len();
+        grib_blob.extend_from_slice(&msg_j2k);
+
+        let idx_body = format!(
+            "1.1:0:d=2026041500:UGRD:500 mb:6 hour fcst:\n\
+             1.2:0:d=2026041500:VGRD:500 mb:6 hour fcst:\n\
+             2:{off1}:d=2026041500:TMP:500 mb:6 hour fcst:\n\
+             3:{off2}:d=2026041500:TMP:850 mb:6 hour fcst:\n\
+             4:{off3}:d=2026041500:APCP:500 mb:6 hour fcst:\n"
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let grib_arc = Arc::new(grib_blob);
+        let idx_arc = Arc::new(idx_body.into_bytes());
+        let grib_srv = Arc::clone(&grib_arc);
+        let idx_srv = Arc::clone(&idx_arc);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let g = Arc::clone(&grib_srv);
+                let i = Arc::clone(&idx_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let target = parts.next().unwrap_or("/");
+                    let path = target.split('?').next().unwrap_or(target);
+
+                    if path == "/forecast.grib2.idx" {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"idx-v1\"\r\nConnection: close\r\n\r\n",
+                            i.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        if method != "HEAD" {
+                            let _ = sock.write_all(&i).await;
+                        }
+                    } else if path == "/forecast.grib2" {
+                        let range_hdr = req.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("range")
+                                .then(|| v.trim().strip_prefix("bytes="))?
+                        });
+                        if method == "HEAD" {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: \"grib-v1\"\r\nConnection: close\r\n\r\n",
+                                g.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else if let Some(r) = range_hdr {
+                            let (s, e) = r.split_once('-').unwrap();
+                            let start: usize = s.parse().unwrap();
+                            let end: usize = e.parse::<usize>().unwrap().min(g.len() - 1);
+                            let slice = &g[start..=end];
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                g.len(),
+                                slice.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.write_all(slice).await;
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                g.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.write_all(&g).await;
+                        }
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let engine = Arc::new(crate::engine::TileEngine::new(32 * 1024 * 1024));
+        let grib_url = format!("http://{addr}/forecast.grib2");
+
+        // 1. /zarr/info
+        let r_info = super::super::handle_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .uri(format!("/zarr/info?url={grib_url}&variable=TMP_isobaricInhPa"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_info.status(), StatusCode::OK);
+
+        // 2. /zarr/point with shared-offset submessage 1.2 (VGRD -> 25.0)
+        let r_pt = super::super::handle_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .uri(format!(
+                    "/zarr/point/0.0,0.0?url={grib_url}&variable=VGRD_isobaricInhPa&sel=isobaricInhPa=500&sel=step=6"
+                ))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_pt.status(), StatusCode::OK);
+        let pt_json: Value =
+            serde_json::from_slice(&r_pt.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(pt_json["values"], json!([25.0]));
+
+        // 3. /zarr/tiles/WebMercatorQuad + /zarr/bbox + /zarr/statistics + POST /zarr/profile
+        let r_tile = super::super::handle_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .uri(format!(
+                    "/zarr/tiles/WebMercatorQuad/2/1/1.png?url={grib_url}&variable=TMP_isobaricInhPa&sel=isobaricInhPa=500&rescale=250,300"
+                ))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_tile.status(), StatusCode::OK);
+        let tile_bytes = r_tile.into_body().collect().await.unwrap().to_bytes();
+        assert!(tile_bytes.starts_with(b"\x89PNG"));
+
+        let r_stats = super::super::handle_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .uri(format!(
+                    "/zarr/statistics?url={grib_url}&variable=TMP_isobaricInhPa&sel=isobaricInhPa=850"
+                ))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_stats.status(), StatusCode::OK);
+        let stats_json: Value =
+            serde_json::from_slice(&r_stats.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(stats_json["b1"]["mean"], json!(292.0));
+
+        let profile_body = json!({
+            "type": "LineString",
+            "coordinates": [[-1.5, 1.5], [0.5, -0.5]]
+        });
+        let r_prof = super::super::handle_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/zarr/profile?url={grib_url}&variable=TMP_isobaricInhPa&sel=isobaricInhPa=500&samples=4"
+                ))
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(profile_body.to_string())))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let prof_status = r_prof.status();
+        let prof_bytes = r_prof.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            prof_status,
+            StatusCode::OK,
+            "profile failed: {}",
+            String::from_utf8_lossy(&prof_bytes)
+        );
+
+        // 4. Template 5.40 JPEG2000 -> 501 Not Implemented
+        let r_501 = super::super::handle_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .uri(format!(
+                    "/zarr/point/0.0,0.0?url={grib_url}&variable=APCP_isobaricInhPa&sel=isobaricInhPa=500"
+                ))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_501.status(), StatusCode::NOT_IMPLEMENTED);
+
+        // 5. Local single-file .grib2 (no sidecar, bounded header scan)
+        let local_grib = std::env::temp_dir().join(format!(
+            "cogzilla_grib2_local_test_{}.grib2",
+            std::process::id()
+        ));
+        std::fs::write(&local_grib, &msg_t500).unwrap();
+        let r_local = super::super::handle_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .uri(format!(
+                    "/zarr/point/0.0,0.0?url={}&variable=TMP_isobaricInhPa",
+                    local_grib.display()
+                ))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_local.status(), StatusCode::OK);
+        let local_pt: Value =
+            serde_json::from_slice(&r_local.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(local_pt["values"], json!([273.0]));
+        let _ = std::fs::remove_file(&local_grib);
 
         srv.abort();
     }

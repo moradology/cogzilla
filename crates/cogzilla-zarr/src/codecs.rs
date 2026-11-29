@@ -14,7 +14,7 @@ pub const MAX_DECODED_CHUNK_BYTES: usize = 128 * 1024 * 1024;
 
 /// Human-readable list of codecs supported by this build (included in `UnsupportedCodec` errors).
 pub const SUPPORTED_CODECS: &str =
-    "bytes, transpose, crc32c, fletcher32, gzip, zlib, zstd, lz4, blosc, shuffle, bitshuffle";
+    "bytes, transpose, crc32c, fletcher32, gzip, zlib, zstd, lz4, blosc, shuffle, bitshuffle, grib2";
 
 /// Compute HDF5 `H5_checksum_fletcher32` (`numcodecs.Fletcher32` compatible) over `data`:
 /// 16-bit big-endian word pairs summed with `sum1 = 0, sum2 = 0` mod `65535`, odd trailing byte
@@ -226,6 +226,39 @@ pub fn decode_chunk_with_shape(
                 ensure_exact_len(&buf, expected, "transpose", chunk_key)?;
                 let order = parse_transpose_order(&codec.configuration, chunk_shape.len(), chunk_key)?;
                 buf = untranspose(&buf, chunk_shape, &order, meta.dtype.bytes_per_sample(), chunk_key)?;
+            }
+            "grib2" => {
+                if dtype != SampleType::Float32 {
+                    return Err(ZarrError::UnsupportedSampleType(dtype.numpy_name().to_string()));
+                }
+                let sub_idx = codec
+                    .configuration
+                    .get("submessages")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(chunk_key))
+                    .and_then(Value::as_u64)
+                    .or_else(|| {
+                        codec
+                            .configuration
+                            .get("submessage_index")
+                            .and_then(Value::as_u64)
+                    })
+                    .unwrap_or(0) as usize;
+                let expected_ni_nj = match (
+                    codec.configuration.get("expected_ni").and_then(Value::as_u64),
+                    codec.configuration.get("expected_nj").and_then(Value::as_u64),
+                ) {
+                    (Some(ni), Some(nj)) => Some((ni as u32, nj as u32)),
+                    _ => None,
+                };
+                let samples =
+                    crate::grib2::unpack_grib2_submessage(&buf, sub_idx, expected_ni_nj, chunk_key)?;
+                let mut out = Vec::with_capacity(samples.len() * 4);
+                for v in samples {
+                    out.extend_from_slice(&v.to_ne_bytes());
+                }
+                buf = out;
+                endian_handled = true;
             }
             other => {
                 return Err(ZarrError::UnsupportedCodec {

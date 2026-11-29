@@ -554,13 +554,16 @@ pub struct ZarrSparseChunks {
     pub chunks: HashMap<(u32, u32), Option<DecodedBand>>,
 }
 
-/// Read an explicit list of `(tx, ty)` chunks for a 2-D/3-D Zarr array, enforcing pre-fetch
-/// chunk and decoded-byte safety caps without materializing the covering bounding box rectangle.
-pub async fn read_sparse_chunks_for_band_with_caps(
+/// Read an explicit list of `(tx, ty)` chunks for an N-D Zarr array pinned to `pinned`,
+/// enforcing pre-fetch chunk and decoded-byte safety caps without materializing the covering
+/// bounding box rectangle.
+#[allow(clippy::too_many_arguments)]
+pub async fn read_sparse_chunks_with_slices_and_caps(
     store: &dyn ZarrStore,
     array_prefix: &str,
     meta: &ArrayMeta,
-    band_idx: Option<u64>,
+    dims: &ArrangedDims,
+    pinned: &[(usize, u64)],
     chunks: &[(u32, u32)],
     max_concurrency: usize,
     caps: &ZarrCaps,
@@ -577,11 +580,12 @@ pub async fn read_sparse_chunks_for_band_with_caps(
             chunks: HashMap::new(),
         });
     }
-    let blocks = read_chunk_coords_for_band_with_caps(
+    let blocks = read_chunk_coords_with_slices_and_caps(
         store,
         array_prefix,
         meta,
-        band_idx,
+        dims,
+        pinned,
         probe.ifd_w,
         probe.ifd_h,
         probe.tile_w,
@@ -600,6 +604,54 @@ pub async fn read_sparse_chunks_for_band_with_caps(
         scale_offset,
         chunks: map,
     })
+}
+
+/// Read an explicit list of `(tx, ty)` chunks for a 2-D/3-D Zarr array, enforcing pre-fetch
+/// chunk and decoded-byte safety caps without materializing the covering bounding box rectangle.
+pub async fn read_sparse_chunks_for_band_with_caps(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    band_idx: Option<u64>,
+    chunks: &[(u32, u32)],
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+) -> Result<ZarrSparseChunks, ZarrError> {
+    let dims = arrange_dims(meta)?;
+    let pinned: Vec<(usize, u64)> = match meta.rank() {
+        2 => {
+            if let Some(b) = band_idx
+                && b != 0
+            {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!("band index {b} invalid for 2D array"),
+                });
+            }
+            Vec::new()
+        }
+        3 => {
+            let ax = dims.extra_axis().expect("3D array has one non-spatial axis");
+            vec![(ax, band_idx.unwrap_or(0))]
+        }
+        r => {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "{r}D array requires explicit ?sel= pinning for all non-spatial dimensions"
+                ),
+            });
+        }
+    };
+    read_sparse_chunks_with_slices_and_caps(
+        store,
+        array_prefix,
+        meta,
+        &dims,
+        &pinned,
+        chunks,
+        max_concurrency,
+        caps,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]

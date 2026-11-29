@@ -393,6 +393,13 @@ impl<S: ZarrStore, R: VirtualChunkResolver> ZarrStore for VirtualZarrStore<S, R>
             self.inner.get_external_object(uri, max_bytes).await
         })
     }
+
+    fn external_size<'a>(&'a self, uri: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            self.inner.external_size(uri).await
+        })
+    }
 }
 
 #[cfg(test)]

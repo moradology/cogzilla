@@ -184,7 +184,7 @@ fn classify_raster_asset(key: &str, asset: &serde_json::Value) -> Option<AssetFo
         .to_ascii_lowercase();
     if let Some(ty) = asset.get("type").and_then(|v| v.as_str()) {
         let lower = ty.to_ascii_lowercase();
-        if lower.contains("zarr") {
+        if lower.contains("zarr") || lower.contains("grib") {
             return Some(AssetFormat::Zarr);
         }
         if lower.contains("tiff") || lower.contains("geotiff") {
@@ -199,7 +199,10 @@ fn classify_raster_asset(key: &str, asset: &serde_json::Value) -> Option<AssetFo
             return None;
         }
     }
-    if path_only.ends_with(".zarr") || asset.get("xarray:open_kwargs").is_some() {
+    if path_only.ends_with(".zarr")
+        || cogzilla_zarr::is_grib2_path(&path_only)
+        || asset.get("xarray:open_kwargs").is_some()
+    {
         return Some(AssetFormat::Zarr);
     }
     let is_tiff = path_only.ends_with(".tif")

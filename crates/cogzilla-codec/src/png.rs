@@ -108,7 +108,19 @@ fn unfilter_scanline(
     }
 }
 
-fn validate_ihdr(data: &[u8]) -> Result<Ihdr, CodecError> {
+/// Raw unfiltered PNG sample buffer preserving exact bit depth and color channels
+/// (without 8-bit truncation or contrast rescaling).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawPngSamples {
+    pub width: u32,
+    pub height: u32,
+    pub bit_depth: u8,
+    pub color_type: u8,
+    /// Unfiltered scanline bytes in row-major order (`height * ((width * bpp_bits).div_ceil(8))`).
+    pub data: Vec<u8>,
+}
+
+fn validate_ihdr(data: &[u8], allow_unbounded_axis: bool) -> Result<Ihdr, CodecError> {
     if data.len() != 13 {
         return Err(CodecError::Png("invalid IHDR length".into()));
     }
@@ -120,7 +132,10 @@ fn validate_ihdr(data: &[u8]) -> Result<Ihdr, CodecError> {
     let filter = data[11];
     let interlace = data[12];
 
-    if width == 0 || height == 0 || width > MAX_PNG_DIM || height > MAX_PNG_DIM {
+    if width == 0
+        || height == 0
+        || (!allow_unbounded_axis && (width > MAX_PNG_DIM || height > MAX_PNG_DIM))
+    {
         return Err(CodecError::Png(format!(
             "PNG dimensions {width}x{height} out of allowed bounds"
         )));
@@ -143,10 +158,15 @@ fn validate_ihdr(data: &[u8]) -> Result<Ihdr, CodecError> {
             "unsupported PNG compression={compression} filter={filter} interlace={interlace}"
         )));
     }
-    // Bound worst-case RGBA8 output buffer (`width * height * 4`).
+    // Bound output pixel/sample buffer by `MAX_DECODED_TILE_BYTES` before any allocation.
+    let bytes_per_px_bound = if allow_unbounded_axis {
+        ((color_type_channels(color_type) * (bit_depth as usize)).div_ceil(8)).max(1)
+    } else {
+        4
+    };
     let out_bound = (width as usize)
         .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
+        .and_then(|px| px.checked_mul(bytes_per_px_bound))
         .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
         .ok_or_else(|| CodecError::Png("PNG output size exceeds decoded tile limit".into()))?;
     let _ = out_bound;
@@ -158,6 +178,17 @@ fn validate_ihdr(data: &[u8]) -> Result<Ihdr, CodecError> {
         color_type,
         interlace,
     })
+}
+
+#[inline(always)]
+fn color_type_channels(color_type: u8) -> usize {
+    match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => 0,
+    }
 }
 
 fn pass_filtered_bytes(pw: u32, ph: u32, bpp_bits: usize) -> Option<usize> {
@@ -180,6 +211,26 @@ fn read_packed_sample(row: &[u8], x: usize, bit_depth: u8) -> u8 {
 }
 
 #[inline(always)]
+fn write_packed_sample(row: &mut [u8], x: usize, bit_depth: u8, val: u8) {
+    match bit_depth {
+        1 => {
+            let shift = 7 - (x & 7);
+            row[x >> 3] = (row[x >> 3] & !(1 << shift)) | ((val & 1) << shift);
+        }
+        2 => {
+            let shift = 6 - ((x & 3) << 1);
+            row[x >> 2] = (row[x >> 2] & !(3 << shift)) | ((val & 3) << shift);
+        }
+        4 => {
+            let shift = 4 - ((x & 1) << 2);
+            row[x >> 1] = (row[x >> 1] & !(0x0F << shift)) | ((val & 0x0F) << shift);
+        }
+        8 => row[x] = val,
+        _ => {}
+    }
+}
+
+#[inline(always)]
 fn scale_subbyte_gray(val: u8, bit_depth: u8) -> u8 {
     match bit_depth {
         1 => val * 255,
@@ -189,8 +240,14 @@ fn scale_subbyte_gray(val: u8, bit_depth: u8) -> u8 {
     }
 }
 
-/// Decode a PNG payload into a compact [`DecodedImage`] (`1` Gray, `3` RGB, or `4` RGBA channels).
-pub fn decode_png_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
+struct ParsedPng {
+    ihdr: Ihdr,
+    palette: Option<Vec<[u8; 3]>>,
+    trns: Option<Vec<u8>>,
+    filtered: Vec<u8>,
+}
+
+fn parse_png_and_inflate(src: &[u8], allow_unbounded_axis: bool) -> Result<ParsedPng, CodecError> {
     if src.len() < PNG_SIG.len() || src[..8] != PNG_SIG {
         return Err(CodecError::Png("invalid PNG signature".into()));
     }
@@ -242,7 +299,7 @@ pub fn decode_png_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
                 if ihdr.is_some() {
                     return Err(CodecError::Png("duplicate IHDR chunk".into()));
                 }
-                ihdr = Some(validate_ihdr(payload)?);
+                ihdr = Some(validate_ihdr(payload, allow_unbounded_axis)?);
             }
             b"PLTE" => {
                 if ihdr.is_none() || idat_single.is_some() || idat_multi.is_some() {
@@ -324,13 +381,122 @@ pub fn decode_png_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
     .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
     .ok_or_else(|| CodecError::Png("PNG filtered buffer size exceeds decoded tile limit".into()))?;
 
-    let mut filtered = inflate_to_vec(compressed_idat, expected_filtered, DeflateWrapper::Zlib)?;
+    let filtered = inflate_to_vec(compressed_idat, expected_filtered, DeflateWrapper::Zlib)?;
     if filtered.len() != expected_filtered {
         return Err(CodecError::Png(format!(
             "PNG IDAT length mismatch: expected {expected_filtered} bytes, got {}",
             filtered.len()
         )));
     }
+
+    Ok(ParsedPng {
+        ihdr,
+        palette,
+        trns,
+        filtered,
+    })
+}
+
+/// Decode a PNG payload into raw unfiltered sample bytes without 8-bit truncation or sub-byte
+/// contrast rescaling, and allowing wide 1-D strips (`N×1`) bounded by `MAX_DECODED_TILE_BYTES`.
+///
+/// Used by WMO GRIB2 Data Representation Template `5.41` (PNG packing).
+pub fn decode_png_raw_samples(src: &[u8]) -> Result<RawPngSamples, CodecError> {
+    let ParsedPng {
+        ihdr,
+        mut filtered,
+        ..
+    } = parse_png_and_inflate(src, true)?;
+
+    let w = ihdr.width as usize;
+    let h = ihdr.height as usize;
+    let bpp_bits = ihdr.bits_per_pixel();
+    let filter_bpp = ihdr.filter_bpp();
+    let row_bytes = (w * bpp_bits).div_ceil(8);
+    let mut raw = vec![0u8; h * row_bytes];
+    let mut fpos = 0usize;
+
+    if ihdr.interlace == 0 {
+        let stride = 1 + row_bytes;
+        for y in 0..h {
+            let cur_start = fpos + 1;
+            let cur_end = cur_start + row_bytes;
+            let filter = filtered[fpos];
+            if y == 0 {
+                unfilter_scanline(filter, &mut filtered[cur_start..cur_end], &[], filter_bpp)?;
+            } else {
+                let prev_start = fpos - row_bytes;
+                let (before, cur_and_after) = filtered.split_at_mut(cur_start);
+                let prev = &before[prev_start..prev_start + row_bytes];
+                unfilter_scanline(filter, &mut cur_and_after[..row_bytes], prev, filter_bpp)?;
+            }
+            raw[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(&filtered[cur_start..cur_end]);
+            fpos += stride;
+        }
+    } else {
+        for pass in 0..7 {
+            let x0 = ADAM7_X0[pass] as usize;
+            let y0 = ADAM7_Y0[pass] as usize;
+            let xstep = ADAM7_XSTEP[pass] as usize;
+            let ystep = ADAM7_YSTEP[pass] as usize;
+            if x0 >= w || y0 >= h {
+                continue;
+            }
+            let pw = (w - x0).div_ceil(xstep);
+            let ph = (h - y0).div_ceil(ystep);
+            let p_row_bytes = (pw * bpp_bits).div_ceil(8);
+            let stride = 1 + p_row_bytes;
+            for py in 0..ph {
+                let cur_start = fpos + 1;
+                let cur_end = cur_start + p_row_bytes;
+                let filter = filtered[fpos];
+                if py == 0 {
+                    unfilter_scanline(filter, &mut filtered[cur_start..cur_end], &[], filter_bpp)?;
+                } else {
+                    let prev_start = fpos - p_row_bytes;
+                    let (before, cur_and_after) = filtered.split_at_mut(cur_start);
+                    let prev = &before[prev_start..prev_start + p_row_bytes];
+                    unfilter_scanline(filter, &mut cur_and_after[..p_row_bytes], prev, filter_bpp)?;
+                }
+                let row = &filtered[cur_start..cur_end];
+                let dst_y = y0 + py * ystep;
+                let dst_row = &mut raw[dst_y * row_bytes..(dst_y + 1) * row_bytes];
+                if ihdr.bit_depth < 8 {
+                    for px in 0..pw {
+                        let v = read_packed_sample(row, px, ihdr.bit_depth);
+                        write_packed_sample(dst_row, x0 + px * xstep, ihdr.bit_depth, v);
+                    }
+                } else {
+                    let px_bytes = bpp_bits / 8;
+                    for px in 0..pw {
+                        let dst_x = x0 + px * xstep;
+                        dst_row[dst_x * px_bytes..(dst_x + 1) * px_bytes]
+                            .copy_from_slice(&row[px * px_bytes..(px + 1) * px_bytes]);
+                    }
+                }
+                fpos += stride;
+            }
+        }
+    }
+
+    Ok(RawPngSamples {
+        width: ihdr.width,
+        height: ihdr.height,
+        bit_depth: ihdr.bit_depth,
+        color_type: ihdr.color_type,
+        data: raw,
+    })
+}
+
+/// Decode a PNG payload into a compact [`DecodedImage`] (`1` Gray, `3` RGB, or `4` RGBA channels).
+pub fn decode_png_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
+    let ParsedPng {
+        ihdr,
+        palette,
+        trns,
+        mut filtered,
+    } = parse_png_and_inflate(src, false)?;
+    let bpp_bits = ihdr.bits_per_pixel();
 
     let has_trns = trns.as_ref().is_some_and(|t| match ihdr.color_type {
         3 => t.iter().any(|&a| a < 255),
@@ -576,4 +742,71 @@ pub fn decode_png_rgba(src: &[u8]) -> Result<(u32, u32, Vec<u8>), CodecError> {
         _ => unreachable!(),
     };
     Ok((img.width, img.height, rgba))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_png(width: u32, height: u32, bit_depth: u8, color_type: u8, filtered: &[u8]) -> Vec<u8> {
+        let mut out = Vec::from(PNG_SIG);
+        let push_chunk = |dst: &mut Vec<u8>, ctype: &[u8; 4], payload: &[u8]| {
+            dst.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            dst.extend_from_slice(ctype);
+            dst.extend_from_slice(payload);
+            let mut h = crc32fast::Hasher::new();
+            h.update(ctype);
+            h.update(payload);
+            dst.extend_from_slice(&h.finalize().to_be_bytes());
+        };
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.push(bit_depth);
+        ihdr.push(color_type);
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        push_chunk(&mut out, b"IHDR", &ihdr);
+        let idat = crate::compress_zlib(filtered).unwrap();
+        push_chunk(&mut out, b"IDAT", &idat);
+        push_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn raw_samples_preserves_16bit_subbyte_and_wide_1d_strips() {
+        // 16-bit grayscale (color_type=0, bit_depth=16): exact low bytes preserved (unlike decode_png_image).
+        let filtered_16 = [0u8, 0x01, 0x23, 0xAB, 0xCD, 2, 0x00, 0x01, 0x00, 0x01];
+        let png16 = make_png(2, 2, 16, 0, &filtered_16);
+        let raw16 = decode_png_raw_samples(&png16).unwrap();
+        assert_eq!((raw16.width, raw16.height, raw16.bit_depth, raw16.color_type), (2, 2, 16, 0));
+        assert_eq!(raw16.data, vec![0x01, 0x23, 0xAB, 0xCD, 0x01, 0x24, 0xAB, 0xCE]);
+
+        // 4-bit grayscale (no *17 contrast rescaling).
+        let filtered_4 = [0u8, 0x12, 0x34];
+        let png4 = make_png(4, 1, 4, 0, &filtered_4);
+        let raw4 = decode_png_raw_samples(&png4).unwrap();
+        assert_eq!(raw4.data, vec![0x12, 0x34]);
+
+        // 24-bit RGB (color_type=2, bit_depth=8).
+        let filtered_24 = [0u8, 0x01, 0x02, 0x03, 0x10, 0x20, 0x30];
+        let png24 = make_png(2, 1, 8, 2, &filtered_24);
+        let raw24 = decode_png_raw_samples(&png24).unwrap();
+        assert_eq!(raw24.data, vec![0x01, 0x02, 0x03, 0x10, 0x20, 0x30]);
+
+        // Wide 20_000 x 1 1-D strip (> MAX_PNG_DIM = 16_384) succeeds in raw decoder,
+        // while decode_png_image still enforces MAX_PNG_DIM.
+        let mut wide_filtered = vec![0u8; 1 + 20_000 * 2];
+        wide_filtered[1] = 0x12;
+        wide_filtered[2] = 0x34;
+        wide_filtered[1 + 19_999 * 2] = 0xFE;
+        wide_filtered[1 + 19_999 * 2 + 1] = 0xDC;
+        let png_wide = make_png(20_000, 1, 16, 0, &wide_filtered);
+        assert!(decode_png_image(&png_wide).is_err());
+        let raw_wide = decode_png_raw_samples(&png_wide).unwrap();
+        assert_eq!(raw_wide.data.len(), 40_000);
+        assert_eq!(&raw_wide.data[0..2], &[0x12, 0x34]);
+        assert_eq!(&raw_wide.data[39_998..40_000], &[0xFE, 0xDC]);
+    }
 }

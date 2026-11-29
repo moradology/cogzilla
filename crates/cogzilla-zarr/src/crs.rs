@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 
 use cogzilla_proj::{
     AlbersEqualArea, CrsModel, CylindricalEqualArea, Ellipsoid, EqualEarth,
-    LambertAzimuthalEqualArea, LambertConformalConic, PolarStereographic, Sinusoidal,
+    LambertAzimuthalEqualArea, LambertConformalConic, Mercator, PolarStereographic, Sinusoidal,
     TransverseMercator,
 };
 use serde_json::Value;
@@ -218,11 +218,37 @@ fn crs_from_cf_grid_mapping(
             CrsModel::EqualEarth(EqualEarth::new(ellip, lon0, fe, fn_))
         }
         "mercator" => {
-            if explicit_epsg == Some(3857)
-                || (attr_f64(attrs, "semi_major_axis") == Some(6_378_137.0)
-                    && attr_f64(attrs, "semi_minor_axis") == Some(6_378_137.0))
-            {
+            let has_custom_params = attr_f64(attrs, "standard_parallel").is_some()
+                || attr_f64(attrs, "scale_factor_at_projection_origin").is_some()
+                || attr_f64(attrs, "longitude_of_projection_origin").is_some()
+                || attr_f64(attrs, "longitude_of_central_meridian").is_some()
+                || fe != 0.0
+                || fn_ != 0.0
+                || attr_f64(attrs, "earth_radius").is_some()
+                || attr_f64(attrs, "semi_major_axis").is_some()
+                || attr_f64(attrs, "semi_minor_axis").is_some()
+                || attr_f64(attrs, "inverse_flattening").is_some();
+
+            let is_web_mercator_sphere = attr_f64(attrs, "semi_major_axis") == Some(6_378_137.0)
+                && attr_f64(attrs, "semi_minor_axis") == Some(6_378_137.0)
+                && attr_f64(attrs, "standard_parallel").is_none_or(|v| v == 0.0)
+                && attr_f64(attrs, "longitude_of_projection_origin").is_none_or(|v| v == 0.0)
+                && attr_f64(attrs, "longitude_of_central_meridian").is_none_or(|v| v == 0.0)
+                && fe == 0.0
+                && fn_ == 0.0;
+
+            if explicit_epsg == Some(3857) || is_web_mercator_sphere {
                 CrsModel::Epsg3857
+            } else if has_custom_params {
+                let lon0 = attr_f64(attrs, "longitude_of_projection_origin")
+                    .or_else(|| attr_f64(attrs, "longitude_of_central_meridian"))
+                    .unwrap_or(0.0);
+                if let Some(lat_ts) = attr_f64(attrs, "standard_parallel") {
+                    CrsModel::Mercator(Mercator::new_2sp(ellip, lat_ts, lon0, fe, fn_))
+                } else {
+                    let k0 = attr_f64(attrs, "scale_factor_at_projection_origin").unwrap_or(1.0);
+                    CrsModel::Mercator(Mercator::new_1sp(ellip, lon0, k0, fe, fn_))
+                }
             } else {
                 CrsModel::WorldMercator
             }
@@ -477,5 +503,26 @@ mod tests {
             matches!(&err, ZarrError::UnsupportedCrs { crs, .. } if crs == "geostationary"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn mercator_cf_grid_mapping_honors_standard_parallel_lon0_and_sphere() {
+        let mut attrs = BTreeMap::new();
+        attrs.insert("grid_mapping_name".into(), serde_json::json!("mercator"));
+        attrs.insert("standard_parallel".into(), serde_json::json!(20.0));
+        attrs.insert("longitude_of_projection_origin".into(), serde_json::json!(-90.0));
+        attrs.insert("semi_major_axis".into(), serde_json::json!(6_371_229.0));
+        attrs.insert("semi_minor_axis".into(), serde_json::json!(6_371_229.0));
+        attrs.insert("inverse_flattening".into(), serde_json::json!(0.0));
+
+        let crs = crs_from_cf_grid_mapping("mercator", &attrs).unwrap();
+        match crs.model {
+            CrsModel::Mercator(m) => {
+                assert_eq!(m.e, 0.0);
+                assert!((m.lon0 - (-90.0_f64).to_radians()).abs() < 1e-12);
+                assert!((m.ak - 6_371_229.0 * 20.0_f64.to_radians().cos()).abs() < 1e-3);
+            }
+            other => panic!("expected CrsModel::Mercator, got {other:?}"),
+        }
     }
 }

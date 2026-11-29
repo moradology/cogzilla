@@ -35,6 +35,7 @@ pub mod blosc;
 pub mod codecs;
 pub mod crs;
 pub mod geo;
+pub mod grib2;
 pub mod hierarchy;
 pub mod icechunk;
 pub mod kerchunk;
@@ -55,6 +56,7 @@ pub use codecs::{
     MAX_DECODED_CHUNK_BYTES, SUPPORTED_CODECS, decode_chunk_bytes, decode_string_chunk,
     hdf5_fletcher32,
 };
+pub use grib2::{Grib2Store, MAX_GRIB2_INDEX_BYTES, is_grib2_path};
 pub use icechunk::{IcechunkRef, IcechunkStore};
 pub use virtual_store::{
     ChunkLocation, VirtualChunkResolver, VirtualZarrStore, fetch_chunk_payloads,
@@ -71,8 +73,8 @@ pub use reader::{
     ZarrSampledBlocks, ZarrSparseChunks, ZarrWindowBlocks, read_chunk_window,
     read_chunk_window_for_band, read_chunk_window_for_band_with_caps,
     read_chunk_window_with_slices, read_chunk_window_with_slices_and_caps,
-    read_sparse_chunks_for_band_with_caps, read_strided_chunk_sample_for_band_with_caps,
-    read_temporal_window_with_caps,
+    read_sparse_chunks_for_band_with_caps, read_sparse_chunks_with_slices_and_caps,
+    read_strided_chunk_sample_for_band_with_caps, read_temporal_window_with_caps,
 };
 pub use sel::{
     CfCalendar, CfTimeUnits, SelDimSpec, SelMethod, parse_sel_params, resolve_sel_indices,

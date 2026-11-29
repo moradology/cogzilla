@@ -10,7 +10,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_tiff::{ByteOrder, Compression, IfdMeta, MaskIfdMeta, PlanarConfig, Predictor};
 use thiserror::Error;
 
-pub use png::{decode_png_image, decode_png_rgba};
+pub use png::{RawPngSamples, decode_png_image, decode_png_raw_samples, decode_png_rgba};
 pub use predictor::quantize_f16_nodata;
 pub use slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
 

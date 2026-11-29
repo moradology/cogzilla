@@ -284,8 +284,8 @@ pub(super) async fn handle_post_points(
     let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(eff_group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
-    let band_idx = match resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await? {
-        sel @ ZarrBandSelection::Single(_) => sel.single_band_idx(),
+    let pinned = match resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await? {
+        ZarrBandSelection::Single(p) => p,
         ZarrBandSelection::Temporal(_) => {
             return Err(ZarrError::InvalidSelection {
                 detail: "temporal reducers are not supported on POST /zarr/points".into(),
@@ -303,10 +303,9 @@ pub(super) async fn handle_post_points(
         &store,
         &sel_var.store_prefix,
         sel_var.meta,
-        sel_var.dims.x_axis,
-        sel_var.dims.y_axis,
+        &sel_var.dims,
+        &pinned,
         &geo,
-        band_idx,
         coord_crs_model.as_ref(),
         q.resample,
         q.unscale,
@@ -335,8 +334,8 @@ pub(super) async fn handle_post_profile(
     let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(eff_group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
-    let band_idx = match resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await? {
-        sel @ ZarrBandSelection::Single(_) => sel.single_band_idx(),
+    let pinned = match resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await? {
+        ZarrBandSelection::Single(p) => p,
         ZarrBandSelection::Temporal(_) => {
             return Err(ZarrError::InvalidSelection {
                 detail: "temporal reducers are not supported on POST /zarr/profile".into(),
@@ -374,10 +373,9 @@ pub(super) async fn handle_post_profile(
 
     let mut eff_prefix = sel_var.store_prefix.clone();
     let mut eff_meta = sel_var.meta;
-    let mut eff_x_axis = sel_var.dims.x_axis;
-    let mut eff_y_axis = sel_var.dims.y_axis;
+    let mut eff_dims = sel_var.dims.clone();
     let mut eff_geo = geo;
-    let mut eff_band = band_idx;
+    let mut eff_pinned = pinned;
 
     if let Some(d) = ds_m
         && d > 0.0
@@ -398,13 +396,12 @@ pub(super) async fn handle_post_profile(
     {
         eff_prefix = lvl_var.store_prefix.clone();
         eff_meta = lvl_var.meta;
-        eff_x_axis = lvl_var.dims.x_axis;
-        eff_y_axis = lvl_var.dims.y_axis;
+        eff_dims = lvl_var.dims.clone();
         eff_geo = lvl_geo;
-        if let Ok(sel @ ZarrBandSelection::Single(_)) =
+        if let Ok(ZarrBandSelection::Single(p)) =
             resolve_zarr_selection(&store, &hierarchy, &lvl_group, &lvl_var, q).await
         {
-            eff_band = sel.single_band_idx();
+            eff_pinned = p;
         }
     }
 
@@ -412,10 +409,9 @@ pub(super) async fn handle_post_profile(
         &store,
         &eff_prefix,
         eff_meta,
-        eff_x_axis,
-        eff_y_axis,
+        &eff_dims,
+        &eff_pinned,
         &eff_geo,
-        eff_band,
         &prof,
         resample,
         q.unscale,

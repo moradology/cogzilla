@@ -676,3 +676,129 @@ async fn stac_mixed_cog_and_zarr_compositing_and_band_math() {
     assert_eq!(st, StatusCode::OK);
     assert!(hs.starts_with(b"\x89PNG"));
 }
+
+#[tokio::test]
+async fn stac_serves_grib2_asset_via_zarr_bridge() {
+    let dir = TestDir::new("grib2_stac");
+    let wrap_sec = |sec_num: u8, body: &[u8]| -> Vec<u8> {
+        let len = (5 + body.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.push(sec_num);
+        out.extend_from_slice(body);
+        out
+    };
+    let sm32 = |v: i64| -> [u8; 4] {
+        let raw = if v < 0 {
+            0x8000_0000 | ((-v) as u32 & 0x7FFF_FFFF)
+        } else {
+            (v as u32) & 0x7FFF_FFFF
+        };
+        raw.to_be_bytes()
+    };
+
+    let s1 = wrap_sec(1, &[0, 7, 0, 0, 2, 1, 1, 0x07, 0xEA, 4, 15, 0, 0, 0, 0, 1]);
+    let mut s3_b = vec![0];
+    s3_b.extend_from_slice(&4u32.to_be_bytes());
+    s3_b.extend_from_slice(&[0, 0]);
+    s3_b.extend_from_slice(&0u16.to_be_bytes());
+    s3_b.push(6);
+    s3_b.extend_from_slice(&[0; 15]);
+    s3_b.extend_from_slice(&2u32.to_be_bytes());
+    s3_b.extend_from_slice(&2u32.to_be_bytes());
+    s3_b.extend_from_slice(&0u32.to_be_bytes());
+    s3_b.extend_from_slice(&0u32.to_be_bytes());
+    s3_b.extend_from_slice(&sm32(22_000_000));
+    s3_b.extend_from_slice(&sm32(10_000_000));
+    s3_b.push(0x30);
+    s3_b.extend_from_slice(&sm32(20_000_000));
+    s3_b.extend_from_slice(&sm32(12_000_000));
+    s3_b.extend_from_slice(&2_000_000u32.to_be_bytes());
+    s3_b.extend_from_slice(&2_000_000u32.to_be_bytes());
+    s3_b.push(0);
+    let s3 = wrap_sec(3, &s3_b);
+
+    let mut s4_b = vec![0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 1];
+    s4_b.extend_from_slice(&sm32(0));
+    s4_b.push(103);
+    s4_b.push(0);
+    s4_b.extend_from_slice(&sm32(2));
+    s4_b.push(255);
+    s4_b.push(0);
+    s4_b.extend_from_slice(&[0xFF; 4]);
+    let s4 = wrap_sec(4, &s4_b);
+
+    let mut s5_b = Vec::new();
+    s5_b.extend_from_slice(&4u32.to_be_bytes());
+    s5_b.extend_from_slice(&0u16.to_be_bytes());
+    s5_b.extend_from_slice(&275.0_f32.to_be_bytes());
+    s5_b.extend_from_slice(&[0, 0, 0, 0, 8, 0]);
+    let s5 = wrap_sec(5, &s5_b);
+    let s6 = wrap_sec(6, &[255]);
+    let s7 = wrap_sec(7, &[5, 5, 5, 5]);
+
+    let body_len = s1.len() + s3.len() + s4.len() + s5.len() + s6.len() + s7.len();
+    let total_len = (16 + body_len + 4) as u64;
+    let mut grib_msg = Vec::with_capacity(total_len as usize);
+    grib_msg.extend_from_slice(b"GRIB");
+    grib_msg.extend_from_slice(&[0, 0, 0, 2]);
+    grib_msg.extend_from_slice(&total_len.to_be_bytes());
+    grib_msg.extend_from_slice(&s1);
+    grib_msg.extend_from_slice(&s3);
+    grib_msg.extend_from_slice(&s4);
+    grib_msg.extend_from_slice(&s5);
+    grib_msg.extend_from_slice(&s6);
+    grib_msg.extend_from_slice(&s7);
+    grib_msg.extend_from_slice(b"7777");
+
+    let grib_path = dir.path().join("hrrr.grib2");
+    fs::write(&grib_path, &grib_msg).unwrap();
+    fs::write(
+        dir.path().join("hrrr.grib2.idx"),
+        "1:0:d=2026041500:TMP:2 m above ground:anl:\n",
+    )
+    .unwrap();
+
+    let item_path = dir.path().join("item.json");
+    let item = json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "grib2-live-forecast",
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[9.0, 19.0], [13.0, 19.0], [13.0, 23.0], [9.0, 23.0], [9.0, 19.0]]]
+        },
+        "bbox": [9.0, 19.0, 13.0, 23.0],
+        "properties": { "datetime": "2026-04-15T00:00:00Z" },
+        "assets": {
+            "tmp2m": {
+                "href": grib_path.to_string_lossy(),
+                "type": "application/wmo-grib2",
+                "roles": ["data"]
+            }
+        }
+    });
+    fs::write(&item_path, serde_json::to_vec_pretty(&item).unwrap()).unwrap();
+
+    let engine = test_engine();
+    let url = item_path.to_string_lossy();
+
+    let (st, info) = get_json(&engine, &format!("/stac/info?url={url}&assets=tmp2m")).await;
+    assert_eq!(st, StatusCode::OK, "stac info failed: {info}");
+
+    let (st, pt) = get_json(
+        &engine,
+        &format!("/stac/point/11.0,21.0?url={url}&assets=tmp2m"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "stac point failed: {pt}");
+    assert_eq!(pt["values"], json!([280.0]));
+
+    let (st, stats) = get_json(
+        &engine,
+        &format!("/stac/statistics?url={url}&assets=tmp2m"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "stac stats failed: {stats}");
+    assert_eq!(stats["b1"]["mean"], json!(280.0));
+}
