@@ -2886,6 +2886,7 @@ where
                         }
                         StacRasterAsset::Zarr(zarr) => {
                             zarr::compute_zarr_polygon_stats(
+                                &eng_c,
                                 &zarr,
                                 &mask_c,
                                 area_weighted,

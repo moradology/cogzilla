@@ -873,6 +873,11 @@ impl GpuBackend {
         }))
     }
 
+    /// Force GPU dispatch regardless of heuristic crossover thresholds (useful for parity tests).
+    pub fn set_policy_always(&mut self) {
+        self.policy.override_mode = PolicyOverride::Always;
+    }
+
     /// Build a cache key for a single-COG `GpuSlab` (folding any `scale_offset` / `nodata_override`
     /// into `dataset_id` and preserving full 32-bit `tx0`/`ty0`/`grid_w`/`grid_h`).
     pub fn cog_slab_key(

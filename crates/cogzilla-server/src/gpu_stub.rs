@@ -291,6 +291,9 @@ impl GpuBackend {
     }
 
     #[inline(always)]
+    pub fn set_policy_always(&mut self) {}
+
+    #[inline(always)]
     pub fn in_flight(&self) -> usize {
         0
     }

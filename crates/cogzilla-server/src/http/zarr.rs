@@ -4896,10 +4896,10 @@ fn encode_zarr_plane_with_halo(
                     }
                     t
                 });
+                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
                 for (i, &val) in final_plane.iter().enumerate() {
                     if val.is_finite() {
-                        let norm = ((val - rmin) / denom).clamp(0.0, 1.0);
-                        let mut idx = (norm * 255.0).round() as usize;
+                        let mut idx = ((val - rmin) * inv).clamp(0.0, 255.0) as usize;
                         if let Some(ref t) = cf_lut {
                             idx = t[idx] as usize;
                         }
@@ -5823,7 +5823,9 @@ pub(crate) async fn compute_zarr_asset_stats(
 }
 
 /// Exact analytical coverage-weighted zonal statistics on a single Zarr STAC asset.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn compute_zarr_polygon_stats(
+    engine: &TileEngine,
     z: &OpenedZarrAsset,
     mask: &crate::stats::PolygonMask,
     area_weighted: bool,
@@ -5832,6 +5834,7 @@ pub(crate) async fn compute_zarr_polygon_stats(
     opts: &crate::stats::StatsOptions,
 ) -> Result<Value, crate::engine::EngineError> {
     stats::compute_zarr_mask_stats_for_asset(
+        engine,
         &z.store,
         &z.store_prefix,
         &z.variable,
