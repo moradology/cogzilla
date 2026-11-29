@@ -255,6 +255,7 @@
     <button class="hud-btn" id="compare-toggle" type="button" aria-pressed="false" hidden>Split compare</button>
     <button class="hud-btn" id="profile-toggle" type="button" aria-pressed="false" hidden>Profile (2 clicks)</button>
     <button class="hud-btn" id="contours-toggle" type="button" aria-pressed="false" hidden>Contours</button>
+    <button class="hud-btn" id="points-toggle" type="button" aria-pressed="false" hidden>Batch grid (/points)</button>
   </div>
   <div id="bottom-hud">
     <div id="profile-hud" hidden>
@@ -269,8 +270,11 @@
 const BASE_PATH = {{BASE_PATH_JS}};
 
 // Public cloud-native EO, DEM, SAR, and Zarr datasets (anonymous S3 / GCS / HTTPS access).
-const DEM_RAINIER = 'https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N46_00_W122_00_DEM/Copernicus_DSM_COG_10_N46_00_W122_00_DEM.tif';
-const DEM_CANYON  = 'https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N36_00_W113_00_DEM/Copernicus_DSM_COG_10_N36_00_W113_00_DEM.tif';
+const DEM_RAINIER    = 'https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N46_00_W122_00_DEM/Copernicus_DSM_COG_10_N46_00_W122_00_DEM.tif';
+const DEM_CANYON     = 'https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N36_00_W113_00_DEM/Copernicus_DSM_COG_10_N36_00_W113_00_DEM.tif';
+const DEM_FUJI       = 'https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N35_00_E138_00_DEM/Copernicus_DSM_COG_10_N35_00_E138_00_DEM.tif';
+const DEM_MATTERHORN = 'https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N45_00_E007_00_DEM/Copernicus_DSM_COG_10_N45_00_E007_00_DEM.tif';
+const DEM_YOSEMITE   = 'https://copernicus-dem-30m.s3.amazonaws.com/Copernicus_DSM_COG_10_N37_00_W120_00_DEM/Copernicus_DSM_COG_10_N37_00_W120_00_DEM.tif';
 
 const S2_CO        = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/EE/2024/9/S2A_13TEE_20240929_0_L2A';
 const S2_CO_STAC   = S2_CO + '/S2A_13TEE_20240929_0_L2A.json';
@@ -289,9 +293,12 @@ const GFS_ANALYSIS_ZARR = 'https://data.dynamical.org/noaa/gfs/analysis/latest.z
 const GFS_FORECAST_ZARR = 'https://data.dynamical.org/noaa/gfs/forecast/latest.zarr';
 const ERA5_ZARR         = 'https://storage.googleapis.com/gcp-public-data-arco-era5/ar/1959-2022-full_37-6h-0p25deg_derived.zarr';
 
-const RAINIER = { center: [-121.76, 46.853], zoom: 11 };
-const CANYON  = { center: [-112.14, 36.10], zoom: 11.5 };
-const PUGET   = { center: [-122.33, 47.56], zoom: 10.5 };
+const RAINIER    = { center: [-121.76, 46.853], zoom: 11 };
+const CANYON     = { center: [-112.14, 36.10], zoom: 11.5 };
+const FUJI       = { center: [138.7274, 35.3606], zoom: 11.5 };
+const MATTERHORN = { center: [7.6586, 45.9763], zoom: 11.5 };
+const YOSEMITE   = { center: [-119.5383, 37.7459], zoom: 12 };
+const PUGET      = { center: [-122.33, 47.56], zoom: 10.5 };
 
 const ELEV_ZONE_COLORS = [
   [35, 85, 130, 255],
@@ -342,6 +349,42 @@ const DEMOS = [
     params: 'algorithm=hillshade&azimuth=315&altitude=45&z_factor=1.8&reproject=cubic',
     compareBaseline: { label: 'Elevation (terrain)', urls: [DEM_CANYON], params: 'rescale=550,2500&colormap_name=terrain&reproject=cubic' },
     view: CANYON, tags: ['dem', 'grand canyon', 'arizona', 'hillshade', 'relief'],
+  },
+  {
+    id: 'grand-canyon-contours', cat: 'terrain',
+    name: 'Grand Canyon Contour Lines', desc: 'On-the-fly 100 m topographic isolines (algorithm=contours)',
+    urls: [DEM_CANYON],
+    params: 'algorithm=contours&interval=100&reproject=cubic',
+    compareBaseline: { label: 'Hillshade', urls: [DEM_CANYON], params: 'algorithm=hillshade&azimuth=315&altitude=45&z_factor=1.8&reproject=cubic' },
+    view: CANYON, tags: ['dem', 'grand canyon', 'contours', 'isolines', 'topo'],
+  },
+  {
+    id: 'fuji-3d-terrain', cat: 'terrain',
+    name: 'Mt. Fuji 3D Terrain (Japan)', desc: 'Iconic 3,776 m volcanic cone in 3D Terrarium mesh',
+    urls: [DEM_FUJI],
+    params: 'algorithm=hillshade&azimuth=315&altitude=40&z_factor=1.5&reproject=cubic',
+    terrain: true,
+    compareBaseline: { label: 'Elevation (terrain)', urls: [DEM_FUJI], params: 'rescale=0,3800&colormap_name=terrain&reproject=cubic' },
+    view: { ...FUJI, pitch: 62, bearing: -25 },
+    tags: ['dem', '3d', 'fuji', 'japan', 'volcano', 'terrarium'],
+  },
+  {
+    id: 'matterhorn-alps-3d', cat: 'terrain',
+    name: 'Matterhorn / Swiss Alps 3D', desc: 'Zermatt glacial ridges & 4,478 m horn in 3D mesh',
+    urls: [DEM_MATTERHORN],
+    params: 'algorithm=hillshade&azimuth=300&altitude=40&z_factor=1.5&reproject=cubic',
+    terrain: true,
+    compareBaseline: { label: 'Slope (inferno)', urls: [DEM_MATTERHORN], params: 'algorithm=slope&rescale=0,65&colormap_name=inferno&reproject=cubic' },
+    view: { ...MATTERHORN, pitch: 62, bearing: 20 },
+    tags: ['dem', '3d', 'matterhorn', 'alps', 'switzerland', 'terrarium'],
+  },
+  {
+    id: 'yosemite-half-dome', cat: 'terrain',
+    name: 'Yosemite Valley & Half Dome', desc: 'Sierra Nevada granite walls, 30 m cubic relief',
+    urls: [DEM_YOSEMITE],
+    params: 'algorithm=hillshade&azimuth=315&altitude=45&z_factor=1.6&reproject=cubic',
+    compareBaseline: { label: 'Slope (inferno)', urls: [DEM_YOSEMITE], params: 'algorithm=slope&rescale=0,65&colormap_name=inferno&reproject=cubic' },
+    view: YOSEMITE, tags: ['dem', 'yosemite', 'half dome', 'california', 'hillshade'],
   },
   {
     id: 'slope-rainier', cat: 'terrain',
@@ -517,6 +560,61 @@ const DEMOS = [
     params: 'rescale=auto&colormap_name=viridis&reproject=bilinear',
     view: PUGET, tags: ['rescale', 'auto', 'quantile', 'nir'],
   },
+  {
+    id: 's2-sea-ndbi', cat: 'optical',
+    name: 'Seattle Urban Built-Up (NDBI)', desc: 'Cross-resolution 20 m SWIR + 10 m NIR: (B11 − B08) / (B11 + B08)',
+    urls: [S2_SEA_CLEAR + '/B11.tif', S2_SEA_CLEAR + '/B08.tif'],
+    params: 'expression=(b1-b2)/(b1+b2)&rescale=-0.4,0.3&colormap_name=magma&reproject=bilinear',
+    compareBaseline: { label: 'True Color (TCI)', urls: [S2_SEA_CLEAR + '/TCI.tif'], params: 'reproject=bilinear' },
+    view: { center: [-122.33, 47.61], zoom: 11.5 },
+    tags: ['sentinel-2', 'ndbi', 'urban', 'swir', 'seattle', 'expression'],
+  },
+  {
+    id: 's2-sea-ndsi', cat: 'optical',
+    name: 'Cascades Snow & Glacier (NDSI)', desc: 'Cross-resolution 10 m Green + 20 m SWIR: (B03 − B11) / (B03 + B11)',
+    urls: [S2_SEA_CLEAR + '/B03.tif', S2_SEA_CLEAR + '/B11.tif'],
+    params: 'expression=(b1-b2)/(b1+b2)&rescale=-0.3,0.8&colormap_name=ice&reproject=bilinear',
+    compareBaseline: { label: 'True Color (TCI)', urls: [S2_SEA_CLEAR + '/TCI.tif'], params: 'reproject=bilinear' },
+    view: { center: [-121.76, 46.85], zoom: 10.8 },
+    tags: ['sentinel-2', 'ndsi', 'snow', 'glacier', 'cascades', 'rainier'],
+  },
+  {
+    id: 's2-sea-nbr', cat: 'optical',
+    name: 'Burn Severity Index (NBR)', desc: '10 m NIR + 20 m SWIR-2: (B08 − B12) / (B08 + B12)',
+    urls: [S2_SEA_CLEAR + '/B08.tif', S2_SEA_CLEAR + '/B12.tif'],
+    params: 'expression=(b1-b2)/(b1+b2)&rescale=-0.2,0.8&colormap_name=rdylgn&reproject=bilinear',
+    compareBaseline: { label: 'True Color (TCI)', urls: [S2_SEA_CLEAR + '/TCI.tif'], params: 'reproject=bilinear' },
+    view: PUGET, tags: ['sentinel-2', 'nbr', 'wildfire', 'burn', 'swir', 'expression'],
+  },
+  {
+    id: 's2-sea-ndmi', cat: 'optical',
+    name: 'Canopy Moisture Index (NDMI)', desc: '10 m NIR + 20 m SWIR-1: (B08 − B11) / (B08 + B11)',
+    urls: [S2_SEA_CLEAR + '/B08.tif', S2_SEA_CLEAR + '/B11.tif'],
+    params: 'expression=(b1-b2)/(b1+b2)&rescale=-0.4,0.6&colormap_name=ylgnbu&reproject=bilinear',
+    compareBaseline: { label: 'True Color (TCI)', urls: [S2_SEA_CLEAR + '/TCI.tif'], params: 'reproject=bilinear' },
+    view: PUGET, tags: ['sentinel-2', 'ndmi', 'moisture', 'forest', 'swir'],
+  },
+  {
+    id: 's2-scl-in-qa-mask', cat: 'optical',
+    requiresExprFn: 'in',
+    name: 'QA Bitwise / in() Cloud Mask', desc: 'URL-safe where(in(b3,4,5,6,7), ndvi, NaN) on cloudy pass',
+    urls: [S2_SEA_CLOUDY + '/B08.tif', S2_SEA_CLOUDY + '/B04.tif', S2_SEA_CLOUDY + '/SCL.tif'],
+    params: 'expression=where(in(b3,4,5,6,7),(b1-b2)/(b1+b2),0/0)&rescale=-0.2,0.8&colormap_name=rdylgn&reproject=bilinear',
+    compareBaseline: {
+      label: 'Unmasked Cloudy NDVI',
+      urls: [S2_SEA_CLOUDY + '/B08.tif', S2_SEA_CLOUDY + '/B04.tif'],
+      params: 'expression=ndvi&rescale=-0.2,0.8&colormap_name=rdylgn&reproject=bilinear',
+    },
+    view: PUGET, tags: ['sentinel-2', 'scl', 'qa', 'bitwise', 'in', 'cloud-mask'],
+  },
+  {
+    id: 's2-preset-nbr', cat: 'optical',
+    requiresExprPreset: 'nbr',
+    name: 'Named Spectral Preset (nbr)', desc: 'Shorthand expression=nbr preset without writing formulas',
+    urls: [S2_SEA_CLEAR + '/B08.tif', S2_SEA_CLEAR + '/B12.tif'],
+    params: 'expression=nbr&rescale=-0.2,0.8&colormap_name=rdylgn&reproject=bilinear',
+    view: PUGET, tags: ['sentinel-2', 'preset', 'nbr', 'spectral'],
+  },
 
   // --- SAR & Radar ---
   {
@@ -635,6 +733,21 @@ const DEMOS = [
     },
     view: PUGET, tags: ['mosaic', 'medoid', 'sentinel-2', 'seattle'],
   },
+  {
+    id: 'mosaic-puget-max-ndvi', cat: 'mosaic',
+    requiresPixelSelection: 'max_ndvi',
+    name: 'Greenest-Pixel Composite (max_ndvi)', desc: 'Streaming max-NDVI pixel selection across 4-date stack',
+    kind: 'mosaic',
+    urls: [S2_SEA_CLOUDY + '/TCI.tif', S2_SEA_SEP01 + '/TCI.tif', S2_SEA_CLEAR + '/TCI.tif', S2_SEA_SEP06 + '/TCI.tif'],
+    params: 'pixel_selection=max_ndvi&reproject=bilinear',
+    compareBaseline: {
+      label: 'Cloudy Pass First (first)',
+      kind: 'mosaic',
+      urls: [S2_SEA_CLOUDY + '/TCI.tif', S2_SEA_SEP01 + '/TCI.tif', S2_SEA_CLEAR + '/TCI.tif', S2_SEA_SEP06 + '/TCI.tif'],
+      params: 'pixel_selection=first&reproject=bilinear',
+    },
+    view: PUGET, tags: ['mosaic', 'max_ndvi', 'greenest', 'sentinel-2', 'seattle'],
+  },
 
   // --- Weather & Climate Cubes (Zarr) ---
   {
@@ -657,6 +770,32 @@ const DEMOS = [
     },
     view: { center: [-90, 32], zoom: 4.4 },
     tags: ['zarr', 'zarr v3', 'noaa', 'gfs', 'moisture', 'pwat', 'weather'],
+  },
+  {
+    id: 'zarr-gfs-rh2m', cat: 'zarr',
+    name: 'Live NOAA GFS 2m Relative Humidity', desc: 'Surface relative humidity (0–100%), sharded Zarr v3',
+    kind: 'zarr', urls: [GFS_ANALYSIS_ZARR], dynamicLatestTime: true, minzoom: 4,
+    params: 'variable=relative_humidity_2m&sel=time=nearest::2024-07-15T18:00:00&rescale=0,100&colormap_name=gnbu&reproject=bilinear',
+    compareBaseline: {
+      label: '2m Temperature (°C)',
+      kind: 'zarr', urls: [GFS_ANALYSIS_ZARR], dynamicLatestTime: true, minzoom: 4,
+      params: 'variable=temperature_2m&sel=time=nearest::2024-07-15T18:00:00&rescale=-25,40&colormap_name=rdylbu_r&reproject=bilinear',
+    },
+    view: { center: [-95, 38], zoom: 4.4 },
+    tags: ['zarr', 'zarr v3', 'noaa', 'gfs', 'humidity', 'weather', 'live'],
+  },
+  {
+    id: 'zarr-gfs-mslp', cat: 'zarr',
+    name: 'Live NOAA GFS Sea-Level Pressure', desc: 'Mean sea-level pressure (980–1,040 hPa), sharded Zarr v3',
+    kind: 'zarr', urls: [GFS_ANALYSIS_ZARR], dynamicLatestTime: true, minzoom: 4,
+    params: 'variable=pressure_reduced_to_mean_sea_level&sel=time=nearest::2024-07-15T18:00:00&rescale=98000,104000&colormap_name=coolwarm&reproject=bilinear',
+    compareBaseline: {
+      label: 'Precipitable Water (kg/m²)',
+      kind: 'zarr', urls: [GFS_ANALYSIS_ZARR], dynamicLatestTime: true, minzoom: 4,
+      params: 'variable=precipitable_water_atmosphere&sel=time=nearest::2024-07-15T18:00:00&rescale=0,65&colormap_name=ylgnbu&reproject=bilinear',
+    },
+    view: { center: [-95, 40], zoom: 4.4 },
+    tags: ['zarr', 'zarr v3', 'noaa', 'gfs', 'pressure', 'mslp', 'weather'],
   },
   {
     id: 'zarr-era5-t2m', cat: 'zarr',
@@ -728,6 +867,13 @@ const DEMOS = [
     name: 'Vector Contours Overlay', desc: 'GeoJSON marching-squares isolines + elevation labels',
     tags: ['analytics', 'contours', 'geojson', 'vector'],
   },
+  {
+    id: 'tool-batch-points', cat: 'analytics',
+    requiresPath: '/cog/points',
+    action: 'points',
+    name: 'Batch Grid Sampler (POST /points)', desc: '25-point Morton-ordered viewport sample in 1 HTTP POST',
+    tags: ['analytics', 'points', 'batch', 'morton', 'sample'],
+  },
 ];
 
 const $ = (id) => document.getElementById(id);
@@ -738,6 +884,7 @@ const CAPS = {
   paths: new Set(),
   pixelDesc: '',
   rescaleDesc: '',
+  exprDesc: '',
   zarrDesc: '',
   zarrParams: new Set(),
   loaded: false,
@@ -746,7 +893,8 @@ const CAPS = {
 function isDemoSupported(d) {
   if (!CAPS.loaded) {
     return !d.requiresAlgo && !d.requiresPath && !d.requiresPixelSelection
-      && !d.requiresAutoRescale && !d.requiresZarrRank && !d.requiresTemporalOp;
+      && !d.requiresAutoRescale && !d.requiresZarrRank && !d.requiresTemporalOp
+      && !d.requiresExprFn && !d.requiresExprPreset;
   }
   if (d.requiresAlgo && !CAPS.algos.has(d.requiresAlgo.toLowerCase())) return false;
   if (d.requiresPath && !CAPS.paths.has(d.requiresPath)) return false;
@@ -761,6 +909,8 @@ function isDemoSupported(d) {
   if (d.requiresAutoRescale && !/'auto'|p<lo>,p<hi>|percentile rescale/i.test(CAPS.rescaleDesc)) return false;
   if (d.requiresZarrRank && !/4-d|5-d|n-d|arbitrary.*rank/i.test(CAPS.zarrDesc)) return false;
   if (d.requiresTemporalOp && !CAPS.zarrParams.has('temporal_op') && !/temporal_op/i.test(CAPS.zarrDesc)) return false;
+  if (d.requiresExprFn && !new RegExp('\\b' + d.requiresExprFn + '\\(', 'i').test(CAPS.exprDesc)) return false;
+  if (d.requiresExprPreset && !new RegExp('\\b' + d.requiresExprPreset + '\\b', 'i').test(CAPS.exprDesc)) return false;
   return true;
 }
 
@@ -771,6 +921,8 @@ function requirementLabel(d) {
   if (d.requiresAutoRescale) return 'rescale=auto';
   if (d.requiresZarrRank) return `${d.requiresZarrRank}D Zarr`;
   if (d.requiresTemporalOp) return `temporal_op=${d.requiresTemporalOp}`;
+  if (d.requiresExprFn) return `expr: ${d.requiresExprFn}()`;
+  if (d.requiresExprPreset) return `preset: ${d.requiresExprPreset}`;
   return 'upcoming';
 }
 
@@ -1196,6 +1348,8 @@ function triggerAnalyticsAction(d) {
     if (!profileMode) $('profile-toggle').click();
   } else if (d.action === 'contours') {
     $('contours-toggle').click();
+  } else if (d.action === 'points') {
+    $('points-toggle').click();
   }
 }
 
@@ -1319,6 +1473,9 @@ async function probeCapabilities() {
         if (p.startsWith('/cog/') && prm.name === 'rescale' && prm.description) {
           CAPS.rescaleDesc += ' ' + prm.description;
         }
+        if (p.startsWith('/cog/') && prm.name === 'expression' && prm.description) {
+          CAPS.exprDesc += ' ' + prm.description;
+        }
         if (p.startsWith('/zarr/')) {
           CAPS.zarrParams.add(prm.name);
           if (prm.description) CAPS.zarrDesc += ' ' + prm.description;
@@ -1332,8 +1489,71 @@ async function probeCapabilities() {
   CAPS.loaded = true;
   $('profile-toggle').hidden = !CAPS.paths.has('/cog/profile');
   $('contours-toggle').hidden = !CAPS.paths.has('/cog/contours');
+  $('points-toggle').hidden = !CAPS.paths.has('/cog/points');
   renderDemos();
 }
+
+let pointsActive = false;
+function clearBatchPointsOverlay() {
+  if (map.getLayer('batch-points-dots')) map.removeLayer('batch-points-dots');
+  if (map.getSource('batch-points')) map.removeSource('batch-points');
+}
+
+$('points-toggle').addEventListener('click', async () => {
+  pointsActive = !pointsActive;
+  $('points-toggle').setAttribute('aria-pressed', String(pointsActive));
+  if (!pointsActive) {
+    clearBatchPointsOverlay();
+    return;
+  }
+  const layer = activeLayer;
+  if (!layer || !layer.urls || !layer.urls.length) {
+    $('point-hud').textContent = 'Select a COG layer before running batch /points.';
+    pointsActive = false;
+    $('points-toggle').setAttribute('aria-pressed', 'false');
+    return;
+  }
+  const b = map.getBounds();
+  const coords = [];
+  for (let r = 0; r < 5; r++) {
+    const lat = b.getSouth() + (b.getNorth() - b.getSouth()) * ((r + 0.5) / 5);
+    for (let c = 0; c < 5; c++) {
+      const lon = b.getWest() + (b.getEast() - b.getWest()) * ((c + 0.5) / 5);
+      coords.push([Number(lon.toFixed(5)), Number(lat.toFixed(5))]);
+    }
+  }
+  const url = `${BASE_PATH}/cog/points?url=${encodeURIComponent(layer.urls[0])}`;
+  const t0 = performance.now();
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ coordinates: coords }),
+    });
+    const dt = Math.round(performance.now() - t0);
+    if (!res.ok) {
+      $('point-hud').textContent = `POST /cog/points returned ${res.status}.`;
+      return;
+    }
+    const data = await res.json();
+    const features = coords.map((pt, i) => {
+      const vals = Array.isArray(data.results) && data.results[i] ? data.results[i].values : null;
+      return { type: 'Feature', geometry: { type: 'Point', coordinates: pt }, properties: { vals: vals ? vals.join(', ') : 'nodata' } };
+    });
+    clearBatchPointsOverlay();
+    map.addSource('batch-points', { type: 'geojson', data: { type: 'FeatureCollection', features } });
+    map.addLayer({
+      id: 'batch-points-dots',
+      type: 'circle',
+      source: 'batch-points',
+      paint: { 'circle-radius': 4, 'circle-color': '#5fd08a', 'circle-stroke-color': '#14171c', 'circle-stroke-width': 1.5 },
+    });
+    const valid = features.filter((f) => f.properties.vals !== 'nodata').length;
+    $('point-hud').textContent = `POST /cog/points: sampled ${coords.length} Morton-ordered grid points (${valid} valid) in ${dt} ms (1 HTTP POST).`;
+  } catch (err) {
+    $('point-hud').textContent = `Batch /points error: ${err}`;
+  }
+});
 
 renderCategoryPills();
 renderDemos();
