@@ -258,12 +258,17 @@ async fn zarr_raster_routes_and_geotiff_twin_http_tile_parity() {
     assert_eq!(st_bbox, StatusCode::OK);
     assert_eq!(&bbox_png[0..4], b"\x89PNG");
 
-    // 7b. /zarr/tiles?algorithm=curvature, tri, roughness, tpi returns 200 PNG and Float32 NPY
+    // 7b. /zarr/tiles?algorithm=curvature, tri, roughness, tpi, svf, openness, shadows, shaded_relief returns 200 PNG and Float32 NPY
     for qs in [
         "algorithm=curvature&algorithm_params=%7B%22kind%22%3A%22profile%22%7D",
         "algorithm=tri",
         "algorithm=roughness",
         "algorithm=tpi&algorithm_params=%7B%22radius%22%3A8%7D",
+        "algorithm=svf&algorithm_params=%7B%22radius%22%3A8%2C%22directions%22%3A8%7D",
+        "algorithm=openness&algorithm_params=%7B%22kind%22%3A%22positive%22%2C%22radius%22%3A8%2C%22directions%22%3A8%7D",
+        "algorithm=openness&algorithm_params=%7B%22kind%22%3A%22negative%22%2C%22radius%22%3A8%2C%22directions%22%3A8%7D",
+        "algorithm=shadows&algorithm_params=%7B%22radius%22%3A8%2C%22azimuth%22%3A315%2C%22altitude%22%3A20%7D",
+        "algorithm=shaded_relief&algorithm_params=%7B%22cast_shadows%22%3Atrue%2C%22ambient_svf%22%3A0.4%2C%22shadow_radius%22%3A8%7D",
     ] {
         for ext in ["png", "npy"] {
             let (st_c, _, body_c) = get_bytes(

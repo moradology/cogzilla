@@ -1908,10 +1908,10 @@ fn build_band_request(
                         z_factor: pq.z_factor,
                         blend_intensity: pq.blend_intensity,
                         multidirectional: pq.multidirectional,
-                        cast_shadows: false,
-                        ambient_svf: 0.0,
-                        shadow_radius: 32,
-                        penumbra_deg: 0.53,
+                        cast_shadows: pq.cast_shadows,
+                        ambient_svf: pq.ambient_svf,
+                        shadow_radius: pq.shadow_radius,
+                        penumbra_deg: pq.penumbra_deg,
                     },
                     rescale,
                     colormap,
@@ -2001,6 +2001,51 @@ fn build_band_request(
                     },
                     rescale,
                     colormap,
+                    math: dem_math,
+                });
+            }
+            AlgorithmId::Svf => {
+                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 1.0));
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::Svf {
+                        radius: pq.radius.unwrap_or(32).clamp(8, 64),
+                        directions: pq.directions.clamp(4, 32),
+                        z_factor: pq.z_factor,
+                    },
+                    rescale,
+                    colormap: pq.colormap,
+                    math: dem_math,
+                });
+            }
+            AlgorithmId::Openness => {
+                let rescale = rescale_vals.first().copied().unwrap_or((45.0, 135.0));
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::Openness {
+                        kind: pq.openness_kind,
+                        radius: pq.radius.unwrap_or(32).clamp(8, 64),
+                        directions: pq.directions.clamp(4, 32),
+                        z_factor: pq.z_factor,
+                    },
+                    rescale,
+                    colormap: pq.colormap,
+                    math: dem_math,
+                });
+            }
+            AlgorithmId::Shadows => {
+                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 1.0));
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::Shadows {
+                        azimuth_deg: pq.azimuth_param.unwrap_or(pq.azimuth),
+                        altitude_deg: pq.altitude.unwrap_or(25.0).clamp(0.0, 90.0),
+                        radius: pq.radius.unwrap_or(32).clamp(8, 64),
+                        z_factor: pq.z_factor,
+                        penumbra_deg: pq.penumbra_deg,
+                    },
+                    rescale,
+                    colormap: pq.colormap,
                     math: dem_math,
                 });
             }

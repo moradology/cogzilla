@@ -2901,26 +2901,47 @@ fn render_pmtiles_general_terrain(
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
                 let lut_rgb = &colormap.lut().rgb;
                 let mut rgba = vec![0u8; w * h * 4];
-                for py in 0..h {
-                    let r0 = (py + halo - 1) * pad_w;
-                    let r1 = (py + halo) * pad_w;
-                    let r2 = (py + halo + 1) * pad_w;
-                    for px in 0..w {
-                        let c = px + halo;
-                        let px_rgba = cogzilla_kernel::eval_shaded_relief_pixel(
-                            padded[r0 + c],
-                            padded[r1 + c - 1],
-                            padded[r1 + c],
-                            padded[r1 + c + 1],
-                            padded[r2 + c],
-                            rescale.0,
-                            inv,
-                            lut_rgb,
-                            custom_cmap,
-                            resolved,
-                        );
-                        let i = py * w + px;
+                if resolved.uses_horizon_lighting() {
+                    let all_fin = padded.iter().all(|v| v.is_finite());
+                    let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
+                        &padded,
+                        w,
+                        h,
+                        halo,
+                        pixel_size_m,
+                        pixel_size_m,
+                        rescale.0,
+                        inv,
+                        lut_rgb,
+                        custom_cmap,
+                        resolved,
+                        all_fin,
+                    );
+                    for (i, px_rgba) in h_rgba.into_iter().enumerate() {
                         rgba[i * 4..i * 4 + 4].copy_from_slice(&px_rgba);
+                    }
+                } else {
+                    for py in 0..h {
+                        let r0 = (py + halo - 1) * pad_w;
+                        let r1 = (py + halo) * pad_w;
+                        let r2 = (py + halo + 1) * pad_w;
+                        for px in 0..w {
+                            let c = px + halo;
+                            let px_rgba = cogzilla_kernel::eval_shaded_relief_pixel(
+                                padded[r0 + c],
+                                padded[r1 + c - 1],
+                                padded[r1 + c],
+                                padded[r1 + c + 1],
+                                padded[r2 + c],
+                                rescale.0,
+                                inv,
+                                lut_rgb,
+                                custom_cmap,
+                                resolved,
+                            );
+                            let i = py * w + px;
+                            rgba[i * 4..i * 4 + 4].copy_from_slice(&px_rgba);
+                        }
                     }
                 }
                 if let Some(cf) = color_formula {
@@ -2960,6 +2981,16 @@ fn render_pmtiles_general_terrain(
                     }
                 }
                 out_plane = plane;
+            } else if resolved.is_horizon() {
+                out_plane = cogzilla_kernel::eval_horizon_plane(
+                    &padded,
+                    w,
+                    h,
+                    halo,
+                    pixel_size_m,
+                    pixel_size_m,
+                    resolved,
+                );
             } else {
                 let inv_d = 1.0 / pixel_size_m.max(1e-9);
                 for py in 0..h {

@@ -506,7 +506,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
     // AlgorithmFactory JSON responses (/algorithms and /algorithms/{id})
     let algs = list_algorithms_json("http://localhost:8080");
     let list = algs["algorithms"].as_array().unwrap();
-    assert_eq!(list.len(), 29);
+    assert_eq!(list.len(), 32);
     assert_eq!(list[0]["id"], "hillshade");
     assert_eq!(get_algorithm_json("multidirectional_hillshade").unwrap()["title"], "Multidirectional Hillshade");
     let sr = get_algorithm_json("shaded_relief").unwrap();
@@ -515,6 +515,36 @@ fn xyz_bounds_and_http_error_status_mapping() {
     assert_eq!(sr["outputs"]["dtype"], "uint8");
     assert_eq!(sr["parameters"]["multidirectional"]["type"], "boolean");
     assert_eq!(sr["parameters"]["blend_intensity"]["default"], 0.6);
+    assert_eq!(sr["parameters"]["cast_shadows"]["default"], false);
+    assert_eq!(sr["parameters"]["ambient_svf"]["default"], 0.0);
+    assert_eq!(sr["parameters"]["shadow_radius"]["default"], 32);
+    let svf = get_algorithm_json("svf").unwrap();
+    assert_eq!(svf["title"], "Sky-View Factor");
+    assert_eq!(svf["outputs"]["dtype"], "float32");
+    assert_eq!(svf["parameters"]["radius"]["default"], 32);
+    assert_eq!(svf["parameters"]["radius"]["maximum"], 64);
+    assert_eq!(svf["parameters"]["directions"]["default"], 8);
+    let open = get_algorithm_json("openness").unwrap();
+    assert_eq!(open["title"], "Topographic Openness");
+    assert_eq!(open["outputs"]["dtype"], "float32");
+    assert_eq!(open["parameters"]["kind"]["default"], "positive");
+    let shd = get_algorithm_json("shadows").unwrap();
+    assert_eq!(shd["title"], "Solar Cast Shadows");
+    assert_eq!(shd["outputs"]["dtype"], "float32");
+    assert_eq!(shd["parameters"]["azimuth"]["default"], 315.0);
+    assert_eq!(shd["parameters"]["altitude"]["default"], 25.0);
+    assert_eq!(shd["parameters"]["penumbra_deg"]["default"], 0.53);
+    for alg_name in ["svf", "openness", "shadows"] {
+        let pq_alg = parse_query(Some(&format!("algorithm={alg_name}")));
+        let req_alg = build_band_request(&pq_alg, 1, cogzilla_raster::SampleType::Float32).unwrap();
+        assert!(wants_f32_geotiff(
+            GEOTIFF_CONTENT_TYPE,
+            &pq_alg,
+            None,
+            &req_alg,
+            cogzilla_raster::SampleType::Float32
+        ));
+    }
     assert_eq!(get_algorithm_json("contours").unwrap()["title"], "Contours");
     // Colorized DEM algorithms (`shaded_relief`) emit Typed(Uint8) `.npy` rather than re-rescaled Shown arrays.
     let sr_pq = parse_query(Some("algorithm=shaded_relief&rescale=0,4400&colormap_name=terrain"));

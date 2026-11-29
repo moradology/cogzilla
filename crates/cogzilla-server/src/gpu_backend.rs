@@ -208,6 +208,17 @@ fn multiband_policy_op(mode: GpuColormapMode) -> GpuOp {
     }
 }
 
+fn dem_policy_op(mode: GpuColormapMode, alg: DemAlgorithm) -> GpuOp {
+    if alg.is_horizon()
+        || alg.uses_horizon_lighting()
+        || matches!(mode, GpuColormapMode::Lanczos3)
+    {
+        GpuOp::DemHornLanczos3
+    } else {
+        GpuOp::DemHornCubic
+    }
+}
+
 fn is_rgba_format(format: OutputFormat) -> bool {
     matches!(
         format,
@@ -1775,10 +1786,7 @@ impl GpuBackend {
             GpuPixelOutput::IndexedU8 => dst_w * dst_h,
             GpuPixelOutput::Rgba8 => dst_w * dst_h * 4,
         };
-        let op = match gpu_mode {
-            GpuColormapMode::Lanczos3 => GpuOp::DemHornLanczos3,
-            _ => GpuOp::DemHornCubic,
-        };
+        let op = dem_policy_op(gpu_mode, alg);
         let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
             cache_key,
             src,
@@ -3123,10 +3131,7 @@ impl GpuBackend {
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
-        let op = match gpu_mode {
-            GpuColormapMode::Lanczos3 => GpuOp::DemHornLanczos3,
-            _ => GpuOp::DemHornCubic,
-        };
+        let op = dem_policy_op(gpu_mode, gpu_alg);
         let (active, _guard) = self.enter_in_flight();
         let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
             source_slab_key(cog_id, ifd_idx, band0, src),
@@ -5680,6 +5685,238 @@ mod tests {
             assert_eq!(mask_mismatches, 0);
             assert!(max_diff <= 1, "ShadedRelief CPU/GPU max_diff={max_diff} > 1");
             assert!(psnr > 55.0, "ShadedRelief PSNR={psnr:.2} <= 55 dB");
+        }
+    }
+
+    #[tokio::test]
+    async fn horizon_dem_cpu_gpu_parity() {
+        let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+            eprintln!("skipping GPU horizon test (no adapter)");
+            return;
+        };
+        const N: usize = 256;
+        let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(N * N);
+        for y in 0..N {
+            for x in 0..N {
+                if (24..36).contains(&x) && (24..36).contains(&y) {
+                    slab.as_mut_slice()[y * N + x] = f32::NAN;
+                    continue;
+                }
+                let cx = x as f32 - 128.0;
+                let cy = y as f32 - 128.0;
+                let ridge = 1800.0 * (-(cx * cx + cy * cy) / 2400.0).exp();
+                let secondary = 900.0 * (-((x as f32 - 180.0).powi(2) + (y as f32 - 84.0).powi(2)) / 960.0).exp();
+                slab.as_mut_slice()[y * N + x] = 400.0 + ridge + secondary;
+            }
+        }
+        let band = cogzilla_codec::DecodedBand {
+            width: N as u32,
+            height: N as u32,
+            data: cogzilla_codec::BandData::F32(slab),
+            stats: cogzilla_codec::BlockStats {
+                all_nodata: false,
+                no_nodata: false,
+                min: 400.0,
+                max: 2400.0,
+            },
+        };
+        let blocks = [Some(&band)];
+        let src = BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &blocks);
+        let mut u = Box::new([0.0f32; N]);
+        let mut v = Box::new([0.0f32; N]);
+        for i in 0..N {
+            u[i] = i as f32;
+            v[i] = i as f32;
+        }
+        let plan = CoordPlan::<N>::Separable1D {
+            u,
+            v,
+            src_min_col: 0,
+            src_max_col: (N - 1) as i32,
+            src_min_row: 0,
+            src_max_row: (N - 1) as i32,
+            all_in_bounds: true,
+        };
+
+        let horizon_algs = [
+            DemAlgorithm::Svf { radius: 24, directions: 8, z_factor: 1.5 },
+            DemAlgorithm::Openness {
+                kind: cogzilla_raster::OpennessKind::Positive,
+                radius: 24,
+                directions: 8,
+                z_factor: 1.0,
+            },
+            DemAlgorithm::Openness {
+                kind: cogzilla_raster::OpennessKind::Negative,
+                radius: 24,
+                directions: 16,
+                z_factor: 1.0,
+            },
+            DemAlgorithm::Shadows {
+                azimuth_deg: 315.0,
+                altitude_deg: 20.0,
+                radius: 24,
+                z_factor: 1.0,
+                penumbra_deg: 0.0,
+            },
+            DemAlgorithm::Shadows {
+                azimuth_deg: 135.0,
+                altitude_deg: 25.0,
+                radius: 24,
+                z_factor: 1.2,
+                penumbra_deg: 0.53,
+            },
+        ];
+
+        // 1. RawF32 bbox path vs CPU `eval_horizon_plane` (anisotropic dx != dy + nodata parity)
+        let u_vec: Vec<f32> = (0..N).map(|i| i as f32).collect();
+        let v_vec: Vec<f32> = (0..N).map(|i| i as f32).collect();
+        let coords = BboxCoordSource::Separable { u: &u_vec, v: &v_vec };
+        let dx_m = 20.0f32;
+        let dy_m = 35.0f32;
+        let halo = 24usize;
+        let pad_w = N + 2 * halo;
+        let mut padded_elev = vec![f32::NAN; pad_w * pad_w];
+        for py in 0..N {
+            for px in 0..N {
+                padded_elev[(py + halo) * pad_w + (px + halo)] = cogzilla_kernel::sample_general_scaled(
+                    &src,
+                    u_vec[px],
+                    v_vec[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Bilinear,
+                );
+            }
+        }
+        for &alg in &horizon_algs {
+            let raw = gpu
+                .try_render_bbox_dem_f32(88, 0, 0, coords, &src, alg, dx_m, dy_m, ResampleMode::Bilinear)
+                .expect("GPU must execute horizon RawF32");
+            assert_eq!(raw.len(), N * N * 4);
+            let cpu_out = cogzilla_kernel::eval_horizon_plane(
+                &padded_elev,
+                N,
+                N,
+                halo,
+                dx_m,
+                dy_m,
+                alg,
+            );
+            let mut max_err = 0.0f32;
+            let mut max_err_clean = 0.0f32;
+            let mut mse = 0.0f64;
+            let mut valid_cnt = 0usize;
+            let mut mask_mismatches = 0usize;
+            for py in 0..N {
+                for px in 0..N {
+                    let idx = py * N + px;
+                    let gv = f32::from_le_bytes([raw[idx * 4], raw[idx * 4 + 1], raw[idx * 4 + 2], raw[idx * 4 + 3]]);
+                    let cv = cpu_out[idx];
+                    if gv.is_nan() != cv.is_nan() {
+                        mask_mismatches += 1;
+                    } else if !cv.is_nan() {
+                        let d = (gv - cv).abs();
+                        max_err = max_err.max(d);
+                        let df = f64::from(gv) - f64::from(cv);
+                        mse += df * df;
+                        valid_cnt += 1;
+                        if (halo..(N - halo)).contains(&px)
+                            && (halo..(N - halo)).contains(&py)
+                            && !(px < 64 && py < 64)
+                        {
+                            max_err_clean = max_err_clean.max(d);
+                        }
+                    }
+                }
+            }
+            let rmse = (mse / valid_cnt.max(1) as f64).sqrt();
+            let scale = if matches!(alg, DemAlgorithm::Openness { .. }) { 180.0 } else { 1.0 };
+            let clean_tol = if matches!(alg, DemAlgorithm::Shadows { penumbra_deg, .. } if penumbra_deg > 1e-4) {
+                2e-3
+            } else {
+                1e-4 * scale
+            };
+            eprintln!(
+                "RawF32 {alg:?}: max_err={max_err:.6}, clean_quadrant_max_err={max_err_clean:.6}, rmse={rmse:.6}"
+            );
+            assert_eq!(mask_mismatches, 0, "{alg:?}: nodata mask mismatches={mask_mismatches}");
+            assert!(
+                max_err_clean < clean_tol,
+                "{alg:?}: clean interior CPU/GPU max_err={max_err_clean} >= {clean_tol}"
+            );
+            assert!(
+                rmse < 1e-3 * f64::from(scale),
+                "{alg:?}: RawF32 CPU/GPU rmse={rmse} >= {}",
+                1e-3 * f64::from(scale)
+            );
+        }
+
+        // 2. Styled RGBA tile path (`try_render_dem::<N>`) including `shaded_relief` with horizon lighting.
+        let style_gray = SingleBandStyle {
+            rescale_min: 0.0,
+            rescale_max: 1.0,
+            colormap: ColormapName::Grayscale,
+            resample: ResampleMode::Bilinear,
+            format: OutputFormat::RawRgba,
+        };
+        let style_terrain = SingleBandStyle {
+            rescale_min: 0.0,
+            rescale_max: 3000.0,
+            colormap: ColormapName::from_str_opt("terrain").unwrap(),
+            resample: ResampleMode::Lanczos,
+            format: OutputFormat::RawRgba,
+        };
+        let mut rgba_cases: Vec<(DemAlgorithm, &SingleBandStyle)> = horizon_algs
+            .iter()
+            .copied()
+            .filter(|a| !matches!(a, DemAlgorithm::Openness { .. }))
+            .map(|a| (a, &style_gray))
+            .collect();
+        for multi in [false, true] {
+            rgba_cases.push((
+                DemAlgorithm::ShadedRelief {
+                    azimuth_deg: 315.0,
+                    altitude_deg: 30.0,
+                    z_factor: 1.5,
+                    blend_intensity: 0.6,
+                    multidirectional: multi,
+                    cast_shadows: true,
+                    ambient_svf: 0.4,
+                    shadow_radius: 24,
+                    penumbra_deg: 0.53,
+                },
+                &style_terrain,
+            ));
+        }
+
+        for (alg, style) in rgba_cases {
+            let gpu_rgba = gpu
+                .try_render_dem::<N>(Some((89, 0, 0)), 0, 0, &plan, &src, alg, 30.0, style)
+                .await
+                .expect("GPU must execute horizon RGBA");
+            let cpu_rgba = cogzilla_kernel::render_dem_algorithm::<N>(&plan, &src, alg, 30.0, style);
+            assert_eq!(gpu_rgba.len(), cpu_rgba.len());
+            let mut max_diff = 0u8;
+            let mut mse = 0.0f64;
+            let mut mask_mismatches = 0usize;
+            for i in (0..gpu_rgba.len()).step_by(4) {
+                if (gpu_rgba[i + 3] > 0) != (cpu_rgba[i + 3] > 0) {
+                    mask_mismatches += 1;
+                }
+                for c in 0..4 {
+                    let d = gpu_rgba[i + c].abs_diff(cpu_rgba[i + c]);
+                    max_diff = max_diff.max(d);
+                    let df = f64::from(gpu_rgba[i + c]) - f64::from(cpu_rgba[i + c]);
+                    mse += df * df;
+                }
+            }
+            mse /= gpu_rgba.len() as f64;
+            let psnr = if mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / mse).log10() };
+            eprintln!("Horizon {alg:?} GPU vs CPU: max_diff={max_diff}, PSNR={psnr:.2} dB");
+            assert_eq!(mask_mismatches, 0, "{alg:?}: RGBA alpha mask mismatch={mask_mismatches}");
+            assert!(max_diff <= 2, "{alg:?}: RGBA max_diff={max_diff} > 2");
+            assert!(psnr > 55.0, "{alg:?}: RGBA PSNR={psnr:.2} <= 55 dB");
         }
     }
 }

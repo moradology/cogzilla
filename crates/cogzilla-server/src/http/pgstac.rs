@@ -4650,6 +4650,10 @@ enum BandAlgorithm {
         multidirectional: bool,
         minz: f64,
         maxz: f64,
+        cast_shadows: bool,
+        ambient_svf: f64,
+        shadow_radius: usize,
+        penumbra_deg: f64,
     },
     /// Degrees of slope of the first band, the gradient over the grid's pixel size, as float32.
     Slope { buffer: usize, z: f64 },
@@ -4667,6 +4671,23 @@ enum BandAlgorithm {
     Roughness,
     /// Multi-scale Topographic Position Index (`z_c - mean(neighbors)` over radius `1..=32`).
     Tpi { radius: usize },
+    /// Zaksek et al. (2011) horizontal-plane Sky-View Factor in `[0, 1]`.
+    Svf { radius: usize, directions: usize, z: f64 },
+    /// Yokoyama et al. (2002) positive/negative topographic openness in `[0°, 180°]`.
+    Openness {
+        kind: cogzilla_raster::OpennessKind,
+        radius: usize,
+        directions: usize,
+        z: f64,
+    },
+    /// Ray-marched solar cast shadows in `[0, 1]` (`0=umbra, 1=sunlit`).
+    Shadows {
+        azimuth: f64,
+        altitude: f64,
+        radius: usize,
+        z: f64,
+        penumbra_deg: f64,
+    },
     /// The first band rescaled from `minz..maxz` to 1..255 and coloured with `terrain`, black
     /// where `height % increment < thickness`.
     Contours { increment: f64, thickness: f64, minz: f64, maxz: f64 },
@@ -4732,6 +4753,10 @@ impl BandAlgorithm {
                 multidirectional: super::algorithm_params::boolean(params, "multidirectional").unwrap_or(false),
                 minz: number("minz", 0.0),
                 maxz: number("maxz", 4000.0),
+                cast_shadows: super::algorithm_params::boolean(params, "cast_shadows").unwrap_or(false),
+                ambient_svf: number("ambient_svf", 0.0).clamp(0.0, 1.0),
+                shadow_radius: (number("shadow_radius", 32.0) as usize).clamp(8, 64),
+                penumbra_deg: number("penumbra_deg", 0.53).clamp(0.0, 10.0),
             },
             AlgorithmId::Slope => Self::Slope {
                 buffer: number("buffer", 3.0) as usize,
@@ -4755,6 +4780,32 @@ impl BandAlgorithm {
             AlgorithmId::Roughness => Self::Roughness,
             AlgorithmId::Tpi => Self::Tpi {
                 radius: (number("radius", 1.0) as usize).clamp(1, 32),
+            },
+            AlgorithmId::Svf => Self::Svf {
+                radius: (number("radius", 32.0) as usize).clamp(8, 64),
+                directions: (number("directions", 8.0) as usize).clamp(4, 32),
+                z: number("z_exaggeration", 1.0),
+            },
+            AlgorithmId::Openness => {
+                let kind_str = super::algorithm_params::string(params, "kind").unwrap_or("positive");
+                let kind = cogzilla_raster::OpennessKind::from_str_opt(kind_str)
+                    .ok_or_else(|| format!("unknown openness kind '{kind_str}'"))?;
+                Self::Openness {
+                    kind,
+                    radius: (number("radius", 32.0) as usize).clamp(8, 64),
+                    directions: (number("directions", 8.0) as usize).clamp(4, 32),
+                    z: number("z_exaggeration", 1.0),
+                }
+            }
+            AlgorithmId::Shadows => Self::Shadows {
+                azimuth: number("azimuth", 315.0),
+                altitude: super::algorithm_params::number(params, "altitude")
+                    .or_else(|| super::algorithm_params::number(params, "angle_altitude"))
+                    .unwrap_or(25.0)
+                    .clamp(0.0, 90.0),
+                radius: (number("radius", 32.0) as usize).clamp(8, 64),
+                z: number("z_exaggeration", 1.0),
+                penumbra_deg: number("penumbra_deg", 0.53).clamp(0.0, 10.0),
             },
             AlgorithmId::Contours => Self::Contours {
                 increment: number("increment", 35.0),
@@ -4823,13 +4874,27 @@ impl BandAlgorithm {
                 | Self::Tri
                 | Self::Roughness
                 | Self::Tpi { .. }
+                | Self::Svf { .. }
+                | Self::Openness { .. }
+                | Self::Shadows { .. }
                 | Self::Speckle(_)
         )
     }
 
     /// Whether the algorithm operates in physical ground metres rather than raw CRS units.
     fn uses_ground_meters(&self) -> bool {
-        matches!(self, Self::Curvature { .. })
+        match self {
+            Self::Curvature { .. }
+            | Self::Svf { .. }
+            | Self::Openness { .. }
+            | Self::Shadows { .. } => true,
+            Self::ShadedRelief {
+                cast_shadows,
+                ambient_svf,
+                ..
+            } => *cast_shadows || *ambient_svf > 0.0,
+            _ => false,
+        }
     }
 
     /// Whether the values are float32, as rio-tiler's statistics then count them.
@@ -4842,6 +4907,9 @@ impl BandAlgorithm {
                 | Self::Tri
                 | Self::Roughness
                 | Self::Tpi { .. }
+                | Self::Svf { .. }
+                | Self::Openness { .. }
+                | Self::Shadows { .. }
                 | Self::Speckle(_)
         )
     }
@@ -4994,6 +5062,10 @@ impl BandAlgorithm {
                 multidirectional,
                 minz,
                 maxz,
+                cast_shadows,
+                ambient_svf,
+                shadow_radius,
+                penumbra_deg,
             } => {
                 if width < 2 || height < 2 {
                     return Err("Shape of array too small to calculate a numerical gradient, at least (edge_order + 1) elements are required.".into());
@@ -5006,36 +5078,42 @@ impl BandAlgorithm {
                     z_factor: *z as f32,
                     blend_intensity: *blend_intensity as f32,
                     multidirectional: *multidirectional,
-                    cast_shadows: false,
-                    ambient_svf: 0.0,
-                    shadow_radius: 32,
-                    penumbra_deg: 0.53,
+                    cast_shadows: *cast_shadows,
+                    ambient_svf: *ambient_svf as f32,
+                    shadow_radius: (*shadow_radius).clamp(8, 64) as u8,
+                    penumbra_deg: *penumbra_deg as f32,
                 };
                 let plane = &bands[0];
-                let at_opt = |r: isize, c: isize| -> f32 {
-                    if r >= 0 && r < height as isize && c >= 0 && c < width as isize {
-                        plane[r as usize * width + c as usize] as f32
-                    } else {
-                        f32::NAN
-                    }
-                };
                 let mut r_plane = Vec::with_capacity(len);
                 let mut g_plane = Vec::with_capacity(len);
                 let mut b_plane = Vec::with_capacity(len);
-                for r in 0..height as isize {
-                    for c in 0..width as isize {
-                        let px = cogzilla_kernel::eval_shaded_relief_pixel(
-                            at_opt(r - 1, c),
-                            at_opt(r, c - 1),
-                            at_opt(r, c),
-                            at_opt(r, c + 1),
-                            at_opt(r + 1, c),
-                            *minz as f32,
-                            inv,
-                            lut,
-                            None,
-                            alg,
-                        );
+                if alg.uses_horizon_lighting() {
+                    let r = alg.halo_pixels().max(1) as usize;
+                    let rw = width + 2 * r;
+                    let rh = height + 2 * r;
+                    let mut padded = vec![f32::NAN; rw * rh];
+                    for py in 0..height {
+                        for px in 0..width {
+                            padded[(py + r) * rw + (px + r)] = plane[py * width + px] as f32;
+                        }
+                    }
+                    let dx_m = pixel.0.abs().max(1e-9) as f32;
+                    let dy_m = pixel.1.abs().max(1e-9) as f32;
+                    let rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
+                        &padded,
+                        width,
+                        height,
+                        r,
+                        dx_m,
+                        dy_m,
+                        *minz as f32,
+                        inv,
+                        lut,
+                        None,
+                        alg,
+                        false,
+                    );
+                    for px in rgba {
                         if px[3] == 0 {
                             r_plane.push(f64::NAN);
                             g_plane.push(f64::NAN);
@@ -5044,6 +5122,39 @@ impl BandAlgorithm {
                             r_plane.push(f64::from(px[0]));
                             g_plane.push(f64::from(px[1]));
                             b_plane.push(f64::from(px[2]));
+                        }
+                    }
+                } else {
+                    let at_opt = |r: isize, c: isize| -> f32 {
+                        if r >= 0 && r < height as isize && c >= 0 && c < width as isize {
+                            plane[r as usize * width + c as usize] as f32
+                        } else {
+                            f32::NAN
+                        }
+                    };
+                    for r in 0..height as isize {
+                        for c in 0..width as isize {
+                            let px = cogzilla_kernel::eval_shaded_relief_pixel(
+                                at_opt(r - 1, c),
+                                at_opt(r, c - 1),
+                                at_opt(r, c),
+                                at_opt(r, c + 1),
+                                at_opt(r + 1, c),
+                                *minz as f32,
+                                inv,
+                                lut,
+                                None,
+                                alg,
+                            );
+                            if px[3] == 0 {
+                                r_plane.push(f64::NAN);
+                                g_plane.push(f64::NAN);
+                                b_plane.push(f64::NAN);
+                            } else {
+                                r_plane.push(f64::from(px[0]));
+                                g_plane.push(f64::from(px[1]));
+                                b_plane.push(f64::from(px[2]));
+                            }
                         }
                     }
                 }
@@ -5188,6 +5299,96 @@ impl BandAlgorithm {
                     .map(|v| if v.is_nan() { f64::NAN } else { f64::from(v) })
                     .collect();
                 one(out_f64, "tpi")
+            }
+            Self::Svf { radius, directions, z } => {
+                let r = (*radius).clamp(8, 64);
+                let rw = width + 2 * r;
+                let rh = height + 2 * r;
+                let mut padded = vec![f32::NAN; rw * rh];
+                for py in 0..height {
+                    for px in 0..width {
+                        padded[(py + r) * rw + (px + r)] = bands[0][py * width + px] as f32;
+                    }
+                }
+                let out_f32 = cogzilla_kernel::eval_horizon_plane(
+                    &padded,
+                    width,
+                    height,
+                    r,
+                    pixel.0.abs().max(1e-9) as f32,
+                    pixel.1.abs().max(1e-9) as f32,
+                    cogzilla_raster::DemAlgorithm::Svf {
+                        radius: r as u8,
+                        directions: (*directions).clamp(4, 32) as u8,
+                        z_factor: *z as f32,
+                    },
+                );
+                let out_f64 = out_f32
+                    .into_iter()
+                    .map(|v| if v.is_nan() { f64::NAN } else { f64::from(v) })
+                    .collect();
+                one(out_f64, "svf")
+            }
+            Self::Openness { kind, radius, directions, z } => {
+                let r = (*radius).clamp(8, 64);
+                let rw = width + 2 * r;
+                let rh = height + 2 * r;
+                let mut padded = vec![f32::NAN; rw * rh];
+                for py in 0..height {
+                    for px in 0..width {
+                        padded[(py + r) * rw + (px + r)] = bands[0][py * width + px] as f32;
+                    }
+                }
+                let out_f32 = cogzilla_kernel::eval_horizon_plane(
+                    &padded,
+                    width,
+                    height,
+                    r,
+                    pixel.0.abs().max(1e-9) as f32,
+                    pixel.1.abs().max(1e-9) as f32,
+                    cogzilla_raster::DemAlgorithm::Openness {
+                        kind: *kind,
+                        radius: r as u8,
+                        directions: (*directions).clamp(4, 32) as u8,
+                        z_factor: *z as f32,
+                    },
+                );
+                let out_f64 = out_f32
+                    .into_iter()
+                    .map(|v| if v.is_nan() { f64::NAN } else { f64::from(v) })
+                    .collect();
+                one(out_f64, "openness")
+            }
+            Self::Shadows { azimuth, altitude, radius, z, penumbra_deg } => {
+                let r = (*radius).clamp(8, 64);
+                let rw = width + 2 * r;
+                let rh = height + 2 * r;
+                let mut padded = vec![f32::NAN; rw * rh];
+                for py in 0..height {
+                    for px in 0..width {
+                        padded[(py + r) * rw + (px + r)] = bands[0][py * width + px] as f32;
+                    }
+                }
+                let out_f32 = cogzilla_kernel::eval_horizon_plane(
+                    &padded,
+                    width,
+                    height,
+                    r,
+                    pixel.0.abs().max(1e-9) as f32,
+                    pixel.1.abs().max(1e-9) as f32,
+                    cogzilla_raster::DemAlgorithm::Shadows {
+                        azimuth_deg: *azimuth as f32,
+                        altitude_deg: *altitude as f32,
+                        radius: r as u8,
+                        z_factor: *z as f32,
+                        penumbra_deg: *penumbra_deg as f32,
+                    },
+                );
+                let out_f64 = out_f32
+                    .into_iter()
+                    .map(|v| if v.is_nan() { f64::NAN } else { f64::from(v) })
+                    .collect();
+                one(out_f64, "shadows")
             }
             Self::Contours { increment, thickness, minz, maxz } => {
                 if n != 1 {

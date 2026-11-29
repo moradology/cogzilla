@@ -139,10 +139,8 @@ fn sample_tap_scalar(elev: &[f32], pad: usize, cx: isize, cy: isize, tap: RayTap
 
 #[inline(always)]
 fn shadow_lit_from_max_tan(max_tan: f32, altitude_deg: f32, penumbra_deg: f32, tan_alt: f32) -> f32 {
-    if altitude_deg <= 0.0 {
-        if penumbra_deg <= 1e-4 || altitude_deg <= -0.5 * penumbra_deg {
-            return 0.0;
-        }
+    if altitude_deg <= 0.0 && (penumbra_deg <= 1e-4 || altitude_deg <= -0.5 * penumbra_deg) {
+        return 0.0;
     }
     if penumbra_deg <= 1e-4 {
         return if max_tan > tan_alt { 0.0 } else { 1.0 };

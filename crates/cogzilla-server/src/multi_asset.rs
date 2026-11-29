@@ -815,32 +815,74 @@ pub(crate) async fn render_mixed_raster_bbox(
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
                 let lut_rgb = &colormap.lut().rgb;
                 let mut rgba_out = vec![0u8; w * h * 4];
-                for row in 0..h {
-                    let r0 = (row + halo - 1) * rw;
-                    let r1 = (row + halo) * rw;
-                    let r2 = (row + halo + 1) * rw;
-                    for col in 0..w {
-                        let idx = row * w + col;
+                if resolved.uses_horizon_lighting() {
+                    let all_fin = base.iter().all(|v| v.is_finite());
+                    let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
+                        &base,
+                        w,
+                        h,
+                        halo,
+                        dx as f32,
+                        dy as f32,
+                        rescale.0,
+                        inv,
+                        lut_rgb,
+                        custom_lut,
+                        resolved,
+                        all_fin,
+                    );
+                    for (idx, px) in h_rgba.into_iter().enumerate() {
                         if dem_poly_keep.as_ref().is_some_and(|k| !k[idx]) {
                             continue;
                         }
-                        let cx = col + halo;
-                        let px = cogzilla_kernel::eval_shaded_relief_pixel(
-                            base[r0 + cx],
-                            base[r1 + cx - 1],
-                            base[r1 + cx],
-                            base[r1 + cx + 1],
-                            base[r2 + cx],
-                            rescale.0,
-                            inv,
-                            lut_rgb,
-                            custom_lut,
-                            resolved,
-                        );
                         rgba_out[idx * 4..idx * 4 + 4].copy_from_slice(&px);
+                    }
+                } else {
+                    for row in 0..h {
+                        let r0 = (row + halo - 1) * rw;
+                        let r1 = (row + halo) * rw;
+                        let r2 = (row + halo + 1) * rw;
+                        for col in 0..w {
+                            let idx = row * w + col;
+                            if dem_poly_keep.as_ref().is_some_and(|k| !k[idx]) {
+                                continue;
+                            }
+                            let cx = col + halo;
+                            let px = cogzilla_kernel::eval_shaded_relief_pixel(
+                                base[r0 + cx],
+                                base[r1 + cx - 1],
+                                base[r1 + cx],
+                                base[r1 + cx + 1],
+                                base[r2 + cx],
+                                rescale.0,
+                                inv,
+                                lut_rgb,
+                                custom_lut,
+                                resolved,
+                            );
+                            rgba_out[idx * 4..idx * 4 + 4].copy_from_slice(&px);
+                        }
                     }
                 }
                 (None, Some(rgba_out))
+            } else if resolved.is_horizon() {
+                let mut out = cogzilla_kernel::eval_horizon_plane(
+                    &base,
+                    w,
+                    h,
+                    halo,
+                    dx as f32,
+                    dy as f32,
+                    resolved,
+                );
+                if let Some(ref keep) = dem_poly_keep {
+                    for (px, &ok) in out.iter_mut().zip(keep.iter()) {
+                        if !ok {
+                            *px = f32::NAN;
+                        }
+                    }
+                }
+                (Some(out), None)
             } else if let cogzilla_raster::DemAlgorithm::Tpi {
                 radius, normalize, ..
             } = resolved

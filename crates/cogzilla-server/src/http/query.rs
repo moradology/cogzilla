@@ -413,14 +413,21 @@ pub(crate) struct ParsedQuery {
     pub(super) tile_scale: Option<u32>,
     pub(crate) algorithm: Option<String>,
     pub(super) azimuth: f32,
+    pub(super) azimuth_param: Option<f32>,
     pub(super) altitude: Option<f32>,
     pub(super) z_factor: f32,
     pub(super) blend_intensity: f32,
     pub(super) multidirectional: bool,
     pub(super) curvature_kind: cogzilla_raster::CurvatureKind,
+    pub(super) openness_kind: cogzilla_raster::OpennessKind,
     pub(super) radius: Option<u8>,
     pub(super) tpi_radius_m: Option<f32>,
     pub(super) dem_normalize: bool,
+    pub(super) directions: u8,
+    pub(super) penumbra_deg: f32,
+    pub(super) cast_shadows: bool,
+    pub(super) ambient_svf: f32,
+    pub(super) shadow_radius: u8,
     pub(crate) threshold: f32,
     pub(super) contour_increment: f32,
     pub(super) contour_thickness: u32,
@@ -781,14 +788,21 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         tile_scale: None,
         algorithm: None,
         azimuth: 315.0,
+        azimuth_param: None,
         altitude: None,
         z_factor: 1.0,
         blend_intensity: 0.6,
         multidirectional: false,
         curvature_kind: cogzilla_raster::CurvatureKind::Mean,
+        openness_kind: cogzilla_raster::OpennessKind::Positive,
         radius: None,
         tpi_radius_m: None,
         dem_normalize: false,
+        directions: 8,
+        penumbra_deg: 0.53,
+        cast_shadows: false,
+        ambient_svf: 0.0,
+        shadow_radius: 32,
         threshold: 127.0,
         contour_increment: 35.0,
         contour_thickness: 1,
@@ -981,8 +995,10 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                         if let Some(a) = number("azimuth") {
                             // TiTiler's HillShade uses a 90°-rotated azimuth convention
                             // (default 45° == compass 315°); convert to compass degrees
-                            // while preserving cogzilla's native `?azimuth=` compass param.
+                            // while preserving cogzilla's native `?azimuth=` compass param
+                            // and raw compass `azimuth_param` for `shadows`.
                             pq.azimuth = (a as f32 - 90.0).rem_euclid(360.0);
+                            pq.azimuth_param = Some((a as f32).rem_euclid(360.0));
                         }
                         if let Some(a) = number("angle_altitude").or_else(|| number("altitude")).or_else(|| number("angle")) {
                             pq.altitude = Some((a as f32).clamp(-90.0, 90.0));
@@ -1039,10 +1055,13 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                         if let Some(db) = algorithm_params::boolean(&obj, "to_db") {
                             pq.speckle_to_db = db;
                         }
-                        if let Some(k) = algorithm_params::string(&obj, "kind")
-                            && let Some(kind) = cogzilla_raster::CurvatureKind::from_str_opt(k)
-                        {
-                            pq.curvature_kind = kind;
+                        if let Some(k) = algorithm_params::string(&obj, "kind") {
+                            if let Some(kind) = cogzilla_raster::CurvatureKind::from_str_opt(k) {
+                                pq.curvature_kind = kind;
+                            }
+                            if let Some(okind) = cogzilla_raster::OpennessKind::from_str_opt(k) {
+                                pq.openness_kind = okind;
+                            }
                         }
                         if let Some(r) = number("radius").filter(|r| r.fract() == 0.0 && (1.0..=64.0).contains(r)) {
                             pq.radius = Some(r as u8);
@@ -1052,6 +1071,21 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                         }
                         if let Some(norm) = algorithm_params::boolean(&obj, "normalize") {
                             pq.dem_normalize = norm;
+                        }
+                        if let Some(d) = number("directions").filter(|d| d.fract() == 0.0 && (4.0..=32.0).contains(d)) {
+                            pq.directions = d as u8;
+                        }
+                        if let Some(p) = number("penumbra_deg").filter(|p| (0.0..=10.0).contains(p)) {
+                            pq.penumbra_deg = p as f32;
+                        }
+                        if let Some(cs) = algorithm_params::boolean(&obj, "cast_shadows") {
+                            pq.cast_shadows = cs;
+                        }
+                        if let Some(amb) = number("ambient_svf").filter(|a| (0.0..=1.0).contains(a)) {
+                            pq.ambient_svf = amb as f32;
+                        }
+                        if let Some(sr) = number("shadow_radius").filter(|r| r.fract() == 0.0 && (8.0..=64.0).contains(r)) {
+                            pq.shadow_radius = sr as u8;
                         }
                         pq.algorithm_params = Some(obj);
                     }
@@ -1066,6 +1100,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                     && a.is_finite()
                 {
                     pq.azimuth = a;
+                    pq.azimuth_param = None;
                 } else {
                     bad("expected a finite number");
                 }
@@ -1103,9 +1138,12 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
             },
             "kind" => {
                 let dec = percent_decode(v).to_ascii_lowercase();
-                match cogzilla_raster::CurvatureKind::from_str_opt(&dec) {
-                    Some(kind) => pq.curvature_kind = kind,
-                    None => bad("expected one of mean, profile, planform, tangential, gaussian"),
+                if let Some(kind) = cogzilla_raster::CurvatureKind::from_str_opt(&dec) {
+                    pq.curvature_kind = kind;
+                } else if let Some(okind) = cogzilla_raster::OpennessKind::from_str_opt(&dec) {
+                    pq.openness_kind = okind;
+                } else {
+                    bad("expected one of mean, profile, planform, tangential, gaussian, positive, negative");
                 }
             }
             "radius" => {
@@ -1131,6 +1169,48 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                 Some(b) => pq.dem_normalize = b,
                 None => bad("expected boolean"),
             },
+            "directions" => {
+                if let Ok(d) = v.parse::<i64>()
+                    && (4..=32).contains(&d)
+                {
+                    pq.directions = d as u8;
+                } else {
+                    bad("expected an integer between 4 and 32");
+                }
+            }
+            "penumbra_deg" => {
+                if let Ok(p) = v.parse::<f32>()
+                    && p.is_finite()
+                    && (0.0..=10.0).contains(&p)
+                {
+                    pq.penumbra_deg = p;
+                } else {
+                    bad("expected a finite number between 0 and 10");
+                }
+            }
+            "cast_shadows" => match parse_bool_encoded(v) {
+                Some(b) => pq.cast_shadows = b,
+                None => bad("expected boolean"),
+            },
+            "ambient_svf" => {
+                if let Ok(a) = v.parse::<f32>()
+                    && a.is_finite()
+                    && (0.0..=1.0).contains(&a)
+                {
+                    pq.ambient_svf = a;
+                } else {
+                    bad("expected a finite number between 0 and 1");
+                }
+            }
+            "shadow_radius" => {
+                if let Ok(r) = v.parse::<i64>()
+                    && (8..=64).contains(&r)
+                {
+                    pq.shadow_radius = r as u8;
+                } else {
+                    bad("expected an integer between 8 and 64");
+                }
+            }
             "increment" => {
                 if let Ok(x) = percent_decode(v).trim().parse::<f64>()
                     && x.is_finite()
