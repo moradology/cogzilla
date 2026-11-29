@@ -43,16 +43,19 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Python environment (TiTiler + MosaicJSON)
+      - name: Python environment (TiTiler + MosaicJSON + Xarray/Zarr)
         run: |
           uv venv --python 3.12 benches/.venv
           uv pip install --python benches/.venv/bin/python \
-            rasterio rio-tiler titiler.core titiler.mosaic uvicorn numpy pillow httpx
+            rasterio rio-tiler titiler.core titiler.mosaic titiler.xarray \
+            cogeo-mosaic rioxarray xarray "zarr>=2,<4" cftime \
+            mercantile uvicorn numpy pillow httpx
 
       - name: Generate fixtures
         run: |
           benches/.venv/bin/python benches/generate_fixtures.py
           benches/.venv/bin/python benches/generate_landsat_sar_fixtures.py
+          benches/.venv/bin/python -c "import sys; sys.path.insert(0, 'benches'); import parity_gauntlet; parity_gauntlet.build_corpus()"
 
       - name: Build cogzilla-server (release)
         run: cargo build --release --locked -p cogzilla-server
@@ -61,12 +64,23 @@ jobs:
         env:
           FAMILIES: ${{ inputs.families || 'cog,stac,mosaicjson' }}
         run: |
+          set -o pipefail
           mkdir -p benches/results
           benches/.venv/bin/python benches/titiler_diff_oracle.py \
             --families "$FAMILIES" \
             --skip-build \
             --json-out benches/results/titiler_diff_oracle.json \
             | tee benches/results/titiler_diff_oracle.txt
+
+      - name: Run Adversarial Differential Oracle (1,500+ checks across COG/STAC/Zarr/MosaicJSON/WMS)
+        run: |
+          set -o pipefail
+          mkdir -p benches/results
+          benches/.venv/bin/python benches/adversarial_diff_oracle.py \
+            --cpu-only \
+            --cogzilla-bin target/release/cogzilla-server \
+            --json-out benches/results/adversarial_diff_oracle.json \
+            | tee benches/results/adversarial_diff_oracle.txt
 
       - name: Publish summary
         if: always()
@@ -75,7 +89,13 @@ jobs:
             echo "## TiTiler Differential Oracle"
             echo
             echo '```text'
-            [ -f benches/results/titiler_diff_oracle.txt ] && tail -n 30 benches/results/titiler_diff_oracle.txt || true
+            [ -f benches/results/titiler_diff_oracle.txt ] && tail -n 25 benches/results/titiler_diff_oracle.txt || true
+            echo '```'
+            echo
+            echo "## Adversarial Differential Oracle"
+            echo
+            echo '```text'
+            [ -f benches/results/adversarial_diff_oracle.txt ] && tail -n 25 benches/results/adversarial_diff_oracle.txt || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -86,4 +106,6 @@ jobs:
           path: |
             benches/results/titiler_diff_oracle.json
             benches/results/titiler_diff_oracle.txt
+            benches/results/adversarial_diff_oracle.json
+            benches/results/adversarial_diff_oracle.txt
           if-no-files-found: warn
