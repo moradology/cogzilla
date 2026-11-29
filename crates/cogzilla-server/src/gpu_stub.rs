@@ -12,8 +12,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram,
-    LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
+    BandSource, BivariateColormapLut, BivariateStyle, ColorFormula, ColormapName, CustomColormap,
+    DemAlgorithm, ExprProgram, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle,
+    SpectralExpr,
 };
 use cogzilla_proj::CoordPlan;
 
@@ -146,6 +147,16 @@ pub enum GpuBboxBands<'a> {
         srcs: &'a [BandSource<'a>],
         progs: &'a [ExprProgram; 3],
     },
+    Bivariate {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>; 2],
+    },
+    ExprBivariate {
+        cache_key: Option<MultiBandSlabKey>,
+        unique_bands: &'a [u16],
+        srcs: &'a [BandSource<'a>],
+        progs: &'a [ExprProgram; 2],
+    },
     MultiBand {
         cache_key: Option<MultiBandSlabKey>,
         srcs: &'a [BandSource<'a>],
@@ -174,6 +185,12 @@ pub enum GpuBboxOutput<'a> {
     StyledTerrain {
         resample: ResampleMode,
         format: OutputFormat,
+        return_mask: bool,
+    },
+    StyledBivariate {
+        style: &'a BivariateStyle,
+        lut: &'a BivariateColormapLut,
+        color_formula: Option<&'a ColorFormula>,
         return_mask: bool,
     },
     F32 { resample: ResampleMode },

@@ -1191,17 +1191,20 @@ impl ZarrStore for ServerZarrStore {
 struct ZarrQuery {
     url: Option<String>,
     variable: Option<String>,
+    variables: Vec<String>,
     group: Option<String>,
     sel: Vec<String>,
     snapshot: Option<String>,
     branch: Option<String>,
     tag: Option<String>,
     bidx: Option<u64>,
+    bidxs: Vec<u64>,
     decode_times: bool,
     show_times: bool,
     temporal_op: Option<String>,
     trend_unit: Option<String>,
     rescale: Option<super::query::RescaleSpec>,
+    rescales: Vec<super::query::RescaleSpec>,
     colormap: ColormapName,
     resample: ResampleMode,
     resample_explicit: bool,
@@ -1250,6 +1253,8 @@ struct ZarrQuery {
     custom_colormap_json: Option<String>,
     colormap_explicit: bool,
     colormap_type_linear: bool,
+    colormap_space: Option<cogzilla_kernel::ColormapSpace>,
+    colormap_2d: Option<String>,
     buffer: f32,
     zones_url: Option<String>,
     id_field: Option<String>,
@@ -1264,17 +1269,20 @@ impl ZarrQuery {
         Self {
             url: common.urls.last().cloned(),
             variable: zp.variable,
+            variables: zp.variables,
             group: zp.group,
             sel: zp.sel,
             snapshot: zp.snapshot,
             branch: zp.branch,
             tag: zp.tag,
             bidx: zp.bidx,
+            bidxs: zp.bidxs,
             decode_times: zp.decode_times,
             show_times: zp.show_times,
             temporal_op: zp.temporal_op,
             trend_unit: zp.trend_unit,
             rescale: common.rescale.last().copied(),
+            rescales: common.rescale,
             colormap: common.colormap,
             resample: zp.resample,
             resample_explicit: has_key(&["resample", "resampling", "reproject"]),
@@ -1324,6 +1332,8 @@ impl ZarrQuery {
             custom_colormap_json: common.custom_colormap_json,
             colormap_explicit: common.colormap_explicit,
             colormap_type_linear: common.colormap_type_linear,
+            colormap_space: common.colormap_space,
+            colormap_2d: common.colormap_2d,
             buffer: common.buffer,
             zones_url: common.zones_url,
             id_field: common.id_field,
@@ -1336,6 +1346,8 @@ impl ZarrQuery {
             || self.expression.is_some()
             || self.color_formula.is_some()
             || self.custom_colormap_json.is_some()
+            || self.colormap_2d.is_some()
+            || self.colormap_space.is_some_and(|s| s != cogzilla_kernel::ColormapSpace::Srgb)
             || self.buffer > 0.0
             || !self.return_mask
     }
@@ -1363,11 +1375,19 @@ enum ZarrAlg {
     Speckle(cogzilla_kernel::SpeckleAlgorithm),
 }
 
+struct ZarrBivariateSpec {
+    lut: Arc<cogzilla_kernel::BivariateColormapLut>,
+    exprs: Option<[ExprProgram; 2]>,
+    rescale_min: [f32; 2],
+    rescale_max: [f32; 2],
+}
+
 struct ZarrRenderSpec {
     expr: Option<ExprProgram>,
     alg: Option<ZarrAlg>,
     custom_cmap: Option<CustomColormap>,
     color_formula: Option<ColorFormula>,
+    bivariate: Option<ZarrBivariateSpec>,
 }
 
 impl ZarrRenderSpec {
@@ -1384,6 +1404,92 @@ impl ZarrRenderSpec {
         }
         if let Some(ref msg) = q.algorithm_error {
             return Err(ZarrError::InvalidSelection { detail: msg.clone() });
+        }
+        if let Some(spec_str) = q.colormap_2d.as_deref() {
+            if q.algorithm.is_some() {
+                return Err(ZarrError::InvalidSelection {
+                    detail: "colormap_2d cannot be combined with algorithm".into(),
+                });
+            }
+            if q.colormap_explicit || q.custom_colormap_json.is_some() {
+                return Err(ZarrError::InvalidSelection {
+                    detail: "colormap_2d cannot be combined with 1D colormap_name or colormap".into(),
+                });
+            }
+            let lut = super::resolve_bivariate_colormap_spec(spec_str, q.colormap_space).map_err(|e| {
+                ZarrError::InvalidSelection {
+                    detail: e.to_string(),
+                }
+            })?;
+            let exprs = if let Some(raw_expr) = q.expression.as_deref() {
+                if cogzilla_kernel::SpectralExpr::from_str_opt(raw_expr).is_some() {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: format!(
+                            "colormap_2d requires 2 semicolon-separated expressions (e.g. 'b1;b2'), got spectral preset '{raw_expr}'"
+                        ),
+                    });
+                }
+                let parts: Vec<&str> = raw_expr
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if parts.len() != 2 {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: format!(
+                            "colormap_2d requires exactly 2 semicolon-separated expressions, got {}",
+                            parts.len()
+                        ),
+                    });
+                }
+                let compile = |p: &str| {
+                    ExprProgram::compile(p).map_err(|e| ZarrError::InvalidSelection {
+                        detail: format!("invalid expression '{p}': {e}"),
+                    })
+                };
+                Some([compile(parts[0])?, compile(parts[1])?])
+            } else {
+                None
+            };
+            if q.rescales.iter().any(|r| r.is_percentile()) {
+                return Err(ZarrError::InvalidSelection {
+                    detail: "rescale=auto / percentile rescale is not supported with colormap_2d on /zarr".into(),
+                });
+            }
+            let nums: Vec<(f32, f32)> = q.rescales.iter().filter_map(|r| r.as_numeric()).collect();
+            let (rescale_min, rescale_max) = match nums.len() {
+                0 => {
+                    let def = if exprs.is_some() { (-1.0, 1.0) } else { (0.0, 255.0) };
+                    ([def.0; 2], [def.1; 2])
+                }
+                1 => ([nums[0].0; 2], [nums[0].1; 2]),
+                2 => ([nums[0].0, nums[1].0], [nums[0].1, nums[1].1]),
+                n => {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: format!(
+                            "rescale count ({n}) does not match bivariate channel count (2); expected 1 or 2 rescale ranges"
+                        ),
+                    });
+                }
+            };
+            let color_formula = match q.color_formula.as_deref() {
+                Some(s) => Some(ColorFormula::parse(s).map_err(|e| ZarrError::InvalidSelection {
+                    detail: format!("invalid color_formula '{s}': {e}"),
+                })?),
+                None => None,
+            };
+            return Ok(Self {
+                expr: None,
+                alg: None,
+                custom_cmap: None,
+                color_formula,
+                bivariate: Some(ZarrBivariateSpec {
+                    lut,
+                    exprs,
+                    rescale_min,
+                    rescale_max,
+                }),
+            });
         }
         let expr = match q.expression.as_deref() {
             Some(s) => {
@@ -1543,10 +1649,11 @@ impl ZarrRenderSpec {
         };
         let custom_cmap = match q.custom_colormap_json.as_deref() {
             Some(j) => Some(
-                CustomColormap::from_json_str_with_type(
+                super::parse_custom_colormap(
                     j,
                     q.rescale.is_some(),
                     q.colormap_type_linear,
+                    q.colormap_space,
                 )
                 .map_err(|e| ZarrError::InvalidSelection {
                     detail: format!("invalid colormap JSON: {e}"),
@@ -1567,6 +1674,7 @@ impl ZarrRenderSpec {
             alg,
             custom_cmap,
             color_formula,
+            bivariate: None,
         })
     }
 }
@@ -2823,7 +2931,7 @@ async fn handle_tile(
         });
     }
 
-    let _spec = ZarrRenderSpec::from_query(q)?;
+    let spec = ZarrRenderSpec::from_query(q)?;
     let out_dim = (tile_size as f32 + 2.0 * q.buffer).round() as u32;
     let Some(tile_bounds) = tms.tile_bounds(z, x, y, q.buffer, tile_size) else {
         return Err(ZarrError::NotFound {
@@ -2838,9 +2946,14 @@ async fn handle_tile(
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     // Honour GeoZarr / OME-Zarr `multiscales` when `?group=` is not explicitly pinned (#375).
     let mut effective_group = q.group.clone();
+    let primary_var = if q.colormap_2d.is_some() {
+        q.variables.first().map(String::as_str).or(q.variable.as_deref())
+    } else {
+        q.variable.as_deref()
+    };
     if effective_group.is_none()
         && let Ok(root_g) = hierarchy.group(None)
-        && let Ok(Some(pyr)) = MultiscalePyramid::discover(&hierarchy, &root_g, q.variable.as_deref())
+        && let Ok(Some(pyr)) = MultiscalePyramid::discover(&hierarchy, &root_g, primary_var)
     {
         let base_lvl = &pyr.levels[0];
         if let Ok(base_g) = hierarchy.group(Some(&base_lvl.group_path))
@@ -2859,10 +2972,19 @@ async fn handle_tile(
             effective_group = Some(chosen.group_path.clone());
         }
     }
-    let sel_var = select_variable(&hierarchy, effective_group.as_deref(), q.variable.as_deref())?;
+    let primary_var = if q.colormap_2d.is_some() {
+        q.variables.first().map(String::as_str).or(q.variable.as_deref())
+    } else {
+        q.variable.as_deref()
+    };
+    let sel_var = select_variable(&hierarchy, effective_group.as_deref(), primary_var)?;
     let group = hierarchy.group(effective_group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
-    let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
+    let selection = if q.colormap_2d.is_some() {
+        ZarrBandSelection::Single(Vec::new())
+    } else {
+        resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?
+    };
 
     if ext_opt == Some("geojson") {
         if q.algorithm.as_deref() != Some("contours") {
@@ -2954,6 +3076,25 @@ async fn handle_tile(
     let rendered = engine
         .tile_cache
         .get_or_render_with_etag(cache_key, || async {
+            if let Some(ref biv) = spec.bivariate {
+                let body = render_zarr_bivariate_bytes(
+                    biv,
+                    spec.color_formula.as_ref(),
+                    &store,
+                    &hierarchy,
+                    effective_group.as_deref(),
+                    q,
+                    &dst_crs,
+                    tile_bounds,
+                    tms.epsg,
+                    out_dim,
+                    out_dim,
+                    fmt,
+                )
+                .await
+                .map_err(zarr_err_to_engine_err)?;
+                return Ok((body, content_type, None));
+            }
             let mut q_res = q.clone();
             let auto_etag = match &selection {
                 ZarrBandSelection::Single(_) => {
@@ -3068,6 +3209,8 @@ async fn handle_tile(
                 // General tile size, buffered tile, or expression/algorithm/colormap/color_formula
                 render_zarr_rect_bytes(
                     &store,
+                    &hierarchy,
+                    effective_group.as_deref(),
                     &sel_var,
                     &geo,
                     &selection,
@@ -3230,8 +3373,216 @@ async fn render_zarr_rect_scalar_plane(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn sample_zarr_channel_plane(
+    store: &ServerZarrStore,
+    hierarchy: &ZarrHierarchy,
+    group_path: Option<&str>,
+    var_name: Option<&str>,
+    bidx_0based: Option<u64>,
+    q: &ZarrQuery,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+    out_w: u32,
+    out_h: u32,
+) -> Result<Vec<f32>, ZarrError> {
+    let sel_var = select_variable(hierarchy, group_path, var_name)?;
+    let group = hierarchy.group(group_path)?;
+    let geo = resolve_geo(store, &group, sel_var.meta).await?;
+    let mut q_ch = q.clone();
+    q_ch.algorithm = None;
+    q_ch.expression = None;
+    q_ch.colormap_2d = None;
+    q_ch.custom_colormap_json = None;
+    q_ch.color_formula = None;
+    q_ch.bidx = bidx_0based;
+    q_ch.variable = var_name.map(str::to_string);
+    let selection = resolve_zarr_selection(store, hierarchy, &group, &sel_var, &q_ch).await?;
+    let (plane, _, _) = render_zarr_rect_scalar_plane(
+        store,
+        &sel_var,
+        &geo,
+        &selection,
+        dst_crs,
+        dst_bounds,
+        out_w,
+        out_h,
+        &q_ch,
+        None,
+    )
+    .await?;
+    Ok(plane)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_zarr_bivariate_bytes(
+    biv: &ZarrBivariateSpec,
+    color_formula: Option<&ColorFormula>,
+    store: &ServerZarrStore,
+    hierarchy: &ZarrHierarchy,
+    group_path: Option<&str>,
+    q: &ZarrQuery,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    out_w: u32,
+    out_h: u32,
+    fmt: OutputFormat,
+) -> Result<Bytes, ZarrError> {
+    if q.temporal_op.is_some() {
+        return Err(ZarrError::InvalidSelection {
+            detail: "colormap_2d cannot be combined with temporal_op".into(),
+        });
+    }
+    let w = out_w as usize;
+    let h = out_h as usize;
+    let npix = w * h;
+    let (plane_x, plane_y) = if let Some(ref progs) = biv.exprs {
+        let unique_bands = super::collect_bivariate_expr_bands(progs);
+        let mut planes: Vec<Vec<f32>> = Vec::with_capacity(unique_bands.len());
+        if q.variables.len() == 2 {
+            for &b in &unique_bands {
+                let idx = usize::from(b.saturating_sub(1));
+                let var = q.variables.get(idx).ok_or_else(|| ZarrError::InvalidSelection {
+                    detail: format!("expression references band b{b}, but only {} variables were given", q.variables.len()),
+                })?;
+                planes.push(
+                    sample_zarr_channel_plane(
+                        store,
+                        hierarchy,
+                        group_path,
+                        Some(var.as_str()),
+                        q.bidx,
+                        q,
+                        dst_crs,
+                        dst_bounds,
+                        out_w,
+                        out_h,
+                    )
+                    .await?,
+                );
+            }
+        } else {
+            let var = q.variables.first().map(String::as_str).or(q.variable.as_deref());
+            let sel_var = select_variable(hierarchy, group_path, var)?;
+            for &b in &unique_bands {
+                let bidx_0 = if sel_var.meta.rank() <= 2 {
+                    if b != 1 {
+                        return Err(ZarrError::InvalidSelection {
+                            detail: format!("2D Zarr array only supports b1 in expression, got b{b}"),
+                        });
+                    }
+                    None
+                } else {
+                    Some(u64::from(b.saturating_sub(1)))
+                };
+                planes.push(
+                    sample_zarr_channel_plane(
+                        store,
+                        hierarchy,
+                        group_path,
+                        var,
+                        bidx_0,
+                        q,
+                        dst_crs,
+                        dst_bounds,
+                        out_w,
+                        out_h,
+                    )
+                    .await?,
+                );
+            }
+        }
+        super::eval_bivariate_expr_planes(progs, &unique_bands, &planes, npix)
+    } else if q.variables.len() == 2 {
+        let px = sample_zarr_channel_plane(
+            store,
+            hierarchy,
+            group_path,
+            Some(q.variables[0].as_str()),
+            q.bidx,
+            q,
+            dst_crs,
+            dst_bounds,
+            out_w,
+            out_h,
+        )
+        .await?;
+        let py = sample_zarr_channel_plane(
+            store,
+            hierarchy,
+            group_path,
+            Some(q.variables[1].as_str()),
+            q.bidx,
+            q,
+            dst_crs,
+            dst_bounds,
+            out_w,
+            out_h,
+        )
+        .await?;
+        (px, py)
+    } else {
+        let var = q.variables.first().map(String::as_str).or(q.variable.as_deref());
+        let sel_var = select_variable(hierarchy, group_path, var)?;
+        let (b0, b1) = if q.bidxs.len() == 2 {
+            (q.bidxs[0], q.bidxs[1])
+        } else if q.bidxs.is_empty()
+            && sel_var.meta.rank() == 3
+            && sel_var.dims.extra_axis().is_some_and(|ax| sel_var.meta.shape[ax] >= 2)
+        {
+            (0, 1)
+        } else {
+            return Err(ZarrError::InvalidSelection {
+                detail: "colormap_2d on /zarr requires two bands (?bidx=1&bidx=2), two variables (?variable=a,b), or two expressions (?expression=e1;e2)".into(),
+            });
+        };
+        let px = sample_zarr_channel_plane(
+            store, hierarchy, group_path, var, Some(b0), q, dst_crs, dst_bounds, out_w, out_h,
+        )
+        .await?;
+        let py = sample_zarr_channel_plane(
+            store, hierarchy, group_path, var, Some(b1), q, dst_crs, dst_bounds, out_w, out_h,
+        )
+        .await?;
+        (px, py)
+    };
+
+    let mut rgba = vec![0u8; npix * 4];
+    cogzilla_kernel::render_bivariate_planes_rgba(
+        &plane_x,
+        &plane_y,
+        biv.rescale_min,
+        biv.rescale_max,
+        &biv.lut,
+        &mut rgba,
+    );
+    if let Some(cf) = color_formula {
+        cf.apply_buffer_in_place(&mut rgba, 4);
+    }
+    Ok(match fmt {
+        OutputFormat::RawF32 => {
+            crate::geotiff::encode_geotiff_rgba(out_w, out_h, &rgba, dst_bounds, dst_epsg, q.return_mask)
+        }
+        OutputFormat::Npy => {
+            let mut planar = vec![f32::NAN; npix * 3];
+            for i in 0..npix {
+                if rgba[i * 4 + 3] > 0 {
+                    planar[i] = f32::from(rgba[i * 4]);
+                    planar[npix + i] = f32::from(rgba[i * 4 + 1]);
+                    planar[2 * npix + i] = f32::from(rgba[i * 4 + 2]);
+                }
+            }
+            encode_npy_typed(&planar, 3, h, w, SampleType::Uint8, None, q.return_mask)
+        }
+        _ => encode_rgba_output(w, h, &rgba, fmt, q.return_mask),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn render_zarr_rect_bytes(
     store: &ServerZarrStore,
+    hierarchy: &ZarrHierarchy,
+    group_path: Option<&str>,
     sel_var: &cogzilla_zarr::SelectedVariable<'_>,
     geo: &ZarrGeo,
     selection: &ZarrBandSelection,
@@ -3243,6 +3594,24 @@ async fn render_zarr_rect_bytes(
     q: &ZarrQuery,
     fmt: OutputFormat,
 ) -> Result<Bytes, ZarrError> {
+    let spec = ZarrRenderSpec::from_query(q)?;
+    if let Some(ref biv) = spec.bivariate {
+        return render_zarr_bivariate_bytes(
+            biv,
+            spec.color_formula.as_ref(),
+            store,
+            hierarchy,
+            group_path,
+            q,
+            dst_crs,
+            dst_bounds,
+            dst_epsg,
+            out_w,
+            out_h,
+            fmt,
+        )
+        .await;
+    }
     let (plane, spec, halo) = render_zarr_rect_scalar_plane(
         store,
         sel_var,
@@ -3424,6 +3793,8 @@ async fn handle_get_contours(
 #[allow(clippy::too_many_arguments)]
 async fn render_zarr_rect(
     store: &ServerZarrStore,
+    hierarchy: &ZarrHierarchy,
+    group_path: Option<&str>,
     sel_var: &cogzilla_zarr::SelectedVariable<'_>,
     geo: &ZarrGeo,
     selection: &ZarrBandSelection,
@@ -3440,6 +3811,8 @@ async fn render_zarr_rect(
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let body = render_zarr_rect_bytes(
         store,
+        hierarchy,
+        group_path,
         sel_var,
         geo,
         selection,
@@ -3912,38 +4285,51 @@ async fn handle_preview(
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let _spec = ZarrRenderSpec::from_query(q)?;
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
-    let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
+    let primary_var = if q.colormap_2d.is_some() {
+        q.variables.first().map(String::as_str).or(q.variable.as_deref())
+    } else {
+        q.variable.as_deref()
+    };
+    let sel_var = select_variable(&hierarchy, q.group.as_deref(), primary_var)?;
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
-    let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
+    let selection = if q.colormap_2d.is_some() {
+        ZarrBandSelection::Single(Vec::new())
+    } else {
+        resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?
+    };
     let mut q_res = q.clone();
-    let auto_etag = match &selection {
-        ZarrBandSelection::Single(_) => {
-            crate::stats::auto_rescale::resolve_zarr_rescale(
-                engine,
-                &store,
-                &hierarchy,
-                &sel_var,
-                q.group.as_deref(),
-                q.variable.as_deref(),
-                selection.single_band_idx(),
-                &mut q_res.rescale,
-                q.expression.as_deref(),
-                q.algorithm.as_deref(),
-                q.threshold,
-                q.unscale,
-                q.nodata,
-                &validator,
-            )
-            .await?
-        }
-        ZarrBandSelection::Temporal(_) => {
-            if q.rescale.as_ref().is_some_and(|r| r.is_percentile()) {
-                return Err(ZarrError::InvalidSelection {
-                    detail: "rescale=auto / percentile rescale is not supported with temporal_op".into(),
-                });
+    let auto_etag = if q.colormap_2d.is_some() {
+        None
+    } else {
+        match &selection {
+            ZarrBandSelection::Single(_) => {
+                crate::stats::auto_rescale::resolve_zarr_rescale(
+                    engine,
+                    &store,
+                    &hierarchy,
+                    &sel_var,
+                    q.group.as_deref(),
+                    q.variable.as_deref(),
+                    selection.single_band_idx(),
+                    &mut q_res.rescale,
+                    q.expression.as_deref(),
+                    q.algorithm.as_deref(),
+                    q.threshold,
+                    q.unscale,
+                    q.nodata,
+                    &validator,
+                )
+                .await?
             }
-            None
+            ZarrBandSelection::Temporal(_) => {
+                if q.rescale.as_ref().is_some_and(|r| r.is_percentile()) {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: "rescale=auto / percentile rescale is not supported with temporal_op".into(),
+                    });
+                }
+                None
+            }
         }
     };
     let q = &q_res;
@@ -3973,6 +4359,8 @@ async fn handle_preview(
     };
     render_zarr_rect(
         &store,
+        &hierarchy,
+        q.group.as_deref(),
         &sel_var,
         &geo,
         &selection,
@@ -4057,38 +4445,51 @@ async fn handle_bbox(
     };
 
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
-    let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
+    let primary_var = if q.colormap_2d.is_some() {
+        q.variables.first().map(String::as_str).or(q.variable.as_deref())
+    } else {
+        q.variable.as_deref()
+    };
+    let sel_var = select_variable(&hierarchy, q.group.as_deref(), primary_var)?;
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
-    let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
+    let selection = if q.colormap_2d.is_some() {
+        ZarrBandSelection::Single(Vec::new())
+    } else {
+        resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?
+    };
     let mut q_res = q.clone();
-    let auto_etag = match &selection {
-        ZarrBandSelection::Single(_) => {
-            crate::stats::auto_rescale::resolve_zarr_rescale(
-                engine,
-                &store,
-                &hierarchy,
-                &sel_var,
-                q.group.as_deref(),
-                q.variable.as_deref(),
-                selection.single_band_idx(),
-                &mut q_res.rescale,
-                q.expression.as_deref(),
-                q.algorithm.as_deref(),
-                q.threshold,
-                q.unscale,
-                q.nodata,
-                &validator,
-            )
-            .await?
-        }
-        ZarrBandSelection::Temporal(_) => {
-            if q.rescale.as_ref().is_some_and(|r| r.is_percentile()) {
-                return Err(ZarrError::InvalidSelection {
-                    detail: "rescale=auto / percentile rescale is not supported with temporal_op".into(),
-                });
+    let auto_etag = if q.colormap_2d.is_some() {
+        None
+    } else {
+        match &selection {
+            ZarrBandSelection::Single(_) => {
+                crate::stats::auto_rescale::resolve_zarr_rescale(
+                    engine,
+                    &store,
+                    &hierarchy,
+                    &sel_var,
+                    q.group.as_deref(),
+                    q.variable.as_deref(),
+                    selection.single_band_idx(),
+                    &mut q_res.rescale,
+                    q.expression.as_deref(),
+                    q.algorithm.as_deref(),
+                    q.threshold,
+                    q.unscale,
+                    q.nodata,
+                    &validator,
+                )
+                .await?
             }
-            None
+            ZarrBandSelection::Temporal(_) => {
+                if q.rescale.as_ref().is_some_and(|r| r.is_percentile()) {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: "rescale=auto / percentile rescale is not supported with temporal_op".into(),
+                    });
+                }
+                None
+            }
         }
     };
     let q = &q_res;
@@ -4101,6 +4502,8 @@ async fn handle_bbox(
     };
     render_zarr_rect(
         &store,
+        &hierarchy,
+        q.group.as_deref(),
         &sel_var,
         &geo,
         &selection,
@@ -6552,5 +6955,142 @@ mod tests {
         }
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn zarr_bivariate_2d_colormap_tile_preview_bbox_and_tile_cache() {
+        use http_body_util::BodyExt as _;
+
+        let root = std::env::temp_dir().join(format!("cogzilla_zarr_biv_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("lat")).unwrap();
+        std::fs::create_dir_all(root.join("lon")).unwrap();
+        std::fs::create_dir_all(root.join("bands")).unwrap();
+
+        std::fs::write(root.join(".zgroup"), r#"{"zarr_format":2}"#).unwrap();
+        std::fs::write(
+            root.join("lat/.zarray"),
+            r#"{"zarr_format":2,"shape":[4],"chunks":[4],"dtype":"<f8","fill_value":null,"order":"C","compressor":null}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("lat/.zattrs"), r#"{"_ARRAY_DIMENSIONS":["lat"],"units":"degrees_north"}"#).unwrap();
+        let lats: Vec<u8> = [30.0f64, 10.0, -10.0, -30.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        std::fs::write(root.join("lat/0"), lats).unwrap();
+
+        std::fs::write(
+            root.join("lon/.zarray"),
+            r#"{"zarr_format":2,"shape":[4],"chunks":[4],"dtype":"<f8","fill_value":null,"order":"C","compressor":null}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("lon/.zattrs"), r#"{"_ARRAY_DIMENSIONS":["lon"],"units":"degrees_east"}"#).unwrap();
+        let lons: Vec<u8> = [-30.0f64, -10.0, 10.0, 30.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        std::fs::write(root.join("lon/0"), lons).unwrap();
+
+        // Shape [2, 4, 4]: band 0 increases horizontally, band 1 increases vertically (with [3, 3] = NaN).
+        std::fs::write(
+            root.join("bands/.zarray"),
+            r#"{"zarr_format":2,"shape":[2,4,4],"chunks":[2,4,4],"dtype":"<f4","fill_value":"NaN","order":"C","dimension_separator":".","compressor":null}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("bands/.zattrs"),
+            r#"{"_ARRAY_DIMENSIONS":["band","lat","lon"]}"#,
+        )
+        .unwrap();
+        let mut chunk = Vec::with_capacity(2 * 16 * 4);
+        for b in 0..2 {
+            for r in 0..4 {
+                for c in 0..4 {
+                    let v = if b == 1 && r == 3 && c == 3 {
+                        f32::NAN
+                    } else if b == 0 {
+                        (c as f32) * 30.0
+                    } else {
+                        (r as f32) * 30.0
+                    };
+                    chunk.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        std::fs::write(root.join("bands/0.0.0"), chunk).unwrap();
+
+        let zurl = root.display().to_string();
+        let engine = Arc::new(TileEngine::with_store_and_tile_cache(
+            Arc::new(cogzilla_io::CogStore::new(16 * 1024 * 1024)),
+            16 * 1024 * 1024,
+        ));
+        let call = |uri: String, inm: Option<String>| {
+            let eng = engine.clone();
+            async move {
+                let mut builder = Request::builder().uri(uri);
+                if let Some(ref e) = inm {
+                    builder = builder.header("if-none-match", e.as_str());
+                }
+                let resp = super::super::handle_request(
+                    eng,
+                    builder.body(Full::new(Bytes::new())).unwrap(),
+                )
+                .await
+                .unwrap();
+                let st = resp.status();
+                let hdrs = resp.headers().clone();
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                (st, hdrs, body)
+            }
+        };
+
+        // 1. 2-band tile + TileCache ETag hit + different LUT changes output & ETag
+        let uri_bg = format!(
+            "/zarr/tiles/WebMercatorQuad/0/0/0.png?url={zurl}&variable=bands&bidx=1&bidx=2&colormap_2d=stevens_bluegold&rescale=0,90"
+        );
+        let (st1, hdr1, b1) = call(uri_bg.clone(), None).await;
+        assert_eq!(st1, StatusCode::OK);
+        let (w1, h1, _) = cogzilla_codec::decode_png_rgba(&b1).unwrap();
+        assert_eq!((w1, h1), (256, 256));
+        let etag1 = hdr1["etag"].to_str().unwrap().to_string();
+        let hits_before = engine.tile_cache.hits.load(Ordering::Relaxed);
+        let (st_304, _, _) = call(uri_bg, Some(etag1.clone())).await;
+        assert_eq!(st_304, StatusCode::NOT_MODIFIED);
+        assert!(engine.tile_cache.hits.load(Ordering::Relaxed) > hits_before);
+
+        let (st2, h2, b2) = call(
+            format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={zurl}&variable=bands&bidx=1&bidx=2&colormap_2d=stevens_pinkgreen&rescale=0,90"),
+            None,
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        assert_ne!(b1, b2);
+        assert_ne!(etag1, h2["etag"].to_str().unwrap());
+
+        // 2. 2-expression preview with VSUP semi-transparency + bbox endpoint
+        let (st_prev, _, b_prev) = call(
+            format!("/zarr/preview/8x8.png?url={zurl}&variable=bands&expression=b1;b2*2&colormap_2d=value_uncertainty&rescale=0,90;0,180"),
+            None,
+        )
+        .await;
+        assert_eq!(st_prev, StatusCode::OK);
+        let (pw, ph, prev_rgba) = cogzilla_codec::decode_png_rgba(&b_prev).unwrap();
+        assert_eq!((pw, ph), (8, 8));
+        // Joint nodata pixel ([3,3] in 4x4 => bottom-right [7,7] in 8x8) has alpha 0; VSUP upper rows have alpha < 255.
+        let alpha_corner = prev_rgba[(7 * 8 + 7) * 4 + 3];
+        assert_eq!(alpha_corner, 0, "NaN in band 2 must yield transparent corner");
+        assert!(prev_rgba.chunks_exact(4).any(|px| px[3] > 0 && px[3] < 255));
+
+        let (st_bbox, _, b_bbox) = call(
+            format!("/zarr/bbox/-40,-40,40,40/16x16.png?url={zurl}&variable=bands&bidx=1&bidx=2&colormap_2d=joshua_tree&rescale=0,90"),
+            None,
+        )
+        .await;
+        assert_eq!(st_bbox, StatusCode::OK);
+        let (bw, bh, _) = cogzilla_codec::decode_png_rgba(&b_bbox).unwrap();
+        assert_eq!((bw, bh), (16, 16));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

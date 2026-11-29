@@ -45,6 +45,7 @@ fn push_sel_spec(out: &mut Vec<String>, spec: &str) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ZarrParams {
     pub(super) variable: Option<String>,
+    pub(super) variables: Vec<String>,
     pub(super) group: Option<String>,
     pub(super) sel: Vec<String>,
     pub(super) snapshot: Option<String>,
@@ -58,6 +59,8 @@ pub(super) struct ZarrParams {
     pub(super) trend_unit: Option<String>,
     /// Last-wins 0-based `bidx` (`u64`, supporting >65535 time steps such as hourly ERA5).
     pub(super) bidx: Option<u64>,
+    /// All 0-based `bidx` indices in order (used by `?colormap_2d=`).
+    pub(super) bidxs: Vec<u64>,
     /// Last-wins resampling mode across `resample`/`resampling`/`reproject` (preserving explicit `nearest`).
     pub(super) resample: ResampleMode,
     /// Raw parsed `tilesize`/`tile_size`/`size` (`u32`) so out-of-range values (0, >2048) still trigger 400.
@@ -72,6 +75,7 @@ impl Default for ZarrParams {
     fn default() -> Self {
         Self {
             variable: None,
+            variables: Vec::new(),
             group: None,
             sel: Vec::new(),
             snapshot: None,
@@ -82,6 +86,7 @@ impl Default for ZarrParams {
             temporal_op: None,
             trend_unit: None,
             bidx: None,
+            bidxs: Vec::new(),
             resample: ResampleMode::Nearest,
             tilesize: None,
             coord_crs_raw_epsg: None,
@@ -208,7 +213,16 @@ pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let key = query_key(k);
         match key.as_ref() {
-            "variable" => zp.variable = Some(percent_decode(v)),
+            "variable" => {
+                let dec = percent_decode(v);
+                for part in dec.split(',') {
+                    let t = part.trim();
+                    if !t.is_empty() {
+                        zp.variables.push(t.to_string());
+                    }
+                }
+                zp.variable = Some(dec);
+            }
             "group" => zp.group = Some(percent_decode(v)),
             "sel" => zp.sel.push(percent_decode(v)),
             "snapshot" => zp.snapshot = Some(percent_decode(v)),
@@ -244,6 +258,7 @@ pub(super) fn parse_zarr_request(raw_query: &str) -> FamilyRequestParams {
                         && b >= 1
                     {
                         zp.bidx = Some(b - 1);
+                        zp.bidxs.push(b - 1);
                     }
                 }
             }
@@ -446,6 +461,8 @@ pub(crate) struct ParsedQuery {
     pub(super) colormap_explicit: bool,
     pub(super) colormap_name_set: bool,
     pub(super) colormap_type_linear: bool,
+    pub(crate) colormap_space: Option<cogzilla_kernel::ColormapSpace>,
+    pub(crate) colormap_2d: Option<String>,
     /// True when `?max_size=0` was explicitly requested (full native resolution, no overview step-down).
     pub(super) max_size_zero: bool,
     /// Optional Zarr selection parameters shared with `/stac/*` polymorphic Zarr assets.
@@ -809,6 +826,8 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         colormap_explicit: false,
         colormap_name_set: false,
         colormap_type_linear: false,
+        colormap_space: None,
+        colormap_2d: None,
         max_size_zero: false,
         zarr_variable: None,
         zarr_group: None,
@@ -1536,6 +1555,26 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                     "linear" => pq.colormap_type_linear = true,
                     "explicit" | "discrete" | "" => pq.colormap_type_linear = false,
                     _ => bad("expected colormap_type=explicit or linear"),
+                }
+            }
+            "colormap_space" => {
+                let dec = percent_decode(v);
+                let trimmed = dec.trim();
+                if trimmed.is_empty() {
+                    pq.colormap_space = None;
+                } else if let Some(sp) = cogzilla_kernel::ColormapSpace::from_str_opt(trimmed) {
+                    pq.colormap_space = Some(sp);
+                } else {
+                    bad("expected colormap_space=oklab or srgb");
+                }
+            }
+            "colormap_2d" => {
+                let dec = percent_decode(v);
+                let trimmed = dec.trim();
+                if trimmed.is_empty() {
+                    bad("colormap_2d must not be empty");
+                } else {
+                    pq.colormap_2d = Some(trimmed.to_string());
                 }
             }
             "variable" => {

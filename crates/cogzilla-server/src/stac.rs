@@ -991,6 +991,73 @@ pub fn get_colormap_image(
 }
 
 // ============================================================================
+// /colorMaps2d & /colorMaps2d/{colorMap2dId}
+// ============================================================================
+
+/// Summary JSON for `GET /colorMaps2d`.
+pub fn list_colormaps_2d_json(host: &str) -> serde_json::Value {
+    let base = host.trim_end_matches('/');
+    let names = cogzilla_kernel::BIVARIATE_COLORMAP_NAMES;
+    let links: Vec<serde_json::Value> = names
+        .iter()
+        .map(|name| {
+            serde_json::json!({
+                "id": name,
+                "href": format!("{base}/colorMaps2d/{name}"),
+                "image": format!("{base}/colorMaps2d/{name}?f=png"),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "colorMaps2d": names,
+        "links": links,
+    })
+}
+
+/// Detail JSON for `GET /colorMaps2d/{id}` — includes 4 corner RGBA samples and 3x3 stop preview.
+pub fn get_colormap_2d_json(id: &str) -> Result<serde_json::Value, EngineError> {
+    let cm = cogzilla_kernel::BivariateColormapName::from_str_opt(id)
+        .ok_or_else(|| EngineError::NotFound(format!("unknown 2D colormap '{id}'")))?;
+    let lut = cm.lut();
+    let sample = |x: u8, y: u8| -> [u8; 4] { lut.lookup_bytes(x, y) };
+    let grid_3x3: Vec<Vec<[u8; 4]>> = [0u8, 128u8, 255u8]
+        .iter()
+        .map(|&y| [0u8, 128u8, 255u8].iter().map(|&x| sample(x, y)).collect())
+        .collect();
+    Ok(serde_json::json!({
+        "id": id,
+        "size": [256, 256],
+        "space": "oklab",
+        "axes": {
+            "x": "left (0) to right (255)",
+            "y": "bottom (0) to top (255)",
+        },
+        "corners": {
+            "bottom_left": sample(0, 0),
+            "bottom_right": sample(255, 0),
+            "top_left": sample(0, 255),
+            "top_right": sample(255, 255),
+        },
+        "preview_3x3": grid_3x3,
+    }))
+}
+
+/// Render a 2D bivariate colormap legend card in PNG, JPEG, WebP, or NPY.
+pub fn get_colormap_2d_image(
+    id: &str,
+    format: cogzilla_kernel::OutputFormat,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<Bytes, EngineError> {
+    let cm = cogzilla_kernel::BivariateColormapName::from_str_opt(id)
+        .ok_or_else(|| EngineError::NotFound(format!("unknown 2D colormap '{id}'")))?;
+    let lut = cm.lut();
+    let w = width.unwrap_or(256).clamp(1, 2048);
+    let h = height.unwrap_or(256).clamp(1, 2048);
+    Ok(lut.render_legend_image(format, w, h))
+}
+
+// ============================================================================
 // /tileMatrixSets & /tileMatrixSets/{tileMatrixSetId}
 // ============================================================================
 

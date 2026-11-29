@@ -27,9 +27,9 @@ use cogzilla_kernel::png_fast::{
     encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_u8_row,
 };
 use cogzilla_kernel::{
-    BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram,
-    LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
-    encode_rgba_tile,
+    BandSource, BivariateColormapLut, BivariateStyle, ColorFormula, ColormapName, CustomColormap,
+    DemAlgorithm, ExprProgram, LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle,
+    SpectralExpr, encode_rgba_tile,
 };
 use cogzilla_proj::CoordPlan;
 
@@ -631,6 +631,16 @@ pub enum GpuBboxBands<'a> {
         srcs: &'a [BandSource<'a>],
         progs: &'a [ExprProgram; 3],
     },
+    Bivariate {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>; 2],
+    },
+    ExprBivariate {
+        cache_key: Option<MultiBandSlabKey>,
+        unique_bands: &'a [u16],
+        srcs: &'a [BandSource<'a>],
+        progs: &'a [ExprProgram; 2],
+    },
     MultiBand {
         cache_key: Option<MultiBandSlabKey>,
         srcs: &'a [BandSource<'a>],
@@ -663,6 +673,13 @@ pub enum GpuBboxOutput<'a> {
     StyledTerrain {
         resample: ResampleMode,
         format: OutputFormat,
+        return_mask: bool,
+    },
+    /// Styled 2D bivariate RGBA8 output (`?colormap_2d=`).
+    StyledBivariate {
+        style: &'a BivariateStyle,
+        lut: &'a BivariateColormapLut,
+        color_formula: Option<&'a ColorFormula>,
         return_mask: bool,
     },
     /// Raw `f32` plane(s) for `.npy`, `.tif`, `.f32`, or multi-scene mosaic fetches.
@@ -983,6 +1000,20 @@ impl GpuBackend {
                 extra,
                 direct_lookup: false,
             }) if extra.is_empty() && lut.rgba_u32.iter().all(|&p| (p >> 24) == 255) => {
+                let mut rgb = lut.rgb;
+                if let Some(cf) = color_formula {
+                    for entry in &mut rgb {
+                        let (r, g, b) = cf.apply_rgb(entry[0], entry[1], entry[2]);
+                        *entry = [r, g, b];
+                    }
+                }
+                Some(rgb)
+            }
+            Some(CustomColormap::Linear {
+                lut: Some(lut),
+                direct_lookup: false,
+                ..
+            }) if lut.rgba_u32.iter().all(|&p| (p >> 24) == 255) => {
                 let mut rgb = lut.rgb;
                 if let Some(cf) = color_formula {
                     for entry in &mut rgb {
@@ -1720,6 +1751,51 @@ impl GpuBackend {
                 GpuBboxOutput::F32 { resample },
             ) => self
                 .try_render_bbox_multiband_f32(*cache_key, coords, srcs, *resample)
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::Bivariate { cache_key, srcs },
+                GpuBboxOutput::StyledBivariate {
+                    style,
+                    lut,
+                    color_formula,
+                    return_mask,
+                },
+            ) => self
+                .try_render_bbox_bivariate(
+                    *cache_key,
+                    coords,
+                    srcs,
+                    style,
+                    lut,
+                    *color_formula,
+                    *return_mask,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::ExprBivariate {
+                    cache_key,
+                    unique_bands,
+                    srcs,
+                    progs,
+                },
+                GpuBboxOutput::StyledBivariate {
+                    style,
+                    lut,
+                    color_formula,
+                    return_mask,
+                },
+            ) => self
+                .try_render_bbox_expr_bivariate(
+                    *cache_key,
+                    coords,
+                    unique_bands,
+                    srcs,
+                    progs,
+                    style,
+                    lut,
+                    *color_formula,
+                    *return_mask,
+                )
                 .map(GpuBboxResult::Bytes),
             // Unfilled combinations fall back cleanly to the CPU path.
             _ => None,
@@ -3409,18 +3485,18 @@ impl GpuBackend {
         self.submit_rgba(job, dst_w, dst_h, style.format, return_mask)
     }
 
-    /// Compile 3 `ExprProgram`s (`[R, G, B]`) into a single packed GPU instruction buffer
-    /// referencing a unified deduplicated `unique_bands` slice (`<= 8` bands, `<= 256` total ops).
-    pub fn compile_expr_rgb_to_gpu(
-        progs: &[ExprProgram; 3],
+    /// Compile `progs` into a single packed GPU instruction buffer referencing a unified
+    /// deduplicated `unique_bands` slice (`<= 8` bands, `<= 256` total ops).
+    pub fn compile_expr_slice_to_gpu(
+        progs: &[ExprProgram],
         unique_bands: &[u16],
-    ) -> Option<(Vec<GpuInstr>, [u8; 3])> {
+    ) -> Option<(Vec<GpuInstr>, Vec<u8>)> {
         if unique_bands.is_empty() || unique_bands.len() > 8 {
             return None;
         }
         let mut packed = Vec::new();
-        let mut lens = [0u8; 3];
-        for (c, prog) in progs.iter().enumerate() {
+        let mut lens = Vec::with_capacity(progs.len());
+        for prog in progs {
             let mut instrs = Self::compile_expr_to_gpu(prog)?;
             if instrs.len() > 255 {
                 return None;
@@ -3432,13 +3508,112 @@ impl GpuBackend {
                     ins.imm_u32 = unified_slot as u32;
                 }
             }
-            lens[c] = instrs.len() as u8;
+            lens.push(instrs.len() as u8);
             packed.extend_from_slice(&instrs);
         }
         if packed.is_empty() || packed.len() > 256 {
             return None;
         }
         Some((packed, lens))
+    }
+
+    /// Compile 3 `ExprProgram`s (`[R, G, B]`) into a single packed GPU instruction buffer
+    /// referencing a unified deduplicated `unique_bands` slice (`<= 8` bands, `<= 256` total ops).
+    pub fn compile_expr_rgb_to_gpu(
+        progs: &[ExprProgram; 3],
+        unique_bands: &[u16],
+    ) -> Option<(Vec<GpuInstr>, [u8; 3])> {
+        let (packed, lens) = Self::compile_expr_slice_to_gpu(progs, unique_bands)?;
+        Some((packed, [lens[0], lens[1], lens[2]]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_bivariate(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>; 2],
+        style: &BivariateStyle,
+        lut: &BivariateColormapLut,
+        color_formula: Option<&ColorFormula>,
+        return_mask: bool,
+    ) -> Option<Bytes> {
+        let gpu_mode = map_resample_on(style.resample, &coords)?;
+        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        if dst_w == 0 || dst_h == 0 || !is_rgba_format(style.format) {
+            return None;
+        }
+        let eff_lut: std::borrow::Cow<'_, BivariateColormapLut> = match color_formula {
+            Some(cf) => std::borrow::Cow::Owned(lut.with_color_formula(cf)),
+            None => std::borrow::Cow::Borrowed(lut),
+        };
+        let (active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
+            cache_key,
+            srcs,
+            multiband_policy_op(gpu_mode),
+            dst_w * dst_h,
+            coord_upload_bytes,
+            dst_w * dst_h * 4,
+            active,
+        )?;
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let job = CoalescedJob::Bivariate {
+            slab,
+            plan,
+            mode: gpu_mode,
+            rescale_min: style.rescale_min,
+            rescale_max: style.rescale_max,
+            lut_u32: Arc::clone(&eff_lut.rgba_u32),
+        };
+        self.submit_rgba(job, dst_w, dst_h, style.format, return_mask)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_expr_bivariate(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        unique_bands: &[u16],
+        srcs: &[BandSource<'_>],
+        progs: &[ExprProgram; 2],
+        style: &BivariateStyle,
+        lut: &BivariateColormapLut,
+        color_formula: Option<&ColorFormula>,
+        return_mask: bool,
+    ) -> Option<Bytes> {
+        let gpu_mode = map_resample_on(style.resample, &coords)?;
+        let (instrs, lens) = Self::compile_expr_slice_to_gpu(progs, unique_bands)?;
+        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        if dst_w == 0 || dst_h == 0 || srcs.len() != unique_bands.len() || !is_rgba_format(style.format) {
+            return None;
+        }
+        let eff_lut: std::borrow::Cow<'_, BivariateColormapLut> = match color_formula {
+            Some(cf) => std::borrow::Cow::Owned(lut.with_color_formula(cf)),
+            None => std::borrow::Cow::Borrowed(lut),
+        };
+        let (active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
+            cache_key,
+            srcs,
+            multiband_policy_op(gpu_mode),
+            dst_w * dst_h,
+            coord_upload_bytes,
+            dst_w * dst_h * 4,
+            active,
+        )?;
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let job = CoalescedJob::ExprBivariate {
+            slab,
+            plan,
+            mode: gpu_mode,
+            instrs,
+            lens: [lens[0], lens[1]],
+            rescale_min: style.rescale_min,
+            rescale_max: style.rescale_max,
+            lut_u32: Arc::clone(&eff_lut.rgba_u32),
+        };
+        self.submit_rgba(job, dst_w, dst_h, style.format, return_mask)
     }
 
     /// Attempt GPU-accelerated 3-expression `CustomExprRgb` rendering (with optional fused

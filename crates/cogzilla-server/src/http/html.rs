@@ -15,6 +15,8 @@ pub(crate) fn offers_html(path: &str) -> bool {
         | ["tileMatrixSets", _]
         | ["colorMaps"]
         | ["colorMaps", _]
+        | ["colorMaps2d"]
+        | ["colorMaps2d", _]
         | ["algorithms"]
         | ["algorithms", _]
         | ["conformance"] => true,
@@ -432,6 +434,8 @@ mod tests {
             "/tileMatrixSets/WebMercatorQuad",
             "/colorMaps",
             "/colorMaps/viridis",
+            "/colorMaps2d",
+            "/colorMaps2d/stevens_bluegold",
             "/algorithms",
             "/algorithms/hillshade",
             "/conformance",

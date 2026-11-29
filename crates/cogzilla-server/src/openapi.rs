@@ -121,6 +121,8 @@ fn common_band_render_params() -> Vec<Value> {
         q_str("colormap_name", false, "Named rio-tiler colormap"),
         q_str("colormap", false, "JSON-encoded custom discrete or interval colormap"),
         q_str("colormap_type", false, "Colormap type (explicit or linear)"),
+        q_str("colormap_space", false, "Interpolation color space for linear/2D colormaps (srgb or oklab)"),
+        q_str("colormap_2d", false, "2D bivariate colormap preset (stevens_bluegold, stevens_pinkgreen, joshua_tree, brewer_div_seq, value_uncertainty) or JSON N x M grid"),
         q_bool("return_mask", false, "Include alpha/validity mask in output"),
         q_str("algorithm", false, "Raster algorithm (hillshade, slope, aspect, contours, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, ...)"),
         q_str("algorithm_params", false, "JSON-encoded algorithm parameters"),
@@ -799,6 +801,20 @@ pub fn build_openapi_spec() -> Value {
         ], "application/json") }),
     );
     paths.insert(
+        "/colorMaps2d".into(),
+        json!({ "get": op("ColorMaps", "List built-in 2D bivariate colormaps", vec![q_str("f", false, "Response format (json or html)")], "application/json") }),
+    );
+    paths.insert(
+        "/colorMaps2d/{colorMap2dId}".into(),
+        json!({ "get": op("ColorMaps", "Get 2D bivariate colormap definition or 2D legend image", vec![
+            path_param("colorMap2dId", "string", "2D bivariate colormap identifier"),
+            q_str("f", false, "Response format (json, html, png, jpg, webp, npy)"),
+            q_str("format", false, "Alias for f"),
+            q_int("width", "Legend width"),
+            q_int("height", "Legend height"),
+        ], "application/json") }),
+    );
+    paths.insert(
         "/tileMatrixSets".into(),
         json!({ "get": op("OGC Tiles", "List supported OGC TileMatrixSets", vec![q_str("f", false, "Response format (json or html)")], "application/json") }),
     );
@@ -1130,6 +1146,7 @@ mod tests {
             ("{height}", "64"),
             ("{algorithmId}", "hillshade"),
             ("{colorMapId}", "viridis"),
+            ("{colorMap2dId}", "stevens_bluegold"),
             ("{render_id}", "default"),
             ("{name}", "x"),
         ] {

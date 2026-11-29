@@ -1876,9 +1876,9 @@ async fn handle_tile(
     let custom_cmap = pq
         .custom_colormap_json
         .as_deref()
-        .map(|j| CustomColormap::from_json_str_with_type(j, !pq.rescale.is_empty(), pq.colormap_type_linear))
+        .map(|j| super::parse_custom_colormap(j, !pq.rescale.is_empty(), pq.colormap_type_linear, pq.colormap_space))
         .transpose()
-        .map_err(PmTilesRouteError::BadRequest)?;
+        .map_err(|e| PmTilesRouteError::BadRequest(e.to_string()))?;
 
     let mut active_archive = archive;
     let mut rendered = engine
@@ -2321,7 +2321,10 @@ async fn render_pmtiles_decoded(
         && (out_dim == 256 || out_dim == 512)
         && !matches!(
             bands,
-            BandRequest::MultiBand { .. } | BandRequest::CustomExprMulti { .. }
+            BandRequest::MultiBand { .. }
+                | BandRequest::CustomExprMulti { .. }
+                | BandRequest::BivariateBands { .. }
+                | BandRequest::BivariateExpr { .. }
         );
 
     let raw_bytes = if can_fast_n {
@@ -3172,6 +3175,61 @@ fn render_pmtiles_general_raster(
                     }
                 }
             }
+            if let Some(a) = sample_alpha_plane() {
+                apply_continuous_alpha_to_rgba(&mut rgba, &a);
+            }
+            if let Some(cf) = color_formula {
+                cf.apply_buffer_in_place(&mut rgba, 4);
+            }
+            Ok(encode_rgba_output(w, h, &rgba, format, pq.return_mask))
+        }
+        BandRequest::BivariateBands {
+            bands_1based,
+            rescale_min,
+            rescale_max,
+            lut,
+        } => {
+            let p0 = sample_band(bands_1based[0].saturating_sub(1) as usize)?;
+            let p1 = sample_band(bands_1based[1].saturating_sub(1) as usize)?;
+            let mut rgba = vec![0u8; w * h * 4];
+            cogzilla_kernel::render_bivariate_planes_rgba(
+                &p0,
+                &p1,
+                *rescale_min,
+                *rescale_max,
+                lut,
+                &mut rgba,
+            );
+            if let Some(a) = sample_alpha_plane() {
+                apply_continuous_alpha_to_rgba(&mut rgba, &a);
+            }
+            if let Some(cf) = color_formula {
+                cf.apply_buffer_in_place(&mut rgba, 4);
+            }
+            Ok(encode_rgba_output(w, h, &rgba, format, pq.return_mask))
+        }
+        BandRequest::BivariateExpr {
+            progs,
+            rescale_min,
+            rescale_max,
+            lut,
+        } => {
+            let unique_bands = super::collect_bivariate_expr_bands(progs);
+            let mut planes: Vec<Vec<f32>> = Vec::with_capacity(unique_bands.len());
+            for &b in &unique_bands {
+                planes.push(sample_band(b.saturating_sub(1) as usize)?);
+            }
+            let npix = w * h;
+            let (px, py) = super::eval_bivariate_expr_planes(progs, &unique_bands, &planes, npix);
+            let mut rgba = vec![0u8; npix * 4];
+            cogzilla_kernel::render_bivariate_planes_rgba(
+                &px,
+                &py,
+                *rescale_min,
+                *rescale_max,
+                lut,
+                &mut rgba,
+            );
             if let Some(a) = sample_alpha_plane() {
                 apply_continuous_alpha_to_rgba(&mut rgba, &a);
             }

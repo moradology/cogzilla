@@ -573,6 +573,25 @@ fn build_auto_channels(
         return Ok((ch, false));
     }
 
+    if pq.bidx.is_empty() && default_bands == 2 && pq.colormap_2d.is_some() {
+        let fallback = default_for_sample(sample_type, false);
+        return Ok((
+            vec![
+                AutoChannel::Band {
+                    stack_band_1based: 1,
+                    fallback,
+                    cache_tag: "b1".to_string(),
+                },
+                AutoChannel::Band {
+                    stack_band_1based: 2,
+                    fallback,
+                    cache_tag: "b2".to_string(),
+                },
+            ],
+            false,
+        ));
+    }
+
     if pq.bidx.len() == 3 || (pq.bidx.is_empty() && default_bands >= 3) {
         let bs = if pq.bidx.len() == 3 {
             [pq.bidx[0], pq.bidx[1], pq.bidx[2]]
@@ -917,6 +936,11 @@ pub(crate) async fn resolve_cog_rescale(
     } else if channels.len() == 3 && pq.rescale.len() > 1 {
         return Err(EngineError::BadRequest(format!(
             "rescale count ({}) does not match band count (3); expected 1 or 3 rescale ranges",
+            pq.rescale.len()
+        )));
+    } else if channels.len() == 2 && pq.colormap_2d.is_some() && pq.rescale.len() > 2 {
+        return Err(EngineError::BadRequest(format!(
+            "rescale count ({}) does not match bivariate channel count (2); expected 1 or 2 rescale ranges",
             pq.rescale.len()
         )));
     } else if channels.len() == 1 && pq.rescale.len() > 1 {

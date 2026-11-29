@@ -1,8 +1,33 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+/// Interpolation color space for continuous linear and 2D bivariate colormap ramps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColormapSpace {
+    #[default]
+    Srgb,
+    Oklab,
+}
+
+impl ColormapSpace {
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "srgb" => Some(Self::Srgb),
+            "oklab" => Some(Self::Oklab),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Srgb => "srgb",
+            Self::Oklab => "oklab",
+        }
+    }
+}
+
 /// Parse a TiTiler JSON color value: `[r, g, b]` / `[r, g, b, a]` or `"#rrggbb"` / `"#rrggbbaa"`.
-fn parse_json_rgba(v: &serde_json::Value) -> Option<[u8; 4]> {
+pub(crate) fn parse_json_rgba(v: &serde_json::Value) -> Option<[u8; 4]> {
     if let Some(arr) = v.as_array() {
         if arr.len() >= 3 {
             let r = arr[0].as_u64().unwrap_or(0).min(255) as u8;
@@ -45,6 +70,9 @@ pub enum CustomColormap {
     Linear {
         /// Sorted `(stop_value, [r, g, b, a])` control points.
         stops: Vec<(f32, [u8; 4])>,
+        space: ColormapSpace,
+        /// Pre-baked 256-entry LUT when `!direct_lookup` (`?rescale=` was supplied).
+        lut: Option<Box<ColormapLut>>,
         direct_lookup: bool,
     },
     Intervals {
@@ -85,6 +113,18 @@ impl CustomColormap {
         rescale_explicit: bool,
         linear: bool,
     ) -> Result<Self, String> {
+        Self::from_json_str_with_type_and_space(json_str, rescale_explicit, linear, ColormapSpace::Srgb)
+    }
+
+    /// Parse a TiTiler custom JSON colormap with optional `colormap_type=linear` and
+    /// interpolation color space (`Srgb` or `Oklab`). Rescaled linear ramps are pre-baked into a
+    /// 256-entry `ColormapLut` at parse time so CPU and GPU share the `O(1)` lookup path.
+    pub fn from_json_str_with_type_and_space(
+        json_str: &str,
+        rescale_explicit: bool,
+        linear: bool,
+        space: ColormapSpace,
+    ) -> Result<Self, String> {
         let val: serde_json::Value =
             serde_json::from_str(json_str).map_err(|e| format!("invalid colormap JSON: {e}"))?;
         if let Some(obj) = val.as_object() {
@@ -107,9 +147,24 @@ impl CustomColormap {
                 }
                 stops.sort_by(|a, b| a.0.total_cmp(&b.0));
                 stops.dedup_by(|a, b| a.0 == b.0);
+                let direct_lookup = !rescale_explicit;
+                let lut = if !direct_lookup {
+                    let mut rgba_u32 = [0u32; 256];
+                    let mut rgb = [[0u8; 3]; 256];
+                    for i in 0..256 {
+                        let c = eval_linear_stops(&stops, i as f32, space);
+                        rgb[i] = [c[0], c[1], c[2]];
+                        rgba_u32[i] = u32::from_le_bytes(c);
+                    }
+                    Some(Box::new(ColormapLut::new(rgba_u32, rgb)))
+                } else {
+                    None
+                };
                 return Ok(Self::Linear {
                     stops,
-                    direct_lookup: !rescale_explicit,
+                    space,
+                    lut,
+                    direct_lookup,
                 });
             }
             let mut rgba_u32 = [0u32; 256];
@@ -208,45 +263,20 @@ impl CustomColormap {
             }
             Self::Linear {
                 stops,
+                space,
+                lut,
                 direct_lookup,
             } => {
+                if let Some(lut) = lut {
+                    let idx = ((v - rescale_min) * inv_range).clamp(0.0, 255.0) as usize;
+                    return lut.rgba_u32[idx].to_le_bytes();
+                }
                 let x = if *direct_lookup {
                     v
                 } else {
                     ((v - rescale_min) * inv_range).clamp(0.0, 255.0)
                 };
-                if stops.is_empty() {
-                    return [0, 0, 0, 0];
-                }
-                if x <= stops[0].0 {
-                    return stops[0].1;
-                }
-                let last = stops.len() - 1;
-                if x >= stops[last].0 {
-                    return stops[last].1;
-                }
-                let hi_idx = stops.partition_point(|&(k, _)| k < x);
-                if hi_idx == 0 {
-                    return stops[0].1;
-                }
-                let (k0, c0) = stops[hi_idx - 1];
-                let (k1, c1) = stops[hi_idx];
-                let span = k1 - k0;
-                if span <= 0.0 {
-                    return c1;
-                }
-                let t = ((x - k0) / span).clamp(0.0, 1.0);
-                let lerp = |a: u8, b: u8| -> u8 {
-                    (a as f32 + t * (b as f32 - a as f32))
-                        .round()
-                        .clamp(0.0, 255.0) as u8
-                };
-                [
-                    lerp(c0[0], c1[0]),
-                    lerp(c0[1], c1[1]),
-                    lerp(c0[2], c1[2]),
-                    lerp(c0[3], c1[3]),
-                ]
+                eval_linear_stops(stops, x, *space)
             }
             Self::Intervals {
                 intervals,
@@ -264,6 +294,47 @@ impl CustomColormap {
                 }
                 [0, 0, 0, 0]
             }
+        }
+    }
+}
+
+#[inline]
+fn eval_linear_stops(stops: &[(f32, [u8; 4])], x: f32, space: ColormapSpace) -> [u8; 4] {
+    if stops.is_empty() {
+        return [0, 0, 0, 0];
+    }
+    if x <= stops[0].0 {
+        return stops[0].1;
+    }
+    let last = stops.len() - 1;
+    if x >= stops[last].0 {
+        return stops[last].1;
+    }
+    let hi_idx = stops.partition_point(|&(k, _)| k < x);
+    if hi_idx == 0 {
+        return stops[0].1;
+    }
+    let (k0, c0) = stops[hi_idx - 1];
+    let (k1, c1) = stops[hi_idx];
+    let span = k1 - k0;
+    if span <= 0.0 {
+        return c1;
+    }
+    let t = ((x - k0) / span).clamp(0.0, 1.0);
+    match space {
+        ColormapSpace::Oklab => crate::oklab::lerp_oklab_rgba(c0, c1, t),
+        ColormapSpace::Srgb => {
+            let lerp = |a: u8, b: u8| -> u8 {
+                (a as f32 + t * (b as f32 - a as f32))
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            [
+                lerp(c0[0], c1[0]),
+                lerp(c0[1], c1[1]),
+                lerp(c0[2], c1[2]),
+                lerp(c0[3], c1[3]),
+            ]
         }
     }
 }
@@ -521,5 +592,66 @@ mod tests {
         assert_eq!(mid[1], 0);
         assert!((mid[2] as i32 - 128).abs() <= 1);
         assert_eq!(mid[3], 255);
+    }
+
+    #[test]
+    fn custom_colormap_linear_oklab_preserves_perceptual_lightness_and_bakes_lut() {
+        let json = r##"{"0":"#0000ff","255":"#ff0000"}"##;
+        let oklab_direct = CustomColormap::from_json_str_with_type_and_space(
+            json,
+            false,
+            true,
+            ColormapSpace::Oklab,
+        )
+        .unwrap();
+        let srgb_direct = CustomColormap::from_json_str_with_type_and_space(
+            json,
+            false,
+            true,
+            ColormapSpace::Srgb,
+        )
+        .unwrap();
+        assert_eq!(oklab_direct.lookup(0.0, 0.0, 1.0), [0, 0, 255, 255]);
+        assert_eq!(oklab_direct.lookup(255.0, 0.0, 1.0), [255, 0, 0, 255]);
+
+        let mid_ok = oklab_direct.lookup(127.5, 0.0, 1.0);
+        let mid_sr = srgb_direct.lookup(127.5, 0.0, 1.0);
+        // sRGB midpoint is dark muddy purple [128, 0, 128]; OKLab midpoint maintains smooth lightness
+        // between blue (L~0.452) and red (L~0.628) -> L~0.54 (brighter magenta/purple, not dark gray).
+        assert_ne!(mid_ok, mid_sr);
+        let l_blue = crate::oklab::srgb_to_oklab([0, 0, 255])[0];
+        let l_red = crate::oklab::srgb_to_oklab([255, 0, 0])[0];
+        let l_mid_ok = crate::oklab::srgb_to_oklab([mid_ok[0], mid_ok[1], mid_ok[2]])[0];
+        let l_mid_sr = crate::oklab::srgb_to_oklab([mid_sr[0], mid_sr[1], mid_sr[2]])[0];
+        let expected_l = 0.5 * (l_blue + l_red);
+        assert!(
+            (l_mid_ok - expected_l).abs() < 0.03,
+            "OKLab midpoint lightness {l_mid_ok} should be close to {expected_l} (got rgb {mid_ok:?})"
+        );
+        assert!(
+            l_mid_ok > l_mid_sr + 0.05,
+            "OKLab midpoint ({l_mid_ok}) must be significantly brighter/less muddy than sRGB ({l_mid_sr})"
+        );
+
+        // Rescaled linear ramp pre-bakes 256-entry ColormapLut.
+        let baked = CustomColormap::from_json_str_with_type_and_space(
+            json,
+            true,
+            true,
+            ColormapSpace::Oklab,
+        )
+        .unwrap();
+        assert!(!baked.uses_direct_lookup());
+        match &baked {
+            CustomColormap::Linear { lut: Some(lut), .. } => {
+                assert_eq!(lut.rgb[0], [0, 0, 255]);
+                assert_eq!(lut.rgb[255], [255, 0, 0]);
+                assert_eq!(
+                    baked.lookup(50.0, 0.0, 255.0 / 100.0),
+                    [lut.rgb[127][0], lut.rgb[127][1], lut.rgb[127][2], 255]
+                );
+            }
+            _ => panic!("expected pre-baked Linear LUT"),
+        }
     }
 }

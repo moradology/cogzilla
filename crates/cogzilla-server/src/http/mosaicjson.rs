@@ -778,7 +778,9 @@ if method == Method::GET
                         let dst_crs = tms_def.crs_model()?;
                         let wgs = bbox_to_wgs84(tb, Some(&dst_crs))?;
                         let urls = query_mosaicjson_wgs84_bbox(&mj, wgs);
-                        let empty_default_bands = if pq.bidx.is_empty()
+                        let empty_default_bands = if pq.bidx.is_empty() && pq.colormap_2d.is_some() {
+                            2
+                        } else if pq.bidx.is_empty()
                             && (pq.colormap_explicit || pq.custom_colormap_json.is_some())
                         {
                             1
@@ -857,7 +859,9 @@ if method == Method::GET
                         buf_bbox[3],
                     );
                     if urls.is_empty() {
-                        let empty_default_bands = if pq.bidx.is_empty()
+                        let empty_default_bands = if pq.bidx.is_empty() && pq.colormap_2d.is_some() {
+                            2
+                        } else if pq.bidx.is_empty()
                             && (pq.colormap_explicit || pq.custom_colormap_json.is_some())
                         {
                             1
@@ -1568,7 +1572,9 @@ async fn render_scene_catalog_tile(
         .get_or_render(cache_key, || async move {
             let urls = urls_prefetched;
             if urls.is_empty() {
-                let empty_default_bands = if pq.bidx.is_empty()
+                let empty_default_bands = if pq.bidx.is_empty() && pq.colormap_2d.is_some() {
+                    2
+                } else if pq.bidx.is_empty()
                     && (pq.colormap_explicit || pq.custom_colormap_json.is_some())
                 {
                     1

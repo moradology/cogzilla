@@ -496,6 +496,18 @@ pub(crate) async fn render_mixed_raster_bbox(
                 }
             }
         }
+        BandRequest::BivariateExpr { progs, .. } => {
+            for p in progs {
+                for &b in &p.used_bands {
+                    push_b(b)?;
+                }
+            }
+        }
+        BandRequest::BivariateBands { bands_1based, .. } => {
+            for &b in bands_1based {
+                push_b(b)?;
+            }
+        }
         BandRequest::MultiBand { bands_1based }
         | BandRequest::Speckle { bands_1based, .. } => {
             for &b in bands_1based {
@@ -691,6 +703,29 @@ pub(crate) async fn render_mixed_raster_bbox(
             }
         }
         BandRequest::CustomExprMulti { progs } => {
+            expr_multi_masks.resize_with(progs.len(), || None);
+            for (p_idx, prog) in progs.iter().enumerate() {
+                if !prog_needs_mask(prog) {
+                    continue;
+                }
+                expr_multi_masks[p_idx] = Some(
+                    resolve_expr_footprint_mask(
+                        engine,
+                        assets,
+                        prog,
+                        eff_bbox,
+                        eff_crs,
+                        w,
+                        h,
+                        poly_mask,
+                        &mask_band,
+                        &mut single_cog_masks,
+                    )
+                    .await?,
+                );
+            }
+        }
+        BandRequest::BivariateExpr { progs, .. } => {
             expr_multi_masks.resize_with(progs.len(), || None);
             for (p_idx, prog) in progs.iter().enumerate() {
                 if !prog_needs_mask(prog) {
@@ -1006,6 +1041,29 @@ pub(crate) async fn render_mixed_raster_bbox(
                 }
                 progs.len().max(1)
             }
+            BandRequest::BivariateExpr { progs, .. } => {
+                for (p_idx, prog) in progs.iter().enumerate() {
+                    let p_refs: Vec<&[f32]> =
+                        prog.used_bands.iter().map(|&b| get_plane(b)).collect();
+                    let mut vals = [0.0f32; 16];
+                    let k = p_refs.len().min(16);
+                    for i in 0..npix {
+                        if expr_multi_masks
+                            .get(p_idx)
+                            .and_then(|m| m.as_ref())
+                            .is_some_and(|m| !m[i])
+                        {
+                            out.put_slice(&f32::NAN.to_le_bytes());
+                            continue;
+                        }
+                        for j in 0..k {
+                            vals[j] = p_refs[j][i];
+                        }
+                        out.put_slice(&prog.eval(&vals[..k]).to_le_bytes());
+                    }
+                }
+                2
+            }
             BandRequest::MultiBand { bands_1based } => {
                 for &b1 in bands_1based {
                     for &v in get_plane(b1) {
@@ -1013,6 +1071,14 @@ pub(crate) async fn render_mixed_raster_bbox(
                     }
                 }
                 bands_1based.len().max(1)
+            }
+            BandRequest::BivariateBands { bands_1based, .. } => {
+                for &b1 in bands_1based {
+                    for &v in get_plane(b1) {
+                        out.put_slice(&v.to_le_bytes());
+                    }
+                }
+                2
             }
             BandRequest::Speckle { .. } => {
                 let outs = speckle_outputs.as_deref().unwrap_or(&[]);
@@ -1285,6 +1351,63 @@ pub(crate) async fn render_mixed_raster_bbox(
                 "unsupported bidx count {} for visual image output (expected 1 or 3 bands; use .tif, .npy, or .f32)",
                 bands_1based.len()
             )));
+        }
+        BandRequest::BivariateBands {
+            bands_1based,
+            rescale_min,
+            rescale_max,
+            lut,
+        } => {
+            cogzilla_kernel::render_bivariate_planes_rgba(
+                &get_plane(bands_1based[0])[..npix],
+                &get_plane(bands_1based[1])[..npix],
+                *rescale_min,
+                *rescale_max,
+                lut,
+                &mut rgba,
+            );
+        }
+        BandRequest::BivariateExpr {
+            progs,
+            rescale_min,
+            rescale_max,
+            lut,
+        } => {
+            let p_refs: [Vec<&[f32]>; 2] = [
+                progs[0].used_bands.iter().map(|&b| get_plane(b)).collect(),
+                progs[1].used_bands.iter().map(|&b| get_plane(b)).collect(),
+            ];
+            let inv = [
+                255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
+                255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
+            ];
+            let mut vals = [0.0f32; 16];
+            for i in 0..npix {
+                let mut ch = [f32::NAN; 2];
+                for c in 0..2 {
+                    if expr_multi_masks
+                        .get(c)
+                        .and_then(|m| m.as_ref())
+                        .is_some_and(|m| !m[i])
+                    {
+                        ch[c] = f32::NAN;
+                        break;
+                    }
+                    let k = p_refs[c].len().min(16);
+                    for j in 0..k {
+                        vals[j] = p_refs[c][j][i];
+                    }
+                    ch[c] = progs[c].eval(&vals[..k]);
+                }
+                let px = cogzilla_kernel::bivariate_pixel(
+                    ch[0],
+                    ch[1],
+                    *rescale_min,
+                    inv,
+                    lut,
+                );
+                rgba[i * 4..i * 4 + 4].copy_from_slice(&px);
+            }
         }
         BandRequest::Speckle {
             rescale_min,

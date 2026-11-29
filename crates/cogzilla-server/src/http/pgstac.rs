@@ -2649,6 +2649,8 @@ struct Look<'a> {
     colormap: ColormapName,
     /// The request's own colour map, given as JSON: classes or intervals of values.
     custom: Option<&'a MosaicColormap>,
+    /// Optional 2D bivariate colormap lookup table (`?colormap_2d=...`).
+    bivariate: Option<&'a cogzilla_kernel::BivariateColormapLut>,
     formula: Option<&'a cogzilla_kernel::ColorFormula>,
     /// The format asked for and its media type; `None` leaves it to the mask.
     asked: Option<(OutputFormat, &'static str)>,
@@ -2709,9 +2711,19 @@ impl PlanesTile {
                 if look.custom.is_some() && selected.bands != 1 {
                     return Err(EngineError::BadRequest("Source data must be 1 band".into()));
                 }
+                if look.bivariate.is_some() && selected.bands != 2 {
+                    return Err(EngineError::BadRequest(format!(
+                        "colormap_2d requires 2 bands, got {}",
+                        selected.bands
+                    )));
+                }
                 // An array of the values as they are, when nothing was asked that turns
                 // them into a picture's bytes.
-                let shown = !look.rescale.is_empty() || look.mapped || look.custom.is_some() || look.formula.is_some();
+                let shown = !look.rescale.is_empty()
+                    || look.mapped
+                    || look.custom.is_some()
+                    || look.bivariate.is_some()
+                    || look.formula.is_some();
                 // The type those values are in, resolved through the shared ArrayRule (#538).
                 let kind = || {
                     let math_of = || {
@@ -2742,7 +2754,12 @@ impl PlanesTile {
                 }
                 // An array of rescaled values and nothing else: each band's bytes, however
                 // many bands there are.
-                if matches!(look.asked, Some((OutputFormat::Npy, _))) && !look.mapped && look.custom.is_none() && look.formula.is_none() {
+                if matches!(look.asked, Some((OutputFormat::Npy, _)))
+                    && !look.mapped
+                    && look.custom.is_none()
+                    && look.bivariate.is_none()
+                    && look.formula.is_none()
+                {
                     // One range for each band when there are as many; the first for all otherwise.
                     let range = |band: usize| match look.rescale {
                         [] => default,
@@ -2769,14 +2786,43 @@ impl PlanesTile {
                 if before_map.is_some() {
                     formula = None;
                 }
-                let rgba = paint_bands(&selected, pixels, look.rescale, default, look.colormap, look.custom, before_map).map_err(|bands| {
-                    EngineError::BadRequest(format!(
-                        "Could not encode array of shape ({bands},{height},{width}) and of datatype `uint8` using {driver} driver"
-                    ))
-                })?;
+                let rgba = if let Some(biv) = look.bivariate {
+                    let b_def = if math { (-1.0, 1.0) } else { super::default_rescale_for_dtype(sample_type, false) };
+                    let (r0, r1) = match look.rescale {
+                        [] => (b_def, b_def),
+                        [one] => (*one, *one),
+                        several => (several[0], several[1]),
+                    };
+                    let mut buf = vec![0u8; pixels * 4];
+                    cogzilla_kernel::render_bivariate_planes_rgba(
+                        &selected.values[..pixels],
+                        &selected.values[pixels..2 * pixels],
+                        [r0.0, r1.0],
+                        [r0.1, r1.1],
+                        biv,
+                        &mut buf,
+                    );
+                    buf
+                } else {
+                    paint_bands(&selected, pixels, look.rescale, default, look.colormap, look.custom, before_map).map_err(|bands| {
+                        EngineError::BadRequest(format!(
+                            "Could not encode array of shape ({bands},{height},{width}) and of datatype `uint8` using {driver} driver"
+                        ))
+                    })?
+                };
                 // Under a colour map of the request's own, a pixel is there when its colour
                 // is not wholly transparent: that is the mask TiTiler picks a format by.
-                let full = if look.custom.is_some() { rgba.chunks_exact(4).all(|p| p[3] != 0) } else { full };
+                let full = if let Some(biv) = look.bivariate {
+                    if biv.all_opaque {
+                        full
+                    } else {
+                        rgba.chunks_exact(4).all(|p| p[3] == 255)
+                    }
+                } else if look.custom.is_some() {
+                    rgba.chunks_exact(4).all(|p| p[3] != 0)
+                } else {
+                    full
+                };
                 (rgba, selected.bands, full)
             }
         };
@@ -2787,7 +2833,7 @@ impl PlanesTile {
             None => parse_ext_format(if full { "jpg" } else { "png" }, None, look.jpeg_quality)?,
         };
         // Two bands and a mask are three bands to GDAL, and JPEG has no such picture.
-        if bands == 2 && matches!(asked.0, OutputFormat::Jpeg { .. }) {
+        if bands == 2 && look.bivariate.is_none() && matches!(asked.0, OutputFormat::Jpeg { .. }) {
             return Err(EngineError::BadRequest(format!(
                 "Could not encode array of shape (2,{height},{width}) and of datatype `uint8` using JPEG driver"
             )));
@@ -3092,7 +3138,7 @@ fn renderer_assets(pq: &mut ParsedQuery, query: &MosaicQuery) -> Result<Vec<Stri
                 if pq.expr_raw.is_some() {
                     return Err(unsupported("an `expression` on top of an asset's own expression"));
                 }
-                if expression.contains(';') {
+                if expression.contains(';') && pq.colormap_2d.is_none() {
                     return Err(unsupported("an asset expression with several results"));
                 }
                 pq.expr_raw = Some(expression.clone());
@@ -3100,7 +3146,9 @@ fn renderer_assets(pq: &mut ParsedQuery, query: &MosaicQuery) -> Result<Vec<Stri
                 if pq.expr_raw.is_some() {
                     return Err(unsupported("an `expression` over bands chosen with `bidx`"));
                 }
-                if !matches!(indexes.len(), 1 | 3) {
+                let supported_bands = matches!(indexes.len(), 1 | 3)
+                    || (pq.colormap_2d.is_some() && indexes.len() == 2);
+                if !supported_bands {
                     return Err(unsupported("`bidx` with a number of bands other than one or three"));
                 }
                 pq.bidx = indexes.clone();
@@ -3443,10 +3491,21 @@ async fn part_image_of(
         Ok(map) => map.flatten(),
         Err(e) => return detail(StatusCode::BAD_REQUEST, e),
     };
+    let bivariate = match super::resolve_bivariate_colormap(&pq) {
+        Ok(b) => b,
+        Err(e) => return engine_error(&e),
+    };
+    if bivariate.is_some() && pq.algorithm.is_some() {
+        return detail(StatusCode::BAD_REQUEST, "colormap_2d cannot be combined with algorithm");
+    }
     // So is a `nodata` of the request's own: the renderer on this road reads the raster's.
     // And a NumPy array, which is written from planes in the data's own type.
     let array = matches!(ext.or(pq.format_param.as_deref()), Some("npy"));
-    let planes_needed = wants_planes(&pq, &query) || custom.is_some() || pq.nodata.is_some() || (array && pq.algorithm.is_none());
+    let planes_needed = wants_planes(&pq, &query)
+        || custom.is_some()
+        || bivariate.is_some()
+        || pq.nodata.is_some()
+        || (array && pq.algorithm.is_none());
     let planes_preferred = nearest && pq.algorithm.is_none() && planes_can;
     // The box is given in `coord_crs` and drawn in `dst_crs`, which defaults to `coord_crs`.
     // Supports WGS84 (EPSG:4326), Web Mercator (EPSG:3857), and arbitrary projected CRSs (e.g. UTM).
@@ -3658,6 +3717,7 @@ async fn part_image_of(
                 colormap: pq.colormap,
                 mapped: pq.colormap_explicit,
                 custom: custom.as_ref(),
+                bivariate: bivariate.as_deref(),
                 formula: formula.as_ref(),
                 asked: format.map(|(f, ct)| (f, if explicit.as_deref() == Some("jpg") { "image/jpg" } else { ct })),
                 jpeg_quality: pq.jpeg_quality,
@@ -3705,7 +3765,7 @@ async fn part_image_of(
                 if cogs.len() > 1 { cogs.len() as u16 } else { full.samples_per_pixel };
             // The renderer's bands are one or three: ranges that are not one each are the
             // first for all, as TiTiler has it (the shared routes refuse two for one band).
-            if pq.rescale.len() > 1 && pq.rescale.len() != 3 {
+            if pq.rescale.len() > 1 && pq.rescale.len() != 3 && pq.colormap_2d.is_none() {
                 pq.rescale.truncate(1);
             }
             let mut bands = build_band_request(&pq, default_bands, full.sample_type)?;

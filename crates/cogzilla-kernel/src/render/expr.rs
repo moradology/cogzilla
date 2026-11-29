@@ -480,6 +480,150 @@ pub fn render_bandmath<const N: usize>(
     }
 }
 
+pub(super) struct BandRowSampler<'a, 'b, const N: usize> {
+    plan: &'a CoordPlan<N>,
+    srcs: &'a [BandSource<'b>],
+    resample: ResampleMode,
+    all_clean: bool,
+    single_bands: Vec<Option<SingleBlockRef<'a>>>,
+    all_single: bool,
+    nearest_x_idxs: Vec<[usize; N]>,
+    widened_planes: Vec<Vec<f32>>,
+}
+
+impl<'a, 'b, const N: usize> BandRowSampler<'a, 'b, N> {
+    pub(super) fn new(
+        plan: &'a CoordPlan<N>,
+        srcs: &'a [BandSource<'b>],
+        resample: ResampleMode,
+    ) -> Self {
+        let (c0, c1, r0, r1) = plan.src_pixel_bounds();
+        let all_clean =
+            plan.all_in_bounds() && srcs.iter().all(|s| s.is_clean_inbounds(c0, c1, r0, r1));
+        let single_bands: Vec<Option<SingleBlockRef<'a>>> =
+            if all_clean && matches!(resample, ResampleMode::Bilinear | ResampleMode::Nearest) {
+                srcs.iter().map(SingleBlockRef::from_source).collect()
+            } else {
+                Vec::new()
+            };
+        let all_single = !single_bands.is_empty() && single_bands.iter().all(|s| s.is_some());
+        let nearest_x_idxs: Vec<[usize; N]> = if all_single && resample == ResampleMode::Nearest {
+            if let CoordPlan::Separable1D { u, .. } = plan {
+                single_bands
+                    .iter()
+                    .map(|b| b.unwrap().precompute_nearest_x(u))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let widened_planes: Vec<Vec<f32>> = match plan_separable_conv_scale(plan, resample) {
+            Some((sx, sy)) => srcs
+                .iter()
+                .map(|s| widened_plane(plan, s, resample, sx, sy))
+                .collect(),
+            None => Vec::new(),
+        };
+        Self {
+            plan,
+            srcs,
+            resample,
+            all_clean,
+            single_bands,
+            all_single,
+            nearest_x_idxs,
+            widened_planes,
+        }
+    }
+
+    pub(super) fn sample_row(&self, py: usize, band_rows: &mut [[f32; N]]) {
+        let nb = self.srcs.len().min(band_rows.len());
+        match (self.resample, self.all_clean) {
+            (
+                ResampleMode::Bilinear
+                | ResampleMode::Cubic
+                | ResampleMode::CubicSpline
+                | ResampleMode::Lanczos,
+                _,
+            ) if !self.widened_planes.is_empty() => {
+                for b in 0..nb {
+                    band_rows[b].copy_from_slice(&self.widened_planes[b][py * N..(py + 1) * N]);
+                }
+            }
+            (ResampleMode::Bilinear, true) => {
+                if let CoordPlan::Separable1D { u, v, .. } = self.plan
+                    && self.all_single
+                {
+                    let vy = v[py];
+                    for b in 0..nb {
+                        self.single_bands[b]
+                            .unwrap()
+                            .sample_bilinear_row_f32(u, vy, &mut band_rows[b]);
+                    }
+                    return;
+                }
+                for_each_pixel_in_row(self.plan, py, |px, u, v| {
+                    for b in 0..nb {
+                        band_rows[b][px] = sample_bilinear::<true>(&self.srcs[b], u, v);
+                    }
+                });
+            }
+            (ResampleMode::Bilinear, false) => {
+                for_each_pixel_in_row(self.plan, py, |px, u, v| {
+                    for b in 0..nb {
+                        band_rows[b][px] = sample_bilinear::<false>(&self.srcs[b], u, v);
+                    }
+                });
+            }
+            (ResampleMode::Nearest, true) => {
+                if let CoordPlan::Separable1D { v, .. } = self.plan
+                    && !self.nearest_x_idxs.is_empty()
+                {
+                    let vy = v[py];
+                    for b in 0..nb {
+                        self.single_bands[b].unwrap().sample_nearest_row_f32(
+                            &self.nearest_x_idxs[b],
+                            vy,
+                            &mut band_rows[b],
+                        );
+                    }
+                    return;
+                }
+                for_each_pixel_in_row(self.plan, py, |px, u, v| {
+                    for b in 0..nb {
+                        band_rows[b][px] = sample_nearest::<true>(&self.srcs[b], u, v);
+                    }
+                });
+            }
+            (ResampleMode::Nearest, false) => {
+                for_each_pixel_in_row(self.plan, py, |px, u, v| {
+                    for b in 0..nb {
+                        band_rows[b][px] = sample_nearest::<false>(&self.srcs[b], u, v);
+                    }
+                });
+            }
+            (ResampleMode::Cubic, _) => {
+                for_each_pixel_in_row(self.plan, py, |px, u, v| {
+                    for b in 0..nb {
+                        band_rows[b][px] = sample_cubic(&self.srcs[b], u, v);
+                    }
+                });
+            }
+            (other, _) => {
+                let (scale_x, scale_y) = coord_plan_scale(self.plan);
+                for_each_pixel_in_row(self.plan, py, |px, u, v| {
+                    for b in 0..nb {
+                        band_rows[b][px] =
+                            sample_general_unwidened(&self.srcs[b], u, v, scale_x, scale_y, other);
+                    }
+                });
+            }
+        }
+    }
+}
+
 /// Evaluate an arbitrary compiled TiTiler `?expression=` bytecode program across any number of
 /// bands using the scanline-vectorized [`ExprProgram::eval_row`] engine.
 pub fn render_expr_vm<const N: usize>(
@@ -498,121 +642,12 @@ pub fn render_expr_vm<const N: usize>(
     let nb = srcs.len().min(16);
     let mask_oob =
         !plan.all_in_bounds() && (nb == 0 || prog.ops.contains(&crate::expr_vm::Op::Where));
-    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-    let all_clean =
-        plan.all_in_bounds() && srcs[..nb].iter().all(|s| s.is_clean_inbounds(c0, c1, r0, r1));
     let range = safe_rescale_denom(style.rescale_min, style.rescale_max);
     let inv_range = 255.0 / range;
     let min_val = style.rescale_min;
 
-    let single_bands: Vec<Option<SingleBlockRef<'_>>> =
-        if all_clean && matches!(style.resample, ResampleMode::Bilinear | ResampleMode::Nearest) {
-            srcs[..nb].iter().map(SingleBlockRef::from_source).collect()
-        } else {
-            Vec::new()
-        };
-    let all_single = !single_bands.is_empty() && single_bands.iter().all(|s| s.is_some());
-    let nearest_x_idxs: Vec<[usize; N]> = if all_single && style.resample == ResampleMode::Nearest {
-        if let CoordPlan::Separable1D { u, .. } = plan {
-            single_bands
-                .iter()
-                .map(|b| b.unwrap().precompute_nearest_x(u))
-                .collect()
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-
-    let widened_planes: Vec<Vec<f32>> = match plan_separable_conv_scale(plan, style.resample) {
-        Some((sx, sy)) => srcs[..nb]
-            .iter()
-            .map(|s| widened_plane(plan, s, style.resample, sx, sy))
-            .collect(),
-        None => Vec::new(),
-    };
-
-    let sample_row = |py: usize, band_rows: &mut [[f32; N]]| {
-        match (style.resample, all_clean) {
-            (
-                ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos,
-                _,
-            ) if !widened_planes.is_empty() => {
-                for b in 0..nb {
-                    band_rows[b].copy_from_slice(&widened_planes[b][py * N..(py + 1) * N]);
-                }
-            }
-            (ResampleMode::Bilinear, true) => {
-                if let CoordPlan::Separable1D { u, v, .. } = plan
-                    && all_single
-                {
-                    let vy = v[py];
-                    for b in 0..nb {
-                        single_bands[b]
-                            .unwrap()
-                            .sample_bilinear_row_f32(u, vy, &mut band_rows[b]);
-                    }
-                    return;
-                }
-                for_each_pixel_in_row(plan, py, |px, u, v| {
-                    for b in 0..nb {
-                        band_rows[b][px] = sample_bilinear::<true>(&srcs[b], u, v);
-                    }
-                });
-            }
-            (ResampleMode::Bilinear, false) => {
-                for_each_pixel_in_row(plan, py, |px, u, v| {
-                    for b in 0..nb {
-                        band_rows[b][px] = sample_bilinear::<false>(&srcs[b], u, v);
-                    }
-                });
-            }
-            (ResampleMode::Nearest, true) => {
-                if let CoordPlan::Separable1D { v, .. } = plan
-                    && !nearest_x_idxs.is_empty()
-                {
-                    let vy = v[py];
-                    for b in 0..nb {
-                        single_bands[b].unwrap().sample_nearest_row_f32(
-                            &nearest_x_idxs[b],
-                            vy,
-                            &mut band_rows[b],
-                        );
-                    }
-                    return;
-                }
-                for_each_pixel_in_row(plan, py, |px, u, v| {
-                    for b in 0..nb {
-                        band_rows[b][px] = sample_nearest::<true>(&srcs[b], u, v);
-                    }
-                });
-            }
-            (ResampleMode::Nearest, false) => {
-                for_each_pixel_in_row(plan, py, |px, u, v| {
-                    for b in 0..nb {
-                        band_rows[b][px] = sample_nearest::<false>(&srcs[b], u, v);
-                    }
-                });
-            }
-            (ResampleMode::Cubic, _) => {
-                for_each_pixel_in_row(plan, py, |px, u, v| {
-                    for b in 0..nb {
-                        band_rows[b][px] = sample_cubic(&srcs[b], u, v);
-                    }
-                });
-            }
-            (other, _) => {
-                let (scale_x, scale_y) = coord_plan_scale(plan);
-                for_each_pixel_in_row(plan, py, |px, u, v| {
-                    for b in 0..nb {
-                        band_rows[b][px] =
-                            sample_general_unwidened(&srcs[b], u, v, scale_x, scale_y, other);
-                    }
-                });
-            }
-        }
-    };
+    let sampler = BandRowSampler::new(plan, &srcs[..nb], style.resample);
+    let sample_row = |py: usize, band_rows: &mut [[f32; N]]| sampler.sample_row(py, band_rows);
 
     let mut band_rows = vec![[0.0f32; N]; nb];
     let mut expr_scratch: Vec<[f32; N]> = Vec::new();

@@ -15,6 +15,7 @@ fn build_plte_opaque(lut: &ColormapLut) -> &[u8] {
     lut.rgb.as_flattened()
 }
 
+mod bivariate;
 mod dem;
 mod expr;
 mod npy;
@@ -23,6 +24,11 @@ mod rgb;
 mod single_band;
 mod speckle;
 mod widened;
+
+pub use self::bivariate::{
+    BivariateStyle, bivariate_pixel, render_bivariate_bands, render_bivariate_expr,
+    render_bivariate_planes_rgba,
+};
 
 pub use self::dem::{
     CurvatureKind, DemAlgorithm, DemStencil3x3, dem_gradient, encode_contours_rgb,
@@ -1713,23 +1719,36 @@ fn rgb_to_rgba_bytes(rgb: &[u8]) -> Bytes {
 
 /// Encode an RGBA8 tile buffer into PNG (using opaque RGB when `all_opaque`), WebP, JPEG, or raw RGBA.
 pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: OutputFormat) -> Bytes {
-    let n = size as usize;
+    encode_rgba_rect(rgba, size, size, all_opaque, format)
+}
+
+/// Encode an arbitrary `width x height` RGBA8 buffer into PNG (using opaque RGB8 when
+/// `all_opaque`, RGBA8 otherwise), WebP, JPEG, or raw RGBA.
+pub fn encode_rgba_rect(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    all_opaque: bool,
+    format: OutputFormat,
+) -> Bytes {
+    let w = width as usize;
+    let h = height as usize;
     match format {
         OutputFormat::Png => {
             let encode_with = |filtered: &mut Vec<u8>, rgb_row: &mut Vec<u8>| -> Bytes {
                 if all_opaque {
-                    let row_len = n * 3 + 1;
-                    let total = n * row_len;
+                    let row_len = w * 3 + 1;
+                    let total = h * row_len;
                     if filtered.len() < total {
                         filtered.resize(total, 0);
                     }
-                    if rgb_row.len() < n * 3 {
-                        rgb_row.resize(n * 3, 0);
+                    if rgb_row.len() < w * 3 {
+                        rgb_row.resize(w * 3, 0);
                     }
-                    let row_buf = &mut rgb_row[..n * 3];
-                    for y in 0..n {
-                        let src = &rgba[y * n * 4..(y + 1) * n * 4];
-                        for x in 0..n {
+                    let row_buf = &mut rgb_row[..w * 3];
+                    for y in 0..h {
+                        let src = &rgba[y * w * 4..(y + 1) * w * 4];
+                        for x in 0..w {
                             row_buf[x * 3] = src[x * 4];
                             row_buf[x * 3 + 1] = src[x * 4 + 1];
                             row_buf[x * 3 + 2] = src[x * 4 + 2];
@@ -1739,18 +1758,18 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
                             &mut filtered[y * row_len..(y + 1) * row_len],
                         );
                     }
-                    encode_filtered_png(size, size, 2, &filtered[..total])
+                    encode_filtered_png(width, height, 2, &filtered[..total])
                 } else {
-                    let row_len = n * 4 + 1;
-                    let total = n * row_len;
+                    let row_len = w * 4 + 1;
+                    let total = h * row_len;
                     if filtered.len() < total {
                         filtered.resize(total, 0);
                     }
-                    for y in 0..n {
-                        let src = &rgba[y * n * 4..(y + 1) * n * 4];
+                    for y in 0..h {
+                        let src = &rgba[y * w * 4..(y + 1) * w * 4];
                         filter_sub_rgba_row(src, &mut filtered[y * row_len..(y + 1) * row_len]);
                     }
-                    encode_filtered_png(size, size, 6, &filtered[..total])
+                    encode_filtered_png(width, height, 6, &filtered[..total])
                 }
             };
             SCRATCH.with(|cell| {
@@ -1764,11 +1783,13 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
                 }
             })
         }
-        OutputFormat::Webp { quality } => encode_webp_rgba(size, size, rgba, quality),
-        OutputFormat::Jpeg { quality } => encode_jpeg_rgba(size, size, rgba, quality),
-        OutputFormat::RawRgba | OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-            Bytes::copy_from_slice(rgba)
-        }
+        OutputFormat::Webp { quality } => encode_webp_rgba(width, height, rgba, quality),
+        OutputFormat::Jpeg { quality } => encode_jpeg_rgba(width, height, rgba, quality),
+        OutputFormat::RawRgba
+        | OutputFormat::RawF32
+        | OutputFormat::RawF64
+        | OutputFormat::Npy
+        | OutputFormat::NpyF64 => Bytes::copy_from_slice(rgba),
     }
 }
 

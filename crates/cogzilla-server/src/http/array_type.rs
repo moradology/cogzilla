@@ -238,6 +238,7 @@ pub(super) fn shown(pq: &ParsedQuery) -> bool {
         || pq.colormap_explicit
         || pq.colormap_name_set
         || pq.custom_colormap_json.is_some()
+        || pq.colormap_2d.is_some()
         || pq.color_formula.is_some()
 }
 

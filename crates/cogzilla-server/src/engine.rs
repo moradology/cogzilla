@@ -107,6 +107,20 @@ pub enum BandRequest {
         /// output, as rio-tiler gives a terrain algorithm the expression's results.
         math: Option<ExprProgram>,
     },
+    /// 2-band bivariate colormap render (`?colormap_2d=...`).
+    BivariateBands {
+        bands_1based: [u16; 2],
+        rescale_min: [f32; 2],
+        rescale_max: [f32; 2],
+        lut: Arc<cogzilla_kernel::BivariateColormapLut>,
+    },
+    /// 2-expression bivariate colormap render (`?expression=a;b&colormap_2d=...`).
+    BivariateExpr {
+        progs: [ExprProgram; 2],
+        rescale_min: [f32; 2],
+        rescale_max: [f32; 2],
+        lut: Arc<cogzilla_kernel::BivariateColormapLut>,
+    },
     /// Arbitrary N-band semicolon-separated custom expressions (e.g. 2-band or 4..=15-band)
     /// for scientific `.tif`/`.npy`/`.npz`/`.f32` output.
     CustomExprMulti {
@@ -147,6 +161,7 @@ impl BandRequest {
             | Self::Terrain { .. }
             | Self::CustomExprRgb { .. } => 3,
             Self::Dem { algorithm, .. } => algorithm.output_channels(),
+            Self::BivariateBands { .. } | Self::BivariateExpr { .. } => 2,
             Self::MultiBand { bands_1based } => bands_1based.len().max(1),
             Self::CustomExprMulti { progs } => progs.len().max(1),
             Self::Speckle {
@@ -580,7 +595,27 @@ impl TileEngine {
     }
 
     pub fn with_store_and_tile_cache(store: Arc<CogStore>, tile_cache_max_bytes: usize) -> Self {
-        let gpu = crate::gpu_backend::GpuBackend::try_init(256 * 1024 * 1024);
+        Self::with_store_inner(store, tile_cache_max_bytes, true)
+    }
+
+    pub fn new_cpu_only(cache_max_bytes: usize, tile_cache_max_bytes: usize) -> Self {
+        Self::with_store_inner(
+            Arc::new(CogStore::new(cache_max_bytes)),
+            tile_cache_max_bytes,
+            false,
+        )
+    }
+
+    fn with_store_inner(
+        store: Arc<CogStore>,
+        tile_cache_max_bytes: usize,
+        enable_gpu: bool,
+    ) -> Self {
+        let gpu = if enable_gpu {
+            crate::gpu_backend::GpuBackend::try_init(256 * 1024 * 1024)
+        } else {
+            None
+        };
         let has_gpu = gpu.is_some();
 
         Self {
@@ -2084,6 +2119,8 @@ impl TileEngine {
             }
             BandRequest::CustomExprRgb { .. }
             | BandRequest::CustomExprMulti { .. }
+            | BandRequest::BivariateBands { .. }
+            | BandRequest::BivariateExpr { .. }
             | BandRequest::Pansharpen { .. }
             | BandRequest::MultiBand { .. } => Err(EngineError::BadRequest(
                 "multi-band custom expressions and pansharpening are rendered via bbox pipeline".into(),

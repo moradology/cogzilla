@@ -1638,3 +1638,167 @@ async fn jxl_cog_serves_info_tiles_point_statistics_and_501_502_mapping() {
 
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[tokio::test]
+async fn color_maps_2d_routes_and_bivariate_band_request_validation() {
+    use http_body_util::BodyExt as _;
+
+    // 1. Query parsing and build_band_request rules.
+    let pq_plain2 = parse_query(Some("url=a.tif&bidx=1&bidx=2"));
+    assert!(matches!(
+        build_band_request(&pq_plain2, 2, cogzilla_raster::SampleType::Uint8).unwrap(),
+        BandRequest::MultiBand { .. }
+    ));
+
+    let pq_biv = parse_query(Some("url=a.tif&bidx=1&bidx=2&colormap_2d=stevens_bluegold&rescale=0,10;20,30"));
+    match build_band_request(&pq_biv, 2, cogzilla_raster::SampleType::Float32).unwrap() {
+        BandRequest::BivariateBands {
+            bands_1based,
+            rescale_min,
+            rescale_max,
+            ..
+        } => {
+            assert_eq!(bands_1based, [1, 2]);
+            assert_eq!(rescale_min, [0.0, 20.0]);
+            assert_eq!(rescale_max, [10.0, 30.0]);
+        }
+        other => panic!("expected BivariateBands, got {other:?}"),
+    }
+
+    let pq_biv_expr = parse_query(Some("url=a.tif&expression=b1*2;b2-1&colormap_2d=value_uncertainty&colormap_space=oklab"));
+    match build_band_request(&pq_biv_expr, 2, cogzilla_raster::SampleType::Float32).unwrap() {
+        BandRequest::BivariateExpr {
+            rescale_min,
+            rescale_max,
+            lut,
+            ..
+        } => {
+            assert_eq!(rescale_min, [-1.0, -1.0]);
+            assert_eq!(rescale_max, [1.0, 1.0]);
+            assert!(!lut.all_opaque, "value_uncertainty must encode alpha < 255");
+        }
+        other => panic!("expected BivariateExpr, got {other:?}"),
+    }
+
+    // Invalid bivariate combinations return 400.
+    for bad_q in [
+        "url=a.tif&bidx=1&colormap_2d=stevens_bluegold",
+        "url=a.tif&bidx=1&bidx=2&bidx=3&colormap_2d=stevens_bluegold",
+        "url=a.tif&bidx=1&bidx=2&colormap_2d=stevens_bluegold&rescale=0,1;2,3;4,5",
+        "url=a.tif&bidx=1&bidx=2&colormap_2d=unknown_2d",
+        "url=a.tif&bidx=1&bidx=2&colormap_2d=stevens_bluegold&algorithm=hillshade",
+        "url=a.tif&expression=b1&colormap_2d=stevens_bluegold",
+        "url=a.tif&expression=b1;b2;b3&colormap_2d=stevens_bluegold",
+        "url=a.tif&bidx=1&bidx=2&colormap_2d=stevens_bluegold&colormap_name=viridis",
+    ] {
+        let pq = parse_query(Some(bad_q));
+        assert!(
+            build_band_request(&pq, 3, cogzilla_raster::SampleType::Uint8).is_err(),
+            "expected error for {bad_q}"
+        );
+    }
+
+    // 2. HTTP /colorMaps2d catalog, detail JSON/HTML/PNG/WebP/JPG/NPY, Accept negotiation, Vary, ETag/304, 405.
+    let engine = Arc::new(TileEngine::new(8 * 1024 * 1024));
+    let call_req = |method: Method, uri: &str, headers: &[(&str, &str)]| {
+        let eng = engine.clone();
+        let uri_s = uri.to_string();
+        let hdrs: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        async move {
+            let mut b = Request::builder().method(method).uri(uri_s);
+            for (k, v) in hdrs {
+                b = b.header(k.as_str(), v.as_str());
+            }
+            let resp = handle_request(eng, b.body(Full::new(Bytes::new())).unwrap())
+                .await
+                .unwrap();
+            let status = resp.status();
+            let resp_hdrs = resp.headers().clone();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, resp_hdrs, body)
+        }
+    };
+
+    // Landing page JSON includes /colorMaps2d link
+    let (st_root, _, root_b) = call_req(Method::GET, "/?f=json", &[]).await;
+    assert_eq!(st_root, StatusCode::OK);
+    assert!(std::str::from_utf8(&root_b).unwrap().contains("/colorMaps2d"));
+
+    // List JSON
+    let (st_list, hdr_list, list_b) = call_req(Method::GET, "/colorMaps2d", &[]).await;
+    assert_eq!(st_list, StatusCode::OK);
+    let list_json: serde_json::Value = serde_json::from_slice(&list_b).unwrap();
+    let names = list_json["colorMaps2d"].as_array().unwrap();
+    assert!(names.iter().any(|v| v == "stevens_bluegold"));
+    assert!(names.iter().any(|v| v == "value_uncertainty"));
+    let list_etag = hdr_list["etag"].to_str().unwrap().to_string();
+    let (st_list_304, _, _) = call_req(
+        Method::GET,
+        "/colorMaps2d",
+        &[("if-none-match", &list_etag)],
+    )
+    .await;
+    assert_eq!(st_list_304, StatusCode::NOT_MODIFIED);
+
+    // Detail JSON, HTML, PNG (default & custom dims), WebP, JPG, NPY, Accept negotiation
+    let (st_det, hdr_det, det_b) = call_req(Method::GET, "/colorMaps2d/stevens_bluegold", &[]).await;
+    assert_eq!(st_det, StatusCode::OK);
+    assert!(hdr_det["vary"].to_str().unwrap().contains("Accept"));
+    let det_json: serde_json::Value = serde_json::from_slice(&det_b).unwrap();
+    assert_eq!(det_json["id"], "stevens_bluegold");
+    assert_eq!(det_json["size"], serde_json::json!([256, 256]));
+
+    let (st_html, hdr_html, html_b) = call_req(Method::GET, "/colorMaps2d/stevens_bluegold?f=html", &[]).await;
+    assert_eq!(st_html, StatusCode::OK);
+    assert!(hdr_html["content-type"].to_str().unwrap().contains("text/html"));
+    assert!(std::str::from_utf8(&html_b).unwrap().contains("stevens_bluegold"));
+
+    let (st_png, hdr_png, png_b) = call_req(Method::GET, "/colorMaps2d/stevens_bluegold?f=png&width=64&height=32", &[]).await;
+    assert_eq!(st_png, StatusCode::OK);
+    assert_eq!(hdr_png["content-type"].to_str().unwrap(), "image/png");
+    assert!(hdr_png["vary"].to_str().unwrap().contains("Accept"));
+    let png_etag = hdr_png["etag"].to_str().unwrap().to_string();
+    let dec = cogzilla_codec::decode_png_image(&png_b).unwrap();
+    assert_eq!((dec.width, dec.height), (64, 32));
+    let (st_png_304, _, _) = call_req(
+        Method::GET,
+        "/colorMaps2d/stevens_bluegold?f=png&width=64&height=32",
+        &[("if-none-match", &png_etag)],
+    )
+    .await;
+    assert_eq!(st_png_304, StatusCode::NOT_MODIFIED);
+
+    let (st_acc_png, hdr_acc, acc_b) = call_req(
+        Method::GET,
+        "/colorMaps2d/value_uncertainty",
+        &[("accept", "image/png")],
+    )
+    .await;
+    assert_eq!(st_acc_png, StatusCode::OK);
+    assert_eq!(hdr_acc["content-type"].to_str().unwrap(), "image/png");
+    let dec_vsup = cogzilla_codec::decode_png_image(&acc_b).unwrap();
+    assert_eq!((dec_vsup.width, dec_vsup.height, dec_vsup.channels), (256, 256, 4));
+
+    let (st_webp, hdr_webp, _) = call_req(Method::GET, "/colorMaps2d/stevens_pinkgreen?f=webp", &[]).await;
+    assert_eq!(st_webp, StatusCode::OK);
+    assert_eq!(hdr_webp["content-type"].to_str().unwrap(), "image/webp");
+
+    let (st_jpg, hdr_jpg, _) = call_req(Method::GET, "/colorMaps2d/joshua_tree?f=jpg", &[]).await;
+    assert_eq!(st_jpg, StatusCode::OK);
+    assert_eq!(hdr_jpg["content-type"].to_str().unwrap(), "image/jpeg");
+
+    let (st_npy, hdr_npy, npy_b) = call_req(Method::GET, "/colorMaps2d/brewer_div_seq?f=npy&width=16&height=16", &[]).await;
+    assert_eq!(st_npy, StatusCode::OK);
+    assert_eq!(hdr_npy["content-type"].to_str().unwrap(), "application/x-binary");
+    assert!(npy_b.starts_with(b"\x93NUMPY"));
+
+    let (st_404, _, _) = call_req(Method::GET, "/colorMaps2d/does_not_exist", &[]).await;
+    assert_eq!(st_404, StatusCode::NOT_FOUND);
+
+    let (st_405, hdr_405, _) = call_req(Method::POST, "/colorMaps2d", &[]).await;
+    assert_eq!(st_405, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(hdr_405["allow"].to_str().unwrap(), "GET, HEAD");
+}

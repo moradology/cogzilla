@@ -1785,6 +1785,31 @@ fn the_renderers_grey_takes_the_formula_and_then_the_map() {
 }
 
 #[test]
+fn pgstac_renderer_assets_allows_2band_and_2expr_only_with_colormap_2d() {
+    let qs_bidx = "assets=data|bidx=1,2";
+    let mut pq_plain_bidx = crate::http::parse_query(Some(qs_bidx));
+    let q_plain_bidx = check_mosaic_query(&pq_plain_bidx, &query_pairs(qs_bidx)).unwrap();
+    assert!(renderer_assets(&mut pq_plain_bidx, &q_plain_bidx).is_err());
+
+    let qs_biv_bidx = "assets=data|bidx=1,2&colormap_2d=stevens_bluegold";
+    let mut pq_biv_bidx = crate::http::parse_query(Some(qs_biv_bidx));
+    let q_biv_bidx = check_mosaic_query(&pq_biv_bidx, &query_pairs(qs_biv_bidx)).unwrap();
+    assert_eq!(renderer_assets(&mut pq_biv_bidx, &q_biv_bidx).unwrap(), vec!["data"]);
+    assert_eq!(pq_biv_bidx.bidx, vec![1, 2]);
+
+    let qs_expr = "assets=data|expression=b1;b2";
+    let mut pq_plain_expr = crate::http::parse_query(Some(qs_expr));
+    let q_plain_expr = check_mosaic_query(&pq_plain_expr, &query_pairs(qs_expr)).unwrap();
+    assert!(renderer_assets(&mut pq_plain_expr, &q_plain_expr).is_err());
+
+    let qs_biv_expr = "assets=data|expression=b1;b2&colormap_2d=stevens_bluegold";
+    let mut pq_biv_expr = crate::http::parse_query(Some(qs_biv_expr));
+    let q_biv_expr = check_mosaic_query(&pq_biv_expr, &query_pairs(qs_biv_expr)).unwrap();
+    assert_eq!(renderer_assets(&mut pq_biv_expr, &q_biv_expr).unwrap(), vec!["data"]);
+    assert_eq!(pq_biv_expr.expr_raw.as_deref(), Some("b1;b2"));
+}
+
+#[test]
 fn encoded_query_strips_doc_negotiation_params() {
     let pairs = vec![
         ("assets".to_string(), "data".to_string()),

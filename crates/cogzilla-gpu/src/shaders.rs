@@ -39,7 +39,23 @@ pub(crate) const EXPR_WGSL: &str = concat!(
     "\n",
     include_str!("shaders/common_expr_vm.wgsl"),
     "\n",
+    include_str!("shaders/common_sample_multiband.wgsl"),
+    "\n",
     include_str!("shaders/expr.wgsl"),
+    "\n",
+    include_str!("shaders/common_extent.wgsl"),
+    "\n",
+    include_str!("shaders/common_eval_uv.wgsl"),
+);
+
+pub(crate) const BIVARIATE_WGSL: &str = concat!(
+    include_str!("shaders/common_math.wgsl"),
+    "\n",
+    include_str!("shaders/common_expr_vm.wgsl"),
+    "\n",
+    include_str!("shaders/common_sample_multiband.wgsl"),
+    "\n",
+    include_str!("shaders/bivariate.wgsl"),
     "\n",
     include_str!("shaders/common_extent.wgsl"),
     "\n",
@@ -83,6 +99,7 @@ mod tests {
             ("BATCH_TILE_WGSL", BATCH_TILE_WGSL),
             ("TERRAIN_WGSL", TERRAIN_WGSL),
             ("EXPR_WGSL", EXPR_WGSL),
+            ("BIVARIATE_WGSL", BIVARIATE_WGSL),
         ] {
             assert!(
                 wgsl.contains("fn in_sample_extent("),

@@ -461,31 +461,9 @@ fn hillshade_dot_from_grad(
     }
 }
 
-#[inline(always)]
-fn srgb_to_linear_ch(u: u8) -> f32 {
-    let c = (u as f32) * (1.0 / 255.0);
-    if c <= 0.04045 {
-        c * (1.0 / 12.92)
-    } else {
-        ((c + 0.055) * (1.0 / 1.055)).powf(2.4)
-    }
-}
-
-#[inline(always)]
-fn linear_to_srgb_ch(c: f32) -> u8 {
-    let c = c.clamp(0.0, 1.0);
-    let s = if c <= 0.0031308 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    };
-    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
-}
-
 /// Perceptually modulate an sRGB triple's OKLab lightness `L` around flat-ground illumination
 /// `flat_dot = sin(alt)`, with smooth linear-sRGB radial gamut preservation.
 #[inline(always)]
-#[allow(clippy::excessive_precision)]
 pub fn oklab_modulate_rgb(
     rgb: [u8; 3],
     dot: f32,
@@ -496,21 +474,7 @@ pub fn oklab_modulate_rgb(
     if blend <= 0.0 {
         return rgb;
     }
-    let lr = srgb_to_linear_ch(rgb[0]);
-    let lg = srgb_to_linear_ch(rgb[1]);
-    let lb = srgb_to_linear_ch(rgb[2]);
-
-    let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
-    let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
-    let s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
-
-    let l_ = l.max(0.0).powf(1.0 / 3.0);
-    let m_ = m.max(0.0).powf(1.0 / 3.0);
-    let s_ = s.max(0.0).powf(1.0 / 3.0);
-
-    let l_ok = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
-    let a_ok = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
-    let b_ok = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
+    let [l_ok, a_ok, b_ok] = crate::oklab::srgb_to_oklab(rgb);
 
     let delta = dot - flat_dot;
     let rel = if delta >= 0.0 {
@@ -527,42 +491,7 @@ pub fn oklab_modulate_rgb(
     }
     .clamp(0.0, 1.0);
 
-    let l_p = l_new + 0.3963377774 * a_ok + 0.2158037573 * b_ok;
-    let m_p = l_new - 0.1055613458 * a_ok - 0.0638541728 * b_ok;
-    let s_p = l_new - 0.0894841775 * a_ok - 1.2914855480 * b_ok;
-
-    let l3 = l_p * l_p * l_p;
-    let m3 = m_p * m_p * m_p;
-    let s3 = s_p * s_p * s_p;
-
-    let mut or = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
-    let mut og = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
-    let mut ob = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
-
-    // Radial linear-sRGB gamut clip toward neutral gray at the target lightness L'.
-    let g_gray = (l_new * l_new * l_new).clamp(0.0, 1.0);
-    let mut t = 1.0f32;
-    for c in [or, og, ob] {
-        if c < 0.0 {
-            let denom = (g_gray - c).max(1e-6);
-            t = t.min(g_gray / denom);
-        } else if c > 1.0 {
-            let denom = (c - g_gray).max(1e-6);
-            t = t.min((1.0 - g_gray) / denom);
-        }
-    }
-    if t < 1.0 {
-        let t = t.max(0.0);
-        or = g_gray + t * (or - g_gray);
-        og = g_gray + t * (og - g_gray);
-        ob = g_gray + t * (ob - g_gray);
-    }
-
-    [
-        linear_to_srgb_ch(or),
-        linear_to_srgb_ch(og),
-        linear_to_srgb_ch(ob),
-    ]
+    crate::oklab::oklab_to_srgb([l_new, a_ok, b_ok])
 }
 
 /// Evaluate one fused hypsometric shaded-relief pixel from a 5-tap neighborhood and colormap.

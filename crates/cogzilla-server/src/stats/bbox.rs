@@ -1022,6 +1022,7 @@ async fn render_bbox_core(
         let bands_1based: Option<Vec<u16>> = match bands {
             BandRequest::Single { band_1based, .. } => Some(vec![*band_1based]),
             BandRequest::Rgb { bands_1based, .. } => Some(bands_1based.to_vec()),
+            BandRequest::BivariateBands { bands_1based, .. } => Some(bands_1based.to_vec()),
             BandRequest::MultiBand { bands_1based } => Some(bands_1based.clone()),
             _ => None,
         };
@@ -2066,11 +2067,23 @@ async fn render_bbox_core(
                     }
                 }
             }
+            BandRequest::BivariateExpr { progs, .. } => {
+                for prog in progs {
+                    for &b in &prog.used_bands {
+                        check_band(b)?;
+                    }
+                }
+            }
             BandRequest::CustomExprMulti { progs } => {
                 for prog in progs {
                     for &b in &prog.used_bands {
                         check_band(b)?;
                     }
+                }
+            }
+            BandRequest::BivariateBands { bands_1based, .. } => {
+                for &b in bands_1based {
+                    check_band(b)?;
                 }
             }
             BandRequest::MultiBand { bands_1based }
@@ -2109,6 +2122,9 @@ async fn render_bbox_core(
     let zero_band_expr = match bands {
         BandRequest::CustomExpr { prog, .. } => prog.used_bands.is_empty(),
         BandRequest::CustomExprRgb { progs, .. } => {
+            progs.iter().all(|p| p.used_bands.is_empty())
+        }
+        BandRequest::BivariateExpr { progs, .. } => {
             progs.iter().all(|p| p.used_bands.is_empty())
         }
         BandRequest::CustomExprMulti { progs } => {
@@ -2895,6 +2911,22 @@ async fn render_bbox_core(
                             .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
                         }
                     }
+                    BandRequest::BivariateBands { bands_1based, .. } => {
+                        let ref_vecs = [
+                            get_band_refs(bands_1based[0], 0),
+                            get_band_refs(bands_1based[1], 1),
+                        ];
+                        let srcs = [make_src!(&ref_vecs[0]), make_src!(&ref_vecs[1])];
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::MultiBand {
+                                cache_key: mb_key(bands_1based, &srcs),
+                                srcs: &srcs,
+                            },
+                            &f32_out,
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                    }
                     BandRequest::CustomExprRgb { progs, .. } => {
                         let mut unique_bands: Vec<u16> = Vec::new();
                         for prog in progs {
@@ -3233,8 +3265,47 @@ async fn render_bbox_core(
                         });
                     }
                 }
+                BandRequest::BivariateExpr { progs, .. } => {
+                    out.reserve(w * h * 4);
+                    for prog in progs {
+                        let ref_vecs: Vec<_> = prog
+                            .used_bands
+                            .iter()
+                            .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                            .collect();
+                        let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                        let mut vals = [0.0f32; 16];
+                        let nb = srcs.len().min(16);
+                        coord_map.for_each_uv(w, h, |_, u, v| {
+                            if u.is_nan() {
+                                out.put_slice(&f32::NAN.to_le_bytes());
+                                return;
+                            }
+                            for k in 0..nb {
+                                vals[k] = sample(&srcs[k], u, v);
+                            }
+                            out.put_slice(&prog.eval(&vals[..nb]).to_le_bytes());
+                        });
+                    }
+                }
                 BandRequest::MultiBand { bands_1based } => {
                     out.reserve(w * h * 4 * bands_1based.len().saturating_sub(1));
+                    for (slot, &b1) in bands_1based.iter().enumerate() {
+                        let r = get_band_refs(b1, slot);
+                        let s = make_src!(&r);
+                        if let Some(p) = plane_of(&s) {
+                            for v in &p[..w * h] {
+                                out.put_slice(&v.to_le_bytes());
+                            }
+                        } else {
+                            coord_map.for_each_uv(w, h, |_, u, v| {
+                                out.put_slice(&sample(&s, u, v).to_le_bytes());
+                            });
+                        }
+                    }
+                }
+                BandRequest::BivariateBands { bands_1based, .. } => {
+                    out.reserve(w * h * 4);
                     for (slot, &b1) in bands_1based.iter().enumerate() {
                         let r = get_band_refs(b1, slot);
                         let s = make_src!(&r);
@@ -3699,6 +3770,82 @@ async fn render_bbox_core(
                     *rescale,
                     *colormap,
                 ),
+                BandRequest::BivariateBands {
+                    bands_1based,
+                    rescale_min,
+                    rescale_max,
+                    lut,
+                } if custom_lut.is_none() => {
+                    let r0 = get_band_refs(bands_1based[0], 0);
+                    let r1 = get_band_refs(bands_1based[1], 1);
+                    let srcs = [make_src!(&r0), make_src!(&r1)];
+                    let style = cogzilla_kernel::BivariateStyle {
+                        rescale_min: *rescale_min,
+                        rescale_max: *rescale_max,
+                        resample,
+                        format,
+                    };
+                    gpu.try_render_bbox(
+                        coords,
+                        &crate::gpu_backend::GpuBboxBands::Bivariate {
+                            cache_key: mb_key(bands_1based, &srcs),
+                            srcs: &srcs,
+                        },
+                        &crate::gpu_backend::GpuBboxOutput::StyledBivariate {
+                            style: &style,
+                            lut,
+                            color_formula,
+                            return_mask,
+                        },
+                    )
+                    .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                }
+                BandRequest::BivariateExpr {
+                    progs,
+                    rescale_min,
+                    rescale_max,
+                    lut,
+                } if custom_lut.is_none() => {
+                    let mut unique_bands: Vec<u16> = Vec::new();
+                    for prog in progs {
+                        for &b in &prog.used_bands {
+                            if !unique_bands.contains(&b) {
+                                unique_bands.push(b);
+                            }
+                        }
+                    }
+                    if unique_bands.is_empty() || unique_bands.len() > 8 {
+                        None
+                    } else {
+                        let ref_vecs: Vec<_> = unique_bands
+                            .iter()
+                            .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                            .collect();
+                        let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                        let style = cogzilla_kernel::BivariateStyle {
+                            rescale_min: *rescale_min,
+                            rescale_max: *rescale_max,
+                            resample,
+                            format,
+                        };
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::ExprBivariate {
+                                cache_key: mb_key(&unique_bands, &srcs),
+                                unique_bands: &unique_bands,
+                                srcs: &srcs,
+                                progs,
+                            },
+                            &crate::gpu_backend::GpuBboxOutput::StyledBivariate {
+                                style: &style,
+                                lut,
+                                color_formula,
+                                return_mask,
+                            },
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                    }
+                }
                 _ => None,
             };
             if let Some(bytes) = gpu_out {
@@ -4094,6 +4241,92 @@ async fn render_bbox_core(
                 });
             }
             BandRequest::MultiBand { .. } | BandRequest::CustomExprMulti { .. } => {}
+            BandRequest::BivariateBands {
+                bands_1based,
+                rescale_min,
+                rescale_max,
+                lut,
+            } => {
+                let r0 = get_band_refs(bands_1based[0], 0);
+                let r1 = get_band_refs(bands_1based[1], 1);
+                let s0 = make_src!(&r0);
+                let s1 = make_src!(&r1);
+                let inv = [
+                    255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
+                    255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
+                ];
+                if let (Some(p0), Some(p1)) = (plane_of(&s0), plane_of(&s1)) {
+                    cogzilla_kernel::render_bivariate_planes_rgba(
+                        &p0[..w * h],
+                        &p1[..w * h],
+                        *rescale_min,
+                        *rescale_max,
+                        lut,
+                        &mut rgba,
+                    );
+                } else {
+                    coord_map.for_each_uv(w, h, |i, u, v| {
+                        let vx = sample(&s0, u, v);
+                        let vy = sample(&s1, u, v);
+                        let px = cogzilla_kernel::bivariate_pixel(
+                            vx,
+                            vy,
+                            *rescale_min,
+                            inv,
+                            lut,
+                        );
+                        rgba[i * 4..i * 4 + 4].copy_from_slice(&px);
+                    });
+                }
+            }
+            BandRequest::BivariateExpr {
+                progs,
+                rescale_min,
+                rescale_max,
+                lut,
+            } => {
+                let r0: Vec<_> = progs[0]
+                    .used_bands
+                    .iter()
+                    .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                    .collect();
+                let r1: Vec<_> = progs[1]
+                    .used_bands
+                    .iter()
+                    .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                    .collect();
+                let s0: Vec<_> = r0.iter().map(|r| make_src!(r)).collect();
+                let s1: Vec<_> = r1.iter().map(|r| make_src!(r)).collect();
+                let inv = [
+                    255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
+                    255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
+                ];
+                let mut v0 = [0.0f32; 16];
+                let mut v1 = [0.0f32; 16];
+                let n0 = s0.len().min(16);
+                let n1 = s1.len().min(16);
+                coord_map.for_each_uv(w, h, |i, u, v| {
+                    if u.is_nan() {
+                        return;
+                    }
+                    for k in 0..n0 {
+                        v0[k] = sample(&s0[k], u, v);
+                    }
+                    for k in 0..n1 {
+                        v1[k] = sample(&s1[k], u, v);
+                    }
+                    let vx = progs[0].eval(&v0[..n0]);
+                    let vy = progs[1].eval(&v1[..n1]);
+                    let px = cogzilla_kernel::bivariate_pixel(
+                        vx,
+                        vy,
+                        *rescale_min,
+                        inv,
+                        lut,
+                    );
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&px);
+                });
+            }
             BandRequest::Speckle {
                 bands_1based,
                 algorithm,

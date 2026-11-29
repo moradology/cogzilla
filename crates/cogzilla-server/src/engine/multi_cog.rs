@@ -632,6 +632,8 @@ impl TileEngine {
             }
             BandRequest::CustomExprRgb { .. }
             | BandRequest::CustomExprMulti { .. }
+            | BandRequest::BivariateBands { .. }
+            | BandRequest::BivariateExpr { .. }
             | BandRequest::Pansharpen { .. }
             | BandRequest::MultiBand { .. } => Err(EngineError::BadRequest(
                 "multi-band custom expressions and pansharpening are rendered via bbox pipeline".into(),

@@ -293,6 +293,26 @@ pub enum CoalescedJob {
         instrs: Vec<GpuInstr>,
         lens: [u8; 3],
     },
+    /// 2-band bivariate 256x256 RGBA8 LUT render (`bivariate.wgsl::bivariate_rgba8`).
+    Bivariate {
+        slab: Arc<GpuMultiBandSlab>,
+        plan: OwnedCoordPlan,
+        mode: GpuColormapMode,
+        rescale_min: [f32; 2],
+        rescale_max: [f32; 2],
+        lut_u32: Arc<[u32; 65536]>,
+    },
+    /// 2-expression bivariate 256x256 RGBA8 LUT render (`bivariate.wgsl::expr_bivariate_rgba8`).
+    ExprBivariate {
+        slab: Arc<GpuMultiBandSlab>,
+        plan: OwnedCoordPlan,
+        mode: GpuColormapMode,
+        instrs: Vec<GpuInstr>,
+        lens: [u8; 2],
+        rescale_min: [f32; 2],
+        rescale_max: [f32; 2],
+        lut_u32: Arc<[u32; 65536]>,
+    },
     /// Chains `jpeg_dct.wgsl` directly onto an RGBA8-producing inner job inside the same
     /// `CommandEncoder` (zero RGBA8 readback, zero RGBA8 re-upload), returning packed
     /// quantized `i16` MCU coefficients ready for `crate::jpeg::huffman_encode_coeffs`.
@@ -343,6 +363,11 @@ impl CoalescedJob {
                 let b = w.saturating_mul(h).saturating_mul(4);
                 (b, b)
             }
+            CoalescedJob::Bivariate { plan, .. } | CoalescedJob::ExprBivariate { plan, .. } => {
+                let (w, h) = plan_dims(plan);
+                let b = w.saturating_mul(h).saturating_mul(4);
+                (b, b.max(65536 * 4))
+            }
             CoalescedJob::MultiBandF32 { slab, plan, .. } => {
                 let (w, h) = plan_dims(plan);
                 let b = (slab.num_bands as u64)
@@ -368,6 +393,8 @@ impl CoalescedJob {
                     | CoalescedJob::Rgb { plan, .. }
                     | CoalescedJob::SarRgb { plan, .. }
                     | CoalescedJob::ExprRgb { plan, .. }
+                    | CoalescedJob::Bivariate { plan, .. }
+                    | CoalescedJob::ExprBivariate { plan, .. }
                     | CoalescedJob::MultiBandF32 { plan, .. }
                     | CoalescedJob::ExprRgbF32 { plan, .. } => plan_dims(plan),
                     _ => (0, 0),
@@ -473,6 +500,7 @@ struct JobSlot {
     expr_params_buf: wgpu::Buffer,
     instr_buf: wgpu::Buffer,
     lut_buf: wgpu::Buffer,
+    bivariate_lut_buf: Option<wgpu::Buffer>,
     u_buf: wgpu::Buffer,
     u_cap: usize,
     v_buf: wgpu::Buffer,
@@ -542,6 +570,7 @@ impl JobSlot {
             expr_params_buf,
             instr_buf,
             lut_buf,
+            bivariate_lut_buf: None,
             u_buf,
             u_cap: init_coord,
             v_buf,
@@ -604,6 +633,17 @@ impl JobSlot {
         self.stats_slot
             .get_or_insert_with(|| StatsSlotBuffers::new(device))
     }
+
+    fn ensure_bivariate_lut_buf(&mut self, device: &wgpu::Device) {
+        if self.bivariate_lut_buf.is_none() {
+            self.bivariate_lut_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("cogzilla-coal-bivariate-lut"),
+                size: (65536 * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -624,6 +664,8 @@ enum PipeKind {
     ExprRgbFormula,
     MbResampleF32,
     ExprRgbF32,
+    BivariateRgba8,
+    ExprBivariateRgba8,
 }
 
 struct PreparedJob {
@@ -695,6 +737,8 @@ struct WorkerState {
     expr_rgb_formula: wgpu::ComputePipeline,
     mb_resample_f32: wgpu::ComputePipeline,
     expr_rgb_f32: wgpu::ComputePipeline,
+    bivariate_rgba8: wgpu::ComputePipeline,
+    expr_bivariate_rgba8: wgpu::ComputePipeline,
     jpeg_fdct: wgpu::ComputePipeline,
     stats_pass1: wgpu::ComputePipeline,
     stats_finalize1: wgpu::ComputePipeline,
@@ -720,6 +764,10 @@ impl WorkerState {
         let expr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-coal-expr-wgsl"),
             source: wgpu::ShaderSource::Wgsl(crate::shaders::EXPR_WGSL.into()),
+        });
+        let bivariate_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cogzilla-coal-bivariate-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::BIVARIATE_WGSL.into()),
         });
 
         // Both colormap.wgsl and terrain.wgsl share the exact same 6-binding layout:
@@ -800,6 +848,18 @@ impl WorkerState {
         let expr_rgb_formula = mk_expr_pipe("coal-expr-rgb-formula", "expr_rgb_color_formula_rgba8");
         let mb_resample_f32 = mk_expr_pipe("coal-mb-f32", "multiband_resample_f32");
         let expr_rgb_f32 = mk_expr_pipe("coal-expr-rgb-f32", "expr_rgb_f32");
+        let mk_biv_pipe = |label: &str, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&expr_pl),
+                module: &bivariate_shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let bivariate_rgba8 = mk_biv_pipe("coal-bivariate-rgba8", "bivariate_rgba8");
+        let expr_bivariate_rgba8 = mk_biv_pipe("coal-expr-bivariate-rgba8", "expr_bivariate_rgba8");
 
         let jpeg_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cogzilla-coal-jpeg-wgsl"),
@@ -889,6 +949,8 @@ impl WorkerState {
             expr_rgb_formula,
             mb_resample_f32,
             expr_rgb_f32,
+            bivariate_rgba8,
+            expr_bivariate_rgba8,
             jpeg_fdct,
             stats_pass1,
             stats_finalize1,
@@ -1906,6 +1968,173 @@ impl WorkerState {
                         reply,
                     });
                 }
+                job @ (CoalescedJob::Bivariate { .. } | CoalescedJob::ExprBivariate { .. }) => {
+                    let (slab, plan, mode, instrs_opt, rescale_min, rescale_max, lut_u32) = match job {
+                        CoalescedJob::Bivariate {
+                            slab,
+                            plan,
+                            mode,
+                            rescale_min,
+                            rescale_max,
+                            lut_u32,
+                        } => (slab, plan, mode, None, rescale_min, rescale_max, lut_u32),
+                        CoalescedJob::ExprBivariate {
+                            slab,
+                            plan,
+                            mode,
+                            instrs,
+                            lens,
+                            rescale_min,
+                            rescale_max,
+                            lut_u32,
+                        } => (
+                            slab,
+                            plan,
+                            mode,
+                            Some((instrs, lens)),
+                            rescale_min,
+                            rescale_max,
+                            lut_u32,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    let (dst_w, dst_h, coord_mode, u_slice, v_slice) = match plan.dims_mode_slices()
+                    {
+                        Ok(t) => t,
+                        Err(e) => {
+                            reply(Err(e));
+                            continue;
+                        }
+                    };
+                    let is_expr = instrs_opt.is_some();
+                    if dst_w == 0 || dst_h == 0 || (!is_expr && slab.num_bands < 2) {
+                        reply(Err(GpuError::InvalidDimensions(
+                            "bivariate job requires >= 2 bands and non-zero dims".into(),
+                        )));
+                        continue;
+                    }
+                    let packed_lens = if let Some((ref instrs, lens)) = instrs_opt {
+                        let total_len = lens[0] as usize + lens[1] as usize;
+                        if total_len == 0 || total_len > 256 || total_len != instrs.len() {
+                            reply(Err(GpuError::InvalidDimensions(
+                                "expr_bivariate job requires valid 1..=256 packed instrs".into(),
+                            )));
+                            continue;
+                        }
+                        (lens[0] as u32) | ((lens[1] as u32) << 8)
+                    } else {
+                        0
+                    };
+                    let out_words = dst_w * dst_h;
+                    let slot = &mut frame.slots[slot_idx];
+                    slot.ensure_caps(&self.device, u_slice.len() / 4, v_slice.len() / 4, out_words);
+                    slot.ensure_bivariate_lut_buf(&self.device);
+                    let biv_lut_buf = slot.bivariate_lut_buf.as_ref().unwrap();
+                    self.queue
+                        .write_buffer(biv_lut_buf, 0, bytemuck::cast_slice(lut_u32.as_ref()));
+
+                    let inv = |min: f32, max: f32| {
+                        let d = max - min;
+                        255.0 / if d.is_finite() && d.abs() > 1e-20 { d } else { 1.0 }
+                    };
+                    let params = ExprParams {
+                        src_w: slab.width,
+                        src_h: slab.height,
+                        src_stride: slab.stride,
+                        band_stride: slab.band_stride,
+                        dst_w: dst_w as u32,
+                        dst_h: dst_h as u32,
+                        num_bands: if is_expr { slab.num_bands } else { 2 },
+                        num_instrs: packed_lens,
+                        resample_mode: mode.as_u32(),
+                        formula_flags: 0,
+                        coord_mode,
+                        _pad1: 0,
+                        rescale_min: 0.0,
+                        inv_range_255: 1.0,
+                        inv_range_254: 1.0,
+                        saturation: 1.0,
+                        rgb_min: [rescale_min[0], rescale_min[1], 0.0, 0.0],
+                        rgb_inv_255: [
+                            inv(rescale_min[0], rescale_max[0]),
+                            inv(rescale_min[1], rescale_max[1]),
+                            0.0,
+                            0.0,
+                        ],
+                        rgb_nodata_fill: [0.0; 4],
+                    };
+                    self.queue
+                        .write_buffer(&slot.expr_params_buf, 0, bytemuck::bytes_of(&params));
+                    if let Some((ref instrs, _)) = instrs_opt {
+                        self.queue
+                            .write_buffer(&slot.instr_buf, 0, bytemuck::cast_slice(instrs));
+                    }
+                    self.queue.write_buffer(&slot.u_buf, 0, u_slice);
+                    self.queue.write_buffer(&slot.v_buf, 0, v_slice);
+
+                    let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some(if is_expr {
+                            "coal-expr-bivariate-bg"
+                        } else {
+                            "coal-bivariate-bg"
+                        }),
+                        layout: &self.expr_bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: slot.expr_params_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: slab.buffer.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: slot.u_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: slot.v_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: slot.instr_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: biv_lut_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: slot.out_buf.as_entire_binding(),
+                            },
+                        ],
+                    });
+
+                    let staging_byte_off = (total_staging_words * 4) as u64;
+                    total_staging_words += out_words;
+                    prepared.push(PreparedJob {
+                        slot_idx,
+                        dst_w,
+                        dst_h,
+                        words_per_row: dst_w,
+                        out_words,
+                        staging_byte_off,
+                        output: CoalescedOutput::Rgba8,
+                        wg_x: (dst_w as u32).div_ceil(16),
+                        wg_y: (dst_h as u32).div_ceil(16),
+                        wg_z: 1,
+                        pipe_kind: if is_expr {
+                            PipeKind::ExprBivariateRgba8
+                        } else {
+                            PipeKind::BivariateRgba8
+                        },
+                        bind_group,
+                        jpeg_pass: None,
+                        stats_pass: None,
+                        reply,
+                    });
+                }
                 CoalescedJob::WithJpeg { .. } | CoalescedJob::WithStats { .. } => {
                     reply(Err(GpuError::InvalidDimensions(
                         "nested WithJpeg/WithStats is not supported".into(),
@@ -2098,6 +2327,8 @@ impl WorkerState {
                     PipeKind::ExprRgbFormula => &self.expr_rgb_formula,
                     PipeKind::MbResampleF32 => &self.mb_resample_f32,
                     PipeKind::ExprRgbF32 => &self.expr_rgb_f32,
+                    PipeKind::BivariateRgba8 => &self.bivariate_rgba8,
+                    PipeKind::ExprBivariateRgba8 => &self.expr_bivariate_rgba8,
                 };
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &job.bind_group, &[]);
@@ -3120,5 +3351,85 @@ mod tests {
             shader_modes, rust_modes,
             "terrain.wgsl alg_mode literals must match DemAlgorithm::gpu_mode()"
         );
+    }
+
+    #[test]
+    fn bivariate_and_expr_bivariate_gpu_match_cpu() {
+        let Ok(ctx) = GpuContext::new(crate::context::GpuOptions::default()) else {
+            eprintln!("skipping bivariate_and_expr_bivariate_gpu_match_cpu (no GPU adapter)");
+            return;
+        };
+        let w = 16u32;
+        let h = 16u32;
+        let mut b0 = vec![0.0f32; (w * h) as usize];
+        let mut b1 = vec![0.0f32; (w * h) as usize];
+        for r in 0..h {
+            for c in 0..w {
+                let i = (r * w + c) as usize;
+                b0[i] = (c as f32) / 15.0;
+                b1[i] = (r as f32) / 15.0;
+            }
+        }
+        // Inject partial nodata (NaN in only one band) to verify strict joint masking.
+        b0[0] = f32::NAN;
+        b1[(w * h - 1) as usize] = f32::NAN;
+
+        let slab = Arc::new(
+            GpuMultiBandSlab::upload_bands(&ctx.device, &[b0.as_slice(), b1.as_slice()], w, h, w)
+                .unwrap(),
+        );
+        let u: Vec<f32> = (0..w).map(|c| c as f32).collect();
+        let v: Vec<f32> = (0..h).map(|r| r as f32).collect();
+        let lut = cogzilla_kernel::BivariateColormapName::ValueUncertainty.lut();
+        let coalescer = GpuCoalescer::new(&ctx, 8, 1000);
+
+        let gpu_biv = coalescer
+            .submit(CoalescedJob::Bivariate {
+                slab: Arc::clone(&slab),
+                plan: OwnedCoordPlan::Separable1D {
+                    u: u.clone(),
+                    v: v.clone(),
+                },
+                mode: GpuColormapMode::Nearest,
+                rescale_min: [0.0, 0.0],
+                rescale_max: [1.0, 1.0],
+                lut_u32: Arc::clone(&lut.rgba_u32),
+            })
+            .unwrap();
+
+        let gpu_expr = coalescer
+            .submit(CoalescedJob::ExprBivariate {
+                slab,
+                plan: OwnedCoordPlan::Separable1D { u, v },
+                mode: GpuColormapMode::Nearest,
+                instrs: vec![GpuInstr::load_band(0), GpuInstr::load_band(1)],
+                lens: [1, 1],
+                rescale_min: [0.0, 0.0],
+                rescale_max: [1.0, 1.0],
+                lut_u32: Arc::clone(&lut.rgba_u32),
+            })
+            .unwrap();
+
+        assert_eq!(gpu_biv, gpu_expr);
+        assert_eq!(&gpu_biv[0..4], &[0, 0, 0, 0], "b0=NaN must mask pixel");
+        let last = ((w * h - 1) as usize) * 4;
+        assert_eq!(&gpu_biv[last..last + 4], &[0, 0, 0, 0], "b1=NaN must mask pixel");
+        // Verify valid pixels match LUT exactly including intermediate VSUP alpha < 255.
+        for r in 0..h {
+            for c in 0..w {
+                let idx = (r * w + c) as usize;
+                if idx == 0 || idx == (w * h - 1) as usize {
+                    continue;
+                }
+                let expected = cogzilla_kernel::bivariate_pixel(
+                    b0[idx],
+                    b1[idx],
+                    [0.0, 0.0],
+                    [255.0, 255.0],
+                    lut,
+                );
+                assert_eq!(&gpu_biv[idx * 4..idx * 4 + 4], &expected, "px ({c},{r})");
+            }
+        }
     }
 }

@@ -72,16 +72,21 @@ pub(super) async fn render_non_mercator_tms_tile(
         .custom_colormap_json
         .as_deref()
         .map(|j| {
-            cogzilla_kernel::CustomColormap::from_json_str_with_type(
+            crate::http::parse_custom_colormap(
                 j,
                 !pq.rescale.is_empty(),
                 pq.colormap_type_linear,
+                pq.colormap_space,
             )
         })
         .transpose()
     {
         Ok(m) => m,
-        Err(e) => return detail(StatusCode::BAD_REQUEST, e),
+        Err(e) => return engine_error(&e),
+    };
+    let bivariate = match crate::http::resolve_bivariate_colormap(&pq) {
+        Ok(b) => b,
+        Err(e) => return engine_error(&e),
     };
     let names = match renderer_assets(&mut pq, &query) {
         Ok(n) => n,
@@ -131,7 +136,8 @@ pub(super) async fn render_non_mercator_tms_tile(
             .map_err(EngineError::BadRequest)?;
         let mut canvas = vec![0u8; dim * dim * 4];
         let mut selecting: Option<(Fold, Option<Paint>, usize)> = None;
-        let visual_array = pq.colormap_explicit || formula.is_some() || !pq.rescale.is_empty();
+        let visual_array =
+            pq.colormap_explicit || bivariate.is_some() || formula.is_some() || !pq.rescale.is_empty();
         let mut map_after: Option<MapAfterFormula> = None;
         let mut one_grey = false;
         for (n, scene) in scenes.iter().enumerate() {
@@ -146,7 +152,7 @@ pub(super) async fn render_non_mercator_tms_tile(
                 ));
             }
             let default_bands = if cogs.len() > 1 { cogs.len() as u16 } else { full.samples_per_pixel };
-            if pq.rescale.len() > 1 && pq.rescale.len() != 3 {
+            if pq.rescale.len() > 1 && pq.rescale.len() != 3 && pq.colormap_2d.is_none() {
                 pq.rescale.truncate(1);
             }
             let mut bands = build_band_request(&pq, default_bands, full.sample_type)?;
@@ -394,9 +400,16 @@ pub(super) async fn tile(
         Ok(map) => map.flatten(),
         Err(e) => return detail(StatusCode::BAD_REQUEST, e),
     };
+    let bivariate = match crate::http::resolve_bivariate_colormap(&pq) {
+        Ok(b) => b,
+        Err(e) => return engine_error(&e),
+    };
+    if bivariate.is_some() && pq.algorithm.is_some() {
+        return detail(StatusCode::BAD_REQUEST, "colormap_2d cannot be combined with algorithm");
+    }
     // So is a `nodata` of the request's own: the renderer on this road reads the raster's.
     let nodata = pq.nodata;
-    let planes_wanted = wants_planes(&pq, &query) || custom.is_some() || nodata.is_some();
+    let planes_wanted = wants_planes(&pq, &query) || custom.is_some() || bivariate.is_some() || nodata.is_some();
     let planes_can = planes_read_all(&pq, &query) && pq.algorithm.is_none();
     let planes_preferred =
         planes_can && query.resampling == ResampleMode::Nearest && query.reproject == ResampleMode::Nearest;
@@ -561,6 +574,7 @@ pub(super) async fn tile(
                     colormap: pq.colormap,
                     mapped: pq.colormap_explicit,
                     custom: custom.as_ref(),
+                    bivariate: bivariate.as_deref(),
                     formula: formula.as_ref(),
                     asked,
                     jpeg_quality,
@@ -580,7 +594,7 @@ pub(super) async fn tile(
             };
             // The renderer's bands are one or three: ranges that are not one each are the
             // first for all, as TiTiler has it (the shared routes refuse two for one band).
-            let pq = if pq.rescale.len() > 1 && pq.rescale.len() != 3 {
+            let pq = if pq.rescale.len() > 1 && pq.rescale.len() != 3 && pq.colormap_2d.is_none() {
                 let mut first = pq.clone();
                 first.rescale.truncate(1);
                 std::borrow::Cow::Owned(first)

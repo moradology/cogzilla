@@ -10133,3 +10133,354 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+fn write_synthetic_f32_nband_projected_geotiff(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    bands: u16,
+    epsg: u16,
+    origin_x: f64,
+    origin_y: f64,
+    px_size: f64,
+    pixels_interleaved: &[f32],
+) {
+    assert_eq!(pixels_interleaved.len(), (width * height * u32::from(bands)) as usize);
+    let mut buf = Vec::<u8>::new();
+    buf.extend_from_slice(b"II");
+    buf.extend_from_slice(&42u16.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+
+    let num_entries: u16 = 14;
+    let ifd_size = 2 + (num_entries as usize) * 12 + 4;
+    let data_start = 8 + ifd_size;
+
+    let bps_bytes = if bands > 2 { u32::from(bands) * 2 } else { 0 };
+    let sf_bytes = if bands > 2 { u32::from(bands) * 2 } else { 0 };
+    let bps_off = data_start as u32;
+    let sf_off = bps_off + bps_bytes;
+    let scale_off = sf_off + sf_bytes;
+    let tiepoint_off = scale_off + 24;
+    let geokey_off = tiepoint_off + 48;
+    let pixel_off = geokey_off + 24;
+    let pixel_bytes = (pixels_interleaved.len() * 4) as u32;
+
+    let push_entry = |b: &mut Vec<u8>, tag: u16, ty: u16, count: u32, val: u32| {
+        b.extend_from_slice(&tag.to_le_bytes());
+        b.extend_from_slice(&ty.to_le_bytes());
+        b.extend_from_slice(&count.to_le_bytes());
+        b.extend_from_slice(&val.to_le_bytes());
+    };
+    let inline_u16s = |n: u16, v: u16| -> u32 {
+        match n {
+            1 => u32::from(v),
+            2 => u32::from(v) | (u32::from(v) << 16),
+            _ => unreachable!(),
+        }
+    };
+
+    buf.extend_from_slice(&num_entries.to_le_bytes());
+    push_entry(&mut buf, 256, 4, 1, width);
+    push_entry(&mut buf, 257, 4, 1, height);
+    push_entry(
+        &mut buf,
+        258,
+        3,
+        u32::from(bands),
+        if bands > 2 { bps_off } else { inline_u16s(bands, 32) },
+    );
+    push_entry(&mut buf, 259, 3, 1, 1);
+    push_entry(&mut buf, 262, 3, 1, 1);
+    push_entry(&mut buf, 273, 4, 1, pixel_off);
+    push_entry(&mut buf, 277, 3, 1, u32::from(bands));
+    push_entry(&mut buf, 278, 4, 1, height);
+    push_entry(&mut buf, 279, 4, 1, pixel_bytes);
+    push_entry(&mut buf, 284, 3, 1, 1); // PlanarConfiguration = Chunky
+    push_entry(
+        &mut buf,
+        339,
+        3,
+        u32::from(bands),
+        if bands > 2 { sf_off } else { inline_u16s(bands, 3) },
+    );
+    push_entry(&mut buf, 33550, 12, 3, scale_off);
+    push_entry(&mut buf, 33922, 12, 6, tiepoint_off);
+    push_entry(&mut buf, 34735, 3, 12, geokey_off);
+    buf.extend_from_slice(&0u32.to_le_bytes());
+
+    if bands > 2 {
+        for _ in 0..bands {
+            buf.extend_from_slice(&32u16.to_le_bytes());
+        }
+        for _ in 0..bands {
+            buf.extend_from_slice(&3u16.to_le_bytes());
+        }
+    }
+    assert_eq!(buf.len(), scale_off as usize);
+    for v in [px_size, px_size, 0.0f64] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(buf.len(), tiepoint_off as usize);
+    for v in [0.0f64, 0.0, 0.0, origin_x, origin_y, 0.0] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(buf.len(), geokey_off as usize);
+    for v in [1u16, 1, 0, 2, 1024, 0, 1, 1, 3072, 0, 1, epsg] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    assert_eq!(buf.len(), pixel_off as usize);
+    for &p in pixels_interleaved {
+        buf.extend_from_slice(&p.to_le_bytes());
+    }
+    std::fs::write(path, &buf).unwrap();
+}
+
+#[tokio::test]
+async fn issue_799_bivariate_2d_and_oklab_linear_colormaps_end_to_end() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = std::env::temp_dir().join(format!("cogzilla_799_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 32x32 EPSG:32610 3-band Float32 COG (px=100m):
+    // - Band 1: 0..100 left->right
+    // - Band 2: 0..100 bottom->top (pixel (1, 1) has b1=50, b2=NaN for joint nodata test)
+    // - Band 3: 0..255 left->right ramp for 1D OKLab vs sRGB linear colormap verification
+    let w = 32u32;
+    let h = 32u32;
+    let ox = 500_000.0;
+    let oy = 4_200_000.0;
+    let px_size = 100.0;
+    let mut inter = Vec::with_capacity((w * h * 3) as usize);
+    let mut b1_plane = Vec::with_capacity((w * h) as usize);
+    let mut b2_plane = Vec::with_capacity((w * h) as usize);
+    for r in 0..h {
+        for c in 0..w {
+            let x = (c as f32) * (100.0 / 31.0);
+            let y = if r == 1 && c == 1 {
+                f32::NAN
+            } else {
+                ((h - 1 - r) as f32) * (100.0 / 31.0)
+            };
+            let z = (c as f32) * (255.0 / 31.0);
+            inter.extend_from_slice(&[x, y, z]);
+            b1_plane.push(x);
+            b2_plane.push(y);
+        }
+    }
+    let cog3_path = tmp.join("biv3.tif");
+    write_synthetic_f32_nband_projected_geotiff(
+        &cog3_path, w, h, 3, 32610, ox, oy, px_size, &inter,
+    );
+    let cog_a = tmp.join("asset_a.tif");
+    let cog_b = tmp.join("asset_b.tif");
+    write_synthetic_f32_projected_geotiff(&cog_a, w, h, 32610, ox, oy, px_size, &b1_plane);
+    write_synthetic_f32_projected_geotiff(&cog_b, w, h, 32610, ox, oy, px_size, &b2_plane);
+
+    let cog3_url = cog3_path.to_string_lossy().to_string();
+    let gpu_engine = Arc::new(TileEngine::new(16 * 1024 * 1024));
+    let cpu_engine = Arc::new(TileEngine::new_cpu_only(16 * 1024 * 1024, 16 * 1024 * 1024));
+
+    let cog_opened = gpu_engine.store.open_uri(&cog3_url).await.unwrap();
+    let crs = gpu_engine.get_or_build_crs(&cog_opened).unwrap();
+    let full = cog_opened.index.full_res();
+    let wgs_bounds = crs.wgs84_bounds(&full.pixel_to_crs, None, w, h);
+
+    let stac_item = serde_json::json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": "biv-test",
+        "bbox": wgs_bounds,
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[
+                [wgs_bounds[0], wgs_bounds[1]],
+                [wgs_bounds[2], wgs_bounds[1]],
+                [wgs_bounds[2], wgs_bounds[3]],
+                [wgs_bounds[0], wgs_bounds[3]],
+                [wgs_bounds[0], wgs_bounds[1]]
+            ]]
+        },
+        "properties": { "datetime": "2024-06-01T00:00:00Z" },
+        "assets": {
+            "a": { "href": cog_a.to_string_lossy(), "type": "image/tiff; application=geotiff" },
+            "b": { "href": cog_b.to_string_lossy(), "type": "image/tiff; application=geotiff" },
+            "c": { "href": cog3_path.to_string_lossy(), "type": "image/tiff; application=geotiff" }
+        }
+    });
+    let stac_path = tmp.join("item.json");
+    std::fs::write(&stac_path, stac_item.to_string()).unwrap();
+    let stac_url = stac_path.to_string_lossy().to_string();
+
+    let cx = 0.5 * (wgs_bounds[0] + wgs_bounds[2]);
+    let cy = 0.5 * (wgs_bounds[1] + wgs_bounds[3]);
+    let z = 13u32;
+    let n = (1u64 << z) as f64;
+    let tx = (((cx + 180.0) / 360.0) * n).floor() as u32;
+    let lat_rad = cy.to_radians();
+    let ty = (((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0) * n).floor() as u32;
+
+    let qz = 6u32;
+    let qx = tx >> (z - qz);
+    let qy = ty >> (z - qz);
+    let mut quadkey = String::new();
+    for bit in (0..qz).rev() {
+        let d = ((qx >> bit) & 1) | (((qy >> bit) & 1) << 1);
+        quadkey.push(char::from(b'0' + d as u8));
+    }
+    let mosaic_doc = serde_json::json!({
+        "mosaicjson": "0.0.3",
+        "minzoom": 0,
+        "maxzoom": 18,
+        "quadkey_zoom": qz,
+        "bounds": wgs_bounds,
+        "tiles": { quadkey: [cog3_url] }
+    });
+    let mosaic_path = tmp.join("mosaic.json");
+    std::fs::write(&mosaic_path, mosaic_doc.to_string()).unwrap();
+    let mosaic_url = mosaic_path.to_string_lossy().to_string();
+
+    let l_gpu = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_gpu = l_gpu.local_addr().unwrap();
+    let eng_g = gpu_engine.clone();
+    tokio::spawn(async move {
+        let _ = serve_listener(eng_g, l_gpu).await;
+    });
+    let l_cpu = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_cpu = l_cpu.local_addr().unwrap();
+    let eng_c = cpu_engine.clone();
+    tokio::spawn(async move {
+        let _ = serve_listener(eng_c, l_cpu).await;
+    });
+
+    let base_g = format!("http://{addr_gpu}");
+    let base_c = format!("http://{addr_cpu}");
+    let client = reqwest::Client::new();
+
+    // 1. Strict 400 guardrail: 2-band or 2-expression PNG WITHOUT colormap_2d MUST STILL return 400!
+    for guard_path in [
+        format!("/cog/preview.png?url={cog3_url}&bidx=1&bidx=2"),
+        format!("/cog/preview.png?url={cog3_url}&expression=b1;b2"),
+        format!("/cog/tiles/WebMercatorQuad/{z}/{tx}/{ty}.png?url={cog3_url}&bidx=1&bidx=2"),
+        format!("/stac/preview.png?url={stac_url}&assets=c&bidx=1&bidx=2"),
+        format!("/stac/preview.png?url={stac_url}&assets=a&assets=b&expression=a;b"),
+        format!("/mosaicjson/tiles/WebMercatorQuad/{z}/{tx}/{ty}.png?url={mosaic_url}&bidx=1&bidx=2"),
+    ] {
+        let r = client.get(format!("{base_c}{guard_path}")).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 400, "2-band PNG without colormap_2d must stay 400: {guard_path}");
+    }
+
+    for bad_biv in [
+        format!("/cog/preview.png?url={cog3_url}&bidx=1&colormap_2d=stevens_bluegold"),
+        format!("/cog/preview.png?url={cog3_url}&bidx=1&bidx=2&bidx=3&colormap_2d=stevens_bluegold"),
+        format!("/cog/preview.png?url={cog3_url}&bidx=1&bidx=2&colormap_2d=stevens_bluegold&rescale=0,1;0,1;0,1"),
+        format!("/cog/preview.png?url={cog3_url}&bidx=1&bidx=2&colormap_2d=not_a_preset"),
+        format!("/cog/preview.png?url={cog3_url}&bidx=1&bidx=2&colormap_2d=stevens_bluegold&algorithm=hillshade"),
+    ] {
+        let r = client.get(format!("{base_c}{bad_biv}")).send().await.unwrap();
+        assert_eq!(r.status().as_u16(), 400, "invalid colormap_2d request must return 400: {bad_biv}");
+    }
+
+    // 2. 2-band + 2-expr colormap_2d across /cog, /stac, /mosaicjson + CPU-vs-GPU exact parity
+    let native_bbox = format!("{},{},{},{}", ox, oy - (h as f64) * px_size, ox + (w as f64) * px_size, oy);
+    let paths_to_parity = [
+        format!("/cog/preview/32x32.png?url={cog3_url}&bidx=1&bidx=2&colormap_2d=stevens_bluegold&rescale=0,100&return_mask=true"),
+        format!("/cog/bbox/{native_bbox}/32x32.png?coord_crs=EPSG:32610&dst_crs=EPSG:32610&url={cog3_url}&bidx=1&bidx=2&colormap_2d=value_uncertainty&rescale=0,100"),
+        format!("/cog/tiles/WebMercatorQuad/{z}/{tx}/{ty}.png?url={cog3_url}&expression=b1;b2*2&colormap_2d=stevens_pinkgreen&rescale=0,100;0,200"),
+        format!("/stac/preview/32x32.png?url={stac_url}&assets=a&assets=b&colormap_2d=stevens_bluegold&rescale=0,100"),
+        format!("/stac/tiles/WebMercatorQuad/{z}/{tx}/{ty}.png?url={stac_url}&assets=a&assets=b&expression=b1;b2*2&colormap_2d=joshua_tree&rescale=0,100;0,200"),
+        format!("/mosaicjson/tiles/WebMercatorQuad/{z}/{tx}/{ty}.png?url={mosaic_url}&bidx=1&bidx=2&colormap_2d=brewer_div_seq&rescale=0,100"),
+    ];
+    for p in &paths_to_parity {
+        let rg = client.get(format!("{base_g}{p}")).send().await.unwrap();
+        let rc = client.get(format!("{base_c}{p}")).send().await.unwrap();
+        assert_eq!(rg.status().as_u16(), 200, "GPU path failed: {p}");
+        assert_eq!(rc.status().as_u16(), 200, "CPU path failed: {p}");
+        let dg = cogzilla_codec::decode_png_rgba(&rg.bytes().await.unwrap()).unwrap();
+        let dc = cogzilla_codec::decode_png_rgba(&rc.bytes().await.unwrap()).unwrap();
+        assert_eq!((dg.0, dg.1), (dc.0, dc.1), "shape mismatch on {p}");
+        let max_diff = dg.2.iter().zip(&dc.2).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+        assert_eq!(max_diff, 0, "GPU vs CPU pixel mismatch on {p}");
+    }
+
+    // 3. Joint nodata masking + value_uncertainty alpha verification on native /cog/bbox
+    let vsup_bytes = client
+        .get(format!("{base_c}/cog/bbox/{native_bbox}/32x32.png?coord_crs=EPSG:32610&dst_crs=EPSG:32610&url={cog3_url}&bidx=1&bidx=2&colormap_2d=value_uncertainty&rescale=0,100&return_mask=true"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let (_, _, vsup_px) = cogzilla_codec::decode_png_rgba(&vsup_bytes).unwrap();
+    assert_eq!(cogzilla_codec::decode_png_image(&vsup_bytes).unwrap().channels, 4);
+    assert_eq!(vsup_px[((32 + 1) * 4) + 3], 0, "joint nodata pixel must be transparent");
+    assert!(vsup_px[3] < 120, "top-left uncertainty pixel should have low alpha, got {}", vsup_px[3]);
+    assert_eq!(vsup_px[((31 * 32) * 4) + 3], 255, "bottom-left certain pixel must be opaque");
+
+    // 4. Custom 2x2 JSON grid colormap_2d works with explicit space
+    let custom_grid = urlencoding_mini(r##"{"grid":[["#000000","#ff0000"],["#00ff00","#ffffff"]],"space":"srgb"}"##);
+    let r_custom = client
+        .get(format!("{base_c}/cog/bbox/{native_bbox}/32x32.png?coord_crs=EPSG:32610&dst_crs=EPSG:32610&url={cog3_url}&bidx=1&bidx=2&colormap_2d={custom_grid}&rescale=0,100"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_custom.status().as_u16(), 200);
+    let (_, _, custom_px) = cogzilla_codec::decode_png_rgba(&r_custom.bytes().await.unwrap()).unwrap();
+    let bl_off = (31 * 32) * 4;
+    assert_eq!(&custom_px[bl_off..bl_off + 3], &[0, 0, 0]);
+    let tr_off = 31 * 4;
+    assert_eq!(&custom_px[tr_off..tr_off + 3], &[255, 255, 255]);
+
+    // 5. OKLab 1D linear colormap ramp (`?colormap_type=linear&colormap_space=oklab` vs `srgb`) + GPU parity
+    let linear_cm = urlencoding_mini(r##"{"0":"#0000ff","255":"#ff0000"}"##);
+    let q_oklab = format!("/cog/bbox/{native_bbox}/32x32.png?coord_crs=EPSG:32610&dst_crs=EPSG:32610&url={cog3_url}&bidx=3&colormap_type=linear&colormap={linear_cm}&colormap_space=oklab&rescale=0,255");
+    let q_srgb = format!("/cog/bbox/{native_bbox}/32x32.png?coord_crs=EPSG:32610&dst_crs=EPSG:32610&url={cog3_url}&bidx=3&colormap_type=linear&colormap={linear_cm}&colormap_space=srgb&rescale=0,255");
+    let oklab_g = client.get(format!("{base_g}{q_oklab}")).send().await.unwrap().bytes().await.unwrap();
+    let oklab_c = client.get(format!("{base_c}{q_oklab}")).send().await.unwrap().bytes().await.unwrap();
+    let srgb_c = client.get(format!("{base_c}{q_srgb}")).send().await.unwrap().bytes().await.unwrap();
+    let (_, _, dec_ok_g) = cogzilla_codec::decode_png_rgba(&oklab_g).unwrap();
+    let (_, _, dec_ok_c) = cogzilla_codec::decode_png_rgba(&oklab_c).unwrap();
+    let (_, _, dec_sr_c) = cogzilla_codec::decode_png_rgba(&srgb_c).unwrap();
+    assert_eq!(dec_ok_g, dec_ok_c, "1D OKLab linear LUT GPU must match CPU identically");
+    let mid_off = 16 * 4;
+    let mid_ok = [dec_ok_c[mid_off], dec_ok_c[mid_off + 1], dec_ok_c[mid_off + 2]];
+    let mid_sr = [dec_sr_c[mid_off], dec_sr_c[mid_off + 1], dec_sr_c[mid_off + 2]];
+    assert_ne!(mid_ok, mid_sr, "OKLab midpoint must differ from sRGB midpoint");
+    let l_ok = cogzilla_kernel::oklab::srgb_to_oklab(mid_ok)[0];
+    let l_sr = cogzilla_kernel::oklab::srgb_to_oklab(mid_sr)[0];
+    assert!(l_ok > l_sr + 0.05, "OKLab linear midpoint must have higher perceptual lightness L ({l_ok}) than sRGB ({l_sr})");
+
+    // 6. TileCache & ETag differentiation on /mosaicjson tiles
+    let m_bg = format!("{base_c}/mosaicjson/tiles/WebMercatorQuad/{z}/{tx}/{ty}.png?url={mosaic_url}&bidx=1&bidx=2&colormap_2d=stevens_bluegold&rescale=0,100");
+    let m_pg = format!("{base_c}/mosaicjson/tiles/WebMercatorQuad/{z}/{tx}/{ty}.png?url={mosaic_url}&bidx=1&bidx=2&colormap_2d=stevens_pinkgreen&rescale=0,100");
+    let r_m1 = client.get(&m_bg).send().await.unwrap();
+    let e_m1 = r_m1.headers()["etag"].to_str().unwrap().to_string();
+    let b_m1 = r_m1.bytes().await.unwrap();
+    let hits_0 = cpu_engine.tile_cache.hits.load(Ordering::Relaxed);
+    let r_m1_304 = client.get(&m_bg).header("if-none-match", &e_m1).send().await.unwrap();
+    assert_eq!(r_m1_304.status().as_u16(), 304);
+    assert!(cpu_engine.tile_cache.hits.load(Ordering::Relaxed) > hits_0);
+    let r_m2 = client.get(&m_pg).send().await.unwrap();
+    let e_m2 = r_m2.headers()["etag"].to_str().unwrap().to_string();
+    let b_m2 = r_m2.bytes().await.unwrap();
+    assert_ne!(e_m1, e_m2);
+    assert_ne!(b_m1, b_m2);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+fn urlencoding_mini(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}

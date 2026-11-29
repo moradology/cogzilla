@@ -286,6 +286,7 @@ where
                         || pq.buffer > 0.0
                         || pq.nodata.is_some()
                         || pq.custom_colormap_json.is_some()
+                        || pq.colormap_2d.is_some()
                         || (!pq.return_mask
                             && (matches!(treq.format, OutputFormat::Npy | OutputFormat::NpyF64)
                                 || cogs.iter().any(|c| cogzilla_io::ifd_has_alpha_or_mask(c.index.full_res()))))
@@ -304,6 +305,8 @@ where
         BandRequest::CustomExprRgb { .. }
             | BandRequest::CustomExprMulti { .. }
             | BandRequest::MultiBand { .. }
+            | BandRequest::BivariateBands { .. }
+            | BandRequest::BivariateExpr { .. }
             | BandRequest::Pansharpen { .. }
     )
                         || (treq.tile_size != 256 && treq.tile_size != 512)

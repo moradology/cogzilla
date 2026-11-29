@@ -1,25 +1,32 @@
 pub mod bandmath;
+pub mod bivariate_colormap;
 pub mod color_formula;
 pub mod colormap;
 pub mod colormap_catalog;
 pub mod expr_vm;
 pub mod jpeg_fast;
+pub mod oklab;
 pub mod png_fast;
 pub mod render;
 pub mod source;
 pub mod webp_fast;
 
 pub use bandmath::{SpectralExpr, fast_db_from_power};
+pub use bivariate_colormap::{
+    BIVARIATE_COLORMAP_NAMES, BivariateColormap, BivariateColormapLut, BivariateColormapName,
+};
 pub use color_formula::ColorFormula;
-pub use colormap::{ColormapLut, ColormapName, CustomColormap};
+pub use colormap::{ColormapLut, ColormapName, ColormapSpace, CustomColormap};
 pub use expr_vm::ExprProgram;
 pub use render::{
-    CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams, OutputFormat, PansharpenMethod,
-    PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm,
-    apply_speckle_post_planes, coord_plan_scale, exact_coord_scale, grid_coord_scale,
+    BivariateStyle, CurvatureKind, DemAlgorithm, DemStencil3x3, LuptonParams, OutputFormat,
+    PansharpenMethod, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm,
+    apply_speckle_post_planes, bivariate_pixel, coord_plan_scale, exact_coord_scale,
+    grid_coord_scale, render_bivariate_bands, render_bivariate_expr, render_bivariate_planes_rgba,
     separable_coord_scale, empty_tile_bytes, encode_npy_f32_header, encode_npy_header,
     encode_npy_typed, encode_npy_typed_f64, f32_npy_shape, is_valid_mask_sample, retype_f32_npy,
-    retype_f32_npy_with, retype_value_with_mask, encode_grey_rgba_tile, encode_rgba_tile,
+    retype_f32_npy_with, retype_value_with_mask, encode_grey_rgba_tile, encode_rgba_rect,
+    encode_rgba_tile,
     encode_terrain_pixel, encode_terrain_rgb, encode_terrarium_rgb, dem_gradient, eval_dem_stencil,
     eval_shaded_relief_pixel, eval_tpi_windowed, lupton_rgb_f32, lupton_rgb_u8, npy_descr,
     oklab_modulate_rgb, pansharpen_pixel, pansharpen_scanline, render_bandmath, render_bandmath1,

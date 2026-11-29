@@ -10,7 +10,9 @@
 //! - a pixel is transparent where no band of it has a value, and a band without one
 //!   among bands that have is 0 (`rescale_image` and `ImageData._mask`).
 
-use cogzilla_kernel::{ColorFormula, ColormapName};
+use std::sync::Arc;
+
+use cogzilla_kernel::{BivariateColormapLut, ColorFormula, ColormapName};
 
 use super::pixel_selection::Selected;
 use crate::engine::BandRequest;
@@ -48,11 +50,30 @@ pub(super) fn formula_levels(formula: &ColorFormula) -> [u8; 256] {
 
 /// How the values a pixel selection leaves become colours: the request's own rescaling
 /// and colour map, applied as the renderer applies them to a single scene.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone)]
 pub(super) enum Paint {
     Gray { min: f32, max: f32, colormap: ColormapName },
     Rgb { min: [f32; 3], max: [f32; 3] },
     Lupton(cogzilla_kernel::LuptonParams),
+    Bivariate { min: [f32; 2], max: [f32; 2], lut: Arc<BivariateColormapLut> },
+}
+
+impl PartialEq for Paint {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Gray { min: a, max: b, colormap: c },
+                Self::Gray { min: d, max: e, colormap: f },
+            ) => a == d && b == e && c == f,
+            (Self::Rgb { min: a, max: b }, Self::Rgb { min: c, max: d }) => a == c && b == d,
+            (Self::Lupton(a), Self::Lupton(b)) => a == b,
+            (
+                Self::Bivariate { min: a, max: b, lut: l1 },
+                Self::Bivariate { min: c, max: d, lut: l2 },
+            ) => a == c && b == d && Arc::ptr_eq(l1, l2),
+            _ => false,
+        }
+    }
 }
 
 impl Paint {
@@ -88,6 +109,12 @@ impl Paint {
                     Self::Gray { min: rescale_min[0], max: rescale_max[0], colormap: *colormap }
                 }
             }
+            BandRequest::BivariateBands { rescale_min, rescale_max, lut, .. }
+            | BandRequest::BivariateExpr { rescale_min, rescale_max, lut, .. } => Self::Bivariate {
+                min: *rescale_min,
+                max: *rescale_max,
+                lut: Arc::clone(lut),
+            },
             BandRequest::Terrain { .. }
             | BandRequest::CustomExprRgb { .. }
             | BandRequest::CustomExprMulti { .. }
@@ -150,12 +177,28 @@ impl Paint {
                     })
                     .collect()
             }
+            (Self::Bivariate { min, max, lut }, 2) => {
+                let (xs, ys) = selected.values.split_at(pixels);
+                xs.iter()
+                    .zip(ys)
+                    .map(|(&vx, &vy)| {
+                        if !vx.is_finite() || !vy.is_finite() {
+                            NOTHING
+                        } else {
+                            let xi = after(rescale_byte(vx, min[0], max[0]));
+                            let yi = after(rescale_byte(vy, min[1], max[1]));
+                            lut.lookup_bytes(xi, yi)
+                        }
+                    })
+                    .collect()
+            }
             _ => {
                 // One band: the request's colour map, or grey for the count of an RGB request.
                 let (min, max, colormap) = match self {
                     Self::Gray { min, max, colormap } => (*min, *max, *colormap),
                     Self::Rgb { min, max } => (min[0], max[0], ColormapName::Grayscale),
                     Self::Lupton(_) => (0.0, 255.0, ColormapName::Grayscale),
+                    Self::Bivariate { min, max, .. } => (min[0], max[0], ColormapName::Grayscale),
                 };
                 let values = selected.values.iter().take(pixels);
                 if colormap == ColormapName::Grayscale {
@@ -385,6 +428,7 @@ mod tests {
                     Paint::Gray { min, max, colormap } => (*min, *max, *colormap),
                     Paint::Rgb { min, max } => (min[0], max[0], ColormapName::Grayscale),
                     Paint::Lupton(_) => (0.0, 255.0, ColormapName::Grayscale),
+                    Paint::Bivariate { min, max, .. } => (min[0], max[0], ColormapName::Grayscale),
                 };
                 let lut = (colormap != ColormapName::Grayscale).then(|| colormap.lut());
                 for (px, v) in out.chunks_exact_mut(4).zip(&selected.values) {

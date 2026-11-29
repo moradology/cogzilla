@@ -199,8 +199,8 @@ use crate::engine::{BandRequest, EngineError, TileEngine, TileRequest};
 use self::paint::Paint;
 use self::pixel_selection::{Fold, Selected, Selection};
 use crate::stac::{
-    StacItem, StacSource, get_colormap_image, get_colormap_json, get_tms_json,
-    list_colormaps_json, list_tms_json,
+    StacItem, StacSource, get_colormap_2d_image, get_colormap_2d_json, get_colormap_image,
+    get_colormap_json, get_tms_json, list_colormaps_2d_json, list_colormaps_json, list_tms_json,
 };
 use crate::geotiff::{encode_geotiff_f32, encode_geotiff_rgba};
 use crate::multi_asset::render_multi_asset_bbox;
@@ -435,7 +435,10 @@ fn reads_whole_numbers(unscale: bool, bands: &BandRequest, sample_type: cogzilla
     !unscale
         && matches!(
             bands,
-            BandRequest::Single { .. } | BandRequest::Rgb { .. } | BandRequest::MultiBand { .. }
+            BandRequest::Single { .. }
+                | BandRequest::Rgb { .. }
+                | BandRequest::MultiBand { .. }
+                | BandRequest::BivariateBands { .. }
         )
         && !matches!(
             sample_type,
@@ -486,7 +489,7 @@ fn route_applies_algorithm(segs: &[&str]) -> bool {
 
 fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
     let family = segs.first().copied().unwrap_or("");
-    if !matches!(family, "cog" | "stac" | "mosaicjson" | "mosaic" | "tiles" | "colorMaps") {
+    if !matches!(family, "cog" | "stac" | "mosaicjson" | "mosaic" | "tiles" | "colorMaps" | "colorMaps2d") {
         return Ok(());
     }
     if let Some(e) = pq.errors.first() {
@@ -503,7 +506,7 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
 
     // {family}/tiles/{tms}[/{z}/{x}/{y}], {family}/{tms}/tilejson.json, {family}/{tms}/map.html,
     // {family}/{tms}/WMTSCapabilities.xml
-    if family != "tiles" && family != "colorMaps" {
+    if family != "tiles" && family != "colorMaps" && family != "colorMaps2d" {
         let last = segs.last().copied().unwrap_or("");
         let tms = if matches!(last, "tilejson.json" | "map.html" | "WMTSCapabilities.xml")
             && segs.len() >= 3
@@ -552,7 +555,7 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
         && let Some(k) = has(&["orientation"]) {
             return Err(format!("parameter '{k}' is only supported on /colorMaps routes"));
         }
-    if !(route("preview") || route("bbox") || route("feature") || route("contours") || is_ogc_map || route("wms") || route("statistics") || family == "colorMaps")
+    if !(route("preview") || route("bbox") || route("feature") || route("contours") || is_ogc_map || route("wms") || route("statistics") || family == "colorMaps" || family == "colorMaps2d")
         && let Some(k) = has(&["width", "height"]) {
             return Err(format!(
                 "parameter '{k}' is only supported on preview, bbox, feature, contours, map, wms, statistics, and colorMaps routes"
@@ -847,12 +850,15 @@ fn wants_f32_geotiff(
     if !pq.rescale.is_empty()
         || pq.colormap_explicit
         || pq.custom_colormap_json.is_some()
+        || pq.colormap_2d.is_some()
         || pq.color_formula.is_some()
     {
         return false;
     }
     match bands {
-        BandRequest::Terrain { .. } => false,
+        BandRequest::Terrain { .. }
+        | BandRequest::BivariateBands { .. }
+        | BandRequest::BivariateExpr { .. } => false,
         BandRequest::Dem { algorithm, .. } => {
             if let Some(name) = pq.algorithm.as_deref()
                 && let Some(def) = crate::algorithms::lookup_algorithm(name)
@@ -951,6 +957,7 @@ fn wants_u16_png(
         && pq.rescale.is_empty()
         && !pq.colormap_explicit
         && pq.custom_colormap_json.is_none()
+        && pq.colormap_2d.is_none()
         && pq.color_formula.is_none()
         && pq.algorithm.is_none()
         && pq.expr_raw.is_none()
@@ -1235,7 +1242,17 @@ fn shown_array(pq: &ParsedQuery, first: Option<&cogzilla_io::OpenedCog>, data: &
     } else {
         values.to_vec()
     };
-    let request = if bands == 1 && pq.expr_raw.is_none() && pq.asset_exprs.is_empty() {
+    let request = if bands == 2 && pq.colormap_2d.is_some() {
+        let lut = resolve_bivariate_colormap(pq).ok()??;
+        let r0 = pq.first_numeric_rescale().ok().flatten().unwrap_or((0.0, 255.0));
+        let r1 = pq.numeric_rescale_at(1).ok().flatten().unwrap_or(r0);
+        BandRequest::BivariateBands {
+            bands_1based: [1, 2],
+            rescale_min: [r0.0, r1.0],
+            rescale_max: [r0.1, r1.1],
+            lut,
+        }
+    } else if bands == 1 && pq.expr_raw.is_none() && pq.asset_exprs.is_empty() {
         let rescale = pq
             .first_numeric_rescale()
             .ok()
@@ -1250,13 +1267,14 @@ fn shown_array(pq: &ParsedQuery, first: Option<&cogzilla_io::OpenedCog>, data: &
         None => pq
             .custom_colormap_json
             .as_deref()
-            .map(|json| CustomColormap::from_json_str_with_type(json, !pq.rescale.is_empty(), pq.colormap_type_linear))
+            .map(|json| parse_custom_colormap(json, !pq.rescale.is_empty(), pq.colormap_type_linear, pq.colormap_space))
             .transpose()
             .ok()?,
     };
     // Preserve all N bands for 2-band and 4+-band rescaled arrays when no colormap/formula is active.
     if bands != 1
         && bands != 3
+        && !(bands == 2 && pq.colormap_2d.is_some())
         && pq.colormap == ColormapName::Grayscale
         && custom.is_none()
         && pq.color_formula.is_none()
@@ -1654,6 +1672,18 @@ fn apply_unscale_cogs<A: StacAssetLike>(bands: &mut BandRequest, cogs: &[A], slo
                 rescale_max[k] = mx;
             }
         }
+        BandRequest::BivariateBands {
+            bands_1based,
+            rescale_min,
+            rescale_max,
+            ..
+        } => {
+            for k in 0..2 {
+                let (mn, mx) = adj(bands_1based[k], rescale_min[k], rescale_max[k]);
+                rescale_min[k] = mn;
+                rescale_max[k] = mx;
+            }
+        }
         _ => {}
     }
 }
@@ -1812,6 +1842,91 @@ fn build_band_request(
         return build_band_request(&composed, default_bands, sample_type);
     }
     let rescale_vals = pq.numeric_rescales()?;
+    if pq.colormap_2d.is_some() {
+        if pq.algorithm.is_some() {
+            return Err(EngineError::BadRequest(
+                "colormap_2d cannot be combined with algorithm".into(),
+            ));
+        }
+        if pq.colormap_explicit || pq.custom_colormap_json.is_some() {
+            return Err(EngineError::BadRequest(
+                "colormap_2d cannot be combined with 1D colormap_name or colormap".into(),
+            ));
+        }
+        let lut = resolve_bivariate_colormap(pq)?
+            .expect("colormap_2d.is_some() checked above");
+        let resolve_biv_rescale = |is_expr: bool| -> Result<([f32; 2], [f32; 2]), EngineError> {
+            match rescale_vals.len() {
+                0 => {
+                    let (lo, hi) = if is_expr {
+                        (-1.0, 1.0)
+                    } else {
+                        default_rescale_for_dtype(sample_type, false)
+                    };
+                    Ok(([lo; 2], [hi; 2]))
+                }
+                1 => Ok(([rescale_vals[0].0; 2], [rescale_vals[0].1; 2])),
+                2 => Ok((
+                    [rescale_vals[0].0, rescale_vals[1].0],
+                    [rescale_vals[0].1, rescale_vals[1].1],
+                )),
+                n => Err(EngineError::BadRequest(format!(
+                    "rescale count ({n}) does not match bivariate channel count (2); expected 1 or 2 rescale ranges"
+                ))),
+            }
+        };
+        if let Some(raw_expr) = &pq.expr_raw {
+            if SpectralExpr::from_str_opt(raw_expr).is_some() {
+                return Err(EngineError::BadRequest(format!(
+                    "colormap_2d requires 2 semicolon-separated expressions (e.g. 'b1;b2'), got spectral preset '{raw_expr}'"
+                )));
+            }
+            let parts: Vec<&str> = raw_expr
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.len() != 2 {
+                return Err(EngineError::BadRequest(format!(
+                    "colormap_2d requires exactly 2 semicolon-separated expressions, got {}",
+                    parts.len()
+                )));
+            }
+            let compile = |p: &str| {
+                ExprProgram::compile_with_limit(p, pq.expr_op_budget).map_err(EngineError::BadRequest)
+            };
+            let (p0, p1) = (compile(parts[0])?, compile(parts[1])?);
+            let (rescale_min, rescale_max) = resolve_biv_rescale(true)?;
+            return Ok(BandRequest::BivariateExpr {
+                progs: [p0, p1],
+                rescale_min,
+                rescale_max,
+                lut,
+            });
+        }
+        let bands_1based = if pq.bidx.is_empty() {
+            if default_bands < 2 {
+                return Err(EngineError::BadRequest(format!(
+                    "colormap_2d requires 2 bands (dataset has {default_bands})"
+                )));
+            }
+            [1, 2]
+        } else if pq.bidx.len() == 2 {
+            [pq.bidx[0], pq.bidx[1]]
+        } else {
+            return Err(EngineError::BadRequest(format!(
+                "colormap_2d requires exactly 2 bands, got {}",
+                pq.bidx.len()
+            )));
+        };
+        let (rescale_min, rescale_max) = resolve_biv_rescale(false)?;
+        return Ok(BandRequest::BivariateBands {
+            bands_1based,
+            rescale_min,
+            rescale_max,
+            lut,
+        });
+    }
     if let Some(def) = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm) {
         use crate::algorithms::AlgorithmId;
         let band_1based = pq.bidx.first().copied().unwrap_or(1);
@@ -2799,6 +2914,7 @@ fn maybe_upgrade_multiband_default(
     if pq.bidx.is_empty()
         && pq.expr_raw.is_none()
         && pq.algorithm.is_none()
+        && pq.colormap_2d.is_none()
         && (default_bands == 2 || (4..=15).contains(&default_bands))
         && (matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
             || (ct == GEOTIFF_CONTENT_TYPE
@@ -3552,6 +3668,7 @@ fn paint_selected(
     // otherwise bytes as they are.
     let paint = match (Paint::of(bands), bands) {
         (Some(paint @ (Paint::Rgb { .. } | Paint::Lupton(_))), _) if three => paint,
+        (Some(paint @ Paint::Bivariate { .. }), _) if selected.bands == 2 => paint,
         (Some(paint @ Paint::Gray { .. }), _) if !three => paint,
         (_, BandRequest::CustomExprRgb { rescale_min, rescale_max, .. }) if three => {
             Paint::Rgb { min: *rescale_min, max: *rescale_max }
@@ -3569,15 +3686,19 @@ fn paint_selected(
         _ if three => Paint::Rgb { min: [0.0; 3], max: [255.0; 3] },
         _ => Paint::Gray { min: 0.0, max: 255.0, colormap: pq.colormap },
     };
-    if three {
-        selected.bands = 3;
+    if three || matches!(paint, Paint::Bivariate { .. }) {
+        if three {
+            selected.bands = 3;
+        }
         let mut rgba = paint.rgba(&selected, pixels);
         if let Some(formula) = &formula {
             formula.apply_buffer_in_place(&mut rgba, 4);
         }
         return Ok(rgba);
     }
-    if let (Some(custom), Paint::Gray { min, max, .. }) = (custom, paint) {
+    if let (Some(custom), Paint::Gray { min, max, .. }) = (custom, &paint) {
+        let min = *min;
+        let max = *max;
         let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(min, max);
         let mut rgba = vec![0u8; pixels * 4];
         for (px, v) in rgba.chunks_exact_mut(4).zip(&selected.values) {
@@ -3611,6 +3732,7 @@ async fn render_mosaic_tile_styled(
     }
     let mut needs_bbox_mosaic = pq.nodata.is_some()
         || pq.custom_colormap_json.is_some()
+        || pq.colormap_2d.is_some()
         || pq.buffer > 0.0
         || matches!(treq.format, OutputFormat::Npy)
         || (pq.color_formula.is_some()
@@ -3628,6 +3750,8 @@ async fn render_mosaic_tile_styled(
             BandRequest::CustomExprRgb { .. }
                 | BandRequest::CustomExprMulti { .. }
                 | BandRequest::MultiBand { .. }
+                | BandRequest::BivariateBands { .. }
+                | BandRequest::BivariateExpr { .. }
                 | BandRequest::Pansharpen { .. }
         ) && !matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64))
         || matches!(treq.bands, BandRequest::Speckle { .. })
@@ -5198,6 +5322,83 @@ fn web_mercator_buffered_3857_bbox(z: u8, x: u32, y: u32, buffer: f32, tile_size
     [min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y]
 }
 
+pub(crate) fn parse_custom_colormap(
+    json: &str,
+    rescale_explicit: bool,
+    linear: bool,
+    space: Option<cogzilla_kernel::ColormapSpace>,
+) -> Result<CustomColormap, EngineError> {
+    CustomColormap::from_json_str_with_type_and_space(
+        json,
+        rescale_explicit,
+        linear,
+        space.unwrap_or(cogzilla_kernel::ColormapSpace::Srgb),
+    )
+    .map_err(EngineError::BadRequest)
+}
+
+pub(crate) fn resolve_bivariate_colormap_spec(
+    spec: &str,
+    space: Option<cogzilla_kernel::ColormapSpace>,
+) -> Result<Arc<cogzilla_kernel::BivariateColormapLut>, EngineError> {
+    cogzilla_kernel::BivariateColormap::resolve(spec, space).map_err(EngineError::BadRequest)
+}
+
+pub(crate) fn resolve_bivariate_colormap(
+    pq: &ParsedQuery,
+) -> Result<Option<Arc<cogzilla_kernel::BivariateColormapLut>>, EngineError> {
+    pq.colormap_2d
+        .as_deref()
+        .map(|spec| resolve_bivariate_colormap_spec(spec, pq.colormap_space))
+        .transpose()
+}
+
+pub(crate) fn collect_bivariate_expr_bands(progs: &[ExprProgram; 2]) -> Vec<u16> {
+    let mut bands: Vec<u16> = progs[0]
+        .used_bands
+        .iter()
+        .chain(&progs[1].used_bands)
+        .copied()
+        .collect();
+    bands.sort_unstable();
+    bands.dedup();
+    bands
+}
+
+pub(crate) fn eval_bivariate_expr_planes(
+    progs: &[ExprProgram; 2],
+    unique_bands: &[u16],
+    planes: &[Vec<f32>],
+    npix: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let map_slots = |prog: &ExprProgram| -> Vec<usize> {
+        prog.used_bands
+            .iter()
+            .map(|b| unique_bands.iter().position(|u| u == b).unwrap_or(0))
+            .collect()
+    };
+    let s0 = map_slots(&progs[0]);
+    let s1 = map_slots(&progs[1]);
+    let mut out_x = vec![f32::NAN; npix];
+    let mut out_y = vec![f32::NAN; npix];
+    let mut a0 = vec![0.0f32; s0.len()];
+    let mut a1 = vec![0.0f32; s1.len()];
+    for i in 0..npix {
+        if planes.iter().any(|p| !p[i].is_finite()) {
+            continue;
+        }
+        for (j, &slot) in s0.iter().enumerate() {
+            a0[j] = planes[slot][i];
+        }
+        for (j, &slot) in s1.iter().enumerate() {
+            a1[j] = planes[slot][i];
+        }
+        out_x[i] = progs[0].eval(&a0);
+        out_y[i] = progs[1].eval(&a1);
+    }
+    (out_x, out_y)
+}
+
 fn resolve_custom_lut_opt(
     pq: &ParsedQuery,
     cog: Option<&cogzilla_io::OpenedCog>,
@@ -5207,13 +5408,13 @@ fn resolve_custom_lut_opt(
         return resolve_custom_lut(pq, cog, bands);
     }
     if let Some(ref j) = pq.custom_colormap_json {
-        return CustomColormap::from_json_str_with_type(
+        return parse_custom_colormap(
             j,
             !pq.rescale.is_empty(),
             pq.colormap_type_linear,
+            pq.colormap_space,
         )
-        .map(Some)
-        .map_err(EngineError::BadRequest);
+        .map(Some);
     }
     Ok(None)
 }
@@ -5224,13 +5425,13 @@ fn resolve_custom_lut(
     bands: &BandRequest,
 ) -> Result<Option<CustomColormap>, EngineError> {
     if let Some(ref j) = pq.custom_colormap_json {
-        return CustomColormap::from_json_str_with_type(
+        return parse_custom_colormap(
             j,
             !pq.rescale.is_empty(),
             pq.colormap_type_linear,
+            pq.colormap_space,
         )
-        .map(Some)
-        .map_err(EngineError::BadRequest);
+        .map(Some);
     }
     if !pq.colormap_explicit
         && pq.rescale.is_empty()
@@ -5248,6 +5449,7 @@ fn has_embedded_palette(
     bands: &BandRequest,
 ) -> bool {
     pq.custom_colormap_json.is_none()
+        && pq.colormap_2d.is_none()
         && !pq.colormap_explicit
         && pq.rescale.is_empty()
         && matches!(bands, BandRequest::Single { .. })
@@ -5785,7 +5987,7 @@ where
     let raw_q = req.uri().query().unwrap_or("");
     let colormap_prefers_image = {
         let mut parts = req.uri().path().trim_matches('/').split('/').filter(|s| !s.is_empty());
-        matches!((parts.next(), parts.next(), parts.next()), (Some("colorMaps"), Some(_), None))
+        matches!((parts.next(), parts.next(), parts.next()), (Some("colorMaps" | "colorMaps2d"), Some(_), None))
             && html::explicit_format(raw_q).is_none()
             && accept_hdr.and_then(html::negotiate_colormap_accept).is_some()
     };
@@ -6157,6 +6359,7 @@ where
                     { "href": format!("{host}/conformance"), "rel": "conformance", "type": "application/json", "title": "OGC API conformance classes" },
                     { "href": format!("{host}/tileMatrixSets"), "rel": "http://www.opengis.net/def/rel/ogc/1.0/tiling-schemes", "type": "application/json", "title": "TileMatrixSets" },
                     { "href": format!("{host}/colorMaps"), "rel": "data", "type": "application/json", "title": "ColorMaps" },
+                    { "href": format!("{host}/colorMaps2d"), "rel": "data", "type": "application/json", "title": "Bivariate 2D ColorMaps" },
                     { "href": format!("{host}/algorithms"), "rel": "data", "type": "application/json", "title": "Algorithms" }
                 ]
             });
@@ -6554,6 +6757,7 @@ where
                             }
                             let needs_general_path = pq.nodata.is_some()
                                 || pq.custom_colormap_json.is_some()
+                                || pq.colormap_2d.is_some()
                                 || pq.buffer > 0.0
                                 || (!pq.return_mask
                                 && matches!(treq.format, OutputFormat::Npy | OutputFormat::NpyF64))
@@ -6573,6 +6777,8 @@ where
             BandRequest::CustomExprRgb { .. }
                 | BandRequest::CustomExprMulti { .. }
                 | BandRequest::MultiBand { .. }
+                | BandRequest::BivariateBands { .. }
+                | BandRequest::BivariateExpr { .. }
                 | BandRequest::Pansharpen { .. }
         ) && !matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64))
                                 || matches!(treq.bands, BandRequest::Speckle { .. })
@@ -6735,6 +6941,71 @@ where
     }
 
     // ------------------------------------------------------------------------
+    // 2D Bivariate ColorMaps Router: GET /colorMaps2d, GET /colorMaps2d/{id}
+    // ------------------------------------------------------------------------
+    if method == Method::GET && segs.first() == Some(&"colorMaps2d") {
+        let res = match segs.as_slice() {
+            ["colorMaps2d"] => Ok((
+                Bytes::from(list_colormaps_2d_json(&host).to_string()),
+                "application/json",
+            )),
+            ["colorMaps2d", id] => {
+                let negotiated_fmt: Option<&str> = pq.format_param.as_deref().or_else(|| {
+                    req.headers()
+                        .get(hyper::header::ACCEPT)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(html::negotiate_colormap_accept)
+                });
+                match negotiated_fmt {
+                    None | Some("json") | Some("html") => {
+                        get_colormap_2d_json(id).map(|v| (Bytes::from(v.to_string()), "application/json"))
+                    }
+                    Some("npy") => get_colormap_2d_image(
+                        id,
+                        OutputFormat::Npy,
+                        pq.width,
+                        pq.height,
+                    )
+                    .map(|b| (b, "application/x-binary")),
+                    Some("png") => get_colormap_2d_image(
+                        id,
+                        OutputFormat::Png,
+                        pq.width,
+                        pq.height,
+                    )
+                    .map(|b| (b, "image/png")),
+                    Some("jpg" | "jpeg") => get_colormap_2d_image(
+                        id,
+                        OutputFormat::Jpeg { quality: pq.jpeg_quality },
+                        pq.width,
+                        pq.height,
+                    )
+                    .map(|b| (b, "image/jpeg")),
+                    Some("webp") => get_colormap_2d_image(
+                        id,
+                        OutputFormat::Webp { quality: pq.webp_quality },
+                        pq.width,
+                        pq.height,
+                    )
+                    .map(|b| (b, "image/webp")),
+                    Some(other) => Err(EngineError::BadRequest(format!(
+                        "unsupported 2D colormap format '{other}' (use json, html, npy, png, jpg, or webp)"
+                    ))),
+                }
+            }
+            _ => Err(EngineError::NotFound(path.clone())),
+        };
+        return Ok(match res {
+            Ok((bytes, ct)) => {
+                let etag = Some(crate::tile_cache::compute_tile_etag(None, &bytes));
+                binary_or_plain_response(&engine, bytes, ct, etag, if_none_match.as_deref())
+            }
+            Err(EngineError::Shared(inner)) => error_to_http_response(&inner),
+            Err(e) => error_to_http_response(&e),
+        });
+    }
+
+    // ------------------------------------------------------------------------
     // TiTiler OGC TileMatrixSets Router: /tileMatrixSets, /tileMatrixSets/{id}
     // ------------------------------------------------------------------------
     if method == Method::GET && segs.first() == Some(&"tileMatrixSets") {
@@ -6821,7 +7092,7 @@ where
             | "/api.html"
     ) || matches!(
         segs.first().copied(),
-        Some("algorithms" | "colorMaps" | "tileMatrixSets" | "mosaicjson")
+        Some("algorithms" | "colorMaps" | "colorMaps2d" | "tileMatrixSets" | "mosaicjson")
     ) {
         let allow = if matches!(segs.as_slice(), ["mosaicjson", "validate" | "statistics" | "feature", ..]) {
             "POST"
