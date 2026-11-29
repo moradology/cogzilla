@@ -291,12 +291,52 @@ pub struct CogIndex {
     pub band_metadata: Vec<Vec<(String, String)>>,
     /// Optional per-band descriptions parsed from `GDAL_METADATA` (`name="DESCRIPTION"`).
     pub band_descriptions: Vec<String>,
+    /// Dataset-level GDAL metadata key/value tags parsed from `GDAL_METADATA` (items without `sample=`,
+    /// e.g. `AREA_OR_POINT`, `TYPE`, `positive`, `source_crs`, `target_crs`, `interpolation_crs`).
+    pub dataset_metadata: Vec<(String, String)>,
     /// Optional embedded TIFF palette (Tag 320 `ColorMap`) as RGBA entries `[r, g, b, 255]`.
     pub color_map: Option<Vec<[u8; 4]>>,
     pub geo_keys: GeoKeys,
     /// IFDs sorted from highest resolution (index 0) to lowest resolution overview. Shared, so a
     /// clone of the index (a `?nodata=` view of the raster) does not copy the tile tables.
     pub ifds: std::sync::Arc<[IfdMeta]>,
+}
+
+/// One subgrid IFD within a PROJ GeoTIFF Deformation / Geodetic Translation Grid (GTG).
+#[derive(Debug, Clone)]
+pub struct GtgIfdMeta {
+    /// Index of this subgrid's `IfdMeta` inside `GtgIndex::cog_index.ifds`.
+    pub ifd_index: usize,
+    /// Byte offset of this IFD in the TIFF file.
+    pub ifd_offset: u64,
+    /// Parent subgrid index in `GtgIndex::subgrids` when reached via `SubIFDs` (tag 330).
+    pub parent_index: Option<usize>,
+    /// Child refinement subgrid indices in `GtgIndex::subgrids` referenced by `SubIFDs` (tag 330).
+    pub children: Vec<usize>,
+    /// Effective GeoKeys for this subgrid IFD (inheriting parent/root keys when omitted).
+    pub geo_keys: GeoKeys,
+    /// Per-IFD GDAL_NODATA value (`f32` / `f64`).
+    pub nodata: Option<f32>,
+    pub nodata_f64: Option<f64>,
+    /// Per-band scale factors and offsets from `GDAL_METADATA`.
+    pub scales: Vec<f64>,
+    pub offsets: Vec<f64>,
+    /// Per-band `GDAL_METADATA` key/value pairs (`sample="k"`).
+    pub band_metadata: Vec<Vec<(String, String)>>,
+    /// Per-band `DESCRIPTION` strings from `GDAL_METADATA`.
+    pub band_descriptions: Vec<String>,
+    /// Dataset-level `GDAL_METADATA` key/value pairs (no `sample=` attribute).
+    pub dataset_metadata: Vec<(String, String)>,
+}
+
+/// Complete parsed metadata index for a multi-subgrid PROJ GTG GeoTIFF (`parse_gtg_tiff`).
+///
+/// Unlike [`CogIndex`] from `parse_cog`, `GtgIndex` preserves the `next_ifd` + `SubIFDs` (tag 330)
+/// hierarchy and per-IFD geotransforms/GeoKeys without overview-sorting IFDs by resolution.
+#[derive(Debug, Clone)]
+pub struct GtgIndex {
+    pub cog_index: CogIndex,
+    pub subgrids: Vec<GtgIfdMeta>,
 }
 
 impl CogIndex {
