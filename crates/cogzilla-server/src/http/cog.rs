@@ -875,6 +875,11 @@ where
             analytics::handle_cog_points(&engine, &pq, &body_bytes).await
         }
         .await,
+        (Method::POST, ["profile"]) => async {
+            let body_bytes = read_limited_body(req.into_body()).await?;
+            analytics::handle_cog_profile(&engine, &pq, raw_query, &body_bytes).await
+        }
+        .await,
 
         // 10. GET /cog/point/{lon},{lat} (supports coord_crs=EPSG:3857 and multi-URL stacking)
         (Method::GET, ["point", coord]) => async {
@@ -1412,7 +1417,9 @@ where
         (_, [f]) if *f == "feature" || f.starts_with("feature.") => {
             Err(EngineError::MethodNotAllowed("POST"))
         }
-        (_, ["feature", _]) | (_, ["points"]) => Err(EngineError::MethodNotAllowed("POST")),
+        (_, ["feature", _]) | (_, ["points"]) | (_, ["profile"]) => {
+            Err(EngineError::MethodNotAllowed("POST"))
+        }
         (_, ["info"] | ["info.geojson"] | ["bounds"] | ["validate"] | ["stac"] | ["tiles"] | ["tiles", ..] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["wms"] | ["viewer"] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
             Err(EngineError::MethodNotAllowed("GET, HEAD"))
         }

@@ -61,6 +61,18 @@ impl OwnedSelectedVariable {
     }
 }
 
+fn resolve_eff_group(hierarchy: &cogzilla_zarr::ZarrHierarchy, q: &ZarrQuery) -> Option<String> {
+    if q.group.is_none()
+        && let Ok(root_g) = hierarchy.group(None)
+        && let Ok(Some(pyr)) =
+            cogzilla_zarr::MultiscalePyramid::discover(hierarchy, &root_g, q.variable.as_deref())
+    {
+        Some(pyr.levels[0].group_path.clone())
+    } else {
+        q.group.clone()
+    }
+}
+
 pub(super) async fn handle_statistics(
     engine: &Arc<TileEngine>,
     method: &Method,
@@ -74,10 +86,11 @@ pub(super) async fn handle_statistics(
     let (store, hierarchy, _validator) = open_store_and_hierarchy(&engine.store, q)
         .await
         .map_err(zarr_err_to_engine_err)?;
-    let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())
+    let eff_group = resolve_eff_group(&hierarchy, q);
+    let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())
         .map_err(zarr_err_to_engine_err)?;
     let group = hierarchy
-        .group(q.group.as_deref())
+        .group(eff_group.as_deref())
         .map_err(zarr_err_to_engine_err)?;
     let selection = Arc::new(
         resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q)
@@ -267,8 +280,9 @@ pub(super) async fn handle_post_points(
     body: Bytes,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
-    let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
-    let group = hierarchy.group(q.group.as_deref())?;
+    let eff_group = resolve_eff_group(&hierarchy, q);
+    let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())?;
+    let group = hierarchy.group(eff_group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let band_idx = match resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await? {
         ZarrBandSelection::Single(idx) => idx,
@@ -307,6 +321,110 @@ pub(super) async fn handle_post_points(
             detail: other.to_string(),
         },
     })?;
+    Ok(super::json_ok(&doc, "application/json"))
+}
+
+pub(super) async fn handle_post_profile(
+    io: &Arc<cogzilla_io::CogStore>,
+    q: &ZarrQuery,
+    raw_query: &str,
+    body: Bytes,
+) -> Result<Response<Full<Bytes>>, ZarrError> {
+    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let eff_group = resolve_eff_group(&hierarchy, q);
+    let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())?;
+    let group = hierarchy.group(eff_group.as_deref())?;
+    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let band_idx = match resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await? {
+        ZarrBandSelection::Single(idx) => idx,
+        ZarrBandSelection::Temporal(_) => {
+            return Err(ZarrError::InvalidSelection {
+                detail: "temporal reducers are not supported on POST /zarr/profile".into(),
+            });
+        }
+    };
+    let coord_crs_model = match q.coord_crs {
+        Some(code) => Some(CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
+            crs: format!("EPSG:{code}"),
+            detail: e.to_string(),
+        })?),
+        None => None,
+    };
+    let base_w = sel_var.meta.shape[sel_var.dims.x_axis].min(u32::MAX as u64) as u32;
+    let base_h = sel_var.meta.shape[sel_var.dims.y_axis].min(u32::MAX as u64) as u32;
+
+    let map_engine_err = |e: crate::engine::EngineError| match e {
+        crate::engine::EngineError::NotFound(k) => ZarrError::NotFound { key: k },
+        other => ZarrError::InvalidSelection {
+            detail: other.to_string(),
+        },
+    };
+
+    let (prof, resample, ds_m) = super::super::analytics::prepare_zarr_profile(
+        raw_query,
+        q.resample,
+        q.resample_explicit,
+        coord_crs_model.as_ref(),
+        &geo,
+        base_w,
+        base_h,
+        &body,
+    )
+    .map_err(map_engine_err)?;
+
+    let mut eff_prefix = sel_var.store_prefix.clone();
+    let mut eff_meta = sel_var.meta;
+    let mut eff_x_axis = sel_var.dims.x_axis;
+    let mut eff_y_axis = sel_var.dims.y_axis;
+    let mut eff_geo = geo;
+    let mut eff_band = band_idx;
+
+    if let Some(d) = ds_m
+        && d > 0.0
+        && let Some(lvl) = crate::stats::profile::select_zarr_profile_level(
+            &hierarchy,
+            q.group.as_deref(),
+            Some(&sel_var.name),
+            &sel_var.store_prefix,
+            &eff_geo,
+            base_w,
+            base_h,
+            d,
+        )
+        && let Ok(lvl_var) =
+            select_variable(&hierarchy, Some(&lvl.group_path), Some(&lvl.variable))
+        && let Ok(lvl_group) = hierarchy.group(Some(&lvl.group_path))
+        && let Ok(lvl_geo) = resolve_geo(&store, &lvl_group, lvl_var.meta).await
+    {
+        eff_prefix = lvl_var.store_prefix.clone();
+        eff_meta = lvl_var.meta;
+        eff_x_axis = lvl_var.dims.x_axis;
+        eff_y_axis = lvl_var.dims.y_axis;
+        eff_geo = lvl_geo;
+        if let Ok(ZarrBandSelection::Single(b)) =
+            resolve_zarr_selection(&store, &hierarchy, &lvl_group, &lvl_var, q).await
+        {
+            eff_band = b;
+        }
+    }
+
+    let doc = super::super::analytics::finish_zarr_profile(
+        &store,
+        &eff_prefix,
+        eff_meta,
+        eff_x_axis,
+        eff_y_axis,
+        &eff_geo,
+        eff_band,
+        &prof,
+        resample,
+        q.unscale,
+        q.nodata,
+        q.expression.as_deref(),
+    )
+    .await
+    .map_err(map_engine_err)?;
+
     Ok(super::json_ok(&doc, "application/json"))
 }
 

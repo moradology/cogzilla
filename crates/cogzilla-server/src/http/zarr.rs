@@ -43,7 +43,7 @@ use self::metadata::{
     handle_dataset_keys, handle_info, handle_map_html, handle_tilejson, handle_tileset,
     handle_tileset_list, handle_validate, handle_wmts, require_tms,
 };
-use self::stats::{handle_post_feature, handle_post_points};
+use self::stats::{handle_post_feature, handle_post_points, handle_post_profile};
 
 /// Global observability counters for `/zarr/*` exposed on `/metrics` (#386).
 struct ZarrMetrics {
@@ -1135,6 +1135,7 @@ struct ZarrQuery {
     rescale: Option<super::query::RescaleSpec>,
     colormap: ColormapName,
     resample: ResampleMode,
+    resample_explicit: bool,
     nodata: Option<f32>,
     unscale: bool,
     return_mask: bool,
@@ -1195,6 +1196,7 @@ impl ZarrQuery {
             rescale: common.rescale.last().copied(),
             colormap: common.colormap,
             resample: zp.resample,
+            resample_explicit: has_key(&["resample", "resampling", "reproject"]),
             nodata: common.nodata,
             unscale: common.unscale,
             return_mask: common.return_mask,
@@ -1698,6 +1700,12 @@ where
             handle_post_points(io, &q, post_body.unwrap_or_default()).await
         }
         (_, ["points"]) => {
+            return super::method_not_allowed_resp("POST");
+        }
+        (Method::POST, ["profile"]) => {
+            handle_post_profile(io, &q, raw_query, post_body.unwrap_or_default()).await
+        }
+        (_, ["profile"]) => {
             return super::method_not_allowed_resp("POST");
         }
         (Method::POST, ["feature"]) => {

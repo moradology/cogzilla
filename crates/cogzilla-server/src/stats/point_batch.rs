@@ -37,6 +37,7 @@ pub struct SampledPointMatrix {
     pub band_descriptions: Vec<String>,
     pub rows: Vec<Vec<f64>>,
     pub blocks_fetched: usize,
+    pub in_bounds_points: usize,
 }
 
 impl SampledPointMatrix {
@@ -47,6 +48,7 @@ impl SampledPointMatrix {
             band_descriptions,
             rows: vec![vec![f64::NAN; nb]; n_pts],
             blocks_fetched: 0,
+            in_bounds_points: 0,
         }
     }
 
@@ -422,6 +424,7 @@ pub async fn sample_cog_points_at_ifd(
             lonlat_pts.len(),
         ));
     }
+    let in_bounds_points = pixel_coords.iter().filter(|pc| pc.is_some()).count();
 
     let mut morton_tiles: Vec<(u32, u32)> = touched_tiles.into_iter().collect();
     morton_tiles.sort_unstable_by_key(|&(tx, ty)| (morton2d(tx, ty), ty, tx));
@@ -550,6 +553,7 @@ pub async fn sample_cog_points_at_ifd(
         band_descriptions: band_names,
         rows,
         blocks_fetched,
+        in_bounds_points,
     })
 }
 
@@ -647,6 +651,7 @@ pub async fn sample_zarr_points(
             lonlat_pts.len(),
         ));
     }
+    let in_bounds_points = pixel_coords.iter().filter(|pc| pc.is_some()).count();
 
     let mut morton_chunks: Vec<(u32, u32)> = touched_chunks.into_iter().collect();
     morton_chunks.sort_unstable_by_key(|&(tx, ty)| (morton2d(tx, ty), ty, tx));
@@ -724,5 +729,6 @@ pub async fn sample_zarr_points(
         band_descriptions: band_names,
         rows: out_rows,
         blocks_fetched: morton_chunks.len(),
+        in_bounds_points,
     })
 }

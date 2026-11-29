@@ -26,6 +26,7 @@ pub(crate) use self::bbox::render_bbox_impl;
 mod compute;
 mod metadata;
 pub mod point_batch;
+pub mod profile;
 mod polygon;
 
 use self::band_stats::gpu_band_stats_to_json;
