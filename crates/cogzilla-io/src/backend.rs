@@ -8,8 +8,8 @@ use memmap2::Mmap;
 use thiserror::Error;
 
 use crate::cloud::{
-    AzureConfig, AzureTarget, GcsConfig, GcsTokenCache, fetch_azure_range, fetch_gcs_range,
-    parse_azure_uri, parse_gcs_uri,
+    AzureConfig, AzureTarget, GcsConfig, GcsTokenCache, fetch_azure_range_with_meta,
+    fetch_gcs_range_with_meta, parse_azure_uri, parse_gcs_uri,
 };
 use crate::limiter::AimdLimiter;
 use crate::s3::{
@@ -386,7 +386,7 @@ impl CogSource {
             } => {
                 let range_hdr = format!("bytes={start}-{}", end.saturating_sub(1));
                 let expected_len = end.saturating_sub(start).min(64 * 1024 * 1024) as usize;
-                let data = crate::s3::fetch_s3_object_capped(
+                crate::s3::fetch_s3_object_response(
                     client,
                     bucket,
                     key,
@@ -394,16 +394,11 @@ impl CogSource {
                     Some(dynamic_creds),
                     Some(&range_hdr),
                     expected_len,
+                    validator,
                     Some(limiter),
                     Some(metrics),
                 )
-                .await?;
-                Ok(RangeResponse {
-                    bytes: data,
-                    etag: None,
-                    last_modified: None,
-                    total_size: None,
-                })
+                .await
             }
             Self::RemoteHttp {
                 url,
@@ -445,7 +440,7 @@ impl CogSource {
                 metrics,
                 limiter,
             } => {
-                let bytes = fetch_gcs_range(
+                fetch_gcs_range_with_meta(
                     client,
                     bucket,
                     key,
@@ -453,16 +448,11 @@ impl CogSource {
                     token_cache,
                     start,
                     end,
+                    validator,
                     metrics,
                     limiter,
                 )
-                .await?;
-                Ok(RangeResponse {
-                    bytes,
-                    etag: None,
-                    last_modified: None,
-                    total_size: None,
-                })
+                .await
             }
             Self::RemoteAzure {
                 target,
@@ -471,14 +461,17 @@ impl CogSource {
                 metrics,
                 limiter,
             } => {
-                let bytes =
-                    fetch_azure_range(client, target, cfg, start, end, metrics, limiter).await?;
-                Ok(RangeResponse {
-                    bytes,
-                    etag: None,
-                    last_modified: None,
-                    total_size: None,
-                })
+                fetch_azure_range_with_meta(
+                    client,
+                    target,
+                    cfg,
+                    start,
+                    end,
+                    validator,
+                    metrics,
+                    limiter,
+                )
+                .await
             }
         }
     }

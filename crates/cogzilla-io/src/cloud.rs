@@ -963,6 +963,37 @@ pub async fn fetch_gcs_range(
     .await
 }
 
+/// Same as [`fetch_gcs_range`], returning the full [`crate::backend::RangeResponse`]
+/// including `ETag` and `Last-Modified` validators.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_gcs_range_with_meta(
+    client: &reqwest::Client,
+    bucket: &str,
+    key: &str,
+    cfg: &GcsConfig,
+    token_cache: &GcsTokenCache,
+    start: u64,
+    end: u64,
+    validator: Option<&crate::backend::RemoteValidator>,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<crate::backend::RangeResponse, IoError> {
+    fetch_gcs_inner_with_header(
+        client,
+        bucket,
+        key,
+        cfg,
+        token_cache,
+        Some((start, end)),
+        None,
+        None,
+        validator,
+        metrics,
+        limiter,
+    )
+    .await
+}
+
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Google Cloud Storage and return
 /// `(tail_bytes, total_size)` when `Content-Range` includes the object length.
 pub async fn fetch_gcs_suffix_with_size(
@@ -985,6 +1016,7 @@ pub async fn fetch_gcs_suffix_with_size(
         None,
         Some(&range_hdr),
         Some(usize::try_from(suffix_bytes).unwrap_or(usize::MAX)),
+        None,
         metrics,
         limiter,
     )
@@ -1017,6 +1049,7 @@ pub async fn fetch_gcs_size(
         Some((0, 1)),
         None,
         Some(1),
+        None,
         metrics,
         limiter,
     )
@@ -1067,7 +1100,7 @@ async fn fetch_gcs_inner(
     limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
     Ok(fetch_gcs_inner_with_header(
-        client, bucket, key, cfg, token_cache, range, None, max_bytes, metrics, limiter,
+        client, bucket, key, cfg, token_cache, range, None, max_bytes, None, metrics, limiter,
     )
     .await?
     .bytes)
@@ -1083,6 +1116,7 @@ async fn fetch_gcs_inner_with_header(
     range: Option<(u64, u64)>,
     range_hdr_override: Option<&str>,
     max_bytes: Option<usize>,
+    validator: Option<&crate::backend::RemoteValidator>,
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<crate::backend::RangeResponse, IoError> {
@@ -1160,7 +1194,7 @@ async fn fetch_gcs_inner_with_header(
         crate::retry::FetchSpec {
             range,
             max_bytes,
-            validator: None,
+            validator,
             max_retries: cfg.max_retries,
         },
         limiter,
@@ -1206,6 +1240,33 @@ pub async fn fetch_azure_range(
     fetch_azure_inner(client, target, cfg, Some((start, end)), None, metrics, limiter).await
 }
 
+/// Same as [`fetch_azure_range`], returning the full [`crate::backend::RangeResponse`]
+/// including `ETag` and `Last-Modified` validators.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_azure_range_with_meta(
+    client: &reqwest::Client,
+    target: &AzureTarget,
+    cfg: &AzureConfig,
+    start: u64,
+    end: u64,
+    validator: Option<&crate::backend::RemoteValidator>,
+    metrics: &IoMetrics,
+    limiter: &AimdLimiter,
+) -> Result<crate::backend::RangeResponse, IoError> {
+    fetch_azure_inner_with_header(
+        client,
+        target,
+        cfg,
+        Some((start, end)),
+        None,
+        None,
+        validator,
+        metrics,
+        limiter,
+    )
+    .await
+}
+
 /// Fetch a suffix byte range (`Range: bytes=-{suffix_bytes}`) from Azure Blob Storage and return
 /// `(tail_bytes, total_size)` when `Content-Range` includes the blob length.
 pub async fn fetch_azure_suffix_with_size(
@@ -1224,6 +1285,7 @@ pub async fn fetch_azure_suffix_with_size(
         None,
         Some(&range_hdr),
         Some(usize::try_from(suffix_bytes).unwrap_or(usize::MAX)),
+        None,
         metrics,
         limiter,
     )
@@ -1252,6 +1314,7 @@ pub async fn fetch_azure_size(
         Some((0, 1)),
         None,
         Some(1),
+        None,
         metrics,
         limiter,
     )
@@ -1286,7 +1349,7 @@ async fn fetch_azure_inner(
     limiter: &AimdLimiter,
 ) -> Result<Bytes, IoError> {
     Ok(fetch_azure_inner_with_header(
-        client, target, cfg, range, None, max_bytes, metrics, limiter,
+        client, target, cfg, range, None, max_bytes, None, metrics, limiter,
     )
     .await?
     .bytes)
@@ -1300,6 +1363,7 @@ async fn fetch_azure_inner_with_header(
     range: Option<(u64, u64)>,
     range_hdr_override: Option<&str>,
     max_bytes: Option<usize>,
+    validator: Option<&crate::backend::RemoteValidator>,
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<crate::backend::RangeResponse, IoError> {
@@ -1363,7 +1427,7 @@ async fn fetch_azure_inner_with_header(
         crate::retry::FetchSpec {
             range,
             max_bytes,
-            validator: None,
+            validator,
             max_retries: cfg.max_retries,
         },
         limiter,

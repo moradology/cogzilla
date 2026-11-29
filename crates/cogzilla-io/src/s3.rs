@@ -956,11 +956,12 @@ pub async fn fetch_s3_object_limited(
         dynamic_creds,
         range_header,
         None,
+        None,
         limiter,
         None,
     )
     .await?
-    .0)
+    .bytes)
 }
 
 /// Same as [`fetch_s3_object_limited`], with a hard streaming byte cap (`max_bytes`) to prevent OOM
@@ -986,11 +987,42 @@ pub async fn fetch_s3_object_capped(
         dynamic_creds,
         range_header,
         Some(max_bytes),
+        None,
         limiter,
         metrics,
     )
     .await?
-    .0)
+    .bytes)
+}
+
+/// Same as [`fetch_s3_object_capped`], returning the full [`crate::backend::RangeResponse`]
+/// including `ETag` and `Last-Modified` validators for cloud-object cache versioning.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn fetch_s3_object_response(
+    client: &reqwest::Client,
+    bucket: &str,
+    key: &str,
+    cfg: &S3Config,
+    dynamic_creds: Option<&Arc<DynamicCredsCache>>,
+    range_header: Option<&str>,
+    max_bytes: usize,
+    validator: Option<&crate::backend::RemoteValidator>,
+    limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
+    metrics: Option<&crate::backend::IoMetrics>,
+) -> Result<crate::backend::RangeResponse, IoError> {
+    fetch_s3_inner(
+        client,
+        bucket,
+        key,
+        cfg,
+        dynamic_creds,
+        range_header,
+        Some(max_bytes),
+        validator,
+        limiter,
+        metrics,
+    )
+    .await
 }
 
 /// Fetch a suffix byte range (`Range: bytes=-N`) from S3 and return `(bytes, total_size)` where
@@ -1007,7 +1039,7 @@ pub(crate) async fn fetch_s3_suffix_with_size(
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
     metrics: Option<&crate::backend::IoMetrics>,
 ) -> Result<(bytes::Bytes, Option<u64>), IoError> {
-    fetch_s3_inner(
+    let resp = fetch_s3_inner(
         client,
         bucket,
         key,
@@ -1015,10 +1047,12 @@ pub(crate) async fn fetch_s3_suffix_with_size(
         dynamic_creds,
         Some(range_header),
         Some(max_bytes),
+        None,
         limiter,
         metrics,
     )
-    .await
+    .await?;
+    Ok((resp.bytes, resp.total_size))
 }
 
 fn encode_query_component(s: &str) -> String {
@@ -1191,6 +1225,7 @@ pub async fn list_s3_prefix(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn fetch_s3_inner(
     client: &reqwest::Client,
     bucket: &str,
@@ -1199,9 +1234,10 @@ async fn fetch_s3_inner(
     dynamic_creds: Option<&Arc<DynamicCredsCache>>,
     range_header: Option<&str>,
     max_bytes: Option<usize>,
+    validator: Option<&crate::backend::RemoteValidator>,
     limiter: Option<&Arc<crate::limiter::AimdLimiter>>,
     metrics: Option<&crate::backend::IoMetrics>,
-) -> Result<(bytes::Bytes, Option<u64>), IoError> {
+) -> Result<crate::backend::RangeResponse, IoError> {
     let mut region = bucket_region_cache()
         .get(bucket)
         .map(|r| r.clone())
@@ -1315,6 +1351,33 @@ async fn fetch_s3_inner(
             });
         }
         if status == 200 || status == 206 {
+            let etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let last_modified = resp
+                .headers()
+                .get("last-modified")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(v) = validator {
+                let etag_changed = matches!(
+                    (&v.etag, &etag),
+                    (Some(exp), Some(got)) if exp != got
+                );
+                let lm_changed = matches!(
+                    (&v.last_modified, &last_modified),
+                    (Some(exp), Some(got)) if exp != got
+                );
+                if etag_changed || lm_changed {
+                    return Err(IoError::SourceChanged {
+                        url: crate::backend::redact_http_url(&url),
+                    });
+                }
+            }
             let content_range_total = if status == 206 {
                 crate::backend::parse_content_range_total(&resp)
             } else {
@@ -1340,7 +1403,12 @@ async fn fetch_s3_inner(
                     } else {
                         Some(body.len() as u64)
                     };
-                    return Ok((body, total_size));
+                    return Ok(crate::backend::RangeResponse {
+                        bytes: body,
+                        etag,
+                        last_modified,
+                        total_size,
+                    });
                 }
                 Err(IoError::ResponseTooLarge { .. }) if status == 200 && range_header.is_some() => {
                     return Err(IoError::RangeNotSupported {

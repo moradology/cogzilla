@@ -391,14 +391,20 @@ impl RawBlockCache {
 
     /// Store raw compressed block bytes if compression ratio is >= 2x and size fits within budget.
     pub fn put(&self, key: BlockKey, bytes: Bytes, decoded_bytes: usize) {
+        let _ = self.put_checked(key, bytes, decoded_bytes);
+    }
+
+    /// Store raw compressed block bytes if compression ratio is >= 2x and size fits within budget,
+    /// returning `true` when the entry was retained in `RawBlockCache`.
+    pub(crate) fn put_checked(&self, key: BlockKey, bytes: Bytes, decoded_bytes: usize) -> bool {
         let max = self.budget.max_bytes();
         if max == 0 || bytes.is_empty() {
-            return;
+            return false;
         }
         let len = bytes.len();
         // Only cache genuinely compressed blocks (>= 2x savings vs decoded slab) and cap single entry.
         if len.saturating_mul(2) > decoded_bytes || (len as u64) > (max / 4).max(1) {
-            return;
+            return false;
         }
         let new_bytes = len as u64;
         let mut now_bytes = self.budget.add(new_bytes);
@@ -412,6 +418,7 @@ impl RawBlockCache {
         if now_bytes > max {
             self.budget.evict_to_budget(self);
         }
+        true
     }
 
     pub fn clear(&self) {
@@ -448,6 +455,288 @@ impl EvictTarget for RawBlockCache {
 
     fn remove_now(&self, key: &BlockKey) -> Option<u64> {
         self.map.remove(key).map(|(_, v)| v.bytes.len() as u64)
+    }
+}
+
+/// Content-addressed key for sharing compressed byte ranges across cluster nodes.
+///
+/// Keyed by `(uri, validator, offset, len)` rather than process-local
+/// `BlockKey::dataset_id`, unifying COG blocks (`RawBlockCache` / `DiskBlockCache` /
+/// `get_raw_block`), sidecar mask/alpha blocks, and Zarr chunk/shard byte ranges.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ContentKey {
+    pub uri: String,
+    pub validator: String,
+    pub offset: u64,
+    pub len: u32,
+}
+
+impl ContentKey {
+    pub fn new(
+        uri: impl Into<String>,
+        validator: impl Into<String>,
+        offset: u64,
+        len: u32,
+    ) -> Self {
+        Self {
+            uri: uri.into(),
+            validator: validator.into(),
+            offset,
+            len,
+        }
+    }
+
+    /// Deterministic 128-bit SHA-256 content digest over `(uri, validator, offset, len)`.
+    pub fn digest_128(&self) -> [u8; 16] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update((self.uri.len() as u64).to_le_bytes());
+        h.update(self.uri.as_bytes());
+        h.update((self.validator.len() as u64).to_le_bytes());
+        h.update(self.validator.as_bytes());
+        h.update(self.offset.to_le_bytes());
+        h.update(self.len.to_le_bytes());
+        let digest = h.finalize();
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&digest[..16]);
+        out
+    }
+}
+
+#[inline]
+fn uri_fingerprint(uri: &str) -> u64 {
+    ahash::RandomState::with_seeds(
+        0x517c_c1b7_2722_0a95,
+        0x94d0_49bb_1331_11eb,
+        0xbf58_476d_1ce4_e5b9,
+        0x9e37_79b9_7f4a_7c15,
+    )
+    .hash_one(uri)
+}
+
+struct CogRangeRef {
+    uri_hash: u64,
+    block_key: BlockKey,
+    disk_uri: Option<Arc<str>>,
+    expected_len: u32,
+    last_used: AtomicU64,
+}
+
+struct CogRefIndex {
+    map: DashMap<[u8; 16], CogRangeRef, ahash::RandomState>,
+    budget: ByteBudget,
+}
+
+impl EvictTarget for CogRefIndex {
+    type Key = [u8; 16];
+
+    fn candidates(&self) -> Vec<(u64, Self::Key)> {
+        self.map
+            .iter()
+            .map(|item| (item.value().last_used.load(Ordering::Relaxed), *item.key()))
+            .collect()
+    }
+
+    fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
+        self.map
+            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
+            .map(|_| 1)
+    }
+
+    fn remove_now(&self, key: &Self::Key) -> Option<u64> {
+        self.map.remove(key).map(|_| 1)
+    }
+}
+
+struct InlineRangeEntry {
+    uri_hash: u64,
+    bytes: Bytes,
+    last_used: AtomicU64,
+}
+
+struct InlineRangeCache {
+    map: DashMap<[u8; 16], InlineRangeEntry, ahash::RandomState>,
+    budget: ByteBudget,
+}
+
+impl EvictTarget for InlineRangeCache {
+    type Key = [u8; 16];
+
+    fn candidates(&self) -> Vec<(u64, Self::Key)> {
+        self.map
+            .iter()
+            .map(|item| (item.value().last_used.load(Ordering::Relaxed), *item.key()))
+            .collect()
+    }
+
+    fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
+        self.map
+            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
+            .map(|(_, v)| v.bytes.len() as u64)
+    }
+
+    fn remove_now(&self, key: &Self::Key) -> Option<u64> {
+        self.map.remove(key).map(|(_, v)| v.bytes.len() as u64)
+    }
+}
+
+/// Content-addressed L2 lookup index mapping `SHA-256(uri, validator, offset, len)` digests
+/// to either existing `RawBlockCache`/`DiskBlockCache` blocks or bounded inline range payloads
+/// (Zarr chunks/shards, passthrough blocks, sidecar mask/alpha blocks).
+pub struct ContentRangeIndex {
+    refs: CogRefIndex,
+    inline: InlineRangeCache,
+}
+
+impl ContentRangeIndex {
+    const DEFAULT_MAX_INDEX_ENTRIES: u64 = 65_536;
+
+    pub fn new(max_inline_bytes: usize) -> Self {
+        Self {
+            refs: CogRefIndex {
+                map: DashMap::with_hasher(ahash::RandomState::new()),
+                budget: ByteBudget::new(Self::DEFAULT_MAX_INDEX_ENTRIES),
+            },
+            inline: InlineRangeCache {
+                map: DashMap::with_hasher(ahash::RandomState::new()),
+                budget: ByteBudget::new(max_inline_bytes as u64),
+            },
+        }
+    }
+
+    /// Record a `(uri, validator, offset, len) -> BlockKey` mapping for a COG block stored in
+    /// `RawBlockCache` and/or `DiskBlockCache`.
+    pub fn register_cog_block(
+        &self,
+        key: &ContentKey,
+        block_key: BlockKey,
+        disk_uri: Option<Arc<str>>,
+    ) {
+        if key.len == 0 {
+            return;
+        }
+        let digest = key.digest_128();
+        let entry = CogRangeRef {
+            uri_hash: uri_fingerprint(&key.uri),
+            block_key,
+            disk_uri,
+            expected_len: key.len,
+            last_used: AtomicU64::new(self.refs.budget.touch()),
+        };
+        let mut now = self.refs.budget.add(1);
+        if self.refs.map.insert(digest, entry).is_some() {
+            now = self.refs.budget.sub(1);
+        }
+        if now > self.refs.budget.max_bytes() {
+            self.refs.budget.evict_to_budget(&self.refs);
+        }
+    }
+
+    /// Look up a `CogRangeRef` matching `key` (`expected_len == key.len`).
+    pub fn get_cog_ref(&self, key: &ContentKey) -> Option<(BlockKey, Option<Arc<str>>)> {
+        let digest = key.digest_128();
+        let entry = self.refs.map.get(&digest)?;
+        if entry.expected_len != key.len {
+            return None;
+        }
+        self.refs.budget.touch_hit(&entry.last_used);
+        Some((entry.block_key, entry.disk_uri.clone()))
+    }
+
+    /// Remove a stale COG reference (e.g. after both L2 RAM and disk cache evicted it).
+    pub fn remove_cog_ref(&self, key: &ContentKey) {
+        let digest = key.digest_128();
+        if self.refs.map.remove(&digest).is_some() {
+            self.refs.budget.sub(1);
+        }
+    }
+
+    /// Cache raw byte-range payloads (Zarr shards/chunks, passthrough tiles, sidecar blocks).
+    pub fn put_bytes(&self, key: &ContentKey, bytes: Bytes) {
+        let max = self.inline.budget.max_bytes();
+        if max == 0 || bytes.is_empty() || bytes.len() != key.len as usize {
+            return;
+        }
+        let len = bytes.len() as u64;
+        if len > (max / 4).max(1) {
+            return;
+        }
+        let digest = key.digest_128();
+        let mut now = self.inline.budget.add(len);
+        let entry = InlineRangeEntry {
+            uri_hash: uri_fingerprint(&key.uri),
+            bytes,
+            last_used: AtomicU64::new(self.inline.budget.touch()),
+        };
+        if let Some(old) = self.inline.map.insert(digest, entry) {
+            now = self.inline.budget.sub(old.bytes.len() as u64);
+        }
+        if now > max {
+            self.inline.budget.evict_to_budget(&self.inline);
+        }
+    }
+
+    /// Look up inline range bytes matching `key`.
+    pub fn get_inline(&self, key: &ContentKey) -> Option<Bytes> {
+        if self.inline.budget.max_bytes() == 0 {
+            return None;
+        }
+        let digest = key.digest_128();
+        let entry = self.inline.map.get(&digest)?;
+        if entry.bytes.len() != key.len as usize {
+            return None;
+        }
+        self.inline.budget.touch_hit(&entry.last_used);
+        Some(entry.bytes.clone())
+    }
+
+    /// Invalidate all indexed entries associated with `uri`.
+    pub fn invalidate_uri(&self, uri: &str) {
+        let target = uri_fingerprint(uri);
+        let mut removed_refs = 0u64;
+        self.refs.map.retain(|_, v| {
+            if v.uri_hash == target {
+                removed_refs += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if removed_refs > 0 {
+            self.refs.budget.sub(removed_refs);
+        }
+        let mut removed_bytes = 0u64;
+        self.inline.map.retain(|_, v| {
+            if v.uri_hash == target {
+                removed_bytes = removed_bytes.saturating_add(v.bytes.len() as u64);
+                false
+            } else {
+                true
+            }
+        });
+        if removed_bytes > 0 {
+            self.inline.budget.sub(removed_bytes);
+        }
+    }
+
+    /// Clear all indexed entries (called on `POST /admin/clear-cache`).
+    pub fn clear(&self) {
+        let mut removed_refs = 0u64;
+        self.refs.map.retain(|_, _| {
+            removed_refs += 1;
+            false
+        });
+        if removed_refs > 0 {
+            self.refs.budget.sub(removed_refs);
+        }
+        let mut removed_bytes = 0u64;
+        self.inline.map.retain(|_, v| {
+            removed_bytes = removed_bytes.saturating_add(v.bytes.len() as u64);
+            false
+        });
+        if removed_bytes > 0 {
+            self.inline.budget.sub(removed_bytes);
+        }
     }
 }
 
@@ -616,5 +905,41 @@ mod tests {
         drop(guard2);
         assert!(flight2.take_outcome().is_none());
         assert!(cache.peek_state(&key(2)).is_none());
+    }
+
+    #[test]
+    fn content_key_digest_is_deterministic_and_collision_free_across_fields() {
+        let k1 = ContentKey::new("https://example.com/a.tif", "\"v1\"", 1024, 512);
+        let k2 = ContentKey::new("https://example.com/a.tif", "\"v1\"", 1024, 512);
+        let k3 = ContentKey::new("https://example.com/a.tif", "\"v2\"", 1024, 512);
+        let k4 = ContentKey::new("https://example.com/a.tif\"v1\"", "", 1024, 512);
+        assert_eq!(k1.digest_128(), k2.digest_128());
+        assert_ne!(k1.digest_128(), k3.digest_128());
+        assert_ne!(k1.digest_128(), k4.digest_128());
+    }
+
+    #[test]
+    fn content_range_index_registers_looks_up_and_invalidates() {
+        let idx = ContentRangeIndex::new(4096);
+        let ck_cog = ContentKey::new("s3://b/a.tif", "\"e1\"", 4096, 128);
+        idx.register_cog_block(&ck_cog, key(7), Some(Arc::from("s3://b/a.tif#v=\"e1\"")));
+        assert_eq!(
+            idx.get_cog_ref(&ck_cog).map(|(bk, _)| bk),
+            Some(key(7))
+        );
+        // Mismatched length must not match
+        let ck_wrong_len = ContentKey::new("s3://b/a.tif", "\"e1\"", 4096, 129);
+        assert!(idx.get_cog_ref(&ck_wrong_len).is_none());
+
+        let ck_zarr = ContentKey::new("s3://b/zarr/c/0/0", "", 0, 100);
+        idx.put_bytes(&ck_zarr, Bytes::from(vec![42u8; 100]));
+        assert_eq!(idx.get_inline(&ck_zarr).map(|b| b.len()), Some(100));
+
+        idx.invalidate_uri("s3://b/a.tif");
+        assert!(idx.get_cog_ref(&ck_cog).is_none());
+        assert!(idx.get_inline(&ck_zarr).is_some());
+
+        idx.clear();
+        assert!(idx.get_inline(&ck_zarr).is_none());
     }
 }

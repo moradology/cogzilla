@@ -20,6 +20,35 @@ pub fn ifd_has_alpha_or_mask(ifd: &IfdMeta) -> bool {
             .is_some()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn stash_l2_and_index(
+    raw_cache: &crate::cache::RawBlockCache,
+    disk_cache: Option<&Arc<DiskBlockCache>>,
+    content_index: Option<&crate::cache::ContentRangeIndex>,
+    block_key: BlockKey,
+    disk_uri: Option<&str>,
+    content_key: Option<&crate::cache::ContentKey>,
+    compressed: bytes::Bytes,
+    decoded_bytes: usize,
+    write_disk: bool,
+    allow_inline_fallback: bool,
+) {
+    let raw_kept = raw_cache.put_checked(block_key, compressed.clone(), decoded_bytes);
+    if write_disk
+        && let Some(dc) = disk_cache
+        && let Some(duri) = disk_uri
+    {
+        dc.put_async(duri, block_key.ifd_idx, block_key.tile_idx, compressed.clone());
+    }
+    if let (Some(ci), Some(ck)) = (content_index, content_key) {
+        if raw_kept || (write_disk && disk_cache.is_some()) {
+            ci.register_cog_block(ck, block_key, disk_uri.map(Arc::from));
+        } else if allow_inline_fallback && compressed.len() < decoded_bytes {
+            ci.put_bytes(ck, compressed);
+        }
+    }
+}
+
 #[inline(always)]
 fn decode_tile_rows_for_mode<const APPLY_MASK: bool>(
     compressed: &[u8],
@@ -242,7 +271,9 @@ pub enum SourceFreshness {
     },
     /// Cloud object store (`s3://`, `gs://`, `az://`, `abfs(s)://`): cached without 5s TTL
     /// thrashing (clearable via `/admin/clear-cache` or LRU eviction).
-    Cloud,
+    Cloud {
+        validator: crate::backend::RemoteValidator,
+    },
 }
 
 impl SourceFreshness {
@@ -261,7 +292,9 @@ impl SourceFreshness {
                 last_checked_ms: AtomicU64::new(last_checked_ms.load(Ordering::Relaxed)),
                 revalidate_lock: tokio::sync::Mutex::new(()),
             },
-            SourceFreshness::Cloud => SourceFreshness::Cloud,
+            SourceFreshness::Cloud { validator } => SourceFreshness::Cloud {
+                validator: validator.clone(),
+            },
         }
     }
 }
@@ -374,7 +407,35 @@ impl OpenedCog {
     pub fn remote_validator(&self) -> Option<&crate::backend::RemoteValidator> {
         match &self.freshness {
             SourceFreshness::Remote { validator, .. } => Some(validator),
-            SourceFreshness::Local { .. } | SourceFreshness::Cloud => None,
+            SourceFreshness::Cloud { validator }
+                if validator.etag.is_some() || validator.last_modified.is_some() =>
+            {
+                Some(validator)
+            }
+            SourceFreshness::Local { .. } | SourceFreshness::Cloud { .. } => None,
+        }
+    }
+
+    /// Deterministic validator tag for content-addressed cluster peer cache sharing.
+    ///
+    /// Returns `None` for local `mmap` sources and unvalidated HTTP origins (without `ETag`
+    /// or `Last-Modified`) so mutable unvalidated HTTP origins never mix versions across nodes.
+    /// Cloud sources (`s3://`, `gs://`, `az://`) use their ETag/Last-Modified when present or
+    /// `""` when the backend did not emit one.
+    pub fn peer_validator_tag(&self) -> Option<&str> {
+        match &self.freshness {
+            SourceFreshness::Local { .. } => None,
+            SourceFreshness::Remote { validator, .. } => validator
+                .etag
+                .as_deref()
+                .or(validator.last_modified.as_deref()),
+            SourceFreshness::Cloud { validator } => Some(
+                validator
+                    .etag
+                    .as_deref()
+                    .or(validator.last_modified.as_deref())
+                    .unwrap_or(""),
+            ),
         }
     }
 
@@ -384,7 +445,14 @@ impl OpenedCog {
     pub fn disk_cache_uri(&self) -> Option<std::borrow::Cow<'_, str>> {
         match &self.freshness {
             SourceFreshness::Local { .. } => None,
-            SourceFreshness::Cloud => Some(std::borrow::Cow::Borrowed(self.uri.as_str())),
+            SourceFreshness::Cloud { validator } => match validator
+                .etag
+                .as_deref()
+                .or(validator.last_modified.as_deref())
+            {
+                Some(tag) => Some(std::borrow::Cow::Owned(format!("{}#v={tag}", self.uri))),
+                None => Some(std::borrow::Cow::Borrowed(self.uri.as_str())),
+            },
             SourceFreshness::Remote { validator, .. } => {
                 match validator
                     .etag
@@ -494,6 +562,7 @@ pub struct CogStore {
     pub cache: Arc<SingleflightBlockCache>,
     pub raw_cache: Arc<crate::cache::RawBlockCache>,
     pub disk_cache: Option<Arc<DiskBlockCache>>,
+    pub content_index: Option<Arc<crate::cache::ContentRangeIndex>>,
     range_coalescer: Arc<crate::coalescer::RemoteRangeCoalescer>,
     pub upstream_limiter: Arc<AimdLimiter>,
     /// Bounds concurrent heavy CPU offloads (`spawn_blocking` for >2 MiB blocks, large stats/bbox)
@@ -672,6 +741,7 @@ impl CogStore {
             )),
             raw_cache,
             disk_cache: None,
+            content_index: None,
             range_coalescer: Arc::new(crate::coalescer::RemoteRangeCoalescer::from_env(
                 range_gap_threshold_bytes(),
                 MAX_COALESCED_SPAN,
@@ -721,6 +791,52 @@ impl CogStore {
     pub fn with_disk_cache(mut self, disk_cache: Arc<DiskBlockCache>) -> Self {
         self.disk_cache = Some(disk_cache);
         self
+    }
+
+    /// Enable the content-addressed L2 range index (`ContentRangeIndex`) with `max_inline_bytes`
+    /// capacity for Zarr chunks/shards, passthrough blocks, and sidecar mask/alpha blocks.
+    pub fn with_content_index(mut self, max_inline_bytes: usize) -> Self {
+        self.content_index = Some(Arc::new(crate::cache::ContentRangeIndex::new(
+            max_inline_bytes,
+        )));
+        self
+    }
+
+    /// Strictly non-blocking, cache-read-only lookup for inbound `/_internal/cache` peer requests.
+    ///
+    /// Re-checks `COGZILLA_ALLOWED_URL_PREFIXES` (`check_uri_allowed`) on the receiving node,
+    /// probes `ContentRangeIndex` -> `RawBlockCache` -> `DiskBlockCache`, and never acquires
+    /// `SingleflightBlockCache` or issues upstream S3/HTTP requests.
+    pub async fn get_cached_range_for_peer(
+        &self,
+        key: &crate::cache::ContentKey,
+    ) -> Result<Option<bytes::Bytes>, IoError> {
+        crate::allowlist::check_uri_allowed(&key.uri)?;
+        if key.len == 0 {
+            return Ok(None);
+        }
+        let Some(ci) = &self.content_index else {
+            return Ok(None);
+        };
+        if let Some(bytes) = ci.get_inline(key) {
+            return Ok(Some(bytes));
+        }
+        let Some((block_key, disk_uri)) = ci.get_cog_ref(key) else {
+            return Ok(None);
+        };
+        if let Some(bytes) = self.raw_cache.get(&block_key)
+            && bytes.len() == key.len as usize
+        {
+            return Ok(Some(bytes));
+        }
+        if let (Some(dc), Some(duri)) = (&self.disk_cache, &disk_uri)
+            && let Some(bytes) = dc.get(duri, block_key.ifd_idx, block_key.tile_idx).await
+            && bytes.len() == key.len as usize
+        {
+            return Ok(Some(bytes));
+        }
+        ci.remove_cog_ref(key);
+        Ok(None)
     }
 
     #[inline(always)]
@@ -888,6 +1004,9 @@ impl CogStore {
         };
         if removed {
             self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
+            if let Some(ci) = &self.content_index {
+                ci.invalidate_uri(uri);
+            }
         }
     }
 
@@ -901,6 +1020,9 @@ impl CogStore {
         self.invalidation_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(ref dc) = self.disk_cache {
             dc.clear();
+        }
+        if let Some(ref ci) = self.content_index {
+            ci.clear();
         }
     }
 
@@ -981,7 +1103,7 @@ impl CogStore {
                     Ok(false)
                 }
             }
-            SourceFreshness::Cloud => Ok(true),
+            SourceFreshness::Cloud { .. } => Ok(true),
         }
     }
 
@@ -1252,7 +1374,7 @@ impl CogStore {
                                 revalidate_lock: tokio::sync::Mutex::new(()),
                             }
                         } else {
-                            SourceFreshness::Cloud
+                            SourceFreshness::Cloud { validator }
                         };
                         (idx, fresh)
                     }
@@ -2014,6 +2136,9 @@ impl CogStore {
                                 .clamp(1, 16);
                             let mut disk_set = tokio::task::JoinSet::new();
                             let mut iter = disk_candidates.into_iter();
+                            let peer_vtag: Option<Arc<str>> =
+                                cog.peer_validator_tag().map(Arc::from);
+                            let disk_uri_arc: Arc<str> = Arc::from(dc_uri.as_ref());
                             let spawn_one = |disk_set: &mut tokio::task::JoinSet<_>,
                                              (item, key, path): (
                                                  (usize, Option<InFlightGuard>, u64, u32),
@@ -2021,11 +2146,21 @@ impl CogStore {
                                                  std::path::PathBuf,
                                              )| {
                                 let (orig_slot, guard_opt, offset, count) = item;
+                                let tidx = tile_indices[orig_slot].unwrap_or(0);
                                 let rows = tile_indices[orig_slot]
                                     .map(|tidx| ifd.block_height(tidx))
                                     .unwrap_or(ifd.tile_height);
                                 let dc_c = dc.clone();
                                 let m = meta.clone();
+                                let ci_opt = self.content_index.clone();
+                                let pv_opt = peer_vtag.clone();
+                                let duri_arc = disk_uri_arc.clone();
+                                let uri_str = cog.uri.clone();
+                                let bkey = BlockKey {
+                                    dataset_id: cog.id,
+                                    ifd_idx: ifd_idx as u16,
+                                    tile_idx: tidx,
+                                };
                                 let sem = if heavy_block {
                                     Some(self.heavy_cpu_sem.clone())
                                 } else {
@@ -2046,9 +2181,23 @@ impl CogStore {
                                                     byte_order,
                                                     nodata,
                                                     rows,
-                                                ) {
-                                                return Some(Arc::new(decoded));
+                                                )
+                                        {
+                                            if let (Some(ci), Some(vtag)) = (&ci_opt, &pv_opt) {
+                                                let ck = crate::cache::ContentKey::new(
+                                                    uri_str,
+                                                    vtag.as_ref(),
+                                                    offset,
+                                                    count,
+                                                );
+                                                ci.register_cog_block(
+                                                    &ck,
+                                                    bkey,
+                                                    Some(duri_arc),
+                                                );
                                             }
+                                            return Some(Arc::new(decoded));
+                                        }
                                         // Stale length or undecodable payload: evict from disk cache
                                         // so the remote refetch can persist the fresh block.
                                         dc_c.invalidate(key);
@@ -2125,7 +2274,10 @@ impl CogStore {
                     let byte_order = cog.index.byte_order;
                     let nodata = cog.index.nodata_f64;
                     let mut fetch_err: Option<IoError> = None;
-                    for ((orig_slot, guard_opt, _, _), slice_res) in
+                    let peer_vtag = cog.peer_validator_tag().map(str::to_string);
+                    let allow_inline_fallback =
+                        ifd.compression != cogzilla_tiff::Compression::None;
+                    for ((orig_slot, guard_opt, offset, count), slice_res) in
                         owned.into_iter().zip(fetched)
                     {
                         match slice_res {
@@ -2169,25 +2321,28 @@ impl CogStore {
                                                 .iter()
                                                 .map(|b| b.data.byte_len())
                                                 .sum();
-                                            self.raw_cache.put(
+                                            let dc_uri = cog.disk_cache_uri();
+                                            let ck = peer_vtag.as_deref().map(|vtag| {
+                                                crate::cache::ContentKey::new(
+                                                    &cog.uri, vtag, offset, count,
+                                                )
+                                            });
+                                            stash_l2_and_index(
+                                                &self.raw_cache,
+                                                self.disk_cache.as_ref(),
+                                                self.content_index.as_deref(),
                                                 BlockKey {
                                                     dataset_id: cog.id,
                                                     ifd_idx: ifd_idx as u16,
                                                     tile_idx: *tidx,
                                                 },
-                                                slice.clone(),
+                                                dc_uri.as_deref(),
+                                                ck.as_ref(),
+                                                slice,
                                                 decoded_bytes,
+                                                true,
+                                                allow_inline_fallback,
                                             );
-                                            if let Some(dc) = &self.disk_cache
-                                                && let Some(dc_uri) = cog.disk_cache_uri()
-                                            {
-                                                dc.put_async(
-                                                    &dc_uri,
-                                                    ifd_idx as u16,
-                                                    *tidx,
-                                                    slice,
-                                                );
-                                            }
                                         }
                                         let arc = Arc::new(decoded);
                                         if let Some(g) = guard_opt {
@@ -2386,6 +2541,24 @@ impl CogStore {
                                                     (dc.clone(), dc_uri, ifd_idx as u16, tidx)
                                                 })
                                         });
+                                        let content_put = if no_sidecar_mask {
+                                            self.content_index.as_ref().and_then(|ci| {
+                                                let vtag = cog.peer_validator_tag()?;
+                                                Some((
+                                                    ci.clone(),
+                                                    crate::cache::ContentKey::new(
+                                                        &cog.uri,
+                                                        vtag,
+                                                        item.offset,
+                                                        item.len,
+                                                    ),
+                                                ))
+                                            })
+                                        } else {
+                                            None
+                                        };
+                                        let allow_inline_fallback =
+                                            ifd.compression != cogzilla_tiff::Compression::None;
                                         let rows = tile_indices[orig_slot]
                                             .map(|tidx| ifd.block_height(tidx))
                                             .unwrap_or(ifd.tile_height);
@@ -2397,12 +2570,14 @@ impl CogStore {
                                             None
                                         };
                                         decode_set.spawn(async move {
-                                            let slice_for_cache =
-                                                if disk_put.is_some() || raw_put.is_some() {
-                                                    Some(slice.clone())
-                                                } else {
-                                                    None
-                                                };
+                                            let slice_for_cache = if disk_put.is_some()
+                                                || raw_put.is_some()
+                                                || content_put.is_some()
+                                            {
+                                                Some(slice.clone())
+                                            } else {
+                                                None
+                                            };
                                             let decode_res: Result<DecodedTile, IoError> = async {
                                                 if let Some(sem) = sem {
                                                     let _permit =
@@ -2447,18 +2622,36 @@ impl CogStore {
                                             };
                                             // Persist to L2 compressed RAM & tier-2 disk cache only AFTER decode succeeds
                                             // so corrupt upstream payloads never poison caches.
-                                            if let Some(bytes) = slice_for_cache {
-                                                if let Some((rc, bkey)) = raw_put {
-                                                    let decoded_bytes: usize = decoded
-                                                        .bands
-                                                        .iter()
-                                                        .map(|b| b.data.byte_len())
-                                                        .sum();
-                                                    rc.put(bkey, bytes.clone(), decoded_bytes);
-                                                }
-                                                if let Some((dc, uri, ifd_u16, tidx)) = disk_put {
-                                                    dc.put_async(&uri, ifd_u16, tidx, bytes);
-                                                }
+                                            if let Some(bytes) = slice_for_cache
+                                                && let Some((rc, bkey)) = raw_put
+                                            {
+                                                let decoded_bytes: usize = decoded
+                                                    .bands
+                                                    .iter()
+                                                    .map(|b| b.data.byte_len())
+                                                    .sum();
+                                                let (dc_ref, dc_uri) = match &disk_put {
+                                                    Some((dc, uri, _, _)) => {
+                                                        (Some(dc), Some(uri.as_str()))
+                                                    }
+                                                    None => (None, None),
+                                                };
+                                                let (ci_ref, ck_ref) = match &content_put {
+                                                    Some((ci, ck)) => (Some(ci.as_ref()), Some(ck)),
+                                                    None => (None, None),
+                                                };
+                                                stash_l2_and_index(
+                                                    &rc,
+                                                    dc_ref,
+                                                    ci_ref,
+                                                    bkey,
+                                                    dc_uri,
+                                                    ck_ref,
+                                                    bytes,
+                                                    decoded_bytes,
+                                                    true,
+                                                    allow_inline_fallback,
+                                                );
                                             }
                                             let arc = Arc::new(decoded);
                                             if let Some(g) = guard {
@@ -2690,36 +2883,60 @@ impl CogStore {
                                             rows,
                                         ) {
                                             Ok(mut decoded) => {
+                                                let decoded_bytes: usize = decoded
+                                                    .bands
+                                                    .iter()
+                                                    .map(|b| b.data.byte_len())
+                                                    .sum();
                                                 if no_sidecar_mask
                                                     && let Some(Some(tidx)) =
                                                         tile_indices.get(*orig_slot)
                                                 {
                                                     let slice_bytes =
                                                         data.slice(rel_start..rel_end);
-                                                    let decoded_bytes: usize = decoded
-                                                        .bands
-                                                        .iter()
-                                                        .map(|b| b.data.byte_len())
-                                                        .sum();
-                                                    self.raw_cache.put(
+                                                    let dc_uri = cog.disk_cache_uri();
+                                                    let ck = cog.peer_validator_tag().map(|vtag| {
+                                                        crate::cache::ContentKey::new(
+                                                            &cog.uri,
+                                                            vtag,
+                                                            item.offset,
+                                                            item.len,
+                                                        )
+                                                    });
+                                                    stash_l2_and_index(
+                                                        &self.raw_cache,
+                                                        self.disk_cache.as_ref(),
+                                                        self.content_index.as_deref(),
                                                         BlockKey {
                                                             dataset_id: cog.id,
                                                             ifd_idx: ifd_idx as u16,
                                                             tile_idx: *tidx,
                                                         },
-                                                        slice_bytes.clone(),
+                                                        dc_uri.as_deref(),
+                                                        ck.as_ref(),
+                                                        slice_bytes,
                                                         decoded_bytes,
+                                                        true,
+                                                        ifd.compression
+                                                            != cogzilla_tiff::Compression::None,
                                                     );
-                                                    if let Some(dc) = &self.disk_cache
-                                                        && let Some(dc_uri) = cog.disk_cache_uri()
-                                                    {
-                                                        dc.put_async(
-                                                            &dc_uri,
-                                                            ifd_idx as u16,
-                                                            *tidx,
-                                                            slice_bytes,
-                                                        );
-                                                    }
+                                                } else if let (Some(ci), Some(vtag)) = (
+                                                    self.content_index.as_deref(),
+                                                    cog.peer_validator_tag(),
+                                                ) && ifd.compression
+                                                    != cogzilla_tiff::Compression::None
+                                                {
+                                                    let slice_bytes =
+                                                        data.slice(rel_start..rel_end);
+                                                    ci.put_bytes(
+                                                        &crate::cache::ContentKey::new(
+                                                            &cog.uri,
+                                                            vtag,
+                                                            item.offset,
+                                                            item.len,
+                                                        ),
+                                                        slice_bytes,
+                                                    );
                                                 }
                                                 if sparse_transparent_by_slot[idx_in_span] {
                                                     mark_tile_all_nodata(&mut decoded);
@@ -2926,10 +3143,21 @@ impl CogStore {
             )));
         }
         let want = byte_len as usize;
+        let peer_ck = cog
+            .peer_validator_tag()
+            .map(|vtag| crate::cache::ContentKey::new(&cog.uri, vtag, offset, byte_len));
+        if let (Some(ci), Some(ck)) = (&self.content_index, &peer_ck)
+            && let Some(cached) = ci.get_inline(ck)
+        {
+            return Ok(cached);
+        }
         let dc_uri = cog.disk_cache_uri();
         if let (Some(dc), Some(dcu)) = (&self.disk_cache, &dc_uri)
             && let Some(cached) = dc.get(dcu, ifd_idx as u16, tile_idx).await {
                 if cached.len() == want {
+                    if let (Some(ci), Some(ck)) = (&self.content_index, &peer_ck) {
+                        ci.put_bytes(ck, cached.clone());
+                    }
                     return Ok(cached);
                 }
                 let key = DiskBlockCache::key_bytes(dcu, ifd_idx as u16, tile_idx);
@@ -2964,11 +3192,14 @@ impl CogStore {
         } else {
             raw
         };
-        if let (Some(dc), Some(dcu)) = (&self.disk_cache, &dc_uri) {
-            let valid_passthrough_magic = (raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xD8)
-                || (raw.len() >= 12 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WEBP");
-            if valid_passthrough_magic {
+        let valid_passthrough_magic = (raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xD8)
+            || (raw.len() >= 12 && &raw[0..4] == b"RIFF" && &raw[8..12] == b"WEBP");
+        if valid_passthrough_magic {
+            if let (Some(dc), Some(dcu)) = (&self.disk_cache, &dc_uri) {
                 dc.put_async(dcu, ifd_idx as u16, tile_idx, raw.clone());
+            }
+            if let (Some(ci), Some(ck)) = (&self.content_index, &peer_ck) {
+                ci.put_bytes(ck, raw.clone());
             }
         }
         Ok(raw)
@@ -3113,6 +3344,17 @@ impl CogStore {
         end: u64,
     ) -> Result<bytes::Bytes, IoError> {
         crate::allowlist::check_uri_allowed(uri)?;
+        let len = end.saturating_sub(start);
+        let remote = is_remote_uri(uri);
+        let peer_ck = (remote && self.content_index.is_some() && len > 0)
+            .then(|| u32::try_from(len).ok())
+            .flatten()
+            .map(|len32| crate::cache::ContentKey::new(uri, "", start, len32));
+        if let (Some(ci), Some(ck)) = (&self.content_index, &peer_ck)
+            && let Some(hit) = ci.get_inline(ck)
+        {
+            return Ok(hit);
+        }
         let source = CogSource::open_remote_limited(
             uri,
             if is_cloud_scheme(uri) {
@@ -3124,8 +3366,7 @@ impl CogStore {
             self.metrics.clone(),
             self.upstream_limiter.clone(),
         )?;
-        let len = end.saturating_sub(start);
-        if self.range_coalescer.is_enabled() && len > 0 && len <= u32::MAX as u64 {
+        let bytes = if self.range_coalescer.is_enabled() && len > 0 && len <= u32::MAX as u64 {
             // High bit separates URI-hashed keys (e.g. Zarr v3 shard objects) from sequential
             // `OpenedCog::id` values (`1, 2, 3...`).
             let key = ahash::RandomState::with_seeds(
@@ -3140,12 +3381,19 @@ impl CogStore {
                 .range_coalescer
                 .fetch_ranges(key, source, None, &[(start, len as u32)], None)
                 .await;
-            return results
+            results
                 .pop()
                 .unwrap_or_else(|| Ok(bytes::Bytes::new()))
-                .map_err(IoError::Shared);
+                .map_err(IoError::Shared)?
+        } else {
+            source.fetch_range(start, end).await?
+        };
+        if let (Some(ci), Some(ck)) = (&self.content_index, &peer_ck)
+            && bytes.len() == ck.len as usize
+        {
+            ci.put_bytes(ck, bytes.clone());
         }
-        source.fetch_range(start, end).await
+        Ok(bytes)
     }
 
     /// Fetch multiple `(offset, length)` byte ranges from `uri` in caller order, coalescing
@@ -3175,12 +3423,21 @@ impl CogStore {
             self.upstream_limiter.clone(),
         )?;
 
+        let remote = is_remote_uri(uri);
         if ranges.len() == 1 && self.range_coalescer.is_enabled() {
             let (start, len) = ranges[0];
             if len == 0 {
                 return Ok(vec![bytes::Bytes::new()]);
             }
             if len <= u32::MAX as u64 && start.checked_add(len).is_some() {
+                let len32 = len as u32;
+                let peer_ck = (remote && self.content_index.is_some())
+                    .then(|| crate::cache::ContentKey::new(uri, "", start, len32));
+                if let (Some(ci), Some(ck)) = (&self.content_index, &peer_ck)
+                    && let Some(hit) = ci.get_inline(ck)
+                {
+                    return Ok(vec![hit]);
+                }
                 let key = ahash::RandomState::with_seeds(
                     0x9e37_79b9_7f4a_7c15,
                     0xbf58_476d_1ce4_e5b9,
@@ -3191,18 +3448,24 @@ impl CogStore {
                     | (1u64 << 63);
                 let mut results = self
                     .range_coalescer
-                    .fetch_ranges(key, source, None, &[(start, len as u32)], None)
+                    .fetch_ranges(key, source, None, &[(start, len32)], None)
                     .await;
                 let res = results
                     .pop()
                     .unwrap_or_else(|| Ok(bytes::Bytes::new()))
                     .map_err(IoError::Shared)?;
+                if let (Some(ci), Some(ck)) = (&self.content_index, &peer_ck)
+                    && res.len() == ck.len as usize
+                {
+                    ci.put_bytes(ck, res.clone());
+                }
                 return Ok(vec![res]);
             }
         }
 
         let mut reqs = Vec::with_capacity(ranges.len());
         let mut oversized = Vec::new();
+        let mut out = vec![bytes::Bytes::new(); ranges.len()];
         for (slot, &(offset, len)) in ranges.iter().enumerate() {
             if len == 0 {
                 continue;
@@ -3213,6 +3476,13 @@ impl CogStore {
                 )));
             }
             if let Ok(len32) = u32::try_from(len) {
+                if remote && let Some(ci) = &self.content_index {
+                    let ck = crate::cache::ContentKey::new(uri, "", offset, len32);
+                    if let Some(hit) = ci.get_inline(&ck) {
+                        out[slot] = hit;
+                        continue;
+                    }
+                }
                 reqs.push(TileByteReq {
                     slot,
                     offset,
@@ -3228,7 +3498,6 @@ impl CogStore {
             self.range_coalescer.gap_threshold(),
             self.range_coalescer.max_span_bytes(),
         );
-        let mut out = vec![bytes::Bytes::new(); ranges.len()];
 
         let mut fetched_spans = Vec::with_capacity(spans.len());
         if spans.len() <= 1 {
@@ -3273,7 +3542,12 @@ impl CogStore {
                         ),
                     )));
                 }
-                out[req.slot] = data.slice(rel_start..rel_end);
+                let slice = data.slice(rel_start..rel_end);
+                if remote && let Some(ci) = &self.content_index {
+                    let ck = crate::cache::ContentKey::new(uri, "", req.offset, req.len);
+                    ci.put_bytes(&ck, slice.clone());
+                }
+                out[req.slot] = slice;
             }
         }
 
@@ -3555,6 +3829,13 @@ fn is_cloud_scheme(uri: &str) -> bool {
         || uri.starts_with("/vsiaz/")
 }
 
+fn is_remote_uri(uri: &str) -> bool {
+    is_cloud_scheme(uri)
+        || uri.starts_with("http://")
+        || uri.starts_with("https://")
+        || uri.starts_with("/vsicurl/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3684,6 +3965,94 @@ mod tests {
             "129 Int32 blocks decode to 258 MiB of BandData::F64 and must exceed the 256 MiB cap"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn peer_cache_lookup_reads_raw_and_disk_caches_and_s3_propagates_etag() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("cogzilla-peer-c1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dc = DiskBlockCache::open(&dir, 4 * 1024 * 1024).unwrap();
+        let store = CogStore::new(8 * 1024 * 1024)
+            .with_disk_cache(dc.clone())
+            .with_content_index(2 * 1024 * 1024);
+
+        let uri = "s3://test-bucket/scene.tif";
+        let ck = crate::cache::ContentKey::new(uri, "\"etag-v1\"", 4096, 128);
+        let bkey = BlockKey {
+            dataset_id: 77,
+            ifd_idx: 0,
+            tile_idx: 3,
+        };
+        let payload = bytes::Bytes::from(vec![0x5Au8; 128]);
+        stash_l2_and_index(
+            &store.raw_cache,
+            store.disk_cache.as_ref(),
+            store.content_index.as_deref(),
+            bkey,
+            Some("s3://test-bucket/scene.tif#v=\"etag-v1\""),
+            Some(&ck),
+            payload.clone(),
+            2048,
+            true,
+            true,
+        );
+
+        // 1. Serves from RawBlockCache
+        assert_eq!(
+            store.get_cached_range_for_peer(&ck).await.unwrap(),
+            Some(payload.clone())
+        );
+
+        // 2. After clearing RAM RawBlockCache, falls back to DiskBlockCache without network I/O
+        store.raw_cache.clear();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            store.get_cached_range_for_peer(&ck).await.unwrap(),
+            Some(payload)
+        );
+
+        // 3. Mismatched validator returns None (cache-read-only miss)
+        let ck_v2 = crate::cache::ContentKey::new(uri, "\"etag-v2\"", 4096, 128);
+        assert_eq!(store.get_cached_range_for_peer(&ck_v2).await.unwrap(), None);
+
+        // 4. S3 RangeResponse propagates ETag & Last-Modified
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/100\r\nETag: \"s3-abc\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nConnection: close\r\n\r\nABCD";
+            let _ = sock.write_all(resp).await;
+        });
+
+        let mut s3_cfg = S3Config::from_env_full();
+        s3_cfg.endpoint_url = Some(format!("http://{addr}"));
+        s3_cfg.force_path_style = true;
+        s3_cfg.no_sign_request = true;
+        s3_cfg.max_retries = 0;
+
+        let src = CogSource::RemoteS3 {
+            bucket: "b".into(),
+            key: "k.tif".into(),
+            client: reqwest::Client::new(),
+            s3_cfg,
+            dynamic_creds: crate::backend::shared_dynamic_creds(),
+            metrics: Arc::new(IoMetrics::default()),
+            limiter: Arc::new(AimdLimiter::new(4, 16)),
+        };
+        let r = src.fetch_range_with_meta(0, 4, None).await.unwrap();
+        assert_eq!(r.bytes.as_ref(), b"ABCD");
+        assert_eq!(r.etag.as_deref(), Some("\"s3-abc\""));
+        assert_eq!(
+            r.last_modified.as_deref(),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT")
+        );
+        assert_eq!(r.total_size, Some(100));
+        let _ = srv.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
