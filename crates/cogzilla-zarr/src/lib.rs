@@ -35,6 +35,7 @@ pub mod blosc;
 pub mod codecs;
 pub mod crs;
 pub mod geo;
+pub mod hdf5;
 pub mod hierarchy;
 pub mod icechunk;
 pub mod kerchunk;
@@ -62,6 +63,9 @@ pub use virtual_store::{
 };
 pub use crs::{ZarrCrs, resolve_crs};
 pub use geo::{CoordValues, ZarrGeo, read_coord_1d, read_coord_1d_values, resolve_geo};
+pub use hdf5::{
+    HDF5_MAGIC, Hdf5Store, find_hdf5_signature, has_hdf5_magic, is_hdf5_path, is_netcdf3_magic,
+};
 pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode, ZarrStore};
 pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};
 pub use kerchunk_parquet::{ParquetRefStore, is_kerchunk_parquet_store};
@@ -729,7 +733,7 @@ fn object_map(v: &Value) -> BTreeMap<String, Value> {
 
 /// Both versions allow a number, `null`, or one of the three non-finite spellings. Raw base64 fill
 /// values for byte-array dtypes are not rendered by cogzilla and read as "no fill value".
-fn fill_value(v: Option<&Value>) -> Option<f64> {
+pub(crate) fn fill_value(v: Option<&Value>) -> Option<f64> {
     match v {
         None | Some(Value::Null) => None,
         Some(Value::Number(n)) => n.as_f64(),

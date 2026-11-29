@@ -220,6 +220,16 @@ impl ZarrHierarchy {
         }
     }
 
+    /// Construct a [`ZarrHierarchy`] from already-parsed Zarr v2 nodes (e.g. a native HDF5 /
+    /// NetCDF-4 hierarchy).
+    pub fn from_v2_nodes(nodes: BTreeMap<String, ZarrNode>) -> Self {
+        Self {
+            version: ZarrVersion::V2,
+            open_mode: OpenMode::V2Consolidated,
+            nodes,
+        }
+    }
+
     /// Open a Zarr store by inspecting its root metadata keys rather than trusting the URL.
     ///
     /// Order of probes:
