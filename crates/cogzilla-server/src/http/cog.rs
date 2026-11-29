@@ -25,6 +25,13 @@ where
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
     let cog_array = array_asked(&pq, sub.last());
     let cog_urls = pq.urls.clone();
+    if (method == Method::GET || method == Method::POST) && sub == ["statistics"] {
+        let resp = match handle_cog_statistics(&engine, &method, pq, req).await {
+            Ok(r) => r,
+            Err(e) => error_to_http_response(&e),
+        };
+        return resp;
+    }
     let res: Result<(Bytes, &'static str), EngineError> = match (method.clone(), sub) {
         // 1. GET /cog/info
         (Method::GET, ["info"]) => async {
@@ -95,221 +102,6 @@ where
             let url = pq.urls.first().map(String::as_str).unwrap_or("");
             let json = build_cog_validate(&engine, &cogs[0], url, pq.strict)?;
             Ok((Bytes::from(json.to_string()), "application/json"))
-        }
-        .await,
-
-        // 3. GET / POST /cog/statistics (POST supports GeoJSON Polygon clipping!)
-        (Method::GET, ["statistics"]) => async {
-            let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
-            let full = cogs[0].index.full_res();
-            let db = data_band_count(full);
-            let dem_def = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
-            if let Some(def) = dem_def
-                && def.is_visual_only()
-            {
-                return Err(EngineError::BadRequest(format!(
-                    "algorithm '{}' produces visual colorized RGB and is not supported on /statistics",
-                    def.name
-                )));
-            }
-            let is_dem_alg = dem_def.is_some_and(|d| {
-                matches!(
-                    d.kind,
-                    crate::algorithms::AlgorithmKind::Dem
-                        | crate::algorithms::AlgorithmKind::Windowed
-                ) || d.id == crate::algorithms::AlgorithmId::LuptonRgb
-            });
-            if is_dem_alg {
-                let crs = engine.get_or_build_crs(&cogs[0])?;
-                let bbox = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
-                let scale = (pq.max_size as f64) / (full.width.max(full.height) as f64);
-                let def_w = ((full.width as f64 * scale.min(1.0)).ceil() as u32).max(1);
-                let def_h = ((full.height as f64 * scale.min(1.0)).ceil() as u32).max(1);
-                let (out_w, out_h) = resolve_query_dims(def_w, def_h, pq.width, pq.height);
-                let mut bands = build_band_request(&pq, db, full.sample_type)?;
-                if pq.unscale {
-                    apply_unscale_cogs(&mut bands, &cogs, None);
-                }
-                let stats_opts = build_stats_options(&pq, false)?;
-                let alg_name = pq.algorithm.as_deref().unwrap_or("algorithm");
-                if bands.output_bands() == 1
-                    && matches!(
-                        bands,
-                        BandRequest::Single { .. }
-                            | BandRequest::Dem { .. }
-                            | BandRequest::CustomExpr { .. }
-                            | BandRequest::Spectral { .. }
-                            | BandRequest::Speckle { .. }
-                    )
-                {
-                    let stat = render_native_preview_stats(
-                        &engine,
-                        &cogs,
-                        bbox,
-                        out_w,
-                        out_h,
-                        &bands,
-                        pq.resample,
-                        pq.nodata,
-                        pq.unscale,
-                        alg_name,
-                        &stats_opts,
-                    )
-                    .await?;
-                    let mut map = serde_json::Map::new();
-                    map.insert("b1".into(), stat);
-                    return Ok((
-                        Bytes::from(serde_json::Value::Object(map).to_string()),
-                        "application/json",
-                    ));
-                }
-                let raw = render_native_preview(
-                    &engine,
-                    &cogs,
-                    bbox,
-                    out_w,
-                    out_h,
-                    &bands,
-                    pq.resample,
-                    OutputFormat::RawF32,
-                    pq.nodata,
-                    None,
-                    None,
-                    true,
-                    pq.unscale,
-                )
-                .await?;
-                let n_px = (out_w as usize) * (out_h as usize);
-                let nb = if n_px > 0 && raw.len() >= n_px * 4 {
-                    (raw.len() / (n_px * 4)).clamp(1, 16)
-                } else {
-                    1
-                };
-                let alg_name = pq.algorithm.as_deref().unwrap_or("algorithm");
-                let mut map = serde_json::Map::new();
-                for b in 0..nb {
-                    let start = b * n_px * 4;
-                    let end = (start + n_px * 4).min(raw.len());
-                    let plane: Vec<f32> = raw[start..end]
-                        .chunks_exact(4)
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect();
-                    let desc = if nb == 1 {
-                        alg_name.to_string()
-                    } else {
-                        format!("{alg_name}_b{}", b + 1)
-                    };
-                    map.insert(
-                        format!("b{}", b + 1),
-                        compute_f32_band_stats_with_engine(&engine, &plane, &desc, &stats_opts),
-                    );
-                }
-                return Ok((Bytes::from(serde_json::Value::Object(map).to_string()), "application/json"));
-            }
-            let stats_opts = build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?;
-            let json = compute_statistics_with_options(
-                &engine,
-                &cogs[0],
-                pq.max_size,
-                None,
-                pq.unscale,
-                pq.nodata,
-                &stats_opts,
-            )
-            .await?;
-            Ok((Bytes::from(json.to_string()), "application/json"))
-        }
-        .await,
-        (Method::POST, ["statistics"]) => async {
-            let body_bytes = read_limited_body(req.into_body()).await?;
-            let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
-            let db = data_band_count(cogs[0].index.full_res());
-            let stats_opts = build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?;
-            if body_bytes.is_empty() {
-                let json = compute_statistics_with_options(
-                    &engine,
-                    &cogs[0],
-                    pq.max_size,
-                    None,
-                    pq.unscale,
-                    pq.nodata,
-                    &stats_opts,
-                )
-                .await?;
-                Ok((Bytes::from(json.to_string()), "application/json"))
-            } else {
-                let mut geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
-                    .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
-                if geojson.get("type").and_then(|v| v.as_str()) == Some("FeatureCollection") {
-                    let fc_crs = match pq.coord_crs.as_ref() {
-                        Some(c) => Some(c.clone()),
-                        None => crate::stats::extract_geojson_crs(&geojson)?,
-                    };
-                    let eng_c = engine.clone();
-                    let cog_c = cogs[0].clone();
-                    let opts_c = stats_opts.clone();
-                    let max_size = pq.max_size;
-                    let unscale = pq.unscale;
-                    let nodata = pq.nodata;
-                    run_feature_collection_stats(
-                        &mut geojson,
-                        fc_crs.as_ref(),
-                        move |mask, _| {
-                            let eng_c = eng_c.clone();
-                            let cog_c = cog_c.clone();
-                            let opts_c = opts_c.clone();
-                            async move {
-                                let stats = compute_statistics_with_options(
-                                    &eng_c,
-                                    &cog_c,
-                                    max_size,
-                                    Some(&mask),
-                                    unscale,
-                                    nodata,
-                                    &opts_c,
-                                )
-                                .await?;
-                                Ok((stats, ()))
-                            }
-                        },
-                    )
-                    .await?;
-                    Ok((Bytes::from(geojson.to_string()), "application/geo+json"))
-                } else {
-                    let (mask, _) =
-                        parse_feature_mask_or_null(&geojson, pq.coord_crs.as_ref())?;
-                    let stats = compute_statistics_with_options(
-                        &engine,
-                        &cogs[0],
-                        pq.max_size,
-                        Some(&mask),
-                        pq.unscale,
-                        pq.nodata,
-                        &stats_opts,
-                    )
-                    .await?;
-                    if geojson.get("type").and_then(|v| v.as_str()) == Some("Feature") {
-                        if let Some(props) =
-                            geojson.get_mut("properties").and_then(|v| v.as_object_mut())
-                        {
-                            props.insert("statistics".into(), stats);
-                        } else if let Some(obj) = geojson.as_object_mut() {
-                            obj.insert(
-                                "properties".into(),
-                                serde_json::json!({"statistics": stats}),
-                            );
-                        }
-                        Ok((Bytes::from(geojson.to_string()), "application/geo+json"))
-                    } else {
-                        let feat = serde_json::json!({
-                            "type": "Feature",
-                            "geometry": geojson,
-                            "properties": { "statistics": stats },
-                        });
-                        Ok((Bytes::from(feat.to_string()), "application/geo+json"))
-                    }
-                }
-            }
         }
         .await,
 
@@ -1623,4 +1415,328 @@ where
         attach_geo_headers(&mut resp, bbox, epsg, is_crs84);
     }
     resp
+}
+
+async fn compute_cog_whole_dem_stats(
+    engine: &Arc<TileEngine>,
+    cogs: &[Arc<cogzilla_io::OpenedCog>],
+    pq: &ParsedQuery,
+    bbox: [f64; 4],
+    db: u16,
+) -> Result<serde_json::Value, EngineError> {
+    let full = cogs[0].index.full_res();
+    let scale = (pq.max_size as f64) / (full.width.max(full.height) as f64);
+    let def_w = ((full.width as f64 * scale.min(1.0)).ceil() as u32).max(1);
+    let def_h = ((full.height as f64 * scale.min(1.0)).ceil() as u32).max(1);
+    let (out_w, out_h) = resolve_query_dims(def_w, def_h, pq.width, pq.height);
+    let mut bands = build_band_request(pq, db, full.sample_type)?;
+    if pq.unscale {
+        apply_unscale_cogs(&mut bands, cogs, None);
+    }
+    let stats_opts = build_stats_options(pq, false)?;
+    let alg_name = pq.algorithm.as_deref().unwrap_or("algorithm");
+    if bands.output_bands() == 1
+        && matches!(
+            bands,
+            BandRequest::Single { .. }
+                | BandRequest::Dem { .. }
+                | BandRequest::CustomExpr { .. }
+                | BandRequest::Spectral { .. }
+                | BandRequest::Speckle { .. }
+        )
+    {
+        let stat = render_native_preview_stats(
+            engine,
+            cogs,
+            bbox,
+            out_w,
+            out_h,
+            &bands,
+            pq.resample,
+            pq.nodata,
+            pq.unscale,
+            alg_name,
+            &stats_opts,
+        )
+        .await?;
+        let mut map = serde_json::Map::new();
+        map.insert("b1".into(), stat);
+        return Ok(serde_json::Value::Object(map));
+    }
+    let raw = render_native_preview(
+        engine,
+        cogs,
+        bbox,
+        out_w,
+        out_h,
+        &bands,
+        pq.resample,
+        OutputFormat::RawF32,
+        pq.nodata,
+        None,
+        None,
+        true,
+        pq.unscale,
+    )
+    .await?;
+    let n_px = (out_w as usize) * (out_h as usize);
+    let nb = if n_px > 0 && raw.len() >= n_px * 4 {
+        (raw.len() / (n_px * 4)).clamp(1, 16)
+    } else {
+        1
+    };
+    let mut map = serde_json::Map::new();
+    for b in 0..nb {
+        let start = b * n_px * 4;
+        let end = (start + n_px * 4).min(raw.len());
+        let plane: Vec<f32> = raw[start..end]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let desc = if nb == 1 {
+            alg_name.to_string()
+        } else {
+            format!("{alg_name}_b{}", b + 1)
+        };
+        map.insert(
+            format!("b{}", b + 1),
+            compute_f32_band_stats_with_engine(engine, &plane, &desc, &stats_opts),
+        );
+    }
+    Ok(serde_json::Value::Object(map))
+}
+
+async fn handle_cog_statistics<B>(
+    engine: &Arc<TileEngine>,
+    method: &Method,
+    pq: ParsedQuery,
+    req: Request<B>,
+) -> Result<Resp, EngineError>
+where
+    B: hyper::body::Body,
+    B::Error: std::fmt::Display,
+{
+    let accept_hdr = req
+        .headers()
+        .get(hyper::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let ndjson = super::statistics::wants_ndjson(accept_hdr.as_deref(), pq.format_param.as_deref());
+    let body_bytes = if *method == Method::POST {
+        read_limited_body(req.into_body()).await?
+    } else {
+        Bytes::new()
+    };
+    super::statistics::reject_zones_url_with_body(pq.zones_url.as_deref(), &body_bytes)?;
+
+    let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
+    let full = cogs[0].index.full_res();
+    let db = data_band_count(full);
+    let dem_def = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
+    if let Some(def) = dem_def
+        && def.is_visual_only()
+    {
+        return Err(EngineError::BadRequest(format!(
+            "algorithm '{}' produces visual colorized RGB and is not supported on /statistics",
+            def.name
+        )));
+    }
+    let is_dem_alg = dem_def.is_some_and(|d| {
+        matches!(
+            d.kind,
+            crate::algorithms::AlgorithmKind::Dem | crate::algorithms::AlgorithmKind::Windowed
+        ) || d.id == crate::algorithms::AlgorithmId::LuptonRgb
+    });
+
+    if let Some(zones_url) = pq.zones_url.as_deref() {
+        let stats_opts = if is_dem_alg {
+            build_stats_options(&pq, false)?
+        } else {
+            build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?
+        };
+        let ds_bounds = engine.get_or_build_crs(&cogs[0]).ok().map(|crs| {
+            crs.wgs84_bounds(
+                &full.pixel_to_crs,
+                full.gcp_poly.as_deref(),
+                full.width,
+                full.height,
+            )
+        });
+        let eng_c = Arc::clone(engine);
+        let cogs_c = cogs.clone();
+        let pq_c = Arc::new(pq.clone());
+        return super::statistics::execute_fgb_zones_statistics(
+            engine,
+            zones_url,
+            pq.id_field.as_deref(),
+            pq.return_geometry,
+            pq.coord_crs.as_ref(),
+            ds_bounds,
+            ndjson,
+            move |mask, bbox| {
+                let eng = Arc::clone(&eng_c);
+                let cogs_i = cogs_c.clone();
+                let opts_i = stats_opts.clone();
+                let pq_i = Arc::clone(&pq_c);
+                async move {
+                    if is_dem_alg {
+                        if mask.is_empty() {
+                            let alg_name = pq_i.algorithm.as_deref().unwrap_or("algorithm");
+                            let empty = compute_f32_band_stats(&[], alg_name, &opts_i);
+                            return Ok((serde_json::json!({ "b1": empty }), Vec::new()));
+                        }
+                        let (def_w, def_h) = aspect_preserving_dims(bbox, pq_i.max_size);
+                        let (out_w, out_h) = resolve_query_dims(def_w, def_h, pq_i.width, pq_i.height);
+                        let full_i = cogs_i[0].index.full_res();
+                        let mut bands =
+                            build_band_request(&pq_i, data_band_count(full_i), full_i.sample_type)?;
+                        if pq_i.unscale {
+                            apply_unscale_cogs(&mut bands, &cogs_i, None);
+                        }
+                        let alg_name = pq_i.algorithm.as_deref().unwrap_or("algorithm");
+                        let stat = render_wgs84_bbox_stats(
+                            &eng,
+                            &cogs_i,
+                            bbox,
+                            out_w,
+                            out_h,
+                            Some(&mask),
+                            &bands,
+                            pq_i.resample,
+                            pq_i.nodata,
+                            pq_i.unscale,
+                            alg_name,
+                            &opts_i,
+                        )
+                        .await?;
+                        return Ok((serde_json::json!({ "b1": stat }), Vec::new()));
+                    }
+                    let stats = compute_statistics_with_options(
+                        &eng,
+                        &cogs_i[0],
+                        pq_i.max_size,
+                        Some(&mask),
+                        pq_i.unscale,
+                        pq_i.nodata,
+                        &opts_i,
+                    )
+                    .await?;
+                    Ok((stats, Vec::new()))
+                }
+            },
+        )
+        .await;
+    }
+
+    if *method == Method::GET || body_bytes.is_empty() {
+        let json = if is_dem_alg {
+            let crs = engine.get_or_build_crs(&cogs[0])?;
+            let bbox = crs.wgs84_bounds(
+                &full.pixel_to_crs,
+                full.gcp_poly.as_deref(),
+                full.width,
+                full.height,
+            );
+            compute_cog_whole_dem_stats(engine, &cogs, &pq, bbox, db).await?
+        } else {
+            let stats_opts =
+                build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?;
+            compute_statistics_with_options(
+                engine,
+                &cogs[0],
+                pq.max_size,
+                None,
+                pq.unscale,
+                pq.nodata,
+                &stats_opts,
+            )
+            .await?
+        };
+        return Ok(plain_resp(
+            StatusCode::OK,
+            Bytes::from(json.to_string()),
+            "application/json",
+        ));
+    }
+
+    let stats_opts = build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?;
+    let mut geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
+        .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
+    if geojson.get("type").and_then(|v| v.as_str()) == Some("FeatureCollection") {
+        let fc_crs = match pq.coord_crs.as_ref() {
+            Some(c) => Some(c.clone()),
+            None => crate::stats::extract_geojson_crs(&geojson)?,
+        };
+        let eng_c = Arc::clone(engine);
+        let cog_c = cogs[0].clone();
+        let opts_c = stats_opts.clone();
+        let max_size = pq.max_size;
+        let unscale = pq.unscale;
+        let nodata = pq.nodata;
+        run_feature_collection_stats(&mut geojson, fc_crs.as_ref(), move |mask, _| {
+            let eng_c = Arc::clone(&eng_c);
+            let cog_c = cog_c.clone();
+            let opts_c = opts_c.clone();
+            async move {
+                let stats = compute_statistics_with_options(
+                    &eng_c,
+                    &cog_c,
+                    max_size,
+                    Some(&mask),
+                    unscale,
+                    nodata,
+                    &opts_c,
+                )
+                .await?;
+                Ok((stats, ()))
+            }
+        })
+        .await?;
+        Ok(super::statistics::format_statistics_response(
+            geojson,
+            pq.return_geometry,
+            ndjson,
+            None,
+        ))
+    } else {
+        let (mask, _) = parse_feature_mask_or_null(&geojson, pq.coord_crs.as_ref())?;
+        let stats = compute_statistics_with_options(
+            engine,
+            &cogs[0],
+            pq.max_size,
+            Some(&mask),
+            pq.unscale,
+            pq.nodata,
+            &stats_opts,
+        )
+        .await?;
+        if geojson.get("type").and_then(|v| v.as_str()) == Some("Feature") {
+            if let Some(props) = geojson.get_mut("properties").and_then(|v| v.as_object_mut()) {
+                props.insert("statistics".into(), stats);
+            } else if let Some(obj) = geojson.as_object_mut() {
+                obj.insert(
+                    "properties".into(),
+                    serde_json::json!({"statistics": stats}),
+                );
+            }
+            Ok(super::statistics::format_statistics_response(
+                geojson,
+                pq.return_geometry,
+                ndjson,
+                None,
+            ))
+        } else {
+            let feat = serde_json::json!({
+                "type": "Feature",
+                "geometry": geojson,
+                "properties": { "statistics": stats },
+            });
+            Ok(super::statistics::format_statistics_response(
+                feat,
+                pq.return_geometry,
+                ndjson,
+                None,
+            ))
+        }
+    }
 }

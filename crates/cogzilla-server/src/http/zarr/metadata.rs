@@ -22,7 +22,7 @@ fn dtype_str(dt: SampleType) -> &'static str {
     dt.numpy_name()
 }
 
-fn wgs84_bounds_for_geo(geo: &cogzilla_zarr::ZarrGeo, width: u32, height: u32) -> [f64; 4] {
+pub(super) fn wgs84_bounds_for_geo(geo: &cogzilla_zarr::ZarrGeo, width: u32, height: u32) -> [f64; 4] {
     geo.crs.model.wgs84_bounds(&geo.affine, None, width, height)
 }
 

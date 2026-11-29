@@ -367,6 +367,23 @@ impl PolygonMask {
             }
         }
 
+        let rb = raw_bounds.get();
+        Self::finalize_parts(
+            polygons,
+            lines,
+            points,
+            rb,
+            effective_crs.is_some_and(|c| !c.is_geographic()),
+        )
+    }
+
+    fn finalize_parts(
+        polygons: Vec<Vec<Vec<(f64, f64)>>>,
+        lines: Vec<Vec<(f64, f64)>>,
+        points: Vec<(f64, f64)>,
+        raw_bounds: [f64; 4],
+        coord_crs_projected: bool,
+    ) -> Result<(Self, [f64; 4]), EngineError> {
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
@@ -407,15 +424,190 @@ impl PolygonMask {
             ));
         }
         let bbox = [min_x, min_y, max_x, max_y];
-        let rb = raw_bounds.get();
-        let raw_bbox = if rb.iter().all(|v| v.is_finite()) {
-            rb
+        let raw_bbox = if raw_bounds.iter().all(|v| v.is_finite()) {
+            raw_bounds
         } else {
             bbox
         };
-        let coord_crs_projected =
-            effective_crs.is_some_and(|c| !c.is_geographic());
         Ok((Self { polygons, lines, points, bbox, raw_bbox, coord_crs_projected }, bbox))
+    }
+
+    /// Build a [`PolygonMask`] directly from a cloud-native `ZoneGeometry` without a JSON round-trip.
+    pub fn from_zone_geometry_in_crs(
+        geom: &cogzilla_io::zones::ZoneGeometry,
+        effective_crs: Option<&cogzilla_proj::CrsModel>,
+    ) -> Result<(Self, [f64; 4]), EngineError> {
+        use cogzilla_io::zones::ZoneGeometry;
+        if matches!(geom, ZoneGeometry::Null) {
+            return Ok((Self::empty(), [0.0, 0.0, 0.0, 0.0]));
+        }
+        const MAX_VERTICES: usize = 65_536;
+        const MAX_RINGS: usize = 4_096;
+        const MAX_DEPTH: usize = 8;
+        const MAX_LEAVES: usize = 64;
+
+        let mut flat: Vec<&ZoneGeometry> = Vec::new();
+        let mut stack: Vec<(&ZoneGeometry, usize)> = vec![(geom, 0)];
+        while let Some((g, depth)) = stack.pop() {
+            match g {
+                ZoneGeometry::Null => {}
+                ZoneGeometry::GeometryCollection(children) => {
+                    if depth >= MAX_DEPTH {
+                        return Err(EngineError::BadRequest(format!(
+                            "zone GeometryCollection exceeds max nesting depth {MAX_DEPTH}"
+                        )));
+                    }
+                    if children.len().saturating_add(stack.len()).saturating_add(flat.len())
+                        > MAX_LEAVES
+                    {
+                        return Err(EngineError::BadRequest(format!(
+                            "zone geometry exceeds max {MAX_LEAVES} components"
+                        )));
+                    }
+                    for c in children.iter().rev() {
+                        stack.push((c, depth + 1));
+                    }
+                }
+                other => {
+                    flat.push(other);
+                    if flat.len() > MAX_LEAVES {
+                        return Err(EngineError::BadRequest(format!(
+                            "zone geometry exceeds max {MAX_LEAVES} components"
+                        )));
+                    }
+                }
+            }
+        }
+        if flat.is_empty() {
+            return Ok((Self::empty(), [0.0, 0.0, 0.0, 0.0]));
+        }
+
+        let mut total_vertices = 0usize;
+        let mut total_rings = 0usize;
+        let rb_cell = std::cell::Cell::new([
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ]);
+
+        let map_pt = |[x, y]: [f64; 2]| -> Result<(f64, f64), EngineError> {
+            if !x.is_finite() || !y.is_finite() {
+                return Err(EngineError::BadRequest("zone coordinates must be finite".into()));
+            }
+            let mut rb = rb_cell.get();
+            rb[0] = rb[0].min(x);
+            rb[1] = rb[1].min(y);
+            rb[2] = rb[2].max(x);
+            rb[3] = rb[3].max(y);
+            rb_cell.set(rb);
+            if let Some(crs) = effective_crs {
+                let (lo, la) = crs.to_lonlat_deg(x, y);
+                if !lo.is_finite() || !la.is_finite() {
+                    return Err(EngineError::BadRequest(
+                        "reprojected zone coordinates are non-finite".into(),
+                    ));
+                }
+                Ok((lo, la))
+            } else {
+                if x.abs() > 360.0 || y.abs() > 90.0 {
+                    return Err(EngineError::BadRequest(format!(
+                        "zone coordinate [{x}, {y}] is outside WGS84 lon/lat bounds ([-360, 360] x [-90, 90]); \
+                         pass ?coord_crs=EPSG:<code> or include CRS metadata in the FlatGeobuf header"
+                    )));
+                }
+                Ok((x, y))
+            }
+        };
+
+        let convert_seq = |pts: &[[f64; 2]],
+                           min_len: usize,
+                           total_rings: &mut usize,
+                           total_vertices: &mut usize|
+         -> Result<Vec<(f64, f64)>, EngineError> {
+            if pts.len() < min_len {
+                return Err(EngineError::BadRequest(format!(
+                    "zone geometry ring/line must have at least {min_len} vertices"
+                )));
+            }
+            *total_rings += 1;
+            if *total_rings > MAX_RINGS {
+                return Err(EngineError::BadRequest(format!(
+                    "zone geometry exceeds max {MAX_RINGS} rings/lines"
+                )));
+            }
+            *total_vertices = total_vertices.saturating_add(pts.len());
+            if *total_vertices > MAX_VERTICES {
+                return Err(EngineError::BadRequest(format!(
+                    "zone geometry exceeds max {MAX_VERTICES} vertices"
+                )));
+            }
+            let mut out = Vec::with_capacity(pts.len());
+            for &pt in pts {
+                out.push(map_pt(pt)?);
+            }
+            Ok(out)
+        };
+
+        let mut polygons = Vec::new();
+        let mut lines = Vec::new();
+        let mut points = Vec::new();
+        for g in flat {
+            match g {
+                ZoneGeometry::Polygon(rings) => {
+                    let mut poly = Vec::with_capacity(rings.len());
+                    for r in rings {
+                        poly.push(convert_seq(r, 3, &mut total_rings, &mut total_vertices)?);
+                    }
+                    polygons.push(poly);
+                }
+                ZoneGeometry::MultiPolygon(polys) => {
+                    for p in polys {
+                        let mut poly = Vec::with_capacity(p.len());
+                        for r in p {
+                            poly.push(convert_seq(r, 3, &mut total_rings, &mut total_vertices)?);
+                        }
+                        polygons.push(poly);
+                    }
+                }
+                ZoneGeometry::LineString(pts) => {
+                    lines.push(convert_seq(pts, 2, &mut total_rings, &mut total_vertices)?)
+                }
+                ZoneGeometry::MultiLineString(ls) => {
+                    for l in ls {
+                        lines.push(convert_seq(l, 2, &mut total_rings, &mut total_vertices)?);
+                    }
+                }
+                ZoneGeometry::Point(pt) => {
+                    total_vertices = total_vertices.saturating_add(1);
+                    if total_vertices > MAX_VERTICES {
+                        return Err(EngineError::BadRequest(format!(
+                            "zone geometry exceeds max {MAX_VERTICES} vertices"
+                        )));
+                    }
+                    points.push(map_pt(*pt)?);
+                }
+                ZoneGeometry::MultiPoint(pts) => {
+                    total_vertices = total_vertices.saturating_add(pts.len());
+                    if total_vertices > MAX_VERTICES {
+                        return Err(EngineError::BadRequest(format!(
+                            "zone geometry exceeds max {MAX_VERTICES} vertices"
+                        )));
+                    }
+                    for &pt in pts {
+                        points.push(map_pt(pt)?);
+                    }
+                }
+                ZoneGeometry::Null | ZoneGeometry::GeometryCollection(_) => {}
+            }
+        }
+        Self::finalize_parts(
+            polygons,
+            lines,
+            points,
+            rb_cell.get(),
+            effective_crs.is_some_and(|c| !c.is_geographic()),
+        )
     }
 
     /// Compute the exact tight bounding box of this feature's vertices directly in `dst_crs`
@@ -819,5 +1011,78 @@ impl PolygonMask {
             pack_chunk(0, &mut words)
         };
         (words, covered)
+    }
+}
+
+/// Convert a typed FlatGeobuf/zone attribute value into a `serde_json::Value`.
+pub fn zone_value_to_json(val: &cogzilla_io::zones::ZoneValue) -> serde_json::Value {
+    use cogzilla_io::zones::ZoneValue;
+    match val {
+        ZoneValue::Null => serde_json::Value::Null,
+        ZoneValue::Bool(b) => serde_json::Value::Bool(*b),
+        ZoneValue::Int(i) => serde_json::json!(i),
+        ZoneValue::UInt(u) => serde_json::json!(u),
+        ZoneValue::Float(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        ZoneValue::String(s) => serde_json::Value::String(s.clone()),
+        ZoneValue::Json(raw) => serde_json::from_str(raw)
+            .unwrap_or_else(|_| serde_json::Value::String(raw.clone())),
+    }
+}
+
+/// Serialize a [`cogzilla_io::zones::ZoneGeometry`] directly to RFC 7946 GeoJSON (reprojected to WGS84
+/// when `effective_crs` is `Some`).
+pub fn zone_geometry_to_geojson(
+    geom: &cogzilla_io::zones::ZoneGeometry,
+    effective_crs: Option<&cogzilla_proj::CrsModel>,
+) -> serde_json::Value {
+    use cogzilla_io::zones::ZoneGeometry;
+    let map_xy = |[x, y]: &[f64; 2]| -> serde_json::Value {
+        let (lon, lat) = match effective_crs {
+            Some(crs) => crs.to_lonlat_deg(*x, *y),
+            None => (*x, *y),
+        };
+        serde_json::json!([lon, lat])
+    };
+    let map_seq = |pts: &[[f64; 2]]| -> serde_json::Value {
+        serde_json::Value::Array(pts.iter().map(map_xy).collect())
+    };
+    match geom {
+        ZoneGeometry::Null => serde_json::Value::Null,
+        ZoneGeometry::Point(pt) => serde_json::json!({
+            "type": "Point",
+            "coordinates": map_xy(pt),
+        }),
+        ZoneGeometry::MultiPoint(pts) => serde_json::json!({
+            "type": "MultiPoint",
+            "coordinates": map_seq(pts),
+        }),
+        ZoneGeometry::LineString(pts) => serde_json::json!({
+            "type": "LineString",
+            "coordinates": map_seq(pts),
+        }),
+        ZoneGeometry::MultiLineString(ls) => serde_json::json!({
+            "type": "MultiLineString",
+            "coordinates": ls.iter().map(|l| map_seq(l)).collect::<Vec<_>>(),
+        }),
+        ZoneGeometry::Polygon(rings) => serde_json::json!({
+            "type": "Polygon",
+            "coordinates": rings.iter().map(|r| map_seq(r)).collect::<Vec<_>>(),
+        }),
+        ZoneGeometry::MultiPolygon(polys) => serde_json::json!({
+            "type": "MultiPolygon",
+            "coordinates": polys
+                .iter()
+                .map(|p| serde_json::Value::Array(p.iter().map(|r| map_seq(r)).collect()))
+                .collect::<Vec<_>>(),
+        }),
+        ZoneGeometry::GeometryCollection(geoms) => serde_json::json!({
+            "type": "GeometryCollection",
+            "geometries": geoms
+                .iter()
+                .map(|g| zone_geometry_to_geojson(g, effective_crs))
+                .collect::<Vec<_>>(),
+        }),
     }
 }

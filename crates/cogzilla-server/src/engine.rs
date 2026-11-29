@@ -43,6 +43,8 @@ pub enum EngineError {
     RequestTimeout(String),
     #[error("dataset not found: {0}")]
     NotFound(String),
+    #[error("not implemented: {0}")]
+    NotImplemented(String),
     #[error("upstream error: {0}")]
     BadGateway(String),
     #[error("no content")]

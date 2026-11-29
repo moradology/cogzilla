@@ -42,7 +42,7 @@ where
     let stac_req_assets = pq.assets.clone();
     let stac_req_expr = pq.expr_raw.clone();
     let stac_array = array_asked(&pq, sub.last());
-    let attach_resolved_stac_assets = |resp: &mut Response<Full<Bytes>>| {
+    let attach_resolved_stac_assets = |resp: &mut super::Resp| {
         if !resp.status().is_success() {
             return;
         }
@@ -64,6 +64,25 @@ where
         Some(item) => StacSource::Item(item),
         None => StacSource::Url(pq.urls.first().cloned()),
     };
+    if (method == Method::POST && sub == ["statistics"])
+        || (method == Method::GET && sub == ["statistics"] && pq.zones_url.is_some())
+    {
+        let mut resp = match handle_stac_statistics(
+            &engine,
+            &method,
+            stac_source,
+            stac_prefix,
+            pq,
+            req,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => error_to_http_response(&e),
+        };
+        attach_resolved_stac_assets(&mut resp);
+        return resp;
+    }
     let res: Result<(Bytes, &'static str), EngineError> = match (method.clone(), sub) {
         // GET /stac/assets?url=item.json
         (Method::GET, ["assets"]) => async {
@@ -490,415 +509,6 @@ where
             Ok((Bytes::from(serde_json::Value::Object(map).to_string()), "application/json"))
         }
         .await,
-        (Method::POST, ["statistics"]) => async {
-            let item = stac_source.load(&engine).await?;
-            let body_bytes = read_limited_body(req.into_body()).await?;
-            // (An item's posted statistics are the search routes', and never come here.)
-            let (names, cogs, rewritten_expr) =
-                resolve_stac_assets(&engine, &item, &pq.assets, pq.expr_raw.as_deref(), pq.nodata).await?;
-            let mut geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
-                .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
-
-            let dem_def = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
-            if let Some(def) = dem_def
-                && def.is_visual_only()
-            {
-                return Err(EngineError::BadRequest(format!(
-                    "algorithm '{}' produces visual colorized RGB and is not supported on /statistics",
-                    def.name
-                )));
-            }
-            let is_dem_alg = dem_def.is_some_and(|d| {
-                d.kind == crate::algorithms::AlgorithmKind::Dem
-                    || d.id == crate::algorithms::AlgorithmId::LuptonRgb
-            });
-            let is_spatial_alg = dem_def.is_some_and(|d| {
-                matches!(
-                    d.kind,
-                    crate::algorithms::AlgorithmKind::Dem
-                        | crate::algorithms::AlgorithmKind::Windowed
-                ) || d.id == crate::algorithms::AlgorithmId::LuptonRgb
-            });
-            let mut post_hist = None;
-            // Band math reads the assets stacked band by band, as the GET statistics do.
-            let (cogs, post_slots, math) = if is_spatial_alg {
-                (cogs, None, None)
-            } else {
-                stac_stats_band_math(&pq, &names, cogs, rewritten_expr.clone(), stac_prefix == "stac")?
-            };
-            let post_expr_progs: Option<Vec<(String, ExprProgram)>> = if let Some((compiled, hist)) = math {
-                post_hist = hist;
-                Some(compiled)
-            } else if rewritten_expr.is_some() && is_dem_alg {
-                let parts = expression_parts(rewritten_expr.as_deref().unwrap_or_default())
-                    .map(|p| (p.to_string(), p.to_string()))
-                    .collect();
-                let (compiled, hist) = compile_stats_parts(&pq, parts, Some(reads_type(&cogs)))?;
-                post_hist = hist;
-                Some(compiled)
-            } else if pq.algorithm.is_some() && !is_spatial_alg {
-                let db = if cogs.len() > 1 {
-                    cogs.len() as u16
-                } else {
-                    data_band_count(cogs[0].index.full_res())
-                };
-                build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?.expressions
-            } else {
-                None
-            };
-            let mut stats_opts_post = build_stats_options(&pq, false)?;
-            if post_hist.is_some() {
-                stats_opts_post.hist_dtype = post_hist;
-            }
-            // A terrain algorithm's band math reads the stack the image routes read.
-            let (cogs, mut pq, dem_slots) = if is_dem_alg && (pq.expr_raw.is_some() || !pq.asset_exprs.is_empty()) {
-                let mut pq_dem = pq.clone();
-                let (cogs, slots) =
-                    expand_stac_asset_bidx(&mut pq_dem, &names, cogs, rewritten_expr.clone(), stac_prefix == "stac")?;
-                (cogs, pq_dem, slots)
-            } else {
-                let mut pq_out = pq;
-                if is_spatial_alg
-                    && let Some(ref rw) = rewritten_expr
-                {
-                    pq_out.expr_raw = Some(rw.clone());
-                }
-                (cogs, pq_out, None)
-            };
-            let _ = &mut pq;
-            let eng_stac = engine.clone();
-            let pq_stac = pq.clone();
-            let compute_stac_merged_stats = move |mask: Arc<PolygonMask>, poly_bbox: [f64; 4]| {
-                let cogs_c = cogs.clone();
-                let names_c = names.clone();
-                let eng = eng_stac.clone();
-                let max_size = pq_stac.max_size;
-                let width_opt = pq_stac.width;
-                let height_opt = pq_stac.height;
-                let unscale = pq_stac.unscale;
-                let nodata = pq_stac.nodata;
-                let resample = pq_stac.resample;
-                let stats_opts = stats_opts_post.clone();
-                let pq_bidx_c = pq_stac.bidx.clone();
-                let asset_as_band = pq_stac.asset_as_band;
-                let expr_progs_c = post_expr_progs.clone();
-                let slots_c = post_slots.clone();
-                let alg_c = pq_stac.algorithm.clone();
-                let pq_clone = pq_stac.clone();
-                let dem_slots_c = dem_slots.clone();
-                let n = names_c.len();
-                async move {
-                    if is_spatial_alg || expr_progs_c.is_some() {
-                        if is_spatial_alg {
-                            let full = cogs_c[0].index.full_res();
-                            let db = if cogs_c.len() > 1 { cogs_c.len() as u16 } else { data_band_count(full) };
-                            let mut bands = build_band_request(&pq_clone, db, full.sample_type)?;
-                            if mask.is_empty() {
-                                let alg_name = alg_c.as_deref().unwrap_or("algorithm");
-                                let nb = bands.output_bands();
-                                let mut map = serde_json::Map::new();
-                                for b in 0..nb {
-                                    let desc = if nb == 1 {
-                                        alg_name.to_string()
-                                    } else {
-                                        format!("{alg_name}_b{}", b + 1)
-                                    };
-                                    let mut empty = compute_f32_band_stats(&[], &desc, &stats_opts);
-                                    if let Some(o) = empty.as_object_mut() {
-                                        o.insert("area".into(), serde_json::Value::Null);
-                                    }
-                                    map.insert(format!("b{}", b + 1), empty);
-                                }
-                                return Ok::<_, EngineError>(serde_json::Value::Object(map));
-                            }
-                            let (def_w, def_h) = aspect_preserving_dims(poly_bbox, max_size);
-                            let (out_w, out_h) = resolve_query_dims(def_w, def_h, width_opt, height_opt);
-                            let n_px = (out_w as usize) * (out_h as usize);
-                            if unscale {
-                                apply_unscale_cogs(&mut bands, &cogs_c, dem_slots_c.as_deref());
-                            }
-                            let alg_name = alg_c.as_deref().unwrap_or("algorithm");
-                            if dem_slots_c.is_none()
-                                && bands.output_bands() == 1
-                                && matches!(
-                                bands,
-                                BandRequest::Single { .. }
-                                    | BandRequest::Dem { .. }
-                                    | BandRequest::CustomExpr { .. }
-                                    | BandRequest::Spectral { .. }
-                                    | BandRequest::Speckle { .. }
-                            ) {
-                                let stat = render_wgs84_bbox_stats(
-                                    &eng, &cogs_c, poly_bbox, out_w, out_h, Some(&mask), &bands,
-                                    resample, nodata, unscale, alg_name, &stats_opts,
-                                )
-                                .await?;
-                                let mut map = serde_json::Map::new();
-                                map.insert("b1".into(), stat);
-                                return Ok::<_, EngineError>(serde_json::Value::Object(map));
-                            }
-                            let raw = if let Some(slots) = dem_slots_c.as_deref() {
-                                render_stac_bbox_opt(
-                                    &eng, &cogs_c, Some(slots), poly_bbox, &cogzilla_proj::CrsModel::Geographic, false,
-                                    out_w, out_h, Some(&mask), &bands, resample, OutputFormat::RawF32, nodata, None, None,
-                                    true, unscale,
-                                )
-                                .await?
-                            } else {
-                                render_wgs84_bbox(
-                                    &eng, &cogs_c, poly_bbox, out_w, out_h, Some(&mask), &bands,
-                                    resample, OutputFormat::RawF32, nodata, None, None, true, unscale,
-                                )
-                                .await?
-                            };
-                            let nb = if n_px > 0 && raw.len() >= n_px * 4 {
-                                (raw.len() / (n_px * 4)).clamp(1, 16)
-                            } else {
-                                1
-                            };
-                            let alg_name = alg_c.as_deref().unwrap_or("algorithm");
-                            let mut map = serde_json::Map::new();
-                            for b in 0..nb {
-                                let start = b * n_px * 4;
-                                let end = (start + n_px * 4).min(raw.len());
-                                let plane: Vec<f32> = raw[start..end]
-                                    .chunks_exact(4)
-                                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                                    .collect();
-                                let desc = if nb == 1 { alg_name.to_string() } else { format!("{alg_name}_b{}", b + 1) };
-                                map.insert(format!("b{}", b + 1), compute_f32_band_stats_with_engine(&eng, &plane, &desc, &stats_opts));
-                            }
-                            return Ok::<_, EngineError>(serde_json::Value::Object(map));
-                        }
-                        let compiled = expr_progs_c.unwrap();
-                        if mask.is_empty() {
-                            let mut map = serde_json::Map::new();
-                            for (idx, (desc, _)) in compiled.into_iter().enumerate() {
-                                let mut empty = compute_f32_band_stats(&[], &desc, &stats_opts);
-                                if let Some(o) = empty.as_object_mut() {
-                                    o.insert("area".into(), serde_json::Value::Null);
-                                }
-                                map.insert(format!("b{}", idx + 1), empty);
-                            }
-                            return Ok::<_, EngineError>(serde_json::Value::Object(map));
-                        }
-                        let (def_w, def_h) = aspect_preserving_dims(poly_bbox, max_size);
-                        let (out_w, out_h) = resolve_query_dims(def_w, def_h, width_opt, height_opt);
-                        // Fast exact analytical coverage + ellipsoidal area-weighted native-grid path
-                        // (shared with POST /cog/statistics) whenever assets share the same pixel grid
-                        // and no explicit output width/height resampling was requested.
-                        if width_opt.is_none()
-                            && height_opt.is_none()
-                            && let Some(exact) = crate::zonal::compute_native_exact_multi_cog_expr_stats(
-                                &eng,
-                                &cogs_c,
-                                slots_c.as_deref(),
-                                &mask,
-                                max_size,
-                                unscale,
-                                nodata,
-                                &compiled,
-                                &stats_opts,
-                            )
-                            .await?
-                        {
-                            return Ok::<_, EngineError>(exact);
-                        }
-                        let mut eff_bbox = poly_bbox;
-                        if eff_bbox[2] <= eff_bbox[0] || eff_bbox[3] <= eff_bbox[1] {
-                            let (px_dx, px_dy) = if let Some(first) = cogs_c.first()
-                                && let Ok(crs) = eng.get_or_build_crs(first)
-                            {
-                                let f = first.index.full_res();
-                                let b = crs.wgs84_bounds(&f.pixel_to_crs, f.gcp_poly.as_deref(), f.width, f.height);
-                                (
-                                    ((b[2] - b[0]).abs() / f.width.max(1) as f64).max(1e-6),
-                                    ((b[3] - b[1]).abs() / f.height.max(1) as f64).max(1e-6),
-                                )
-                            } else {
-                                (1e-5, 1e-5)
-                            };
-                            if eff_bbox[2] <= eff_bbox[0] {
-                                eff_bbox[0] -= 0.5 * px_dx;
-                                eff_bbox[2] += 0.5 * px_dx;
-                            }
-                            if eff_bbox[3] <= eff_bbox[1] {
-                                eff_bbox[1] -= 0.5 * px_dy;
-                                eff_bbox[3] += 0.5 * px_dy;
-                            }
-                        }
-                        let mut rendered: Vec<(String, String, Vec<f32>)> =
-                            Vec::with_capacity(compiled.len());
-                        for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
-                            let mut bands = BandRequest::CustomExpr {
-                                prog,
-                                rescale: (0.0, 1.0),
-                                colormap: ColormapName::Grayscale,
-                            };
-                            if unscale {
-                                apply_unscale_cogs(&mut bands, &cogs_c, slots_c.as_deref());
-                            }
-                            let raw = match slots_c.as_deref() {
-                                Some(slots) => {
-                                    render_stac_bbox_opt(
-                                        &eng, &cogs_c, Some(slots), eff_bbox, &cogzilla_proj::CrsModel::Geographic, false,
-                                        out_w, out_h, None, &bands, resample, OutputFormat::RawF32, nodata, None, None,
-                                        true, unscale,
-                                    )
-                                    .await?
-                                }
-                                None => {
-                                    render_wgs84_bbox(
-                                        &eng, &cogs_c, eff_bbox, out_w, out_h, None, &bands,
-                                        resample, OutputFormat::RawF32, nodata, None, None, true, unscale,
-                                    )
-                                    .await?
-                                }
-                            };
-                            let pixels: Vec<f32> = raw
-                                .chunks_exact(4)
-                                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                                .collect();
-                            rendered.push((format!("b{}", idx + 1), desc, pixels));
-                        }
-                        let plane_refs: Vec<(&str, &str, &[f32])> = rendered
-                            .iter()
-                            .map(|(k, d, p)| (k.as_str(), d.as_str(), p.as_slice()))
-                            .collect();
-                        return Ok::<_, EngineError>(
-                            crate::zonal::compute_exact_grid_polygon_stats(
-                                &plane_refs,
-                                eff_bbox,
-                                out_w as usize,
-                                out_h as usize,
-                                &mask,
-                                &stats_opts,
-                            ),
-                        );
-                    }
-                    let entry_opts = stac_entry_options(&pq_clone, &names_c);
-                    let mut set = tokio::task::JoinSet::new();
-                    for (idx, cog) in cogs_c.into_iter().enumerate() {
-                        let eng_c = eng.clone();
-                        let mask_c = mask.clone();
-                        let mut opts_c = stats_opts.clone();
-                        if let Some(expr_str) = entry_opts[idx].0.as_deref() {
-                            let prog = ExprProgram::compile(expr_str)
-                                .map_err(EngineError::BadRequest)?;
-                            opts_c.expressions = Some(vec![(expr_str.to_string(), prog)]);
-                        } else if let Some(sel) = entry_opts[idx].1.as_deref() {
-                            opts_c.bidx = Some(sel.to_vec());
-                        }
-                        let nb = cog.index.full_res().samples_per_pixel as usize;
-                        set.spawn(async move {
-                            let st = compute_statistics_with_options(
-                                &eng_c,
-                                &cog,
-                                max_size,
-                                Some(&mask_c),
-                                unscale,
-                                nodata,
-                                &opts_c,
-                            )
-                            .await?;
-                            Ok::<_, EngineError>((idx, nb, st))
-                        });
-                    }
-                    let mut ordered: Vec<Option<(usize, serde_json::Value)>> = vec![None; n];
-                    while let Some(res) = set.join_next().await {
-                        let (idx, nb, st) = res
-                            .map_err(|e| EngineError::BadRequest(format!("join error: {e}")))??;
-                        ordered[idx] = Some((nb, st));
-                    }
-                    // Merge bands in numeric order 1..=nb across assets to match TiTiler's POST /stac/statistics.
-                    let mut merged = serde_json::Map::new();
-                    let mut b_counter = 1usize;
-                    for ((name, slot), (own, sel)) in names_c.iter().zip(ordered).zip(&entry_opts) {
-                        let Some((nb, st)) = slot else { continue };
-                        if let Some(obj) = st.as_object() {
-                            let bands_iter: Vec<usize> =
-                                if own.is_some() {
-                                    vec![1]
-                                } else {
-                                    match sel.as_deref() {
-                                        Some(sel) => {
-                                            sel.iter().map(|&b| b as usize).collect()
-                                        }
-                                        None if asset_as_band => vec![1],
-                                        None if !pq_bidx_c.is_empty() => {
-                                            pq_bidx_c.iter().map(|&b| b as usize).collect()
-                                        }
-                                        None => (1..=nb).collect(),
-                                    }
-                                };
-                            for b in bands_iter {
-                                if let Some(v) = obj.get(&format!("b{b}")) {
-                                    let mut band_val = v.clone();
-                                    if let Some(bobj) = band_val.as_object_mut() {
-                                        let desc = if asset_as_band {
-                                            name.clone()
-                                        } else {
-                                            format!("{name}_b{b}")
-                                        };
-                                        bobj.insert(
-                                            "description".to_string(),
-                                            serde_json::json!(desc),
-                                        );
-                                    }
-                                    merged.insert(format!("b{b_counter}"), band_val);
-                                    b_counter += 1;
-                                }
-                            }
-                        }
-                    }
-                    Ok::<_, EngineError>(serde_json::Value::Object(merged))
-                }
-            };
-
-            if geojson.get("type").and_then(|v| v.as_str()) == Some("FeatureCollection") {
-                let fc_crs = match pq.coord_crs.as_ref() {
-                    Some(c) => Some(c.clone()),
-                    None => crate::stats::extract_geojson_crs(&geojson)?,
-                };
-                let compute_shared = Arc::new(compute_stac_merged_stats);
-                run_feature_collection_stats(
-                    &mut geojson,
-                    fc_crs.as_ref(),
-                    move |mask, poly_bbox| {
-                        let compute_c = compute_shared.clone();
-                        async move { Ok((compute_c(mask, poly_bbox).await?, ())) }
-                    },
-                )
-                .await?;
-                Ok((Bytes::from(geojson.to_string()), "application/geo+json"))
-            } else {
-                let (mask, poly_bbox) =
-                    parse_feature_mask_or_null(&geojson, pq.coord_crs.as_ref())?;
-                let stats = compute_stac_merged_stats(Arc::new(mask), poly_bbox).await?;
-                if geojson.get("type").and_then(|v| v.as_str()) == Some("Feature") {
-                    if let Some(props) =
-                        geojson.get_mut("properties").and_then(|v| v.as_object_mut())
-                    {
-                        props.insert("statistics".into(), stats);
-                    } else if let Some(obj) = geojson.as_object_mut() {
-                        obj.insert(
-                            "properties".into(),
-                            serde_json::json!({"statistics": stats}),
-                        );
-                    }
-                    Ok((Bytes::from(geojson.to_string()), "application/geo+json"))
-                } else {
-                    let feat = serde_json::json!({
-                        "type": "Feature",
-                        "geometry": geojson,
-                        "properties": { "statistics": stats },
-                    });
-                    Ok((Bytes::from(feat.to_string()), "application/geo+json"))
-                }
-            }
-        }
-        .await,
-
         // GET /stac/tiles & /stac/tiles/{tms} (OGC TilesetList & Tileset, matching /cog/tiles*)
         (Method::GET, ["tiles"]) => async {
             let bounds = crate::engine::tolerate_asset_failure(stac_source.load(&engine).await)?
@@ -2199,4 +1809,535 @@ where
         attach_geo_headers(&mut resp, bbox, epsg, is_crs84);
     }
     resp
+}
+
+async fn handle_stac_statistics<B>(
+    engine: &Arc<TileEngine>,
+    method: &Method,
+    stac_source: StacSource,
+    stac_prefix: &str,
+    pq: ParsedQuery,
+    req: Request<B>,
+) -> Result<super::Resp, EngineError>
+where
+    B: hyper::body::Body,
+    B::Error: std::fmt::Display,
+{
+    let accept_hdr = req
+        .headers()
+        .get(hyper::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let ndjson = super::statistics::wants_ndjson(accept_hdr.as_deref(), pq.format_param.as_deref());
+    let body_bytes = if *method == Method::POST {
+        read_limited_body(req.into_body()).await?
+    } else {
+        Bytes::new()
+    };
+    super::statistics::reject_zones_url_with_body(pq.zones_url.as_deref(), &body_bytes)?;
+
+    let item = stac_source.load(engine).await?;
+    let (names, cogs, rewritten_expr) =
+        resolve_stac_assets(engine, &item, &pq.assets, pq.expr_raw.as_deref(), pq.nodata).await?;
+
+    let dem_def = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
+    if let Some(def) = dem_def
+        && def.is_visual_only()
+    {
+        return Err(EngineError::BadRequest(format!(
+            "algorithm '{}' produces visual colorized RGB and is not supported on /statistics",
+            def.name
+        )));
+    }
+    let is_dem_alg = dem_def.is_some_and(|d| {
+        matches!(
+            d.kind,
+            crate::algorithms::AlgorithmKind::Dem | crate::algorithms::AlgorithmKind::Windowed
+        ) || d.id == crate::algorithms::AlgorithmId::LuptonRgb
+    });
+    let mut post_hist = None;
+    let (cogs, post_slots, math) = if is_dem_alg {
+        (cogs, None, None)
+    } else {
+        stac_stats_band_math(&pq, &names, cogs, rewritten_expr.clone(), stac_prefix == "stac")?
+    };
+    let post_expr_progs: Option<Vec<(String, ExprProgram)>> = if let Some((compiled, hist)) = math {
+        post_hist = hist;
+        Some(compiled)
+    } else if rewritten_expr.is_some() && is_dem_alg {
+        let parts = expression_parts(rewritten_expr.as_deref().unwrap_or_default())
+            .map(|p| (p.to_string(), p.to_string()))
+            .collect();
+        let (compiled, hist) = compile_stats_parts(&pq, parts, Some(reads_type(&cogs)))?;
+        post_hist = hist;
+        Some(compiled)
+    } else if pq.algorithm.is_some() && !is_dem_alg {
+        let db = if cogs.len() > 1 {
+            cogs.len() as u16
+        } else {
+            data_band_count(cogs[0].index.full_res())
+        };
+        build_stats_options_with_bands(&pq, true, db, Some(reads_type(&cogs)))?.expressions
+    } else {
+        None
+    };
+    let mut stats_opts_post = build_stats_options(&pq, false)?;
+    if post_hist.is_some() {
+        stats_opts_post.hist_dtype = post_hist;
+    }
+    let (cogs, pq, dem_slots) =
+        if is_dem_alg && (pq.expr_raw.is_some() || !pq.asset_exprs.is_empty()) {
+            let mut pq_dem = pq.clone();
+            let (cogs, slots) = expand_stac_asset_bidx(
+                &mut pq_dem,
+                &names,
+                cogs,
+                rewritten_expr.clone(),
+                stac_prefix == "stac",
+            )?;
+            (cogs, pq_dem, slots)
+        } else {
+            (cogs, pq, None)
+        };
+    let ds_bounds = item.bbox.or_else(|| {
+        let mut acc = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for cog in &cogs {
+            if let Ok(crs) = engine.get_or_build_crs(cog) {
+                let full = cog.index.full_res();
+                let b = crs.wgs84_bounds(
+                    &full.pixel_to_crs,
+                    full.gcp_poly.as_deref(),
+                    full.width,
+                    full.height,
+                );
+                acc[0] = acc[0].min(b[0]);
+                acc[1] = acc[1].min(b[1]);
+                acc[2] = acc[2].max(b[2]);
+                acc[3] = acc[3].max(b[3]);
+            }
+        }
+        acc.iter().all(|v| v.is_finite()).then_some(acc)
+    });
+
+    let eng_stac = Arc::clone(engine);
+    let pq_stac = pq.clone();
+    let compute_stac_merged_stats = move |mask: Arc<PolygonMask>, poly_bbox: [f64; 4]| {
+        let cogs_c = cogs.clone();
+        let names_c = names.clone();
+        let eng = Arc::clone(&eng_stac);
+        let max_size = pq_stac.max_size;
+        let width_opt = pq_stac.width;
+        let height_opt = pq_stac.height;
+        let unscale = pq_stac.unscale;
+        let nodata = pq_stac.nodata;
+        let resample = pq_stac.resample;
+        let stats_opts = stats_opts_post.clone();
+        let pq_bidx_c = pq_stac.bidx.clone();
+        let asset_as_band = pq_stac.asset_as_band;
+        let expr_progs_c = post_expr_progs.clone();
+        let slots_c = post_slots.clone();
+        let alg_c = pq_stac.algorithm.clone();
+        let pq_clone = pq_stac.clone();
+        let dem_slots_c = dem_slots.clone();
+        let n = names_c.len();
+        async move {
+            if is_dem_alg || expr_progs_c.is_some() {
+                if is_dem_alg {
+                    let full = cogs_c[0].index.full_res();
+                    let db = if cogs_c.len() > 1 {
+                        cogs_c.len() as u16
+                    } else {
+                        data_band_count(full)
+                    };
+                    let mut bands = build_band_request(&pq_clone, db, full.sample_type)?;
+                    if mask.is_empty() {
+                        let alg_name = alg_c.as_deref().unwrap_or("algorithm");
+                        let nb = crate::algorithms::lookup_algorithm(alg_name)
+                            .and_then(|d| d.out_bands)
+                            .unwrap_or(1) as usize;
+                        let mut map = serde_json::Map::new();
+                        for b in 0..nb {
+                            let desc = if nb == 1 {
+                                alg_name.to_string()
+                            } else {
+                                format!("{alg_name}_b{}", b + 1)
+                            };
+                            let mut empty = compute_f32_band_stats(&[], &desc, &stats_opts);
+                            if let Some(o) = empty.as_object_mut() {
+                                o.insert("area".into(), serde_json::Value::Null);
+                            }
+                            map.insert(format!("b{}", b + 1), empty);
+                        }
+                        return Ok::<_, EngineError>(serde_json::Value::Object(map));
+                    }
+                    let (def_w, def_h) = aspect_preserving_dims(poly_bbox, max_size);
+                    let (out_w, out_h) = resolve_query_dims(def_w, def_h, width_opt, height_opt);
+                    let n_px = (out_w as usize) * (out_h as usize);
+                    if unscale {
+                        apply_unscale_cogs(&mut bands, &cogs_c, dem_slots_c.as_deref());
+                    }
+                    let alg_name = alg_c.as_deref().unwrap_or("algorithm");
+                    if dem_slots_c.is_none()
+                        && bands.output_bands() == 1
+                        && matches!(
+                            bands,
+                            BandRequest::Single { .. }
+                                | BandRequest::Dem { .. }
+                                | BandRequest::CustomExpr { .. }
+                                | BandRequest::Spectral { .. }
+                                | BandRequest::Speckle { .. }
+                        )
+                    {
+                        let stat = render_wgs84_bbox_stats(
+                            &eng,
+                            &cogs_c,
+                            poly_bbox,
+                            out_w,
+                            out_h,
+                            Some(&mask),
+                            &bands,
+                            resample,
+                            nodata,
+                            unscale,
+                            alg_name,
+                            &stats_opts,
+                        )
+                        .await?;
+                        let mut map = serde_json::Map::new();
+                        map.insert("b1".into(), stat);
+                        return Ok::<_, EngineError>(serde_json::Value::Object(map));
+                    }
+                    let raw = if let Some(slots) = dem_slots_c.as_deref() {
+                        render_stac_bbox_opt(
+                            &eng,
+                            &cogs_c,
+                            Some(slots),
+                            poly_bbox,
+                            &cogzilla_proj::CrsModel::Geographic,
+                            false,
+                            out_w,
+                            out_h,
+                            Some(&mask),
+                            &bands,
+                            resample,
+                            OutputFormat::RawF32,
+                            nodata,
+                            None,
+                            None,
+                            true,
+                            unscale,
+                        )
+                        .await?
+                    } else {
+                        render_wgs84_bbox(
+                            &eng,
+                            &cogs_c,
+                            poly_bbox,
+                            out_w,
+                            out_h,
+                            Some(&mask),
+                            &bands,
+                            resample,
+                            OutputFormat::RawF32,
+                            nodata,
+                            None,
+                            None,
+                            true,
+                            unscale,
+                        )
+                        .await?
+                    };
+                    let nb = if n_px > 0 && raw.len() >= n_px * 4 {
+                        (raw.len() / (n_px * 4)).clamp(1, 16)
+                    } else {
+                        1
+                    };
+                    let alg_name = alg_c.as_deref().unwrap_or("algorithm");
+                    let mut map = serde_json::Map::new();
+                    for b in 0..nb {
+                        let start = b * n_px * 4;
+                        let end = (start + n_px * 4).min(raw.len());
+                        let plane: Vec<f32> = raw[start..end]
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect();
+                        let desc = if nb == 1 {
+                            alg_name.to_string()
+                        } else {
+                            format!("{alg_name}_b{}", b + 1)
+                        };
+                        map.insert(
+                            format!("b{}", b + 1),
+                            compute_f32_band_stats_with_engine(&eng, &plane, &desc, &stats_opts),
+                        );
+                    }
+                    return Ok::<_, EngineError>(serde_json::Value::Object(map));
+                }
+                let compiled = expr_progs_c.unwrap();
+                if mask.is_empty() {
+                    let mut map = serde_json::Map::new();
+                    for (idx, (desc, _)) in compiled.into_iter().enumerate() {
+                        let mut empty = compute_f32_band_stats(&[], &desc, &stats_opts);
+                        if let Some(o) = empty.as_object_mut() {
+                            o.insert("area".into(), serde_json::Value::Null);
+                        }
+                        map.insert(format!("b{}", idx + 1), empty);
+                    }
+                    return Ok::<_, EngineError>(serde_json::Value::Object(map));
+                }
+                let (def_w, def_h) = aspect_preserving_dims(poly_bbox, max_size);
+                let (out_w, out_h) = resolve_query_dims(def_w, def_h, width_opt, height_opt);
+                if width_opt.is_none()
+                    && height_opt.is_none()
+                    && let Some(exact) = crate::zonal::compute_native_exact_multi_cog_expr_stats(
+                        &eng,
+                        &cogs_c,
+                        slots_c.as_deref(),
+                        &mask,
+                        max_size,
+                        unscale,
+                        nodata,
+                        &compiled,
+                        &stats_opts,
+                    )
+                    .await?
+                {
+                    return Ok::<_, EngineError>(exact);
+                }
+                let mut eff_bbox = poly_bbox;
+                if eff_bbox[2] <= eff_bbox[0] || eff_bbox[3] <= eff_bbox[1] {
+                    let (px_dx, px_dy) = if let Some(first) = cogs_c.first()
+                        && let Ok(crs) = eng.get_or_build_crs(first)
+                    {
+                        let f = first.index.full_res();
+                        let b = crs.wgs84_bounds(
+                            &f.pixel_to_crs,
+                            f.gcp_poly.as_deref(),
+                            f.width,
+                            f.height,
+                        );
+                        (
+                            ((b[2] - b[0]).abs() / f.width.max(1) as f64).max(1e-6),
+                            ((b[3] - b[1]).abs() / f.height.max(1) as f64).max(1e-6),
+                        )
+                    } else {
+                        (1e-5, 1e-5)
+                    };
+                    if eff_bbox[2] <= eff_bbox[0] {
+                        eff_bbox[0] -= 0.5 * px_dx;
+                        eff_bbox[2] += 0.5 * px_dx;
+                    }
+                    if eff_bbox[3] <= eff_bbox[1] {
+                        eff_bbox[1] -= 0.5 * px_dy;
+                        eff_bbox[3] += 0.5 * px_dy;
+                    }
+                }
+                let mut rendered: Vec<(String, String, Vec<f32>)> =
+                    Vec::with_capacity(compiled.len());
+                for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
+                    let mut bands = BandRequest::CustomExpr {
+                        prog,
+                        rescale: (0.0, 1.0),
+                        colormap: ColormapName::Grayscale,
+                    };
+                    if unscale {
+                        apply_unscale_cogs(&mut bands, &cogs_c, slots_c.as_deref());
+                    }
+                    let raw = match slots_c.as_deref() {
+                        Some(slots) => {
+                            render_stac_bbox_opt(
+                                &eng,
+                                &cogs_c,
+                                Some(slots),
+                                eff_bbox,
+                                &cogzilla_proj::CrsModel::Geographic,
+                                false,
+                                out_w,
+                                out_h,
+                                None,
+                                &bands,
+                                resample,
+                                OutputFormat::RawF32,
+                                nodata,
+                                None,
+                                None,
+                                true,
+                                unscale,
+                            )
+                            .await?
+                        }
+                        None => {
+                            render_wgs84_bbox(
+                                &eng,
+                                &cogs_c,
+                                eff_bbox,
+                                out_w,
+                                out_h,
+                                None,
+                                &bands,
+                                resample,
+                                OutputFormat::RawF32,
+                                nodata,
+                                None,
+                                None,
+                                true,
+                                unscale,
+                            )
+                            .await?
+                        }
+                    };
+                    let pixels: Vec<f32> = raw
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    rendered.push((format!("b{}", idx + 1), desc, pixels));
+                }
+                let plane_refs: Vec<(&str, &str, &[f32])> = rendered
+                    .iter()
+                    .map(|(k, d, p)| (k.as_str(), d.as_str(), p.as_slice()))
+                    .collect();
+                return Ok::<_, EngineError>(crate::zonal::compute_exact_grid_polygon_stats(
+                    &plane_refs,
+                    eff_bbox,
+                    out_w as usize,
+                    out_h as usize,
+                    &mask,
+                    &stats_opts,
+                ));
+            }
+            let entry_opts = stac_entry_options(&pq_clone, &names_c);
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, cog) in cogs_c.into_iter().enumerate() {
+                let eng_c = Arc::clone(&eng);
+                let mask_c = mask.clone();
+                let mut opts_c = stats_opts.clone();
+                if let Some(expr_str) = entry_opts[idx].0.as_deref() {
+                    let prog = ExprProgram::compile(expr_str).map_err(EngineError::BadRequest)?;
+                    opts_c.expressions = Some(vec![(expr_str.to_string(), prog)]);
+                } else if let Some(sel) = entry_opts[idx].1.as_deref() {
+                    opts_c.bidx = Some(sel.to_vec());
+                }
+                let nb = cog.index.full_res().samples_per_pixel as usize;
+                set.spawn(async move {
+                    let st = compute_statistics_with_options(
+                        &eng_c,
+                        &cog,
+                        max_size,
+                        Some(&mask_c),
+                        unscale,
+                        nodata,
+                        &opts_c,
+                    )
+                    .await?;
+                    Ok::<_, EngineError>((idx, nb, st))
+                });
+            }
+            let mut ordered: Vec<Option<(usize, serde_json::Value)>> = vec![None; n];
+            while let Some(res) = set.join_next().await {
+                let (idx, nb, st) =
+                    res.map_err(|e| EngineError::BadRequest(format!("join error: {e}")))??;
+                ordered[idx] = Some((nb, st));
+            }
+            let mut merged = serde_json::Map::new();
+            let mut b_counter = 1usize;
+            for ((name, slot), (own, sel)) in names_c.iter().zip(ordered).zip(&entry_opts) {
+                let Some((nb, st)) = slot else { continue };
+                if let Some(obj) = st.as_object() {
+                    let bands_iter: Vec<usize> = if own.is_some() {
+                        vec![1]
+                    } else {
+                        match sel.as_deref() {
+                            Some(sel) => sel.iter().map(|&b| b as usize).collect(),
+                            None if asset_as_band => vec![1],
+                            None if !pq_bidx_c.is_empty() => {
+                                pq_bidx_c.iter().map(|&b| b as usize).collect()
+                            }
+                            None => (1..=nb).collect(),
+                        }
+                    };
+                    for b in bands_iter {
+                        if let Some(v) = obj.get(&format!("b{b}")) {
+                            let mut band_val = v.clone();
+                            if let Some(bobj) = band_val.as_object_mut() {
+                                let desc = if asset_as_band {
+                                    name.clone()
+                                } else {
+                                    format!("{name}_b{b}")
+                                };
+                                bobj.insert("description".to_string(), serde_json::json!(desc));
+                            }
+                            merged.insert(format!("b{b_counter}"), band_val);
+                            b_counter += 1;
+                        }
+                    }
+                }
+            }
+            Ok::<_, EngineError>(serde_json::Value::Object(merged))
+        }
+    };
+
+    if let Some(zones_url) = pq.zones_url.as_deref() {
+        let compute_shared = Arc::new(compute_stac_merged_stats);
+        return super::statistics::execute_fgb_zones_statistics(
+            engine,
+            zones_url,
+            pq.id_field.as_deref(),
+            pq.return_geometry,
+            pq.coord_crs.as_ref(),
+            ds_bounds,
+            ndjson,
+            move |mask, poly_bbox| {
+                let compute_c = Arc::clone(&compute_shared);
+                async move { Ok((compute_c(mask, poly_bbox).await?, Vec::new())) }
+            },
+        )
+        .await;
+    }
+
+    let mut geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
+        .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
+    if geojson.get("type").and_then(|v| v.as_str()) == Some("FeatureCollection") {
+        let fc_crs = match pq.coord_crs.as_ref() {
+            Some(c) => Some(c.clone()),
+            None => crate::stats::extract_geojson_crs(&geojson)?,
+        };
+        let compute_shared = Arc::new(compute_stac_merged_stats);
+        run_feature_collection_stats(&mut geojson, fc_crs.as_ref(), move |mask, poly_bbox| {
+            let compute_c = Arc::clone(&compute_shared);
+            async move { Ok((compute_c(mask, poly_bbox).await?, ())) }
+        })
+        .await?;
+        Ok(super::statistics::format_statistics_response(
+            geojson,
+            pq.return_geometry,
+            ndjson,
+            None,
+        ))
+    } else {
+        let (mask, poly_bbox) = parse_feature_mask_or_null(&geojson, pq.coord_crs.as_ref())?;
+        let stats = compute_stac_merged_stats(Arc::new(mask), poly_bbox).await?;
+        let feat = if geojson.get("type").and_then(|v| v.as_str()) == Some("Feature") {
+            if let Some(props) = geojson.get_mut("properties").and_then(|v| v.as_object_mut()) {
+                props.insert("statistics".into(), stats);
+            } else if let Some(obj) = geojson.as_object_mut() {
+                obj.insert(
+                    "properties".into(),
+                    serde_json::json!({"statistics": stats}),
+                );
+            }
+            geojson
+        } else {
+            serde_json::json!({
+                "type": "Feature",
+                "geometry": geojson,
+                "properties": { "statistics": stats },
+            })
+        };
+        Ok(super::statistics::format_statistics_response(
+            feat,
+            pq.return_geometry,
+            ndjson,
+            None,
+        ))
+    }
 }

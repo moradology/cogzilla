@@ -1004,6 +1004,23 @@ impl CogStore {
         Ok(())
     }
 
+    /// Open a ranged [`CogSource`] for any allowed local, HTTP(S), S3, GCS, or Azure URI using
+    /// this store's configured HTTP clients, credentials cache, metrics, and AIMD limiter.
+    pub fn open_source(&self, uri: &str) -> Result<CogSource, IoError> {
+        crate::allowlist::check_uri_allowed(uri)?;
+        CogSource::open_remote_limited(
+            uri,
+            if is_cloud_scheme(uri) {
+                self.cloud_client.clone()
+            } else {
+                self.client.clone()
+            },
+            self.s3_cfg.clone(),
+            self.metrics.clone(),
+            self.upstream_limiter.clone(),
+        )
+    }
+
     /// Open (or fetch from metadata cache) any local path, `file://`, `http(s)://`, or `s3://` COG.
     /// Singleflight-deduplicated so a 32-tile cold burst against a new S3 COG issues only 1 header GET.
     pub async fn open_uri(&self, uri: &str) -> Result<Arc<OpenedCog>, IoError> {

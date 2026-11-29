@@ -314,6 +314,9 @@ pub(crate) struct ParsedQuery {
     pub(crate) unscale: bool,
     pub(super) strict: bool,
     pub(super) return_mask: bool,
+    pub(super) return_geometry: bool,
+    pub(super) zones_url: Option<String>,
+    pub(super) id_field: Option<String>,
     pub(super) shape_mask: bool,
     pub(super) buffer: f32,
     pub(super) alg_buffer: Option<f32>,
@@ -662,6 +665,9 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         unscale: false,
         strict: false,
         return_mask: true,
+        return_geometry: true,
+        zones_url: None,
+        id_field: None,
         shape_mask: true,
         buffer: 0.0,
         alg_buffer: None,
@@ -1054,6 +1060,24 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                 Some(b) => pq.return_mask = b,
                 None => bad("expected boolean"),
             },
+            "return_geometry" => match parse_bool_encoded(v) {
+                Some(b) => pq.return_geometry = b,
+                None => bad("expected boolean"),
+            },
+            "zones_url" => {
+                let dec = percent_decode(v);
+                if !dec.trim().is_empty() {
+                    pq.zones_url = Some(dec.trim().to_string());
+                } else {
+                    bad("zones_url must not be empty");
+                }
+            }
+            "id_field" => {
+                let dec = percent_decode(v);
+                if !dec.trim().is_empty() {
+                    pq.id_field = Some(dec.trim().to_string());
+                }
+            }
             "shape_mask" => match parse_bool_encoded(v) {
                 Some(b) => pq.shape_mask = b,
                 None => bad("expected boolean"),

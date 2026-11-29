@@ -43,7 +43,7 @@ use self::metadata::{
     handle_dataset_keys, handle_info, handle_map_html, handle_tilejson, handle_tileset,
     handle_tileset_list, handle_validate, handle_wmts, require_tms,
 };
-use self::stats::{handle_get_statistics, handle_post_feature, handle_post_statistics};
+use self::stats::handle_post_feature;
 
 /// Global observability counters for `/zarr/*` exposed on `/metrics` (#386).
 struct ZarrMetrics {
@@ -652,14 +652,14 @@ pub fn zarr_error_to_response(err: &ZarrError) -> Response<Full<Bytes>> {
     }
     let status = zarr_error_status(err);
     let body = serde_json::to_vec(&json!({ "detail": err.to_string() })).unwrap_or_default();
-    let mut resp = super::plain_resp(status, Bytes::from(body), "application/json");
+    let mut resp = super::plain_full_resp(status, Bytes::from(body), "application/json");
     append_vary_accept(resp.headers_mut());
     resp
 }
 
 fn json_ok(val: &Value, content_type: &'static str) -> Response<Full<Bytes>> {
     let body = serde_json::to_vec(val).unwrap_or_default();
-    let mut resp = super::plain_resp(StatusCode::OK, Bytes::from(body), content_type);
+    let mut resp = super::plain_full_resp(StatusCode::OK, Bytes::from(body), content_type);
     append_vary_accept(resp.headers_mut());
     resp
 }
@@ -1171,6 +1171,9 @@ struct ZarrQuery {
     colormap_explicit: bool,
     colormap_type_linear: bool,
     buffer: f32,
+    zones_url: Option<String>,
+    id_field: Option<String>,
+    return_geometry: bool,
 }
 
 impl ZarrQuery {
@@ -1228,6 +1231,9 @@ impl ZarrQuery {
             colormap_explicit: common.colormap_explicit,
             colormap_type_linear: common.colormap_type_linear,
             buffer: common.buffer,
+            zones_url: common.zones_url,
+            id_field: common.id_field,
+            return_geometry: common.return_geometry,
         }
     }
 
@@ -1507,17 +1513,25 @@ fn binary_ok_from_cached_tile(
     binary_ok_with_etag_hdr(tile.bytes, tile.content_type, etag_hdr, if_none_match)
 }
 
-fn zarr_err_to_engine_err(err: ZarrError) -> crate::engine::EngineError {
+pub(super) fn zarr_err_to_engine_err(err: ZarrError) -> crate::engine::EngineError {
     use crate::engine::EngineError;
     if matches!(err, ZarrError::CapExceeded { .. } | ZarrError::ChunkTooLarge { .. }) {
         ZARR_METRICS.cap_refusals.fetch_add(1, Ordering::Relaxed);
     }
-    match err {
-        ZarrError::NotFound { key } => EngineError::NotFound(key),
-        ZarrError::UpstreamRefused { .. } => {
+    match classify_zarr_error(&err) {
+        super::HttpErrorClass::NotFound => EngineError::NotFound(err.to_string()),
+        super::HttpErrorClass::Forbidden => {
             EngineError::Io(cogzilla_io::IoError::Forbidden(err.to_string()))
         }
-        other => EngineError::BadRequest(other.to_string()),
+        super::HttpErrorClass::NotImplemented => EngineError::NotImplemented(err.to_string()),
+        super::HttpErrorClass::UpstreamFault => EngineError::BadGateway(err.to_string()),
+        super::HttpErrorClass::UpstreamTimeout => EngineError::Io(cogzilla_io::IoError::HttpStatus {
+            status: 504,
+            url: err.to_string(),
+        }),
+        super::HttpErrorClass::ClientFault | super::HttpErrorClass::Internal => {
+            EngineError::BadRequest(err.to_string())
+        }
     }
 }
 
@@ -1542,6 +1556,11 @@ where
         forwarded_prefix: _,
         if_none_match,
     } = ctx;
+    let accept_hdr = req
+        .headers()
+        .get(hyper::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let post_body = if method == Method::POST {
         match super::read_limited_body(req.into_body()).await {
             Ok(b) => Some(b),
@@ -1554,6 +1573,31 @@ where
     let is_head = method == Method::HEAD;
     let dispatch_method = if is_head { Method::GET } else { method };
     let q = ZarrQuery::from_parts(pq, zp);
+    if (dispatch_method == Method::GET || dispatch_method == Method::POST) && sub == ["statistics"] {
+        let mut resp = match stats::handle_statistics(
+            engine,
+            &dispatch_method,
+            &q,
+            accept_hdr.as_deref(),
+            post_body.unwrap_or_default(),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => super::error_to_http_response(&e),
+        };
+        if is_head {
+            use hyper::body::Body as _;
+            if let Some(len) = resp.body().size_hint().exact()
+                && !resp.headers().contains_key(hyper::header::CONTENT_LENGTH)
+            {
+                resp.headers_mut()
+                    .insert(hyper::header::CONTENT_LENGTH, HeaderValue::from(len));
+            }
+            *resp.body_mut() = super::RespBody::empty();
+        }
+        return resp;
+    }
     let result = match (dispatch_method, sub) {
         // Metadata & introspection family (#372)
         (Method::GET, ["info"]) => handle_info(io, &q, false).await,
@@ -1628,12 +1672,7 @@ where
             }
             Err(e) => Err(e),
         },
-        (Method::GET, ["statistics"]) => handle_get_statistics(io, &q).await,
-
-        // POST zonal statistics & feature routes (#374)
-        (Method::POST, ["statistics"]) => {
-            handle_post_statistics(io, &q, post_body.unwrap_or_default()).await
-        }
+        // POST feature route (#374)
         (Method::POST, ["feature"]) => {
             handle_post_feature(engine, &q, None, None, post_body.unwrap_or_default()).await
         }
@@ -1652,16 +1691,17 @@ where
                 .status(StatusCode::NOT_FOUND)
                 .header(CONTENT_TYPE, HeaderValue::from_static("application/json"))
                 .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-                .body(Full::new(Bytes::from(
+                .body(super::RespBody::Full(Full::new(Bytes::from(
                     r#"{"detail":"Zarr route not found"}"#,
-                )))
+                ))))
                 .unwrap();
         }
     };
 
+    let result: Result<Response<Full<Bytes>>, ZarrError> = result;
     let mut resp = match result {
-        Ok(resp) => resp,
-        Err(err) => zarr_error_to_response(&err),
+        Ok(resp) => resp.map(super::RespBody::Full),
+        Err(err) => zarr_error_to_response(&err).map(super::RespBody::Full),
     };
     if resp.status() == StatusCode::NOT_MODIFIED {
         engine
@@ -1679,7 +1719,7 @@ where
                 HeaderValue::from(len),
             );
         }
-        *resp.body_mut() = Full::new(Bytes::new());
+        *resp.body_mut() = super::RespBody::Full(Full::new(Bytes::new()));
     }
     resp
 }
@@ -2555,7 +2595,7 @@ async fn handle_tile(
             super::attach_geo_headers(&mut resp, tile_bounds, Some(tms.epsg), is_crs84);
             Ok(resp)
         }
-        Err(e) => Ok(super::error_to_http_response(&e)),
+        Err(e) => Ok(super::error_to_full_http_response(&e)),
     }
 }
 
