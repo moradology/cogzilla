@@ -1,0 +1,22 @@
+[package]
+name = "cogzilla-catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-proj = { path = "../cogzilla-proj" }
+cogzilla-codec = { path = "../cogzilla-codec" }
+cogzilla-kernel = { path = "../cogzilla-kernel" }
+cogzilla-parquet = { path = "../cogzilla-parquet" }
+cogzilla-zarr = { path = "../cogzilla-zarr" }
+cogzilla-io = { path = "../cogzilla-io" }
+serde_json.workspace = true
+thiserror.workspace = true
+ahash.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
