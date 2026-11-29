@@ -1,5 +1,7 @@
 # Serverless Browser Demo (`cogzilla-wasm`)
 
+**Live on GitHub Pages**: https://moradology.github.io/cogzilla/ (auto-deployed from `main` via `.github/workflows/pages.yml`).
+
 Runs `cogzilla`'s TIFF parser, codecs, pure-Rust projections, expression VM, DEM terrain kernels, and SAR speckle filters **100% inside the browser** via WebAssembly (`wasm32-unknown-unknown` + MapLibre GL JS `addProtocol`). Zero backend server required.
 
 ## Build & Run
