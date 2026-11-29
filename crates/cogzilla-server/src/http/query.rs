@@ -454,6 +454,14 @@ pub(crate) struct ParsedQuery {
     pub(super) zarr_group: Option<String>,
     pub(super) zarr_sel: Vec<String>,
     pub(super) zarr_decode_times: bool,
+    /// Optional GeoTIFF / COG output encoding parameters (`?tiff_compression=`, `?tiff_predictor=`,
+    /// `?tiff_tiled=`, `?tiff_tile_size=`, `?tiff_overviews=`). Defaults preserve legacy
+    /// uncompressed Classic single-strip GeoTIFFs.
+    pub(crate) tiff_compression: crate::geotiff::GeoTiffCompression,
+    pub(crate) tiff_predictor: crate::geotiff::GeoTiffPredictor,
+    pub(crate) tiff_tiled: bool,
+    pub(crate) tiff_tile_size: Option<u32>,
+    pub(crate) tiff_overviews: bool,
     /// Parameter names present in the query, for per-route validation.
     pub(super) keys: Vec<String>,
     /// Values that could not be parsed or name something unsupported.
@@ -467,6 +475,18 @@ impl ParsedQuery {
     pub(super) fn forget_asset_entries(&mut self) {
         self.asset_entries.clear();
         self.asset_bidx_by_name.clear();
+    }
+
+    /// Build the [`crate::geotiff::GeoTiffWriteOptions`] from `?tiff_*` query parameters.
+    #[inline]
+    pub(crate) fn geotiff_write_options(&self) -> crate::geotiff::GeoTiffWriteOptions {
+        crate::geotiff::GeoTiffWriteOptions {
+            compression: self.tiff_compression,
+            predictor: self.tiff_predictor,
+            tile_size: self.tiff_tile_size.or_else(|| self.tiff_tiled.then_some(256)),
+            overviews: self.tiff_overviews,
+            ..crate::geotiff::GeoTiffWriteOptions::default()
+        }
     }
 }
 
@@ -816,6 +836,11 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         zarr_group: None,
         zarr_sel: Vec::new(),
         zarr_decode_times: true,
+        tiff_compression: crate::geotiff::GeoTiffCompression::None,
+        tiff_predictor: crate::geotiff::GeoTiffPredictor::Auto,
+        tiff_tiled: false,
+        tiff_tile_size: None,
+        tiff_overviews: false,
         keys: Vec::new(),
         errors: Vec::new(),
     };
@@ -1564,6 +1589,46 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                     pq.zarr_decode_times = b;
                 }
             }
+            "tiff_compression" => {
+                let dec = percent_decode(v).to_ascii_lowercase();
+                match dec.as_str() {
+                    "none" => pq.tiff_compression = crate::geotiff::GeoTiffCompression::None,
+                    "deflate" | "zlib" => {
+                        pq.tiff_compression = crate::geotiff::GeoTiffCompression::Deflate;
+                    }
+                    "zstd" => pq.tiff_compression = crate::geotiff::GeoTiffCompression::Zstd,
+                    _ => bad("expected none, deflate, or zstd"),
+                }
+            }
+            "tiff_predictor" => {
+                let dec = percent_decode(v).to_ascii_lowercase();
+                match dec.as_str() {
+                    "auto" => pq.tiff_predictor = crate::geotiff::GeoTiffPredictor::Auto,
+                    "1" | "none" => pq.tiff_predictor = crate::geotiff::GeoTiffPredictor::None,
+                    "2" | "horizontal" => {
+                        pq.tiff_predictor = crate::geotiff::GeoTiffPredictor::Horizontal;
+                    }
+                    "3" | "floating_point" | "fp" => {
+                        pq.tiff_predictor = crate::geotiff::GeoTiffPredictor::FloatingPoint;
+                    }
+                    _ => bad("expected auto, 1 (none), 2 (horizontal), or 3 (floating_point)"),
+                }
+            }
+            "tiff_tiled" => match parse_bool_encoded(v) {
+                Some(b) => pq.tiff_tiled = b,
+                None => bad("expected boolean"),
+            },
+            "tiff_tile_size" => match parse_u32_like(v) {
+                Some(sz) if (16..=4096).contains(&sz) && sz % 16 == 0 => {
+                    pq.tiff_tile_size = Some(sz);
+                    pq.tiff_tiled = true;
+                }
+                _ => bad("expected multiple of 16 in 16..=4096"),
+            },
+            "tiff_overviews" => match parse_bool_encoded(v) {
+                Some(b) => pq.tiff_overviews = b,
+                None => bad("expected boolean"),
+            },
             _ => {}
         }
     }
@@ -1878,6 +1943,62 @@ mod tests {
             assert_eq!(
                 pq_zero_crop.buffer, 3.0,
                 "{alg} with algorithm_params.buffer=0 should preserve full buffer=3"
+            );
+        }
+    }
+
+    #[test]
+    fn tiff_options_parsing_and_validation() {
+        use crate::geotiff::{GeoTiffCompression, GeoTiffPredictor, GeoTiffWriteOptions};
+
+        let def = parse_query(Some("url=a.tif"));
+        assert!(def.errors.is_empty());
+        assert_eq!(def.geotiff_write_options(), GeoTiffWriteOptions::default());
+        assert!(def.geotiff_write_options().is_uncompressed_strip());
+
+        let zstd = parse_query(Some(
+            "tiff_compression=ZSTD&tiff_predictor=floating_point&tiff_tiled=true&tiff_tile_size=512&tiff_overviews=true",
+        ));
+        assert!(zstd.errors.is_empty(), "{:?}", zstd.errors);
+        let opts = zstd.geotiff_write_options();
+        assert_eq!(opts.compression, GeoTiffCompression::Zstd);
+        assert_eq!(opts.predictor, GeoTiffPredictor::FloatingPoint);
+        assert_eq!(opts.tile_size, Some(512));
+        assert!(opts.overviews);
+
+        let tiled_only = parse_query(Some("tiff_compression=deflate&tiff_tiled=true"));
+        assert!(tiled_only.errors.is_empty());
+        assert_eq!(tiled_only.geotiff_write_options().tile_size, Some(256));
+        assert_eq!(
+            tiled_only.geotiff_write_options().compression,
+            GeoTiffCompression::Deflate
+        );
+
+        let zlib_alias = parse_query(Some("tiff_compression=zlib&tiff_predictor=2"));
+        assert!(zlib_alias.errors.is_empty());
+        assert_eq!(
+            zlib_alias.geotiff_write_options().compression,
+            GeoTiffCompression::Deflate
+        );
+        assert_eq!(
+            zlib_alias.geotiff_write_options().predictor,
+            GeoTiffPredictor::Horizontal
+        );
+
+        for bad_qs in [
+            "tiff_compression=lzw",
+            "tiff_predictor=9",
+            "tiff_tiled=maybe",
+            "tiff_tile_size=100",
+            "tiff_tile_size=8",
+            "tiff_tile_size=8192",
+            "tiff_overviews=nope",
+        ] {
+            let bad = parse_query(Some(bad_qs));
+            assert!(
+                bad.errors.iter().any(|e| e.starts_with("invalid tiff_")),
+                "expected invalid tiff_* error for {bad_qs}, got {:?}",
+                bad.errors
             );
         }
     }

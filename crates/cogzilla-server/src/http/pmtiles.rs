@@ -2211,6 +2211,7 @@ async fn render_pmtiles_decoded(
             out_dim,
             bbox_3857,
             pq.return_mask,
+            pq.geotiff_write_options(),
         );
         return Ok((final_bytes, content_type));
     }
@@ -2456,6 +2457,7 @@ async fn render_pmtiles_decoded(
         out_dim,
         bbox_3857,
         pq.return_mask,
+        pq.geotiff_write_options(),
     );
     Ok((final_bytes, content_type))
 }
@@ -2467,6 +2469,7 @@ fn finalize_pmtiles_output(
     out_dim: u32,
     bbox_3857: [f64; 4],
     return_mask: bool,
+    tiff_options: crate::geotiff::GeoTiffWriteOptions,
 ) -> Bytes {
     if content_type != GEOTIFF_CONTENT_TYPE
         && matches!(eff_fmt, OutputFormat::Npy)
@@ -2485,6 +2488,7 @@ fn finalize_pmtiles_output(
         bbox_3857,
         3857,
         return_mask,
+        tiff_options,
     )
 }
 

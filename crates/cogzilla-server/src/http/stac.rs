@@ -277,6 +277,7 @@ where
     let stac_req_assets = pq.assets.clone();
     let stac_req_expr = pq.expr_raw.clone();
     let stac_array = array_asked(&pq, sub.last());
+    let stac_has_typed_retype = matches!(stac_array, Some(ArrayAsked::Typed(..)));
     let attach_resolved_stac_assets = |resp: &mut super::Resp| {
         if !resp.status().is_success() {
             return;
@@ -1137,7 +1138,17 @@ where
                 pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
             )
             .await?;
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, dst_epsg, pq_stac.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                dst_epsg,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(dst_epsg), false));
             Ok((data, ct))
         }
@@ -1499,7 +1510,19 @@ where
                             let (w, h) = (out_dim as usize, out_dim as usize);
                             return Ok((encode_rgba_output(w, h, &data, OutputFormat::Png, false), "image/png", auto_etag));
                         }
-                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, out_dim, out_dim, bbox, epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+                        let (out_bytes, out_ct) = finalize_image_output(
+                            data,
+                            ct,
+                            treq.format,
+                            auto_fmt,
+                            out_dim,
+                            out_dim,
+                            bbox,
+                            epsg,
+                            pq_stac.jpeg_quality,
+                            pq_stac.return_mask,
+                            geotiff_stage_options(&pq_stac, treq.format, ct, stac_has_typed_retype),
+                        );
                         Ok((out_bytes, out_ct, auto_etag))
                     } else if item_auto_format {
                         #[cfg(feature = "pgstac")]
@@ -1539,13 +1562,35 @@ where
                             } else {
                                 encode_rgba_output(dim, dim, &raw, orig_format, pq_stac.return_mask)
                             };
-                            let data = wrap_geotiff_fmt(data, ct, orig_format, treq.tile_size, treq.tile_size, bbox, 3857, pq_stac.return_mask);
+                            let data = wrap_geotiff_fmt(
+                                data,
+                                ct,
+                                orig_format,
+                                treq.tile_size,
+                                treq.tile_size,
+                                bbox,
+                                3857,
+                                pq_stac.return_mask,
+                                pq_stac.geotiff_write_options(),
+                            );
                             Ok((data, ct, auto_etag))
                         }
                     } else {
                         let data = engine.render_multi_cog_tile(&cogs, &treq).await?;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
-                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, treq.tile_size, treq.tile_size, bbox, 3857, pq_stac.jpeg_quality, pq_stac.return_mask);
+                        let (out_bytes, out_ct) = finalize_image_output(
+                            data,
+                            ct,
+                            treq.format,
+                            auto_fmt,
+                            treq.tile_size,
+                            treq.tile_size,
+                            bbox,
+                            3857,
+                            pq_stac.jpeg_quality,
+                            pq_stac.return_mask,
+                            geotiff_stage_options(&pq_stac, treq.format, ct, stac_has_typed_retype),
+                        );
                         Ok((out_bytes, out_ct, auto_etag))
                     }
                         }
@@ -1673,6 +1718,7 @@ where
                                 tms_def.epsg,
                                 pq_stac.jpeg_quality,
                                 pq_stac.return_mask,
+                                geotiff_stage_options(&pq_stac, treq.format, ct, stac_has_typed_retype),
                             );
                             Ok((out_bytes, out_ct, None))
                         }
@@ -2047,7 +2093,19 @@ where
                     (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
                 }
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+            let (data, ct) = finalize_image_output(
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq_stac.jpeg_quality,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -2126,7 +2184,17 @@ where
                     (d, nat_bbox, nat_epsg.unwrap_or(4326))
                 }
             };
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -2224,7 +2292,19 @@ where
                 .await?;
                 (d, wgs_bbox_src, out_w, out_h, 4326u16)
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+            let (data, ct) = finalize_image_output(
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                epsg,
+                pq_stac.jpeg_quality,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(epsg), false));
             Ok((data, ct))
         }
@@ -2306,7 +2386,17 @@ where
                 .await?;
                 (d, wgs_bbox, 4326u16)
             };
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, epsg, pq_stac.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                epsg,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(epsg), false));
             Ok((data, ct))
         }
@@ -2365,7 +2455,17 @@ where
                 .await?;
                 (d, bbox, 4326u16)
             };
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -2432,7 +2532,19 @@ where
                 .await?;
                 (d, bbox, out_w, out_h, 4326u16)
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+            let (data, ct) = finalize_image_output(
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq_stac.jpeg_quality,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }

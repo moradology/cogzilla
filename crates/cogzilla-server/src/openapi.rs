@@ -124,6 +124,11 @@ fn common_band_render_params() -> Vec<Value> {
         q_bool("return_mask", false, "Include alpha/validity mask in output"),
         q_str("algorithm", false, "Raster algorithm (hillshade, slope, aspect, contours, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, ...)"),
         q_str("algorithm_params", false, "JSON-encoded algorithm parameters"),
+        q_str("tiff_compression", false, "GeoTIFF compression codec (none, deflate, zlib, zstd)"),
+        q_str("tiff_predictor", false, "TIFF differencing predictor (auto, 1/none, 2/horizontal, 3/floating_point)"),
+        q_bool("tiff_tiled", false, "Emit Cloud-Optimized tiled GeoTIFF (256x256 default tile size)"),
+        q_int("tiff_tile_size", "COG tile width/height in pixels (multiple of 16 in 16..=4096; implies tiff_tiled=true)"),
+        q_bool("tiff_overviews", false, "Include 2x downsampled overview IFDs in coarsest-to-finest COG order"),
     ]
 }
 

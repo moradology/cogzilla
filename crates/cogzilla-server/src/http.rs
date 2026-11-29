@@ -202,7 +202,9 @@ use crate::stac::{
     StacItem, StacSource, get_colormap_image, get_colormap_json, get_tms_json,
     list_colormaps_json, list_tms_json,
 };
-use crate::geotiff::{encode_geotiff_f32, encode_geotiff_rgba};
+use crate::geotiff::{
+    GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
+};
 use crate::multi_asset::render_multi_asset_bbox;
 use crate::stats::{
     PolygonMask, StatsOptions, build_cog_info, build_cog_info_geojson, build_cog_validate,
@@ -975,6 +977,7 @@ fn render_output_format(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wrap_geotiff_fmt(
     data: Bytes,
     ct: &'static str,
@@ -984,6 +987,7 @@ fn wrap_geotiff_fmt(
     bbox: [f64; 4],
     epsg: u16,
     return_mask: bool,
+    tiff_options: GeoTiffWriteOptions,
 ) -> Bytes {
     if ct == GEOTIFF_CONTENT_TYPE {
         if matches!(fmt, OutputFormat::RawF64) {
@@ -993,7 +997,7 @@ fn wrap_geotiff_fmt(
                 .chunks_exact(8)
                 .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
                 .collect();
-            crate::geotiff::write_geotiff_typed_f64(
+            crate::geotiff::write_geotiff_typed_f64_with_options(
                 &vals,
                 n_bands,
                 w,
@@ -1002,18 +1006,23 @@ fn wrap_geotiff_fmt(
                 bbox,
                 epsg,
                 return_mask,
+                tiff_options,
             )
         } else if matches!(fmt, OutputFormat::Npy) {
-            if let Some(tif) =
-                crate::geotiff::encode_geotiff_from_f32_npy(&data, bbox, epsg, return_mask)
-            {
+            if let Some(tif) = crate::geotiff::encode_geotiff_from_f32_npy_with_options(
+                &data,
+                bbox,
+                epsg,
+                return_mask,
+                tiff_options,
+            ) {
                 return tif;
             }
-            encode_geotiff_f32(w, h, &data, bbox, epsg, return_mask)
+            encode_geotiff_f32_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
         } else if matches!(fmt, OutputFormat::RawF32) {
-            encode_geotiff_f32(w, h, &data, bbox, epsg, return_mask)
+            encode_geotiff_f32_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
         } else {
-            encode_geotiff_rgba(w, h, &data, bbox, epsg, return_mask)
+            encode_geotiff_rgba_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
         }
     } else if ct == "image/png" && matches!(fmt, OutputFormat::RawF32) {
         if let Some(n_px) = (w as usize).checked_mul(h as usize).filter(|&n| n > 0)
@@ -1096,17 +1105,22 @@ pub(super) fn item_stack_names(
 }
 
 /// Whether `data` may be an array the renderers wrote in float32: a float32 `.npy`, or a
-/// GeoTIFF (whose samples [`array_in_its_type`] reads before it changes anything).
+/// GeoTIFF (Classic or BigTIFF, whose samples [`array_in_its_type`] reads before retyping).
 fn may_be_f32_array(data: &[u8]) -> bool {
     let npy = data.starts_with(b"\x93NUMPY") && data.get(10..80).is_some_and(|dict| dict.windows(4).any(|w| w == b"<f4'"));
-    npy || data.starts_with(b"II*\0")
+    npy || data.starts_with(b"II*\0") || data.starts_with(b"II+\0")
 }
 
 /// An array the renderers wrote in float32, as `.npy` or as a GeoTIFF, rewritten in `kind`,
 /// the type TiTiler writes it in ([`array_type`]); with `mask`, its last band is the mask.
 /// Left as it is without a type, or when it is not a float32 array of the bands it says.
-fn array_in_its_type(data: Bytes, kind: Option<cogzilla_raster::SampleType>, mask: bool) -> Bytes {
-    array_in_its_type_rounded(data, kind, mask, None, None)
+fn array_in_its_type(
+    data: Bytes,
+    kind: Option<cogzilla_raster::SampleType>,
+    mask: bool,
+    tiff_options: GeoTiffWriteOptions,
+) -> Bytes {
+    array_in_its_type_rounded(data, kind, mask, None, None, tiff_options)
 }
 
 /// [`array_in_its_type`], each value first rounded by `rounding` and put in `kind` as
@@ -1118,16 +1132,31 @@ fn array_in_its_type_rounded(
     mask: bool,
     nodata_fill: Option<f64>,
     rounding: Option<fn(f64) -> f64>,
+    tiff_options: GeoTiffWriteOptions,
 ) -> Bytes {
     let Some(kind) = kind else { return data };
-    let tif = data.starts_with(b"II*\0");
+    let tif = data.starts_with(b"II*\0") || data.starts_with(b"II+\0");
     let typed = match rounding {
-        None if tif => crate::geotiff::retype_f32_geotiff_with(&data, kind, mask, nodata_fill, |v| v),
+        None if tif => crate::geotiff::retype_f32_geotiff_with_options(
+            &data,
+            kind,
+            mask,
+            nodata_fill,
+            |v| v,
+            tiff_options,
+        ),
         None => cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, |v| v),
         Some(round) => {
             let prepare = |v: f64| array_type::astype(kind, round(v));
             if tif {
-                crate::geotiff::retype_f32_geotiff_with(&data, kind, mask, nodata_fill, prepare)
+                crate::geotiff::retype_f32_geotiff_with_options(
+                    &data,
+                    kind,
+                    mask,
+                    nodata_fill,
+                    prepare,
+                    tiff_options,
+                )
             } else {
                 cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, prepare)
             }
@@ -1324,7 +1353,7 @@ fn apply_array_asked<A: StacAssetLike>(
         return data;
     }
     match asked {
-        ArrayAsked::Typed(rule, _, expression, mask, stages, query_nodata, _) => {
+        ArrayAsked::Typed(rule, _, expression, mask, stages, query_nodata, pq) => {
             let reads: Vec<_> = assets.iter().map(StacAssetLike::asset_sample_type).collect();
             let kind = match &stages {
                 Some((own, request)) if own.len() == reads.len() => {
@@ -1340,7 +1369,14 @@ fn apply_array_asked<A: StacAssetLike>(
             } else {
                 None
             };
-            array_in_its_type_rounded(data, kind, mask, nodata_fill, rounding)
+            array_in_its_type_rounded(
+                data,
+                kind,
+                mask,
+                nodata_fill,
+                rounding,
+                pq.geotiff_write_options(),
+            )
         }
         ArrayAsked::Shown(pq) => {
             shown_array(&pq, assets.first().and_then(StacAssetLike::asset_as_cog), &data).unwrap_or(data)
@@ -1485,10 +1521,24 @@ async fn mosaic_array_in_its_type(
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
         return data;
     };
-    if let ArrayAsked::Typed(_, _, _, mask, _, _, _) = &asked {
+    if let ArrayAsked::Typed(_, _, _, mask, _, _, pq) = &asked {
+        let tiff_opts = pq.geotiff_write_options();
         match selection {
-            s if s.is_dispersion() => {
-                return array_in_its_type(data, Some(cogzilla_raster::SampleType::Float32), *mask);
+            pixel_selection::Selection::Stdev => {
+                return array_in_its_type(
+                    data,
+                    Some(cogzilla_raster::SampleType::Float64),
+                    *mask,
+                    tiff_opts,
+                );
+            }
+            pixel_selection::Selection::Iqr => {
+                let kind = if data.starts_with(b"II*\0") || data.starts_with(b"II+\0") {
+                    cogzilla_raster::SampleType::Float64
+                } else {
+                    cogzilla_raster::SampleType::Float32
+                };
+                return array_in_its_type(data, Some(kind), *mask, tiff_opts);
             }
             pixel_selection::Selection::Count => {
                 let kind = if urls.len().min(64) <= 255 {
@@ -1496,7 +1546,7 @@ async fn mosaic_array_in_its_type(
                 } else {
                     cogzilla_raster::SampleType::Uint16
                 };
-                return array_in_its_type(data, Some(kind), *mask);
+                return array_in_its_type(data, Some(kind), *mask, tiff_opts);
             }
             _ => {}
         }
@@ -1540,6 +1590,29 @@ async fn stac_tile_in_its_type(
     }
 }
 
+/// GeoTIFF options for [`wrap_geotiff_fmt`]: skip intermediate compression/tiling when a
+/// downstream [`ArrayAsked::Typed`] retype pass will rewrite the final GeoTIFF cleanly in
+/// a single compression pass.
+#[inline]
+fn geotiff_stage_options(
+    pq: &ParsedQuery,
+    fmt: OutputFormat,
+    ct: &str,
+    will_retype: bool,
+) -> GeoTiffWriteOptions {
+    if will_retype
+        && ct == GEOTIFF_CONTENT_TYPE
+        && matches!(
+            fmt,
+            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy
+        )
+    {
+        GeoTiffWriteOptions::default()
+    } else {
+        pq.geotiff_write_options()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finalize_image_output(
     data: Bytes,
@@ -1552,11 +1625,25 @@ fn finalize_image_output(
     epsg: u16,
     jpeg_quality: u8,
     return_mask: bool,
+    tiff_options: GeoTiffWriteOptions,
 ) -> (Bytes, &'static str) {
     if auto_fmt {
         encode_auto_image(out_w as usize, out_h as usize, &data, jpeg_quality, return_mask)
     } else {
-        (wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, bbox, epsg, return_mask), ct)
+        (
+            wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                bbox,
+                epsg,
+                return_mask,
+                tiff_options,
+            ),
+            ct,
+        )
     }
 }
 
@@ -4605,6 +4692,12 @@ async fn render_mosaic_bbox_composite(
                     bbox,
                     epsg,
                     pq.return_mask,
+                    geotiff_stage_options(
+                        pq,
+                        scene_fmt,
+                        ct,
+                        matches!(array_asked(pq, None), Some(ArrayAsked::Typed(..))),
+                    ),
                 ),
                 vec![u.clone()],
             ));
@@ -4784,6 +4877,12 @@ async fn render_mosaic_bbox_composite(
                     bbox,
                     epsg,
                     pq.return_mask,
+                    geotiff_stage_options(
+                        pq,
+                        final_fmt,
+                        ct,
+                        matches!(array_asked(pq, None), Some(ArrayAsked::Typed(..))),
+                    ),
                 ),
                 used_assets,
             ));
@@ -4815,6 +4914,7 @@ async fn render_mosaic_bbox_composite(
                 bbox,
                 epsg,
                 pq.return_mask,
+                pq.geotiff_write_options(),
             ),
             used_assets,
         ));
@@ -4835,6 +4935,7 @@ async fn render_mosaic_bbox_composite(
             bbox,
             epsg,
             pq.return_mask,
+            pq.geotiff_write_options(),
         ),
         used_assets,
     ))
@@ -5928,15 +6029,17 @@ where
             .and_then(|v| v.to_str().ok())
             .is_some_and(is_compressible_content_type);
     if compressible {
-        if let Some(existing) = resp.headers().get(hyper::header::VARY).and_then(|v| v.to_str().ok()) {
-            if !existing.to_ascii_lowercase().contains("accept-encoding")
-                && let Ok(hv) = HeaderValue::from_str(&format!("{existing}, Accept-Encoding")) {
-                    resp.headers_mut().insert(hyper::header::VARY, hv);
-                }
-        } else {
-            resp.headers_mut()
-                .insert(hyper::header::VARY, HeaderValue::from_static("Accept-Encoding"));
-        }
+        let is_tiff = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("image/tiff")
+            });
         if preferred_enc != PreferredEncoding::None
             && !is_head
             && resp.body().is_full()
@@ -5948,7 +6051,9 @@ where
                 .await
                 .map(|c| c.to_bytes())
                 .unwrap_or_default();
-            let compressed = if raw.len() >= 500 {
+            // Do not double-compress GeoTIFFs already encoded with DEFLATE or ZSTD.
+            let already_compressed_tiff = is_tiff && crate::geotiff::is_geotiff_compressed(&raw);
+            let compressed = if !already_compressed_tiff && raw.len() >= 500 {
                 match preferred_enc {
                     PreferredEncoding::Brotli => {
                         cogzilla_codec::compress_brotli(&raw).ok().map(|b| (b, "br"))
@@ -5964,6 +6069,17 @@ where
             if let Some((enc_bytes, enc_name)) = compressed
                 && enc_bytes.len() < raw.len()
             {
+                if let Some(existing) = parts.headers.get(hyper::header::VARY).and_then(|v| v.to_str().ok()) {
+                    if !existing.to_ascii_lowercase().contains("accept-encoding")
+                        && let Ok(hv) = HeaderValue::from_str(&format!("{existing}, Accept-Encoding"))
+                    {
+                        parts.headers.insert(hyper::header::VARY, hv);
+                    }
+                } else {
+                    parts
+                        .headers
+                        .insert(hyper::header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                }
                 parts.headers.insert(
                     hyper::header::CONTENT_ENCODING,
                     HeaderValue::from_static(enc_name),
@@ -5973,7 +6089,31 @@ where
                 }
                 resp = Response::from_parts(parts, RespBody::Full(Full::new(Bytes::from(enc_bytes))));
             } else {
+                if !already_compressed_tiff {
+                    if let Some(existing) = parts.headers.get(hyper::header::VARY).and_then(|v| v.to_str().ok()) {
+                        if !existing.to_ascii_lowercase().contains("accept-encoding")
+                            && let Ok(hv) = HeaderValue::from_str(&format!("{existing}, Accept-Encoding"))
+                        {
+                            parts.headers.insert(hyper::header::VARY, hv);
+                        }
+                    } else {
+                        parts
+                            .headers
+                            .insert(hyper::header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                    }
+                }
                 resp = Response::from_parts(parts, RespBody::Full(Full::new(raw)));
+            }
+        } else if !is_tiff {
+            if let Some(existing) = resp.headers().get(hyper::header::VARY).and_then(|v| v.to_str().ok()) {
+                if !existing.to_ascii_lowercase().contains("accept-encoding")
+                    && let Ok(hv) = HeaderValue::from_str(&format!("{existing}, Accept-Encoding"))
+                {
+                    resp.headers_mut().insert(hyper::header::VARY, hv);
+                }
+            } else {
+                resp.headers_mut()
+                    .insert(hyper::header::VARY, HeaderValue::from_static("Accept-Encoding"));
             }
         }
     }
@@ -6635,6 +6775,7 @@ where
                                     bbox_3857,
                                     3857,
                                     pq.return_mask,
+                                    pq.geotiff_write_options(),
                                 );
                                 Ok((data, ct, auto_etag))
                             } else if (pq.color_formula.is_some() || !pq.return_mask)
@@ -6662,6 +6803,7 @@ where
                                     [min_x, min_y, max_x, max_y],
                                     3857,
                                     pq.return_mask,
+                                    pq.geotiff_write_options(),
                                 );
                                 Ok((data, ct, auto_etag))
                             } else {
@@ -6676,6 +6818,7 @@ where
                                     [min_x, min_y, max_x, max_y],
                                     3857,
                                     pq.return_mask,
+                                    pq.geotiff_write_options(),
                                 );
                                 Ok((b, ct, auto_etag))
                             }
