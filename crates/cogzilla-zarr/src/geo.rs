@@ -1267,16 +1267,13 @@ fn discover_xy_coord_names(
         }
         if arr.rank() == 2 {
             match role {
-                Some(SpatialAxisRole::X) => {
-                    if attr_2d_x.is_none() {
-                        attr_2d_x = Some(name.clone());
-                    }
+                Some(SpatialAxisRole::X) if attr_2d_x.is_none() => {
+                    attr_2d_x = Some(name.clone());
                 }
-                Some(SpatialAxisRole::Y) => {
-                    if attr_2d_y.is_none() {
-                        attr_2d_y = Some(name.clone());
-                    }
+                Some(SpatialAxisRole::Y) if attr_2d_y.is_none() => {
+                    attr_2d_y = Some(name.clone());
                 }
+                Some(SpatialAxisRole::X | SpatialAxisRole::Y) => {}
                 None if spans_spatial_dims || arr.dimension_names.is_none() => {
                     return Err(ZarrError::IrregularGrid {
                         dim: name.clone(),

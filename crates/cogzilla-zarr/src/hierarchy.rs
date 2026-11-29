@@ -565,7 +565,7 @@ impl<'a> GroupView<'a> {
         // Collect any auxiliary coordinate array names referenced via CF `attributes["coordinates"]`.
         let mut referenced_coords: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
-        for (_, meta) in &arrays {
+        for meta in arrays.values() {
             if let Some(coords) = meta.attributes.get("coordinates").and_then(Value::as_str) {
                 for tok in coords.split_whitespace() {
                     referenced_coords.insert(tok.to_string());

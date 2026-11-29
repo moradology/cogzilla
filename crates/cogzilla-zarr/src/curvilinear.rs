@@ -1223,11 +1223,12 @@ fn compute_outer_bounds(
         if max_x - min_x >= 359.0 {
             return ([-180.0, min_y, 180.0, max_y], true);
         }
-        if lon_0_360 && min_x >= 180.0 - 1e-6 {
-            if let Some(n0) = normalize_geographic_lon(min_x) {
-                let span = max_x - min_x;
-                return ([n0, min_y, n0 + span, max_y], n0 + span > 180.0 + 1e-6);
-            }
+        if lon_0_360
+            && min_x >= 180.0 - 1e-6
+            && let Some(n0) = normalize_geographic_lon(min_x)
+        {
+            let span = max_x - min_x;
+            return ([n0, min_y, n0 + span, max_y], n0 + span > 180.0 + 1e-6);
         }
         let crosses = (min_x < -180.0 - 1e-6) || (max_x > 180.0 + 1e-6);
         return ([min_x, min_y, max_x, max_y], crosses);
