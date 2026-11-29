@@ -42,6 +42,7 @@ use crate::stats::encode_rgba_output;
 use super::html::append_vary_accept;
 use super::{parse_u8_like, parse_u32_like, parse_y_scale_ext, percent_decode};
 
+mod grid;
 mod metadata;
 mod stats;
 mod timeseries;
@@ -135,6 +136,12 @@ pub(crate) fn zarr_stats_json() -> Value {
     })
 }
 
+#[derive(Default)]
+struct ZarrGeoCache {
+    map: DashMap<(String, String), Arc<ZarrGeo>>,
+    inflight: DashMap<(String, String), Arc<tokio::sync::Mutex<()>>>,
+}
+
 struct CachedZarrStore {
     hierarchy: Arc<ZarrHierarchy>,
     /// Pre-opened layered virtual store (Kerchunk JSON/Parquet, Icechunk) cached alongside
@@ -143,6 +150,7 @@ struct CachedZarrStore {
     /// Store freshness validator (local `mtime_ns:size`, remote `ETag`/`Last-Modified`, or
     /// `icechunk:<snapshot_id>`).
     validator: String,
+    geo_cache: Arc<ZarrGeoCache>,
     fetched_at: Instant,
     last_used: AtomicU64,
 }
@@ -211,7 +219,77 @@ impl ZarrHierarchyCache {
             self.budget.evict_to_limit(self, limit);
         }
     }
+
+    fn geo_cache_for(&self, url: &str, validator: &str) -> Option<Arc<ZarrGeoCache>> {
+        if let Some(entry) = self.map.get(url)
+            && entry.validator == validator
+        {
+            return Some(Arc::clone(&entry.geo_cache));
+        }
+        if let Some(sid) = validator.strip_prefix("icechunk:") {
+            let hkey = format!("{url}#snap:{sid}");
+            if let Some(entry) = self.map.get(&hkey)
+                && entry.validator == validator
+            {
+                return Some(Arc::clone(&entry.geo_cache));
+            }
+        }
+        None
+    }
 }
+
+/// Resolve [`ZarrGeo`] for `(group_path, variable)` using the per-store [`ZarrGeoCache`]
+/// inside [`ZarrHierarchyCache`] so 1D tables and 2D curvilinear BVHs are built once per
+/// store validator (#783).
+pub(super) async fn resolve_geo_cached(
+    url: Option<&str>,
+    validator: &str,
+    store: &ServerZarrStore,
+    group: &cogzilla_zarr::GroupView<'_>,
+    group_path: Option<&str>,
+    variable: &str,
+    meta: &cogzilla_zarr::ArrayMeta,
+) -> Result<Arc<ZarrGeo>, ZarrError> {
+    let Some(gc) = url.and_then(|u| zarr_hierarchy_cache().geo_cache_for(u, validator)) else {
+        return Ok(Arc::new(resolve_geo(store, group, meta).await?));
+    };
+    let key = (
+        group_path.unwrap_or("").trim_matches('/').to_string(),
+        variable.to_string(),
+    );
+    if let Some(hit) = gc.map.get(&key) {
+        return Ok(Arc::clone(&hit));
+    }
+    let lock = gc
+        .inflight
+        .entry(key.clone())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let _guard = lock.lock().await;
+    if let Some(hit) = gc.map.get(&key) {
+        drop(_guard);
+        gc.inflight
+            .remove_if(&key, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
+        return Ok(Arc::clone(&hit));
+    }
+    let resolved = resolve_geo(store, group, meta).await;
+    let out = match resolved {
+        Ok(geo) => {
+            let arc = Arc::new(geo);
+            if gc.map.len() >= 256 {
+                gc.map.clear();
+            }
+            gc.map.insert(key.clone(), Arc::clone(&arc));
+            Ok(arc)
+        }
+        Err(e) => Err(e),
+    };
+    drop(_guard);
+    gc.inflight
+        .remove_if(&key, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
+    out
+}
+
 
 impl cogzilla_io::EvictTarget for ZarrHierarchyCache {
     type Key = String;
@@ -2172,6 +2250,7 @@ async fn open_icechunk_store(
             hierarchy: Arc::clone(&hierarchy),
             virtual_store: Some(Arc::clone(&vstore)),
             validator: validator.clone(),
+            geo_cache: Arc::new(ZarrGeoCache::default()),
             fetched_at: Instant::now(),
             last_used: AtomicU64::new(stamp),
         },
@@ -2293,7 +2372,8 @@ async fn open_store_and_hierarchy_with_ref(
                     hierarchy: Arc::clone(&hierarchy),
                     virtual_store,
                     validator: validator.clone(),
-                    fetched_at: Instant::now(),
+                    geo_cache: Arc::new(ZarrGeoCache::default()),
+            fetched_at: Instant::now(),
                     last_used: AtomicU64::new(stamp),
                 },
                 io.max_open_uris(),
@@ -2400,7 +2480,8 @@ async fn open_store_and_hierarchy_with_ref(
                     hierarchy: Arc::clone(&hierarchy),
                     virtual_store,
                     validator: validator.clone(),
-                    fetched_at: Instant::now(),
+                    geo_cache: Arc::new(ZarrGeoCache::default()),
+            fetched_at: Instant::now(),
                     last_used: AtomicU64::new(stamp),
                 },
                 max_open,
@@ -3117,6 +3198,7 @@ fn configure_band_source<'a>(
     src
 }
 
+#[allow(dead_code)]
 fn crs_is_separable_axis(crs: &CrsModel) -> bool {
     matches!(
         crs,
@@ -3127,6 +3209,7 @@ fn crs_is_separable_axis(crs: &CrsModel) -> bool {
     )
 }
 
+#[allow(dead_code)]
 fn crs_models_exact_same(
     dst_crs: &CrsModel,
     dst_epsg: Option<u16>,
@@ -3139,6 +3222,7 @@ fn crs_models_exact_same(
         || (dst_crs.is_wgs84_degrees() && src_crs.is_wgs84_degrees())
 }
 
+#[allow(dead_code)]
 enum ZarrRectCoords {
     Separable {
         u_cols: Vec<f32>,
@@ -3314,6 +3398,7 @@ struct BuiltZarrRectCoords {
     lon_wrap_shift: bool,
 }
 
+#[allow(dead_code)]
 fn pack_polygon_center_mask_bits(
     pm: &crate::stats::PolygonMask,
     dst_crs: &CrsModel,
@@ -3346,250 +3431,73 @@ fn pack_polygon_center_mask_bits(
 #[allow(clippy::too_many_arguments)]
 fn build_zarr_rect_coords(
     dst_crs: &CrsModel,
-    dst_epsg: Option<u16>,
+    _dst_epsg: Option<u16>,
     dst_bounds: [f64; 4],
     geo: &ZarrGeo,
-    ifd_w: u32,
-    ifd_h: u32,
+    _ifd_w: u32,
+    _ifd_h: u32,
     out_w: u32,
     out_h: u32,
     halo: usize,
     poly_mask: Option<&crate::stats::PolygonMask>,
-    mask_mode_all_touched: bool,
+    _mask_mode_all_touched: bool,
 ) -> Result<Option<BuiltZarrRectCoords>, ZarrError> {
-    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-        dim: geo.x_dim.clone(),
-        index: 0,
-        detail: "singular affine transform".into(),
-    })?;
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let step_x = (max_x - min_x) / (out_w.max(1) as f64);
-    let step_y = (max_y - min_y) / (out_h.max(1) as f64);
-    let exact_same = crs_models_exact_same(dst_crs, dst_epsg, &geo.crs.model, geo.crs.epsg);
-    let min_lon_360 = geo.crs.model.geographic_0_360_min_lon(&geo.affine, ifd_w);
-    let fw = ifd_w as f32;
-    let fh = ifd_h as f32;
-    let pad = 2u32;
-
-    if halo == 0
-        && crs_to_pixel.is_axis_aligned()
-        && (exact_same || (crs_is_separable_axis(dst_crs) && crs_is_separable_axis(&geo.crs.model)))
-    {
-        let w = out_w as usize;
-        let h = out_h as usize;
-        let mut u_cols = vec![f32::NAN; w];
-        let mut v_rows = vec![f32::NAN; h];
-        let mut min_u = f32::INFINITY;
-        let mut max_u = f32::NEG_INFINITY;
-        let mut min_v = f32::INFINITY;
-        let mut max_v = f32::NEG_INFINITY;
-        let mut any_u = false;
-        let mut any_v = false;
-        let (origin_x, origin_y) = match dst_crs {
-            CrsModel::CylindricalEqualArea(cea) => (cea.false_easting, cea.false_northing),
-            _ => (0.0, 0.0),
-        };
-        let mut wrapped = false;
-
-        for (px, slot) in u_cols.iter_mut().enumerate() {
-            let dx = min_x + (px as f64 + 0.5) * step_x;
-            let mut sx = if exact_same {
-                dx
-            } else if matches!(dst_crs, CrsModel::Geographic) {
-                let lon = if dx > 180.0 { dx - 360.0 } else { dx };
-                geo.crs.model.from_lonlat_deg(lon, 0.0).0
-            } else if matches!(dst_crs, CrsModel::Epsg3857) {
-                geo.crs.model.from_3857(dx, origin_y).0
-            } else {
-                let (lon, _) = dst_crs.to_lonlat_deg(dx, origin_y);
-                if lon.is_finite() {
-                    geo.crs.model.from_lonlat_deg(lon, 0.0).0
-                } else {
-                    f64::NAN
-                }
-            };
-            if let Some(min_lon) = min_lon_360
-                && sx.is_finite()
-                && sx < min_lon
-            {
-                sx += 360.0;
-                wrapped = true;
-            }
-            if sx.is_finite() {
-                let uu = (crs_to_pixel.a * sx + crs_to_pixel.c - 0.5) as f32;
-                *slot = uu;
-                if uu >= -1.0 && uu <= fw {
-                    any_u = true;
-                    min_u = min_u.min(uu);
-                    max_u = max_u.max(uu);
-                }
-            }
-        }
-        for (py, slot) in v_rows.iter_mut().enumerate() {
-            let dy = max_y - (py as f64 + 0.5) * step_y;
-            let sy = if exact_same {
-                dy
-            } else if matches!(dst_crs, CrsModel::Geographic) {
-                geo.crs.model.from_lonlat_deg(0.0, dy).1
-            } else if matches!(dst_crs, CrsModel::Epsg3857) {
-                geo.crs.model.from_3857(origin_x, dy).1
-            } else {
-                let (_, lat) = dst_crs.to_lonlat_deg(origin_x, dy);
-                if lat.is_finite() {
-                    geo.crs.model.from_lonlat_deg(0.0, lat).1
-                } else {
-                    f64::NAN
-                }
-            };
-            if sy.is_finite() {
-                let vv = (crs_to_pixel.e * sy + crs_to_pixel.f - 0.5) as f32;
-                *slot = vv;
-                if vv >= -1.0 && vv <= fh {
-                    any_v = true;
-                    min_v = min_v.min(vv);
-                    max_v = max_v.max(vv);
-                }
-            }
-        }
-        if !any_u || !any_v {
-            return Ok(None);
-        }
-        let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
-        let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
-        let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
-        let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
-
-        let coords = if let Some(pm) = poly_mask {
-            let (mask_bits, covered) = if mask_mode_all_touched {
-                pm.rasterize_all_touched_bits(w, h, dst_bounds, dst_crs)
-            } else {
-                pack_polygon_center_mask_bits(pm, dst_crs, dst_bounds, w, h)
-            };
-            if !mask_mode_all_touched && covered == 0 {
-                return Ok(None);
-            }
-            ZarrRectCoords::SeparableMasked {
-                u_cols,
-                v_rows,
-                mask_bits,
-            }
-        } else {
-            ZarrRectCoords::Separable { u_cols, v_rows }
-        };
-
-        return Ok(Some(BuiltZarrRectCoords {
-            coords,
-            grid_w: w,
-            grid_h: h,
+    let Some(plan) = grid::plan_zarr_rect_uv(
+        geo,
+        dst_crs,
+        dst_bounds,
+        out_w,
+        out_h,
+        halo,
+        poly_mask,
+        false,
+        2,
+    ) else {
+        return Ok(None);
+    };
+    let grid_w = (out_w as usize) + 2 * halo;
+    let grid_h = (out_h as usize) + 2 * halo;
+    let lon_wrap_shift = geo.lon_0_360;
+    let (coords, wx0, wy0, wx1, wy1) = match plan {
+        grid::ZarrRectPlan::Separable {
+            u_cols,
+            v_rows,
             wx0,
             wy0,
             wx1,
             wy1,
-            lon_wrap_shift: wrapped || min_lon_360.is_some(),
-        }));
-    }
-
-    let grid_w = (out_w as usize) + 2 * halo;
-    let grid_h = (out_h as usize) + 2 * halo;
-    let n_px = grid_w * grid_h;
-    let mut u_map = vec![f32::NAN; n_px];
-    let mut v_map = vec![f32::NAN; n_px];
-    let mut min_u = f32::INFINITY;
-    let mut max_u = f32::NEG_INFINITY;
-    let mut min_v = f32::INFINITY;
-    let mut max_v = f32::NEG_INFINITY;
-    let mut any_in = false;
-    let mut wrapped = false;
-
-    for py_g in 0..grid_h {
-        let py_s = py_g as isize - halo as isize;
-        let dy = max_y - (py_s as f64 + 0.5) * step_y;
-        let row_off = py_g * grid_w;
-        let row_in_interior = py_g >= halo && py_g < halo + (out_h as usize);
-        for px_g in 0..grid_w {
-            let px_s = px_g as isize - halo as isize;
-            let dx = min_x + (px_s as f64 + 0.5) * step_x;
-            let (mut sx, sy) = if exact_same {
-                (dx, dy)
-            } else {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() {
-                    continue;
-                }
-                if !mask_mode_all_touched
-                    && let Some(pm) = poly_mask
-                    && !pm.contains(lon, lat)
-                {
-                    continue;
-                }
-                geo.crs.model.from_lonlat_deg(lon, lat)
-            };
-            if exact_same && !mask_mode_all_touched && let Some(pm) = poly_mask {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() || !pm.contains(lon, lat) {
-                    continue;
-                }
-            }
-            if let Some(min_lon) = min_lon_360
-                && sx.is_finite()
-                && sx < min_lon
-            {
-                sx += 360.0;
-                wrapped = true;
-            }
-            if sx.is_finite() && sy.is_finite() {
-                let (col, row) = crs_to_pixel.forward(sx, sy);
-                let uu = (col - 0.5) as f32;
-                let vv = (row - 0.5) as f32;
-                u_map[row_off + px_g] = uu;
-                v_map[row_off + px_g] = vv;
-                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                    if row_in_interior && px_g >= halo && px_g < halo + (out_w as usize) {
-                        any_in = true;
-                    }
-                    min_u = min_u.min(uu);
-                    max_u = max_u.max(uu);
-                    min_v = min_v.min(vv);
-                    max_v = max_v.max(vv);
-                }
-            }
-        }
-    }
-    if !any_in {
-        return Ok(None);
-    }
-    if mask_mode_all_touched
-        && halo == 0
-        && let Some(pm) = poly_mask
-    {
-        let keep = pm.rasterize_all_touched(grid_w, grid_h, dst_bounds, dst_crs);
-        for (i, &k) in keep.iter().enumerate() {
-            if !k {
-                u_map[i] = f32::NAN;
-                v_map[i] = f32::NAN;
-            }
-        }
-    }
-
-    let wx0 = (min_u.floor().max(0.0) as u32).saturating_sub(pad);
-    let wy0 = (min_v.floor().max(0.0) as u32).saturating_sub(pad);
-    let wx1 = ((max_u.ceil().max(0.0) as u32) + 1 + pad).min(ifd_w);
-    let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
-
+        } => (ZarrRectCoords::Separable { u_cols, v_rows }, wx0, wy0, wx1, wy1),
+        grid::ZarrRectPlan::Dense {
+            u_coords,
+            v_coords,
+            wx0,
+            wy0,
+            wx1,
+            wy1,
+        } => (
+            ZarrRectCoords::Exact2D {
+                u_map: u_coords,
+                v_map: v_coords,
+            },
+            wx0,
+            wy0,
+            wx1,
+            wy1,
+        ),
+    };
     Ok(Some(BuiltZarrRectCoords {
-        coords: ZarrRectCoords::Exact2D { u_map, v_map },
+        coords,
         grid_w,
         grid_h,
         wx0,
         wy0,
         wx1,
         wy1,
-        lon_wrap_shift: wrapped || min_lon_360.is_some(),
+        lon_wrap_shift,
     }))
 }
 
-/// Build an exact `CoordPlan<N>` from any TMS bounds `[minx, miny, maxx, maxy]` in `dst_crs` into
-/// the Zarr array's pixel grid (`geo.crs.model` + `geo.affine`).
+#[allow(dead_code)]
 fn build_general_tile_plan<const N: usize>(
     dst_crs: &CrsModel,
     dst_epsg: u16,
@@ -3799,7 +3707,7 @@ async fn handle_tile(
             && let Some(base_meta) = base_g.array(&base_lvl.variable)
             && let Ok(base_geo) = resolve_geo(&store, &base_g, base_meta).await
         {
-            let base_res = base_geo.affine.a.abs().min(base_geo.affine.e.abs()).max(1e-9);
+            let base_res = base_geo.nominal_resolution();
             let req_downsample = multiscale_downsample_factor(
                 &dst_crs,
                 tile_bounds,
@@ -3892,11 +3800,7 @@ async fn handle_tile(
 
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-        dim: geo.x_dim.clone(),
-        index: 0,
-        detail: "singular affine transform".into(),
-    })?;
+
 
     let (fmt, content_type) = parse_output_format(ext_opt, q.format.as_deref());
 
@@ -3956,18 +3860,13 @@ async fn handle_tile(
                     || q.custom_colormap_json.is_some()
                     || q.color_formula.is_some());
             let body = if !use_wide_f64 && tile_size == 256 && !q.needs_general_render() && !styled_tif {
-                let plan = if tms_id == "WebMercatorQuad" {
-                    CoordPlan::<256>::build(
-                        &geo.crs.model,
-                        &crs_to_pixel,
-                        None,
-                        ifd_w,
-                        ifd_h,
-                        TileCoord { z, x, y },
-                    )
-                } else {
-                    build_general_tile_plan::<256>(&dst_crs, tms.epsg, tile_bounds, &geo, ifd_w, ifd_h)
-                };
+                let plan = grid::build_zarr_tile_plan::<256>(
+                    tms_id,
+                    TileCoord { z, x, y },
+                    &dst_crs,
+                    tile_bounds,
+                    &geo,
+                );
                 let Some(plan) = plan else {
                     return Err(crate::engine::EngineError::NotFound(format!(
                         "tile {tms_id}/{z}/{x}/{y} outside Zarr dataset bounds"
@@ -3999,11 +3898,7 @@ async fn handle_tile(
                 let refs = wb.block_refs();
                 let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, &selection);
                 let store_url = q.url.as_deref().unwrap_or("");
-                let lon_wrap_shift = geo
-                    .crs
-                    .model
-                    .geographic_0_360_min_lon(&geo.affine, ifd_w)
-                    .is_some();
+                let lon_wrap_shift = geo.lon_0_360;
                 let cache_key = engine.gpu.as_ref().and_then(|_| {
                     make_zarr_slab_key(
                         store_url,
@@ -5919,7 +5814,9 @@ async fn handle_bbox(
 #[derive(Clone)]
 pub(crate) struct OpenedZarrAsset {
     pub(crate) store: ServerZarrStore,
+    #[allow(dead_code)]
     pub(crate) store_url: String,
+    #[allow(dead_code)]
     pub(crate) validator: String,
     pub(crate) store_prefix: String,
     pub(crate) group_path: Option<String>,
@@ -6002,10 +5899,7 @@ pub(crate) async fn open_zarr_asset(
 
     let width = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let wgs84_bounds = geo
-        .crs
-        .model
-        .wgs84_bounds(&geo.affine, None, width, height);
+    let wgs84_bounds = metadata::wgs84_bounds_for_geo(&geo, width, height);
 
     Ok(Arc::new(OpenedZarrAsset {
         store,
@@ -6071,9 +5965,7 @@ pub(crate) fn build_zarr_asset_info_value(z: &OpenedZarrAsset) -> Value {
 }
 
 pub(crate) fn zarr_zoom_range(tms: &crate::tms::TmsDef, z: &OpenedZarrAsset) -> (u8, u8) {
-    let w = z.meta.shape[z.dims.x_axis] as u32;
-    let h = z.meta.shape[z.dims.y_axis] as u32;
-    tms.zoom_range_for_cog(&z.geo.crs.model, &z.geo.affine, w, h, 1.0)
+    grid::zoom_range_for_zarr_geo(tms, &z.geo)
 }
 
 pub(crate) fn zarr_asset_covers_bbox(
@@ -6081,39 +5973,13 @@ pub(crate) fn zarr_asset_covers_bbox(
     dst_crs: &CrsModel,
     dst_bounds: [f64; 4],
 ) -> bool {
-    let Some(crs_to_pixel) = z.geo.affine.invert() else {
-        return false;
-    };
-    let fw = z.meta.shape[z.dims.x_axis] as f64;
-    let fh = z.meta.shape[z.dims.y_axis] as f64;
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let samples = 8usize;
-    for py in 0..=samples {
-        let fy = min_y + (max_y - min_y) * (py as f64 / samples as f64);
-        for px in 0..=samples {
-            let fx = min_x + (max_x - min_x) * (px as f64 / samples as f64);
-            let (lon, lat) = dst_crs.to_lonlat_deg(fx, fy);
-            if !lon.is_finite() || !lat.is_finite() {
-                continue;
-            }
-            let (sx, sy) = z.geo.crs.model.from_lonlat_deg(lon, lat);
-            if !sx.is_finite() || !sy.is_finite() {
-                continue;
-            }
-            let (col, row) = crs_to_pixel.forward(sx, sy);
-            if col >= -0.5 && col <= fw + 0.5 && row >= -0.5 && row <= fh + 0.5 {
-                return true;
-            }
-        }
-    }
-    false
+    grid::zarr_geo_covers_bbox(&z.geo, dst_crs, dst_bounds)
 }
 
 /// Sample an `OpenedZarrAsset` into an `(out_w * out_h)` `f32` plane over `(dst_bounds, dst_crs)`
 /// for multi-asset STAC compositing & band math.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sample_zarr_plane(
-    engine: &TileEngine,
     z: &OpenedZarrAsset,
     dst_bounds: [f64; 4],
     dst_crs: &CrsModel,
@@ -6123,27 +5989,25 @@ pub(crate) async fn sample_zarr_plane(
     resample: ResampleMode,
     nodata_override: Option<f32>,
     unscale: bool,
+    native_preview: bool,
 ) -> Result<Vec<f32>, crate::engine::EngineError> {
     let n_px = (out_w as usize) * (out_h as usize);
-    let ifd_w = z.meta.shape[z.dims.x_axis] as u32;
-    let ifd_h = z.meta.shape[z.dims.y_axis] as u32;
-    let Some(built) = build_zarr_rect_coords(
-        dst_crs,
-        None,
-        dst_bounds,
+    let use_native_swath =
+        native_preview && matches!(z.geo.grid, cogzilla_zarr::ZarrGrid::Curvilinear2D(_));
+    let Some(plan) = grid::plan_zarr_rect_uv(
         &z.geo,
-        ifd_w,
-        ifd_h,
+        dst_crs,
+        dst_bounds,
         out_w,
         out_h,
         0,
         poly_mask,
-        false,
-    )
-    .map_err(zarr_err_to_engine_err)?
-    else {
+        use_native_swath,
+        2,
+    ) else {
         return Ok(vec![f32::NAN; n_px]);
     };
+    let (wx0, wy0, wx1, wy1) = plan.window_bounds();
 
     let caps = ZarrCaps::from_env();
     let wb = read_chunk_window_with_slices_and_caps(
@@ -6152,10 +6016,10 @@ pub(crate) async fn sample_zarr_plane(
         &z.meta,
         &z.dims,
         &z.pinned,
-        built.wx0,
-        built.wy0,
-        built.wx1,
-        built.wy1,
+        wx0,
+        wy0,
+        wx1,
+        wy1,
         16,
         &caps,
     )
@@ -6167,41 +6031,11 @@ pub(crate) async fn sample_zarr_plane(
     if !unscale {
         src.scale_offset = None;
     }
-    if let Some(nd) = effective_zarr_nodata(z.dtype, nodata_override) {
+    if let Some(nd) = nodata_override {
         src = src.with_nodata_override(Some(nd));
     }
 
-    if let Some(ref gpu) = engine.gpu {
-        let zkey = crate::gpu_backend::ZarrGpuSourceKey {
-            store_url: &z.store_url,
-            store_validator: &z.validator,
-            array_path: &z.store_prefix,
-            pinned_slices: &z.pinned,
-            temporal_op: None,
-            temporal_slices: &[],
-            lon_wrap_shift: u32::from(built.lon_wrap_shift),
-        };
-        let cache_key = crate::gpu_backend::GpuBackend::zarr_slab_key(&zkey, 0, &src);
-        let coords = built.coords.as_bbox_coord_source(out_w as usize, out_h as usize);
-        if let Some(crate::gpu_backend::GpuBboxResult::Bytes(raw)) = gpu.try_render_bbox(
-            coords,
-            &crate::gpu_backend::GpuBboxBands::Single {
-                cache_key,
-                src: &src,
-            },
-            &crate::gpu_backend::GpuBboxOutput::F32 { resample },
-        ) {
-            engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-            return Ok(raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect());
-        }
-    }
-
-    Ok(built
-        .coords
-        .sample_plane_cpu(&src, built.grid_w, built.grid_h, resample))
+    Ok(plan.sample_plane(&src, out_w as usize, out_h as usize, resample))
 }
 
 /// Footprint validity check for an `OpenedZarrAsset` without fetching chunks.
@@ -6213,59 +6047,7 @@ pub(crate) fn sample_zarr_footprint(
     out_h: u32,
     poly_mask: Option<&crate::stats::PolygonMask>,
 ) -> Vec<bool> {
-    let n_px = (out_w as usize) * (out_h as usize);
-    let mut out = vec![false; n_px];
-    let Some(crs_to_pixel) = z.geo.affine.invert() else {
-        return out;
-    };
-    let ifd_w = z.meta.shape[z.dims.x_axis] as f64;
-    let ifd_h = z.meta.shape[z.dims.y_axis] as f64;
-    let [min_x, min_y, max_x, max_y] = dst_bounds;
-    let step_x = (max_x - min_x) / (out_w.max(1) as f64);
-    let step_y = (max_y - min_y) / (out_h.max(1) as f64);
-    let same_3857 =
-        matches!(dst_crs, CrsModel::Epsg3857) && matches!(z.geo.crs.model, CrsModel::Epsg3857);
-    let same_geo = dst_crs.is_wgs84_degrees() && z.geo.crs.model.is_wgs84_degrees();
-    let min_lon_360 = z
-        .geo
-        .crs
-        .model
-        .geographic_0_360_min_lon(&z.geo.affine, ifd_w as u32);
-
-    for py in 0..out_h as usize {
-        let dy = max_y - (py as f64 + 0.5) * step_y;
-        let row_off = py * (out_w as usize);
-        for px in 0..out_w as usize {
-            let dx = min_x + (px as f64 + 0.5) * step_x;
-            if let Some(pm) = poly_mask {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() || !pm.contains(lon, lat) {
-                    continue;
-                }
-            }
-            let (mut sx, sy) = if same_3857 || same_geo {
-                (dx, dy)
-            } else {
-                let (lon, lat) = dst_crs.to_lonlat_deg(dx, dy);
-                if !lon.is_finite() || !lat.is_finite() {
-                    continue;
-                }
-                z.geo.crs.model.from_lonlat_deg(lon, lat)
-            };
-            if let Some(min_lon) = min_lon_360
-                && sx < min_lon
-            {
-                sx += 360.0;
-            }
-            if sx.is_finite() && sy.is_finite() {
-                let (col, row) = crs_to_pixel.forward(sx, sy);
-                if col >= 0.0 && col < ifd_w && row >= 0.0 && row < ifd_h {
-                    out[row_off + px] = true;
-                }
-            }
-        }
-    }
-    out
+    grid::sample_zarr_footprint_grid(&z.geo, dst_bounds, dst_crs, out_w, out_h, poly_mask)
 }
 
 /// Exact single-point query against an `OpenedZarrAsset`, returning `{coordinates, values, band_names}`.
@@ -6283,22 +6065,11 @@ pub(crate) async fn query_zarr_point_value(
     })?;
     let ifd_w = z.meta.shape[z.dims.x_axis] as i32;
     let ifd_h = z.meta.shape[z.dims.y_axis] as i32;
-    let (mut sx, sy) = z.geo.crs.model.from_lonlat_deg(norm_lon, lat);
-    if let Some(min_lon) = z
-        .geo
-        .crs
-        .model
-        .geographic_0_360_min_lon(&z.geo.affine, ifd_w as u32)
-        && sx < min_lon
-    {
-        sx += 360.0;
-    }
-    let crs_to_pixel = z
-        .geo
-        .affine
-        .invert()
-        .ok_or_else(|| crate::engine::EngineError::BadRequest("singular Zarr affine".into()))?;
-    let (col_f, row_f) = crs_to_pixel.forward(sx, sy);
+    let Some((col_f, row_f)) = z.geo.lonlat_to_pixel(norm_lon, lat) else {
+        return Err(crate::engine::EngineError::NotFound(format!(
+            "point ({orig_x}, {orig_y}) outside Zarr dataset bounds"
+        )));
+    };
     let col = col_f.floor() as i32;
     let row = row_f.floor() as i32;
     if !col_f.is_finite()
@@ -6334,7 +6105,7 @@ pub(crate) async fn query_zarr_point_value(
     if !unscale {
         src.scale_offset = None;
     }
-    if let Some(nd) = effective_zarr_nodata(z.dtype, nodata_override) {
+    if let Some(nd) = nodata_override {
         src = src.with_nodata_override(Some(nd));
     }
 
@@ -6458,7 +6229,6 @@ pub(crate) async fn compute_zarr_asset_stats(
         let ow = ((ifd_w as f64 * scale).round() as u32).clamp(1, 4096);
         let oh = ((ifd_h as f64 * scale).round() as u32).clamp(1, 4096);
         sample_zarr_plane(
-            engine,
             z,
             z.geo.bounds,
             &z.geo.crs.model,
@@ -6468,6 +6238,7 @@ pub(crate) async fn compute_zarr_asset_stats(
             ResampleMode::Nearest,
             eff_nodata,
             unscale,
+            true,
         )
         .await?
     } else {
@@ -6777,6 +6548,7 @@ mod tests {
             hierarchy: Arc::clone(&dummy),
             virtual_store: None,
             validator: "v1".into(),
+            geo_cache: Arc::new(ZarrGeoCache::default()),
             fetched_at: Instant::now(),
             last_used: AtomicU64::new(stamp),
         };

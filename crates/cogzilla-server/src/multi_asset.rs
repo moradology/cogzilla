@@ -27,6 +27,7 @@ async fn sample_slot_plane(
     nodata_override: Option<f32>,
     return_mask: bool,
     sub_unscale: bool,
+    native_preview: bool,
 ) -> Result<Vec<f32>, EngineError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
@@ -63,7 +64,6 @@ async fn sample_slot_plane(
         }
         StacRasterAsset::Zarr(zarr) => {
             crate::http::zarr::sample_zarr_plane(
-                engine,
                 zarr,
                 eff_bbox,
                 eff_crs,
@@ -73,6 +73,7 @@ async fn sample_slot_plane(
                 resample,
                 nodata_override,
                 sub_unscale,
+                native_preview,
             )
             .await
         }
@@ -629,6 +630,7 @@ pub(crate) async fn render_mixed_raster_bbox(
                 nodata_override,
                 return_mask,
                 sub_unscale,
+                false,
             )
             .await?;
             if let Some((_, filter_alg)) = speckle_cfg {
@@ -668,6 +670,7 @@ pub(crate) async fn render_mixed_raster_bbox(
                 nodata_override,
                 return_mask,
                 sub_unscale,
+                false,
             )
             .await?
         } else {
@@ -684,6 +687,7 @@ pub(crate) async fn render_mixed_raster_bbox(
                 nodata_override,
                 return_mask,
                 sub_unscale,
+                native_preview && assets.len() == 1,
             )
             .await?
         };

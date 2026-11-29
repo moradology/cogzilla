@@ -561,14 +561,11 @@ pub async fn sample_cog_points_at_ifd(
 /// `POST /zarr/points`, and `GET|POST /zarr/timeseries` (#797).
 #[derive(Clone)]
 pub(crate) struct ZarrPointProjection {
-    crs_model: CrsModel,
-    crs_to_pixel: cogzilla_raster::Affine2D,
+    geo: ZarrGeo,
     pub(crate) ifd_w: i64,
     pub(crate) ifd_h: i64,
     pub(crate) tile_w: u32,
     pub(crate) tile_h: u32,
-    min_0_360: Option<f64>,
-    max_neg_180: Option<f64>,
 }
 
 impl ZarrPointProjection {
@@ -587,28 +584,12 @@ impl ZarrPointProjection {
         let ifd_h = meta.shape[y_axis] as i64;
         let tile_w = (eff_chunk_shape[x_axis] as u32).max(1);
         let tile_h = (eff_chunk_shape[y_axis] as u32).max(1);
-        let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-            dim: geo.x_dim.clone(),
-            index: 0,
-            detail: "singular affine transform".into(),
-        })?;
-        let min_0_360 = geo
-            .crs
-            .model
-            .geographic_0_360_min_lon(&geo.affine, ifd_w as u32);
-        let max_neg_180 = geo
-            .crs
-            .model
-            .geographic_neg_180_max_lon(&geo.affine, ifd_w as u32);
         Ok(Self {
-            crs_model: geo.crs.model.clone(),
-            crs_to_pixel,
+            geo: geo.clone(),
             ifd_w,
             ifd_h,
             tile_w,
             tile_h,
-            min_0_360,
-            max_neg_180,
         })
     }
 
@@ -617,19 +598,7 @@ impl ZarrPointProjection {
         if !norm_lon.is_finite() || !lat.is_finite() || lat.abs() > 90.0 {
             return None;
         }
-        let q_lon = if let Some(lo) = self.min_0_360
-            && norm_lon < lo
-        {
-            norm_lon + 360.0
-        } else if let Some(hi) = self.max_neg_180
-            && norm_lon > hi
-        {
-            norm_lon - 360.0
-        } else {
-            norm_lon
-        };
-        let (sx, sy) = self.crs_model.from_lonlat_deg(q_lon, lat);
-        Some(self.crs_to_pixel.forward(sx, sy))
+        self.geo.lonlat_to_pixel(norm_lon, lat)
     }
 
     #[inline]

@@ -23,8 +23,9 @@ use crate::stats::{
 };
 use crate::zonal::{
     COV_EPS, PIXEL_SET_EPS, PixelAreaModel, ZonalGeomKind, compute_weighted_band_stats_with_geom,
-    compute_weighted_f64_band_stats_with_geom, densify_ring_lonlat_to_pixel, polygon_total_area_px,
-    rasterize_exact_coverage, try_gpu_weighted_polygon_bands,
+    compute_weighted_f64_band_stats_with_geom, densify_ring_lonlat_to_pixel_for_zarr,
+    polygon_total_area_px, rasterize_exact_coverage, try_gpu_weighted_polygon_bands,
+    zarr_ring_lon_shifts,
 };
 
 use super::{
@@ -603,14 +604,8 @@ impl PreparedZarrZone {
         }
         let ifd_w = var_meta.shape[dims.x_axis] as usize;
         let ifd_h = var_meta.shape[dims.y_axis] as usize;
-        let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
-            dim: geo.x_dim.clone(),
-            index: 0,
-            detail: "singular affine transform".into(),
-        })?;
 
         // Densify polygon rings and project lines/points into Zarr native pixel space.
-        let is_geo = geo.crs.model.is_geographic();
         let mut px_polys: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
         let mut px_lines: Vec<Vec<(f64, f64)>> = Vec::new();
         let mut px_points: Vec<(f64, f64)> = Vec::new();
@@ -631,48 +626,38 @@ impl PreparedZarrZone {
             }
         };
         for poly in &mask.polygons {
-            let mut rings = Vec::with_capacity(poly.len());
-            for ring in poly {
-                let densified = densify_ring_lonlat_to_pixel(
-                    ring,
-                    &geo.crs.model,
-                    &crs_to_pixel,
-                    None,
-                    is_geo,
-                    !is_geo,
-                    0.0,
-                    ring.len(),
-                );
-                for &(c, r) in &densified {
-                    include_pt(c, r, false);
+            let shifts = zarr_ring_lon_shifts(poly.first().map(Vec::as_slice).unwrap_or(&[]), geo);
+            for &shift in &shifts {
+                let mut rings = Vec::with_capacity(poly.len());
+                for ring in poly {
+                    let densified =
+                        densify_ring_lonlat_to_pixel_for_zarr(ring, geo, shift, ring.len());
+                    for &(c, r) in &densified {
+                        include_pt(c, r, false);
+                    }
+                    rings.push(densified);
                 }
-                rings.push(densified);
+                px_polys.push(rings);
             }
-            px_polys.push(rings);
         }
         for line in &mask.lines {
-            let densified = densify_ring_lonlat_to_pixel(
-                line,
-                &geo.crs.model,
-                &crs_to_pixel,
-                None,
-                is_geo,
-                !is_geo,
-                0.0,
-                line.len(),
-            );
-            for &(c, r) in &densified {
-                include_pt(c, r, true);
-            }
-            if !densified.is_empty() {
-                px_lines.push(densified);
+            let shifts = zarr_ring_lon_shifts(line, geo);
+            for &shift in &shifts {
+                let densified =
+                    densify_ring_lonlat_to_pixel_for_zarr(line, geo, shift, line.len());
+                for &(c, r) in &densified {
+                    include_pt(c, r, true);
+                }
+                if !densified.is_empty() {
+                    px_lines.push(densified);
+                }
             }
         }
         for &(lon, lat) in &mask.points {
-            let (sx, sy) = geo.crs.model.from_lonlat_deg(lon, lat);
-            let (c, r) = crs_to_pixel.forward(sx, sy);
-            include_pt(c, r, true);
-            px_points.push((c, r));
+            if let Some((c, r)) = geo.lonlat_to_pixel(lon, lat) {
+                include_pt(c, r, true);
+                px_points.push((c, r));
+            }
         }
 
         if !min_c.is_finite()
@@ -704,7 +689,7 @@ impl PreparedZarrZone {
         } else {
             ZonalGeomKind::Point
         };
-        let area_model = PixelAreaModel::build(&geo.crs.model, &geo.affine, c0, r0, win_w, win_h);
+        let area_model = PixelAreaModel::build_zarr(geo, c0, r0, win_w, win_h);
         let total_poly_area_px =
             (geom_kind == ZonalGeomKind::Polygon).then(|| polygon_total_area_px(&px_polys));
         Ok(Some(Self {

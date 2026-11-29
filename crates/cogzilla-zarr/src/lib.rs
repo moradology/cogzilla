@@ -34,6 +34,7 @@
 pub mod blosc;
 pub mod codecs;
 pub mod crs;
+pub mod curvilinear;
 pub mod geo;
 pub mod hierarchy;
 pub mod icechunk;
@@ -62,19 +63,24 @@ pub use virtual_store::{
     is_local_or_non_remote_uri,
 };
 pub use crs::{ZarrCrs, resolve_crs, resolve_crs_with_units};
-pub use geo::{CoordValues, ZarrGeo, read_coord_1d, read_coord_1d_values, resolve_geo};
+pub use curvilinear::CurvilinearGrid2D;
+pub use geo::{
+    CoordValues, RectilinearAxis, RectilinearGrid, ZarrGeo, ZarrGrid, read_coord_1d,
+    read_coord_1d_values, read_coord_2d, resolve_geo, resolve_geo_with_caps,
+};
 pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode, ZarrStore};
 pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};
 pub use kerchunk_parquet::{ParquetRefStore, is_kerchunk_parquet_store};
 pub use multiscales::{MultiscaleLevel, MultiscalePyramid};
 pub use reader::{
-    ChunkWindow, DEFAULT_MAX_CHUNKS_PER_REQUEST, DEFAULT_MAX_DECODED_WINDOW_BYTES,
-    DEFAULT_MAX_TIMESERIES_CHUNKS, TemporalChunkPlan, TemporalCubeGpu, TemporalGpuSession,
-    TemporalSlabSlice, TimeseriesTzSlab, ZarrCaps, ZarrSampledBlocks, ZarrSparseChunks,
-    ZarrWindowBlocks, read_chunk_window, read_chunk_window_for_band,
-    read_chunk_window_for_band_with_caps, read_chunk_window_with_slices,
-    read_chunk_window_with_slices_and_caps, read_sparse_chunks_for_band_with_caps,
-    read_strided_chunk_sample_for_band_with_caps, read_temporal_window_nd_with_caps, read_temporal_window_nd_with_caps_and_gpu,
+    ChunkWindow, DEFAULT_MAX_CHUNKS_PER_REQUEST, DEFAULT_MAX_CURVILINEAR_COORD_BYTES,
+    DEFAULT_MAX_DECODED_WINDOW_BYTES, DEFAULT_MAX_TIMESERIES_CHUNKS, MAX_CURVILINEAR_COORD_BYTES,
+    TemporalChunkPlan, TemporalCubeGpu, TemporalGpuSession, TemporalSlabSlice, TimeseriesTzSlab,
+    ZarrCaps, ZarrSampledBlocks, ZarrSparseChunks, ZarrWindowBlocks, read_chunk_window,
+    read_chunk_window_for_band, read_chunk_window_for_band_with_caps,
+    read_chunk_window_with_slices, read_chunk_window_with_slices_and_caps,
+    read_sparse_chunks_for_band_with_caps, read_strided_chunk_sample_for_band_with_caps,
+    read_temporal_window_nd_with_caps, read_temporal_window_nd_with_caps_and_gpu,
     read_temporal_window_with_caps, read_temporal_window_with_caps_and_gpu,
     read_timeseries_tz_slab, stream_timeseries_chunks,
 };

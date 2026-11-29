@@ -1432,11 +1432,10 @@ pub(super) fn prepare_zarr_profile(
 
     match params.sampling {
         ProfileSampling::NativeGrid => {
-            let prof = discretize_native_profile(
+            let prof = crate::stats::profile::discretize_native_profile_zarr(
                 &norm_parts,
                 is_multi,
-                &base_geo.crs.model,
-                &base_geo.affine,
+                base_geo,
                 base_w,
                 base_h,
                 MAX_PROFILE_OUTPUT_SAMPLES,

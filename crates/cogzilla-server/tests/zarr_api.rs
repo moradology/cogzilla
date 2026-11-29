@@ -9,7 +9,7 @@ use cogzilla_server::engine::TileEngine;
 use cogzilla_server::http::handle_request;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn zarr_fixtures_dir() -> Option<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benches/fixtures/zarr");
@@ -2694,4 +2694,378 @@ async fn issue_797_zarr_harmonics_theil_sen_and_thresholds() {
     assert_eq!(dd["values"][0].as_f64().unwrap(), 105.0);
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+async fn post_json_body(
+    engine: &Arc<TileEngine>,
+    uri: &str,
+    payload: &Value,
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(payload.to_string())))
+        .unwrap();
+    let resp = handle_request(Arc::clone(engine), req).await.unwrap();
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let val = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    (status, val)
+}
+
+fn write_v3_array_f64(dir: &std::path::Path, name: &str, shape: &[usize], dims: &[&str], attrs: Value, vals: &[f64]) {
+    let var_dir = dir.join(name);
+    let zeros: Vec<String> = vec!["0".to_string(); shape.len()];
+    let cpath = var_dir.join(format!("c/{}", zeros.join("/")));
+    std::fs::create_dir_all(cpath.parent().unwrap()).unwrap();
+    let meta = json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": shape,
+        "data_type": "float64",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": shape } },
+        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+        "fill_value": "NaN",
+        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+        "dimension_names": dims,
+        "attributes": attrs,
+    });
+    std::fs::write(var_dir.join("zarr.json"), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+    let mut raw = Vec::with_capacity(vals.len() * 8);
+    for &v in vals {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(cpath, raw).unwrap();
+}
+
+fn write_v3_array_f32(dir: &std::path::Path, name: &str, shape: &[usize], dims: &[&str], attrs: Value, vals: &[f32]) {
+    let var_dir = dir.join(name);
+    let zeros: Vec<String> = vec!["0".to_string(); shape.len()];
+    let cpath = var_dir.join(format!("c/{}", zeros.join("/")));
+    std::fs::create_dir_all(cpath.parent().unwrap()).unwrap();
+    let meta = json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": shape,
+        "data_type": "float32",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": shape } },
+        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+        "fill_value": "NaN",
+        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+        "dimension_names": dims,
+        "attributes": attrs,
+    });
+    std::fs::write(var_dir.join("zarr.json"), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+    let mut raw = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        raw.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(cpath, raw).unwrap();
+}
+
+#[tokio::test]
+async fn zarr_rectilinear_1d_and_non_monotonic_refusal_end_to_end() {
+    let tmp_dir = std::env::temp_dir().join(format!("cogzilla_rectilinear_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 1. Genuinely non-monotonic 1D axis must fail with 400 IrregularGrid naming dimension & index
+    let bad_dir = tmp_dir.join("non_monotonic.zarr");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::write(bad_dir.join("zarr.json"), r#"{"zarr_format":3,"node_type":"group","attributes":{}}"#).unwrap();
+    write_v3_array_f64(&bad_dir, "lat", &[4], &["lat"], json!({}), &[40.0, 39.0, 38.0, 37.0]);
+    write_v3_array_f64(&bad_dir, "lon", &[4], &["lon"], json!({}), &[10.0, 11.0, 10.5, 13.0]);
+    write_v3_array_f32(&bad_dir, "tas", &[4, 4], &["lat", "lon"], json!({}), &[1.0; 16]);
+
+    let engine = test_engine();
+    let bad_url = bad_dir.to_string_lossy().to_string();
+    let (st_bad, err_bad) = get_json(&engine, &format!("/zarr/info?url={bad_url}")).await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST, "{err_bad}");
+    let detail = err_bad["detail"].as_str().unwrap();
+    assert!(detail.contains("\"lon\"") && detail.contains("index 2"), "{detail}");
+
+    // 2. Descending + ascending Gaussian-like monotonic non-uniform 1D rectilinear store across routes
+    let rect_dir = tmp_dir.join("gaussian_1d.zarr");
+    std::fs::create_dir_all(&rect_dir).unwrap();
+    std::fs::write(rect_dir.join("zarr.json"), r#"{"zarr_format":3,"node_type":"group","attributes":{"Conventions":"CF-1.8"}}"#).unwrap();
+    let h = 32usize;
+    let w = 32usize;
+    // Descending stretched Gaussian latitudes roughly covering 20N..52N
+    let lats: Vec<f64> = (0..h)
+        .map(|i| {
+            let t = i as f64 / (h - 1) as f64;
+            52.0 - 32.0 * (0.4 * t + 0.6 * t * t)
+        })
+        .collect();
+    // Monotonically ascending stretched longitudes covering -125..-95
+    let lons: Vec<f64> = (0..w)
+        .map(|i| {
+            let t = i as f64 / (w - 1) as f64;
+            -125.0 + 30.0 * (0.5 * t + 0.5 * t * t)
+        })
+        .collect();
+    // Exact linear field f(lon, lat) = lon + 2 * lat so bilinear interpolation recovers query point!
+    let mut vals = Vec::with_capacity(w * h);
+    for &lat in &lats {
+        for &lon in &lons {
+            vals.push((lon + 2.0 * lat) as f32);
+        }
+    }
+    write_v3_array_f64(&rect_dir, "lat", &[h], &["lat"], json!({"units": "degrees_north"}), &lats);
+    write_v3_array_f64(&rect_dir, "lon", &[w], &["lon"], json!({"units": "degrees_east"}), &lons);
+    write_v3_array_f32(&rect_dir, "tas", &[h, w], &["lat", "lon"], json!({"_ARRAY_DIMENSIONS": ["lat", "lon"]}), &vals);
+
+    let url = rect_dir.to_string_lossy().to_string();
+    let (st, val_json) = get_json(&engine, &format!("/zarr/validate?url={url}")).await;
+    assert_eq!(st, StatusCode::OK, "{val_json}");
+    assert_eq!(val_json["valid"], true);
+    assert_eq!(val_json["regular_grid"], false);
+    assert_eq!(val_json["grid_type"], "rectilinear");
+
+    let (st, info) = get_json(&engine, &format!("/zarr/info?url={url}")).await;
+    assert_eq!(st, StatusCode::OK, "{info}");
+    assert_eq!(info["width"], w);
+
+    let (st, bounds) = get_json(&engine, &format!("/zarr/bounds?url={url}")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bounds["bounds"].as_array().unwrap().len(), 4);
+
+    // /zarr/point at exact interior cell center (col=11, row=9)
+    let qlon = lons[11];
+    let qlat = lats[9];
+    let (st, pt) = get_json(&engine, &format!("/zarr/point/{qlon},{qlat}?url={url}")).await;
+    assert_eq!(st, StatusCode::OK, "{pt}");
+    let got = pt["values"][0].as_f64().unwrap();
+    let expected = qlon + 2.0 * qlat;
+    assert!((got - expected).abs() < 1e-3, "got {got} expected {expected}");
+
+    // POST /zarr/points with bilinear interpolation on exact linear field f(lon, lat) = lon + 2*lat
+    let qlon2 = 0.3 * lons[15] + 0.7 * lons[16];
+    let qlat2 = 0.4 * lats[18] + 0.6 * lats[19];
+    let pts_body = json!({"coordinates": [[qlon2, qlat2]]});
+    let (st, pts_res) = post_json_body(&engine, &format!("/zarr/points?url={url}&resampling=bilinear"), &pts_body).await;
+    assert_eq!(st, StatusCode::OK, "{pts_res}");
+    let pv = pts_res["values"][0][0].as_f64().unwrap();
+    assert!((pv - (qlon2 + 2.0 * qlat2)).abs() < 1e-2, "rectilinear bilinear pv={pv} expected {}", qlon2 + 2.0 * qlat2);
+
+    // POST /zarr/profile
+    let prof_body = json!({"type": "LineString", "coordinates": [[-120.0, 32.0], [-102.0, 44.0]]});
+    let (st, prof_res) = post_json_body(&engine, &format!("/zarr/profile?url={url}&samples=5"), &prof_body).await;
+    assert_eq!(st, StatusCode::OK, "{prof_res}");
+    assert_eq!(prof_res["values"].as_array().unwrap().len(), 5);
+
+    // /zarr/tiles, /zarr/bbox, /zarr/preview, /zarr/contours, /zarr/statistics
+    let (st, _, png_tile) = get_bytes(&engine, &format!("/zarr/tiles/WebMercatorQuad/4/3/6.png?url={url}&rescale=-60,20"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&png_tile[0..4], b"\x89PNG");
+
+    let (st, _, png_bbox) = get_bytes(&engine, &format!("/zarr/bbox/-120,25,-100,45/32x32.png?url={url}&rescale=-60,20"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&png_bbox[0..4], b"\x89PNG");
+
+    let (st, _, png_prev) = get_bytes(&engine, &format!("/zarr/preview/32x32.png?url={url}&rescale=-60,20"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&png_prev[0..4], b"\x89PNG");
+
+    let (st, contours) = get_json(&engine, &format!("/zarr/contours?url={url}&bbox=-120,25,-100,45&increment=5")).await;
+    assert_eq!(st, StatusCode::OK, "{contours}");
+    assert_eq!(contours["type"], "FeatureCollection");
+
+    let poly = json!({
+        "type": "Feature",
+        "properties": {},
+        "geometry": {"type": "Polygon", "coordinates": [[[-118.0, 30.0], [-105.0, 30.0], [-105.0, 42.0], [-118.0, 42.0], [-118.0, 30.0]]]}
+    });
+    let (st, stats_aw) = post_json_body(&engine, &format!("/zarr/statistics?url={url}&area_weighted=true"), &poly).await;
+    assert_eq!(st, StatusCode::OK, "{stats_aw}");
+    assert!(stats_aw["properties"]["statistics"]["b1"]["count"].as_f64().unwrap() > 1.0);
+    assert!(stats_aw["properties"]["statistics"]["b1"]["area"].as_f64().unwrap() > 1e10);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn zarr_curvilinear_2d_swath_antimeridian_nan_and_all_routes() {
+    let tmp_dir = std::env::temp_dir().join(format!("cogzilla_curv2d_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 1. Rotated & curved 2D swath store (CF attributes["coordinates"] + NaN corners)
+    let swath_dir = tmp_dir.join("rotated_swath.zarr");
+    std::fs::create_dir_all(&swath_dir).unwrap();
+    std::fs::write(swath_dir.join("zarr.json"), r#"{"zarr_format":3,"node_type":"group","attributes":{"Conventions":"CF-1.8"}}"#).unwrap();
+    let w = 28usize;
+    let h = 24usize;
+    let th = 28.0f64.to_radians();
+    let (st_a, ct_a) = th.sin_cos();
+    let mut lon2d = Vec::with_capacity(w * h);
+    let mut lat2d = Vec::with_capacity(w * h);
+    let mut sst = Vec::with_capacity(w * h);
+    for r in 0..h {
+        for c in 0..w {
+            let u = c as f64;
+            let v = r as f64;
+            if r == 0 && c == 0 {
+                // Masked swath corner
+                lon2d.push(f64::NAN);
+                lat2d.push(f64::NAN);
+                sst.push(f32::NAN);
+                continue;
+            }
+            let lx = u * 0.14 + 0.01 * (v * 0.2).sin();
+            let ly = v * 0.11 + 0.01 * (u * 0.15).cos();
+            let lon = -121.0 + lx * ct_a - ly * st_a;
+            let lat = 35.0 + lx * st_a + ly * ct_a;
+            lon2d.push(lon);
+            lat2d.push(lat);
+            sst.push((lon + 2.0 * lat) as f32);
+        }
+    }
+    write_v3_array_f64(&swath_dir, "nav_lon", &[h, w], &["y", "x"], json!({"units": "degrees_east"}), &lon2d);
+    write_v3_array_f64(&swath_dir, "nav_lat", &[h, w], &["y", "x"], json!({"units": "degrees_north"}), &lat2d);
+    write_v3_array_f32(&swath_dir, "sst", &[h, w], &["y", "x"], json!({"coordinates": "nav_lat nav_lon"}), &sst);
+
+    let url = swath_dir.to_string_lossy().to_string();
+    let engine = test_engine();
+
+    // Validate reports curvilinear and dataset/keys excludes nav_lat/nav_lon
+    let (st, val_json) = get_json(&engine, &format!("/zarr/validate?url={url}")).await;
+    assert_eq!(st, StatusCode::OK, "{val_json}");
+    assert_eq!(val_json["valid"], true);
+    assert_eq!(val_json["regular_grid"], false);
+    assert_eq!(val_json["grid_type"], "curvilinear");
+
+    let (st, keys) = get_json(&engine, &format!("/zarr/dataset/keys?url={url}")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(keys, json!(["sst"]));
+
+    // 2D coordinate introspection route returns 2D rows
+    let (st, c2d) = get_json(&engine, &format!("/zarr/dataset/coordinates/nav_lon?url={url}")).await;
+    assert_eq!(st, StatusCode::OK, "{c2d}");
+    assert_eq!(c2d["data"].as_array().unwrap().len(), h);
+    assert_eq!(c2d["data"][0].as_array().unwrap().len(), w);
+
+    let (st, info) = get_json(&engine, &format!("/zarr/info?url={url}")).await;
+    assert_eq!(st, StatusCode::OK, "{info}");
+    assert_eq!(info["variable"], "sst");
+    let (st, bounds) = get_json(&engine, &format!("/zarr/bounds?url={url}")).await;
+    assert_eq!(st, StatusCode::OK, "{bounds}");
+
+    // Point query at known cell (c=12, r=10)
+    let qlon = lon2d[10 * w + 12];
+    let qlat = lat2d[10 * w + 12];
+    let (st, pt) = get_json(&engine, &format!("/zarr/point/{qlon},{qlat}?url={url}")).await;
+    assert_eq!(st, StatusCode::OK, "{pt}");
+    let got = pt["values"][0].as_f64().unwrap();
+    assert!((got - (qlon + 2.0 * qlat)).abs() < 1e-3, "got {got}");
+
+    // Batch POST /zarr/points with bilinear interpolation
+    let mid_lon = 0.5 * (lon2d[14 * w + 14] + lon2d[14 * w + 15]);
+    let mid_lat = 0.5 * (lat2d[14 * w + 14] + lat2d[14 * w + 15]);
+    let (st, pts) = post_json_body(
+        &engine,
+        &format!("/zarr/points?url={url}&resampling=bilinear"),
+        &json!({"coordinates": [[mid_lon, mid_lat]]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pts}");
+    let bval = pts["values"][0][0].as_f64().unwrap();
+    assert!((bval - (mid_lon + 2.0 * mid_lat)).abs() < 1e-2, "curvilinear bilinear={bval}");
+
+    // POST /zarr/profile across swath interior
+    let p0 = (lon2d[4 * w + 4], lat2d[4 * w + 4]);
+    let p1 = (lon2d[18 * w + 22], lat2d[18 * w + 22]);
+    let (st, prof) = post_json_body(
+        &engine,
+        &format!("/zarr/profile?url={url}&samples=6"),
+        &json!({"type": "LineString", "coordinates": [[p0.0, p0.1], [p1.0, p1.1]]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{prof}");
+    assert_eq!(prof["values"].as_array().unwrap().len(), 6);
+
+    // /zarr/tiles (WebMercatorQuad z=7 covering California coast swath), /zarr/bbox, /zarr/preview (PNG & GeoTIFF), /zarr/contours
+    let tile_z = 7u32;
+    let tx = (((qlon + 180.0) / 360.0) * (1u32 << tile_z) as f64).floor() as u32;
+    let lat_r = qlat.to_radians();
+    let ty = (((1.0 - (lat_r.tan() + 1.0 / lat_r.cos()).ln() / std::f64::consts::PI) / 2.0) * (1u32 << tile_z) as f64).floor() as u32;
+    let (st, _, png_tile) = get_bytes(
+        &engine,
+        &format!("/zarr/tiles/WebMercatorQuad/{tile_z}/{tx}/{ty}.png?url={url}&rescale=-60,10"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&png_tile[0..4], b"\x89PNG");
+
+    let wb = bounds["bounds"].as_array().unwrap();
+    let bstr = format!("{},{},{},{}", wb[0].as_f64().unwrap(), wb[1].as_f64().unwrap(), wb[2].as_f64().unwrap(), wb[3].as_f64().unwrap());
+    let (st, _, png_bbox) = get_bytes(&engine, &format!("/zarr/bbox/{bstr}/32x32.png?url={url}&rescale=-60,10"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&png_bbox[0..4], b"\x89PNG");
+
+    let (st, _, png_prev) = get_bytes(&engine, &format!("/zarr/preview/32x32.png?url={url}&rescale=-60,10"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(&png_prev[0..4], b"\x89PNG");
+
+    let (st, _, tif_prev) = get_bytes(&engine, &format!("/zarr/preview/32x32.tif?url={url}"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(tif_prev.starts_with(b"II*\0") || tif_prev.starts_with(b"MM\0*"));
+
+    let (st, contours) = get_json(&engine, &format!("/zarr/contours?url={url}&bbox={bstr}&increment=4")).await;
+    assert_eq!(st, StatusCode::OK, "{contours}");
+    assert_eq!(contours["type"], "FeatureCollection");
+
+    // /zarr/statistics weighted vs unweighted on swath polygon
+    let poly = json!({
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[
+                [lon2d[5 * w + 5], lat2d[5 * w + 5]],
+                [lon2d[5 * w + 18], lat2d[5 * w + 18]],
+                [lon2d[16 * w + 18], lat2d[16 * w + 18]],
+                [lon2d[16 * w + 5], lat2d[16 * w + 5]],
+                [lon2d[5 * w + 5], lat2d[5 * w + 5]]
+            ]]
+        }
+    });
+    let (st, st_aw) = post_json_body(&engine, &format!("/zarr/statistics?url={url}&area_weighted=true"), &poly).await;
+    assert_eq!(st, StatusCode::OK, "{st_aw}");
+    assert!(st_aw["properties"]["statistics"]["b1"]["area"].as_f64().unwrap() > 1e8);
+
+    // 2. Antimeridian-crossing (+/-180 deg) 2D curvilinear swath store
+    let anti_dir = tmp_dir.join("antimeridian_swath.zarr");
+    std::fs::create_dir_all(&anti_dir).unwrap();
+    std::fs::write(anti_dir.join("zarr.json"), r#"{"zarr_format":3,"node_type":"group","attributes":{"Conventions":"CF-1.8"}}"#).unwrap();
+    let aw = 16usize;
+    let ah = 12usize;
+    let mut alon = Vec::with_capacity(aw * ah);
+    let mut alat = Vec::with_capacity(aw * ah);
+    let mut aval = Vec::with_capacity(aw * ah);
+    for r in 0..ah {
+        for c in 0..aw {
+            let raw_lon = 178.0 + (c as f64) * 0.35 + 0.05 * (r as f64);
+            let wrapped = ((raw_lon + 180.0).rem_euclid(360.0)) - 180.0;
+            let lat = -10.0 + (r as f64) * 0.3 + 0.04 * (c as f64);
+            alon.push(wrapped);
+            alat.push(lat);
+            aval.push((100.0 + c as f64 * 10.0 + r as f64) as f32);
+        }
+    }
+    write_v3_array_f64(&anti_dir, "lon", &[ah, aw], &["y", "x"], json!({"axis": "X"}), &alon);
+    write_v3_array_f64(&anti_dir, "lat", &[ah, aw], &["y", "x"], json!({"axis": "Y"}), &alat);
+    write_v3_array_f32(&anti_dir, "band", &[ah, aw], &["y", "x"], json!({"coordinates": "lat lon"}), &aval);
+
+    let aurl = anti_dir.to_string_lossy().to_string();
+    // Test points on both West (+179.x E) and East (-178.x W) sides of dateline
+    let (st_w, pt_w) = get_json(&engine, &format!("/zarr/point/{},{}?url={aurl}", alon[2 * aw + 2], alat[2 * aw + 2])).await;
+    assert_eq!(st_w, StatusCode::OK, "{pt_w}");
+    assert!((pt_w["values"][0].as_f64().unwrap() - 122.0).abs() < 1e-3);
+
+    let (st_e, pt_e) = get_json(&engine, &format!("/zarr/point/{},{}?url={aurl}", alon[8 * aw + 12], alat[8 * aw + 12])).await;
+    assert_eq!(st_e, StatusCode::OK, "{pt_e}");
+    assert!((pt_e["values"][0].as_f64().unwrap() - 228.0).abs() < 1e-3);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

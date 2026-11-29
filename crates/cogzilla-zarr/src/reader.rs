@@ -30,6 +30,13 @@ pub const DEFAULT_MAX_CHUNKS_PER_REQUEST: usize = 256;
 /// Default maximum total decoded bytes across all covering chunks in one Zarr request (256 MiB, #386).
 pub const DEFAULT_MAX_DECODED_WINDOW_BYTES: usize = 256 * 1024 * 1024;
 
+/// Default maximum combined decoded bytes for 2-D curvilinear `(lat, lon)` coordinate arrays (64 MiB, #783).
+pub const DEFAULT_MAX_CURVILINEAR_COORD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Alias for [`DEFAULT_MAX_CURVILINEAR_COORD_BYTES`].
+pub const MAX_CURVILINEAR_COORD_BYTES: usize = DEFAULT_MAX_CURVILINEAR_COORD_BYTES;
+
+/// Pre-fetch fan-out and decoded-byte safety caps (#386, #783).
 /// Default maximum total unique `(tz, ty, tx)` chunks permitted for `/zarr/timeseries` (#797).
 pub const DEFAULT_MAX_TIMESERIES_CHUNKS: usize = 4096;
 
@@ -38,6 +45,7 @@ pub const DEFAULT_MAX_TIMESERIES_CHUNKS: usize = 4096;
 pub struct ZarrCaps {
     pub max_chunks_per_request: usize,
     pub max_decoded_window_bytes: usize,
+    pub max_curvilinear_coord_bytes: usize,
     pub max_timeseries_chunks: usize,
 }
 
@@ -46,6 +54,7 @@ impl Default for ZarrCaps {
         Self {
             max_chunks_per_request: DEFAULT_MAX_CHUNKS_PER_REQUEST,
             max_decoded_window_bytes: DEFAULT_MAX_DECODED_WINDOW_BYTES,
+            max_curvilinear_coord_bytes: DEFAULT_MAX_CURVILINEAR_COORD_BYTES,
             max_timeseries_chunks: DEFAULT_MAX_TIMESERIES_CHUNKS,
         }
     }
@@ -53,6 +62,7 @@ impl Default for ZarrCaps {
 
 impl ZarrCaps {
     /// Load caps from `COGZILLA_ZARR_MAX_CHUNKS_PER_REQUEST`,
+    /// `COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES`, and `COGZILLA_ZARR_MAX_COORD_BYTES`,
     /// `COGZILLA_ZARR_MAX_DECODED_WINDOW_BYTES`, and `COGZILLA_ZARR_MAX_TIMESERIES_CHUNKS`,
     /// falling back to defaults.
     pub fn from_env() -> Self {
@@ -66,6 +76,11 @@ impl ZarrCaps {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_MAX_DECODED_WINDOW_BYTES);
+        let max_coord_bytes = std::env::var("COGZILLA_ZARR_MAX_COORD_BYTES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MAX_CURVILINEAR_COORD_BYTES);
         let max_ts_chunks = std::env::var("COGZILLA_ZARR_MAX_TIMESERIES_CHUNKS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -74,6 +89,7 @@ impl ZarrCaps {
         Self {
             max_chunks_per_request: max_chunks,
             max_decoded_window_bytes: max_bytes,
+            max_curvilinear_coord_bytes: max_coord_bytes,
             max_timeseries_chunks: max_ts_chunks,
         }
     }
@@ -443,7 +459,7 @@ pub async fn read_chunk_window_with_slices_and_caps(
     caps: &ZarrCaps,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
     let _ = meta.numeric_dtype()?;
-    let window = ChunkWindow::from_pixel_window(meta, x0, y0, x1, y1)?;
+    let window = ChunkWindow::from_pixel_window_dims(meta, dims, x0, y0, x1, y1)?;
     window.check_caps(meta, caps)?;
     let scale_offset = meta.scale_offset();
     if window.chunk_count() == 0 {
@@ -2546,6 +2562,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn non_canonical_xy_dims_window_reads_exact_transposed_pixels() {
+        let meta_json = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4, 3],
+            "data_type": "float32",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2, 2] } },
+            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+            "fill_value": "NaN",
+            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+            "dimension_names": ["x", "y"]
+        }"#;
+        let meta = ArrayMeta::from_v3(meta_json).unwrap();
+        let dims = arrange_dims(&meta).unwrap();
+        assert_eq!((dims.x_axis, dims.y_axis), (0, 1));
+        let mut store = MemoryStore::new();
+        for cx in 0..2u64 {
+            for cy in 0..2u64 {
+                let mut buf = Vec::new();
+                for lx in 0..2u64 {
+                    for ly in 0..2u64 {
+                        let gx = cx * 2 + lx;
+                        let gy = cy * 2 + ly;
+                        let val = if gx < 4 && gy < 3 {
+                            (gy * 100 + gx) as f32
+                        } else {
+                            f32::NAN
+                        };
+                        buf.extend_from_slice(&val.to_le_bytes());
+                    }
+                }
+                store.insert(format!("a/c/{cx}/{cy}"), buf);
+            }
+        }
+        let wb = read_chunk_window_with_slices(
+            &store,
+            "a",
+            &meta,
+            &dims,
+            &[],
+            1,
+            1,
+            4,
+            3,
+            16,
+        )
+        .await
+        .unwrap();
+        let refs = wb.block_refs();
+        let src = wb.as_band_source(&refs);
+        assert_eq!(src.sample_checked(1, 1), 101.0);
+        assert_eq!(src.sample_checked(3, 2), 203.0);
+    }
+
+    #[tokio::test]
     async fn timeseries_chunk_plan_4d_and_active_slot_pruning_and_caps() {
         use crate::temporal::{TrendUnit, normalize_temporal_slices};
         use crate::{CfCalendar, CfTimeUnits};
@@ -2617,6 +2688,7 @@ mod tests {
             max_chunks_per_request: 256,
             max_decoded_window_bytes: 256 * 1024 * 1024,
             max_timeseries_chunks: 5, // 3 time chunks * 2 spatial slots = 6 > 5
+            ..ZarrCaps::default()
         };
         let store_arc: Arc<dyn ZarrStore> = Arc::new(store);
         let meta_arc = Arc::new(meta);
