@@ -735,6 +735,9 @@ impl Parser<'_> {
             "real" => Some(|x| x),
             // One where the argument has a value; nowhere, as everything, where it has none.
             "ones_like" => Some(|x| if x.is_nan() { x } else { 1.0 }),
+            "isfinite" => Some(|x| if x.is_finite() { 1.0 } else { 0.0 }),
+            "isnan" => Some(|x| if x.is_nan() { 1.0 } else { 0.0 }),
+            "isinf" => Some(|x| if x.is_infinite() { 1.0 } else { 0.0 }),
             _ => None,
         };
         if let Some(function) = later {

@@ -331,14 +331,14 @@ impl RescaleSpec {
 /// last `|expression=` of its `assets=` entry) and its own bands (the last `|bidx=` or
 /// `|indexes=` of it). `listed` when it came from `assets=`, not from `asset_bidx` alone.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct AssetEntry {
-    pub(super) name: String,
-    pub(super) expression: Option<String>,
-    pub(super) bands: Option<Vec<u16>>,
-    pub(super) variable: Option<String>,
-    pub(super) group: Option<String>,
-    pub(super) sel: Vec<String>,
-    pub(super) listed: bool,
+pub(crate) struct AssetEntry {
+    pub(crate) name: String,
+    pub(crate) expression: Option<String>,
+    pub(crate) bands: Option<Vec<u16>>,
+    pub(crate) variable: Option<String>,
+    pub(crate) group: Option<String>,
+    pub(crate) sel: Vec<String>,
+    pub(crate) listed: bool,
 }
 
 #[derive(Clone)]
@@ -454,6 +454,17 @@ pub(crate) struct ParsedQuery {
     pub(super) zarr_group: Option<String>,
     pub(super) zarr_sel: Vec<String>,
     pub(super) zarr_decode_times: bool,
+    /// Bounded dual/multi-window mosaic temporal parameters (`datetime_a`..`datetime_d`,
+    /// repeatable `datetime=`, and per-window `pixel_selection_{a..d}`).
+    pub(super) datetime_a: Option<String>,
+    pub(super) datetime_b: Option<String>,
+    pub(super) datetime_c: Option<String>,
+    pub(super) datetime_d: Option<String>,
+    pub(super) pixel_selection_a: Option<Selection>,
+    pub(super) pixel_selection_b: Option<Selection>,
+    pub(super) pixel_selection_c: Option<Selection>,
+    pub(super) pixel_selection_d: Option<Selection>,
+    pub(super) datetimes: Vec<String>,
     /// Optional GeoTIFF / COG output encoding parameters (`?tiff_compression=`, `?tiff_predictor=`,
     /// `?tiff_tiled=`, `?tiff_tile_size=`, `?tiff_overviews=`). Defaults preserve legacy
     /// uncompressed Classic single-strip GeoTIFFs.
@@ -468,6 +479,13 @@ pub(crate) struct ParsedQuery {
     pub(super) errors: Vec<String>,
 }
 
+/// One resolved temporal epoch window (`datetime_a`..`datetime_d` or repeatable `datetime=`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EpochWindow {
+    pub(crate) datetime: String,
+    pub(crate) pixel_selection: Option<Selection>,
+}
+
 impl ParsedQuery {
     /// Drop the entry-by-entry record of the assets, for a caller that has replaced the
     /// assets' options by name: their readers then read those (`stac_entry_options`).
@@ -475,6 +493,93 @@ impl ParsedQuery {
     pub(super) fn forget_asset_entries(&mut self) {
         self.asset_entries.clear();
         self.asset_bidx_by_name.clear();
+    }
+
+    /// True when the query requests multi-window temporal mosaic differencing
+    /// (`datetime_a`/`datetime_b`..`datetime_d` or repeatable `datetime=` with >= 2 windows).
+    #[inline]
+    pub(crate) fn has_temporal_windows(&self) -> bool {
+        self.datetime_a.is_some()
+            || self.datetime_b.is_some()
+            || self.datetime_c.is_some()
+            || self.datetime_d.is_some()
+            || self.datetimes.len() > 1
+    }
+
+    /// Resolve and validate the ordered temporal windows (`2..=4` epochs) for dual/multi-window
+    /// mosaic differencing. Returns an empty `Vec` when no multi-window parameters were passed.
+    pub(crate) fn temporal_windows(&self) -> Result<Vec<EpochWindow>, EngineError> {
+        let has_named = self.datetime_a.is_some()
+            || self.datetime_b.is_some()
+            || self.datetime_c.is_some()
+            || self.datetime_d.is_some();
+        if has_named && self.datetimes.len() > 1 {
+            return Err(EngineError::BadRequest(
+                "cannot mix datetime_a/datetime_b with repeatable datetime= parameters".into(),
+            ));
+        }
+        if has_named {
+            let slots = [
+                (self.datetime_a.as_deref(), self.pixel_selection_a),
+                (self.datetime_b.as_deref(), self.pixel_selection_b),
+                (self.datetime_c.as_deref(), self.pixel_selection_c),
+                (self.datetime_d.as_deref(), self.pixel_selection_d),
+            ];
+            let mut windows = Vec::new();
+            let mut saw_none = false;
+            for (dt_opt, ps_opt) in slots {
+                match dt_opt {
+                    Some(_dt) if saw_none => {
+                        return Err(EngineError::BadRequest(
+                            "temporal windows datetime_a..datetime_d must be contiguous without gaps"
+                                .into(),
+                        ));
+                    }
+                    Some(dt) => windows.push(EpochWindow {
+                        datetime: dt.to_string(),
+                        pixel_selection: ps_opt,
+                    }),
+                    None => saw_none = true,
+                }
+            }
+            if windows.len() < 2 {
+                return Err(EngineError::BadRequest(
+                    "dual-window mosaic differencing requires both datetime_a and datetime_b"
+                        .into(),
+                ));
+            }
+            return Ok(windows);
+        }
+        if self.datetimes.len() > 1 {
+            if self.datetimes.len() > 4 {
+                return Err(EngineError::BadRequest(format!(
+                    "too many temporal windows ({}; max 4)",
+                    self.datetimes.len()
+                )));
+            }
+            let mut windows = Vec::with_capacity(self.datetimes.len());
+            for (idx, dt) in self.datetimes.iter().enumerate() {
+                if !validate_stac_datetime_range(dt) {
+                    return Err(EngineError::BadRequest(format!(
+                        "invalid datetime='{dt}' for temporal window t{}",
+                        idx + 1
+                    )));
+                }
+                let ps_opt = match idx {
+                    0 => self.pixel_selection_a,
+                    1 => self.pixel_selection_b,
+                    2 => self.pixel_selection_c,
+                    3 => self.pixel_selection_d,
+                    _ => None,
+                };
+                windows.push(EpochWindow {
+                    datetime: dt.clone(),
+                    pixel_selection: ps_opt,
+                });
+            }
+            return Ok(windows);
+        }
+        Ok(Vec::new())
     }
 
     /// Build the [`crate::geotiff::GeoTiffWriteOptions`] from `?tiff_*` query parameters.
@@ -656,8 +761,26 @@ pub(super) fn parse_histogram_range_strict(
     }
 }
 
+/// Validate a STAC RFC3339 datetime or interval (`start/end`, `../end`, `start/..`, or instant).
+pub(super) fn validate_stac_datetime_range(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() > 2 {
+        return false;
+    }
+    let is_open = |p: &str| matches!(p, "" | "..");
+    if parts.iter().all(|p| is_open(p)) {
+        return false;
+    }
+    parts
+        .iter()
+        .all(|p| is_open(p) || looks_like_rfc3339_datetime(p))
+}
+
 /// Whether `s` is a date, or a date and a time, as RFC 3339 writes them.
-#[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
 pub(super) fn looks_like_rfc3339_datetime(s: &str) -> bool {
     let b = s.as_bytes();
     let digits = |from: usize, n: usize| {
@@ -836,6 +959,15 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         zarr_group: None,
         zarr_sel: Vec::new(),
         zarr_decode_times: true,
+        datetime_a: None,
+        datetime_b: None,
+        datetime_c: None,
+        datetime_d: None,
+        pixel_selection_a: None,
+        pixel_selection_b: None,
+        pixel_selection_c: None,
+        pixel_selection_d: None,
+        datetimes: Vec::new(),
         tiff_compression: crate::geotiff::GeoTiffCompression::None,
         tiff_predictor: crate::geotiff::GeoTiffPredictor::Auto,
         tiff_tiled: false,
@@ -1559,6 +1691,50 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                     "unsupported pixel_selection '{v}' (expected first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, medoid, quality_high, quality_low, p1..p99, or percentile_1..percentile_99)"
                 )),
             },
+            "pixel_selection_a" => match parse_pixel_selection(v) {
+                Some(ps) => pq.pixel_selection_a = Some(ps),
+                None => bad("unsupported pixel_selection_a"),
+            },
+            "pixel_selection_b" => match parse_pixel_selection(v) {
+                Some(ps) => pq.pixel_selection_b = Some(ps),
+                None => bad("unsupported pixel_selection_b"),
+            },
+            "pixel_selection_c" => match parse_pixel_selection(v) {
+                Some(ps) => pq.pixel_selection_c = Some(ps),
+                None => bad("unsupported pixel_selection_c"),
+            },
+            "pixel_selection_d" => match parse_pixel_selection(v) {
+                Some(ps) => pq.pixel_selection_d = Some(ps),
+                None => bad("unsupported pixel_selection_d"),
+            },
+            _ if k.starts_with("pixel_selection_") => {
+                bad("at most 4 temporal windows (pixel_selection_a..pixel_selection_d) are supported");
+            }
+            "datetime" => {
+                let dec = percent_decode(v);
+                let tr = dec.trim();
+                if !tr.is_empty() {
+                    pq.datetimes.push(tr.to_string());
+                }
+            }
+            "datetime_a" | "datetime_b" | "datetime_c" | "datetime_d" => {
+                let dec = percent_decode(v);
+                let tr = dec.trim();
+                if tr.is_empty() || !validate_stac_datetime_range(tr) {
+                    bad("expected valid RFC3339 datetime or interval (e.g. 2025-07-01/2025-08-01)");
+                } else {
+                    match k {
+                        "datetime_a" => pq.datetime_a = Some(tr.to_string()),
+                        "datetime_b" => pq.datetime_b = Some(tr.to_string()),
+                        "datetime_c" => pq.datetime_c = Some(tr.to_string()),
+                        "datetime_d" => pq.datetime_d = Some(tr.to_string()),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            _ if k.starts_with("datetime_") => {
+                bad("at most 4 temporal windows (datetime_a..datetime_d) are supported");
+            }
             "quality_expr" => {
                 // Preserve literal `+` in arithmetic quality expressions (e.g. `(b2-b1)/(b2+b1)`).
                 let dec = percent_decode_opts(v, false);
@@ -1945,6 +2121,42 @@ mod tests {
                 "{alg} with algorithm_params.buffer=0 should preserve full buffer=3"
             );
         }
+    }
+
+    #[test]
+    fn dual_and_multi_window_datetime_parsing_and_caps() {
+        let pq = parse_query(Some(
+            "datetime_a=2025-07-01/2025-08-01&datetime_b=2026-07-01/2026-08-01&pixel_selection=medoid&pixel_selection_a=first",
+        ));
+        assert!(pq.errors.is_empty(), "{:?}", pq.errors);
+        assert!(pq.has_temporal_windows());
+        let wins = pq.temporal_windows().unwrap();
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[0].datetime, "2025-07-01/2025-08-01");
+        assert_eq!(wins[0].pixel_selection, Some(Selection::First));
+        assert_eq!(wins[1].datetime, "2026-07-01/2026-08-01");
+        assert_eq!(wins[1].pixel_selection, None);
+
+        // Single datetime= does NOT trigger multi-window mode (keeps /collections/{id} behavior).
+        let single_dt = parse_query(Some("datetime=2025-07-01/2025-08-01"));
+        assert!(!single_dt.has_temporal_windows());
+        assert!(single_dt.temporal_windows().unwrap().is_empty());
+
+        // Repeatable datetime= up to 4 windows works; 5th window fails with 400.
+        let rep4 = parse_query(Some(
+            "datetime=2022-01-01/2022-02-01&datetime=2023-01-01/2023-02-01&datetime=2024-01-01/2024-02-01&datetime=2025-01-01/2025-02-01",
+        ));
+        assert_eq!(rep4.temporal_windows().unwrap().len(), 4);
+        let rep5 = parse_query(Some(
+            "datetime=2022-01-01/2022-02-01&datetime=2023-01-01/2023-02-01&datetime=2024-01-01/2024-02-01&datetime=2025-01-01/2025-02-01&datetime=2026-01-01/2026-02-01",
+        ));
+        assert!(rep5.temporal_windows().is_err());
+
+        // > 4 named windows or missing datetime_b or invalid datetime fails cleanly.
+        assert!(!parse_query(Some("datetime_e=2025-01-01/2025-02-01")).errors.is_empty());
+        assert!(!parse_query(Some("datetime_a=not-a-date")).errors.is_empty());
+        assert!(parse_query(Some("datetime_a=2025-07-01/2025-08-01")).temporal_windows().is_err());
+        assert!(parse_query(Some("datetime_a=2025-07-01/2025-08-01&datetime_c=2026-07-01/2026-08-01")).temporal_windows().is_err());
     }
 
     #[test]

@@ -2074,7 +2074,13 @@ impl GpuBackend {
                 | Op::Shr
                 | Op::Bit => GpuInstr::op(opcode),
                 Op::In(n) => GpuInstr::op_u32(opcode, n as u32),
-                Op::Median(_) | Op::Std(_) | Op::Var(_) | Op::LoadStage(_) => return None,
+                Op::IsFinite
+                | Op::IsNan
+                | Op::IsInf
+                | Op::Median(_)
+                | Op::Std(_)
+                | Op::Var(_)
+                | Op::LoadStage(_) => return None,
             };
             out.push(ins);
         }

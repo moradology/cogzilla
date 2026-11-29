@@ -663,19 +663,24 @@ fn sample_single_cog_band_values(
     out
 }
 
-/// Sample a single value at pixel `(col, row)` from `CoarseBlockSample` for multi-COG aligned or
-/// proportional overview coordinates.
-fn sample_at_cog_uv(
+/// Sample a single value at integer overview pixel `(col, row)` from `CoarseBlockSample`.
+fn sample_at_cog_px(
     cog: &OpenedCog,
     sample: &CoarseBlockSample,
     actual_band: u16,
-    u_norm: f64,
-    v_norm: f64,
+    col_f: f64,
+    row_f: f64,
     unscale: bool,
 ) -> Option<f64> {
+    if !col_f.is_finite() || !row_f.is_finite() || col_f < 0.0 || row_f < 0.0 {
+        return None;
+    }
     let ifd = &cog.index.ifds[sample.ifd_idx];
-    let col = ((u_norm * (ifd.width as f64)).floor() as u32).min(ifd.width.saturating_sub(1));
-    let row = ((v_norm * (ifd.height as f64)).floor() as u32).min(ifd.height.saturating_sub(1));
+    let col = col_f.floor() as u32;
+    let row = row_f.floor() as u32;
+    if col >= ifd.width || row >= ifd.height {
+        return None;
+    }
     let tx = col / ifd.tile_width.max(1);
     let ty = row / ifd.tile_height.max(1);
     let lx = (col % ifd.tile_width.max(1)) as usize;
@@ -731,11 +736,24 @@ fn eval_channel_from_band_vals(ch: &AutoChannel, stack_vals: &[Option<f64>]) -> 
             }
         }
         AutoChannel::Expr { prog, .. } => {
+            let allow_missing = prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where);
             let max_b = prog.used_bands.iter().copied().max().unwrap_or(0) as usize;
             let mut args = vec![f32::NAN; max_b];
+            let mut any_valid = false;
             for &b in &prog.used_bands {
-                let v = get(b)?;
-                args[usize::from(b - 1)] = v as f32;
+                match get(b) {
+                    Some(v) => {
+                        args[usize::from(b - 1)] = v as f32;
+                        any_valid = true;
+                    }
+                    None if allow_missing => {
+                        args[usize::from(b - 1)] = f32::NAN;
+                    }
+                    None => return None,
+                }
+            }
+            if !any_valid && !prog.used_bands.is_empty() {
+                return None;
             }
             f64::from(prog.eval(&args))
         }
@@ -772,8 +790,6 @@ fn sample_channel_from_preloaded(
     let ref_cog = &cogs[ref_slot];
     let ref_sample = &preloaded[ref_slot];
     let ref_ifd = &ref_cog.index.ifds[ref_sample.ifd_idx];
-    let ref_w = ref_ifd.width.max(1) as f64;
-    let ref_h = ref_ifd.height.max(1) as f64;
     let ref_tile_w = ref_ifd.tile_width as usize;
 
     let mut total_px = 0usize;
@@ -795,8 +811,45 @@ fn sample_channel_from_preloaded(
             && s_ifd.tile_width == ref_ifd.tile_width
             && s_ifd.tile_height == ref_ifd.tile_height
             && preloaded[s].tile_coords == ref_sample.tile_coords
+            && crate::engine::multi_cog::geo_keys_match(
+                &cogs[s].index.geo_keys,
+                &ref_cog.index.geo_keys,
+            )
+            && crate::engine::multi_cog::affines_match(&s_ifd.pixel_to_crs, &ref_ifd.pixel_to_crs)
     });
 
+    // For heterogeneous grids/CRSes, build CrsModel projections for exact geographic pairing
+    // instead of pairing raw normalized (u_norm, v_norm) pixel coordinates.
+    let mut slot_crs_models: Vec<Option<(cogzilla_proj::CrsModel, bool)>> = vec![None; cogs.len()];
+    if !same_grid_all {
+        let ref_crs = cogzilla_proj::CrsModel::from_geo_keys(&ref_cog.index.geo_keys)
+            .map_err(|_| {
+                EngineError::BadRequest(
+                    "rescale=auto requires valid CRS georeferencing across heterogeneous-grid assets; supply numeric rescale=min,max".into(),
+                )
+            })?;
+        slot_crs_models[ref_slot] = Some((ref_crs, true));
+        for &(_, slot, _) in &band_map {
+            if slot_crs_models[slot].is_none() {
+                let same_crs = crate::engine::multi_cog::geo_keys_match(
+                    &cogs[slot].index.geo_keys,
+                    &ref_cog.index.geo_keys,
+                );
+                let s_crs = cogzilla_proj::CrsModel::from_geo_keys(&cogs[slot].index.geo_keys)
+                    .map_err(|_| {
+                        EngineError::BadRequest(
+                            "rescale=auto requires valid CRS georeferencing across heterogeneous-grid assets; supply numeric rescale=min,max".into(),
+                        )
+                    })?;
+                slot_crs_models[slot] = Some((s_crs, same_crs));
+            }
+        }
+    }
+
+    let allow_missing = matches!(
+        ch,
+        AutoChannel::Expr { prog, .. } if prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where)
+    );
     let max_stack_b = band_map.iter().map(|&(sb, _, _)| sb).max().unwrap_or(0) as usize;
     let mut stack_vals = vec![None; max_stack_b];
     let mut out = Vec::with_capacity(total_px.min(MAX_SKETCH_SAMPLES));
@@ -830,6 +883,9 @@ fn sample_channel_from_preloaded(
                 if same_grid_all {
                     for &(sb, slot, actual_b) in &band_map {
                         let Some(band) = preloaded[slot].band_at(pos, actual_b) else {
+                            if allow_missing {
+                                continue;
+                            }
                             ok = false;
                             break;
                         };
@@ -837,6 +893,9 @@ fn sample_channel_from_preloaded(
                         let (sc, off) = band_scale_offset(&cogs[slot], actual_b);
                         let val = apply_unscale_val(raw, unscale, sc, off);
                         if !val.is_finite() {
+                            if allow_missing {
+                                continue;
+                            }
                             ok = false;
                             break;
                         }
@@ -845,17 +904,44 @@ fn sample_channel_from_preloaded(
                 } else {
                     let g_col = (tx * ref_ifd.tile_width) as f64 + (lx as f64) + 0.5;
                     let g_row = (ty * ref_ifd.tile_height) as f64 + (ly as f64) + 0.5;
-                    let u_norm = (g_col / ref_w).clamp(0.0, 0.999_999);
-                    let v_norm = (g_row / ref_h).clamp(0.0, 0.999_999);
+                    let (rx, ry) = ref_ifd.pixel_to_crs.forward(g_col, g_row);
+                    let ref_crs = &slot_crs_models[ref_slot].as_ref().unwrap().0;
+                    let mut lonlat_cached: Option<(f64, f64)> = None;
                     for &(sb, slot, actual_b) in &band_map {
-                        let Some(val) = sample_at_cog_uv(
+                        let (slot_crs, same_crs) = slot_crs_models[slot].as_ref().unwrap();
+                        let (sx, sy) = if *same_crs {
+                            (rx, ry)
+                        } else {
+                            let (lon, lat) = match lonlat_cached {
+                                Some(ll) => ll,
+                                None => {
+                                    let ll = ref_crs.to_lonlat_deg(rx, ry);
+                                    lonlat_cached = Some(ll);
+                                    ll
+                                }
+                            };
+                            if !lon.is_finite() || !lat.is_finite() {
+                                if allow_missing {
+                                    continue;
+                                }
+                                ok = false;
+                                break;
+                            }
+                            slot_crs.from_lonlat_deg(lon, lat)
+                        };
+                        let slot_ifd = &cogs[slot].index.ifds[preloaded[slot].ifd_idx];
+                        let (scol, srow) = slot_ifd.crs_to_pixel.forward(sx, sy);
+                        let Some(val) = sample_at_cog_px(
                             &cogs[slot],
                             &preloaded[slot],
                             actual_b,
-                            u_norm,
-                            v_norm,
+                            scol,
+                            srow,
                             unscale,
                         ) else {
+                            if allow_missing {
+                                continue;
+                            }
                             ok = false;
                             break;
                         };

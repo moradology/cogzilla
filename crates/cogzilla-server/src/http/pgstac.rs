@@ -37,6 +37,7 @@ use super::point_expr::{Kind, Program};
 use super::zonal::{self, Bins, StatsOptions};
 use crate::engine::{BandRequest, EngineError, MOSAIC_SCENES_AHEAD, TileEngine};
 use crate::stac::{StacItem, stac_item_from_json};
+mod bitemporal;
 mod tile;
 
 use self::tile::{render_non_mercator_tms_tile, tile};
@@ -7392,6 +7393,25 @@ async fn mosaic_route(
         }
         None => (body, pairs),
     };
+    if pq.has_temporal_windows()
+        && ctx.only.is_none()
+        && matches!(
+            rest,
+            ["tiles", _, _, _, _]
+                | ["bbox", _]
+                | ["bbox", _, _]
+                | ["point", _]
+                | ["statistics"]
+        )
+        || (pq.has_temporal_windows()
+            && ctx.only.is_none()
+            && rest.first().is_some_and(|f| *f == "feature" || f.starts_with("feature.")))
+    {
+        return bitemporal::handle_pgstac_temporal_mosaic(
+            ctx, pg, base, rec, rest, body, as_posted, pq, pairs,
+        )
+        .await;
+    }
     match rest {
         ["info"] => {
             let mut search = search_json(rec);

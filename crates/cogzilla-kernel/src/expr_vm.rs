@@ -64,6 +64,9 @@ pub enum Op {
     Floor,
     Round,
     Trunc,
+    IsFinite,
+    IsNan,
+    IsInf,
     Median(u8),
     Std(u8),
     Var(u8),
@@ -130,7 +133,13 @@ impl Op {
             Self::Shr => 50,
             Self::Bit => 51,
             Self::In(_) => 52,
-            Self::Median(_) | Self::Std(_) | Self::Var(_) | Self::LoadStage(_) => return None,
+            Self::IsFinite
+            | Self::IsNan
+            | Self::IsInf
+            | Self::Median(_)
+            | Self::Std(_)
+            | Self::Var(_)
+            | Self::LoadStage(_) => return None,
         })
     }
 
@@ -1072,6 +1081,15 @@ fn eval_ops_scalar(
                 Op::Trunc => {
                     stack[sp - 1] = stack[sp - 1].trunc();
                 }
+                Op::IsFinite => {
+                    stack[sp - 1] = if stack[sp - 1].is_finite() { 1.0 } else { 0.0 };
+                }
+                Op::IsNan => {
+                    stack[sp - 1] = if stack[sp - 1].is_nan() { 1.0 } else { 0.0 };
+                }
+                Op::IsInf => {
+                    stack[sp - 1] = if stack[sp - 1].is_infinite() { 1.0 } else { 0.0 };
+                }
                 Op::Median(n) => {
                     let k = n as usize;
                     let base = sp - k;
@@ -1688,6 +1706,24 @@ fn eval_ops_row_with_slice<const N: usize>(
                         s[i] = s[i].trunc();
                     }
                 }
+                Op::IsFinite => {
+                    let s = &mut stack[sp - 1];
+                    for i in 0..N {
+                        s[i] = if s[i].is_finite() { 1.0 } else { 0.0 };
+                    }
+                }
+                Op::IsNan => {
+                    let s = &mut stack[sp - 1];
+                    for i in 0..N {
+                        s[i] = if s[i].is_nan() { 1.0 } else { 0.0 };
+                    }
+                }
+                Op::IsInf => {
+                    let s = &mut stack[sp - 1];
+                    for i in 0..N {
+                        s[i] = if s[i].is_infinite() { 1.0 } else { 0.0 };
+                    }
+                }
                 Op::Median(n) => {
                     let k = n as usize;
                     let base = sp - k;
@@ -2284,6 +2320,9 @@ impl<'a> Parser<'a> {
                         ("floor", 1) => (Op::Floor, false),
                         ("round", 1) => (Op::Round, false),
                         ("trunc", 1) => (Op::Trunc, false),
+                        ("isfinite", 1) => (Op::IsFinite, true),
+                        ("isnan", 1) => (Op::IsNan, true),
+                        ("isinf", 1) => (Op::IsInf, true),
                         ("min" | "minimum", 2) => (Op::Min, false),
                         ("max" | "maximum", 2) => (Op::Max, false),
                         ("clip", 3) => (Op::Clip, false),

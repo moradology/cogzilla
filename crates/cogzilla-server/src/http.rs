@@ -38,6 +38,7 @@ fn build_git_sha() -> Option<String> {
         None
     }
 }
+mod mosaic_bitemporal;
 mod mosaicjson;
 mod paint;
 mod pmtiles;
@@ -458,6 +459,11 @@ fn route_supports_pixel_selection(segs: &[&str]) -> bool {
     match segs {
         ["mosaic", "tiles", ..] => true,
         ["mosaic", _, "tiles", ..] => true,
+        ["mosaic", _, "bbox", _] => true,
+        ["mosaic", _, "bbox", _, seg] if *seg != "assets" => true,
+        ["mosaic", _, s] if *s == "feature" || s.starts_with("feature.") => true,
+        ["mosaic", _, "feature", ..] => true,
+        ["mosaic", _, "statistics" | "points" | "profile"] => true,
         ["mosaicjson", "tiles", .., "assets"] => false,
         ["mosaicjson", "tiles", ..] => true,
         ["mosaicjson", "bbox", _] => true,
@@ -579,7 +585,9 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
                     "parameter '{k}' is only supported on /cog/statistics and /stac/statistics routes"
                 ));
             }
-        if !(segs[0] == "cog" || (segs[0] == "stac" && route("statistics")))
+        if !(segs[0] == "cog"
+            || (segs[0] == "stac" && route("statistics"))
+            || (segs[0] == "mosaicjson" && route("statistics") && pq.has_temporal_windows()))
             && let Some(k) = has(&["expression", "expr", "index"]) {
                 return Err(format!(
                     "parameter '{k}' is only supported on /cog/statistics and /stac/statistics routes"
@@ -1438,6 +1446,81 @@ async fn cog_array_in_its_type(
     apply_array_asked(Some(asked), &cogs, None, data)
 }
 
+/// Multi-epoch / single-item wrapper around [`stac_array_in_its_type`].
+async fn stac_items_array_in_its_type(
+    engine: &TileEngine,
+    asked: Option<ArrayAsked>,
+    items: &[Arc<crate::stac::StacItem>],
+    data: Bytes,
+) -> Bytes {
+    if items.len() <= 1 {
+        if let Some(item) = items.first() {
+            return stac_array_in_its_type(engine, asked, item, data).await;
+        }
+        return data;
+    }
+    let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
+        return data;
+    };
+    let (pq_ref, expression, nodata) = match &asked {
+        ArrayAsked::Typed(_, _, expression, _, _, _, pq) => (pq.as_ref(), expression.clone(), None),
+        ArrayAsked::Shown(pq) => (pq.as_ref(), pq.expr_raw.clone(), pq.nodata),
+    };
+    let Ok(plan) = crate::stac::plan_multi_epoch_stac(
+        items,
+        &pq_ref.asset_entries,
+        &pq_ref.asset_bidx_by_name,
+        expression.as_deref(),
+        &pq_ref.bidx,
+    ) else {
+        return data;
+    };
+    let Ok(resolved) = crate::stac::open_multi_epoch_assets(
+        engine,
+        items,
+        &plan,
+        pq_ref.zarr_variable.as_deref(),
+        pq_ref.zarr_group.as_deref(),
+        &pq_ref.zarr_sel,
+        pq_ref.zarr_decode_times,
+        nodata,
+        true,
+    )
+    .await
+    else {
+        return data;
+    };
+    let Ok((exp_assets, slot_bands, rewritten_expr, _)) = crate::stac::finalize_multi_epoch_expr(
+        items,
+        &plan,
+        resolved.as_polymorphic(),
+        expression.as_deref(),
+        pq_ref.asset_as_band,
+    ) else {
+        return data;
+    };
+    let asked = match asked {
+        ArrayAsked::Shown(mut pq) if pq.has_percentile_rescale() => {
+            if let Some(ref rw) = rewritten_expr {
+                pq.expr_raw = Some(rw.clone());
+            }
+            if exp_assets
+                .iter()
+                .all(|a| matches!(a, crate::stac::StacRasterAsset::Cog(_)))
+            {
+                let cogs: Vec<Arc<cogzilla_io::OpenedCog>> =
+                    exp_assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
+                resolve_shown_array_asked(engine, ArrayAsked::Shown(pq), &cogs, slot_bands.as_deref())
+                    .await
+            } else {
+                ArrayAsked::Shown(pq)
+            }
+        }
+        other => other,
+    };
+    apply_array_asked(Some(asked), &exp_assets, rewritten_expr.as_deref(), data)
+}
+
 /// A `/stac` answer in the type TiTiler writes its array in, from the types of the item's
 /// assets that were read and the band math as it was rewritten over them. As
 /// [`cog_array_in_its_type`].
@@ -1584,8 +1667,12 @@ async fn stac_tile_in_its_type(
     if asked.is_none() || !may_be_f32_array(&data) {
         return Ok((data, ct, etag_extra));
     }
-    match source.load(engine).await {
-        Ok(item) => Ok((stac_array_in_its_type(engine, asked, &item, data).await, ct, etag_extra)),
+    match source.load_epochs(engine).await {
+        Ok(items) => Ok((
+            stac_items_array_in_its_type(engine, asked, &items, data).await,
+            ct,
+            etag_extra,
+        )),
         Err(_) => Ok((data, ct, etag_extra)),
     }
 }
@@ -6588,20 +6675,50 @@ where
             "pgSTAC routes (/searches, /collections) are disabled in this build (pgstac feature off)",
         ));
     }
-    if pq.keys.iter().any(|k| k == "pixel_selection") && !route_supports_pixel_selection(&segs) {
+    let supports_ps = route_supports_pixel_selection(&segs)
+        || (pq.has_temporal_windows()
+            && matches!(
+                segs.as_slice(),
+                ["mosaicjson" | "mosaic", "point", _] | ["mosaic", _, "point", _]
+            ));
+    let has_ps_key = pq
+        .keys
+        .iter()
+        .any(|k| matches!(k.as_str(), "pixel_selection" | "pixel_selection_a" | "pixel_selection_b" | "pixel_selection_c" | "pixel_selection_d"));
+    if has_ps_key && !supports_ps {
         return Ok(json_error_resp(
             StatusCode::BAD_REQUEST,
             "parameter 'pixel_selection' is only supported on mosaic tiles, bbox, feature, and statistics routes",
         ));
     }
+    let any_quality_sel = pq.pixel_selection.accepts_quality_expr()
+        || [
+            pq.pixel_selection_a,
+            pq.pixel_selection_b,
+            pq.pixel_selection_c,
+            pq.pixel_selection_d,
+        ]
+        .into_iter()
+        .flatten()
+        .any(Selection::accepts_quality_expr);
+    let any_requires_quality = pq.pixel_selection.requires_quality_expr()
+        || [
+            pq.pixel_selection_a,
+            pq.pixel_selection_b,
+            pq.pixel_selection_c,
+            pq.pixel_selection_d,
+        ]
+        .into_iter()
+        .flatten()
+        .any(Selection::requires_quality_expr);
     if pq.keys.iter().any(|k| k == "quality_expr") {
-        if !route_supports_pixel_selection(&segs) {
+        if !supports_ps {
             return Ok(json_error_resp(
                 StatusCode::BAD_REQUEST,
                 "parameter 'quality_expr' is only supported on mosaic tiles, bbox, feature, and statistics routes",
             ));
         }
-        if !pq.pixel_selection.accepts_quality_expr() {
+        if !any_quality_sel {
             return Ok(json_error_resp(
                 StatusCode::BAD_REQUEST,
                 &format!(
@@ -6610,7 +6727,7 @@ where
                 ),
             ));
         }
-    } else if pq.pixel_selection.requires_quality_expr() && route_supports_pixel_selection(&segs) {
+    } else if any_requires_quality && supports_ps {
         return Ok(json_error_resp(
             StatusCode::BAD_REQUEST,
             &format!(

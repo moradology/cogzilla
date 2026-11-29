@@ -17,7 +17,7 @@ use super::{
     run_cpu_render, tile_fetch_range_for_plan,
 };
 
-fn affines_match(a: &cogzilla_raster::Affine2D, b: &cogzilla_raster::Affine2D) -> bool {
+pub(crate) fn affines_match(a: &cogzilla_raster::Affine2D, b: &cogzilla_raster::Affine2D) -> bool {
     let close = |x: f64, y: f64| (x - y).abs() <= 1e-6 * (1.0 + x.abs().max(y.abs()));
     close(a.a, b.a)
         && close(a.b, b.b)
@@ -29,7 +29,7 @@ fn affines_match(a: &cogzilla_raster::Affine2D, b: &cogzilla_raster::Affine2D) -
 
 /// Check whether two `GeoKeys` describe the same CRS (falling back to full equality for
 /// user-defined GeoTIFF codes `32767`).
-fn geo_keys_match(a: &cogzilla_tiff::GeoKeys, b: &cogzilla_tiff::GeoKeys) -> bool {
+pub(crate) fn geo_keys_match(a: &cogzilla_tiff::GeoKeys, b: &cogzilla_tiff::GeoKeys) -> bool {
     if a.model_type != b.model_type
         || a.projected_cs_type != b.projected_cs_type
         || a.geographic_type != b.geographic_type
