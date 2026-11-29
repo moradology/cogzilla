@@ -1377,9 +1377,26 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == So
                 .await;
             let mut resp = to_http_response_cached(&engine, cached, if_none_match);
             attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, &pq);
-            if let Ok(guard) = failed_assets.lock() {
-                attach_x_failed_assets(&mut resp, &guard);
+            let failed_list: Vec<String> = failed_assets
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if resp.status() == StatusCode::OK && z <= 30 {
+                let query_ts = match sc {
+                    Some(s) if (1..=4).contains(&s) => s * 256,
+                    _ => pq.tile_size,
+                };
+                let buf_bbox = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, query_ts);
+                let urls = catalog.query_bbox_3857(buf_bbox[0], buf_bbox[1], buf_bbox[2], buf_bbox[3]);
+                let served: Vec<String> = urls
+                    .into_iter()
+                    .filter(|u| !failed_list.contains(u))
+                    .collect();
+                if !served.is_empty() {
+                    attach_x_assets(&mut resp, &served);
+                }
             }
+            attach_x_failed_assets(&mut resp, &failed_list);
             return resp;
         }
         _ => Err(EngineError::BadRequest(

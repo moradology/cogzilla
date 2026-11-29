@@ -2372,6 +2372,55 @@ fn encode_zarr_plane(
         };
     let final_plane: &[f32] = derived_plane.as_deref().unwrap_or(base_plane);
 
+    // Terrain RGB encodings (`terrarium`, `terrainrgb`, `contours`) produce 3-band uint8 RGB
+    // across PNG/JPEG/WebP, `.npy` (planar uint8 + optional mask), and `.tif` (RGBA GeoTIFF).
+    if let Some(ZarrAlg::TerrainRgb(alg)) = spec.alg {
+        let mut rgba = vec![0u8; final_plane.len() * 4];
+        for (i, &val) in final_plane.iter().enumerate() {
+            if val.is_finite() {
+                let [r, g, b] = encode_terrain_pixel(alg, val);
+                rgba[i * 4] = r;
+                rgba[i * 4 + 1] = g;
+                rgba[i * 4 + 2] = b;
+                rgba[i * 4 + 3] = 255;
+            }
+        }
+        if let Some(ref cf) = spec.color_formula {
+            cf.apply_buffer_in_place(&mut rgba, 4);
+        }
+        return match fmt {
+            OutputFormat::Npy => {
+                let n = final_plane.len();
+                let mut planar = vec![f32::NAN; n * 3];
+                for i in 0..n {
+                    if rgba[i * 4 + 3] > 0 {
+                        planar[i] = f32::from(rgba[i * 4]);
+                        planar[n + i] = f32::from(rgba[i * 4 + 1]);
+                        planar[2 * n + i] = f32::from(rgba[i * 4 + 2]);
+                    }
+                }
+                encode_npy_typed(
+                    &planar,
+                    3,
+                    out_h as usize,
+                    out_w as usize,
+                    SampleType::Uint8,
+                    None,
+                    q.return_mask,
+                )
+            }
+            OutputFormat::RawF32 => crate::geotiff::encode_geotiff_rgba(
+                out_w,
+                out_h,
+                &rgba,
+                dst_bounds,
+                dst_epsg,
+                q.return_mask,
+            ),
+            _ => encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, q.return_mask),
+        };
+    }
+
     match fmt {
         OutputFormat::Npy => encode_zarr_npy(final_plane, out_w, out_h, q.return_mask),
         OutputFormat::RawF32 => {
@@ -2380,51 +2429,39 @@ fn encode_zarr_plane(
         }
         _ => {
             let mut rgba = vec![0u8; final_plane.len() * 4];
-            if let Some(ZarrAlg::TerrainRgb(alg)) = spec.alg {
+            let (rmin, rmax) = q.numeric_rescale().unwrap_or(default_rescale);
+            let denom = if (rmax - rmin).abs() < 1e-12 {
+                1.0
+            } else {
+                rmax - rmin
+            };
+            if let Some(ref custom) = spec.custom_cmap {
+                let inv_range = 255.0 / denom;
                 for (i, &val) in final_plane.iter().enumerate() {
                     if val.is_finite() {
-                        let [r, g, b] = encode_terrain_pixel(alg, val);
-                        rgba[i * 4] = r;
-                        rgba[i * 4 + 1] = g;
-                        rgba[i * 4 + 2] = b;
-                        rgba[i * 4 + 3] = 255;
+                        let c = custom.lookup(val, rmin, inv_range);
+                        rgba[i * 4] = c[0];
+                        rgba[i * 4 + 1] = c[1];
+                        rgba[i * 4 + 2] = c[2];
+                        rgba[i * 4 + 3] = c[3];
                     }
                 }
             } else {
-                let (rmin, rmax) = q.numeric_rescale().unwrap_or(default_rescale);
-                let denom = if (rmax - rmin).abs() < 1e-12 {
-                    1.0
+                let cmap = if default_gray && !q.colormap_explicit {
+                    ColormapName::from_str_opt("gray").unwrap_or(ColormapName::Grayscale)
                 } else {
-                    rmax - rmin
+                    q.colormap()
                 };
-                if let Some(ref custom) = spec.custom_cmap {
-                    let inv_range = 255.0 / denom;
-                    for (i, &val) in final_plane.iter().enumerate() {
-                        if val.is_finite() {
-                            let c = custom.lookup(val, rmin, inv_range);
-                            rgba[i * 4] = c[0];
-                            rgba[i * 4 + 1] = c[1];
-                            rgba[i * 4 + 2] = c[2];
-                            rgba[i * 4 + 3] = c[3];
-                        }
-                    }
-                } else {
-                    let cmap = if default_gray && !q.colormap_explicit {
-                        ColormapName::from_str_opt("gray").unwrap_or(ColormapName::Grayscale)
-                    } else {
-                        q.colormap()
-                    };
-                    let lut = cmap.lut();
-                    for (i, &val) in final_plane.iter().enumerate() {
-                        if val.is_finite() {
-                            let norm = ((val - rmin) / denom).clamp(0.0, 1.0);
-                            let idx = (norm * 255.0).round() as usize;
-                            let c = lut.rgb[idx];
-                            rgba[i * 4] = c[0];
-                            rgba[i * 4 + 1] = c[1];
-                            rgba[i * 4 + 2] = c[2];
-                            rgba[i * 4 + 3] = 255;
-                        }
+                let lut = cmap.lut();
+                for (i, &val) in final_plane.iter().enumerate() {
+                    if val.is_finite() {
+                        let norm = ((val - rmin) / denom).clamp(0.0, 1.0);
+                        let idx = (norm * 255.0).round() as usize;
+                        let c = lut.rgb[idx];
+                        rgba[i * 4] = c[0];
+                        rgba[i * 4 + 1] = c[1];
+                        rgba[i * 4 + 2] = c[2];
+                        rgba[i * 4 + 3] = 255;
                     }
                 }
             }
@@ -3217,6 +3254,20 @@ mod tests {
         let png_base = encode_zarr_plane(&[64.0, 128.0], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, &q_raw, &spec_raw, OutputFormat::Png);
         let png_cf = encode_zarr_plane(&[64.0, 128.0], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, &q_cf, &spec_cf, OutputFormat::Png);
         assert_ne!(png_base, png_cf, "color_formula must alter rendered PNG");
+
+        // 7. Terrarium on .npy produces 4-band uint8 (R, G, B, mask) and on .tif produces RGBA GeoTIFF.
+        let q_ter = parse_q("url=/tmp/a.zarr&algorithm=terrarium");
+        let spec_ter = ZarrRenderSpec::from_query(&q_ter).unwrap();
+        let npy_ter = encode_zarr_plane(&[100.0, 200.5], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, &q_ter, &spec_ter, OutputFormat::Npy);
+        let hdr_t = npy_ter.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let hdr_str = std::str::from_utf8(&npy_ter[10..hdr_t]).unwrap();
+        assert!(hdr_str.contains("'|u1'") && hdr_str.contains("(4, 1, 2)"), "expected (4,1,2) u8 npy, got {hdr_str}");
+        let body_t = &npy_ter[hdr_t..];
+        assert_eq!(body_t.len(), 8);
+        // Pixel 0: 100.0m -> (128, 100, 0); Pixel 1: 200.5m -> (128, 200, 128); mask = 255, 255
+        assert_eq!(body_t, &[128, 128, 100, 200, 0, 128, 255, 255]);
+        let tif_ter = encode_zarr_plane(&[100.0, 200.5], 2, 1, [0.0, 0.0, 2.0, 1.0], 3857, &q_ter, &spec_ter, OutputFormat::RawF32);
+        assert_eq!(&tif_ter[..2], b"II", "terrarium .tif must emit valid little-endian GeoTIFF");
     }
 
     #[tokio::test]
