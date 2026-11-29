@@ -12,7 +12,11 @@ use serde_json::Value;
 use crate::{ArrayMeta, ZarrError, ZarrVersion, object_map};
 
 /// Boxed future type for object-safe async [`ZarrStore`] implementations.
+#[cfg(not(target_arch = "wasm32"))]
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// Boxed future type on `wasm32` (single-threaded JS event loop; `JsFuture` is `!Send`).
+#[cfg(target_arch = "wasm32")]
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 /// Minimal async key-value store abstraction for Zarr metadata and chunk reads.
 ///

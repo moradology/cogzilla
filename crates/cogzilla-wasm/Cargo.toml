@@ -14,6 +14,7 @@ cogzilla-tiff = { path = "../cogzilla-tiff" }
 cogzilla-codec = { path = "../cogzilla-codec" }
 cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-kernel = { path = "../cogzilla-kernel" }
+cogzilla-zarr = { path = "../cogzilla-zarr" }
 bytes.workspace = true
 serde.workspace = true
 serde_json.workspace = true
