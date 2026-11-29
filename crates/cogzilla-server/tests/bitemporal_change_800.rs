@@ -573,7 +573,7 @@ async fn mosaic_dual_window_stac_catalog_and_validation() {
     let ty = ((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0
         * n_tiles)
         .floor() as u32;
-    let qk = cogzilla_server::catalog::tile_to_quadkey(z, tx, ty);
+    let qk = cogzilla_catalog::catalog::tile_to_quadkey(z, tx, ty);
     fs::write(
         &mj_path,
         json!({

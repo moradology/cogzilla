@@ -72,7 +72,7 @@ pub async fn render_exact_f64_array_with_ortho(
     return_mask: bool,
     as_raw_f64: bool,
     allow_empty: bool,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<Bytes, EngineError> {
     cogzilla_tiler::bbox::render_exact_f64_array_with_ortho(
         &engine.tiler,
@@ -129,7 +129,7 @@ pub async fn render_wgs84_bbox(
         color_formula,
         return_mask,
         unscale,
-        &crate::ortho::OrthoOptions::default(),
+        &cogzilla_tiler::ortho::OrthoOptions::default(),
     )
     .await
 }
@@ -150,7 +150,7 @@ pub async fn render_wgs84_bbox_with_ortho(
     color_formula: Option<&ColorFormula>,
     return_mask: bool,
     unscale: bool,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<Bytes, EngineError> {
     render_bbox_impl_with_ortho(
         engine,
@@ -204,7 +204,7 @@ pub async fn render_mercator_bbox(
         color_formula,
         return_mask,
         unscale,
-        &crate::ortho::OrthoOptions::default(),
+        &cogzilla_tiler::ortho::OrthoOptions::default(),
     )
     .await
 }
@@ -224,7 +224,7 @@ pub async fn render_mercator_bbox_with_ortho(
     color_formula: Option<&ColorFormula>,
     return_mask: bool,
     unscale: bool,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<Bytes, EngineError> {
     render_bbox_impl_with_ortho(
         engine,
@@ -282,7 +282,7 @@ pub async fn render_crs_bbox(
         color_formula,
         return_mask,
         unscale,
-        &crate::ortho::OrthoOptions::default(),
+        &cogzilla_tiler::ortho::OrthoOptions::default(),
     )
     .await
 }
@@ -304,7 +304,7 @@ pub async fn render_crs_bbox_with_ortho(
     color_formula: Option<&ColorFormula>,
     return_mask: bool,
     unscale: bool,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<Bytes, EngineError> {
     render_bbox_impl_with_ortho(
         engine,
@@ -361,7 +361,7 @@ pub async fn render_native_preview(
         color_formula,
         return_mask,
         unscale,
-        &crate::ortho::OrthoOptions::default(),
+        &cogzilla_tiler::ortho::OrthoOptions::default(),
     )
     .await
 }
@@ -444,7 +444,7 @@ pub async fn render_wgs84_bbox_stats_with_ortho(
     unscale: bool,
     description: &str,
     stats_opts: &StatsOptions,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, EngineError> {
     cogzilla_tiler::bbox::render_wgs84_bbox_stats_with_ortho(
         &engine.tiler,
@@ -483,7 +483,7 @@ pub(crate) async fn render_bbox_impl_with_ortho(
     color_formula: Option<&ColorFormula>,
     return_mask: bool,
     unscale: bool,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<Bytes, EngineError> {
     if cogs.len() > 1 && !crate::engine::cogs_share_base_grid(cogs) {
         return Box::pin(crate::multi_asset::render_mixed_grid_bbox_with_ortho(

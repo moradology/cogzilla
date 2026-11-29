@@ -32,13 +32,18 @@ use super::{
 };
 use super::array_type::{ArrayRule, wider_type};
 use super::paint::{Paint, formula_levels, rescale_byte};
-use super::pixel_selection::{Fold, Selected, Selection};
-use super::point_expr::{Kind, Program};
+use cogzilla_catalog::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_tiler::mosaic::FoldGpuExt as _;
+use cogzilla_catalog::point_expr::{Kind, Program};
 use super::zonal::{self, Bins, StatsOptions};
 use crate::engine::{BandRequest, EngineError, MOSAIC_SCENES_AHEAD, TileEngine};
 use crate::stac::{StacItem, stac_item_from_json};
 mod bitemporal;
+pub mod catalog_adapter;
 mod tile;
+
+#[allow(unused_imports)]
+pub use catalog_adapter::PgStacCatalog;
 
 use self::tile::{render_non_mercator_tms_tile, tile};
 use crate::stats::{
@@ -994,11 +999,11 @@ fn collection_search(
             let given: Value = serde_json::from_str(v).map_err(|e| {
                 invalid_param("query", "filter", format!("invalid CQL2 JSON filter: {e}"))
             })?;
-            super::cql2_text::json_to_json(&given).map_err(|e| {
+            cogzilla_catalog::cql2::text::json_to_json(&given).map_err(|e| {
                 invalid_param("query", "filter", format!("invalid CQL2 JSON filter: {e}"))
             })?
         } else {
-            super::cql2_text::to_json(v).map_err(|e| {
+            cogzilla_catalog::cql2::text::to_json(v).map_err(|e| {
                 invalid_param("query", "filter", format!("invalid CQL2 text filter: {e}"))
             })?
         };
@@ -1803,7 +1808,7 @@ const MAX_WORKING_BYTES: usize = 512 * 1024 * 1024;
 /// Refuse a pixel selection over more bands and pixels than it may work in.
 /// A fold for a pixel selection, refused before anything is read when holding every scene
 /// or working through them would take too much.
-fn fold_within_limits<T: super::pixel_selection::Sample>(
+fn fold_within_limits<T: cogzilla_catalog::pixel_selection::Sample>(
     method: Selection,
     quality_expr: Option<&str>,
     scenes: usize,
@@ -1821,7 +1826,9 @@ fn fold_within_limits<T: super::pixel_selection::Sample>(
         }));
     }
     check_working_bytes(Fold::<T>::working_bytes(method, bands, pixels))?;
-    Fold::new(method, bands, pixels, integer).with_quality_expr(quality_expr)
+    Fold::new(method, bands, pixels, integer)
+        .with_quality_expr(quality_expr)
+        .map_err(Into::into)
 }
 
 fn check_working_bytes(bytes: usize) -> Result<(), EngineError> {
@@ -2637,7 +2644,7 @@ impl PlanesTile {
         }
         let (w, h) = self.window.dims();
         Ok(fold.and_then(|(fold, sample_type, widest)| {
-            fold.try_gpu_composite(engine, w, h)
+            fold.try_gpu_composite(&engine.tiler, w, h)
                 .or_else(|| fold.finish())
                 .map(|selected| (selected, sample_type, widest))
         }))
@@ -3898,7 +3905,7 @@ async fn part_image_of(
         };
         // The renderer's picture under `algorithm`, asked for as a GeoTIFF: its RGBA, placed.
         if made.1 == super::GEOTIFF_CONTENT_TYPE && made.0.len() == width * height * 4 {
-            let body = crate::geotiff::encode_geotiff_rgba_with_options(
+            let body = cogzilla_kernel::geotiff::encode_geotiff_rgba_with_options(
                 width as u32,
                 height as u32,
                 &made.0,
@@ -4729,12 +4736,12 @@ enum BandAlgorithm {
 
 impl BandAlgorithm {
     /// The algorithm of that name with its `algorithm_params`, derived exhaustively from
-    /// [`crate::algorithms::ALGORITHMS`]. Returns `Ok(None)` only for an unknown name or
+    /// [`cogzilla_tiler::algorithms::ALGORITHMS`]. Returns `Ok(None)` only for an unknown name or
     /// `normalizedIndex` (handled as band math `(b2 - b1) / (b2 + b1)` by the caller), and an
     /// error when a parameter is outside TiTiler's pydantic bounds.
     fn parse(name: &str, params: Option<&str>) -> Result<Option<Self>, String> {
-        use crate::algorithms::AlgorithmId;
-        let Some(def) = crate::algorithms::lookup_algorithm(name) else {
+        use cogzilla_tiler::algorithms::AlgorithmId;
+        let Some(def) = cogzilla_tiler::algorithms::lookup_algorithm(name) else {
             return Ok(None);
         };
         let params: Value = params.and_then(|p| serde_json::from_str(p).ok()).unwrap_or(Value::Null);
@@ -6151,7 +6158,7 @@ fn point_expression(
     descriptions: &[String],
 ) -> Result<(Vec<Value>, Vec<String>, Vec<String>), String> {
     let numbers: Vec<Option<f64>> = values.iter().map(Value::as_f64).collect();
-    let (results, described) = super::point_expr::apply(expression, &numbers, descriptions)?;
+    let (results, described) = cogzilla_catalog::point_expr::apply(expression, &numbers, descriptions)?;
     let names = (1..=results.len()).map(|i| format!("b{i}")).collect();
     let values = results.into_iter().map(|v| v.map_or(Value::Null, |v| json!(v))).collect();
     Ok((values, names, described))
@@ -6465,9 +6472,9 @@ fn npy_as_geotiff(
     bounds: [f64; 4],
     epsg: u16,
     mask: bool,
-    options: crate::geotiff::GeoTiffWriteOptions,
+    options: cogzilla_kernel::geotiff::GeoTiffWriteOptions,
 ) -> Option<Bytes> {
-    crate::geotiff::encode_geotiff_from_npy_with_options(npy, bounds, epsg, mask, options)
+    cogzilla_kernel::geotiff::encode_geotiff_from_npy_with_options(npy, bounds, epsg, mask, options)
 }
 
 /// [`npy_as_geotiff`] of a route's answer when a GeoTIFF was asked for: the one place a
@@ -6478,7 +6485,7 @@ fn as_geotiff(
     bounds: [f64; 4],
     epsg: u16,
     mask: bool,
-    options: crate::geotiff::GeoTiffWriteOptions,
+    options: cogzilla_kernel::geotiff::GeoTiffWriteOptions,
 ) -> (Bytes, &'static str) {
     if tiff
         && made.1 != super::GEOTIFF_CONTENT_TYPE

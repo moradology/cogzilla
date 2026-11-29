@@ -208,7 +208,7 @@ pub(super) async fn handle_statistics(
             {
                 let u_cols: Vec<f32> = (0..ifd_w).map(|c| c as f32).collect();
                 let v_rows: Vec<f32> = (0..ifd_h).map(|r| r as f32).collect();
-                let coords = crate::gpu_backend::BboxCoordSource::Separable {
+                let coords = cogzilla_tiler::gpu::BboxCoordSource::Separable {
                     u: &u_cols,
                     v: &v_rows,
                 };
@@ -224,18 +224,18 @@ pub(super) async fn handle_statistics(
                 let hist_bins = opts.histogram_bins.clamp(1, 1000);
                 gpu.try_render_bbox(
                     coords,
-                    &crate::gpu_backend::GpuBboxBands::Single {
+                    &cogzilla_tiler::gpu::GpuBboxBands::Single {
                         cache_key,
                         src: &src,
                     },
-                    &crate::gpu_backend::GpuBboxOutput::Stats {
+                    &cogzilla_tiler::gpu::GpuBboxOutput::Stats {
                         resample: ResampleMode::Nearest,
                         num_bins: hist_bins,
                         hist_range: opts.histogram_range,
                         percentiles: &opts.percentiles,
                     },
                 )
-                .and_then(crate::gpu_backend::GpuBboxResult::into_stats)
+                .and_then(cogzilla_tiler::gpu::GpuBboxResult::into_stats)
                 .map(|gs| {
                     engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                     let dtype = if selection.is_temporal() {
@@ -496,7 +496,7 @@ pub(super) async fn handle_post_profile(
 
     if let Some(d) = ds_m
         && d > 0.0
-        && let Some(lvl) = crate::stats::profile::select_zarr_profile_level(
+        && let Some(lvl) = cogzilla_tiler::profile::select_zarr_profile_level(
             &hierarchy,
             q.group.as_deref(),
             Some(&sel_var.name),

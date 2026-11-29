@@ -54,7 +54,7 @@ pub(super) fn build_wms_capabilities(
     let online_href = wms_online_resource(host, raw_query);
     let href_esc = crate::stats::xml_escape(&online_href);
     let [w, s, e, n] = bounds;
-    let [mw, ms, me, mn] = crate::catalog::wgs84_bbox_to_3857(bounds);
+    let [mw, ms, me, mn] = cogzilla_catalog::catalog::wgs84_bbox_to_3857(bounds);
     let extra_crs = match native_epsg {
         Some(code) if code != 4326 && code != 3857 => {
             format!("      <CRS>EPSG:{code}</CRS>\n")

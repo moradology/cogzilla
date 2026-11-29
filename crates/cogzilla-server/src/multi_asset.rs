@@ -13,7 +13,8 @@ use crate::stats::{
     resolve_cog_grid_for_bbox,
 };
 
-/// Sample one slot (`Cog` or `Zarr`) into a `(w * h)` `f32` plane in `(eff_bbox, eff_crs)`.
+/// Sample one slot (`Cog` or `Zarr`) into a `(w * h)` `f32` plane in `(eff_bbox, eff_crs)`,
+/// delegating directly to [`cogzilla_tiler::stac::multi_asset::sample_slot_plane_mode`].
 #[allow(clippy::too_many_arguments)]
 async fn sample_slot_plane(
     engine: &TileEngine,
@@ -28,7 +29,7 @@ async fn sample_slot_plane(
     nodata_override: Option<f32>,
     return_mask: bool,
     sub_unscale: bool,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
     native_preview: bool,
 ) -> Result<Vec<f32>, EngineError> {
     sample_slot_plane_mode(
@@ -65,68 +66,47 @@ async fn sample_slot_plane_mode(
     nodata_override: Option<f32>,
     return_mask: bool,
     sub_unscale: bool,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
     native_preview: bool,
     complex_mode: Option<cogzilla_raster::ComplexMode>,
 ) -> Result<Vec<f32>, EngineError> {
-    match asset {
-        StacRasterAsset::Cog(cog) => {
-            let single_cog = [cog.clone()];
-            let single_band = match complex_mode {
-                Some(mode) => BandRequest::Complex {
-                    band_1based: src_band,
-                    mode,
-                    rescale: (0.0, 1.0),
-                    colormap: ColormapName::Grayscale,
-                },
-                None => BandRequest::Single {
-                    band_1based: src_band,
-                    rescale: (0.0, 1.0),
-                    colormap: ColormapName::Grayscale,
-                },
-            };
-            let raw = Box::pin(render_bbox_impl_with_ortho(
-                engine,
-                &single_cog,
-                eff_bbox,
-                eff_crs,
-                native_preview,
-                w as u32,
-                h as u32,
-                poly_mask,
-                &single_band,
-                resample,
-                OutputFormat::RawF32,
-                nodata_override,
-                None,
-                None,
-                return_mask,
-                sub_unscale,
-                ortho,
-            ))
-            .await?;
-            let mut vals = vec![f32::NAN; w * h];
-            for (i, chunk) in raw.chunks_exact(4).take(w * h).enumerate() {
-                vals[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            }
-            Ok(vals)
-        }
-        StacRasterAsset::Zarr(zarr) => {
-            crate::http::zarr::sample_zarr_plane(
-                zarr,
-                eff_bbox,
-                eff_crs,
-                w as u32,
-                h as u32,
-                poly_mask,
-                resample,
-                nodata_override,
-                sub_unscale,
-                native_preview,
-            )
-            .await
-        }
+    if native_preview
+        && let StacRasterAsset::Zarr(zarr) = asset
+    {
+        return crate::http::zarr::sample_zarr_plane(
+            zarr,
+            eff_bbox,
+            eff_crs,
+            w as u32,
+            h as u32,
+            poly_mask,
+            resample,
+            nodata_override,
+            sub_unscale,
+            true,
+        )
+        .await;
     }
+    let tiler_asset = asset.to_tiler_asset();
+    cogzilla_tiler::stac::multi_asset::sample_slot_plane_mode(
+        &engine.tiler,
+        &tiler_asset,
+        src_band,
+        eff_bbox,
+        eff_crs,
+        w,
+        h,
+        poly_mask,
+        resample,
+        nodata_override,
+        return_mask,
+        sub_unscale,
+        ortho,
+        native_preview,
+        complex_mode,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 /// Sample footprint mask (`true` where pixel lands inside `asset` and optional `poly_mask`).
@@ -140,7 +120,7 @@ async fn sample_slot_footprint(
     h: usize,
     poly_mask: Option<&PolygonMask>,
     mask_band: &BandRequest,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<Vec<bool>, EngineError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
@@ -194,7 +174,7 @@ async fn resolve_expr_footprint_mask(
     h: usize,
     poly_mask: Option<&PolygonMask>,
     mask_band: &BandRequest,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
     cache: &mut Vec<(usize, Vec<bool>)>,
 ) -> Result<Vec<bool>, EngineError> {
     let slots: Vec<usize> = if prog.used_bands.is_empty() {
@@ -285,7 +265,7 @@ pub async fn render_multi_asset_bbox(
         return_mask,
         unscale,
         Some(asset_bands),
-        &crate::ortho::OrthoOptions::default(),
+        &cogzilla_tiler::ortho::OrthoOptions::default(),
     )
     .await
 }
@@ -309,7 +289,7 @@ pub async fn render_multi_asset_bbox_with_ortho(
     color_formula: Option<&ColorFormula>,
     return_mask: bool,
     unscale: bool,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<Bytes, EngineError> {
     let w = (width as usize).clamp(1, 4096);
     let h = (height as usize).clamp(1, 4096);
@@ -358,7 +338,7 @@ pub(crate) async fn render_mixed_grid_bbox_with_ortho(
     return_mask: bool,
     unscale: bool,
     asset_bands: Option<&[u16]>,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<Bytes, EngineError> {
     let assets: Vec<StacRasterAsset> = cogs.iter().cloned().map(StacRasterAsset::Cog).collect();
     render_mixed_raster_bbox_with_ortho(
@@ -405,7 +385,7 @@ pub(crate) async fn render_mixed_raster_bbox_with_ortho(
     return_mask: bool,
     unscale: bool,
     asset_bands: Option<&[u16]>,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<Bytes, EngineError> {
     let w = w.clamp(1, 4096);
     let h = h.clamp(1, 4096);
@@ -2022,7 +2002,7 @@ async fn try_render_pansharpen_gpu(
     .with_scale_offset(pan_sc, pan_off);
 
     let ms_cache_key = if ms_grid.single_cog {
-        crate::gpu_backend::GpuBackend::multiband_key(
+        cogzilla_tiler::gpu::GpuBackend::multiband_key(
             ms_grid.primary_id,
             ms_grid.gpu_ifd_idx,
             &ms_src_bands,
@@ -2225,7 +2205,7 @@ async fn render_pansharpen_strips(
                 None,
                 return_mask,
                 unscale,
-                &crate::ortho::OrthoOptions::default(),
+                &cogzilla_tiler::ortho::OrthoOptions::default(),
             ))
             .await?;
             band_strips.push(bytes_to_f32s(&raw, slot_w * slot_h));

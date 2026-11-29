@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 cogzilla-raster = { path = "../cogzilla-raster" }
 thiserror.workspace = true
 serde_json.workspace = true

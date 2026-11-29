@@ -59,7 +59,7 @@ pub async fn compute_statistics_with_options_and_ortho(
     unscale: bool,
     nodata_override: Option<f32>,
     opts: &StatsOptions,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, EngineError> {
     Box::pin(cogzilla_tiler::statistics::compute_statistics_with_options_and_ortho(
         &engine.tiler,

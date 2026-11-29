@@ -49,7 +49,7 @@ pub async fn sample_cog_points_at_ifd_with_ortho(
     unscale: bool,
     nodata_override: Option<f32>,
     max_blocks: usize,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<SampledPointMatrix, EngineError> {
     cogzilla_tiler::point_batch::sample_cog_points_at_ifd_with_ortho(
         &engine.tiler,

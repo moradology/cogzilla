@@ -73,19 +73,19 @@ fn asset_crs_and_bounds(
     engine: &TileEngine,
     asset: &StacRasterAsset,
 ) -> Result<(cogzilla_proj::CrsModel, u32, u32, [f64; 4], f64, Option<u16>, Option<[f64; 4]>), EngineError> {
-    asset_crs_and_bounds_with_ortho(engine, asset, &crate::ortho::OrthoOptions::default())
+    asset_crs_and_bounds_with_ortho(engine, asset, &cogzilla_tiler::ortho::OrthoOptions::default())
 }
 
 fn asset_crs_and_bounds_with_ortho(
     engine: &TileEngine,
     asset: &StacRasterAsset,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<(cogzilla_proj::CrsModel, u32, u32, [f64; 4], f64, Option<u16>, Option<[f64; 4]>), EngineError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
             let crs = engine.get_or_build_crs(cog)?;
             let full = cog.index.full_res();
-            let wgs84 = crate::ortho::cog_wgs84_bounds_with_ortho(engine, cog, ortho)?;
+            let wgs84 = cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, cog, ortho)?;
             let coarsest = cog.index.ifds.last().unwrap();
             let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
                 .max(full.height as f64 / coarsest.height.max(1) as f64);
@@ -120,11 +120,12 @@ fn asset_zoom_range(
     engine: &TileEngine,
     asset: &StacRasterAsset,
     tms: &crate::tms::TmsDef,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<(u8, u8), EngineError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
-            crate::ortho::cog_tms_zoom_range_with_ortho(engine, cog, tms.id, ortho)
+            cogzilla_tiler::ortho::cog_tms_zoom_range_with_ortho(&engine.tiler, cog, tms.id, ortho)
+                .map_err(Into::into)
         }
         StacRasterAsset::Zarr(z) => Ok(crate::http::zarr::zarr_zoom_range(tms, z)),
     }
@@ -140,7 +141,7 @@ fn primary_query_dims_with_ortho(
     max_size: u32,
     req_w: Option<u32>,
     req_h: Option<u32>,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> (u32, u32) {
     match asset {
         StacRasterAsset::Cog(cog) => {
@@ -209,13 +210,13 @@ fn asset_info_json(
     engine: &TileEngine,
     asset: &StacRasterAsset,
     bounds_crs: Option<&(cogzilla_proj::CrsModel, u16)>,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, EngineError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
             let mut info = build_cog_info_with_ortho(engine, cog, ortho)?;
             if bounds_crs.is_some() {
-                let wgs84 = crate::ortho::cog_wgs84_bounds_with_ortho(engine, cog, ortho)?;
+                let wgs84 = cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, cog, ortho)?;
                 apply_info_bounds_crs(&mut info, wgs84, bounds_crs)?;
             }
             Ok(info)
@@ -240,7 +241,7 @@ async fn asset_intersects_tile(
     tile_size: u32,
     dst_crs: &cogzilla_proj::CrsModel,
     tile_bbox: [f64; 4],
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<bool, EngineError> {
     match asset {
         StacRasterAsset::Cog(cog) => tile_intersects_cog_with_ortho(engine, cog, tms, coord, buffer, tile_size, ortho),
@@ -460,7 +461,7 @@ fn check_epochs_intersect_wgs84(
         if epoch_hit[pos] {
             continue;
         }
-        if let Ok(b) = asset.wgs84_bounds_with_ortho(engine, &crate::ortho::OrthoOptions::default())
+        if let Ok(b) = asset.wgs84_bounds_with_ortho(engine, &cogzilla_tiler::ortho::OrthoOptions::default())
             && wgs84_boxes_intersect(b, query_wgs)
         {
             epoch_hit[pos] = true;
@@ -493,7 +494,7 @@ async fn check_epochs_intersect_tile(
     tile_size: u32,
     dst_crs: &cogzilla_proj::CrsModel,
     tile_bbox: [f64; 4],
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<bool, EngineError> {
     let mut epoch_hit = vec![false; referenced_epochs.len()];
     let mut any_intersects = false;
@@ -973,7 +974,7 @@ where
         (Method::GET, ["statistics"]) => async {
             if matches!(&stac_source, StacSource::Urls(urls) if urls.len() > 1) {
                 let mut pq_stac = pq.clone();
-                let dem_def = pq_stac.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
+                let dem_def = pq_stac.algorithm.as_deref().and_then(cogzilla_tiler::algorithms::lookup_algorithm);
                 if let Some(def) = dem_def
                     && def.is_visual_only()
                 {
@@ -985,10 +986,10 @@ where
                 let is_spatial_alg = dem_def.is_some_and(|d| {
                     matches!(
                         d.kind,
-                        crate::algorithms::AlgorithmKind::Dem | crate::algorithms::AlgorithmKind::Windowed
+                        cogzilla_tiler::algorithms::AlgorithmKind::Dem | cogzilla_tiler::algorithms::AlgorithmKind::Windowed
                     ) || matches!(
                         d.id,
-                        crate::algorithms::AlgorithmId::LuptonRgb | crate::algorithms::AlgorithmId::Pansharpen
+                        cogzilla_tiler::algorithms::AlgorithmId::LuptonRgb | cogzilla_tiler::algorithms::AlgorithmId::Pansharpen
                     )
                 });
                 if pq_stac.expr_raw.is_none() && pq_stac.algorithm.is_none() && pq_stac.asset_exprs.is_empty() {
@@ -1242,7 +1243,7 @@ where
             {
                 pgstac::check_item_band_math_names(expression)?;
             }
-            let dem_def = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
+            let dem_def = pq.algorithm.as_deref().and_then(cogzilla_tiler::algorithms::lookup_algorithm);
             if let Some(def) = dem_def
                 && def.is_visual_only()
             {
@@ -1252,22 +1253,22 @@ where
                 )));
             }
             let is_dem_alg = dem_def.is_some_and(|d| {
-                d.kind == crate::algorithms::AlgorithmKind::Dem
+                d.kind == cogzilla_tiler::algorithms::AlgorithmKind::Dem
                     || matches!(
                         d.id,
-                        crate::algorithms::AlgorithmId::LuptonRgb
-                            | crate::algorithms::AlgorithmId::Pansharpen
+                        cogzilla_tiler::algorithms::AlgorithmId::LuptonRgb
+                            | cogzilla_tiler::algorithms::AlgorithmId::Pansharpen
                     )
             });
             let is_spatial_alg = dem_def.is_some_and(|d| {
                 matches!(
                     d.kind,
-                    crate::algorithms::AlgorithmKind::Dem
-                        | crate::algorithms::AlgorithmKind::Windowed
+                    cogzilla_tiler::algorithms::AlgorithmKind::Dem
+                        | cogzilla_tiler::algorithms::AlgorithmKind::Windowed
                 ) || matches!(
                     d.id,
-                    crate::algorithms::AlgorithmId::LuptonRgb
-                        | crate::algorithms::AlgorithmId::Pansharpen
+                    cogzilla_tiler::algorithms::AlgorithmId::LuptonRgb
+                        | cogzilla_tiler::algorithms::AlgorithmId::Pansharpen
                 )
             });
             if is_spatial_alg {
@@ -1531,8 +1532,8 @@ where
                         pgstac::check_item_band_math_names(expression)?;
                     }
                     let is_dem_alg = pq.algorithm.as_deref().is_some_and(|a| {
-                        crate::algorithms::lookup_algorithm(a)
-                            .is_some_and(|d| d.kind == crate::algorithms::AlgorithmKind::Dem)
+                        cogzilla_tiler::algorithms::lookup_algorithm(a)
+                            .is_some_and(|d| d.kind == cogzilla_tiler::algorithms::AlgorithmKind::Dem)
                     });
                     if is_dem_alg {
                         let mut pq_dem = pq.clone();
@@ -2281,7 +2282,7 @@ where
                     )
                     .await?;
                     if !intersects {
-                        let b = crate::ortho::cog_wgs84_bounds_with_ortho(&engine, &cogs[0], &ortho)
+                        let b = cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, &cogs[0], &ortho)
                             .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
                         return Err(EngineError::NotFound(format!(
                             "Tile {tms}/{z}/{x}/{y} is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
@@ -3038,7 +3039,7 @@ where
             let (crs, full_w, full_h, prim_wgs, _, nat_epsg, nat_bbox_opt) =
                 asset_crs_and_bounds_with_ortho(&engine, grid_asset, &ortho)?;
             let rpc_active = first_cog
-                .map(|c| crate::ortho::resolve_cog_rpc(c, &ortho))
+                .map(|c| cogzilla_tiler::ortho::resolve_cog_rpc(c, &ortho))
                 .transpose()?
                 .flatten()
                 .is_some();
@@ -3193,7 +3194,7 @@ where
             let (crs, _, _, prim_wgs, _, nat_epsg, nat_bbox_opt) =
                 asset_crs_and_bounds_with_ortho(&engine, grid_asset, &ortho)?;
             let rpc_active = first_cog
-                .map(|c| crate::ortho::resolve_cog_rpc(c, &ortho))
+                .map(|c| cogzilla_tiler::ortho::resolve_cog_rpc(c, &ortho))
                 .transpose()?
                 .flatten()
                 .is_some();
@@ -3828,7 +3829,7 @@ where
     let multi_epoch = matches!(&stac_source, StacSource::Urls(urls) if urls.len() > 1);
     let (pq, items_vec, names, assets, cogs_opt, post_slots, slot_epochs, referenced_epochs, footprint_mode, post_expr_progs, post_hist, is_dem_alg, dem_slots, entry_opts) =
         if multi_epoch {
-            let dem_def = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
+            let dem_def = pq.algorithm.as_deref().and_then(cogzilla_tiler::algorithms::lookup_algorithm);
             if let Some(def) = dem_def
                 && def.is_visual_only()
             {
@@ -3840,8 +3841,8 @@ where
             let is_dem_alg = dem_def.is_some_and(|d| {
                 matches!(
                     d.kind,
-                    crate::algorithms::AlgorithmKind::Dem | crate::algorithms::AlgorithmKind::Windowed
-                ) || d.id == crate::algorithms::AlgorithmId::LuptonRgb
+                    cogzilla_tiler::algorithms::AlgorithmKind::Dem | cogzilla_tiler::algorithms::AlgorithmKind::Windowed
+                ) || d.id == cogzilla_tiler::algorithms::AlgorithmId::LuptonRgb
             });
             let mut pq_stac = pq;
             let raw_no_expr = pq_stac.expr_raw.is_none()
@@ -3959,7 +3960,7 @@ where
                 ResolvedAssets::Mixed(assets) => (None, assets),
             };
 
-            let dem_def = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
+            let dem_def = pq.algorithm.as_deref().and_then(cogzilla_tiler::algorithms::lookup_algorithm);
             if let Some(def) = dem_def
                 && def.is_visual_only()
             {
@@ -3971,8 +3972,8 @@ where
             let is_dem_alg = dem_def.is_some_and(|d| {
                 matches!(
                     d.kind,
-                    crate::algorithms::AlgorithmKind::Dem | crate::algorithms::AlgorithmKind::Windowed
-                ) || d.id == crate::algorithms::AlgorithmId::LuptonRgb
+                    cogzilla_tiler::algorithms::AlgorithmKind::Dem | cogzilla_tiler::algorithms::AlgorithmKind::Windowed
+                ) || d.id == cogzilla_tiler::algorithms::AlgorithmId::LuptonRgb
             });
             let mut post_hist = None;
             let (cogs_opt, assets, post_slots, math) = if is_dem_alg {
@@ -4115,7 +4116,7 @@ where
                     let mut bands = build_band_request(&pq_clone, db, assets_c[0].sample_type())?;
                     if mask.is_empty() {
                         let alg_name = alg_c.as_deref().unwrap_or("algorithm");
-                        let nb = crate::algorithms::lookup_algorithm(alg_name)
+                        let nb = cogzilla_tiler::algorithms::lookup_algorithm(alg_name)
                             .and_then(|d| d.out_bands)
                             .unwrap_or(1) as usize;
                         let mut map = serde_json::Map::new();

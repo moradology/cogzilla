@@ -429,7 +429,7 @@ pub(super) fn require_tms(tms_id: &str) -> Result<&'static TmsDef, ZarrError> {
 }
 
 fn zoom_range_for_zarr(tms: &TmsDef, geo: &ZarrGeo, _width: u32, _height: u32) -> (u8, u8) {
-    super::grid::zoom_range_for_zarr_geo(tms, geo)
+    cogzilla_tiler::zarr::grid::zoom_range_for_zarr_geo(tms, geo)
 }
 
 pub(super) async fn handle_tileset_list(

@@ -581,7 +581,7 @@ fn mk_synthetic_scene_tif(bbox: [f64; 4], w: u32, h: u32, west_cool: bool) -> Ve
             }
         }
     }
-    cogzilla_server::geotiff::encode_geotiff_rgba(w, h, &rgba, bbox, 4326, false).to_vec()
+    cogzilla_kernel::geotiff::encode_geotiff_rgba(w, h, &rgba, bbox, 4326, false).to_vec()
 }
 
 fn run_on_large_stack<F>(f: F)
@@ -851,7 +851,7 @@ fn mk_single_band_tif(bbox: [f64; 4], w: u32, h: u32, val: f64) -> Vec<u8> {
     let raw: Vec<u8> = std::iter::repeat_n((val as f32).to_le_bytes(), (w as usize) * (h as usize))
         .flatten()
         .collect();
-    cogzilla_server::geotiff::encode_geotiff_f32(w, h, &raw, bbox, 4326, false).to_vec()
+    cogzilla_kernel::geotiff::encode_geotiff_f32(w, h, &raw, bbox, 4326, false).to_vec()
 }
 
 #[test]

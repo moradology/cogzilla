@@ -1864,8 +1864,8 @@ async fn handle_tile(
     };
 
     if let Some(ref alg_name) = pq.algorithm
-        && let Some(def) = crate::algorithms::lookup_algorithm(alg_name)
-        && def.kind == crate::algorithms::AlgorithmKind::Dem
+        && let Some(def) = cogzilla_tiler::algorithms::lookup_algorithm(alg_name)
+        && def.kind == cogzilla_tiler::algorithms::AlgorithmKind::Dem
         && terrain_encoding.is_none()
     {
         return Err(PmTilesRouteError::BadRequest(format!(
@@ -2043,14 +2043,14 @@ async fn render_pmtiles_decoded(
 ) -> Result<(Bytes, &'static str), PmTilesRouteError> {
     let n_tiles = 1u32 << (z as u32);
     let needs_dem_halo = pq.algorithm.as_deref().is_some_and(|a| {
-        crate::algorithms::lookup_algorithm(a).is_some_and(|d| {
+        cogzilla_tiler::algorithms::lookup_algorithm(a).is_some_and(|d| {
             d.dem_margin.is_some()
-                || (d.kind == crate::algorithms::AlgorithmKind::Dem
+                || (d.kind == cogzilla_tiler::algorithms::AlgorithmKind::Dem
                     && !matches!(
                         d.id,
-                        crate::algorithms::AlgorithmId::Terrarium
-                            | crate::algorithms::AlgorithmId::TerrainRgb
-                            | crate::algorithms::AlgorithmId::Contours
+                        cogzilla_tiler::algorithms::AlgorithmId::Terrarium
+                            | cogzilla_tiler::algorithms::AlgorithmId::TerrainRgb
+                            | cogzilla_tiler::algorithms::AlgorithmId::Contours
                     ))
         })
     });
@@ -2505,7 +2505,7 @@ fn finalize_pmtiles_output(
     out_dim: u32,
     bbox_3857: [f64; 4],
     return_mask: bool,
-    tiff_options: crate::geotiff::GeoTiffWriteOptions,
+    tiff_options: cogzilla_kernel::geotiff::GeoTiffWriteOptions,
 ) -> Bytes {
     if content_type != GEOTIFF_CONTENT_TYPE
         && matches!(eff_fmt, OutputFormat::Npy)

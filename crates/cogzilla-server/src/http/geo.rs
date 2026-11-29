@@ -11,9 +11,9 @@ pub(crate) use cogzilla_zonal::parse_coord_crs_with_epsg;
 pub(super) fn dataset_native_crs_and_bounds_with_ortho(
     engine: &TileEngine,
     cog: &cogzilla_io::OpenedCog,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<(cogzilla_proj::CrsModel, Option<u16>, [f64; 4]), EngineError> {
-    if let Some(resolved) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
+    if let Some(resolved) = cogzilla_tiler::ortho::resolve_cog_rpc(cog, ortho)? {
         let full = cog.index.full_res();
         let rb = resolved
             .model
@@ -491,10 +491,10 @@ pub(super) fn tile_intersects_cog_with_ortho(
     tile: TileCoord,
     buffer: f32,
     tile_size: u32,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<bool, EngineError> {
     let full = cog.index.full_res();
-    if let Some(resolved) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
+    if let Some(resolved) = cogzilla_tiler::ortho::resolve_cog_rpc(cog, ortho)? {
         let (dst_crs, tb) = if let Some(tms_def) = crate::tms::lookup_tms(tms) {
             let Some(tb) = tms_def.tile_bounds(tile.z, tile.x, tile.y, buffer, tile_size) else {
                 return Ok(false);
@@ -506,7 +506,7 @@ pub(super) fn tile_intersects_cog_with_ortho(
                 web_mercator_buffered_3857_bbox(tile.z, tile.x, tile.y, buffer, tile_size),
             )
         };
-        return Ok(crate::ortho::tile_box_intersects_rpc(
+        return Ok(cogzilla_tiler::ortho::tile_box_intersects_rpc(
             &resolved.model,
             full.width,
             full.height,

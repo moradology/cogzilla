@@ -11,7 +11,7 @@ pub use cogzilla_tiler::auto_rescale::{
     AutoRescaleCache, MAX_SAMPLE_BLOCKS, MAX_SKETCH_SAMPLES, quantile_from_sorted,
 };
 
-use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
+use cogzilla_tiler::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
 use crate::engine::{EngineError, TileEngine};
 use crate::http::query::{ParsedQuery, RescaleSpec};
 

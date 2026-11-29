@@ -232,7 +232,7 @@ fn resolve_contour_bbox_dims(
 ) -> Result<([f64; 4], CrsModel, CrsModel, u32, u32), EngineError> {
     let ortho = pq.ortho_options();
     let crs = engine.get_or_build_crs(primary_cog)?;
-    let ds_wgs = crate::ortho::cog_wgs84_bounds_with_ortho(engine, primary_cog, &ortho)?;
+    let ds_wgs = cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, primary_cog, &ortho)?;
     let (dst_crs, dst_epsg) = pq
         .dst_crs
         .clone()

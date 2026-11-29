@@ -157,7 +157,7 @@ pub(super) fn over_results(
     let whole = typed.and_then(|kind| whole_numbers(kind, false));
     let kind = typed.and_then(|kind| {
         let cast = if alg == "cast" { super::array_type::cast_type(cast_dtype) } else { None };
-        crate::algorithms::lookup_algorithm(&alg)?.out_dtype.resolve(cast, kind)
+        cogzilla_tiler::algorithms::lookup_algorithm(&alg)?.out_dtype.resolve(cast, kind)
     });
     if !one_output {
         let one = integer_band(&alg, 1, whole, cast_dtype).0;

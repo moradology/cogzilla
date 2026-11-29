@@ -481,7 +481,7 @@ async fn stac_mosaicjson_zarr_and_coord_crs_work_end_to_end() {
     let mut tiles_map = serde_json::Map::new();
     for ty in ty_min..=ty_max {
         for tx in tx_min..=tx_max {
-            let qk = cogzilla_server::catalog::tile_to_quadkey(8, tx, ty);
+            let qk = cogzilla_catalog::catalog::tile_to_quadkey(8, tx, ty);
             tiles_map.insert(qk, json!([tif_a.to_string_lossy(), tif_b.to_string_lossy()]));
         }
     }

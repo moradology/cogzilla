@@ -57,7 +57,7 @@ pub async fn sample_cog_scalar_grid_with_ortho(
     resample: ResampleMode,
     nodata_override: Option<f32>,
     unscale: bool,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<Vec<f64>, EngineError> {
     cogzilla_tiler::vector::sample_cog_scalar_grid_with_ortho(
         &engine.tiler,

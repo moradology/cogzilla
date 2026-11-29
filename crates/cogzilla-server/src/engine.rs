@@ -18,7 +18,7 @@ pub use cogzilla_tiler::cog::{
     format_float_tile, needs_source_unscale, resample_fetch_margin, run_cpu_render,
 };
 
-use crate::catalog::{MosaicJsonCatalog, SceneCatalog};
+use cogzilla_catalog::catalog::{MosaicJsonCatalog, SceneCatalog};
 use crate::tile_cache::TileCache;
 
 /// The most scenes of a mosaic that are read at once.
@@ -166,7 +166,7 @@ pub struct TileEngine {
     pub stac_cache: DashMap<String, Arc<crate::stac::StacItem>, ahash::RandomState>,
     pub mosaicjson_cache: DashMap<String, Arc<MosaicJsonCatalog>, ahash::RandomState>,
     pub geoparquet_cache:
-        DashMap<String, Arc<crate::geoparquet_catalog::GeoparquetCatalog>, ahash::RandomState>,
+        DashMap<String, Arc<cogzilla_catalog::geoparquet::GeoparquetCatalog>, ahash::RandomState>,
     pub tile_cache: Arc<TileCache>,
     pub auto_rescale_cache: Arc<cogzilla_tiler::AutoRescaleCache>,
     tile_cache_epoch: AtomicU64,
@@ -174,7 +174,7 @@ pub struct TileEngine {
     #[cfg(feature = "pgstac")]
     pgstac: std::sync::OnceLock<Arc<cogzilla_pgstac::PgStac>>,
     pub aimd: crate::aimd::AimdLimiter,
-    pub gpu: Option<Arc<crate::gpu_backend::GpuBackend>>,
+    pub gpu: Option<Arc<cogzilla_tiler::gpu::GpuBackend>>,
 }
 
 impl TileEngine {
@@ -215,7 +215,7 @@ impl TileEngine {
     /// Returns the active GPU backend when the `gpu` feature is enabled and hardware initialized,
     /// or `None` on CPU-only builds / hosts without a usable GPU.
     #[inline]
-    pub fn accelerated(&self) -> Option<&crate::gpu_backend::GpuBackend> {
+    pub fn accelerated(&self) -> Option<&cogzilla_tiler::gpu::GpuBackend> {
         self.gpu.as_deref()
     }
 
@@ -371,7 +371,7 @@ impl TileEngine {
         &self,
         cog: &OpenedCog,
         req: &TileRequest,
-        ortho: &crate::ortho::OrthoOptions,
+        ortho: &cogzilla_tiler::ortho::OrthoOptions,
     ) -> Result<Bytes, EngineError> {
         Box::pin(self.tiler.render_tile_with_ortho(cog, req, ortho))
             .await

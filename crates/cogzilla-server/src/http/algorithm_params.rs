@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 
-use crate::algorithms::{ParamDef, ParamKind, lookup_algorithm};
+use cogzilla_tiler::algorithms::{ParamDef, ParamKind, lookup_algorithm};
 
 /// A value as Python writes it in pydantic's messages, and the name of its type.
 fn python(v: &Value) -> (String, &'static str) {
