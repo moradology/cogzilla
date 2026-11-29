@@ -9,13 +9,17 @@
 pub mod contours;
 pub mod coverage;
 pub mod dem;
+pub mod pansharpen;
 pub mod speckle;
+pub mod temporal;
 pub use contours::{
     ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, march_contours,
 };
 pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb};
 pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
+pub use pansharpen::{PansharpenMethod, PansharpenParams};
 pub use speckle::SpeckleAlgorithm;
+pub use temporal::TemporalOp;
 
 /// Pixel sample type shared by TIFF/COG, Zarr, kernel, codec, and server layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -560,7 +564,8 @@ mod tests {
         assert_eq!(DemAlgorithm::Roughness { normalize: false }.gpu_mode(), Some(9));
         assert_eq!(DemAlgorithm::Roughness { normalize: true }.gpu_submode(), 1);
         assert_eq!(DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }.gpu_mode(), Some(10));
-        assert_eq!(DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false }.gpu_mode(), None);
+        assert_eq!(DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false }.gpu_mode(), Some(12));
+        assert_eq!(DemAlgorithm::Tpi { radius: 64, radius_m: None, normalize: false }.gpu_mode(), None);
         assert_eq!(
             DemAlgorithm::Tpi { radius: 1, radius_m: Some(600.0), normalize: true }
                 .resolve_for_pixel_size(50.0),
@@ -668,7 +673,7 @@ mod tests {
         assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.is_colorized_rgba());
         assert_eq!(
             DemAlgorithm::Contours { increment: 10.0, thickness: 1, minz: 0.0, maxz: 100.0 }.gpu_mode(),
-            None
+            Some(11)
         );
 
         assert!(DemAlgorithm::Terrarium.is_terrain_rgb_encoding());

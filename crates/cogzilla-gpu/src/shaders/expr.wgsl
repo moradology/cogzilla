@@ -33,137 +33,6 @@ struct ExprParams {
 @group(0) @binding(5) var<storage, read> lut_u32: array<u32>;
 @group(0) @binding(6) var<storage, read_write> dst_words: array<u32>;
 
-fn sample_checked(band: u32, x: i32, y: i32) -> f32 {
-    if (x < 0 || y < 0 || x >= i32(params.src_w) || y >= i32(params.src_h)) {
-        return nan_f32();
-    }
-    return bands_slab[band * params.band_stride + u32(y) * params.src_stride + u32(x)];
-}
-
-fn sample_bilinear_raw(band: u32, u: f32, v: f32) -> f32 {
-    let x0_f = floor(u);
-    let y0_f = floor(v);
-    let x0 = i32(x0_f);
-    let y0 = i32(y0_f);
-    let fx = u - x0_f;
-    let fy = v - y0_f;
-
-    let v00 = sample_checked(band, x0, y0);
-    let v10 = sample_checked(band, x0 + 1, y0);
-    let v01 = sample_checked(band, x0, y0 + 1);
-    let v11 = sample_checked(band, x0 + 1, y0 + 1);
-
-    let w00 = (1.0 - fx) * (1.0 - fy);
-    let w10 = fx * (1.0 - fy);
-    let w01 = (1.0 - fx) * fy;
-    let w11 = fx * fy;
-
-    let w_lim = i32(params.src_w);
-    let h_lim = i32(params.src_h);
-    let in0x = x0 >= 0 && x0 < w_lim;
-    let in1x = x0 + 1 >= 0 && x0 + 1 < w_lim;
-    let in0y = y0 >= 0 && y0 < h_lim;
-    let in1y = y0 + 1 >= 0 && y0 + 1 < h_lim;
-
-    var sum = 0.0;
-    var wsum = 0.0;
-    var wtot = 0.0;
-    if (in0x && in0y) { wtot += w00; if (!is_nan_f32(v00)) { sum += v00 * w00; wsum += w00; } }
-    if (in1x && in0y) { wtot += w10; if (!is_nan_f32(v10)) { sum += v10 * w10; wsum += w10; } }
-    if (in0x && in1y) { wtot += w01; if (!is_nan_f32(v01)) { sum += v01 * w01; wsum += w01; } }
-    if (in1x && in1y) { wtot += w11; if (!is_nan_f32(v11)) { sum += v11 * w11; wsum += w11; } }
-
-    if (wsum >= 0.5 * wtot && wsum > 1e-6) {
-        return sum / wsum;
-    }
-    return nan_f32();
-}
-
-fn sample_cubic(band: u32, u: f32, v: f32) -> f32 {
-    if (!in_sample_extent(u, v)) {
-        return nan_f32();
-    }
-    let x0_f = floor(u);
-    let y0_f = floor(v);
-    let x0 = i32(x0_f);
-    let y0 = i32(y0_f);
-    let wx = cubic_weights(u - x0_f);
-    let wy = cubic_weights(v - y0_f);
-
-    var acc = 0.0;
-    for (var j: i32 = 0; j < 4; j = j + 1) {
-        let ry = y0 + j - 1;
-        var row_acc = 0.0;
-        for (var i: i32 = 0; i < 4; i = i + 1) {
-            let s = sample_checked(band, x0 + i - 1, ry);
-            if (is_nan_f32(s)) {
-                return sample_bilinear_raw(band, u, v);
-            }
-            row_acc += s * wx[i];
-        }
-        acc += row_acc * wy[j];
-    }
-    return acc;
-}
-
-fn sample_lanczos3(band: u32, u: f32, v: f32) -> f32 {
-    if (!in_sample_extent(u, v)) {
-        return nan_f32();
-    }
-    let x0_f = floor(u);
-    let y0_f = floor(v);
-    let x0 = i32(x0_f);
-    let y0 = i32(y0_f);
-    let fx = u - x0_f;
-    let fy = v - y0_f;
-
-    var wx: array<f32, 6>;
-    var wy: array<f32, 6>;
-    for (var k: i32 = 0; k < 6; k = k + 1) {
-        let d = f32(k - 2);
-        wx[k] = lanczos3_weight(d - fx);
-        wy[k] = lanczos3_weight(d - fy);
-    }
-
-    var sum = 0.0;
-    var wsum = 0.0;
-    for (var j: i32 = 0; j < 6; j = j + 1) {
-        let ry = y0 + j - 2;
-        let wyj = wy[j];
-        for (var i: i32 = 0; i < 6; i = i + 1) {
-            let s = sample_checked(band, x0 + i - 2, ry);
-            if (!is_nan_f32(s)) {
-                let w = wx[i] * wyj;
-                sum += s * w;
-                wsum += w;
-            }
-        }
-    }
-
-    if (wsum >= 0.5) {
-        return sum / wsum;
-    }
-    return sample_bilinear_raw(band, u, v);
-}
-
-fn sample_band(band: u32, u: f32, v: f32) -> f32 {
-    if (params.resample_mode == 0u) {
-        if (!in_sample_extent(u, v)) {
-            return nan_f32();
-        }
-        return sample_bilinear_raw(band, u, v);
-    } else if (params.resample_mode == 1u) {
-        return sample_cubic(band, u, v);
-    } else if (params.resample_mode == 3u) {
-        if (!in_sample_extent(u, v)) {
-            return nan_f32();
-        }
-        return sample_checked(band, i32(floor(u + 0.5)), i32(floor(v + 0.5)));
-    } else {
-        return sample_lanczos3(band, u, v);
-    }
-}
-
 fn eval_expr_vm(u: f32, v: f32) -> f32 {
     var bvals: array<f32, 8>;
     let nb = min(params.num_bands, 8u);
@@ -240,66 +109,37 @@ fn expr_eval_indexed_u8(@builtin(global_invocation_id) gid: vec3<u32>) {
     dst_words[py * words_per_row + word_x] = packed;
 }
 
-// ---- CIE LCH (D65) Saturation matching cogzilla-kernel::color_formula ----
-
-fn srgb_to_lin(u: f32) -> f32 {
-    if (u <= 0.04045) {
-        return u * (1.0 / 12.92);
+fn eval_lupton_rgb(vr: f32, vg: f32, vb: f32) -> vec3<f32> {
+    let rl = max(vr - params.rgb_min.x, 0.0);
+    let gl = max(vg - params.rgb_min.y, 0.0);
+    let bl = max(vb - params.rgb_min.z, 0.0);
+    let q = max(params.rgb_inv_255.x, 1e-6);
+    let stretch = max(params.rgb_inv_255.y, 1e-6);
+    let i_val = (rl + gl + bl) * (1.0 / 3.0);
+    var rf = 0.0;
+    var gf = 0.0;
+    var bf = 0.0;
+    if (i_val > 0.0) {
+        let qi = q * i_val;
+        let x = qi / stretch;
+        let ax = select(log(2.0 * x), log(x + sqrt(x * x + 1.0)), x < 1e12);
+        let s = ax / qi;
+        rf = rl * s;
+        gf = gl * s;
+        bf = bl * s;
+        let m = max(rf, max(gf, bf));
+        if (m > 1.0) {
+            let inv_m = 1.0 / m;
+            rf *= inv_m;
+            gf *= inv_m;
+            bf *= inv_m;
+        }
     }
-    return pow((u + 0.055) * (1.0 / 1.055), 2.4);
-}
-
-fn lin_to_srgb_u32(u: f32) -> u32 {
-    let c = clamp(u, 0.0, 1.0);
-    var s: f32;
-    if (c <= 0.0031308) {
-        s = c * 12.92;
-    } else {
-        s = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
-    }
-    return u32(clamp(round(s * 255.0), 0.0, 255.0));
-}
-
-fn lab_f(t: f32) -> f32 {
-    if (t > 0.0088564516) {
-        return pow(t, 1.0 / 3.0);
-    }
-    return 7.787037 * t + (16.0 / 116.0);
-}
-
-fn lab_f_inv(t: f32) -> f32 {
-    if (t > 0.20689655) {
-        return t * t * t;
-    }
-    return (t - (16.0 / 116.0)) * (1.0 / 7.787037);
-}
-
-fn apply_lch_sat(r: u32, g: u32, b: u32, sat: f32) -> vec3<u32> {
-    let rl = srgb_to_lin(f32(r) * (1.0 / 255.0));
-    let gl = srgb_to_lin(f32(g) * (1.0 / 255.0));
-    let bl = srgb_to_lin(f32(b) * (1.0 / 255.0));
-
-    let x = 0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl;
-    let y = 0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl;
-    let z = 0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl;
-
-    let fx = lab_f(x * (1.0 / 0.95047));
-    let fy = lab_f(y);
-    let fz = lab_f(z * (1.0 / 1.08883));
-    let a = 500.0 * (fx - fy) * sat;
-    let b_lab = 200.0 * (fy - fz) * sat;
-
-    let fx2 = fy + a * (1.0 / 500.0);
-    let fz2 = fy - b_lab * (1.0 / 200.0);
-    let x2 = 0.95047 * lab_f_inv(fx2);
-    let y2 = lab_f_inv(fy);
-    let z2 = 1.08883 * lab_f_inv(fz2);
-
-    let rl2 = 3.2404542 * x2 - 1.5371385 * y2 - 0.4985314 * z2;
-    let gl2 = -0.9692660 * x2 + 1.8760108 * y2 + 0.0415560 * z2;
-    let bl2 = 0.0556434 * x2 - 0.2040259 * y2 + 1.0572252 * z2;
-
-    return vec3<u32>(lin_to_srgb_u32(rl2), lin_to_srgb_u32(gl2), lin_to_srgb_u32(bl2));
+    return vec3<f32>(
+        clamp(round(rf * 255.0), 0.0, 255.0),
+        clamp(round(gf * 255.0), 0.0, 255.0),
+        clamp(round(bf * 255.0), 0.0, 255.0),
+    );
 }
 
 fn pack_rgb_formula(vr: f32, vg: f32, vb: f32) -> u32 {
@@ -307,34 +147,10 @@ fn pack_rgb_formula(vr: f32, vg: f32, vb: f32) -> u32 {
     var g: u32;
     var b: u32;
     if ((params.formula_flags & 4u) != 0u) {
-        let rl = max(vr - params.rgb_min.x, 0.0);
-        let gl = max(vg - params.rgb_min.y, 0.0);
-        let bl = max(vb - params.rgb_min.z, 0.0);
-        let q = max(params.rgb_inv_255.x, 1e-6);
-        let stretch = max(params.rgb_inv_255.y, 1e-6);
-        let i_val = (rl + gl + bl) * (1.0 / 3.0);
-        var rf = 0.0;
-        var gf = 0.0;
-        var bf = 0.0;
-        if (i_val > 0.0) {
-            let qi = q * i_val;
-            let x = qi / stretch;
-            let ax = select(log(2.0 * x), log(x + sqrt(x * x + 1.0)), x < 1e12);
-            let s = ax / qi;
-            rf = rl * s;
-            gf = gl * s;
-            bf = bl * s;
-            let m = max(rf, max(gf, bf));
-            if (m > 1.0) {
-                let inv_m = 1.0 / m;
-                rf *= inv_m;
-                gf *= inv_m;
-                bf *= inv_m;
-            }
-        }
-        r = u32(clamp(round(rf * 255.0), 0.0, 255.0));
-        g = u32(clamp(round(gf * 255.0), 0.0, 255.0));
-        b = u32(clamp(round(bf * 255.0), 0.0, 255.0));
+        let lup = eval_lupton_rgb(vr, vg, vb);
+        r = u32(lup.x);
+        g = u32(lup.y);
+        b = u32(lup.z);
     } else {
         r = u32(clamp((vr - params.rgb_min.x) * params.rgb_inv_255.x, 0.0, 255.0));
         g = u32(clamp((vg - params.rgb_min.y) * params.rgb_inv_255.y, 0.0, 255.0));
@@ -410,6 +226,36 @@ fn sar_rgb_color_formula_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
     let diff = vv - vh;
 
     dst_words[out_idx] = pack_rgb_formula(vv, vh, diff);
+}
+
+/// Fused Dual-Pol SAR False-Color dB ([VV_dB, VH_dB, VV_dB - VH_dB]) -> 3 planar f32 bands.
+@compute @workgroup_size(16, 16, 1)
+fn sar_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+    let uv = eval_uv(px, py);
+    let plane_pix = params.dst_w * params.dst_h;
+    let pix = py * params.dst_w + px;
+    let p_vv = sample_band(0u, uv.x, uv.y);
+    let p_vh = sample_band(1u, uv.x, uv.y);
+    var vv = nan_f32();
+    var vh = nan_f32();
+    var diff = nan_f32();
+    if (is_finite_f32(p_vv) && p_vv > 0.0) {
+        vv = 10.0 * log(p_vv) * INV_LN10;
+    }
+    if (is_finite_f32(p_vh) && p_vh > 0.0) {
+        vh = 10.0 * log(p_vh) * INV_LN10;
+    }
+    if (is_finite_f32(vv) && is_finite_f32(vh)) {
+        diff = vv - vh;
+    }
+    dst_words[pix] = bitcast<u32>(vv);
+    dst_words[plane_pix + pix] = bitcast<u32>(vh);
+    dst_words[2u * plane_pix + pix] = bitcast<u32>(diff);
 }
 
 /// Fused 3-expression CustomExprRgb (`[prog_r, prog_g, prog_b]`) -> rescale ->
@@ -504,4 +350,351 @@ fn expr_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     dst_words[pix] = bitcast<u32>(vr);
     dst_words[plane_pix + pix] = bitcast<u32>(vg);
     dst_words[2u * plane_pix + pix] = bitcast<u32>(vb);
+}
+
+/// Planar `(3, dst_h, dst_w)` Float32 evaluation for Lupton `asinh` RGB stretch `.npy` / `.f32`.
+@compute @workgroup_size(16, 16, 1)
+fn lupton_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+    let uv = eval_uv(px, py);
+    let plane_pix = params.dst_w * params.dst_h;
+    let pix = py * params.dst_w + px;
+    let vr = sample_band(0u, uv.x, uv.y);
+    let vg = sample_band(1u, uv.x, uv.y);
+    let vb = sample_band(2u, uv.x, uv.y);
+    let r_ok = is_finite_f32(vr);
+    let g_ok = is_finite_f32(vg);
+    let b_ok = is_finite_f32(vb);
+    if (!r_ok && !g_ok && !b_ok) {
+        let nan_bits = bitcast<u32>(nan_f32());
+        dst_words[pix] = nan_bits;
+        dst_words[plane_pix + pix] = nan_bits;
+        dst_words[2u * plane_pix + pix] = nan_bits;
+        return;
+    }
+    let r_val = select(params.rgb_nodata_fill.x, vr, r_ok);
+    let g_val = select(params.rgb_nodata_fill.y, vg, g_ok);
+    let b_val = select(params.rgb_nodata_fill.z, vb, b_ok);
+    let lup = eval_lupton_rgb(r_val, g_val, b_val);
+    dst_words[pix] = bitcast<u32>(lup.x);
+    dst_words[plane_pix + pix] = bitcast<u32>(lup.y);
+    dst_words[2u * plane_pix + pix] = bitcast<u32>(lup.z);
+}
+
+/// 1:1 source-pixel ExprVM evaluation -> intermediate `GpuSlab` (`dst_words` of size `src_w * src_h`),
+/// matching `cogzilla_kernel::band_math_blocks` (NaN if any band is NaN, else `band_math_nan_to_num`).
+@compute @workgroup_size(16, 16, 1)
+fn expr_eval_slab_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.src_w || py >= params.src_h) {
+        return;
+    }
+    var bvals: array<f32, 8>;
+    let nb = min(params.num_bands, 8u);
+    var missing = false;
+    for (var b: u32 = 0u; b < nb; b = b + 1u) {
+        let v = bands_slab[b * params.band_stride + py * params.src_stride + px];
+        if (is_nan_f32(v)) {
+            missing = true;
+        }
+        bvals[b] = v;
+    }
+    var out_val: f32;
+    if (missing) {
+        out_val = nan_f32();
+    } else {
+        let v = eval_expr_vm_range(&bvals, 0u, params.num_instrs);
+        if (is_finite_f32(v)) {
+            out_val = v;
+        } else if (is_nan_f32(v)) {
+            out_val = 0.0;
+        } else if (v > 0.0) {
+            out_val = 3.402823466e+38;
+        } else {
+            out_val = -3.402823466e+38;
+        }
+    }
+    dst_words[py * params.src_w + px] = bitcast<u32>(out_val);
+}
+
+// ============================================================================
+// Dual-CoordPlan Pansharpening (`pansharpen_rgba8` / `pansharpen_f32`, #726/#806)
+//   @group(0): MS 3- or 4-band slab `[R, G, B, (NIR)]` + MS CoordPlan + ExprParams
+//   @group(1): PAN 1-band slab + PAN CoordPlan + PanParams
+// ============================================================================
+
+struct PanParams {
+    pan_src_w: u32,
+    pan_src_h: u32,
+    pan_src_stride: u32,
+    dst_w: u32,
+    dst_h: u32,
+    pan_resample_mode: u32,
+    pan_coord_mode: u32,
+    /// 0 = Brovey/Weighted multiplicative, 1 = IHS additive
+    method: u32,
+    has_nir: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+    weights: vec4<f32>,
+}
+
+@group(1) @binding(0) var<uniform> pan_params: PanParams;
+@group(1) @binding(1) var<storage, read> pan_slab: array<f32>;
+@group(1) @binding(2) var<storage, read> pan_u_coords: array<f32>;
+@group(1) @binding(3) var<storage, read> pan_v_coords: array<f32>;
+
+fn eval_pan_uv(px: u32, py: u32) -> vec2<f32> {
+    if (pan_params.pan_coord_mode == 0u) {
+        return vec2<f32>(pan_u_coords[px], pan_v_coords[py]);
+    } else if (pan_params.pan_coord_mode == 1u) {
+        let gx_f = f32(px) * 16.0 / f32(pan_params.dst_w);
+        let gy_f = f32(py) * 16.0 / f32(pan_params.dst_h);
+        let gx = min(u32(gx_f), 15u);
+        let gy = min(u32(gy_f), 15u);
+        let tx = gx_f - f32(gx);
+        let ty = gy_f - f32(gy);
+        let r0 = gy * 17u + gx;
+        let r1 = (gy + 1u) * 17u + gx;
+        let u_l = pan_u_coords[r0] + (pan_u_coords[r1] - pan_u_coords[r0]) * ty;
+        let u_r = pan_u_coords[r0 + 1u] + (pan_u_coords[r1 + 1u] - pan_u_coords[r0 + 1u]) * ty;
+        let v_l = pan_v_coords[r0] + (pan_v_coords[r1] - pan_v_coords[r0]) * ty;
+        let v_r = pan_v_coords[r0 + 1u] + (pan_v_coords[r1 + 1u] - pan_v_coords[r0 + 1u]) * ty;
+        return vec2<f32>(u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx);
+    } else if (pan_params.pan_coord_mode == 2u) {
+        let idx = py * pan_params.dst_w + px;
+        return vec2<f32>(pan_u_coords[idx], pan_v_coords[idx]);
+    } else if (pan_params.pan_coord_mode == 3u) {
+        let idx = py * pan_params.dst_w + px;
+        let word = bitcast<u32>(pan_v_coords[idx >> 5u]);
+        if ((word & (1u << (idx & 31u))) == 0u) {
+            return vec2<f32>(nan_f32(), nan_f32());
+        }
+        return vec2<f32>(pan_u_coords[px], pan_u_coords[pan_params.dst_w + py]);
+    } else {
+        let idx = py * pan_params.dst_w + px;
+        let word = bitcast<u32>(pan_v_coords[idx >> 5u]);
+        if ((word & (1u << (idx & 31u))) == 0u) {
+            return vec2<f32>(nan_f32(), nan_f32());
+        }
+        let gx_f = f32(px) * 16.0 / f32(pan_params.dst_w);
+        let gy_f = f32(py) * 16.0 / f32(pan_params.dst_h);
+        let gx = min(u32(gx_f), 15u);
+        let gy = min(u32(gy_f), 15u);
+        let tx = gx_f - f32(gx);
+        let ty = gy_f - f32(gy);
+        let r0 = gy * 17u + gx;
+        let r1 = (gy + 1u) * 17u + gx;
+        let u_l = pan_u_coords[r0] + (pan_u_coords[r1] - pan_u_coords[r0]) * ty;
+        let u_r = pan_u_coords[r0 + 1u] + (pan_u_coords[r1 + 1u] - pan_u_coords[r0 + 1u]) * ty;
+        let v_l = pan_u_coords[289u + r0] + (pan_u_coords[289u + r1] - pan_u_coords[289u + r0]) * ty;
+        let v_r = pan_u_coords[289u + r0 + 1u] + (pan_u_coords[289u + r1 + 1u] - pan_u_coords[289u + r0 + 1u]) * ty;
+        return vec2<f32>(u_l + (u_r - u_l) * tx, v_l + (v_r - v_l) * tx);
+    }
+}
+
+fn pan_sample_checked(x: i32, y: i32) -> f32 {
+    if (x < 0 || y < 0 || x >= i32(pan_params.pan_src_w) || y >= i32(pan_params.pan_src_h)) {
+        return nan_f32();
+    }
+    return pan_slab[u32(y) * pan_params.pan_src_stride + u32(x)];
+}
+
+fn pan_sample_bilinear_raw(u: f32, v: f32) -> f32 {
+    let x0_f = floor(u);
+    let y0_f = floor(v);
+    let x0 = i32(x0_f);
+    let y0 = i32(y0_f);
+    let fx = u - x0_f;
+    let fy = v - y0_f;
+
+    let v00 = pan_sample_checked(x0, y0);
+    let v10 = pan_sample_checked(x0 + 1, y0);
+    let v01 = pan_sample_checked(x0, y0 + 1);
+    let v11 = pan_sample_checked(x0 + 1, y0 + 1);
+
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+
+    let w_lim = i32(pan_params.pan_src_w);
+    let h_lim = i32(pan_params.pan_src_h);
+    let in0x = x0 >= 0 && x0 < w_lim;
+    let in1x = x0 + 1 >= 0 && x0 + 1 < w_lim;
+    let in0y = y0 >= 0 && y0 < h_lim;
+    let in1y = y0 + 1 >= 0 && y0 + 1 < h_lim;
+
+    var sum = 0.0;
+    var wsum = 0.0;
+    var wtot = 0.0;
+    if (in0x && in0y) { wtot += w00; if (!is_nan_f32(v00)) { sum += v00 * w00; wsum += w00; } }
+    if (in1x && in0y) { wtot += w10; if (!is_nan_f32(v10)) { sum += v10 * w10; wsum += w10; } }
+    if (in0x && in1y) { wtot += w01; if (!is_nan_f32(v01)) { sum += v01 * w01; wsum += w01; } }
+    if (in1x && in1y) { wtot += w11; if (!is_nan_f32(v11)) { sum += v11 * w11; wsum += w11; } }
+
+    if (wsum >= 0.5 * wtot && wsum > 1e-6) {
+        return sum / wsum;
+    }
+    return nan_f32();
+}
+
+fn pan_sample_cubic(u: f32, v: f32) -> f32 {
+    if (!dims_contain_sample(u, v, pan_params.pan_src_w, pan_params.pan_src_h)) {
+        return nan_f32();
+    }
+    let x0_f = floor(u);
+    let y0_f = floor(v);
+    let x0 = i32(x0_f);
+    let y0 = i32(y0_f);
+    let wx = cubic_weights(u - x0_f);
+    let wy = cubic_weights(v - y0_f);
+
+    var acc = 0.0;
+    for (var j: i32 = 0; j < 4; j = j + 1) {
+        let ry = y0 + j - 1;
+        var row_acc = 0.0;
+        for (var i: i32 = 0; i < 4; i = i + 1) {
+            let s = pan_sample_checked(x0 + i - 1, ry);
+            if (is_nan_f32(s)) {
+                return pan_sample_bilinear_raw(u, v);
+            }
+            row_acc += s * wx[i];
+        }
+        acc += row_acc * wy[j];
+    }
+    return acc;
+}
+
+fn pan_sample_lanczos3(u: f32, v: f32) -> f32 {
+    if (!dims_contain_sample(u, v, pan_params.pan_src_w, pan_params.pan_src_h)) {
+        return nan_f32();
+    }
+    let x0_f = floor(u);
+    let y0_f = floor(v);
+    let x0 = i32(x0_f);
+    let y0 = i32(y0_f);
+    let fx = u - x0_f;
+    let fy = v - y0_f;
+
+    var wx: array<f32, 6>;
+    var wy: array<f32, 6>;
+    for (var k: i32 = 0; k < 6; k = k + 1) {
+        let d = f32(k - 2);
+        wx[k] = lanczos3_weight(d - fx);
+        wy[k] = lanczos3_weight(d - fy);
+    }
+
+    var sum = 0.0;
+    var wsum = 0.0;
+    for (var j: i32 = 0; j < 6; j = j + 1) {
+        let ry = y0 + j - 2;
+        let wyj = wy[j];
+        for (var i: i32 = 0; i < 6; i = i + 1) {
+            let s = pan_sample_checked(x0 + i - 2, ry);
+            if (!is_nan_f32(s)) {
+                let w = wx[i] * wyj;
+                sum += s * w;
+                wsum += w;
+            }
+        }
+    }
+
+    if (wsum >= 0.5) {
+        return sum / wsum;
+    }
+    return pan_sample_bilinear_raw(u, v);
+}
+
+fn sample_pan(u: f32, v: f32) -> f32 {
+    if (pan_params.pan_resample_mode == 0u) {
+        if (!dims_contain_sample(u, v, pan_params.pan_src_w, pan_params.pan_src_h)) {
+            return nan_f32();
+        }
+        return pan_sample_bilinear_raw(u, v);
+    } else if (pan_params.pan_resample_mode == 1u) {
+        return pan_sample_cubic(u, v);
+    } else if (pan_params.pan_resample_mode == 3u) {
+        if (!dims_contain_sample(u, v, pan_params.pan_src_w, pan_params.pan_src_h)) {
+            return nan_f32();
+        }
+        return pan_sample_checked(i32(floor(u + 0.5)), i32(floor(v + 0.5)));
+    } else {
+        return pan_sample_lanczos3(u, v);
+    }
+}
+
+fn eval_pansharpen_pixel(px: u32, py: u32) -> vec3<f32> {
+    let ms_uv = eval_uv(px, py);
+    let pan_uv = eval_pan_uv(px, py);
+    let r = sample_band(0u, ms_uv.x, ms_uv.y);
+    let g = sample_band(1u, ms_uv.x, ms_uv.y);
+    let b = sample_band(2u, ms_uv.x, ms_uv.y);
+    var nir = 0.0;
+    if (pan_params.has_nir != 0u) {
+        nir = sample_band(3u, ms_uv.x, ms_uv.y);
+    }
+    let pan = sample_pan(pan_uv.x, pan_uv.y);
+
+    if (!is_finite_f32(r)
+        || !is_finite_f32(g)
+        || !is_finite_f32(b)
+        || !is_finite_f32(pan)
+        || (pan_params.has_nir != 0u && !is_finite_f32(nir))) {
+        return vec3<f32>(nan_f32(), nan_f32(), nan_f32());
+    }
+
+    let pseudo_pan = dot(pan_params.weights, vec4<f32>(r, g, b, nir));
+    if (pan_params.method == 0u) {
+        if (pseudo_pan <= 1e-6) {
+            return vec3<f32>(max(r, 0.0), max(g, 0.0), max(b, 0.0));
+        }
+        let gain = pan / pseudo_pan;
+        return vec3<f32>(r * gain, g * gain, b * gain);
+    } else {
+        let delta = pan - pseudo_pan;
+        if (r >= 0.0 && g >= 0.0 && b >= 0.0 && pan >= 0.0) {
+            return vec3<f32>(max(r + delta, 0.0), max(g + delta, 0.0), max(b + delta, 0.0));
+        }
+        return vec3<f32>(r + delta, g + delta, b + delta);
+    }
+}
+
+/// Dual-CoordPlan fused pansharpening -> per-channel rescale -> ColorFormula -> RGBA8.
+@compute @workgroup_size(16, 16, 1)
+fn pansharpen_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+    let out_idx = py * params.dst_w + px;
+    let rgb = eval_pansharpen_pixel(px, py);
+    if (!is_finite_f32(rgb.x) || !is_finite_f32(rgb.y) || !is_finite_f32(rgb.z)) {
+        dst_words[out_idx] = 0u;
+        return;
+    }
+    dst_words[out_idx] = pack_rgb_formula(rgb.x, rgb.y, rgb.z);
+}
+
+/// Dual-CoordPlan fused pansharpening -> 3 planar f32 bands (`[R, G, B]`).
+@compute @workgroup_size(16, 16, 1)
+fn pansharpen_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+    let plane_pix = params.dst_w * params.dst_h;
+    let pix = py * params.dst_w + px;
+    let rgb = eval_pansharpen_pixel(px, py);
+    dst_words[pix] = bitcast<u32>(rgb.x);
+    dst_words[plane_pix + pix] = bitcast<u32>(rgb.y);
+    dst_words[2u * plane_pix + pix] = bitcast<u32>(rgb.z);
 }

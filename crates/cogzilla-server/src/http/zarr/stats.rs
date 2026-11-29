@@ -155,6 +155,7 @@ pub(super) async fn handle_statistics(
                         &mask,
                         &q_c,
                         true,
+                        engine_i.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
                     )
                     .await
                     .map_err(zarr_err_to_engine_err)?;
@@ -178,6 +179,7 @@ pub(super) async fn handle_statistics(
             16,
             &caps,
             q,
+            engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
         )
         .await
         .map_err(zarr_err_to_engine_err)?;
@@ -305,6 +307,7 @@ pub(super) async fn handle_statistics(
                         &mask,
                         &q_c,
                         true,
+                        engine_i.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
                     )
                     .await
                     .map_err(zarr_err_to_engine_err)?;
@@ -331,6 +334,7 @@ pub(super) async fn handle_statistics(
         &mask,
         q,
         false,
+        engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
     )
     .await
     .map_err(zarr_err_to_engine_err)?;
@@ -540,7 +544,18 @@ pub(super) async fn compute_zarr_mask_stats_for_asset(
     q.unscale = unscale;
     q.nodata = nodata;
     q.stats_opts = Ok(opts.clone());
-    compute_zarr_mask_stats(engine, store, &sel_var, geo, &selection, mask, &q, false).await
+    compute_zarr_mask_stats(
+        engine,
+        store,
+        &sel_var,
+        geo,
+        &selection,
+        mask,
+        &q,
+        false,
+        engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -553,6 +568,7 @@ async fn compute_zarr_mask_stats(
     mask: &PolygonMask,
     q: &ZarrQuery,
     empty_if_outside: bool,
+    gpu: Option<&dyn cogzilla_zarr::TemporalCubeGpu>,
 ) -> Result<Value, ZarrError> {
     let var_name = sel_var.name.as_str();
     let x_axis = sel_var.dims.x_axis;
@@ -692,6 +708,7 @@ async fn compute_zarr_mask_stats(
         16,
         &caps,
         q,
+        gpu,
     )
     .await?;
 

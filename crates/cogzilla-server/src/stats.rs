@@ -23,7 +23,7 @@ pub use self::bbox::{
     render_crs_bbox, render_exact_f64_array, render_mercator_bbox, render_native_preview,
     render_native_preview_stats, render_wgs84_bbox, render_wgs84_bbox_stats,
 };
-pub(crate) use self::bbox::render_bbox_impl;
+pub(crate) use self::bbox::{render_bbox_impl, resolve_cog_grid_for_bbox};
 mod compute;
 mod metadata;
 pub mod point_batch;

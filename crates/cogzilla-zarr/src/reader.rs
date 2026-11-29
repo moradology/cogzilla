@@ -896,6 +896,39 @@ async fn fetch_and_decode_nd_chunk(
     decode_chunk_bytes(meta, &raw, &full_key).map(Some)
 }
 
+/// Per-request streaming GPU accumulator handle returned by [`TemporalCubeGpu::start_session`].
+pub trait TemporalGpuSession: Send {
+    #[allow(clippy::too_many_arguments)]
+    fn push_slot_batch(
+        &mut self,
+        state_base: u32,
+        state_row_stride: u32,
+        vw: u32,
+        vh: u32,
+        slices_f32: &[f32],
+        t_vals: &[f32],
+        is_last: &[bool],
+        merge: bool,
+    ) -> Result<(), String>;
+
+    fn finish_grid(self: Box<Self>, op: TemporalOp, tw: u32) -> Result<Vec<f32>, String>;
+}
+
+/// Optional GPU accelerator hook for streaming 3D `(T, Y, X)` temporal reductions.
+pub trait TemporalCubeGpu: Sync {
+    fn should_use_gpu(
+        &self,
+        op: TemporalOp,
+        num_slices: usize,
+        slot_count: usize,
+        tw: usize,
+        th: usize,
+    ) -> bool;
+
+    fn start_session(&self, total_state_elems: usize)
+    -> Result<Box<dyn TemporalGpuSession>, String>;
+}
+
 /// Stream-reduce a 3-D Zarr temporal window in `O(W * H)` pixel memory via single-pass
 /// `f64` Welford, fetching and decoding each unique `(tz, ty, tx)` chunk at most once after
 /// validating `caps` up front (#729).
@@ -915,6 +948,46 @@ pub async fn read_temporal_window_with_caps(
     caps: &ZarrCaps,
     nodata_override: Option<f64>,
     unscale: bool,
+) -> Result<ZarrWindowBlocks, ZarrError> {
+    read_temporal_window_with_caps_and_gpu(
+        store,
+        array_prefix,
+        meta,
+        dims,
+        op,
+        slices,
+        x0,
+        y0,
+        x1,
+        y1,
+        max_concurrency,
+        caps,
+        nodata_override,
+        unscale,
+        None,
+    )
+    .await
+}
+
+/// Stream-reduce a 3-D Zarr temporal window, offloading non-`f64` cubes to GPU Welford when
+/// `gpu` is provided and [`TemporalCubeGpu::should_use_gpu`] approves (#806).
+#[allow(clippy::too_many_arguments)]
+pub async fn read_temporal_window_with_caps_and_gpu(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    dims: &ArrangedDims,
+    op: TemporalOp,
+    slices: &[TemporalSlice],
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+    nodata_override: Option<f64>,
+    unscale: bool,
+    gpu: Option<&dyn TemporalCubeGpu>,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
     if meta.rank() != 3 {
         return Err(ZarrError::InvalidSelection {
@@ -1007,17 +1080,40 @@ pub async fn read_temporal_window_with_caps(
 
     let tw = window.tile_w as usize;
     let th = window.tile_h as usize;
-    let mut accumulators = Vec::with_capacity(window.chunk_count());
     let mut slot_dims = Vec::with_capacity(window.chunk_count());
     for gy in 0..window.grid_h {
         let ty = window.ty0 + gy;
         for gx in 0..window.grid_w {
             let tx = window.tx0 + gx;
             let (vw, vh) = window.valid_chunk_dims(tx, ty);
-            accumulators.push(TileWelford::new(op, tw, th, vw as usize, vh as usize));
             slot_dims.push((tx, ty, vw as usize, vh as usize));
         }
     }
+
+    let slot_plane = tw.checked_mul(th).unwrap_or(0);
+    let total_state_elems = slot_dims.len().checked_mul(slot_plane).unwrap_or(0);
+    let can_gpu = gpu
+        .filter(|_| {
+            !meta.dtype.needs_f64()
+                && !matches!(
+                    meta.dtype,
+                    SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint12
+                )
+                && tw <= 65_535
+                && total_state_elems > 0
+        })
+        .filter(|g| g.should_use_gpu(op, slices.len(), slot_dims.len(), tw, th));
+    let mut gpu_session = can_gpu.and_then(|g| g.start_session(total_state_elems).ok());
+
+    let mut accumulators = if gpu_session.is_none() {
+        slot_dims
+            .iter()
+            .map(|&(_, _, vw, vh)| TileWelford::new(op, tw, th, vw, vh))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut slot_started = vec![false; slot_dims.len()];
 
     let has_fill = meta.fill_value.is_some();
     let prefix = array_prefix.trim_matches('/');
@@ -1076,28 +1172,101 @@ pub async fn read_temporal_window_with_caps(
             });
         }
         let (_, _, vw, vh) = slot_dims[slot];
-        let acc = &mut accumulators[slot];
-        for &(lz, t_val, is_last) in &tz_list[tz_pos].1 {
-            let z_base = lz * se;
-            for r in 0..vh {
-                let zy_base = z_base + r * sy;
-                let px_row = r * tw;
-                for c in 0..vw {
-                    let y = decode_sample_f64(
-                        &bytes,
-                        zy_base + c * sx,
-                        meta.dtype,
-                        nodata,
-                        nd_f16,
-                        scale_offset_f64,
-                    );
-                    acc.update_pixel(px_row + c, y, t_val, is_last);
+        let tz_slices = &tz_list[tz_pos].1;
+        if let Some(session) = gpu_session.as_mut() {
+            let mut batch_f32 = Vec::with_capacity(tz_slices.len() * vw * vh);
+            let mut t_vals_f32 = Vec::with_capacity(tz_slices.len());
+            let mut last_flags = Vec::with_capacity(tz_slices.len());
+            for &(lz, t_val, is_last) in tz_slices {
+                t_vals_f32.push(t_val as f32);
+                last_flags.push(is_last);
+                let z_base = lz * se;
+                for r in 0..vh {
+                    let zy_base = z_base + r * sy;
+                    for c in 0..vw {
+                        let y = decode_sample_f64(
+                            &bytes,
+                            zy_base + c * sx,
+                            meta.dtype,
+                            nodata,
+                            nd_f16,
+                            scale_offset_f64,
+                        );
+                        batch_f32.push(if y.is_finite() { y as f32 } else { f32::NAN });
+                    }
+                }
+            }
+            session
+                .push_slot_batch(
+                    (slot * slot_plane) as u32,
+                    tw as u32,
+                    vw as u32,
+                    vh as u32,
+                    &batch_f32,
+                    &t_vals_f32,
+                    &last_flags,
+                    slot_started[slot],
+                )
+                .map_err(|detail| ZarrError::Codec {
+                    codec: "gpu-temporal".into(),
+                    chunk_key: format!("tz[{tz_pos}] slot[{slot}]"),
+                    detail,
+                })?;
+            slot_started[slot] = true;
+        } else {
+            let acc = &mut accumulators[slot];
+            for &(lz, t_val, is_last) in tz_slices {
+                let z_base = lz * se;
+                for r in 0..vh {
+                    let zy_base = z_base + r * sy;
+                    let px_row = r * tw;
+                    for c in 0..vw {
+                        let y = decode_sample_f64(
+                            &bytes,
+                            zy_base + c * sx,
+                            meta.dtype,
+                            nodata,
+                            nd_f16,
+                            scale_offset_f64,
+                        );
+                        acc.update_pixel(px_row + c, y, t_val, is_last);
+                    }
                 }
             }
         }
     }
 
-    let blocks = accumulators.into_iter().map(TileWelford::finalize).collect();
+    let blocks = if let Some(session) = gpu_session {
+        let gpu_out = session
+            .finish_grid(op, tw as u32)
+            .map_err(|detail| ZarrError::Codec {
+                codec: "gpu-temporal".into(),
+                chunk_key: prefix.into(),
+                detail,
+            })?;
+        slot_dims
+            .iter()
+            .enumerate()
+            .map(|(slot, &(_, _, vw, vh))| {
+                let start = slot * slot_plane;
+                let mut slab = AlignedF32Slab::new_uninit(slot_plane);
+                slab.as_mut_slice().copy_from_slice(&gpu_out[start..start + slot_plane]);
+                let stats = compute_stats_f32(slab.as_slice(), tw, vw, vh);
+                if stats.all_nodata {
+                    None
+                } else {
+                    Some(DecodedBand {
+                        data: BandData::F32(slab),
+                        width: vw as u32,
+                        height: vh as u32,
+                        stats,
+                    })
+                }
+            })
+            .collect()
+    } else {
+        accumulators.into_iter().map(TileWelford::finalize).collect()
+    };
     Ok(ZarrWindowBlocks {
         window,
         blocks,
