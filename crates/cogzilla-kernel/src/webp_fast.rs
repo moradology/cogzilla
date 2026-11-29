@@ -2,6 +2,7 @@ use std::sync::OnceLock;
 
 use bytes::Bytes;
 
+#[cfg(not(target_arch = "wasm32"))]
 unsafe extern "C" fn vec_webp_writer(
     data: *const u8,
     data_size: usize,
@@ -19,6 +20,7 @@ unsafe extern "C" fn vec_webp_writer(
 /// Low-level `libwebp` encoder using fast tile-serving presets (`method = 1` for lossy,
 /// `method = 0, quality = 0` for lossless — ~5.5× faster lossless encoding with zero fidelity loss)
 /// and a direct `Vec<u8> -> Bytes` writer that eliminates `WebPMemoryWriter` + `copy_from_slice`.
+#[cfg(not(target_arch = "wasm32"))]
 fn encode_webp_impl(width: u32, height: u32, data: &[u8], has_alpha: bool, quality: Option<f32>) -> Bytes {
     let bpp: usize = if has_alpha { 4 } else { 3 };
     let expected = (width as usize)
@@ -92,6 +94,11 @@ fn encode_webp_impl(width: u32, height: u32, data: &[u8], has_alpha: bool, quali
             Bytes::new()
         }
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn encode_webp_impl(_width: u32, _height: u32, _data: &[u8], _has_alpha: bool, _quality: Option<f32>) -> Bytes {
+    Bytes::new()
 }
 
 /// Encode an RGB8 buffer to WebP via native C `libwebp` (fast `method = 1` preset).
