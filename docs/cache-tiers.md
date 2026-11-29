@@ -1,6 +1,14 @@
 # Two-tier block cache: behavior
 
-> **Status: Implemented.** The two-tier block cache (`--disk-cache-dir`, `--disk-cache-mb`), LRU RAM eviction, compact `u8`/`u16` slabs, and remote source revalidation (`COGZILLA_CACHE_TTL_SECS`) are implemented on `main` (see [configuration.md](configuration.md)). The original v0.1.2 design proposal is preserved below for historical context.
+> **Status: Implemented.** The two-tier block cache (`--disk-cache-dir`, `--disk-cache-mb`), LRU RAM eviction, compact `u8`/`u16` slabs, remote source revalidation (`COGZILLA_CACHE_TTL_SECS`), and opt-in intra-cluster Rendezvous (HRW) HTTP/2 (`h2c`) peer L2 block-cache sharing (`COGZILLA_CLUSTER_PEERS`, see [configuration.md](configuration.md)) are implemented on `main`. The original v0.1.2 design proposal is preserved below for historical context.
+
+## Intra-cluster Peer L2 Cache Sharing (`COGZILLA_CLUSTER_PEERS`)
+
+When running $N$ replicas behind a load balancer on multi-item routes (`/mosaic/*`, `/stac/*`, `/searches/*`, `/collections/*`, `/zarr/*`), consistent hashing on `?url=` no longer pins all requests touching a block to one pod. Enabling `COGZILLA_CLUSTER_PEERS`, `COGZILLA_CLUSTER_SELF`, `COGZILLA_CLUSTER_BIND`, and `COGZILLA_CLUSTER_SECRET` adds a **Tier-2.5 Rendezvous (HRW) peer mesh** between local `RawBlockCache`/`DiskBlockCache` misses and origin S3/GCS/Azure/HTTP range fetches:
+
+1. **Content-addressed keys:** Blocks and Zarr byte ranges are keyed by `(canonical_uri, validator_tag, offset, len)` rather than process-local `BlockKey::dataset_id`, preventing version skew across nodes and unifying COG compressed blocks, passthrough tiles, sidecar mask/alpha blocks, and Zarr shard slices.
+2. **Compressed L2 bytes over pooled `h2c`:** Peers transfer raw compressed bytes (`<= 4 MiB`, skipping uncompressed `Compression::None` blocks) over persistent HTTP/2 prior-knowledge streams with an `8 ms` fail-open timeout and per-peer exponential circuit-breaker backoff. Peer hits populate local RAM only (skipping `DiskBlockCache` writes to avoid $N\times$ NVMe write amplification).
+3. **Security & deadlock invariants:** `/_internal/cache` is bound exclusively on `COGZILLA_CLUSTER_BIND` (never the public `:8080` socket), enforces constant-time HMAC-SHA256 (`±30 s` replay window) with `X-Cogzilla-Peer-Hop: 1`, re-runs `COGZILLA_ALLOWED_URL_PREFIXES` locally (`403` on mismatch), and executes strictly non-blocking local cache lookups (`404` on miss, never calling `SingleflightBlockCache::acquire` or upstream origin fetches).
 
 ## Summary
 

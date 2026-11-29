@@ -1225,7 +1225,6 @@ pub async fn list_s3_prefix(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 async fn fetch_s3_inner(
     client: &reqwest::Client,
     bucket: &str,

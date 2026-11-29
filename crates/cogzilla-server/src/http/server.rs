@@ -9,6 +9,7 @@ use hyper_util::server::conn::auto::Builder as ServerBuilder;
 use tokio::net::TcpListener;
 
 use super::handle_request;
+use super::peer::handle_peer_request;
 use crate::engine::TileEngine;
 
 /// Bind and serve HTTP/1.1 + HTTP/2 requests until shutdown.
@@ -55,6 +56,51 @@ pub async fn serve_listener_with_shutdown<F>(
 where
     F: std::future::Future<Output = ()>,
 {
+    serve_with_handler_and_shutdown(engine, listener, shutdown, |eng, req| {
+        handle_request(eng, req)
+    })
+    .await
+}
+
+/// Serve internal HTTP/1.1 + HTTP/2 (`h2c`) peer cache requests (`GET /_internal/cache`)
+/// on an already-bound internal listener until `SIGINT`/`SIGTERM`.
+pub async fn serve_peer_listener(
+    engine: Arc<TileEngine>,
+    listener: TcpListener,
+) -> std::io::Result<()> {
+    serve_peer_listener_with_shutdown(engine, listener, shutdown_signal()).await
+}
+
+/// Serve internal peer cache requests on `listener` until `shutdown` resolves.
+pub async fn serve_peer_listener_with_shutdown<F>(
+    engine: Arc<TileEngine>,
+    listener: TcpListener,
+    shutdown: F,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    serve_with_handler_and_shutdown(engine, listener, shutdown, |eng, req| {
+        handle_peer_request(eng, req)
+    })
+    .await
+}
+
+async fn serve_with_handler_and_shutdown<F, H, Fut, RespB>(
+    engine: Arc<TileEngine>,
+    listener: TcpListener,
+    shutdown: F,
+    handler: H,
+) -> std::io::Result<()>
+where
+    F: std::future::Future<Output = ()>,
+    H: Fn(Arc<TileEngine>, hyper::Request<hyper::body::Incoming>) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = Result<hyper::Response<RespB>, std::convert::Infallible>>
+        + Send
+        + 'static,
+    RespB: hyper::body::Body<Data = bytes::Bytes> + Send + 'static,
+    RespB::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
     tokio::pin!(shutdown);
     loop {
@@ -76,7 +122,8 @@ where
         let _ = stream.set_nodelay(true);
         let io = TokioIo::new(stream);
         let eng = engine.clone();
-        let svc = service_fn(move |req| handle_request(eng.clone(), req));
+        let h = handler.clone();
+        let svc = service_fn(move |req| h(eng.clone(), req));
         let mut builder = ServerBuilder::new(TokioExecutor::new());
         builder
             .http1()

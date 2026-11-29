@@ -16,7 +16,7 @@ x-cogzilla-common: &cogzilla-common
     - "${COGZILLA_CACHE_MB:-512}"
     - "--tile-cache-mb"
     - "${COGZILLA_TILE_CACHE_MB:-128}"
-  environment:
+  environment: &cogzilla-common-env
     # Safe and effective behind NGINX consistent hashing: concurrent TMS tiles for the same
     # dataset land on the same replica, collapsing adjacent block misses into 2x-8x fewer GETs.
     COGZILLA_RANGE_COALESCE_MS: "${COGZILLA_RANGE_COALESCE_MS:-1}"
@@ -26,6 +26,13 @@ x-cogzilla-common: &cogzilla-common
     COGZILLA_AIMD_TARGET_MS: "${COGZILLA_AIMD_TARGET_MS:-500}"
     # Set this in production when exposed to untrusted clients (comma-separated URL prefixes).
     COGZILLA_ALLOWED_URL_PREFIXES: "${COGZILLA_ALLOWED_URL_PREFIXES:-}"
+    # Intra-cluster HTTP/2 (h2c) Rendezvous HRW peer block-cache mesh (keeps :8081 internal-only;
+    # shares compressed L2 COG blocks & Zarr ranges across replicas on /mosaic/*, /searches/*, /stac/*).
+    COGZILLA_CLUSTER_PEERS: "${COGZILLA_CLUSTER_PEERS:-cogzilla-1=http://cogzilla-1:8081,cogzilla-2=http://cogzilla-2:8081}"
+    COGZILLA_CLUSTER_BIND: "${COGZILLA_CLUSTER_BIND:-0.0.0.0:8081}"
+    # Override COGZILLA_CLUSTER_SECRET with a strong random secret in production!
+    COGZILLA_CLUSTER_SECRET: "${COGZILLA_CLUSTER_SECRET:-cogzilla-ha-example-change-me-in-prod}"
+    COGZILLA_CLUSTER_PEER_TIMEOUT_MS: "${COGZILLA_CLUSTER_PEER_TIMEOUT_MS:-8}"
     # Optional cloud storage credentials passthrough
     AWS_REGION: "${AWS_REGION:-}"
     AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID:-}"
@@ -42,10 +49,16 @@ services:
   cogzilla-1:
     <<: *cogzilla-common
     hostname: cogzilla-1
+    environment:
+      <<: *cogzilla-common-env
+      COGZILLA_CLUSTER_SELF: cogzilla-1
 
   cogzilla-2:
     <<: *cogzilla-common
     hostname: cogzilla-2
+    environment:
+      <<: *cogzilla-common-env
+      COGZILLA_CLUSTER_SELF: cogzilla-2
 
   nginx:
     image: nginx:1.27-alpine

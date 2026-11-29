@@ -9,6 +9,7 @@ Behind a round-robin load balancer, `N` replicas cache duplicate copies of the s
 - **`N×` aggregate L1/L2 block cache** (two `512 MiB` nodes act as a `1 GiB` distributed cache).
 - **Cluster-wide singleflight deduplication** (no duplicate cold header/block/chunk fetches across replicas).
 - **Safe `COGZILLA_RANGE_COALESCE_MS=1`** (concurrent viewport tiles for the same dataset land on the same replica, merging adjacent blobstore range GETs `2×–8×`).
+- **Intra-cluster HTTP/2 (`h2c`) peer block-cache mesh (`:8081`, unexposed externally)**: for multi-asset `/stac/*`, pgSTAC `/searches/*` & `/collections/*`, `/mosaic/*`, and `/zarr/*` routes where adjacent tiles land on different replicas, Rendezvous (HRW) consistent hashing routes compressed L2 block and Zarr byte-range misses to a single owner peer over HMAC-SHA256-authenticated `h2c` with an `8 ms` fail-open timeout.
 - **Automatic failover**: if a node goes down, NGINX retries immediately on the surviving node (`proxy_next_upstream`) and only remaps that node's keys.
 
 ## Quick start
@@ -59,6 +60,10 @@ Override defaults with environment variables or a local `.env` file:
 | `COGZILLA_RANGE_COALESCE_MS` | `1` | Cross-request range coalescing window (ms) |
 | `COGZILLA_RANGE_GAP_KB` | `32` | Max gap bridged between adjacent byte ranges (KiB) |
 | `COGZILLA_ALLOWED_URL_PREFIXES` | *(empty)* | **Set in production** to restrict allowed `url=` prefixes |
+| `COGZILLA_CLUSTER_PEERS` | `cogzilla-1=http://cogzilla-1:8081,cogzilla-2=http://cogzilla-2:8081` | Comma-separated cluster peer mesh endpoints for HRW L2 block sharing |
+| `COGZILLA_CLUSTER_BIND` | `0.0.0.0:8081` | Dedicated internal listener address for `/_internal/cache` (never expose publicly) |
+| `COGZILLA_CLUSTER_SECRET` | *(dev placeholder)* | **Override in production** — HMAC-SHA256 shared secret authenticating peer requests |
+| `COGZILLA_CLUSTER_PEER_TIMEOUT_MS` | `8` | Sub-8 ms fail-open timeout for peer HTTP/2 (`h2c`) lookups |
 
 ## Live public demo tracking `main` (Watchtower + Tailscale Funnel)
 

@@ -568,6 +568,7 @@ pub struct EngineBootConfig {
     pub tile_cache_mb: usize,
     pub disk_cache_mb: u64,
     pub disk_cache_dir: Option<std::path::PathBuf>,
+    pub cluster: Option<cogzilla_io::ClusterConfig>,
 }
 
 impl TileEngine {
@@ -634,6 +635,25 @@ impl TileEngine {
                         dir = %dir.display(),
                         error = %e,
                         "failed to open disk cache directory; continuing with tier 2 disabled"
+                    );
+                }
+            }
+        }
+        if let Some(cluster_cfg) = cfg.cluster {
+            match cogzilla_io::PeerCluster::new(cluster_cfg) {
+                Ok(cluster) => {
+                    tracing::info!(
+                        self_id = cluster.self_id(),
+                        peers = cluster.peer_count(),
+                        timeout_ms = cluster.peer_timeout().as_millis() as u64,
+                        "enabled cluster HRW peer block-cache sharing"
+                    );
+                    store = store.with_peer_cluster(Arc::new(cluster));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "failed to initialize cluster peer cache; continuing in single-node mode"
                     );
                 }
             }

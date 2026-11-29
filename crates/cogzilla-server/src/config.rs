@@ -4,8 +4,13 @@
 //! Unparseable values are reported as [`ConfigWarning`]s rather than silently swallowed.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::OnceLock;
+use std::time::Duration;
 
+use cogzilla_io::{
+    ClusterConfig, DEFAULT_MAX_ENTRY_BYTES, DEFAULT_PEER_TIMEOUT_MS, PeerNode,
+};
 use hyper::header::HeaderValue;
 
 pub const CACHE_CONTROL_MAX_AGE_ENV: &str = "COGZILLA_CACHE_CONTROL_MAX_AGE";
@@ -21,6 +26,14 @@ pub const AIMD_TARGET_MS_ENV: &str = "COGZILLA_AIMD_TARGET_MS";
 pub const AIMD_MIN_LIMIT_ENV: &str = "COGZILLA_AIMD_MIN_LIMIT";
 pub const AIMD_MAX_LIMIT_ENV: &str = "COGZILLA_AIMD_MAX_LIMIT";
 pub const MAX_TILESIZE_ENV: &str = "COGZILLA_MAX_TILESIZE";
+pub const CLUSTER_PEERS_ENV: &str = "COGZILLA_CLUSTER_PEERS";
+pub const CLUSTER_SELF_ENV: &str = "COGZILLA_CLUSTER_SELF";
+pub const CLUSTER_BIND_ENV: &str = "COGZILLA_CLUSTER_BIND";
+pub const CLUSTER_SECRET_ENV: &str = "COGZILLA_CLUSTER_SECRET";
+pub const CLUSTER_PEER_TIMEOUT_MS_ENV: &str = "COGZILLA_CLUSTER_PEER_TIMEOUT_MS";
+pub const CLUSTER_MAX_BLOCK_BYTES_ENV: &str = "COGZILLA_CLUSTER_MAX_BLOCK_BYTES";
+pub const CLUSTER_SCOPE_ENV: &str = "COGZILLA_CLUSTER_SCOPE";
+pub const CLUSTER_ALLOW_INSECURE_LOOPBACK_ENV: &str = "COGZILLA_CLUSTER_ALLOW_INSECURE_LOOPBACK";
 
 /// Default `Cache-Control: public, max-age=<N>` seconds on raster & pgSTAC responses.
 pub const DEFAULT_CACHE_CONTROL_MAX_AGE_SECS: u64 = 3600;
@@ -44,6 +57,10 @@ pub const DEFAULT_AIMD_MAX_LIMIT: usize = 4096;
 pub const DEFAULT_MAX_TILESIZE: u32 = 2048;
 /// Hard ceiling on `COGZILLA_MAX_TILESIZE` matching the bbox renderer's 4096 px cap.
 pub const HARD_MAX_TILESIZE: u32 = 4096;
+/// Default peer HTTP/2 block-fetch timeout in milliseconds (`COGZILLA_CLUSTER_PEER_TIMEOUT_MS`).
+pub const DEFAULT_CLUSTER_PEER_TIMEOUT_MS: u64 = DEFAULT_PEER_TIMEOUT_MS;
+/// Default maximum compressed block size eligible for LAN peer fetch (`COGZILLA_CLUSTER_MAX_BLOCK_BYTES`).
+pub const DEFAULT_CLUSTER_MAX_BLOCK_BYTES: usize = DEFAULT_MAX_ENTRY_BYTES;
 
 /// Warning emitted when a `COGZILLA_*` environment variable is set to an unparseable value
 /// and falls back to its default.
@@ -76,6 +93,14 @@ pub struct Config {
     pub aimd_min_limit: Option<usize>,
     pub aimd_max_limit: usize,
     pub max_tilesize: u32,
+    pub cluster_peers: Vec<PeerNode>,
+    pub cluster_self: Option<String>,
+    pub cluster_bind: Option<SocketAddr>,
+    pub cluster_secret: Option<String>,
+    pub cluster_peer_timeout_ms: u64,
+    pub cluster_max_block_bytes: usize,
+    pub cluster_scope: String,
+    pub cluster_allow_insecure_loopback: bool,
     cache_control: HeaderValue,
     zarr_cache_control: HeaderValue,
 }
@@ -315,6 +340,80 @@ impl Config {
             clamped
         };
 
+        let cluster_peers = match get(CLUSTER_PEERS_ENV) {
+            Some(raw) if !raw.trim().is_empty() => match PeerNode::parse_list(&raw) {
+                Ok(list) => list,
+                Err(reason) => {
+                    warnings.push(ConfigWarning {
+                        var: CLUSTER_PEERS_ENV,
+                        raw,
+                        reason,
+                    });
+                    Vec::new()
+                }
+            },
+            _ => Vec::new(),
+        };
+        let cluster_self = get(CLUSTER_SELF_ENV)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cluster_bind = match get(CLUSTER_BIND_ENV) {
+            Some(raw) if !raw.trim().is_empty() => match raw.trim().parse::<SocketAddr>() {
+                Ok(addr) => Some(addr),
+                Err(_) => {
+                    warnings.push(ConfigWarning {
+                        var: CLUSTER_BIND_ENV,
+                        raw,
+                        reason: "expected socket address (e.g. 0.0.0.0:8081)".into(),
+                    });
+                    None
+                }
+            },
+            _ => None,
+        };
+        let cluster_secret = get(CLUSTER_SECRET_ENV)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let raw_peer_timeout_ms = parse_u64(
+            get,
+            CLUSTER_PEER_TIMEOUT_MS_ENV,
+            DEFAULT_CLUSTER_PEER_TIMEOUT_MS,
+            &mut warnings,
+        );
+        let cluster_peer_timeout_ms = if (1..=1000).contains(&raw_peer_timeout_ms) {
+            raw_peer_timeout_ms
+        } else {
+            let clamped = raw_peer_timeout_ms.clamp(1, 1000);
+            if let Some(raw) = get(CLUSTER_PEER_TIMEOUT_MS_ENV) {
+                warnings.push(ConfigWarning {
+                    var: CLUSTER_PEER_TIMEOUT_MS_ENV,
+                    raw,
+                    reason: format!("clamped to allowed range 1..=1000 ms (using {clamped})"),
+                });
+            }
+            clamped
+        };
+        let raw_max_block_bytes = parse_usize(
+            get,
+            CLUSTER_MAX_BLOCK_BYTES_ENV,
+            DEFAULT_CLUSTER_MAX_BLOCK_BYTES,
+            &mut warnings,
+        );
+        let cluster_max_block_bytes = if raw_max_block_bytes == 0 {
+            DEFAULT_CLUSTER_MAX_BLOCK_BYTES
+        } else {
+            raw_max_block_bytes
+        };
+        let cluster_scope = get(CLUSTER_SCOPE_ENV)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let cluster_allow_insecure_loopback = parse_bool_enabled(
+            get,
+            CLUSTER_ALLOW_INSECURE_LOOPBACK_ENV,
+            false,
+            &mut warnings,
+        );
+
         let cfg = Self {
             cache_control_max_age_secs,
             zarr_cache_control_max_age_secs,
@@ -329,10 +428,46 @@ impl Config {
             aimd_min_limit,
             aimd_max_limit,
             max_tilesize,
+            cluster_peers,
+            cluster_self,
+            cluster_bind,
+            cluster_secret,
+            cluster_peer_timeout_ms,
+            cluster_max_block_bytes,
+            cluster_scope,
+            cluster_allow_insecure_loopback,
             cache_control: format_cache_control(cache_control_max_age_secs),
             zarr_cache_control: format_cache_control(zarr_cache_control_max_age_secs),
         };
         (cfg, warnings)
+    }
+
+    /// Build and validate a [`ClusterConfig`] when `COGZILLA_CLUSTER_PEERS` is configured.
+    ///
+    /// Refuses startup if `COGZILLA_CLUSTER_PEERS` is set without `COGZILLA_CLUSTER_SECRET`,
+    /// unless `COGZILLA_CLUSTER_ALLOW_INSECURE_LOOPBACK=1` is explicitly set and all peer/bind
+    /// addresses are loopback.
+    pub fn build_cluster_config(&self) -> Result<Option<ClusterConfig>, String> {
+        if self.cluster_peers.is_empty() {
+            return Ok(None);
+        }
+        let self_id = self
+            .cluster_self
+            .clone()
+            .or_else(|| self.cluster_bind.map(|b| b.to_string()))
+            .unwrap_or_default();
+        let cfg = ClusterConfig {
+            peers: self.cluster_peers.clone(),
+            self_id,
+            bind: self.cluster_bind,
+            secret: self.cluster_secret.clone().unwrap_or_default(),
+            scope: self.cluster_scope.clone(),
+            peer_timeout: Duration::from_millis(self.cluster_peer_timeout_ms),
+            max_entry_bytes: self.cluster_max_block_bytes,
+            allow_insecure_loopback: self.cluster_allow_insecure_loopback,
+        };
+        cfg.validate()?;
+        Ok(Some(cfg))
     }
 
     /// Process-wide configuration parsed once from the environment, logging any [`ConfigWarning`]s.
@@ -378,6 +513,56 @@ impl Config {
             ),
             (AIMD_MAX_LIMIT_ENV, self.aimd_max_limit.to_string()),
             (MAX_TILESIZE_ENV, self.max_tilesize.to_string()),
+            (
+                CLUSTER_PEERS_ENV,
+                if self.cluster_peers.is_empty() {
+                    "none".into()
+                } else {
+                    self.cluster_peers
+                        .iter()
+                        .map(|p| format!("{}={}", p.id, p.base_url))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                },
+            ),
+            (
+                CLUSTER_SELF_ENV,
+                self.cluster_self.clone().unwrap_or_else(|| "unset".into()),
+            ),
+            (
+                CLUSTER_BIND_ENV,
+                self.cluster_bind
+                    .map(|b| b.to_string())
+                    .unwrap_or_else(|| "unset".into()),
+            ),
+            (
+                CLUSTER_SECRET_ENV,
+                if self.cluster_secret.is_some() {
+                    "<set>".into()
+                } else {
+                    "<unset>".into()
+                },
+            ),
+            (
+                CLUSTER_PEER_TIMEOUT_MS_ENV,
+                self.cluster_peer_timeout_ms.to_string(),
+            ),
+            (
+                CLUSTER_MAX_BLOCK_BYTES_ENV,
+                self.cluster_max_block_bytes.to_string(),
+            ),
+            (
+                CLUSTER_SCOPE_ENV,
+                if self.cluster_scope.is_empty() {
+                    "default".into()
+                } else {
+                    self.cluster_scope.clone()
+                },
+            ),
+            (
+                CLUSTER_ALLOW_INSECURE_LOOPBACK_ENV,
+                self.cluster_allow_insecure_loopback.to_string(),
+            ),
         ]
     }
 }
@@ -414,7 +599,41 @@ mod tests {
         assert_eq!(cfg.aimd_target_ms, DEFAULT_AIMD_TARGET_MS);
         assert_eq!(cfg.aimd_min_limit, None);
         assert_eq!(cfg.aimd_max_limit, DEFAULT_AIMD_MAX_LIMIT);
-        assert_eq!(cfg.effective_entries().len(), 13);
+        assert_eq!(cfg.cluster_peer_timeout_ms, DEFAULT_CLUSTER_PEER_TIMEOUT_MS);
+        assert_eq!(cfg.cluster_max_block_bytes, DEFAULT_CLUSTER_MAX_BLOCK_BYTES);
+        assert!(cfg.cluster_peers.is_empty());
+        assert_eq!(cfg.effective_entries().len(), 21);
+    }
+
+    #[test]
+    fn cluster_config_parsing_and_secret_guardrails() {
+        let (cfg, warnings) = lookup(&[
+            (
+                CLUSTER_PEERS_ENV,
+                "n1=http://127.0.0.1:8081,n2=http://127.0.0.1:8082",
+            ),
+            (CLUSTER_SELF_ENV, "n1"),
+            (CLUSTER_BIND_ENV, "127.0.0.1:8081"),
+        ]);
+        assert!(warnings.is_empty());
+        assert!(cfg.build_cluster_config().is_err(), "missing secret must fail");
+
+        let (cfg_ok, w_ok) = lookup(&[
+            (
+                CLUSTER_PEERS_ENV,
+                "n1=http://127.0.0.1:8081,n2=http://127.0.0.1:8082",
+            ),
+            (CLUSTER_SELF_ENV, "n1"),
+            (CLUSTER_BIND_ENV, "127.0.0.1:8081"),
+            (CLUSTER_SECRET_ENV, "super-secret-value"),
+            (CLUSTER_PEER_TIMEOUT_MS_ENV, "6"),
+        ]);
+        assert!(w_ok.is_empty());
+        let cc = cfg_ok.build_cluster_config().unwrap().unwrap();
+        assert_eq!(cc.peers.len(), 2);
+        assert_eq!(cc.peer_timeout, Duration::from_millis(6));
+        let printed: HashMap<&str, String> = cfg_ok.effective_entries().into_iter().collect();
+        assert_eq!(printed[CLUSTER_SECRET_ENV], "<set>");
     }
 
     #[test]

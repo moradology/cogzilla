@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use clap::Parser;
 use cogzilla_server::geoparquet_catalog::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_path};
-use cogzilla_server::{EngineBootConfig, SceneCatalog, TileEngine, load_catalog_json_file, serve};
+use cogzilla_server::{
+    EngineBootConfig, SceneCatalog, TileEngine, load_catalog_json_file, serve, serve_peer_listener,
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "cogzilla-server", about = "Ultra-fast COG & STAC tile server")]
@@ -85,12 +87,22 @@ async fn async_main() {
         return;
     }
     // Parse and validate environment configuration once at startup so invalid values log early.
-    let _ = cogzilla_server::Config::global();
+    let global_cfg = cogzilla_server::Config::global();
+    let cluster_cfg = match global_cfg.build_cluster_config() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("Invalid cluster configuration: {e}");
+            std::process::exit(1);
+        }
+    };
+    let peer_bind_addr = global_cfg.cluster_bind;
+    let has_cluster = cluster_cfg.is_some();
     let engine = TileEngine::boot(EngineBootConfig {
         cache_mb: args.cache_mb,
         tile_cache_mb: args.tile_cache_mb,
         disk_cache_mb: args.disk_cache_mb,
         disk_cache_dir: args.disk_cache_dir.clone(),
+        cluster: cluster_cfg,
     });
 
     match engine.attach_pgstac_from_env() {
@@ -175,6 +187,28 @@ async fn async_main() {
         }
     }
 
+    if has_cluster {
+        if let Some(peer_addr) = peer_bind_addr {
+            let peer_listener = match tokio::net::TcpListener::bind(peer_addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("failed to bind internal cluster peer listener {peer_addr}: {e}");
+                    std::process::exit(1);
+                }
+            };
+            tracing::info!(peer_bind = %peer_addr, "internal cluster peer listener listening");
+            let peer_engine = engine.clone();
+            tokio::spawn(async move {
+                if let Err(e) = serve_peer_listener(peer_engine, peer_listener).await {
+                    tracing::error!(error = %e, "internal cluster peer listener exited");
+                }
+            });
+        } else {
+            tracing::warn!(
+                "COGZILLA_CLUSTER_PEERS is set without COGZILLA_CLUSTER_BIND; inbound /_internal/cache listener is disabled"
+            );
+        }
+    }
     tracing::info!(bind = %args.bind, cache_mb = args.cache_mb, "cogzilla-server listening");
     // A wildcard bind is not an address a browser can open; inside a container
     // the published port may also differ, but this is right for the default.

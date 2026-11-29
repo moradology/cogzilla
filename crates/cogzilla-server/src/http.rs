@@ -40,6 +40,7 @@ fn build_git_sha() -> Option<String> {
 }
 mod mosaicjson;
 mod paint;
+mod peer;
 mod pmtiles;
 mod html;
 pub(crate) mod pixel_selection;
@@ -181,7 +182,10 @@ pub(super) struct RequestCtx<'a> {
     pub(super) if_none_match: Option<&'a str>,
 }
 
-pub use self::server::{serve, serve_listener, serve_listener_with_shutdown};
+pub use self::server::{
+    serve, serve_listener, serve_listener_with_shutdown, serve_peer_listener,
+    serve_peer_listener_with_shutdown,
+};
 pub(crate) use self::geo::{parse_coord_crs_with_epsg, tile_box_intersects_cog};
 use self::geo::{
     bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds,

@@ -56,6 +56,10 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
     #[cfg(not(feature = "pgstac"))]
     let pgstac_stats: Option<serde_json::Value> = None;
     let aimd = engine.aimd.snapshot();
+    let cluster_peer = engine.store.peer_cluster();
+    let peer_stats = cluster_peer
+        .map(|c| c.stats.snapshot())
+        .unwrap_or_default();
     serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "git_sha": super::build_git_sha(),
@@ -80,6 +84,17 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
             "limit": aimd.limit,
             "in_flight": aimd.in_flight,
             "rejected_429": aimd.rejected_429,
+        },
+        "cluster_peer": {
+            "enabled": cluster_peer.is_some(),
+            "peers": cluster_peer.map_or(0, |c| c.peer_count()),
+            "peer_hits": peer_stats.peer_hits,
+            "peer_misses": peer_stats.peer_misses,
+            "peer_timeouts": peer_stats.peer_timeouts,
+            "peer_errors": peer_stats.peer_errors,
+            "peer_fallbacks": peer_stats.peer_fallbacks,
+            "peer_bytes_rx": peer_stats.peer_bytes_rx,
+            "peer_bytes_tx": peer_stats.peer_bytes_tx,
         },
         "disk_cache": disk,
         "gpu": gpu_stats,
@@ -232,6 +247,34 @@ pub(super) fn render_prometheus_metrics(engine: &TileEngine) -> String {
     }
     super::zarr::append_zarr_metrics(&mut out);
     super::pmtiles::append_pmtiles_metrics(&mut out);
+
+    let peer_stats = engine
+        .store
+        .peer_cluster()
+        .map(|c| c.stats.snapshot())
+        .unwrap_or_default();
+    let _ = writeln!(out, "# HELP cogzilla_cluster_peer_hits_total Cluster peer block-cache hits.");
+    let _ = writeln!(out, "# TYPE cogzilla_cluster_peer_hits_total counter");
+    let _ = writeln!(out, "cogzilla_cluster_peer_hits_total {}", peer_stats.peer_hits);
+    let _ = writeln!(out, "# HELP cogzilla_cluster_peer_misses_total Cluster peer block-cache misses.");
+    let _ = writeln!(out, "# TYPE cogzilla_cluster_peer_misses_total counter");
+    let _ = writeln!(out, "cogzilla_cluster_peer_misses_total {}", peer_stats.peer_misses);
+    let _ = writeln!(out, "# HELP cogzilla_cluster_peer_timeouts_total Cluster peer block-cache timeouts.");
+    let _ = writeln!(out, "# TYPE cogzilla_cluster_peer_timeouts_total counter");
+    let _ = writeln!(out, "cogzilla_cluster_peer_timeouts_total {}", peer_stats.peer_timeouts);
+    let _ = writeln!(out, "# HELP cogzilla_cluster_peer_errors_total Cluster peer block-cache transport or auth errors.");
+    let _ = writeln!(out, "# TYPE cogzilla_cluster_peer_errors_total counter");
+    let _ = writeln!(out, "cogzilla_cluster_peer_errors_total {}", peer_stats.peer_errors);
+    let _ = writeln!(out, "# HELP cogzilla_cluster_peer_fallbacks_total Cluster peer block-cache fail-open fallbacks to origin.");
+    let _ = writeln!(out, "# TYPE cogzilla_cluster_peer_fallbacks_total counter");
+    let _ = writeln!(out, "cogzilla_cluster_peer_fallbacks_total {}", peer_stats.peer_fallbacks);
+    let _ = writeln!(out, "# HELP cogzilla_cluster_peer_bytes_rx_total Total compressed bytes received from cluster peers.");
+    let _ = writeln!(out, "# TYPE cogzilla_cluster_peer_bytes_rx_total counter");
+    let _ = writeln!(out, "cogzilla_cluster_peer_bytes_rx_total {}", peer_stats.peer_bytes_rx);
+    let _ = writeln!(out, "# HELP cogzilla_cluster_peer_bytes_tx_total Total compressed bytes served to cluster peers.");
+    let _ = writeln!(out, "# TYPE cogzilla_cluster_peer_bytes_tx_total counter");
+    let _ = writeln!(out, "cogzilla_cluster_peer_bytes_tx_total {}", peer_stats.peer_bytes_tx);
+
     out
 }
 
@@ -267,6 +310,13 @@ mod tests {
         assert!(stats["pmtiles"]["archives_opened"].is_u64());
         assert!(stats["pmtiles"]["leaf_dir_cache_bytes"].is_u64());
         assert!(stats["pmtiles"]["decoded_tile_cache_bytes"].is_u64());
+        assert!(stats["cluster_peer"]["enabled"].is_boolean());
+        assert!(stats["cluster_peer"]["peer_hits"].is_u64());
+        assert!(stats["cluster_peer"]["peer_misses"].is_u64());
+        assert!(stats["cluster_peer"]["peer_timeouts"].is_u64());
+        assert!(stats["cluster_peer"]["peer_fallbacks"].is_u64());
+        assert!(stats["cluster_peer"]["peer_bytes_rx"].is_u64());
+        assert!(stats["cluster_peer"]["peer_bytes_tx"].is_u64());
 
         let text = render_prometheus_metrics(&engine);
         let mut helps = HashSet::new();
@@ -306,5 +356,11 @@ mod tests {
         assert!(samples.contains("cogzilla_zarr_remote_chunk_cache_bytes"));
         assert!(samples.contains("cogzilla_pmtiles_archives_opened_total"));
         assert!(samples.contains("cogzilla_pmtiles_decoded_tile_cache_bytes"));
+        assert!(samples.contains("cogzilla_cluster_peer_hits_total"));
+        assert!(samples.contains("cogzilla_cluster_peer_misses_total"));
+        assert!(samples.contains("cogzilla_cluster_peer_timeouts_total"));
+        assert!(samples.contains("cogzilla_cluster_peer_fallbacks_total"));
+        assert!(samples.contains("cogzilla_cluster_peer_bytes_rx_total"));
+        assert!(samples.contains("cogzilla_cluster_peer_bytes_tx_total"));
     }
 }

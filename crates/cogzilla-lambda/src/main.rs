@@ -26,6 +26,7 @@ fn build_engine_from_env() -> Arc<TileEngine> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("/tmp/cogzilla-disk-cache")),
         ),
+        cluster: None,
     });
 
     match engine.attach_pgstac_from_env() {

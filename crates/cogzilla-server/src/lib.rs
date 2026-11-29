@@ -31,5 +31,8 @@ pub use catalog::{
 pub use engine::{
     BandRequest, EngineBootConfig, EngineError, EngineStats, TileEngine, TileRequest,
 };
-pub use http::{handle_bytes_request, handle_request, serve, serve_listener};
+pub use http::{
+    handle_bytes_request, handle_request, serve, serve_listener, serve_listener_with_shutdown,
+    serve_peer_listener, serve_peer_listener_with_shutdown,
+};
 pub use tile_cache::{CachedTile, TileCache};
