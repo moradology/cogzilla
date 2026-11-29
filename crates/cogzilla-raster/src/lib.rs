@@ -9,12 +9,20 @@
 pub mod contours;
 pub mod coverage;
 pub mod dem;
+pub mod quantized_mesh;
 pub mod speckle;
 pub use contours::{
     ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, march_contours,
 };
 pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb};
 pub use dem::{CurvatureKind, DemAlgorithm};
+pub use quantized_mesh::{
+    DEFAULT_MESH_GRID_SIZE, DecodedQuantizedMesh, INDEX32_VERTEX_THRESHOLD, MeshTileParams,
+    OCT_VERTEX_NORMALS_EXTENSION_ID, QUANTIZED_MESH_CONTENT_TYPE, QUANTIZED_MESH_MAX_COORD,
+    QuantizedMeshHeader, RtinMesh, RtinVertex, compute_martini_errors, decode_quantized_mesh,
+    encode_quantized_mesh, extract_rtin_mesh, oct_decode_normal, oct_encode_normal,
+    sanitize_elevation_grid,
+};
 pub use speckle::SpeckleAlgorithm;
 
 /// Pixel sample type shared by TIFF/COG, Zarr, kernel, codec, and server layers.

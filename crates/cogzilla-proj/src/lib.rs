@@ -16,9 +16,11 @@ pub use geodesic::{
 pub use plan::{CoordPlan, GRID_DIM};
 pub use epsg::{EpsgDef, lookup as lookup_epsg};
 pub use ellipsoid::{
-    AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular,
+    AlbersEqualArea, BoundingSphere, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular,
     HelmertTransform, LambertAzimuthalEqualArea, LambertConformalConic, Mercator,
     ObliqueStereographic, PolarStereographic, Sinusoidal, SwissObliqueMercator, TransverseMercator,
+    ecef_bounding_sphere, ellipsoid_geodetic_to_ecef_h, geodetic_deg_to_ecef_h, geodetic_to_ecef_h,
+    horizon_occlusion_point, is_point_visible_from_ecef, tile_ecef_bounding_sphere_and_occlusion,
 };
 pub use mercator::{ORIGIN_SHIFT, TileCoord, WEB_MERCATOR_R, mercator_to_lonlat_deg, tile_bounds_3857};
 

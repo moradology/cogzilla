@@ -1492,14 +1492,8 @@ impl HelmertTransform {
 
     #[inline(always)]
     fn geodetic_to_ecef(ellip: Ellipsoid, lon: f64, lat: f64) -> (f64, f64, f64) {
-        let (sin_lat, cos_lat) = lat.sin_cos();
-        let (sin_lon, cos_lon) = lon.sin_cos();
-        let nu = ellip.a / (1.0 - ellip.e2 * sin_lat * sin_lat).sqrt();
-        (
-            nu * cos_lat * cos_lon,
-            nu * cos_lat * sin_lon,
-            nu * (1.0 - ellip.e2) * sin_lat,
-        )
+        let [x, y, z] = ellipsoid_geodetic_to_ecef_h(ellip, lon, lat, 0.0);
+        (x, y, z)
     }
 
     #[inline(always)]
@@ -1567,6 +1561,286 @@ impl HelmertTransform {
         let (lon, lat) = Self::ecef_to_geodetic(self.local_ellip, x, y, z);
         (lon.to_degrees(), lat.to_degrees())
     }
+}
+
+/// Convert geodetic `(lon_rad, lat_rad, height_m)` on `ellip` to 3D ECEF `[x, y, z]` metres.
+#[inline]
+pub fn ellipsoid_geodetic_to_ecef_h(
+    ellip: Ellipsoid,
+    lon_rad: f64,
+    lat_rad: f64,
+    height_m: f64,
+) -> [f64; 3] {
+    let (sin_lat, cos_lat) = lat_rad.sin_cos();
+    let (sin_lon, cos_lon) = lon_rad.sin_cos();
+    let nu = ellip.a / (1.0 - ellip.e2 * sin_lat * sin_lat).sqrt();
+    [
+        (nu + height_m) * cos_lat * cos_lon,
+        (nu + height_m) * cos_lat * sin_lon,
+        (nu * (1.0 - ellip.e2) + height_m) * sin_lat,
+    ]
+}
+
+/// Convert WGS84 geodetic `(lon_rad, lat_rad, height_m)` to 3D ECEF `[x, y, z]` metres.
+#[inline]
+pub fn geodetic_to_ecef_h(lon_rad: f64, lat_rad: f64, height_m: f64) -> [f64; 3] {
+    let (sin_lat, cos_lat) = lat_rad.sin_cos();
+    let (sin_lon, cos_lon) = lon_rad.sin_cos();
+    let nu = crate::geodesic::WGS84_A
+        / (1.0 - crate::geodesic::WGS84_E2 * sin_lat * sin_lat).sqrt();
+    [
+        (nu + height_m) * cos_lat * cos_lon,
+        (nu + height_m) * cos_lat * sin_lon,
+        (nu * (1.0 - crate::geodesic::WGS84_E2) + height_m) * sin_lat,
+    ]
+}
+
+/// Convert WGS84 geodetic `(lon_deg, lat_deg, height_m)` to 3D ECEF `[x, y, z]` metres.
+#[inline]
+pub fn geodetic_deg_to_ecef_h(lon_deg: f64, lat_deg: f64, height_m: f64) -> [f64; 3] {
+    geodetic_to_ecef_h(lon_deg.to_radians(), lat_deg.to_radians(), height_m)
+}
+
+/// 3D ECEF bounding sphere (`center` in metres, `radius` in metres).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoundingSphere {
+    pub center: [f64; 3],
+    pub radius: f64,
+}
+
+#[inline]
+fn dist_sq_3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+fn naive_bounding_sphere(points: &[[f64; 3]]) -> BoundingSphere {
+    let mut sum = [0.0f64; 3];
+    let mut count = 0usize;
+    for &p in points {
+        if p.iter().all(|v| v.is_finite()) {
+            sum[0] += p[0];
+            sum[1] += p[1];
+            sum[2] += p[2];
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return BoundingSphere {
+            center: [0.0; 3],
+            radius: 0.0,
+        };
+    }
+    let inv = 1.0 / (count as f64);
+    let center = [sum[0] * inv, sum[1] * inv, sum[2] * inv];
+    let mut max_r2 = 0.0f64;
+    for &p in points {
+        if p.iter().all(|v| v.is_finite()) {
+            max_r2 = max_r2.max(dist_sq_3(center, p));
+        }
+    }
+    BoundingSphere {
+        center,
+        radius: max_r2.sqrt() * (1.0 + 1e-12),
+    }
+}
+
+/// Compute a tight 3D ECEF bounding sphere strictly enclosing all finite points in `points`
+/// (takes the tighter of Ritter's sphere and centroid sphere, matching CesiumJS `BoundingSphere.fromPoints`).
+pub fn ecef_bounding_sphere(points: &[[f64; 3]]) -> BoundingSphere {
+    let mut min_pt = [[f64::INFINITY; 3]; 3];
+    let mut max_pt = [[f64::NEG_INFINITY; 3]; 3];
+    let mut any = false;
+    for &p in points {
+        if !p.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        any = true;
+        for axis in 0..3 {
+            if p[axis] < min_pt[axis][axis] {
+                min_pt[axis] = p;
+            }
+            if p[axis] > max_pt[axis][axis] {
+                max_pt[axis] = p;
+            }
+        }
+    }
+    if !any {
+        return BoundingSphere {
+            center: [0.0; 3],
+            radius: 0.0,
+        };
+    }
+    let mut best_span2 = -1.0f64;
+    let mut best_a = min_pt[0];
+    let mut best_b = max_pt[0];
+    for axis in 0..3 {
+        let s2 = dist_sq_3(min_pt[axis], max_pt[axis]);
+        if s2 > best_span2 {
+            best_span2 = s2;
+            best_a = min_pt[axis];
+            best_b = max_pt[axis];
+        }
+    }
+    let mut center = [
+        0.5 * (best_a[0] + best_b[0]),
+        0.5 * (best_a[1] + best_b[1]),
+        0.5 * (best_a[2] + best_b[2]),
+    ];
+    let mut radius = 0.5 * best_span2.sqrt();
+    let mut r2 = radius * radius;
+    for &p in points {
+        if !p.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let d2 = dist_sq_3(center, p);
+        if d2 > r2 {
+            let d = d2.sqrt();
+            let new_r = 0.5 * (radius + d);
+            let k = (new_r - radius) / d;
+            center[0] += (p[0] - center[0]) * k;
+            center[1] += (p[1] - center[1]) * k;
+            center[2] += (p[2] - center[2]) * k;
+            radius = new_r;
+            r2 = radius * radius;
+        }
+    }
+    // Guarantee strict enclosure after floating-point updates.
+    let mut max_r2 = 0.0f64;
+    for &p in points {
+        if p.iter().all(|v| v.is_finite()) {
+            max_r2 = max_r2.max(dist_sq_3(center, p));
+        }
+    }
+    let ritter = BoundingSphere {
+        center,
+        radius: max_r2.sqrt() * (1.0 + 1e-12),
+    };
+    let naive = naive_bounding_sphere(points);
+    if naive.radius < ritter.radius {
+        naive
+    } else {
+        ritter
+    }
+}
+
+#[inline]
+fn to_wgs84_scaled(p: [f64; 3]) -> [f64; 3] {
+    [
+        p[0] / crate::geodesic::WGS84_A,
+        p[1] / crate::geodesic::WGS84_A,
+        p[2] / crate::geodesic::WGS84_B,
+    ]
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Compute Cesium's `EllipsoidalOccluder.computeHorizonCullingPointFromPositions` in WGS84
+/// ellipsoid-scaled space so steep tiles and tile corners are never falsely horizon-culled.
+pub fn horizon_occlusion_point(center_ecef: [f64; 3], points_ecef: &[[f64; 3]]) -> [f64; 3] {
+    let cs = to_wgs84_scaled(center_ecef);
+    let cs_mag = dot3(cs, cs).sqrt();
+    if !cs_mag.is_finite() || cs_mag <= 1e-12 {
+        return center_ecef;
+    }
+    let dir = [cs[0] / cs_mag, cs[1] / cs_mag, cs[2] / cs_mag];
+
+    let mut max_magnitude = 1.0f64;
+    let mut unbounded = false;
+
+    for &p in points_ecef {
+        if !p.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let ps = to_wgs84_scaled(p);
+        let raw_mag2 = dot3(ps, ps);
+        if raw_mag2 <= 1e-12 {
+            continue;
+        }
+        let raw_mag = raw_mag2.sqrt();
+        let p_dir = [ps[0] / raw_mag, ps[1] / raw_mag, ps[2] / raw_mag];
+
+        let cos_alpha = dot3(p_dir, dir).clamp(-1.0, 1.0);
+        let sin_alpha = {
+            let c = cross3(p_dir, dir);
+            dot3(c, c).sqrt()
+        };
+
+        // Clamp subterranean vertices onto the unit ellipsoid for horizon-cone computation,
+        // matching CesiumJS `EllipsoidalOccluder.computeMagnitude`.
+        let mag2 = raw_mag2.max(1.0);
+        let mag = mag2.sqrt();
+        let cos_beta = 1.0 / mag;
+        let sin_beta = (mag2 - 1.0).max(0.0).sqrt() * cos_beta;
+
+        let denom = cos_alpha * cos_beta - sin_alpha * sin_beta;
+        if denom <= 1e-6 {
+            unbounded = true;
+            break;
+        }
+        let m = (1.0 + 1e-12) / denom;
+        if m > max_magnitude {
+            max_magnitude = m;
+        }
+    }
+
+    if unbounded {
+        // Hemisphere-wide tiles (e.g. z=0 spanning >= 90 deg from center) cannot be bounded by a
+        // tight cone; place the point far along `dir` so near-hemisphere views never false-cull.
+        max_magnitude = 1.0e6;
+    }
+
+    [
+        dir[0] * max_magnitude * crate::geodesic::WGS84_A,
+        dir[1] * max_magnitude * crate::geodesic::WGS84_A,
+        dir[2] * max_magnitude * crate::geodesic::WGS84_B,
+    ]
+}
+
+/// Compute both the ECEF [`BoundingSphere`] and Cesium `HorizonOcclusionPoint` for a tile's
+/// 3D ECEF vertices and tile center.
+pub fn tile_ecef_bounding_sphere_and_occlusion(
+    center_ecef: [f64; 3],
+    points_ecef: &[[f64; 3]],
+) -> (BoundingSphere, [f64; 3]) {
+    (
+        ecef_bounding_sphere(points_ecef),
+        horizon_occlusion_point(center_ecef, points_ecef),
+    )
+}
+
+/// Test whether `target_ecef` is visible (not occluded by the WGS84 ellipsoid) from `eye_ecef`,
+/// matching CesiumJS `EllipsoidalOccluder.isScaledSpacePointVisible`.
+pub fn is_point_visible_from_ecef(eye_ecef: [f64; 3], target_ecef: [f64; 3]) -> bool {
+    let cv = to_wgs84_scaled(eye_ecef);
+    let occludee = to_wgs84_scaled(target_ecef);
+    let cv_mag2 = dot3(cv, cv);
+    if cv_mag2 < 1.0 {
+        return false;
+    }
+    let vh_mag2 = cv_mag2 - 1.0;
+    let vt = [occludee[0] - cv[0], occludee[1] - cv[1], occludee[2] - cv[2]];
+    let vt_mag2 = dot3(vt, vt);
+    if vt_mag2 <= 1e-24 {
+        return true;
+    }
+    let vt_dot_vc = -dot3(vt, cv);
+    let is_occluded = vt_dot_vc > vh_mag2 && ((vt_dot_vc * vt_dot_vc) / vt_mag2 > vh_mag2);
+    !is_occluded
 }
 
 #[cfg(test)]
@@ -1754,5 +2028,76 @@ mod tests {
         let (lon90, lat90) = Ellipsoid::WGS84.meters_per_degree(90.0);
         assert!(lon90.is_finite() && lon90 > 100.0);
         assert!(lat90.is_finite() && lat90 > 111_000.0);
+    }
+
+    #[test]
+    fn geodetic_to_ecef_h_matches_wgs84_reference_vectors() {
+        // Equator + Prime Meridian at h=0 -> [WGS84_A, 0, 0]
+        let p0 = geodetic_deg_to_ecef_h(0.0, 0.0, 0.0);
+        assert!((p0[0] - crate::geodesic::WGS84_A).abs() < 1e-9);
+        assert!(p0[1].abs() < 1e-9);
+        assert!(p0[2].abs() < 1e-9);
+
+        // Equator + 90E at h=1000 -> [0, WGS84_A + 1000, 0]
+        let p90 = geodetic_deg_to_ecef_h(90.0, 0.0, 1000.0);
+        assert!(p90[0].abs() < 1e-6);
+        assert!((p90[1] - (crate::geodesic::WGS84_A + 1000.0)).abs() < 1e-6);
+        assert!(p90[2].abs() < 1e-6);
+
+        // North Pole at h=500 -> [0, 0, WGS84_B + 500]
+        let p_pole = geodetic_deg_to_ecef_h(0.0, 90.0, 500.0);
+        assert!(p_pole[0].abs() < 1e-6);
+        assert!(p_pole[1].abs() < 1e-6);
+        assert!((p_pole[2] - (crate::geodesic::WGS84_B + 500.0)).abs() < 1e-5);
+
+        // Boulder, CO (lon=-105.2705, lat=40.0150, h=1655 m) exact WGS84 ECEF reference
+        let pb = geodetic_deg_to_ecef_h(-105.2705, 40.0150, 1655.0);
+        assert!((pb[0] + 1_288_675.499).abs() < 1e-2, "pb={pb:?}");
+        assert!((pb[1] + 4_720_151.348).abs() < 1e-2, "pb={pb:?}");
+        assert!((pb[2] - 4_080_325.441).abs() < 1e-2, "pb={pb:?}");
+    }
+
+    #[test]
+    fn bounding_sphere_and_horizon_occlusion_cover_steep_tiles_and_subterranean() {
+        // Steep tile around Mt. Everest (86.925 E, 27.988 N) with 0m..8848m relief
+        let mut pts = Vec::new();
+        for i in 0..=8 {
+            for j in 0..=8 {
+                let lon = 86.5 + (i as f64) * 0.1;
+                let lat = 27.5 + (j as f64) * 0.1;
+                let h = if i == 4 && j == 4 {
+                    8848.0
+                } else if i == 0 || j == 0 {
+                    -50.0
+                } else {
+                    1200.0 + ((i + j) as f64) * 200.0
+                };
+                pts.push(geodetic_deg_to_ecef_h(lon, lat, h));
+            }
+        }
+        let center = geodetic_deg_to_ecef_h(86.9, 27.9, 0.0);
+        let (bs, hop) = tile_ecef_bounding_sphere_and_occlusion(center, &pts);
+
+        assert!(bs.radius > 0.0 && bs.center.iter().all(|v| v.is_finite()));
+        assert!(hop.iter().all(|v| v.is_finite()));
+        for p in &pts {
+            let d = ((p[0] - bs.center[0]).powi(2)
+                + (p[1] - bs.center[1]).powi(2)
+                + (p[2] - bs.center[2]).powi(2))
+            .sqrt();
+            assert!(d <= bs.radius, "vertex outside bounding sphere: {d} > {}", bs.radius);
+            assert!(
+                is_point_visible_from_ecef(hop, *p),
+                "vertex not visible from HorizonOcclusionPoint: {p:?} vs hop={hop:?}"
+            );
+        }
+
+        // Camera directly above Everest at 20 km altitude must see the occlusion point
+        let cam_above = geodetic_deg_to_ecef_h(86.9, 27.9, 20_000.0);
+        assert!(is_point_visible_from_ecef(cam_above, hop));
+
+        // Camera on the opposite side of Earth at 1000 m must NOT see the occlusion point
+        let cam_antipode = geodetic_deg_to_ecef_h(-93.1, -27.9, 1_000.0);
+        assert!(!is_point_visible_from_ecef(cam_antipode, hop));
     }
 }
