@@ -1511,7 +1511,7 @@ fn tilejson(
     if !pairs.iter().any(|(k, _)| k == "assets") {
         return missing_query_param("assets");
     }
-    let (mut minzoom, mut maxzoom, bounds) = match mosaic_extent(&rec.metadata, pairs) {
+    let (mut minzoom, mut maxzoom, mut bounds) = match mosaic_extent(&rec.metadata, pairs) {
         Ok(e) => e,
         Err(r) => return r,
     };
@@ -1522,6 +1522,31 @@ fn tilejson(
         let tms_max = tms_def.matrices.iter().filter_map(|m| m.id.parse::<i64>().ok()).max().unwrap_or(24);
         minzoom = minzoom.clamp(tms_min, tms_max);
         maxzoom = maxzoom.clamp(minzoom, tms_max);
+        let has_meta_bounds = rec
+            .metadata
+            .get("bounds")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.len() == 4 && a.iter().all(|v| v.as_f64().is_some()));
+        if !has_meta_bounds {
+            if tms_def.epsg == 4326 {
+                bounds = [-180.0, -90.0, 180.0, 90.0];
+            } else if let Some(m0) = tms_def.matrices.first()
+                && let Ok(crs) = tms_def.crs_model()
+            {
+                let x0 = m0.origin_x;
+                let y1 = m0.origin_y;
+                let x1 = x0 + m0.cell_size * (m0.tile_width as f64) * (m0.matrix_width as f64);
+                let y0 = y1 - m0.cell_size * (m0.tile_height as f64) * (m0.matrix_height as f64);
+                if let Ok(wgs) = super::geo::bbox_to_wgs84([x0, y0, x1, y1], Some(&crs)) {
+                    bounds = [
+                        wgs[0].clamp(-180.0, 180.0),
+                        wgs[1].clamp(-90.0, 90.0),
+                        wgs[2].clamp(-180.0, 180.0),
+                        wgs[3].clamp(-90.0, 90.0),
+                    ];
+                }
+            }
+        }
     }
 
     // TiTiler drops the parameters that shape the TileJSON itself and pins the tile size.
