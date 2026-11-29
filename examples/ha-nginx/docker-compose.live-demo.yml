@@ -27,6 +27,9 @@ services:
   watchtower:
     image: containrrr/watchtower:latest
     restart: unless-stopped
+    environment:
+      # Docker Engine 29+ rejects API < 1.40; pin modern client API version.
+      DOCKER_API_VERSION: "${DOCKER_API_VERSION:-1.44}"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     command:
