@@ -1444,13 +1444,30 @@ fn check_coord_crs(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<(), R
     }
 }
 
-/// A position given in the request's `coord_crs`, in degrees: Web Mercator metres are
-/// turned into them, and any other system is refused.
+/// A position given in the request's `coord_crs`, in degrees.
 fn in_degrees(pq: &ParsedQuery, pairs: &[(String, String)], x: f64, y: f64) -> Result<(f64, f64), Resp> {
-    if pq.coord_crs_3857 {
-        return Ok(mercator_to_lonlat_deg(x, y));
+    let (lon, lat) = if pq.coord_crs_3857 {
+        mercator_to_lonlat_deg(x, y)
+    } else if let Some(ref crs) = pq.coord_crs {
+        crs.to_lonlat_deg(x, y)
+    } else if let Some(raw) = query_value(pairs, "coord_crs") {
+        let (crs, epsg) = super::parse_coord_crs_with_epsg(raw).map_err(|_| {
+            detail(
+                StatusCode::BAD_REQUEST,
+                format!("coord_crs '{}' is not supported on pgSTAC mosaic routes", raw.to_ascii_lowercase()),
+            )
+        })?;
+        if epsg == 4326 { (x, y) } else { crs.to_lonlat_deg(x, y) }
+    } else {
+        (x, y)
+    };
+    if !lon.is_finite() || !lat.is_finite() {
+        return Err(detail(
+            StatusCode::BAD_REQUEST,
+            "coordinates are outside the domain of coord_crs",
+        ));
     }
-    check_coord_crs(pq, pairs).map(|()| (x, y))
+    Ok((lon, lat))
 }
 
 /// `GET {base}/bbox/{minx},{miny},{maxx},{maxy}/assets` and `GET {base}/point/{lon},{lat}/assets`.
@@ -3275,19 +3292,26 @@ fn part_dims(size: PartSize, bbox: [f64; 4], res: f64) -> (u64, u64) {
     (w.max(1.0) as u64, h.max(1.0) as u64)
 }
 
-/// A raster's resolution on a grid in degrees, or in Web Mercator metres, as GDAL's warp
-/// works it out: the raster's diagonal there over its diagonal in pixels.
-fn warped_resolution(crs: &CrsModel, cog: &cogzilla_io::OpenedCog, mercator: bool) -> Option<f64> {
+/// A raster's resolution on a grid in `dst_crs`, as GDAL's warp works it out:
+/// the raster's diagonal there over its diagonal in pixels.
+fn warped_resolution_crs(crs: &CrsModel, cog: &cogzilla_io::OpenedCog, dst_crs: &CrsModel) -> Option<f64> {
     let full = cog.index.full_res();
     let (w, h) = (f64::from(full.width), f64::from(full.height));
     let corner = |col: f64, row: f64| {
         let (x, y) = full.pixel_to_crs.forward(col, row);
         let (lon, lat) = crs.to_lonlat_deg(x, y);
-        if mercator { lonlat_deg_to_mercator(lon, lat) } else { (lon, lat) }
+        dst_crs.from_lonlat_deg(lon, lat)
     };
     let (ul, lr) = (corner(0.0, 0.0), corner(w, h));
     let res = (lr.0 - ul.0).hypot(lr.1 - ul.1) / w.hypot(h);
     (res.is_finite() && res > 0.0).then_some(res)
+}
+
+/// A raster's resolution on a grid in degrees, or in Web Mercator metres, as GDAL's warp
+/// works it out: the raster's diagonal there over its diagonal in pixels.
+fn warped_resolution(crs: &CrsModel, cog: &cogzilla_io::OpenedCog, mercator: bool) -> Option<f64> {
+    let dst = if mercator { CrsModel::Epsg3857 } else { CrsModel::Geographic };
+    warped_resolution_crs(crs, cog, &dst)
 }
 
 /// `GET {base}/bbox/...` and `POST {base}/feature...`: one image of the mosaic over a box
@@ -3356,43 +3380,89 @@ async fn part_image_of(
     let array = matches!(ext.or(pq.format_param.as_deref()), Some("npy"));
     let planes_needed = wants_planes(&pq, &query) || custom.is_some() || pq.nodata.is_some() || (array && pq.algorithm.is_none());
     let planes_preferred = nearest && pq.algorithm.is_none() && planes_can;
+    // The box is given in `coord_crs` and drawn in `dst_crs`, which defaults to `coord_crs`.
+    // Supports WGS84 (EPSG:4326), Web Mercator (EPSG:3857), and arbitrary projected CRSs (e.g. UTM).
+    let (given_crs, given_epsg) = if pq.coord_crs_3857 {
+        (CrsModel::Epsg3857, 3857u16)
+    } else if let (Some(crs), Some(epsg)) = (pq.coord_crs.clone(), pq.coord_crs_epsg) {
+        (crs, epsg)
+    } else if let Some(raw) = query_value(pairs, "coord_crs") {
+        match super::parse_coord_crs_with_epsg(raw) {
+            Ok(pair) => pair,
+            Err(_) => {
+                return detail(
+                    StatusCode::BAD_REQUEST,
+                    format!("coord_crs '{}' is not supported on pgSTAC mosaic routes", raw.to_ascii_lowercase()),
+                );
+            }
+        }
+    } else {
+        (CrsModel::Geographic, 4326u16)
+    };
+    // `dst_crs` is read as `coord_crs` is, in any of the spellings TiTiler takes.
+    let (drawn_crs, drawn_epsg) = match query_value(pairs, "dst_crs") {
+        None => (given_crs.clone(), given_epsg),
+        Some(dst) => match super::parse_coord_crs_with_epsg(dst) {
+            Ok(pair) => pair,
+            Err(_) => {
+                return detail(
+                    StatusCode::BAD_REQUEST,
+                    format!("dst_crs '{dst}' is not supported on pgSTAC mosaic routes"),
+                );
+            }
+        },
+    };
+    let mercator = drawn_epsg == 3857;
+    let arbitrary_crs = drawn_epsg != 4326 && drawn_epsg != 3857;
+    if arbitrary_crs && custom.is_some() {
+        return detail(
+            StatusCode::BAD_REQUEST,
+            format!("custom JSON colormap is not supported with dst_crs 'epsg:{drawn_epsg}' on pgSTAC mosaic routes"),
+        );
+    }
     // The request's own band math, before an asset's is put in its place for the renderer.
     let expression = pq.expr_raw.clone();
-    let names = if planes_needed { expression_names(&pq, &query) } else { renderer_assets(&mut pq, &query) };
+    let names = if planes_needed && !arbitrary_crs { expression_names(&pq, &query) } else { renderer_assets(&mut pq, &query) };
     let names = match names {
         Ok(names) => names,
         Err(r) => return r,
     };
-    // The box is given in `coord_crs` and drawn in `dst_crs`, which is `coord_crs` unless
-    // given: degrees or Web Mercator metres, either way round. A posted shape is in degrees.
-    let given_in_metres = pq.coord_crs_3857;
-    if !given_in_metres && let Err(r) = check_coord_crs(&pq, pairs) {
-        return r;
-    }
-    // `dst_crs` is read as `coord_crs` is, in any of the spellings TiTiler takes.
-    let mercator = match drawn_in_mercator(pairs, given_in_metres) {
-        Ok(mercator) => mercator,
-        Err(r) => return r,
-    };
-    // Web Mercator ends at 85.05 degrees: a box in degrees that goes past it has no
-    // corner there, and is refused sooner than drawn cut short under its own bounds.
-    const MERCATOR_EDGE: f64 = 85.051_128_78;
-    if mercator && !given_in_metres && (bbox[1] < -MERCATOR_EDGE || bbox[3] > MERCATOR_EDGE) {
-        return detail(StatusCode::BAD_REQUEST, "the box reaches past the edge of Web Mercator, 85.05 degrees north or south");
-    }
-    if given_in_metres && mask.is_some() {
-        return detail(StatusCode::BAD_REQUEST, "coord_crs 'epsg:3857' is not supported for a posted shape (use epsg:4326)");
+    if given_epsg != 4326 && mask.is_some() {
+        return detail(
+            StatusCode::BAD_REQUEST,
+            format!("coord_crs 'epsg:{given_epsg}' is not supported for a posted shape (use epsg:4326)"),
+        );
     }
     let corners = |bbox: [f64; 4], to: fn(f64, f64) -> (f64, f64)| {
         let ((w, s), (e, n)) = (to(bbox[0], bbox[1]), to(bbox[2], bbox[3]));
         [w, s, e, n]
     };
-    let in_degrees = if given_in_metres { corners(bbox, mercator_to_lonlat_deg) } else { bbox };
+    let in_degrees = match given_epsg {
+        4326 => bbox,
+        3857 => corners(bbox, mercator_to_lonlat_deg),
+        _ => match super::geo::bbox_to_wgs84(bbox, Some(&given_crs)) {
+            Ok(b) => b,
+            Err(e) => return engine_error(&e),
+        },
+    };
+    // Web Mercator ends at 85.05 degrees: a box that goes past it has no corner there,
+    // and is refused sooner than drawn cut short under its own bounds.
+    const MERCATOR_EDGE: f64 = 85.051_128_78;
+    if mercator && given_epsg != 3857 && (in_degrees[1] < -MERCATOR_EDGE || in_degrees[3] > MERCATOR_EDGE) {
+        return detail(StatusCode::BAD_REQUEST, "the box reaches past the edge of Web Mercator, 85.05 degrees north or south");
+    }
     // The box as the picture's grid has it, and as the search is asked about it.
-    let bbox = match (mercator, given_in_metres) {
-        (true, true) => bbox,
-        (true, false) => corners(bbox, lonlat_deg_to_mercator),
-        (false, _) => in_degrees,
+    let bbox = if drawn_epsg == given_epsg {
+        bbox
+    } else {
+        match drawn_epsg {
+            4326 => in_degrees,
+            3857 => corners(in_degrees, lonlat_deg_to_mercator),
+            _ => match super::geo::reproject_wgs84_bounds(in_degrees, &drawn_crs) {
+                Ok(b) => b,
+                Err(e) => return engine_error(&e),
+            },
+        }
     };
     if bbox.iter().any(|c| !c.is_finite()) || bbox[0] >= bbox[2] || bbox[1] >= bbox[3] {
         // A posted point covers no pixel: nothing to draw, as titiler-pgstac answers it.
@@ -3402,7 +3472,7 @@ async fn part_image_of(
         }
         return detail(StatusCode::BAD_REQUEST, "the box has no area in the coordinate system asked for");
     }
-    let own_geometry = given_in_metres.then(|| bbox_polygon(in_degrees));
+    let own_geometry = (given_epsg != 4326).then(|| bbox_polygon(in_degrees));
     let geometry = searched.or(own_geometry.as_ref()).unwrap_or(geometry);
     // The renderer draws a box in Web Mercator as well as in degrees, but cuts a posted
     // shape out of degrees only.
@@ -3435,7 +3505,7 @@ async fn part_image_of(
     // set of pixel centres, so there pgSTAC's own search lists the items.
     // Nor does it list for a `nodata` of the request's own: it passes over an item whose
     // footprint adds nothing, and such an item's raster may still hold values there.
-    let grid = if mercator || pq.nodata.is_some() { None } else { part_grid(size, bbox) };
+    let grid = if mercator || arbitrary_crs || pq.nodata.is_some() { None } else { part_grid(size, bbox) };
     let items = match pixel_items(ctx, pg, geometry, hash, query.limits, &names, grid, query.lookup).await {
         Ok(items) => items,
         Err(e) => return db_error(&e),
@@ -3474,8 +3544,13 @@ async fn part_image_of(
                 "dst_crs 'epsg:3857' is not supported for a posted shape over a raster with an alpha band, or of two bands or more than three asked for whole".into(),
             ));
         }
+        if arbitrary_crs && !TileEngine::on_one_grid(&first) {
+            return Err(EngineError::BadRequest(format!(
+                "multi-asset scenes on different grids are not supported with dst_crs 'epsg:{drawn_epsg}'"
+            )));
+        }
         let renderer_in_mercator = mercator && mask.is_none() && !planes_needed && (pq.algorithm.is_some() || !planes_can || alpha);
-        if (mercator && !renderer_in_mercator) || planes_needed || !TileEngine::on_one_grid(&first) || (planes_preferred && !alpha) {
+        if !arbitrary_crs && ((mercator && !renderer_in_mercator) || planes_needed || !TileEngine::on_one_grid(&first) || (planes_preferred && !alpha)) {
             if pq.algorithm.is_some() {
                 return Err(EngineError::BadRequest(
                     "`algorithm` is not supported with these assets and options yet".into(),
@@ -3527,8 +3602,8 @@ async fn part_image_of(
         // optional painter (not needed for raw `.npy`), and expected band count.
         let mut selecting: Option<(Fold, Option<Paint>, usize)> = None;
         let visual_array = pq.colormap_explicit || formula.is_some() || !pq.rescale.is_empty();
-        // Degrees, or Web Mercator metres for a box drawn there.
-        let drawn_in = if mercator { CrsModel::Epsg3857 } else { CrsModel::Geographic };
+        // Degrees, Web Mercator metres, or arbitrary projected CRS (`dst_crs`).
+        let drawn_in = drawn_crs.clone();
         // One band under a colour map, with a colour formula: drawn grey, coloured at the end.
         let mut map_after: Option<MapAfterFormula> = None;
         let mut one_grey = false;
@@ -3544,8 +3619,8 @@ async fn part_image_of(
             }
             if n == 0 {
                 // The first item sets the size; the others are drawn onto its grid.
-                let res = warped_resolution(&crs, &cogs[0], mercator).ok_or_else(|| {
-                    EngineError::BadRequest("cannot place the first item in WGS84".into())
+                let res = warped_resolution_crs(&crs, &cogs[0], &drawn_in).ok_or_else(|| {
+                    EngineError::BadRequest("cannot place the first item in the requested CRS".into())
                 })?;
                 let (w, h) = part_dims(size, bbox, res);
                 if w > u64::from(MAX_PART_SIDE) || h > u64::from(MAX_PART_SIDE) {
@@ -3580,10 +3655,13 @@ async fn part_image_of(
             let exact = formula.is_some() && one_grey_band(&bands) && (map_after.is_some() || one_grey);
             // As on tiles: `resampling` for a source already in the output's projection,
             // `reproject` for one that has to be warped into it.
-            let resample = match (crs, mercator) {
-                (CrsModel::Geographic, false) | (CrsModel::Epsg3857, true) => query.resampling,
-                _ => query.reproject,
+            let gk = &cogs[0].index.geo_keys;
+            let same_projection = match drawn_epsg {
+                4326 => matches!(crs, CrsModel::Geographic),
+                3857 => matches!(crs, CrsModel::Epsg3857),
+                epsg => gk.projected_cs_type == Some(epsg) || gk.geographic_type == Some(epsg),
             };
+            let resample = if same_projection { query.resampling } else { query.reproject };
             let raw_npy = array && !visual_array && !matches!(bands, BandRequest::Terrain { .. });
             if let Some(method) = query.selection.or((exact || raw_npy).then_some(Selection::First)) {
                 // The scene's values rather than its colours; only `first` stops early.
@@ -3668,12 +3746,17 @@ async fn part_image_of(
         if let Some((fold, paint, count)) = selecting {
             if let Some(selected) = fold.finish() {
                 if array && !visual_array {
+                    let raw_st = if pq.algorithm.is_none() && expression.is_none() && !pq.unscale {
+                        first[0].index.full_res().sample_type
+                    } else {
+                        SampleType::Float32
+                    };
                     let npy = npy_array(
                         &selected.values,
                         selected.bands,
                         width,
                         height,
-                        SampleType::Float32,
+                        raw_st,
                         pq.return_mask,
                         None,
                     );
@@ -3721,8 +3804,7 @@ async fn part_image_of(
         };
         // The renderer's picture under `algorithm`, asked for as a GeoTIFF: its RGBA, placed.
         if made.1 == super::GEOTIFF_CONTENT_TYPE && made.0.len() == width * height * 4 {
-            let epsg = if mercator { 3857 } else { 4326 };
-            let body = crate::geotiff::encode_geotiff_rgba(width as u32, height as u32, &made.0, bbox, epsg, pq.return_mask);
+            let body = crate::geotiff::encode_geotiff_rgba(width as u32, height as u32, &made.0, bbox, drawn_epsg, pq.return_mask);
             return Ok((body, made.1));
         }
         Ok(made)
@@ -3730,14 +3812,13 @@ async fn part_image_of(
     .await;
     match rendered {
         Ok(made) => {
-            let epsg = if mercator { 3857 } else { 4326 };
-            let (body, content_type) = as_geotiff(made, tiff, bbox, epsg, pq.return_mask);
+            let (body, content_type) = as_geotiff(made, tiff, bbox, drawn_epsg, pq.return_mask);
             let mut resp = Response::new(Full::new(body));
             resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
             resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             // The system drawn in is `dst_crs`, or `coord_crs` without one.
             let spelled = query_value(pairs, "dst_crs").or_else(|| query_value(pairs, "coord_crs"));
-            placed_as(resp, bbox, if mercator { 3857 } else { 4326 }, spelled)
+            placed_as(resp, bbox, drawn_epsg, spelled)
         }
         Err(e) => engine_error(&e),
     }
@@ -5385,13 +5466,9 @@ async fn point_values(
         Some(None) => return invalid_param("query", "asset_as_band", "Input should be a valid boolean"),
     };
     let expression = query_value(pairs, "expression").map(str::to_string);
-    let (lon, lat) = if pq.coord_crs_3857 {
-        mercator_to_lonlat_deg(x, y)
-    } else {
-        if let Err(r) = check_coord_crs(pq, pairs) {
-            return r;
-        }
-        (x, y)
+    let (lon, lat) = match in_degrees(pq, pairs, x, y) {
+        Ok(ll) => ll,
+        Err(r) => return r,
     };
     let mut limits = match parse_limits(pairs) {
         Ok(l) => l,
@@ -7038,12 +7115,29 @@ async fn mosaic_route(
             let Some(([w, s, e, n], None)) = parse_bbox4(bbox) else {
                 return not_found();
             };
-            let corners = in_degrees(&pq, pairs, w, s).and_then(|low| Ok((low, in_degrees(&pq, pairs, e, n)?)));
-            let (((w, s), (e, n)), limits) = match (corners, parse_limits(pairs)) {
-                (Err(r), _) | (_, Err(r)) => return r,
-                (Ok(corners), Ok(l)) => (corners, l),
+            let wgs84_box = if pq.coord_crs_3857 {
+                let (w2, s2) = mercator_to_lonlat_deg(w, s);
+                let (e2, n2) = mercator_to_lonlat_deg(e, n);
+                Ok([w2, s2, e2, n2])
+            } else if let Some(ref crs) = pq.coord_crs {
+                super::geo::bbox_to_wgs84([w, s, e, n], Some(crs)).map_err(|err| engine_error(&err))
+            } else if let Some(raw) = query_value(pairs, "coord_crs") {
+                match super::parse_coord_crs_with_epsg(raw) {
+                    Ok((_, 4326)) => Ok([w, s, e, n]),
+                    Ok((crs, _)) => super::geo::bbox_to_wgs84([w, s, e, n], Some(&crs)).map_err(|err| engine_error(&err)),
+                    Err(_) => Err(detail(
+                        StatusCode::BAD_REQUEST,
+                        format!("coord_crs '{}' is not supported on pgSTAC mosaic routes", raw.to_ascii_lowercase()),
+                    )),
+                }
+            } else {
+                Ok([w, s, e, n])
             };
-            let polygon = bbox_polygon([w, s, e, n]);
+            let (box4, limits) = match (wgs84_box, parse_limits(pairs)) {
+                (Err(r), _) | (_, Err(r)) => return r,
+                (Ok(b), Ok(l)) => (b, l),
+            };
+            let polygon = bbox_polygon(box4);
             // A size matters only to the lean lookup, and this route has no size of its own:
             // without a usable one the box is sampled as a 1024-pixel picture would be.
             let size = match part_size_from_query(pairs) {
@@ -7052,7 +7146,7 @@ async fn mosaic_route(
                 }
                 Ok(size) => size,
             };
-            geometry_assets(pg, &rec.hash, polygon, limits, pairs, part_grid(size, [w, s, e, n])).await
+            geometry_assets(pg, &rec.hash, polygon, limits, pairs, part_grid(size, box4)).await
         }
         ["bbox", seg, dims] => {
             let Some((bbox, None)) = parse_bbox4(seg) else {
