@@ -5,10 +5,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_kernel::sample_general;
 use cogzilla_proj::CrsModel;
-use cogzilla_zarr::{
-    ZarrCaps, ZarrError, ZarrGeo, read_chunk_window_for_band_with_caps, resolve_geo,
-    select_variable,
-};
+use cogzilla_zarr::{ZarrCaps, ZarrError, ZarrGeo, resolve_geo, select_variable};
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Response, StatusCode};
@@ -21,40 +18,35 @@ use crate::zonal::{
 };
 
 use super::{
-    ServerZarrStore, ZarrQuery, ZarrRenderSpec, encode_zarr_plane, json_ok,
-    open_store_and_hierarchy, parse_output_format, record_window_metrics, resolve_band_index,
+    ServerZarrStore, ZarrBandSelection, ZarrQuery, ZarrRenderSpec, configure_band_source,
+    encode_zarr_plane, json_ok, open_store_and_hierarchy, parse_output_format,
+    read_zarr_window_for_query, resolve_zarr_selection,
 };
 
 pub(super) async fn handle_get_statistics(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let band_idx = resolve_band_index(&store, &group, &sel_var, q).await?;
+    let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
     let caps = ZarrCaps::from_env();
-    let wb = read_chunk_window_for_band_with_caps(
+    let wb = read_zarr_window_for_query(
         &store,
-        &sel_var.store_prefix,
-        sel_var.meta,
-        band_idx,
+        &sel_var,
+        &selection,
         0,
         0,
         ifd_w,
         ifd_h,
         16,
         &caps,
+        q,
     )
     .await?;
     let refs = wb.block_refs();
-    let mut src = wb.as_band_source(&refs);
-    if !q.unscale {
-        src.scale_offset = None;
-    }
-    if let Some(nd) = q.nodata {
-        src = src.with_nodata_override(Some(nd));
-    }
+    let src = configure_band_source(&wb, &refs, q, &selection);
 
     let mut pixels = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
     for r in 0..ifd_h as i32 {
@@ -66,7 +58,6 @@ pub(super) async fn handle_get_statistics(io: &Arc<cogzilla_io::CogStore>, q: &Z
         detail: detail.clone(),
     })?;
     let b1 = compute_f32_band_stats(&pixels, &sel_var.name, opts);
-    record_window_metrics(&wb);
     Ok(json_ok(&json!({ "b1": b1 }), "application/json"))
 }
 
@@ -84,7 +75,7 @@ pub(super) async fn handle_post_statistics(
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
-    let band_idx = resolve_band_index(&store, &group, &sel_var, q).await?;
+    let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
 
     let coord_crs_model = match q.coord_crs {
         Some(code) => Some(CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
@@ -102,7 +93,7 @@ pub(super) async fn handle_post_statistics(
                     &store,
                     &sel_var,
                     &geo,
-                    band_idx,
+                    &selection,
                     feat,
                     coord_crs_model.as_ref(),
                     q,
@@ -121,7 +112,7 @@ pub(super) async fn handle_post_statistics(
         &store,
         &sel_var,
         &geo,
-        band_idx,
+        &selection,
         &geojson,
         coord_crs_model.as_ref(),
         q,
@@ -149,7 +140,7 @@ async fn compute_zarr_feature_stats(
     store: &ServerZarrStore,
     sel_var: &cogzilla_zarr::SelectedVariable<'_>,
     geo: &ZarrGeo,
-    band_idx: Option<u64>,
+    selection: &ZarrBandSelection,
     geojson: &Value,
     coord_crs: Option<&CrsModel>,
     q: &ZarrQuery,
@@ -246,29 +237,22 @@ async fn compute_zarr_feature_stats(
     let win_h = r1.saturating_sub(r0).max(1);
 
     let caps = ZarrCaps::from_env();
-    let wb = read_chunk_window_for_band_with_caps(
+    let wb = read_zarr_window_for_query(
         store,
-        &sel_var.store_prefix,
-        sel_var.meta,
-        band_idx,
+        sel_var,
+        selection,
         c0 as u32,
         r0 as u32,
         (c0 + win_w) as u32,
         (r0 + win_h) as u32,
         16,
         &caps,
+        q,
     )
     .await?;
-    record_window_metrics(&wb);
 
     let refs = wb.block_refs();
-    let mut src = wb.as_band_source(&refs);
-    if !q.unscale {
-        src.scale_offset = None;
-    }
-    if let Some(nd) = q.nodata {
-        src = src.with_nodata_override(Some(nd));
-    }
+    let src = configure_band_source(&wb, &refs, q, selection);
 
     let mut pixels = Vec::with_capacity(win_w * win_h);
     for r in r0..r0 + win_h {
@@ -332,25 +316,34 @@ pub(super) async fn handle_post_feature(
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
-    let band_idx = resolve_band_index(&store, &group, &sel_var, q).await?;
+    let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
-    let _ = crate::stats::auto_rescale::resolve_zarr_rescale(
-        engine,
-        &store,
-        &hierarchy,
-        &sel_var,
-        q.group.as_deref(),
-        q.variable.as_deref(),
-        band_idx,
-        &mut q_res.rescale,
-        q.expression.as_deref(),
-        q.algorithm.as_deref(),
-        q.threshold,
-        q.unscale,
-        q.nodata,
-        &validator,
-    )
-    .await?;
+    let _ = match selection {
+        ZarrBandSelection::Single(band_idx) => {
+            crate::stats::auto_rescale::resolve_zarr_rescale(
+                engine,
+                &store,
+                &hierarchy,
+                &sel_var,
+                band_idx,
+                &mut q_res.rescale,
+                q.expression.as_deref(),
+                q.algorithm.as_deref(),
+                q.unscale,
+                q.nodata,
+                &validator,
+            )
+            .await?
+        }
+        ZarrBandSelection::Temporal(_) => {
+            if q.rescale.as_ref().is_some_and(|r| r.is_percentile()) {
+                return Err(ZarrError::InvalidSelection {
+                    detail: "rescale=auto / percentile rescale is not supported with temporal_op".into(),
+                });
+            }
+            None
+        }
+    };
     let q = &q_res;
 
     let (out_w, out_h) = dims.unwrap_or((256, 256));
@@ -440,28 +433,21 @@ pub(super) async fn handle_post_feature(
     let wy1 = ((max_v.ceil().max(0.0) as u32) + 1 + pad).min(ifd_h);
 
     let caps = ZarrCaps::from_env();
-    let wb = read_chunk_window_for_band_with_caps(
+    let wb = read_zarr_window_for_query(
         &store,
-        &sel_var.store_prefix,
-        sel_var.meta,
-        band_idx,
+        &sel_var,
+        &selection,
         wx0,
         wy0,
         wx1,
         wy1,
         16,
         &caps,
+        q,
     )
     .await?;
-    record_window_metrics(&wb);
     let refs = wb.block_refs();
-    let mut src = wb.as_band_source(&refs);
-    if !q.unscale {
-        src.scale_offset = None;
-    }
-    if let Some(nd) = q.nodata {
-        src = src.with_nodata_override(Some(nd));
-    }
+    let src = configure_band_source(&wb, &refs, q, &selection);
 
     let mode = q.resample_mode();
     let poly_mask = if q.shape_mask {

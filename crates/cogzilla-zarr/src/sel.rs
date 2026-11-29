@@ -126,6 +126,16 @@ impl CfCalendar {
             }),
         }
     }
+
+    /// Mean calendar year length in days for `trend_unit=year`.
+    pub const fn days_per_year(self) -> f64 {
+        match self {
+            Self::Standard | Self::ProlepticGregorian => 365.2425,
+            Self::NoLeap => 365.0,
+            Self::AllLeap => 366.0,
+            Self::Days360 => 360.0,
+        }
+    }
 }
 
 /// Parsed CF time `units` (`"<step> since <ref_datetime>"`) + `calendar`.
@@ -288,6 +298,107 @@ pub fn resolve_sel_indices(
     }
 
     Ok(indices)
+}
+
+/// Resolve an inclusive range selector (`start..end`, `start..`, or `..end`) into matching
+/// `(slice_index, raw_coordinate_value)` pairs for temporal reductions.
+pub fn resolve_sel_range_indices(
+    spec: &SelDimSpec,
+    coords: &[f64],
+    cf_time: Option<&CfTimeUnits>,
+) -> Result<Vec<(usize, f64)>, ZarrError> {
+    if coords.is_empty() {
+        return Err(ZarrError::InvalidSel {
+            detail: format!("coordinate array for dimension {:?} is empty", spec.dim),
+        });
+    }
+    if spec.method != SelMethod::Exact {
+        return Err(ZarrError::InvalidSel {
+            detail: format!(
+                "range syntax '..' on dimension {:?} cannot be combined with method {:?}",
+                spec.dim, spec.method
+            ),
+        });
+    }
+    if spec.values.len() != 1 {
+        return Err(ZarrError::InvalidSel {
+            detail: format!(
+                "range syntax '..' on dimension {:?} cannot be repeated with additional sel values",
+                spec.dim
+            ),
+        });
+    }
+    let raw = spec.values[0].as_str();
+    let Some((start_raw, end_raw)) = raw.split_once("..") else {
+        return Err(ZarrError::InvalidSel {
+            detail: format!("expected 'start..end' range on dimension {:?}, got {raw:?}", spec.dim),
+        });
+    };
+    let start_s = start_raw.trim();
+    let end_s = end_raw.trim();
+    if start_s.is_empty() && end_s.is_empty() {
+        return Err(ZarrError::InvalidSel {
+            detail: format!("empty range '..' on dimension {:?}", spec.dim),
+        });
+    }
+    if start_s.contains("..") || end_s.contains("..") {
+        return Err(ZarrError::InvalidSel {
+            detail: format!("invalid range syntax {raw:?} on dimension {:?}", spec.dim),
+        });
+    }
+
+    let parse_bound = |s: &str| -> Result<f64, ZarrError> {
+        match cf_time {
+            Some(cf) => cf.encode_iso(s),
+            None => s.parse::<f64>().map_err(|_| ZarrError::InvalidSel {
+                detail: format!(
+                    "cannot parse range bound {s:?} as number for dimension {:?}",
+                    spec.dim
+                ),
+            }),
+        }
+    };
+
+    let lo = if start_s.is_empty() { f64::NEG_INFINITY } else { parse_bound(start_s)? };
+    let hi = if end_s.is_empty() { f64::INFINITY } else { parse_bound(end_s)? };
+    if lo > hi {
+        return Err(ZarrError::InvalidSel {
+            detail: format!("range start {start_s:?} must be <= end {end_s:?} on dimension {:?}", spec.dim),
+        });
+    }
+
+    let c_min = coords.iter().copied().fold(f64::INFINITY, f64::min);
+    let c_max = coords.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let tol = (c_max - c_min).abs() * 1e-9 + 1e-6;
+    let fmt_bound = |v: f64| match cf_time {
+        Some(cf) => cf.decode_to_iso(v),
+        None => format!("{v}"),
+    };
+
+    if hi < c_min - tol || lo > c_max + tol {
+        return Err(ZarrError::SelOutOfRange {
+            dim: spec.dim.clone(),
+            requested: raw.to_string(),
+            min: fmt_bound(c_min),
+            max: fmt_bound(c_max),
+        });
+    }
+
+    let matched: Vec<(usize, f64)> = coords
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(_, c)| c >= lo - tol && c <= hi + tol)
+        .collect();
+    if matched.is_empty() {
+        return Err(ZarrError::SelOutOfRange {
+            dim: spec.dim.clone(),
+            requested: raw.to_string(),
+            min: fmt_bound(c_min),
+            max: fmt_bound(c_max),
+        });
+    }
+    Ok(matched)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -594,6 +705,33 @@ mod tests {
         assert!(matches!(
             cf_360.encode_iso("2000-02-31"),
             Err(ZarrError::InvalidSel { .. })
+        ));
+    }
+
+    #[test]
+    fn sel_range_resolves_cf_dates_numeric_bounds_and_rejects_bad_ranges() {
+        let cf = CfTimeUnits::from_meta(&time_meta("days since 2000-01-01", Some("360_day")))
+            .unwrap()
+            .unwrap();
+        let coords: Vec<f64> = (0..12).map(|m| (m as f64) * 30.0).collect(); // 2000-01-01..2000-12-01
+        let specs = parse_sel_params(&["time=2000-03-01..2000-06-01".into()]).unwrap();
+        let got = resolve_sel_range_indices(&specs[0], &coords, Some(&cf)).unwrap();
+        assert_eq!(got.iter().map(|&(i, _)| i).collect::<Vec<_>>(), vec![2, 3, 4, 5]);
+
+        let open_end = parse_sel_params(&["time=2000-11-01..".into()]).unwrap();
+        let got_end = resolve_sel_range_indices(&open_end[0], &coords, Some(&cf)).unwrap();
+        assert_eq!(got_end.iter().map(|&(i, _)| i).collect::<Vec<_>>(), vec![10, 11]);
+
+        let inverted = parse_sel_params(&["time=2000-06-01..2000-03-01".into()]).unwrap();
+        assert!(matches!(
+            resolve_sel_range_indices(&inverted[0], &coords, Some(&cf)),
+            Err(ZarrError::InvalidSel { .. })
+        ));
+
+        let out_range = parse_sel_params(&["time=2010-01-01..2011-01-01".into()]).unwrap();
+        assert!(matches!(
+            resolve_sel_range_indices(&out_range[0], &coords, Some(&cf)),
+            Err(ZarrError::SelOutOfRange { .. })
         ));
     }
 }

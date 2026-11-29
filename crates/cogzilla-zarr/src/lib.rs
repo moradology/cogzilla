@@ -41,6 +41,7 @@ pub mod reader;
 pub mod sel;
 pub mod select;
 pub mod sharding;
+pub mod temporal;
 pub mod virtual_store;
 
 use std::collections::BTreeMap;
@@ -60,14 +61,19 @@ pub use reader::{
     ChunkWindow, DEFAULT_MAX_CHUNKS_PER_REQUEST, DEFAULT_MAX_DECODED_WINDOW_BYTES, ZarrCaps,
     ZarrSampledBlocks, ZarrWindowBlocks, read_chunk_window, read_chunk_window_for_band,
     read_chunk_window_for_band_with_caps, read_strided_chunk_sample_for_band_with_caps,
+    read_temporal_window_with_caps,
 };
 pub use sel::{
     CfCalendar, CfTimeUnits, SelDimSpec, SelMethod, parse_sel_params, resolve_sel_indices,
+    resolve_sel_range_indices,
 };
 pub use select::{
     ArrangedDims, SelectedVariable, arrange_dims, select_variable, select_variables, valid_min_max,
 };
 pub use sharding::{IndexLocation, ShardIndex, ShardIndexCache, ShardingConfig};
+pub use temporal::{
+    TemporalOp, TemporalSlice, TrendUnit, normalize_temporal_slices, resolve_trend_unit,
+};
 
 /// Anything that can go wrong reading Zarr metadata, navigating a store, or decoding chunks.
 #[derive(Debug, thiserror::Error)]

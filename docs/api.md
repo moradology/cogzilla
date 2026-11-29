@@ -241,7 +241,9 @@ Native Zarr v2 and v3 serving (consolidated `.zmetadata` / inline `consolidated_
 | `variable` | Select one 2-D or 3-D array in the store (auto-selected when the group has a single data variable). |
 | `variables` | Select multiple variables on multi-band routes. |
 | `group` | Scope to a nested subgroup path (e.g. `group=0`). |
-| `sel` | Repeatable xarray-style coordinate selector: `sel=time=2000-03-01` or `sel=time=nearest::2000-03-15` (`nearest`, `pad`/`ffill`, `backfill`/`bfill`). Out-of-range values return `400` with the available range. |
+| `sel` | Repeatable xarray-style coordinate selector: `sel=time=2000-03-01`, `sel=time=nearest::2000-03-15` (`nearest`, `pad`/`ffill`, `backfill`/`bfill`), or inclusive slice ranges `sel=time=2015-01-01..2025-12-31` when paired with `temporal_op`. Out-of-range values return `400` with the available range. |
+| `temporal_op` | Stream-reduce a 3-D cube across the selected time range in single-pass O(W×H) `f64` Welford memory: `mean`, `std` (`ddof=0`), `min`, `max`, `trend_slope` (per-pixel OLS linear slope), `anomaly` (`last - mean`), or `zscore` (`(last - mean) / std`; `n < 2` or zero variance -> `NaN`). Works across `/zarr/tiles`, `/zarr/bbox`, `/zarr/preview`, `/zarr/point`, `/zarr/statistics`, and `/zarr/feature`. |
+| `trend_unit` | Slope time denominator for `temporal_op=trend_slope`: `year` (calendar-aware `365.2425`/`365`/`366`/`360` days/year; default for CF time axes), `day`, or `step` (default for unitless axes). |
 | `decode_times` | Decode CF time coordinates (`<unit> since <epoch>`, supporting `standard`/`gregorian`/`proleptic_gregorian`/`noleap`/`365_day`/`all_leap`/`366_day`/`360_day`) to ISO-8601 (default `true`). |
 | `show_times` | Include decoded time coordinate values on `/zarr/info` (default `false`). |
 | `reproject` / `resampling` | Resampling kernel (`nearest`, `bilinear`, `cubic`, `cubic_spline`, `lanczos`, `average`, `mode`, `max`, `min`, `med`). |
@@ -252,4 +254,5 @@ Example requests:
 GET http://localhost:8080/zarr/dataset/keys?url=/path/to/store.zarr
 GET http://localhost:8080/zarr/info?url=/path/to/store.zarr&variable=tas&show_times=true
 GET http://localhost:8080/zarr/tiles/WebMercatorQuad/9/81/197.png?url=/path/to/store.zarr&variable=tas&sel=time=nearest::2000-03-01&rescale=250,310&colormap_name=viridis
+GET http://localhost:8080/zarr/tiles/WebMercatorQuad/4/3/5.png?url=/path/to/era5.zarr&variable=tas&sel=time=2015-01-01..2025-12-31&temporal_op=trend_slope&trend_unit=year&rescale=-0.5,0.5&colormap_name=rdbu_r
 ```

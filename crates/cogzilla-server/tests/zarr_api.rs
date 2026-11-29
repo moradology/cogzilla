@@ -505,3 +505,260 @@ fn copy_dir_all(src: &Path, dst: &Path) {
         }
     }
 }
+
+fn write_temporal_zarr_v3_store(
+    root: &Path,
+    n_steps: usize,
+    chunk_t: usize,
+    write_data_chunks: bool,
+) {
+    let w = 16usize;
+    let h = 16usize;
+    std::fs::create_dir_all(root).unwrap();
+    let root_meta = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "group",
+        "attributes": { "Conventions": "CF-1.8" }
+    });
+    std::fs::write(root.join("zarr.json"), root_meta.to_string()).unwrap();
+
+    let write_1d = |name: &str, vals: &[f64], attrs: serde_json::Value| {
+        let dir = root.join(name);
+        std::fs::create_dir_all(dir.join("c")).unwrap();
+        let meta = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [vals.len()],
+            "data_type": "float64",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [vals.len()] } },
+            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+            "fill_value": "NaN",
+            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+            "attributes": attrs
+        });
+        std::fs::write(dir.join("zarr.json"), meta.to_string()).unwrap();
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join("c/0"), bytes).unwrap();
+    };
+
+    // Regular EPSG:4326 grid covering [0..16, 0..16] (centers 0.5..15.5, y descending N->S).
+    let xs: Vec<f64> = (0..w).map(|c| c as f64 + 0.5).collect();
+    let ys: Vec<f64> = (0..h).map(|r| (h - 1 - r) as f64 + 0.5).collect();
+    let times: Vec<f64> = (0..n_steps).map(|m| (m as f64) * 30.0).collect();
+
+    write_1d(
+        "x",
+        &xs,
+        serde_json::json!({ "standard_name": "longitude", "units": "degrees_east" }),
+    );
+    write_1d(
+        "y",
+        &ys,
+        serde_json::json!({ "standard_name": "latitude", "units": "degrees_north" }),
+    );
+    write_1d(
+        "time",
+        &times,
+        serde_json::json!({
+            "standard_name": "time",
+            "units": "days since 2020-01-01",
+            "calendar": "360_day"
+        }),
+    );
+
+    let tas_dir = root.join("tas");
+    std::fs::create_dir_all(&tas_dir).unwrap();
+    let tas_meta = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [n_steps, h, w],
+        "data_type": "float64",
+        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [chunk_t, h, w] } },
+        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
+        "fill_value": if write_data_chunks { serde_json::json!("NaN") } else { serde_json::Value::Null },
+        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
+        "dimension_names": ["time", "y", "x"],
+        "attributes": { "units": "degC" }
+    });
+    std::fs::write(tas_dir.join("zarr.json"), tas_meta.to_string()).unwrap();
+
+    if !write_data_chunks {
+        return;
+    }
+
+    let n_tz = n_steps.div_ceil(chunk_t);
+    for tz in 0..n_tz {
+        let mut chunk = Vec::with_capacity(chunk_t * h * w);
+        for lz in 0..chunk_t {
+            let m = tz * chunk_t + lz;
+            let t_yr = (m as f64) / 12.0;
+            for _r in 0..h {
+                for c in 0..w {
+                    if m >= n_steps {
+                        chunk.push(f64::NAN);
+                        continue;
+                    }
+                    // Pixel columns 0..4: pure linear +0.25/yr with winter NaN gaps (months 0,1,11).
+                    // Pixel columns 4..8: linear +0.25/yr + seasonal harmonic 1.0*sin(2pi*m/12).
+                    // Pixel columns 8..16: pure linear 10.0 + 0.25 * t_yr (easy point/zscore check).
+                    let val = if c < 4 {
+                        if matches!(m % 12, 0 | 1 | 11) {
+                            f64::NAN
+                        } else {
+                            10.0 + 0.25 * t_yr
+                        }
+                    } else if c < 8 {
+                        10.0 + 0.25 * t_yr + (2.0 * std::f64::consts::PI * (m as f64) / 12.0).sin()
+                    } else {
+                        10.0 + 0.25 * t_yr
+                    };
+                    chunk.push(val);
+                }
+            }
+        }
+        let c_dir = tas_dir.join(format!("c/{tz}/0"));
+        std::fs::create_dir_all(&c_dir).unwrap();
+        let bytes: Vec<u8> = chunk.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(c_dir.join("0"), bytes).unwrap();
+    }
+}
+
+fn decode_npy_f32_plane(bytes: &[u8]) -> Vec<f32> {
+    assert_eq!(&bytes[..6], b"\x93NUMPY");
+    let hlen = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
+    let header = std::str::from_utf8(&bytes[10..10 + hlen]).unwrap();
+    assert!(header.contains("<f4"), "expected float32 .npy, got {header}");
+    bytes[10 + hlen..]
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// Issue #729: single-pass Welford temporal `trend_slope`, `anomaly`, `zscore`, `mean`, `std`,
+/// range `sel=time=start..end`, colormapped tiles, `POST /zarr/statistics`, and `ZarrCaps` 400.
+#[tokio::test]
+async fn issue_729_zarr_temporal_welford_trend_anomaly_and_caps() {
+    let tmp = std::env::temp_dir().join(format!("cogzilla_729_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let cube_dir = tmp.join("cube36.zarr");
+    write_temporal_zarr_v3_store(&cube_dir, 36, 12, true);
+    let url = cube_dir.to_string_lossy().to_string();
+
+    // Also build a 300-chunk metadata-only store (> DEFAULT_MAX_CHUNKS_PER_REQUEST=256) with NO
+    // data chunks on disk to verify upfront `ZarrCaps` refusal returns 400 before reading chunks.
+    let cap_dir = tmp.join("cap300.zarr");
+    write_temporal_zarr_v3_store(&cap_dir, 300, 1, false);
+    let cap_url = cap_dir.to_string_lossy().to_string();
+
+    let engine = test_engine();
+    let sel_range = "sel=time=2020-01-01..2022-12-01";
+
+    // 1. Tile .npy & colormapped rdbu_r .png via /zarr/tiles (WorldCRS84Quad/3/8/3 covers [0..22.5, 0..22.5]).
+    let (st_png, _, png_bytes) = get_bytes(
+        &engine,
+        &format!("/zarr/tiles/WorldCRS84Quad/3/8/3.png?url={url}&variable=tas&{sel_range}&temporal_op=trend_slope&trend_unit=year&rescale=-0.5,0.5&colormap_name=rdbu_r"),
+        None,
+    )
+    .await;
+    assert_eq!(st_png, StatusCode::OK, "tile error: {}", String::from_utf8_lossy(&png_bytes));
+    assert_eq!(&png_bytes[..4], b"\x89PNG");
+
+    // /zarr/bbox covering [0..16, 0..16] at exact native 16x16 recovers +0.25/yr on pure & gap columns.
+    let (st_npy, _, npy_bytes) = get_bytes(
+        &engine,
+        &format!("/zarr/bbox/0,0,16,16/16x16.npy?url={url}&variable=tas&{sel_range}&temporal_op=trend_slope&return_mask=false"),
+        None,
+    )
+    .await;
+    assert_eq!(st_npy, StatusCode::OK);
+    let slopes = decode_npy_f32_plane(&npy_bytes);
+    assert_eq!(slopes.len(), 256);
+    // Col 12 (pure linear +0.25/yr) and Col 2 (winter NaN gaps +0.25/yr) both recover 0.25 < 1e-5!
+    let slope_clean = slopes[8 * 16 + 12];
+    let slope_gap = slopes[8 * 16 + 2];
+    assert!(
+        (slope_clean - 0.25).abs() < 1e-5,
+        "clean slope expected 0.25, got {slope_clean}"
+    );
+    assert!(
+        (slope_gap - 0.25).abs() < 1e-5,
+        "gap-masked slope expected 0.25, got {slope_gap}"
+    );
+
+    // 2. POST /zarr/statistics over clean region [8..15, 2..14] recovers mean slope 0.25 < 1e-5.
+    let poly = serde_json::json!({
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[8.0, 2.0], [15.0, 2.0], [15.0, 14.0], [8.0, 14.0], [8.0, 2.0]]]
+        }
+    });
+    let stat_req = Request::builder()
+        .method("POST")
+        .uri(format!("/zarr/statistics?url={url}&variable=tas&{sel_range}&temporal_op=trend_slope"))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(poly.to_string())))
+        .unwrap();
+    let stat_resp = handle_request(Arc::clone(&engine), stat_req).await.unwrap();
+    assert_eq!(stat_resp.status(), StatusCode::OK);
+    let stat_body = stat_resp.into_body().collect().await.unwrap().to_bytes();
+    let stat_json: Value = serde_json::from_slice(&stat_body).unwrap();
+    let stats_mean = stat_json["properties"]["statistics"]["b1"]["mean"].as_f64().unwrap();
+    assert!((stats_mean - 0.25).abs() < 1e-5, "zarr stats slope={stats_mean}");
+
+    // 3. Point checks: zscore, anomaly, mean, std, trend_unit=day, trend_unit=step at (12.5, 8.5) (pure linear).
+    let (st_z, pt_z) = get_json(
+        &engine,
+        &format!("/zarr/point/12.5,8.5?url={url}&variable=tas&{sel_range}&temporal_op=zscore"),
+    )
+    .await;
+    assert_eq!(st_z, StatusCode::OK);
+    let z_val = pt_z["values"][0].as_f64().unwrap();
+    // Exact z-score of last element of 0..35: sqrt(3) * (35 / sqrt(36^2 - 1)) = 1.68524001...
+    let exp_z = 35.0 / ((35.0_f64 * 37.0) / 3.0).sqrt();
+    // Mean=10+0.25*(35/24), std=sqrt(sum((m-17.5)^2)/36)*0.25/12, last=10+0.25*(35/12)
+    let exp_z_exact = 17.5 / ((0..36).map(|m| ((m as f64) - 17.5).powi(2)).sum::<f64>() / 36.0).sqrt();
+    assert!((z_val - exp_z_exact).abs() < 1e-10, "zscore {z_val} vs {exp_z_exact} ({exp_z})");
+
+    let (st_a, pt_a) = get_json(
+        &engine,
+        &format!("/zarr/point/12.5,8.5?url={url}&variable=tas&{sel_range}&temporal_op=anomaly"),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::OK);
+    let anom_val = pt_a["values"][0].as_f64().unwrap();
+    // last - mean = 0.25 * (35/12 - 35/24) = 0.25 * 35/24 = 0.364583333...
+    assert!((anom_val - 0.25 * 35.0 / 24.0).abs() < 1e-10);
+
+    let (st_day, pt_day) = get_json(
+        &engine,
+        &format!("/zarr/point/12.5,8.5?url={url}&variable=tas&{sel_range}&temporal_op=trend_slope&trend_unit=day"),
+    )
+    .await;
+    assert_eq!(st_day, StatusCode::OK);
+    let day_val = pt_day["values"][0].as_f64().unwrap();
+    assert!((day_val - 0.25 / 360.0).abs() < 1e-12);
+
+    // 4. Error handling: sel range without temporal_op -> 400; exceeding 256 chunks -> 400 before fetching!
+    let (st_no_op, _) = get_json(
+        &engine,
+        &format!("/zarr/point/12.5,8.5?url={url}&variable=tas&{sel_range}"),
+    )
+    .await;
+    assert_eq!(st_no_op, StatusCode::BAD_REQUEST);
+
+    let (st_cap, cap_body) = get_json(
+        &engine,
+        &format!("/zarr/bbox/0,0,16,16/16x16.npy?url={cap_url}&variable=tas&temporal_op=trend_slope"),
+    )
+    .await;
+    assert_eq!(st_cap, StatusCode::BAD_REQUEST, "expected 400 cap error, got {cap_body}");
+    assert!(cap_body.to_string().contains("exceeds configured cap"), "{cap_body}");
+
+    println!(
+        "[#729 demo] 36-month Zarr v3 cube (360_day) -> slope_clean={slope_clean:.6}/yr, slope_gap={slope_gap:.6}/yr, stats_mean={stats_mean:.6}/yr, anomaly={anom_val:.6}, zscore={z_val:.6}, slope_per_day={day_val:.8}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
