@@ -703,11 +703,6 @@ pub(crate) fn clear_pmtiles_cache() {
 // ============================================================================
 
 fn ensure_supported_archive_header(header: &PmTilesHeader) -> Result<(), PmTilesRouteError> {
-    if header.tile_type == TileType::Mvt {
-        return Err(PmTilesRouteError::NotImplemented(
-            "PMTiles archive contains MVT vector tiles; only raster and terrain PMTiles (PNG, JPEG, WebP) are supported".into(),
-        ));
-    }
     if matches!(header.tile_type, TileType::Unknown | TileType::Other(_)) {
         return Err(PmTilesRouteError::NotImplemented(format!(
             "unsupported PMTiles tile_type {:?}",
@@ -1112,6 +1107,9 @@ fn tile_type_image_hint(tile_type: TileType) -> Result<ImageFormatHint, PmTilesR
         TileType::Png => Ok(ImageFormatHint::Png),
         TileType::Jpeg => Ok(ImageFormatHint::Jpeg),
         TileType::Webp => Ok(ImageFormatHint::Webp),
+        TileType::Mvt => Err(PmTilesRouteError::BadRequest(
+            "PMTiles archive contains MVT vector tiles; raster decoding, image conversion, and terrain algorithms are not supported on vector archives".into(),
+        )),
         TileType::Avif => Err(PmTilesRouteError::NotImplemented(
             "AVIF image decoding is not implemented; only PNG, JPEG, and WebP PMTiles support decoding and dynamic rendering".into(),
         )),
@@ -1329,6 +1327,9 @@ async fn handle_info(
     if let Some(ref attr) = meta.attribution {
         info["attribution"] = json!(attr);
     }
+    if let Some(ref vl) = meta.vector_layers {
+        info["vector_layers"] = vl.clone();
+    }
     if as_geojson {
         let [w, s, e, n] = wgs84;
         let gj = json!({
@@ -1392,7 +1393,17 @@ async fn handle_tilejson(
     if let Some(ref attr) = meta.attribution {
         tj["attribution"] = json!(attr);
     }
-    apply_tilejson_overrides(&mut tj, pq, host, "pmtiles", tms_id, raw_query);
+    if let Some(ref vl) = meta.vector_layers {
+        tj["vector_layers"] = vl.clone();
+    }
+    let mut pq_tj = pq.clone();
+    if pq_tj.tile_format.is_none()
+        && archive.header.tile_type == TileType::Mvt
+        && let Some(ext) = archive.header.tile_type.default_ext()
+    {
+        pq_tj.tile_format = Some(ext.to_string());
+    }
+    apply_tilejson_overrides(&mut tj, &pq_tj, host, "pmtiles", tms_id, raw_query);
     Ok(json_ok(&tj, "application/json"))
 }
 
@@ -1509,6 +1520,11 @@ async fn handle_point(
     }
 
     let archive = open_with_retry_once(io, url).await?;
+    if archive.header.tile_type == TileType::Mvt {
+        return Err(PmTilesRouteError::BadRequest(
+            "PMTiles archive contains MVT vector tiles; /pmtiles/point is only supported on raster and terrain archives".into(),
+        ));
+    }
     let meta = archive.metadata().await?;
     let encoding = pp.terrain_encoding.or(meta.terrain_encoding).ok_or_else(|| {
         PmTilesRouteError::BadRequest(
@@ -1590,6 +1606,7 @@ async fn handle_point(
 
 fn ext_matches_tile_type(ext: &str, tile_type: TileType) -> bool {
     match tile_type {
+        TileType::Mvt => matches!(ext, "mvt" | "pbf"),
         TileType::Png => matches!(ext, "png" | "pngraw"),
         TileType::Jpeg => matches!(ext, "jpg" | "jpeg"),
         TileType::Webp => ext == "webp",

@@ -44,6 +44,8 @@ pub enum AlgorithmId {
     Grayscale,
     Bitonal,
     Contours,
+    Isobands,
+    Polygonize,
     Lee,
     GammaMap,
     RefinedLee,
@@ -74,12 +76,13 @@ impl AlgorithmId {
 }
 
 /// Dispatch family for an algorithm: neighbourhood/terrain DEM kernel, spatial windowed
-/// filter (e.g. SAR speckle), or per-pixel band math.
+/// filter (e.g. SAR speckle), per-pixel band math, or vector extraction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AlgorithmKind {
     Dem,
     Windowed,
     BandMath,
+    Vector,
 }
 
 /// How an algorithm parameter is typed for pydantic-lax validation and `/algorithms/{id}` JSON schema.
@@ -1410,6 +1413,38 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         params: PANSHARPEN_PARAMS,
     },
     AlgorithmDef {
+        id: AlgorithmId::Isobands,
+        name: "isobands",
+        aliases: &[],
+        title: "Filled Isobands",
+        pydantic_name: Some("Isobands"),
+        description: "Extract saddle-consistent filled elevation/scalar polygon bands (.mvt, .pbf, .geojson, or /contours).",
+        input_bands: Some(1),
+        out_bands: None,
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: None,
+        out_max: None,
+        dem_margin: None,
+        kind: AlgorithmKind::Vector,
+        params: CONTOURS_PARAMS,
+    },
+    AlgorithmDef {
+        id: AlgorithmId::Polygonize,
+        name: "polygonize",
+        aliases: &[],
+        title: "Discrete Polygonize",
+        pydantic_name: Some("Polygonize"),
+        description: "Polygonize discrete/categorical raster classes along exact pixel-corner boundaries (.mvt, .pbf, .geojson, or /contours).",
+        input_bands: Some(1),
+        out_bands: None,
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: None,
+        out_max: None,
+        dem_margin: None,
+        kind: AlgorithmKind::Vector,
+        params: &[],
+    },
+    AlgorithmDef {
         id: AlgorithmId::Svf,
         name: "svf",
         aliases: &["sky_view_factor"],
@@ -1494,6 +1529,8 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[30].name,
     ALGORITHMS[31].name,
     ALGORITHMS[32].name,
+    ALGORITHMS[33].name,
+    ALGORITHMS[34].name,
 ];
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).

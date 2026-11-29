@@ -110,7 +110,7 @@ impl ContourGrid {
     }
 
     #[inline(always)]
-    fn node_xy(&self, col: usize, row: usize) -> [f64; 2] {
+    pub(crate) fn node_xy(&self, col: usize, row: usize) -> [f64; 2] {
         [
             self.origin_x + (col as f64) * self.step_x,
             self.origin_y + (row as f64) * self.step_y,
@@ -126,23 +126,23 @@ pub struct ContourLevel {
     pub lines: Vec<Vec<[f64; 2]>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum EdgeAxis {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum EdgeAxis {
     /// Horizontal grid edge between `(col, row)` and `(col + 1, row)`.
     H,
     /// Vertical grid edge between `(col, row)` and `(col, row + 1)`.
     V,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct EdgeKey {
-    axis: EdgeAxis,
-    row: u32,
-    col: u32,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct EdgeKey {
+    pub(crate) axis: EdgeAxis,
+    pub(crate) row: u32,
+    pub(crate) col: u32,
 }
 
 #[inline(always)]
-fn perturb_exact(v: f64, z: f64, eps: f64) -> f64 {
+pub(crate) fn perturb_exact(v: f64, z: f64, eps: f64) -> f64 {
     if (v - z).abs() <= eps {
         z - eps
     } else {
@@ -151,7 +151,7 @@ fn perturb_exact(v: f64, z: f64, eps: f64) -> f64 {
 }
 
 #[inline(always)]
-fn interp_edge(p0: [f64; 2], v0: f64, p1: [f64; 2], v1: f64, z: f64) -> [f64; 2] {
+pub(crate) fn interp_edge(p0: [f64; 2], v0: f64, p1: [f64; 2], v1: f64, z: f64) -> [f64; 2] {
     let denom = v1 - v0;
     let t = if denom.abs() <= 1e-30 {
         0.5
@@ -162,7 +162,7 @@ fn interp_edge(p0: [f64; 2], v0: f64, p1: [f64; 2], v1: f64, z: f64) -> [f64; 2]
 }
 
 #[derive(Clone, Copy)]
-enum CellEdge {
+pub(crate) enum CellEdge {
     Top,
     Right,
     Bottom,

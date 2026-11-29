@@ -1,7 +1,7 @@
-//! Shared HTTP vector contour handlers across `/cog`, `/stac`, and `/zarr` (#734):
-//! - `GET /{cog,stac}/contours` (`bbox=` optional, default `dst_crs=EPSG:4326`)
-//! - `GET /{cog,stac}/tiles/{tms}/{z}/{x}/{y}[@scale].geojson?algorithm=contours`
-//! - `zarr` contour extractor bridging `render_zarr_rect_scalar_plane` -> `extract_contours_geojson`
+//! Shared HTTP vector handlers across `/cog`, `/stac`, and `/zarr` (#734, #788):
+//! - `GET /{cog,stac}/contours` (`algorithm=contours|isobands|polygonize`, default `dst_crs=EPSG:4326`)
+//! - `GET /{cog,stac}/tiles/{tms}/{z}/{x}/{y}[@scale].{geojson,mvt,pbf}?algorithm=contours|isobands|polygonize`
+//! - Shared `VectorTilePlan` + `encode_vector_tile_bytes` reused by `/zarr` vector tiles and `/zarr/contours`
 
 use std::sync::Arc;
 
@@ -9,13 +9,15 @@ use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{OutputFormat, ResampleMode};
 use cogzilla_proj::{CrsModel, TileCoord};
-use cogzilla_raster::ContourGrid;
+use cogzilla_raster::{ContourGrid, DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT};
 
 use crate::engine::{BandRequest, EngineError, TileEngine};
 use crate::stats::contours::{
-    ContourExtractSpec, DEFAULT_CONTOUR_MAX_SIZE, expanded_corner_bbox, extract_contours_geojson,
+    ContourExtractSpec, DEFAULT_CONTOUR_MAX_SIZE, VectorExtractMode, VectorTileFormat,
+    expanded_corner_bbox, extract_vector_geojson, extract_vector_mvt,
     sample_cog_scalar_grid_with_ortho,
 };
+use crate::tms::TmsDef;
 
 use super::{
     ParsedQuery, apply_unscale_cogs, bbox_to_wgs84, build_band_request_for_output,
@@ -35,13 +37,15 @@ pub(super) fn contour_spec_from_query(pq: &ParsedQuery) -> Result<ContourExtract
     )
 }
 
-fn contour_resample(pq: &ParsedQuery) -> ResampleMode {
+pub(super) fn vector_resample(pq: &ParsedQuery, mode: VectorExtractMode) -> ResampleMode {
     if pq
         .keys
         .iter()
         .any(|k| matches!(k.as_str(), "resample" | "resampling"))
     {
         pq.resample
+    } else if mode == VectorExtractMode::Polygonize {
+        ResampleMode::Nearest
     } else {
         ResampleMode::Bilinear
     }
@@ -68,6 +72,156 @@ fn validate_contour_dims(
         ));
     }
     Ok((w.clamp(2, 4096), h.clamp(2, 4096)))
+}
+
+fn resolve_contours_route_format(format_param: Option<&str>) -> Result<VectorTileFormat, EngineError> {
+    match format_param.map(str::trim) {
+        None | Some("") => Ok(VectorTileFormat::GeoJson),
+        Some(ext) => VectorTileFormat::from_ext(ext).ok_or_else(|| {
+            EngineError::BadRequest(format!(
+                "unsupported /contours format '{ext}' (use geojson, mvt, or pbf)"
+            ))
+        }),
+    }
+}
+
+/// Shared tile-sampling geometry plan for `.mvt`, `.pbf`, and `.geojson` vector tiles.
+///
+/// For `.mvt`/`.pbf`, `unbuffered_tb` maps strictly to `[0, 4096] × [0, 4096]` while `sampled_tb`
+/// expands symmetrically by integer grid cells covering the requested clip buffer (`DEFAULT_MVT_BUFFER = 64`
+/// extent units when `?buffer=` is omitted) so adjacent tiles share identical boundary crossings.
+pub(super) struct VectorTilePlan {
+    pub mode: VectorExtractMode,
+    pub spec: ContourExtractSpec,
+    pub resample: ResampleMode,
+    pub base_ts: u32,
+    pub intersection_buffer: f32,
+    pub unbuffered_tb: [f64; 4],
+    pub sampled_tb: [f64; 4],
+    pub render_bbox: [f64; 4],
+    pub sample_w: u32,
+    pub sample_h: u32,
+    pub mvt_buffer: i32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_vector_tile_plan(
+    tms_def: &TmsDef,
+    tms_name: &str,
+    coord: TileCoord,
+    base_ts: u32,
+    algorithm: Option<&str>,
+    spec: ContourExtractSpec,
+    resample: ResampleMode,
+    has_explicit_buffer: bool,
+    raw_buffer: f32,
+    fmt: VectorTileFormat,
+) -> Result<VectorTilePlan, EngineError> {
+    let mode = VectorExtractMode::from_tile_algorithm(algorithm)?;
+    let n_cells = base_ts.clamp(16, 256);
+    let Some(unbuffered_tb) = tms_def.tile_bounds(coord.z, coord.x, coord.y, 0.0, base_ts) else {
+        return Err(EngineError::NotFound(format!(
+            "tile {}/{}/{} out of range for {tms_name}",
+            coord.z, coord.x, coord.y
+        )));
+    };
+
+    let (sampled_tb, mvt_buffer, total_cells, intersection_buffer) = match fmt {
+        VectorTileFormat::Mvt => {
+            let mvt_buf = if has_explicit_buffer {
+                ((f64::from(raw_buffer)) * (f64::from(DEFAULT_MVT_EXTENT) / f64::from(base_ts)))
+                    .round() as i32
+            } else {
+                DEFAULT_MVT_BUFFER
+            }
+            .max(0);
+            let cell_mvt = f64::from(DEFAULT_MVT_EXTENT) / f64::from(n_cells);
+            let pad_cells = if mvt_buf > 0 {
+                (f64::from(mvt_buf) / cell_mvt).ceil() as u32
+            } else {
+                0
+            };
+            let actual_px_buf =
+                (f64::from(pad_cells) * f64::from(base_ts) / f64::from(n_cells)) as f32;
+            let stb = tms_def
+                .tile_bounds(coord.z, coord.x, coord.y, actual_px_buf, base_ts)
+                .unwrap_or(unbuffered_tb);
+            (
+                stb,
+                mvt_buf,
+                n_cells.saturating_add(2 * pad_cells),
+                actual_px_buf,
+            )
+        }
+        VectorTileFormat::GeoJson => {
+            let stb = tms_def
+                .tile_bounds(coord.z, coord.x, coord.y, raw_buffer, base_ts)
+                .unwrap_or(unbuffered_tb);
+            (stb, 0, n_cells, raw_buffer)
+        }
+    };
+
+    let (render_bbox, sample_w, sample_h) = match mode {
+        VectorExtractMode::Contours | VectorExtractMode::Isobands => {
+            let (expanded, n_plus_1) = expanded_corner_bbox(sampled_tb, total_cells);
+            (expanded, n_plus_1, n_plus_1)
+        }
+        VectorExtractMode::Polygonize => (sampled_tb, total_cells, total_cells),
+    };
+
+    Ok(VectorTilePlan {
+        mode,
+        spec,
+        resample,
+        base_ts,
+        intersection_buffer,
+        unbuffered_tb,
+        sampled_tb,
+        render_bbox,
+        sample_w,
+        sample_h,
+        mvt_buffer,
+    })
+}
+
+pub(super) fn encode_vector_tile_bytes(
+    plan: &VectorTilePlan,
+    values: Vec<f64>,
+    grid_crs: &CrsModel,
+    dst_crs: &CrsModel,
+    fmt: VectorTileFormat,
+) -> Result<(Bytes, &'static str), EngineError> {
+    let grid = match plan.mode {
+        VectorExtractMode::Contours | VectorExtractMode::Isobands => {
+            ContourGrid::from_vertex_corners(
+                plan.sampled_tb,
+                plan.sample_w as usize,
+                plan.sample_h as usize,
+                values,
+            )
+        }
+        VectorExtractMode::Polygonize => ContourGrid::from_pixel_centers(
+            plan.sampled_tb,
+            plan.sample_w as usize,
+            plan.sample_h as usize,
+            values,
+        ),
+    }
+    .map_err(EngineError::BadRequest)?;
+
+    let bytes = match fmt {
+        VectorTileFormat::GeoJson => {
+            extract_vector_geojson(&grid, grid_crs, dst_crs, plan.mode, &plan.spec)?
+        }
+        VectorTileFormat::Mvt => extract_vector_mvt(
+            &grid,
+            plan.unbuffered_tb,
+            plan.mode,
+            &plan.spec,
+            plan.mvt_buffer,
+        )?,
+    };
+    Ok((Bytes::from(bytes), fmt.content_type()))
 }
 
 fn resolve_contour_bbox_dims(
@@ -138,8 +292,8 @@ fn scalar_band_request_for_contours(
     cogs: &[Arc<OpenedCog>],
     slot_bands: Option<&[u16]>,
 ) -> Result<BandRequest, EngineError> {
-    // Strip `algorithm=contours` so `render_crs_bbox` samples raw scalar elevation values
-    // instead of pre-rasterizing RGB contour lines before marching squares!
+    // Strip `algorithm=contours|isobands|polygonize` so `render_crs_bbox` samples raw scalar
+    // values instead of pre-rasterizing RGB contours before vector extraction!
     let mut pq_scalar = pq.clone();
     pq_scalar.algorithm = None;
     let mut bands = build_band_request_for_output(
@@ -159,7 +313,7 @@ fn scalar_band_request_for_contours(
         | BandRequest::Spectral { .. }
         | BandRequest::CustomExpr { .. } => Ok(bands),
         other => Err(EngineError::BadRequest(format!(
-            "contour extraction requires a single elevation band or scalar expression (got {other:?}; pass ?bidx=1 or ?expression=)"
+            "vector extraction requires a single elevation/class band or scalar expression (got {other:?}; pass ?bidx=1 or ?expression=)"
         ))),
     }
 }
@@ -169,6 +323,8 @@ pub(super) async fn handle_cog_contours(
     engine: &Arc<TileEngine>,
     pq: &ParsedQuery,
 ) -> Result<(Bytes, &'static str), EngineError> {
+    let mode = VectorExtractMode::from_contours_route_algorithm(pq.algorithm.as_deref())?;
+    let fmt = resolve_contours_route_format(pq.format_param.as_deref())?;
     let spec = contour_spec_from_query(pq)?;
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
     let (dst_bbox, dst_crs, _src_crs, out_w, out_h) =
@@ -182,7 +338,7 @@ pub(super) async fn handle_cog_contours(
     };
     let st = widest_sample_type(&cogs);
     let bands = scalar_band_request_for_contours(pq, db, st, &cogs, None)?;
-    let rs = contour_resample(pq);
+    let rs = vector_resample(pq, mode);
 
     let values = sample_cog_scalar_grid_with_ortho(
         engine,
@@ -200,8 +356,11 @@ pub(super) async fn handle_cog_contours(
     .await?;
     let grid = ContourGrid::from_pixel_centers(dst_bbox, out_w as usize, out_h as usize, values)
         .map_err(EngineError::BadRequest)?;
-    let bytes = extract_contours_geojson(&grid, &dst_crs, &dst_crs, &spec)?;
-    Ok((Bytes::from(bytes), "application/geo+json"))
+    let bytes = match fmt {
+        VectorTileFormat::GeoJson => extract_vector_geojson(&grid, &dst_crs, &dst_crs, mode, &spec)?,
+        VectorTileFormat::Mvt => extract_vector_mvt(&grid, dst_bbox, mode, &spec, 0)?,
+    };
+    Ok((Bytes::from(bytes), fmt.content_type()))
 }
 
 async fn resolve_stac_contour_cogs(
@@ -302,6 +461,8 @@ pub(super) async fn handle_stac_contours(
     stac_source: crate::stac::StacSource,
     pq: &ParsedQuery,
 ) -> Result<(Bytes, &'static str), EngineError> {
+    let mode = VectorExtractMode::from_contours_route_algorithm(pq.algorithm.as_deref())?;
+    let fmt = resolve_contours_route_format(pq.format_param.as_deref())?;
     let spec = contour_spec_from_query(pq)?;
     let (cogs, slot_bands, pq_stac, _, _, _) =
         resolve_stac_contour_cogs(engine, &stac_source, pq).await?;
@@ -317,7 +478,7 @@ pub(super) async fn handle_stac_contours(
     let st = widest_sample_type(&cogs);
     let bands =
         scalar_band_request_for_contours(&pq_stac, db, st, &cogs, slot_bands.as_deref())?;
-    let rs = contour_resample(&pq_stac);
+    let rs = vector_resample(&pq_stac, mode);
 
     let ortho = pq_stac.ortho_options();
     let raw = render_stac_bbox_opt_with_ortho(
@@ -355,28 +516,23 @@ pub(super) async fn handle_stac_contours(
         .collect();
     let grid = ContourGrid::from_pixel_centers(dst_bbox, out_w as usize, out_h as usize, values)
         .map_err(EngineError::BadRequest)?;
-    let bytes = extract_contours_geojson(&grid, &dst_crs, &dst_crs, &spec)?;
-    Ok((Bytes::from(bytes), "application/geo+json"))
+    let bytes = match fmt {
+        VectorTileFormat::GeoJson => extract_vector_geojson(&grid, &dst_crs, &dst_crs, mode, &spec)?,
+        VectorTileFormat::Mvt => extract_vector_mvt(&grid, dst_bbox, mode, &spec, 0)?,
+    };
+    Ok((Bytes::from(bytes), fmt.content_type()))
 }
 
-fn require_contour_tile_algo(pq: &ParsedQuery) -> Result<(), EngineError> {
-    if pq.algorithm.as_deref() != Some("contours") {
-        return Err(EngineError::BadRequest(
-            ".geojson tile output is only supported when algorithm=contours".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// `GET /cog/tiles/{tms}/{z}/{x}/{y}.geojson?algorithm=contours`
-pub(super) async fn handle_cog_contour_tile(
+/// `GET /cog/tiles/{tms}/{z}/{x}/{y}.{geojson,mvt,pbf}?algorithm=contours|isobands|polygonize`
+pub(super) async fn handle_cog_vector_tile(
     engine: &Arc<TileEngine>,
     pq: &ParsedQuery,
     tms: &str,
     coord: TileCoord,
     scale_opt: Option<u32>,
+    fmt: VectorTileFormat,
 ) -> Result<(Bytes, &'static str), EngineError> {
-    require_contour_tile_algo(pq)?;
+    let mode = VectorExtractMode::from_tile_algorithm(pq.algorithm.as_deref())?;
     let spec = contour_spec_from_query(pq)?;
     let tms_def = crate::tms::lookup_tms(tms)
         .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
@@ -385,13 +541,20 @@ pub(super) async fn handle_cog_contour_tile(
     } else {
         256 * scale_opt.unwrap_or(1).clamp(1, 4)
     };
-    let n_cells = base_ts.clamp(16, 256);
-    let Some(tb) = tms_def.tile_bounds(coord.z, coord.x, coord.y, pq.buffer, base_ts) else {
-        return Err(EngineError::NotFound(format!(
-            "tile {}/{}/{} out of range for {tms}",
-            coord.z, coord.x, coord.y
-        )));
-    };
+    let has_buf = pq.keys.iter().any(|k| k == "buffer");
+    let plan = build_vector_tile_plan(
+        tms_def,
+        tms,
+        coord,
+        base_ts,
+        pq.algorithm.as_deref(),
+        spec,
+        vector_resample(pq, mode),
+        has_buf,
+        pq.buffer,
+        fmt,
+    )?;
+
     let tms_crs = tms_def.crs_model()?;
     let dst_crs = pq
         .dst_crs
@@ -403,7 +566,15 @@ pub(super) async fn handle_cog_contour_tile(
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
     let mut any_intersects = false;
     for c in &cogs {
-        if tile_intersects_cog_with_ortho(engine, c, tms, coord, pq.buffer, base_ts, &ortho)? {
+        if tile_intersects_cog_with_ortho(
+            engine,
+            c,
+            tms,
+            coord,
+            plan.intersection_buffer,
+            plan.base_ts,
+            &ortho,
+        )? {
             any_intersects = true;
             break;
         }
@@ -420,40 +591,35 @@ pub(super) async fn handle_cog_contour_tile(
     };
     let st = widest_sample_type(&cogs);
     let bands = scalar_band_request_for_contours(pq, db, st, &cogs, None)?;
-    let rs = contour_resample(pq);
 
-    let (expanded_bbox, n_plus_1) = expanded_corner_bbox(tb, n_cells);
     let values = sample_cog_scalar_grid_with_ortho(
         engine,
         &cogs,
-        expanded_bbox,
+        plan.render_bbox,
         &tms_crs,
-        n_plus_1,
-        n_plus_1,
+        plan.sample_w,
+        plan.sample_h,
         &bands,
-        rs,
+        plan.resample,
         pq.nodata,
         pq.unscale,
         &ortho,
     )
     .await?;
-    let grid =
-        ContourGrid::from_vertex_corners(tb, n_plus_1 as usize, n_plus_1 as usize, values)
-            .map_err(EngineError::BadRequest)?;
-    let bytes = extract_contours_geojson(&grid, &tms_crs, &dst_crs, &spec)?;
-    Ok((Bytes::from(bytes), "application/geo+json"))
+    encode_vector_tile_bytes(&plan, values, &tms_crs, &dst_crs, fmt)
 }
 
-/// `GET /stac/tiles/{tms}/{z}/{x}/{y}.geojson?algorithm=contours`
-pub(super) async fn handle_stac_contour_tile(
+/// `GET /stac/tiles/{tms}/{z}/{x}/{y}.{geojson,mvt,pbf}?algorithm=contours|isobands|polygonize`
+pub(super) async fn handle_stac_vector_tile(
     engine: &Arc<TileEngine>,
     pq: &ParsedQuery,
     stac_source: crate::stac::StacSource,
     tms: &str,
     coord: TileCoord,
     scale_opt: Option<u32>,
+    fmt: VectorTileFormat,
 ) -> Result<(Bytes, &'static str), EngineError> {
-    require_contour_tile_algo(pq)?;
+    let mode = VectorExtractMode::from_tile_algorithm(pq.algorithm.as_deref())?;
     let spec = contour_spec_from_query(pq)?;
     let tms_def = crate::tms::lookup_tms(tms)
         .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
@@ -462,13 +628,20 @@ pub(super) async fn handle_stac_contour_tile(
     } else {
         256 * scale_opt.unwrap_or(1).clamp(1, 4)
     };
-    let n_cells = base_ts.clamp(16, 256);
-    let Some(tb) = tms_def.tile_bounds(coord.z, coord.x, coord.y, pq.buffer, base_ts) else {
-        return Err(EngineError::NotFound(format!(
-            "tile {}/{}/{} out of range for {tms}",
-            coord.z, coord.x, coord.y
-        )));
-    };
+    let has_buf = pq.keys.iter().any(|k| k == "buffer");
+    let plan = build_vector_tile_plan(
+        tms_def,
+        tms,
+        coord,
+        base_ts,
+        pq.algorithm.as_deref(),
+        spec,
+        vector_resample(pq, mode),
+        has_buf,
+        pq.buffer,
+        fmt,
+    )?;
+
     let tms_crs = tms_def.crs_model()?;
     let dst_crs = pq
         .dst_crs
@@ -483,7 +656,15 @@ pub(super) async fn handle_stac_contour_tile(
     let mut epoch_hit = vec![false; referenced_epochs.len()];
     let mut any_intersects = false;
     for (idx, c) in cogs.iter().enumerate() {
-        if tile_intersects_cog_with_ortho(engine, c, tms, coord, pq_stac.buffer, base_ts, &ortho)? {
+        if tile_intersects_cog_with_ortho(
+            engine,
+            c,
+            tms,
+            coord,
+            plan.intersection_buffer,
+            plan.base_ts,
+            &ortho,
+        )? {
             any_intersects = true;
             let ep = slot_epochs.get(idx).copied().unwrap_or(1);
             if let Some(pos) = referenced_epochs.iter().position(|&e| e == ep) {
@@ -508,21 +689,19 @@ pub(super) async fn handle_stac_contour_tile(
     let st = widest_sample_type(&cogs);
     let bands =
         scalar_band_request_for_contours(&pq_stac, db, st, &cogs, slot_bands.as_deref())?;
-    let rs = contour_resample(&pq_stac);
 
-    let (expanded_bbox, n_plus_1) = expanded_corner_bbox(tb, n_cells);
     let raw = render_stac_bbox_opt_with_ortho(
         engine,
         &cogs,
         slot_bands.as_deref(),
-        expanded_bbox,
+        plan.render_bbox,
         &tms_crs,
         false,
-        n_plus_1,
-        n_plus_1,
+        plan.sample_w,
+        plan.sample_h,
         None,
         &bands,
-        rs,
+        plan.resample,
         OutputFormat::RawF32,
         pq_stac.nodata,
         None,
@@ -533,10 +712,10 @@ pub(super) async fn handle_stac_contour_tile(
     )
     .await?;
 
-    let expected = (n_plus_1 as usize) * (n_plus_1 as usize);
+    let expected = (plan.sample_w as usize) * (plan.sample_h as usize);
     if raw.len() != expected * 4 {
         return Err(EngineError::BadRequest(format!(
-            "unexpected STAC scalar contour tile byte length {}",
+            "unexpected STAC scalar vector tile byte length {}",
             raw.len()
         )));
     }
@@ -544,9 +723,5 @@ pub(super) async fn handle_stac_contour_tile(
         .chunks_exact(4)
         .map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64)
         .collect();
-    let grid =
-        ContourGrid::from_vertex_corners(tb, n_plus_1 as usize, n_plus_1 as usize, values)
-            .map_err(EngineError::BadRequest)?;
-    let bytes = extract_contours_geojson(&grid, &tms_crs, &dst_crs, &spec)?;
-    Ok((Bytes::from(bytes), "application/geo+json"))
+    encode_vector_tile_bytes(&plan, values, &tms_crs, &dst_crs, fmt)
 }

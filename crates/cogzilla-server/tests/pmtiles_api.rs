@@ -255,21 +255,33 @@ fn test_engine() -> Arc<TileEngine> {
     ))
 }
 
-async fn send_req(
+async fn send_req_hdrs(
     engine: &Arc<TileEngine>,
     method: &str,
     uri: &str,
-    if_none_match: Option<&str>,
+    headers: &[(&str, &str)],
 ) -> Response<Bytes> {
     let mut b = Request::builder().method(method).uri(uri);
-    if let Some(inm) = if_none_match {
-        b = b.header("If-None-Match", inm);
+    for &(k, v) in headers {
+        b = b.header(k, v);
     }
     let req = b.body(Full::new(Bytes::new())).unwrap();
     let resp = handle_request(Arc::clone(engine), req).await.unwrap();
     let (parts, body) = resp.into_parts();
     let bytes = body.collect().await.unwrap().to_bytes();
     Response::from_parts(parts, bytes)
+}
+
+async fn send_req(
+    engine: &Arc<TileEngine>,
+    method: &str,
+    uri: &str,
+    if_none_match: Option<&str>,
+) -> Response<Bytes> {
+    match if_none_match {
+        Some(inm) => send_req_hdrs(engine, method, uri, &[("If-None-Match", inm)]).await,
+        None => send_req_hdrs(engine, method, uri, &[]).await,
+    }
 }
 
 async fn get_json(engine: &Arc<TileEngine>, uri: &str) -> (StatusCode, Value) {
@@ -603,24 +615,136 @@ async fn pmtiles_leaf_directories_and_all_compressions() {
 }
 
 #[tokio::test]
-async fn pmtiles_mvt_501_and_error_status_table() {
+async fn pmtiles_mvt_serving_compression_tilejson_and_error_status_table() {
     let _g = CACHE_GUARD.read().await;
     let srv = MockHttpRangeServer::start().await;
     let engine = test_engine();
 
-    let mut b_mvt = PmTilesBuilder::new(TileType::Mvt).with_tile_compression(Compression::Gzip);
-    b_mvt.add_tile(0, 0, 0, vec![0x1a, 0x03, b'f', b'o', b'o']).unwrap();
-    srv.put("/vector.pmtiles", b_mvt.build().unwrap(), "\"mvt1\"").await;
-    let mvt_url = srv.url("/vector.pmtiles");
+    // Build a realistic MVT 2.1 payload (>= 500 bytes so gzip/brotli HTTP negotiation triggers!)
+    let mut layer = cogzilla_raster::MvtLayer::new("roads", 4096);
+    for i in 0..40 {
+        let y = 100.0 + (i as f64) * 90.0;
+        layer.add_lines_clipped(
+            Some((i + 1) as u64),
+            &[vec![[50.0, y], [1200.0, y + 30.0], [3500.0, y + 10.0]]],
+            64,
+            &[
+                ("class", cogzilla_raster::MvtValue::String("primary".into())),
+                ("lanes", cogzilla_raster::MvtValue::Int(2 + (i % 3))),
+            ],
+        );
+    }
+    let mvt_payload = cogzilla_raster::encode_mvt_tile(&[layer]);
+    assert!(mvt_payload.len() >= 500);
 
-    for route in [
-        format!("/pmtiles/info?url={mvt_url}"),
-        format!("/pmtiles/tilejson.json?url={mvt_url}"),
-        format!("/pmtiles/tiles/0/0/0.mvt?url={mvt_url}"),
-        format!("/pmtiles/point/0,0?url={mvt_url}"),
-    ] {
-        let r = send_req(&engine, "GET", &route, None).await;
-        assert_eq!(r.status(), StatusCode::NOT_IMPLEMENTED, "expected 501 for MVT on {route}");
+    let vector_layers = json!([
+        {
+            "id": "roads",
+            "fields": { "class": "String", "lanes": "Number" },
+            "minzoom": 0,
+            "maxzoom": 2
+        }
+    ]);
+
+    for (idx, comp) in [
+        Compression::None,
+        Compression::Gzip,
+        Compression::Brotli,
+        Compression::Zstd,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut b_mvt = PmTilesBuilder::new(TileType::Mvt)
+            .with_tile_compression(comp)
+            .with_metadata(json!({
+                "name": format!("vec-{idx}"),
+                "format": "pbf",
+                "vector_layers": vector_layers,
+            }));
+        b_mvt.add_tile(1, 0, 0, mvt_payload.clone()).unwrap();
+        b_mvt.add_tile(1, 1, 1, mvt_payload.clone()).unwrap();
+        let path = format!("/vector_{idx}.pmtiles");
+        srv.put(&path, b_mvt.build().unwrap(), &format!("\"mvt-{idx}\"")).await;
+        let mvt_url = srv.url(&path);
+
+        // 1. /pmtiles/info + /pmtiles/info.geojson + /pmtiles/bounds + /pmtiles/tilejson.json
+        let (st_info, info) = get_json(&engine, &format!("/pmtiles/info?url={mvt_url}")).await;
+        assert_eq!(st_info, StatusCode::OK);
+        assert_eq!(info["tile_type"], "mvt");
+        assert_eq!(info["vector_layers"], vector_layers);
+
+        let (st_gj, gj) = get_json(&engine, &format!("/pmtiles/info.geojson?url={mvt_url}")).await;
+        assert_eq!(st_gj, StatusCode::OK);
+        assert_eq!(gj["properties"]["vector_layers"], vector_layers);
+
+        let (st_tj, tj) = get_json(&engine, &format!("/pmtiles/tilejson.json?url={mvt_url}")).await;
+        assert_eq!(st_tj, StatusCode::OK);
+        assert_eq!(tj["vector_layers"], vector_layers);
+        let tmpl = tj["tiles"][0].as_str().unwrap();
+        assert!(
+            tmpl.contains("/pmtiles/tiles/WebMercatorQuad/{z}/{x}/{y}.mvt"),
+            "unexpected MVT TileJSON tile URL: {tmpl}"
+        );
+
+        // 2. Zero-decode tile serving under .mvt, .pbf, and bare URL + Accept-Encoding parity (NO double-gzip!)
+        for tile_path in [
+            format!("/pmtiles/tiles/1/0/0.mvt?url={mvt_url}"),
+            format!("/pmtiles/tiles/1/0/0.pbf?url={mvt_url}"),
+            format!("/pmtiles/tiles/WebMercatorQuad/1/0/0.mvt?url={mvt_url}"),
+            format!("/pmtiles/tiles/1/0/0?url={mvt_url}"),
+        ] {
+            let r_id = send_req_hdrs(&engine, "GET", &tile_path, &[("Accept-Encoding", "identity")]).await;
+            assert_eq!(r_id.status(), StatusCode::OK, "{tile_path} ({comp:?})");
+            assert_eq!(
+                r_id.headers().get("content-type").and_then(|v| v.to_str().ok()),
+                Some("application/vnd.mapbox-vector-tile")
+            );
+            assert!(r_id.headers().get("content-encoding").is_none());
+            assert_eq!(r_id.body().as_ref(), mvt_payload.as_slice());
+
+            let r_gz = send_req_hdrs(&engine, "GET", &tile_path, &[("Accept-Encoding", "gzip")]).await;
+            assert_eq!(r_gz.status(), StatusCode::OK);
+            assert_eq!(
+                r_gz.headers().get("content-encoding").and_then(|v| v.to_str().ok()),
+                Some("gzip")
+            );
+            let dec_gz = cogzilla_codec::decompress_gzip_limited(r_gz.body(), 1024 * 1024).unwrap();
+            assert_eq!(dec_gz, mvt_payload, "must not double-gzip on {comp:?}");
+
+            let r_br = send_req_hdrs(&engine, "GET", &tile_path, &[("Accept-Encoding", "br")]).await;
+            assert_eq!(r_br.status(), StatusCode::OK);
+            assert_eq!(
+                r_br.headers().get("content-encoding").and_then(|v| v.to_str().ok()),
+                Some("br")
+            );
+            let dec_br = cogzilla_codec::decompress_brotli_limited(r_br.body(), 1024 * 1024).unwrap();
+            assert_eq!(dec_br, mvt_payload, "must cleanly brotli-encode on {comp:?}");
+        }
+
+        // 3. ETag / 304 + 204 sparse holes + 404 out of zoom
+        let r_ok = send_req(&engine, "GET", &format!("/pmtiles/tiles/1/0/0.mvt?url={mvt_url}"), None).await;
+        let etag = r_ok.headers().get("etag").unwrap().to_str().unwrap().to_string();
+        let r_304 = send_req(&engine, "GET", &format!("/pmtiles/tiles/1/0/0.mvt?url={mvt_url}"), Some(&etag)).await;
+        assert_eq!(r_304.status(), StatusCode::NOT_MODIFIED);
+
+        let r_hole = send_req(&engine, "GET", &format!("/pmtiles/tiles/1/1/0.mvt?url={mvt_url}"), None).await;
+        assert_eq!(r_hole.status(), StatusCode::NO_CONTENT);
+
+        let r_oob = send_req(&engine, "GET", &format!("/pmtiles/tiles/5/0/0.mvt?url={mvt_url}"), None).await;
+        assert_eq!(r_oob.status(), StatusCode::NOT_FOUND);
+
+        // 4. MVT-incompatible raster / point operations MUST return 400 Bad Request
+        for bad_route in [
+            format!("/pmtiles/point/0,0?url={mvt_url}"),
+            format!("/pmtiles/tiles/1/0/0.mvt?url={mvt_url}&algorithm=hillshade"),
+            format!("/pmtiles/tiles/1/0/0.png?url={mvt_url}"),
+            format!("/pmtiles/tiles/1/0/0.mvt?url={mvt_url}&rescale=0,100"),
+            format!("/pmtiles/tiles/1/0/0.mvt?url={mvt_url}&tilesize=512"),
+        ] {
+            let r_bad = send_req(&engine, "GET", &bad_route, None).await;
+            assert_eq!(r_bad.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_route}");
+        }
     }
 
     // Non-terrain raster PNG PMTiles errors

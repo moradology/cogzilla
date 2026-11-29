@@ -134,7 +134,7 @@ fn common_band_render_params() -> Vec<Value> {
         q_str("colormap", false, "JSON-encoded custom discrete or interval colormap"),
         q_str("colormap_type", false, "Colormap type (explicit or linear)"),
         q_bool("return_mask", false, "Include alpha/validity mask in output"),
-        q_str("algorithm", false, "Raster algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...)"),
+        q_str("algorithm", false, "Raster or vector algorithm (hillshade, multidirectional_hillshade, shaded_relief, slope, aspect, curvature, tri, roughness, tpi, svf, openness, shadows, contours, isobands, polygonize, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, refined_lee, lupton_rgb, pansharpen, ...)"),
         q_str("algorithm_params", false, "JSON-encoded algorithm parameters"),
         q_str("complex_mode", false, "Complex SAR projection (amplitude, intensity, db, phase, real, imag, coherence)"),
         q_str("tiff_compression", false, "GeoTIFF compression codec (none, deflate, zlib, zstd)"),
@@ -181,7 +181,7 @@ fn tms_tilejson_params() -> Vec<Value> {
     vec![
         q_int("minzoom", "Override minimum zoom level"),
         q_int("maxzoom", "Override maximum zoom level"),
-        q_str("tile_format", false, "Tile image format (png, jpg, webp, tif, npy)"),
+        q_str("tile_format", false, "Tile output format (png, jpg, webp, tif, npy, mvt, pbf, geojson)"),
         q_int("tile_scale", "Tile scale factor (1..4)"),
         q_int("tilesize", "Tile pixel dimension"),
         q_num("buffer", "Tile buffer in pixels"),
@@ -694,16 +694,17 @@ fn add_family_routes(
         cp.push(q_str("bbox", false, "Optional bounding box `minx,miny,maxx,maxy` (defaults to full dataset bounds)"));
         cp.push(q_str("coord_crs", false, "CRS of `bbox` coordinates (default WGS84)"));
         cp.push(q_str("dst_crs", false, "Output GeoJSON coordinate CRS (default EPSG:4326 per RFC 7946)"));
-        cp.push(q_int("max_size", "Maximum grid dimension for contour marching (default 512)"));
-        cp.push(q_int("width", "Explicit contour sampling grid width (>= 2)"));
-        cp.push(q_int("height", "Explicit contour sampling grid height (>= 2)"));
-        cp.push(q_str("increment", false, "Contour elevation interval (> 0; supports fractional floats; active levels capped at 256)"));
-        cp.push(q_str("minz", false, "Minimum contour elevation (clamped to dataset range)"));
-        cp.push(q_str("maxz", false, "Maximum contour elevation (clamped to dataset range)"));
+        cp.push(q_str("format", false, "Output vector format (geojson, mvt, or pbf; default geojson)"));
+        cp.push(q_int("max_size", "Maximum grid dimension for vector extraction (default 512)"));
+        cp.push(q_int("width", "Explicit vector sampling grid width (>= 2)"));
+        cp.push(q_int("height", "Explicit vector sampling grid height (>= 2)"));
+        cp.push(q_str("increment", false, "Contour/isoband elevation interval (> 0; supports fractional floats; active levels capped at 256)"));
+        cp.push(q_str("minz", false, "Minimum contour/isoband elevation (clamped to dataset range)"));
+        cp.push(q_str("maxz", false, "Maximum contour/isoband elevation (clamped to dataset range)"));
         paths.insert(
             format!("{prefix}/contours"),
             json!({
-                "get": op(tag, &format!("Marching-squares vector GeoJSON MultiLineString contours on {tag}"), cp, "application/geo+json")
+                "get": op(tag, &format!("Pure-Rust vector contours, filled isobands, or discrete polygonize (GeoJSON or MVT) on {tag}"), cp, "application/geo+json")
             }),
         );
     }
@@ -757,7 +758,7 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         {
             let mut p = tile_coords(with_tms);
             p.extend(tile_query());
-            p.push(q_str("format", false, "Output image format override (png, jpg, webp, tif, npy)"));
+            p.push(q_str("format", false, "Output tile format override (png, jpg, webp, tif, npy, mvt, pbf)"));
             paths.insert(
                 format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}"),
                 json!({ "get": op(tag, "Serve or dynamically render PMTiles tile (auto format)", p, "image/png") }),
@@ -765,7 +766,7 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         }
         {
             let mut p = tile_coords(with_tms);
-            p.push(path_param("format", "string", "Output image format (png, jpg, webp, tif, npy)"));
+            p.push(path_param("format", "string", "Output tile format (png, jpg, webp, tif, npy, mvt, pbf)"));
             p.extend(tile_query());
             paths.insert(
                 format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}.{{format}}"),
@@ -776,7 +777,7 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
             let mut p = tile_coords(with_tms);
             p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
             p.extend(tile_query());
-            p.push(q_str("format", false, "Output image format override (png, jpg, webp, tif, npy)"));
+            p.push(q_str("format", false, "Output tile format override (png, jpg, webp, tif, npy, mvt, pbf)"));
             paths.insert(
                 format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}@{{scale}}x"),
                 json!({ "get": op(tag, "Serve or dynamically render scaled PMTiles tile (auto format)", p, "image/png") }),
@@ -785,7 +786,7 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         {
             let mut p = tile_coords(with_tms);
             p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
-            p.push(path_param("format", "string", "Output image format (png, jpg, webp, tif, npy)"));
+            p.push(path_param("format", "string", "Output tile format (png, jpg, webp, tif, npy, mvt, pbf)"));
             p.extend(tile_query());
             paths.insert(
                 format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}@{{scale}}x.{{format}}"),

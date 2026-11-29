@@ -4878,6 +4878,12 @@ impl BandAlgorithm {
                         .expect("speckle AlgorithmId"),
                 )
             }
+            AlgorithmId::Isobands | AlgorithmId::Polygonize => {
+                return Err(format!(
+                    "algorithm '{}' is only supported on vector outputs (.mvt, .pbf, .geojson, or /contours)",
+                    def.name
+                ));
+            }
         }))
     }
 

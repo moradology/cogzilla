@@ -41,6 +41,7 @@ pub struct PmTilesMetadata {
     pub minzoom: Option<u8>,
     pub maxzoom: Option<u8>,
     pub center: Option<[f64; 3]>,
+    pub vector_layers: Option<Value>,
     pub raw: Value,
 }
 
@@ -137,6 +138,8 @@ impl PmTilesMetadata {
             })
         };
 
+        let vector_layers = obj.get("vector_layers").filter(|v| !v.is_null()).cloned();
+
         Ok(Self {
             name: get_str("name"),
             description: get_str("description"),
@@ -148,6 +151,7 @@ impl PmTilesMetadata {
             minzoom: parse_u8("minzoom"),
             maxzoom: parse_u8("maxzoom"),
             center,
+            vector_layers,
             raw: val,
         })
     }

@@ -578,8 +578,10 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
     let is_tileset_meta = matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic")
         && segs.get(1) == Some(&"tiles")
         && segs.len() <= 3;
-    let is_geojson_tile =
-        route("tiles") && segs.last().is_some_and(|s| s.ends_with(".geojson"));
+    let is_vector_tile = route("tiles")
+        && segs
+            .last()
+            .is_some_and(|s| s.ends_with(".geojson") || s.ends_with(".mvt") || s.ends_with(".pbf"));
     if family != "colorMaps"
         && let Some(k) = has(&["orientation"]) {
             return Err(format!("parameter '{k}' is only supported on /colorMaps routes"));
@@ -590,7 +592,7 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
                 "parameter '{k}' is only supported on preview, bbox, feature, contours, map, wms, statistics, and colorMaps routes"
             ));
         }
-    if !(route("preview") || route("bbox") || route("feature") || route("contours") || is_geojson_tile || is_ogc_map || route("statistics"))
+    if !(route("preview") || route("bbox") || route("feature") || route("contours") || is_vector_tile || is_ogc_map || route("statistics"))
         && let Some(k) = has(&["dst_crs"]) {
             return Err(format!(
                 "parameter '{k}' is only supported on preview, bbox, feature, contours, map, and statistics routes"
@@ -2317,6 +2319,12 @@ fn build_band_request(
                     },
                     math: dem_math,
                 });
+            }
+            AlgorithmId::Isobands | AlgorithmId::Polygonize => {
+                return Err(EngineError::BadRequest(format!(
+                    "algorithm '{}' is only supported on vector outputs (.mvt, .pbf, .geojson, or /contours)",
+                    def.name
+                )));
             }
             AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
                 let algorithm = def
@@ -6308,6 +6316,7 @@ fn is_compressible_content_type(ct: &str) -> bool {
     let media = ct.split(';').next().unwrap_or("").trim();
     media.eq_ignore_ascii_case("application/json")
         || media.eq_ignore_ascii_case("application/geo+json")
+        || media.eq_ignore_ascii_case("application/vnd.mapbox-vector-tile")
         || media.eq_ignore_ascii_case("application/xml")
         || media.eq_ignore_ascii_case("application/vnd.oai.openapi+json")
         || media.eq_ignore_ascii_case("application/x-binary")

@@ -1773,10 +1773,12 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
             },
             "tile_format" => {
                 let fmt = percent_decode(v).to_ascii_lowercase();
-                if parse_ext_format(&fmt, None, 85).is_ok() {
+                if parse_ext_format(&fmt, None, 85).is_ok()
+                    || matches!(fmt.as_str(), "mvt" | "pbf" | "geojson")
+                {
                     pq.tile_format = Some(fmt);
                 } else {
-                    bad("unsupported tile_format (use png, webp, jpg, f32, or npy)");
+                    bad("unsupported tile_format (use png, webp, jpg, f32, npy, mvt, pbf, or geojson)");
                 }
             }
             "width" => match parse_u32_like(v) {

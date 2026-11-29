@@ -2161,21 +2161,23 @@ where
             }
             let stac_tile_geo = TileGeoOpts::from_pq(&pq);
             let stac_tile_source = stac_source.clone();
-            if let (Some(z), Some(x), Some((y, sc, Some("geojson")))) = (
+            if let (Some(z), Some(x), Some((y, sc, Some(ext)))) = (
                 parse_u8_like(zs),
                 parse_u32_like(xs),
                 parse_y_scale_ext(ys),
-            ) {
+            ) && let Some(vfmt) = crate::stats::contours::VectorTileFormat::from_ext(ext)
+            {
                 let cached = engine
                     .tile_cache
                     .get_or_render(cache_key, || {
-                        contours::handle_stac_contour_tile(
+                        contours::handle_stac_vector_tile(
                             &engine,
                             &pq,
                             stac_tile_source,
                             tms,
                             TileCoord { z, x, y },
                             sc,
+                            vfmt,
                         )
                     })
                     .await;
