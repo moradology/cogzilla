@@ -18,11 +18,12 @@ use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
 use cogzilla_raster::SampleType;
 use cogzilla_zarr::hierarchy::BoxFuture;
 use cogzilla_zarr::{
-    CfTimeUnits, FsStore, IcechunkRef, IcechunkStore, MultiscalePyramid, TemporalOp, TemporalSlice,
-    ZarrCaps, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore, ZarrWindowBlocks,
-    normalize_temporal_slices, parse_sel_params, read_chunk_window_for_band_with_caps,
-    read_coord_1d, read_temporal_window_with_caps, resolve_geo, resolve_sel_indices,
-    resolve_sel_range_indices, resolve_trend_unit, select_variable,
+    CfTimeUnits, CoordValues, FsStore, IcechunkRef, IcechunkStore, MultiscalePyramid, TemporalOp,
+    TemporalSlice, ZarrCaps, ZarrError, ZarrGeo, ZarrHierarchy, ZarrStore, ZarrWindowBlocks,
+    normalize_temporal_slices, parse_sel_params, read_chunk_window_with_slices_and_caps,
+    read_coord_1d, read_coord_1d_values, read_temporal_window_with_caps, resolve_geo,
+    resolve_sel_indices, resolve_sel_indices_values, resolve_sel_range_indices, resolve_trend_unit,
+    select_variable,
 };
 use dashmap::DashMap;
 use http_body_util::Full;
@@ -2240,7 +2241,7 @@ struct TemporalPlan {
 }
 
 enum ZarrBandSelection {
-    Single(Option<u64>),
+    Single(Vec<(usize, u64)>),
     Temporal(TemporalPlan),
 }
 
@@ -2248,6 +2249,172 @@ impl ZarrBandSelection {
     fn is_temporal(&self) -> bool {
         matches!(self, Self::Temporal(_))
     }
+
+    fn single_band_idx(&self) -> Option<u64> {
+        match self {
+            Self::Single(pinned) => pinned.first().map(|&(_, idx)| idx),
+            Self::Temporal(_) => None,
+        }
+    }
+}
+
+async fn coord_range_hint(
+    store: &ServerZarrStore,
+    group: &cogzilla_zarr::GroupView<'_>,
+    dim: &str,
+    len: u64,
+    decode_times: bool,
+) -> String {
+    if let Some(meta) = group.array(dim)
+        && meta.rank() == 1
+        && len > 0
+        && len <= 1_048_576
+        && let Ok(vals) = read_coord_1d_values(store, &group.child_prefix(dim), meta).await
+    {
+        match vals {
+            CoordValues::String(strs) if !strs.is_empty() => {
+                return format!(
+                    "[{:?}..{:?}] (len={len})",
+                    strs.first().unwrap(),
+                    strs.last().unwrap()
+                );
+            }
+            CoordValues::Numeric(nums) if !nums.is_empty() => {
+                let min = nums.iter().copied().fold(f64::INFINITY, f64::min);
+                let max = nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                if decode_times
+                    && !meta.is_string()
+                    && let Ok(Some(cf)) = CfTimeUnits::from_meta(meta)
+                {
+                    return format!(
+                        "[{}..{}] (len={len})",
+                        cf.decode_to_iso(min),
+                        cf.decode_to_iso(max)
+                    );
+                }
+                return format!("[{min}..{max}] (len={len})");
+            }
+            _ => {}
+        }
+    }
+    format!("indices [0..{}] (len={len})", len.saturating_sub(1))
+}
+
+async fn resolve_non_spatial_slices(
+    store: &ServerZarrStore,
+    hierarchy: &ZarrHierarchy,
+    group: &cogzilla_zarr::GroupView<'_>,
+    sel_var: &cogzilla_zarr::SelectedVariable<'_>,
+    q: &ZarrQuery,
+) -> Result<Vec<(usize, u64)>, ZarrError> {
+    let specs = if q.sel.is_empty() {
+        Vec::new()
+    } else {
+        parse_sel_params(&q.sel)?
+    };
+
+    for spec in &specs {
+        if spec.values.iter().any(|v| v.contains("..")) {
+            return Err(ZarrError::InvalidSel {
+                detail: "sel range syntax '..' requires ?temporal_op=...".into(),
+            });
+        }
+    }
+
+    let selectable: Vec<&str> = sel_var
+        .dims
+        .non_spatial
+        .iter()
+        .filter_map(|ns| ns.name.as_deref())
+        .collect();
+
+    for spec in &specs {
+        if !selectable.contains(&spec.dim.as_str()) {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "unknown or spatial dimension {:?} in sel (selectable non-spatial dimensions: {:?})",
+                    spec.dim, selectable
+                ),
+            });
+        }
+    }
+
+    if sel_var.meta.rank() == 2 {
+        return Ok(Vec::new());
+    }
+
+    let mut pinned = Vec::with_capacity(sel_var.dims.non_spatial.len());
+    let mut missing: Vec<(String, u64)> = Vec::new();
+
+    for ns in &sel_var.dims.non_spatial {
+        let matched_spec = ns
+            .name
+            .as_deref()
+            .and_then(|dname| specs.iter().find(|s| s.dim == dname));
+
+        if let Some(spec) = matched_spec {
+            let dim = &spec.dim;
+            let (coord_meta, coord_prefix) = if let Some(cm) = group.array(dim) {
+                (Some(cm), group.child_prefix(dim))
+            } else if let Ok(root_g) = hierarchy.group(None)
+                && let Some(cm) = root_g.array(dim)
+            {
+                (Some(cm), root_g.child_prefix(dim))
+            } else {
+                (None, String::new())
+            };
+            let coord_meta = coord_meta.ok_or_else(|| ZarrError::InvalidSelection {
+                detail: format!(
+                    "dimension {dim:?} has no 1D coordinate array; cannot resolve sel={:?}",
+                    spec.values
+                ),
+            })?;
+            let vals = read_coord_1d_values(store, &coord_prefix, coord_meta).await?;
+            let cf = if q.decode_times && !coord_meta.is_string() {
+                CfTimeUnits::from_meta(coord_meta)?
+            } else {
+                None
+            };
+            let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
+            if idxs.len() > 1 {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!(
+                        "dimension {dim:?} matched {} slices via sel=; single-band raster route requires a single pinned value",
+                        idxs.len()
+                    ),
+                });
+            }
+            pinned.push((ns.axis, idxs[0] as u64));
+        } else if sel_var.meta.rank() == 3 {
+            pinned.push((ns.axis, q.bidx.unwrap_or(0)));
+        } else if ns.len == 1 {
+            pinned.push((ns.axis, 0));
+        } else {
+            let label = ns
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("axis_{}", ns.axis));
+            missing.push((label, ns.len));
+        }
+    }
+
+    if !missing.is_empty() {
+        let mut parts = Vec::with_capacity(missing.len());
+        for (dim, len) in &missing {
+            let range = coord_range_hint(store, group, dim, *len, q.decode_times).await;
+            parts.push(format!("{dim} {range}"));
+        }
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "{}D variable {:?} requires ?sel= pinning for all non-spatial dimensions; missing: {}",
+                sel_var.meta.rank(),
+                sel_var.name,
+                parts.join(", ")
+            ),
+        });
+    }
+
+    Ok(pinned)
 }
 
 async fn resolve_zarr_selection(
@@ -2274,46 +2441,11 @@ async fn resolve_zarr_selection(
                 detail: "parameter 'trend_unit' requires ?temporal_op=...".into(),
             });
         }
-        if sel_var.meta.rank() == 2 {
-            return Ok(ZarrBandSelection::Single(None));
-        }
-        if !q.sel.is_empty() {
-            let specs = parse_sel_params(&q.sel)?;
-            for spec in &specs {
-                if spec.values.iter().any(|v| v.contains("..")) {
-                    return Err(ZarrError::InvalidSel {
-                        detail: "sel range syntax '..' requires ?temporal_op=...".into(),
-                    });
-                }
-                if sel_var.dims.extra_name.as_deref() == Some(spec.dim.as_str()) {
-                    let (coord_meta, coord_prefix) = if let Some(cm) = group.array(&spec.dim) {
-                        (Some(cm), group.child_prefix(&spec.dim))
-                    } else if let Ok(root_g) = hierarchy.group(None)
-                        && let Some(cm) = root_g.array(&spec.dim)
-                    {
-                        (Some(cm), root_g.child_prefix(&spec.dim))
-                    } else {
-                        (None, String::new())
-                    };
-                    if let Some(cm) = coord_meta {
-                        let vals = read_coord_1d(store, &coord_prefix, cm).await?;
-                        let cf = if q.decode_times {
-                            CfTimeUnits::from_meta(cm)?
-                        } else {
-                            None
-                        };
-                        let idxs = resolve_sel_indices(spec, &vals, cf.as_ref())?;
-                        return Ok(ZarrBandSelection::Single(
-                            idxs.first().map(|&i| i as u64),
-                        ));
-                    }
-                }
-            }
-        }
-        return Ok(ZarrBandSelection::Single(Some(q.bidx.unwrap_or(0))));
+        let pinned = resolve_non_spatial_slices(store, hierarchy, group, sel_var, q).await?;
+        return Ok(ZarrBandSelection::Single(pinned));
     };
 
-    if sel_var.meta.rank() != 3 || sel_var.dims.extra_axis.is_none() {
+    if sel_var.meta.rank() != 3 || sel_var.dims.extra_axis().is_none() {
         return Err(ZarrError::InvalidSelection {
             detail: format!(
                 "temporal_op={} requires a 3-D array with a temporal/extra dimension",
@@ -2321,7 +2453,7 @@ async fn resolve_zarr_selection(
             ),
         });
     }
-    let extra_axis = sel_var.dims.extra_axis.unwrap();
+    let extra_axis = sel_var.dims.extra_axis().unwrap();
     let depth = sel_var.meta.shape[extra_axis] as usize;
     if depth == 0 {
         return Err(ZarrError::InvalidSelection {
@@ -2335,11 +2467,11 @@ async fn resolve_zarr_selection(
         parse_sel_params(&q.sel)?
     };
     let matching_spec = specs.iter().find(|spec| {
-        sel_var.dims.extra_name.as_deref() == Some(spec.dim.as_str())
-            || (sel_var.dims.extra_name.is_none() && specs.len() == 1)
+        sel_var.dims.extra_name() == Some(spec.dim.as_str())
+            || (sel_var.dims.extra_name().is_none() && specs.len() == 1)
     });
 
-    let (coord_meta, coord_prefix) = match sel_var.dims.extra_name.as_deref() {
+    let (coord_meta, coord_prefix) = match sel_var.dims.extra_name() {
         Some(name) => {
             if let Some(cm) = group.array(name) {
                 (Some(cm), group.child_prefix(name))
@@ -2396,12 +2528,13 @@ async fn read_zarr_window_for_query(
     q: &ZarrQuery,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
     let wb = match selection {
-        ZarrBandSelection::Single(band_idx) => {
-            read_chunk_window_for_band_with_caps(
+        ZarrBandSelection::Single(pinned) => {
+            read_chunk_window_with_slices_and_caps(
                 store,
                 &sel_var.store_prefix,
                 sel_var.meta,
-                *band_idx,
+                &sel_var.dims,
+                pinned,
                 x0,
                 y0,
                 x1,
@@ -2756,7 +2889,7 @@ async fn handle_tile(
         .get_or_render_with_etag(cache_key, || async {
             let mut q_res = q.clone();
             let auto_etag = match &selection {
-                ZarrBandSelection::Single(band_idx) => {
+                ZarrBandSelection::Single(_) => {
                     crate::stats::auto_rescale::resolve_zarr_rescale(
                         engine,
                         &store,
@@ -2764,7 +2897,7 @@ async fn handle_tile(
                         &sel_var,
                         q.group.as_deref(),
                         q.variable.as_deref(),
-                        *band_idx,
+                        selection.single_band_idx(),
                         &mut q_res.rescale,
                         q.expression.as_deref(),
                         q.algorithm.as_deref(),
@@ -3707,7 +3840,7 @@ async fn handle_preview(
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
     let auto_etag = match &selection {
-        ZarrBandSelection::Single(band_idx) => {
+        ZarrBandSelection::Single(_) => {
             crate::stats::auto_rescale::resolve_zarr_rescale(
                 engine,
                 &store,
@@ -3715,7 +3848,7 @@ async fn handle_preview(
                 &sel_var,
                 q.group.as_deref(),
                 q.variable.as_deref(),
-                *band_idx,
+                selection.single_band_idx(),
                 &mut q_res.rescale,
                 q.expression.as_deref(),
                 q.algorithm.as_deref(),
@@ -3852,7 +3985,7 @@ async fn handle_bbox(
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
     let auto_etag = match &selection {
-        ZarrBandSelection::Single(band_idx) => {
+        ZarrBandSelection::Single(_) => {
             crate::stats::auto_rescale::resolve_zarr_rescale(
                 engine,
                 &store,
@@ -3860,7 +3993,7 @@ async fn handle_bbox(
                 &sel_var,
                 q.group.as_deref(),
                 q.variable.as_deref(),
-                *band_idx,
+                selection.single_band_idx(),
                 &mut q_res.rescale,
                 q.expression.as_deref(),
                 q.algorithm.as_deref(),
@@ -3980,9 +4113,9 @@ mod tests {
                 "conflicting",
             ),
             (
-                ZarrError::UnsupportedRank(4),
+                ZarrError::UnsupportedRank(1),
                 StatusCode::BAD_REQUEST,
-                "4",
+                "1",
             ),
             (
                 ZarrError::IrregularGrid {
@@ -4594,6 +4727,7 @@ mod tests {
             shape: vec![2, 4],
             chunk_shape: vec![2, 2],
             dtype: cogzilla_raster::SampleType::Float32,
+            string_dtype: None,
             endianness: Endianness::Little,
             fill_value: None,
             codecs: vec![CodecSpec {

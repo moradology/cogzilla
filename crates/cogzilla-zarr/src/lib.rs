@@ -51,14 +51,17 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-pub use codecs::{MAX_DECODED_CHUNK_BYTES, SUPPORTED_CODECS, decode_chunk_bytes, hdf5_fletcher32};
+pub use codecs::{
+    MAX_DECODED_CHUNK_BYTES, SUPPORTED_CODECS, decode_chunk_bytes, decode_string_chunk,
+    hdf5_fletcher32,
+};
 pub use icechunk::{IcechunkRef, IcechunkStore};
 pub use virtual_store::{
     ChunkLocation, VirtualChunkResolver, VirtualZarrStore, fetch_chunk_payloads,
     is_local_or_non_remote_uri,
 };
 pub use crs::{ZarrCrs, resolve_crs};
-pub use geo::{ZarrGeo, read_coord_1d, resolve_geo};
+pub use geo::{CoordValues, ZarrGeo, read_coord_1d, read_coord_1d_values, resolve_geo};
 pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode, ZarrStore};
 pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};
 pub use kerchunk_parquet::{ParquetRefStore, is_kerchunk_parquet_store};
@@ -67,15 +70,17 @@ pub use reader::{
     ChunkWindow, DEFAULT_MAX_CHUNKS_PER_REQUEST, DEFAULT_MAX_DECODED_WINDOW_BYTES, ZarrCaps,
     ZarrSampledBlocks, ZarrSparseChunks, ZarrWindowBlocks, read_chunk_window,
     read_chunk_window_for_band, read_chunk_window_for_band_with_caps,
+    read_chunk_window_with_slices, read_chunk_window_with_slices_and_caps,
     read_sparse_chunks_for_band_with_caps, read_strided_chunk_sample_for_band_with_caps,
     read_temporal_window_with_caps,
 };
 pub use sel::{
     CfCalendar, CfTimeUnits, SelDimSpec, SelMethod, parse_sel_params, resolve_sel_indices,
-    resolve_sel_range_indices,
+    resolve_sel_indices_values, resolve_sel_range_indices,
 };
 pub use select::{
-    ArrangedDims, SelectedVariable, arrange_dims, select_variable, select_variables, valid_min_max,
+    ArrangedDims, NonSpatialAxis, SelectedVariable, arrange_dims, select_variable,
+    select_variables, valid_min_max,
 };
 pub use sharding::{IndexLocation, ShardIndex, ShardIndexCache, ShardingConfig};
 pub use temporal::{
@@ -95,7 +100,7 @@ pub enum ZarrError {
     UnsupportedVersion(u64),
     #[error("unsupported data type {0}")]
     UnsupportedSampleType(String),
-    #[error("array has {0} dimensions; a 2D or 3D array is required")]
+    #[error("array has {0} dimensions; at least 2 dimensions are required")]
     UnsupportedRank(usize),
     #[error("prefix is not a Zarr store (looked for {searched})")]
     NotAZarrStore { searched: &'static str },
@@ -186,6 +191,33 @@ pub enum Endianness {
 
 pub use cogzilla_raster::{Affine2D, SampleType};
 
+/// String coordinate dtype (used by non-spatial label axes such as forecast members or scenarios).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StringDtype {
+    /// NumPy fixed-length byte/ASCII string (`|S<N>`).
+    FixedBytes(usize),
+    /// NumPy fixed-length UCS-4/UTF-32 string (`<U<N>`, `>U<N>`).
+    FixedUtf32 { len: usize, endianness: Endianness },
+    /// Variable-length UTF-8 string (`|O` + numcodecs `vlen-utf8`, or Zarr v3 `string`).
+    VlenUtf8,
+}
+
+impl StringDtype {
+    pub fn label(&self) -> String {
+        match self {
+            StringDtype::FixedBytes(n) => format!("|S{n}"),
+            StringDtype::FixedUtf32 { len, endianness } => {
+                let prefix = match endianness {
+                    Endianness::Little => '<',
+                    Endianness::Big => '>',
+                };
+                format!("{prefix}U{len}")
+            }
+            StringDtype::VlenUtf8 => "string".to_string(),
+        }
+    }
+}
+
 /// Parse a Zarr v2 dtype string such as `"<f4"`, `">i2"` or `"|u1"`.
 pub fn parse_v2_dtype(s: &str) -> Result<(SampleType, Endianness), ZarrError> {
     let mut chars = s.chars();
@@ -213,6 +245,43 @@ pub fn parse_v2_dtype(s: &str) -> Result<(SampleType, Endianness), ZarrError> {
         other => return Err(ZarrError::UnsupportedSampleType(other.to_string())),
     };
     Ok((dt, endian))
+}
+
+fn parse_v2_string_dtype(s: &str, codecs: &[CodecSpec]) -> Result<Option<StringDtype>, ZarrError> {
+    let mut chars = s.chars();
+    let (endian, rest) = match chars.next() {
+        Some('<') => (Endianness::Little, chars.as_str()),
+        Some('>') => (Endianness::Big, chars.as_str()),
+        Some('|') => (Endianness::Little, chars.as_str()),
+        _ => (Endianness::Little, s),
+    };
+    if let Some(len_str) = rest.strip_prefix('S') {
+        let n = len_str
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| ZarrError::UnsupportedSampleType(s.to_string()))?;
+        return Ok(Some(StringDtype::FixedBytes(n)));
+    }
+    if let Some(len_str) = rest.strip_prefix('U') {
+        let len = len_str
+            .parse::<usize>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| ZarrError::UnsupportedSampleType(s.to_string()))?;
+        return Ok(Some(StringDtype::FixedUtf32 {
+            len,
+            endianness: endian,
+        }));
+    }
+    if rest == "O" {
+        let has_vlen_utf8 = codecs.iter().any(|c| c.name == "vlen-utf8");
+        if has_vlen_utf8 {
+            return Ok(Some(StringDtype::VlenUtf8));
+        }
+        return Err(ZarrError::UnsupportedSampleType(s.to_string()));
+    }
+    Ok(None)
 }
 
 /// Parse a Zarr v3 `data_type` name such as `"float32"`.
@@ -322,6 +391,8 @@ pub struct ArrayMeta {
     /// Chunk shape, same order as [`ArrayMeta::shape`].
     pub chunk_shape: Vec<u64>,
     pub dtype: SampleType,
+    /// Present only on non-numeric string coordinate arrays (`|S<N>`, `<U<N>`, `|O`+`vlen-utf8`, v3 `string`).
+    pub string_dtype: Option<StringDtype>,
     pub endianness: Endianness,
     /// `None` where the store says `null`, which means "no fill value": a missing chunk is then an
     /// error rather than a hole.
@@ -359,12 +430,6 @@ impl ArrayMeta {
         let shape = u64_vec(v, "shape")?;
         let chunk_shape = u64_vec(v, "chunks")?;
         validate_shape_and_chunks(&shape, &chunk_shape)?;
-        let dtype_str = v
-            .get("dtype")
-            .and_then(Value::as_str)
-            .ok_or(ZarrError::MissingField { field: "dtype" })?;
-        let (dtype, endianness) = parse_v2_dtype(dtype_str)?;
-
         let mut codecs = Vec::new();
         if let Some(filters) = v.get("filters").and_then(Value::as_array) {
             for f in filters {
@@ -376,6 +441,22 @@ impl ArrayMeta {
         {
             codecs.push(CodecSpec::from_v2(compressor)?);
         }
+
+        let dtype_str = v
+            .get("dtype")
+            .and_then(Value::as_str)
+            .ok_or(ZarrError::MissingField { field: "dtype" })?;
+        let (dtype, string_dtype, endianness) =
+            if let Some(sd) = parse_v2_string_dtype(dtype_str, &codecs)? {
+                let end = match &sd {
+                    StringDtype::FixedUtf32 { endianness, .. } => *endianness,
+                    _ => Endianness::Little,
+                };
+                (SampleType::Uint8, Some(sd), end)
+            } else {
+                let (dt, end) = parse_v2_dtype(dtype_str)?;
+                (dt, None, end)
+            };
 
         let separator = v
             .get("dimension_separator")
@@ -397,6 +478,7 @@ impl ArrayMeta {
             shape,
             chunk_shape,
             dtype,
+            string_dtype,
             endianness,
             fill_value: fill_value(v.get("fill_value")),
             codecs,
@@ -420,11 +502,15 @@ impl ArrayMeta {
             Some(other) => return Err(ZarrError::UnsupportedVersion(other)),
         }
         let shape = u64_vec(v, "shape")?;
-        let dtype = parse_v3_dtype(
-            v.get("data_type")
-                .and_then(Value::as_str)
-                .ok_or(ZarrError::MissingField { field: "data_type" })?,
-        )?;
+        let raw_dtype = v
+            .get("data_type")
+            .and_then(Value::as_str)
+            .ok_or(ZarrError::MissingField { field: "data_type" })?;
+        let (dtype, string_dtype) = if raw_dtype == "string" {
+            (SampleType::Uint8, Some(StringDtype::VlenUtf8))
+        } else {
+            (parse_v3_dtype(raw_dtype)?, None)
+        };
 
         let grid = v.get("chunk_grid").ok_or(ZarrError::MissingField {
             field: "chunk_grid",
@@ -489,6 +575,7 @@ impl ArrayMeta {
             shape,
             chunk_shape,
             dtype,
+            string_dtype,
             endianness,
             fill_value: fill_value(v.get("fill_value")),
             codecs,
@@ -519,17 +606,39 @@ impl ArrayMeta {
         self.chunk_key.key(index)
     }
 
-    /// Rank of the array. cogzilla renders 2D and 3D arrays, as TiTiler does; anything else is
-    /// refused by name rather than squeezed into shape silently.
+    /// Rank of the array. cogzilla renders 2D and N-D (>= 2) arrays; anything < 2 is refused.
     pub fn rank(&self) -> usize {
         self.shape.len()
     }
 
+    /// True if this array stores strings rather than numeric raster samples.
+    pub fn is_string(&self) -> bool {
+        self.string_dtype.is_some()
+    }
+
+    /// Numeric sample type for renderable data / numeric coordinate arrays; rejects string arrays.
+    pub fn numeric_dtype(&self) -> Result<SampleType, ZarrError> {
+        if self.string_dtype.is_some() {
+            return Err(ZarrError::UnsupportedSampleType(self.dtype_label()));
+        }
+        Ok(self.dtype)
+    }
+
+    /// Human-readable dtype string (preserves `"|S8"`, `"<U12"`, `"string"` on string arrays).
+    pub fn dtype_label(&self) -> String {
+        match &self.string_dtype {
+            Some(sd) => sd.label(),
+            None => self.dtype.numpy_name().to_string(),
+        }
+    }
+
     /// Check the rank before any work is done, so the refusal is cheap and explicit.
     pub fn require_renderable_rank(&self) -> Result<(), ZarrError> {
-        match self.rank() {
-            2 | 3 => Ok(()),
-            other => Err(ZarrError::UnsupportedRank(other)),
+        let r = self.rank();
+        if r >= 2 {
+            Ok(())
+        } else {
+            Err(ZarrError::UnsupportedRank(r))
         }
     }
 
@@ -745,16 +854,69 @@ mod tests {
     }
 
     #[test]
-    fn a_rank_that_cannot_be_rendered_is_named_not_squeezed() {
-        let src = br#"{
+    fn a_rank_below_two_is_refused_while_nd_arrays_are_accepted() {
+        let src1 = br#"{
+            "zarr_format": 3, "shape": [4], "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+            "fill_value": null, "codecs": ["bytes"]
+        }"#;
+        let m1 = ArrayMeta::from_v3(src1).unwrap();
+        let err1 = m1.require_renderable_rank().unwrap_err();
+        assert!(matches!(err1, ZarrError::UnsupportedRank(1)), "{err1}");
+
+        let src4 = br#"{
             "zarr_format": 3, "shape": [2, 3, 4, 5], "data_type": "float32",
             "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 1, 2, 2]}},
             "fill_value": null, "codecs": ["bytes"]
         }"#;
-        let m = ArrayMeta::from_v3(src).unwrap();
-        assert_eq!(m.fill_value, None);
-        let err = m.require_renderable_rank().unwrap_err();
-        assert!(matches!(err, ZarrError::UnsupportedRank(4)), "{err}");
+        let m4 = ArrayMeta::from_v3(src4).unwrap();
+        assert_eq!(m4.fill_value, None);
+        m4.require_renderable_rank().unwrap();
+    }
+
+    #[test]
+    fn parses_string_coordinate_dtypes_and_refuses_bare_object() {
+        let s_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[3],"chunks":[3],"dtype":"|S8"}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(s_meta.string_dtype, Some(StringDtype::FixedBytes(8)));
+        assert_eq!(s_meta.dtype_label(), "|S8");
+        assert!(s_meta.numeric_dtype().is_err());
+
+        let u_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[3],"chunks":[3],"dtype":"<U12"}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            u_meta.string_dtype,
+            Some(StringDtype::FixedUtf32 {
+                len: 12,
+                endianness: Endianness::Little
+            })
+        );
+
+        let vlen_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[3],"chunks":[3],"dtype":"|O","filters":[{"id":"vlen-utf8"}]}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(vlen_meta.string_dtype, Some(StringDtype::VlenUtf8));
+
+        let bad_obj = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[3],"chunks":[3],"dtype":"|O"}"#,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(bad_obj, ZarrError::UnsupportedSampleType(_)), "{bad_obj}");
+
+        let v3_str = ArrayMeta::from_v3(
+            br#"{"zarr_format":3,"shape":[3],"data_type":"string","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[3]}},"codecs":[{"name":"vlen-utf8"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(v3_str.string_dtype, Some(StringDtype::VlenUtf8));
     }
 
     #[test]

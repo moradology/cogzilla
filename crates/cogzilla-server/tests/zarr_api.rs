@@ -789,3 +789,235 @@ async fn issue_729_zarr_temporal_welford_trend_anomaly_and_caps() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn zarr_nd_and_string_coords_http_end_to_end() {
+    let engine = test_engine();
+    let tmp_dir = std::env::temp_dir().join(format!("cogzilla_nd_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // Build a consolidated v2 5-D cube [member=2 (|S8), time=2 (CF), level=2 (numeric), y=32, x=32]
+    // with non-unit chunks [1, 2, 2, 16, 16] (time and level share chunk 0!).
+    let store_dir = tmp_dir.join("cube5d.zarr");
+    let nc_dir = tmp_dir.join("noncanon4d.zarr");
+    std::fs::create_dir_all(store_dir.join("member")).unwrap();
+    std::fs::create_dir_all(store_dir.join("time")).unwrap();
+    std::fs::create_dir_all(store_dir.join("level")).unwrap();
+    std::fs::create_dir_all(store_dir.join("y")).unwrap();
+    std::fs::create_dir_all(store_dir.join("x")).unwrap();
+    std::fs::create_dir_all(store_dir.join("tas")).unwrap();
+
+    // Global EPSG:4326 covers [-125, 45, -121, 49] -> 0.125 deg step over 32x32
+    let ys: Vec<f64> = (0..32).map(|r| 48.9375 - (r as f64) * 0.125).collect();
+    let xs: Vec<f64> = (0..32).map(|c| -124.9375 + (c as f64) * 0.125).collect();
+    let times: Vec<i64> = vec![0, 31]; // days since 2024-01-01
+    let levels: Vec<f64> = vec![500.0, 850.0];
+
+    let mut m_bytes = Vec::new();
+    m_bytes.extend_from_slice(b"ctrl\0\0\0\0");
+    m_bytes.extend_from_slice(b"pert1\0\0\0");
+    std::fs::write(store_dir.join("member/0"), m_bytes).unwrap();
+    let t_bytes: Vec<u8> = times.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(store_dir.join("time/0"), t_bytes).unwrap();
+    let l_bytes: Vec<u8> = levels.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(store_dir.join("level/0"), l_bytes).unwrap();
+    let y_bytes: Vec<u8> = ys.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(store_dir.join("y/0"), y_bytes).unwrap();
+    let x_bytes: Vec<u8> = xs.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(store_dir.join("x/0"), x_bytes).unwrap();
+
+    for m in 0..2u64 {
+        for cy in 0..2u64 {
+            for cx in 0..2u64 {
+                let mut cbuf = Vec::with_capacity(2 * 2 * 16 * 16 * 4);
+                for t in 0..2u64 {
+                    for l in 0..2u64 {
+                        for ly in 0..16u64 {
+                            let gy = cy * 16 + ly;
+                            for lx in 0..16u64 {
+                                let gx = cx * 16 + lx;
+                                let val = (m * 1000 + t * 100 + l * 10) as f32
+                                    + (gy as f32) * 0.1
+                                    + (gx as f32) * 0.01;
+                                cbuf.extend_from_slice(&val.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                std::fs::write(store_dir.join(format!("tas/{m}.0.0.{cy}.{cx}")), cbuf).unwrap();
+            }
+        }
+    }
+
+    let zmeta = serde_json::json!({
+        "zarr_consolidated_format": 1,
+        "metadata": {
+            ".zgroup": {"zarr_format": 2},
+            ".zattrs": {"Conventions": "CF-1.8"},
+            "member/.zarray": {"zarr_format": 2, "shape": [2], "chunks": [2], "dtype": "|S8", "compressor": null, "filters": null, "fill_value": null},
+            "member/.zattrs": {"_ARRAY_DIMENSIONS": ["member"]},
+            "time/.zarray": {"zarr_format": 2, "shape": [2], "chunks": [2], "dtype": "<i8", "compressor": null, "filters": null, "fill_value": null},
+            "time/.zattrs": {"_ARRAY_DIMENSIONS": ["time"], "units": "days since 2024-01-01", "calendar": "standard"},
+            "level/.zarray": {"zarr_format": 2, "shape": [2], "chunks": [2], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+            "level/.zattrs": {"_ARRAY_DIMENSIONS": ["level"]},
+            "y/.zarray": {"zarr_format": 2, "shape": [32], "chunks": [32], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+            "y/.zattrs": {"_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude", "axis": "Y"},
+            "x/.zarray": {"zarr_format": 2, "shape": [32], "chunks": [32], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+            "x/.zattrs": {"_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude", "axis": "X"},
+            "tas/.zarray": {"zarr_format": 2, "shape": [2, 2, 2, 32, 32], "chunks": [1, 2, 2, 16, 16], "dtype": "<f4", "compressor": null, "filters": null, "fill_value": "NaN"},
+            "tas/.zattrs": {"_ARRAY_DIMENSIONS": ["member", "time", "level", "y", "x"], "grid_mapping": "spatial_ref"},
+            "spatial_ref/.zarray": {"zarr_format": 2, "shape": [], "chunks": [], "dtype": "<i8", "compressor": null, "filters": null, "fill_value": 0},
+            "spatial_ref/.zattrs": {"grid_mapping_name": "latitude_longitude"}
+        }
+    });
+    std::fs::write(store_dir.join(".zmetadata"), serde_json::to_vec(&zmeta).unwrap()).unwrap();
+
+    let url = store_dir.to_string_lossy().to_string();
+
+    // 1. Metadata routes succeed WITHOUT ?sel= on 5-D store + expose string coordinate labels
+    let (st, info) = get_json(&engine, &format!("/zarr/info?url={url}&show_times=true")).await;
+    assert_eq!(st, StatusCode::OK, "5D info failed: {info}");
+    assert_eq!(info["width"], 32);
+    assert_eq!(info["height"], 32);
+    assert_eq!(info["non_spatial_dimensions"].as_array().unwrap().len(), 3);
+    assert_eq!(info["times"], serde_json::json!(["2024-01-01T00:00:00", "2024-02-01T00:00:00"]));
+
+    let (st, mcoord) = get_json(&engine, &format!("/zarr/dataset/coordinates/member?url={url}")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mcoord["dtype"], "|S8");
+    assert_eq!(mcoord["data"], serde_json::json!(["ctrl", "pert1"]));
+
+    // 2. Unpinned raster request -> 400 naming all three missing dimensions & ranges
+    let (st, err_unpinned) = get_json(&engine, &format!("/zarr/point/-123.5,47.5?url={url}")).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let msg = err_unpinned["detail"].as_str().unwrap();
+    assert!(msg.contains("member") && msg.contains("time") && msg.contains("level"), "{msg}");
+
+    // 3. Partial pinning -> 400 naming only missing dimensions (`member` and `level`)
+    let (st, err_partial) = get_json(
+        &engine,
+        &format!("/zarr/point/-123.5,47.5?url={url}&sel=time=2024-01-01"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let msg_p = err_partial["detail"].as_str().unwrap();
+    assert!(msg_p.contains("member") && msg_p.contains("level") && !msg_p.contains("time ["), "{msg_p}");
+
+    // 4. Nearest on string dimension refused, unknown dim refused, multi-value sel refused
+    let (st, _) = get_json(
+        &engine,
+        &format!("/zarr/point/-123.5,47.5?url={url}&sel=member=nearest::ctrl&sel=time=2024-01-01&sel=level=500"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = get_json(
+        &engine,
+        &format!("/zarr/point/-123.5,47.5?url={url}&sel=bogus=1"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, multi_err) = get_json(
+        &engine,
+        &format!("/zarr/tiles/WebMercatorQuad/7/20/45.png?url={url}&sel=member=ctrl&sel=time=2024-01-01&sel=level=500&sel=level=850"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(multi_err["detail"].as_str().unwrap().contains("level"));
+
+    // 5. Pinned 5-D point, tile, preview, and statistics select distinct slices cleanly
+    let (st, pt_a) = get_json(
+        &engine,
+        &format!("/zarr/point/{},{}?url={url}&sel=member=ctrl&sel=time=2024-01-01&sel=level=500", xs[4], ys[3]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "pt_a failed: {pt_a}");
+    let va = pt_a["values"][0].as_f64().unwrap();
+    assert!((va - 0.34).abs() < 1e-4, "got {va}");
+
+    let (st, pt_b) = get_json(
+        &engine,
+        &format!("/zarr/point/{},{}?url={url}&sel=member=pert1&sel=time=nearest::2024-01-28&sel=level=850", xs[4], ys[3]),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "pt_b failed: {pt_b}");
+    let vb = pt_b["values"][0].as_f64().unwrap();
+    // pert1=1 -> +1000, 2024-02-01=1 -> +100, level=850 -> +10, y=3 -> +0.3, x=4 -> +0.04 => 1110.34
+    assert!((vb - 1110.34).abs() < 1e-3, "got {vb}");
+
+    let (st_t1, et1, b_t1) = get_bytes(
+        &engine,
+        &format!("/zarr/tiles/WebMercatorQuad/7/20/45.png?url={url}&sel=member=ctrl&sel=time=2024-01-01&sel=level=500&rescale=0,1200"),
+        None,
+    )
+    .await;
+    assert_eq!(st_t1, StatusCode::OK);
+    assert_eq!(&b_t1[0..4], b"\x89PNG");
+    let (st_t2, et2, b_t2) = get_bytes(
+        &engine,
+        &format!("/zarr/tiles/WebMercatorQuad/7/20/45.png?url={url}&sel=member=pert1&sel=time=2024-02-01&sel=level=850&rescale=0,1200"),
+        None,
+    )
+    .await;
+    assert_eq!(st_t2, StatusCode::OK);
+    assert_ne!(et1, et2);
+    assert_ne!(b_t1, b_t2);
+
+    let (st_stats, stats_json) = get_json(
+        &engine,
+        &format!("/zarr/statistics?url={url}&sel=member=pert1&sel=time=2024-02-01&sel=level=850"),
+    )
+    .await;
+    assert_eq!(st_stats, StatusCode::OK, "5D statistics failed: {stats_json}");
+    let min_v = stats_json["b1"]["min"].as_f64().unwrap();
+    assert!((min_v - 1110.0).abs() < 1e-3, "got min {min_v}");
+
+    // 6. Non-canonical 4-D [time, y, x, level] works via general strided extraction
+    std::fs::create_dir_all(nc_dir.join("time")).unwrap();
+    std::fs::create_dir_all(nc_dir.join("level")).unwrap();
+    std::fs::create_dir_all(nc_dir.join("y")).unwrap();
+    std::fs::create_dir_all(nc_dir.join("x")).unwrap();
+    std::fs::create_dir_all(nc_dir.join("var")).unwrap();
+    std::fs::write(nc_dir.join("time/0"), [0i64, 1i64].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    std::fs::write(nc_dir.join("level/0"), [100.0f64, 200.0f64].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    std::fs::write(nc_dir.join("y/0"), ys[..8].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    std::fs::write(nc_dir.join("x/0"), xs[..8].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+    let mut ncb = Vec::new();
+    for t in 0..2u32 {
+        for r in 0..8u32 {
+            for c in 0..8u32 {
+                for l in 0..2u32 {
+                    let v = (t * 1000 + l * 100 + r * 10 + c) as f32;
+                    ncb.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+    }
+    std::fs::write(nc_dir.join("var/0.0.0.0"), ncb).unwrap();
+    let nc_meta = serde_json::json!({
+        "zarr_consolidated_format": 1,
+        "metadata": {
+            ".zgroup": {"zarr_format": 2},
+            ".zattrs": {"Conventions": "CF-1.8"},
+            "time/.zarray": {"zarr_format": 2, "shape": [2], "chunks": [2], "dtype": "<i8", "compressor": null, "filters": null, "fill_value": null},
+            "level/.zarray": {"zarr_format": 2, "shape": [2], "chunks": [2], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+            "y/.zarray": {"zarr_format": 2, "shape": [8], "chunks": [8], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+            "x/.zarray": {"zarr_format": 2, "shape": [8], "chunks": [8], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+            "var/.zarray": {"zarr_format": 2, "shape": [2, 8, 8, 2], "chunks": [2, 8, 8, 2], "dtype": "<f4", "compressor": null, "filters": null, "fill_value": "NaN"},
+            "var/.zattrs": {"_ARRAY_DIMENSIONS": ["time", "y", "x", "level"], "grid_mapping": "spatial_ref"},
+            "spatial_ref/.zarray": {"zarr_format": 2, "shape": [], "chunks": [], "dtype": "<i8", "compressor": null, "filters": null, "fill_value": 0},
+            "spatial_ref/.zattrs": {"grid_mapping_name": "latitude_longitude"}
+        }
+    });
+    std::fs::write(nc_dir.join(".zmetadata"), serde_json::to_vec(&nc_meta).unwrap()).unwrap();
+    let nc_url = nc_dir.to_string_lossy().to_string();
+    let (st_nc, pt_nc) = get_json(
+        &engine,
+        &format!("/zarr/point/{},{}?url={nc_url}&sel=time=1&sel=level=200", xs[5], ys[2]),
+    )
+    .await;
+    assert_eq!(st_nc, StatusCode::OK, "non-canonical 4D point failed: {pt_nc}");
+    let v_nc = pt_nc["values"][0].as_f64().unwrap();
+    assert!((v_nc - 1125.0).abs() < 1e-4, "expected 1125.0, got {v_nc}");
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
