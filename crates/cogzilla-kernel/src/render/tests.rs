@@ -1501,6 +1501,88 @@ fn render_expr_vm_masks_oob_pixels_for_constant_and_where_expressions() {
     assert_eq!(in_w, 5.0, "in-bounds pixel for where(1, 5, b1) must be 5.0");
 }
 
+#[test]
+fn expr_focal_adjacent_tiles_have_zero_boundary_seam() {
+    let tw = 128u32;
+    let th = 128u32;
+    let mut slab = AlignedF32Slab::filled((tw * th) as usize, 0.0);
+    for r in 0..th {
+        for c in 0..tw {
+            let x = c as f64;
+            let y = r as f64;
+            slab.as_mut_slice()[(r * tw + c) as usize] =
+                ((x * 0.17).sin() * (y * 0.13).cos() + 0.5 + 0.01 * x) as f32;
+        }
+    }
+    let band = DecodedBand {
+        width: tw,
+        height: th,
+        data: BandData::F32(slab),
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: -2.0,
+            max: 3.0,
+        },
+    };
+    let blks = [Some(&band)];
+    let src = [BandSource::new(tw, th, tw, th, 0, 0, 1, 1, &blks)];
+    let make_plan = |u0: f32, v0: f32| -> CoordPlan<32> {
+        let mut u = [0.0f32; 32];
+        let mut v = [0.0f32; 32];
+        for i in 0..32 {
+            u[i] = u0 + (i as f32);
+            v[i] = v0 + (i as f32);
+        }
+        CoordPlan::Separable1D {
+            u: Box::new(u),
+            v: Box::new(v),
+            src_min_col: u0 as i32,
+            src_max_col: (u0 as i32) + 32,
+            src_min_row: v0 as i32,
+            src_max_row: (v0 as i32) + 32,
+            all_in_bounds: true,
+        }
+    };
+    let style = SingleBandStyle {
+        rescale_min: -5.0,
+        rescale_max: 5.0,
+        colormap: ColormapName::Grayscale,
+        resample: ResampleMode::Bilinear,
+        format: OutputFormat::RawF32,
+    };
+    let read_f32 = |buf: &[u8], r: usize, c: usize| -> f32 {
+        let off = (r * 32 + c) * 4;
+        f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+
+    for expr in [
+        "focal_min(focal_max(b1 > 0.5, 3), 3)",
+        "focal_mean(b1, 4)",
+        "focal_std(b1, 3)",
+        "grad(b1)",
+    ] {
+        let prog = crate::expr_vm::ExprProgram::compile(expr).unwrap();
+        let left_raw = render_expr_vm(&make_plan(32.0, 48.0), &src, &prog, &style, (tw, th));
+        let right_raw = render_expr_vm(&make_plan(64.0, 48.0), &src, &prog, &style, (tw, th));
+        let overlap_raw = render_expr_vm(&make_plan(48.0, 48.0), &src, &prog, &style, (tw, th));
+        for py in 0..32 {
+            let l_edge = read_f32(&left_raw, py, 31);
+            let l_ref = read_f32(&overlap_raw, py, 15);
+            let r_edge = read_f32(&right_raw, py, 0);
+            let r_ref = read_f32(&overlap_raw, py, 16);
+            assert!(
+                (l_edge - l_ref).abs() < 1e-6,
+                "{expr} left seam diff at py={py}: {l_edge} vs {l_ref}"
+            );
+            assert!(
+                (r_edge - r_ref).abs() < 1e-6,
+                "{expr} right seam diff at py={py}: {r_edge} vs {r_ref}"
+            );
+        }
+    }
+}
+
 /// Golden bytes of the `.npy` float32 writers: the header in full for a spread of shapes,
 /// and the length and SHA-256 of whole arrays. These pin the response bytes, so a change
 /// here is a change to what clients receive.

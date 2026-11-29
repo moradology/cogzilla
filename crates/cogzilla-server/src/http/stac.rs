@@ -414,6 +414,12 @@ where
                 let mut opts_c = stats_opts.clone();
                 if let Some(expr_str) = entry_opts[idx].0.as_deref() {
                     let prog = ExprProgram::compile(expr_str).map_err(EngineError::BadRequest)?;
+                    if prog.halo_pixels() > 0 {
+                        return Err(EngineError::BadRequest(format!(
+                            "spatial operator '{}' requires a 2D raster neighborhood and is not supported on statistics routes",
+                            prog.first_spatial_op_name().unwrap_or("focal")
+                        )));
+                    }
                     opts_c.expressions = Some(vec![(expr_str.to_string(), prog)]);
                 } else if let Some(sel) = entry_opts[idx].1.as_deref() {
                     opts_c.bidx = Some(sel.to_vec());
@@ -694,6 +700,12 @@ where
                 let mut opts_c = stats_opts.clone();
                 if let Some(expr_str) = entry_opts[idx].0.as_deref() {
                     let prog = ExprProgram::compile(expr_str).map_err(EngineError::BadRequest)?;
+                    if prog.halo_pixels() > 0 {
+                        return Err(EngineError::BadRequest(format!(
+                            "spatial operator '{}' requires a 2D raster neighborhood and is not supported on statistics routes",
+                            prog.first_spatial_op_name().unwrap_or("focal")
+                        )));
+                    }
                     opts_c.expressions = Some(vec![(expr_str.to_string(), prog)]);
                 } else if let Some(sel) = entry_opts[idx].1.as_deref() {
                     opts_c.bidx = Some(sel.to_vec());
@@ -1798,6 +1810,12 @@ where
                         for expr in parts {
                             let prog =
                                 ExprProgram::compile(expr).map_err(EngineError::BadRequest)?;
+                            if prog.halo_pixels() > 0 {
+                                return Err(EngineError::BadRequest(format!(
+                                    "spatial operator '{}' requires a 2D neighborhood and cannot be evaluated on point queries",
+                                    prog.first_spatial_op_name().unwrap_or("focal")
+                                )));
+                            }
                             let mut slot_vals = Vec::with_capacity(prog.used_bands.len());
                             for &b in &prog.used_bands {
                                 if b == 0 || (b as usize) > vs.len() {
@@ -2865,6 +2883,12 @@ where
                 let mut opts_c = stats_opts.clone();
                 if let Some(expr_str) = entry_opts[idx].0.as_deref() {
                     let prog = ExprProgram::compile(expr_str).map_err(EngineError::BadRequest)?;
+                    if prog.halo_pixels() > 0 {
+                        return Err(EngineError::BadRequest(format!(
+                            "spatial operator '{}' requires a 2D raster neighborhood and is not supported on statistics routes",
+                            prog.first_spatial_op_name().unwrap_or("focal")
+                        )));
+                    }
                     opts_c.expressions = Some(vec![(expr_str.to_string(), prog)]);
                 } else if let Some(sel) = entry_opts[idx].1.as_deref() {
                     opts_c.bidx = Some(sel.to_vec());
