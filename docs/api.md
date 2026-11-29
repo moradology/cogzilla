@@ -23,9 +23,12 @@
 - The STAC item can be a local path, an HTTP(S) URL or an `s3://` URI. Its JSON is cached, and assets named with `?assets=red&assets=green&assets=blue` are opened concurrently.
 - Expressions can use band positions, `(b1-b2)/(b1+b2)`, or asset names, `(red-green)/(red+green)` or `{asset}_b{k}`.
 
-**`/mosaicjson/*`**, **`/algorithms`**, **`/colorMaps`**, and **`/tileMatrixSets`**
+**`/mosaicjson/*`**, **`/mosaic/*`**, **`/algorithms`**, **`/colorMaps`**, and **`/tileMatrixSets`**
 
 - `GET /mosaicjson/{info,info.geojson,bounds,assets,statistics,point/{lon},{lat},bbox/{bbox}[/{w}x{h}][.{ext}],tiles/{tms}/{z}/{x}/{y}[@scale][.{ext}],{tms}/tilejson.json,{tms}/WMTSCapabilities.xml,{tms}/map.html}` and `POST /mosaicjson/{validate,statistics,points,profile,feature[/{w}x{h}][.{ext}]}`.
+- `POST /mosaic/register` registers MosaicJSON, STAC FeatureCollection, live STAC-API search results, or serverless STAC-GeoParquet catalogs (single `.parquet`, JSON partition manifests `{"partitions": [...]}`, Hive-partitioned prefixes, and Apache Iceberg JSON `metadata.json` snapshots) under `/mosaic/{name}/*`.
+- `GET /mosaic/{name}/{info,info.geojson,bounds,assets,viewer,statistics,point/{lon},{lat},point/{lon},{lat}/assets,bbox/{bbox}[/{w}x{h}][.{ext}],bbox/{bbox}/assets,tiles,tiles/{tms},tiles/{tms}/{z}/{x}/{y}[@scale][.{ext}],tiles/{tms}/{z}/{x}/{y}/assets,{tms}/tilejson.json,{tms}/WMTSCapabilities.xml,{tms}/map.html}` and `POST /mosaic/{name}/{statistics,points,profile,feature[/{w}x{h}][.{ext}]}`.
+  - Supports multi-asset selection (`?assets=red&assets=nir&expression=ndvi` or `(nir-red)/(nir+red)`), temporal filtering (`?datetime=`), collection filtering (`?collections=`), and pure-Rust CQL2 pruning + RowGroup `ColumnStats` pushdown (`?filter=...&filter-lang=cql2-text|cql2-json`).
 - `GET /algorithms`, `GET /algorithms/{algorithmId}`: TiTiler `AlgorithmFactory` metadata for all 28 supported algorithms (`hillshade`, `multidirectional_hillshade`, `shaded_relief`, `slope`, `aspect`, `curvature`, `tri`, `roughness`, `tpi`, `contours`, `terrarium`, `terrainrgb`, `lee`, `gamma_map`, `lupton_rgb`, `normalizedIndex`, `cast`, `ceil`, `floor`, `min`, `max`, `median`, `mean`, `std`, `var`, `sum`, `grayscale`, `bitonal`).
 - `GET /colorMaps`, `GET /colorMaps/{colorMapId}`: all 211 lookup tables match `rio-tiler` bit-for-bit, and `?f=png` returns a 256×20 colorbar.
 - `GET /tileMatrixSets`, `GET /tileMatrixSets/{tileMatrixSetId}`: all 13 `morecantile` OGC TileMatrixSet 2.0 JSON definitions.

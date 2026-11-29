@@ -41,12 +41,21 @@ impl TriBool {
     }
 
     #[inline]
-    pub fn not(self) -> Self {
+    pub fn negate(self) -> Self {
         match self {
             Self::True => Self::False,
             Self::False => Self::True,
             Self::Unknown => Self::Unknown,
         }
+    }
+}
+
+impl std::ops::Not for TriBool {
+    type Output = Self;
+
+    #[inline]
+    fn not(self) -> Self {
+        self.negate()
     }
 }
 
@@ -567,7 +576,7 @@ where
             }
             acc
         }
-        "not" if args.len() == 1 => eval_node_bounds(&args[0], lookup).not(),
+        "not" if args.len() == 1 => eval_node_bounds(&args[0], lookup).negate(),
         "isNull" if args.len() == 1 => {
             let Some(prop) = args[0].get("property").and_then(Value::as_str) else {
                 return TriBool::Unknown;
@@ -973,7 +982,7 @@ where
             }
             acc
         }
-        "not" if args.len() == 1 => eval_node_row(&args[0], lookup).not(),
+        "not" if args.len() == 1 => eval_node_row(&args[0], lookup).negate(),
         "isNull" if args.len() == 1 => match eval_expr_row(&args[0], lookup) {
             Some(RowValue::Null) | None => TriBool::True,
             Some(_) => TriBool::False,

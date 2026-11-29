@@ -106,6 +106,23 @@ impl TileEngine {
         self.render_mosaic(&scenes, req, 1, true).await
     }
 
+    /// Render a dynamic front-to-back mosaic across pre-grouped multi-asset scenes (`scenes[i]` is
+    /// the ordered list of asset URIs for scene `i`), opening multi-asset bands concurrently.
+    pub(crate) async fn render_mosaic_scenes_with_report(
+        &self,
+        scenes: &[Vec<String>],
+        req: &TileRequest,
+    ) -> Result<(Bytes, Vec<String>), EngineError> {
+        if scenes.is_empty() {
+            return Err(EngineError::BadRequest(
+                "mosaic requires at least one scene".into(),
+            ));
+        }
+        const MAX_MOSAIC_SCENES_PER_TILE: usize = 64;
+        let scenes = &scenes[..scenes.len().min(MAX_MOSAIC_SCENES_PER_TILE)];
+        self.render_mosaic(scenes, req, 1, true).await
+    }
+
     /// Open every asset of one mosaic scene, concurrently when there is more than one.
     async fn open_scene(&self, scene: &[String]) -> Result<Vec<Arc<OpenedCog>>, EngineError> {
         if let [only] = scene {
