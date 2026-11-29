@@ -1944,27 +1944,34 @@ fn build_band_request(
                 });
             }
             AlgorithmId::Tri => {
-                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 50.0));
+                let default_rescale = if pq.dem_normalize { (0.0, 2.5) } else { (0.0, 50.0) };
+                let rescale = rescale_vals.first().copied().unwrap_or(default_rescale);
                 return Ok(BandRequest::Dem {
                     band_1based,
-                    algorithm: DemAlgorithm::Tri,
+                    algorithm: DemAlgorithm::Tri {
+                        normalize: pq.dem_normalize,
+                    },
                     rescale,
                     colormap: pq.colormap,
                     math: dem_math,
                 });
             }
             AlgorithmId::Roughness => {
-                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 50.0));
+                let default_rescale = if pq.dem_normalize { (0.0, 2.5) } else { (0.0, 50.0) };
+                let rescale = rescale_vals.first().copied().unwrap_or(default_rescale);
                 return Ok(BandRequest::Dem {
                     band_1based,
-                    algorithm: DemAlgorithm::Roughness,
+                    algorithm: DemAlgorithm::Roughness {
+                        normalize: pq.dem_normalize,
+                    },
                     rescale,
                     colormap: pq.colormap,
                     math: dem_math,
                 });
             }
             AlgorithmId::Tpi => {
-                let rescale = rescale_vals.first().copied().unwrap_or((-20.0, 20.0));
+                let default_rescale = if pq.dem_normalize { (-0.2, 0.2) } else { (-20.0, 20.0) };
+                let rescale = rescale_vals.first().copied().unwrap_or(default_rescale);
                 let colormap = if pq.colormap_explicit {
                     pq.colormap
                 } else {
@@ -1974,6 +1981,8 @@ fn build_band_request(
                     band_1based,
                     algorithm: DemAlgorithm::Tpi {
                         radius: pq.tpi_radius.clamp(1, 32),
+                        radius_m: pq.tpi_radius_m,
+                        normalize: pq.dem_normalize,
                     },
                     rescale,
                     colormap,

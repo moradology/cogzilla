@@ -1143,10 +1143,12 @@ impl WorkerState {
                         DemAlgorithm::Curvature { kind, z_factor } => {
                             (0.0, 0.0, 1.0, z_factor, kind.gpu_submode() as f32, 0.0)
                         }
+                        DemAlgorithm::Tri { normalize }
+                        | DemAlgorithm::Roughness { normalize }
+                        | DemAlgorithm::Tpi { normalize, .. } => {
+                            (0.0, 0.0, 1.0, 1.0, if normalize { 1.0 } else { 0.0 }, 0.0)
+                        }
                         DemAlgorithm::Aspect
-                        | DemAlgorithm::Tri
-                        | DemAlgorithm::Roughness
-                        | DemAlgorithm::Tpi { .. }
                         | DemAlgorithm::Terrarium
                         | DemAlgorithm::TerrainRgb
                         | DemAlgorithm::Contours { .. } => (0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
@@ -3092,10 +3094,10 @@ mod tests {
                 },
                 Some(7),
             ),
-            ("Tri", DemAlgorithm::Tri, Some(8)),
-            ("Roughness", DemAlgorithm::Roughness, Some(9)),
-            ("TpiR1", DemAlgorithm::Tpi { radius: 1 }, Some(10)),
-            ("TpiR4", DemAlgorithm::Tpi { radius: 4 }, None),
+            ("Tri", DemAlgorithm::Tri { normalize: false }, Some(8)),
+            ("Roughness", DemAlgorithm::Roughness { normalize: false }, Some(9)),
+            ("TpiR1", DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }, Some(10)),
+            ("TpiR4", DemAlgorithm::Tpi { radius: 4, radius_m: None, normalize: false }, None),
             (
                 "Contours",
                 DemAlgorithm::Contours {

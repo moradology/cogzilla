@@ -5150,9 +5150,13 @@ impl BandAlgorithm {
             }
             Self::Tri | Self::Roughness | Self::Tpi { radius: 1 } => {
                 let alg = match self {
-                    Self::Tri => cogzilla_raster::DemAlgorithm::Tri,
-                    Self::Roughness => cogzilla_raster::DemAlgorithm::Roughness,
-                    _ => cogzilla_raster::DemAlgorithm::Tpi { radius: 1 },
+                    Self::Tri => cogzilla_raster::DemAlgorithm::Tri { normalize: false },
+                    Self::Roughness => cogzilla_raster::DemAlgorithm::Roughness { normalize: false },
+                    _ => cogzilla_raster::DemAlgorithm::Tpi {
+                        radius: 1,
+                        radius_m: None,
+                        normalize: false,
+                    },
                 };
                 let label = match self {
                     Self::Tri => "tri",

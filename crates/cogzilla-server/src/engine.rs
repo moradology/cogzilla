@@ -172,6 +172,16 @@ impl BandRequest {
             _ => 0,
         }
     }
+
+    /// Extra destination pixels around each side after resolving world-space DEM parameters
+    /// (such as `Tpi { radius_m: Some(_) }`) against `pixel_size_m`.
+    pub fn halo_out_px_for_pixel_size(&self, pixel_size_m: f64) -> usize {
+        match self {
+            Self::Dem { algorithm, .. } => algorithm.halo_pixels_for_pixel_size(pixel_size_m) as usize,
+            Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
+            _ => 0,
+        }
+    }
 }
 
 /// The blocks a terrain algorithm reads over a tile's window: one band's, or band math's
@@ -1244,10 +1254,12 @@ impl TileEngine {
             return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
         };
 
+        let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
+        let tile_pixel_size_m = (bx1 - bx0) / N as f64;
         let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(
             &plan,
             req.resample,
-            req.bands.halo_out_px(),
+            req.bands.halo_out_px_for_pixel_size(tile_pixel_size_m),
             ifd,
         );
         let grid_w = tx1 - tx0 + 1;
@@ -1484,10 +1496,8 @@ impl TileEngine {
                 if src.all_nodata {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
-                let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
-                // The tile's pixel size in Web Mercator metres, as TiTiler's slope divides by the
-                // transform's pixel size.
-                let pixel_size_m = ((bx1 - bx0) / N as f64) as f32;
+                let pixel_size_m = tile_pixel_size_m as f32;
+                let resolved_algorithm = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -1503,7 +1513,7 @@ impl TileEngine {
                             ty0,
                             &plan,
                             &src,
-                            *algorithm,
+                            resolved_algorithm,
                             pixel_size_m,
                             &style,
                         )
@@ -1513,7 +1523,7 @@ impl TileEngine {
                         return Ok(bytes);
                     }
                 Ok(run_cpu_render(N, style.resample, || {
-                    render_dem_algorithm::<N>(&plan, &src, *algorithm, pixel_size_m, &style)
+                    render_dem_algorithm::<N>(&plan, &src, resolved_algorithm, pixel_size_m, &style)
                 }).await)
             }
             BandRequest::Spectral {

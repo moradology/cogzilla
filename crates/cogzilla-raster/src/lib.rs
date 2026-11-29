@@ -551,12 +551,24 @@ mod tests {
         assert_eq!(CurvatureKind::Planform.gpu_submode(), 2);
         assert_eq!(CurvatureKind::Tangential.gpu_submode(), 3);
         assert_eq!(CurvatureKind::Gaussian.gpu_submode(), 4);
-        assert_eq!(DemAlgorithm::Tri.gpu_mode(), Some(8));
-        assert_eq!(DemAlgorithm::Roughness.gpu_mode(), Some(9));
-        assert_eq!(DemAlgorithm::Tpi { radius: 1 }.gpu_mode(), Some(10));
-        assert_eq!(DemAlgorithm::Tpi { radius: 16 }.gpu_mode(), None);
-        assert_eq!(DemAlgorithm::Tri.halo_pixels(), 1);
-        assert_eq!(DemAlgorithm::Tpi { radius: 16 }.halo_pixels(), 16);
+        assert_eq!(DemAlgorithm::Tri { normalize: false }.gpu_mode(), Some(8));
+        assert_eq!(DemAlgorithm::Tri { normalize: true }.gpu_submode(), 1);
+        assert_eq!(DemAlgorithm::Roughness { normalize: false }.gpu_mode(), Some(9));
+        assert_eq!(DemAlgorithm::Roughness { normalize: true }.gpu_submode(), 1);
+        assert_eq!(DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }.gpu_mode(), Some(10));
+        assert_eq!(DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false }.gpu_mode(), None);
+        assert_eq!(
+            DemAlgorithm::Tpi { radius: 1, radius_m: Some(600.0), normalize: true }
+                .resolve_for_pixel_size(50.0),
+            DemAlgorithm::Tpi { radius: 12, radius_m: None, normalize: true }
+        );
+        assert_eq!(
+            DemAlgorithm::Tpi { radius: 1, radius_m: Some(600.0), normalize: true }
+                .halo_pixels_for_pixel_size(1200.0),
+            1
+        );
+        assert_eq!(DemAlgorithm::Tri { normalize: false }.halo_pixels(), 1);
+        assert_eq!(DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false }.halo_pixels(), 16);
         assert_eq!(DemAlgorithm::Terrarium.halo_pixels(), 0);
         assert_eq!(DemAlgorithm::Slope { z_factor: 1.0 }.output_channels(), 1);
         assert_eq!(

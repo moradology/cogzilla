@@ -319,10 +319,14 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
         if (cnt == 0u) {
             return 0.0;
         }
-        if (cnt == 8u) {
-            return sqrt(sum_sq);
+        var raw: f32 = sqrt(sum_sq);
+        if (cnt != 8u) {
+            raw = sqrt(sum_sq * (8.0 / f32(cnt)));
         }
-        return sqrt(sum_sq * (8.0 / f32(cnt)));
+        if (params._pad1 > 0.5) {
+            return raw * 0.5 * (params.inv_dx + params.inv_dy);
+        }
+        return raw;
     } else if (params.alg_mode == 9u) {
         // GDALRoughnessAlg: max_9 - min_9 over all finite cells in the 3x3 window (including z_c).
         let nw = shared_elev[(cy - 1u) * 18u + cx - 1u];
@@ -339,7 +343,11 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
                 hi = max(hi, v);
             }
         }
-        return hi - lo;
+        let raw = hi - lo;
+        if (params._pad1 > 0.5) {
+            return raw * 0.5 * (params.inv_dx + params.inv_dy);
+        }
+        return raw;
     } else if (params.alg_mode == 10u) {
         // GDALTPIAlg (r=1): z_c - mean(8 finite neighbors), excluding z_c.
         let nw = shared_elev[(cy - 1u) * 18u + cx - 1u];
@@ -359,7 +367,11 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
         if (cnt == 0u) {
             return 0.0;
         }
-        return z_c - sum / f32(cnt);
+        let raw = z_c - sum / f32(cnt);
+        if (params._pad1 > 0.5) {
+            return raw * 0.5 * (params.inv_dx + params.inv_dy);
+        }
+        return raw;
     } else {
         return nan_f32();
     }

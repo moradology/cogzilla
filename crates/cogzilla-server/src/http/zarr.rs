@@ -1232,6 +1232,8 @@ struct ZarrQuery {
     maxz_opt: Option<f32>,
     curvature_kind: cogzilla_raster::CurvatureKind,
     tpi_radius: u8,
+    tpi_radius_m: Option<f32>,
+    dem_normalize: bool,
     threshold: f32,
     contour_increment: f32,
     contour_thickness: u32,
@@ -1304,6 +1306,8 @@ impl ZarrQuery {
             maxz_opt: common.maxz_opt,
             curvature_kind: common.curvature_kind,
             tpi_radius: common.tpi_radius,
+            tpi_radius_m: common.tpi_radius_m,
+            dem_normalize: common.dem_normalize,
             threshold: common.threshold,
             contour_increment: common.contour_increment,
             contour_thickness: common.contour_thickness,
@@ -1473,20 +1477,26 @@ impl ZarrRenderSpec {
                         ),
                     },
                     AlgorithmId::Tri => ZarrAlg::DemStencil {
-                        alg: DemAlgorithm::Tri,
-                        default_rescale: (0.0, 50.0),
+                        alg: DemAlgorithm::Tri {
+                            normalize: q.dem_normalize,
+                        },
+                        default_rescale: if q.dem_normalize { (0.0, 2.5) } else { (0.0, 50.0) },
                         default_cmap: None,
                     },
                     AlgorithmId::Roughness => ZarrAlg::DemStencil {
-                        alg: DemAlgorithm::Roughness,
-                        default_rescale: (0.0, 50.0),
+                        alg: DemAlgorithm::Roughness {
+                            normalize: q.dem_normalize,
+                        },
+                        default_rescale: if q.dem_normalize { (0.0, 2.5) } else { (0.0, 50.0) },
                         default_cmap: None,
                     },
                     AlgorithmId::Tpi => ZarrAlg::DemStencil {
                         alg: DemAlgorithm::Tpi {
                             radius: q.tpi_radius.clamp(1, 32),
+                            radius_m: q.tpi_radius_m,
+                            normalize: q.dem_normalize,
                         },
-                        default_rescale: (-20.0, 20.0),
+                        default_rescale: if q.dem_normalize { (-0.2, 0.2) } else { (-20.0, 20.0) },
                         default_cmap: Some(
                             ColormapName::from_str_opt("rdbu_r").unwrap_or(ColormapName::Viridis),
                         ),
@@ -3123,7 +3133,9 @@ async fn render_zarr_rect_scalar_plane(
     let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
 
     let halo = match spec.alg {
-        Some(ZarrAlg::DemStencil { alg, .. }) => alg.halo_pixels().max(1) as usize,
+        Some(ZarrAlg::DemStencil { alg, .. }) => {
+            alg.halo_pixels_for_pixel_size(step_x.abs().max(1e-9)).max(1) as usize
+        }
         _ => 0,
     };
     let grid_w = (out_w as usize) + 2 * halo;
@@ -3609,11 +3621,16 @@ fn encode_zarr_plane_with_halo(
                 default_rescale,
                 default_cmap,
             }) => {
-                if let DemAlgorithm::Tpi { radius } = alg
+                let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64)).abs().max(1e-12);
+                let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64)).abs().max(1e-12);
+                let alg = alg.resolve_for_pixel_size(0.5 * (dx + dy));
+                if let DemAlgorithm::Tpi {
+                    radius, normalize, ..
+                } = alg
                     && radius > 1
                 {
                     let r = usize::from(radius);
-                    let out = if halo == r {
+                    let mut out = if halo == r {
                         eval_tpi_windowed(base_plane, w, h, r)
                     } else {
                         let pad_w = w + 2 * r;
@@ -3627,10 +3644,14 @@ fn encode_zarr_plane_with_halo(
                         }
                         eval_tpi_windowed(&padded, w, h, r)
                     };
+                    if normalize {
+                        let inv_r = (1.0 / ((radius as f64) * (0.5 * (dx + dy)).max(1e-9))) as f32;
+                        for v in &mut out {
+                            *v *= inv_r;
+                        }
+                    }
                     (Some(out), default_rescale, default_cmap)
                 } else {
-                    let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64)).abs().max(1e-12);
-                    let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64)).abs().max(1e-12);
                     if matches!(alg, DemAlgorithm::Curvature { .. })
                         && CrsModel::from_epsg(dst_epsg).is_ok_and(|c| c.is_geographic())
                     {

@@ -4444,9 +4444,12 @@ mod tests {
                 45.0,
                 1e-6,
             ),
-            (DemAlgorithm::Tri, 30.0, 45.0, 1e-3),
-            (DemAlgorithm::Roughness, 30.0, 45.0, 1e-3),
-            (DemAlgorithm::Tpi { radius: 1 }, 30.0, 45.0, 1e-3),
+            (DemAlgorithm::Tri { normalize: false }, 30.0, 45.0, 1e-3),
+            (DemAlgorithm::Tri { normalize: true }, 30.0, 45.0, 1e-3),
+            (DemAlgorithm::Roughness { normalize: false }, 30.0, 45.0, 1e-3),
+            (DemAlgorithm::Roughness { normalize: true }, 30.0, 45.0, 1e-3),
+            (DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }, 30.0, 45.0, 1e-3),
+            (DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: true }, 30.0, 45.0, 1e-3),
         ];
         for &(alg, dx, dy, tol) in dem_cases {
             if let Some(raw) = gpu.try_render_bbox_dem_f32(
@@ -4517,7 +4520,7 @@ mod tests {
                 0,
                 coords,
                 &s0,
-                DemAlgorithm::Tpi { radius: 16 },
+                DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false },
                 30.0,
                 30.0,
                 ResampleMode::Bilinear,
