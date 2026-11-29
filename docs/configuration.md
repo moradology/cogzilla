@@ -89,6 +89,8 @@ Operational endpoints: `GET /` for the landing page with demo maps, `GET /health
 
 Behind a round-robin load balancer, `N` replicas of `cogzilla` each cache duplicate copies of the same COG blocks and split a single browser's 16-tile viewport across multiple pods. Routing requests with **consistent hashing on the `url` query parameter** turns `N` replicas into an **`N×` aggregate L1/L2 block cache**, preserves cross-request singleflight deduplication, and lets you safely enable `COGZILLA_RANGE_COALESCE_MS=1` (2×–8× fewer blobstore GETs on interactive TMS viewports).
 
+For a ready-to-run two-node Docker Compose stack with NGINX consistent hashing and automatic failover, see [examples/ha-nginx/](../examples/ha-nginx/README.md).
+
 - **NGINX:**
   ```nginx
   upstream cogzilla_pool {
