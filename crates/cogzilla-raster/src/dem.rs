@@ -90,6 +90,12 @@ pub enum DemAlgorithm {
         kind: CurvatureKind,
         z_factor: f32,
     },
+    /// Terrain Ruggedness Index (Riley 1999): `sqrt(sum_{i != c}(z_i - z_c)^2)` over 3x3 window.
+    Tri,
+    /// Terrain roughness (`max_9 - min_9`) over all 9 cells of the 3x3 window (including center).
+    Roughness,
+    /// Multi-scale Topographic Position Index: `z_c - mean(neighbors)` over `(2*r+1)x(2*r+1)` window (`r=1..=32`).
+    Tpi { radius: u8 },
     /// Elevation contour lines at multiples of `increment` overlaid on `[minz, maxz]`.
     Contours {
         increment: f32,
@@ -105,7 +111,7 @@ pub enum DemAlgorithm {
 
 impl DemAlgorithm {
     /// The `alg_mode` written into `terrain.wgsl`'s uniform params, or `None` when the
-    /// algorithm has no GPU shader path (`Contours`).
+    /// algorithm runs on CPU only (`Contours`, `Tpi { radius > 1 }`).
     #[inline(always)]
     pub const fn gpu_mode(self) -> Option<u32> {
         match self {
@@ -117,7 +123,28 @@ impl DemAlgorithm {
             Self::MultidirectionalHillshade { .. } => Some(5),
             Self::ShadedRelief { .. } => Some(6),
             Self::Curvature { .. } => Some(7),
-            Self::Contours { .. } => None,
+            Self::Tri => Some(8),
+            Self::Roughness => Some(9),
+            Self::Tpi { radius: 1 } => Some(10),
+            Self::Tpi { .. } | Self::Contours { .. } => None,
+        }
+    }
+
+    /// Output-pixel neighbourhood halo radius required around the destination grid (`0` for
+    /// point-wise RGB encodings, `1` for 3x3 stencils, `radius` for multi-scale TPI).
+    #[inline(always)]
+    pub const fn halo_pixels(self) -> u32 {
+        match self {
+            Self::Terrarium | Self::TerrainRgb | Self::Contours { .. } => 0,
+            Self::Tpi { radius } => radius as u32,
+            Self::Hillshade { .. }
+            | Self::MultidirectionalHillshade { .. }
+            | Self::ShadedRelief { .. }
+            | Self::Slope { .. }
+            | Self::Aspect
+            | Self::Curvature { .. }
+            | Self::Tri
+            | Self::Roughness => 1,
         }
     }
 
@@ -130,7 +157,10 @@ impl DemAlgorithm {
             | Self::MultidirectionalHillshade { .. }
             | Self::Slope { .. }
             | Self::Aspect
-            | Self::Curvature { .. } => 1,
+            | Self::Curvature { .. }
+            | Self::Tri
+            | Self::Roughness
+            | Self::Tpi { .. } => 1,
         }
     }
 

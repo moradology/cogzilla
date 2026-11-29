@@ -4444,6 +4444,9 @@ mod tests {
                 45.0,
                 1e-6,
             ),
+            (DemAlgorithm::Tri, 30.0, 45.0, 1e-3),
+            (DemAlgorithm::Roughness, 30.0, 45.0, 1e-3),
+            (DemAlgorithm::Tpi { radius: 1 }, 30.0, 45.0, 1e-3),
         ];
         for &(alg, dx, dy, tol) in dem_cases {
             if let Some(raw) = gpu.try_render_bbox_dem_f32(
@@ -4506,6 +4509,21 @@ mod tests {
                 assert!(max_err <= tol, "DEM {alg:?} CPU/GPU max err {max_err} > {tol}");
             }
         }
+        // Multi-scale TPI (radius > 1) must decline GPU dispatch cleanly so DispatchPolicy routes to O(W) CPU.
+        assert!(
+            gpu.try_render_bbox_dem_f32(
+                500,
+                0,
+                0,
+                coords,
+                &s0,
+                DemAlgorithm::Tpi { radius: 16 },
+                30.0,
+                30.0,
+                ResampleMode::Bilinear,
+            )
+            .is_none()
+        );
 
         // 3. Expr NDVI RawF32 Lanczos
         let ndvi = ExprProgram::compile("(b1-b2)/(b1+b2)").unwrap();

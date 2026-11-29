@@ -2502,8 +2502,8 @@ async fn render_bbox_core(
         }
 
         // Sample a (w + 2*halo) x (h + 2*halo) ring by linearly extrapolating (u, v) `halo` px past
-        // each edge so spatial stencils (3x3 DEM and up to 15x15 SAR speckle) stay seamless across
-        // adjacent tiles and non-square bboxes.
+        // each edge so spatial stencils (3x3 DEM, multi-scale TPI, and up to 15x15 SAR speckle)
+        // stay seamless across adjacent tiles and non-square bboxes.
         let sample_halo_ring = |src: &BandSource<'_>, coord_map: &BboxCoordMap, halo: usize| -> Vec<f32> {
             let rw = w + 2 * halo;
             let rh = h + 2 * halo;
@@ -2940,9 +2940,9 @@ async fn render_bbox_core(
                 } => {
                     let refs = get_band_refs(*band_1based, 0);
                     let src = dem_src!(&refs);
-                    let ring = sample_halo_ring(&src, &coord_map, 1);
-                    let rw = w + 2;
                     if algorithm.is_colorized_rgba() {
+                        let ring = sample_halo_ring(&src, &coord_map, 1);
+                        let rw = w + 2;
                         let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
                         let lut_rgb = &colormap.lut().rgb;
                         let mut g_plane = Vec::with_capacity(w * h * 4);
@@ -2977,7 +2977,17 @@ async fn render_bbox_core(
                         }
                         out.put_slice(&g_plane);
                         out.put_slice(&b_plane);
+                    } else if let cogzilla_raster::DemAlgorithm::Tpi { radius } = *algorithm
+                        && radius > 1
+                    {
+                        let halo = usize::from(radius);
+                        let ring = sample_halo_ring(&src, &coord_map, halo);
+                        for val in cogzilla_kernel::eval_tpi_windowed(&ring, w, h, halo) {
+                            out.put_slice(&val.to_le_bytes());
+                        }
                     } else {
+                        let ring = sample_halo_ring(&src, &coord_map, 1);
+                        let rw = w + 2;
                         let (dx_m, dy_m) = dem_dxy(*algorithm);
                         let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
                         for py in 0..h {
@@ -3696,9 +3706,9 @@ async fn render_bbox_core(
                 let refs = get_band_refs(*band_1based, 0);
                 let src = dem_src!(&refs);
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
-                let ring = sample_halo_ring(&src, &coord_map, 1);
-                let rw = w + 2;
                 if algorithm.is_colorized_rgba() {
+                    let ring = sample_halo_ring(&src, &coord_map, 1);
+                    let rw = w + 2;
                     let lut_rgb = &colormap.lut().rgb;
                     for py in 0..h {
                         let r0 = py * rw;
@@ -3721,7 +3731,24 @@ async fn render_bbox_core(
                             rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
                         }
                     }
+                } else if let cogzilla_raster::DemAlgorithm::Tpi { radius } = *algorithm
+                    && radius > 1
+                {
+                    let halo = usize::from(radius);
+                    let ring = sample_halo_ring(&src, &coord_map, halo);
+                    let plane = cogzilla_kernel::eval_tpi_windowed(&ring, w, h, halo);
+                    for (i, v) in plane.into_iter().enumerate() {
+                        if !v.is_nan() {
+                            let [r, g, b, a] = map_color(v, rescale.0, inv, *colormap);
+                            rgba[i * 4] = r;
+                            rgba[i * 4 + 1] = g;
+                            rgba[i * 4 + 2] = b;
+                            rgba[i * 4 + 3] = a;
+                        }
+                    }
                 } else {
+                    let ring = sample_halo_ring(&src, &coord_map, 1);
+                    let rw = w + 2;
                     let (dx_m, dy_m) = dem_dxy(*algorithm);
                     let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
                     for py in 0..h {

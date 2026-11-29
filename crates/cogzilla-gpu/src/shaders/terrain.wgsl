@@ -6,7 +6,7 @@ struct TerrainParams {
     dst_h: u32,
     /// Resample mode: 0 = Bilinear, 1 = Cubic, 2 = Lanczos3
     resample_mode: u32,
-    /// Algorithm: 0 = Hillshade, 1 = Slope, 2 = Aspect, 3 = Terrarium, 4 = TerrainRgb, 5 = MultidirectionalHillshade, 6 = ShadedRelief, 7 = Curvature
+    /// Algorithm: 0 = Hillshade, 1 = Slope, 2 = Aspect, 3 = Terrarium, 4 = TerrainRgb, 5 = MultidirectionalHillshade, 6 = ShadedRelief, 7 = Curvature, 8 = Tri, 9 = Roughness, 10 = Tpi(r=1)
     alg_mode: u32,
     /// Coordinate mode: 0 = Separable1D, 1 = Grid2D (17x17), 2 = Exact2D (dst_w * dst_h)
     coord_mode: u32,
@@ -299,6 +299,67 @@ fn eval_dem_from_shared(lx: u32, ly: u32) -> f32 {
         } else {
             return (z_xx * z_yy - z_xy * z_xy) / (w1 * w1);
         }
+    } else if (params.alg_mode == 8u) {
+        // Riley (1999) / gdaldem TRI: sqrt(sum_{i=1..8} (z_i - z_c)^2) with coastline scaling.
+        let nw = shared_elev[(cy - 1u) * 18u + cx - 1u];
+        let ne = shared_elev[(cy - 1u) * 18u + cx + 1u];
+        let sw = shared_elev[(cy + 1u) * 18u + cx - 1u];
+        let se = shared_elev[(cy + 1u) * 18u + cx + 1u];
+        var sum_sq: f32 = 0.0;
+        var cnt: u32 = 0u;
+        let nbrs = array<f32, 8>(nw, n, ne, w, e, sw, s, se);
+        for (var i: u32 = 0u; i < 8u; i += 1u) {
+            let v = nbrs[i];
+            if (is_finite_f32(v)) {
+                let d = v - z_c;
+                sum_sq += d * d;
+                cnt += 1u;
+            }
+        }
+        if (cnt == 0u) {
+            return 0.0;
+        }
+        if (cnt == 8u) {
+            return sqrt(sum_sq);
+        }
+        return sqrt(sum_sq * (8.0 / f32(cnt)));
+    } else if (params.alg_mode == 9u) {
+        // GDALRoughnessAlg: max_9 - min_9 over all finite cells in the 3x3 window (including z_c).
+        let nw = shared_elev[(cy - 1u) * 18u + cx - 1u];
+        let ne = shared_elev[(cy - 1u) * 18u + cx + 1u];
+        let sw = shared_elev[(cy + 1u) * 18u + cx - 1u];
+        let se = shared_elev[(cy + 1u) * 18u + cx + 1u];
+        var lo: f32 = z_c;
+        var hi: f32 = z_c;
+        let nbrs = array<f32, 8>(nw, n, ne, w, e, sw, s, se);
+        for (var i: u32 = 0u; i < 8u; i += 1u) {
+            let v = nbrs[i];
+            if (is_finite_f32(v)) {
+                lo = min(lo, v);
+                hi = max(hi, v);
+            }
+        }
+        return hi - lo;
+    } else if (params.alg_mode == 10u) {
+        // GDALTPIAlg (r=1): z_c - mean(8 finite neighbors), excluding z_c.
+        let nw = shared_elev[(cy - 1u) * 18u + cx - 1u];
+        let ne = shared_elev[(cy - 1u) * 18u + cx + 1u];
+        let sw = shared_elev[(cy + 1u) * 18u + cx - 1u];
+        let se = shared_elev[(cy + 1u) * 18u + cx + 1u];
+        var sum: f32 = 0.0;
+        var cnt: u32 = 0u;
+        let nbrs = array<f32, 8>(nw, n, ne, w, e, sw, s, se);
+        for (var i: u32 = 0u; i < 8u; i += 1u) {
+            let v = nbrs[i];
+            if (is_finite_f32(v)) {
+                sum += v;
+                cnt += 1u;
+            }
+        }
+        if (cnt == 0u) {
+            return 0.0;
+        }
+        return z_c - sum / f32(cnt);
     } else {
         return nan_f32();
     }

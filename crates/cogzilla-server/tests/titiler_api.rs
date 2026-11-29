@@ -1179,6 +1179,101 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
             }
         }
 
+        // Geomorphometry suite (#722): tri, roughness, multi-scale tpi (r=1..=32).
+        {
+            let tpi_meta = get_json(&client, format!("{base}/algorithms/tpi")).await;
+            assert_eq!(tpi_meta["parameters"]["radius"]["default"], 1);
+            assert_eq!(tpi_meta["parameters"]["radius"]["maximum"], 32);
+
+            let bad_radius = client
+                .get(format!(
+                    "{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&algorithm=tpi&algorithm_params=%7B%22radius%22%3A33%7D"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad_radius.status(), 400);
+
+            for (label, qs) in [
+                ("tri", "algorithm=tri"),
+                ("roughness", "algorithm=roughness"),
+                ("tpi_r1", "algorithm=tpi&algorithm_params=%7B%22radius%22%3A1%7D"),
+                ("tpi_r16", "algorithm=tpi&algorithm_params=%7B%22radius%22%3A16%7D"),
+            ] {
+                let png_r = client
+                    .get(format!(
+                        "{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&{qs}"
+                    ))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(png_r.status(), 200, "{label} .png failed");
+                let png_b = png_r.bytes().await.unwrap();
+                assert_eq!(&png_b[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+                let npy_r = client
+                    .get(format!(
+                        "{base}/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={merc_url}&{qs}"
+                    ))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(npy_r.status(), 200, "{label} .npy failed");
+                let npy_b = npy_r.bytes().await.unwrap();
+                let hdr_end = npy_b.iter().position(|&b| b == b'\n').unwrap() + 1;
+                let hdr = std::str::from_utf8(&npy_b[10..hdr_end]).unwrap();
+                assert!(hdr.contains("'descr': '<f4'"), "expected <f4 NPY for {label}: {hdr}");
+            }
+
+            let tri_st = get_json(&client, format!("{base}/cog/statistics?url={merc_url}&algorithm=tri")).await;
+            let rough_st = get_json(&client, format!("{base}/cog/statistics?url={merc_url}&algorithm=roughness")).await;
+            let tpi16_st = get_json(&client, format!("{base}/cog/statistics?url={merc_url}&algorithm=tpi&radius=16")).await;
+            assert!(tri_st["b1"]["min"].as_f64().unwrap() >= 0.0);
+            assert!(rough_st["b1"]["min"].as_f64().unwrap() >= 0.0);
+            assert!(tpi16_st["b1"]["min"].as_f64().unwrap() < 0.0 && tpi16_st["b1"]["max"].as_f64().unwrap() > 0.0);
+            eprintln!("DEM_DEMO_TRI_STATS={tri_st}");
+            eprintln!("DEM_DEMO_ROUGHNESS_STATS={rough_st}");
+            eprintln!("DEM_DEMO_TPI16_STATS={tpi16_st}");
+
+            // Multi-scale TPI(r=16) seam check between adjacent WebMercatorQuad tiles z12/655/1583
+            // and z12/656/1583 against a straddling EPSG:3857 bbox that places col 256 at interior!
+            let read_npy_f32 = |bytes: &[u8]| -> Vec<f32> {
+                let hdr_end = bytes.iter().position(|&b| b == b'\n').unwrap() + 1;
+                bytes[hdr_end..hdr_end + 256 * 256 * 4]
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect()
+            };
+            let left_npy = read_npy_f32(
+                &client
+                    .get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={merc_url}&algorithm=tpi&radius=16"))
+                    .send().await.unwrap().bytes().await.unwrap(),
+            );
+            let right_npy = read_npy_f32(
+                &client
+                    .get(format!("{base}/cog/tiles/WebMercatorQuad/12/656/1583.npy?url={merc_url}&algorithm=tpi&radius=16"))
+                    .send().await.unwrap().bytes().await.unwrap(),
+            );
+            let (lx0, ly0, lx1, ly1) = cogzilla_proj::tile_bounds_3857(cogzilla_proj::TileCoord { z: 12, x: 655, y: 1583 });
+            let mid_x = lx1;
+            let half_w = 0.5 * (lx1 - lx0);
+            let straddle_npy = read_npy_f32(
+                &client
+                    .get(format!(
+                        "{base}/cog/bbox/{},{},{},{}/256x256.npy?url={merc_url}&coord_crs=epsg:3857&dst_crs=epsg:3857&algorithm=tpi&radius=16",
+                        mid_x - half_w, ly0, mid_x + half_w, ly1
+                    ))
+                    .send().await.unwrap().bytes().await.unwrap(),
+            );
+            let mut max_seam_err = 0.0f32;
+            for py in 16..240 {
+                let err_l = (left_npy[py * 256 + 255] - straddle_npy[py * 256 + 127]).abs();
+                let err_r = (right_npy[py * 256] - straddle_npy[py * 256 + 128]).abs();
+                max_seam_err = max_seam_err.max(err_l).max(err_r);
+            }
+            assert!(max_seam_err < 1e-3, "TPI(r=16) HTTP tile-boundary seam error: {max_seam_err}");
+        }
+
         // Verify TiTiler-compatible JSON ?algorithm_params={"azimuth":180,"angle_altitude":30}
         {
             let r_default = client

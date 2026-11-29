@@ -508,7 +508,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
     // AlgorithmFactory JSON responses (/algorithms and /algorithms/{id})
     let algs = list_algorithms_json("http://localhost:8080");
     let list = algs["algorithms"].as_array().unwrap();
-    assert_eq!(list.len(), 25);
+    assert_eq!(list.len(), 28);
     assert_eq!(list[0]["id"], "hillshade");
     assert_eq!(get_algorithm_json("multidirectional_hillshade").unwrap()["title"], "Multidirectional Hillshade");
     let sr = get_algorithm_json("shaded_relief").unwrap();
@@ -529,6 +529,11 @@ fn xyz_bounds_and_http_error_status_mapping() {
     assert_eq!(curv["title"], "Surface Curvature");
     assert_eq!(curv["outputs"]["dtype"], "float32");
     assert_eq!(curv["parameters"]["kind"]["default"], "mean");
+    assert_eq!(get_algorithm_json("tri").unwrap()["outputs"]["dtype"], "float32");
+    assert_eq!(get_algorithm_json("roughness").unwrap()["outputs"]["min"], serde_json::json!([0.0]));
+    let tpi = get_algorithm_json("tpi").unwrap();
+    assert_eq!(tpi["parameters"]["radius"]["default"], 1);
+    assert_eq!(tpi["parameters"]["radius"]["maximum"], 32);
     assert_eq!(
         list[0]["links"][0]["href"],
         "http://localhost:8080/algorithms/hillshade"
