@@ -7125,9 +7125,10 @@ async fn mosaic_route(
                 match super::parse_coord_crs_with_epsg(raw) {
                     Ok((_, 4326)) => Ok([w, s, e, n]),
                     Ok((crs, _)) => super::geo::bbox_to_wgs84([w, s, e, n], Some(&crs)).map_err(|err| engine_error(&err)),
-                    Err(_) => Err(detail(
-                        StatusCode::BAD_REQUEST,
-                        format!("coord_crs '{}' is not supported on pgSTAC mosaic routes", raw.to_ascii_lowercase()),
+                    Err(_) => Err(invalid_param(
+                        "query",
+                        "coord_crs",
+                        format!("Invalid CRS: '{raw}'"),
                     )),
                 }
             } else {
