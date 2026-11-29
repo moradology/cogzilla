@@ -208,15 +208,21 @@ async fn compute_zarr_feature_stats(
         px_polys.push(rings);
     }
     for line in &mask.lines {
-        let mut pts = Vec::with_capacity(line.len());
-        for &(lon, lat) in line {
-            let (sx, sy) = geo.crs.model.from_lonlat_deg(lon, lat);
-            let (c, r) = crs_to_pixel.forward(sx, sy);
+        let densified = densify_ring_lonlat_to_pixel(
+            line,
+            &geo.crs.model,
+            &crs_to_pixel,
+            None,
+            is_geo,
+            !is_geo,
+            0.0,
+            line.len(),
+        );
+        for &(c, r) in &densified {
             include_pt(c, r, true);
-            pts.push((c, r));
         }
-        if !pts.is_empty() {
-            px_lines.push(pts);
+        if !densified.is_empty() {
+            px_lines.push(densified);
         }
     }
     for &(lon, lat) in &mask.points {
