@@ -22,10 +22,9 @@ use crate::zonal::{
 };
 
 use super::{
-    ServerZarrStore, ZarrBandSelection, ZarrQuery, ZarrRenderSpec, build_zarr_rect_coords,
-    configure_band_source, encode_zarr_f64_plane, encode_zarr_plane, open_store_and_hierarchy,
-    parse_output_format, read_zarr_window_for_query, resolve_zarr_selection,
-    zarr_err_to_engine_err, zarr_wide_f64_dtype,
+    ServerZarrStore, ZarrBandSelection, ZarrQuery, open_store_and_hierarchy, parse_output_format,
+    read_zarr_window_for_query, render_zarr_coords_to_bytes, resolve_zarr_selection,
+    zarr_err_to_engine_err, configure_band_source,
 };
 
 #[derive(Clone)]
@@ -681,7 +680,7 @@ pub(super) async fn handle_post_feature(
             }
         })?;
 
-    let spec = ZarrRenderSpec::from_query(q)?;
+    let _spec = super::ZarrRenderSpec::from_query(q)?;
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
@@ -738,64 +737,25 @@ pub(super) async fn handle_post_feature(
             }
         })?
     };
-    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
-    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let Some(built) = build_zarr_rect_coords(
-        &dst_crs,
-        Some(dst_epsg),
-        dst_bounds,
-        &geo,
-        ifd_w,
-        ifd_h,
-        out_w,
-        out_h,
-        0,
-        q.shape_mask.then_some(&mask),
-        true,
-    )?
-    else {
-        return Err(ZarrError::NotFound {
-            key: "GeoJSON feature does not intersect Zarr dataset bounds".into(),
-        });
-    };
-
-    let caps = ZarrCaps::from_env();
-    let wb = read_zarr_window_for_query(
+    let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
+    let encoded = render_zarr_coords_to_bytes(
+        engine,
+        q.url.as_deref().unwrap_or(""),
+        &validator,
         &store,
         &sel_var,
+        &geo,
         &selection,
-        built.wx0,
-        built.wy0,
-        built.wx1,
-        built.wy1,
-        16,
-        &caps,
+        &dst_crs,
+        dst_bounds,
+        dst_epsg,
+        out_w,
+        out_h,
+        q.shape_mask.then_some(&mask),
         q,
+        fmt,
     )
     .await?;
-    let refs = wb.block_refs();
-    let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, &selection);
-
-    let mode = q.resample_mode();
-    let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
-    let encoded = if matches!(fmt, cogzilla_kernel::OutputFormat::Npy | cogzilla_kernel::OutputFormat::RawF32)
-        && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, q, &selection)
-    {
-        let vals = built.coords.sample_plane_cpu_f64(&src, built.grid_w, built.grid_h, mode);
-        encode_zarr_f64_plane(
-            &vals,
-            out_w,
-            out_h,
-            dst_bounds,
-            dst_epsg,
-            out_dtype,
-            q.return_mask,
-            fmt,
-        )
-    } else {
-        let plane = built.coords.sample_plane_cpu(&src, built.grid_w, built.grid_h, mode);
-        encode_zarr_plane(&plane, out_w, out_h, dst_bounds, dst_epsg, q, &spec, fmt)
-    };
     let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, HeaderValue::from_static(content_type))

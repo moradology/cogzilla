@@ -61,6 +61,7 @@ async fn sample_slot_plane(
         }
         StacRasterAsset::Zarr(zarr) => {
             crate::http::zarr::sample_zarr_plane(
+                engine,
                 zarr,
                 eff_bbox,
                 eff_crs,

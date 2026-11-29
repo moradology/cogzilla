@@ -2050,6 +2050,18 @@ impl GpuBackend {
             .await
     }
 
+    /// Attempt GPU-accelerated raw float32 tile rendering with an explicit [`SlabKey`].
+    pub async fn try_render_single_band_f32_with_key<const N: usize>(
+        &self,
+        cache_key: Option<SlabKey>,
+        plan: &CoordPlan<N>,
+        src: &BandSource<'_>,
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        let coords = BboxCoordSource::from_coord_plan(plan);
+        self.try_render_bbox_single_band_f32(cache_key, coords, src, resample)
+    }
+
     /// Attempt GPU-accelerated single-band tile rendering (non-blocking async coalesced).
     #[allow(clippy::too_many_arguments)]
     pub async fn try_render_single_band<const N: usize>(

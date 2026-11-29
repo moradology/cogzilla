@@ -452,6 +452,17 @@ impl GpuBackend {
     }
 
     #[inline(always)]
+    pub async fn try_render_single_band_f32_with_key<const N: usize>(
+        &self,
+        _cache_key: Option<SlabKey>,
+        _plan: &CoordPlan<N>,
+        _src: &BandSource<'_>,
+        _resample: ResampleMode,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
     pub async fn try_render_single_band<const N: usize>(
         &self,
         _cog_id: u64,

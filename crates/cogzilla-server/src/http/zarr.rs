@@ -2821,6 +2821,30 @@ impl ZarrRectCoords {
         plane
     }
 
+    fn as_bbox_coord_source(&self, dst_w: usize, dst_h: usize) -> crate::gpu_backend::BboxCoordSource<'_> {
+        match self {
+            Self::Separable { u_cols, v_rows } => crate::gpu_backend::BboxCoordSource::Separable {
+                u: u_cols,
+                v: v_rows,
+            },
+            Self::SeparableMasked {
+                u_cols,
+                v_rows,
+                mask_bits,
+            } => crate::gpu_backend::BboxCoordSource::SeparableMasked {
+                u: u_cols,
+                v: v_rows,
+                mask_bits,
+            },
+            Self::Exact2D { u_map, v_map } => crate::gpu_backend::BboxCoordSource::Exact2D {
+                dst_w,
+                dst_h,
+                u_map,
+                v_map,
+            },
+        }
+    }
+
     fn sample_plane_cpu_f64(
         &self,
         src: &cogzilla_kernel::BandSource<'_>,
@@ -2891,7 +2915,6 @@ struct BuiltZarrRectCoords {
     wy0: u32,
     wx1: u32,
     wy1: u32,
-    #[allow(dead_code)]
     lon_wrap_shift: bool,
 }
 
@@ -3570,38 +3593,96 @@ async fn handle_tile(
                 .map_err(zarr_err_to_engine_err)?;
                 let refs = wb.block_refs();
                 let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, &selection);
+                let store_url = q.url.as_deref().unwrap_or("");
+                let lon_wrap_shift = geo
+                    .crs
+                    .model
+                    .geographic_0_360_min_lon(&geo.affine, ifd_w)
+                    .is_some();
+                let cache_key = engine.gpu.as_ref().and_then(|_| {
+                    make_zarr_slab_key(
+                        store_url,
+                        &validator,
+                        &sel_var.store_prefix,
+                        &selection,
+                        lon_wrap_shift,
+                        &src,
+                    )
+                });
                 match fmt {
                     OutputFormat::RawF32 => {
-                        let raw = render_single_band::<256>(
-                            &plan,
-                            &src,
-                            &SingleBandStyle {
-                                format: OutputFormat::RawF32,
-                                ..style
-                            },
-                        );
+                        let raw = if let Some(ref gpu) = engine.gpu
+                            && let Some(gpu_raw) = gpu
+                                .try_render_single_band_f32_with_key(
+                                    cache_key,
+                                    &plan,
+                                    &src,
+                                    style.resample,
+                                )
+                                .await
+                        {
+                            engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            gpu_raw
+                        } else {
+                            render_single_band::<256>(
+                                &plan,
+                                &src,
+                                &SingleBandStyle {
+                                    format: OutputFormat::RawF32,
+                                    ..style
+                                },
+                            )
+                        };
                         encode_geotiff_f32(256, 256, &raw, tile_bounds, tms.epsg, q.return_mask)
                     }
                     OutputFormat::Npy => {
-                        let raw = render_single_band::<256>(
-                            &plan,
-                            &src,
-                            &SingleBandStyle {
-                                format: OutputFormat::RawF32,
-                                ..style
-                            },
-                        );
+                        let raw = if let Some(ref gpu) = engine.gpu
+                            && let Some(gpu_raw) = gpu
+                                .try_render_single_band_f32_with_key(
+                                    cache_key,
+                                    &plan,
+                                    &src,
+                                    style.resample,
+                                )
+                                .await
+                        {
+                            engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            gpu_raw
+                        } else {
+                            render_single_band::<256>(
+                                &plan,
+                                &src,
+                                &SingleBandStyle {
+                                    format: OutputFormat::RawF32,
+                                    ..style
+                                },
+                            )
+                        };
                         let plane: Vec<f32> = raw
                             .chunks_exact(4)
                             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                             .collect();
                         encode_zarr_npy(&plane, 256, 256, q.return_mask)
                     }
-                    _ => render_single_band::<256>(&plan, &src, &style),
+                    _ => {
+                        if let Some(ref gpu) = engine.gpu
+                            && let Some(gpu_bytes) = gpu
+                                .try_render_single_band_with_key(cache_key, &plan, &src, &style)
+                                .await
+                        {
+                            engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            gpu_bytes
+                        } else {
+                            render_single_band::<256>(&plan, &src, &style)
+                        }
+                    }
                 }
             } else {
                 // General tile size, buffered tile, or expression/algorithm/colormap/color_formula
                 render_zarr_rect_bytes(
+                    engine,
+                    q.url.as_deref().unwrap_or(""),
+                    &validator,
                     &store,
                     &sel_var,
                     &geo,
@@ -3705,8 +3786,530 @@ async fn render_zarr_rect_scalar_plane(
     Ok((plane, spec, halo))
 }
 
+fn make_zarr_slab_key(
+    store_url: &str,
+    validator: &str,
+    array_path: &str,
+    selection: &ZarrBandSelection,
+    lon_wrap_shift: bool,
+    src: &cogzilla_kernel::BandSource<'_>,
+) -> Option<crate::gpu_backend::SlabKey> {
+    let (pinned_slices, temporal_op, temporal_slices) = match selection {
+        ZarrBandSelection::Single(p) => (p.as_slice(), None, &[][..]),
+        ZarrBandSelection::Temporal(plan) => (&[][..], Some(plan.op), plan.slices.as_slice()),
+    };
+    let zkey = crate::gpu_backend::ZarrGpuSourceKey {
+        store_url,
+        store_validator: validator,
+        array_path,
+        pinned_slices,
+        temporal_op,
+        temporal_slices,
+        lon_wrap_shift: u32::from(lon_wrap_shift),
+    };
+    crate::gpu_backend::GpuBackend::zarr_slab_key(&zkey, 0, src)
+}
+
+fn make_zarr_multiband_key(
+    store_url: &str,
+    validator: &str,
+    array_path: &str,
+    selection: &ZarrBandSelection,
+    lon_wrap_shift: bool,
+    src: &cogzilla_kernel::BandSource<'_>,
+) -> Option<crate::gpu_backend::MultiBandSlabKey> {
+    let (pinned_slices, temporal_op, temporal_slices) = match selection {
+        ZarrBandSelection::Single(p) => (p.as_slice(), None, &[][..]),
+        ZarrBandSelection::Temporal(plan) => (&[][..], Some(plan.op), plan.slices.as_slice()),
+    };
+    let zkey = crate::gpu_backend::ZarrGpuSourceKey {
+        store_url,
+        store_validator: validator,
+        array_path,
+        pinned_slices,
+        temporal_op,
+        temporal_slices,
+        lon_wrap_shift: u32::from(lon_wrap_shift),
+    };
+    crate::gpu_backend::GpuBackend::zarr_multiband_key(&zkey, &[1], std::slice::from_ref(src))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_render_zarr_gpu(
+    engine: &TileEngine,
+    store_url: &str,
+    validator: &str,
+    array_path: &str,
+    selection: &ZarrBandSelection,
+    built: &BuiltZarrRectCoords,
+    src: &cogzilla_kernel::BandSource<'_>,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    out_w: u32,
+    out_h: u32,
+    q: &ZarrQuery,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+) -> Option<Bytes> {
+    let gpu = engine.gpu.as_ref()?;
+    let coords = built.coords.as_bbox_coord_source(out_w as usize, out_h as usize);
+    let cache_key = make_zarr_slab_key(
+        store_url,
+        validator,
+        array_path,
+        selection,
+        built.lon_wrap_shift,
+        src,
+    );
+    let dem_params = |alg: DemAlgorithm| -> (DemAlgorithm, f32, f32) {
+        let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64))
+            .abs()
+            .max(1e-12);
+        let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64))
+            .abs()
+            .max(1e-12);
+        let eff_alg = alg.resolve_for_pixel_size(0.5 * (dx + dy));
+        if matches!(eff_alg, DemAlgorithm::Curvature { .. })
+            && CrsModel::from_epsg(dst_epsg).is_ok_and(|c| c.is_geographic())
+        {
+            let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
+                .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
+            dx = (dx * mx).max(1e-9);
+            dy = (dy * my).max(1e-9);
+        }
+        (eff_alg, dx as f32, dy as f32)
+    };
+
+    if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32) {
+        let f32_out = crate::gpu_backend::GpuBboxOutput::F32 {
+            resample: q.resample_mode(),
+        };
+        let raw_opt = match (spec.expr.as_ref(), &spec.alg) {
+            (None, None) => gpu
+                .try_render_bbox(
+                    coords,
+                    &crate::gpu_backend::GpuBboxBands::Single { cache_key, src },
+                    &f32_out,
+                )
+                .and_then(crate::gpu_backend::GpuBboxResult::into_bytes),
+            (Some(prog), None) => {
+                let mb_key = make_zarr_multiband_key(
+                    store_url,
+                    validator,
+                    array_path,
+                    selection,
+                    built.lon_wrap_shift,
+                    src,
+                );
+                gpu.try_render_bbox(
+                    coords,
+                    &crate::gpu_backend::GpuBboxBands::Expr {
+                        cache_key: mb_key,
+                        srcs: std::slice::from_ref(src),
+                        prog,
+                    },
+                    &f32_out,
+                )
+                .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+            }
+            (None, Some(ZarrAlg::DemStencil { alg, .. })) => {
+                if matches!(alg, DemAlgorithm::Tpi { radius, .. } if *radius > 1) {
+                    None
+                } else {
+                    let (eff_alg, dx_m, dy_m) = dem_params(*alg);
+                    gpu.try_render_bbox(
+                        coords,
+                        &crate::gpu_backend::GpuBboxBands::Dem {
+                            cache_key,
+                            src,
+                            algorithm: eff_alg,
+                            dx_m,
+                            dy_m,
+                        },
+                        &f32_out,
+                    )
+                    .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                }
+            }
+            _ => None,
+        }?;
+        return Some(match fmt {
+            OutputFormat::RawF32 => {
+                encode_geotiff_f32(out_w, out_h, &raw_opt, dst_bounds, dst_epsg, q.return_mask)
+            }
+            OutputFormat::Npy => {
+                let plane: Vec<f32> = raw_opt
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                encode_zarr_npy(&plane, out_w, out_h, q.return_mask)
+            }
+            _ => unreachable!(),
+        });
+    }
+
+    if !matches!(
+        fmt,
+        OutputFormat::Png | OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba
+    ) {
+        return None;
+    }
+
+    match (spec.expr.as_ref(), &spec.alg) {
+        (None, None) => {
+            let (rmin, rmax) = q.numeric_rescale().unwrap_or((0.0, 255.0));
+            let cmap = q.colormap();
+            let rgb_lut = crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
+                cmap,
+                spec.custom_cmap.as_ref(),
+                spec.color_formula.as_ref(),
+            )?;
+            let style = SingleBandStyle {
+                rescale_min: rmin,
+                rescale_max: rmax,
+                colormap: cmap,
+                resample: q.resample_mode(),
+                format: fmt,
+            };
+            gpu.try_render_bbox(
+                coords,
+                &crate::gpu_backend::GpuBboxBands::Single { cache_key, src },
+                &crate::gpu_backend::GpuBboxOutput::StyledLut {
+                    style: &style,
+                    rgb_lut: &rgb_lut,
+                    return_mask: q.return_mask,
+                },
+            )
+            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+        }
+        (Some(prog), None) => {
+            let (rmin, rmax) = q.numeric_rescale().unwrap_or((0.0, 255.0));
+            let cmap = q.colormap();
+            let rgb_lut = crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
+                cmap,
+                spec.custom_cmap.as_ref(),
+                spec.color_formula.as_ref(),
+            )?;
+            let mb_key = make_zarr_multiband_key(
+                store_url,
+                validator,
+                array_path,
+                selection,
+                built.lon_wrap_shift,
+                src,
+            );
+            let style = SingleBandStyle {
+                rescale_min: rmin,
+                rescale_max: rmax,
+                colormap: cmap,
+                resample: q.resample_mode(),
+                format: fmt,
+            };
+            gpu.try_render_bbox(
+                coords,
+                &crate::gpu_backend::GpuBboxBands::Expr {
+                    cache_key: mb_key,
+                    srcs: std::slice::from_ref(src),
+                    prog,
+                },
+                &crate::gpu_backend::GpuBboxOutput::StyledLut {
+                    style: &style,
+                    rgb_lut: &rgb_lut,
+                    return_mask: q.return_mask,
+                },
+            )
+            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+        }
+        (
+            None,
+            Some(ZarrAlg::DemStencil {
+                alg,
+                default_rescale,
+                default_cmap,
+            }),
+        ) => {
+            if matches!(alg, DemAlgorithm::Tpi { radius, .. } if *radius > 1) {
+                return None;
+            }
+            let (eff_alg, dx_m, dy_m) = dem_params(*alg);
+            let cmap = if !q.colormap_explicit {
+                default_cmap.unwrap_or_else(|| q.colormap())
+            } else {
+                q.colormap()
+            };
+            let (rmin, rmax) = q.numeric_rescale().unwrap_or(*default_rescale);
+            let rgb_lut = crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
+                cmap,
+                spec.custom_cmap.as_ref(),
+                spec.color_formula.as_ref(),
+            )?;
+            let style = SingleBandStyle {
+                rescale_min: rmin,
+                rescale_max: rmax,
+                colormap: cmap,
+                resample: q.resample_mode(),
+                format: fmt,
+            };
+            gpu.try_render_bbox(
+                coords,
+                &crate::gpu_backend::GpuBboxBands::Dem {
+                    cache_key,
+                    src,
+                    algorithm: eff_alg,
+                    dx_m,
+                    dy_m,
+                },
+                &crate::gpu_backend::GpuBboxOutput::StyledLut {
+                    style: &style,
+                    rgb_lut: &rgb_lut,
+                    return_mask: q.return_mask,
+                },
+            )
+            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+        }
+        (None, Some(ZarrAlg::ShadedRelief { alg, default_rescale })) => {
+            if spec.custom_cmap.is_some() || spec.color_formula.is_some() {
+                return None;
+            }
+            let (eff_alg, dx_m, dy_m) = dem_params(*alg);
+            let cmap = if q.colormap_explicit {
+                q.colormap()
+            } else {
+                ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
+            };
+            let (rmin, rmax) = q.numeric_rescale().unwrap_or(*default_rescale);
+            let rgb_lut = crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(cmap, None, None)?;
+            let style = SingleBandStyle {
+                rescale_min: rmin,
+                rescale_max: rmax,
+                colormap: cmap,
+                resample: q.resample_mode(),
+                format: fmt,
+            };
+            gpu.try_render_bbox(
+                coords,
+                &crate::gpu_backend::GpuBboxBands::Dem {
+                    cache_key,
+                    src,
+                    algorithm: eff_alg,
+                    dx_m,
+                    dy_m,
+                },
+                &crate::gpu_backend::GpuBboxOutput::StyledLut {
+                    style: &style,
+                    rgb_lut: &rgb_lut,
+                    return_mask: q.return_mask,
+                },
+            )
+            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+        }
+        (None, Some(ZarrAlg::TerrainRgb(alg))) => {
+            if !alg.is_terrain_rgb_encoding()
+                || spec.custom_cmap.is_some()
+                || spec.color_formula.is_some()
+            {
+                return None;
+            }
+            gpu.try_render_bbox(
+                coords,
+                &crate::gpu_backend::GpuBboxBands::Terrain {
+                    cache_key,
+                    src,
+                    algorithm: *alg,
+                },
+                &crate::gpu_backend::GpuBboxOutput::StyledTerrain {
+                    resample: q.resample_mode(),
+                    format: fmt,
+                    return_mask: q.return_mask,
+                },
+            )
+            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_zarr_coords_to_bytes(
+    engine: &TileEngine,
+    store_url: &str,
+    validator: &str,
+    store: &ServerZarrStore,
+    sel_var: &cogzilla_zarr::SelectedVariable<'_>,
+    geo: &ZarrGeo,
+    selection: &ZarrBandSelection,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&crate::stats::PolygonMask>,
+    q: &ZarrQuery,
+    fmt: OutputFormat,
+) -> Result<Bytes, ZarrError> {
+    let spec = ZarrRenderSpec::from_query(q)?;
+    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
+    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
+    let Some(built) = build_zarr_rect_coords(
+        dst_crs,
+        Some(dst_epsg),
+        dst_bounds,
+        geo,
+        ifd_w,
+        ifd_h,
+        out_w,
+        out_h,
+        0,
+        poly_mask,
+        true,
+    )?
+    else {
+        return Err(ZarrError::NotFound {
+            key: if poly_mask.is_some() {
+                "GeoJSON feature does not intersect Zarr dataset bounds".into()
+            } else {
+                "requested bbox/tile lies outside Zarr dataset bounds".into()
+            },
+        });
+    };
+
+    let caps = ZarrCaps::from_env();
+    let wb = read_zarr_window_for_query(
+        store,
+        sel_var,
+        selection,
+        built.wx0,
+        built.wy0,
+        built.wx1,
+        built.wy1,
+        16,
+        &caps,
+        q,
+    )
+    .await?;
+    let refs = wb.block_refs();
+    let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, selection);
+
+    if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
+        && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, q, selection)
+    {
+        let vals =
+            built
+                .coords
+                .sample_plane_cpu_f64(&src, built.grid_w, built.grid_h, q.resample_mode());
+        return Ok(encode_zarr_f64_plane(
+            &vals,
+            out_w,
+            out_h,
+            dst_bounds,
+            dst_epsg,
+            out_dtype,
+            q.return_mask,
+            fmt,
+        ));
+    }
+
+    if let Some(gpu_bytes) = try_render_zarr_gpu(
+        engine,
+        store_url,
+        validator,
+        &sel_var.store_prefix,
+        selection,
+        &built,
+        &src,
+        dst_bounds,
+        dst_epsg,
+        out_w,
+        out_h,
+        q,
+        &spec,
+        fmt,
+    ) {
+        engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+        return Ok(gpu_bytes);
+    }
+
+    let step_x = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
+    let halo = if poly_mask.is_none() {
+        match spec.alg {
+            Some(ZarrAlg::DemStencil { alg, .. }) => {
+                alg.halo_pixels_for_pixel_size(step_x.abs().max(1e-9)).max(1) as usize
+            }
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    let mode = q.resample_mode();
+    if halo > 0
+        && let Some(halo_built) = build_zarr_rect_coords(
+            dst_crs,
+            Some(dst_epsg),
+            dst_bounds,
+            geo,
+            ifd_w,
+            ifd_h,
+            out_w,
+            out_h,
+            halo,
+            None,
+            false,
+        )?
+    {
+        if halo_built.wx0 >= built.wx0
+            && halo_built.wy0 >= built.wy0
+            && halo_built.wx1 <= built.wx1
+            && halo_built.wy1 <= built.wy1
+        {
+            let plane = halo_built.coords.sample_plane_cpu(
+                &src,
+                halo_built.grid_w,
+                halo_built.grid_h,
+                mode,
+            );
+            return Ok(encode_zarr_plane_with_halo(
+                &plane, out_w, out_h, halo, dst_bounds, dst_epsg, q, &spec, fmt,
+            ));
+        }
+        let wb_h = read_zarr_window_for_query(
+            store,
+            sel_var,
+            selection,
+            halo_built.wx0,
+            halo_built.wy0,
+            halo_built.wx1,
+            halo_built.wy1,
+            16,
+            &caps,
+            q,
+        )
+        .await?;
+        let refs_h = wb_h.block_refs();
+        let src_h = configure_band_source(&wb_h, &refs_h, sel_var.meta.dtype, q, selection);
+        let plane = halo_built.coords.sample_plane_cpu(
+            &src_h,
+            halo_built.grid_w,
+            halo_built.grid_h,
+            mode,
+        );
+        return Ok(encode_zarr_plane_with_halo(
+            &plane, out_w, out_h, halo, dst_bounds, dst_epsg, q, &spec, fmt,
+        ));
+    }
+
+    let plane = built
+        .coords
+        .sample_plane_cpu(&src, built.grid_w, built.grid_h, mode);
+    Ok(encode_zarr_plane(
+        &plane, out_w, out_h, dst_bounds, dst_epsg, q, &spec, fmt,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn render_zarr_rect_bytes(
+    engine: &TileEngine,
+    store_url: &str,
+    validator: &str,
     store: &ServerZarrStore,
     sel_var: &cogzilla_zarr::SelectedVariable<'_>,
     geo: &ZarrGeo,
@@ -3719,72 +4322,24 @@ async fn render_zarr_rect_bytes(
     q: &ZarrQuery,
     fmt: OutputFormat,
 ) -> Result<Bytes, ZarrError> {
-    if matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32)
-        && let Some(out_dtype) = zarr_wide_f64_dtype(sel_var.meta, q, selection)
-    {
-        let _spec = ZarrRenderSpec::from_query(q)?;
-        let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
-        let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-        let Some(built) = build_zarr_rect_coords(
-            dst_crs,
-            Some(dst_epsg),
-            dst_bounds,
-            geo,
-            ifd_w,
-            ifd_h,
-            out_w,
-            out_h,
-            0,
-            None,
-            false,
-        )?
-        else {
-            return Err(ZarrError::NotFound {
-                key: "requested bbox/tile lies outside Zarr dataset bounds".into(),
-            });
-        };
-        let caps = ZarrCaps::from_env();
-        let wb = read_zarr_window_for_query(
-            store,
-            sel_var,
-            selection,
-            built.wx0,
-            built.wy0,
-            built.wx1,
-            built.wy1,
-            16,
-            &caps,
-            q,
-        )
-        .await?;
-        let refs = wb.block_refs();
-        let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, selection);
-        let vals = built.coords.sample_plane_cpu_f64(&src, built.grid_w, built.grid_h, q.resample_mode());
-        return Ok(encode_zarr_f64_plane(
-            &vals,
-            out_w,
-            out_h,
-            dst_bounds,
-            dst_epsg,
-            out_dtype,
-            q.return_mask,
-            fmt,
-        ));
-    }
-    let (plane, spec, halo) = render_zarr_rect_scalar_plane(
+    render_zarr_coords_to_bytes(
+        engine,
+        store_url,
+        validator,
         store,
         sel_var,
         geo,
         selection,
         dst_crs,
         dst_bounds,
+        dst_epsg,
         out_w,
         out_h,
-        q,
         None,
+        q,
+        fmt,
     )
-    .await?;
-    Ok(encode_zarr_plane_with_halo(&plane, out_w, out_h, halo, dst_bounds, dst_epsg, q, &spec, fmt))
+    .await
 }
 
 fn zarr_contour_spec(q: &ZarrQuery) -> Result<crate::stats::contours::ContourExtractSpec, ZarrError> {
@@ -3951,6 +4506,9 @@ async fn handle_get_contours(
 
 #[allow(clippy::too_many_arguments)]
 async fn render_zarr_rect(
+    engine: &TileEngine,
+    store_url: &str,
+    validator: &str,
     store: &ServerZarrStore,
     sel_var: &cogzilla_zarr::SelectedVariable<'_>,
     geo: &ZarrGeo,
@@ -3967,6 +4525,9 @@ async fn render_zarr_rect(
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let body = render_zarr_rect_bytes(
+        engine,
+        store_url,
+        validator,
         store,
         sel_var,
         geo,
@@ -4317,6 +4878,9 @@ fn encode_zarr_plane_with_halo(
                         rgba[i * 4 + 3] = c[3];
                     }
                 }
+                if let Some(ref cf) = spec.color_formula {
+                    cf.apply_buffer_in_place(&mut rgba, 4);
+                }
             } else {
                 let cmap = if !q.colormap_explicit {
                     default_cmap.unwrap_or_else(|| q.colormap())
@@ -4324,10 +4888,21 @@ fn encode_zarr_plane_with_halo(
                     q.colormap()
                 };
                 let lut = cmap.lut();
+                let cf_lut: Option<[u8; 256]> = spec.color_formula.as_ref().map(|cf| {
+                    let mut t = [0u8; 256];
+                    for (idx, slot) in t.iter_mut().enumerate() {
+                        let (r, _, _) = cf.apply_rgb(idx as u8, idx as u8, idx as u8);
+                        *slot = r;
+                    }
+                    t
+                });
                 for (i, &val) in final_plane.iter().enumerate() {
                     if val.is_finite() {
                         let norm = ((val - rmin) / denom).clamp(0.0, 1.0);
-                        let idx = (norm * 255.0).round() as usize;
+                        let mut idx = (norm * 255.0).round() as usize;
+                        if let Some(ref t) = cf_lut {
+                            idx = t[idx] as usize;
+                        }
                         let c = lut.rgb[idx];
                         rgba[i * 4] = c[0];
                         rgba[i * 4 + 1] = c[1];
@@ -4335,9 +4910,6 @@ fn encode_zarr_plane_with_halo(
                         rgba[i * 4 + 3] = 255;
                     }
                 }
-            }
-            if let Some(ref cf) = spec.color_formula {
-                cf.apply_buffer_in_place(&mut rgba, 4);
             }
             encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, q.return_mask)
         }
@@ -4500,6 +5072,9 @@ async fn handle_preview(
         None => format!("zarr:preview:{out_w}x{out_h}?{raw_query}#{validator}"),
     };
     render_zarr_rect(
+        engine,
+        q.url.as_deref().unwrap_or(""),
+        &validator,
         &store,
         &sel_var,
         &geo,
@@ -4628,6 +5203,9 @@ async fn handle_bbox(
         None => format!("zarr:bbox:{bbox_str}:{out_w}x{out_h}?{raw_query}#{validator}"),
     };
     render_zarr_rect(
+        engine,
+        q.url.as_deref().unwrap_or(""),
+        &validator,
         &store,
         &sel_var,
         &geo,
@@ -4655,6 +5233,8 @@ async fn handle_bbox(
 #[derive(Clone)]
 pub(crate) struct OpenedZarrAsset {
     pub(crate) store: ServerZarrStore,
+    pub(crate) store_url: String,
+    pub(crate) validator: String,
     pub(crate) store_prefix: String,
     pub(crate) group_path: Option<String>,
     pub(crate) variable: String,
@@ -4681,7 +5261,7 @@ pub(crate) async fn open_zarr_asset(
     cube_vars_hint: Option<&[String]>,
     require_pinned: bool,
 ) -> Result<Arc<OpenedZarrAsset>, crate::engine::EngineError> {
-    let (store, hierarchy, _) = open_store_and_hierarchy_url(io, href)
+    let (store, hierarchy, validator) = open_store_and_hierarchy_url(io, href)
         .await
         .map_err(zarr_err_to_engine_err)?;
     let group = hierarchy
@@ -4743,6 +5323,8 @@ pub(crate) async fn open_zarr_asset(
 
     Ok(Arc::new(OpenedZarrAsset {
         store,
+        store_url: href.to_string(),
+        validator,
         store_prefix: sel_var.store_prefix,
         group_path: group_hint.map(str::to_string),
         variable: sel_var.name,
@@ -4845,6 +5427,7 @@ pub(crate) fn zarr_asset_covers_bbox(
 /// for multi-asset STAC compositing & band math.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sample_zarr_plane(
+    engine: &TileEngine,
     z: &OpenedZarrAsset,
     dst_bounds: [f64; 4],
     dst_crs: &CrsModel,
@@ -4900,6 +5483,34 @@ pub(crate) async fn sample_zarr_plane(
     }
     if let Some(nd) = effective_zarr_nodata(z.dtype, nodata_override) {
         src = src.with_nodata_override(Some(nd));
+    }
+
+    if let Some(ref gpu) = engine.gpu {
+        let zkey = crate::gpu_backend::ZarrGpuSourceKey {
+            store_url: &z.store_url,
+            store_validator: &z.validator,
+            array_path: &z.store_prefix,
+            pinned_slices: &z.pinned,
+            temporal_op: None,
+            temporal_slices: &[],
+            lon_wrap_shift: u32::from(built.lon_wrap_shift),
+        };
+        let cache_key = crate::gpu_backend::GpuBackend::zarr_slab_key(&zkey, 0, &src);
+        let coords = built.coords.as_bbox_coord_source(out_w as usize, out_h as usize);
+        if let Some(crate::gpu_backend::GpuBboxResult::Bytes(raw)) = gpu.try_render_bbox(
+            coords,
+            &crate::gpu_backend::GpuBboxBands::Single {
+                cache_key,
+                src: &src,
+            },
+            &crate::gpu_backend::GpuBboxOutput::F32 { resample },
+        ) {
+            engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+            return Ok(raw
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect());
+        }
     }
 
     Ok(built
@@ -5161,6 +5772,7 @@ pub(crate) async fn compute_zarr_asset_stats(
         let ow = ((ifd_w as f64 * scale).round() as u32).clamp(1, 4096);
         let oh = ((ifd_h as f64 * scale).round() as u32).clamp(1, 4096);
         sample_zarr_plane(
+            engine,
             z,
             z.geo.bounds,
             &z.geo.crs.model,
