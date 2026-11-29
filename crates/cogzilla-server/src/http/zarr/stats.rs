@@ -166,13 +166,27 @@ async fn compute_zarr_feature_stats(
         detail: "singular affine transform".into(),
     })?;
 
-    // Densify polygon rings directly into Zarr native pixel space
+    // Densify polygon rings and project lines/points into Zarr native pixel space.
     let is_geo = geo.crs.model.is_geographic();
     let mut px_polys: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
+    let mut px_lines: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut px_points: Vec<(f64, f64)> = Vec::new();
     let mut min_c = f64::INFINITY;
     let mut max_c = f64::NEG_INFINITY;
     let mut min_r = f64::INFINITY;
     let mut max_r = f64::NEG_INFINITY;
+    let mut win_max_c = f64::NEG_INFINITY;
+    let mut win_max_r = f64::NEG_INFINITY;
+    let mut include_pt = |c: f64, r: f64, pad_cell: bool| {
+        if c.is_finite() && r.is_finite() {
+            min_c = min_c.min(c);
+            max_c = max_c.max(c);
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+            win_max_c = win_max_c.max(if pad_cell { c.floor() + 1.0 } else { c });
+            win_max_r = win_max_r.max(if pad_cell { r.floor() + 1.0 } else { r });
+        }
+    };
     for poly in &mask.polygons {
         let mut rings = Vec::with_capacity(poly.len());
         for ring in poly {
@@ -187,16 +201,29 @@ async fn compute_zarr_feature_stats(
                 ring.len(),
             );
             for &(c, r) in &densified {
-                if c.is_finite() && r.is_finite() {
-                    min_c = min_c.min(c);
-                    max_c = max_c.max(c);
-                    min_r = min_r.min(r);
-                    max_r = max_r.max(r);
-                }
+                include_pt(c, r, false);
             }
             rings.push(densified);
         }
         px_polys.push(rings);
+    }
+    for line in &mask.lines {
+        let mut pts = Vec::with_capacity(line.len());
+        for &(lon, lat) in line {
+            let (sx, sy) = geo.crs.model.from_lonlat_deg(lon, lat);
+            let (c, r) = crs_to_pixel.forward(sx, sy);
+            include_pt(c, r, true);
+            pts.push((c, r));
+        }
+        if !pts.is_empty() {
+            px_lines.push(pts);
+        }
+    }
+    for &(lon, lat) in &mask.points {
+        let (sx, sy) = geo.crs.model.from_lonlat_deg(lon, lat);
+        let (c, r) = crs_to_pixel.forward(sx, sy);
+        include_pt(c, r, true);
+        px_points.push((c, r));
     }
 
     if !min_c.is_finite() || max_c < 0.0 || max_r < 0.0 || min_c >= ifd_w as f64 || min_r >= ifd_h as f64 {
@@ -207,8 +234,8 @@ async fn compute_zarr_feature_stats(
 
     let c0 = (min_c.floor().max(0.0) as usize).min(ifd_w.saturating_sub(1));
     let r0 = (min_r.floor().max(0.0) as usize).min(ifd_h.saturating_sub(1));
-    let c1 = (max_c.ceil().max(0.0) as usize).min(ifd_w);
-    let r1 = (max_r.ceil().max(0.0) as usize).min(ifd_h);
+    let c1 = (win_max_c.ceil().max(0.0) as usize).min(ifd_w);
+    let r1 = (win_max_r.ceil().max(0.0) as usize).min(ifd_h);
     let win_w = c1.saturating_sub(c0).max(1);
     let win_h = r1.saturating_sub(r0).max(1);
 
@@ -244,11 +271,18 @@ async fn compute_zarr_feature_stats(
         }
     }
 
-    let cov = rasterize_exact_coverage(&px_polys, &[], &[], c0, r0, win_w, win_h);
+    let cov = rasterize_exact_coverage(&px_polys, &px_lines, &px_points, c0, r0, win_w, win_h);
     let area_model = PixelAreaModel::build(&geo.crs.model, &geo.affine, c0, r0, win_w, win_h);
     let opts = q.stats_opts.as_ref().map_err(|detail| ZarrError::InvalidSelection {
         detail: detail.clone(),
     })?;
+    let geom_kind = if !px_polys.is_empty() {
+        ZonalGeomKind::Polygon
+    } else if !px_lines.is_empty() {
+        ZonalGeomKind::Line
+    } else {
+        ZonalGeomKind::Point
+    };
     let b1 = compute_weighted_band_stats_with_geom(
         &pixels,
         &cov,
@@ -256,7 +290,7 @@ async fn compute_zarr_feature_stats(
         win_h,
         &area_model,
         q.area_weighted,
-        ZonalGeomKind::Polygon,
+        geom_kind,
         None,
         None,
         &sel_var.name,
