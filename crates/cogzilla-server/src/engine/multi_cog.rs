@@ -26,7 +26,7 @@ impl TileEngine {
         &self,
         cogs: &[Arc<OpenedCog>],
         req: &TileRequest,
-        ortho: &crate::ortho::OrthoOptions,
+        ortho: &cogzilla_tiler::ortho::OrthoOptions,
     ) -> Result<Bytes, EngineError> {
         Box::pin(self.tiler.render_multi_cog_tile_with_ortho(cogs, req, ortho))
             .await

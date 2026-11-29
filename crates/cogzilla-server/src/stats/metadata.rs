@@ -19,7 +19,7 @@ pub fn build_cog_info(
 pub fn build_cog_info_with_ortho(
     engine: &TileEngine,
     cog: &OpenedCog,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, EngineError> {
     cogzilla_tiler::metadata::build_cog_info_with_ortho(&engine.tiler, cog, ortho)
         .map_err(Into::into)
@@ -35,7 +35,7 @@ pub fn build_cog_info_geojson(
 pub fn build_cog_info_geojson_with_ortho(
     engine: &TileEngine,
     cog: &OpenedCog,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, EngineError> {
     cogzilla_tiler::metadata::build_cog_info_geojson_with_ortho(&engine.tiler, cog, ortho)
         .map_err(Into::into)
@@ -68,7 +68,7 @@ pub fn build_tilejson_with_ortho(
     host: &str,
     tms: &str,
     raw_query: &str,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, EngineError> {
     cogzilla_tiler::metadata::build_tilejson_with_ortho(
         &engine.tiler,

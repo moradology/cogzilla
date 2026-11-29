@@ -317,7 +317,7 @@ pub(super) enum ArrayRule {
     #[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
     Selection {
         unscale: bool,
-        selection: super::pixel_selection::Selection,
+        selection: cogzilla_catalog::pixel_selection::Selection,
         index: bool,
     },
 }
@@ -330,7 +330,7 @@ impl ArrayRule {
         let emits_color_bytes = pq
             .algorithm
             .as_deref()
-            .and_then(crate::algorithms::lookup_algorithm)
+            .and_then(cogzilla_tiler::algorithms::lookup_algorithm)
             .is_some_and(|def| def.emits_color_bytes());
         if (!emits_color_bytes && shown(pq)) || !pq.asset_exprs.is_empty() {
             return None;
@@ -394,7 +394,7 @@ impl ArrayRule {
                 algorithm_type(name, *cast, read)
             }
             Self::Selection { selection, index, .. } => {
-                use super::pixel_selection::Selection;
+                use cogzilla_catalog::pixel_selection::Selection;
                 if selection.is_dispersion() {
                     Some(SampleType::Float64)
                 } else if matches!(selection, Selection::Count) {
@@ -480,9 +480,9 @@ impl ArrayRule {
 }
 
 /// The type TiTiler's algorithm `name` writes its output in, from the type `read` of the
-/// bands it works on (derived from [`crate::algorithms::ALGORITHMS`]).
+/// bands it works on (derived from [`cogzilla_tiler::algorithms::ALGORITHMS`]).
 fn algorithm_type(name: &str, cast: Option<SampleType>, read: SampleType) -> Option<SampleType> {
-    crate::algorithms::lookup_algorithm(name)?.out_dtype.resolve(cast, read)
+    cogzilla_tiler::algorithms::lookup_algorithm(name)?.out_dtype.resolve(cast, read)
 }
 
 #[cfg(test)]
@@ -686,7 +686,7 @@ mod tests {
 
     #[test]
     fn selection_and_math_dtype_matrix_is_uniform_across_families() {
-        use super::super::pixel_selection::Selection;
+        use cogzilla_catalog::pixel_selection::Selection;
         use SampleType as T;
 
         // Every family agrees on int32 / float32 / float64 band-math expressions.

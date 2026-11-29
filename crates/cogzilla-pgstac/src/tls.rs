@@ -168,7 +168,7 @@ fn pem_certificates(pem: &[u8]) -> Vec<Vec<u8>> {
     while let Some(start) = rest.find(BEGIN) {
         let after = &rest[start + BEGIN.len()..];
         let Some(end) = after.find(END) else { break };
-        if let Some(der) = base64_decode(&after[..end]) {
+        if let Some(der) = decode_pem_base64(&after[..end]) {
             out.push(der);
         }
         rest = &after[end + END.len()..];
@@ -176,29 +176,15 @@ fn pem_certificates(pem: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for b in input.bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
-            _ => return None,
-        };
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
+fn decode_pem_base64(input: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    let stripped: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    STANDARD.decode(&stripped).ok()
 }
 
 /// The roots a verifying mode trusts: the given PEM file, or the public web roots.
@@ -244,9 +230,12 @@ mod tests {
 
     #[test]
     fn base64_round_trips_standard_alphabet() {
-        assert_eq!(base64_decode("aGVsbG8gd29ybGQ=").unwrap(), b"hello world");
-        assert_eq!(base64_decode("aGVs\nbG8=").unwrap(), b"hello");
-        assert!(base64_decode("not*base64").is_none());
+        assert_eq!(
+            decode_pem_base64("aGVsbG8gd29ybGQ=").unwrap(),
+            b"hello world"
+        );
+        assert_eq!(decode_pem_base64("aGVs\nbG8=").unwrap(), b"hello");
+        assert!(decode_pem_base64("not*base64").is_none());
     }
 
     #[test]

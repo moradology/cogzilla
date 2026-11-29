@@ -7,9 +7,8 @@ pub use cogzilla_tiler::encode::{encode_auto_image, encode_rgba_output, encode_r
 
 use crate::engine::{EngineError, TileEngine};
 pub mod auto_rescale;
-pub mod histogram;
 pub use self::auto_rescale::AutoRescaleCache;
-pub use self::histogram::HistDtype;
+pub use cogzilla_zonal::histogram::HistDtype;
 
 mod band_stats;
 mod bbox;
@@ -24,8 +23,6 @@ pub(crate) use self::bbox::{render_bbox_impl_with_ortho, resolve_cog_grid_for_bb
 mod compute;
 mod metadata;
 pub mod point_batch;
-pub mod profile;
-mod polygon;
 
 pub(crate) use self::band_stats::{compute_f64_band_stats, gpu_band_stats_to_json};
 pub use self::band_stats::{
@@ -42,10 +39,10 @@ pub use self::metadata::{
     build_tilejson_with_ortho, build_wmts_capabilities, build_wmts_capabilities_multi,
 };
 pub(crate) use self::metadata::xml_escape;
-pub use self::polygon::{
+pub use cogzilla_zonal::polygon::{
     PolygonMask, extract_geojson_crs, zone_geometry_to_geojson, zone_value_to_json,
 };
-pub use crate::algorithms::{
+pub use cogzilla_tiler::algorithms::{
     SUPPORTED_ALGORITHMS, get_algorithm_json, is_supported_algorithm, list_algorithms_json,
 };
 
@@ -65,7 +62,7 @@ pub async fn query_point(
         lat,
         unscale,
         nodata_override,
-        &crate::ortho::OrthoOptions::default(),
+        &cogzilla_tiler::ortho::OrthoOptions::default(),
     )
     .await
 }
@@ -78,7 +75,7 @@ pub async fn query_point_with_ortho(
     lat: f64,
     unscale: bool,
     nodata_override: Option<f32>,
-    ortho: &crate::ortho::OrthoOptions,
+    ortho: &cogzilla_tiler::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, EngineError> {
     let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
         return Err(EngineError::NotFound(format!(

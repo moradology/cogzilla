@@ -86,7 +86,7 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats(
     max_size: u32,
     unscale: bool,
     nodata_override: Option<f32>,
-    method: crate::http::pixel_selection::Selection,
+    method: cogzilla_catalog::pixel_selection::Selection,
     quality_expr: Option<&str>,
     max_fold_bytes: usize,
     opts: &StatsOptions,

@@ -2,15 +2,15 @@
 //! unified across MosaicJSON and registered `SceneCatalog` / partitioned GeoParquet in #780).
 
 use super::*;
-use crate::catalog::CatalogScene;
+use cogzilla_catalog::catalog::CatalogScene;
 
 /// Build a [`CatalogQuery`] from per-request [`ParsedQuery`] parameters.
 pub(super) fn catalog_query_from_pq(
     pq: &ParsedQuery,
     bbox_3857: [f64; 4],
     grid: Option<cogzilla_raster::coverage::SampleGrid>,
-) -> crate::catalog::CatalogQuery {
-    crate::catalog::CatalogQuery {
+) -> cogzilla_catalog::catalog::CatalogQuery {
+    cogzilla_catalog::catalog::CatalogQuery {
         bbox_3857,
         grid,
         assets: pq.assets.clone(),
@@ -139,7 +139,7 @@ impl MosaicEndpoint {
                 let cat = resolve_geoparquet_catalog(
                     engine,
                     url,
-                    crate::geoparquet_catalog::GeoparquetOptions::default(),
+                    cogzilla_catalog::geoparquet::GeoparquetOptions::default(),
                 )
                 .await?;
                 Ok(ResolvedMosaic::Catalog {
@@ -494,11 +494,11 @@ where
                 .or_else(|| {
                     spec.get("url")
                         .and_then(|v| v.as_str())
-                        .filter(|u| crate::geoparquet_catalog::is_geoparquet_catalog_uri(u))
+                        .filter(|u| cogzilla_catalog::geoparquet::is_geoparquet_catalog_uri(u))
                 })
             {
                 let opts = geoparquet_opts_from_json(&spec);
-                crate::geoparquet_catalog::GeoparquetCatalog::open(
+                cogzilla_catalog::geoparquet::GeoparquetCatalog::open(
                     Arc::clone(&engine.store),
                     gp_url,
                     opts,
@@ -551,7 +551,7 @@ where
             (tms, zs, xs, ys, parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys))
         });
         if pq.urls.len() == 1
-            && crate::geoparquet_catalog::is_geoparquet_catalog_uri(&pq.urls[0])
+            && cogzilla_catalog::geoparquet::is_geoparquet_catalog_uri(&pq.urls[0])
             && let Some((tms, zs, xs, ys, Some(_), Some(_), Some(_))) = parsed
         {
             let endpoint = MosaicEndpoint::StatelessGeoParquet {
@@ -2120,8 +2120,8 @@ fn parse_string_list_json(v: &serde_json::Value) -> Vec<String> {
     }
 }
 
-fn geoparquet_opts_from_json(spec: &serde_json::Value) -> crate::geoparquet_catalog::GeoparquetOptions {
-    let mut opts = crate::geoparquet_catalog::GeoparquetOptions::default();
+fn geoparquet_opts_from_json(spec: &serde_json::Value) -> cogzilla_catalog::geoparquet::GeoparquetOptions {
+    let mut opts = cogzilla_catalog::geoparquet::GeoparquetOptions::default();
     if let Some(v) = spec.get("assets") {
         opts.assets = parse_string_list_json(v);
     }
@@ -2139,9 +2139,9 @@ fn geoparquet_opts_from_json(spec: &serde_json::Value) -> crate::geoparquet_cata
 
 pub(super) fn geoparquet_opts_from_query(
     raw_query: &str,
-) -> crate::geoparquet_catalog::GeoparquetOptions {
+) -> cogzilla_catalog::geoparquet::GeoparquetOptions {
     let pq = super::query::parse_query(Some(raw_query));
-    let mut opts = crate::geoparquet_catalog::GeoparquetOptions::default();
+    let mut opts = cogzilla_catalog::geoparquet::GeoparquetOptions::default();
     if !pq.assets.is_empty() {
         opts.assets = pq.assets;
     }
@@ -2160,11 +2160,11 @@ pub(super) fn geoparquet_opts_from_query(
 pub(super) async fn resolve_geoparquet_catalog(
     engine: &TileEngine,
     url: &str,
-    opts: crate::geoparquet_catalog::GeoparquetOptions,
-) -> Result<Arc<crate::geoparquet_catalog::GeoparquetCatalog>, EngineError> {
+    opts: cogzilla_catalog::geoparquet::GeoparquetOptions,
+) -> Result<Arc<cogzilla_catalog::geoparquet::GeoparquetCatalog>, EngineError> {
     let key = if opts.assets.is_empty()
         && opts.collections.is_empty()
-        && opts.scan_limit == crate::geoparquet_catalog::GeoparquetOptions::default().scan_limit
+        && opts.scan_limit == cogzilla_catalog::geoparquet::GeoparquetOptions::default().scan_limit
         && !opts.sort_by_datetime
     {
         url.to_string()
@@ -2180,7 +2180,7 @@ pub(super) async fn resolve_geoparquet_catalog(
     if let Some(cached) = engine.geoparquet_cache.get(&key) {
         return Ok(cached.value().clone());
     }
-    let cat = crate::geoparquet_catalog::GeoparquetCatalog::open(
+    let cat = cogzilla_catalog::geoparquet::GeoparquetCatalog::open(
         Arc::clone(&engine.store),
         url,
         opts,

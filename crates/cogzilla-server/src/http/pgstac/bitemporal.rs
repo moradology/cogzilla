@@ -14,9 +14,9 @@ use hyper::header::{CONTENT_TYPE, HeaderValue};
 use hyper::{StatusCode};
 use serde_json::{Value, json};
 
-use crate::catalog::DatetimeRange;
+use cogzilla_catalog::catalog::DatetimeRange;
 use crate::engine::{BandRequest, EngineError, TileEngine};
-use crate::http::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_catalog::pixel_selection::{Fold, Selected, Selection};
 use crate::http::{
     ParsedQuery, Resp, apply_unscale_cogs, aspect_preserving_dims, attach_tile_geo_headers,
     attach_x_assets, build_stats_options, build_tile_request, expression_parts, parse_ext_format,
@@ -616,7 +616,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
                         if let Some(ref qe) = query.quality_expr {
                             match nf.with_quality_expr(Some(qe)) {
                                 Ok(x) => nf = x,
-                                Err(e) => return engine_error(&e),
+                                Err(e) => return engine_error(&EngineError::from(e)),
                             }
                         }
                         fold.insert(nf)
@@ -669,7 +669,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
             Ok(v) => v,
             Err(e) => return engine_error(&e),
         };
-        let prog = match crate::http::point_expr::Program::parse(&rewritten, row.len()) {
+        let prog = match cogzilla_catalog::point_expr::Program::parse(&rewritten, row.len()) {
             Ok(p) => p,
             Err(e) => return bad_request(e),
         };

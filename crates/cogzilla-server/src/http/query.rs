@@ -8,7 +8,7 @@
 use cogzilla_kernel::{ColorFormula, ColormapName, ResampleMode};
 
 use crate::engine::EngineError;
-use super::pixel_selection::Selection;
+use cogzilla_catalog::pixel_selection::Selection;
 
 use super::{
     algorithm_params, parse_bbox4, parse_coord_crs_with_epsg, parse_ext_format,
@@ -505,8 +505,8 @@ pub(crate) struct ParsedQuery {
     /// Optional GeoTIFF / COG output encoding parameters (`?tiff_compression=`, `?tiff_predictor=`,
     /// `?tiff_tiled=`, `?tiff_tile_size=`, `?tiff_overviews=`). Defaults preserve legacy
     /// uncompressed Classic single-strip GeoTIFFs.
-    pub(crate) tiff_compression: crate::geotiff::GeoTiffCompression,
-    pub(crate) tiff_predictor: crate::geotiff::GeoTiffPredictor,
+    pub(crate) tiff_compression: cogzilla_kernel::geotiff::GeoTiffCompression,
+    pub(crate) tiff_predictor: cogzilla_kernel::geotiff::GeoTiffPredictor,
     pub(crate) tiff_tiled: bool,
     pub(crate) tiff_tile_size: Option<u32>,
     pub(crate) tiff_overviews: bool,
@@ -619,23 +619,23 @@ impl ParsedQuery {
         Ok(Vec::new())
     }
 
-    /// Build the [`crate::geotiff::GeoTiffWriteOptions`] from `?tiff_*` query parameters.
+    /// Build the [`cogzilla_kernel::geotiff::GeoTiffWriteOptions`] from `?tiff_*` query parameters.
     #[inline]
-    pub(crate) fn geotiff_write_options(&self) -> crate::geotiff::GeoTiffWriteOptions {
-        crate::geotiff::GeoTiffWriteOptions {
+    pub(crate) fn geotiff_write_options(&self) -> cogzilla_kernel::geotiff::GeoTiffWriteOptions {
+        cogzilla_kernel::geotiff::GeoTiffWriteOptions {
             compression: self.tiff_compression,
             predictor: self.tiff_predictor,
             tile_size: self.tiff_tile_size.or_else(|| self.tiff_tiled.then_some(256)),
             overviews: self.tiff_overviews,
-            ..crate::geotiff::GeoTiffWriteOptions::default()
+            ..cogzilla_kernel::geotiff::GeoTiffWriteOptions::default()
         }
     }
 }
 
 impl ParsedQuery {
     #[inline]
-    pub(crate) fn ortho_options(&self) -> crate::ortho::OrthoOptions {
-        crate::ortho::OrthoOptions {
+    pub(crate) fn ortho_options(&self) -> cogzilla_tiler::ortho::OrthoOptions {
+        cogzilla_tiler::ortho::OrthoOptions {
             rpc_override: self.rpc_override,
             rpc_height: self.rpc_height,
             dem_url: self.dem_url.clone(),
@@ -989,8 +989,8 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         pixel_selection_c: None,
         pixel_selection_d: None,
         datetimes: Vec::new(),
-        tiff_compression: crate::geotiff::GeoTiffCompression::None,
-        tiff_predictor: crate::geotiff::GeoTiffPredictor::Auto,
+        tiff_compression: cogzilla_kernel::geotiff::GeoTiffCompression::None,
+        tiff_predictor: cogzilla_kernel::geotiff::GeoTiffPredictor::Auto,
         tiff_tiled: false,
         tiff_tile_size: None,
         tiff_overviews: false,
@@ -1929,24 +1929,24 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
             "tiff_compression" => {
                 let dec = percent_decode(v).to_ascii_lowercase();
                 match dec.as_str() {
-                    "none" => pq.tiff_compression = crate::geotiff::GeoTiffCompression::None,
+                    "none" => pq.tiff_compression = cogzilla_kernel::geotiff::GeoTiffCompression::None,
                     "deflate" | "zlib" => {
-                        pq.tiff_compression = crate::geotiff::GeoTiffCompression::Deflate;
+                        pq.tiff_compression = cogzilla_kernel::geotiff::GeoTiffCompression::Deflate;
                     }
-                    "zstd" => pq.tiff_compression = crate::geotiff::GeoTiffCompression::Zstd,
+                    "zstd" => pq.tiff_compression = cogzilla_kernel::geotiff::GeoTiffCompression::Zstd,
                     _ => bad("expected none, deflate, or zstd"),
                 }
             }
             "tiff_predictor" => {
                 let dec = percent_decode(v).to_ascii_lowercase();
                 match dec.as_str() {
-                    "auto" => pq.tiff_predictor = crate::geotiff::GeoTiffPredictor::Auto,
-                    "1" | "none" => pq.tiff_predictor = crate::geotiff::GeoTiffPredictor::None,
+                    "auto" => pq.tiff_predictor = cogzilla_kernel::geotiff::GeoTiffPredictor::Auto,
+                    "1" | "none" => pq.tiff_predictor = cogzilla_kernel::geotiff::GeoTiffPredictor::None,
                     "2" | "horizontal" => {
-                        pq.tiff_predictor = crate::geotiff::GeoTiffPredictor::Horizontal;
+                        pq.tiff_predictor = cogzilla_kernel::geotiff::GeoTiffPredictor::Horizontal;
                     }
                     "3" | "floating_point" | "fp" => {
-                        pq.tiff_predictor = crate::geotiff::GeoTiffPredictor::FloatingPoint;
+                        pq.tiff_predictor = cogzilla_kernel::geotiff::GeoTiffPredictor::FloatingPoint;
                     }
                     _ => bad("expected auto, 1 (none), 2 (horizontal), or 3 (floating_point)"),
                 }
@@ -1981,7 +1981,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         && let Some(default_crop) = pq
             .algorithm
             .as_deref()
-            .and_then(crate::algorithms::lookup_algorithm)
+            .and_then(cogzilla_tiler::algorithms::lookup_algorithm)
             .and_then(|def| def.dem_margin)
     {
         let crop = pq.alg_buffer.unwrap_or(default_crop).min(pq.buffer);
@@ -1995,7 +1995,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
     }
     if pq.algorithm_error.is_none()
         && let (Some(alg), Some(r)) = (pq.algorithm.as_deref(), pq.radius)
-        && let Some(def) = crate::algorithms::lookup_algorithm(alg)
+        && let Some(def) = cogzilla_tiler::algorithms::lookup_algorithm(alg)
         && let Some(pdef) = def.params.iter().find(|p| p.name == "radius")
     {
         let rf = f64::from(r);
@@ -2335,7 +2335,7 @@ mod tests {
 
     #[test]
     fn tiff_options_parsing_and_validation() {
-        use crate::geotiff::{GeoTiffCompression, GeoTiffPredictor, GeoTiffWriteOptions};
+        use cogzilla_kernel::geotiff::{GeoTiffCompression, GeoTiffPredictor, GeoTiffWriteOptions};
 
         let def = parse_query(Some("url=a.tif"));
         assert!(def.errors.is_empty());

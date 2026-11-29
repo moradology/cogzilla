@@ -10,7 +10,7 @@ use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
 use cogzilla_zarr::{ArrayMeta, ZarrGeo, ZarrStore};
 
-use crate::catalog::SceneCatalog;
+use cogzilla_catalog::catalog::SceneCatalog;
 use crate::engine::{EngineError, TileEngine};
 use crate::stats::extract_geojson_crs;
 use crate::stats::point_batch::sample_cog_points_at_ifd;
@@ -18,15 +18,15 @@ use crate::stats::point_batch::{
     SampledPointMatrix, normalize_batch_coords, sample_cog_points_at_ifd_with_ortho,
     sample_zarr_points,
 };
-use crate::stats::profile::{
+use cogzilla_tiler::profile::{
     DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileSampling, discretize_geodesic_profile,
     discretize_native_profile, normalize_profile_parts, parse_profile_body, parse_profile_params,
     select_cog_profile_ifd,
 };
 
 use super::mosaicjson::catalog_query_from_pq;
-use super::pixel_selection::{Fold, Selection};
-use super::point_expr::Program as PointProgram;
+use cogzilla_catalog::pixel_selection::{Fold, Selection};
+use cogzilla_catalog::point_expr::Program as PointProgram;
 use super::{
     ParsedQuery, expression_parts, names_in_expression, open_query_urls, prepare_mosaic_pq,
     stac_entry_options,
@@ -1441,7 +1441,7 @@ pub(super) fn prepare_zarr_profile(
 
     match params.sampling {
         ProfileSampling::NativeGrid => {
-            let prof = crate::stats::profile::discretize_native_profile_zarr(
+            let prof = cogzilla_tiler::profile::discretize_native_profile_zarr(
                 &norm_parts,
                 is_multi,
                 base_geo,

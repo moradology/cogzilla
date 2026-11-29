@@ -6,7 +6,7 @@ use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::ResampleMode;
 
-use crate::catalog::SceneCatalog;
+use cogzilla_catalog::catalog::SceneCatalog;
 
 use super::{BandRequest, EngineError, TileEngine, TileRequest};
 

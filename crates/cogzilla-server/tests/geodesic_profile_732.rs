@@ -9,10 +9,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_proj::{CrsModel, geodesic_inverse};
-use cogzilla_server::catalog::tile_to_quadkey;
+use cogzilla_catalog::catalog::tile_to_quadkey;
 use cogzilla_server::engine::TileEngine;
 use cogzilla_server::http::handle_request;
-use cogzilla_server::stats::profile::select_cog_profile_ifd;
+use cogzilla_tiler::profile::select_cog_profile_ifd;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode};
 use serde_json::{Value, json};

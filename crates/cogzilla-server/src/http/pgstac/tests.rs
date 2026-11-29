@@ -600,9 +600,9 @@ fn bands_are_painted_as_titiler_encodes_them() {
 fn band_math_is_held_to_what_a_tile_needs() {
     let bands = [vec![1.0f32; 4]];
     // Results, length and nesting all come from a URL.
-    let many = vec!["b1"; super::super::point_expr::MAX_RESULTS + 1].join(";");
+    let many = vec!["b1"; cogzilla_catalog::point_expr::MAX_RESULTS + 1].join(";");
     assert!(band_math(&many, &bands).unwrap_err().to_string().contains("results"));
-    let long = format!("b1{}", "+b1".repeat(super::super::point_expr::MAX_EXPRESSION_BYTES / 3));
+    let long = format!("b1{}", "+b1".repeat(cogzilla_catalog::point_expr::MAX_EXPRESSION_BYTES / 3));
     assert!(band_math(&long, &bands).unwrap_err().to_string().contains("longer"));
     let deep = format!("{}b1{}", "(".repeat(1000), ")".repeat(1000));
     assert!(band_math(&deep, &bands).unwrap_err().to_string().contains("nests"));
@@ -1112,7 +1112,7 @@ fn item_pictures_with_options_on_assets_go_to_the_search_routes() {
 
 #[test]
 fn an_array_asked_for_as_a_geotiff_is_one() {
-    let opts = crate::geotiff::GeoTiffWriteOptions::default();
+    let opts = cogzilla_kernel::geotiff::GeoTiffWriteOptions::default();
     let npy = npy_array(&[1.0, f32::NAN, 3.0, 4.0], 2, 2, 1, SampleType::Uint16, true, None);
     let (tiff, kind) = as_geotiff((npy.clone(), "application/x-binary"), true, [8.0, 45.0, 9.0, 46.0], 4326, true, opts);
     assert_eq!(kind, super::super::GEOTIFF_CONTENT_TYPE);
@@ -1642,7 +1642,7 @@ fn algorithms_on_a_mosaic_s_bands() {
 
 #[test]
 fn every_advertised_algorithm_is_applied_on_both_route_stacks() {
-    use crate::algorithms::{ALGORITHMS, AlgorithmId};
+    use cogzilla_tiler::algorithms::{ALGORITHMS, AlgorithmId};
     use crate::engine::BandRequest;
     use cogzilla_raster::SampleType;
 
@@ -1655,7 +1655,7 @@ fn every_advertised_algorithm_is_applied_on_both_route_stacks() {
     let one_band = vec![plane(10.0)];
 
     for def in ALGORITHMS {
-        if def.kind == crate::algorithms::AlgorithmKind::Vector {
+        if def.kind == cogzilla_tiler::algorithms::AlgorithmKind::Vector {
             let pq = super::super::parse_query(Some(&format!("algorithm={}", def.name)));
             assert!(
                 super::super::build_band_request(&pq, 1, SampleType::Float32).is_err(),
@@ -1900,7 +1900,7 @@ fn in_raster_type_clamps_packed_overshoot_to_storable_range() {
 #[test]
 fn pgstac_spatial_expressions_reject_point_and_route_away_from_planes_preferred() {
     for op in ["focal_max(b1, 2)", "focal_min(b1, 2)", "focal_mean(b1, 2)", "focal_std(b1, 2)", "dx(b1)", "dy(b1)", "grad(b1)"] {
-        let Err(err) = super::super::point_expr::Program::parse(op, 2) else {
+        let Err(err) = cogzilla_catalog::point_expr::Program::parse(op, 2) else {
             panic!("expected point_expr error for {op}");
         };
         let fn_name = op.split('(').next().unwrap();

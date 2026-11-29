@@ -64,13 +64,23 @@ impl StacRasterAsset {
     pub(crate) fn wgs84_bounds_with_ortho(
         &self,
         engine: &TileEngine,
-        ortho: &crate::ortho::OrthoOptions,
+        ortho: &cogzilla_tiler::ortho::OrthoOptions,
     ) -> Result<[f64; 4], EngineError> {
         match self {
             StacRasterAsset::Cog(cog) => {
-                crate::ortho::cog_wgs84_bounds_with_ortho(engine, cog, ortho)
+                cogzilla_tiler::ortho::cog_wgs84_bounds_with_ortho(&engine.tiler, cog, ortho)
+                    .map_err(Into::into)
             }
             StacRasterAsset::Zarr(z) => Ok(z.wgs84_bounds),
+        }
+    }
+
+    pub(crate) fn to_tiler_asset(&self) -> cogzilla_tiler::stac::StacRasterAsset {
+        match self {
+            StacRasterAsset::Cog(cog) => cogzilla_tiler::stac::StacRasterAsset::Cog(Arc::clone(cog)),
+            StacRasterAsset::Zarr(z) => {
+                cogzilla_tiler::stac::StacRasterAsset::Zarr(Arc::new(ServerZarrStub(Arc::clone(z))))
+            }
         }
     }
 }
@@ -605,15 +615,8 @@ pub(crate) fn finalize_multi_epoch_expr(
     }
 
     // Mixed COG + Zarr path: wrap Zarr handles as 1-band stubs for finalize_multi_epoch_expr.
-    let stubs: Vec<cogzilla_tiler::stac::StacRasterAsset> = assets
-        .iter()
-        .map(|a| match a {
-            StacRasterAsset::Cog(c) => cogzilla_tiler::stac::StacRasterAsset::Cog(Arc::clone(c)),
-            StacRasterAsset::Zarr(z) => cogzilla_tiler::stac::StacRasterAsset::Zarr(Arc::new(
-                ServerZarrStub(Arc::clone(z)),
-            )),
-        })
-        .collect();
+    let stubs: Vec<cogzilla_tiler::stac::StacRasterAsset> =
+        assets.iter().map(StacRasterAsset::to_tiler_asset).collect();
     let (_, slot_bands, rw, descs) = cogzilla_tiler::stac::finalize_multi_epoch_expr(
         items,
         plan,
@@ -639,47 +642,8 @@ pub(crate) fn finalize_multi_epoch_expr(
     Ok((expanded, slot_bands, rw, descs))
 }
 
-/// Thin [`cogzilla_tiler::zarr_seam::ZarrAssetOpener`] bridging `crate::http::zarr::open_zarr_asset`
-/// so `StacReader<CogStore>` opens Zarr STAC assets before #855 (`ZarrReader<S>`) merges.
-#[allow(dead_code)]
-pub(crate) struct ServerZarrAssetOpener;
-
-impl cogzilla_tiler::zarr_seam::ZarrAssetOpener<cogzilla_io::CogStore> for ServerZarrAssetOpener {
-    fn open_zarr_asset<'a>(
-        &'a self,
-        store: &'a cogzilla_io::CogStore,
-        uri: &'a str,
-        variable: Option<&'a str>,
-        group: Option<&'a str>,
-    ) -> cogzilla_tiler::BoxZarrFuture<
-        'a,
-        Result<Arc<dyn cogzilla_tiler::ZarrAssetHandle>, cogzilla_tiler::TilerError>,
-    > {
-        let store = Arc::new(store.clone());
-        let uri = uri.to_string();
-        let variable = variable.map(str::to_string);
-        let group = group.map(str::to_string);
-        Box::pin(async move {
-            let zarr = crate::http::zarr::open_zarr_asset(
-                &store,
-                &uri,
-                variable.as_deref(),
-                group.as_deref(),
-                &[],
-                None,
-                true,
-                None,
-                false,
-            )
-            .await
-            .map_err(engine_err_to_tiler)?;
-            Ok(Arc::new(ServerZarrStub(zarr)) as Arc<dyn cogzilla_tiler::ZarrAssetHandle>)
-        })
-    }
-}
-
 /// Minimal `ZarrAssetHandle` bridge over `crate::http::zarr::OpenedZarrAsset` so `cogzilla-tiler`
-/// can work with server Zarr assets before #855 (`ZarrReader<S>`) merges.
+/// can work with server Zarr assets.
 pub(crate) struct ServerZarrStub(pub Arc<OpenedZarrAsset>);
 
 impl cogzilla_tiler::zarr_seam::ZarrAssetHandle for ServerZarrStub {

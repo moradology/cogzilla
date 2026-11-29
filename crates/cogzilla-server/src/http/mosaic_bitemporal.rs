@@ -13,12 +13,12 @@ use cogzilla_raster::coverage::SampleGrid;
 use hyper::{Method, StatusCode};
 use serde_json::Value;
 
-use crate::catalog::{DatetimeRange, SceneCatalog, load_catalog_json_str, wgs84_bbox_to_3857};
+use cogzilla_catalog::catalog::{DatetimeRange, SceneCatalog, load_catalog_json_str, wgs84_bbox_to_3857};
 use crate::engine::{BandRequest, EngineError, TileEngine};
 use crate::stats::point_batch::{
     SampledPointMatrix, normalize_batch_coords, sample_cog_points_at_ifd,
 };
-use crate::stats::profile::{
+use cogzilla_tiler::profile::{
     MAX_PROFILE_OUTPUT_SAMPLES, ProfileSampling, discretize_geodesic_profile,
     discretize_native_profile, normalize_profile_parts, parse_profile_body, parse_profile_params,
     select_cog_profile_ifd,
@@ -29,7 +29,7 @@ use super::analytics::{
     apply_batch_expression, build_points_response_json, build_profile_response_json,
     parse_points_body,
 };
-use super::pixel_selection::{Fold, Selected, Selection};
+use cogzilla_catalog::pixel_selection::{Fold, Selected, Selection};
 use super::query::EpochWindow;
 use super::{
     MAX_MEDIAN_BUFFER_BYTES, MAX_POST_BODY_BYTES, ParsedQuery, Resp, apply_unscale_cogs,
@@ -49,7 +49,7 @@ pub(super) async fn resolve_mosaic_catalog_for_url(
     raw_query: &str,
 ) -> Result<Arc<dyn SceneCatalog>, EngineError> {
     cogzilla_io::check_uri_allowed(uri)?;
-    if crate::geoparquet_catalog::is_geoparquet_path(uri) {
+    if cogzilla_catalog::geoparquet::is_geoparquet_path(uri) {
         let opts = super::mosaicjson::geoparquet_opts_from_query(raw_query);
         let cat = super::mosaicjson::resolve_geoparquet_catalog(engine, uri, opts).await?;
         return Ok(cat as Arc<dyn SceneCatalog>);
@@ -852,7 +852,7 @@ pub(super) async fn handle_temporal_mosaic_point(
     }
     let (rewritten, _, _) =
         crate::stac::rewrite_temporal_window_expr(expr_raw, &window_bands, None)?;
-    let prog = super::point_expr::Program::parse(&rewritten, stacked_row.len())
+    let prog = cogzilla_catalog::point_expr::Program::parse(&rewritten, stacked_row.len())
         .map_err(EngineError::BadRequest)?;
     let n_parts = prog.len();
     let orig_parts: Vec<String> = expression_parts(expr_raw).map(str::to_string).collect();

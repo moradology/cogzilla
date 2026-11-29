@@ -22,11 +22,10 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::engine::TileEngine;
-use crate::geotiff::GeoTiffWriteOptions;
+use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
 use super::html::append_vary_accept;
 use super::{parse_u8_like, parse_u32_like, parse_y_scale_ext, percent_decode};
 
-mod grid;
 mod metadata;
 mod stats;
 mod timeseries;
@@ -1265,7 +1264,7 @@ async fn handle_tile(
                     || q.custom_colormap_json.is_some()
                     || q.color_formula.is_some());
             let body = if !use_wide_f64 && tile_size == 256 && !q.needs_general_render() && !styled_tif {
-                let plan = grid::build_zarr_tile_plan::<256>(
+                let plan = cogzilla_tiler::zarr::grid::build_zarr_tile_plan::<256>(
                     tms_id,
                     TileCoord { z, x, y },
                     &dst_crs,

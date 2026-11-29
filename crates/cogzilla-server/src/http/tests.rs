@@ -228,7 +228,7 @@ fn unrescaled_uint16_png_emits_16_bit_png_and_clamps_overshoot() {
         [0.0; 4],
         4326,
         true,
-        crate::geotiff::GeoTiffWriteOptions::default(),
+        cogzilla_kernel::geotiff::GeoTiffWriteOptions::default(),
     );
     assert_eq!(&png[..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
     // IHDR: byte 24 is bit depth (16), byte 25 is colour type (4 = Greyscale+Alpha).
@@ -588,7 +588,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
     assert_eq!(get_algorithm_json("bitonal").unwrap()["title"], "Transform an Image to Bitonal");
     assert!(matches!(
         get_algorithm_json("nonexistent"),
-        Err(EngineError::NotFound(_))
+        Err(cogzilla_tiler::TilerError::NotFound(_))
     ));
 
     // WMTSCapabilities.xml generation & XML escaping
@@ -1703,7 +1703,7 @@ async fn focal_morphological_expr_e2e_routes_and_point_guards() {
             raw_2band.extend_from_slice(&v.to_le_bytes());
         }
     }
-    let cog_bytes = crate::geotiff::encode_geotiff_f32(
+    let cog_bytes = cogzilla_kernel::geotiff::encode_geotiff_f32(
         w as u32,
         h as u32,
         &raw_2band,
@@ -1720,7 +1720,7 @@ async fn focal_morphological_expr_e2e_routes_and_point_guards() {
         .into_iter()
         .flat_map(f32::to_le_bytes)
         .collect();
-    let b04_bytes = crate::geotiff::encode_geotiff_f32(
+    let b04_bytes = cogzilla_kernel::geotiff::encode_geotiff_f32(
         64,
         64,
         &raw_b04,
@@ -1735,7 +1735,7 @@ async fn focal_morphological_expr_e2e_routes_and_point_guards() {
             raw_scl.extend_from_slice(&v.to_le_bytes());
         }
     }
-    let scl_bytes = crate::geotiff::encode_geotiff_f32(
+    let scl_bytes = cogzilla_kernel::geotiff::encode_geotiff_f32(
         32,
         32,
         &raw_scl,
