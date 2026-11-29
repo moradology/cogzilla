@@ -18,7 +18,7 @@ use hyper::{Method, Request, Response, StatusCode};
 
 pub(crate) mod algorithm_math;
 mod analytics;
-mod cog;
+pub(crate) mod cog;
 mod contours;
 mod algorithm_params;
 #[cfg(feature = "pgstac")]
@@ -27,7 +27,7 @@ pub(crate) mod array_type;
 #[cfg(test)]
 mod asset_query_pins;
 mod metrics;
-mod mosaicjson;
+pub(crate) mod mosaicjson;
 mod paint;
 mod pmtiles;
 mod html;
@@ -39,7 +39,7 @@ pub(crate) mod geo;
 mod point_expr;
 pub(crate) mod query;
 mod server;
-mod stac;
+pub(crate) mod stac;
 mod statistics;
 mod wms;
 pub(crate) mod zarr;
@@ -1577,7 +1577,7 @@ fn attach_x_failed_assets<B>(resp: &mut Response<B>, failed: &[String]) {
     }
 }
 
-fn parse_ext_format(
+pub(crate) fn parse_ext_format(
     ext: &str,
     webp_quality: Option<f32>,
     jpeg_quality: u8,

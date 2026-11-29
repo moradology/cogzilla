@@ -1691,3 +1691,151 @@ async fn render_scene_catalog_tile(
     }
     resp
 }
+
+/// Prepared in-process context for baking a spatial `SceneCatalog` (STAC-GeoParquet, MosaicJSON,
+/// or JSON feature collection) into PMTiles.
+pub(crate) struct MosaicBakeContext {
+    pub(crate) catalog: Arc<dyn crate::catalog::SceneCatalog>,
+    pub(crate) pq: ParsedQuery,
+    pub(crate) target_format: OutputFormat,
+    pub(crate) target_ext: String,
+    pub(crate) bounds_wgs84: [f64; 4],
+    pub(crate) auto_zoom_range: (u8, u8),
+}
+
+pub(crate) async fn prepare_mosaic_bake(
+    engine: &TileEngine,
+    catalog: Arc<dyn crate::catalog::SceneCatalog>,
+    mut pq: ParsedQuery,
+    target_ext: &str,
+) -> Result<MosaicBakeContext, EngineError> {
+    if !pq.errors.is_empty() {
+        return Err(EngineError::BadRequest(pq.errors.join("; ")));
+    }
+    let (target_format, ct) = parse_ext_format(target_ext, pq.webp_quality, pq.jpeg_quality)?;
+    validate_mosaic_tile_params(&pq, pq.tile_size)?;
+
+    let bounds_wgs84 = catalog
+        .bounds_wgs84()
+        .unwrap_or([-180.0, -85.051_128_78, 180.0, 85.051_128_78]);
+
+    // Resolve `auto` / percentile rescale once upfront using a representative scene from the catalog.
+    if pq.has_percentile_rescale() {
+        let bbox_3857 = crate::catalog::wgs84_bbox_to_3857(bounds_wgs84);
+        let sample_urls = catalog
+            .query_bbox_3857_async(bbox_3857[0], bbox_3857[1], bbox_3857[2], bbox_3857[3], None)
+            .await?;
+        if let Ok(first_cog) = open_first_mosaic_cog(engine, &sample_urls).await {
+            let db = data_band_count(first_cog.index.full_res());
+            let st = first_cog.index.full_res().sample_type;
+            let _ = crate::stats::auto_rescale::resolve_cog_rescale(
+                engine,
+                &mut pq,
+                &[first_cog],
+                None,
+                db,
+                st,
+                target_format,
+                ct,
+            )
+            .await?;
+        }
+    }
+
+    // Derive zoom range if not explicitly specified: query a representative scene when possible.
+    let auto_zoom_range = {
+        let bbox_3857 = crate::catalog::wgs84_bbox_to_3857(bounds_wgs84);
+        let sample_urls = catalog
+            .query_bbox_3857_async(bbox_3857[0], bbox_3857[1], bbox_3857[2], bbox_3857[3], None)
+            .await
+            .unwrap_or_default();
+        if let Ok(first_cog) = open_first_mosaic_cog(engine, &sample_urls).await
+            && let Some(tms_def) = crate::tms::lookup_tms("WebMercatorQuad")
+            && let Ok(crs) = engine.get_or_build_crs(&first_cog)
+        {
+            let full = first_cog.index.full_res();
+            let coarsest = first_cog.index.ifds.last().unwrap_or(full);
+            let ov = (full.width as f64 / coarsest.width.max(1) as f64)
+                .max(full.height as f64 / coarsest.height.max(1) as f64);
+            let (dmin, dmax) =
+                tms_def.zoom_range_for_cog(&crs, &full.pixel_to_crs, full.width, full.height, ov);
+            resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom)
+        } else {
+            (0, 12)
+        }
+    };
+
+    Ok(MosaicBakeContext {
+        catalog,
+        pq,
+        target_format,
+        target_ext: target_ext.to_string(),
+        bounds_wgs84,
+        auto_zoom_range,
+    })
+}
+
+/// Render one mosaic tile `(z, x, y)` in-process, skipping empty/unpopulated/all-transparent tiles.
+pub(crate) async fn render_mosaic_tile_for_bake(
+    engine: &TileEngine,
+    ctx: &MosaicBakeContext,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Result<Option<Bytes>, EngineError> {
+    let tile = TileCoord { z, x, y };
+    let out_dim = (ctx.pq.tile_size as f32 + 2.0 * ctx.pq.buffer).round() as u32;
+    let buf_bbox = web_mercator_buffered_3857_bbox(z, x, y, ctx.pq.buffer, ctx.pq.tile_size);
+    let grid = cogzilla_raster::coverage::SampleGrid::for_image(out_dim, out_dim, true);
+    let urls = ctx
+        .catalog
+        .query_bbox_3857_async(buf_bbox[0], buf_bbox[1], buf_bbox[2], buf_bbox[3], grid)
+        .await?;
+    if urls.is_empty() {
+        return Ok(None);
+    }
+
+    let first_cog = match open_first_mosaic_cog(engine, &urls).await {
+        Ok(c) => c,
+        Err(EngineError::NoContent) | Err(EngineError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let db = first_cog.index.full_res().samples_per_pixel;
+    let st = first_cog.index.full_res().sample_type;
+    let (mut treq, _ct) = build_tile_request(
+        Some(engine),
+        tile,
+        None,
+        Some(&ctx.target_ext),
+        &ctx.pq,
+        db,
+        st,
+        false,
+        Some(&first_cog),
+    )?;
+    let preserve_colour = super::cog::bands_preserve_colour(&treq.bands);
+    treq.format = OutputFormat::RawRgba;
+    let mut failed = Vec::new();
+    let raw = match render_mosaic_tile_styled(
+        engine,
+        &urls,
+        treq,
+        &ctx.pq,
+        first_cog.index.color_map.is_some(),
+        &mut failed,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(EngineError::NoContent) | Err(EngineError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+
+    Ok(crate::bake::encode_rgba_for_bake(
+        out_dim as usize,
+        &raw,
+        ctx.target_format,
+        ctx.pq.return_mask,
+        preserve_colour,
+    ))
+}

@@ -1784,3 +1784,309 @@ where
         }
     }
 }
+
+/// Prepared in-process context for baking a single or multi-COG pyramid into PMTiles.
+pub(crate) struct CogBakeContext {
+    pub(crate) cogs: Vec<Arc<cogzilla_io::OpenedCog>>,
+    pub(crate) pq: ParsedQuery,
+    pub(crate) template_treq: TileRequest,
+    pub(crate) target_format: OutputFormat,
+    pub(crate) bounds_wgs84: [f64; 4],
+    pub(crate) auto_zoom_range: (u8, u8),
+    pub(crate) needs_general_path: bool,
+    pub(crate) can_use_batch: bool,
+    pub(crate) preserve_colour: bool,
+    pub(crate) custom_lut: Option<CustomColormap>,
+    pub(crate) color_formula: Option<ColorFormula>,
+}
+
+pub(crate) fn bands_preserve_colour(bands: &BandRequest) -> bool {
+    matches!(
+        bands,
+        BandRequest::Rgb { .. }
+            | BandRequest::SarRgb { .. }
+            | BandRequest::LuptonRgb { .. }
+            | BandRequest::CustomExprRgb { .. }
+            | BandRequest::Pansharpen { .. }
+            | BandRequest::Terrain { .. }
+    )
+}
+
+/// Open COG URLs, resolve `auto` / percentile rescale once upfront, and compute geographic bounds
+/// and zoom range for `cogzilla-server bake`.
+pub(crate) async fn prepare_cog_bake(
+    engine: &TileEngine,
+    mut pq: ParsedQuery,
+    target_ext: &str,
+) -> Result<CogBakeContext, EngineError> {
+    if !pq.errors.is_empty() {
+        return Err(EngineError::BadRequest(pq.errors.join("; ")));
+    }
+    let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
+    let db = if cogs.len() > 1 {
+        cogs.len() as u16
+    } else {
+        cogs[0].index.full_res().samples_per_pixel
+    };
+    let st = widest_sample_type(&cogs);
+    let (mut template_treq, _ct, _auto_etag) = build_resolved_tile_request_for_tms(
+        engine,
+        TileCoord { z: 0, x: 0, y: 0 },
+        None,
+        Some(target_ext),
+        &mut pq,
+        &cogs,
+        None,
+        db,
+        st,
+        "WebMercatorQuad",
+        true,
+    )
+    .await?;
+    if pq.unscale {
+        apply_unscale_cogs(&mut template_treq.bands, &cogs, None);
+    }
+    let target_format = template_treq.format;
+    let color_formula = pq.parse_color_formula()?;
+    let custom_lut = resolve_custom_lut(&pq, &cogs[0], &template_treq.bands)?;
+
+    let mut min_lon = f64::INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    for cog in &cogs {
+        let crs = engine.get_or_build_crs(cog)?;
+        let full = cog.index.full_res();
+        let [w, s, e, n] = crs.wgs84_bounds(
+            &full.pixel_to_crs,
+            full.gcp_poly.as_deref(),
+            full.width,
+            full.height,
+        );
+        if w.is_finite() && s.is_finite() && e.is_finite() && n.is_finite() {
+            min_lon = min_lon.min(w);
+            min_lat = min_lat.min(s);
+            max_lon = max_lon.max(e);
+            max_lat = max_lat.max(n);
+        }
+    }
+    let bounds_wgs84 = if min_lon.is_finite() && min_lon < max_lon && min_lat < max_lat {
+        [min_lon, min_lat, max_lon, max_lat]
+    } else {
+        [-180.0, -85.051_128_78, 180.0, 85.051_128_78]
+    };
+
+    let auto_zoom_range = if let Some(tms_def) = crate::tms::lookup_tms("WebMercatorQuad")
+        && let Ok(crs) = engine.get_or_build_crs(&cogs[0])
+    {
+        let full = cogs[0].index.full_res();
+        let coarsest = cogs[0].index.ifds.last().unwrap_or(full);
+        let ov = (full.width as f64 / coarsest.width.max(1) as f64)
+            .max(full.height as f64 / coarsest.height.max(1) as f64);
+        let (dmin, dmax) =
+            tms_def.zoom_range_for_cog(&crs, &full.pixel_to_crs, full.width, full.height, ov);
+        resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom)
+    } else {
+        (0, 12)
+    };
+
+    let needs_general_path = pq.buffer > 0.0
+        || pq.nodata.is_some()
+        || pq.custom_colormap_json.is_some()
+        || (!pq.return_mask
+            && cogs
+                .iter()
+                .any(|c| cogzilla_io::ifd_has_alpha_or_mask(c.index.full_res())))
+        || (pq.color_formula.is_some()
+            && !matches!(
+                template_treq.bands,
+                BandRequest::Rgb { .. }
+                    | BandRequest::SarRgb { .. }
+                    | BandRequest::LuptonRgb { .. }
+                    | BandRequest::CustomExprRgb { .. }
+                    | BandRequest::Terrain { .. }
+                    | BandRequest::Pansharpen { .. }
+            ))
+        || matches!(
+            template_treq.bands,
+            BandRequest::CustomExprRgb { .. }
+                | BandRequest::CustomExprMulti { .. }
+                | BandRequest::MultiBand { .. }
+                | BandRequest::Pansharpen { .. }
+        )
+        || (template_treq.tile_size != 256 && template_treq.tile_size != 512)
+        || has_embedded_palette(&pq, &cogs[0], &template_treq.bands)
+        || !crate::engine::cogs_share_base_grid(&cogs);
+
+    let has_alpha = cogzilla_codec::alpha_channel_index(
+        cogs[0].index.full_res().samples_per_pixel as usize,
+        &cogs[0].index.full_res().extra_samples,
+    )
+    .is_some();
+    let can_use_batch = cogs.len() == 1
+        && !needs_general_path
+        && color_formula.is_none()
+        && !pq.unscale
+        && !has_alpha
+        && matches!(template_treq.bands, BandRequest::Single { .. })
+        && (template_treq.tile_size == 256 || template_treq.tile_size == 512);
+
+    let preserve_colour = bands_preserve_colour(&template_treq.bands);
+
+    Ok(CogBakeContext {
+        cogs,
+        pq,
+        template_treq,
+        target_format,
+        bounds_wgs84,
+        auto_zoom_range,
+        needs_general_path,
+        can_use_batch,
+        preserve_colour,
+        custom_lut,
+        color_formula,
+    })
+}
+
+/// Check if tile `(z, x, y)` intersects any COG in `ctx`.
+pub(crate) fn cog_tile_intersects(
+    engine: &TileEngine,
+    ctx: &CogBakeContext,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Result<bool, EngineError> {
+    for c in &ctx.cogs {
+        if tile_intersects_cog(
+            engine,
+            c,
+            "WebMercatorQuad",
+            TileCoord { z, x, y },
+            ctx.pq.buffer,
+            ctx.template_treq.tile_size,
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Render one COG tile `(z, x, y)` for baking, returning `Ok(None)` for out-of-bounds or
+/// all-transparent/nodata tiles so they remain sparse PMTiles holes.
+pub(crate) async fn render_cog_tile_for_bake(
+    engine: &TileEngine,
+    ctx: &CogBakeContext,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Result<Option<Bytes>, EngineError> {
+    if !cog_tile_intersects(engine, ctx, z, x, y)? {
+        return Ok(None);
+    }
+    let mut treq = ctx.template_treq.clone();
+    treq.tile = TileCoord { z, x, y };
+
+    // Fast path: zero-decode pass-through for aligned JPEG/WebP COGs.
+    if ctx.cogs.len() == 1
+        && !ctx.needs_general_path
+        && ctx.color_formula.is_none()
+        && matches!(
+            ctx.target_format,
+            OutputFormat::Jpeg { .. } | OutputFormat::Webp { .. }
+        )
+    {
+        treq.format = ctx.target_format;
+        match engine
+            .try_zero_decode_passthrough_for_bake(&ctx.cogs[0], &treq)
+            .await?
+        {
+            crate::engine::PassthroughOutcome::Hit(bytes) => return Ok(Some(bytes)),
+            crate::engine::PassthroughOutcome::Empty => return Ok(None),
+            crate::engine::PassthroughOutcome::Miss => {}
+        }
+    }
+
+    treq.format = OutputFormat::RawRgba;
+    let out_dim = (treq.tile_size as f32 + 2.0 * ctx.pq.buffer).round() as u32;
+    let raw = if ctx.needs_general_path {
+        let bbox_3857 = web_mercator_buffered_3857_bbox(z, x, y, ctx.pq.buffer, treq.tile_size);
+        render_mercator_bbox(
+            engine,
+            &ctx.cogs,
+            bbox_3857,
+            out_dim,
+            out_dim,
+            &treq.bands,
+            treq.resample,
+            OutputFormat::RawRgba,
+            ctx.pq.nodata,
+            ctx.custom_lut.as_ref(),
+            ctx.color_formula.as_ref(),
+            ctx.pq.return_mask,
+            ctx.pq.unscale,
+        )
+        .await?
+    } else {
+        let raw = engine.render_multi_cog_tile(&ctx.cogs, &treq).await?;
+        if let Some(ref cf) = ctx.color_formula {
+            let mut buf = raw.to_vec();
+            cf.apply_buffer_in_place(&mut buf, 4);
+            Bytes::from(buf)
+        } else {
+            raw
+        }
+    };
+
+    Ok(crate::bake::encode_rgba_for_bake(
+        out_dim as usize,
+        &raw,
+        ctx.target_format,
+        ctx.pq.return_mask,
+        ctx.preserve_colour,
+    ))
+}
+
+/// Batch-render a contiguous Hilbert slice of eligible single-band COG tiles via
+/// `TileEngine::render_tiles_batch` (`GpuTileBatcher`), skipping out-of-bounds and all-transparent
+/// tiles before image compression.
+pub(crate) async fn render_cog_batch_for_bake(
+    engine: &TileEngine,
+    ctx: &CogBakeContext,
+    coords: &[(u64, u8, u32, u32)],
+) -> Result<Vec<(u64, u8, u32, u32, Option<Bytes>)>, EngineError> {
+    let mut surviving = Vec::with_capacity(coords.len());
+    let mut reqs = Vec::with_capacity(coords.len());
+    for &(tid, z, x, y) in coords {
+        if cog_tile_intersects(engine, ctx, z, x, y)? {
+            let mut treq = ctx.template_treq.clone();
+            treq.tile = TileCoord { z, x, y };
+            treq.format = OutputFormat::RawRgba;
+            surviving.push((tid, z, x, y));
+            reqs.push(treq);
+        }
+    }
+    let rendered = engine.render_tiles_batch(&ctx.cogs[0], &reqs).await;
+    let dim = ctx.template_treq.tile_size as usize;
+    let mut out = Vec::with_capacity(coords.len());
+    let mut r_iter = surviving.into_iter().zip(rendered.into_iter()).peekable();
+
+    for &(tid, z, x, y) in coords {
+        if let Some(((stid, _, _, _), _res)) = r_iter.peek()
+            && *stid == tid
+        {
+            let (_, res) = r_iter.next().unwrap();
+            let raw = res?;
+            let encoded = crate::bake::encode_rgba_for_bake(
+                dim,
+                &raw,
+                ctx.target_format,
+                ctx.pq.return_mask,
+                ctx.preserve_colour,
+            );
+            out.push((tid, z, x, y, encoded));
+        } else {
+            out.push((tid, z, x, y, None));
+        }
+    }
+    Ok(out)
+}

@@ -2351,23 +2351,66 @@ impl TileEngine {
         ifd: &IfdMeta,
         req: &TileRequest,
     ) -> Result<Option<Bytes>, EngineError> {
+        match self
+            .try_zero_decode_passthrough_inner::<N>(cog, crs, ifd_idx, ifd, req)
+            .await?
+        {
+            PassthroughOutcome::Hit(b) => Ok(Some(b)),
+            PassthroughOutcome::Empty => Ok(Some(empty_tile_bytes(N as u32, req.format, 3))),
+            PassthroughOutcome::Miss => Ok(None),
+        }
+    }
+
+    pub(crate) async fn try_zero_decode_passthrough_for_bake(
+        &self,
+        cog: &OpenedCog,
+        req: &TileRequest,
+    ) -> Result<PassthroughOutcome, EngineError> {
+        let crs = self.get_or_build_crs(cog)?;
+        match req.tile_size {
+            256 => {
+                let (rx, ry) = crs.target_resolution_for_tile(req.tile, 256);
+                let ifd_idx = cog.index.select_ifd(rx, ry);
+                let ifd = &cog.index.ifds[ifd_idx];
+                self.try_zero_decode_passthrough_inner::<256>(cog, &crs, ifd_idx, ifd, req)
+                    .await
+            }
+            512 => {
+                let (rx, ry) = crs.target_resolution_for_tile(req.tile, 512);
+                let ifd_idx = cog.index.select_ifd(rx, ry);
+                let ifd = &cog.index.ifds[ifd_idx];
+                self.try_zero_decode_passthrough_inner::<512>(cog, &crs, ifd_idx, ifd, req)
+                    .await
+            }
+            _ => Ok(PassthroughOutcome::Miss),
+        }
+    }
+
+    async fn try_zero_decode_passthrough_inner<const N: usize>(
+        &self,
+        cog: &OpenedCog,
+        crs: &CrsModel,
+        ifd_idx: usize,
+        ifd: &IfdMeta,
+        req: &TileRequest,
+    ) -> Result<PassthroughOutcome, EngineError> {
         let Some((tx, ty)) =
             aligned_passthrough_tile_coord::<N>(crs, ifd, cog.index.nodata, req)
         else {
-            return Ok(None);
+            return Ok(PassthroughOutcome::Miss);
         };
 
         let Some((offset, byte_len)) = ifd.tile_byte_range(tx, ty, 0) else {
             // When sparse tiles are valid fill data (e.g., no nodata / no mask), fall back to
             // standard rendering rather than returning a transparent empty tile.
             if cog.sparse_fill.is_some() {
-                return Ok(None);
+                return Ok(PassthroughOutcome::Miss);
             }
             // Sparse empty internal tile -> short-circuit without decoding.
             self.stats
                 .empty_short_circuits
                 .fetch_add(1, Ordering::Relaxed);
-            return Ok(Some(empty_tile_bytes(N as u32, req.format, 3)));
+            return Ok(PassthroughOutcome::Empty);
         };
 
         let tile_idx = ifd.tile_index(tx, ty, 0) as u32;
@@ -2387,8 +2430,15 @@ impl TileEngine {
         };
 
         self.stats.passthrough_hits.fetch_add(1, Ordering::Relaxed);
-        Ok(Some(out))
+        Ok(PassthroughOutcome::Hit(out))
     }
+}
+
+/// Outcome of checking zero-decode pass-through for a tile request.
+pub(crate) enum PassthroughOutcome {
+    Hit(Bytes),
+    Empty,
+    Miss,
 }
 
 /// Pure eligibility check for zero-decode pass-through of WebMercator-aligned JPEG/WebP COGs.

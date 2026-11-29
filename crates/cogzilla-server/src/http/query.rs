@@ -720,7 +720,7 @@ pub(super) fn parse_resample_mode_strict(parameter: &str, method: &str) -> Optio
     }
 }
 
-pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
+pub(crate) fn parse_query(q: Option<&str>) -> ParsedQuery {
     let mut pq = ParsedQuery {
         urls: Vec::new(),
         assets: Vec::new(),

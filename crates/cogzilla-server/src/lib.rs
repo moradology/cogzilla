@@ -2,6 +2,7 @@
 
 pub mod aimd;
 pub mod algorithms;
+pub mod bake;
 pub mod catalog;
 pub mod config;
 pub mod engine;

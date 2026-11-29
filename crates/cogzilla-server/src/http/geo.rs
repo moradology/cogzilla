@@ -589,7 +589,7 @@ pub(crate) fn tile_box_intersects_cog(
 /// semantically exact `404 Not Found` on out-of-bounds `/cog/tiles` and `/stac/tiles` requests
 /// across all 13 TileMatrixSets). Uses an O(1) WGS84 fast-reject on Mercator/Geographic grids
 /// and an exact densified-outline footprint check whenever the cheap test is inconclusive.
-pub(super) fn tile_intersects_cog(
+pub(crate) fn tile_intersects_cog(
     engine: &TileEngine,
     cog: &cogzilla_io::OpenedCog,
     tms: &str,
