@@ -9,6 +9,7 @@ use thiserror::Error;
 pub mod catalog;
 pub mod cql2;
 pub mod datetime;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod geoparquet;
 pub mod pixel_selection;
 pub mod point_expr;
@@ -46,6 +47,7 @@ pub use catalog::{
     SceneEntry, epoch_int_to_ns, load_catalog_json_file, load_catalog_json_str,
     parse_iso_datetime_bounds_ns, tile_to_quadkey, wgs84_bbox_to_3857,
 };
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub use geoparquet::{
     GeoparquetCatalog, GeoparquetOptions, is_geoparquet_catalog_uri, is_geoparquet_path,
 };

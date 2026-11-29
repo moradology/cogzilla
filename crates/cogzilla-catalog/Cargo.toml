@@ -4,18 +4,32 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["native-io"]
+native-io = [
+    "cogzilla-io/native-io",
+    "dep:ahash",
+    "dep:tokio",
+    "dep:cogzilla-zarr",
+]
+
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-proj = { path = "../cogzilla-proj" }
-cogzilla-codec = { path = "../cogzilla-codec" }
-cogzilla-kernel = { path = "../cogzilla-kernel" }
+cogzilla-codec = { path = "../cogzilla-codec", default-features = false }
+cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
 cogzilla-parquet = { path = "../cogzilla-parquet" }
-cogzilla-zarr = { path = "../cogzilla-zarr" }
-cogzilla-io = { path = "../cogzilla-io" }
+cogzilla-io = { path = "../cogzilla-io", default-features = false }
 serde_json.workspace = true
 thiserror.workspace = true
-ahash.workspace = true
 futures-util.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cogzilla-zarr = { path = "../cogzilla-zarr", optional = true }
+ahash = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
 tokio.workspace = true
 
 [lints]

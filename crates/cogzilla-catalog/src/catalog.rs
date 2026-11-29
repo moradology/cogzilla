@@ -4,6 +4,11 @@ use std::sync::Arc;
 
 use cogzilla_proj::{ORIGIN_SHIFT, WEB_MERCATOR_R};
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+type FastHasher = ahash::RandomState;
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+type FastHasher = std::collections::hash_map::RandomState;
+
 const FINE_DIM: usize = 256;
 const COARSE_DIM: usize = 32;
 const WORLD_SPAN: f64 = ORIGIN_SHIFT * 2.0;
@@ -809,7 +814,7 @@ pub struct MosaicJsonCatalog {
     pub quadkey_zoom: u8,
     pub bounds: [f64; 4],
     pub raw_json: serde_json::Value,
-    tiles: HashMap<String, Vec<String>, ahash::RandomState>,
+    tiles: HashMap<String, Vec<String>, FastHasher>,
 }
 
 fn apply_asset_prefix(prefix: &str, asset: &str) -> String {
@@ -887,8 +892,8 @@ impl MosaicJsonCatalog {
             .ok_or_else(|| "missing 'tiles' object in MosaicJSON".to_string())?;
 
         let mut inferred_qk_zoom: Option<usize> = None;
-        let mut tiles: HashMap<String, Vec<String>, ahash::RandomState> =
-            HashMap::with_capacity_and_hasher(tiles_obj.len(), ahash::RandomState::new());
+        let mut tiles: HashMap<String, Vec<String>, FastHasher> =
+            HashMap::with_capacity_and_hasher(tiles_obj.len(), FastHasher::new());
         for (qk, arr) in tiles_obj {
             if !qk.bytes().all(|b| matches!(b, b'0'..=b'3')) {
                 return Err(format!(
@@ -1032,7 +1037,7 @@ impl SceneCatalog for MosaicJsonCatalog {
         // Low-zoom overview request: cap scan to avoid pathological zoom-0 fan-out
         let span_tiles = (cx1 - cx0 + 1) as u64 * (cy1 - cy0 + 1) as u64;
         let mut out = Vec::new();
-        let mut seen: HashSet<&str, ahash::RandomState> = HashSet::with_hasher(ahash::RandomState::new());
+        let mut seen: HashSet<&str, FastHasher> = HashSet::with_hasher(FastHasher::new());
         if span_tiles <= 4096 {
             for ty in cy0..=cy1 {
                 for tx in cx0..=cx1 {
