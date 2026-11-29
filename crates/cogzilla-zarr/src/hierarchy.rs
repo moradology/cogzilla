@@ -12,7 +12,11 @@ use serde_json::Value;
 use crate::{ArrayMeta, ZarrError, ZarrVersion, object_map};
 
 /// Boxed future type for object-safe async [`ZarrStore`] implementations.
+#[cfg(not(target_arch = "wasm32"))]
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// Boxed future type on `wasm32` (single-threaded JS event loop; `JsFuture` is `!Send`).
+#[cfg(target_arch = "wasm32")]
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 /// Minimal async key-value store abstraction for Zarr metadata and chunk reads.
 ///
@@ -558,11 +562,68 @@ impl<'a> GroupView<'a> {
         dims
     }
 
-    /// Direct child arrays that are not 1-D self-named coordinate arrays or 0-D CRS markers.
+    /// Direct child arrays that are not coordinate arrays or 0-D CRS markers.
     pub fn data_variables(&self) -> Vec<String> {
         let dims = self.dimensions();
+        let arrays = self.arrays();
+        // Collect any auxiliary coordinate array names referenced via CF `attributes["coordinates"]`.
+        let mut referenced_coords: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for meta in arrays.values() {
+            if let Some(coords) = meta.attributes.get("coordinates").and_then(Value::as_str) {
+                for tok in coords.split_whitespace() {
+                    referenced_coords.insert(tok.to_string());
+                }
+            } else if let Some(arr) = meta.attributes.get("coordinates").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(tok) = v.as_str() {
+                        referenced_coords.insert(tok.to_string());
+                    }
+                }
+            }
+        }
+        let is_spatial_coord_attr = |name: &str, meta: &ArrayMeta| -> bool {
+            let axis = meta.attributes.get("axis").and_then(Value::as_str);
+            let std_name = meta.attributes.get("standard_name").and_then(Value::as_str);
+            matches!(axis, Some("X" | "Y" | "Z" | "T"))
+                || matches!(
+                    std_name,
+                    Some(
+                        "latitude"
+                            | "longitude"
+                            | "projection_x_coordinate"
+                            | "projection_y_coordinate"
+                            | "grid_latitude"
+                            | "grid_longitude"
+                            | "time"
+                    )
+                )
+                || (meta.rank() == 2
+                    && matches!(
+                        name,
+                        "lat" | "LAT" | "latitude" | "LATITUDE" | "lon" | "LON" | "longitude"
+                            | "LONGITUDE" | "nav_lat" | "nav_lon"
+                    ))
+        };
+        let mut candidates = Vec::new();
+        for (name, meta) in &arrays {
+            let is_1d_coord = meta.rank() == 1 && dims.contains_key(name);
+            let is_scalar_marker = meta.rank() == 0;
+            if is_1d_coord
+                || is_scalar_marker
+                || referenced_coords.contains(name)
+                || is_spatial_coord_attr(name, meta)
+            {
+                continue;
+            }
+            candidates.push(name.clone());
+        }
+        if !candidates.is_empty() {
+            return candidates;
+        }
+        // Fallback if every rank>=1 array had coordinate-like attributes: preserve legacy rule.
         let mut out = Vec::new();
-        for (name, meta) in self.arrays() {
+        for (name, meta) in arrays {
             let is_1d_coord = meta.rank() == 1 && dims.contains_key(&name);
             let is_scalar_marker = meta.rank() == 0;
             if !is_1d_coord && !is_scalar_marker {

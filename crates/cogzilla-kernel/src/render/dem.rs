@@ -21,7 +21,7 @@ use super::{
     sample_kernel_widened, sample_nearest,
 };
 
-pub use cogzilla_raster::dem::{CurvatureKind, DemAlgorithm};
+pub use cogzilla_raster::dem::{CurvatureKind, DemAlgorithm, OpennessKind};
 
 /// Full 3x3 elevation stencil centred on `c` in row-major North-to-South, West-to-East order.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,7 +125,10 @@ pub fn encode_terrain_pixel(algorithm: DemAlgorithm, elev_m: f32) -> [u8; 3] {
         | DemAlgorithm::Curvature { .. }
         | DemAlgorithm::Tri { .. }
         | DemAlgorithm::Roughness { .. }
-        | DemAlgorithm::Tpi { .. } => [0, 0, 0],
+        | DemAlgorithm::Tpi { .. }
+        | DemAlgorithm::Svf { .. }
+        | DemAlgorithm::Openness { .. }
+        | DemAlgorithm::Shadows { .. } => [0, 0, 0],
     }
 }
 
@@ -421,7 +424,7 @@ pub fn dem_gradient(lo: f32, c: f32, hi: f32) -> f32 {
 
 /// Continuous Lambertian dot product `dot in [-1, 1]` plus the flat-ground dot `sin(alt)`.
 #[inline(always)]
-fn hillshade_dot_from_grad(
+pub(super) fn hillshade_dot_from_grad(
     gx: f32,
     gy: f32,
     azimuth_deg: f32,
@@ -589,6 +592,7 @@ pub fn eval_shaded_relief_pixel(
         z_factor,
         blend_intensity,
         multidirectional,
+        ..
     } = alg
     else {
         return [0, 0, 0, 0];
@@ -828,7 +832,11 @@ pub fn eval_dem_stencil(
                 (((z_c - minz) / safe_rescale_denom(minz, maxz)) * 255.0).clamp(1.0, 255.0)
             }
         }
-        DemAlgorithm::Terrarium | DemAlgorithm::TerrainRgb => z_c,
+        DemAlgorithm::Terrarium
+        | DemAlgorithm::TerrainRgb
+        | DemAlgorithm::Svf { .. }
+        | DemAlgorithm::Openness { .. }
+        | DemAlgorithm::Shadows { .. } => z_c,
     }
 }
 
@@ -1544,6 +1552,24 @@ pub fn render_dem_algorithm<const N: usize>(
             let inv_range = 255.0 / safe_rescale_denom(style.rescale_min, style.rescale_max);
             let min_val = style.rescale_min;
             let lut = style.colormap.lut();
+            let horizon_rgba = if alg.uses_horizon_lighting() {
+                Some(super::horizon::eval_shaded_relief_horizon_plane(
+                    elev,
+                    N,
+                    N,
+                    halo,
+                    pixel_size,
+                    pixel_size,
+                    min_val,
+                    inv_range,
+                    &lut.rgb,
+                    None,
+                    alg,
+                    halo_clean,
+                ))
+            } else {
+                None
+            };
             return match style.format {
                 OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
                     let plane_len = N * N * 4;
@@ -1551,15 +1577,19 @@ pub fn render_dem_algorithm<const N: usize>(
                     let (r_buf, gb_buf) = out.split_at_mut(plane_len);
                     let (g_buf, b_buf) = gb_buf.split_at_mut(plane_len);
                     for py in 0..N {
-                        let r0 = py * pad;
-                        let r1 = (py + 1) * pad;
-                        let r2 = (py + 2) * pad;
+                        let r0 = (py + halo - 1) * pad;
+                        let r1 = (py + halo) * pad;
+                        let r2 = (py + halo + 1) * pad;
                         for px in 0..N {
-                            let c = px + 1;
-                            let [r, g, b, a] = eval_shaded_relief_pixel(
-                                elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c],
-                                min_val, inv_range, &lut.rgb, None, alg,
-                            );
+                            let [r, g, b, a] = if let Some(ref h_rgba) = horizon_rgba {
+                                h_rgba[py * N + px]
+                            } else {
+                                let c = px + halo;
+                                eval_shaded_relief_pixel(
+                                    elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c],
+                                    min_val, inv_range, &lut.rgb, None, alg,
+                                )
+                            };
                             let off = (py * N + px) * 4;
                             if a == 0 {
                                 r_buf[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
@@ -1581,21 +1611,30 @@ pub fn render_dem_algorithm<const N: usize>(
                     }
                     let rgba = &mut sc.img_buf[..total];
                     let mut all_opaque = clean;
-                    for py in 0..N {
-                        let r0 = py * pad;
-                        let r1 = (py + 1) * pad;
-                        let r2 = (py + 2) * pad;
-                        let row_off = py * N * 4;
-                        for px in 0..N {
-                            let c = px + 1;
-                            let px_rgba = eval_shaded_relief_pixel(
-                                elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c],
-                                min_val, inv_range, &lut.rgb, None, alg,
-                            );
+                    if let Some(ref h_rgba) = horizon_rgba {
+                        for (i, px_rgba) in h_rgba.iter().enumerate() {
                             if px_rgba[3] < 255 {
                                 all_opaque = false;
                             }
-                            rgba[row_off + px * 4..row_off + px * 4 + 4].copy_from_slice(&px_rgba);
+                            rgba[i * 4..i * 4 + 4].copy_from_slice(px_rgba);
+                        }
+                    } else {
+                        for py in 0..N {
+                            let r0 = (py + halo - 1) * pad;
+                            let r1 = (py + halo) * pad;
+                            let r2 = (py + halo + 1) * pad;
+                            let row_off = py * N * 4;
+                            for px in 0..N {
+                                let c = px + halo;
+                                let px_rgba = eval_shaded_relief_pixel(
+                                    elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c],
+                                    min_val, inv_range, &lut.rgb, None, alg,
+                                );
+                                if px_rgba[3] < 255 {
+                                    all_opaque = false;
+                                }
+                                rgba[row_off + px * 4..row_off + px * 4 + 4].copy_from_slice(&px_rgba);
+                            }
                         }
                     }
                     encode_rgba_tile(rgba, N as u32, all_opaque, style.format)
@@ -1648,7 +1687,27 @@ pub fn render_dem_algorithm<const N: usize>(
             return encode_indexed_png(N as u32, N as u32, plte, None, &sc.img_buf[..total]);
         }
 
-        if let DemAlgorithm::Tpi {
+        if alg.is_horizon() {
+            let plane = super::horizon::eval_horizon_plane_with_clean(
+                &sc.dem_elev[..pad * pad],
+                N,
+                N,
+                halo,
+                pixel_size,
+                pixel_size,
+                alg,
+                halo_clean,
+            );
+            encode_dem_plane(
+                N,
+                style,
+                clean,
+                alg,
+                &mut sc.img_buf,
+                &mut sc.row_buf,
+                |px, py| plane[py * N + px],
+            )
+        } else if let DemAlgorithm::Tpi {
             radius, normalize, ..
         } = alg
             && radius > 1

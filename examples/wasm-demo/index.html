@@ -2,8 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>cogzilla-wasm — 100% Serverless Browser COG Renderer</title>
+<title>cogzilla-wasm — 100% Serverless Browser COG &amp; Zarr Renderer</title>
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" href="data:," />
 <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
 <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <style>
@@ -15,14 +16,33 @@
   html, body { height: 100%; margin: 0; }
   body { display: flex; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
   aside {
-    width: 340px; flex: none; overflow-y: auto; padding: 16px 15px 20px;
-    border-right: 1px solid var(--line); background: var(--panel);
+    width: 356px; flex: none; display: flex; flex-direction: column;
+    padding: 14px 14px 16px; border-right: 1px solid var(--line); background: var(--panel);
+    min-height: 0;
   }
-  #mapwrap { flex: 1; position: relative; }
-  #map { position: absolute; inset: 0; }
+  #mapwrap { flex: 1; position: relative; overflow: hidden; }
+  #map, #map-compare { position: absolute; inset: 0; }
+  #map-compare { pointer-events: none; z-index: 2; display: none; }
+  #map-compare.active { display: block; }
   h1 { margin: 0; font-size: 19px; display: flex; align-items: baseline; gap: 8px; }
   h1 small { font-size: 11px; color: var(--accent); font-family: ui-monospace, monospace; }
-  .tag { margin: 6px 0 14px; color: var(--muted); font-size: 12.5px; }
+  .tag { margin: 5px 0 10px; color: var(--muted); font-size: 12px; }
+  #search {
+    width: 100%; padding: 7px 10px; margin-bottom: 8px;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+    color: var(--text); font-size: 12.5px; outline: none;
+  }
+  #search:focus { border-color: var(--accent); }
+  #cats { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 10px; }
+  .cat {
+    padding: 3px 9px; border-radius: 999px; font-size: 11.5px; cursor: pointer;
+    background: var(--bg); border: 1px solid var(--line); color: var(--muted);
+  }
+  .cat:hover { color: var(--text); border-color: var(--muted); }
+  .cat[aria-pressed="true"] {
+    background: rgba(95,208,138,0.16); border-color: var(--accent); color: var(--accent);
+  }
+  #demos { flex: 1; overflow-y: auto; padding-right: 2px; min-height: 0; }
   .demo {
     width: 100%; text-align: left; padding: 8px 10px; margin-bottom: 6px;
     background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
@@ -30,64 +50,346 @@
   }
   .demo:hover { border-color: var(--muted); }
   .demo[aria-pressed="true"] { border-color: var(--accent); background: rgba(95,208,138,0.12); }
-  .demo b { display: block; font-size: 13px; }
-  .demo span { font-size: 11.5px; color: var(--muted); }
+  .demo b { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12.5px; }
+  .demo .badge {
+    font-size: 9.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em;
+    padding: 1px 5px; border-radius: 4px; background: rgba(255,255,255,0.06); color: var(--muted);
+    flex: none;
+  }
+  .demo span { font-size: 11.5px; color: var(--muted); display: block; margin-top: 2px; }
   #hud {
-    position: absolute; top: 12px; left: 12px; z-index: 5;
-    display: flex; gap: 14px; padding: 8px 13px;
+    position: absolute; top: 12px; left: 12px; z-index: 6;
+    display: flex; align-items: center; gap: 13px; padding: 8px 13px;
     background: rgba(20,23,28,0.92); border: 1px solid var(--line); border-radius: 8px;
     font-size: 12px;
   }
-  #hud b { display: block; font-size: 16px; font-variant-numeric: tabular-nums; }
+  #hud b { display: block; font-size: 15px; font-variant-numeric: tabular-nums; }
   #hud span { color: var(--muted); font-size: 10.5px; }
+  #compare-btn {
+    padding: 5px 10px; border-radius: 6px; font-size: 11.5px; font-weight: 600;
+    background: var(--panel); border: 1px solid var(--line); color: var(--text);
+    cursor: pointer; display: none; white-space: nowrap;
+  }
+  #compare-btn.visible { display: inline-block; }
+  #compare-btn[aria-pressed="true"] {
+    background: rgba(95,208,138,0.18); border-color: var(--accent); color: var(--accent);
+  }
+  #divider {
+    position: absolute; top: 0; bottom: 0; left: 50%; width: 2px;
+    background: var(--accent); z-index: 5; display: none; cursor: ew-resize;
+    touch-action: none;
+  }
+  #divider.active { display: block; }
+  #divider::after {
+    content: '◀ ▶'; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    background: rgba(20,23,28,0.95); border: 1px solid var(--accent); color: var(--accent);
+    border-radius: 999px; padding: 4px 8px; font-size: 11px; white-space: nowrap;
+  }
+  .cmp-label {
+    position: absolute; bottom: 14px; z-index: 5; padding: 4px 9px; border-radius: 6px;
+    background: rgba(20,23,28,0.9); border: 1px solid var(--line); font-size: 11.5px;
+    display: none; pointer-events: none;
+  }
+  .cmp-label.active { display: block; }
+  #cmp-left { left: 12px; }
+  #cmp-right { right: 12px; border-color: var(--accent); color: var(--accent); }
   #dropzone {
-    margin-top: 12px; padding: 10px; border: 1px dashed var(--line); border-radius: 6px;
-    text-align: center; font-size: 12px; color: var(--muted);
+    margin-top: 8px; padding: 8px; border: 1px dashed var(--line); border-radius: 6px;
+    text-align: center; font-size: 11.5px; color: var(--muted); flex: none;
   }
   #dropzone.over { border-color: var(--accent); color: var(--accent); }
-  #status { margin-top: 10px; font-size: 12px; color: #f0a35e; min-height: 18px; }
+  #status { margin-top: 6px; font-size: 11.5px; color: #f0a35e; min-height: 16px; flex: none; }
+  @media (max-width: 780px) {
+    body { flex-direction: column-reverse; overflow: hidden; }
+    #mapwrap { flex: none; width: 100%; height: 50vh; min-height: 280px; }
+    aside {
+      width: 100%; flex: 1; min-height: 0; border-right: none;
+      border-top: 1px solid var(--line); padding: 10px 12px 14px;
+    }
+    .tag { display: none; }
+    #hud { top: 8px; left: 8px; right: 50px; gap: 8px; padding: 6px 9px; flex-wrap: wrap; }
+    #hud b { font-size: 13px; }
+    #hud span { font-size: 9.5px; }
+  }
 </style>
 </head>
 <body>
 <aside>
   <h1>cogzilla <small>WASM · serverless</small></h1>
-  <p class="tag">Zero backend server. Every tile is range-fetched directly from S3 and decoded, reprojected, and rendered in WebAssembly right in your browser.</p>
+  <p class="tag">Zero backend server. COGs, sharded Zarr v3, multi-scene mosaics, SAR, and DEM algorithms decoded and rendered in WebAssembly directly from cloud buckets.</p>
+  <input id="search" type="search" placeholder="Filter demos (zarr, mosaic, sar, ndvi, tpi…)" autocomplete="off" />
+  <div id="cats"></div>
   <div id="demos"></div>
-  <div id="dropzone">Drop any local <code>.tif</code> GeoTIFF here to view locally (zero upload)</div>
+  <div id="dropzone">Drop any local <code>.tif</code> GeoTIFF here (zero upload)</div>
   <div id="status">Loading WebAssembly module…</div>
 </aside>
 <div id="mapwrap">
   <div id="map"></div>
+  <div id="map-compare"></div>
+  <div id="divider" title="Drag to compare"></div>
+  <div id="cmp-left" class="cmp-label"></div>
+  <div id="cmp-right" class="cmp-label"></div>
   <div id="hud">
-    <div><b id="s-tiles">0</b><span>tiles rendered</span></div>
-    <div><b id="s-hit">–</b><span>block cache hit</span></div>
-    <div><b id="s-bytes">0 B</b><span>fetched from S3</span></div>
+    <div><b id="s-tiles">0</b><span>tiles</span></div>
+    <div><b id="s-hit">–</b><span>cache hit</span></div>
+    <div><b id="s-bytes">0 B</b><span>fetched</span></div>
+    <button id="compare-btn" type="button" aria-pressed="false">Split Compare</button>
   </div>
 </div>
 
 <script type="module">
-import init, { open_cog, render_tile, cache_stats, register_local_cog } from './pkg/cogzilla_wasm.js';
+import init, {
+  open_cog,
+  render_tile,
+  open_zarr,
+  render_zarr_tile,
+  cache_stats,
+  register_local_cog,
+} from './pkg/cogzilla_wasm.js';
 
 const DEM_RAINIER = 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n47w122/USGS_13_n47w122.tif';
 const DEM_CANYON  = 'https://prd-tnm.s3.amazonaws.com/StagedProducts/Elevation/13/TIFF/current/n37w113/USGS_13_n37w113.tif';
-const S2_SEA      = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/T/ET/2024/9/S2B_10TET_20240921_0_L2A';
-const S2_CO       = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/EE/2024/9/S2A_13TEE_20240929_0_L2A';
-const S1_SEA_VV   = 'https://sentinel-s1-rtc-indigo.s3.us-west-2.amazonaws.com/tiles/RTC/1/IW/10/T/ET/2020/S1B_20200111_10TET_ASC/Gamma0_VV.tif';
+const S2_SEA_CLEAR  = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/T/ET/2024/9/S2B_10TET_20240921_0_L2A';
+const S2_SEA_CLOUDY = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/T/ET/2024/9/S2A_10TET_20240916_0_L2A';
+const S2_SEA_SEP01  = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/T/ET/2024/9/S2B_10TET_20240901_0_L2A';
+const S2_SEA_SEP06  = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/10/T/ET/2024/9/S2A_10TET_20240906_0_L2A';
+const S2_CO         = 'https://sentinel-cogs.s3.us-west-2.amazonaws.com/sentinel-s2-l2a-cogs/13/T/EE/2024/9/S2A_13TEE_20240929_0_L2A';
+const S1_SEA_BASE   = 'https://sentinel-s1-rtc-indigo.s3.us-west-2.amazonaws.com/tiles/RTC/1/IW/10/T/ET/2020/S1B_20200111_10TET_ASC';
+const S1_SEA_VV     = S1_SEA_BASE + '/Gamma0_VV.tif';
+const S1_SEA_VH     = S1_SEA_BASE + '/Gamma0_VH.tif';
+const GFS_ZARR      = 'https://data.dynamical.org/noaa/gfs/analysis/latest.zarr';
+
+const PUGET_MOSAIC_URLS = [
+  S2_SEA_CLOUDY + '/TCI.tif',
+  S2_SEA_CLEAR  + '/TCI.tif',
+  S2_SEA_SEP01  + '/TCI.tif',
+  S2_SEA_SEP06  + '/TCI.tif',
+];
 
 const RAINIER = { center: [-121.76, 46.853], zoom: 11 };
 const CANYON  = { center: [-112.14, 36.10], zoom: 11.5 };
 const PUGET   = { center: [-122.33, 47.56], zoom: 10.5 };
+const US_GFS  = { center: [-95, 38], zoom: 4.2 };
+
+const CATS = [
+  { id: 'all', label: 'All' },
+  { id: 'zarr', label: 'Zarr v3' },
+  { id: 'terrain', label: 'Terrain' },
+  { id: 'optical', label: 'Optical' },
+  { id: 'sar', label: 'SAR' },
+  { id: 'mosaic', label: 'Mosaics' },
+];
 
 const DEMOS = [
-  { id: 'hillshade', name: 'Mt. Rainier Hillshade', desc: 'Copernicus 30 m DEM, cubic relief in WASM', url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' }, view: RAINIER },
-  { id: 'shaded-relief', name: 'Mt. Rainier Shaded Relief', desc: 'Hypsometric + OKLab multidirectional hillshade', url: DEM_RAINIER, opts: { algorithm: 'shaded_relief', rescale: [0, 4400], reproject: 'cubic' }, view: RAINIER },
-  { id: 'terrain-3d', name: 'Mt. Rainier 3D Terrain', desc: 'Terrarium 3D mesh + hillshade in WASM', url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' }, terrain: true, view: { ...RAINIER, zoom: 11.5, pitch: 62, bearing: 20 } },
-  { id: 'tri', name: 'Terrain Ruggedness (TRI)', desc: 'Scale-normalized 3×3 Riley index', url: DEM_RAINIER, opts: { algorithm: 'tri', normalize: true, rescale: [0, 2.5], colormap_name: 'inferno', reproject: 'cubic' }, view: RAINIER },
-  { id: 'tpi', name: 'Topographic Position (TPI)', desc: '600 m world-space ridge & valley prominence', url: DEM_RAINIER, opts: { algorithm: 'tpi', radius_m: 600, normalize: true, rescale: [-0.18, 0.18], colormap_name: 'rdbu_r', reproject: 'cubic' }, view: RAINIER },
-  { id: 'canyon-contours', name: 'Grand Canyon Contours', desc: 'On-the-fly 100 m topographic isolines', url: DEM_CANYON, opts: { algorithm: 'contours', interval: 100, reproject: 'cubic' }, view: CANYON },
-  { id: 's2-sea', name: 'Puget Sound True Color (S2)', desc: 'Sentinel-2 L2A TCI directly from AWS S3', url: S2_SEA + '/TCI.tif', opts: { reproject: 'bilinear' }, view: PUGET },
-  { id: 's2-ndvi', name: 'Colorado NDVI (2-COG Math)', desc: 'Cross-COG (B08 − B04)/(B08 + B04) in WASM', url: S2_CO + '/B08.tif', opts: { extra_urls: [S2_CO + '/B04.tif'], expression: 'ndvi', rescale: [-0.2, 0.8], colormap_name: 'rdylgn', reproject: 'bilinear' } },
-  { id: 'sar-lee', name: 'Sentinel-1 Lee Speckle Filter', desc: '7×7 MMSE radar despeckling in WASM', url: S1_SEA_VV, opts: { algorithm: 'lee', window: 7, looks: 1, to_db: true, rescale: [-20, 0], colormap_name: 'gray', reproject: 'bilinear' }, view: { center: [-122.33, 47.61], zoom: 12 } },
+  // --- Live NOAA GFS Sharded Zarr v3 ---
+  {
+    id: 'zarr-gfs-t2m', cat: 'zarr', kind: 'zarr', badge: 'Zarr v3',
+    name: 'Live NOAA GFS 2m Temperature', desc: 'Sharded Zarr v3 (Blosc-Zstd) direct from dynamical.org',
+    url: GFS_ZARR, variable: 'temperature_2m', sel: ['time=latest'],
+    opts: { variable: 'temperature_2m', sel: ['time=latest'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
+    compareBaseline: {
+      label: 'Precipitable Water', kind: 'zarr', url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['time=latest'],
+      opts: { variable: 'precipitable_water_atmosphere', sel: ['time=latest'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
+    },
+    view: US_GFS, tags: 'zarr v3 noaa gfs temperature weather live sharded',
+  },
+  {
+    id: 'zarr-gfs-pwat', cat: 'zarr', kind: 'zarr', badge: 'Zarr v3',
+    name: 'Live NOAA GFS Precipitable Water', desc: 'Total column water vapour (kg/m²), sharded Zarr v3',
+    url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['time=latest'],
+    opts: { variable: 'precipitable_water_atmosphere', sel: ['time=latest'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
+    compareBaseline: {
+      label: '2m Temperature (°C)', kind: 'zarr', url: GFS_ZARR, variable: 'temperature_2m', sel: ['time=latest'],
+      opts: { variable: 'temperature_2m', sel: ['time=latest'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
+    },
+    view: { center: [-90, 32], zoom: 4.2 }, tags: 'zarr v3 noaa gfs moisture pwat weather',
+  },
+  {
+    id: 'zarr-gfs-rh2m', cat: 'zarr', kind: 'zarr', badge: 'Zarr v3',
+    name: 'Live NOAA GFS 2m Relative Humidity', desc: 'Surface relative humidity (0–100%), sharded Zarr v3',
+    url: GFS_ZARR, variable: 'relative_humidity_2m', sel: ['time=latest'],
+    opts: { variable: 'relative_humidity_2m', sel: ['time=latest'], rescale: [0, 100], colormap_name: 'gnbu', reproject: 'bilinear' },
+    compareBaseline: {
+      label: '2m Temperature (°C)', kind: 'zarr', url: GFS_ZARR, variable: 'temperature_2m', sel: ['time=latest'],
+      opts: { variable: 'temperature_2m', sel: ['time=latest'], rescale: [-25, 40], colormap_name: 'rdylbu_r', reproject: 'bilinear' },
+    },
+    view: US_GFS, tags: 'zarr v3 noaa gfs humidity weather',
+  },
+  {
+    id: 'zarr-gfs-mslp', cat: 'zarr', kind: 'zarr', badge: 'Zarr v3',
+    name: 'Live NOAA GFS Sea-Level Pressure', desc: 'Mean sea-level pressure (980–1,040 hPa), sharded Zarr v3',
+    url: GFS_ZARR, variable: 'pressure_reduced_to_mean_sea_level', sel: ['time=latest'],
+    opts: { variable: 'pressure_reduced_to_mean_sea_level', sel: ['time=latest'], rescale: [98000, 104000], colormap_name: 'coolwarm', reproject: 'bilinear' },
+    compareBaseline: {
+      label: 'Precipitable Water', kind: 'zarr', url: GFS_ZARR, variable: 'precipitable_water_atmosphere', sel: ['time=latest'],
+      opts: { variable: 'precipitable_water_atmosphere', sel: ['time=latest'], rescale: [0, 65], colormap_name: 'ylgnbu', reproject: 'bilinear' },
+    },
+    view: { center: [-95, 40], zoom: 4.2 }, tags: 'zarr v3 noaa gfs pressure mslp weather',
+  },
+
+  // --- Terrain / DEM ---
+  {
+    id: 'hillshade', cat: 'terrain', badge: 'DEM',
+    name: 'Mt. Rainier Hillshade', desc: 'USGS 3DEP 10 m DEM, cubic relief in WASM',
+    url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' },
+    view: RAINIER, tags: 'dem hillshade rainier usgs 3dep terrain',
+  },
+  {
+    id: 'shaded-relief', cat: 'terrain', badge: 'DEM',
+    name: 'Mt. Rainier Shaded Relief', desc: 'Hypsometric + OKLab multidirectional hillshade',
+    url: DEM_RAINIER, opts: { algorithm: 'shaded_relief', rescale: [0, 4400], reproject: 'cubic' },
+    compareBaseline: { label: 'Hillshade', url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' } },
+    view: RAINIER, tags: 'dem shaded relief oklab rainier terrain',
+  },
+  {
+    id: 'terrain-3d', cat: 'terrain', badge: '3D',
+    name: 'Mt. Rainier 3D Terrain', desc: 'Terrarium 3D mesh + hillshade in WASM',
+    url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' },
+    terrain: true, view: { ...RAINIER, zoom: 11.5, pitch: 62, bearing: 20 },
+    tags: 'dem 3d terrarium mesh rainier terrain',
+  },
+  {
+    id: 'slope', cat: 'terrain', badge: 'DEM',
+    name: 'Mt. Rainier Slope', desc: 'Horn 3×3 slope steepness (0–60°)',
+    url: DEM_RAINIER, opts: { algorithm: 'slope', rescale: [0, 60], colormap_name: 'inferno', reproject: 'cubic' },
+    compareBaseline: { label: 'Hillshade', url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' } },
+    view: RAINIER, tags: 'dem slope horn steepness rainier terrain',
+  },
+  {
+    id: 'aspect', cat: 'terrain', badge: 'DEM',
+    name: 'Mt. Rainier Aspect', desc: 'Compass slope direction (0–360°)',
+    url: DEM_RAINIER, opts: { algorithm: 'aspect', rescale: [0, 360], colormap_name: 'hsv', reproject: 'cubic' },
+    compareBaseline: { label: 'Hillshade', url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' } },
+    view: RAINIER, tags: 'dem aspect compass rainier terrain',
+  },
+  {
+    id: 'tri', cat: 'terrain', badge: 'DEM',
+    name: 'Terrain Ruggedness (TRI)', desc: 'Scale-normalized 3×3 Riley index',
+    url: DEM_RAINIER, opts: { algorithm: 'tri', normalize: true, rescale: [0, 2.5], colormap_name: 'inferno', reproject: 'cubic' },
+    compareBaseline: { label: 'Hillshade', url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' } },
+    view: RAINIER, tags: 'dem tri ruggedness rainier terrain',
+  },
+  {
+    id: 'roughness', cat: 'terrain', badge: 'DEM',
+    name: 'Terrain Roughness', desc: 'Scale-normalized 3×3 peak-to-trough range',
+    url: DEM_RAINIER, opts: { algorithm: 'roughness', normalize: true, rescale: [0, 2.5], colormap_name: 'magma', reproject: 'cubic' },
+    compareBaseline: { label: 'Hillshade', url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' } },
+    view: RAINIER, tags: 'dem roughness rainier terrain',
+  },
+  {
+    id: 'tpi', cat: 'terrain', badge: 'DEM',
+    name: 'Topographic Position (TPI)', desc: '600 m world-space ridge & valley prominence',
+    url: DEM_RAINIER, opts: { algorithm: 'tpi', radius_m: 600, normalize: true, rescale: [-0.18, 0.18], colormap_name: 'rdbu_r', reproject: 'cubic' },
+    compareBaseline: { label: 'Hillshade', url: DEM_RAINIER, opts: { algorithm: 'hillshade', reproject: 'cubic' } },
+    view: RAINIER, tags: 'dem tpi ridge valley rainier terrain',
+  },
+  {
+    id: 'canyon-contours', cat: 'terrain', badge: 'DEM',
+    name: 'Grand Canyon Contours', desc: 'On-the-fly 100 m topographic isolines',
+    url: DEM_CANYON, opts: { algorithm: 'contours', interval: 100, reproject: 'cubic' },
+    compareBaseline: { label: 'Hillshade', url: DEM_CANYON, opts: { algorithm: 'hillshade', reproject: 'cubic' } },
+    view: CANYON, tags: 'dem contours isolines grand canyon terrain',
+  },
+
+  // --- Optical / Sentinel-2 ---
+  {
+    id: 's2-sea', cat: 'optical', badge: 'S2',
+    name: 'Puget Sound True Color (S2)', desc: 'Sentinel-2 L2A TCI directly from AWS S3',
+    url: S2_SEA_CLEAR + '/TCI.tif', opts: { reproject: 'bilinear' },
+    view: PUGET, tags: 'sentinel-2 optical true color puget seattle',
+  },
+  {
+    id: 's2-ndvi', cat: 'optical', badge: 'Math',
+    name: 'Colorado NDVI (2-COG Math)', desc: 'Cross-COG (B08 − B04)/(B08 + B04) in WASM',
+    url: S2_CO + '/B08.tif',
+    opts: { extra_urls: [S2_CO + '/B04.tif'], expression: 'ndvi', rescale: [-0.2, 0.8], colormap_name: 'rdylgn', reproject: 'bilinear' },
+    compareBaseline: { label: 'True Color (TCI)', url: S2_CO + '/TCI.tif', opts: { reproject: 'bilinear' } },
+    tags: 'sentinel-2 ndvi vegetation math expression colorado',
+  },
+  {
+    id: 's2-sea-ndbi', cat: 'optical', badge: 'Math',
+    name: 'Seattle Urban Built-Up (NDBI)', desc: 'Cross-res 20 m B11 + 10 m B08 expression',
+    url: S2_SEA_CLEAR + '/B11.tif',
+    opts: { extra_urls: [S2_SEA_CLEAR + '/B08.tif'], expression: '(b1-b2)/(b1+b2)', rescale: [-0.4, 0.3], colormap_name: 'magma', reproject: 'bilinear' },
+    compareBaseline: { label: 'True Color (TCI)', url: S2_SEA_CLEAR + '/TCI.tif', opts: { reproject: 'bilinear' } },
+    view: { center: [-122.33, 47.61], zoom: 11.5 }, tags: 'sentinel-2 ndbi urban swir seattle',
+  },
+  {
+    id: 's2-sea-ndsi', cat: 'optical', badge: 'Math',
+    name: 'Cascades Snow & Glacier (NDSI)', desc: 'Cross-res 10 m B03 + 20 m B11 snow index',
+    url: S2_SEA_CLEAR + '/B03.tif',
+    opts: { extra_urls: [S2_SEA_CLEAR + '/B11.tif'], expression: '(b1-b2)/(b1+b2)', rescale: [-0.3, 0.8], colormap_name: 'ice', reproject: 'bilinear' },
+    compareBaseline: { label: 'True Color (TCI)', url: S2_SEA_CLEAR + '/TCI.tif', opts: { reproject: 'bilinear' } },
+    view: { center: [-121.72, 46.96], zoom: 11 }, tags: 'sentinel-2 ndsi snow glacier cascades',
+  },
+  {
+    id: 's2-sea-nbr', cat: 'optical', badge: 'Math',
+    name: 'Burn Severity Index (NBR)', desc: '10 m NIR + 20 m SWIR-2: (B08 − B12)/(B08 + B12)',
+    url: S2_SEA_CLEAR + '/B08.tif',
+    opts: { extra_urls: [S2_SEA_CLEAR + '/B12.tif'], expression: '(b1-b2)/(b1+b2)', rescale: [-0.2, 0.8], colormap_name: 'rdylgn', reproject: 'bilinear' },
+    compareBaseline: { label: 'True Color (TCI)', url: S2_SEA_CLEAR + '/TCI.tif', opts: { reproject: 'bilinear' } },
+    view: PUGET, tags: 'sentinel-2 nbr burn wildfire swir',
+  },
+  {
+    id: 's2-scl-mask', cat: 'optical', badge: 'QA',
+    name: 'Cloud-Masked SCL NDVI', desc: 'where(in(b3,4,5,6,7), ndvi, NaN) on cloudy pass',
+    url: S2_SEA_CLOUDY + '/B08.tif',
+    opts: { extra_urls: [S2_SEA_CLOUDY + '/B04.tif', S2_SEA_CLOUDY + '/SCL.tif'], expression: 'where(in(b3,4,5,6,7),(b1-b2)/(b1+b2),0/0)', rescale: [-0.2, 0.8], colormap_name: 'rdylgn', reproject: 'bilinear' },
+    compareBaseline: { label: 'Cloudy Pass (TCI)', url: S2_SEA_CLOUDY + '/TCI.tif', opts: { reproject: 'bilinear' } },
+    view: PUGET, tags: 'sentinel-2 scl cloud mask qa ndvi expression',
+  },
+
+  // --- SAR / Sentinel-1 ---
+  {
+    id: 'sar-dualpol-rgb', cat: 'sar', badge: 'SAR',
+    name: 'Sentinel-1 Dual-Pol SAR RGB', desc: '[VV_dB, VH_dB, VV−VH] polarization composite',
+    url: S1_SEA_VV,
+    opts: { extra_urls: [S1_SEA_VH], expression: 'sar_rgb', reproject: 'bilinear' },
+    compareBaseline: { label: 'VV Backscatter (dB)', url: S1_SEA_VV, opts: { expression: 'db', rescale: [-20, 0], colormap_name: 'gray', reproject: 'bilinear' } },
+    view: PUGET, tags: 'sar sentinel-1 dualpol rgb vv vh radar',
+  },
+  {
+    id: 'sar-lee', cat: 'sar', badge: 'SAR',
+    name: 'Sentinel-1 Lee Speckle Filter', desc: '7×7 MMSE radar despeckling in WASM',
+    url: S1_SEA_VV,
+    opts: { algorithm: 'lee', window: 7, looks: 1, to_db: true, rescale: [-20, 0], colormap_name: 'gray', reproject: 'bilinear' },
+    compareBaseline: { label: 'Raw VV (dB)', url: S1_SEA_VV, opts: { expression: 'db', rescale: [-20, 0], colormap_name: 'gray', reproject: 'bilinear' } },
+    view: { center: [-122.33, 47.61], zoom: 12 }, tags: 'sar sentinel-1 lee speckle despeckle radar',
+  },
+
+  // --- Multi-Scene Mosaics (4 Sentinel-2 Puget Sound passes) ---
+  {
+    id: 'mosaic-lowest', cat: 'mosaic', badge: '4× S2',
+    name: 'Cloud-Free Mosaic (Lowest)', desc: '4-pass Puget Sound min-luminance cloud rejection',
+    url: PUGET_MOSAIC_URLS[0],
+    opts: { extra_urls: PUGET_MOSAIC_URLS.slice(1), pixel_selection: 'lowest', reproject: 'bilinear' },
+    compareBaseline: { label: 'Cloudy Pass (Sep 16)', url: S2_SEA_CLOUDY + '/TCI.tif', opts: { reproject: 'bilinear' } },
+    view: PUGET, tags: 'mosaic lowest cloud-free multi-scene sentinel-2 puget',
+  },
+  {
+    id: 'mosaic-p25', cat: 'mosaic', badge: '4× S2',
+    name: 'Cloud-Free Mosaic (P25)', desc: '4-pass 25th-percentile composite in WASM',
+    url: PUGET_MOSAIC_URLS[0],
+    opts: { extra_urls: PUGET_MOSAIC_URLS.slice(1), pixel_selection: 'p25', reproject: 'bilinear' },
+    compareBaseline: { label: 'Cloudy Pass (Sep 16)', url: S2_SEA_CLOUDY + '/TCI.tif', opts: { reproject: 'bilinear' } },
+    view: PUGET, tags: 'mosaic p25 percentile cloud-free sentinel-2 puget',
+  },
+  {
+    id: 'mosaic-median', cat: 'mosaic', badge: '4× S2',
+    name: 'Multi-Date Median Mosaic', desc: '4-pass per-channel median composite in WASM',
+    url: PUGET_MOSAIC_URLS[0],
+    opts: { extra_urls: PUGET_MOSAIC_URLS.slice(1), pixel_selection: 'median', reproject: 'bilinear' },
+    compareBaseline: { label: 'Cloudy Pass (Sep 16)', url: S2_SEA_CLOUDY + '/TCI.tif', opts: { reproject: 'bilinear' } },
+    view: PUGET, tags: 'mosaic median multi-scene sentinel-2 puget',
+  },
+  {
+    id: 'mosaic-medoid', cat: 'mosaic', badge: '4× S2',
+    name: 'Spectral Medoid Mosaic', desc: '4-pass L2-medoid preserving observed RGB spectra',
+    url: PUGET_MOSAIC_URLS[0],
+    opts: { extra_urls: PUGET_MOSAIC_URLS.slice(1), pixel_selection: 'medoid', reproject: 'bilinear' },
+    compareBaseline: { label: 'Cloudy Pass (Sep 16)', url: S2_SEA_CLOUDY + '/TCI.tif', opts: { reproject: 'bilinear' } },
+    view: PUGET, tags: 'mosaic medoid spectral multi-scene sentinel-2 puget',
+  },
 ];
 
 const $ = (id) => document.getElementById(id);
@@ -110,34 +412,140 @@ maplibregl.addProtocol('cogzilla', async (params) => {
   const cfg = activeConfigs.get(parts[0]);
   if (!cfg) throw new Error('unknown config');
   const z = Number(parts[1]), x = Number(parts[2]), y = Number(parts[3]);
-  const u8 = await render_tile(cfg.url, z, x, y, cfg.optsJson);
+  const u8 = cfg.kind === 'zarr'
+    ? await render_zarr_tile(cfg.url, z, x, y, cfg.optsJson)
+    : await render_tile(cfg.url, z, x, y, cfg.optsJson);
   return { data: u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength) };
 });
 
+const baseStyle = () => ({
+  version: 8,
+  sources: { osm: { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256, attribution: '© OpenStreetMap' } },
+  layers: [{ id: 'osm', type: 'raster', source: 'osm' }],
+});
+
 const map = new maplibregl.Map({
-  container: 'map',
-  style: {
-    version: 8,
-    sources: { osm: { type: 'raster', tiles: ['https://tile.openstreetmap.org/{z}/{x}/{y}.png'], tileSize: 256, attribution: '© OpenStreetMap' } },
-    layers: [{ id: 'osm', type: 'raster', source: 'osm' }],
-  },
-  center: RAINIER.center,
-  zoom: RAINIER.zoom,
-  maxPitch: 80,
+  container: 'map', style: baseStyle(), center: US_GFS.center, zoom: US_GFS.zoom, maxPitch: 80,
 });
 map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }));
 
-let activeId = null;
+// Secondary map for A/B Split Compare (created lazily on first compare toggle)
+let compareMap = null;
+let compareOn = false;
+let splitPct = 50;
+let activeDemo = null;
+let syncing = false;
+
+function ensureCompareMap() {
+  if (compareMap) return compareMap;
+  compareMap = new maplibregl.Map({
+    container: 'map-compare', style: baseStyle(),
+    center: map.getCenter(), zoom: map.getZoom(),
+    bearing: map.getBearing(), pitch: map.getPitch(),
+    interactive: false, attributionControl: false,
+  });
+  map.on('move', () => {
+    if (!compareOn || !compareMap || syncing) return;
+    syncing = true;
+    compareMap.jumpTo({
+      center: map.getCenter(), zoom: map.getZoom(),
+      bearing: map.getBearing(), pitch: map.getPitch(),
+    });
+    syncing = false;
+  });
+  return compareMap;
+}
+
+function applySplit(pct) {
+  splitPct = Math.max(5, Math.min(95, pct));
+  $('map-compare').style.clipPath = `inset(0 ${100 - splitPct}% 0 0)`;
+  $('divider').style.left = splitPct + '%';
+}
+
+async function openLayerSpec(spec) {
+  if (spec.kind === 'zarr') {
+    return await open_zarr(spec.url, spec.variable || '', JSON.stringify(spec.sel || []));
+  }
+  return await open_cog(spec.url);
+}
+
+function attachRasterLayer(targetMap, spec, meta) {
+  if (targetMap.getLayer('cog')) targetMap.removeLayer('cog');
+  if (targetMap.getSource('cog')) targetMap.removeSource('cog');
+  const id = 'c' + (++cfgCounter);
+  activeConfigs.set(id, {
+    kind: spec.kind || 'cog',
+    url: spec.url,
+    optsJson: JSON.stringify(spec.opts || {}),
+  });
+  targetMap.addSource('cog', {
+    type: 'raster',
+    tiles: [`cogzilla://${id}/{z}/{x}/{y}`],
+    tileSize: 256,
+    bounds: meta.bounds,
+    minzoom: spec.kind === 'zarr' ? Math.max(meta.minzoom || 0, 2) : (meta.minzoom || 0),
+    maxzoom: Math.max(meta.maxzoom || 14, 14),
+  });
+  targetMap.addLayer({
+    id: 'cog',
+    type: 'raster',
+    source: 'cog',
+    paint: { 'raster-opacity': spec.kind === 'zarr' ? 0.78 : 1.0 },
+  });
+}
+
+async function setCompare(on) {
+  compareOn = Boolean(on && activeDemo && activeDemo.compareBaseline);
+  $('compare-btn').setAttribute('aria-pressed', String(compareOn));
+  $('map-compare').classList.toggle('active', compareOn);
+  $('divider').classList.toggle('active', compareOn);
+  $('cmp-left').classList.toggle('active', compareOn);
+  $('cmp-right').classList.toggle('active', compareOn);
+  if (!compareOn) return;
+  const cm = ensureCompareMap();
+  const base = activeDemo.compareBaseline;
+  $('cmp-left').textContent = base.label || 'Baseline';
+  $('cmp-right').textContent = activeDemo.name;
+  applySplit(splitPct);
+  cm.resize();
+  cm.jumpTo({
+    center: map.getCenter(), zoom: map.getZoom(),
+    bearing: map.getBearing(), pitch: map.getPitch(),
+  });
+  const baseMeta = await openLayerSpec(base);
+  const attach = () => attachRasterLayer(cm, base, baseMeta);
+  if (cm.isStyleLoaded()) attach();
+  else cm.once('load', attach);
+}
+
+$('compare-btn').addEventListener('click', () => setCompare(!compareOn));
+
+// Drag divider handle (pointer events work for both mouse and touch)
+const divider = $('divider');
+let dragging = false;
+divider.addEventListener('pointerdown', (e) => {
+  dragging = true;
+  divider.setPointerCapture(e.pointerId);
+});
+divider.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  const rect = $('mapwrap').getBoundingClientRect();
+  applySplit(((e.clientX - rect.left) / rect.width) * 100);
+});
+divider.addEventListener('pointerup', () => { dragging = false; });
+
 async function showDemo(d) {
-  activeId = d.id;
+  activeDemo = d;
   document.querySelectorAll('.demo').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.id === d.id)));
+  const cmpBtn = $('compare-btn');
+  cmpBtn.classList.toggle('visible', Boolean(d.compareBaseline));
+  if (compareOn && !d.compareBaseline) await setCompare(false);
+
   status(`Opening ${d.name}…`);
   try {
-    const meta = await open_cog(d.url);
+    const meta = await openLayerSpec(d);
     status('');
     map.setTerrain(null);
-    if (map.getLayer('cog')) map.removeLayer('cog');
-    if (map.getSource('cog')) map.removeSource('cog');
     if (map.getSource('dem')) map.removeSource('dem');
 
     if (d.view) {
@@ -146,21 +554,11 @@ async function showDemo(d) {
       map.fitBounds([[meta.bounds[0], meta.bounds[1]], [meta.bounds[2], meta.bounds[3]]], { padding: 40, pitch: 0, bearing: 0, animate: false });
     }
 
-    const id = 'c' + (++cfgCounter);
-    activeConfigs.set(id, { url: d.url, optsJson: JSON.stringify(d.opts || {}) });
-    map.addSource('cog', {
-      type: 'raster',
-      tiles: [`cogzilla://${id}/{z}/{x}/{y}`],
-      tileSize: 256,
-      bounds: meta.bounds,
-      minzoom: meta.minzoom || 0,
-      maxzoom: Math.max(meta.maxzoom || 14, 14),
-    });
-    map.addLayer({ id: 'cog', type: 'raster', source: 'cog' });
+    attachRasterLayer(map, d, meta);
 
     if (d.terrain) {
       const demId = 'd' + (++cfgCounter);
-      activeConfigs.set(demId, { url: d.url, optsJson: JSON.stringify({ algorithm: 'terrarium' }) });
+      activeConfigs.set(demId, { kind: 'cog', url: d.url, optsJson: JSON.stringify({ algorithm: 'terrarium' }) });
       map.addSource('dem', {
         type: 'raster-dem',
         tiles: [`cogzilla://${demId}/{z}/{x}/{y}`],
@@ -172,21 +570,52 @@ async function showDemo(d) {
       });
       map.setTerrain({ source: 'dem', exaggeration: 1.5 });
     }
+
+    if (compareOn && d.compareBaseline) {
+      await setCompare(true);
+    }
   } catch (err) {
     status('Error: ' + String(err));
   }
 }
 
-const list = $('demos');
-for (const d of DEMOS) {
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  btn.className = 'demo';
-  btn.dataset.id = d.id;
-  btn.innerHTML = `<b>${d.name}</b><span>${d.desc}</span>`;
-  btn.addEventListener('click', () => showDemo(d));
-  list.append(btn);
+// Category pills & search filtering
+let activeCat = 'all';
+const catsEl = $('cats');
+const listEl = $('demos');
+
+function renderList() {
+  const q = $('search').value.trim().toLowerCase();
+  listEl.innerHTML = '';
+  for (const d of DEMOS) {
+    if (activeCat !== 'all' && d.cat !== activeCat) continue;
+    if (q && !(d.name + ' ' + d.desc + ' ' + (d.tags || '')).toLowerCase().includes(q)) continue;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'demo';
+    btn.dataset.id = d.id;
+    btn.setAttribute('aria-pressed', String(activeDemo && activeDemo.id === d.id));
+    btn.innerHTML = `<b>${d.name}<span class="badge">${d.badge || d.cat}</span></b><span>${d.desc}</span>`;
+    btn.addEventListener('click', () => showDemo(d));
+    listEl.append(btn);
+  }
 }
+
+for (const c of CATS) {
+  const pill = document.createElement('button');
+  pill.type = 'button';
+  pill.className = 'cat';
+  pill.textContent = c.label;
+  pill.setAttribute('aria-pressed', String(c.id === activeCat));
+  pill.addEventListener('click', () => {
+    activeCat = c.id;
+    catsEl.querySelectorAll('.cat').forEach((p, idx) => p.setAttribute('aria-pressed', String(CATS[idx].id === activeCat)));
+    renderList();
+  });
+  catsEl.append(pill);
+}
+$('search').addEventListener('input', renderList);
+renderList();
 
 // Local GeoTIFF drag-and-drop
 const dz = $('dropzone');
@@ -212,7 +641,7 @@ setInterval(() => {
   $('s-bytes').textContent = fmtBytes(s.remote_bytes_fetched);
 }, 500);
 
-map.once('load', () => showDemo(DEMOS[0]));
+map.once('load', () => showDemo(DEMOS.find((d) => d.id === 'shaded-relief') || DEMOS[0]));
 </script>
 </body>
 </html>

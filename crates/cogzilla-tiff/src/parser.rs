@@ -412,7 +412,10 @@ fn parse_geo_keys(raw_keys: &[u16], double_params: &[f64]) -> GeoKeys {
             3090 => gk.center_easting = get_double(),
             3091 => gk.center_northing = get_double(),
             3092 => gk.scale_at_nat_origin = get_double(),
+            3093 => gk.scale_at_center = get_double(),
+            3094 => gk.azimuth_angle = get_double(),
             3095 => gk.straight_vert_pole_long = get_double(),
+            3096 => gk.rectified_grid_angle = get_double(),
             _ => {}
         }
     }
@@ -542,7 +545,10 @@ fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
     let mut base_dims: Option<(u32, u32)> = None;
     let mut base_gcp_poly: Option<crate::gcp::GcpPoly> = None;
     let mut is_georeferenced = true;
+    let mut has_geo_transform = true;
     let mut has_rpc = false;
+    let mut rpc: Option<Box<crate::rpc::RpcCoeffs>> = None;
+    let mut rpc_tag_doubles: Option<Vec<f64>> = None;
     let mut gcp_residual_px: Option<f64> = None;
 
     // Guard against cyclic IFD chains, runaway IFD counts, and cumulative heap amplification DoS.
@@ -650,6 +656,7 @@ fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
                     | TAG_GDAL_METADATA
                     | TAG_GDAL_NODATA
                     | TAG_LERC_PARAMETERS
+                    | TAG_RPC_COEFFICIENT
             );
             if is_recognized {
                 if seen_tags.contains(&entry.tag) {
@@ -776,6 +783,10 @@ fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
                     }
                 TAG_RPC_COEFFICIENT if ifds.is_empty() => {
                     has_rpc = true;
+                    if entry.ty == TYPE_DOUBLE && entry.count == 92 {
+                        charge_tag(entry.count, 8)?;
+                        rpc_tag_doubles = Some(entry.read_f64_vec(&r)?);
+                    }
                 }
                 TAG_MODEL_PIXEL_SCALE if ifds.is_empty() => {
                     charge_tag(entry.count, 8)?;
@@ -917,6 +928,30 @@ fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
             }
             if nodata_f64.is_none() {
                 nodata_f64 = ifd_nodata_f64;
+            }
+            if rpc.is_none() {
+                let (xml_items, pixel_is_area) = gdal_metadata_xml
+                    .as_deref()
+                    .map(extract_gdal_rpc_items)
+                    .unwrap_or_default();
+                if !xml_items.is_empty() {
+                    has_rpc = true;
+                }
+                let parsed = rpc_tag_doubles
+                    .as_deref()
+                    .and_then(|vals| crate::rpc::RpcCoeffs::from_tag_50844(vals, pixel_is_area))
+                    .or_else(|| {
+                        (!xml_items.is_empty()).then(|| {
+                            let refs: Vec<(&str, &str)> = xml_items
+                                .iter()
+                                .map(|(k, v)| (k.as_str(), v.as_str()))
+                                .collect();
+                            crate::rpc::RpcCoeffs::from_gdal_metadata_items(&refs, pixel_is_area)
+                        })?
+                    });
+                if let Some(r) = parsed {
+                    rpc = Some(Box::new(r));
+                }
             }
         }
 
@@ -1139,8 +1174,18 @@ fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
                 && tp.len() >= 12
             {
                 return Err(TiffError::UnsupportedGcpGeoreferencing(tp.len() / 6));
+            } else if let Some(ref rpc_coeffs) = rpc
+                && let Some(aff) = rpc_coeffs.nominal_tangent_affine()
+            {
+                // RPC00B-only TIFF: valid georeferencing via WGS84 rational polynomial model,
+                // with nominal degrees-per-pixel tangent affine for IFD overview selection.
+                has_geo_transform = false;
+                is_georeferenced = true;
+                (aff, None)
             } else {
-                // Ungeoreferenced TIFF (U3): allow pixel-space metadata, preview, and statistics.
+                // Ungeoreferenced TIFF (U3) or degenerate/zero-scale RPC: allow pixel-space
+                // metadata, preview, and statistics while returning 400 on geographic routes.
+                has_geo_transform = false;
                 is_georeferenced = false;
                 (
                     Affine2D {
@@ -1252,7 +1297,9 @@ fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
         byte_order: bo,
         is_bigtiff,
         is_georeferenced,
+        has_geo_transform,
         has_rpc,
+        rpc,
         main_ifd_offset,
         ifd_offsets,
         gcp_residual_px,
@@ -1268,6 +1315,53 @@ fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
         geo_keys,
         ifds: ifds.into(),
     })
+}
+
+/// Extract `<Item name="..." domain="RPC">...</Item>` entries and any `RPC_PIXEL_IS_AREA` flag
+/// from TIFF tag 42112 (`GDAL_METADATA`).
+fn extract_gdal_rpc_items(xml: &str) -> (Vec<(String, String)>, bool) {
+    const MAX_RPC_ITEMS: usize = 64;
+    const MAX_RPC_VALUE_BYTES: usize = 4096;
+    let mut items = Vec::new();
+    let mut pixel_is_area = false;
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<Item ") {
+        rest = &rest[pos + 6..];
+        let Some(tag_end) = rest.find('>') else { break };
+        let attrs = &rest[..tag_end];
+        rest = &rest[tag_end + 1..];
+        if attrs.trim_end().ends_with('/') {
+            continue;
+        }
+        let Some(val_end) = rest.find("</Item>") else { break };
+        let val_str = rest[..val_end].trim();
+        rest = &rest[val_end + 7..];
+
+        let dom = attrs
+            .find("domain=\"")
+            .and_then(|dp| attrs[dp + 8..].split('"').next())
+            .or_else(|| attrs.find("domain='").and_then(|dp| attrs[dp + 8..].split('\'').next()))
+            .unwrap_or("");
+        let Some(name) = attrs
+            .find("name=\"")
+            .and_then(|np| attrs[np + 6..].split('"').next())
+            .or_else(|| attrs.find("name='").and_then(|np| attrs[np + 6..].split('\'').next()))
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        if val_str.len() > MAX_RPC_VALUE_BYTES {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("RPC_PIXEL_IS_AREA") && (dom.is_empty() || dom.eq_ignore_ascii_case("RPC")) {
+            pixel_is_area = crate::rpc::parse_bool_flag(val_str);
+        }
+        if dom.eq_ignore_ascii_case("RPC") && items.len() < MAX_RPC_ITEMS {
+            items.push((name.to_string(), val_str.to_string()));
+        }
+    }
+    (items, pixel_is_area)
 }
 
 /// Lightweight zero-dep extractor for `<Item name="..." sample="0">...</Item>`
@@ -1576,5 +1670,134 @@ mod tests {
             let cog = parse_cog(&buf).expect("parse compression TIFF");
             assert_eq!(cog.full_res().compression, expected, "code={code}");
         }
+    }
+
+    #[test]
+    fn parses_rpc_tag_50844_and_gdal_metadata_rpc_domain() {
+        // Build minimal LE TIFF with Tag 50844 (92 f64s) and no GeoTransform
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        let num_entries = 10u16;
+        let data_off = (8 + 2 + num_entries as usize * 12 + 4) as u32;
+        let rpc_off = data_off;
+        let pixel_off = data_off + 92 * 8;
+        let entries: &[(u16, u16, u32, u32)] = &[
+            (256, 4, 1, 64),
+            (257, 4, 1, 64),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (273, 4, 1, pixel_off),
+            (277, 3, 1, 1),
+            (278, 4, 1, 64),
+            (279, 4, 1, 64 * 64),
+            (50844, 12, 92, rpc_off),
+        ];
+        buf.extend_from_slice(&num_entries.to_le_bytes());
+        for &(tag, typ, cnt, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&cnt.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        let mut rpc_vals = [0.0f64; 92];
+        rpc_vals[2] = 32.0; // LINE_OFF
+        rpc_vals[3] = 32.0; // SAMP_OFF
+        rpc_vals[4] = 37.75; // LAT_OFF
+        rpc_vals[5] = -122.25; // LONG_OFF
+        rpc_vals[6] = 100.0; // HEIGHT_OFF
+        rpc_vals[7] = 32.0; // LINE_SCALE
+        rpc_vals[8] = 32.0; // SAMP_SCALE
+        rpc_vals[9] = 0.01; // LAT_SCALE
+        rpc_vals[10] = 0.01; // LONG_SCALE
+        rpc_vals[11] = 100.0; // HEIGHT_SCALE
+        rpc_vals[12 + 2] = -1.0; // LINE_NUM_COEFF[2] = -P
+        rpc_vals[32] = 1.0; // LINE_DEN_COEFF[0] = 1
+        rpc_vals[52 + 1] = 1.0; // SAMP_NUM_COEFF[1] = +L
+        rpc_vals[72] = 1.0; // SAMP_DEN_COEFF[0] = 1
+        for v in rpc_vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.extend_from_slice(&vec![1u8; 64 * 64]);
+        let cog = parse_cog(&buf).expect("parse RPC tag 50844 TIFF");
+        assert!(cog.is_georeferenced);
+        assert!(!cog.has_geo_transform);
+        assert!(cog.has_rpc);
+        assert!(cog.rpc.is_some());
+        let (rx, ry) = cog.full_res().pixel_resolution();
+        assert!((rx - 0.01 / 32.0).abs() < 1e-10);
+        assert!((ry - 0.01 / 32.0).abs() < 1e-10);
+
+        // Now test Tag 42112 GDAL_METADATA domain="RPC" without Tag 50844
+        let xml = concat!(
+            "<GDALMetadata>",
+            "<Item name=\"LINE_OFF\" domain=\"RPC\">32</Item>",
+            "<Item name=\"SAMP_OFF\" domain=\"RPC\">32</Item>",
+            "<Item name=\"LAT_OFF\" domain=\"RPC\">37.75</Item>",
+            "<Item name=\"LONG_OFF\" domain=\"RPC\">-122.25</Item>",
+            "<Item name=\"HEIGHT_OFF\" domain=\"RPC\">100</Item>",
+            "<Item name=\"LINE_SCALE\" domain=\"RPC\">32</Item>",
+            "<Item name=\"SAMP_SCALE\" domain=\"RPC\">32</Item>",
+            "<Item name=\"LAT_SCALE\" domain=\"RPC\">0.01</Item>",
+            "<Item name=\"LONG_SCALE\" domain=\"RPC\">0.01</Item>",
+            "<Item name=\"HEIGHT_SCALE\" domain=\"RPC\">100</Item>",
+            "<Item name=\"LINE_NUM_COEFF\" domain=\"RPC\">0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0</Item>",
+            "<Item name=\"LINE_DEN_COEFF\" domain=\"RPC\">1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0</Item>",
+            "<Item name=\"SAMP_NUM_COEFF\" domain=\"RPC\">0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0</Item>",
+            "<Item name=\"SAMP_DEN_COEFF\" domain=\"RPC\">1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0</Item>",
+            "</GDALMetadata>\0"
+        );
+        let mut buf2 = Vec::new();
+        buf2.extend_from_slice(b"II");
+        buf2.extend_from_slice(&42u16.to_le_bytes());
+        buf2.extend_from_slice(&8u32.to_le_bytes());
+        let data_off2 = (8 + 2 + 10 * 12 + 4) as u32;
+        let xml_off = data_off2;
+        let pixel_off2 = xml_off + xml.len() as u32;
+        let entries2: &[(u16, u16, u32, u32)] = &[
+            (256, 4, 1, 64),
+            (257, 4, 1, 64),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (273, 4, 1, pixel_off2),
+            (277, 3, 1, 1),
+            (278, 4, 1, 64),
+            (279, 4, 1, 64 * 64),
+            (42112, 2, xml.len() as u32, xml_off),
+        ];
+        buf2.extend_from_slice(&10u16.to_le_bytes());
+        for &(tag, typ, cnt, val) in entries2 {
+            buf2.extend_from_slice(&tag.to_le_bytes());
+            buf2.extend_from_slice(&typ.to_le_bytes());
+            buf2.extend_from_slice(&cnt.to_le_bytes());
+            buf2.extend_from_slice(&val.to_le_bytes());
+        }
+        buf2.extend_from_slice(&0u32.to_le_bytes());
+        buf2.extend_from_slice(xml.as_bytes());
+        buf2.extend_from_slice(&vec![1u8; 64 * 64]);
+        let cog2 = parse_cog(&buf2).expect("parse GDAL_METADATA RPC TIFF");
+        assert!(cog2.is_georeferenced);
+        assert!(cog2.rpc.is_some());
+    }
+
+    #[test]
+    fn parse_geo_keys_extracts_omerc_double_params() {
+        let raw_keys: [u16; 4 + 4 * 4] = [
+            1, 1, 0, 4, // header, 4 keys
+            3075, 0, 1, 3, // CT_ObliqueMercator
+            3093, TAG_GEO_DOUBLE_PARAMS, 1, 0, // scale_at_center
+            3094, TAG_GEO_DOUBLE_PARAMS, 1, 1, // azimuth_angle
+            3096, TAG_GEO_DOUBLE_PARAMS, 1, 2, // rectified_grid_angle
+        ];
+        let doubles = [0.99984, 323.025_796_466_666_66, 323.130_102_361_111_1];
+        let gk = parse_geo_keys(&raw_keys, &doubles);
+        assert_eq!(gk.proj_coord_trans, Some(3));
+        assert_eq!(gk.scale_at_center, Some(0.99984));
+        assert_eq!(gk.azimuth_angle, Some(323.025_796_466_666_66));
+        assert_eq!(gk.rectified_grid_angle, Some(323.130_102_361_111_1));
     }
 }

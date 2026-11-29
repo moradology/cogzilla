@@ -6,6 +6,8 @@
 //! `cogzilla-proj`, and `cogzilla-kernel`, and returns PNG bytes for MapLibre GL JS
 //! `addProtocol("cogzilla", ...)`.
 
+pub mod zarr;
+
 #[cfg(target_arch = "wasm32")]
 use std::collections::{HashMap, VecDeque};
 #[cfg(target_arch = "wasm32")]
@@ -19,8 +21,8 @@ use cogzilla_kernel::{
 #[cfg(target_arch = "wasm32")]
 use cogzilla_kernel::{
     BandSource, ExprProgram, OutputFormat, RgbStyle, SingleBandStyle, SpectralExpr,
-    empty_tile_bytes, render_dem_algorithm, render_expr_vm, render_rgb_bands,
-    render_single_band, render_speckle_tile, render_terrain_tile,
+    empty_tile_bytes, encode_rgba_tile, render_dem_algorithm, render_expr_vm, render_rgb_bands,
+    render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
 };
 use cogzilla_proj::{CoordPlan, CrsModel, TileCoord};
 #[cfg(target_arch = "wasm32")]
@@ -41,12 +43,16 @@ pub struct RenderOptions {
     /// `shaded_relief`, `multidirectional_hillshade`, `curvature`, `contours`, `terrarium`,
     /// `terrainrgb`, `lee`, `gamma_map`).
     pub algorithm: Option<String>,
-    /// Expression or preset (`ndvi`, `ndwi`, `nbr`, `db`, `(b1-b2)/(b1+b2)`).
+    /// Expression or preset (`ndvi`, `ndwi`, `nbr`, `db`, `sar_rgb`, `(b1-b2)/(b1+b2)`).
     pub expression: Option<String>,
+    /// Multi-scene mosaic pixel selection (`first`, `lowest`, `highest`, `mean`, `median`, `p25`, `medoid`).
+    pub pixel_selection: Option<String>,
     /// Colormap name (`viridis`, `inferno`, `magma`, `terrain`, `rdylgn`, `rdbu_r`, `gray`, ...).
     pub colormap_name: Option<String>,
     /// Rescale `[min, max]`.
     pub rescale: Option<[f32; 2]>,
+    /// Per-channel RGB rescale `[[r_min, r_max], [g_min, g_max], [b_min, b_max]]`.
+    pub rescale_rgb: Option<[[f32; 2]; 3]>,
     /// Resampling filter (`nearest`, `bilinear`, `cubic`, `lanczos`).
     pub reproject: Option<String>,
     /// 1-based band index for single-band rendering (defaults to 1).
@@ -139,6 +145,10 @@ pub fn parse_dem_alg(opts: &RenderOptions) -> Option<DemAlgorithm> {
             z_factor: opts.z_factor.unwrap_or(1.5),
             blend_intensity: opts.blend_intensity.unwrap_or(0.6).clamp(0.0, 1.0),
             multidirectional: opts.multidirectional.unwrap_or(true),
+            cast_shadows: false,
+            ambient_svf: 0.0,
+            shadow_radius: 64,
+            penumbra_deg: 0.533,
         }),
         "slope" => Some(DemAlgorithm::Slope {
             z_factor: opts.z_factor.unwrap_or(1.0),
@@ -244,8 +254,166 @@ pub fn compute_fetch_bounds(
     (tx0, tx1, ty0, ty1)
 }
 
+/// Multi-scene mosaic pixel-selection strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MosaicMethod {
+    First,
+    Lowest,
+    Highest,
+    Mean,
+    Median,
+    Percentile(u8),
+    Medoid,
+}
+
+pub fn parse_mosaic_method(s: Option<&str>) -> Option<MosaicMethod> {
+    let raw = s?.trim().to_ascii_lowercase();
+    match raw.as_str() {
+        "first" => Some(MosaicMethod::First),
+        "lowest" => Some(MosaicMethod::Lowest),
+        "highest" => Some(MosaicMethod::Highest),
+        "mean" => Some(MosaicMethod::Mean),
+        "median" => Some(MosaicMethod::Median),
+        "medoid" => Some(MosaicMethod::Medoid),
+        other => {
+            if let Some(p_str) = other.strip_prefix('p')
+                && let Ok(p) = p_str.parse::<u8>()
+                && p <= 100
+            {
+                return Some(MosaicMethod::Percentile(p));
+            }
+            None
+        }
+    }
+}
+
+/// Composite multiple `N*N*4` RGBA8 scene buffers using `method`.
+/// Returns `(composited_rgba, all_opaque)`.
+pub fn composite_rgba_scenes(scenes: &[Vec<u8>], method: MosaicMethod) -> (Vec<u8>, bool) {
+    let Some(first) = scenes.first() else {
+        return (Vec::new(), false);
+    };
+    let total_bytes = first.len();
+    let n_px = total_bytes / 4;
+    let mut out = vec![0u8; total_bytes];
+    let mut all_opaque = true;
+
+    let mut valid_idx: Vec<usize> = Vec::with_capacity(scenes.len());
+    let mut chan_vals: Vec<u8> = Vec::with_capacity(scenes.len());
+
+    for px in 0..n_px {
+        let base = px * 4;
+        valid_idx.clear();
+        for (si, buf) in scenes.iter().enumerate() {
+            if buf.len() >= base + 4 && buf[base + 3] > 0 {
+                valid_idx.push(si);
+            }
+        }
+        if valid_idx.is_empty() {
+            all_opaque = false;
+            continue;
+        }
+        if valid_idx.len() == 1 || matches!(method, MosaicMethod::First) {
+            let b = &scenes[valid_idx[0]];
+            out[base..base + 4].copy_from_slice(&b[base..base + 4]);
+            if b[base + 3] < 255 {
+                all_opaque = false;
+            }
+            continue;
+        }
+        match method {
+            MosaicMethod::First => unreachable!(),
+            MosaicMethod::Lowest => {
+                let mut best_si = valid_idx[0];
+                let mut best_lum = u32::MAX;
+                for &si in &valid_idx {
+                    let b = &scenes[si];
+                    let lum = 299 * b[base] as u32 + 587 * b[base + 1] as u32 + 114 * b[base + 2] as u32;
+                    if lum < best_lum {
+                        best_lum = lum;
+                        best_si = si;
+                    }
+                }
+                let b = &scenes[best_si];
+                out[base..base + 4].copy_from_slice(&b[base..base + 4]);
+            }
+            MosaicMethod::Highest => {
+                let mut best_si = valid_idx[0];
+                let mut best_lum = 0u32;
+                for &si in &valid_idx {
+                    let b = &scenes[si];
+                    let lum = 299 * b[base] as u32 + 587 * b[base + 1] as u32 + 114 * b[base + 2] as u32;
+                    if lum >= best_lum {
+                        best_lum = lum;
+                        best_si = si;
+                    }
+                }
+                let b = &scenes[best_si];
+                out[base..base + 4].copy_from_slice(&b[base..base + 4]);
+            }
+            MosaicMethod::Mean => {
+                let cnt = valid_idx.len() as u32;
+                let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+                for &si in &valid_idx {
+                    let b = &scenes[si];
+                    sr += b[base] as u32;
+                    sg += b[base + 1] as u32;
+                    sb += b[base + 2] as u32;
+                }
+                out[base] = ((sr + cnt / 2) / cnt) as u8;
+                out[base + 1] = ((sg + cnt / 2) / cnt) as u8;
+                out[base + 2] = ((sb + cnt / 2) / cnt) as u8;
+                out[base + 3] = 255;
+            }
+            MosaicMethod::Median | MosaicMethod::Percentile(_) => {
+                let pct = match method {
+                    MosaicMethod::Median => 50u8,
+                    MosaicMethod::Percentile(p) => p,
+                    _ => 50u8,
+                };
+                for c in 0..3 {
+                    chan_vals.clear();
+                    for &si in &valid_idx {
+                        chan_vals.push(scenes[si][base + c]);
+                    }
+                    chan_vals.sort_unstable();
+                    let idx = ((chan_vals.len() - 1) * (pct as usize) + 50) / 100;
+                    out[base + c] = chan_vals[idx.min(chan_vals.len() - 1)];
+                }
+                out[base + 3] = 255;
+            }
+            MosaicMethod::Medoid => {
+                let mut best_si = valid_idx[0];
+                let mut best_dist = f32::INFINITY;
+                for &si in &valid_idx {
+                    let bi = &scenes[si];
+                    let (ri, gi, bi_c) = (bi[base] as f32, bi[base + 1] as f32, bi[base + 2] as f32);
+                    let mut sum_d = 0.0f32;
+                    for &sj in &valid_idx {
+                        if si == sj {
+                            continue;
+                        }
+                        let bj = &scenes[sj];
+                        let dr = ri - bj[base] as f32;
+                        let dg = gi - bj[base + 1] as f32;
+                        let db = bi_c - bj[base + 2] as f32;
+                        sum_d += (dr * dr + dg * dg + db * db).sqrt();
+                    }
+                    if sum_d < best_dist {
+                        best_dist = sum_d;
+                        best_si = si;
+                    }
+                }
+                let b = &scenes[best_si];
+                out[base..base + 4].copy_from_slice(&b[base..base + 4]);
+            }
+        }
+    }
+    (out, all_opaque)
+}
+
 #[cfg(target_arch = "wasm32")]
-mod browser {
+pub(crate) mod browser {
     use super::*;
     use std::cell::RefCell;
     use wasm_bindgen::JsCast;
@@ -274,6 +442,22 @@ mod browser {
 
     thread_local! {
         static ENGINE: RefCell<EngineState> = RefCell::new(EngineState::default());
+    }
+
+    pub(crate) fn record_cache_hit() {
+        ENGINE.with(|e| e.borrow_mut().cache_hits += 1);
+    }
+
+    pub(crate) fn record_cache_miss() {
+        ENGINE.with(|e| e.borrow_mut().cache_misses += 1);
+    }
+
+    pub(crate) fn record_remote_bytes(n: u64) {
+        ENGINE.with(|e| e.borrow_mut().remote_bytes_fetched += n);
+    }
+
+    pub(crate) fn record_tile_rendered() {
+        ENGINE.with(|e| e.borrow_mut().tiles_rendered += 1);
     }
 
     async fn fetch_range_browser(url: &str, start: u64, len: usize) -> Result<Vec<u8>, String> {
@@ -448,7 +632,7 @@ mod browser {
             });
         }
         let results = futures_join_all(futs).await;
-        let nodata = cog.index.nodata.map(|v| v as f32);
+        let nodata = cog.index.nodata;
         for res in results {
             let (slot, tile_idx, raw) = res?;
             let decoded = decode_tile(&raw, ifd, cog.index.byte_order, nodata)
@@ -472,7 +656,7 @@ mod browser {
         Ok(out)
     }
 
-    async fn futures_join_all<F, T>(futs: Vec<F>) -> Vec<T>
+    pub(crate) async fn futures_join_all<F, T>(futs: Vec<F>) -> Vec<T>
     where
         F: std::future::Future<Output = T> + 'static,
         T: 'static,
@@ -522,11 +706,13 @@ mod browser {
     /// Return live client-side cache & fetch telemetry.
     #[wasm_bindgen]
     pub fn cache_stats() -> Result<JsValue, JsValue> {
+        let zarr_opened = crate::zarr::browser_zarr::cached_zarr_count();
+        let zarr_ranges = crate::zarr::browser_zarr::cached_zarr_ranges();
         let stats = ENGINE.with(|e| {
             let st = e.borrow();
             WasmCacheStats {
-                opened_cogs: st.cogs.len(),
-                cached_blocks: st.blocks.len(),
+                opened_cogs: st.cogs.len() + zarr_opened,
+                cached_blocks: st.blocks.len() + zarr_ranges,
                 cache_hits: st.cache_hits,
                 cache_misses: st.cache_misses,
                 remote_bytes_fetched: st.remote_bytes_fetched,
@@ -562,13 +748,113 @@ mod browser {
         Ok(js_sys::Uint8Array::from(bytes.as_ref()))
     }
 
+    async fn render_single_scene_rgba(
+        url: &str,
+        tile: TileCoord,
+        resample: ResampleMode,
+        rescale: Option<[f32; 2]>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let cog = get_or_open_cog(url).await?;
+        let ifd_idx = select_ifd(&cog.index, &cog.crs, tile, 256);
+        let ifd = &cog.index.ifds[ifd_idx];
+        let Some(plan) = CoordPlan::<256>::build(
+            &cog.crs,
+            &ifd.crs_to_pixel,
+            ifd.gcp_poly.as_deref(),
+            ifd.width,
+            ifd.height,
+            tile,
+        ) else {
+            return Ok(None);
+        };
+        let (tx0, tx1, ty0, ty1) = compute_fetch_bounds(&plan, resample, 0, ifd);
+        let mut indices = Vec::new();
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                indices.push(ifd.tile_index(tx, ty, 0) as u32);
+            }
+        }
+        let tiles = fetch_and_decode_blocks(url, &cog, ifd_idx, &indices).await?;
+        let gw = tx1 - tx0 + 1;
+        let gh = ty1 - ty0 + 1;
+        if ifd.samples_per_pixel >= 3 {
+            let refs_r: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles
+                .iter()
+                .map(|t| t.as_ref().and_then(|dt| dt.bands.first()))
+                .collect();
+            let refs_g: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles
+                .iter()
+                .map(|t| t.as_ref().and_then(|dt| dt.bands.get(1)))
+                .collect();
+            let refs_b: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles
+                .iter()
+                .map(|t| t.as_ref().and_then(|dt| dt.bands.get(2)))
+                .collect();
+            let src_r = BandSource::new(ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0, gw, gh, &refs_r);
+            let src_g = BandSource::new(ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0, gw, gh, &refs_g);
+            let src_b = BandSource::new(ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0, gw, gh, &refs_b);
+            let (rmin, rmax) = rescale.map(|[a, b]| (a, b)).unwrap_or((0.0, 255.0));
+            let style = RgbStyle {
+                rescale_min: [rmin; 3],
+                rescale_max: [rmax; 3],
+                resample,
+                format: OutputFormat::RawRgba,
+            };
+            let raw = render_rgb_bands::<256>(&plan, &[src_r, src_g, src_b], &style);
+            return Ok(Some(raw.to_vec()));
+        }
+        let refs: Vec<Option<&cogzilla_codec::DecodedBand>> = tiles
+            .iter()
+            .map(|t| t.as_ref().and_then(|dt| dt.bands.first()))
+            .collect();
+        let src = BandSource::new(ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0, gw, gh, &refs);
+        let (rmin, rmax) = rescale.map(|[a, b]| (a, b)).unwrap_or((0.0, 255.0));
+        let style = SingleBandStyle {
+            rescale_min: rmin,
+            rescale_max: rmax,
+            colormap: ColormapName::Grayscale,
+            resample,
+            format: OutputFormat::RawRgba,
+        };
+        let raw = render_single_band::<256>(&plan, &src, &style);
+        Ok(Some(raw.to_vec()))
+    }
+
     async fn render_tile_inner(
         url: &str,
         tile: TileCoord,
         opts: &RenderOptions,
     ) -> Result<bytes::Bytes, String> {
-        let cog = get_or_open_cog(url).await?;
         let resample = parse_resample(opts.reproject.as_deref());
+
+        // 0. Multi-scene Mosaic path (`pixel_selection` + `extra_urls`)
+        if let Some(method) = parse_mosaic_method(opts.pixel_selection.as_deref())
+            && !opts.extra_urls.is_empty()
+        {
+            let mut all_urls = vec![url.to_string()];
+            all_urls.extend(opts.extra_urls.iter().cloned());
+            let rescale = opts.rescale;
+            let mut futs = Vec::with_capacity(all_urls.len());
+            for u in all_urls {
+                futs.push(async move { render_single_scene_rgba(&u, tile, resample, rescale).await });
+            }
+            let results = futures_join_all(futs).await;
+            let mut scenes: Vec<Vec<u8>> = Vec::with_capacity(results.len());
+            for res in results {
+                if let Some(buf) = res?
+                    && buf.len() == 256 * 256 * 4
+                {
+                    scenes.push(buf);
+                }
+            }
+            if scenes.is_empty() {
+                return Ok(empty_tile_bytes(256, OutputFormat::Png, 3));
+            }
+            let (rgba, all_opaque) = composite_rgba_scenes(&scenes, method);
+            return Ok(encode_rgba_tile(&rgba, 256, all_opaque, OutputFormat::Png));
+        }
+
+        let cog = get_or_open_cog(url).await?;
         let ifd_idx = select_ifd(&cog.index, &cog.crs, tile, 256);
         let ifd = &cog.index.ifds[ifd_idx];
 
@@ -586,21 +872,78 @@ mod browser {
         let (bx0, _, bx1, _) = tile_bounds_3857(tile);
         let pixel_size_m = (bx1 - bx0) / 256.0;
 
-        // 1. Multi-COG / Expression path (aligned same-grid COGs such as Sentinel-2 B08/B04)
+        // 1. Multi-COG / Expression path (including `sar_rgb` dual-pol composite)
         if let Some(expr_str) = opts.expression.as_deref() {
             let mut all_urls = vec![url.to_string()];
             all_urls.extend(opts.extra_urls.iter().cloned());
+
+            if expr_str.eq_ignore_ascii_case("sar_rgb") && all_urls.len() >= 2 {
+                let mut opened_list = Vec::with_capacity(2);
+                for u in &all_urls[..2] {
+                    opened_list.push(get_or_open_cog(u).await?);
+                }
+                let mut decoded_sets = Vec::with_capacity(2);
+                let mut grids = Vec::with_capacity(2);
+                for (i, c) in opened_list.iter().enumerate() {
+                    let idx = select_ifd(&c.index, &c.crs, tile, 256);
+                    let c_ifd = &c.index.ifds[idx];
+                    let Some(c_plan) = CoordPlan::<256>::build(
+                        &c.crs,
+                        &c_ifd.crs_to_pixel,
+                        c_ifd.gcp_poly.as_deref(),
+                        c_ifd.width,
+                        c_ifd.height,
+                        tile,
+                    ) else {
+                        return Ok(empty_tile_bytes(256, OutputFormat::Png, 3));
+                    };
+                    let (tx0, tx1, ty0, ty1) = compute_fetch_bounds(&c_plan, resample, 0, c_ifd);
+                    let mut indices = Vec::new();
+                    for ty in ty0..=ty1 {
+                        for tx in tx0..=tx1 {
+                            indices.push(c_ifd.tile_index(tx, ty, 0) as u32);
+                        }
+                    }
+                    let tiles = fetch_and_decode_blocks(&all_urls[i], c, idx, &indices).await?;
+                    decoded_sets.push((idx, tiles));
+                    grids.push((tx0, ty0, tx1 - tx0 + 1, ty1 - ty0 + 1));
+                }
+                let refs0: Vec<Option<&cogzilla_codec::DecodedBand>> = decoded_sets[0]
+                    .1
+                    .iter()
+                    .map(|t| t.as_ref().and_then(|dt| dt.bands.first()))
+                    .collect();
+                let refs1: Vec<Option<&cogzilla_codec::DecodedBand>> = decoded_sets[1]
+                    .1
+                    .iter()
+                    .map(|t| t.as_ref().and_then(|dt| dt.bands.first()))
+                    .collect();
+                let ifd0 = &opened_list[0].index.ifds[decoded_sets[0].0];
+                let ifd1 = &opened_list[1].index.ifds[decoded_sets[1].0];
+                let src0 = BandSource::new(ifd0.width, ifd0.height, ifd0.tile_width, ifd0.tile_height, grids[0].0, grids[0].1, grids[0].2, grids[0].3, &refs0);
+                let src1 = BandSource::new(ifd1.width, ifd1.height, ifd1.tile_width, ifd1.tile_height, grids[1].0, grids[1].1, grids[1].2, grids[1].3, &refs1);
+                let [r_rng, g_rng, b_rng] = opts
+                    .rescale_rgb
+                    .unwrap_or([[-20.0, 0.0], [-28.0, -8.0], [0.0, 14.0]]);
+                let style = RgbStyle {
+                    rescale_min: [r_rng[0], g_rng[0], b_rng[0]],
+                    rescale_max: [r_rng[1], g_rng[1], b_rng[1]],
+                    resample,
+                    format: OutputFormat::Png,
+                };
+                return Ok(render_sar_rgb::<256>(&plan, &[src0, src1], &style));
+            }
 
             let (prog, default_rescale) = if let Some(preset) = SpectralExpr::from_str_opt(expr_str) {
                 let rescale = preset.default_rescale();
                 if let Some(ops) = preset.to_ops() {
                     let req = preset.required_bands();
                     (
-                        ExprProgram {
-                            ops: ops.to_vec(),
-                            used_bands: (1..=req as u16).collect(),
-                            max_depth: 16,
-                        },
+                        ExprProgram::from_pointwise_ops(
+                            ops.to_vec(),
+                            (1..=req as u16).collect(),
+                            16,
+                        ),
                         rescale,
                     )
                 } else {
@@ -635,7 +978,8 @@ mod browser {
                 ) else {
                     return Ok(empty_tile_bytes(256, OutputFormat::Png, 1));
                 };
-                let (tx0, tx1, ty0, ty1) = compute_fetch_bounds(&c_plan, resample, 0, c_ifd);
+                let (tx0, tx1, ty0, ty1) =
+                    compute_fetch_bounds(&c_plan, resample, prog.halo_pixels(), c_ifd);
                 let mut indices = Vec::new();
                 for ty in ty0..=ty1 {
                     for tx in tx0..=tx1 {
@@ -923,5 +1267,28 @@ mod tests {
                 to_db: true,
             })
         );
+    }
+
+    #[test]
+    fn mosaic_pixel_selection_and_compositing() {
+        assert_eq!(parse_mosaic_method(Some("p25")), Some(MosaicMethod::Percentile(25)));
+        assert_eq!(parse_mosaic_method(Some("medoid")), Some(MosaicMethod::Medoid));
+        assert_eq!(parse_mosaic_method(Some("lowest")), Some(MosaicMethod::Lowest));
+
+        // 1 pixel across 3 scenes: bright cloud (240), clear dark forest (20, 80, 30), clear forest (24, 84, 34)
+        let s0 = vec![240, 240, 240, 255];
+        let s1 = vec![20, 80, 30, 255];
+        let s2 = vec![24, 84, 34, 255];
+        let scenes = vec![s0, s1, s2];
+
+        let (low, op) = composite_rgba_scenes(&scenes, MosaicMethod::Lowest);
+        assert!(op);
+        assert_eq!(low, vec![20, 80, 30, 255]);
+
+        let (med, _) = composite_rgba_scenes(&scenes, MosaicMethod::Median);
+        assert_eq!(med, vec![24, 84, 34, 255]);
+
+        let (medoid, _) = composite_rgba_scenes(&scenes, MosaicMethod::Medoid);
+        assert_eq!(medoid, vec![24, 84, 34, 255]);
     }
 }

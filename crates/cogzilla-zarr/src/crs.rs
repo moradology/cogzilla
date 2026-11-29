@@ -16,9 +16,9 @@
 use std::collections::BTreeMap;
 
 use cogzilla_proj::{
-    AlbersEqualArea, CrsModel, CylindricalEqualArea, Ellipsoid, EqualEarth,
-    LambertAzimuthalEqualArea, LambertConformalConic, PolarStereographic, Sinusoidal,
-    TransverseMercator,
+    AlbersEqualArea, CrsModel, CylindricalEqualArea, Ellipsoid, EqualEarth, Geostationary,
+    HotineObliqueMercator, Krovak, LambertAzimuthalEqualArea, LambertConformalConic,
+    PolarStereographic, RotatedPole, Sinusoidal, SweepAxis, TransverseMercator,
 };
 use serde_json::Value;
 
@@ -36,6 +36,17 @@ pub struct ZarrCrs {
 
 /// Resolve the CRS for `meta` inside `group`.
 pub fn resolve_crs(group: &GroupView<'_>, meta: &ArrayMeta) -> Result<ZarrCrs, ZarrError> {
+    resolve_crs_with_units(group, meta, None, None)
+}
+
+/// Resolve the CRS for `meta` inside `group`, incorporating optional 1-D coordinate axis
+/// `units` metadata (e.g. `"rad"` vs `"m"` for CF `geostationary` scan angles).
+pub fn resolve_crs_with_units(
+    group: &GroupView<'_>,
+    meta: &ArrayMeta,
+    x_units: Option<&str>,
+    y_units: Option<&str>,
+) -> Result<ZarrCrs, ZarrError> {
     // Locate the CF grid_mapping variable if declared on the array (or fallback `spatial_ref` / `crs`).
     let gm_name = meta
         .attributes
@@ -59,7 +70,7 @@ pub fn resolve_crs(group: &GroupView<'_>, meta: &ArrayMeta) -> Result<ZarrCrs, Z
     if let Some(attrs) = gm_attrs
         && let Some(gm_proj) = attrs.get("grid_mapping_name").and_then(Value::as_str)
     {
-        return crs_from_cf_grid_mapping(gm_proj, attrs);
+        return crs_from_cf_grid_mapping(gm_proj, attrs, x_units, y_units);
     }
 
     // 2. Explicit EPSG / GeoZarr `proj:code` / `proj:epsg` / WKT `AUTHORITY` on:
@@ -122,6 +133,8 @@ pub fn resolve_crs(group: &GroupView<'_>, meta: &ArrayMeta) -> Result<ZarrCrs, Z
 fn crs_from_cf_grid_mapping(
     name: &str,
     attrs: &BTreeMap<String, Value>,
+    x_units: Option<&str>,
+    y_units: Option<&str>,
 ) -> Result<ZarrCrs, ZarrError> {
     // Check if an explicit EPSG code is also attached (for `epsg` reporting)
     let explicit_epsg = extract_explicit_epsg(attrs).or_else(|| {
@@ -225,6 +238,127 @@ fn crs_from_cf_grid_mapping(
                 CrsModel::Epsg3857
             } else {
                 CrsModel::WorldMercator
+            }
+        }
+        "geostationary" => {
+            let h = require_attr_f64(attrs, "perspective_point_height", name)?;
+            if !h.is_finite() || h <= 0.0 {
+                return Err(ZarrError::UnsupportedCrs {
+                    crs: name.to_string(),
+                    detail: "geostationary perspective_point_height must be positive".into(),
+                });
+            }
+            let lon0 = attr_f64(attrs, "longitude_of_projection_origin").unwrap_or(0.0);
+            let sweep = if let Some(s) = attrs.get("sweep_angle_axis").and_then(Value::as_str) {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "x" => SweepAxis::X,
+                    "y" => SweepAxis::Y,
+                    other => {
+                        return Err(ZarrError::UnsupportedCrs {
+                            crs: name.to_string(),
+                            detail: format!("unsupported geostationary sweep_angle_axis {other:?}"),
+                        });
+                    }
+                }
+            } else if let Some(f) = attrs.get("fixed_angle_axis").and_then(Value::as_str) {
+                match f.trim().to_ascii_lowercase().as_str() {
+                    "y" => SweepAxis::X,
+                    "x" => SweepAxis::Y,
+                    other => {
+                        return Err(ZarrError::UnsupportedCrs {
+                            crs: name.to_string(),
+                            detail: format!("unsupported geostationary fixed_angle_axis {other:?}"),
+                        });
+                    }
+                }
+            } else {
+                SweepAxis::Y
+            };
+
+            let parse_geos_unit = |u: Option<&str>| -> Result<Option<f64>, ZarrError> {
+                let Some(raw) = u.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Ok(None);
+                };
+                match raw.to_ascii_lowercase().as_str() {
+                    "rad" | "radian" | "radians" => Ok(Some(h)),
+                    "m" | "metre" | "meter" | "metres" | "meters" => Ok(Some(1.0)),
+                    other => Err(ZarrError::UnsupportedCrs {
+                        crs: name.to_string(),
+                        detail: format!("unsupported geostationary coordinate units {other:?}"),
+                    }),
+                }
+            };
+            let ux = parse_geos_unit(x_units)?;
+            let uy = parse_geos_unit(y_units)?;
+            if let (Some(a), Some(b)) = (ux, uy)
+                && (a - b).abs() > 1e-6
+            {
+                return Err(ZarrError::UnsupportedCrs {
+                    crs: name.to_string(),
+                    detail: "geostationary x and y coordinate arrays have mismatched units".into(),
+                });
+            }
+            let unit = ux
+                .or(uy)
+                .or(parse_geos_unit(attrs.get("units").and_then(Value::as_str))?)
+                .unwrap_or(1.0);
+
+            let mut geos = Geostationary::new(ellip, h, lon0, sweep, fe, fn_);
+            geos.unit = unit;
+            CrsModel::Geostationary(geos)
+        }
+        "oblique_mercator" => {
+            let lat0 = require_attr_f64(attrs, "latitude_of_projection_origin", name)?;
+            let lonc = attr_f64(attrs, "longitude_of_projection_origin")
+                .or_else(|| attr_f64(attrs, "longitude_of_projection_center"))
+                .or_else(|| attr_f64(attrs, "longitude_of_central_meridian"))
+                .ok_or_else(|| ZarrError::UnsupportedCrs {
+                    crs: name.to_string(),
+                    detail: "CF grid_mapping \"oblique_mercator\" is missing longitude_of_projection_origin".into(),
+                })?;
+            let alpha = require_attr_f64(attrs, "azimuth_of_central_line", name)?;
+            let gamma = attr_f64(attrs, "rectified_grid_angle").unwrap_or(alpha);
+            let k0 = attr_f64(attrs, "scale_factor_at_projection_origin").unwrap_or(1.0);
+            let no_uoff = attrs.get("no_uoff").and_then(Value::as_bool).unwrap_or(false);
+            CrsModel::HotineObliqueMercator(HotineObliqueMercator::new(
+                ellip, lat0, lonc, alpha, gamma, k0, fe, fn_, no_uoff,
+            ))
+        }
+        "rotated_latitude_longitude" => {
+            let phi_p = require_attr_f64(attrs, "grid_north_pole_latitude", name)?;
+            let lam_p = require_attr_f64(attrs, "grid_north_pole_longitude", name)?;
+            let lam_r0 = attr_f64(attrs, "north_pole_grid_longitude").unwrap_or(0.0);
+            CrsModel::RotatedPole(RotatedPole::new(phi_p, lam_p, lam_r0))
+        }
+        "krovak" => {
+            if let Some(code) = explicit_epsg
+                && matches!(code, 5514 | 5513 | 2065 | 5221)
+            {
+                CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
+                    crs: format!("EPSG:{code}"),
+                    detail: e.to_string(),
+                })?
+            } else {
+                let lat0 = attr_f64(attrs, "latitude_of_projection_origin")
+                    .or_else(|| attr_f64(attrs, "latitude_of_center"))
+                    .unwrap_or(49.5);
+                let lon0 = attr_f64(attrs, "longitude_of_projection_origin")
+                    .or_else(|| attr_f64(attrs, "longitude_of_center"))
+                    .unwrap_or(24.0 + 50.0 / 60.0);
+                let azimuth = attr_f64(attrs, "azimuth_of_central_line")
+                    .or_else(|| attr_f64(attrs, "azimuth"))
+                    .unwrap_or(30.288_139_752_777_78);
+                let pseudo_std = attr_f64(attrs, "pseudo_standard_parallel_1").unwrap_or(78.5);
+                let k0 = attr_f64(attrs, "scale_factor_at_projection_origin")
+                    .or_else(|| attr_f64(attrs, "scale_factor"))
+                    .unwrap_or(0.9999);
+                let east_north = attrs
+                    .get("east_north")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                CrsModel::Krovak(Krovak::new(
+                    ellip, lat0, lon0, azimuth, pseudo_std, k0, fe, fn_, east_north,
+                ))
             }
         }
         other => {
@@ -457,7 +591,7 @@ mod tests {
                         "data_type": "int32",
                         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
                         "codecs": ["bytes"], "fill_value": 0,
-                        "attributes": {"grid_mapping_name": "geostationary"}
+                        "attributes": {"grid_mapping_name": "polyconic"}
                     },
                     "band": {
                         "zarr_format": 3, "node_type": "array", "shape": [8, 8],
@@ -474,8 +608,141 @@ mod tests {
         let g2 = h2.group(None).unwrap();
         let err = resolve_crs(&g2, g2.array("band").unwrap()).unwrap_err();
         assert!(
-            matches!(&err, ZarrError::UnsupportedCrs { crs, .. } if crs == "geostationary"),
+            matches!(&err, ZarrError::UnsupportedCrs { crs, .. } if crs == "polyconic"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn resolves_cf_geos_omerc_rotated_pole_and_krovak_with_units() {
+        let mut s = MemoryStore::new();
+        let root = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {},
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    "gm_geos_x": {
+                        "zarr_format": 3, "node_type": "array", "shape": [],
+                        "data_type": "int32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+                        "codecs": ["bytes"], "fill_value": 0,
+                        "attributes": {
+                            "grid_mapping_name": "geostationary",
+                            "perspective_point_height": 35_786_023.0,
+                            "longitude_of_projection_origin": -75.0,
+                            "sweep_angle_axis": "x",
+                            "semi_major_axis": 6_378_137.0,
+                            "inverse_flattening": 298.257_222_101
+                        }
+                    },
+                    "gm_geos_fixed": {
+                        "zarr_format": 3, "node_type": "array", "shape": [],
+                        "data_type": "int32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+                        "codecs": ["bytes"], "fill_value": 0,
+                        "attributes": {
+                            "grid_mapping_name": "geostationary",
+                            "perspective_point_height": 35_785_831.0,
+                            "longitude_of_projection_origin": 0.0,
+                            "fixed_angle_axis": "x"
+                        }
+                    },
+                    "gm_omerc": {
+                        "zarr_format": 3, "node_type": "array", "shape": [],
+                        "data_type": "int32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+                        "codecs": ["bytes"], "fill_value": 0,
+                        "attributes": {
+                            "grid_mapping_name": "oblique_mercator",
+                            "latitude_of_projection_origin": 27.5,
+                            "longitude_of_projection_origin": 52.6,
+                            "azimuth_of_central_line": 10.0,
+                            "scale_factor_at_projection_origin": 0.9998
+                        }
+                    },
+                    "gm_rot": {
+                        "zarr_format": 3, "node_type": "array", "shape": [],
+                        "data_type": "int32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+                        "codecs": ["bytes"], "fill_value": 0,
+                        "attributes": {
+                            "grid_mapping_name": "rotated_latitude_longitude",
+                            "grid_north_pole_latitude": 39.25,
+                            "grid_north_pole_longitude": -162.0,
+                            "north_pole_grid_longitude": 0.0
+                        }
+                    },
+                    "gm_krovak": {
+                        "zarr_format": 3, "node_type": "array", "shape": [],
+                        "data_type": "int32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+                        "codecs": ["bytes"], "fill_value": 0,
+                        "attributes": {
+                            "grid_mapping_name": "krovak",
+                            "crs_wkt": "PROJCRS[\"S-JTSK / Krovak East North\",ID[\"EPSG\",5514]]"
+                        }
+                    },
+                    "b_geos": {
+                        "zarr_format": 3, "node_type": "array", "shape": [8, 8],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "attributes": {"grid_mapping": "gm_geos_x"}
+                    },
+                    "b_geos_fixed": {
+                        "zarr_format": 3, "node_type": "array", "shape": [8, 8],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "attributes": {"grid_mapping": "gm_geos_fixed"}
+                    },
+                    "b_omerc": {
+                        "zarr_format": 3, "node_type": "array", "shape": [8, 8],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "attributes": {"grid_mapping": "gm_omerc"}
+                    },
+                    "b_rot": {
+                        "zarr_format": 3, "node_type": "array", "shape": [8, 8],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "attributes": {"grid_mapping": "gm_rot"}
+                    },
+                    "b_krovak": {
+                        "zarr_format": 3, "node_type": "array", "shape": [8, 8],
+                        "data_type": "float32",
+                        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [8, 8]}},
+                        "codecs": ["bytes"], "fill_value": "NaN",
+                        "attributes": {"grid_mapping": "gm_krovak"}
+                    }
+                }
+            }
+        });
+        s.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let h = ZarrHierarchy::open(&s).await.unwrap();
+        let g = h.group(None).unwrap();
+
+        let geos_rad = resolve_crs_with_units(&g, g.array("b_geos").unwrap(), Some("rad"), Some("rad")).unwrap();
+        assert!((geos_rad.model.linear_unit_metres() - 35_786_023.0).abs() < 1e-6);
+        let geos_m = resolve_crs_with_units(&g, g.array("b_geos").unwrap(), Some("m"), Some("m")).unwrap();
+        assert!((geos_m.model.linear_unit_metres() - 1.0).abs() < 1e-9);
+        assert!(resolve_crs_with_units(&g, g.array("b_geos").unwrap(), Some("rad"), Some("m")).is_err());
+
+        let geos_fixed = resolve_crs(&g, g.array("b_geos_fixed").unwrap()).unwrap();
+        assert!(matches!(geos_fixed.model, CrsModel::Geostationary(p) if p.sweep == SweepAxis::Y));
+
+        let omerc = resolve_crs(&g, g.array("b_omerc").unwrap()).unwrap();
+        assert!(matches!(omerc.model, CrsModel::HotineObliqueMercator(_)));
+
+        let rot = resolve_crs(&g, g.array("b_rot").unwrap()).unwrap();
+        assert!(matches!(rot.model, CrsModel::RotatedPole(_)));
+
+        let krovak = resolve_crs(&g, g.array("b_krovak").unwrap()).unwrap();
+        assert_eq!(krovak.epsg, Some(5514));
+        assert!(matches!(krovak.model, CrsModel::DatumShifted { .. }));
     }
 }

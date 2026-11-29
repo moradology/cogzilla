@@ -10,11 +10,13 @@ use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
 use cogzilla_zarr::{ArrayMeta, ZarrGeo, ZarrStore};
 
-use crate::catalog::{MosaicJsonCatalog, SceneCatalog};
+use crate::catalog::SceneCatalog;
 use crate::engine::{EngineError, TileEngine};
 use crate::stats::extract_geojson_crs;
+use crate::stats::point_batch::sample_cog_points_at_ifd;
 use crate::stats::point_batch::{
-    SampledPointMatrix, normalize_batch_coords, sample_cog_points_at_ifd, sample_zarr_points,
+    SampledPointMatrix, normalize_batch_coords, sample_cog_points_at_ifd_with_ortho,
+    sample_zarr_points,
 };
 use crate::stats::profile::{
     DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileSampling, discretize_geodesic_profile,
@@ -22,10 +24,11 @@ use crate::stats::profile::{
     select_cog_profile_ifd,
 };
 
+use super::mosaicjson::catalog_query_from_pq;
 use super::pixel_selection::{Fold, Selection};
 use super::point_expr::Program as PointProgram;
 use super::{
-    ParsedQuery, expression_parts, load_mosaicjson, names_in_expression, open_query_urls,
+    ParsedQuery, expression_parts, names_in_expression, open_query_urls, prepare_mosaic_pq,
     stac_entry_options,
 };
 
@@ -174,7 +177,46 @@ fn extract_geom_coords(
     }
 }
 
-/// Apply `;`-separated `expression=` over every row in a sampled point matrix in full `f64`.
+fn expand_batch_spectral_presets(expr: &str, n_bands: usize) -> Result<String, EngineError> {
+    use cogzilla_kernel::SpectralExpr;
+
+    let mut out = Vec::new();
+    for part in expression_parts(expr) {
+        if let Some(preset) = SpectralExpr::from_str_opt(part) {
+            let need = preset.required_bands();
+            if n_bands < need {
+                return Err(EngineError::BadRequest(format!(
+                    "spectral expression '{part}' requires {need} bands, got {n_bands}"
+                )));
+            }
+            let expanded = match preset {
+                SpectralExpr::Db => "10.0*log10(b1)",
+                SpectralExpr::SarRgb => {
+                    "10.0*log10(b1);10.0*log10(b2);10.0*log10(b1)-10.0*log10(b2)"
+                }
+                SpectralExpr::NormalizedDiff => "(b1-b2)/(b1+b2)",
+                SpectralExpr::Savi => "1.5*(b1-b2)/(b1+b2+0.5)",
+                SpectralExpr::Ratio => "b1/b2",
+                SpectralExpr::Diff => "b1-b2",
+                SpectralExpr::Evi => "2.5*(b1-b2)/(b1+6.0*b2-7.5*b3+1.0)",
+                SpectralExpr::Evi2 => "2.5*(b1-b2)/(b1+2.4*b2+1.0)",
+                SpectralExpr::Msavi => "0.5*(2.0*b1+1.0-sqrt((2.0*b1+1.0)**2-8.0*(b1-b2)))",
+                SpectralExpr::Rvi => "4.0*b2/(b1+b2)",
+                SpectralExpr::Bsi => "((b1+b2)-(b3+b4))/((b1+b2)+(b3+b4))",
+            };
+            out.push(expanded.to_string());
+        } else {
+            out.push(part.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Err(EngineError::BadRequest("empty expression".into()));
+    }
+    Ok(out.join(";"))
+}
+
+/// Apply `;`-separated `expression=` (including [`SpectralExpr`] presets) over every row in a
+/// sampled point matrix in full `f64`.
 pub(super) fn apply_batch_expression(
     matrix: SampledPointMatrix,
     expr_raw: Option<&str>,
@@ -183,7 +225,8 @@ pub(super) fn apply_batch_expression(
         return Ok(matrix);
     };
     let n_bands = matrix.band_names.len();
-    let prog = PointProgram::parse(expr, n_bands).map_err(EngineError::BadRequest)?;
+    let expanded = expand_batch_spectral_presets(expr, n_bands)?;
+    let prog = PointProgram::parse(&expanded, n_bands).map_err(EngineError::BadRequest)?;
     let out_len = prog.len();
     let descs = prog.describe(&matrix.band_descriptions);
     let names: Vec<String> = (1..=out_len).map(|i| format!("b{i}")).collect();
@@ -253,6 +296,7 @@ async fn sample_cog_matrix(
     ds_m: Option<f64>,
 ) -> Result<SampledPointMatrix, EngineError> {
     let cfg = crate::config::Config::global();
+    let ortho = pq.ortho_options();
     if cogs.len() == 1 {
         let band_sel = (pq.expr_raw.is_none() && !pq.bidx.is_empty()).then_some(pq.bidx.as_slice());
         let ifd_idx = match ds_m {
@@ -262,7 +306,7 @@ async fn sample_cog_matrix(
             }
             _ => 0,
         };
-        let mut mat = sample_cog_points_at_ifd(
+        let mut mat = sample_cog_points_at_ifd_with_ortho(
             engine,
             &cogs[0],
             ifd_idx,
@@ -272,6 +316,7 @@ async fn sample_cog_matrix(
             pq.unscale,
             pq.nodata,
             cfg.max_batch_blocks,
+            &ortho,
         )
         .await?;
         if pq.expr_raw.is_some() {
@@ -287,6 +332,7 @@ async fn sample_cog_matrix(
             let unscale = pq.unscale;
             let nodata = pq.nodata;
             let max_blocks = cfg.max_batch_blocks;
+            let ortho_i = ortho.clone();
             set.spawn(async move {
                 let ifd_idx = match ds_m {
                     Some(d) if d > 0.0 => {
@@ -295,8 +341,8 @@ async fn sample_cog_matrix(
                     }
                     _ => 0,
                 };
-                let mat = sample_cog_points_at_ifd(
-                    &eng, &cog, ifd_idx, &pts, None, resample, unscale, nodata, max_blocks,
+                let mat = sample_cog_points_at_ifd_with_ortho(
+                    &eng, &cog, ifd_idx, &pts, None, resample, unscale, nodata, max_blocks, &ortho_i,
                 )
                 .await?;
                 Ok::<_, EngineError>((idx, mat))
@@ -473,6 +519,7 @@ async fn sample_stac_matrix(
                 .all(|(own, sel)| own.is_none() && sel.is_none()));
 
     let n_assets = names.len();
+    let ortho = pq.ortho_options();
     let mut set = tokio::task::JoinSet::new();
     for (idx, cog) in cogs.into_iter().enumerate() {
         let eng = Arc::clone(engine);
@@ -480,6 +527,7 @@ async fn sample_stac_matrix(
         let unscale = pq.unscale;
         let nodata = pq.nodata;
         let max_blocks = cfg.max_batch_blocks;
+        let ortho_i = ortho.clone();
         let sel = if !single_asset_expr {
             entry_opts[idx].1.clone()
         } else {
@@ -493,7 +541,7 @@ async fn sample_stac_matrix(
                 }
                 _ => 0,
             };
-            let mat = sample_cog_points_at_ifd(
+            let mat = sample_cog_points_at_ifd_with_ortho(
                 &eng,
                 &cog,
                 ifd_idx,
@@ -503,6 +551,7 @@ async fn sample_stac_matrix(
                 unscale,
                 nodata,
                 max_blocks,
+                &ortho_i,
             )
             .await?;
             Ok::<_, EngineError>((idx, mat))
@@ -637,6 +686,144 @@ async fn sample_stac_matrix(
     Ok(matrix)
 }
 
+/// Multi-epoch STAC matrix sampler for `POST /stac/points` and `POST /stac/profile`.
+#[allow(clippy::too_many_arguments)]
+async fn sample_multi_epoch_stac_matrix(
+    engine: &Arc<TileEngine>,
+    pq: &ParsedQuery,
+    items: &[Arc<crate::stac::StacItem>],
+    lonlat_pts: Arc<Vec<(f64, f64)>>,
+    resample: ResampleMode,
+    ds_m: Option<f64>,
+) -> Result<SampledPointMatrix, EngineError> {
+    let cfg = crate::config::Config::global();
+    let plan = crate::stac::plan_multi_epoch_stac(
+        items,
+        &pq.asset_entries,
+        &pq.asset_bidx_by_name,
+        pq.expr_raw.as_deref(),
+        &pq.bidx,
+    )?;
+    let resolved = crate::stac::open_multi_epoch_assets(
+        engine,
+        items,
+        &plan,
+        pq.zarr_variable.as_deref(),
+        pq.zarr_group.as_deref(),
+        &pq.zarr_sel,
+        pq.zarr_decode_times,
+        pq.nodata,
+        false,
+    )
+    .await?;
+    let cogs = match resolved {
+        crate::stac::ResolvedAssets::AllCog(cogs) => cogs,
+        crate::stac::ResolvedAssets::Mixed(_) => {
+            return Err(EngineError::BadRequest(
+                "this operation requires COG/GeoTIFF assets; found a Zarr asset".into(),
+            ));
+        }
+    };
+
+    let n_sels = cogs.len();
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, (cog, sel)) in cogs.iter().zip(&plan.selections).enumerate() {
+        let eng = Arc::clone(engine);
+        let cog_c = Arc::clone(cog);
+        let pts = Arc::clone(&lonlat_pts);
+        let unscale = pq.unscale;
+        let nodata = pq.nodata;
+        let max_blocks = cfg.max_batch_blocks;
+        let bidx_sel = sel.explicit_bidx.clone();
+        set.spawn(async move {
+            let ifd_idx = match ds_m {
+                Some(d) if d > 0.0 => {
+                    let crs = eng.get_or_build_crs(&cog_c)?;
+                    select_cog_profile_ifd(&cog_c, &crs, d)
+                }
+                _ => 0,
+            };
+            let mat = sample_cog_points_at_ifd(
+                &eng,
+                &cog_c,
+                ifd_idx,
+                &pts,
+                bidx_sel.as_deref(),
+                resample,
+                unscale,
+                nodata,
+                max_blocks,
+            )
+            .await?;
+            Ok::<_, EngineError>((idx, mat))
+        });
+    }
+    let mut ordered: Vec<Option<SampledPointMatrix>> = vec![None; n_sels];
+    while let Some(res) = set.join_next().await {
+        let (idx, mat) =
+            res.map_err(|e| EngineError::BadRequest(format!("STAC point worker failed: {e}")))??;
+        ordered[idx] = Some(mat);
+    }
+
+    let poly_assets: Vec<crate::stac::StacRasterAsset> = cogs
+        .into_iter()
+        .map(crate::stac::StacRasterAsset::Cog)
+        .collect();
+    let (_expanded, _slot_bands, rewritten_expr, slot_descriptions) =
+        crate::stac::finalize_multi_epoch_expr(
+            items,
+            &plan,
+            poly_assets,
+            pq.expr_raw.as_deref(),
+            pq.asset_as_band,
+        )?;
+
+    let n_pts = lonlat_pts.len();
+    let mut stack_rows: Vec<Vec<f64>> = vec![Vec::new(); n_pts];
+    let mut total_blocks = 0usize;
+    // Track per-point validity for each selection so Intersection vs Union mode accurately
+    // reports whether points fall within all referenced epochs (or at least one for `where()`).
+    let mut per_point_valid_epochs: Vec<Vec<usize>> = vec![Vec::new(); n_pts];
+
+    for (sel, mat_opt) in plan.selections.iter().zip(ordered) {
+        let mat = mat_opt.expect("selection matrix populated");
+        total_blocks += mat.blocks_fetched;
+        for (pt_i, row) in mat.rows.iter().enumerate() {
+            if row.iter().any(|v| v.is_finite())
+                && !per_point_valid_epochs[pt_i].contains(&sel.epoch_1based)
+            {
+                per_point_valid_epochs[pt_i].push(sel.epoch_1based);
+            }
+            stack_rows[pt_i].extend_from_slice(row);
+        }
+    }
+
+    let in_bounds_points = per_point_valid_epochs
+        .iter()
+        .filter(|valid| match plan.footprint_mode {
+            crate::stac::EpochFootprintMode::Intersection => {
+                plan.referenced_epochs.iter().all(|e| valid.contains(e))
+            }
+            crate::stac::EpochFootprintMode::Union => !valid.is_empty(),
+        })
+        .count();
+
+    let band_names: Vec<String> = (1..=slot_descriptions.len())
+        .map(|i| format!("b{i}"))
+        .collect();
+    let mut matrix = SampledPointMatrix {
+        band_names,
+        band_descriptions: slot_descriptions,
+        rows: stack_rows,
+        blocks_fetched: total_blocks,
+        in_bounds_points,
+    };
+    if let Some(ref expr_str) = rewritten_expr {
+        matrix = apply_batch_expression(matrix, Some(expr_str))?;
+    }
+    Ok(matrix)
+}
+
 /// `POST /stac/points`
 pub(super) async fn handle_stac_points(
     engine: &Arc<TileEngine>,
@@ -650,27 +837,32 @@ pub(super) async fn handle_stac_points(
     let eff_crs = pq.coord_crs.as_ref().or(body_crs.as_ref());
     let lonlat_pts = Arc::new(normalize_batch_coords(&raw_coords, eff_crs, cfg.max_batch_points)?);
 
-    let item = stac_source.load(engine).await?;
-    let (names, cogs, rewritten_expr) = crate::stac::resolve_stac_assets(
-        engine,
-        &item,
-        &pq.assets,
-        pq.expr_raw.as_deref(),
-        pq.nodata,
-    )
-    .await?;
-    let matrix = sample_stac_matrix(
-        engine,
-        stac_prefix,
-        pq,
-        names,
-        cogs,
-        rewritten_expr,
-        lonlat_pts,
-        pq.resample,
-        None,
-    )
-    .await?;
+    let items = stac_source.load_epochs(engine).await?;
+    let matrix = if items.len() > 1 {
+        sample_multi_epoch_stac_matrix(engine, pq, &items, lonlat_pts, pq.resample, None).await?
+    } else {
+        let item = items.into_iter().next().unwrap();
+        let (names, cogs, rewritten_expr) = crate::stac::resolve_stac_assets(
+            engine,
+            &item,
+            &pq.assets,
+            pq.expr_raw.as_deref(),
+            pq.nodata,
+        )
+        .await?;
+        sample_stac_matrix(
+            engine,
+            stac_prefix,
+            pq,
+            names,
+            cogs,
+            rewritten_expr,
+            lonlat_pts,
+            pq.resample,
+            None,
+        )
+        .await?
+    };
     let body = build_points_response_json(&raw_coords, &matrix);
     Ok((Bytes::from(body.to_string()), "application/json"))
 }
@@ -690,7 +882,75 @@ pub(super) async fn handle_stac_profile(
     let eff_crs = pq.coord_crs.as_ref().or(body_crs.as_ref());
     let norm_parts = normalize_profile_parts(&raw_parts, eff_crs)?;
 
-    let item = stac_source.load(engine).await?;
+    let items = stac_source.load_epochs(engine).await?;
+    if items.len() > 1 {
+        let (prof, ds_m) = match params.sampling {
+            ProfileSampling::NativeGrid => {
+                let plan = crate::stac::plan_multi_epoch_stac(
+                    &items,
+                    &pq.asset_entries,
+                    &pq.asset_bidx_by_name,
+                    pq.expr_raw.as_deref(),
+                    &pq.bidx,
+                )?;
+                let resolved = crate::stac::open_multi_epoch_assets(
+                    engine,
+                    &items,
+                    &plan,
+                    pq.zarr_variable.as_deref(),
+                    pq.zarr_group.as_deref(),
+                    &pq.zarr_sel,
+                    pq.zarr_decode_times,
+                    pq.nodata,
+                    false,
+                )
+                .await?;
+                let ref_cog = match &resolved {
+                    crate::stac::ResolvedAssets::AllCog(cogs) => cogs.first().cloned(),
+                    crate::stac::ResolvedAssets::Mixed(_) => None,
+                }
+                .ok_or_else(|| {
+                    EngineError::NotFound("no matching STAC COG assets resolved for profile".into())
+                })?;
+                let crs = engine.get_or_build_crs(&ref_cog)?;
+                let ifd0 = ref_cog.index.full_res();
+                let p = discretize_native_profile(
+                    &norm_parts,
+                    is_multi,
+                    &crs,
+                    &ifd0.pixel_to_crs,
+                    ifd0.width,
+                    ifd0.height,
+                    MAX_PROFILE_OUTPUT_SAMPLES,
+                )?;
+                (p, None)
+            }
+            sampling => {
+                let p = discretize_geodesic_profile(
+                    &norm_parts,
+                    is_multi,
+                    &sampling,
+                    MAX_PROFILE_OUTPUT_SAMPLES,
+                )?;
+                let step = p.avg_step_m();
+                (p, Some(step))
+            }
+        };
+        let pts = Arc::new(prof.lonlat_pts.clone());
+        let matrix = sample_multi_epoch_stac_matrix(
+            engine,
+            pq,
+            &items,
+            pts,
+            params.resample,
+            ds_m,
+        )
+        .await?;
+        let body = build_profile_response_json(&prof, &matrix)?;
+        return Ok((Bytes::from(body.to_string()), "application/json"));
+    }
+
+    let item = items.into_iter().next().unwrap();
     let (names, cogs, rewritten_expr) = crate::stac::resolve_stac_assets(
         engine,
         &item,
@@ -748,16 +1008,20 @@ pub(super) async fn handle_stac_profile(
 async fn sample_mosaic_matrix(
     engine: &Arc<TileEngine>,
     pq: &ParsedQuery,
-    mj: &MosaicJsonCatalog,
+    catalog: &dyn SceneCatalog,
     lonlat_pts: &[(f64, f64)],
     raw_3857_coords: Option<&[[f64; 2]]>,
     resample: ResampleMode,
     ds_m: Option<f64>,
 ) -> Result<SampledPointMatrix, EngineError> {
     let cfg = crate::config::Config::global();
+    let eff_pq = prepare_mosaic_pq(pq)?;
+    let pq = &eff_pq;
     let n_pts = lonlat_pts.len();
+    let allow_flat_fallback = !catalog.supports_named_assets();
     let mut asset_point_indices: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut point_scene_order: Vec<Vec<String>> = vec![Vec::new(); n_pts];
+    let mut asset_seen_pts: HashMap<String, HashSet<usize>> = HashMap::new();
+    let mut point_scene_order: Vec<Vec<Vec<String>>> = vec![Vec::new(); n_pts];
     let mut ordered_assets: Vec<String> = Vec::new();
     let mut seen_assets: HashSet<String> = HashSet::new();
 
@@ -772,16 +1036,32 @@ async fn sample_mosaic_matrix(
         } else {
             cogzilla_proj::mercator::lonlat_deg_to_mercator(lon, lat)
         };
-        let urls = mj.query_bbox_3857(mx, my, mx, my);
-        for asset_url in urls.into_iter().take(16) {
-            if seen_assets.insert(asset_url.clone()) {
-                ordered_assets.push(asset_url.clone());
+        let q = catalog_query_from_pq(pq, [mx, my, mx, my], None);
+        let scenes = catalog.query_scenes_3857_async(&q).await?;
+        let mut kept_scenes = 0usize;
+        for scene in scenes {
+            let Some(hrefs) = scene.resolve_hrefs(&pq.assets, allow_flat_fallback) else {
+                continue;
+            };
+            if hrefs.is_empty() {
+                continue;
             }
-            asset_point_indices
-                .entry(asset_url.clone())
-                .or_default()
-                .push(idx);
-            point_scene_order[idx].push(asset_url);
+            for asset_url in &hrefs {
+                if seen_assets.insert(asset_url.clone()) {
+                    ordered_assets.push(asset_url.clone());
+                }
+                if asset_seen_pts.entry(asset_url.clone()).or_default().insert(idx) {
+                    asset_point_indices
+                        .entry(asset_url.clone())
+                        .or_default()
+                        .push(idx);
+                }
+            }
+            point_scene_order[idx].push(hrefs);
+            kept_scenes += 1;
+            if kept_scenes >= 16 {
+                break;
+            }
         }
     }
 
@@ -793,7 +1073,19 @@ async fn sample_mosaic_matrix(
         return Ok(empty);
     }
 
-    let band_sel = (pq.expr_raw.is_none() && !pq.bidx.is_empty()).then_some(pq.bidx.as_slice());
+    let is_multi_asset_scene = point_scene_order
+        .iter()
+        .flatten()
+        .any(|scene| scene.len() > 1);
+    let single_band_slice = [1u16];
+    let band_sel = if is_multi_asset_scene {
+        Some(single_band_slice.as_slice())
+    } else if pq.expr_raw.is_none() && !pq.bidx.is_empty() {
+        Some(pq.bidx.as_slice())
+    } else {
+        None
+    };
+    let ortho = pq.ortho_options();
     let mut asset_samples: HashMap<String, SampledPointMatrix> = HashMap::new();
     let mut total_blocks = 0usize;
     let mut max_in_bounds = 0usize;
@@ -827,7 +1119,7 @@ async fn sample_mosaic_matrix(
             }
             _ => 0,
         };
-        let mat = sample_cog_points_at_ifd(
+        let mat = sample_cog_points_at_ifd_with_ortho(
             engine,
             &cog,
             ifd_idx,
@@ -837,11 +1129,12 @@ async fn sample_mosaic_matrix(
             pq.unscale,
             pq.nodata,
             cfg.max_batch_blocks,
+            &ortho,
         )
         .await?;
         total_blocks += mat.blocks_fetched;
         max_in_bounds = max_in_bounds.max(mat.in_bounds_points);
-        if ref_names.is_none() {
+        if !is_multi_asset_scene && ref_names.is_none() {
             ref_names = Some((mat.band_names.clone(), mat.band_descriptions.clone()));
         }
         asset_samples.insert(asset_url, mat);
@@ -853,8 +1146,28 @@ async fn sample_mosaic_matrix(
         return Err(err);
     }
 
-    let (mut band_names, mut band_descriptions) =
-        ref_names.unwrap_or_else(|| (vec!["b1".into()], vec!["b1".into()]));
+    let (mut band_names, mut band_descriptions) = if is_multi_asset_scene {
+        let n_assets = pq.assets.len().max(
+            point_scene_order
+                .iter()
+                .flatten()
+                .map(Vec::len)
+                .max()
+                .unwrap_or(1),
+        );
+        let bnames: Vec<String> = (1..=n_assets).map(|i| format!("b{i}")).collect();
+        let bdescs: Vec<String> = (0..n_assets)
+            .map(|i| {
+                pq.assets
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| format!("b{}", i + 1))
+            })
+            .collect();
+        (bnames, bdescs)
+    } else {
+        ref_names.unwrap_or_else(|| (vec!["b1".into()], vec!["b1".into()]))
+    };
     let raw_nb = band_names.len().max(1);
     if pq.pixel_selection.by_last_band() && raw_nb < 2 {
         return Err(EngineError::BadRequest(
@@ -884,18 +1197,42 @@ async fn sample_mosaic_matrix(
     };
 
     let mut out_rows: Vec<Vec<f64>> = Vec::with_capacity(n_pts);
-    for (pt_i, scene_urls) in point_scene_order.iter().enumerate() {
+    for (pt_i, scenes) in point_scene_order.iter().enumerate() {
         let mut fold = Fold::<f64>::new(pq.pixel_selection, raw_nb, 1, false);
         if let Some(nd) = pq.nodata {
             fold = fold.absent_as(f64::from(nd));
         }
-        for url in scene_urls {
-            if let Some(mat) = asset_samples.get(url)
-                && let Some(&local_i) = scene_local_pos.get(url).and_then(|m| m.get(&pt_i))
-            {
-                let row = &mat.rows[local_i];
-                if row.len() == raw_nb {
-                    fold.add(row.iter().copied());
+        for scene_hrefs in scenes {
+            if scene_hrefs.len() == 1 {
+                let url = &scene_hrefs[0];
+                if let Some(mat) = asset_samples.get(url)
+                    && let Some(&local_i) = scene_local_pos.get(url).and_then(|m| m.get(&pt_i))
+                {
+                    let row = &mat.rows[local_i];
+                    if row.len() == raw_nb {
+                        fold.add(row.iter().copied());
+                        if fold.is_done() {
+                            break;
+                        }
+                    }
+                }
+            } else if scene_hrefs.len() == raw_nb {
+                let mut stacked = Vec::with_capacity(raw_nb);
+                let mut ok = true;
+                for url in scene_hrefs {
+                    if let Some(mat) = asset_samples.get(url)
+                        && let Some(&local_i) =
+                            scene_local_pos.get(url).and_then(|m| m.get(&pt_i))
+                        && let Some(&v) = mat.rows[local_i].first()
+                    {
+                        stacked.push(v);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && stacked.len() == raw_nb {
+                    fold.add(stacked.into_iter());
                     if fold.is_done() {
                         break;
                     }
@@ -928,10 +1265,12 @@ async fn sample_mosaic_matrix(
     Ok(matrix)
 }
 
-/// `POST /mosaicjson/points` — groups coordinates per intersecting scene, reads each scene ONCE
-/// in Morton block order, and aggregates overlapping scenes using `?pixel_selection=`.
-pub(super) async fn handle_mosaic_points(
+/// `POST /mosaicjson/points` and `POST /mosaic/{name}/points` — groups coordinates per intersecting
+/// scene, reads each asset ONCE in Morton block order, and aggregates overlapping scenes using
+/// `?pixel_selection=`.
+pub(super) async fn handle_mosaic_catalog_points(
     engine: &Arc<TileEngine>,
+    catalog: &dyn SceneCatalog,
     pq: &ParsedQuery,
     body_bytes: &[u8],
 ) -> Result<(Bytes, &'static str), EngineError> {
@@ -939,16 +1278,10 @@ pub(super) async fn handle_mosaic_points(
     let cfg = crate::config::Config::global();
     let eff_crs = pq.coord_crs.as_ref().or(body_crs.as_ref());
     let lonlat_pts = normalize_batch_coords(&raw_coords, eff_crs, cfg.max_batch_points)?;
-    let u = pq
-        .urls
-        .first()
-        .cloned()
-        .ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
-    let mj = load_mosaicjson(engine, &u).await?;
     let matrix = sample_mosaic_matrix(
         engine,
         pq,
-        &mj,
+        catalog,
         &lonlat_pts,
         Some(&raw_coords),
         pq.resample,
@@ -959,9 +1292,10 @@ pub(super) async fn handle_mosaic_points(
     Ok((Bytes::from(body.to_string()), "application/json"))
 }
 
-/// `POST /mosaicjson/profile`
-pub(super) async fn handle_mosaic_profile(
+/// `POST /mosaicjson/profile` and `POST /mosaic/{name}/profile`
+pub(super) async fn handle_mosaic_catalog_profile(
     engine: &Arc<TileEngine>,
+    catalog: &dyn SceneCatalog,
     pq: &ParsedQuery,
     raw_query: &str,
     body_bytes: &[u8],
@@ -971,13 +1305,6 @@ pub(super) async fn handle_mosaic_profile(
     let (raw_parts, is_multi, body_crs) = parse_profile_body(body_bytes)?;
     let eff_crs = pq.coord_crs.as_ref().or(body_crs.as_ref());
     let norm_parts = normalize_profile_parts(&raw_parts, eff_crs)?;
-
-    let u = pq
-        .urls
-        .first()
-        .cloned()
-        .ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
-    let mj = load_mosaicjson(engine, &u).await?;
 
     let (prof, ds_m) = match params.sampling {
         ProfileSampling::NativeGrid => {
@@ -996,19 +1323,25 @@ pub(super) async fn handle_mosaic_profile(
                     }
                 }
             }
-            let candidates = if mx_min.is_finite() {
-                mj.query_bbox_3857(mx_min, my_min, mx_max, my_max)
+            let allow_flat_fallback = !catalog.supports_named_assets();
+            let first_url = if mx_min.is_finite() {
+                let q = catalog_query_from_pq(pq, [mx_min, my_min, mx_max, my_max], None);
+                let candidates = catalog.query_scenes_3857_async(&q).await?;
+                candidates
+                    .into_iter()
+                    .find_map(|s| s.resolve_hrefs(&pq.assets, allow_flat_fallback))
+                    .and_then(|v| v.into_iter().next())
             } else {
-                Vec::new()
+                None
             };
-            let first_url = candidates.first().ok_or_else(|| {
+            let first_url = first_url.ok_or_else(|| {
                 EngineError::NotFound("profile transect is completely outside mosaic bounds".into())
             })?;
             let cog = engine
                 .store
-                .open_uri(first_url)
+                .open_uri(&first_url)
                 .await
-                .map_err(|e| crate::engine::asset_fetch_error(first_url, e))?;
+                .map_err(|e| crate::engine::asset_fetch_error(&first_url, e))?;
             let crs = engine.get_or_build_crs(&cog)?;
             let ifd0 = cog.index.full_res();
             let p = discretize_native_profile(
@@ -1037,7 +1370,7 @@ pub(super) async fn handle_mosaic_profile(
     let matrix = sample_mosaic_matrix(
         engine,
         pq,
-        &mj,
+        catalog,
         &prof.lonlat_pts,
         None,
         params.resample,
@@ -1108,11 +1441,10 @@ pub(super) fn prepare_zarr_profile(
 
     match params.sampling {
         ProfileSampling::NativeGrid => {
-            let prof = discretize_native_profile(
+            let prof = crate::stats::profile::discretize_native_profile_zarr(
                 &norm_parts,
                 is_multi,
-                &base_geo.crs.model,
-                &base_geo.affine,
+                base_geo,
                 base_w,
                 base_h,
                 MAX_PROFILE_OUTPUT_SAMPLES,

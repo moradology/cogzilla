@@ -647,6 +647,107 @@ pub fn discretize_native_profile(
     })
 }
 
+/// Discretize polyline parts along intersected native pixel cells (`mode=native`) for any
+/// [`ZarrGeo`] grid (`Regular`, `Rectilinear1D`, or `Curvilinear2D`).
+pub fn discretize_native_profile_zarr(
+    parts_lonlat: &[Vec<(f64, f64)>],
+    is_multi: bool,
+    geo: &ZarrGeo,
+    img_w: u32,
+    img_h: u32,
+    max_output_samples: usize,
+) -> Result<DiscretizedProfile, EngineError> {
+    if let Some(aff) = geo.regular_affine() {
+        return discretize_native_profile(
+            parts_lonlat,
+            is_multi,
+            &geo.crs.model,
+            aff,
+            img_w,
+            img_h,
+            max_output_samples,
+        );
+    }
+    let cell_m = geo.estimate_ground_m_per_px().max(1.0);
+    let mut total_length_m = 0.0;
+    let mut distances_m = Vec::new();
+    let mut lonlat_pts = Vec::new();
+    let mut part_breaks = Vec::new();
+    let w_i = img_w as i64;
+    let h_i = img_h as i64;
+
+    let sample_at = |lon0: f64, lat0: f64, azi1: f64, d: f64| -> (f64, f64, Option<(i64, i64)>) {
+        let (lon, lat) = if d <= 0.0 {
+            (lon0, lat0)
+        } else {
+            let p = cogzilla_proj::geodesic_direct(lon0, lat0, azi1, d);
+            (p.lon_deg, p.lat_deg)
+        };
+        let cell = geo.lonlat_to_pixel(lon, lat).and_then(|(c, r)| {
+            let ci = c.floor() as i64;
+            let ri = r.floor() as i64;
+            (ci >= 0 && ci < w_i && ri >= 0 && ri < h_i).then_some((ci, ri))
+        });
+        (lon, lat, cell)
+    };
+
+    for part in parts_lonlat {
+        if is_multi {
+            part_breaks.push(lonlat_pts.len());
+        }
+        let mut last_cell: Option<(i64, i64)> = None;
+        for seg in part.windows(2) {
+            let (lon0, lat0) = seg[0];
+            let (lon1, lat1) = seg[1];
+            let inv = geodesic_inverse(lon0, lat0, lon1, lat1);
+            let seg_len = if inv.distance_m.is_finite() {
+                inv.distance_m.max(0.0)
+            } else {
+                0.0
+            };
+            if seg_len > 0.0 {
+                let target_step = (cell_m * 0.25).max(1.0);
+                let n_steps = ((seg_len / target_step).ceil() as usize).clamp(4, max_output_samples.saturating_mul(8).max(64));
+                let step = seg_len / (n_steps as f64);
+                for k in 0..n_steps {
+                    let d_mid = (k as f64 + 0.5) * step;
+                    let (lon, lat, cell_opt) = sample_at(lon0, lat0, inv.azi1_deg, d_mid);
+                    if let Some(cell) = cell_opt
+                        && last_cell != Some(cell)
+                    {
+                        if lonlat_pts.len() >= max_output_samples {
+                            return Err(EngineError::BadRequest(format!(
+                                "mode=native transect intersects > {max_output_samples} native cells; shorten transect or specify samples=/step_m="
+                            )));
+                        }
+                        if let Some(nlon) = normalize_geographic_lon(lon)
+                            && lat.is_finite()
+                        {
+                            last_cell = Some(cell);
+                            distances_m.push(total_length_m + d_mid);
+                            lonlat_pts.push((nlon, lat));
+                        }
+                    }
+                }
+            }
+            total_length_m += seg_len;
+        }
+    }
+
+    if total_length_m <= 0.0 {
+        return Err(EngineError::BadRequest(
+            "profile transect has zero geodesic length".into(),
+        ));
+    }
+
+    Ok(DiscretizedProfile {
+        length_m: total_length_m,
+        distances_m,
+        lonlat_pts,
+        part_breaks: is_multi.then_some(part_breaks),
+    })
+}
+
 /// Estimate nominal ground metres per full-res pixel at raster center.
 pub fn estimate_ground_m_per_px(crs: &CrsModel, p2c: &Affine2D, width: u32, height: u32) -> f64 {
     let cx = (width as f64) * 0.5;
@@ -697,8 +798,8 @@ pub fn select_zarr_profile_level(
     variable: Option<&str>,
     base_array_prefix: &str,
     base_geo: &ZarrGeo,
-    base_w: u32,
-    base_h: u32,
+    _base_w: u32,
+    _base_h: u32,
     ds_m: f64,
 ) -> Option<MultiscaleLevel> {
     if ds_m <= 0.0 {
@@ -706,7 +807,7 @@ pub fn select_zarr_profile_level(
     }
     let grp = hierarchy.group(group_path).ok()?;
     let ms = MultiscalePyramid::discover(hierarchy, &grp, variable).ok().flatten()?;
-    let base_m = estimate_ground_m_per_px(&base_geo.crs.model, &base_geo.affine, base_w, base_h);
+    let base_m = base_geo.estimate_ground_m_per_px();
     if base_m <= 0.0 {
         return None;
     }

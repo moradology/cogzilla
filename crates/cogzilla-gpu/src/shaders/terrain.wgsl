@@ -6,11 +6,11 @@ struct TerrainParams {
     dst_h: u32,
     /// Resample mode: 0 = Bilinear, 1 = Cubic, 2 = Lanczos3
     resample_mode: u32,
-    /// Algorithm: 0 = Hillshade, 1 = Slope, 2 = Aspect, 3 = Terrarium, 4 = TerrainRgb, 5 = MultidirectionalHillshade, 6 = ShadedRelief, 7 = Curvature, 8 = Tri, 9 = Roughness, 10 = Tpi(r=1)
+    /// Algorithm: 0 = Hillshade, 1 = Slope, 2 = Aspect, 3 = Terrarium, 4 = TerrainRgb, 5 = MultidirectionalHillshade, 6 = ShadedRelief, 7 = Curvature, 8 = Tri, 9 = Roughness, 10 = Tpi(r=1), 11 = Svf, 12 = Openness, 13 = Shadows, 14 = Contours, 15 = Tpi(r=2..32)
     alg_mode: u32,
     /// Coordinate mode: 0 = Separable1D, 1 = Grid2D (17x17), 2 = Exact2D (dst_w * dst_h)
     coord_mode: u32,
-    /// Inverse pixel sizes in the grid's own units (slope and aspect).
+    /// Inverse pixel sizes in the grid's own units (slope and aspect), or physical ground metres.
     inv_dx: f32,
     inv_dy: f32,
     z_factor: f32,
@@ -23,6 +23,14 @@ struct TerrainParams {
     _pad1: f32,
     _pad2: f32,
     _pad3: f32,
+    horizon_radius: u32,
+    horizon_dirs: u32,
+    penumbra_deg: f32,
+    ambient_svf: f32,
+    formula_flags: u32,
+    saturation: f32,
+    _pad4: u32,
+    _pad5: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: TerrainParams;
@@ -31,39 +39,26 @@ struct TerrainParams {
 @group(0) @binding(3) var<storage, read> v_coords: array<f32>;
 @group(0) @binding(4) var<storage, read> cmap_lut: array<u32>;
 @group(0) @binding(5) var<storage, read_write> dst_words: array<u32>;
+@group(0) @binding(6) var<storage, read> aux_words: array<u32>;
 
 const RAD_TO_DEG: f32 = 57.29577951308232;
 
 // 18x18 workgroup shared memory tile for 16x16 workgroup + 1-pixel halo (324 floats = 1.3 KiB).
+// Also reused by `tpi_horiz_pass` (`256 + 2*32 = 320 <= 324` floats).
 var<workgroup> shared_elev: array<f32, 324>;
-// For packed IndexedU8 output (4 pixels per u32) inside a 16x16 workgroup.
+// For packed IndexedU8 output (4 pixels per u32) inside a 16x16 workgroup (1 KiB).
 var<workgroup> shared_idx: array<u32, 256>;
+// Two-pass separable TPI(r=2..32) vertical accumulation tiles: 16 x (16 + 2*32) = 1280 cells (10 KiB).
+// Total workgroup storage in terrain.wgsl: 12.27 KiB <= 16 KiB limit.
+var<workgroup> tpi_sh_sum: array<f32, 1280>;
+var<workgroup> tpi_sh_cnt: array<u32, 1280>;
 
 fn sample_elev(u: f32, v: f32) -> f32 {
     return sample_mode_1band(params.resample_mode, u, v);
 }
 
 fn eval_uv_extrap(ix: i32, iy: i32) -> vec2<f32> {
-    let w = i32(params.dst_w);
-    let h = i32(params.dst_h);
-    let cx = u32(clamp(ix, 0, w - 1));
-    let cy = u32(clamp(iy, 0, h - 1));
-    var uv = eval_uv(cx, cy);
-    if (ix < 0 && w >= 2) {
-        uv = 2.0 * eval_uv(0u, cy) - eval_uv(1u, cy);
-    } else if (ix >= w && w >= 2) {
-        uv = 2.0 * eval_uv(u32(w - 1), cy) - eval_uv(u32(w - 2), cy);
-    }
-    if (iy < 0 && h >= 2) {
-        let uv0 = eval_uv(cx, 0u);
-        let uv1 = eval_uv(cx, 1u);
-        uv = uv + (uv0 - uv1);
-    } else if (iy >= h && h >= 2) {
-        let uv0 = eval_uv(cx, u32(h - 1));
-        let uv1 = eval_uv(cx, u32(h - 2));
-        uv = uv + (uv0 - uv1);
-    }
-    return uv;
+    return eval_uv_extrap_r(ix, iy);
 }
 
 // numpy's gradient, as TiTiler takes it: the centred difference over two pixels, or the
@@ -397,27 +392,12 @@ fn load_shared_tile(wg_id: vec3<u32>, lid: vec3<u32>) {
     workgroupBarrier();
 }
 
-/// Fused resample + 18x18 shared-memory Horn 3x3 + hypsometric colormap + OKLab shading -> RGBA8.
-@compute @workgroup_size(16, 16, 1)
-fn dem_shaded_relief_rgba8(
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-    @builtin(global_invocation_id) gid: vec3<u32>,
-) {
-    load_shared_tile(wg_id, lid);
-
-    let px = gid.x;
-    let py = gid.y;
-    if (px >= params.dst_w || py >= params.dst_h) {
-        return;
-    }
-
-    let cx = lid.x + 1u;
-    let cy = lid.y + 1u;
+fn eval_shaded_relief_rgba8(lx: u32, ly: u32, apply_formula: bool) -> u32 {
+    let cx = lx + 1u;
+    let cy = ly + 1u;
     let z_c = shared_elev[cy * 18u + cx];
     if (!is_finite_f32(z_c)) {
-        dst_words[py * params.dst_w + px] = 0u;
-        return;
+        return 0u;
     }
 
     let scaled = clamp((z_c - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
@@ -438,7 +418,71 @@ fn dem_shaded_relief_rgba8(
         let ny = params.z_factor * gy;
         dot = (nx * params.sun_e + ny * params.sun_n + params.sun_u) / sqrt(nx * nx + ny * ny + 1.0);
     }
-    dst_words[py * params.dst_w + px] = oklab_modulate_rgba8(base_rgba, dot, params.sun_u, params._pad1);
+    let modulated = oklab_modulate_rgba8(base_rgba, dot, params.sun_u, params._pad1);
+    if (!apply_formula || (params.formula_flags & 3u) == 0u) {
+        return modulated;
+    }
+    var r = modulated & 0xffu;
+    var g = (modulated >> 8u) & 0xffu;
+    var b = (modulated >> 16u) & 0xffu;
+    if ((params.formula_flags & 1u) != 0u) {
+        r = cmap_lut[256u + r] & 0xffu;
+        g = (cmap_lut[256u + g] >> 8u) & 0xffu;
+        b = (cmap_lut[256u + b] >> 16u) & 0xffu;
+    }
+    if ((params.formula_flags & 2u) != 0u) {
+        let sat_rgb = apply_lch_sat(r, g, b, params.saturation);
+        r = sat_rgb.x;
+        g = sat_rgb.y;
+        b = sat_rgb.z;
+    }
+    return r | (g << 8u) | (b << 16u) | 0xff000000u;
+}
+
+/// Fused resample + 18x18 shared-memory Horn 3x3 + hypsometric colormap + OKLab shading + ColorFormula -> RGBA8.
+@compute @workgroup_size(16, 16, 1)
+fn dem_shaded_relief_rgba8(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    load_shared_tile(wg_id, lid);
+
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+    dst_words[py * params.dst_w + px] = eval_shaded_relief_rgba8(lid.x, lid.y, true);
+}
+
+/// Fused resample + 18x18 shared-memory Horn 3x3 + hypsometric colormap + OKLab shading -> 3 planar f32 RGB bands.
+@compute @workgroup_size(16, 16, 1)
+fn dem_shaded_relief_f32(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    load_shared_tile(wg_id, lid);
+
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+    let plane_pix = params.dst_w * params.dst_h;
+    let pix = py * params.dst_w + px;
+    let word = eval_shaded_relief_rgba8(lid.x, lid.y, false);
+    if ((word & 0xff000000u) == 0u) {
+        let nan_bits = bitcast<u32>(nan_f32());
+        dst_words[pix] = nan_bits;
+        dst_words[plane_pix + pix] = nan_bits;
+        dst_words[2u * plane_pix + pix] = nan_bits;
+    } else {
+        dst_words[pix] = bitcast<u32>(f32(word & 0xffu));
+        dst_words[plane_pix + pix] = bitcast<u32>(f32((word >> 8u) & 0xffu));
+        dst_words[2u * plane_pix + pix] = bitcast<u32>(f32((word >> 16u) & 0xffu));
+    }
 }
 
 /// Fused resample + 18x18 shared-memory Horn 3x3 (Hillshade / Slope / Aspect) -> RGBA8.
@@ -522,7 +566,44 @@ fn dem_horn_indexed_u8(
     }
 }
 
-/// Fused resample -> Terrarium RGB (alg_mode == 3) or Mapbox Terrain-RGB (alg_mode == 4) packed RGBA8.
+fn eval_terrain_rgb_u32(elev: f32) -> u32 {
+    if (params.alg_mode == 3u) {
+        // Terrarium: v = clamp(elev + 32768.0, 0.0, 65535.99609375)
+        let v = clamp(elev + 32768.0, 0.0, 65535.996);
+        let vf = floor(v);
+        let r = u32(floor(v / 256.0)) & 0xffu;
+        let g = u32(vf) & 0xffu;
+        let b = u32(clamp(floor((v - vf) * 256.0), 0.0, 255.0)) & 0xffu;
+        return r | (g << 8u) | (b << 16u) | (0xffu << 24u);
+    } else if (params.alg_mode == 4u) {
+        // Mapbox Terrain-RGB: enc = round((elev + 10000.0) * 10.0)
+        let enc = u32(clamp(round((elev + 10000.0) * 10.0), 0.0, 16777215.0));
+        let r = (enc >> 16u) & 0xffu;
+        let g = (enc >> 8u) & 0xffu;
+        let b = enc & 0xffu;
+        return r | (g << 8u) | (b << 16u) | (0xffu << 24u);
+    } else if (params.alg_mode == 14u) {
+        // Contours: black contour lines at multiples of increment (_pad1) with thickness (_pad2)
+        // over Terrain colormap [minz = rescale_min, maxz].
+        let inc = params._pad1;
+        let thick = params._pad2;
+        if (inc > 0.0 && thick > 0.0) {
+            var rem = elev - inc * floor(elev / inc);
+            if (rem < 0.0) {
+                rem += inc;
+            }
+            if (rem < thick) {
+                return 0xff000000u;
+            }
+        }
+        let scaled = clamp((elev - params.rescale_min) * params.inv_range_254 + 1.0, 1.0, 255.0);
+        return cmap_lut[u32(scaled)];
+    } else {
+        return 0u;
+    }
+}
+
+/// Fused resample -> Terrarium RGB (alg_mode == 3), Mapbox Terrain-RGB (alg_mode == 4), or Contours (alg_mode == 11) packed RGBA8.
 @compute @workgroup_size(16, 16, 1)
 fn dem_terrain_rgb(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px = gid.x;
@@ -538,23 +619,632 @@ fn dem_terrain_rgb(@builtin(global_invocation_id) gid: vec3<u32>) {
         dst_words[out_idx] = 0u;
         return;
     }
+    dst_words[out_idx] = eval_terrain_rgb_u32(elev);
+}
 
-    if (params.alg_mode == 3u) {
-        // Terrarium: v = clamp(elev + 32768.0, 0.0, 65535.99609375)
-        let v = clamp(elev + 32768.0, 0.0, 65535.996);
-        let vf = floor(v);
-        let r = u32(floor(v / 256.0)) & 0xffu;
-        let g = u32(vf) & 0xffu;
-        let b = u32(clamp(floor((v - vf) * 256.0), 0.0, 255.0)) & 0xffu;
-        dst_words[out_idx] = r | (g << 8u) | (b << 16u) | (0xffu << 24u);
-    } else if (params.alg_mode == 4u) {
-        // Mapbox Terrain-RGB: enc = round((elev + 10000.0) * 10.0)
-        let enc = u32(clamp(round((elev + 10000.0) * 10.0), 0.0, 16777215.0));
-        let r = (enc >> 16u) & 0xffu;
-        let g = (enc >> 8u) & 0xffu;
-        let b = enc & 0xffu;
-        dst_words[out_idx] = r | (g << 8u) | (b << 16u) | (0xffu << 24u);
-    } else {
-        dst_words[out_idx] = 0u;
+/// Fused resample -> Terrarium / Terrain-RGB / Contours as 3 planar f32 RGB bands.
+@compute @workgroup_size(16, 16, 1)
+fn dem_terrain_rgb_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
     }
+
+    let uv = eval_uv(px, py);
+    let elev = sample_elev(uv.x, uv.y);
+    let plane_pix = params.dst_w * params.dst_h;
+    let pix = py * params.dst_w + px;
+    if (!is_finite_f32(elev)) {
+        let nan_bits = bitcast<u32>(nan_f32());
+        dst_words[pix] = nan_bits;
+        dst_words[plane_pix + pix] = nan_bits;
+        dst_words[2u * plane_pix + pix] = nan_bits;
+        return;
+    }
+    let word = eval_terrain_rgb_u32(elev);
+    dst_words[pix] = bitcast<u32>(f32(word & 0xffu));
+    dst_words[plane_pix + pix] = bitcast<u32>(f32((word >> 8u) & 0xffu));
+    dst_words[2u * plane_pix + pix] = bitcast<u32>(f32((word >> 16u) & 0xffu));
+}
+
+// ---- Two-pass separable shared-memory multi-scale TPI (radius = 2..=32, alg_mode == 12u) ----
+
+/// Pass 1: horizontal sliding-window Neumaier sum + count across `(dst_h + 2*r)` rows.
+/// Writes interleaved `(bitcast<u32>(h_sum), h_cnt)` into `dst_words` (bound to `aux_buf`).
+@compute @workgroup_size(256, 1, 1)
+fn tpi_horiz_pass(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    let r_u = clamp(u32(round(params._pad2)), 2u, 32u);
+    let r = i32(r_u);
+    let span = 256u + 2u * r_u;
+    let base_x = i32(wg_id.x * 256u) - r;
+    let iy = i32(wg_id.y) - r;
+
+    var idx = lid.x;
+    loop {
+        if (idx >= span) {
+            break;
+        }
+        let uv = eval_uv_extrap_r(base_x + i32(idx), iy);
+        shared_elev[idx] = sample_elev(uv.x, uv.y);
+        idx += 256u;
+    }
+    workgroupBarrier();
+
+    let px = gid.x;
+    let ry = wg_id.y;
+    if (px >= params.dst_w || ry >= params.dst_h + 2u * r_u) {
+        return;
+    }
+
+    let win = 2u * r_u + 1u;
+    var s = 0.0;
+    var c = 0.0;
+    var cnt = 0u;
+    for (var k: u32 = 0u; k < win; k += 1u) {
+        let v = shared_elev[lid.x + k];
+        if (is_finite_f32(v)) {
+            let t = s + v;
+            if (abs(s) >= abs(v)) {
+                c += (s - t) + v;
+            } else {
+                c += (v - t) + s;
+            }
+            s = t;
+            cnt += 1u;
+        }
+    }
+    let cell_idx = ry * params.dst_w + px;
+    dst_words[2u * cell_idx] = bitcast<u32>(s + c);
+    dst_words[2u * cell_idx + 1u] = cnt;
+}
+
+fn load_tpi_vert_tile(wg_id: vec3<u32>, lid: vec3<u32>, r: u32) {
+    let total = (16u + 2u * r) * 16u;
+    let rh = params.dst_h + 2u * r;
+    let base_px = wg_id.x * 16u;
+    let base_ry = wg_id.y * 16u;
+
+    var idx = lid.y * 16u + lid.x;
+    loop {
+        if (idx >= total) {
+            break;
+        }
+        let ty = idx / 16u;
+        let tx = idx - ty * 16u;
+        let gx = base_px + tx;
+        let gry = base_ry + ty;
+        var hs = 0.0;
+        var hc = 0u;
+        if (gx < params.dst_w && gry < rh) {
+            let cell_idx = gry * params.dst_w + gx;
+            hs = bitcast<f32>(aux_words[2u * cell_idx]);
+            hc = aux_words[2u * cell_idx + 1u];
+        }
+        tpi_sh_sum[idx] = hs;
+        tpi_sh_cnt[idx] = hc;
+        idx += 256u;
+    }
+    workgroupBarrier();
+}
+
+fn eval_tpi_from_vert(px: u32, py: u32, lx: u32, ly: u32, r: u32) -> f32 {
+    if (!(params.alg_mode == 15u)) {
+        return nan_f32();
+    }
+    let uv = eval_uv(px, py);
+    let z_c = sample_elev(uv.x, uv.y);
+    if (!is_finite_f32(z_c)) {
+        return nan_f32();
+    }
+    let win = 2u * r + 1u;
+    var s = 0.0;
+    var c = 0.0;
+    var cnt = 0u;
+    for (var k: u32 = 0u; k < win; k += 1u) {
+        let idx = (ly + k) * 16u + lx;
+        let v = tpi_sh_sum[idx];
+        let hc = tpi_sh_cnt[idx];
+        let d = v - f32(hc) * z_c;
+        let t = s + d;
+        if (abs(s) >= abs(d)) {
+            c += (s - t) + d;
+        } else {
+            c += (d - t) + s;
+        }
+        s = t;
+        cnt += hc;
+    }
+    if (cnt <= 1u) {
+        return 0.0;
+    }
+    let raw = -(s + c) / f32(cnt - 1u);
+    if (params._pad1 > 0.5) {
+        return raw * params._pad3;
+    }
+    return raw;
+}
+
+/// Pass 2: vertical TPI(r=2..32) reduction -> RGBA8.
+@compute @workgroup_size(16, 16, 1)
+fn tpi_vert_rgba8(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    let r = clamp(u32(round(params._pad2)), 2u, 32u);
+    load_tpi_vert_tile(wg_id, lid, r);
+
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+    let val = eval_tpi_from_vert(px, py, lid.x, lid.y, r);
+    if (!is_finite_f32(val)) {
+        dst_words[py * params.dst_w + px] = 0u;
+    } else {
+        let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
+        dst_words[py * params.dst_w + px] = cmap_lut[u32(scaled)];
+    }
+}
+
+/// Pass 2: vertical TPI(r=2..32) reduction -> raw f32.
+@compute @workgroup_size(16, 16, 1)
+fn tpi_vert_f32(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    let r = clamp(u32(round(params._pad2)), 2u, 32u);
+    load_tpi_vert_tile(wg_id, lid, r);
+
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+    let val = eval_tpi_from_vert(px, py, lid.x, lid.y, r);
+    dst_words[py * params.dst_w + px] = bitcast<u32>(val);
+}
+
+/// Pass 2: vertical TPI(r=2..32) reduction -> packed IndexedU8.
+@compute @workgroup_size(16, 16, 1)
+fn tpi_vert_indexed_u8(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    let r = clamp(u32(round(params._pad2)), 2u, 32u);
+    load_tpi_vert_tile(wg_id, lid, r);
+
+    let px = gid.x;
+    let py = gid.y;
+    var q: u32 = 0u;
+    if (px < params.dst_w && py < params.dst_h) {
+        let val = eval_tpi_from_vert(px, py, lid.x, lid.y, r);
+        if (is_finite_f32(val)) {
+            let scaled = clamp((val - params.rescale_min) * params.inv_range_254, 0.0, 254.0);
+            q = 1u + u32(scaled);
+        }
+    }
+    shared_idx[lid.y * 16u + lid.x] = q;
+    workgroupBarrier();
+
+    if ((lid.x & 3u) == 0u && py < params.dst_h) {
+        let word_x = px >> 2u;
+        let words_per_row = (params.dst_w + 3u) >> 2u;
+        if (word_x < words_per_row) {
+            let base = lid.y * 16u + lid.x;
+            let p0 = shared_idx[base];
+            let p1 = shared_idx[base + 1u];
+            let p2 = shared_idx[base + 2u];
+            let p3 = shared_idx[base + 3u];
+            dst_words[py * words_per_row + word_x] =
+                (p0 & 0xffu) | ((p1 & 0xffu) << 8u) | ((p2 & 0xffu) << 16u) | ((p3 & 0xffu) << 24u);
+        }
+    }
+}
+
+const TAU_F32: f32 = 6.283185307179586;
+
+fn eval_uv_extrap_f32(sx: f32, sy: f32) -> vec2<f32> {
+    let x0 = i32(floor(sx));
+    let y0 = i32(floor(sy));
+    let fx = sx - f32(x0);
+    let fy = sy - f32(y0);
+    if (fx < 1e-5 && fy < 1e-5) {
+        return eval_uv_extrap(x0, y0);
+    }
+    let uv00 = eval_uv_extrap(x0, y0);
+    let uv10 = eval_uv_extrap(x0 + 1, y0);
+    let uv01 = eval_uv_extrap(x0, y0 + 1);
+    let uv11 = eval_uv_extrap(x0 + 1, y0 + 1);
+    let top = mix(uv00, uv10, fx);
+    let bot = mix(uv01, uv11, fx);
+    return mix(top, bot, fy);
+}
+
+fn eval_horizon_svf_at(px: u32, py: u32, z_c: f32, dirs: u32, radius: u32) -> f32 {
+    let dx_m = 1.0 / max(params.inv_dx, 1e-9);
+    let dy_m = 1.0 / max(params.inv_dy, 1e-9);
+    let d_count = max(dirs, 1u);
+    var sum_sin: f32 = 0.0;
+    for (var d: u32 = 0u; d < d_count; d += 1u) {
+        let az = f32(d) * (TAU_F32 / f32(d_count));
+        let vx = sin(az) * params.inv_dx;
+        let vy = -cos(az) * params.inv_dy;
+        let max_v = max(max(abs(vx), abs(vy)), 1e-12);
+        let step_x = vx / max_v;
+        let step_y = vy / max_v;
+        let ds_m = max(length(vec2<f32>(step_x * dx_m, step_y * dy_m)), 1e-9);
+        var max_tan: f32 = 0.0;
+        for (var k: u32 = 1u; k <= radius; k += 1u) {
+            let kf = f32(k);
+            let uv = eval_uv_extrap_f32(f32(px) + kf * step_x, f32(py) + kf * step_y);
+            let z_k = sample_elev(uv.x, uv.y);
+            if (!is_finite_f32(z_k)) {
+                break;
+            }
+            let slope_tan = params.z_factor * (z_k - z_c) / (kf * ds_m);
+            max_tan = max(max_tan, slope_tan);
+        }
+        if (max_tan > 0.0) {
+            sum_sin += max_tan * inverseSqrt(1.0 + max_tan * max_tan);
+        }
+    }
+    return clamp(1.0 - sum_sin / f32(d_count), 0.0, 1.0);
+}
+
+fn eval_horizon_shadow_at(
+    px: u32,
+    py: u32,
+    z_c: f32,
+    az_rad: f32,
+    altitude_deg: f32,
+    radius: u32,
+    penumbra_deg: f32,
+) -> f32 {
+    if (altitude_deg <= 0.0 && (penumbra_deg <= 1e-4 || altitude_deg <= -0.5 * penumbra_deg)) {
+        return 0.0;
+    }
+    let dx_m = 1.0 / max(params.inv_dx, 1e-9);
+    let dy_m = 1.0 / max(params.inv_dy, 1e-9);
+    let vx = sin(az_rad) * params.inv_dx;
+    let vy = -cos(az_rad) * params.inv_dy;
+    let max_v = max(max(abs(vx), abs(vy)), 1e-12);
+    let step_x = vx / max_v;
+    let step_y = vy / max_v;
+    let ds_m = max(length(vec2<f32>(step_x * dx_m, step_y * dy_m)), 1e-9);
+    var max_tan: f32 = 0.0;
+    for (var k: u32 = 1u; k <= radius; k += 1u) {
+        let kf = f32(k);
+        let uv = eval_uv_extrap_f32(f32(px) + kf * step_x, f32(py) + kf * step_y);
+        let z_k = sample_elev(uv.x, uv.y);
+        if (!is_finite_f32(z_k)) {
+            break;
+        }
+        let slope_tan = params.z_factor * (z_k - z_c) / (kf * ds_m);
+        max_tan = max(max_tan, slope_tan);
+    }
+    if (penumbra_deg <= 1e-4) {
+        let tan_alt = tan(altitude_deg * (1.0 / RAD_TO_DEG));
+        if (max_tan > tan_alt) {
+            return 0.0;
+        }
+        return 1.0;
+    }
+    let horizon_deg = atan(max(max_tan, 0.0)) * RAD_TO_DEG;
+    let lo = altitude_deg - 0.5 * penumbra_deg;
+    let hi = altitude_deg + 0.5 * penumbra_deg;
+    let t = clamp((horizon_deg - lo) / max(hi - lo, 1e-6), 0.0, 1.0);
+    return 1.0 - t * t * (3.0 - 2.0 * t);
+}
+
+fn eval_horizon_openness_at(px: u32, py: u32, z_c: f32, dirs: u32, radius: u32, is_neg: bool) -> f32 {
+    let dx_m = 1.0 / max(params.inv_dx, 1e-9);
+    let dy_m = 1.0 / max(params.inv_dy, 1e-9);
+    let d_count = max(dirs, 1u);
+    var sum_deg: f32 = 0.0;
+    for (var d: u32 = 0u; d < d_count; d += 1u) {
+        let az = f32(d) * (TAU_F32 / f32(d_count));
+        let vx = sin(az) * params.inv_dx;
+        let vy = -cos(az) * params.inv_dy;
+        let max_v = max(max(abs(vx), abs(vy)), 1e-12);
+        let step_x = vx / max_v;
+        let step_y = vy / max_v;
+        let ds_m = max(length(vec2<f32>(step_x * dx_m, step_y * dy_m)), 1e-9);
+        var extreme: f32 = select(-1e30, 1e30, is_neg);
+        var has_valid: bool = false;
+        for (var k: u32 = 1u; k <= radius; k += 1u) {
+            let kf = f32(k);
+            let uv = eval_uv_extrap_f32(f32(px) + kf * step_x, f32(py) + kf * step_y);
+            let z_k = sample_elev(uv.x, uv.y);
+            if (!is_finite_f32(z_k)) {
+                continue;
+            }
+            let slope_tan = params.z_factor * (z_k - z_c) / (kf * ds_m);
+            if (is_neg) {
+                extreme = min(extreme, slope_tan);
+            } else {
+                extreme = max(extreme, slope_tan);
+            }
+            has_valid = true;
+        }
+        var deg: f32 = 90.0;
+        if (has_valid) {
+            let theta = atan(extreme) * RAD_TO_DEG;
+            deg = select(90.0 - theta, 90.0 + theta, is_neg);
+        }
+        sum_deg += deg;
+    }
+    return clamp(sum_deg / f32(d_count), 0.0, 180.0);
+}
+
+fn eval_horizon_pixel(px: u32, py: u32) -> f32 {
+    let uv_c = eval_uv(px, py);
+    let z_c = sample_elev(uv_c.x, uv_c.y);
+    if (!is_finite_f32(z_c)) {
+        return nan_f32();
+    }
+    if (params.alg_mode == 11u) {
+        return eval_horizon_svf_at(px, py, z_c, params.horizon_dirs, params.horizon_radius);
+    } else if (params.alg_mode == 12u) {
+        let is_neg = params._pad1 > 0.5;
+        return eval_horizon_openness_at(px, py, z_c, params.horizon_dirs, params.horizon_radius, is_neg);
+    } else if (params.alg_mode == 13u) {
+        return eval_horizon_shadow_at(
+            px,
+            py,
+            z_c,
+            params._pad3,
+            params._pad2,
+            params.horizon_radius,
+            params.penumbra_deg,
+        );
+    }
+    return nan_f32();
+}
+
+fn oklab_modulate_rgba8_horizon(
+    word: u32,
+    dot_in: f32,
+    flat_dot: f32,
+    blend_in: f32,
+    shadow_lit: f32,
+    cast_shadows: bool,
+    svf: f32,
+    ambient_svf_in: f32,
+) -> u32 {
+    let blend = clamp(blend_in, 0.0, 1.0);
+    let amb = clamp(ambient_svf_in, 0.0, 1.0);
+    if (!cast_shadows && amb <= 0.0) {
+        return oklab_modulate_rgba8(word, dot_in, flat_dot, blend);
+    }
+    if (blend <= 0.0 && amb <= 0.0) {
+        return word;
+    }
+
+    var dot = dot_in;
+    if (cast_shadows) {
+        let shadow_target = min(dot, -0.25);
+        dot = shadow_target + (dot - shadow_target) * clamp(shadow_lit, 0.0, 1.0);
+    }
+
+    let lr = srgb_to_linear_ch(word & 0xffu);
+    let lg = srgb_to_linear_ch((word >> 8u) & 0xffu);
+    let lb = srgb_to_linear_ch((word >> 16u) & 0xffu);
+
+    let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
+    let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
+    let s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
+
+    let l_ = pow(max(l, 0.0), 1.0 / 3.0);
+    let m_ = pow(max(m, 0.0), 1.0 / 3.0);
+    let s_ = pow(max(s, 0.0), 1.0 / 3.0);
+
+    let l_ok = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
+    let a_ok = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
+    let b_ok = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
+
+    var l_new = l_ok;
+    if (blend > 0.0) {
+        let delta = dot - flat_dot;
+        var rel: f32;
+        if (delta >= 0.0) {
+            rel = delta / max(1.0 - flat_dot, 1e-4);
+        } else {
+            rel = delta / max(1.0 + flat_dot, 1e-4);
+        }
+        rel = clamp(rel, -1.0, 1.0);
+        if (rel >= 0.0) {
+            l_new = l_ok + (1.0 - l_ok) * rel * blend * 0.65;
+        } else {
+            l_new = l_ok * (1.0 + rel * blend * 0.85);
+        }
+    }
+    if (amb > 0.0) {
+        let svf_factor = 1.0 - amb * (1.0 - clamp(svf, 0.0, 1.0));
+        l_new = l_new * svf_factor;
+    }
+    l_new = clamp(l_new, 0.0, 1.0);
+
+    let l_p = l_new + 0.3963377774 * a_ok + 0.2158037573 * b_ok;
+    let m_p = l_new - 0.1055613458 * a_ok - 0.0638541728 * b_ok;
+    let s_p = l_new - 0.0894841775 * a_ok - 1.2914855480 * b_ok;
+
+    let l3 = l_p * l_p * l_p;
+    let m3 = m_p * m_p * m_p;
+    let s3 = s_p * s_p * s_p;
+
+    var or_ = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+    var og = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+    var ob = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
+
+    let g_gray = clamp(l_new * l_new * l_new, 0.0, 1.0);
+    var t: f32 = 1.0;
+    if (or_ < 0.0) {
+        t = min(t, g_gray / max(g_gray - or_, 1e-6));
+    } else if (or_ > 1.0) {
+        t = min(t, (1.0 - g_gray) / max(or_ - g_gray, 1e-6));
+    }
+    if (og < 0.0) {
+        t = min(t, g_gray / max(g_gray - og, 1e-6));
+    } else if (og > 1.0) {
+        t = min(t, (1.0 - g_gray) / max(og - g_gray, 1e-6));
+    }
+    if (ob < 0.0) {
+        t = min(t, g_gray / max(g_gray - ob, 1e-6));
+    } else if (ob > 1.0) {
+        t = min(t, (1.0 - g_gray) / max(ob - g_gray, 1e-6));
+    }
+    if (t < 1.0) {
+        let tc = max(t, 0.0);
+        or_ = g_gray + tc * (or_ - g_gray);
+        og = g_gray + tc * (og - g_gray);
+        ob = g_gray + tc * (ob - g_gray);
+    }
+
+    let r8 = linear_to_srgb_ch(or_);
+    let g8 = linear_to_srgb_ch(og);
+    let b8 = linear_to_srgb_ch(ob);
+    return r8 | (g8 << 8u) | (b8 << 16u) | 0xff000000u;
+}
+
+/// Global/L1-cached horizon ray-marching (`svf`, `openness`, `shadows`) -> RGBA8.
+@compute @workgroup_size(16, 16, 1)
+fn dem_horizon_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+    let val = eval_horizon_pixel(px, py);
+    if (!is_finite_f32(val)) {
+        dst_words[py * params.dst_w + px] = 0u;
+    } else {
+        let scaled = clamp((val - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
+        dst_words[py * params.dst_w + px] = cmap_lut[u32(scaled)];
+    }
+}
+
+/// Global/L1-cached horizon ray-marching (`svf`, `openness`, `shadows`) -> raw f32.
+@compute @workgroup_size(16, 16, 1)
+fn dem_horizon_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+    let val = eval_horizon_pixel(px, py);
+    dst_words[py * params.dst_w + px] = bitcast<u32>(val);
+}
+
+/// Global/L1-cached horizon ray-marching -> packed IndexedU8 (4 pixels per u32).
+@compute @workgroup_size(16, 16, 1)
+fn dem_horizon_indexed_u8(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(global_invocation_id) gid: vec3<u32>,
+) {
+    let px = gid.x;
+    let py = gid.y;
+    var q: u32 = 0u;
+    if (px < params.dst_w && py < params.dst_h) {
+        let val = eval_horizon_pixel(px, py);
+        if (is_finite_f32(val)) {
+            let scaled = clamp((val - params.rescale_min) * params.inv_range_254, 0.0, 254.0);
+            q = 1u + u32(scaled);
+        }
+    }
+    shared_idx[lid.y * 16u + lid.x] = q;
+    workgroupBarrier();
+
+    if ((lid.x & 3u) == 0u && py < params.dst_h) {
+        let word_x = px >> 2u;
+        let words_per_row = (params.dst_w + 3u) >> 2u;
+        if (word_x < words_per_row) {
+            let base = lid.y * 16u + lid.x;
+            let p0 = shared_idx[base];
+            let p1 = shared_idx[base + 1u];
+            let p2 = shared_idx[base + 2u];
+            let p3 = shared_idx[base + 3u];
+            dst_words[py * words_per_row + word_x] =
+                (p0 & 0xffu) | ((p1 & 0xffu) << 8u) | ((p2 & 0xffu) << 16u) | ((p3 & 0xffu) << 24u);
+        }
+    }
+}
+
+/// Global/L1-cached fused shaded relief with cast shadows & SVF ambient occlusion -> RGBA8.
+@compute @workgroup_size(16, 16, 1)
+fn dem_shaded_relief_horizon_rgba8(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let px = gid.x;
+    let py = gid.y;
+    if (px >= params.dst_w || py >= params.dst_h) {
+        return;
+    }
+    let uv_c = eval_uv(px, py);
+    let z_c = sample_elev(uv_c.x, uv_c.y);
+    if (!is_finite_f32(z_c)) {
+        dst_words[py * params.dst_w + px] = 0u;
+        return;
+    }
+    let scaled = clamp((z_c - params.rescale_min) * params.inv_range_255, 0.0, 255.0);
+    let base_rgba = cmap_lut[u32(scaled)];
+
+    let ix = i32(px);
+    let iy = i32(py);
+    let uv_n = eval_uv_extrap(ix, iy - 1);
+    let uv_w = eval_uv_extrap(ix - 1, iy);
+    let uv_e = eval_uv_extrap(ix + 1, iy);
+    let uv_s = eval_uv_extrap(ix, iy + 1);
+    let n = sample_elev(uv_n.x, uv_n.y);
+    let w = sample_elev(uv_w.x, uv_w.y);
+    let e = sample_elev(uv_e.x, uv_e.y);
+    let s = sample_elev(uv_s.x, uv_s.y);
+    let gx = dem_gradient(w, z_c, e);
+    let gy = dem_gradient(n, z_c, s);
+
+    var dot: f32;
+    if (params.alg_mode == 6u && params._pad2 > 0.5) {
+        dot = eval_multidir_dot(gx, gy);
+    } else {
+        let nx = -params.z_factor * gx;
+        let ny = params.z_factor * gy;
+        dot = (nx * params.sun_e + ny * params.sun_n + params.sun_u) / sqrt(nx * nx + ny * ny + 1.0);
+    }
+
+    let cast_shadows = (params.horizon_dirs & 0x100u) != 0u;
+    let svf_dirs = params.horizon_dirs & 0xffu;
+    var shadow_lit: f32 = 1.0;
+    if (cast_shadows) {
+        let alt_deg = asin(clamp(params.sun_u, -1.0, 1.0)) * RAD_TO_DEG;
+        shadow_lit = eval_horizon_shadow_at(
+            px,
+            py,
+            z_c,
+            params._pad3,
+            alt_deg,
+            params.horizon_radius,
+            params.penumbra_deg,
+        );
+    }
+    var svf: f32 = 1.0;
+    if (params.ambient_svf > 0.0) {
+        svf = eval_horizon_svf_at(px, py, z_c, svf_dirs, params.horizon_radius);
+    }
+
+    dst_words[py * params.dst_w + px] = oklab_modulate_rgba8_horizon(
+        base_rgba,
+        dot,
+        params.sun_u,
+        params._pad1,
+        shadow_lit,
+        cast_shadows,
+        svf,
+        params.ambient_svf,
+    );
 }

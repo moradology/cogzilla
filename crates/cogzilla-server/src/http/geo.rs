@@ -1,9 +1,7 @@
 //! CRS parsing, bounding-box reprojection, and tile-footprint intersection helpers.
 
-use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 use cogzilla_proj::{TileCoord, mercator_to_lonlat_deg};
 
-use crate::catalog::SceneCatalog;
 use crate::engine::{EngineError, TileEngine};
 
 use super::web_mercator_buffered_3857_bbox;
@@ -95,10 +93,18 @@ pub(crate) fn parse_coord_crs_with_epsg(raw: &str) -> Result<(cogzilla_proj::Crs
     Ok((model, code))
 }
 
-pub(super) fn dataset_native_crs_and_bounds(
+pub(super) fn dataset_native_crs_and_bounds_with_ortho(
     engine: &TileEngine,
     cog: &cogzilla_io::OpenedCog,
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<(cogzilla_proj::CrsModel, Option<u16>, [f64; 4]), EngineError> {
+    if let Some(resolved) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
+        let full = cog.index.full_res();
+        let rb = resolved
+            .model
+            .wgs84_bounds(full.width, full.height, resolved.base_height);
+        return Ok((cogzilla_proj::CrsModel::Geographic, Some(4326), rb));
+    }
     let crs = engine.get_or_build_crs(cog)?;
     let full = cog.index.full_res();
     let gk = &cog.index.geo_keys;
@@ -383,32 +389,6 @@ pub(super) fn bbox_to_wgs84(
     Ok([min_lon, min_lat, max_lon, max_lat])
 }
 
-/// Query a MosaicJSON's WebMercator quadkey index for a WGS84 bbox, splitting antimeridian-crossing
-/// bboxes (`e > 180` or `w > e`) into eastern and western hemisphere halves deduplicated in order.
-pub(super) fn query_mosaicjson_wgs84_bbox(
-    mj: &crate::catalog::MosaicJsonCatalog,
-    wgs_bbox: [f64; 4],
-) -> Vec<String> {
-    let [w, s, e, n] = wgs_bbox;
-    let query_half = |lo0: f64, lo1: f64| {
-        let (mx0, my0) = lonlat_deg_to_mercator(lo0, s);
-        let (mx1, my1) = lonlat_deg_to_mercator(lo1, n);
-        mj.query_bbox_3857(mx0.min(mx1), my0.min(my1), mx0.max(mx1), my0.max(my1))
-    };
-    if e > 180.0 || w > e {
-        let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
-        let mut urls = query_half(w.clamp(-180.0, 180.0), 180.0);
-        for u in query_half(-180.0, e_wrapped.clamp(-180.0, 180.0)) {
-            if !urls.contains(&u) {
-                urls.push(u);
-            }
-        }
-        urls
-    } else {
-        query_half(w, e)
-    }
-}
-
 /// Check whether two WGS84 bounding boxes `[w, s, e, n]` intersect (handling antimeridian-crossing
 /// bboxes where `w > e` or `e > 180`).
 #[inline]
@@ -589,16 +569,38 @@ pub(crate) fn tile_box_intersects_cog(
 /// semantically exact `404 Not Found` on out-of-bounds `/cog/tiles` and `/stac/tiles` requests
 /// across all 13 TileMatrixSets). Uses an O(1) WGS84 fast-reject on Mercator/Geographic grids
 /// and an exact densified-outline footprint check whenever the cheap test is inconclusive.
-pub(super) fn tile_intersects_cog(
+pub(super) fn tile_intersects_cog_with_ortho(
     engine: &TileEngine,
     cog: &cogzilla_io::OpenedCog,
     tms: &str,
     tile: TileCoord,
     buffer: f32,
     tile_size: u32,
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<bool, EngineError> {
-    let crs = engine.get_or_build_crs(cog)?;
     let full = cog.index.full_res();
+    if let Some(resolved) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
+        let (dst_crs, tb) = if let Some(tms_def) = crate::tms::lookup_tms(tms) {
+            let Some(tb) = tms_def.tile_bounds(tile.z, tile.x, tile.y, buffer, tile_size) else {
+                return Ok(false);
+            };
+            (tms_def.crs_model()?, tb)
+        } else {
+            (
+                cogzilla_proj::CrsModel::Epsg3857,
+                web_mercator_buffered_3857_bbox(tile.z, tile.x, tile.y, buffer, tile_size),
+            )
+        };
+        return Ok(crate::ortho::tile_box_intersects_rpc(
+            &resolved.model,
+            full.width,
+            full.height,
+            resolved.base_height,
+            &dst_crs,
+            tb,
+        ));
+    }
+    let crs = engine.get_or_build_crs(cog)?;
     let [cw, cs, ce, cn] = crs.wgs84_bounds(
         &full.pixel_to_crs,
         full.gcp_poly.as_deref(),

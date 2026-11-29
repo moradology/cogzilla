@@ -9,13 +9,17 @@
 pub mod contours;
 pub mod coverage;
 pub mod dem;
+pub mod pansharpen;
 pub mod speckle;
+pub mod temporal;
 pub use contours::{
     ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, march_contours,
 };
 pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb};
-pub use dem::{CurvatureKind, DemAlgorithm};
+pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
+pub use pansharpen::{PansharpenMethod, PansharpenParams};
 pub use speckle::SpeckleAlgorithm;
+pub use temporal::TemporalOp;
 
 /// Pixel sample type shared by TIFF/COG, Zarr, kernel, codec, and server layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -686,6 +690,10 @@ mod tests {
                 z_factor: 1.0,
                 blend_intensity: 0.6,
                 multidirectional: false,
+                cast_shadows: false,
+                ambient_svf: 0.0,
+                shadow_radius: 32,
+                penumbra_deg: 0.53,
             }
             .gpu_mode(),
             Some(6)
@@ -704,7 +712,8 @@ mod tests {
         assert_eq!(DemAlgorithm::Roughness { normalize: false }.gpu_mode(), Some(9));
         assert_eq!(DemAlgorithm::Roughness { normalize: true }.gpu_submode(), 1);
         assert_eq!(DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }.gpu_mode(), Some(10));
-        assert_eq!(DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false }.gpu_mode(), None);
+        assert_eq!(DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false }.gpu_mode(), Some(15));
+        assert_eq!(DemAlgorithm::Tpi { radius: 64, radius_m: None, normalize: false }.gpu_mode(), None);
         assert_eq!(
             DemAlgorithm::Tpi { radius: 1, radius_m: Some(600.0), normalize: true }
                 .resolve_for_pixel_size(50.0),
@@ -719,6 +728,9 @@ mod tests {
         assert_eq!(DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false }.halo_pixels(), 16);
         assert_eq!(DemAlgorithm::Terrarium.halo_pixels(), 0);
         assert_eq!(DemAlgorithm::Slope { z_factor: 1.0 }.output_channels(), 1);
+        assert!(DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.uses_ground_meters());
+        assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.uses_ground_meters());
+        assert!(!DemAlgorithm::Aspect.uses_ground_meters());
         assert_eq!(
             DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.output_channels(),
             1
@@ -730,15 +742,86 @@ mod tests {
                 z_factor: 1.0,
                 blend_intensity: 0.6,
                 multidirectional: false,
+                cast_shadows: false,
+                ambient_svf: 0.0,
+                shadow_radius: 32,
+                penumbra_deg: 0.53,
             }
             .output_channels(),
             3
         );
+        assert_eq!(
+            DemAlgorithm::ShadedRelief {
+                azimuth_deg: 315.0,
+                altitude_deg: 45.0,
+                z_factor: 1.0,
+                blend_intensity: 0.6,
+                multidirectional: false,
+                cast_shadows: false,
+                ambient_svf: 0.0,
+                shadow_radius: 32,
+                penumbra_deg: 0.53,
+            }
+            .halo_pixels(),
+            1
+        );
+        let sr_horizon = DemAlgorithm::ShadedRelief {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            z_factor: 1.0,
+            blend_intensity: 0.6,
+            multidirectional: false,
+            cast_shadows: true,
+            ambient_svf: 0.4,
+            shadow_radius: 48,
+            penumbra_deg: 0.53,
+        };
+        assert_eq!(sr_horizon.halo_pixels(), 48);
+        assert!(sr_horizon.uses_ground_meters());
+        assert!(sr_horizon.uses_horizon_lighting());
+        assert_eq!(
+            DemAlgorithm::Svf { radius: 32, directions: 8, z_factor: 1.0 }.gpu_mode(),
+            Some(11)
+        );
+        assert_eq!(
+            DemAlgorithm::Openness {
+                kind: OpennessKind::Negative,
+                radius: 24,
+                directions: 16,
+                z_factor: 1.0,
+            }
+            .gpu_mode(),
+            Some(12)
+        );
+        assert_eq!(
+            DemAlgorithm::Openness {
+                kind: OpennessKind::Negative,
+                radius: 24,
+                directions: 16,
+                z_factor: 1.0,
+            }
+            .gpu_submode(),
+            1
+        );
+        assert_eq!(
+            DemAlgorithm::Shadows {
+                azimuth_deg: 315.0,
+                altitude_deg: 25.0,
+                radius: 64,
+                z_factor: 1.0,
+                penumbra_deg: 0.53,
+            }
+            .halo_pixels(),
+            64
+        );
+        assert_eq!(OpennessKind::from_str_opt("positive"), Some(OpennessKind::Positive));
+        assert_eq!(OpennessKind::from_str_opt("negative"), Some(OpennessKind::Negative));
+        assert_eq!(OpennessKind::from_str_opt("bogus"), None);
         assert!(DemAlgorithm::Terrarium.is_colorized_rgba());
         assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.is_colorized_rgba());
         assert_eq!(
             DemAlgorithm::Contours { increment: 10.0, thickness: 1, minz: 0.0, maxz: 100.0 }.gpu_mode(),
-            None
+            Some(14)
         );
 
         assert!(DemAlgorithm::Terrarium.is_terrain_rgb_encoding());

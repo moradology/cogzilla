@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use cogzilla_zarr::{
-    ArrayMeta, SampleType, Endianness, FsStore, OpenMode, ZarrError, ZarrHierarchy, ZarrStore,
+    ArrayMeta, SampleType, Endianness, FsStore, OpenMode, ZarrHierarchy, ZarrStore,
     ZarrVersion, decode_chunk_bytes, read_chunk_window, resolve_geo,
 };
 
@@ -479,10 +479,11 @@ async fn crs_and_geo_resolve_correctly_across_all_fixtures() {
     let twin_geo = resolve_geo(&twin_store, &twin_g, twin_g.array("data").unwrap())
         .await
         .unwrap();
-    assert!((twin_geo.affine.a - tif_aff.a).abs() < 1e-9);
-    assert!((twin_geo.affine.c - tif_aff.c).abs() < 1e-9);
-    assert!((twin_geo.affine.e - tif_aff.e).abs() < 1e-9);
-    assert!((twin_geo.affine.f - tif_aff.f).abs() < 1e-9);
+    let twin_aff = twin_geo.regular_affine().unwrap();
+    assert!((twin_aff.a - tif_aff.a).abs() < 1e-9);
+    assert!((twin_aff.c - tif_aff.c).abs() < 1e-9);
+    assert!((twin_aff.e - tif_aff.e).abs() < 1e-9);
+    assert!((twin_aff.f - tif_aff.f).abs() < 1e-9);
 
     // 5. 0..360 longitudes + descending Y
     let l360_store = FsStore::new(dir.join("lon_0_360_desc_y.zarr"));
@@ -492,20 +493,18 @@ async fn crs_and_geo_resolve_correctly_across_all_fixtures() {
         .await
         .unwrap();
     assert!(l360_geo.lon_0_360);
-    assert!(l360_geo.affine.e < 0.0);
+    assert!(l360_geo.regular_affine().unwrap().e < 0.0);
     assert_eq!(l360_geo.bounds, [-180.0, -90.0, 180.0, 90.0]);
 
-    // 6. Irregular coordinate spacing must be refused with dim name & index
+    // 6. Monotonic non-uniform coordinate spacing resolves as Rectilinear1D (#783)
     let irr_store = FsStore::new(dir.join("irregular_coords.zarr"));
     let irr_h = ZarrHierarchy::open(&irr_store).await.unwrap();
     let irr_g = irr_h.group(None).unwrap();
-    let err = resolve_geo(&irr_store, &irr_g, irr_g.array("warped").unwrap())
+    let irr_geo = resolve_geo(&irr_store, &irr_g, irr_g.array("warped").unwrap())
         .await
-        .unwrap_err();
-    assert!(
-        matches!(&err, ZarrError::IrregularGrid { dim, index, .. } if dim == "x" && *index == 2),
-        "{err}"
-    );
+        .unwrap();
+    assert_eq!(irr_geo.grid_type_label(), "rectilinear");
+    assert!(!irr_geo.is_regular());
 }
 
 #[tokio::test]

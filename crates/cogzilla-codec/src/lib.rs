@@ -66,16 +66,11 @@ pub fn compress_gzip(input: &[u8]) -> Result<Vec<u8>, String> {
     enc.finish().map_err(|e| format!("gzip compress finish error: {e}"))
 }
 
-/// Compress a byte slice into a zlib stream (RFC 1950) at default level.
+/// Compress a byte slice into a zlib stream (RFC 1950) using thread-local `libdeflater` at default level.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn compress_zlib(input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
-    let max_sz = compressor.zlib_compress_bound(input.len());
-    let mut out = vec![0u8; max_sz];
-    let n = compressor
-        .zlib_compress(input, &mut out)
-        .map_err(|e| format!("zlib compress error: {e:?}"))?;
-    out.truncate(n);
+    let mut out = Vec::new();
+    compress_zlib_into(input, &mut out).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
@@ -87,33 +82,91 @@ pub fn compress_zlib(input: &[u8]) -> Result<Vec<u8>, String> {
     enc.finish().map_err(|e| format!("zlib compress finish error: {e}"))
 }
 
-/// Compress a byte slice into a Zstd frame at `level` (e.g. `3`).
+/// Compress a byte slice into a Zstd frame at `level` (e.g. `3`) using thread-local `ZSTD_CCtx`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn compress_zstd(input: &[u8], level: i32) -> Result<Vec<u8>, String> {
-    // SAFETY: `ZSTD_compressBound` is a pure size calculation.
-    let bound = unsafe { zstd_sys::ZSTD_compressBound(input.len()) };
-    let mut out = vec![0u8; bound];
-    // SAFETY: `out` has `out.len()` writable bytes and `input` has `input.len()` readable bytes.
-    let rc = unsafe {
-        zstd_sys::ZSTD_compress(
-            out.as_mut_ptr().cast(),
-            out.len(),
-            input.as_ptr().cast(),
-            input.len(),
-            level,
-        )
-    };
-    // SAFETY: `ZSTD_isError` inspects the return code only.
-    if unsafe { zstd_sys::ZSTD_isError(rc) } != 0 {
-        return Err(format!("zstd compress error: code {rc}"));
-    }
-    out.truncate(rc);
+    let mut out = Vec::new();
+    compress_zstd_into(input, level, &mut out).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
 #[cfg(target_arch = "wasm32")]
 pub fn compress_zstd(_input: &[u8], _level: i32) -> Result<Vec<u8>, String> {
     Err("zstd compression is not supported on wasm32".into())
+}
+
+/// Compress `src` into an RFC 1950 zlib stream inside `out`, reusing a thread-local
+/// `libdeflater::Compressor`. `out` is overwritten (its capacity is reused).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn compress_zlib_into(src: &[u8], out: &mut Vec<u8>) -> Result<(), CodecError> {
+    let mut run = |comp: &mut libdeflater::Compressor| -> Result<(), CodecError> {
+        let bound = comp.zlib_compress_bound(src.len());
+        out.resize(bound, 0);
+        let n = comp
+            .zlib_compress(src, out)
+            .map_err(|e| CodecError::Deflate(format!("zlib compress error: {e:?}")))?;
+        out.truncate(n);
+        Ok(())
+    };
+    CODEC_STATE.with(|cell| {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            let comp = st
+                .deflate_enc
+                .get_or_insert_with(|| libdeflater::Compressor::new(libdeflater::CompressionLvl::default()));
+            run(comp)
+        } else {
+            let mut local = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+            run(&mut local)
+        }
+    })
+}
+
+/// Compress `src` into a Zstd frame at `level` inside `out`, reusing a thread-local
+/// `zstd_sys::ZSTD_CCtx`. `out` is overwritten (its capacity is reused).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn compress_zstd_into(src: &[u8], level: i32, out: &mut Vec<u8>) -> Result<(), CodecError> {
+    let mut run = |cctx: *mut zstd_sys::ZSTD_CCtx| -> Result<(), CodecError> {
+        // SAFETY: `ZSTD_compressBound` is a pure size calculation.
+        let bound = unsafe { zstd_sys::ZSTD_compressBound(src.len()) };
+        out.resize(bound, 0);
+        // SAFETY: `cctx` is non-null, `out` has `out.len()` writable bytes, and `src` has `src.len()` readable bytes.
+        let rc = unsafe {
+            zstd_sys::ZSTD_compressCCtx(
+                cctx,
+                out.as_mut_ptr().cast(),
+                out.len(),
+                src.as_ptr().cast(),
+                src.len(),
+                level,
+            )
+        };
+        // SAFETY: `ZSTD_isError` inspects the return code only.
+        if unsafe { zstd_sys::ZSTD_isError(rc) } != 0 {
+            return Err(CodecError::Zstd(rc));
+        }
+        out.truncate(rc);
+        Ok(())
+    };
+    CODEC_STATE.with(|cell| {
+        if let Ok(mut st) = cell.try_borrow_mut() {
+            if st.zstd_cctx.is_null() {
+                // SAFETY: allocates a ZSTD_CCtx or returns null on OOM.
+                let ctx = unsafe { zstd_sys::ZSTD_createCCtx() };
+                assert!(!ctx.is_null(), "failed to allocate ZSTD_CCtx");
+                st.zstd_cctx = ctx;
+            }
+            run(st.zstd_cctx)
+        } else {
+            // SAFETY: re-entrant fallback allocates and frees a local ZSTD_CCtx.
+            let ctx = unsafe { zstd_sys::ZSTD_createCCtx() };
+            assert!(!ctx.is_null(), "failed to allocate ZSTD_CCtx");
+            let res = run(ctx);
+            unsafe {
+                zstd_sys::ZSTD_freeCCtx(ctx);
+            }
+            res
+        }
+    })
 }
 
 /// Compress a byte slice into a Brotli stream (RFC 7932) at fast HTTP quality (level 4, lgwin 22).
@@ -254,7 +307,11 @@ struct ThreadCodecState {
     #[cfg(not(target_arch = "wasm32"))]
     deflate: libdeflater::Decompressor,
     #[cfg(not(target_arch = "wasm32"))]
+    deflate_enc: Option<libdeflater::Compressor>,
+    #[cfg(not(target_arch = "wasm32"))]
     zstd_dctx: *mut zstd_sys::ZSTD_DCtx,
+    #[cfg(not(target_arch = "wasm32"))]
+    zstd_cctx: *mut zstd_sys::ZSTD_CCtx,
     lzw: lzw::LzwDecoder,
     scratch: Vec<u8>,
     jpeg_merge: Vec<u8>,
@@ -272,7 +329,11 @@ impl ThreadCodecState {
             #[cfg(not(target_arch = "wasm32"))]
             deflate: libdeflater::Decompressor::new(),
             #[cfg(not(target_arch = "wasm32"))]
+            deflate_enc: None,
+            #[cfg(not(target_arch = "wasm32"))]
             zstd_dctx,
+            #[cfg(not(target_arch = "wasm32"))]
+            zstd_cctx: std::ptr::null_mut(),
             lzw: lzw::LzwDecoder::new(),
             scratch: Vec::with_capacity(512 * 512 * 4),
             jpeg_merge: Vec::new(),
@@ -286,6 +347,11 @@ impl Drop for ThreadCodecState {
         if !self.zstd_dctx.is_null() {
             unsafe {
                 zstd_sys::ZSTD_freeDCtx(self.zstd_dctx);
+            }
+        }
+        if !self.zstd_cctx.is_null() {
+            unsafe {
+                zstd_sys::ZSTD_freeCCtx(self.zstd_cctx);
             }
         }
     }
@@ -3034,5 +3100,23 @@ mod tests {
         assert_eq!(decompress_zstd_limited(&zs, payload.len()).unwrap(), payload);
         assert!(decompress_zstd_limited(&zs, 16).is_err());
         assert!(decompress_zstd_limited(&zs, 0).is_err());
+    }
+
+    #[test]
+    fn compress_zlib_into_and_zstd_into_reuse_buffers_and_roundtrip() {
+        let mut buf = Vec::new();
+        for n in [0usize, 1, 17, 1024, 65536] {
+            let src: Vec<u8> = (0..n).map(|i| ((i * 13) ^ (i >> 5)) as u8).collect();
+            compress_zlib_into(&src, &mut buf).unwrap();
+            let mut dec = vec![0u8; n.max(1)];
+            let got = inflate_into(&buf, &mut dec[..n], DeflateWrapper::Zlib).unwrap();
+            assert_eq!(got, n);
+            assert_eq!(&dec[..n], &src[..]);
+
+            compress_zstd_into(&src, 3, &mut buf).unwrap();
+            let got_z = zstd_into(&buf, &mut dec[..n]).unwrap();
+            assert_eq!(got_z, n);
+            assert_eq!(&dec[..n], &src[..]);
+        }
     }
 }

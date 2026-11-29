@@ -38,13 +38,13 @@ fn build_git_sha() -> Option<String> {
         None
     }
 }
+mod mosaic_bitemporal;
 mod mosaicjson;
 mod paint;
 mod pmtiles;
 mod html;
 pub(crate) mod pixel_selection;
-#[cfg(feature = "pgstac")]
-mod cql2_text;
+pub(crate) mod cql2_text;
 pub(crate) mod geo;
 #[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
 mod point_expr;
@@ -67,6 +67,7 @@ pub struct StreamBody {
         Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>,
     >,
     permit: Option<crate::aimd::OwnedAimdPermit>,
+    ignore_rtt: bool,
 }
 
 impl StreamBody {
@@ -77,7 +78,13 @@ impl StreamBody {
         Self {
             stream: Box::pin(stream),
             permit: None,
+            ignore_rtt: false,
         }
+    }
+
+    pub(super) fn with_ignore_rtt(mut self) -> Self {
+        self.ignore_rtt = true;
+        self
     }
 
     pub(super) fn attach_permit(&mut self, permit: crate::aimd::OwnedAimdPermit) {
@@ -184,9 +191,10 @@ pub(super) struct RequestCtx<'a> {
 pub use self::server::{serve, serve_listener, serve_listener_with_shutdown};
 pub(crate) use self::geo::{parse_coord_crs_with_epsg, tile_box_intersects_cog};
 use self::geo::{
-    bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds,
-    native_bbox_dims_in_crs, native_bbox_dims_in_crs_f64, normalize_render_bbox, query_mosaicjson_wgs84_bbox,
-    reproject_wgs84_bounds, tile_intersects_cog, wgs84_bboxes_intersect,
+    bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat,
+    dataset_native_crs_and_bounds_with_ortho, native_bbox_dims_in_crs, native_bbox_dims_in_crs_f64,
+    normalize_render_bbox, reproject_wgs84_bounds, tile_intersects_cog_with_ortho,
+    wgs84_bboxes_intersect,
 };
 #[cfg(test)]
 use self::geo::cog_standard_epsg;
@@ -202,18 +210,20 @@ use crate::stac::{
     StacItem, StacSource, get_colormap_image, get_colormap_json, get_tms_json,
     list_colormaps_json, list_tms_json,
 };
-use crate::geotiff::{encode_geotiff_f32, encode_geotiff_rgba};
-use crate::multi_asset::render_multi_asset_bbox;
+use crate::geotiff::{
+    GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
+};
+use crate::multi_asset::render_multi_asset_bbox_with_ortho;
 use crate::stats::{
-    PolygonMask, StatsOptions, build_cog_info, build_cog_info_geojson, build_cog_validate,
-    build_map_html, build_tilejson, build_wmts_capabilities, build_wmts_capabilities_multi,
-    compute_f32_band_stats, compute_f32_band_stats_with_engine,
-    compute_statistics_with_options,
-    encode_auto_image, encode_rgba_output,
-    get_algorithm_json,
-    list_algorithms_json, query_point,
-    render_crs_bbox, render_mercator_bbox, render_native_preview,
-    render_native_preview_stats, render_wgs84_bbox, render_wgs84_bbox_stats,
+    PolygonMask, StatsOptions, build_cog_info_geojson_with_ortho, build_cog_info_with_ortho,
+    build_cog_validate, build_map_html, build_tilejson_with_ortho, build_wmts_capabilities,
+    build_wmts_capabilities_multi, compute_f32_band_stats, compute_f32_band_stats_with_engine,
+    compute_statistics_with_options, compute_statistics_with_options_and_ortho, encode_auto_image,
+    encode_rgba_output, get_algorithm_json, list_algorithms_json, query_point,
+    query_point_with_ortho,
+    render_crs_bbox, render_crs_bbox_with_ortho, render_mercator_bbox,
+    render_mercator_bbox_with_ortho, render_native_preview, render_native_preview_stats,
+    render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho,
 };
 
 fn percent_decode(input: &str) -> String {
@@ -449,6 +459,21 @@ fn reads_whole_numbers(unscale: bool, bands: &BandRequest, sample_type: cogzilla
         )
 }
 
+/// Rewrite `/mosaic/{name}/...` (when `{name}` is neither `"tiles"` nor `"register"`) into
+/// normalized `["mosaic", ...]` segments so route validation rules apply uniformly with
+/// `/mosaicjson/...`.
+fn normalize_mosaic_segs<'a>(segs: &'a [&'a str]) -> std::borrow::Cow<'a, [&'a str]> {
+    match segs {
+        ["mosaic", name, rest @ ..] if *name != "tiles" && *name != "register" => {
+            let mut out = Vec::with_capacity(1 + rest.len());
+            out.push("mosaic");
+            out.extend_from_slice(rest);
+            std::borrow::Cow::Owned(out)
+        }
+        _ => std::borrow::Cow::Borrowed(segs),
+    }
+}
+
 /// Reject requests that ask for something this server would otherwise ignore.
 ///
 /// TiTiler answers these with a 422. Returning a 200 with the option silently
@@ -457,21 +482,20 @@ fn reads_whole_numbers(unscale: bool, bands: &BandRequest, sample_type: cogzilla
 /// or by forwarding the query parameter into generated mosaic tile URL templates). Every other route
 /// refuses `?pixel_selection=` with `400 Bad Request` instead of silently ignoring it.
 fn route_supports_pixel_selection(segs: &[&str]) -> bool {
-    match segs {
-        ["mosaic", "tiles", ..] => true,
-        ["mosaic", _, "tiles", ..] => true,
-        ["mosaicjson", "tiles", .., "assets"] => false,
-        ["mosaicjson", "tiles", ..] => true,
-        ["mosaicjson", "bbox", _] => true,
-        ["mosaicjson", "bbox", _, seg] if *seg != "assets" => true,
-        ["mosaicjson", s] if *s == "feature" || s.starts_with("feature.") => true,
-        ["mosaicjson", "feature", ..] => true,
-        ["mosaicjson", "statistics"] => true,
-        ["mosaicjson", "points"] => true,
-        ["mosaicjson", "profile"] => true,
-        ["mosaicjson", "viewer"] => true,
-        ["mosaicjson", _, "tilejson.json" | "map.html" | "WMTSCapabilities.xml"]
-        | ["mosaicjson", "tilejson.json" | "map.html" | "WMTSCapabilities.xml"] => true,
+    let norm = normalize_mosaic_segs(segs);
+    match norm.as_ref() {
+        ["mosaic" | "mosaicjson", "tiles", .., "assets"] => false,
+        ["mosaic" | "mosaicjson", "tiles", ..] => true,
+        ["mosaic" | "mosaicjson", "bbox", _] => true,
+        ["mosaic" | "mosaicjson", "bbox", _, seg] if *seg != "assets" => true,
+        ["mosaic" | "mosaicjson", s] if *s == "feature" || s.starts_with("feature.") => true,
+        ["mosaic" | "mosaicjson", "feature", ..] => true,
+        ["mosaic" | "mosaicjson", "statistics"] => true,
+        ["mosaic" | "mosaicjson", "points"] => true,
+        ["mosaic" | "mosaicjson", "profile"] => true,
+        ["mosaic" | "mosaicjson", "viewer"] => true,
+        ["mosaic" | "mosaicjson", _, "tilejson.json" | "map.html" | "WMTSCapabilities.xml"]
+        | ["mosaic" | "mosaicjson", "tilejson.json" | "map.html" | "WMTSCapabilities.xml"] => true,
         _ => false,
     }
 }
@@ -479,7 +503,9 @@ fn route_supports_pixel_selection(segs: &[&str]) -> bool {
 /// Whether a route applies `algorithm`, as TiTiler's do that take its post-processing:
 /// tiles and what points at them, pictures of a box, a feature or the whole, statistics.
 fn route_applies_algorithm(segs: &[&str]) -> bool {
-    if !matches!(segs.first(), Some(&("cog" | "stac" | "mosaicjson"))) {
+    let norm = normalize_mosaic_segs(segs);
+    let segs = norm.as_ref();
+    if !matches!(segs.first(), Some(&("cog" | "stac" | "mosaicjson" | "mosaic"))) {
         return false;
     }
     let named = |route: &str| segs.get(1).is_some_and(|s| *s == route || s.strip_prefix(route).is_some_and(|ext| ext.starts_with('.')));
@@ -489,6 +515,8 @@ fn route_applies_algorithm(segs: &[&str]) -> bool {
 }
 
 fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
+    let norm = normalize_mosaic_segs(segs);
+    let segs = norm.as_ref();
     let family = segs.first().copied().unwrap_or("");
     if !matches!(family, "cog" | "stac" | "mosaicjson" | "mosaic" | "tiles" | "colorMaps") {
         return Ok(());
@@ -537,17 +565,17 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
     }
 
     let has = |names: &[&str]| pq.keys.iter().find(|k| names.contains(&k.as_str())).cloned();
-    // Only match route sub-endpoints on `/cog/...`, `/stac/...`, and `/mosaicjson/...` so
-    // dataset/catalog names like `/tiles/statistics/0/0/0.png` are never misclassified.
+    // Only match route sub-endpoints on `/cog/...`, `/stac/...`, `/mosaicjson/...`, and normalized
+    // `/mosaic/...` so dataset/catalog names like `/tiles/statistics/0/0/0.png` are never misclassified.
     let route = |name: &str| {
-        matches!(segs[0], "cog" | "stac" | "mosaicjson")
+        matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic")
             && segs
                 .get(1)
                 .is_some_and(|s| *s == name || s.starts_with(&format!("{name}.")))
     };
     let is_ogc_map =
-        matches!(segs[0], "cog" | "stac" | "mosaicjson") && segs.get(1) == Some(&"map");
-    let is_tileset_meta = matches!(segs[0], "cog" | "stac" | "mosaicjson")
+        matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic") && segs.get(1) == Some(&"map");
+    let is_tileset_meta = matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic")
         && segs.get(1) == Some(&"tiles")
         && segs.len() <= 3;
     let is_geojson_tile =
@@ -581,10 +609,10 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
                     "parameter '{k}' is only supported on /cog/statistics and /stac/statistics routes"
                 ));
             }
-        if !(segs[0] == "cog" || (segs[0] == "stac" && route("statistics")))
+        if !(matches!(segs[0], "cog" | "mosaic" | "mosaicjson") || (segs[0] == "stac" && route("statistics")))
             && let Some(k) = has(&["expression", "expr", "index"]) {
                 return Err(format!(
-                    "parameter '{k}' is only supported on /cog/statistics and /stac/statistics routes"
+                    "parameter '{k}' is only supported on /cog/statistics, /stac/statistics, and mosaic statistics routes"
                 ));
             }
     } else if let Some(k) = has(&["p", "histogram_bins", "histogram_range", "categorical", "c"]) {
@@ -594,7 +622,7 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
         if let Some(k) = has(&["algorithm"]) {
             return Err(format!("parameter '{k}' is not supported on point/profile routes"));
         }
-    } else if !(route("bbox") || route("feature") || route("statistics") || route("contours") || (segs[0] == "mosaicjson" && route("assets")))
+    } else if !(route("bbox") || route("feature") || route("statistics") || route("contours") || (matches!(segs[0], "mosaicjson" | "mosaic") && route("assets")))
         && let Some(k) = has(&["coord_crs"]) {
             return Err(format!("parameter '{k}' is not supported on this route"));
         }
@@ -981,6 +1009,7 @@ fn render_output_format(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wrap_geotiff_fmt(
     data: Bytes,
     ct: &'static str,
@@ -990,6 +1019,7 @@ fn wrap_geotiff_fmt(
     bbox: [f64; 4],
     epsg: u16,
     return_mask: bool,
+    tiff_options: GeoTiffWriteOptions,
 ) -> Bytes {
     if ct == GEOTIFF_CONTENT_TYPE {
         if matches!(fmt, OutputFormat::RawF64) {
@@ -999,7 +1029,7 @@ fn wrap_geotiff_fmt(
                 .chunks_exact(8)
                 .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
                 .collect();
-            crate::geotiff::write_geotiff_typed_f64(
+            crate::geotiff::write_geotiff_typed_f64_with_options(
                 &vals,
                 n_bands,
                 w,
@@ -1008,18 +1038,23 @@ fn wrap_geotiff_fmt(
                 bbox,
                 epsg,
                 return_mask,
+                tiff_options,
             )
         } else if matches!(fmt, OutputFormat::Npy) {
-            if let Some(tif) =
-                crate::geotiff::encode_geotiff_from_f32_npy(&data, bbox, epsg, return_mask)
-            {
+            if let Some(tif) = crate::geotiff::encode_geotiff_from_f32_npy_with_options(
+                &data,
+                bbox,
+                epsg,
+                return_mask,
+                tiff_options,
+            ) {
                 return tif;
             }
-            encode_geotiff_f32(w, h, &data, bbox, epsg, return_mask)
+            encode_geotiff_f32_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
         } else if matches!(fmt, OutputFormat::RawF32) {
-            encode_geotiff_f32(w, h, &data, bbox, epsg, return_mask)
+            encode_geotiff_f32_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
         } else {
-            encode_geotiff_rgba(w, h, &data, bbox, epsg, return_mask)
+            encode_geotiff_rgba_with_options(w, h, &data, bbox, epsg, return_mask, tiff_options)
         }
     } else if ct == "image/png" && matches!(fmt, OutputFormat::RawF32) {
         if let Some(n_px) = (w as usize).checked_mul(h as usize).filter(|&n| n > 0)
@@ -1102,17 +1137,22 @@ pub(super) fn item_stack_names(
 }
 
 /// Whether `data` may be an array the renderers wrote in float32: a float32 `.npy`, or a
-/// GeoTIFF (whose samples [`array_in_its_type`] reads before it changes anything).
+/// GeoTIFF (Classic or BigTIFF, whose samples [`array_in_its_type`] reads before retyping).
 fn may_be_f32_array(data: &[u8]) -> bool {
     let npy = data.starts_with(b"\x93NUMPY") && data.get(10..80).is_some_and(|dict| dict.windows(4).any(|w| w == b"<f4'"));
-    npy || data.starts_with(b"II*\0")
+    npy || data.starts_with(b"II*\0") || data.starts_with(b"II+\0")
 }
 
 /// An array the renderers wrote in float32, as `.npy` or as a GeoTIFF, rewritten in `kind`,
 /// the type TiTiler writes it in ([`array_type`]); with `mask`, its last band is the mask.
 /// Left as it is without a type, or when it is not a float32 array of the bands it says.
-fn array_in_its_type(data: Bytes, kind: Option<cogzilla_raster::SampleType>, mask: bool) -> Bytes {
-    array_in_its_type_rounded(data, kind, mask, None, None)
+fn array_in_its_type(
+    data: Bytes,
+    kind: Option<cogzilla_raster::SampleType>,
+    mask: bool,
+    tiff_options: GeoTiffWriteOptions,
+) -> Bytes {
+    array_in_its_type_rounded(data, kind, mask, None, None, tiff_options)
 }
 
 /// [`array_in_its_type`], each value first rounded by `rounding` and put in `kind` as
@@ -1124,16 +1164,31 @@ fn array_in_its_type_rounded(
     mask: bool,
     nodata_fill: Option<f64>,
     rounding: Option<fn(f64) -> f64>,
+    tiff_options: GeoTiffWriteOptions,
 ) -> Bytes {
     let Some(kind) = kind else { return data };
-    let tif = data.starts_with(b"II*\0");
+    let tif = data.starts_with(b"II*\0") || data.starts_with(b"II+\0");
     let typed = match rounding {
-        None if tif => crate::geotiff::retype_f32_geotiff_with(&data, kind, mask, nodata_fill, |v| v),
+        None if tif => crate::geotiff::retype_f32_geotiff_with_options(
+            &data,
+            kind,
+            mask,
+            nodata_fill,
+            |v| v,
+            tiff_options,
+        ),
         None => cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, |v| v),
         Some(round) => {
             let prepare = |v: f64| array_type::astype(kind, round(v));
             if tif {
-                crate::geotiff::retype_f32_geotiff_with(&data, kind, mask, nodata_fill, prepare)
+                crate::geotiff::retype_f32_geotiff_with_options(
+                    &data,
+                    kind,
+                    mask,
+                    nodata_fill,
+                    prepare,
+                    tiff_options,
+                )
             } else {
                 cogzilla_kernel::retype_f32_npy_with(&data, kind, mask, nodata_fill, prepare)
             }
@@ -1330,7 +1385,7 @@ fn apply_array_asked<A: StacAssetLike>(
         return data;
     }
     match asked {
-        ArrayAsked::Typed(rule, _, expression, mask, stages, query_nodata, _) => {
+        ArrayAsked::Typed(rule, _, expression, mask, stages, query_nodata, pq) => {
             let reads: Vec<_> = assets.iter().map(StacAssetLike::asset_sample_type).collect();
             let kind = match &stages {
                 Some((own, request)) if own.len() == reads.len() => {
@@ -1346,7 +1401,14 @@ fn apply_array_asked<A: StacAssetLike>(
             } else {
                 None
             };
-            array_in_its_type_rounded(data, kind, mask, nodata_fill, rounding)
+            array_in_its_type_rounded(
+                data,
+                kind,
+                mask,
+                nodata_fill,
+                rounding,
+                pq.geotiff_write_options(),
+            )
         }
         ArrayAsked::Shown(pq) => {
             shown_array(&pq, assets.first().and_then(StacAssetLike::asset_as_cog), &data).unwrap_or(data)
@@ -1406,6 +1468,81 @@ async fn cog_array_in_its_type(
     };
     let asked = resolve_shown_array_asked(engine, asked, &cogs, None).await;
     apply_array_asked(Some(asked), &cogs, None, data)
+}
+
+/// Multi-epoch / single-item wrapper around [`stac_array_in_its_type`].
+async fn stac_items_array_in_its_type(
+    engine: &TileEngine,
+    asked: Option<ArrayAsked>,
+    items: &[Arc<crate::stac::StacItem>],
+    data: Bytes,
+) -> Bytes {
+    if items.len() <= 1 {
+        if let Some(item) = items.first() {
+            return stac_array_in_its_type(engine, asked, item, data).await;
+        }
+        return data;
+    }
+    let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
+        return data;
+    };
+    let (pq_ref, expression, nodata) = match &asked {
+        ArrayAsked::Typed(_, _, expression, _, _, _, pq) => (pq.as_ref(), expression.clone(), None),
+        ArrayAsked::Shown(pq) => (pq.as_ref(), pq.expr_raw.clone(), pq.nodata),
+    };
+    let Ok(plan) = crate::stac::plan_multi_epoch_stac(
+        items,
+        &pq_ref.asset_entries,
+        &pq_ref.asset_bidx_by_name,
+        expression.as_deref(),
+        &pq_ref.bidx,
+    ) else {
+        return data;
+    };
+    let Ok(resolved) = crate::stac::open_multi_epoch_assets(
+        engine,
+        items,
+        &plan,
+        pq_ref.zarr_variable.as_deref(),
+        pq_ref.zarr_group.as_deref(),
+        &pq_ref.zarr_sel,
+        pq_ref.zarr_decode_times,
+        nodata,
+        true,
+    )
+    .await
+    else {
+        return data;
+    };
+    let Ok((exp_assets, slot_bands, rewritten_expr, _)) = crate::stac::finalize_multi_epoch_expr(
+        items,
+        &plan,
+        resolved.as_polymorphic(),
+        expression.as_deref(),
+        pq_ref.asset_as_band,
+    ) else {
+        return data;
+    };
+    let asked = match asked {
+        ArrayAsked::Shown(mut pq) if pq.has_percentile_rescale() => {
+            if let Some(ref rw) = rewritten_expr {
+                pq.expr_raw = Some(rw.clone());
+            }
+            if exp_assets
+                .iter()
+                .all(|a| matches!(a, crate::stac::StacRasterAsset::Cog(_)))
+            {
+                let cogs: Vec<Arc<cogzilla_io::OpenedCog>> =
+                    exp_assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
+                resolve_shown_array_asked(engine, ArrayAsked::Shown(pq), &cogs, slot_bands.as_deref())
+                    .await
+            } else {
+                ArrayAsked::Shown(pq)
+            }
+        }
+        other => other,
+    };
+    apply_array_asked(Some(asked), &exp_assets, rewritten_expr.as_deref(), data)
 }
 
 /// A `/stac` answer in the type TiTiler writes its array in, from the types of the item's
@@ -1491,10 +1628,24 @@ async fn mosaic_array_in_its_type(
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
         return data;
     };
-    if let ArrayAsked::Typed(_, _, _, mask, _, _, _) = &asked {
+    if let ArrayAsked::Typed(_, _, _, mask, _, _, pq) = &asked {
+        let tiff_opts = pq.geotiff_write_options();
         match selection {
-            s if s.is_dispersion() => {
-                return array_in_its_type(data, Some(cogzilla_raster::SampleType::Float32), *mask);
+            pixel_selection::Selection::Stdev => {
+                return array_in_its_type(
+                    data,
+                    Some(cogzilla_raster::SampleType::Float64),
+                    *mask,
+                    tiff_opts,
+                );
+            }
+            pixel_selection::Selection::Iqr => {
+                let kind = if data.starts_with(b"II*\0") || data.starts_with(b"II+\0") {
+                    cogzilla_raster::SampleType::Float64
+                } else {
+                    cogzilla_raster::SampleType::Float32
+                };
+                return array_in_its_type(data, Some(kind), *mask, tiff_opts);
             }
             pixel_selection::Selection::Count => {
                 let kind = if urls.len().min(64) <= 255 {
@@ -1502,7 +1653,7 @@ async fn mosaic_array_in_its_type(
                 } else {
                     cogzilla_raster::SampleType::Uint16
                 };
-                return array_in_its_type(data, Some(kind), *mask);
+                return array_in_its_type(data, Some(kind), *mask, tiff_opts);
             }
             _ => {}
         }
@@ -1540,9 +1691,36 @@ async fn stac_tile_in_its_type(
     if asked.is_none() || !may_be_f32_array(&data) {
         return Ok((data, ct, etag_extra));
     }
-    match source.load(engine).await {
-        Ok(item) => Ok((stac_array_in_its_type(engine, asked, &item, data).await, ct, etag_extra)),
+    match source.load_epochs(engine).await {
+        Ok(items) => Ok((
+            stac_items_array_in_its_type(engine, asked, &items, data).await,
+            ct,
+            etag_extra,
+        )),
         Err(_) => Ok((data, ct, etag_extra)),
+    }
+}
+
+/// GeoTIFF options for [`wrap_geotiff_fmt`]: skip intermediate compression/tiling when a
+/// downstream [`ArrayAsked::Typed`] retype pass will rewrite the final GeoTIFF cleanly in
+/// a single compression pass.
+#[inline]
+fn geotiff_stage_options(
+    pq: &ParsedQuery,
+    fmt: OutputFormat,
+    ct: &str,
+    will_retype: bool,
+) -> GeoTiffWriteOptions {
+    if will_retype
+        && ct == GEOTIFF_CONTENT_TYPE
+        && matches!(
+            fmt,
+            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy
+        )
+    {
+        GeoTiffWriteOptions::default()
+    } else {
+        pq.geotiff_write_options()
     }
 }
 
@@ -1558,11 +1736,25 @@ fn finalize_image_output(
     epsg: u16,
     jpeg_quality: u8,
     return_mask: bool,
+    tiff_options: GeoTiffWriteOptions,
 ) -> (Bytes, &'static str) {
     if auto_fmt {
         encode_auto_image(out_w as usize, out_h as usize, &data, jpeg_quality, return_mask)
     } else {
-        (wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, bbox, epsg, return_mask), ct)
+        (
+            wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                bbox,
+                epsg,
+                return_mask,
+                tiff_options,
+            ),
+            ct,
+        )
     }
 }
 
@@ -1730,6 +1922,55 @@ fn resolve_bbox_query_dims(
     q_w: Option<u32>,
     q_h: Option<u32>,
 ) -> (u32, u32) {
+    resolve_bbox_query_dims_with_ortho(
+        engine,
+        cog,
+        dst_crs,
+        wgs_bbox,
+        dst_bbox,
+        max_dim,
+        q_w,
+        q_h,
+        &crate::ortho::OrthoOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_bbox_query_dims_with_ortho(
+    engine: &TileEngine,
+    cog: &cogzilla_io::OpenedCog,
+    dst_crs: &cogzilla_proj::CrsModel,
+    wgs_bbox: [f64; 4],
+    dst_bbox: [f64; 4],
+    max_dim: u32,
+    q_w: Option<u32>,
+    q_h: Option<u32>,
+    ortho: &crate::ortho::OrthoOptions,
+) -> (u32, u32) {
+    if let Ok(Some(resolved)) = crate::ortho::resolve_cog_rpc(cog, ortho) {
+        let cap = max_dim.clamp(1, 4096);
+        let (rx0, ry0) = resolved.model.nominal_deg_per_px();
+        let [w, s, mut e, n] = wgs_bbox;
+        if e < w {
+            e += 360.0;
+        }
+        let nat_w_f = ((e - w).abs() / rx0.max(1e-12)).max(1.0);
+        let nat_h_f = ((n - s).abs() / ry0.max(1e-12)).max(1.0);
+        return match (q_w, q_h) {
+            (Some(w), Some(h)) => (w.clamp(1, 4096), h.clamp(1, 4096)),
+            (None, None) => {
+                let max_d = nat_w_f.max(nat_h_f);
+                if max_d <= cap as f64 {
+                    (nat_w_f.round().clamp(1.0, cap as f64) as u32, nat_h_f.round().clamp(1.0, cap as f64) as u32)
+                } else if nat_w_f >= nat_h_f {
+                    (cap, ((nat_h_f / nat_w_f) * cap as f64).ceil().clamp(1.0, cap as f64) as u32)
+                } else {
+                    (((nat_w_f / nat_h_f) * cap as f64).ceil().clamp(1.0, cap as f64) as u32, cap)
+                }
+            }
+            _ => resolve_query_dims_f64(nat_w_f, nat_h_f, q_w, q_h),
+        };
+    }
     match (q_w, q_h) {
         (Some(w), Some(h)) => (w.clamp(1, 4096), h.clamp(1, 4096)),
         (None, None) => capped_native_bbox_dims(engine, cog, dst_crs, wgs_bbox, dst_bbox, max_dim),
@@ -1844,6 +2085,13 @@ fn build_band_request(
                         "a terrain algorithm's expression must read a band: '{first}'"
                     )));
                 }
+                if prog.halo_pixels() > 0 {
+                    return Err(EngineError::BadRequest(format!(
+                        "spatial operator '{}' in expression cannot be combined with terrain/DEM algorithm '{}'",
+                        prog.first_spatial_op_name().unwrap_or("focal"),
+                        def.name
+                    )));
+                }
                 Some(prog)
             }
             None => None,
@@ -1917,6 +2165,10 @@ fn build_band_request(
                         z_factor: pq.z_factor,
                         blend_intensity: pq.blend_intensity,
                         multidirectional: pq.multidirectional,
+                        cast_shadows: pq.cast_shadows,
+                        ambient_svf: pq.ambient_svf,
+                        shadow_radius: pq.shadow_radius,
+                        penumbra_deg: pq.penumbra_deg,
                     },
                     rescale,
                     colormap,
@@ -2000,12 +2252,57 @@ fn build_band_request(
                 return Ok(BandRequest::Dem {
                     band_1based,
                     algorithm: DemAlgorithm::Tpi {
-                        radius: pq.tpi_radius.clamp(1, 32),
+                        radius: pq.radius.unwrap_or(1).clamp(1, 32),
                         radius_m: pq.tpi_radius_m,
                         normalize: pq.dem_normalize,
                     },
                     rescale,
                     colormap,
+                    math: dem_math,
+                });
+            }
+            AlgorithmId::Svf => {
+                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 1.0));
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::Svf {
+                        radius: pq.radius.unwrap_or(32).clamp(8, 64),
+                        directions: pq.directions.clamp(4, 32),
+                        z_factor: pq.z_factor,
+                    },
+                    rescale,
+                    colormap: pq.colormap,
+                    math: dem_math,
+                });
+            }
+            AlgorithmId::Openness => {
+                let rescale = rescale_vals.first().copied().unwrap_or((45.0, 135.0));
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::Openness {
+                        kind: pq.openness_kind,
+                        radius: pq.radius.unwrap_or(32).clamp(8, 64),
+                        directions: pq.directions.clamp(4, 32),
+                        z_factor: pq.z_factor,
+                    },
+                    rescale,
+                    colormap: pq.colormap,
+                    math: dem_math,
+                });
+            }
+            AlgorithmId::Shadows => {
+                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 1.0));
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::Shadows {
+                        azimuth_deg: pq.azimuth_param.unwrap_or(pq.azimuth),
+                        altitude_deg: pq.altitude.unwrap_or(25.0).clamp(0.0, 90.0),
+                        radius: pq.radius.unwrap_or(32).clamp(8, 64),
+                        z_factor: pq.z_factor,
+                        penumbra_deg: pq.penumbra_deg,
+                    },
+                    rescale,
+                    colormap: pq.colormap,
                     math: dem_math,
                 });
             }
@@ -3186,11 +3483,11 @@ fn compile_expr_or_preset(
         } else {
             (1..=n as u16).collect()
         };
-        return Ok(ExprProgram {
-            ops: ops.to_vec(),
+        return Ok(ExprProgram::from_pointwise_ops(
+            ops.to_vec(),
             used_bands,
-            max_depth: 8,
-        });
+            8,
+        ));
     }
     ExprProgram::compile_with_limit(text, max_ops).map_err(EngineError::BadRequest)
 }
@@ -3255,6 +3552,14 @@ fn build_stats_options_with_bands(
     {
         let parts: Vec<(String, String)> = expression_parts(raw).map(|p| (p.to_string(), p.to_string())).collect();
         let (compiled, hist) = compile_stats_parts(pq, parts, read)?;
+        for (_, prog) in &compiled {
+            if prog.halo_pixels() > 0 {
+                return Err(EngineError::BadRequest(format!(
+                    "spatial operator '{}' requires a 2D raster neighborhood and is not supported on statistics routes",
+                    prog.first_spatial_op_name().unwrap_or("focal")
+                )));
+            }
+        }
         if !compiled.is_empty() {
             opts.expressions = Some(compiled);
         }
@@ -3322,6 +3627,12 @@ fn apply_point_filters(
         let mut out_names = Vec::with_capacity(parts.len());
         for expr in parts {
             let prog = compile_expr_or_preset(expr, ExprProgram::MAX_OPS, &[])?;
+            if prog.halo_pixels() > 0 {
+                return Err(EngineError::BadRequest(format!(
+                    "spatial operator '{}' requires a 2D neighborhood and cannot be evaluated on point queries",
+                    prog.first_spatial_op_name().unwrap_or("focal")
+                )));
+            }
             let mut slot_vals = Vec::with_capacity(prog.used_bands.len());
             for &b in &prog.used_bands {
                 if b == 0 || (b as usize) > n_bands {
@@ -3401,14 +3712,137 @@ fn default_raw_band_count(bands: &BandRequest, pixel_selection: Selection) -> us
 /// per-scene planes in order to compute exact per-pixel medians.
 const MAX_MEDIAN_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
-async fn render_mosaic_tile_pixel_selection(
+/// Rewrite STAC asset names (e.g. `(nir-red)/(nir+red)`) in `pq.expr_raw` to positional `b1..bn`
+/// when `pq.assets` lists the requested asset order, leaving presets like `ndvi` and positional `b1` intact.
+fn prepare_mosaic_pq(pq: &ParsedQuery) -> Result<ParsedQuery, EngineError> {
+    if pq.assets.is_empty() {
+        return Ok(pq.clone());
+    }
+    let Some(raw) = pq.expr_raw.as_deref() else {
+        return Ok(pq.clone());
+    };
+    if !names_in_expression(raw, &pq.assets) {
+        return Ok(pq.clone());
+    }
+    let mut out = pq.clone();
+    out.expr_raw = Some(crate::stac::rewrite_stac_expr(raw, &pq.assets)?);
+    Ok(out)
+}
+
+async fn open_scene_cogs(
     engine: &TileEngine,
-    urls: &[String],
+    scene: &[String],
+    nodata: Option<f32>,
+) -> Result<Vec<Arc<cogzilla_io::OpenedCog>>, EngineError> {
+    match open_query_urls(engine, scene, nodata).await {
+        Ok(cogs) => Ok(cogs),
+        Err(EngineError::Io(e)) if !e.is_fatal() => Err(crate::engine::asset_fetch_error(
+            scene.first().map(String::as_str).unwrap_or(""),
+            e,
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+async fn open_first_mosaic_scene_cogs(
+    engine: &TileEngine,
+    scenes: &[Vec<String>],
+) -> Result<Vec<Arc<cogzilla_io::OpenedCog>>, EngineError> {
+    let mut last_err: Option<EngineError> = None;
+    for scene in scenes.iter().take(16) {
+        match open_scene_cogs(engine, scene, None).await {
+            Ok(cogs) => return Ok(cogs),
+            Err(e) if e.is_fatal() => return Err(e),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        EngineError::BadGateway("mosaic contains no readable scenes".into())
+    }))
+}
+
+fn scene_data_bands_and_dtype(
+    cogs: &[Arc<cogzilla_io::OpenedCog>],
+) -> (u16, cogzilla_raster::SampleType) {
+    if cogs.len() == 1 {
+        let full = cogs[0].index.full_res();
+        (data_band_count(full), full.sample_type)
+    } else {
+        (cogs.len().min(u16::MAX as usize) as u16, reads_type(cogs))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_scene_crs_bbox(
+    engine: &TileEngine,
+    cogs: &[Arc<cogzilla_io::OpenedCog>],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    fmt: OutputFormat,
+    nodata: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    cf: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+) -> Result<Bytes, EngineError> {
+    if cogs.len() > 1 && !TileEngine::on_one_grid(cogs) {
+        let slot_bands = vec![1u16; cogs.len()];
+        return crate::multi_asset::render_multi_asset_bbox(
+            engine,
+            cogs,
+            &slot_bands,
+            bbox,
+            dst_crs,
+            false,
+            out_w,
+            out_h,
+            poly_mask,
+            bands,
+            resample,
+            fmt,
+            nodata,
+            custom_lut,
+            cf,
+            return_mask,
+            unscale,
+        )
+        .await;
+    }
+    render_crs_bbox(
+        engine,
+        cogs,
+        bbox,
+        dst_crs,
+        out_w,
+        out_h,
+        poly_mask,
+        bands,
+        resample,
+        fmt,
+        nodata,
+        custom_lut,
+        cf,
+        return_mask,
+        unscale,
+    )
+    .await
+}
+
+async fn render_mosaic_scenes_pixel_selection(
+    engine: &TileEngine,
+    scenes: &[Vec<String>],
     treq: TileRequest,
     pq: &ParsedQuery,
     failed_out: &mut Vec<String>,
 ) -> Result<Bytes, EngineError> {
-    let urls = &urls[..urls.len().min(64)];
+    let eff_pq = prepare_mosaic_pq(pq)?;
+    let pq = &eff_pq;
+    let scenes = &scenes[..scenes.len().min(64)];
     let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
     let bbox_3857 = web_mercator_buffered_3857_bbox(
         treq.tile.z,
@@ -3428,24 +3862,21 @@ async fn render_mosaic_tile_pixel_selection(
     let mut any_ok = false;
     let mut last_err: Option<EngineError> = None;
 
-    for (scene_i, url) in urls.iter().enumerate() {
+    for (scene_i, scene) in scenes.iter().enumerate() {
         if scene_i > 0 {
             tokio::task::consume_budget().await;
         }
-        let cog = match engine.store.open_uri(url).await.map(|c| engine.store.with_nodata(&c, pq.nodata)) {
+        let cogs = match open_scene_cogs(engine, scene, pq.nodata).await {
             Ok(c) => c,
-            Err(e) if e.is_fatal() => {
-                return Err(EngineError::Io(e));
-            }
+            Err(e) if e.is_fatal() => return Err(e),
             Err(e) => {
-                failed_out.push(url.clone());
-                last_err = Some(crate::engine::asset_fetch_error(url, e));
+                failed_out.extend(scene.iter().cloned());
+                last_err = Some(e);
                 continue;
             }
         };
-        let cogs = vec![cog];
+        let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
         let mut scene_bands = treq.bands.clone();
-        let data_bands = data_band_count(cogs[0].index.full_res());
         if method.by_last_band()
             && pq.bidx.is_empty()
             && pq.expr_raw.is_none()
@@ -3467,12 +3898,14 @@ async fn render_mosaic_tile_pixel_selection(
             first_lut = resolve_custom_lut(pq, &cogs[0], &scene_bands)?;
         }
         let resample = resolve_resample(Some(engine), pq, Some(&cogs[0]), 3857);
-        let raw = match render_mercator_bbox(
+        let raw = match render_scene_crs_bbox(
             engine,
             &cogs,
             bbox_3857,
+            &cogzilla_proj::CrsModel::Epsg3857,
             out_dim,
             out_dim,
+            None,
             &scene_bands,
             resample,
             OutputFormat::RawF32,
@@ -3495,7 +3928,7 @@ async fn render_mosaic_tile_pixel_selection(
                 return Err(EngineError::Io(e));
             }
             Err(e) => {
-                failed_out.push(url.clone());
+                failed_out.extend(scene.iter().cloned());
                 last_err = Some(e);
                 continue;
             }
@@ -3523,8 +3956,7 @@ async fn render_mosaic_tile_pixel_selection(
                     MAX_MEDIAN_BUFFER_BYTES,
                     "tile_size, buffer, or band count",
                 )?;
-                let integer =
-                    reads_whole_numbers(pq.unscale, &scene_bands, cogs[0].index.full_res().sample_type);
+                let integer = reads_whole_numbers(pq.unscale, &scene_bands, sample_type);
                 let absent = pq.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
                 fold.insert(
                     Fold::new(method, nb, n_px, integer)
@@ -3675,15 +4107,31 @@ fn paint_selected(
 async fn render_mosaic_tile_styled(
     engine: &TileEngine,
     urls: &[String],
-    mut treq: TileRequest,
+    treq: TileRequest,
     pq: &ParsedQuery,
     first_has_colormap: bool,
     failed_out: &mut Vec<String>,
 ) -> Result<Bytes, EngineError> {
+    let scenes: Vec<Vec<String>> = urls.iter().map(|u| vec![u.clone()]).collect();
+    render_mosaic_scenes_styled(engine, &scenes, treq, pq, first_has_colormap, true, failed_out).await
+}
+
+async fn render_mosaic_scenes_styled(
+    engine: &TileEngine,
+    scenes: &[Vec<String>],
+    mut treq: TileRequest,
+    pq: &ParsedQuery,
+    first_has_colormap: bool,
+    first_on_one_grid: bool,
+    failed_out: &mut Vec<String>,
+) -> Result<Bytes, EngineError> {
+    let eff_pq = prepare_mosaic_pq(pq)?;
+    let pq = &eff_pq;
     if pq.pixel_selection != Selection::First {
-        return render_mosaic_tile_pixel_selection(engine, urls, treq, pq, failed_out).await;
+        return render_mosaic_scenes_pixel_selection(engine, scenes, treq, pq, failed_out).await;
     }
-    let mut needs_bbox_mosaic = pq.nodata.is_some()
+    let mut needs_bbox_mosaic = !first_on_one_grid
+        || pq.nodata.is_some()
         || pq.custom_colormap_json.is_some()
         || pq.buffer > 0.0
         || matches!(treq.format, OutputFormat::Npy)
@@ -3715,7 +4163,7 @@ async fn render_mosaic_tile_styled(
     }
 
     if needs_bbox_mosaic {
-        let urls = &urls[..urls.len().min(64)];
+        let scenes = &scenes[..scenes.len().min(64)];
         let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
         let bbox_3857 = web_mercator_buffered_3857_bbox(
             treq.tile.z,
@@ -3730,33 +4178,32 @@ async fn render_mosaic_tile_styled(
             let mut filled = 0usize;
             let mut any_ok = false;
             let mut last_err: Option<EngineError> = None;
-            for (scene_i, url) in urls.iter().enumerate() {
+            for (scene_i, scene) in scenes.iter().enumerate() {
                 if scene_i > 0 {
                     tokio::task::consume_budget().await;
                 }
-                let cog = match engine.store.open_uri(url).await.map(|c| engine.store.with_nodata(&c, pq.nodata)) {
+                let cogs = match open_scene_cogs(engine, scene, pq.nodata).await {
                     Ok(c) => c,
-                    Err(e) if e.is_fatal() => {
-                        return Err(EngineError::Io(e));
-                    }
+                    Err(e) if e.is_fatal() => return Err(e),
                     Err(e) => {
-                        failed_out.push(url.clone());
-                        last_err = Some(crate::engine::asset_fetch_error(url, e));
+                        failed_out.extend(scene.iter().cloned());
+                        last_err = Some(e);
                         continue;
                     }
                 };
-                let cogs = vec![cog];
                 let mut scene_bands = treq.bands.clone();
                 if pq.unscale {
                     apply_unscale_cogs(&mut scene_bands, &cogs, None);
                 }
                 let resample = resolve_resample(Some(engine), pq, Some(&cogs[0]), 3857);
-                let raw = match render_mercator_bbox(
+                let raw = match render_scene_crs_bbox(
                     engine,
                     &cogs,
                     bbox_3857,
+                    &cogzilla_proj::CrsModel::Epsg3857,
                     out_dim,
                     out_dim,
+                    None,
                     &scene_bands,
                     resample,
                     OutputFormat::RawF32,
@@ -3779,7 +4226,7 @@ async fn render_mosaic_tile_styled(
                         return Err(EngineError::Io(e));
                     }
                     Err(e) => {
-                        failed_out.push(url.clone());
+                        failed_out.extend(scene.iter().cloned());
                         last_err = Some(e);
                         continue;
                     }
@@ -3859,34 +4306,33 @@ async fn render_mosaic_tile_styled(
         let mut any_ok = false;
         let mut last_err: Option<EngineError> = None;
 
-        for (scene_i, url) in urls.iter().enumerate() {
+        for (scene_i, scene) in scenes.iter().enumerate() {
             if scene_i > 0 {
                 tokio::task::consume_budget().await;
             }
-            let cog = match engine.store.open_uri(url).await.map(|c| engine.store.with_nodata(&c, pq.nodata)) {
+            let cogs = match open_scene_cogs(engine, scene, pq.nodata).await {
                 Ok(c) => c,
-                Err(e) if e.is_fatal() => {
-                    return Err(EngineError::Io(e));
-                }
+                Err(e) if e.is_fatal() => return Err(e),
                 Err(e) => {
-                    failed_out.push(url.clone());
-                    last_err = Some(crate::engine::asset_fetch_error(url, e));
+                    failed_out.extend(scene.iter().cloned());
+                    last_err = Some(e);
                     continue;
                 }
             };
-            let cogs = vec![cog];
             let mut scene_bands = treq.bands.clone();
             if pq.unscale {
                 apply_unscale_cogs(&mut scene_bands, &cogs, None);
             }
             let scene_lut = resolve_custom_lut(pq, &cogs[0], &scene_bands)?;
             let resample = resolve_resample(Some(engine), pq, Some(&cogs[0]), 3857);
-            let scene_rgba = match render_mercator_bbox(
+            let scene_rgba = match render_scene_crs_bbox(
                 engine,
                 &cogs,
                 bbox_3857,
+                &cogzilla_proj::CrsModel::Epsg3857,
                 out_dim,
                 out_dim,
+                None,
                 &scene_bands,
                 resample,
                 OutputFormat::RawRgba,
@@ -3909,7 +4355,7 @@ async fn render_mosaic_tile_styled(
                     return Err(EngineError::Io(e));
                 }
                 Err(e) => {
-                    failed_out.push(url.clone());
+                    failed_out.extend(scene.iter().cloned());
                     last_err = Some(e);
                     continue;
                 }
@@ -3949,7 +4395,7 @@ async fn render_mosaic_tile_styled(
         let cf = pq.parse_color_formula()?;
         let orig_format = treq.format;
         treq.format = OutputFormat::RawRgba;
-        let (raw, failed) = engine.render_mosaic_tile_with_report(urls, &treq).await?;
+        let (raw, failed) = engine.render_mosaic_scenes_with_report(scenes, &treq).await?;
         failed_out.extend(failed);
         let dim = treq.tile_size as usize;
         let data = if let Some(cf) = cf {
@@ -3961,7 +4407,7 @@ async fn render_mosaic_tile_styled(
         };
         Ok(data)
     } else {
-        let (raw, failed) = engine.render_mosaic_tile_with_report(urls, &treq).await?;
+        let (raw, failed) = engine.render_mosaic_scenes_with_report(scenes, &treq).await?;
         failed_out.extend(failed);
         Ok(raw)
     }
@@ -4377,12 +4823,56 @@ async fn render_stac_raster_bbox_opt(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
+    render_stac_raster_bbox_opt_with_ortho(
+        engine,
+        assets,
+        slot_bands,
+        bbox,
+        dst_crs,
+        native_preview,
+        out_w,
+        out_h,
+        poly_mask,
+        bands,
+        resample,
+        fmt,
+        nodata,
+        custom_lut,
+        cf,
+        return_mask,
+        unscale,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_stac_raster_bbox_opt_with_ortho(
+    engine: &TileEngine,
+    assets: &[crate::stac::StacRasterAsset],
+    slot_bands: Option<&[u16]>,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    fmt: OutputFormat,
+    nodata: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    cf: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<Bytes, EngineError> {
     if assets.iter().all(|a| matches!(a, crate::stac::StacRasterAsset::Cog(_))) {
         let cogs: Vec<Arc<cogzilla_io::OpenedCog>> = assets
             .iter()
             .filter_map(|a| a.as_cog().cloned())
             .collect();
-        return render_stac_bbox_opt(
+        return render_stac_bbox_opt_with_ortho(
             engine,
             &cogs,
             slot_bands,
@@ -4400,10 +4890,11 @@ async fn render_stac_raster_bbox_opt(
             cf,
             return_mask,
             unscale,
+            ortho,
         )
         .await;
     }
-    crate::multi_asset::render_mixed_raster_bbox(
+    crate::multi_asset::render_mixed_raster_bbox_with_ortho(
         engine,
         assets,
         bbox,
@@ -4421,6 +4912,7 @@ async fn render_stac_raster_bbox_opt(
         return_mask,
         unscale,
         slot_bands,
+        ortho,
     )
     .await
 }
@@ -4445,8 +4937,52 @@ async fn render_stac_bbox_opt(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
+    render_stac_bbox_opt_with_ortho(
+        engine,
+        cogs,
+        slot_bands,
+        bbox,
+        dst_crs,
+        native_preview,
+        out_w,
+        out_h,
+        poly_mask,
+        bands,
+        resample,
+        fmt,
+        nodata,
+        custom_lut,
+        cf,
+        return_mask,
+        unscale,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_stac_bbox_opt_with_ortho(
+    engine: &TileEngine,
+    cogs: &[Arc<cogzilla_io::OpenedCog>],
+    slot_bands: Option<&[u16]>,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    fmt: OutputFormat,
+    nodata: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    cf: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<Bytes, EngineError> {
     if let Some(ab) = slot_bands {
-        render_multi_asset_bbox(
+        render_multi_asset_bbox_with_ortho(
             engine,
             cogs,
             ab,
@@ -4464,6 +5000,7 @@ async fn render_stac_bbox_opt(
             cf,
             return_mask,
             unscale,
+            ortho,
         )
         .await
     } else if native_preview {
@@ -4484,7 +5021,7 @@ async fn render_stac_bbox_opt(
         )
         .await
     } else {
-        render_crs_bbox(
+        render_crs_bbox_with_ortho(
             engine,
             cogs,
             bbox,
@@ -4500,6 +5037,7 @@ async fn render_stac_bbox_opt(
             cf,
             return_mask,
             unscale,
+            ortho,
         )
         .await
     }
@@ -4521,12 +5059,12 @@ fn stac_asset_selected_bands<'a>(pq: &'a ParsedQuery, asset_name: &str) -> Optio
         .map(|(_, bands)| bands.as_slice())
 }
 
-/// Composite up to 16 intersecting MosaicJSON scenes for `/mosaicjson/bbox` and `/mosaicjson/feature`
-/// using first-non-transparent alpha-over (or first-non-NaN for f32/npy) blending in target CRS.
+/// Composite up to 64 intersecting MosaicJSON or catalog scenes for `/mosaicjson/{bbox,feature}`,
+/// `/mosaic/{name}/{bbox,feature}`, and non-WebMercator tiles.
 #[allow(clippy::too_many_arguments)]
-async fn render_mosaic_bbox_composite(
+async fn render_mosaic_scenes_bbox_composite(
     engine: &TileEngine,
-    urls: &[String],
+    scenes: &[Vec<String>],
     bbox: [f64; 4],
     dst_crs: &cogzilla_proj::CrsModel,
     out_w: u32,
@@ -4537,12 +5075,14 @@ async fn render_mosaic_bbox_composite(
     ct: &'static str,
     epsg: u16,
 ) -> Result<(Bytes, Vec<String>), EngineError> {
-    if urls.is_empty() {
+    if scenes.is_empty() {
         return Err(EngineError::NotFound("no mosaic scenes intersect requested bounds".into()));
     }
+    let eff_pq = prepare_mosaic_pq(pq)?;
+    let pq = &eff_pq;
     let out_w = out_w.clamp(1, 4096);
     let out_h = out_h.clamp(1, 4096);
-    let urls = &urls[..urls.len().min(64)];
+    let scenes = &scenes[..scenes.len().min(64)];
     let method = pq.pixel_selection;
     let total_px = (out_w as usize).saturating_mul(out_h as usize);
     let mut eff_fmt: Option<OutputFormat> = None;
@@ -4556,27 +5096,23 @@ async fn render_mosaic_bbox_composite(
     let mut last_err: Option<EngineError> = None;
     let mut used_assets: Vec<String> = Vec::new();
 
-    for (scene_i, u) in urls.iter().enumerate() {
+    for (scene_i, scene) in scenes.iter().enumerate() {
         if scene_i > 0 {
             tokio::task::consume_budget().await;
         }
-        let cog = match engine.store.open_uri(u).await.map(|c| engine.store.with_nodata(&c, pq.nodata)) {
+        let cogs = match open_scene_cogs(engine, scene, pq.nodata).await {
             Ok(c) => c,
-            Err(e) if e.is_fatal() => {
-                return Err(EngineError::Io(e));
-            }
+            Err(e) if e.is_fatal() => return Err(e),
             Err(e) => {
-                last_err = Some(crate::engine::asset_fetch_error(u, e));
+                last_err = Some(e);
                 continue;
             }
         };
-        let cogs = [cog];
-        let full = cogs[0].index.full_res();
-        let data_bands = data_band_count(full);
+        let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
         let mut bands =
-            build_band_request_for_output(pq, data_bands, full.sample_type, fmt, ct)?;
+            build_band_request_for_output(pq, data_bands, sample_type, fmt, ct)?;
         let scene_fmt = *eff_fmt.get_or_insert_with(|| {
-            geotiff_render_format(fmt, ct, pq, Some(&cogs[0]), &bands, full.sample_type, false)
+            geotiff_render_format(fmt, ct, pq, Some(&cogs[0]), &bands, sample_type, false)
         });
         let is_f32_out = matches!(scene_fmt, OutputFormat::RawF32 | OutputFormat::Npy);
         if !is_f32_out {
@@ -4629,8 +5165,8 @@ async fn render_mosaic_bbox_composite(
         }
         let cf = pq.parse_color_formula()?;
         let resample = resolve_resample(Some(engine), pq, Some(&cogs[0]), epsg);
-        if urls.len() == 1 && method == Selection::First {
-            let d = render_crs_bbox(
+        if scenes.len() == 1 && method == Selection::First {
+            let d = render_scene_crs_bbox(
                 engine,
                 &cogs,
                 bbox,
@@ -4658,12 +5194,18 @@ async fn render_mosaic_bbox_composite(
                     bbox,
                     epsg,
                     pq.return_mask,
+                    geotiff_stage_options(
+                        pq,
+                        scene_fmt,
+                        ct,
+                        matches!(array_asked(pq, None), Some(ArrayAsked::Typed(..))),
+                    ),
                 ),
-                vec![u.clone()],
+                scene.clone(),
             ));
         }
         if is_f32_out || method != Selection::First {
-            let raw = match render_crs_bbox(
+            let raw = match render_scene_crs_bbox(
                 engine,
                 &cogs,
                 bbox,
@@ -4709,7 +5251,7 @@ async fn render_mosaic_bbox_composite(
                         MAX_MEDIAN_BUFFER_BYTES,
                         "width, height, or band count",
                     )?;
-                    let integer = reads_whole_numbers(pq.unscale, &bands, full.sample_type);
+                    let integer = reads_whole_numbers(pq.unscale, &bands, sample_type);
                     let absent = pq.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
                     fold.insert(
                         Fold::new(method, nb, total_px, integer)
@@ -4731,13 +5273,13 @@ async fn render_mosaic_bbox_composite(
                 "width, height, or band count",
             )?;
             fold.add_le_bytes(&raw);
-            used_assets.push(u.clone());
+            used_assets.extend(scene.iter().cloned());
             if fold.is_done() {
                 break;
             }
             continue;
         }
-        let raw = match render_crs_bbox(
+        let raw = match render_scene_crs_bbox(
             engine,
             &cogs,
             bbox,
@@ -4761,7 +5303,7 @@ async fn render_mosaic_bbox_composite(
             Err(e) => return Err(e),
         };
         any_ok = true;
-        used_assets.push(u.clone());
+        used_assets.extend(scene.iter().cloned());
         if raw.len() != total_px * 4 {
             continue;
         }
@@ -4837,6 +5379,12 @@ async fn render_mosaic_bbox_composite(
                     bbox,
                     epsg,
                     pq.return_mask,
+                    geotiff_stage_options(
+                        pq,
+                        final_fmt,
+                        ct,
+                        matches!(array_asked(pq, None), Some(ArrayAsked::Typed(..))),
+                    ),
                 ),
                 used_assets,
             ));
@@ -4868,6 +5416,7 @@ async fn render_mosaic_bbox_composite(
                 bbox,
                 epsg,
                 pq.return_mask,
+                pq.geotiff_write_options(),
             ),
             used_assets,
         ));
@@ -4888,6 +5437,7 @@ async fn render_mosaic_bbox_composite(
             bbox,
             epsg,
             pq.return_mask,
+            pq.geotiff_write_options(),
         ),
         used_assets,
     ))
@@ -4896,35 +5446,40 @@ async fn render_mosaic_bbox_composite(
 /// Compute statistics over a mosaicked set of assets folded through `pixel_selection::Fold`
 /// (honouring all 9 `pixel_selection` methods, `bidx`, `unscale`, `nodata`, `width`/`height`,
 /// `max_size`, and optional `poly_mask`), returning `(stats_json, used_assets)`.
-async fn compute_mosaic_statistics_with_fold(
+async fn compute_mosaic_scenes_statistics_with_fold(
     engine: &TileEngine,
-    urls: &[String],
+    scenes: &[Vec<String>],
     wgs_bbox: [f64; 4],
     poly_mask: Option<&PolygonMask>,
     pq: &ParsedQuery,
     stats_opts: &crate::stats::StatsOptions,
 ) -> Result<(serde_json::Value, Vec<String>), EngineError> {
-    if urls.is_empty() {
+    if scenes.is_empty() {
         return Err(EngineError::NotFound(
             "no mosaic scenes intersect requested geometry".into(),
         ));
     }
-    let urls = &urls[..urls.len().min(64)];
+    let eff_pq = prepare_mosaic_pq(pq)?;
+    let orig_expr_raw = pq.expr_raw.as_deref();
+    let pq = &eff_pq;
+    let scenes = &scenes[..scenes.len().min(64)];
     let method = pq.pixel_selection;
     let dst_crs = cogzilla_proj::CrsModel::Geographic;
     let resample = pq.resample;
 
-    // Exact analytical native-grid path for POST /mosaicjson/statistics when no explicit
-    // output width/height resampling was requested and all contributing assets share one grid
-    // (always true for a single-asset mosaic, guaranteeing exact parity with /cog/statistics).
+    // Exact analytical native-grid path for POST statistics when no explicit width/height or
+    // band math expression was requested and each scene is a single COG sharing one grid.
     if let Some(mask) = poly_mask
         && pq.width.is_none()
         && pq.height.is_none()
+        && pq.expr_raw.is_none()
+        && scenes.iter().all(|s| s.len() == 1)
     {
         let mut opened: Vec<(String, Arc<cogzilla_io::OpenedCog>)> =
-            Vec::with_capacity(urls.len());
+            Vec::with_capacity(scenes.len());
         let mut open_err: Option<EngineError> = None;
-        for u in urls {
+        for scene in scenes {
+            let u = &scene[0];
             match engine.store.open_uri(u).await.map(|c| engine.store.with_nodata(&c, pq.nodata)) {
                 Ok(c) => opened.push((u.clone(), c)),
                 Err(e) if e.is_fatal() => {
@@ -4946,8 +5501,6 @@ async fn compute_mosaic_statistics_with_fold(
             );
             exact_opts.hist_dtype = Some(if method == Selection::Count {
                 crate::stats::histogram::HistDtype::Float64
-            } else if let Some(expr) = pq.expr_raw.as_deref() {
-                crate::stats::histogram::HistDtype::for_expression(expr, band_dtype)
             } else {
                 band_dtype
             });
@@ -4975,29 +5528,28 @@ async fn compute_mosaic_statistics_with_fold(
     let mut first_sample_type: Option<cogzilla_raster::SampleType> = None;
     let mut selected_bidx: Vec<u16> = Vec::new();
     let mut band_descs: Vec<String> = Vec::new();
+    let mut expr_bands_tmpl: Option<BandRequest> = None;
     let mut fold: Option<Fold> = None;
     let mut taken = 0usize;
     let mut any_ok = false;
     let mut last_err: Option<EngineError> = None;
     let mut used_assets: Vec<String> = Vec::new();
 
-    for (scene_i, u) in urls.iter().enumerate() {
+    for (scene_i, scene) in scenes.iter().enumerate() {
         if scene_i > 0 {
             tokio::task::consume_budget().await;
         }
-        let cog = match engine.store.open_uri(u).await.map(|c| engine.store.with_nodata(&c, pq.nodata)) {
+        let cogs = match open_scene_cogs(engine, scene, pq.nodata).await {
             Ok(c) => c,
-            Err(e) if e.is_fatal() => {
-                return Err(EngineError::Io(e));
-            }
+            Err(e) if e.is_fatal() => return Err(e),
             Err(e) => {
-                last_err = Some(crate::engine::asset_fetch_error(u, e));
+                last_err = Some(e);
                 continue;
             }
         };
-        let cogs = [cog];
         let full = cogs[0].index.full_res();
-        first_sample_type.get_or_insert(full.sample_type);
+        let (data_bands, sample_type) = scene_data_bands_and_dtype(&cogs);
+        first_sample_type.get_or_insert(sample_type);
         let (out_w, out_h) = match out_dims {
             Some(d) => d,
             None => {
@@ -5068,39 +5620,69 @@ async fn compute_mosaic_statistics_with_fold(
                 };
                 let dims = (w.clamp(1, 4096), h.clamp(1, 4096));
                 out_dims = Some(dims);
-                selected_bidx = if pq.bidx.is_empty() {
-                    (1..=data_band_count(full).max(1)).collect()
+                if pq.expr_raw.is_some() {
+                    let req = build_band_request_for_output(
+                        pq,
+                        data_bands,
+                        sample_type,
+                        OutputFormat::RawF32,
+                        "application/octet-stream",
+                    )?;
+                    let out_count = req.output_bands();
+                    selected_bidx = (1..=out_count as u16).collect();
+                    let raw_parts: Vec<String> = orig_expr_raw
+                        .map(|r| expression_parts(r).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    band_descs = (0..out_count)
+                        .map(|i| raw_parts.get(i).cloned().unwrap_or_else(|| format!("b{}", i + 1)))
+                        .collect();
+                    expr_bands_tmpl = Some(req);
                 } else {
-                    for &b in &pq.bidx {
-                        if b == 0 || b > full.samples_per_pixel {
-                            return Err(EngineError::BadRequest(format!(
-                                "band index b{b} out of range (dataset has {} bands)",
-                                full.samples_per_pixel
-                            )));
+                    selected_bidx = if pq.bidx.is_empty() {
+                        (1..=data_bands.max(1)).collect()
+                    } else {
+                        for &b in &pq.bidx {
+                            if b == 0 || b > data_bands {
+                                return Err(EngineError::BadRequest(format!(
+                                    "band index b{b} out of range (dataset has {data_bands} bands)"
+                                )));
+                            }
                         }
-                    }
-                    pq.bidx.clone()
-                };
-                band_descs = selected_bidx
-                    .iter()
-                    .map(|&b| {
-                        cogs[0]
-                            .index
-                            .band_descriptions
-                            .get((b - 1) as usize)
-                            .filter(|s| !s.is_empty())
-                            .cloned()
-                            .unwrap_or_else(|| format!("b{b}"))
-                    })
-                    .collect();
+                        pq.bidx.clone()
+                    };
+                    band_descs = if cogs.len() > 1 {
+                        selected_bidx
+                            .iter()
+                            .map(|&b| {
+                                pq.assets
+                                    .get((b - 1) as usize)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("b{b}"))
+                            })
+                            .collect()
+                    } else {
+                        selected_bidx
+                            .iter()
+                            .map(|&b| {
+                                cogs[0]
+                                    .index
+                                    .band_descriptions
+                                    .get((b - 1) as usize)
+                                    .filter(|s| !s.is_empty())
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("b{b}"))
+                            })
+                            .collect()
+                    };
+                }
                 dims
             }
         };
         let total_px = (out_w as usize).saturating_mul(out_h as usize);
-        let bands = BandRequest::MultiBand {
+        let bands = expr_bands_tmpl.clone().unwrap_or_else(|| BandRequest::MultiBand {
             bands_1based: selected_bidx.clone(),
-        };
-        let raw = match render_crs_bbox(
+        });
+        let raw = match render_scene_crs_bbox(
             engine,
             &cogs,
             eff_bbox,
@@ -5146,7 +5728,7 @@ async fn compute_mosaic_statistics_with_fold(
                     MAX_MEDIAN_BUFFER_BYTES,
                     "max_size, width, height, or band count",
                 )?;
-                let integer = reads_whole_numbers(pq.unscale, &bands, full.sample_type);
+                let integer = reads_whole_numbers(pq.unscale, &bands, sample_type);
                 let absent = pq.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
                 fold.insert(
                     Fold::new(method, nb, total_px, integer)
@@ -5168,7 +5750,7 @@ async fn compute_mosaic_statistics_with_fold(
             "max_size, width, height, or band count",
         )?;
         fold.add_le_bytes(&raw);
-        used_assets.push(u.clone());
+        used_assets.extend(scene.iter().cloned());
         if fold.is_done() {
             break;
         }
@@ -5893,9 +6475,12 @@ where
     }
     if !is_head
         && !resp.body().is_full()
-        && let Some(permit) = aimd_permit.take()
+        && let Some(mut permit) = aimd_permit.take()
         && let RespBody::Stream(sb) = resp.body_mut()
     {
+        if sb.ignore_rtt {
+            permit.ignore_rtt();
+        }
         sb.attach_permit(permit.into_owned(Arc::clone(&engine)));
     }
     drop(aimd_permit);
@@ -5981,15 +6566,17 @@ where
             .and_then(|v| v.to_str().ok())
             .is_some_and(is_compressible_content_type);
     if compressible {
-        if let Some(existing) = resp.headers().get(hyper::header::VARY).and_then(|v| v.to_str().ok()) {
-            if !existing.to_ascii_lowercase().contains("accept-encoding")
-                && let Ok(hv) = HeaderValue::from_str(&format!("{existing}, Accept-Encoding")) {
-                    resp.headers_mut().insert(hyper::header::VARY, hv);
-                }
-        } else {
-            resp.headers_mut()
-                .insert(hyper::header::VARY, HeaderValue::from_static("Accept-Encoding"));
-        }
+        let is_tiff = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| {
+                ct.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("image/tiff")
+            });
         if preferred_enc != PreferredEncoding::None
             && !is_head
             && resp.body().is_full()
@@ -6001,7 +6588,9 @@ where
                 .await
                 .map(|c| c.to_bytes())
                 .unwrap_or_default();
-            let compressed = if raw.len() >= 500 {
+            // Do not double-compress GeoTIFFs already encoded with DEFLATE or ZSTD.
+            let already_compressed_tiff = is_tiff && crate::geotiff::is_geotiff_compressed(&raw);
+            let compressed = if !already_compressed_tiff && raw.len() >= 500 {
                 match preferred_enc {
                     PreferredEncoding::Brotli => {
                         cogzilla_codec::compress_brotli(&raw).ok().map(|b| (b, "br"))
@@ -6017,6 +6606,17 @@ where
             if let Some((enc_bytes, enc_name)) = compressed
                 && enc_bytes.len() < raw.len()
             {
+                if let Some(existing) = parts.headers.get(hyper::header::VARY).and_then(|v| v.to_str().ok()) {
+                    if !existing.to_ascii_lowercase().contains("accept-encoding")
+                        && let Ok(hv) = HeaderValue::from_str(&format!("{existing}, Accept-Encoding"))
+                    {
+                        parts.headers.insert(hyper::header::VARY, hv);
+                    }
+                } else {
+                    parts
+                        .headers
+                        .insert(hyper::header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                }
                 parts.headers.insert(
                     hyper::header::CONTENT_ENCODING,
                     HeaderValue::from_static(enc_name),
@@ -6026,7 +6626,31 @@ where
                 }
                 resp = Response::from_parts(parts, RespBody::Full(Full::new(Bytes::from(enc_bytes))));
             } else {
+                if !already_compressed_tiff {
+                    if let Some(existing) = parts.headers.get(hyper::header::VARY).and_then(|v| v.to_str().ok()) {
+                        if !existing.to_ascii_lowercase().contains("accept-encoding")
+                            && let Ok(hv) = HeaderValue::from_str(&format!("{existing}, Accept-Encoding"))
+                        {
+                            parts.headers.insert(hyper::header::VARY, hv);
+                        }
+                    } else {
+                        parts
+                            .headers
+                            .insert(hyper::header::VARY, HeaderValue::from_static("Accept-Encoding"));
+                    }
+                }
                 resp = Response::from_parts(parts, RespBody::Full(Full::new(raw)));
+            }
+        } else if !is_tiff {
+            if let Some(existing) = resp.headers().get(hyper::header::VARY).and_then(|v| v.to_str().ok()) {
+                if !existing.to_ascii_lowercase().contains("accept-encoding")
+                    && let Ok(hv) = HeaderValue::from_str(&format!("{existing}, Accept-Encoding"))
+                {
+                    resp.headers_mut().insert(hyper::header::VARY, hv);
+                }
+            } else {
+                resp.headers_mut()
+                    .insert(hyper::header::VARY, HeaderValue::from_static("Accept-Encoding"));
             }
         }
     }
@@ -6501,20 +7125,50 @@ where
             "pgSTAC routes (/searches, /collections) are disabled in this build (pgstac feature off)",
         ));
     }
-    if pq.keys.iter().any(|k| k == "pixel_selection") && !route_supports_pixel_selection(&segs) {
+    let supports_ps = route_supports_pixel_selection(&segs)
+        || (pq.has_temporal_windows()
+            && matches!(
+                segs.as_slice(),
+                ["mosaicjson" | "mosaic", "point", _] | ["mosaic", _, "point", _]
+            ));
+    let has_ps_key = pq
+        .keys
+        .iter()
+        .any(|k| matches!(k.as_str(), "pixel_selection" | "pixel_selection_a" | "pixel_selection_b" | "pixel_selection_c" | "pixel_selection_d"));
+    if has_ps_key && !supports_ps {
         return Ok(json_error_resp(
             StatusCode::BAD_REQUEST,
             "parameter 'pixel_selection' is only supported on mosaic tiles, bbox, feature, and statistics routes",
         ));
     }
+    let any_quality_sel = pq.pixel_selection.accepts_quality_expr()
+        || [
+            pq.pixel_selection_a,
+            pq.pixel_selection_b,
+            pq.pixel_selection_c,
+            pq.pixel_selection_d,
+        ]
+        .into_iter()
+        .flatten()
+        .any(Selection::accepts_quality_expr);
+    let any_requires_quality = pq.pixel_selection.requires_quality_expr()
+        || [
+            pq.pixel_selection_a,
+            pq.pixel_selection_b,
+            pq.pixel_selection_c,
+            pq.pixel_selection_d,
+        ]
+        .into_iter()
+        .flatten()
+        .any(Selection::requires_quality_expr);
     if pq.keys.iter().any(|k| k == "quality_expr") {
-        if !route_supports_pixel_selection(&segs) {
+        if !supports_ps {
             return Ok(json_error_resp(
                 StatusCode::BAD_REQUEST,
                 "parameter 'quality_expr' is only supported on mosaic tiles, bbox, feature, and statistics routes",
             ));
         }
-        if !pq.pixel_selection.accepts_quality_expr() {
+        if !any_quality_sel {
             return Ok(json_error_resp(
                 StatusCode::BAD_REQUEST,
                 &format!(
@@ -6523,7 +7177,7 @@ where
                 ),
             ));
         }
-    } else if pq.pixel_selection.requires_quality_expr() && route_supports_pixel_selection(&segs) {
+    } else if any_requires_quality && supports_ps {
         return Ok(json_error_resp(
             StatusCode::BAD_REQUEST,
             &format!(
@@ -6688,6 +7342,7 @@ where
                                     bbox_3857,
                                     3857,
                                     pq.return_mask,
+                                    pq.geotiff_write_options(),
                                 );
                                 Ok((data, ct, auto_etag))
                             } else if (pq.color_formula.is_some() || !pq.return_mask)
@@ -6715,6 +7370,7 @@ where
                                     [min_x, min_y, max_x, max_y],
                                     3857,
                                     pq.return_mask,
+                                    pq.geotiff_write_options(),
                                 );
                                 Ok((data, ct, auto_etag))
                             } else {
@@ -6729,6 +7385,7 @@ where
                                     [min_x, min_y, max_x, max_y],
                                     3857,
                                     pq.return_mask,
+                                    pq.geotiff_write_options(),
                                 );
                                 Ok((b, ct, auto_etag))
                             }
@@ -6895,10 +7552,13 @@ where
             | "/api.html"
     ) || matches!(
         segs.first().copied(),
-        Some("algorithms" | "colorMaps" | "tileMatrixSets" | "mosaicjson")
+        Some("algorithms" | "colorMaps" | "tileMatrixSets" | "mosaicjson" | "mosaic")
     ) {
-        let allow = if matches!(segs.as_slice(), ["mosaicjson", "validate" | "statistics" | "feature", ..]) {
+        let norm = normalize_mosaic_segs(segs.as_slice());
+        let allow = if matches!(norm.as_ref(), ["mosaic", "register"] | ["mosaicjson" | "mosaic", "validate" | "feature" | "points" | "profile", ..]) {
             "POST"
+        } else if matches!(norm.as_ref(), ["mosaicjson" | "mosaic", "statistics"]) {
+            "GET, POST, HEAD"
         } else {
             "GET, HEAD"
         };

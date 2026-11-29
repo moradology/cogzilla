@@ -15,7 +15,7 @@ use cogzilla_raster::{ContourGrid, SampleType, march_contours};
 
 use crate::engine::{BandRequest, EngineError, TileEngine};
 
-use super::bbox::{render_crs_bbox, render_exact_f64_array};
+use super::bbox::{render_crs_bbox_with_ortho, render_exact_f64_array_with_ortho};
 
 pub const MAX_CONTOUR_LEVELS: usize = 256;
 pub const DEFAULT_CONTOUR_INCREMENT: f64 = 35.0;
@@ -257,6 +257,37 @@ pub async fn sample_cog_scalar_grid(
     nodata_override: Option<f32>,
     unscale: bool,
 ) -> Result<Vec<f64>, EngineError> {
+    sample_cog_scalar_grid_with_ortho(
+        engine,
+        cogs,
+        render_bbox,
+        grid_crs,
+        width,
+        height,
+        bands,
+        resample,
+        nodata_override,
+        unscale,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+/// [`sample_cog_scalar_grid`] with explicit RPC00B height / DEM orthorectification options.
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_cog_scalar_grid_with_ortho(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    render_bbox: [f64; 4],
+    grid_crs: &CrsModel,
+    width: u32,
+    height: u32,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    nodata_override: Option<f32>,
+    unscale: bool,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<Vec<f64>, EngineError> {
     if cogs.is_empty() {
         return Err(EngineError::NotFound("no COG dataset provided".into()));
     }
@@ -268,7 +299,7 @@ pub async fn sample_cog_scalar_grid(
         && let BandRequest::Single { band_1based, .. } = bands
         && cogs[0].index.full_res().sample_type.needs_f64()
     {
-        let raw = render_exact_f64_array(
+        let raw = render_exact_f64_array_with_ortho(
             engine,
             &cogs[0],
             render_bbox,
@@ -285,6 +316,7 @@ pub async fn sample_cog_scalar_grid(
             false,
             true,
             true,
+            ortho,
         )
         .await?;
         let mut out = Vec::with_capacity(expected_len);
@@ -306,7 +338,7 @@ pub async fn sample_cog_scalar_grid(
         }
     }
 
-    let raw = render_crs_bbox(
+    let raw = render_crs_bbox_with_ortho(
         engine,
         cogs,
         render_bbox,
@@ -322,6 +354,7 @@ pub async fn sample_cog_scalar_grid(
         None,
         true,
         unscale,
+        ortho,
     )
     .await?;
 

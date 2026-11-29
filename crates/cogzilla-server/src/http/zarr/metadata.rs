@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_zarr::{
-    ArrayMeta, CfTimeUnits, CoordValues, OpenMode, ShardingConfig, ZarrError, ZarrGeo, ZarrVersion,
-    parse_sel_params, read_coord_1d_values, resolve_geo, resolve_sel_indices_values,
-    select_variable,
+    ArrayMeta, CfTimeUnits, CoordValues, OpenMode, ShardingConfig, ZarrCaps, ZarrError, ZarrGeo,
+    ZarrVersion, parse_sel_params, read_coord_1d_values, read_coord_2d,
+    resolve_sel_indices_values, select_variable,
 };
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
@@ -17,21 +17,30 @@ use serde_json::{Value, json};
 use crate::stats::build_map_html;
 use crate::tms::{TmsDef, lookup_tms};
 
-use super::{ZarrQuery, json_ok, open_store_and_hierarchy};
+use super::{ZarrQuery, json_ok, open_store_and_hierarchy, resolve_geo_cached};
 
 fn dtype_str(meta: &ArrayMeta) -> String {
     meta.dtype_label()
 }
 
-pub(super) fn wgs84_bounds_for_geo(geo: &cogzilla_zarr::ZarrGeo, width: u32, height: u32) -> [f64; 4] {
-    geo.crs.model.wgs84_bounds(&geo.affine, None, width, height)
+pub(super) fn wgs84_bounds_for_geo(geo: &cogzilla_zarr::ZarrGeo, _width: u32, _height: u32) -> [f64; 4] {
+    geo.wgs84_bounds()
 }
 
 pub(super) async fn handle_info(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, as_geojson: bool) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        q.group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
 
     let specs = if q.sel.is_empty() {
         Vec::new()
@@ -51,7 +60,7 @@ pub(super) async fn handle_info(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, 
     let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
 
     let count: u32 = if let Some(op_raw) = q.temporal_op.as_deref() {
-        cogzilla_zarr::TemporalOp::parse(op_raw)?;
+        cogzilla_zarr::parse_temporal_op(op_raw)?;
         1
     } else if sel_var.meta.rank() == 2 {
         1
@@ -222,10 +231,19 @@ pub(super) async fn handle_info(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, 
 }
 
 pub(super) async fn handle_bounds(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        q.group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let width = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
     let wgs84 = wgs84_bounds_for_geo(&geo, width, height);
@@ -237,7 +255,7 @@ pub(super) async fn handle_bounds(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery
 }
 
 pub(super) async fn handle_validate(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
 
@@ -255,15 +273,31 @@ pub(super) async fn handle_validate(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQue
     };
     let sharding = ShardingConfig::from_meta(sel_var.meta)?;
     let codecs: Vec<&str> = sel_var.meta.codecs.iter().map(|c| c.name.as_str()).collect();
-    let geo_res = resolve_geo(&store, &group, sel_var.meta).await;
+    let geo_res = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        q.group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await;
     let mut warnings = Vec::new();
     if !hierarchy.is_consolidated() {
         warnings.push("store has no consolidated metadata; opening requires walking groups");
     }
 
-    let (valid, regular_grid, crs_desc, bounds_val, geo_error) = match geo_res {
-        Ok(g) => (true, true, Some(g.crs.description), Some(g.bounds), None),
-        Err(e) => (false, false, None, None, Some(e.to_string())),
+    let (valid, regular_grid, grid_type, crs_desc, bounds_val, geo_error) = match geo_res {
+        Ok(g) => (
+            true,
+            g.is_regular(),
+            Some(g.grid_type_label()),
+            Some(g.crs.description.clone()),
+            Some(g.bounds),
+            None,
+        ),
+        Err(e) => (false, false, None, None, None, Some(e.to_string())),
     };
 
     let body = json!({
@@ -280,6 +314,7 @@ pub(super) async fn handle_validate(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQue
         "dtype": dtype_str(sel_var.meta),
         "codecs": codecs,
         "regular_grid": regular_grid,
+        "grid_type": grid_type,
         "crs": crs_desc,
         "bounds": bounds_val,
         "geo_error": geo_error,
@@ -352,17 +387,28 @@ pub(super) async fn handle_dataset_coordinate(
             requested: coord_name.to_string(),
             available: group.variable_names(),
         })?;
-    let coord_vals = read_coord_1d_values(&store, &group.child_prefix(coord_name), meta).await?;
-    let data_val = match coord_vals {
-        CoordValues::String(strs) => json!(strs),
-        CoordValues::Numeric(raw_vals) => {
-            if q.decode_times
-                && let Some(cf) = CfTimeUnits::from_meta(meta)?
-            {
-                let iso: Vec<String> = raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
-                json!(iso)
-            } else {
-                json!(raw_vals)
+    let data_val = if meta.rank() == 2 {
+        let caps = ZarrCaps::from_env();
+        let (w, _h, vals) =
+            read_coord_2d(&store, &group.child_prefix(coord_name), meta, &caps).await?;
+        let rows: Vec<Vec<f64>> = vals
+            .chunks(w.max(1) as usize)
+            .map(|r| r.to_vec())
+            .collect();
+        json!(rows)
+    } else {
+        let coord_vals = read_coord_1d_values(&store, &group.child_prefix(coord_name), meta).await?;
+        match coord_vals {
+            CoordValues::String(strs) => json!(strs),
+            CoordValues::Numeric(raw_vals) => {
+                if q.decode_times
+                    && let Some(cf) = CfTimeUnits::from_meta(meta)?
+                {
+                    let iso: Vec<String> = raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
+                    json!(iso)
+                } else {
+                    json!(raw_vals)
+                }
             }
         }
     };
@@ -382,8 +428,8 @@ pub(super) fn require_tms(tms_id: &str) -> Result<&'static TmsDef, ZarrError> {
     })
 }
 
-fn zoom_range_for_zarr(tms: &TmsDef, geo: &ZarrGeo, width: u32, height: u32) -> (u8, u8) {
-    tms.zoom_range_for_cog(&geo.crs.model, &geo.affine, width, height, 1.0)
+fn zoom_range_for_zarr(tms: &TmsDef, geo: &ZarrGeo, _width: u32, _height: u32) -> (u8, u8) {
+    super::grid::zoom_range_for_zarr_geo(tms, geo)
 }
 
 pub(super) async fn handle_tileset_list(
@@ -392,10 +438,19 @@ pub(super) async fn handle_tileset_list(
     host: &str,
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        q.group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
     let wgs84 = wgs84_bounds_for_geo(&geo, w, h);
@@ -443,10 +498,19 @@ pub(super) async fn handle_tileset(
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let tms = require_tms(tms_id)?;
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        q.group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
     let wgs84 = wgs84_bounds_for_geo(&geo, w, h);
@@ -504,10 +568,19 @@ pub(super) async fn handle_tilejson(
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let tms = require_tms(tms_id)?;
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        q.group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
     let wgs84 = wgs84_bounds_for_geo(&geo, w, h);
@@ -557,10 +630,19 @@ pub(super) async fn handle_wmts(
     raw_query: &str,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let tms = require_tms(tms_id)?;
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let geo = resolve_geo_cached(
+        q.url.as_deref(),
+        &validator,
+        &store,
+        &group,
+        q.group.as_deref(),
+        &sel_var.name,
+        sel_var.meta,
+    )
+    .await?;
     let w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
     let wgs84 = wgs84_bounds_for_geo(&geo, w, h);
