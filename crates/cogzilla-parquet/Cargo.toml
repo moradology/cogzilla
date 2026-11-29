@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 cogzilla-codec = { path = "../cogzilla-codec" }
+serde_json.workspace = true
 snap.workspace = true
 thiserror.workspace = true
 

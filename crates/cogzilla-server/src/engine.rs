@@ -25,7 +25,7 @@ use crate::tile_cache::TileCache;
 pub const MOSAIC_SCENES_AHEAD: usize = 8;
 
 mod mosaic;
-mod multi_cog;
+pub(crate) mod multi_cog;
 
 pub(crate) use self::multi_cog::{cogs_share_base_grid, validate_multi_cog_grid};
 
@@ -164,11 +164,21 @@ impl BandRequest {
         }
     }
 
-    /// Extra destination pixels around each side needed for spatial neighbourhood stencils (`Dem` / `Speckle`).
-    pub const fn halo_out_px(&self) -> usize {
+    /// Extra destination pixels around each side needed for spatial neighbourhood stencils
+    /// (`Dem`, `Speckle`, or `CustomExpr*` with focal/gradient operators).
+    pub fn halo_out_px(&self) -> usize {
         match self {
-            Self::Dem { algorithm, .. } => algorithm.halo_pixels() as usize,
+            Self::Dem { algorithm, math, .. } | Self::Terrain { algorithm, math, .. } => {
+                algorithm.halo_pixels() as usize + math.as_ref().map_or(0, ExprProgram::halo_pixels)
+            }
             Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
+            Self::CustomExpr { prog, .. } => prog.halo_pixels(),
+            Self::CustomExprRgb { progs, .. } => {
+                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
+            }
+            Self::CustomExprMulti { progs } => {
+                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
+            }
             _ => 0,
         }
     }
@@ -177,9 +187,11 @@ impl BandRequest {
     /// (such as `Tpi { radius_m: Some(_) }`) against `pixel_size_m`.
     pub fn halo_out_px_for_pixel_size(&self, pixel_size_m: f64) -> usize {
         match self {
-            Self::Dem { algorithm, .. } => algorithm.halo_pixels_for_pixel_size(pixel_size_m) as usize,
-            Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
-            _ => 0,
+            Self::Dem { algorithm, math, .. } | Self::Terrain { algorithm, math, .. } => {
+                algorithm.halo_pixels_for_pixel_size(pixel_size_m) as usize
+                    + math.as_ref().map_or(0, ExprProgram::halo_pixels)
+            }
+            _ => self.halo_out_px(),
         }
     }
 }
@@ -212,6 +224,21 @@ impl TerrainBlocks {
             None => self.band(band_1based),
         }
     }
+
+    fn compute_math(&mut self, cog: &OpenedCog, prog: &ExprProgram, unscale: bool) {
+        if self.math.is_some() {
+            return;
+        }
+        let refs: Vec<_> = prog.used_bands.iter().map(|&b| self.band(b)).collect();
+        let inputs: Vec<_> = prog
+            .used_bands
+            .iter()
+            .zip(&refs)
+            .map(|(&b, r)| (&r[..], None, unscale.then(|| band_scale_offset(cog, b))))
+            .collect();
+        let blocks = block_in_place_if_multithread(true, || cogzilla_kernel::band_math_blocks(prog, &inputs));
+        self.math = Some(blocks);
+    }
 }
 
 fn band_scale_offset(cog: &OpenedCog, b_1based: u16) -> (f32, f32) {
@@ -228,6 +255,7 @@ impl TileEngine {
         band_1based: u16,
         math: Option<&ExprProgram>,
         unscale: bool,
+        defer_math: bool,
     ) -> Result<TerrainBlocks, EngineError> {
         let ifd = &cog.index.ifds[ifd_idx];
         // The bands read: the one asked for, or those of the band math over them.
@@ -254,17 +282,10 @@ impl TileEngine {
         }
         let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
         let mut read = TerrainBlocks { tiles, planar, planes, per_plane, math: None };
-        if let Some(prog) = math {
-            let refs: Vec<_> = prog.used_bands.iter().map(|&b| read.band(b)).collect();
-            let inputs: Vec<_> = prog
-                .used_bands
-                .iter()
-                .zip(&refs)
-                .map(|(&b, r)| (&r[..], None, unscale.then(|| band_scale_offset(cog, b))))
-                .collect();
-            // Every pixel of every block read: kept off the async I/O workers.
-            let blocks = block_in_place_if_multithread(true, || cogzilla_kernel::band_math_blocks(prog, &inputs));
-            read.math = Some(blocks);
+        if let Some(prog) = math
+            && !defer_math
+        {
+            read.compute_math(cog, prog, unscale);
         }
         Ok(read)
     }
@@ -607,6 +628,15 @@ impl TileEngine {
     #[inline]
     pub fn accelerated(&self) -> Option<&crate::gpu_backend::GpuBackend> {
         self.gpu.as_deref()
+    }
+
+    /// Force `PolicyOverride::Always` on this engine's GPU backend when exclusively owned.
+    pub fn force_gpu_always(&mut self) {
+        if let Some(gpu_arc) = self.gpu.as_mut()
+            && let Some(gpu) = Arc::get_mut(gpu_arc)
+        {
+            gpu.set_policy_always();
+        }
     }
 
     /// Build a `TileEngine` from `EngineBootConfig`, opening the optional tier-2
@@ -1436,15 +1466,68 @@ impl TileEngine {
                 math,
             } => {
                 let band0 = band_1based.saturating_sub(1);
-                // Band math reads its bands through the shared (boxed) reader; one band keeps
-                // the inline read, which the tile path is timed on.
-                let math_read = match math {
+                let mut math_read = match math {
                     Some(prog) => Some(
-                        Box::pin(self.read_terrain_blocks(cog, ifd_idx, (tx0, tx1, ty0, ty1), *band_1based, Some(prog), req.unscale))
-                            .await?,
+                        Box::pin(self.read_terrain_blocks(
+                            cog,
+                            ifd_idx,
+                            (tx0, tx1, ty0, ty1),
+                            *band_1based,
+                            Some(prog),
+                            req.unscale,
+                            self.gpu.is_some(),
+                        ))
+                        .await?,
                     ),
                     None => None,
                 };
+                if let Some(prog) = math
+                    && let Some(read) = math_read.as_mut()
+                {
+                    if let Some(gpu) = self.gpu.as_ref() {
+                        let ref_vecs: Vec<_> =
+                            prog.used_bands.iter().map(|&b| read.band(b)).collect();
+                        let srcs: Vec<BandSource<'_>> = prog
+                            .used_bands
+                            .iter()
+                            .zip(&ref_vecs)
+                            .map(|(&b, refs)| {
+                                let (sc, off) = if req.unscale {
+                                    band_scale_offset(cog, b)
+                                } else {
+                                    (1.0, 0.0)
+                                };
+                                BandSource::new(
+                                    ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
+                                    tx0, ty0, grid_w, grid_h, refs,
+                                )
+                                .with_scale_offset(sc, off)
+                            })
+                            .collect();
+                        let cache_key = crate::gpu_backend::GpuBackend::multiband_key(
+                            cog.id,
+                            ifd_idx,
+                            &prog.used_bands,
+                            &srcs,
+                        );
+                        if let Some(bytes) = gpu
+                            .try_render_terrain_from_expr::<N>(
+                                cache_key,
+                                &plan,
+                                &srcs,
+                                prog,
+                                *algorithm,
+                                req.resample,
+                                req.format,
+                            )
+                            .await
+                        {
+                            self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            return Ok(bytes);
+                        }
+                    }
+                    read.compute_math(cog, prog, req.unscale);
+                }
                 let tiles;
                 let (block_refs, (sc, off)) = if let Some(read) = &math_read {
                     (read.refs(*band_1based), (1.0, 0.0))
@@ -1496,10 +1579,11 @@ impl TileEngine {
                 if src.all_nodata {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
-                if let Some(gpu) = self.gpu.as_ref()
+                if math.is_none()
+                    && let Some(gpu) = self.gpu.as_ref()
                     && let Some(bytes) = gpu
                         .try_render_terrain::<N>(
-                            math.is_none().then_some((cog.id, ifd_idx, band0)),
+                            Some((cog.id, ifd_idx, band0)),
                             tx0,
                             ty0,
                             &plan,
@@ -1525,15 +1609,77 @@ impl TileEngine {
                 math,
             } => {
                 let band0 = band_1based.saturating_sub(1);
-                // Band math reads its bands through the shared (boxed) reader; one band keeps
-                // the inline read, which the tile path is timed on.
-                let math_read = match math {
+                let pixel_size_m = tile_pixel_size_m as f32;
+                let resolved_algorithm = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
+                let style = SingleBandStyle {
+                    rescale_min: rescale.0,
+                    rescale_max: rescale.1,
+                    colormap: *colormap,
+                    resample: req.resample,
+                    format: req.format,
+                };
+                let mut math_read = match math {
                     Some(prog) => Some(
-                        Box::pin(self.read_terrain_blocks(cog, ifd_idx, (tx0, tx1, ty0, ty1), *band_1based, Some(prog), req.unscale))
-                            .await?,
+                        Box::pin(self.read_terrain_blocks(
+                            cog,
+                            ifd_idx,
+                            (tx0, tx1, ty0, ty1),
+                            *band_1based,
+                            Some(prog),
+                            req.unscale,
+                            self.gpu.is_some(),
+                        ))
+                        .await?,
                     ),
                     None => None,
                 };
+                if let Some(prog) = math
+                    && let Some(read) = math_read.as_mut()
+                {
+                    if let Some(gpu) = self.gpu.as_ref() {
+                        let ref_vecs: Vec<_> =
+                            prog.used_bands.iter().map(|&b| read.band(b)).collect();
+                        let srcs: Vec<BandSource<'_>> = prog
+                            .used_bands
+                            .iter()
+                            .zip(&ref_vecs)
+                            .map(|(&b, refs)| {
+                                let (sc, off) = if req.unscale {
+                                    band_scale_offset(cog, b)
+                                } else {
+                                    (1.0, 0.0)
+                                };
+                                BandSource::new(
+                                    ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
+                                    tx0, ty0, grid_w, grid_h, refs,
+                                )
+                                .with_scale_offset(sc, off)
+                            })
+                            .collect();
+                        let cache_key = crate::gpu_backend::GpuBackend::multiband_key(
+                            cog.id,
+                            ifd_idx,
+                            &prog.used_bands,
+                            &srcs,
+                        );
+                        if let Some(bytes) = gpu
+                            .try_render_dem_from_expr::<N>(
+                                cache_key,
+                                &plan,
+                                &srcs,
+                                prog,
+                                resolved_algorithm,
+                                pixel_size_m,
+                                &style,
+                            )
+                            .await
+                        {
+                            self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            return Ok(bytes);
+                        }
+                    }
+                    read.compute_math(cog, prog, req.unscale);
+                }
                 let tiles;
                 let (block_refs, (sc, off)) = if let Some(read) = &math_read {
                     (read.refs(*band_1based), (1.0, 0.0))
@@ -1585,8 +1731,12 @@ impl TileEngine {
                 if src.all_nodata {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
-                let pixel_size_m = tile_pixel_size_m as f32;
                 let resolved_algorithm = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
+                let pixel_size_m = if resolved_algorithm.uses_ground_meters() {
+                    cogzilla_proj::tile_ground_dxy_3857(req.tile, N as u32).0 as f32
+                } else {
+                    tile_pixel_size_m as f32
+                };
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -1594,10 +1744,11 @@ impl TileEngine {
                     resample: req.resample,
                     format: req.format,
                 };
-                if let Some(gpu) = self.gpu.as_ref()
+                if math.is_none()
+                    && let Some(gpu) = self.gpu.as_ref()
                     && let Some(bytes) = gpu
                         .try_render_dem::<N>(
-                            math.is_none().then_some((cog.id, ifd_idx, band0)),
+                            Some((cog.id, ifd_idx, band0)),
                             tx0,
                             ty0,
                             &plan,
@@ -2416,6 +2567,24 @@ impl TileEngine {
                         .with_scale_offset(sc, off)
                     })
                     .collect();
+                if let Some(ref gpu) = self.gpu
+                    && let Some(bytes) = gpu
+                        .try_render_speckle::<N>(
+                            cog.id,
+                            ifd_idx,
+                            bands_1based,
+                            &plan,
+                            &srcs,
+                            *algorithm,
+                            *post,
+                            &single_style,
+                            Some(&rgb_style),
+                        )
+                        .await
+                {
+                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                    return Ok(bytes);
+                }
                 let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
                 Ok(run_cpu_render(N, ResampleMode::Cubic, || {
                     render_speckle_tile::<N>(

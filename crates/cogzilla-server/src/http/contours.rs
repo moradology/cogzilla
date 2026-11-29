@@ -202,6 +202,98 @@ pub(super) async fn handle_cog_contours(
     Ok((Bytes::from(bytes), "application/geo+json"))
 }
 
+async fn resolve_stac_contour_cogs(
+    engine: &TileEngine,
+    stac_source: &crate::stac::StacSource,
+    pq: &ParsedQuery,
+) -> Result<
+    (
+        Vec<Arc<OpenedCog>>,
+        Option<Vec<u16>>,
+        ParsedQuery,
+        Vec<usize>,
+        Vec<usize>,
+        crate::stac::EpochFootprintMode,
+    ),
+    EngineError,
+> {
+    let items = stac_source.load_epochs(engine).await?;
+    let mut pq_stac = pq.clone();
+    if items.len() == 1 {
+        let (names, cogs, rewritten_expr) = crate::stac::resolve_stac_assets(
+            engine,
+            &items[0],
+            &pq.assets,
+            pq.expr_raw.as_deref(),
+            pq.nodata,
+        )
+        .await?;
+        let n = cogs.len();
+        let (cogs, slot_bands) =
+            expand_stac_asset_bidx(&mut pq_stac, &names, cogs, rewritten_expr, true)?;
+        let slot_epochs = vec![1usize; cogs.len().max(n)];
+        return Ok((
+            cogs,
+            slot_bands,
+            pq_stac,
+            slot_epochs,
+            vec![1],
+            crate::stac::EpochFootprintMode::Union,
+        ));
+    }
+    let plan = crate::stac::plan_multi_epoch_stac(
+        &items,
+        &pq.asset_entries,
+        &pq.asset_bidx_by_name,
+        pq.expr_raw.as_deref(),
+        &pq.bidx,
+    )?;
+    let resolved = crate::stac::open_multi_epoch_assets(
+        engine,
+        &items,
+        &plan,
+        pq.zarr_variable.as_deref(),
+        pq.zarr_group.as_deref(),
+        &pq.zarr_sel,
+        pq.zarr_decode_times,
+        pq.nodata,
+        true,
+    )
+    .await?;
+    let pre_assets = resolved.as_polymorphic();
+    let slot_epochs = crate::stac::multi_epoch_slot_epochs(&plan, &pre_assets, pq.asset_as_band);
+    let (exp_assets, slot_bands, rewritten_expr, _) = crate::stac::finalize_multi_epoch_expr(
+        &items,
+        &plan,
+        pre_assets,
+        pq.expr_raw.as_deref(),
+        pq.asset_as_band,
+    )?;
+    let mut cogs = Vec::with_capacity(exp_assets.len());
+    for a in exp_assets {
+        match a {
+            crate::stac::StacRasterAsset::Cog(c) => cogs.push(c),
+            crate::stac::StacRasterAsset::Zarr(_) => {
+                return Err(EngineError::BadRequest(
+                    "this operation requires COG/GeoTIFF assets; found a Zarr asset".into(),
+                ));
+            }
+        }
+    }
+    pq_stac.expr_raw = rewritten_expr;
+    pq_stac.asset_exprs.clear();
+    pq_stac.asset_bidx.clear();
+    pq_stac.bidx.clear();
+    Ok((
+        cogs,
+        slot_bands,
+        pq_stac,
+        slot_epochs,
+        plan.referenced_epochs,
+        plan.footprint_mode,
+    ))
+}
+
 /// `GET /stac/contours`
 pub(super) async fn handle_stac_contours(
     engine: &Arc<TileEngine>,
@@ -209,13 +301,8 @@ pub(super) async fn handle_stac_contours(
     pq: &ParsedQuery,
 ) -> Result<(Bytes, &'static str), EngineError> {
     let spec = contour_spec_from_query(pq)?;
-    let item = stac_source.load(engine).await?;
-    let (names, cogs, rewritten_expr) =
-        crate::stac::resolve_stac_assets(engine, &item, &pq.assets, pq.expr_raw.as_deref(), pq.nodata)
-            .await?;
-    let mut pq_stac = pq.clone();
-    let (cogs, slot_bands) =
-        expand_stac_asset_bidx(&mut pq_stac, &names, cogs, rewritten_expr, true)?;
+    let (cogs, slot_bands, pq_stac, _, _, _) =
+        resolve_stac_contour_cogs(engine, &stac_source, pq).await?;
     let (dst_bbox, dst_crs, _src_crs, out_w, out_h) =
         resolve_contour_bbox_dims(engine, &cogs[0], &pq_stac)?;
 
@@ -387,23 +474,26 @@ pub(super) async fn handle_stac_contour_tile(
         .map(|(c, _)| c.clone())
         .unwrap_or(CrsModel::Geographic);
 
-    let item = stac_source.load(engine).await?;
-    let (names, cogs, rewritten_expr) =
-        crate::stac::resolve_stac_assets(engine, &item, &pq.assets, pq.expr_raw.as_deref(), pq.nodata)
-            .await?;
-    let mut pq_stac = pq.clone();
-    let (cogs, slot_bands) =
-        expand_stac_asset_bidx(&mut pq_stac, &names, cogs, rewritten_expr, true)?;
+    let (cogs, slot_bands, pq_stac, slot_epochs, referenced_epochs, footprint_mode) =
+        resolve_stac_contour_cogs(engine, &stac_source, pq).await?;
 
     let ortho = pq.ortho_options();
+    let mut epoch_hit = vec![false; referenced_epochs.len()];
     let mut any_intersects = false;
-    for c in &cogs {
+    for (idx, c) in cogs.iter().enumerate() {
         if tile_intersects_cog_with_ortho(engine, c, tms, coord, pq_stac.buffer, base_ts, &ortho)? {
             any_intersects = true;
-            break;
+            let ep = slot_epochs.get(idx).copied().unwrap_or(1);
+            if let Some(pos) = referenced_epochs.iter().position(|&e| e == ep) {
+                epoch_hit[pos] = true;
+            }
         }
     }
-    if !any_intersects {
+    let passes = match footprint_mode {
+        crate::stac::EpochFootprintMode::Intersection => !epoch_hit.is_empty() && epoch_hit.iter().all(|&h| h),
+        crate::stac::EpochFootprintMode::Union => any_intersects,
+    };
+    if !passes {
         return Err(EngineError::NotFound("tile is outside STAC asset bounds".into()));
     }
 

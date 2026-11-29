@@ -137,6 +137,7 @@ impl<const N: usize> CoordPlan<N> {
             CrsModel::CylindricalEqualArea(p) => Some(p.lon0),
             CrsModel::Equirectangular(p) => Some(p.lon0),
             CrsModel::Mercator(p) => Some(p.lon0),
+            CrsModel::Geostationary(p) => Some(p.lon0),
             _ => None,
         };
         let straddles_branch_cut = branch_lon0.is_some_and(|lon0| {
@@ -362,7 +363,25 @@ impl<const N: usize> CoordPlan<N> {
                         - p.sin_b0 * lat_c.cos() * (lon_c - p.lon0).cos();
                     sin_br.abs() > 0.98
                 }
+                CrsModel::Geostationary(p) => {
+                    let (lon_c, lat_c) =
+                        mercator_to_lonlat_rad(0.5 * (min_x + max_x), 0.5 * (min_y + max_y));
+                    let cos_psi = lat_c.cos() * (lon_c - p.lon0).cos();
+                    cos_psi < (p.a / p.big_h) + 0.08
+                }
                 _ => false,
+            };
+            let rot_wrap_lo = if matches!(crs.unshifted(), CrsModel::RotatedPole(_))
+                && crs_to_pixel.a.abs() > 1e-18
+            {
+                let x0 = -crs_to_pixel.c / crs_to_pixel.a;
+                let x1 = (ifd_w as f64 - crs_to_pixel.c) / crs_to_pixel.a;
+                let lo = x0.min(x1);
+                let hi = x0.max(x1);
+                let px_w = ((hi - lo) / (ifd_w.max(1) as f64)).max(1e-6);
+                (lo >= -px_w && hi > 180.0 + 1e-6).then_some(lo)
+            } else {
+                None
             };
             let try_grid_2d = tile.z > 8
                 && ((tile.x as u64) + 1 < (1u64 << tile.z.min(30)))
@@ -380,7 +399,13 @@ impl<const N: usize> CoordPlan<N> {
                     for gx in 0..GRID_DIM {
                         let px_f = (gx as f64) * cell_px;
                         let mx = min_x + (px_f + 0.5) * step_x;
-                        let (sx, sy) = crs.from_3857(mx, my);
+                        let (mut sx, sy) = crs.from_3857(mx, my);
+                        if let Some(lo) = rot_wrap_lo
+                            && sx.is_finite()
+                            && sx < lo
+                        {
+                            sx += 360.0;
+                        }
                         let (uu, vv) = if sx.is_finite() && sy.is_finite() {
                             let (col, row) = crs_to_pixel.forward(sx, sy);
                             ((col - 0.5) as f32, (row - 0.5) as f32)
@@ -391,6 +416,27 @@ impl<const N: usize> CoordPlan<N> {
                         grid_v[gy * GRID_DIM + gx] = vv;
                         if !uu.is_finite() || !vv.is_finite() {
                             all_finite = false;
+                        }
+                    }
+                }
+                if all_finite && matches!(crs.unshifted(), CrsModel::RotatedPole(_)) {
+                    // Reject Grid2D if adjacent control knots jump across the rotated ±180° antimeridian.
+                    let max_step_px = (180.0 * crs_to_pixel.a.hypot(crs_to_pixel.b)).max(1.0) as f32;
+                    'rot_check: for gy in 0..GRID_DIM {
+                        for gx in 0..GRID_DIM {
+                            let u0 = grid_u[gy * GRID_DIM + gx];
+                            if gx + 1 < GRID_DIM
+                                && (grid_u[gy * GRID_DIM + gx + 1] - u0).abs() > max_step_px
+                            {
+                                all_finite = false;
+                                break 'rot_check;
+                            }
+                            if gy + 1 < GRID_DIM
+                                && (grid_u[(gy + 1) * GRID_DIM + gx] - u0).abs() > max_step_px
+                            {
+                                all_finite = false;
+                                break 'rot_check;
+                            }
                         }
                     }
                 }
@@ -405,14 +451,57 @@ impl<const N: usize> CoordPlan<N> {
             let project_px = |px: usize, py: usize| -> (f32, f32) {
                 let mx = min_x + (px as f64 + 0.5) * step_x;
                 let my = max_y - (py as f64 + 0.5) * step_y;
-                let (sx, sy) = crs.from_3857(mx, my);
+                let (mut sx, sy) = crs.from_3857(mx, my);
+                if let Some(lo) = rot_wrap_lo
+                    && sx.is_finite()
+                    && sx < lo
+                {
+                    sx += 360.0;
+                }
                 if !sx.is_finite() || !sy.is_finite() {
                     return (f32::NAN, f32::NAN);
                 }
                 let (col, row) = crs_to_pixel.forward(sx, sy);
                 ((col - 0.5) as f32, (row - 0.5) as f32)
             };
-            Self::build_adaptive_exact_2d(ifd_w, ifd_h, false, project_px)
+            let geos_limb_guard = match crs.unshifted() {
+                CrsModel::Geostationary(p) => Some((p.lon0, (p.b / p.big_h) - 0.02)),
+                _ => None,
+            };
+            let cell_outside_geos = |x0: usize, y0: usize, x1: usize, y1: usize| -> bool {
+                let Some((lon0, min_cos)) = geos_limb_guard else {
+                    return false;
+                };
+                let (lon_l, lat_max) = mercator_to_lonlat_rad(
+                    min_x + (x0 as f64 + 0.5) * step_x,
+                    max_y - (y0 as f64 + 0.5) * step_y,
+                );
+                let (lon_r, lat_min) = mercator_to_lonlat_rad(
+                    min_x + (x1 as f64 + 0.5) * step_x,
+                    max_y - (y1 as f64 + 0.5) * step_y,
+                );
+                if lon_r - lon_l >= std::f64::consts::PI {
+                    return false;
+                }
+                let abs_lat_min = if lat_min <= 0.0 && lat_max >= 0.0 {
+                    0.0
+                } else {
+                    lat_min.abs().min(lat_max.abs())
+                };
+                let wrap = |d: f64| {
+                    (d + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+                        - std::f64::consts::PI
+                };
+                let dl_l = wrap(lon_l - lon0);
+                let dl_r = wrap(lon_r - lon0);
+                let min_abs_dlon = if dl_l <= 0.0 && dl_r >= 0.0 {
+                    0.0
+                } else {
+                    dl_l.abs().min(dl_r.abs())
+                };
+                abs_lat_min.cos() * min_abs_dlon.cos() < min_cos
+            };
+            Self::build_adaptive_exact_2d(ifd_w, ifd_h, false, project_px, cell_outside_geos)
         }
     }
 
@@ -546,9 +635,13 @@ impl<const N: usize> CoordPlan<N> {
         }
 
         let check_subcell = dem.is_some();
-        Self::build_adaptive_exact_2d(ifd_w, ifd_h, check_subcell, |px, py| {
-            eval_px_uv(px as f64, py as f64)
-        })
+        Self::build_adaptive_exact_2d(
+            ifd_w,
+            ifd_h,
+            check_subcell,
+            |px, py| eval_px_uv(px as f64, py as f64),
+            |_, _, _, _| false,
+        )
     }
 
     fn finish_grid_2d(
@@ -636,11 +729,15 @@ impl<const N: usize> CoordPlan<N> {
         })
     }
 
-    fn build_adaptive_exact_2d<F: Fn(usize, usize) -> (f32, f32)>(
+    fn build_adaptive_exact_2d<
+        F: Fn(usize, usize) -> (f32, f32),
+        G: Fn(usize, usize, usize, usize) -> bool,
+    >(
         ifd_w: u32,
         ifd_h: u32,
         check_subcell: bool,
         project_px: F,
+        cell_outside_geos: G,
     ) -> Option<Self> {
             // Adaptive error-bounded quadtree subdivision:
             // Subdivides wherever projection or terrain curvature exceeds 0.05 source pixels or
@@ -657,7 +754,7 @@ impl<const N: usize> CoordPlan<N> {
             let fh = ifd_h as f32;
 
             #[allow(clippy::too_many_arguments)]
-            fn fill_cell<const N: usize, F: Fn(usize, usize) -> (f32, f32)>(
+            fn fill_cell<const N: usize, F: Fn(usize, usize) -> (f32, f32), G: Fn(usize, usize, usize, usize) -> bool>(
                 x0: usize,
                 y0: usize,
                 x1: usize,
@@ -670,6 +767,7 @@ impl<const N: usize> CoordPlan<N> {
                 fh: f32,
                 check_subcell: bool,
                 project_px: &F,
+                cell_outside_geos: &G,
                 u: &mut [f32],
                 v: &mut [f32],
                 any_in: &mut bool,
@@ -678,6 +776,13 @@ impl<const N: usize> CoordPlan<N> {
                 min_v: &mut f32,
                 max_v: &mut f32,
             ) {
+                let all_nan = !c00.0.is_finite()
+                    && !c10.0.is_finite()
+                    && !c01.0.is_finite()
+                    && !c11.0.is_finite();
+                if all_nan && cell_outside_geos(x0, y0, x1, y1) {
+                    return;
+                }
                 let w = x1 - x0;
                 let h = y1 - y0;
                 if w <= 2 || h <= 2 {
@@ -823,8 +928,8 @@ impl<const N: usize> CoordPlan<N> {
                 let q00_10 = project_px(xm, y0);
                 let q00_01 = project_px(x0, ym);
                 let q00_11 = project_px(xm, ym);
-                fill_cell::<N, F>(
-                    x0, y0, xm, ym, c00, q00_10, q00_01, q00_11, fw, fh, check_subcell, project_px, u, v, any_in,
+                fill_cell::<N, F, G>(
+                    x0, y0, xm, ym, c00, q00_10, q00_01, q00_11, fw, fh, check_subcell, project_px, cell_outside_geos, u, v, any_in,
                     min_u, max_u, min_v, max_v,
                 );
 
@@ -832,8 +937,8 @@ impl<const N: usize> CoordPlan<N> {
                     let q10_00 = project_px(xm + 1, y0);
                     let q10_01 = project_px(xm + 1, ym);
                     let q10_11 = project_px(x1, ym);
-                    fill_cell::<N, F>(
-                        xm + 1, y0, x1, ym, q10_00, c10, q10_01, q10_11, fw, fh, check_subcell, project_px, u, v,
+                    fill_cell::<N, F, G>(
+                        xm + 1, y0, x1, ym, q10_00, c10, q10_01, q10_11, fw, fh, check_subcell, project_px, cell_outside_geos, u, v,
                         any_in, min_u, max_u, min_v, max_v,
                     );
                 }
@@ -842,8 +947,8 @@ impl<const N: usize> CoordPlan<N> {
                     let q01_00 = project_px(x0, ym + 1);
                     let q01_10 = project_px(xm, ym + 1);
                     let q01_11 = project_px(xm, y1);
-                    fill_cell::<N, F>(
-                        x0, ym + 1, xm, y1, q01_00, q01_10, c01, q01_11, fw, fh, check_subcell, project_px, u, v,
+                    fill_cell::<N, F, G>(
+                        x0, ym + 1, xm, y1, q01_00, q01_10, c01, q01_11, fw, fh, check_subcell, project_px, cell_outside_geos, u, v,
                         any_in, min_u, max_u, min_v, max_v,
                     );
                 }
@@ -852,8 +957,8 @@ impl<const N: usize> CoordPlan<N> {
                     let q11_00 = project_px(xm + 1, ym + 1);
                     let q11_10 = project_px(x1, ym + 1);
                     let q11_01 = project_px(xm + 1, y1);
-                    fill_cell::<N, F>(
-                        xm + 1, ym + 1, x1, y1, q11_00, q11_10, q11_01, c11, fw, fh, check_subcell, project_px, u,
+                    fill_cell::<N, F, G>(
+                        xm + 1, ym + 1, x1, y1, q11_00, q11_10, q11_01, c11, fw, fh, check_subcell, project_px, cell_outside_geos, u,
                         v, any_in, min_u, max_u, min_v, max_v,
                     );
                 }
@@ -871,8 +976,8 @@ impl<const N: usize> CoordPlan<N> {
                     let c10 = project_px(x1, y0);
                     let c01 = project_px(x0, y1);
                     let c11 = project_px(x1, y1);
-                    fill_cell::<N, _>(
-                        x0, y0, x1, y1, c00, c10, c01, c11, fw, fh, check_subcell, &project_px, &mut u, &mut v,
+                    fill_cell::<N, _, _>(
+                        x0, y0, x1, y1, c00, c10, c01, c11, fw, fh, check_subcell, &project_px, &cell_outside_geos, &mut u, &mut v,
                         &mut any_in, &mut min_u, &mut max_u, &mut min_v, &mut max_v,
                     );
                     x0 += step;

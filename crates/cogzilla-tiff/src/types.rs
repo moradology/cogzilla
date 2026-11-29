@@ -103,8 +103,14 @@ pub struct GeoKeys {
     /// ProjCenterEastingGeoKey (3090) and ProjCenterNorthingGeoKey (3091).
     pub center_easting: Option<f64>,
     pub center_northing: Option<f64>,
+    /// ProjScaleAtCenterGeoKey (3093).
+    pub scale_at_center: Option<f64>,
+    /// ProjAzimuthAngleGeoKey (3094).
+    pub azimuth_angle: Option<f64>,
     /// ProjStraightVertPoleLongGeoKey (3095): the central meridian of a polar stereographic.
     pub straight_vert_pole_long: Option<f64>,
+    /// ProjRectifiedGridAngleGeoKey (3096).
+    pub rectified_grid_angle: Option<f64>,
 }
 
 /// Compact metadata for an internal transparency mask IFD (`NewSubfileType & 4 != 0`),

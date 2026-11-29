@@ -25,6 +25,8 @@ pub(crate) const BATCH_TILE_WGSL: &str = concat!(
 pub(crate) const TERRAIN_WGSL: &str = concat!(
     include_str!("shaders/common_math.wgsl"),
     "\n",
+    include_str!("shaders/common_color.wgsl"),
+    "\n",
     include_str!("shaders/terrain.wgsl"),
     "\n",
     include_str!("shaders/common_extent.wgsl"),
@@ -37,11 +39,27 @@ pub(crate) const TERRAIN_WGSL: &str = concat!(
 pub(crate) const EXPR_WGSL: &str = concat!(
     include_str!("shaders/common_math.wgsl"),
     "\n",
+    include_str!("shaders/common_color.wgsl"),
+    "\n",
     include_str!("shaders/common_expr_vm.wgsl"),
     "\n",
     include_str!("shaders/expr.wgsl"),
     "\n",
     include_str!("shaders/common_extent.wgsl"),
+    "\n",
+    include_str!("shaders/common_sample_multiband.wgsl"),
+    "\n",
+    include_str!("shaders/common_eval_uv.wgsl"),
+);
+
+pub(crate) const SPECKLE_WGSL: &str = concat!(
+    include_str!("shaders/common_math.wgsl"),
+    "\n",
+    include_str!("shaders/speckle.wgsl"),
+    "\n",
+    include_str!("shaders/common_extent.wgsl"),
+    "\n",
+    include_str!("shaders/common_sample_multiband.wgsl"),
     "\n",
     include_str!("shaders/common_eval_uv.wgsl"),
 );
@@ -71,6 +89,11 @@ pub(crate) const WEIGHTED_STATS_WGSL: &str = concat!(
     "\n",
     include_str!("shaders/weighted_stats.wgsl"),
 );
+pub(crate) const TEMPORAL_WELFORD_WGSL: &str = concat!(
+    include_str!("shaders/common_math.wgsl"),
+    "\n",
+    include_str!("shaders/temporal_welford.wgsl"),
+);
 
 #[cfg(test)]
 mod tests {
@@ -83,6 +106,7 @@ mod tests {
             ("BATCH_TILE_WGSL", BATCH_TILE_WGSL),
             ("TERRAIN_WGSL", TERRAIN_WGSL),
             ("EXPR_WGSL", EXPR_WGSL),
+            ("SPECKLE_WGSL", SPECKLE_WGSL),
         ] {
             assert!(
                 wgsl.contains("fn in_sample_extent("),

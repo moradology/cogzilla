@@ -24,6 +24,7 @@ where
     let engine = Arc::clone(engine);
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
     let cog_array = array_asked(&pq, sub.last());
+    let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
     let cog_urls = pq.urls.clone();
     if (method == Method::GET || method == Method::POST) && sub == ["statistics"] {
         let resp = match handle_cog_statistics(&engine, &method, pq, req).await {
@@ -349,7 +350,19 @@ where
                             .await?;
                             (d, bbox_3857, 3857u16)
                         };
-                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, out_dim, out_dim, bbox, epsg, pq.jpeg_quality, pq.return_mask);
+                        let (out_bytes, out_ct) = finalize_image_output(
+                            data,
+                            ct,
+                            treq.format,
+                            auto_fmt,
+                            out_dim,
+                            out_dim,
+                            bbox,
+                            epsg,
+                            pq.jpeg_quality,
+                            pq.return_mask,
+                            geotiff_stage_options(&pq, treq.format, ct, cog_has_typed_retype),
+                        );
                         Ok((out_bytes, out_ct, auto_etag))
                     } else if (pq.color_formula.is_some() || !pq.return_mask)
                         && !matches!(treq.format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64)
@@ -378,13 +391,35 @@ where
                             } else {
                                 encode_rgba_output(dim, dim, &raw, orig_format, pq.return_mask)
                             };
-                            let data = wrap_geotiff_fmt(data, ct, orig_format, treq.tile_size, treq.tile_size, bbox, 3857, pq.return_mask);
+                            let data = wrap_geotiff_fmt(
+                                data,
+                                ct,
+                                orig_format,
+                                treq.tile_size,
+                                treq.tile_size,
+                                bbox,
+                                3857,
+                                pq.return_mask,
+                                pq.geotiff_write_options(),
+                            );
                             Ok((data, ct, auto_etag))
                         }
                     } else {
                         let data = engine.render_multi_cog_tile_with_ortho(&cogs, &treq, &ortho).await?;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
-                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, treq.tile_size, treq.tile_size, bbox, 3857, pq.jpeg_quality, pq.return_mask);
+                        let (out_bytes, out_ct) = finalize_image_output(
+                            data,
+                            ct,
+                            treq.format,
+                            auto_fmt,
+                            treq.tile_size,
+                            treq.tile_size,
+                            bbox,
+                            3857,
+                            pq.jpeg_quality,
+                            pq.return_mask,
+                            geotiff_stage_options(&pq, treq.format, ct, cog_has_typed_retype),
+                        );
                         Ok((out_bytes, out_ct, auto_etag))
                     }
                 }))
@@ -766,6 +801,7 @@ where
                 out_bbox,
                 dst_epsg.unwrap_or(4326),
                 pq.return_mask,
+                geotiff_stage_options(&pq, fmt, ct, cog_has_typed_retype),
             );
             geo_meta = Some((out_bbox, dst_epsg, false));
             Ok((data, ct))
@@ -1023,7 +1059,19 @@ where
                     (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
                 }
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg, pq.jpeg_quality, pq.return_mask);
+            let (data, ct) = finalize_image_output(
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq.jpeg_quality,
+                pq.return_mask,
+                geotiff_stage_options(&pq, fmt, ct, cog_has_typed_retype),
+            );
             if is_georef {
                 geo_meta = Some((out_bbox, Some(out_epsg), false));
             }
@@ -1115,7 +1163,17 @@ where
                     (d, nat_bbox, nat_epsg.unwrap_or(4326))
                 }
             };
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, out_epsg, pq.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq.return_mask,
+                geotiff_stage_options(&pq, fmt, ct, cog_has_typed_retype),
+            );
             if is_georef {
                 geo_meta = Some((out_bbox, Some(out_epsg), false));
             }
@@ -1201,7 +1259,19 @@ where
                 .await?;
                 (d, wgs_bbox_src, out_w, out_h, 4326u16)
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, epsg, pq.jpeg_quality, pq.return_mask);
+            let (data, ct) = finalize_image_output(
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                epsg,
+                pq.jpeg_quality,
+                pq.return_mask,
+                geotiff_stage_options(&pq, fmt, ct, cog_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(epsg), false));
             Ok((data, ct))
         }
@@ -1272,7 +1342,17 @@ where
                 .await?;
                 (d, wgs_bbox, 4326u16)
             };
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, epsg, pq.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                epsg,
+                pq.return_mask,
+                geotiff_stage_options(&pq, fmt, ct, cog_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(epsg), false));
             Ok((data, ct))
         }
@@ -1336,7 +1416,19 @@ where
                 .await?;
                 (d, bbox, out_w, out_h, 4326u16)
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg, pq.jpeg_quality, pq.return_mask);
+            let (data, ct) = finalize_image_output(
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq.jpeg_quality,
+                pq.return_mask,
+                geotiff_stage_options(&pq, fmt, ct, cog_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -1388,7 +1480,17 @@ where
                 .await?;
                 (d, bbox, 4326u16)
             };
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, out_epsg, pq.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq.return_mask,
+                geotiff_stage_options(&pq, fmt, ct, cog_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -1585,13 +1687,16 @@ where
         let cogs_c = cogs.clone();
         let pq_c = Arc::new(pq.clone());
         let ortho_c = ortho.clone();
-        return super::statistics::execute_fgb_zones_statistics(
+        return super::statistics::execute_zones_statistics(
             engine,
             zones_url,
             pq.id_field.as_deref(),
+            pq.columns.as_deref(),
             pq.return_geometry,
             pq.coord_crs.as_ref(),
             ds_bounds,
+            pq.bbox_param,
+            pq.bbox_crs.as_ref().map(|(c, _)| c),
             ndjson,
             move |mask, bbox| {
                 let eng = Arc::clone(&eng_c);

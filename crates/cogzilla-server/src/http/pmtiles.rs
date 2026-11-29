@@ -2026,9 +2026,25 @@ async fn render_pmtiles_decoded(
 ) -> Result<(Bytes, &'static str), PmTilesRouteError> {
     let n_tiles = 1u32 << (z as u32);
     let needs_dem_halo = pq.algorithm.as_deref().is_some_and(|a| {
-        crate::algorithms::lookup_algorithm(a).is_some_and(|d| d.dem_margin.is_some())
+        crate::algorithms::lookup_algorithm(a).is_some_and(|d| {
+            d.dem_margin.is_some()
+                || (d.kind == crate::algorithms::AlgorithmKind::Dem
+                    && !matches!(
+                        d.id,
+                        crate::algorithms::AlgorithmId::Terrarium
+                            | crate::algorithms::AlgorithmId::TerrainRgb
+                            | crate::algorithms::AlgorithmId::Contours
+                    ))
+        })
     });
-    let needs_neighbors = needs_dem_halo || pq.resample != ResampleMode::Nearest || pq.buffer > 0.0;
+    let needs_expr_halo = pq.expr_raw.as_deref().is_some_and(|raw| {
+        raw.split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|part| ExprProgram::compile(part).is_ok_and(|p| p.halo_pixels() > 0))
+    });
+    let needs_neighbors =
+        needs_dem_halo || needs_expr_halo || pq.resample != ResampleMode::Nearest || pq.buffer > 0.0;
 
     if use_terrain_decode {
         let encoding = terrain_encoding.expect("terrain encoding checked");
@@ -2134,8 +2150,18 @@ async fn render_pmtiles_decoded(
             src = src.with_nodata_override(Some(nd));
         }
 
-        let (bx0, _, bx1, _) = tile_bounds_3857(TileCoord { z, x, y });
-        let pixel_size_m = ((bx1 - bx0) / (tile_size as f64)) as f32;
+        let (bx0, by0, bx1, by1) = tile_bounds_3857(TileCoord { z, x, y });
+        let raw_pixel_size_m = (bx1 - bx0) / (tile_size as f64);
+        let uses_ground = matches!(
+            &bands,
+            BandRequest::Dem { algorithm, .. }
+                if algorithm.resolve_for_pixel_size(raw_pixel_size_m).uses_ground_meters()
+        );
+        let pixel_size_m = if uses_ground {
+            (raw_pixel_size_m * cogzilla_proj::mercator_cos_lat(0.5 * (by0 + by1))) as f32
+        } else {
+            raw_pixel_size_m as f32
+        };
         let bbox_3857 = super::web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, tile_size);
 
         let needs_post_rgba = color_formula.is_some()
@@ -2204,6 +2230,7 @@ async fn render_pmtiles_decoded(
             out_dim,
             bbox_3857,
             pq.return_mask,
+            pq.geotiff_write_options(),
         );
         return Ok((final_bytes, content_type));
     }
@@ -2449,6 +2476,7 @@ async fn render_pmtiles_decoded(
         out_dim,
         bbox_3857,
         pq.return_mask,
+        pq.geotiff_write_options(),
     );
     Ok((final_bytes, content_type))
 }
@@ -2460,6 +2488,7 @@ fn finalize_pmtiles_output(
     out_dim: u32,
     bbox_3857: [f64; 4],
     return_mask: bool,
+    tiff_options: crate::geotiff::GeoTiffWriteOptions,
 ) -> Bytes {
     if content_type != GEOTIFF_CONTENT_TYPE
         && matches!(eff_fmt, OutputFormat::Npy)
@@ -2478,6 +2507,7 @@ fn finalize_pmtiles_output(
         bbox_3857,
         3857,
         return_mask,
+        tiff_options,
     )
 }
 
@@ -2867,34 +2897,132 @@ fn render_pmtiles_general_terrain(
             colormap,
             ..
         } => {
-            let mut padded = vec![f32::NAN; (w + 2) * (h + 2)];
-            let pad_w = w + 2;
-            for py in 0..=(h + 1) {
-                for px in 0..=(w + 1) {
-                    padded[py * pad_w + px] = sample_at(px as isize - 1, py as isize - 1);
+            let resolved = algorithm.resolve_for_pixel_size(pixel_size_m as f64);
+            let halo = resolved.halo_pixels().max(1) as usize;
+            let pad_w = w + 2 * halo;
+            let pad_h = h + 2 * halo;
+            let mut padded = vec![f32::NAN; pad_w * pad_h];
+            for py in 0..pad_h {
+                for px in 0..pad_w {
+                    padded[py * pad_w + px] =
+                        sample_at(px as isize - halo as isize, py as isize - halo as isize);
                 }
             }
-            let inv_d = 1.0 / pixel_size_m.max(1e-9);
-            for py in 0..h {
-                for px in 0..w {
-                    let c = (py + 1) * pad_w + (px + 1);
-                    let stencil = cogzilla_kernel::DemStencil3x3 {
-                        nw: padded[c - pad_w - 1],
-                        n: padded[c - pad_w],
-                        ne: padded[c - pad_w + 1],
-                        w: padded[c - 1],
-                        c: padded[c],
-                        e: padded[c + 1],
-                        sw: padded[c + pad_w - 1],
-                        s: padded[c + pad_w],
-                        se: padded[c + pad_w + 1],
-                    };
-                    out_plane[py * w + px] = eval_dem_stencil(
-                        stencil,
-                        inv_d,
-                        inv_d,
-                        *algorithm,
+            if resolved.is_colorized_rgba() {
+                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+                let lut_rgb = &colormap.lut().rgb;
+                let mut rgba = vec![0u8; w * h * 4];
+                if resolved.uses_horizon_lighting() {
+                    let all_fin = padded.iter().all(|v| v.is_finite());
+                    let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
+                        &padded,
+                        w,
+                        h,
+                        halo,
+                        pixel_size_m,
+                        pixel_size_m,
+                        rescale.0,
+                        inv,
+                        lut_rgb,
+                        custom_cmap,
+                        resolved,
+                        all_fin,
                     );
+                    for (i, px_rgba) in h_rgba.into_iter().enumerate() {
+                        rgba[i * 4..i * 4 + 4].copy_from_slice(&px_rgba);
+                    }
+                } else {
+                    for py in 0..h {
+                        let r0 = (py + halo - 1) * pad_w;
+                        let r1 = (py + halo) * pad_w;
+                        let r2 = (py + halo + 1) * pad_w;
+                        for px in 0..w {
+                            let c = px + halo;
+                            let px_rgba = cogzilla_kernel::eval_shaded_relief_pixel(
+                                padded[r0 + c],
+                                padded[r1 + c - 1],
+                                padded[r1 + c],
+                                padded[r1 + c + 1],
+                                padded[r2 + c],
+                                rescale.0,
+                                inv,
+                                lut_rgb,
+                                custom_cmap,
+                                resolved,
+                            );
+                            let i = py * w + px;
+                            rgba[i * 4..i * 4 + 4].copy_from_slice(&px_rgba);
+                        }
+                    }
+                }
+                if let Some(cf) = color_formula {
+                    cf.apply_buffer_in_place(&mut rgba, 4);
+                }
+                if matches!(format, OutputFormat::Npy) {
+                    let npix = w * h;
+                    let mut planes = vec![f32::NAN; npix * 3];
+                    for i in 0..npix {
+                        if rgba[i * 4 + 3] > 0 {
+                            planes[i] = f32::from(rgba[i * 4]);
+                            planes[npix + i] = f32::from(rgba[i * 4 + 1]);
+                            planes[2 * npix + i] = f32::from(rgba[i * 4 + 2]);
+                        }
+                    }
+                    return Ok(cogzilla_kernel::encode_npy_typed(
+                        &planes,
+                        3,
+                        h,
+                        w,
+                        cogzilla_raster::SampleType::Uint8,
+                        None,
+                        pq.return_mask,
+                    ));
+                }
+                return Ok(encode_rgba_output(w, h, &rgba, format, pq.return_mask));
+            } else if let cogzilla_raster::DemAlgorithm::Tpi {
+                radius, normalize, ..
+            } = resolved
+                && radius > 1
+            {
+                let mut plane = cogzilla_kernel::eval_tpi_windowed(&padded, w, h, halo);
+                if normalize {
+                    let inv_r = 1.0 / ((radius as f32) * pixel_size_m.max(1e-9));
+                    for v in &mut plane {
+                        *v *= inv_r;
+                    }
+                }
+                out_plane = plane;
+            } else if resolved.is_horizon() {
+                out_plane = cogzilla_kernel::eval_horizon_plane(
+                    &padded,
+                    w,
+                    h,
+                    halo,
+                    pixel_size_m,
+                    pixel_size_m,
+                    resolved,
+                );
+            } else {
+                let inv_d = 1.0 / pixel_size_m.max(1e-9);
+                for py in 0..h {
+                    let r0 = (py + halo - 1) * pad_w;
+                    let r1 = (py + halo) * pad_w;
+                    let r2 = (py + halo + 1) * pad_w;
+                    for px in 0..w {
+                        let stencil = cogzilla_kernel::DemStencil3x3::from_ring(
+                            &padded,
+                            r0,
+                            r1,
+                            r2,
+                            px + halo,
+                        );
+                        out_plane[py * w + px] = eval_dem_stencil(
+                            stencil,
+                            inv_d,
+                            inv_d,
+                            resolved,
+                        );
+                    }
                 }
             }
             (*rescale, *colormap, None)

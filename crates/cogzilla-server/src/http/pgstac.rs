@@ -37,6 +37,7 @@ use super::point_expr::{Kind, Program};
 use super::zonal::{self, Bins, StatsOptions};
 use crate::engine::{BandRequest, EngineError, MOSAIC_SCENES_AHEAD, TileEngine};
 use crate::stac::{StacItem, stac_item_from_json};
+mod bitemporal;
 mod tile;
 
 use self::tile::{render_non_mercator_tms_tile, tile};
@@ -3831,10 +3832,14 @@ async fn part_image_of(
         if let Some((fold, paint, count)) = selecting {
             if let Some(selected) = fold.finish() {
                 if array && !visual_array {
-                    let raw_st = if pq.algorithm.is_none() && expression.is_none() && !pq.unscale {
-                        first[0].index.full_res().sample_type
-                    } else {
-                        SampleType::Float32
+                    let raw_reads: Vec<SampleType> =
+                        first.iter().map(|c| c.index.full_res().sample_type).collect();
+                    let raw_st = match query.selection {
+                        Some(Selection::Count) => SampleType::Uint8,
+                        Some(s) if s.is_dispersion() => SampleType::Float64,
+                        _ => super::array_type::ArrayRule::of(&pq)
+                            .and_then(|r| r.kind(&raw_reads, expression.as_deref()))
+                            .unwrap_or(SampleType::Float32),
                     };
                     let npy = npy_array(
                         &selected.values,
@@ -3889,7 +3894,15 @@ async fn part_image_of(
         };
         // The renderer's picture under `algorithm`, asked for as a GeoTIFF: its RGBA, placed.
         if made.1 == super::GEOTIFF_CONTENT_TYPE && made.0.len() == width * height * 4 {
-            let body = crate::geotiff::encode_geotiff_rgba(width as u32, height as u32, &made.0, bbox, drawn_epsg, pq.return_mask);
+            let body = crate::geotiff::encode_geotiff_rgba_with_options(
+                width as u32,
+                height as u32,
+                &made.0,
+                bbox,
+                drawn_epsg,
+                pq.return_mask,
+                pq.geotiff_write_options(),
+            );
             return Ok((body, made.1));
         }
         Ok(made)
@@ -3897,7 +3910,14 @@ async fn part_image_of(
     .await;
     match rendered {
         Ok(made) => {
-            let (body, content_type) = as_geotiff(made, tiff, bbox, drawn_epsg, pq.return_mask);
+            let (body, content_type) = as_geotiff(
+                made,
+                tiff,
+                bbox,
+                drawn_epsg,
+                pq.return_mask,
+                pq.geotiff_write_options(),
+            );
             let mut resp = Response::new(super::RespBody::Full(Full::new(body)));
             resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
             resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
@@ -4650,6 +4670,10 @@ enum BandAlgorithm {
         multidirectional: bool,
         minz: f64,
         maxz: f64,
+        cast_shadows: bool,
+        ambient_svf: f64,
+        shadow_radius: usize,
+        penumbra_deg: f64,
     },
     /// Degrees of slope of the first band, the gradient over the grid's pixel size, as float32.
     Slope { buffer: usize, z: f64 },
@@ -4667,6 +4691,23 @@ enum BandAlgorithm {
     Roughness,
     /// Multi-scale Topographic Position Index (`z_c - mean(neighbors)` over radius `1..=32`).
     Tpi { radius: usize },
+    /// Zaksek et al. (2011) horizontal-plane Sky-View Factor in `[0, 1]`.
+    Svf { radius: usize, directions: usize, z: f64 },
+    /// Yokoyama et al. (2002) positive/negative topographic openness in `[0°, 180°]`.
+    Openness {
+        kind: cogzilla_raster::OpennessKind,
+        radius: usize,
+        directions: usize,
+        z: f64,
+    },
+    /// Ray-marched solar cast shadows in `[0, 1]` (`0=umbra, 1=sunlit`).
+    Shadows {
+        azimuth: f64,
+        altitude: f64,
+        radius: usize,
+        z: f64,
+        penumbra_deg: f64,
+    },
     /// The first band rescaled from `minz..maxz` to 1..255 and coloured with `terrain`, black
     /// where `height % increment < thickness`.
     Contours { increment: f64, thickness: f64, minz: f64, maxz: f64 },
@@ -4732,6 +4773,10 @@ impl BandAlgorithm {
                 multidirectional: super::algorithm_params::boolean(params, "multidirectional").unwrap_or(false),
                 minz: number("minz", 0.0),
                 maxz: number("maxz", 4000.0),
+                cast_shadows: super::algorithm_params::boolean(params, "cast_shadows").unwrap_or(false),
+                ambient_svf: number("ambient_svf", 0.0).clamp(0.0, 1.0),
+                shadow_radius: (number("shadow_radius", 32.0) as usize).clamp(8, 64),
+                penumbra_deg: number("penumbra_deg", 0.53).clamp(0.0, 10.0),
             },
             AlgorithmId::Slope => Self::Slope {
                 buffer: number("buffer", 3.0) as usize,
@@ -4755,6 +4800,32 @@ impl BandAlgorithm {
             AlgorithmId::Roughness => Self::Roughness,
             AlgorithmId::Tpi => Self::Tpi {
                 radius: (number("radius", 1.0) as usize).clamp(1, 32),
+            },
+            AlgorithmId::Svf => Self::Svf {
+                radius: (number("radius", 32.0) as usize).clamp(8, 64),
+                directions: (number("directions", 8.0) as usize).clamp(4, 32),
+                z: number("z_exaggeration", 1.0),
+            },
+            AlgorithmId::Openness => {
+                let kind_str = super::algorithm_params::string(params, "kind").unwrap_or("positive");
+                let kind = cogzilla_raster::OpennessKind::from_str_opt(kind_str)
+                    .ok_or_else(|| format!("unknown openness kind '{kind_str}'"))?;
+                Self::Openness {
+                    kind,
+                    radius: (number("radius", 32.0) as usize).clamp(8, 64),
+                    directions: (number("directions", 8.0) as usize).clamp(4, 32),
+                    z: number("z_exaggeration", 1.0),
+                }
+            }
+            AlgorithmId::Shadows => Self::Shadows {
+                azimuth: number("azimuth", 315.0),
+                altitude: super::algorithm_params::number(params, "altitude")
+                    .or_else(|| super::algorithm_params::number(params, "angle_altitude"))
+                    .unwrap_or(25.0)
+                    .clamp(0.0, 90.0),
+                radius: (number("radius", 32.0) as usize).clamp(8, 64),
+                z: number("z_exaggeration", 1.0),
+                penumbra_deg: number("penumbra_deg", 0.53).clamp(0.0, 10.0),
             },
             AlgorithmId::Contours => Self::Contours {
                 increment: number("increment", 35.0),
@@ -4823,8 +4894,27 @@ impl BandAlgorithm {
                 | Self::Tri
                 | Self::Roughness
                 | Self::Tpi { .. }
+                | Self::Svf { .. }
+                | Self::Openness { .. }
+                | Self::Shadows { .. }
                 | Self::Speckle(_)
         )
+    }
+
+    /// Whether the algorithm operates in physical ground metres rather than raw CRS units.
+    fn uses_ground_meters(&self) -> bool {
+        match self {
+            Self::Curvature { .. }
+            | Self::Svf { .. }
+            | Self::Openness { .. }
+            | Self::Shadows { .. } => true,
+            Self::ShadedRelief {
+                cast_shadows,
+                ambient_svf,
+                ..
+            } => *cast_shadows || *ambient_svf > 0.0,
+            _ => false,
+        }
     }
 
     /// Whether the values are float32, as rio-tiler's statistics then count them.
@@ -4837,6 +4927,9 @@ impl BandAlgorithm {
                 | Self::Tri
                 | Self::Roughness
                 | Self::Tpi { .. }
+                | Self::Svf { .. }
+                | Self::Openness { .. }
+                | Self::Shadows { .. }
                 | Self::Speckle(_)
         )
     }
@@ -4989,6 +5082,10 @@ impl BandAlgorithm {
                 multidirectional,
                 minz,
                 maxz,
+                cast_shadows,
+                ambient_svf,
+                shadow_radius,
+                penumbra_deg,
             } => {
                 if width < 2 || height < 2 {
                     return Err("Shape of array too small to calculate a numerical gradient, at least (edge_order + 1) elements are required.".into());
@@ -5001,32 +5098,42 @@ impl BandAlgorithm {
                     z_factor: *z as f32,
                     blend_intensity: *blend_intensity as f32,
                     multidirectional: *multidirectional,
+                    cast_shadows: *cast_shadows,
+                    ambient_svf: *ambient_svf as f32,
+                    shadow_radius: (*shadow_radius).clamp(8, 64) as u8,
+                    penumbra_deg: *penumbra_deg as f32,
                 };
                 let plane = &bands[0];
-                let at_opt = |r: isize, c: isize| -> f32 {
-                    if r >= 0 && r < height as isize && c >= 0 && c < width as isize {
-                        plane[r as usize * width + c as usize] as f32
-                    } else {
-                        f32::NAN
-                    }
-                };
                 let mut r_plane = Vec::with_capacity(len);
                 let mut g_plane = Vec::with_capacity(len);
                 let mut b_plane = Vec::with_capacity(len);
-                for r in 0..height as isize {
-                    for c in 0..width as isize {
-                        let px = cogzilla_kernel::eval_shaded_relief_pixel(
-                            at_opt(r - 1, c),
-                            at_opt(r, c - 1),
-                            at_opt(r, c),
-                            at_opt(r, c + 1),
-                            at_opt(r + 1, c),
-                            *minz as f32,
-                            inv,
-                            lut,
-                            None,
-                            alg,
-                        );
+                if alg.uses_horizon_lighting() {
+                    let r = alg.halo_pixels().max(1) as usize;
+                    let rw = width + 2 * r;
+                    let rh = height + 2 * r;
+                    let mut padded = vec![f32::NAN; rw * rh];
+                    for py in 0..height {
+                        for px in 0..width {
+                            padded[(py + r) * rw + (px + r)] = plane[py * width + px] as f32;
+                        }
+                    }
+                    let dx_m = pixel.0.abs().max(1e-9) as f32;
+                    let dy_m = pixel.1.abs().max(1e-9) as f32;
+                    let rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
+                        &padded,
+                        width,
+                        height,
+                        r,
+                        dx_m,
+                        dy_m,
+                        *minz as f32,
+                        inv,
+                        lut,
+                        None,
+                        alg,
+                        false,
+                    );
+                    for px in rgba {
                         if px[3] == 0 {
                             r_plane.push(f64::NAN);
                             g_plane.push(f64::NAN);
@@ -5035,6 +5142,39 @@ impl BandAlgorithm {
                             r_plane.push(f64::from(px[0]));
                             g_plane.push(f64::from(px[1]));
                             b_plane.push(f64::from(px[2]));
+                        }
+                    }
+                } else {
+                    let at_opt = |r: isize, c: isize| -> f32 {
+                        if r >= 0 && r < height as isize && c >= 0 && c < width as isize {
+                            plane[r as usize * width + c as usize] as f32
+                        } else {
+                            f32::NAN
+                        }
+                    };
+                    for r in 0..height as isize {
+                        for c in 0..width as isize {
+                            let px = cogzilla_kernel::eval_shaded_relief_pixel(
+                                at_opt(r - 1, c),
+                                at_opt(r, c - 1),
+                                at_opt(r, c),
+                                at_opt(r, c + 1),
+                                at_opt(r + 1, c),
+                                *minz as f32,
+                                inv,
+                                lut,
+                                None,
+                                alg,
+                            );
+                            if px[3] == 0 {
+                                r_plane.push(f64::NAN);
+                                g_plane.push(f64::NAN);
+                                b_plane.push(f64::NAN);
+                            } else {
+                                r_plane.push(f64::from(px[0]));
+                                g_plane.push(f64::from(px[1]));
+                                b_plane.push(f64::from(px[2]));
+                            }
                         }
                     }
                 }
@@ -5179,6 +5319,96 @@ impl BandAlgorithm {
                     .map(|v| if v.is_nan() { f64::NAN } else { f64::from(v) })
                     .collect();
                 one(out_f64, "tpi")
+            }
+            Self::Svf { radius, directions, z } => {
+                let r = (*radius).clamp(8, 64);
+                let rw = width + 2 * r;
+                let rh = height + 2 * r;
+                let mut padded = vec![f32::NAN; rw * rh];
+                for py in 0..height {
+                    for px in 0..width {
+                        padded[(py + r) * rw + (px + r)] = bands[0][py * width + px] as f32;
+                    }
+                }
+                let out_f32 = cogzilla_kernel::eval_horizon_plane(
+                    &padded,
+                    width,
+                    height,
+                    r,
+                    pixel.0.abs().max(1e-9) as f32,
+                    pixel.1.abs().max(1e-9) as f32,
+                    cogzilla_raster::DemAlgorithm::Svf {
+                        radius: r as u8,
+                        directions: (*directions).clamp(4, 32) as u8,
+                        z_factor: *z as f32,
+                    },
+                );
+                let out_f64 = out_f32
+                    .into_iter()
+                    .map(|v| if v.is_nan() { f64::NAN } else { f64::from(v) })
+                    .collect();
+                one(out_f64, "svf")
+            }
+            Self::Openness { kind, radius, directions, z } => {
+                let r = (*radius).clamp(8, 64);
+                let rw = width + 2 * r;
+                let rh = height + 2 * r;
+                let mut padded = vec![f32::NAN; rw * rh];
+                for py in 0..height {
+                    for px in 0..width {
+                        padded[(py + r) * rw + (px + r)] = bands[0][py * width + px] as f32;
+                    }
+                }
+                let out_f32 = cogzilla_kernel::eval_horizon_plane(
+                    &padded,
+                    width,
+                    height,
+                    r,
+                    pixel.0.abs().max(1e-9) as f32,
+                    pixel.1.abs().max(1e-9) as f32,
+                    cogzilla_raster::DemAlgorithm::Openness {
+                        kind: *kind,
+                        radius: r as u8,
+                        directions: (*directions).clamp(4, 32) as u8,
+                        z_factor: *z as f32,
+                    },
+                );
+                let out_f64 = out_f32
+                    .into_iter()
+                    .map(|v| if v.is_nan() { f64::NAN } else { f64::from(v) })
+                    .collect();
+                one(out_f64, "openness")
+            }
+            Self::Shadows { azimuth, altitude, radius, z, penumbra_deg } => {
+                let r = (*radius).clamp(8, 64);
+                let rw = width + 2 * r;
+                let rh = height + 2 * r;
+                let mut padded = vec![f32::NAN; rw * rh];
+                for py in 0..height {
+                    for px in 0..width {
+                        padded[(py + r) * rw + (px + r)] = bands[0][py * width + px] as f32;
+                    }
+                }
+                let out_f32 = cogzilla_kernel::eval_horizon_plane(
+                    &padded,
+                    width,
+                    height,
+                    r,
+                    pixel.0.abs().max(1e-9) as f32,
+                    pixel.1.abs().max(1e-9) as f32,
+                    cogzilla_raster::DemAlgorithm::Shadows {
+                        azimuth_deg: *azimuth as f32,
+                        altitude_deg: *altitude as f32,
+                        radius: r as u8,
+                        z_factor: *z as f32,
+                        penumbra_deg: *penumbra_deg as f32,
+                    },
+                );
+                let out_f64 = out_f32
+                    .into_iter()
+                    .map(|v| if v.is_nan() { f64::NAN } else { f64::from(v) })
+                    .collect();
+                one(out_f64, "shadows")
             }
             Self::Contours { increment, thickness, minz, maxz } => {
                 if n != 1 {
@@ -5594,9 +5824,14 @@ async fn feature_statistics(
             // arithmetic) keeps the raster's type, which `grayscale` comes back to.
             let whole = whole && (program.is_none() || canvas.iter().flatten().all(|v| v.is_nan() || v.fract() == 0.0));
             let mut pixel = ((bounds[2] - bounds[0]) / width as f64, (bounds[3] - bounds[1]) / height as f64);
-            if matches!(algorithm, BandAlgorithm::Curvature { .. }) && !mercator {
-                let (mx, my) = cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bounds[1] + bounds[3]));
-                pixel = (pixel.0 * mx, pixel.1 * my);
+            if algorithm.uses_ground_meters() {
+                if !mercator {
+                    let (mx, my) = cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bounds[1] + bounds[3]));
+                    pixel = (pixel.0 * mx, pixel.1 * my);
+                } else {
+                    let c = cogzilla_proj::mercator_cos_lat(0.5 * (bounds[1] + bounds[3]));
+                    pixel = (pixel.0 * c, pixel.1 * c);
+                }
             }
             // rio-tiler's feature image is masked outside the shape, and a gradient beside the
             // mask is masked too: the shape is burned on the grid before them. A `buffer` is
@@ -6142,60 +6377,31 @@ fn placed_as(mut resp: Resp, bounds: [f64; 4], epsg: u16, spelled: Option<&str>)
 }
 
 /// The NumPy array these routes write, as a GeoTIFF of the same values in the same type:
-/// what TiTiler's `.tif` is, the array with a place on the ground. One strip to a band,
-/// which is the order the array is already in; with `mask` the last band is the alpha.
-/// `None` when the bytes are not such an array.
-fn npy_as_geotiff(npy: &[u8], bounds: [f64; 4], epsg: u16, mask: bool) -> Option<Bytes> {
-    let head_len = usize::from(u16::from_le_bytes([*npy.get(8)?, *npy.get(9)?]));
-    let head = std::str::from_utf8(npy.get(10..10 + head_len)?).ok()?;
-    let data = npy.get(10 + head_len..)?;
-    let descr = head.split("'descr': '").nth(1)?.split('\'').next()?;
-    use crate::geotiff::{GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff};
-    let sample = match descr {
-        "|u1" => GeoTiffSample::U8,
-        "|i1" => GeoTiffSample::I8,
-        "<u2" => GeoTiffSample::U16,
-        "<i2" => GeoTiffSample::I16,
-        "<u4" => GeoTiffSample::U32,
-        "<i4" => GeoTiffSample::I32,
-        "<f4" => GeoTiffSample::F32,
-        "<f8" => GeoTiffSample::F64,
-        _ => return None,
-    };
-    let mut shape = head.split("'shape': (").nth(1)?.split(')').next()?.split(',').filter_map(|n| n.trim().parse::<usize>().ok());
-    let (bands, height, width) = (shape.next()?, shape.next()?, shape.next()?);
-    let strip = width.checked_mul(height)?.checked_mul(usize::from(sample.bits() / 8))?;
-    if bands == 0 || bands > 64 || strip == 0 || data.len() != strip.checked_mul(bands)? || u32::try_from(data.len()).is_err() {
-        return None;
-    }
-    let shown = bands - usize::from(mask && bands > 1);
-    // Three bands of bytes and no more are a colour picture, as GDAL writes them; otherwise
-    // the first is grey and the rest are extra, the mask an alpha that is not multiplied in.
-    let colour = shown == 3 && descr == "|u1";
-    let extra: Vec<u16> = (if colour { 3 } else { 1 }..bands).map(|band| if mask && band + 1 == bands { 2 } else { 0 }).collect();
-    // The array is band after band already: one strip a band, written as it is.
-    let spec = GeoTiffSpec {
-        width: u32::try_from(width).ok()?,
-        height: u32::try_from(height).ok()?,
-        bands: bands as u16,
-        sample,
-        sample_format_tag: true,
-        layout: GeoTiffLayout::Planar,
-        photometric: if colour { GeoTiffPhotometric::Rgb } else { GeoTiffPhotometric::MinIsBlack },
-        extra_samples: &extra,
-        nodata: None,
-        bbox: bounds,
-        epsg,
-    };
-    Some(write_geotiff(&spec, |out| out.extend_from_slice(data)))
+/// Turn a planar NumPy array (any of the 10 numeric NumPy dtypes including `int64`/`uint64`)
+/// into a GeoTIFF with `bounds`, `epsg`, and `options`. `None` when `npy` is invalid.
+fn npy_as_geotiff(
+    npy: &[u8],
+    bounds: [f64; 4],
+    epsg: u16,
+    mask: bool,
+    options: crate::geotiff::GeoTiffWriteOptions,
+) -> Option<Bytes> {
+    crate::geotiff::encode_geotiff_from_npy_with_options(npy, bounds, epsg, mask, options)
 }
 
 /// [`npy_as_geotiff`] of a route's answer when a GeoTIFF was asked for: the one place a
 /// tile, a `bbox` and a `feature` become one.
-fn as_geotiff(made: (Bytes, &'static str), tiff: bool, bounds: [f64; 4], epsg: u16, mask: bool) -> (Bytes, &'static str) {
+fn as_geotiff(
+    made: (Bytes, &'static str),
+    tiff: bool,
+    bounds: [f64; 4],
+    epsg: u16,
+    mask: bool,
+    options: crate::geotiff::GeoTiffWriteOptions,
+) -> (Bytes, &'static str) {
     if tiff
         && made.1 != super::GEOTIFF_CONTENT_TYPE
-        && let Some(body) = npy_as_geotiff(&made.0, bounds, epsg, mask)
+        && let Some(body) = npy_as_geotiff(&made.0, bounds, epsg, mask, options)
     {
         return (body, super::GEOTIFF_CONTENT_TYPE);
     }
@@ -7402,6 +7608,25 @@ async fn mosaic_route(
         }
         None => (body, pairs),
     };
+    if pq.has_temporal_windows()
+        && ctx.only.is_none()
+        && matches!(
+            rest,
+            ["tiles", _, _, _, _]
+                | ["bbox", _]
+                | ["bbox", _, _]
+                | ["point", _]
+                | ["statistics"]
+        )
+        || (pq.has_temporal_windows()
+            && ctx.only.is_none()
+            && rest.first().is_some_and(|f| *f == "feature" || f.starts_with("feature.")))
+    {
+        return bitemporal::handle_pgstac_temporal_mosaic(
+            ctx, pg, base, rec, rest, body, as_posted, pq, pairs,
+        )
+        .await;
+    }
     match rest {
         ["info"] => {
             let mut search = search_json(rec);

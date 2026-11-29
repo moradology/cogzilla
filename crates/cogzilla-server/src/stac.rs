@@ -600,21 +600,109 @@ pub fn stac_item_from_json(val: &serde_json::Value, item_uri: &str) -> StacItem 
     }
 }
 
-/// Where a `/stac`-style request gets its item: the `url` parameter, or an item the caller
-/// already holds (one read from pgSTAC).
+/// Maximum number of temporal epochs supported in a single multi-item `/stac/*` request.
+pub const MAX_STAC_EPOCHS: usize = 4;
+
+/// Maximum combined raster band slots across all epochs in a multi-item `/stac/*` expression.
+pub const MAX_STAC_EXPR_SLOTS: usize = 16;
+
+/// Where a `/stac`-style request gets its item(s): repeatable `?url=` parameters (`1..=4` epochs)
+/// or an item the caller already holds (one read from pgSTAC).
 #[derive(Clone)]
 pub enum StacSource {
-    Url(Option<String>),
+    Urls(Vec<String>),
     Item(Arc<StacItem>),
 }
 
 impl StacSource {
+    /// Construct a [`StacSource`] from `?url=` query values, enforcing `urls.len() <= MAX_STAC_EPOCHS`.
+    pub fn from_urls(urls: Vec<String>) -> Result<Self, EngineError> {
+        if urls.len() > MAX_STAC_EPOCHS {
+            return Err(EngineError::BadRequest(format!(
+                "too many STAC ?url= items ({}; max {MAX_STAC_EPOCHS})",
+                urls.len()
+            )));
+        }
+        Ok(Self::Urls(urls))
+    }
+
+    #[inline]
+    pub fn urls(&self) -> &[String] {
+        match self {
+            Self::Urls(u) => u.as_slice(),
+            Self::Item(_) => &[],
+        }
+    }
+
+    #[inline]
+    pub fn is_multi_epoch(&self) -> bool {
+        matches!(self, Self::Urls(u) if u.len() > 1)
+    }
+
+    /// Load a single STAC item (rejecting empty or multi-item sources on single-item-only paths).
     pub async fn load(self, engine: &TileEngine) -> Result<Arc<StacItem>, EngineError> {
         match self {
             StacSource::Item(item) => Ok(item),
-            StacSource::Url(url) => {
-                let u = url.ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
-                load_stac_item(&engine.stac_cache, &engine.store, &u).await
+            StacSource::Urls(mut urls) => match urls.len() {
+                0 => Err(EngineError::BadRequest("missing ?url=".into())),
+                1 => {
+                    let u = urls.pop().unwrap();
+                    load_stac_item(&engine.stac_cache, &engine.store, &u).await
+                }
+                n => Err(EngineError::BadRequest(format!(
+                    "this endpoint requires a single STAC ?url= (got {n})"
+                ))),
+            },
+        }
+    }
+
+    /// Load all STAC items (`1..=4`) concurrently via `JoinSet`, preserving deterministic epoch order (`t1..=tN`).
+    pub async fn load_epochs(&self, engine: &TileEngine) -> Result<Vec<Arc<StacItem>>, EngineError> {
+        match self {
+            StacSource::Item(item) => Ok(vec![item.clone()]),
+            StacSource::Urls(urls) => {
+                if urls.is_empty() {
+                    return Err(EngineError::BadRequest("missing ?url=".into()));
+                }
+                if urls.len() > MAX_STAC_EPOCHS {
+                    return Err(EngineError::BadRequest(format!(
+                        "too many STAC ?url= items ({}; max {MAX_STAC_EPOCHS})",
+                        urls.len()
+                    )));
+                }
+                if urls.len() == 1 {
+                    let item = load_stac_item(&engine.stac_cache, &engine.store, &urls[0]).await?;
+                    return Ok(vec![item]);
+                }
+                let n = urls.len();
+                let mut ordered: Vec<Option<Arc<StacItem>>> = vec![None; n];
+                let mut js = tokio::task::JoinSet::new();
+                for (idx, u) in urls.iter().enumerate() {
+                    cogzilla_io::check_uri_allowed(u)?;
+                    if let Some(hit) = engine.stac_cache.get(u) {
+                        ordered[idx] = Some(hit.clone());
+                        continue;
+                    }
+                    let u_c = u.clone();
+                    let store = engine.store.clone();
+                    js.spawn(async move {
+                        let raw_bytes = store.fetch_uri_bytes(&u_c, MAX_STAC_JSON_BYTES).await?;
+                        let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
+                            .map_err(|e| EngineError::BadRequest(format!("invalid STAC JSON: {e}")))?;
+                        let item = Arc::new(stac_item_from_json(&val, &u_c));
+                        Ok::<_, EngineError>((idx, u_c, item))
+                    });
+                }
+                while let Some(res) = js.join_next().await {
+                    let (idx, u_c, item) =
+                        res.map_err(|e| EngineError::BadRequest(format!("join error: {e}")))??;
+                    if engine.stac_cache.len() >= 1024 {
+                        engine.stac_cache.clear();
+                    }
+                    engine.stac_cache.insert(u_c, item.clone());
+                    ordered[idx] = Some(item);
+                }
+                Ok(ordered.into_iter().map(|o| o.unwrap()).collect())
             }
         }
     }
@@ -747,7 +835,7 @@ pub fn select_stac_asset_names(
 }
 
 /// Per-slot Zarr selection modifiers extracted from `assets=name|variable=...|group=...|sel=...`.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct StacZarrSlotOpts {
     pub(crate) variable: Option<String>,
     pub(crate) group: Option<String>,
@@ -1046,6 +1134,1094 @@ pub(crate) fn rewrite_stac_expr_with(
     Ok(out)
 }
 
+/// Spatial footprint rule across multiple temporal epochs or mosaic windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpochFootprintMode {
+    /// Standard change algebra (`t2_b1 - t1_b1`): require all referenced epochs to intersect.
+    Intersection,
+    /// `where(...)` (`Op::Where`) expression: evaluate over the union of referenced epochs.
+    Union,
+}
+
+/// One resolved asset slot in a multi-epoch STAC request, ordered deterministically by epoch.
+#[derive(Debug, Clone)]
+pub(crate) struct EpochAssetSelection {
+    pub(crate) epoch_1based: usize,
+    pub(crate) asset_name: String,
+    pub(crate) explicit_bidx: Option<Vec<u16>>,
+    pub(crate) own_expr: Option<String>,
+    pub(crate) zarr_opts: StacZarrSlotOpts,
+}
+
+/// Pre-open plan for a multi-epoch `/stac/*` request (`2..=4` epochs).
+#[derive(Debug, Clone)]
+pub(crate) struct MultiEpochPlan {
+    pub(crate) selections: Vec<EpochAssetSelection>,
+    /// Qualified `t{e}:{asset}` names matching `selections` 1:1.
+    pub(crate) qualified_names: Vec<String>,
+    /// Sorted, deduplicated 1-based epoch indices referenced by the expression (or all epochs).
+    pub(crate) referenced_epochs: Vec<usize>,
+    pub(crate) footprint_mode: EpochFootprintMode,
+    /// Placeholder rewritten expression (assuming 1 band per selection) when single-band, or
+    /// validated template before post-open band expansion.
+    pub(crate) rewritten_expr: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EpochToken {
+    /// `t{e}_{asset}` or `t{e}_{asset}_b{k}`
+    Asset {
+        epoch: usize,
+        asset: String,
+        band: Option<usize>,
+    },
+    /// `t{e}_b{k}`
+    Positional { epoch: usize, band: usize },
+}
+
+#[inline]
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_known_expr_keyword(ident: &str) -> bool {
+    matches!(
+        ident.to_ascii_lowercase().as_str(),
+        "pi" | "e" | "nan" | "inf" | "true" | "false" | "and" | "or" | "not"
+    )
+}
+
+/// Parse an epoch prefix `t{e}_` at the start of `s`, returning `(epoch_1based, prefix_byte_len)`
+/// whenever `s` starts with `t` followed by 1+ ASCII digits and `_`.
+fn parse_epoch_prefix(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b't') {
+        return None;
+    }
+    let mut j = 1usize;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == 1 || bytes.get(j) != Some(&b'_') {
+        return None;
+    }
+    let epoch = s[1..j].parse::<usize>().ok()?;
+    Some((epoch, j + 1))
+}
+
+/// Scan an expression in a single longest-match pass for `t{e}_{asset}`, `t{e}_{asset}_b{k}`,
+/// and `t{e}_b{k}` tokens, rewriting each token using `resolve_token`.
+fn scan_and_rewrite_multi_epoch_expr(
+    expr: &str,
+    items: &[Arc<StacItem>],
+    mut resolve_token: impl FnMut(&EpochToken) -> Result<usize, EngineError>,
+) -> Result<(String, Vec<EpochToken>), EngineError> {
+    let n_epochs = items.len();
+    let per_epoch_sorted: Vec<Vec<&str>> = items
+        .iter()
+        .map(|it| {
+            let mut keys: Vec<&str> = it.assets.keys().map(String::as_str).collect();
+            keys.sort_by_key(|s| std::cmp::Reverse(s.len()));
+            keys
+        })
+        .collect();
+
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut tokens: Vec<EpochToken> = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+        if !prev_is_ident && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            let rest = &expr[i..];
+            if let Some((epoch, prefix_len)) = parse_epoch_prefix(rest) {
+                if epoch == 0 || epoch > n_epochs {
+                    return Err(EngineError::BadRequest(format!(
+                        "expression references epoch t{epoch}, but only {n_epochs} STAC ?url= items were provided"
+                    )));
+                }
+                let after = &rest[prefix_len..];
+                let after_off = i + prefix_len;
+                let known = &per_epoch_sorted[epoch - 1];
+
+                // 1. Bare `t{e}_{asset}` longest-first (so literal `b1` / `red_b1` wins over prefix).
+                if let Some(&asset) = known.iter().find(|&&name| {
+                    after.starts_with(name)
+                        && !bytes.get(after_off + name.len()).is_some_and(|&c| is_ident_byte(c))
+                }) {
+                    let tok = EpochToken::Asset {
+                        epoch,
+                        asset: asset.to_string(),
+                        band: None,
+                    };
+                    let slot = resolve_token(&tok)?;
+                    out.push('b');
+                    out.push_str(&slot.to_string());
+                    tokens.push(tok);
+                    i = after_off + asset.len();
+                    continue;
+                }
+
+                // 2. `t{e}_{asset}_b{k}` longest-first.
+                let mut matched_asset_band: Option<(EpochToken, usize)> = None;
+                for &asset in known {
+                    if !after.starts_with(asset) {
+                        continue;
+                    }
+                    let b_off = after_off + asset.len();
+                    if bytes.get(b_off) == Some(&b'_')
+                        && matches!(bytes.get(b_off + 1), Some(b'b' | b'B'))
+                    {
+                        let mut j = b_off + 2;
+                        while j < bytes.len() && bytes[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        if j > b_off + 2 && !bytes.get(j).is_some_and(|&c| is_ident_byte(c)) {
+                            let band_k = expr[b_off + 2..j].parse::<usize>().map_err(|_| {
+                                EngineError::BadRequest(format!(
+                                    "invalid band index in 't{epoch}_{asset}_b{}'",
+                                    &expr[b_off + 2..j]
+                                ))
+                            })?;
+                            if band_k == 0 {
+                                return Err(EngineError::BadRequest(format!(
+                                    "band index in 't{epoch}_{asset}_b0' must be >= 1"
+                                )));
+                            }
+                            matched_asset_band = Some((
+                                EpochToken::Asset {
+                                    epoch,
+                                    asset: asset.to_string(),
+                                    band: Some(band_k),
+                                },
+                                j,
+                            ));
+                            break;
+                        }
+                    }
+                }
+                if let Some((tok, next_i)) = matched_asset_band {
+                    let slot = resolve_token(&tok)?;
+                    out.push('b');
+                    out.push_str(&slot.to_string());
+                    tokens.push(tok);
+                    i = next_i;
+                    continue;
+                }
+
+                // 3. Positional `t{e}_b{k}` when no literal asset named `b{k}` matched above.
+                if matches!(after.as_bytes().first(), Some(b'b' | b'B')) {
+                    let mut j = after_off + 1;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j > after_off + 1 && !bytes.get(j).is_some_and(|&c| is_ident_byte(c)) {
+                        let band_k = expr[after_off + 1..j].parse::<usize>().map_err(|_| {
+                            EngineError::BadRequest(format!(
+                                "invalid positional band index in 't{epoch}_{}'",
+                                &expr[after_off..j]
+                            ))
+                        })?;
+                        if band_k == 0 {
+                            return Err(EngineError::BadRequest(format!(
+                                "band index in 't{epoch}_b0' must be >= 1"
+                            )));
+                        }
+                        let tok = EpochToken::Positional {
+                            epoch,
+                            band: band_k,
+                        };
+                        let slot = resolve_token(&tok)?;
+                        out.push('b');
+                        out.push_str(&slot.to_string());
+                        tokens.push(tok);
+                        i = j;
+                        continue;
+                    }
+                }
+
+                // 4. Unmatched `t{e}_{unknown}` fails loud with 404.
+                let mut end = after_off;
+                while end < bytes.len() && is_ident_byte(bytes[end]) {
+                    end += 1;
+                }
+                let missing = &expr[after_off..end];
+                return Err(EngineError::NotFound(format!(
+                    "STAC asset '{missing}' not found in epoch t{epoch} (available: {:?})",
+                    items[epoch - 1].assets.keys().collect::<Vec<_>>()
+                )));
+            }
+
+            // Not an epoch-prefixed token: read whole identifier.
+            let mut j = i + 1;
+            while j < bytes.len() && is_ident_byte(bytes[j]) {
+                j += 1;
+            }
+            let ident = &expr[i..j];
+            let mut ws = j;
+            while ws < bytes.len() && bytes[ws].is_ascii_whitespace() {
+                ws += 1;
+            }
+            let is_call = bytes.get(ws) == Some(&b'(');
+            if !is_call && !is_known_expr_keyword(ident) {
+                let is_bare_band = ident
+                    .strip_prefix(['b', 'B'])
+                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()));
+                if is_bare_band {
+                    return Err(EngineError::BadRequest(format!(
+                        "multi-epoch STAC expression must qualify band '{ident}' with an epoch prefix (e.g. t1_{ident}, t2_{ident})"
+                    )));
+                }
+                if items.iter().any(|it| it.assets.contains_key(ident)) {
+                    return Err(EngineError::BadRequest(format!(
+                        "multi-epoch STAC expression must qualify asset '{ident}' with an epoch prefix (e.g. t1_{ident}, t2_{ident})"
+                    )));
+                }
+            }
+            out.push_str(ident);
+            i = j;
+            continue;
+        }
+        let ch = expr[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok((out, tokens))
+}
+
+/// Detect whether any `;`-separated part of a rewritten expression uses `Op::Where` and validate syntax.
+pub(crate) fn classify_footprint_mode_and_validate(
+    rewritten_expr: &str,
+) -> Result<EpochFootprintMode, EngineError> {
+    let mut uses_where = false;
+    for part in rewritten_expr.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let prog = cogzilla_kernel::ExprProgram::compile(part).map_err(EngineError::BadRequest)?;
+        if prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where) {
+            uses_where = true;
+        }
+    }
+    Ok(if uses_where {
+        EpochFootprintMode::Union
+    } else {
+        EpochFootprintMode::Intersection
+    })
+}
+
+/// Plan a multi-epoch `/stac/*` request (`items.len() in 2..=4`) BEFORE opening any raster assets:
+/// resolves per-epoch asset selections, enforces the `<= 16`-slot ceiling, classifies `Intersection`
+/// vs `Union` (`Op::Where`), and produces deterministic `t{e}:{asset}` labels.
+pub(crate) fn plan_multi_epoch_stac(
+    items: &[Arc<StacItem>],
+    asset_entries: &[crate::http::query::AssetEntry],
+    asset_bidx_by_name: &[(String, Vec<u16>)],
+    expr_raw: Option<&str>,
+    top_bidx: &[u16],
+) -> Result<MultiEpochPlan, EngineError> {
+    let n_epochs = items.len();
+    if n_epochs == 0 {
+        return Err(EngineError::BadRequest("missing STAC items".into()));
+    }
+    if n_epochs > MAX_STAC_EPOCHS {
+        return Err(EngineError::BadRequest(format!(
+            "too many STAC ?url= items ({n_epochs}; max {MAX_STAC_EPOCHS})"
+        )));
+    }
+
+    // First scan expression (if any) with placeholder slot 1 to extract referenced tokens and
+    // verify syntax / `Op::Where` / epoch bounds before touching any COG/Zarr files.
+    let mut expr_tokens: Vec<EpochToken> = Vec::new();
+    let mut footprint_mode = EpochFootprintMode::Intersection;
+    if let Some(expr) = expr_raw {
+        let (placeholder_rw, tokens) = scan_and_rewrite_multi_epoch_expr(expr, items, |_| Ok(1))?;
+        footprint_mode = classify_footprint_mode_and_validate(&placeholder_rw)?;
+        expr_tokens = tokens;
+    }
+
+    let mut referenced_epochs: Vec<usize> = Vec::new();
+    for tok in &expr_tokens {
+        let e = match tok {
+            EpochToken::Asset { epoch, .. } | EpochToken::Positional { epoch, .. } => *epoch,
+        };
+        if !referenced_epochs.contains(&e) {
+            referenced_epochs.push(e);
+        }
+    }
+    if referenced_epochs.is_empty() {
+        referenced_epochs = (1..=n_epochs).collect();
+    } else {
+        referenced_epochs.sort_unstable();
+    }
+
+    // Build per-epoch asset selection list in deterministic `(epoch, order)` order.
+    let mut selections: Vec<EpochAssetSelection> = Vec::new();
+    let lookup_named_bidx = |name: &str| -> Option<Vec<u16>> {
+        asset_bidx_by_name
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, b)| b.clone())
+    };
+    let push_selection = |out: &mut Vec<EpochAssetSelection>,
+                          epoch: usize,
+                          asset_name: &str,
+                          entry: Option<&crate::http::query::AssetEntry>|
+     -> Result<(), EngineError> {
+        let item = &items[epoch - 1];
+        if !item.assets.contains_key(asset_name) {
+            return Err(EngineError::NotFound(format!(
+                "STAC asset '{asset_name}' not found in epoch t{epoch} (available: {:?})",
+                item.assets.keys().collect::<Vec<_>>()
+            )));
+        }
+        let explicit_bidx = entry
+            .and_then(|e| e.bands.clone())
+            .or_else(|| lookup_named_bidx(asset_name))
+            .or_else(|| {
+                if !top_bidx.is_empty() && asset_entries.len() <= 1 {
+                    Some(top_bidx.to_vec())
+                } else {
+                    None
+                }
+            });
+        let zarr_opts = entry
+            .map(|e| StacZarrSlotOpts {
+                variable: e.variable.clone(),
+                group: e.group.clone(),
+                sel: e.sel.clone(),
+                bidx_0based: explicit_bidx
+                    .as_ref()
+                    .and_then(|b| b.first())
+                    .map(|&v| u64::from(v.saturating_sub(1))),
+            })
+            .unwrap_or_default();
+        out.push(EpochAssetSelection {
+            epoch_1based: epoch,
+            asset_name: asset_name.to_string(),
+            explicit_bidx,
+            own_expr: entry.and_then(|e| e.expression.clone()),
+            zarr_opts,
+        });
+        Ok(())
+    };
+
+    if asset_entries.is_empty() {
+        if expr_tokens.is_empty() {
+            return Err(EngineError::BadRequest(
+                "missing ?assets= (or epoch-qualified tokens in ?expression=)".into(),
+            ));
+        }
+        // Group referenced assets by epoch in item asset order (or discovery order) to stay deterministic.
+        for &epoch in &referenced_epochs {
+            let item = &items[epoch - 1];
+            let mut epoch_assets: Vec<String> = Vec::new();
+            for tok in &expr_tokens {
+                match tok {
+                    EpochToken::Asset {
+                        epoch: te,
+                        asset,
+                        ..
+                    } if *te == epoch && !epoch_assets.contains(asset) => {
+                        epoch_assets.push(asset.clone());
+                    }
+                    EpochToken::Positional { epoch: te, .. } if *te == epoch => {
+                        if item.assets.len() == 1 {
+                            let sole = item.assets.keys().next().unwrap().clone();
+                            if !epoch_assets.contains(&sole) {
+                                epoch_assets.push(sole);
+                            }
+                        } else {
+                            return Err(EngineError::BadRequest(format!(
+                                "missing ?assets= for positional band token 't{epoch}_b...' when epoch t{epoch} has {} assets",
+                                item.assets.len()
+                            )));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for asset in epoch_assets {
+                push_selection(&mut selections, epoch, &asset, None)?;
+            }
+        }
+    } else {
+        // Check if any entry is epoch-qualified (`t{e}_{sub}`).
+        let mut epoch_specific: Vec<(usize, String, &crate::http::query::AssetEntry)> = Vec::new();
+        let mut shared: Vec<&crate::http::query::AssetEntry> = Vec::new();
+        for entry in asset_entries {
+            if entry.name == ":all:" {
+                shared.push(entry);
+            } else if let Some((e, plen)) = parse_epoch_prefix(&entry.name)
+                && e >= 1
+                && e <= n_epochs
+            {
+                let sub = &entry.name[plen..];
+                if !items.iter().all(|it| it.assets.contains_key(&entry.name))
+                    && items[e - 1].assets.contains_key(sub)
+                {
+                    epoch_specific.push((e, sub.to_string(), entry));
+                } else {
+                    shared.push(entry);
+                }
+            } else {
+                shared.push(entry);
+            }
+        }
+        for &epoch in &referenced_epochs {
+            for entry in &shared {
+                if entry.name == ":all:" {
+                    for key in items[epoch - 1].assets.keys() {
+                        push_selection(&mut selections, epoch, key, None)?;
+                    }
+                } else {
+                    push_selection(&mut selections, epoch, &entry.name, Some(entry))?;
+                }
+            }
+            for (te, sub, entry) in &epoch_specific {
+                if *te == epoch {
+                    push_selection(&mut selections, epoch, sub, Some(entry))?;
+                }
+            }
+        }
+        // Verify every `EpochToken::Asset` referenced in `expr_raw` is present in `selections`.
+        for tok in &expr_tokens {
+            if let EpochToken::Asset { epoch, asset, .. } = tok
+                && !selections
+                    .iter()
+                    .any(|s| s.epoch_1based == *epoch && s.asset_name == *asset)
+            {
+                return Err(EngineError::BadRequest(format!(
+                    "expression references 't{epoch}_{asset}' which is not included in ?assets="
+                )));
+            }
+        }
+    }
+
+    if selections.is_empty() {
+        return Err(EngineError::BadRequest(
+            "no STAC assets resolved across epochs".into(),
+        ));
+    }
+
+    // Pre-open slot ceiling check (each selection contributes at least explicit_bidx.len() or 1 slot).
+    let min_slots: usize = selections
+        .iter()
+        .map(|s| s.explicit_bidx.as_ref().map_or(1, |b| b.len().max(1)))
+        .sum();
+    if min_slots > MAX_STAC_EXPR_SLOTS {
+        return Err(EngineError::BadRequest(format!(
+            "too many STAC slots across epochs ({min_slots}; max {MAX_STAC_EXPR_SLOTS})"
+        )));
+    }
+
+    let qualified_names: Vec<String> = selections
+        .iter()
+        .map(|s| format!("t{}:{}", s.epoch_1based, s.asset_name))
+        .collect();
+
+    // Compute a preliminary rewritten expression when all selections are 1-band-slot.
+    let rewritten_expr = if let Some(expr) = expr_raw {
+        let mut sel_offsets = Vec::with_capacity(selections.len());
+        let mut at = 0usize;
+        for s in &selections {
+            sel_offsets.push(at);
+            at += s.explicit_bidx.as_ref().map_or(1, Vec::len);
+        }
+        let (rw, _) = scan_and_rewrite_multi_epoch_expr(expr, items, |tok| match tok {
+            EpochToken::Asset {
+                epoch,
+                asset,
+                band,
+            } => {
+                let idx = selections
+                    .iter()
+                    .position(|s| s.epoch_1based == *epoch && s.asset_name == *asset)
+                    .ok_or_else(|| {
+                        EngineError::BadRequest(format!(
+                            "asset 't{epoch}_{asset}' not in selections"
+                        ))
+                    })?;
+                let k = band.unwrap_or(1);
+                if let Some(ref b) = selections[idx].explicit_bidx {
+                    let pos = b.iter().position(|&v| usize::from(v) == k).ok_or_else(|| {
+                        EngineError::BadRequest(format!(
+                            "band {k} of 't{epoch}:{asset}' is not selected in |bidx="
+                        ))
+                    })?;
+                    Ok(sel_offsets[idx] + pos + 1)
+                } else {
+                    Ok(sel_offsets[idx] + k)
+                }
+            }
+            EpochToken::Positional { epoch, band } => {
+                let epoch_sels: Vec<usize> = selections
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.epoch_1based == *epoch)
+                    .map(|(i, _)| i)
+                    .collect();
+                if epoch_sels.len() == 1 {
+                    let idx = epoch_sels[0];
+                    Ok(sel_offsets[idx] + band)
+                } else if *band <= epoch_sels.len() {
+                    let idx = epoch_sels[band - 1];
+                    Ok(sel_offsets[idx] + 1)
+                } else {
+                    Err(EngineError::BadRequest(format!(
+                        "positional band t{epoch}_b{band} out of range (epoch t{epoch} has {} selections)",
+                        epoch_sels.len()
+                    )))
+                }
+            }
+        })?;
+        Some(rw)
+    } else {
+        None
+    };
+
+    Ok(MultiEpochPlan {
+        selections,
+        qualified_names,
+        referenced_epochs,
+        footprint_mode,
+        rewritten_expr,
+    })
+}
+
+/// Concurrently open all selected COG/Zarr assets across epochs via `JoinSet`.
+pub(crate) async fn open_multi_epoch_assets(
+    engine: &TileEngine,
+    items: &[Arc<StacItem>],
+    plan: &MultiEpochPlan,
+    top_variable: Option<&str>,
+    top_group: Option<&str>,
+    top_sel: &[String],
+    decode_times: bool,
+    nodata: Option<f32>,
+    require_pinned: bool,
+) -> Result<ResolvedAssets, EngineError> {
+    let mut js = tokio::task::JoinSet::new();
+    let n = plan.selections.len();
+    for (idx, sel) in plan.selections.iter().enumerate() {
+        let item = &items[sel.epoch_1based - 1];
+        let meta = item
+            .assets
+            .get(&sel.asset_name)
+            .ok_or_else(|| {
+                EngineError::NotFound(format!(
+                    "STAC asset '{}' not found in epoch t{}",
+                    sel.asset_name, sel.epoch_1based
+                ))
+            })?
+            .clone();
+        let cube_hint: Option<Vec<String>> = (!item.cube_data_variables.is_empty())
+            .then(|| item.cube_data_variables.clone());
+        let store = engine.store.clone();
+        let slot_opt = sel.zarr_opts.clone();
+        let top_var_s = top_variable.map(str::to_string);
+        let top_grp_s = top_group.map(str::to_string);
+        let top_sel_v = top_sel.to_vec();
+        js.spawn(async move {
+            match meta.format {
+                AssetFormat::Cog => {
+                    let cog = store
+                        .open_uri(&meta.href)
+                        .await
+                        .map_err(|e| crate::engine::asset_fetch_error(&meta.href, e))?;
+                    Ok::<_, EngineError>((idx, StacRasterAsset::Cog(store.with_nodata(&cog, nodata))))
+                }
+                AssetFormat::Zarr => {
+                    let kw_var = meta
+                        .open_kwargs
+                        .as_ref()
+                        .and_then(|kw| kw.get("variable"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let kw_grp = meta
+                        .open_kwargs
+                        .as_ref()
+                        .and_then(|kw| kw.get("group"))
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let var_hint = slot_opt.variable.or(kw_var).or(top_var_s);
+                    let grp_hint = slot_opt.group.or(kw_grp).or(top_grp_s);
+                    let zsel = if slot_opt.sel.is_empty() {
+                        top_sel_v
+                    } else {
+                        slot_opt.sel
+                    };
+                    let effective_cube_hint: Option<&[String]> =
+                        if !meta.cube_data_variables.is_empty() {
+                            Some(meta.cube_data_variables.as_slice())
+                        } else {
+                            cube_hint.as_deref()
+                        };
+                    let zarr = crate::http::zarr::open_zarr_asset(
+                        &store,
+                        &meta.href,
+                        var_hint.as_deref(),
+                        grp_hint.as_deref(),
+                        &zsel,
+                        slot_opt.bidx_0based,
+                        decode_times,
+                        effective_cube_hint,
+                        require_pinned,
+                    )
+                    .await?;
+                    Ok::<_, EngineError>((idx, StacRasterAsset::Zarr(zarr)))
+                }
+            }
+        });
+    }
+    let mut opened: Vec<Option<StacRasterAsset>> = vec![None; n];
+    while let Some(res) = js.join_next().await {
+        let (idx, asset) = res.map_err(|e| EngineError::BadRequest(format!("join error: {e}")))??;
+        opened[idx] = Some(asset);
+    }
+    let resolved_vec: Vec<StacRasterAsset> = opened.into_iter().map(|o| o.unwrap()).collect();
+    if resolved_vec.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
+        Ok(ResolvedAssets::AllCog(
+            resolved_vec
+                .into_iter()
+                .map(|a| match a {
+                    StacRasterAsset::Cog(c) => c,
+                    StacRasterAsset::Zarr(_) => unreachable!(),
+                })
+                .collect(),
+        ))
+    } else {
+        Ok(ResolvedAssets::Mixed(resolved_vec))
+    }
+}
+
+/// Compute the 1-based epoch index of each post-expansion slot returned by [`finalize_multi_epoch_expr`].
+pub(crate) fn multi_epoch_slot_epochs(
+    plan: &MultiEpochPlan,
+    pre_expansion_assets: &[StacRasterAsset],
+    asset_as_band: bool,
+) -> Vec<usize> {
+    let all_single_band = plan.selections.iter().zip(pre_expansion_assets).all(|(sel, asset)| {
+        match &sel.explicit_bidx {
+            Some(b) => b.as_slice() == [1],
+            None => asset_as_band || asset.band_count() <= 1,
+        }
+    });
+    if all_single_band {
+        return plan.selections.iter().map(|s| s.epoch_1based).collect();
+    }
+    let mut out = Vec::new();
+    for (sel, asset) in plan.selections.iter().zip(pre_expansion_assets) {
+        let count = match &sel.explicit_bidx {
+            Some(b) => b.len(),
+            None if asset_as_band => 1,
+            None => asset.band_count().max(1) as usize,
+        };
+        for _ in 0..count {
+            out.push(sel.epoch_1based);
+        }
+    }
+    out
+}
+
+/// Finalize slot expansion and exact `b1..bN` expression rewriting once all multi-epoch
+/// assets have been opened and their actual band counts are known.
+pub(crate) fn finalize_multi_epoch_expr(
+    items: &[Arc<StacItem>],
+    plan: &MultiEpochPlan,
+    assets: Vec<StacRasterAsset>,
+    expr_raw: Option<&str>,
+    asset_as_band: bool,
+) -> Result<(Vec<StacRasterAsset>, Option<Vec<u16>>, Option<String>, Vec<String>), EngineError> {
+    if assets.len() != plan.selections.len() {
+        return Err(EngineError::BadRequest(
+            "multi-epoch asset count mismatch".into(),
+        ));
+    }
+    let mut picked: Vec<Vec<u16>> = Vec::with_capacity(assets.len());
+    for (sel, asset) in plan.selections.iter().zip(&assets) {
+        let nb = asset.band_count();
+        let bands = match &sel.explicit_bidx {
+            Some(b) => {
+                if let Some(&bad_b) = b.iter().find(|&&v| v == 0 || v > nb) {
+                    return Err(EngineError::BadRequest(format!(
+                        "band {bad_b} out of range for 't{}:{}' (dataset has {nb} bands)",
+                        sel.epoch_1based, sel.asset_name
+                    )));
+                }
+                b.clone()
+            }
+            None if asset_as_band => {
+                if nb != 1 {
+                    return Err(EngineError::BadRequest(format!(
+                        "Can't use `asset_as_band` for multibands asset ('t{}:{}' gives {nb} bands)",
+                        sel.epoch_1based, sel.asset_name
+                    )));
+                }
+                vec![1]
+            }
+            None => (1..=nb).collect(),
+        };
+        picked.push(bands);
+    }
+
+    let total_slots: usize = picked.iter().map(Vec::len).sum();
+    if total_slots > MAX_STAC_EXPR_SLOTS {
+        return Err(EngineError::BadRequest(format!(
+            "{total_slots} bands across STAC epochs exceed maximum {MAX_STAC_EXPR_SLOTS} slots; select fewer assets or use |bidx="
+        )));
+    }
+    if expr_raw.is_none() && total_slots > 15 {
+        return Err(EngineError::BadRequest(format!(
+            "{total_slots} bands across STAC epochs exceed the 15 output bands allowed without ?expression="
+        )));
+    }
+
+    let mut offsets = Vec::with_capacity(picked.len());
+    let mut at = 0usize;
+    for b in &picked {
+        offsets.push(at);
+        at += b.len();
+    }
+
+    let mut slot_descriptions = Vec::with_capacity(total_slots);
+    for (sel, bands) in plan.selections.iter().zip(&picked) {
+        for &b in bands {
+            if asset_as_band {
+                slot_descriptions.push(format!("t{}:{}", sel.epoch_1based, sel.asset_name));
+            } else {
+                slot_descriptions.push(format!("t{}:{}_b{b}", sel.epoch_1based, sel.asset_name));
+            }
+        }
+    }
+
+    let rewritten_expr = if let Some(expr) = expr_raw {
+        let (rw, _) = scan_and_rewrite_multi_epoch_expr(expr, items, |tok| match tok {
+            EpochToken::Asset {
+                epoch,
+                asset,
+                band,
+            } => {
+                let idx = plan
+                    .selections
+                    .iter()
+                    .position(|s| s.epoch_1based == *epoch && s.asset_name == *asset)
+                    .ok_or_else(|| {
+                        EngineError::BadRequest(format!(
+                            "asset 't{epoch}_{asset}' not in selections"
+                        ))
+                    })?;
+                let k = band.unwrap_or(1);
+                let pos = picked[idx]
+                    .iter()
+                    .position(|&b| usize::from(b) == k)
+                    .ok_or_else(|| {
+                        EngineError::BadRequest(format!(
+                            "band {k} of 't{epoch}:{asset}' is out of range or not read"
+                        ))
+                    })?;
+                Ok(offsets[idx] + pos + 1)
+            }
+            EpochToken::Positional { epoch, band } => {
+                let mut epoch_slots = Vec::new();
+                for (idx, s) in plan.selections.iter().enumerate() {
+                    if s.epoch_1based == *epoch {
+                        for pos in 0..picked[idx].len() {
+                            epoch_slots.push(offsets[idx] + pos + 1);
+                        }
+                    }
+                }
+                epoch_slots.get(band - 1).copied().ok_or_else(|| {
+                    EngineError::BadRequest(format!(
+                        "band t{epoch}_b{band} out of range (epoch t{epoch} has {} bands)",
+                        epoch_slots.len()
+                    ))
+                })
+            }
+        })?;
+        Some(rw)
+    } else {
+        None
+    };
+
+    if picked.iter().all(|b| b.as_slice() == [1]) {
+        return Ok((assets, None, rewritten_expr, slot_descriptions));
+    }
+    let mut expanded_assets = Vec::with_capacity(total_slots);
+    let mut slot_bands = Vec::with_capacity(total_slots);
+    for (asset, bands) in assets.into_iter().zip(picked) {
+        for b in bands {
+            expanded_assets.push(asset.clone());
+            slot_bands.push(b);
+        }
+    }
+    Ok((
+        expanded_assets,
+        Some(slot_bands),
+        rewritten_expr,
+        slot_descriptions,
+    ))
+}
+
+/// Pre-inspect a dual/multi-window mosaic expression before reading any scene rasters.
+/// Validates epoch bounds (`1..=n_epochs`), rejects bare unqualified `b1`/`b2` tokens when
+/// `n_epochs > 1`, and returns `(footprint_mode, sorted_referenced_epochs)`.
+pub(crate) fn inspect_temporal_window_expr(
+    expr: &str,
+    n_epochs: usize,
+) -> Result<(EpochFootprintMode, Vec<usize>), EngineError> {
+    if n_epochs == 0 || n_epochs > MAX_STAC_EPOCHS {
+        return Err(EngineError::BadRequest(format!(
+            "temporal window count ({n_epochs}) must be in 1..={MAX_STAC_EPOCHS}"
+        )));
+    }
+    let bytes = expr.as_bytes();
+    let mut dummy = String::with_capacity(expr.len());
+    let mut referenced_epochs: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+        if !prev_is_ident && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            if let Some((epoch, prefix_len)) = parse_epoch_prefix(&expr[i..]) {
+                if epoch == 0 || epoch > n_epochs {
+                    return Err(EngineError::BadRequest(format!(
+                        "expression references temporal window t{epoch}, but only {n_epochs} windows were provided"
+                    )));
+                }
+                if !referenced_epochs.contains(&epoch) {
+                    referenced_epochs.push(epoch);
+                }
+                dummy.push_str("b1");
+                i += prefix_len;
+                while i < bytes.len() && is_ident_byte(bytes[i]) {
+                    i += 1;
+                }
+                continue;
+            }
+            let mut j = i + 1;
+            while j < bytes.len() && is_ident_byte(bytes[j]) {
+                j += 1;
+            }
+            let ident = &expr[i..j];
+            let mut ws = j;
+            while ws < bytes.len() && bytes[ws].is_ascii_whitespace() {
+                ws += 1;
+            }
+            let is_call = bytes.get(ws) == Some(&b'(');
+            if n_epochs > 1 && !is_call && !is_known_expr_keyword(ident) {
+                let is_bare_band = ident
+                    .strip_prefix(['b', 'B'])
+                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()));
+                if is_bare_band {
+                    return Err(EngineError::BadRequest(format!(
+                        "dual-window mosaic expression must qualify band '{ident}' with a window prefix (e.g. t1_{ident}, t2_{ident})"
+                    )));
+                }
+            }
+            dummy.push_str(ident);
+            i = j;
+            continue;
+        }
+        let ch = expr[i..].chars().next().unwrap();
+        dummy.push(ch);
+        i += ch.len_utf8();
+    }
+    if referenced_epochs.is_empty() {
+        referenced_epochs = (1..=n_epochs).collect();
+    } else {
+        referenced_epochs.sort_unstable();
+    }
+    let mode = classify_footprint_mode_and_validate(&dummy)?;
+    Ok((mode, referenced_epochs))
+}
+
+/// Rewrite a dual/multi-window mosaic expression (`t{e}_b{k}`, or `t{e}_{asset}[_b{k}]` when
+/// `asset_names` is supplied) into flat `b1..bN` indices over the concatenated epoch composite
+/// planes (`window_bands[0]` for `t1`, `window_bands[1]` for `t2`, ...), enforcing `<= 16` slots
+/// and returning `(rewritten_expr, footprint_mode, referenced_epochs_1based)`.
+pub(crate) fn rewrite_temporal_window_expr(
+    expr: &str,
+    window_bands: &[usize],
+    asset_names: Option<&[String]>,
+) -> Result<(String, EpochFootprintMode, Vec<usize>), EngineError> {
+    let n_epochs = window_bands.len();
+    if n_epochs == 0 || n_epochs > MAX_STAC_EPOCHS {
+        return Err(EngineError::BadRequest(format!(
+            "temporal window count ({n_epochs}) must be in 1..={MAX_STAC_EPOCHS}"
+        )));
+    }
+    let total_slots: usize = window_bands.iter().sum();
+    if total_slots > MAX_STAC_EXPR_SLOTS {
+        return Err(EngineError::BadRequest(format!(
+            "{total_slots} bands across temporal windows exceed maximum {MAX_STAC_EXPR_SLOTS} slots"
+        )));
+    }
+    let mut offsets = Vec::with_capacity(n_epochs);
+    let mut acc = 0usize;
+    for &nb in window_bands {
+        offsets.push(acc);
+        acc += nb;
+    }
+
+    let mut sorted_assets: Vec<(usize, &str)> = asset_names
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (i, n.as_str()))
+        .collect();
+    sorted_assets.sort_by_key(|&(_, s)| std::cmp::Reverse(s.len()));
+
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut referenced_epochs: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+        if !prev_is_ident && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            let rest = &expr[i..];
+            if let Some((epoch, prefix_len)) = parse_epoch_prefix(rest) {
+                if epoch == 0 || epoch > n_epochs {
+                    return Err(EngineError::BadRequest(format!(
+                        "expression references temporal window t{epoch}, but only {n_epochs} windows were provided"
+                    )));
+                }
+                if !referenced_epochs.contains(&epoch) {
+                    referenced_epochs.push(epoch);
+                }
+                let after_off = i + prefix_len;
+                let after = &expr[after_off..];
+                let win_nb = window_bands[epoch - 1];
+
+                // 1. Optional asset-name match (`t{e}_{asset}` or `t{e}_{asset}_b{k}`) when `asset_names` provided.
+                let mut matched_asset: Option<(usize, usize)> = None;
+                if !sorted_assets.is_empty() {
+                    if let Some(&(a_idx, name)) = sorted_assets.iter().find(|&&(_, name)| {
+                        after.starts_with(name)
+                            && !bytes.get(after_off + name.len()).is_some_and(|&c| is_ident_byte(c))
+                    }) {
+                        let slot = a_idx + 1;
+                        if slot > win_nb {
+                            return Err(EngineError::BadRequest(format!(
+                                "asset 't{epoch}_{name}' band {slot} out of range for window t{epoch} ({win_nb} bands)"
+                            )));
+                        }
+                        matched_asset = Some((offsets[epoch - 1] + slot, after_off + name.len()));
+                    } else {
+                        for &(a_idx, name) in &sorted_assets {
+                            if !after.starts_with(name) {
+                                continue;
+                            }
+                            let b_off = after_off + name.len();
+                            if bytes.get(b_off) == Some(&b'_')
+                                && matches!(bytes.get(b_off + 1), Some(b'b' | b'B'))
+                            {
+                                let mut j = b_off + 2;
+                                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                                    j += 1;
+                                }
+                                if j > b_off + 2 && !bytes.get(j).is_some_and(|&c| is_ident_byte(c))
+                                {
+                                    let band_k =
+                                        expr[b_off + 2..j].parse::<usize>().unwrap_or(0);
+                                    if band_k == 0 {
+                                        return Err(EngineError::BadRequest(format!(
+                                            "band index in 't{epoch}_{name}_b0' must be >= 1"
+                                        )));
+                                    }
+                                    let slot = if sorted_assets.len() == 1 {
+                                        band_k
+                                    } else if band_k == 1 {
+                                        a_idx + 1
+                                    } else {
+                                        return Err(EngineError::BadRequest(format!(
+                                            "multi-asset expression 't{epoch}_{name}_b{band_k}' with band != 1 is not supported"
+                                        )));
+                                    };
+                                    if slot > win_nb {
+                                        return Err(EngineError::BadRequest(format!(
+                                            "band {slot} of 't{epoch}_{name}' out of range for window t{epoch} ({win_nb} bands)"
+                                        )));
+                                    }
+                                    matched_asset = Some((offsets[epoch - 1] + slot, j));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((global_slot, next_i)) = matched_asset {
+                    out.push('b');
+                    out.push_str(&global_slot.to_string());
+                    i = next_i;
+                    continue;
+                }
+
+                // 2. Positional `t{e}_b{k}`.
+                if matches!(after.as_bytes().first(), Some(b'b' | b'B')) {
+                    let mut j = after_off + 1;
+                    while j < bytes.len() && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j > after_off + 1 && !bytes.get(j).is_some_and(|&c| is_ident_byte(c)) {
+                        let band_k = expr[after_off + 1..j].parse::<usize>().unwrap_or(0);
+                        if band_k == 0 || band_k > win_nb {
+                            return Err(EngineError::BadRequest(format!(
+                                "band 't{epoch}_b{band_k}' out of range for window t{epoch} (1..={win_nb})"
+                            )));
+                        }
+                        out.push('b');
+                        out.push_str(&(offsets[epoch - 1] + band_k).to_string());
+                        i = j;
+                        continue;
+                    }
+                }
+
+                let mut end = after_off;
+                while end < bytes.len() && is_ident_byte(bytes[end]) {
+                    end += 1;
+                }
+                return Err(EngineError::BadRequest(format!(
+                    "unrecognized temporal window token '{}'",
+                    &expr[i..end]
+                )));
+            }
+
+            let mut j = i + 1;
+            while j < bytes.len() && is_ident_byte(bytes[j]) {
+                j += 1;
+            }
+            let ident = &expr[i..j];
+            let mut ws = j;
+            while ws < bytes.len() && bytes[ws].is_ascii_whitespace() {
+                ws += 1;
+            }
+            let is_call = bytes.get(ws) == Some(&b'(');
+            if n_epochs > 1 && !is_call && !is_known_expr_keyword(ident) {
+                let is_bare_band = ident
+                    .strip_prefix(['b', 'B'])
+                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()));
+                if is_bare_band {
+                    return Err(EngineError::BadRequest(format!(
+                        "dual-window mosaic expression must qualify band '{ident}' with a window prefix (e.g. t1_{ident}, t2_{ident})"
+                    )));
+                }
+            }
+            out.push_str(ident);
+            i = j;
+            continue;
+        }
+        let ch = expr[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if referenced_epochs.is_empty() {
+        referenced_epochs = (1..=n_epochs).collect();
+    } else {
+        referenced_epochs.sort_unstable();
+    }
+    let footprint_mode = classify_footprint_mode_and_validate(&out)?;
+    Ok((out, footprint_mode, referenced_epochs))
+}
+
 // ============================================================================
 // /colorMaps & /colorMaps/{colorMapId}
 // ============================================================================
@@ -1340,5 +2516,140 @@ mod tests {
         // Single-asset band suffix still works
         let single = vec!["visual".to_string()];
         assert_eq!(rewrite_stac_expr("visual_b3-visual_b1", &single).unwrap(), "b3-b1");
+    }
+
+    fn dummy_item(id: &str, keys: &[&str]) -> Arc<StacItem> {
+        let mut assets = BTreeMap::new();
+        for &k in keys {
+            assets.insert(k.to_string(), StacAssetMeta::cog(format!("file:///data/{id}_{k}.tif")));
+        }
+        Arc::new(StacItem {
+            id: id.to_string(),
+            bbox: None,
+            geometry: None,
+            assets,
+            cube_data_variables: Vec::new(),
+            renders: BTreeMap::new(),
+            item_rpc: None,
+            rpc_sidecar_href: None,
+        })
+    }
+
+    #[test]
+    fn multi_epoch_planner_rewrites_assets_positions_and_handles_collisions() {
+        let t1 = dummy_item("pre", &["nir", "swir", "t1_nir", "b1"]);
+        let t2 = dummy_item("post", &["nir", "swir", "t1_nir", "b1"]);
+        let items = vec![t1, t2];
+
+        // 1. Standard dNBR across 2 epochs with omitted ?assets= preserves t1 then t2 order.
+        let plan = plan_multi_epoch_stac(
+            &items,
+            &[],
+            &[],
+            Some("(t1_nir-t1_swir)/(t1_nir+t1_swir)-(t2_nir-t2_swir)/(t2_nir+t2_swir)"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(plan.qualified_names, vec!["t1:nir", "t1:swir", "t2:nir", "t2:swir"]);
+        assert_eq!(plan.referenced_epochs, vec![1, 2]);
+        assert_eq!(plan.footprint_mode, EpochFootprintMode::Intersection);
+        assert_eq!(
+            plan.rewritten_expr.as_deref(),
+            Some("(b1-b2)/(b1+b2)-(b3-b4)/(b3+b4)")
+        );
+
+        // 2. Literal `t1_nir` and `b1` asset names are resolved without two-pass corruption.
+        let plan_lit = plan_multi_epoch_stac(
+            &items,
+            &[],
+            &[],
+            Some("t1_t1_nir - t2_b1"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(plan_lit.qualified_names, vec!["t1:t1_nir", "t2:b1"]);
+        assert_eq!(plan_lit.rewritten_expr.as_deref(), Some("b1 - b2"));
+
+        // 3. `where(isfinite(...), ...)` selects Union footprint mode.
+        let single_asset_items = vec![dummy_item("a", &["vv"]), dummy_item("b", &["vv"])];
+        let plan_where = plan_multi_epoch_stac(
+            &single_asset_items,
+            &[],
+            &[],
+            Some("where(isfinite(t2_b1), t2_b1 - t1_b1, 0)"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(plan_where.footprint_mode, EpochFootprintMode::Union);
+        assert_eq!(plan_where.qualified_names, vec!["t1:vv", "t2:vv"]);
+        assert_eq!(
+            plan_where.rewritten_expr.as_deref(),
+            Some("where(isfinite(b2), b2 - b1, 0)")
+        );
+
+        // 4. Reject > 4 epochs, out-of-range epoch t3, unprefixed b1, and > 16 total slots.
+        assert!(StacSource::from_urls(vec!["u".into(); 5]).is_err());
+        assert!(plan_multi_epoch_stac(&items, &[], &[], Some("t3_nir - t1_nir"), &[]).is_err());
+        assert!(plan_multi_epoch_stac(&items, &[], &[], Some("b1 - t1_nir"), &[]).is_err());
+
+        let many_keys: Vec<String> = (1..=5).map(|i| format!("b{i:02}")).collect();
+        let many_refs: Vec<&str> = many_keys.iter().map(String::as_str).collect();
+        let four_items = vec![
+            dummy_item("e1", &many_refs),
+            dummy_item("e2", &many_refs),
+            dummy_item("e3", &many_refs),
+            dummy_item("e4", &many_refs),
+        ];
+        let entries: Vec<crate::http::query::AssetEntry> = many_refs
+            .iter()
+            .map(|n| crate::http::query::AssetEntry {
+                name: (*n).to_string(),
+                listed: true,
+                ..Default::default()
+            })
+            .collect();
+        // Only referenced epochs [1, 4] are opened (2 * 5 = 10 slots <= 16).
+        let plan_subset =
+            plan_multi_epoch_stac(&four_items, &entries, &[], Some("t4_b01 - t1_b01"), &[])
+                .unwrap();
+        assert_eq!(plan_subset.referenced_epochs, vec![1, 4]);
+        assert_eq!(plan_subset.selections.len(), 10);
+
+        // Referencing all 4 epochs * 5 assets = 20 slots > 16 -> rejected before opening rasters.
+        let err = plan_multi_epoch_stac(
+            &four_items,
+            &entries,
+            &[],
+            Some("t1_b01 + t2_b01 + t3_b01 + t4_b01"),
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngineError::BadRequest(_)));
+        let err_none = plan_multi_epoch_stac(&four_items, &entries, &[], None, &[]).unwrap_err();
+        assert!(matches!(err_none, EngineError::BadRequest(_)));
+    }
+
+    #[test]
+    fn temporal_window_expr_rewriter_enforces_slots_and_footprint_mode() {
+        let (rw, mode, refs) =
+            rewrite_temporal_window_expr("t2_b1 - t1_b1", &[2, 2], None).unwrap();
+        assert_eq!(rw, "b3 - b1");
+        assert_eq!(mode, EpochFootprintMode::Intersection);
+        assert_eq!(refs, vec![1, 2]);
+
+        let assets = vec!["nir".to_string(), "swir".to_string()];
+        let (rw_a, mode_a, _) = rewrite_temporal_window_expr(
+            "where(isfinite(t2_nir), (t1_nir - t1_swir) - (t2_nir - t2_swir), 0)",
+            &[2, 2],
+            Some(&assets),
+        )
+        .unwrap();
+        assert_eq!(rw_a, "where(isfinite(b3), (b1 - b2) - (b3 - b4), 0)");
+        assert_eq!(mode_a, EpochFootprintMode::Union);
+
+        // Out-of-range band, unprefixed band, and > 16 total slots rejected.
+        assert!(rewrite_temporal_window_expr("t1_b3 - t2_b1", &[2, 2], None).is_err());
+        assert!(rewrite_temporal_window_expr("b2 - t1_b1", &[2, 2], None).is_err());
+        assert!(rewrite_temporal_window_expr("t2_b1 - t1_b1", &[9, 9], None).is_err());
     }
 }

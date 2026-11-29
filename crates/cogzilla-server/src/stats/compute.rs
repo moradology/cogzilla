@@ -473,9 +473,12 @@ fn compute_statistics_cpu(
                         .try_render_bbox(
                             coords,
                             &crate::gpu_backend::GpuBboxBands::Single {
-                                cog_id: cog.id,
-                                ifd_idx,
-                                band0: b as u16,
+                                cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(
+                                    cog.id,
+                                    ifd_idx,
+                                    b as u16,
+                                    &src,
+                                ),
                                 src: &src,
                             },
                             &crate::gpu_backend::GpuBboxOutput::Stats {
@@ -1015,7 +1018,7 @@ fn compute_expression_statistics_cpu(
 
     let has_where: Vec<bool> = exprs
         .iter()
-        .map(|(_, prog)| prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where))
+        .map(|(_, prog)| prog.contains_where())
         .collect();
     let has_const_expr = exprs.iter().any(|(_, prog)| prog.used_bands.is_empty());
     let needs_empty_tiles = has_const_expr || has_where.iter().any(|&w| w);

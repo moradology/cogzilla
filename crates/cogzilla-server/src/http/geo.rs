@@ -1,9 +1,7 @@
 //! CRS parsing, bounding-box reprojection, and tile-footprint intersection helpers.
 
-use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 use cogzilla_proj::{TileCoord, mercator_to_lonlat_deg};
 
-use crate::catalog::SceneCatalog;
 use crate::engine::{EngineError, TileEngine};
 
 use super::web_mercator_buffered_3857_bbox;
@@ -389,32 +387,6 @@ pub(super) fn bbox_to_wgs84(
         ));
     }
     Ok([min_lon, min_lat, max_lon, max_lat])
-}
-
-/// Query a MosaicJSON's WebMercator quadkey index for a WGS84 bbox, splitting antimeridian-crossing
-/// bboxes (`e > 180` or `w > e`) into eastern and western hemisphere halves deduplicated in order.
-pub(super) fn query_mosaicjson_wgs84_bbox(
-    mj: &crate::catalog::MosaicJsonCatalog,
-    wgs_bbox: [f64; 4],
-) -> Vec<String> {
-    let [w, s, e, n] = wgs_bbox;
-    let query_half = |lo0: f64, lo1: f64| {
-        let (mx0, my0) = lonlat_deg_to_mercator(lo0, s);
-        let (mx1, my1) = lonlat_deg_to_mercator(lo1, n);
-        mj.query_bbox_3857(mx0.min(mx1), my0.min(my1), mx0.max(mx1), my0.max(my1))
-    };
-    if e > 180.0 || w > e {
-        let e_wrapped = if e > 180.0 { e - 360.0 } else { e };
-        let mut urls = query_half(w.clamp(-180.0, 180.0), 180.0);
-        for u in query_half(-180.0, e_wrapped.clamp(-180.0, 180.0)) {
-            if !urls.contains(&u) {
-                urls.push(u);
-            }
-        }
-        urls
-    } else {
-        query_half(w, e)
-    }
 }
 
 /// Check whether two WGS84 bounding boxes `[w, s, e, n]` intersect (handling antimeridian-crossing
