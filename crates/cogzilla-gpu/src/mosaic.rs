@@ -99,7 +99,7 @@ struct MosaicParams {
     method: u32,
     band_stride: u32,
     quantile: f32,
-    _pad2: u32,
+    num_bands: u32,
     rescale_min: f32,
     inv_range_255: f32,
     inv_range_254: f32,
@@ -126,7 +126,7 @@ impl MosaicParams {
             method: method.as_u32(),
             band_stride: 0,
             quantile: method.quantile(),
-            _pad2: 0,
+            num_bands: 1,
             rescale_min: 0.0,
             inv_range_255: 1.0,
             inv_range_254: 1.0,
@@ -169,6 +169,7 @@ impl MosaicParams {
         let safe_inv = |lo: f32, hi: f32| 255.0 / crate::wgpu_util::safe_range(lo, hi);
         Self {
             band_stride: plane_stride * num_scenes,
+            num_bands: 3,
             rescale_min: rescale_min[0],
             inv_range_255: safe_inv(rescale_min[0], rescale_max[0]),
             rescale_min_g: rescale_min[1],
@@ -181,7 +182,8 @@ impl MosaicParams {
 }
 
 /// GPU multi-scene mosaic compositor and pixel-selection reducer
-/// (`First`, `Highest`, `Lowest`, `Mean`, `Median`, `Stdev`, `Count`) with fused colormap/RGB output.
+/// (`First`, `Highest`, `Lowest`, `Mean`, `Median`, `Stdev`, `Count`, `Percentile`, `Iqr`, `Medoid`)
+/// with fused colormap/RGB output.
 pub struct GpuMosaicCompositor {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -190,6 +192,7 @@ pub struct GpuMosaicCompositor {
     rgba8_pipeline: wgpu::ComputePipeline,
     indexed_pipeline: wgpu::ComputePipeline,
     rgb_rgba8_pipeline: wgpu::ComputePipeline,
+    medoid_bands_pipeline: wgpu::ComputePipeline,
     params_buf: wgpu::Buffer,
     lut_buf: wgpu::Buffer,
     scene_buf: wgpu::Buffer,
@@ -260,6 +263,15 @@ impl GpuMosaicCompositor {
             compilation_options: Default::default(),
             cache: None,
         });
+        let medoid_bands_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("cogzilla-mosaic-medoid-bands"),
+                layout: Some(&pipeline_layout),
+                module: &shader,
+                entry_point: Some("mosaic_select_medoid_bands"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
 
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cogzilla-mosaic-params"),
@@ -291,6 +303,7 @@ impl GpuMosaicCompositor {
             rgba8_pipeline,
             indexed_pipeline,
             rgb_rgba8_pipeline,
+            medoid_bands_pipeline,
             params_buf,
             lut_buf,
             scene_buf,
@@ -748,6 +761,11 @@ impl GpuMosaicCompositor {
                     };
                     return Ok(MosaicCompositeResult::F32Bands(vec![single]));
                 }
+                if selection == GpuPixelSelection::Medoid {
+                    return Err(GpuError::InvalidDimensions(
+                        "multi-band medoid requires MosaicUpload::DirectBands".into(),
+                    ));
+                }
                 let first = stacks[0];
                 for (idx, s) in stacks.iter().enumerate().skip(1) {
                     if s.width != first.width
@@ -875,6 +893,37 @@ impl GpuMosaicCompositor {
                         GpuError::InvalidDimensions("batched out words overflow".into())
                     })?;
                 self.ensure_out_cap(total_out_words);
+
+                if selection == GpuPixelSelection::Medoid {
+                    let mut params = MosaicParams::raw(
+                        width,
+                        height,
+                        plane_stride as u32,
+                        num_scenes as u32,
+                        selection,
+                    );
+                    params.band_stride = (aligned_band_stride / 4) as u32;
+                    params.num_bands = band_planes.len() as u32;
+                    self.queue
+                        .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
+                    let full_binding = wgpu::BufferBinding {
+                        buffer: &self.scene_buf,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(total_scene_bytes as u64),
+                    };
+                    let raw = self.run_pipeline_binding(
+                        full_binding,
+                        &self.medoid_bands_pipeline,
+                        width.div_ceil(16),
+                        height.div_ceil(16),
+                        total_out_words * std::mem::size_of::<f32>(),
+                    )?;
+                    let bands: Vec<Vec<f32>> = bytemuck::cast_slice::<u8, f32>(&raw)
+                        .chunks_exact(plane_stride)
+                        .map(|c| c.to_vec())
+                        .collect();
+                    return Ok(MosaicCompositeResult::F32Bands(bands));
+                }
 
                 let params = MosaicParams::raw(
                     width,
@@ -1275,6 +1324,19 @@ mod tests {
                 let p75 = f64::from(cpu_quantile(&vals, 0.75));
                 ((p75 - p25).max(0.0)) as f32
             }
+            GpuPixelSelection::Medoid => {
+                let mut sorted = vals.clone();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                let m = cpu_quantile(&sorted, 0.5);
+                *vals
+                    .iter()
+                    .min_by(|a, b| {
+                        let da = (*a - m) * (*a - m);
+                        let db = (*b - m) * (*b - m);
+                        da.total_cmp(&db)
+                    })
+                    .unwrap()
+            }
         }
     }
 
@@ -1323,6 +1385,7 @@ mod tests {
             GpuPixelSelection::Percentile(75),
             GpuPixelSelection::Percentile(90),
             GpuPixelSelection::Iqr,
+            GpuPixelSelection::Medoid,
         ] {
             let MosaicCompositeResult::F32(staged_out) = comp
                 .composite(MosaicUpload::Staged(&stack), method, MosaicOutput::F32)
@@ -1719,6 +1782,180 @@ mod tests {
             fused_jpg, ref_jpg,
             "1-pass fused RGB Mosaic->GPU JPEG must be bit-exact vs 2-pass RGBA8->GPU JPEG"
         );
+    }
+
+    #[test]
+    fn gpu_mosaic_medoid_multiband_and_rgb_preserve_scene_tuples_and_match_cpu() {
+        let ctx = match GpuContext::new_default() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping GPU medoid test (no adapter): {e}");
+                return;
+            }
+        };
+        let mut comp = GpuMosaicCompositor::new(&ctx);
+
+        // 4 bands x 64x64 pixels x 7 scenes:
+        // Includes synthetic seasonal shift + bright clouds + dark shadows + partial-band nodata
+        // (scene 1 has NaN in band 2 at px % 7 == 0) + tie case (px 1 has only 2 valid equal-dist scenes).
+        let w = 64u32;
+        let h = 64u32;
+        let n = (w * h) as usize;
+        let nb = 4usize;
+        let ns = 7usize;
+        let mut data = vec![vec![vec![f32::NAN; n]; ns]; nb];
+        for i in 0..n {
+            if i == 0 {
+                // Only partial bands valid across scenes -> all-B-band validity produces NaN!
+                data[0][0][i] = 10.0;
+                data[1][0][i] = 20.0;
+                data[2][0][i] = f32::NAN;
+                data[3][0][i] = 40.0;
+                data[0][1][i] = f32::NAN;
+                data[1][1][i] = 25.0;
+                data[2][1][i] = 35.0;
+                data[3][1][i] = 45.0;
+                continue;
+            }
+            if i == 1 {
+                // Distance tie between scene 2 and scene 4 -> earliest scene (2) must win!
+                data[0][2][i] = 100.0;
+                data[1][2][i] = 200.0;
+                data[2][2][i] = 50.0;
+                data[3][2][i] = 300.0;
+                data[0][4][i] = 200.0;
+                data[1][4][i] = 100.0;
+                data[2][4][i] = 150.0;
+                data[3][4][i] = 200.0;
+                continue;
+            }
+            for s in 0..ns {
+                if (i + s) % 9 == 0 {
+                    // Partial-band nodata on band 2: whole scene s excluded at pixel i!
+                    data[0][s][i] = 50.0;
+                    data[1][s][i] = 60.0;
+                    data[2][s][i] = f32::NAN;
+                    data[3][s][i] = 80.0;
+                } else {
+                    // Distinct per-scene spectral tuple so chimera vs real tuple is unambiguous
+                    let base = ((s as f32) + 1.0) * 100.0 + (i % 13) as f32;
+                    data[0][s][i] = base + 1.0;
+                    data[1][s][i] = base + 2.0;
+                    data[2][s][i] = base + 3.0;
+                    data[3][s][i] = base + 4.0;
+                }
+            }
+        }
+        let direct_bands: Vec<Vec<&[f32]>> = data
+            .iter()
+            .map(|b| b.iter().map(Vec::as_slice).collect())
+            .collect();
+        let MosaicCompositeResult::F32Bands(gpu_bands) = comp
+            .composite(
+                MosaicUpload::DirectBands {
+                    bands: &direct_bands,
+                    width: w,
+                    height: h,
+                },
+                GpuPixelSelection::Medoid,
+                MosaicOutput::F32Bands,
+            )
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(gpu_bands.len(), nb);
+
+        // Pixel 0 must be all-NaN due to partial-band nodata.
+        for b in 0..nb {
+            assert!(gpu_bands[b][0].is_nan(), "px 0 band {b} must be NaN");
+        }
+        // Pixel 1 tie between scene 2 and 4 must select earliest scene 2 exactly.
+        assert_eq!(
+            [gpu_bands[0][1], gpu_bands[1][1], gpu_bands[2][1], gpu_bands[3][1]],
+            [100.0, 200.0, 50.0, 300.0]
+        );
+
+        // Reference CPU medoid + 100% tuple membership check across all pixels.
+        for i in 0..n {
+            let valid_s: Vec<usize> = (0..ns)
+                .filter(|&s| (0..nb).all(|b| data[b][s][i].is_finite()))
+                .collect();
+            if valid_s.is_empty() {
+                for b in 0..nb {
+                    assert!(gpu_bands[b][i].is_nan(), "px {i} band {b}");
+                }
+                continue;
+            }
+            let mut dists = vec![0.0f64; valid_s.len()];
+            for b in 0..nb {
+                let mut col: Vec<f32> = valid_s.iter().map(|&s| data[b][s][i]).collect();
+                col.sort_by(|a, b| a.total_cmp(b));
+                let m = f64::from(cpu_quantile(&col, 0.5));
+                for (j, &s) in valid_s.iter().enumerate() {
+                    let d = f64::from(data[b][s][i]) - m;
+                    dists[j] += d * d;
+                }
+            }
+            let mut best_s = valid_s[0];
+            let mut best_d = dists[0];
+            for (j, &s) in valid_s.iter().enumerate().skip(1) {
+                if dists[j] < best_d {
+                    best_d = dists[j];
+                    best_s = s;
+                }
+            }
+            let got_tuple: Vec<f32> = (0..nb).map(|b| gpu_bands[b][i]).collect();
+            let exp_tuple: Vec<f32> = (0..nb).map(|b| data[b][best_s][i]).collect();
+            assert_eq!(got_tuple, exp_tuple, "GPU medoid mismatch at px {i}");
+            assert!(
+                valid_s
+                    .iter()
+                    .any(|&s| (0..nb).all(|b| got_tuple[b].to_bits() == data[b][s][i].to_bits())),
+                "GPU medoid synthesized a spectral chimera at px {i}: {got_tuple:?}"
+            );
+        }
+
+        // Verify DirectRgb + StagedRgb with Medoid match expected RGB tuple.
+        let r_refs: Vec<&[f32]> = data[0].iter().map(Vec::as_slice).collect();
+        let g_refs: Vec<&[f32]> = data[1].iter().map(Vec::as_slice).collect();
+        let b_refs: Vec<&[f32]> = data[2].iter().map(Vec::as_slice).collect();
+        let rgb_stack = comp
+            .upload_rgb_scenes(&[&r_refs, &g_refs, &b_refs], w, h)
+            .unwrap();
+        let MosaicCompositeResult::Bytes(rgba_direct) = comp
+            .composite(
+                MosaicUpload::DirectRgb {
+                    planes: &[&r_refs, &g_refs, &b_refs],
+                    width: w,
+                    height: h,
+                },
+                GpuPixelSelection::Medoid,
+                MosaicOutput::RgbStyled {
+                    rescale_min: [0.0; 3],
+                    rescale_max: [1000.0; 3],
+                },
+            )
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        let MosaicCompositeResult::Bytes(rgba_staged) = comp
+            .composite(
+                MosaicUpload::StagedRgb(&rgb_stack),
+                GpuPixelSelection::Medoid,
+                MosaicOutput::RgbStyled {
+                    rescale_min: [0.0; 3],
+                    rescale_max: [1000.0; 3],
+                },
+            )
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(rgba_direct, rgba_staged);
+        assert_eq!(&rgba_direct[0..4], &[0, 0, 0, 0]);
+        assert_ne!(rgba_direct[7], 0);
     }
 
     #[test]

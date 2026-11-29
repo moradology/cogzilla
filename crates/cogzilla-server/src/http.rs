@@ -2900,7 +2900,11 @@ async fn render_mosaic_tile_pixel_selection(
                 let integer =
                     reads_whole_numbers(pq.unscale, &scene_bands, cogs[0].index.full_res().sample_type);
                 let absent = pq.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
-                fold.insert(Fold::new(method, nb, n_px, integer).absent_as(absent))
+                fold.insert(
+                    Fold::new(method, nb, n_px, integer)
+                        .absent_as(absent)
+                        .with_quality_expr(pq.quality_expr.as_deref())?,
+                )
             }
         };
         if fold.bands() != nb {
@@ -4009,7 +4013,11 @@ async fn render_mosaic_bbox_composite(
                     )?;
                     let integer = reads_whole_numbers(pq.unscale, &bands, full.sample_type);
                     let absent = pq.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
-                    fold.insert(Fold::new(method, nb, total_px, integer).absent_as(absent))
+                    fold.insert(
+                        Fold::new(method, nb, total_px, integer)
+                            .absent_as(absent)
+                            .with_quality_expr(pq.quality_expr.as_deref())?,
+                    )
                 }
             };
             if fold.bands() != nb {
@@ -4254,6 +4262,7 @@ async fn compute_mosaic_statistics_with_fold(
             pq.unscale,
             pq.nodata,
             method,
+            pq.quality_expr.as_deref(),
             MAX_MEDIAN_BUFFER_BYTES,
             &exact_opts,
         )
@@ -4441,7 +4450,11 @@ async fn compute_mosaic_statistics_with_fold(
                 )?;
                 let integer = reads_whole_numbers(pq.unscale, &bands, full.sample_type);
                 let absent = pq.nodata.or(cogs[0].index.nodata).unwrap_or(0.0);
-                fold.insert(Fold::new(method, nb, total_px, integer).absent_as(absent))
+                fold.insert(
+                    Fold::new(method, nb, total_px, integer)
+                        .absent_as(absent)
+                        .with_quality_expr(pq.quality_expr.as_deref())?,
+                )
             }
         };
         if fold.bands() != nb {
@@ -5729,6 +5742,31 @@ where
         return Ok(json_error_resp(
             StatusCode::BAD_REQUEST,
             "parameter 'pixel_selection' is only supported on mosaic tiles, bbox, feature, and statistics routes",
+        ));
+    }
+    if pq.keys.iter().any(|k| k == "quality_expr") {
+        if !route_supports_pixel_selection(&segs) {
+            return Ok(json_error_resp(
+                StatusCode::BAD_REQUEST,
+                "parameter 'quality_expr' is only supported on mosaic tiles, bbox, feature, and statistics routes",
+            ));
+        }
+        if !pq.pixel_selection.accepts_quality_expr() {
+            return Ok(json_error_resp(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "quality_expr requires pixel_selection=quality_high, quality_low, or max_ndvi (got {})",
+                    pq.pixel_selection.name()
+                ),
+            ));
+        }
+    } else if pq.pixel_selection.requires_quality_expr() && route_supports_pixel_selection(&segs) {
+        return Ok(json_error_resp(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "pixel_selection={} requires ?quality_expr=...",
+                pq.pixel_selection.name()
+            ),
         ));
     }
     // Parameters the algorithm's model refuses, as TiTiler answers them, on the routes that
