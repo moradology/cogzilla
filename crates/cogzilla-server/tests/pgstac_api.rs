@@ -301,7 +301,7 @@ async fn search_routes_match_titiler_pgstac_shapes() {
         ("bbox/6,44,8,46.png", 422),
         ("bbox/6,44,8,46?assets=visual", 422),
         ("bbox/6,44,8,46.png?assets=visual&width=wide", 422),
-        // Web Mercator and arbitrary projected CRSs (e.g. UTM 32N) are supported; unknown CRSs are 400.
+        // Web Mercator and arbitrary projected CRSs (e.g. UTM 32N) are supported; unknown CRSs are 422.
         ("bbox/6,44,8,46.png?assets=visual&dst_crs=epsg:3857", 204),
         ("bbox/667916,5465442,890555,5780349.png?assets=visual&coord_crs=epsg:3857", 204),
         ("bbox/667916,5465442,890555,5780349.png?assets=visual&coord_crs=epsg:3857&dst_crs=epsg:4326", 204),
@@ -310,8 +310,8 @@ async fn search_routes_match_titiler_pgstac_shapes() {
         ("bbox/6,80,8,88.png?assets=visual&dst_crs=epsg:3857", 400),
         ("bbox/6,44,8,46.png?assets=visual&dst_crs=epsg:32632", 204),
         ("bbox/6,44,8,46.png?assets=visual&coord_crs=epsg:32632", 204),
-        ("bbox/6,44,8,46.png?assets=visual&dst_crs=epsg:9999", 400),
-        ("bbox/6,44,8,46.png?assets=visual&coord_crs=epsg:9999", 400),
+        ("bbox/6,44,8,46.png?assets=visual&dst_crs=epsg:9999", 422),
+        ("bbox/6,44,8,46.png?assets=visual&coord_crs=epsg:9999", 422),
         ("bbox/6,44,8,46.png?assets=visual&dst_crs=epsg:3857&resampling=bilinear", 204),
         ("bbox/6,44,8,46.bin?assets=visual", 400),
         ("bbox/6,44,8.png?assets=visual", 404),
@@ -382,7 +382,7 @@ async fn search_routes_match_titiler_pgstac_shapes() {
         ("point/8.5,45.75?assets=visual&asset_as_band=perhaps", 422),
         ("point/8.5,45.75?assets=,", 422),
         ("point/461000,5066000?assets=visual&coord_crs=epsg:32632", 204),
-        ("point/8.5,45.75?assets=visual&coord_crs=epsg:9999", 400),
+        ("point/8.5,45.75?assets=visual&coord_crs=epsg:9999", 422),
         ("point/8.5,45.75?assets=visual&items_limit=many", 422),
         ("point/8.5?assets=visual", 404),
     ] {
@@ -393,7 +393,7 @@ async fn search_routes_match_titiler_pgstac_shapes() {
         ("bbox/6,44,8/assets", 404),
         ("point/8.5/assets", 404),
         ("bbox/461000,5066000,462000,5067000/assets?coord_crs=epsg:32632", 200),
-        ("bbox/6,44,8,46/assets?coord_crs=epsg:9999", 400),
+        ("bbox/6,44,8,46/assets?coord_crs=epsg:9999", 422),
         ("bbox/6,44,8,46/assets?items_limit=many", 422),
         ("tiles/Nope", 422),
     ] {
