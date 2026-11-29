@@ -13,6 +13,7 @@ pub mod compact;
 pub mod encoding;
 pub mod geoparquet;
 pub mod metadata;
+pub mod writer;
 
 pub use encoding::{DecodedColumn, TypedValues, decode_column_chunk};
 pub use geoparquet::{

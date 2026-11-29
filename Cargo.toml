@@ -16,6 +16,7 @@ members = [
     "crates/cogzilla-catalog",
     "crates/cogzilla-pgstac",
     "crates/cogzilla-tiler",
+    "crates/cogzilla-ml",
     "crates/cogzilla-server",
     "crates/cogzilla-lambda",
     "crates/cogzilla-wasm",

@@ -560,6 +560,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "cogzilla-ml"
+version = "0.14.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "cogzilla-catalog",
+ "cogzilla-io",
+ "cogzilla-kernel",
+ "cogzilla-parquet",
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "cogzilla-tiff",
+ "cogzilla-tiler",
+ "cogzilla-tms",
+ "cogzilla-zarr",
+ "cogzilla-zonal",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cogzilla-parquet"
 version = "0.14.0"
 dependencies = [

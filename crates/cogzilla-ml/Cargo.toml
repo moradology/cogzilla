@@ -1,0 +1,40 @@
+[package]
+name = "cogzilla-ml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "cogzilla-ml"
+path = "src/main.rs"
+
+[features]
+default = ["c-codecs", "mozjpeg"]
+c-codecs = ["cogzilla-tiler/c-codecs"]
+mozjpeg = ["cogzilla-tiler/mozjpeg"]
+gpu = ["cogzilla-tiler/gpu"]
+
+[dependencies]
+cogzilla-catalog = { path = "../cogzilla-catalog", default-features = false, features = ["native-io"] }
+cogzilla-io = { path = "../cogzilla-io", default-features = false, features = ["native-io"] }
+cogzilla-kernel = { path = "../cogzilla-kernel", default-features = false }
+cogzilla-parquet = { path = "../cogzilla-parquet" }
+cogzilla-proj = { path = "../cogzilla-proj" }
+cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-tiff = { path = "../cogzilla-tiff" }
+cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["native-io"] }
+cogzilla-tms = { path = "../cogzilla-tms" }
+cogzilla-zarr = { path = "../cogzilla-zarr", default-features = false }
+cogzilla-zonal = { path = "../cogzilla-zonal" }
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
