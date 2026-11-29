@@ -808,6 +808,182 @@ unsafe fn eval_hillshade_row_clean_avx2<const N: usize>(
     }
 }
 
+/// Sample `plan` over `[0..N x 0..N]` plus a `halo`-pixel extrapolated collar on every side into
+/// `elev` (`(N + 2*halo)^2`), returning `(interior_clean, halo_clean)`.
+pub(super) fn sample_halo_plane_into<const N: usize>(
+    plan: &CoordPlan<N>,
+    src: &BandSource<'_>,
+    resample: ResampleMode,
+    halo: usize,
+    elev: &mut [f32],
+) -> (bool, bool) {
+    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
+    let clean = plan.all_in_bounds() && src.is_clean_inbounds(c0, c1, r0, r1);
+    let (scale_x, scale_y) = coord_plan_scale(plan);
+    let widen = resample != ResampleMode::Nearest && plan_widened_scale(plan, resample).is_some();
+    let wide = widen.then(|| WidenedSampler::new(resample, scale_x, scale_y));
+
+    let sample_px = |u: f32, v: f32| -> f32 {
+        match (resample, clean) {
+            (
+                ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos,
+                _,
+            ) if widen => wide.as_ref().map_or(f32::NAN, |w| w.sample(src, u, v)),
+            (ResampleMode::Bilinear, true) => sample_bilinear::<true>(src, u, v),
+            (ResampleMode::Bilinear, false) => sample_bilinear::<false>(src, u, v),
+            (ResampleMode::Nearest, true) => sample_nearest::<true>(src, u, v),
+            (ResampleMode::Nearest, false) => sample_nearest::<false>(src, u, v),
+            (ResampleMode::Cubic, _) => sample_cubic(src, u, v),
+            (other, _) => sample_general_unwidened(src, u, v, scale_x, scale_y, other),
+        }
+    };
+    let sample_border = |u: f32, v: f32| -> f32 {
+        match resample {
+            ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos
+                if widen =>
+            {
+                sample_kernel_widened(src, u, v, scale_x, scale_y, resample)
+            }
+            ResampleMode::Bilinear => sample_bilinear::<false>(src, u, v),
+            ResampleMode::Nearest => sample_nearest::<false>(src, u, v),
+            ResampleMode::Cubic => sample_cubic(src, u, v),
+            other => sample_general_unwidened(src, u, v, scale_x, scale_y, other),
+        }
+    };
+
+    let pad = N + 2 * halo;
+    let mut u_first = [0.0f32; N];
+    let mut v_first = [0.0f32; N];
+    let mut u_second = [0.0f32; N];
+    let mut v_second = [0.0f32; N];
+    let mut u_prev = [0.0f32; N];
+    let mut v_prev = [0.0f32; N];
+    let mut u_row = [0.0f32; N];
+    let mut v_row = [0.0f32; N];
+
+    let flat_dem = if resample == ResampleMode::Bilinear && clean && !widen {
+        src.single_block_flat()
+    } else {
+        None
+    };
+
+    for py in 0..N {
+        fill_uv_row(plan, py, &mut u_row, &mut v_row);
+        if py == 0 {
+            u_first = u_row;
+            v_first = v_row;
+        } else if py == 1 {
+            u_second = u_row;
+            v_second = v_row;
+        }
+        let row_off = (py + halo) * pad;
+        if let (CoordPlan::Separable1D { u, v, .. }, Some((slice, bc, br, stride))) =
+            (plan, flat_dem)
+        {
+            let (y0_raw, fy) = fast_floor_i32(v[py] - br as f32);
+            let max_y = ((slice.len() / stride) as i32 - 2).max(0);
+            let y0 = y0_raw.clamp(0, max_y) as usize;
+            let r0_off = y0 * stride;
+            let r1_off = r0_off + stride;
+            bilinear_row_flat_dispatch::<N>(
+                u,
+                bc,
+                &slice[r0_off..r0_off + stride],
+                &slice[r1_off..r1_off + stride],
+                fy,
+                &mut elev[row_off + halo..row_off + halo + N],
+            );
+        } else {
+            for px in 0..N {
+                elev[row_off + halo + px] = sample_px(u_row[px], v_row[px]);
+            }
+        }
+        // Left/right `halo`-px extrapolated border using the exact same sub-pixel interpolation.
+        let (du_l, dv_l) = if N >= 2 {
+            (u_row[1] - u_row[0], v_row[1] - v_row[0])
+        } else {
+            (0.0, 0.0)
+        };
+        let (du_r, dv_r) = if N >= 2 {
+            (u_row[N - 1] - u_row[N - 2], v_row[N - 1] - v_row[N - 2])
+        } else {
+            (0.0, 0.0)
+        };
+        for k in 1..=halo {
+            let kf = k as f32;
+            elev[row_off + halo - k] = sample_border(u_row[0] - kf * du_l, v_row[0] - kf * dv_l);
+            elev[row_off + halo + N - 1 + k] =
+                sample_border(u_row[N - 1] + kf * du_r, v_row[N - 1] + kf * dv_r);
+        }
+        if py + 1 < N {
+            u_prev = u_row;
+            v_prev = v_row;
+        }
+    }
+
+    if N < 2 {
+        u_second = u_first;
+        v_second = v_first;
+        u_prev = u_row;
+        v_prev = v_row;
+    }
+
+    let pad_uv = |u_a: &[f32; N], v_a: &[f32; N], col: usize| -> (f32, f32) {
+        if col < halo {
+            let kf = (halo - col) as f32;
+            let (du, dv) = if N >= 2 { (u_a[1] - u_a[0], v_a[1] - v_a[0]) } else { (0.0, 0.0) };
+            (u_a[0] - kf * du, v_a[0] - kf * dv)
+        } else if col < halo + N {
+            (u_a[col - halo], v_a[col - halo])
+        } else {
+            let kf = (col - (halo + N - 1)) as f32;
+            let (du, dv) = if N >= 2 {
+                (u_a[N - 1] - u_a[N - 2], v_a[N - 1] - v_a[N - 2])
+            } else {
+                (0.0, 0.0)
+            };
+            (u_a[N - 1] + kf * du, v_a[N - 1] + kf * dv)
+        }
+    };
+    for col in 0..pad {
+        let (ut0, vt0) = pad_uv(&u_first, &v_first, col);
+        let (ut1, vt1) = pad_uv(&u_second, &v_second, col);
+        let (ub0, vb0) = pad_uv(&u_prev, &v_prev, col);
+        let (ub1, vb1) = pad_uv(&u_row, &v_row, col);
+        for k in 1..=halo {
+            let kf = k as f32;
+            elev[(halo - k) * pad + col] =
+                sample_border(ut0 - kf * (ut1 - ut0), vt0 - kf * (vt1 - vt0));
+            elev[(halo + N - 1 + k) * pad + col] =
+                sample_border(ub1 + kf * (ub1 - ub0), vb1 + kf * (vb1 - vb0));
+        }
+    }
+
+    let mut halo_clean = clean;
+    if halo_clean && halo > 0 {
+        'check: for ry in 0..pad {
+            let row_off = ry * pad;
+            let is_top_or_bot = ry < halo || ry >= halo + N;
+            if is_top_or_bot {
+                for rx in 0..pad {
+                    if !elev[row_off + rx].is_finite() {
+                        halo_clean = false;
+                        break 'check;
+                    }
+                }
+            } else {
+                for rx in 0..halo {
+                    if !elev[row_off + rx].is_finite() || !elev[row_off + halo + N + rx].is_finite() {
+                        halo_clean = false;
+                        break 'check;
+                    }
+                }
+            }
+        }
+    }
+    (clean, halo_clean)
+}
+
 /// Render an on-the-fly DEM derivative tile (Hillshade, Slope, or Aspect) from numpy's
 /// gradient over a 1-pixel-padded resampled elevation buffer for seamless tile boundaries.
 /// `pixel_size` is the tile's pixel size in its own system's units (Web Mercator metres).
@@ -821,42 +997,6 @@ pub fn render_dem_algorithm<const N: usize>(
     if src.all_nodata {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
-    let (c0, c1, r0, r1) = plan.src_pixel_bounds();
-    let clean = plan.all_in_bounds() && src.is_clean_inbounds(c0, c1, r0, r1);
-    let (scale_x, scale_y) = coord_plan_scale(plan);
-    let widen = style.resample != ResampleMode::Nearest && plan_widened_scale(plan, style.resample).is_some();
-    let wide = widen.then(|| WidenedSampler::new(style.resample, scale_x, scale_y));
-
-    let sample_px = |u: f32, v: f32| -> f32 {
-        match (style.resample, clean) {
-            (
-                ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos,
-                _,
-            ) if widen => wide.as_ref().map_or(f32::NAN, |w| w.sample(src, u, v)),
-            (ResampleMode::Bilinear, true) => sample_bilinear::<true>(src, u, v),
-            (ResampleMode::Bilinear, false) => sample_bilinear::<false>(src, u, v),
-            (ResampleMode::Nearest, true) => sample_nearest::<true>(src, u, v),
-            (ResampleMode::Nearest, false) => sample_nearest::<false>(src, u, v),
-            (ResampleMode::Cubic, _) => sample_cubic(src, u, v),
-            (other, _) => sample_general_unwidened(src, u, v, scale_x, scale_y, other),
-        }
-    };
-    // Sub-pixel bounds-checked sampler for the 1-pixel extrapolated border so tile edges
-    // match neighboring tiles' interior pixels with zero staircase seam.
-    let sample_border = |u: f32, v: f32| -> f32 {
-        match style.resample {
-            ResampleMode::Bilinear | ResampleMode::Cubic | ResampleMode::CubicSpline | ResampleMode::Lanczos
-                if widen =>
-            {
-                sample_kernel_widened(src, u, v, scale_x, scale_y, style.resample)
-            }
-            ResampleMode::Bilinear => sample_bilinear::<false>(src, u, v),
-            ResampleMode::Nearest => sample_nearest::<false>(src, u, v),
-            ResampleMode::Cubic => sample_cubic(src, u, v),
-            other => sample_general_unwidened(src, u, v, scale_x, scale_y, other),
-        }
-    };
-
     // Reuse thread-local scratch for the (N+2)×(N+2) elevation buffer + PNG/RGBA output buffers
     // (eliminates up to 1.05 MiB heap alloc+zero per @2x DEM tile).
     let pad = N + 2;
@@ -866,115 +1006,11 @@ pub fn render_dem_algorithm<const N: usize>(
         if sc.dem_elev.len() < pad * pad {
             sc.dem_elev.resize(pad * pad, 0.0);
         }
-        let elev = &mut sc.dem_elev[..pad * pad];
-        let mut u_first = [0.0f32; N];
-        let mut v_first = [0.0f32; N];
-        let mut u_second = [0.0f32; N];
-        let mut v_second = [0.0f32; N];
-        let mut u_prev = [0.0f32; N];
-        let mut v_prev = [0.0f32; N];
-        let mut u_row = [0.0f32; N];
-        let mut v_row = [0.0f32; N];
-
-        let flat_dem = if style.resample == ResampleMode::Bilinear && clean && !widen {
-            src.single_block_flat()
-        } else {
-            None
+        let (clean, halo_clean) = {
+            let elev = &mut sc.dem_elev[..pad * pad];
+            sample_halo_plane_into::<N>(plan, src, style.resample, 1, elev)
         };
-
-        for py in 0..N {
-            fill_uv_row(plan, py, &mut u_row, &mut v_row);
-            if py == 0 {
-                u_first = u_row;
-                v_first = v_row;
-            } else if py == 1 {
-                u_second = u_row;
-                v_second = v_row;
-            }
-            let row_off = (py + 1) * pad;
-            if let (CoordPlan::Separable1D { u, v, .. }, Some((slice, bc, br, stride))) =
-                (plan, flat_dem)
-            {
-                let (y0_raw, fy) = fast_floor_i32(v[py] - br as f32);
-                let max_y = ((slice.len() / stride) as i32 - 2).max(0);
-                let y0 = y0_raw.clamp(0, max_y) as usize;
-                let r0_off = y0 * stride;
-                let r1_off = r0_off + stride;
-                bilinear_row_flat_dispatch::<N>(
-                    u,
-                    bc,
-                    &slice[r0_off..r0_off + stride],
-                    &slice[r1_off..r1_off + stride],
-                    fy,
-                    &mut elev[row_off + 1..row_off + 1 + N],
-                );
-            } else {
-                for px in 0..N {
-                    elev[row_off + px + 1] = sample_px(u_row[px], v_row[px]);
-                }
-            }
-            // Left/right 1-px extrapolated border using the exact same sub-pixel interpolation
-            let du_l = u_row[1] - u_row[0];
-            let dv_l = v_row[1] - v_row[0];
-            elev[row_off] = sample_border(u_row[0] - du_l, v_row[0] - dv_l);
-            let du_r = u_row[N - 1] - u_row[N - 2];
-            let dv_r = v_row[N - 1] - v_row[N - 2];
-            elev[row_off + N + 1] = sample_border(u_row[N - 1] + du_r, v_row[N - 1] + dv_r);
-            if py + 1 < N {
-                u_prev = u_row;
-                v_prev = v_row;
-            }
-        }
-        // Top/bottom 1-px extrapolated border using the exact same sub-pixel interpolation
-        for px in 0..N {
-            let u_top = 2.0 * u_first[px] - u_second[px];
-            let v_top = 2.0 * v_first[px] - v_second[px];
-            elev[px + 1] = sample_border(u_top, v_top);
-            let u_bot = 2.0 * u_row[px] - u_prev[px];
-            let v_bot = 2.0 * v_row[px] - v_prev[px];
-            elev[(N + 1) * pad + px + 1] = sample_border(u_bot, v_bot);
-        }
-        // 4 extrapolated corners for seamless corner stencils
-        elev[0] = sample_border(
-            (2.0 * u_first[0] - u_second[0]) - (u_first[1] - u_first[0]),
-            (2.0 * v_first[0] - v_second[0]) - (v_first[1] - v_first[0]),
-        );
-        elev[pad - 1] = sample_border(
-            (2.0 * u_first[N - 1] - u_second[N - 1]) + (u_first[N - 1] - u_first[N - 2]),
-            (2.0 * v_first[N - 1] - v_second[N - 1]) + (v_first[N - 1] - v_first[N - 2]),
-        );
-        elev[(N + 1) * pad] = sample_border(
-            (2.0 * u_row[0] - u_prev[0]) - (u_row[1] - u_row[0]),
-            (2.0 * v_row[0] - v_prev[0]) - (v_row[1] - v_row[0]),
-        );
-        elev[(N + 1) * pad + pad - 1] = sample_border(
-            (2.0 * u_row[N - 1] - u_prev[N - 1]) + (u_row[N - 1] - u_row[N - 2]),
-            (2.0 * v_row[N - 1] - v_prev[N - 1]) + (v_row[N - 1] - v_row[N - 2]),
-        );
-
-        // The branchless SIMD hillshade path assumes every 4-neighbour (including the 1-px
-        // extrapolated halo) is finite so centred differences match `dem_gradient`. If a clean
-        // tile abuts a DEM raster edge, leave those border cells as NaN (do NOT clamp them,
-        // which would halve one-sided edge gradients) and fall back to scalar `eval_dem_stencil`.
-        let mut halo_clean = clean;
-        if halo_clean {
-            for py in 0..N {
-                let row_off = (py + 1) * pad;
-                if !elev[row_off].is_finite() || !elev[row_off + N + 1].is_finite() {
-                    halo_clean = false;
-                    break;
-                }
-            }
-        }
-        if halo_clean {
-            for px in 0..N {
-                let c = px + 1;
-                if !elev[c].is_finite() || !elev[(N + 1) * pad + c].is_finite() {
-                    halo_clean = false;
-                    break;
-                }
-            }
-        }
+        let elev = &sc.dem_elev[..pad * pad];
 
         let inv_dx = 1.0 / pixel_size.max(1e-9);
         let inv_range = 255.0 / safe_rescale_denom(style.rescale_min, style.rescale_max);

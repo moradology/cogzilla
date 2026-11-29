@@ -179,6 +179,10 @@ GET /cog/tiles/WebMercatorQuad/12/652/1583.webp?url=s3://bucket/B5.tif&url=s3://
 
 # Single-pol SAR linear power to dB, as raw float32 for WebGL or deck.gl
 GET /cog/tiles/WebMercatorQuad/12/652/1583.f32?url=s3://bucket/VV.tif&expr=db
+
+# Spatial O(1)/px SAR speckle filtering (`lee`, `gamma_map`) in linear power before dB/SAR RGB
+GET /cog/tiles/WebMercatorQuad/12/652/1583.png?url=s3://bucket/VV.tif&algorithm=lee&algorithm_params=%7B%22window%22%3A7%2C%22looks%22%3A4.0%2C%22to_db%22%3Atrue%7D
+GET /stac/bbox/{minx},{miny},{maxx},{maxy}/512x512.png?url=item.json&assets=vv&assets=vh&algorithm=gamma_map&expression=sar_rgb
 ```
 
 ## Live demos on public data

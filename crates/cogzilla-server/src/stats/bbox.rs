@@ -1925,7 +1925,7 @@ async fn render_bbox_core(
     );
     let max_c = (ifd.width as i32 - 1).max(0);
     let max_r = (ifd.height as i32 - 1).max(0);
-    let is_dem = matches!(bands, BandRequest::Dem { .. });
+    let halo_out_px = bands.halo_out_px();
     // GDAL-style widened kernel when the request shrinks the overview (bilinear/cubic/
     // cubicspline/lanczos): the support grows to `radius * scale` source pixels.
     let widen_kernel = resample != ResampleMode::Nearest
@@ -1933,22 +1933,33 @@ async fn render_bbox_core(
     let (c0, c1, r0, r1) = if empty_but_overlapping {
         (0u32, 0u32, 0u32, 0u32)
     } else if widen_kernel {
-        let extra = if is_dem { 2 } else { 0 };
-        let hx = cogzilla_kernel::widened_kernel_radius(resample, footprint_sx).ceil() as i32 + extra;
-        let hy = cogzilla_kernel::widened_kernel_radius(resample, footprint_sy).ceil() as i32 + extra;
+        let ex = if halo_out_px > 0 {
+            ((halo_out_px as f32) * footprint_sx.max(1.0)).ceil() as i32 + 1
+        } else {
+            0
+        };
+        let ey = if halo_out_px > 0 {
+            ((halo_out_px as f32) * footprint_sy.max(1.0)).ceil() as i32 + 1
+        } else {
+            0
+        };
+        let hx = cogzilla_kernel::widened_kernel_radius(resample, footprint_sx).ceil() as i32 + ex;
+        let hy = cogzilla_kernel::widened_kernel_radius(resample, footprint_sy).ceil() as i32 + ey;
         (
             (min_u.floor() as i32).saturating_sub(hx).clamp(0, max_c) as u32,
             (max_u.ceil() as i32).saturating_add(hx).clamp(0, max_c) as u32,
             (min_v.floor() as i32).saturating_sub(hy).clamp(0, max_r) as u32,
             (max_v.ceil() as i32).saturating_add(hy).clamp(0, max_r) as u32,
         )
-    } else if is_dem {
-        let (lo, hi) = crate::engine::resample_fetch_margin(resample, true);
+    } else if halo_out_px > 0 {
+        let (base_lo, base_hi) = crate::engine::resample_fetch_margin(resample, 0);
+        let ex = ((halo_out_px as f32) * footprint_sx.max(1.0)).ceil() as i32 + 1;
+        let ey = ((halo_out_px as f32) * footprint_sy.max(1.0)).ceil() as i32 + 1;
         (
-            (min_u.floor() as i32).saturating_sub(lo).clamp(0, max_c) as u32,
-            (max_u.floor() as i32).saturating_add(hi).clamp(0, max_c) as u32,
-            (min_v.floor() as i32).saturating_sub(lo).clamp(0, max_r) as u32,
-            (max_v.floor() as i32).saturating_add(hi).clamp(0, max_r) as u32,
+            (min_u.floor() as i32).saturating_sub(base_lo + ex).clamp(0, max_c) as u32,
+            (max_u.floor() as i32).saturating_add(base_hi + ex).clamp(0, max_c) as u32,
+            (min_v.floor() as i32).saturating_sub(base_lo + ey).clamp(0, max_r) as u32,
+            (max_v.floor() as i32).saturating_add(base_hi + ey).clamp(0, max_r) as u32,
         )
     } else if resample == ResampleMode::Nearest {
         (
@@ -1967,7 +1978,7 @@ async fn render_bbox_core(
             (((max_v + 0.5 + hy).ceil() as i32) - 1).clamp(0, max_r) as u32,
         )
     } else {
-        let (lo, hi) = crate::engine::resample_fetch_margin(resample, false);
+        let (lo, hi) = crate::engine::resample_fetch_margin(resample, 0);
         (
             (min_u.floor() as i32).saturating_sub(lo).clamp(0, max_c) as u32,
             (max_u.floor() as i32).saturating_add(hi).clamp(0, max_c) as u32,
@@ -2049,7 +2060,8 @@ async fn render_bbox_core(
                     }
                 }
             }
-            BandRequest::MultiBand { bands_1based } => {
+            BandRequest::MultiBand { bands_1based }
+            | BandRequest::Speckle { bands_1based, .. } => {
                 for &b in bands_1based {
                     check_band(b)?;
                 }
@@ -2468,79 +2480,117 @@ async fn render_bbox_core(
             }};
         }
 
-        // Sample a (w + 2) x (h + 2) elevation ring by linearly extrapolating (u, v) 1 px past
-        // each edge so Horn 3x3 gradients stay seamless across adjacent tiles (WorldCRS84Quad /
-        // render_mercator_bbox) and non-square bboxes.
-        let sample_dem_ring = |src: &BandSource<'_>, coord_map: &BboxCoordMap| -> Vec<f32> {
-            let rw = w + 2;
-            let rh = h + 2;
+        // Sample a (w + 2*halo) x (h + 2*halo) ring by linearly extrapolating (u, v) `halo` px past
+        // each edge so spatial stencils (3x3 DEM and up to 15x15 SAR speckle) stay seamless across
+        // adjacent tiles and non-square bboxes.
+        let sample_halo_ring = |src: &BandSource<'_>, coord_map: &BboxCoordMap, halo: usize| -> Vec<f32> {
+            let rw = w + 2 * halo;
+            let rh = h + 2 * halo;
             let mut ring = vec![f32::NAN; rw * rh];
             coord_map.for_each_uv(w, h, |i, u, v| {
                 let py = i / w;
                 let px = i % w;
-                ring[(py + 1) * rw + px + 1] = sample(src, u, v);
+                ring[(py + halo) * rw + px + halo] = sample(src, u, v);
             });
             for py in 0..h {
-                let rrow = (py + 1) * rw;
+                let rrow = (py + halo) * rw;
                 let (u0, v0) = coord_map.uv(0, py, w, h);
-                let (u_l, v_l) = if w >= 2 {
+                let (du_l, dv_l) = if w >= 2 {
                     let (u1, v1) = coord_map.uv(1, py, w, h);
-                    (2.0 * u0 - u1, 2.0 * v0 - v1)
+                    (u1 - u0, v1 - v0)
                 } else {
-                    (u0, v0)
+                    (0.0, 0.0)
                 };
                 let (ur0, vr0) = coord_map.uv(w - 1, py, w, h);
-                let (u_r, v_r) = if w >= 2 {
+                let (du_r, dv_r) = if w >= 2 {
                     let (ur1, vr1) = coord_map.uv(w - 2, py, w, h);
-                    (2.0 * ur0 - ur1, 2.0 * vr0 - vr1)
+                    (ur0 - ur1, vr0 - vr1)
                 } else {
-                    (ur0, vr0)
+                    (0.0, 0.0)
                 };
-                ring[rrow] = sample(src, u_l, v_l);
-                ring[rrow + w + 1] = sample(src, u_r, v_r);
+                for k in 1..=halo {
+                    let kf = k as f32;
+                    ring[rrow + halo - k] = sample(src, u0 - kf * du_l, v0 - kf * dv_l);
+                    ring[rrow + halo + w - 1 + k] = sample(src, ur0 + kf * du_r, vr0 + kf * dv_r);
+                }
             }
-            let extrap_row = |src_y0: usize, src_y1: usize, dst_ry: usize, ring: &mut [f32]| {
-                let dr = dst_ry * rw;
-                for rx in 0..rw {
-                    let px_signed = rx as isize - 1;
-                    let (u0, v0, u1, v1) = if px_signed < 0 {
-                        let (a0, b0) = coord_map.uv(0, src_y0, w, h);
-                        let (a1, b1) = coord_map.uv(0, src_y1, w, h);
-                        if w >= 2 {
-                            let (c0, d0) = coord_map.uv(1, src_y0, w, h);
-                            let (c1, d1) = coord_map.uv(1, src_y1, w, h);
-                            (2.0 * a0 - c0, 2.0 * b0 - d0, 2.0 * a1 - c1, 2.0 * b1 - d1)
-                        } else {
-                            (a0, b0, a1, b1)
-                        }
-                    } else if (px_signed as usize) >= w {
-                        let (a0, b0) = coord_map.uv(w - 1, src_y0, w, h);
-                        let (a1, b1) = coord_map.uv(w - 1, src_y1, w, h);
-                        if w >= 2 {
-                            let (c0, d0) = coord_map.uv(w - 2, src_y0, w, h);
-                            let (c1, d1) = coord_map.uv(w - 2, src_y1, w, h);
-                            (2.0 * a0 - c0, 2.0 * b0 - d0, 2.0 * a1 - c1, 2.0 * b1 - d1)
-                        } else {
-                            (a0, b0, a1, b1)
-                        }
+            let extrap_col_uv = |rx: usize, src_y0: usize, src_y1: usize| -> (f32, f32, f32, f32) {
+                let px_signed = rx as isize - halo as isize;
+                if px_signed < 0 {
+                    let kf = (-px_signed) as f32;
+                    let (a0, b0) = coord_map.uv(0, src_y0, w, h);
+                    let (a1, b1) = coord_map.uv(0, src_y1, w, h);
+                    if w >= 2 {
+                        let (c0, d0) = coord_map.uv(1, src_y0, w, h);
+                        let (c1, d1) = coord_map.uv(1, src_y1, w, h);
+                        (a0 - kf * (c0 - a0), b0 - kf * (d0 - b0), a1 - kf * (c1 - a1), b1 - kf * (d1 - b1))
                     } else {
-                        let p = px_signed as usize;
-                        let (a0, b0) = coord_map.uv(p, src_y0, w, h);
-                        let (a1, b1) = coord_map.uv(p, src_y1, w, h);
                         (a0, b0, a1, b1)
-                    };
-                    let (u, v) = if h >= 2 {
-                        (2.0 * u0 - u1, 2.0 * v0 - v1)
+                    }
+                } else if (px_signed as usize) >= w {
+                    let kf = (px_signed as usize - (w - 1)) as f32;
+                    let (a0, b0) = coord_map.uv(w - 1, src_y0, w, h);
+                    let (a1, b1) = coord_map.uv(w - 1, src_y1, w, h);
+                    if w >= 2 {
+                        let (c0, d0) = coord_map.uv(w - 2, src_y0, w, h);
+                        let (c1, d1) = coord_map.uv(w - 2, src_y1, w, h);
+                        (a0 + kf * (a0 - c0), b0 + kf * (b0 - d0), a1 + kf * (a1 - c1), b1 + kf * (b1 - d1))
                     } else {
-                        (u0, v0)
-                    };
-                    ring[dr + rx] = sample(src, u, v);
+                        (a0, b0, a1, b1)
+                    }
+                } else {
+                    let p = px_signed as usize;
+                    let (a0, b0) = coord_map.uv(p, src_y0, w, h);
+                    let (a1, b1) = coord_map.uv(p, src_y1, w, h);
+                    (a0, b0, a1, b1)
                 }
             };
-            extrap_row(0, 1.min(h - 1), 0, &mut ring);
-            extrap_row(h - 1, h.saturating_sub(2), h + 1, &mut ring);
+            for rx in 0..rw {
+                let (ut0, vt0, ut1, vt1) = extrap_col_uv(rx, 0, 1.min(h.saturating_sub(1)));
+                let (ub0, vb0, ub1, vb1) = extrap_col_uv(rx, h.saturating_sub(1), h.saturating_sub(2));
+                for k in 1..=halo {
+                    let kf = k as f32;
+                    let (du_t, dv_t) = if h >= 2 { (ut1 - ut0, vt1 - vt0) } else { (0.0, 0.0) };
+                    let (du_b, dv_b) = if h >= 2 { (ub0 - ub1, vb0 - vb1) } else { (0.0, 0.0) };
+                    ring[(halo - k) * rw + rx] = sample(src, ut0 - kf * du_t, vt0 - kf * dv_t);
+                    ring[(halo + h - 1 + k) * rw + rx] = sample(src, ub0 + kf * du_b, vb0 + kf * dv_b);
+                }
+            }
             ring
         };
+        let eval_speckle_planes =
+            |bands_1based: &[u16],
+             algorithm: cogzilla_kernel::SpeckleAlgorithm,
+             post: Option<cogzilla_kernel::SpectralExpr>|
+             -> Vec<Vec<f32>> {
+                let halo = algorithm.halo_pixels();
+                let filter_alg = if post.is_some() && algorithm.to_db() {
+                    match algorithm {
+                        cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, .. } => {
+                            cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, to_db: false }
+                        }
+                        cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, .. } => {
+                            cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, to_db: false }
+                        }
+                    }
+                } else {
+                    algorithm
+                };
+                let filtered: Vec<Vec<f32>> = bands_1based
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, &b1)| {
+                        let refs = get_band_refs(b1, slot);
+                        let src = make_src!(&refs);
+                        let ring = sample_halo_ring(&src, &coord_map, halo);
+                        cogzilla_kernel::speckle_filter_plane(&ring, w, h, filter_alg)
+                    })
+                    .collect();
+                match post {
+                    Some(expr) => cogzilla_kernel::apply_speckle_post_planes(&filtered, expr, false),
+                    None => filtered,
+                }
+            };
 
         // The DEM grid's pixel size in its own system's units (degrees on a grid in degrees),
         // as TiTiler's slope divides by the transform's pixel size.
@@ -2846,15 +2896,7 @@ async fn render_bbox_core(
                         .gpu_dispatches
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if format == OutputFormat::Npy {
-                        let nb = match bands {
-                            BandRequest::Rgb { .. }
-                            | BandRequest::SarRgb { .. }
-                            | BandRequest::Terrain { .. }
-                            | BandRequest::CustomExprRgb { .. } => 3,
-                            BandRequest::MultiBand { bands_1based } => bands_1based.len().max(1),
-                            BandRequest::CustomExprMulti { progs } => progs.len().max(1),
-                            _ => 1,
-                        };
+                        let nb = bands.output_bands();
                         return BboxRenderOutput::Bytes(
                             cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
                                 raw,
@@ -2881,7 +2923,7 @@ async fn render_bbox_core(
                 } => {
                     let refs = get_band_refs(*band_1based, 0);
                     let src = dem_src!(&refs);
-                    let ring = sample_dem_ring(&src, &coord_map);
+                    let ring = sample_halo_ring(&src, &coord_map, 1);
                     let rw = w + 2;
                     if algorithm.is_colorized_rgba() {
                         let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
@@ -3135,18 +3177,24 @@ async fn render_bbox_core(
                         }
                     }
                 }
+                BandRequest::Speckle {
+                    bands_1based,
+                    algorithm,
+                    post,
+                    ..
+                } => {
+                    let planes = eval_speckle_planes(bands_1based, *algorithm, *post);
+                    out.reserve(w * h * 4 * planes.len().saturating_sub(1));
+                    for plane in &planes {
+                        for &v in &plane[..w * h] {
+                            out.put_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
             }
             let raw = out.freeze();
             if format == OutputFormat::Npy {
-                let nb = match bands {
-                    BandRequest::Rgb { .. }
-                    | BandRequest::SarRgb { .. }
-                    | BandRequest::CustomExprRgb { .. }
-                    | BandRequest::Terrain { .. } => 3,
-                    BandRequest::MultiBand { bands_1based } => bands_1based.len().max(1),
-                    BandRequest::CustomExprMulti { progs } => progs.len().max(1),
-                    _ => 1,
-                };
+                let nb = bands.output_bands();
                 return BboxRenderOutput::Bytes(
                     cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
                         raw,
@@ -3169,6 +3217,7 @@ async fn render_bbox_core(
                     | BandRequest::Spectral1 { .. }
                     | BandRequest::Spectral2 { .. }
                     | BandRequest::Spectral3 { .. }
+                    | BandRequest::Speckle { .. }
             ) || matches!(bands, BandRequest::Dem { algorithm, .. } if !algorithm.is_colorized_rgba()))
         {
             color_formula.map(|cf| {
@@ -3602,7 +3651,7 @@ async fn render_bbox_core(
                 let refs = get_band_refs(*band_1based, 0);
                 let src = dem_src!(&refs);
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
-                let ring = sample_dem_ring(&src, &coord_map);
+                let ring = sample_halo_ring(&src, &coord_map, 1);
                 let rw = w + 2;
                 if algorithm.is_colorized_rgba() {
                     let lut_rgb = &colormap.lut().rgb;
@@ -3868,6 +3917,43 @@ async fn render_bbox_core(
                 });
             }
             BandRequest::MultiBand { .. } | BandRequest::CustomExprMulti { .. } => {}
+            BandRequest::Speckle {
+                bands_1based,
+                algorithm,
+                post,
+                rescale_min,
+                rescale_max,
+                colormap,
+            } => {
+                let planes = eval_speckle_planes(bands_1based, *algorithm, *post);
+                if planes.len() == 1 {
+                    let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]);
+                    for (i, &v) in planes[0][..w * h].iter().enumerate() {
+                        if !v.is_nan() {
+                            let [r, g, b, a] = map_color(v, rescale_min[0], inv, *colormap);
+                            rgba[i * 4] = r;
+                            rgba[i * 4 + 1] = g;
+                            rgba[i * 4 + 2] = b;
+                            rgba[i * 4 + 3] = a;
+                        }
+                    }
+                } else if planes.len() >= 3 {
+                    let inv = [
+                        255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
+                        255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
+                        255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
+                    ];
+                    for i in 0..w * h {
+                        let (r, g, b) = (planes[0][i], planes[1][i], planes[2][i]);
+                        if !(r.is_nan() && g.is_nan() && b.is_nan()) {
+                            rgba[i * 4] = if r.is_nan() { 0 } else { ((r - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8 };
+                            rgba[i * 4 + 1] = if g.is_nan() { 0 } else { ((g - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8 };
+                            rgba[i * 4 + 2] = if b.is_nan() { 0 } else { ((b - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8 };
+                            rgba[i * 4 + 3] = 255;
+                        }
+                    }
+                }
+            }
         }
 
         if cf_single_lut.is_none()

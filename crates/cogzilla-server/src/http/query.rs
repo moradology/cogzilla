@@ -322,6 +322,9 @@ pub(crate) struct ParsedQuery {
     pub(super) contour_maxz: f32,
     pub(super) minz_opt: Option<f32>,
     pub(super) maxz_opt: Option<f32>,
+    pub(super) speckle_window: u8,
+    pub(super) speckle_looks: f32,
+    pub(super) speckle_to_db: bool,
     pub(crate) cast_dtype: Option<String>,
     /// `algorithm_params` as given, when it is a JSON object.
     pub(super) algorithm_params: Option<serde_json::Map<String, serde_json::Value>>,
@@ -666,6 +669,9 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         contour_maxz: 8000.0,
         minz_opt: None,
         maxz_opt: None,
+        speckle_window: 7,
+        speckle_looks: 1.0,
+        speckle_to_db: false,
         cast_dtype: None,
         algorithm_params: None,
         algorithm_error: None,
@@ -859,6 +865,20 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                         }
                         if let Some(m) = algorithm_params::boolean(&obj, "multidirectional") {
                             pq.multidirectional = m;
+                        }
+                        if let Some(w) = number("window")
+                            .filter(|w| w.fract() == 0.0 && (3.0..=15.0).contains(w) && (*w as i64) % 2 != 0)
+                        {
+                            pq.speckle_window = w as u8;
+                        }
+                        if let Some(l) = number("looks")
+                            .or_else(|| number("enl"))
+                            .filter(|l| (0.25..=256.0).contains(l))
+                        {
+                            pq.speckle_looks = l as f32;
+                        }
+                        if let Some(db) = algorithm_params::boolean(&obj, "to_db") {
+                            pq.speckle_to_db = db;
                         }
                         pq.algorithm_params = Some(obj);
                     }

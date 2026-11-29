@@ -235,13 +235,23 @@ where
                 )));
             }
             let is_dem_alg = dem_def.is_some_and(|d| d.kind == crate::algorithms::AlgorithmKind::Dem);
-            if is_dem_alg {
+            let is_spatial_alg = dem_def.is_some_and(|d| {
+                matches!(
+                    d.kind,
+                    crate::algorithms::AlgorithmKind::Dem
+                        | crate::algorithms::AlgorithmKind::Windowed
+                )
+            });
+            if is_spatial_alg {
                 // Band math reads the stack the image routes read: asset names rewritten and
                 // each asset's bands in its own slots.
                 let mut pq_dem = pq.clone();
-                let (cogs, dem_slots) = if pq.expr_raw.is_some() || !pq.asset_exprs.is_empty() {
+                let (cogs, dem_slots) = if is_dem_alg && (pq.expr_raw.is_some() || !pq.asset_exprs.is_empty()) {
                     expand_stac_asset_bidx(&mut pq_dem, &names, cogs.clone(), rewritten_expr.clone(), stac_prefix == "stac")?
                 } else {
+                    if let Some(ref rw) = rewritten_expr {
+                        pq_dem.expr_raw = Some(rw.clone());
+                    }
                     (cogs.clone(), None)
                 };
                 let pq = &pq_dem;
@@ -260,6 +270,7 @@ where
                 let stats_opts = build_stats_options(pq, false)?;
                 let alg_name = pq.algorithm.as_deref().unwrap_or("algorithm");
                 if dem_slots.is_none()
+                    && bands.output_bands() == 1
                     && matches!(
                     bands,
                     BandRequest::Single { .. }
@@ -268,6 +279,7 @@ where
                         | BandRequest::Spectral1 { .. }
                         | BandRequest::Spectral2 { .. }
                         | BandRequest::Spectral3 { .. }
+                        | BandRequest::Speckle { .. }
                 ) {
                     let stat = render_native_preview_stats(
                         &engine,
@@ -496,9 +508,16 @@ where
                 )));
             }
             let is_dem_alg = dem_def.is_some_and(|d| d.kind == crate::algorithms::AlgorithmKind::Dem);
+            let is_spatial_alg = dem_def.is_some_and(|d| {
+                matches!(
+                    d.kind,
+                    crate::algorithms::AlgorithmKind::Dem
+                        | crate::algorithms::AlgorithmKind::Windowed
+                )
+            });
             let mut post_hist = None;
             // Band math reads the assets stacked band by band, as the GET statistics do.
-            let (cogs, post_slots, math) = if is_dem_alg {
+            let (cogs, post_slots, math) = if is_spatial_alg {
                 (cogs, None, None)
             } else {
                 stac_stats_band_math(&pq, &names, cogs, rewritten_expr.clone(), stac_prefix == "stac")?
@@ -513,7 +532,7 @@ where
                 let (compiled, hist) = compile_stats_parts(&pq, parts, Some(reads_type(&cogs)))?;
                 post_hist = hist;
                 Some(compiled)
-            } else if pq.algorithm.is_some() && !is_dem_alg {
+            } else if pq.algorithm.is_some() && !is_spatial_alg {
                 let db = if cogs.len() > 1 {
                     cogs.len() as u16
                 } else {
@@ -528,14 +547,21 @@ where
                 stats_opts_post.hist_dtype = post_hist;
             }
             // A terrain algorithm's band math reads the stack the image routes read.
-            let (cogs, pq, dem_slots) = if is_dem_alg && (pq.expr_raw.is_some() || !pq.asset_exprs.is_empty()) {
+            let (cogs, mut pq, dem_slots) = if is_dem_alg && (pq.expr_raw.is_some() || !pq.asset_exprs.is_empty()) {
                 let mut pq_dem = pq.clone();
                 let (cogs, slots) =
                     expand_stac_asset_bidx(&mut pq_dem, &names, cogs, rewritten_expr.clone(), stac_prefix == "stac")?;
                 (cogs, pq_dem, slots)
             } else {
-                (cogs, pq, None)
+                let mut pq_out = pq;
+                if is_spatial_alg
+                    && let Some(ref rw) = rewritten_expr
+                {
+                    pq_out.expr_raw = Some(rw.clone());
+                }
+                (cogs, pq_out, None)
             };
+            let _ = &mut pq;
             let eng_stac = engine.clone();
             let pq_stac = pq.clone();
             let compute_stac_merged_stats = move |mask: Arc<PolygonMask>, poly_bbox: [f64; 4]| {
@@ -558,16 +584,14 @@ where
                 let dem_slots_c = dem_slots.clone();
                 let n = names_c.len();
                 async move {
-                    if is_dem_alg || expr_progs_c.is_some() {
-                        if is_dem_alg {
+                    if is_spatial_alg || expr_progs_c.is_some() {
+                        if is_spatial_alg {
                             let full = cogs_c[0].index.full_res();
                             let db = if cogs_c.len() > 1 { cogs_c.len() as u16 } else { data_band_count(full) };
                             let mut bands = build_band_request(&pq_clone, db, full.sample_type)?;
                             if mask.is_empty() {
                                 let alg_name = alg_c.as_deref().unwrap_or("algorithm");
-                                let nb = crate::algorithms::lookup_algorithm(alg_name)
-                                    .and_then(|d| d.out_bands)
-                                    .unwrap_or(1) as usize;
+                                let nb = bands.output_bands();
                                 let mut map = serde_json::Map::new();
                                 for b in 0..nb {
                                     let desc = if nb == 1 {
@@ -591,6 +615,7 @@ where
                             }
                             let alg_name = alg_c.as_deref().unwrap_or("algorithm");
                             if dem_slots_c.is_none()
+                                && bands.output_bands() == 1
                                 && matches!(
                                 bands,
                                 BandRequest::Single { .. }
@@ -599,6 +624,7 @@ where
                                     | BandRequest::Spectral1 { .. }
                                     | BandRequest::Spectral2 { .. }
                                     | BandRequest::Spectral3 { .. }
+                                    | BandRequest::Speckle { .. }
                             ) {
                                 let stat = render_wgs84_bbox_stats(
                                     &eng, &cogs_c, poly_bbox, out_w, out_h, Some(&mask), &bands,

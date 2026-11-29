@@ -6,9 +6,9 @@ use bytes::Bytes;
 use cogzilla_io::{CogStore, IoError, OpenedCog};
 use cogzilla_kernel::{
     BandSource, ColormapName, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode, RgbStyle,
-    SingleBandStyle, SpectralExpr, empty_tile_bytes,
-    render_bandmath1, render_bandmath2, render_bandmath3, render_dem_algorithm, render_expr_vm,
-    render_rgb_bands, render_sar_rgb, render_single_band, render_terrain_tile,
+    SingleBandStyle, SpeckleAlgorithm, SpectralExpr, empty_tile_bytes, render_bandmath1,
+    render_bandmath2, render_bandmath3, render_dem_algorithm, render_expr_vm, render_rgb_bands,
+    render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
 };
 use cogzilla_proj::{
     CoordPlan, CrsModel, ProjError, TileCoord, tile_bounds_3857,
@@ -122,6 +122,50 @@ pub enum BandRequest {
     MultiBand {
         bands_1based: Vec<u16>,
     },
+    /// Spatial window SAR speckle filter (`lee`, `gamma_map`) optionally composed with `SpectralExpr`.
+    Speckle {
+        bands_1based: Vec<u16>,
+        algorithm: SpeckleAlgorithm,
+        post: Option<SpectralExpr>,
+        rescale_min: [f32; 3],
+        rescale_max: [f32; 3],
+        colormap: ColormapName,
+    },
+}
+
+impl BandRequest {
+    /// Output band count of this request (`3` for RGB/Terrain/SarRgb, `N` for multi-band, `1` otherwise).
+    pub fn output_bands(&self) -> usize {
+        match self {
+            Self::Rgb { .. }
+            | Self::SarRgb { .. }
+            | Self::Terrain { .. }
+            | Self::CustomExprRgb { .. } => 3,
+            Self::MultiBand { bands_1based } => bands_1based.len().max(1),
+            Self::CustomExprMulti { progs } => progs.len().max(1),
+            Self::Speckle {
+                post, bands_1based, ..
+            } => {
+                if matches!(post, Some(SpectralExpr::SarRgb)) {
+                    3
+                } else if post.is_some() {
+                    1
+                } else {
+                    bands_1based.len().max(1)
+                }
+            }
+            _ => 1,
+        }
+    }
+
+    /// Extra destination pixels around each side needed for spatial neighbourhood stencils (`Dem` / `Speckle`).
+    pub const fn halo_out_px(&self) -> usize {
+        match self {
+            Self::Dem { .. } => 1,
+            Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
+            _ => 0,
+        }
+    }
 }
 
 /// The blocks a terrain algorithm reads over a tile's window: one band's, or band math's
@@ -233,15 +277,21 @@ pub(crate) fn needs_source_unscale(bands: &BandRequest, format: OutputFormat) ->
 
 /// Whether `bands` draws one value per pixel under the grayscale map: a grey picture.
 fn draws_one_grey_band(bands: &BandRequest) -> bool {
-    matches!(
-        bands,
+    match bands {
         BandRequest::Single { colormap: ColormapName::Grayscale, .. }
-            | BandRequest::Spectral1 { colormap: ColormapName::Grayscale, .. }
-            | BandRequest::Spectral2 { colormap: ColormapName::Grayscale, .. }
-            | BandRequest::Spectral3 { colormap: ColormapName::Grayscale, .. }
-            | BandRequest::CustomExpr { colormap: ColormapName::Grayscale, .. }
-            | BandRequest::Dem { colormap: ColormapName::Grayscale, .. }
-    )
+        | BandRequest::Spectral1 { colormap: ColormapName::Grayscale, .. }
+        | BandRequest::Spectral2 { colormap: ColormapName::Grayscale, .. }
+        | BandRequest::Spectral3 { colormap: ColormapName::Grayscale, .. }
+        | BandRequest::CustomExpr { colormap: ColormapName::Grayscale, .. }
+        | BandRequest::Dem { colormap: ColormapName::Grayscale, .. } => true,
+        BandRequest::Speckle {
+            post,
+            bands_1based,
+            colormap: ColormapName::Grayscale,
+            ..
+        } => !matches!(post, Some(SpectralExpr::SarRgb)) && (post.is_some() || bands_1based.len() == 1),
+        _ => false,
+    }
 }
 
 /// Wrap raw band-major little-endian `f32` tile bytes into the requested float output format
@@ -396,7 +446,7 @@ async fn run_cpu_render<R>(n: usize, resample: ResampleMode, f: impl FnOnce() ->
 
 /// Resampling kernel support margin `(lo, hi)` in source pixels relative to
 /// `[floor(min), floor(max)]`.
-pub(crate) fn resample_fetch_margin(resample: ResampleMode, is_dem: bool) -> (i32, i32) {
+pub(crate) fn resample_fetch_margin(resample: ResampleMode, halo_out_px: usize) -> (i32, i32) {
     let (lo, hi) = match resample {
         ResampleMode::Nearest => (0, 0),
         ResampleMode::Bilinear => (0, 1),
@@ -406,8 +456,9 @@ pub(crate) fn resample_fetch_margin(resample: ResampleMode, is_dem: bool) -> (i3
         // `render_bbox_impl` and `tile_fetch_range_for_plan`.
         _ => (1, 2),
     };
-    if is_dem {
-        (lo + 2, hi + 2)
+    if halo_out_px > 0 {
+        let extra = (halo_out_px as i32) + 1;
+        (lo + extra, hi + extra)
     } else {
         (lo, hi)
     }
@@ -419,7 +470,7 @@ pub(crate) fn resample_fetch_margin(resample: ResampleMode, is_dem: bool) -> (i3
 fn tile_fetch_range_for_plan<const N: usize>(
     plan: &CoordPlan<N>,
     resample: ResampleMode,
-    is_dem: bool,
+    halo_out_px: usize,
     ifd: &cogzilla_tiff::IfdMeta,
 ) -> (u32, u32, u32, u32) {
     let is_footprint = matches!(
@@ -444,8 +495,10 @@ fn tile_fetch_range_for_plan<const N: usize>(
         let (sx, sy) = cogzilla_kernel::coord_plan_scale(plan);
         let hx = (0.5 * sx).ceil().max(1.0) as i32;
         let hy = (0.5 * sy).ceil().max(1.0) as i32;
-        if is_dem {
-            (hx + 2, hx + 3, hy + 2, hy + 3)
+        if halo_out_px > 0 {
+            let ex = ((halo_out_px as f32) * sx.max(1.0)).ceil() as i32 + 1;
+            let ey = ((halo_out_px as f32) * sy.max(1.0)).ceil() as i32 + 1;
+            (hx + ex, hx + ex + 1, hy + ey, hy + ey + 1)
         } else {
             (hx, hx + 1, hy, hy + 1)
         }
@@ -453,13 +506,21 @@ fn tile_fetch_range_for_plan<const N: usize>(
         // GDAL-style widened kernel: the support grows to `radius * scale` source pixels.
         let hx = cogzilla_kernel::widened_kernel_radius(resample, sx).ceil().max(1.0) as i32;
         let hy = cogzilla_kernel::widened_kernel_radius(resample, sy).ceil().max(1.0) as i32;
-        if is_dem {
-            (hx + 2, hx + 3, hy + 2, hy + 3)
+        if halo_out_px > 0 {
+            let ex = ((halo_out_px as f32) * sx.max(1.0)).ceil() as i32 + 1;
+            let ey = ((halo_out_px as f32) * sy.max(1.0)).ceil() as i32 + 1;
+            (hx + ex, hx + ex + 1, hy + ey, hy + ey + 1)
         } else {
             (hx, hx + 1, hy, hy + 1)
         }
+    } else if halo_out_px > 1 {
+        let (lo, hi) = resample_fetch_margin(resample, 0);
+        let (sx, sy) = cogzilla_kernel::coord_plan_scale(plan);
+        let ex = ((halo_out_px as f32) * sx.max(1.0)).ceil() as i32 + 1;
+        let ey = ((halo_out_px as f32) * sy.max(1.0)).ceil() as i32 + 1;
+        (lo + ex, hi + ex, lo + ey, hi + ey)
     } else {
-        let (lo, hi) = resample_fetch_margin(resample, is_dem);
+        let (lo, hi) = resample_fetch_margin(resample, halo_out_px);
         (lo, hi, lo, hi)
     };
     if pad_lo_x > 0 || pad_hi_x > 1 || pad_lo_y > 0 || pad_hi_y > 1 {
@@ -733,16 +794,7 @@ impl TileEngine {
             } else {
                 None
             };
-            let nb = match req.bands {
-                BandRequest::Rgb { .. }
-                | BandRequest::SarRgb { .. }
-                | BandRequest::Terrain { .. }
-                | BandRequest::CustomExprRgb { .. } => 3,
-                BandRequest::Dem { algorithm, .. } => algorithm.output_channels(),
-                BandRequest::MultiBand { ref bands_1based } => bands_1based.len().max(1),
-                BandRequest::CustomExprMulti { ref progs } => progs.len().max(1),
-                _ => 1,
-            };
+            let nb = req.bands.output_bands();
             return Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
                 raw,
                 nb,
@@ -824,7 +876,7 @@ impl TileEngine {
         ) else {
             return Ok(None);
         };
-        let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(&plan, req.resample, false, ifd);
+        let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(&plan, req.resample, 0, ifd);
         let grid_w = tx1 - tx0 + 1;
         let grid_h = ty1 - ty0 + 1;
         let fetch_band = match ifd.planar_config {
@@ -1169,23 +1221,13 @@ impl TileEngine {
             req.tile,
         ) else {
             self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
-            let nb = match req.bands {
-                BandRequest::Rgb { .. }
-                | BandRequest::SarRgb { .. }
-                | BandRequest::Terrain { .. }
-                | BandRequest::CustomExprRgb { .. } => 3,
-                BandRequest::Dem { algorithm, .. } => algorithm.output_channels(),
-                BandRequest::MultiBand { ref bands_1based } => bands_1based.len().max(1),
-                BandRequest::CustomExprMulti { ref progs } => progs.len().max(1),
-                _ => 1,
-            };
-            return Ok(empty_tile_bytes(N as u32, req.format, nb));
+            return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
         };
 
         let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(
             &plan,
             req.resample,
-            matches!(req.bands, BandRequest::Dem { .. }),
+            req.bands.halo_out_px(),
             ifd,
         );
         let grid_w = tx1 - tx0 + 1;
@@ -2284,6 +2326,121 @@ impl TileEngine {
                     }
                 }
             }
+            BandRequest::Speckle {
+                bands_1based,
+                algorithm,
+                post,
+                rescale_min,
+                rescale_max,
+                colormap,
+            } => {
+                for &b1 in bands_1based {
+                    let b0 = b1.saturating_sub(1);
+                    if b1 == 0 || b0 >= ifd.samples_per_pixel {
+                        return Err(EngineError::BadRequest(format!(
+                            "band {} out of range (dataset has {} bands)",
+                            b1, ifd.samples_per_pixel
+                        )));
+                    }
+                }
+                let so = |b0: u16| -> (f32, f32) {
+                    if req.unscale {
+                        (
+                            cog.index.scales.get(b0 as usize).copied().unwrap_or(1.0),
+                            cog.index.offsets.get(b0 as usize).copied().unwrap_or(0.0),
+                        )
+                    } else {
+                        (1.0, 0.0)
+                    }
+                };
+                let single_style = SingleBandStyle {
+                    rescale_min: rescale_min[0],
+                    rescale_max: rescale_max[0],
+                    colormap: *colormap,
+                    resample: req.resample,
+                    format: req.format,
+                };
+                let rgb_style = RgbStyle {
+                    rescale_min: *rescale_min,
+                    rescale_max: *rescale_max,
+                    resample: req.resample,
+                    format: req.format,
+                };
+                let (tile_groups, per_band_group_idx): (Vec<_>, Vec<usize>) = match ifd.planar_config {
+                    PlanarConfig::Chunky => {
+                        let mut indices = Vec::with_capacity(grid_len);
+                        for ty in ty0..=ty1 {
+                            for tx in tx0..=tx1 {
+                                indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
+                            }
+                        }
+                        let tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
+                        (vec![tiles], vec![0; bands_1based.len()])
+                    }
+                    PlanarConfig::Planar => {
+                        let mut uniq: Vec<u16> = Vec::new();
+                        let mut map_idx = Vec::with_capacity(bands_1based.len());
+                        for &b1 in bands_1based {
+                            let b0 = b1 - 1;
+                            let pos = uniq.iter().position(|&x| x == b0).unwrap_or_else(|| {
+                                uniq.push(b0);
+                                uniq.len() - 1
+                            });
+                            map_idx.push(pos);
+                        }
+                        let mut indices = Vec::with_capacity(grid_len * uniq.len());
+                        for &b0 in &uniq {
+                            for ty in ty0..=ty1 {
+                                for tx in tx0..=tx1 {
+                                    indices.push(Some(ifd.tile_index(tx, ty, b0) as u32));
+                                }
+                            }
+                        }
+                        let all_tiles = self.store.get_blocks(cog, ifd_idx, &indices).await?;
+                        let groups = all_tiles.chunks(grid_len).map(|c| c.to_vec()).collect();
+                        (groups, map_idx)
+                    }
+                };
+                let ref_vecs: Vec<Vec<Option<&cogzilla_codec::DecodedBand>>> = bands_1based
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &b1)| {
+                        let g = per_band_group_idx[i];
+                        let band_in_decoded = match ifd.planar_config {
+                            PlanarConfig::Chunky => (b1 - 1) as usize,
+                            PlanarConfig::Planar => 0,
+                        };
+                        tile_groups[g]
+                            .iter()
+                            .map(|o| o.as_ref().and_then(|t| t.bands.get(band_in_decoded)))
+                            .collect()
+                    })
+                    .collect();
+                let srcs: Vec<BandSource<'_>> = bands_1based
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &b1)| {
+                        let (sc, off) = so(b1 - 1);
+                        BandSource::new(
+                            ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0,
+                            grid_w, grid_h, &ref_vecs[i],
+                        )
+                        .with_scale_offset(sc, off)
+                    })
+                    .collect();
+                let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
+                Ok(run_cpu_render(N, ResampleMode::Cubic, || {
+                    render_speckle_tile::<N>(
+                        &plan,
+                        &src_refs,
+                        *algorithm,
+                        *post,
+                        &single_style,
+                        Some(&rgb_style),
+                    )
+                })
+                .await)
+            }
         }
     }
 
@@ -2718,7 +2875,7 @@ mod tests {
         };
         let ifd = make_aligned_ifd(TileCoord { z: 8, x: 0, y: 0 }, Compression::None, 256, 32, 32);
         let (tx0, _tx1, ty0, _ty1) =
-            tile_fetch_range_for_plan(&plan, ResampleMode::Average, false, &ifd);
+            tile_fetch_range_for_plan(&plan, ResampleMode::Average, 0, &ifd);
         assert_eq!(tx0, 0, "footprint sx=16 at u=260 must fetch left neighbor tile 0");
         assert_eq!(ty0, 0, "footprint sy=16 at v=260 must fetch top neighbor tile 0");
     }

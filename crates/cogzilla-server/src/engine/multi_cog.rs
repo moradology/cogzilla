@@ -8,7 +8,7 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{
     BandSource, OutputFormat, RgbStyle, SingleBandStyle, empty_tile_bytes, render_bandmath1,
     render_bandmath2, render_bandmath3, render_dem_algorithm, render_expr_vm, render_rgb_bands,
-    render_sar_rgb, render_single_band, render_terrain_tile,
+    render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
 };
 use cogzilla_proj::{CoordPlan, tile_bounds_3857};
 
@@ -261,22 +261,13 @@ impl TileEngine {
             req.tile,
         ) else {
             self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
-            let nb = match req.bands {
-                BandRequest::Rgb { .. }
-                | BandRequest::SarRgb { .. }
-                | BandRequest::Terrain { .. }
-                | BandRequest::CustomExprRgb { .. } => 3,
-                BandRequest::MultiBand { ref bands_1based } => bands_1based.len().max(1),
-                BandRequest::CustomExprMulti { ref progs } => progs.len().max(1),
-                _ => 1,
-            };
-            return Ok(empty_tile_bytes(N as u32, req.format, nb));
+            return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
         };
 
         let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(
             &plan,
             req.resample,
-            matches!(req.bands, BandRequest::Dem { .. }),
+            req.bands.halo_out_px(),
             ifd,
         );
         let grid_w = tx1 - tx0 + 1;
@@ -701,6 +692,44 @@ impl TileEngine {
                 Ok(run_cpu_render(N, style.resample, || {
                     render_expr_vm::<N>(&plan, &ordered, prog, &style, (ifd.width, ifd.height))
                 }).await)
+            }
+            BandRequest::Speckle {
+                bands_1based,
+                algorithm,
+                post,
+                rescale_min,
+                rescale_max,
+                colormap,
+            } => {
+                let mut srcs = Vec::with_capacity(bands_1based.len());
+                for &b1 in bands_1based {
+                    srcs.push(make_src(b1)?);
+                }
+                let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
+                let single_style = SingleBandStyle {
+                    rescale_min: rescale_min[0],
+                    rescale_max: rescale_max[0],
+                    colormap: *colormap,
+                    resample: req.resample,
+                    format: req.format,
+                };
+                let rgb_style = RgbStyle {
+                    rescale_min: *rescale_min,
+                    rescale_max: *rescale_max,
+                    resample: req.resample,
+                    format: req.format,
+                };
+                Ok(run_cpu_render(N, cogzilla_kernel::ResampleMode::Cubic, || {
+                    render_speckle_tile::<N>(
+                        &plan,
+                        &src_refs,
+                        *algorithm,
+                        *post,
+                        &single_style,
+                        Some(&rgb_style),
+                    )
+                })
+                .await)
             }
         }
     }

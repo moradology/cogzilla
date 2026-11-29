@@ -671,6 +671,7 @@ fn wants_f32_geotiff(
         | BandRequest::CustomExprRgb { .. }
         | BandRequest::CustomExprMulti { .. }
         | BandRequest::MultiBand { .. }
+        | BandRequest::Speckle { .. }
         | BandRequest::Spectral1 { .. }
         | BandRequest::Spectral2 { .. }
         | BandRequest::Spectral3 { .. }
@@ -1673,6 +1674,104 @@ fn build_band_request(
                         maxz: pq.contour_maxz,
                     },
                     math: dem_math,
+                });
+            }
+            AlgorithmId::Lee | AlgorithmId::GammaMap => {
+                let algorithm = match def.id {
+                    AlgorithmId::Lee => cogzilla_kernel::SpeckleAlgorithm::Lee {
+                        window: pq.speckle_window,
+                        looks: pq.speckle_looks,
+                        to_db: pq.speckle_to_db,
+                    },
+                    AlgorithmId::GammaMap => cogzilla_kernel::SpeckleAlgorithm::GammaMap {
+                        window: pq.speckle_window,
+                        looks: pq.speckle_looks,
+                        to_db: pq.speckle_to_db,
+                    },
+                    _ => unreachable!(),
+                };
+                let post = match pq.expr_raw.as_deref() {
+                    Some(raw) => {
+                        let Some(preset) = SpectralExpr::from_str_opt(raw) else {
+                            return Err(EngineError::BadRequest(format!(
+                                "algorithm '{}' composes with spectral presets (db, sar_rgb, ...), got '{raw}'",
+                                def.name
+                            )));
+                        };
+                        Some(preset)
+                    }
+                    None => None,
+                };
+                let bands_1based: Vec<u16> = match post {
+                    Some(SpectralExpr::Db) => vec![pq.bidx.first().copied().unwrap_or(1)],
+                    Some(SpectralExpr::SarRgb) => {
+                        if pq.bidx.len() >= 2 {
+                            vec![pq.bidx[0], pq.bidx[1]]
+                        } else {
+                            vec![1, 2]
+                        }
+                    }
+                    Some(other) => {
+                        let need = other.required_bands();
+                        if pq.bidx.len() >= need {
+                            pq.bidx[..need].to_vec()
+                        } else {
+                            (1..=need as u16).collect()
+                        }
+                    }
+                    None => {
+                        if !pq.bidx.is_empty() {
+                            pq.bidx.clone()
+                        } else {
+                            vec![1]
+                        }
+                    }
+                };
+                let (rescale_min, rescale_max) = if matches!(post, Some(SpectralExpr::SarRgb)) {
+                    match pq.rescale.len() {
+                        0 => ([-20.0, -25.0, 0.0], [0.0, -5.0, 15.0]),
+                        1 => ([pq.rescale[0].0; 3], [pq.rescale[0].1; 3]),
+                        3 => (
+                            [pq.rescale[0].0, pq.rescale[1].0, pq.rescale[2].0],
+                            [pq.rescale[0].1, pq.rescale[1].1, pq.rescale[2].1],
+                        ),
+                        n => {
+                            return Err(EngineError::BadRequest(format!(
+                                "expected 1 or 3 rescale pairs for 3-band SAR RGB output, got {n}"
+                            )));
+                        }
+                    }
+                } else if matches!(post, Some(SpectralExpr::Db)) || pq.speckle_to_db {
+                    let r = pq.rescale.first().copied().unwrap_or((-25.0, 0.0));
+                    ([r.0; 3], [r.1; 3])
+                } else if matches!(post, Some(SpectralExpr::Evi)) {
+                    let r = pq.rescale.first().copied().unwrap_or((-0.2, 0.8));
+                    ([r.0; 3], [r.1; 3])
+                } else if post.is_some() {
+                    let r = pq.rescale.first().copied().unwrap_or((-1.0, 1.0));
+                    ([r.0; 3], [r.1; 3])
+                } else if bands_1based.len() == 3 {
+                    let dr = default_rescale_for_dtype(sample_type, true);
+                    match pq.rescale.len() {
+                        0 => ([dr.0; 3], [dr.1; 3]),
+                        1 => ([pq.rescale[0].0; 3], [pq.rescale[0].1; 3]),
+                        3 => (
+                            [pq.rescale[0].0, pq.rescale[1].0, pq.rescale[2].0],
+                            [pq.rescale[0].1, pq.rescale[1].1, pq.rescale[2].1],
+                        ),
+                        _ => ([dr.0; 3], [dr.1; 3]),
+                    }
+                } else {
+                    let r = pq.rescale.first().copied().unwrap_or((0.0, 0.5));
+                    ([r.0; 3], [r.1; 3])
+                };
+                return Ok(BandRequest::Speckle {
+                    bands_1based,
+                    algorithm,
+                    post,
+                    rescale_min,
+                    rescale_max,
+                    colormap: pq.colormap,
                 });
             }
             AlgorithmId::NormalizedIndex
@@ -2778,15 +2877,7 @@ fn default_raw_band_count(bands: &BandRequest, pixel_selection: Selection) -> us
     if pixel_selection == Selection::Count {
         return 1;
     }
-    let raw_nb = match bands {
-        BandRequest::Rgb { .. }
-        | BandRequest::SarRgb { .. }
-        | BandRequest::Terrain { .. }
-        | BandRequest::CustomExprRgb { .. } => 3,
-        BandRequest::MultiBand { bands_1based } => bands_1based.len().max(1),
-        BandRequest::CustomExprMulti { progs } => progs.len().max(1),
-        _ => 1,
-    };
+    let raw_nb = bands.output_bands();
     if pixel_selection.by_last_band() {
         raw_nb.saturating_sub(1).max(1)
     } else {
@@ -3098,6 +3189,7 @@ async fn render_mosaic_tile_styled(
                 | BandRequest::CustomExprMulti { .. }
                 | BandRequest::MultiBand { .. }
         ) && !matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64))
+        || matches!(treq.bands, BandRequest::Speckle { .. })
         || (treq.tile_size != 256 && treq.tile_size != 512);
     if !needs_bbox_mosaic
         && !pq.colormap_explicit
@@ -5906,6 +5998,7 @@ where
                 | BandRequest::CustomExprMulti { .. }
                 | BandRequest::MultiBand { .. }
         ) && !matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64))
+                                || matches!(treq.bands, BandRequest::Speckle { .. })
                                 || has_embedded_palette(pq, &cogs[0], &treq.bands)
                                 || !crate::engine::cogs_share_base_grid(&cogs);
                             if needs_general_path {

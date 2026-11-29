@@ -67,7 +67,7 @@ fn lax(kind: ParamKind, v: &Value) -> Result<Option<f64>, (String, &'static str)
     if matches!(kind, ParamKind::Bool) {
         return parse_bool_value(v).map(|b| Some(f64::from(u8::from(b))));
     }
-    let int = matches!(kind, ParamKind::Int);
+    let int = matches!(kind, ParamKind::Int | ParamKind::OddInt);
     let number = match v {
         Value::Null if matches!(kind, ParamKind::OptionalFloat) => return Ok(None),
         Value::Null if int => return Err(("Input should be a valid integer".into(), "int_type")),
@@ -102,8 +102,15 @@ pub(crate) fn check(name: &str, params: &serde_json::Map<String, Value>) -> Resu
         let Some(v) = params.get(*key) else { continue };
         let refused = match lax(*kind, v) {
             Err(refused) => Some(refused),
-            Ok(Some(n)) if n < *lo => Some((format!("Input should be greater than or equal to {}", bound(*lo)), "greater_than_equal")),
-            Ok(Some(n)) if n > *hi => Some((format!("Input should be less than or equal to {}", bound(*hi)), "less_than_equal")),
+            Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && n < *lo => {
+                Some((format!("Input should be greater than or equal to {}", bound(*lo)), "greater_than_equal"))
+            }
+            Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && n > *hi => {
+                Some((format!("Input should be less than or equal to {}", bound(*hi)), "less_than_equal"))
+            }
+            Ok(Some(n)) if matches!(kind, ParamKind::OddInt) && (n as i64) % 2 == 0 => {
+                Some(("Input should be an odd integer".into(), "odd_int"))
+            }
             Ok(_) => None,
         };
         if let Some((msg, kind)) = refused {
@@ -177,5 +184,8 @@ mod tests {
         let params = serde_json::from_str::<Value>(r#"{"azimuth":"30","buffer":true,"x":null}"#).unwrap();
         let params = params.as_object().unwrap();
         assert_eq!((number(params, "azimuth"), number(params, "buffer"), number(params, "x")), (Some(30.0), Some(1.0), None));
+        assert!(run("lee", r#"{"window":7,"looks":4.4,"to_db":true}"#).is_ok());
+        assert!(run("lee", r#"{"window":6}"#).unwrap_err().contains("odd_int"));
+        assert!(run("gamma_map", r#"{"to_db":"nope"}"#).unwrap_err().contains("bool_parsing"));
     }
 }

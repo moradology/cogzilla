@@ -20,12 +20,17 @@ mod expr;
 mod npy;
 mod rgb;
 mod single_band;
+mod speckle;
 mod widened;
 
 pub use self::dem::{
     DemAlgorithm, dem_gradient, encode_contours_rgb, encode_terrain_pixel,
     encode_terrain_rgb, encode_terrarium_rgb, eval_dem_stencil, eval_shaded_relief_pixel,
     oklab_modulate_rgb, render_dem_algorithm, render_terrain_tile, safe_rescale_denom,
+};
+pub use self::speckle::{
+    SpeckleAlgorithm, apply_speckle_post_planes, render_speckle_tile, speckle_filter_plane,
+    speckle_filter_plane_f64_cropped, speckle_filter_plane_into, speckle_filter_unpadded,
 };
 pub use self::npy::{
     encode_npy_f32_header, encode_npy_header, encode_npy_typed, encode_npy_typed_f64,
@@ -118,6 +123,9 @@ struct KernelScratch {
     row_buf: Vec<u8>,
     f32_row: Vec<f32>,
     dem_elev: Vec<f32>,
+    sat_sum: Vec<f64>,
+    sat_sq: Vec<f64>,
+    sat_cnt: Vec<u32>,
 }
 
 impl KernelScratch {
@@ -127,6 +135,9 @@ impl KernelScratch {
             row_buf: vec![0u8; 512 * 4],
             f32_row: vec![0.0f32; 512],
             dem_elev: Vec::new(),
+            sat_sum: Vec::new(),
+            sat_sq: Vec::new(),
+            sat_cnt: Vec::new(),
         }
     }
 }

@@ -2961,6 +2961,16 @@ impl MapAfterFormula {
             | BandRequest::Spectral3 { colormap, .. }
             | BandRequest::CustomExpr { colormap, .. } => colormap,
             BandRequest::Dem { algorithm, colormap, .. } if !algorithm.is_colorized_rgba() => colormap,
+            BandRequest::Speckle {
+                post,
+                bands_1based,
+                colormap,
+                ..
+            } if !matches!(post, Some(cogzilla_kernel::SpectralExpr::SarRgb))
+                && (post.is_some() || bands_1based.len() < 3) =>
+            {
+                colormap
+            }
             _ => return None,
         };
         if *colormap == ColormapName::Grayscale {
@@ -2993,6 +3003,16 @@ fn one_grey_band(bands: &BandRequest) -> bool {
             | BandRequest::Spectral2 { colormap: ColormapName::Grayscale, .. }
             | BandRequest::Spectral3 { colormap: ColormapName::Grayscale, .. }
             | BandRequest::CustomExpr { colormap: ColormapName::Grayscale, .. }
+            | BandRequest::Speckle {
+                post: None,
+                colormap: ColormapName::Grayscale,
+                ..
+            }
+            | BandRequest::Speckle {
+                post: Some(cogzilla_kernel::SpectralExpr::Db),
+                colormap: ColormapName::Grayscale,
+                ..
+            }
     ) || matches!(
         bands,
         BandRequest::Dem { algorithm, colormap: ColormapName::Grayscale, .. }
@@ -4670,6 +4690,8 @@ enum BandAlgorithm {
     /// The first band rescaled from `minz..maxz` to 1..255 and coloured with `terrain`, black
     /// where `height % increment < thickness`.
     Contours { increment: f64, thickness: f64, minz: f64, maxz: f64 },
+    /// Windowed SAR multiplicative speckle filter (`lee`, `gamma_map`) on buffered grid.
+    Speckle(cogzilla_kernel::SpeckleAlgorithm),
 }
 
 impl BandAlgorithm {
@@ -4743,6 +4765,18 @@ impl BandAlgorithm {
             },
             // Handled out-of-band as `(b2 - b1) / (b2 + b1)` band math when `expression` is absent.
             AlgorithmId::NormalizedIndex => return Ok(None),
+            AlgorithmId::Lee => {
+                let window = number("window", 7.0).clamp(3.0, 15.0) as u8;
+                let looks = number("looks", 1.0).max(0.25) as f32;
+                let to_db = super::algorithm_params::boolean(params, "to_db").unwrap_or(false);
+                Self::Speckle(cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, to_db })
+            }
+            AlgorithmId::GammaMap => {
+                let window = number("window", 7.0).clamp(3.0, 15.0) as u8;
+                let looks = number("looks", 1.0).max(0.25) as f32;
+                let to_db = super::algorithm_params::boolean(params, "to_db").unwrap_or(false);
+                Self::Speckle(cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, to_db })
+            }
         }))
     }
 
@@ -4754,11 +4788,12 @@ impl BandAlgorithm {
             | Self::ShadedRelief { buffer, .. }
             | Self::Slope { buffer, .. }
             | Self::Aspect { buffer, .. } => *buffer,
+            Self::Speckle(alg) => alg.halo_pixels(),
             _ => 0,
         }
     }
 
-    /// Whether a pixel's value comes from its neighbours too (`hillshade`, `slope`, `aspect`, ...).
+    /// Whether a pixel's value comes from its neighbours too (`hillshade`, `slope`, `aspect`, `lee`, `gamma_map`, ...).
     fn looks_around(&self) -> bool {
         matches!(
             self,
@@ -4767,12 +4802,13 @@ impl BandAlgorithm {
                 | Self::ShadedRelief { .. }
                 | Self::Slope { .. }
                 | Self::Aspect { .. }
+                | Self::Speckle(_)
         )
     }
 
     /// Whether the values are float32, as rio-tiler's statistics then count them.
     fn float32(&self) -> bool {
-        matches!(self, Self::Slope { .. } | Self::Aspect { .. })
+        matches!(self, Self::Slope { .. } | Self::Aspect { .. } | Self::Speckle(_))
     }
 
     /// The bands after the algorithm, and their descriptions. `whole` says the bands hold
@@ -5032,6 +5068,18 @@ impl BandAlgorithm {
                     }
                 }
                 Ok((out, ["contours_r", "contours_g", "contours_b"].map(String::from).to_vec()))
+            }
+            Self::Speckle(alg) => {
+                let buf = alg.halo_pixels();
+                let out: Vec<Vec<f64>> = bands
+                    .into_iter()
+                    .map(|band| {
+                        cogzilla_kernel::speckle_filter_plane_f64_cropped(
+                            &band, width, height, buf, *alg,
+                        )
+                    })
+                    .collect();
+                Ok((out, Vec::new()))
             }
         }
     }

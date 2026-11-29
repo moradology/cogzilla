@@ -1045,6 +1045,9 @@ struct ZarrQuery {
     contour_thickness: u32,
     contour_minz: f32,
     contour_maxz: f32,
+    speckle_window: u8,
+    speckle_looks: f32,
+    speckle_to_db: bool,
     expression: Option<String>,
     color_formula: Option<String>,
     custom_colormap_json: Option<String>,
@@ -1096,6 +1099,9 @@ impl ZarrQuery {
             contour_thickness: common.contour_thickness,
             contour_minz: common.contour_minz,
             contour_maxz: common.contour_maxz,
+            speckle_window: common.speckle_window,
+            speckle_looks: common.speckle_looks,
+            speckle_to_db: common.speckle_to_db,
             expression: common.expr_raw,
             color_formula: common.color_formula,
             custom_colormap_json: common.custom_colormap_json,
@@ -1134,6 +1140,7 @@ enum ZarrAlg {
     Ceil,
     Floor,
     Bitonal { threshold: f32 },
+    Speckle(cogzilla_kernel::SpeckleAlgorithm),
 }
 
 struct ZarrRenderSpec {
@@ -1160,7 +1167,15 @@ impl ZarrRenderSpec {
         }
         let expr = match q.expression.as_deref() {
             Some(s) => {
-                let prog = ExprProgram::compile(s).map_err(|e| ZarrError::InvalidSelection {
+                let normalized = if s.eq_ignore_ascii_case("db")
+                    || s.eq_ignore_ascii_case("sar_db")
+                    || s.eq_ignore_ascii_case("decibel")
+                {
+                    "db(b1)"
+                } else {
+                    s
+                };
+                let prog = ExprProgram::compile(normalized).map_err(|e| ZarrError::InvalidSelection {
                     detail: format!("invalid expression '{s}': {e}"),
                 })?;
                 if prog.used_bands.iter().any(|&b| b > 1) {
@@ -1229,6 +1244,16 @@ impl ZarrRenderSpec {
                     AlgorithmId::Ceil => ZarrAlg::Ceil,
                     AlgorithmId::Floor => ZarrAlg::Floor,
                     AlgorithmId::Bitonal => ZarrAlg::Bitonal { threshold: q.threshold },
+                    AlgorithmId::Lee => ZarrAlg::Speckle(cogzilla_kernel::SpeckleAlgorithm::Lee {
+                        window: q.speckle_window,
+                        looks: q.speckle_looks,
+                        to_db: q.speckle_to_db,
+                    }),
+                    AlgorithmId::GammaMap => ZarrAlg::Speckle(cogzilla_kernel::SpeckleAlgorithm::GammaMap {
+                        window: q.speckle_window,
+                        looks: q.speckle_looks,
+                        to_db: q.speckle_to_db,
+                    }),
                     _ => {
                         return Err(ZarrError::InvalidSelection {
                             detail: format!("algorithm '{name}' is not supported on single-band /zarr/*"),
@@ -2247,14 +2272,45 @@ fn encode_zarr_plane(
     spec: &ZarrRenderSpec,
     fmt: OutputFormat,
 ) -> Bytes {
+    let w = out_w as usize;
+    let h = out_h as usize;
+    // Speckle filters always run in linear power space BEFORE optional expression (e.g. `db(b1)`).
+    let (speckle_pre, speckle_rescale): (Option<Vec<f32>>, Option<(f32, f32)>) =
+        if let Some(ZarrAlg::Speckle(alg)) = spec.alg {
+            let filter_alg = if spec.expr.is_some() && alg.to_db() {
+                match alg {
+                    cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, .. } => {
+                        cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, to_db: false }
+                    }
+                    cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, .. } => {
+                        cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, to_db: false }
+                    }
+                }
+            } else {
+                alg
+            };
+            let def_r = if alg.to_db() || spec.expr.is_some() {
+                (-25.0, 0.0)
+            } else {
+                (0.0, 0.5)
+            };
+            (
+                Some(cogzilla_kernel::speckle_filter_unpadded(plane, w, h, filter_alg)),
+                Some(def_r),
+            )
+        } else {
+            (None, None)
+        };
+    let linear_plane: &[f32] = speckle_pre.as_deref().unwrap_or(plane);
+
     // 1. Optional single-band expression (`b1`).
     let expr_plane: Option<Vec<f32>> = spec.expr.as_ref().map(|prog| {
-        plane
+        linear_plane
             .iter()
             .map(|&v| if v.is_finite() { prog.eval(&[v]) } else { f32::NAN })
             .collect()
     });
-    let base_plane: &[f32] = expr_plane.as_deref().unwrap_or(plane);
+    let base_plane: &[f32] = expr_plane.as_deref().unwrap_or(linear_plane);
 
     // 2. Optional algorithm transform.
     let w = out_w as usize;
@@ -2325,6 +2381,7 @@ fn encode_zarr_plane(
     }
     let (derived_plane, default_rescale, default_gray): (Option<Vec<f32>>, (f32, f32), bool) =
         match spec.alg {
+            Some(ZarrAlg::Speckle(_)) => (None, speckle_rescale.unwrap_or((0.0, 0.5)), false),
             Some(ZarrAlg::DemStencil {
                 alg,
                 default_rescale,

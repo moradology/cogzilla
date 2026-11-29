@@ -252,7 +252,8 @@ pub(crate) async fn render_mixed_grid_bbox(
                 }
             }
         }
-        BandRequest::MultiBand { bands_1based } => {
+        BandRequest::MultiBand { bands_1based }
+        | BandRequest::Speckle { bands_1based, .. } => {
             for &b in bands_1based {
                 push_b(b)?;
             }
@@ -265,6 +266,26 @@ pub(crate) async fn render_mixed_grid_bbox(
         && (crate::engine::needs_source_unscale(bands, format)
             || custom_lut.is_some_and(CustomColormap::uses_direct_lookup));
     let mut planes: Vec<(u16, Vec<f32>)> = Vec::with_capacity(needed.len());
+    let speckle_cfg = match bands {
+        BandRequest::Speckle { algorithm, post, .. } => {
+            let filter_alg = if post.is_some() && algorithm.to_db() {
+                match *algorithm {
+                    cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, .. } => {
+                        cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, to_db: false }
+                    }
+                    cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, .. } => {
+                        cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, to_db: false }
+                    }
+                }
+            } else {
+                *algorithm
+            };
+            Some((algorithm.halo_pixels(), filter_alg))
+        }
+        _ => None,
+    };
+    let speckle_poly_keep = speckle_cfg
+        .and_then(|_| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)));
     for &b1 in &needed {
         let single_cog = [cogs[(b1 - 1) as usize].clone()];
         let src_band = asset_bands
@@ -275,29 +296,75 @@ pub(crate) async fn render_mixed_grid_bbox(
             rescale: (0.0, 1.0),
             colormap: ColormapName::Grayscale,
         };
-        let raw = Box::pin(render_bbox_impl(
-            engine,
-            &single_cog,
-            eff_bbox,
-            eff_crs,
-            false,
-            w as u32,
-            h as u32,
-            poly_mask,
-            &single_band,
-            resample,
-            OutputFormat::RawF32,
-            nodata_override,
-            None,
-            None,
-            return_mask,
-            sub_unscale,
-        ))
-        .await?;
-        let mut vals = vec![f32::NAN; w * h];
-        for (i, chunk) in raw.chunks_exact(4).take(w * h).enumerate() {
-            vals[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        }
+        let vals = if let Some((halo, filter_alg)) = speckle_cfg {
+            let step_x = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
+            let step_y = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
+            let pad_bbox = [
+                eff_bbox[0] - (halo as f64) * step_x,
+                eff_bbox[1] - (halo as f64) * step_y,
+                eff_bbox[2] + (halo as f64) * step_x,
+                eff_bbox[3] + (halo as f64) * step_y,
+            ];
+            let pw = w + 2 * halo;
+            let ph = h + 2 * halo;
+            let raw = Box::pin(render_bbox_impl(
+                engine,
+                &single_cog,
+                pad_bbox,
+                eff_crs,
+                false,
+                pw as u32,
+                ph as u32,
+                None,
+                &single_band,
+                resample,
+                OutputFormat::RawF32,
+                nodata_override,
+                None,
+                None,
+                return_mask,
+                sub_unscale,
+            ))
+            .await?;
+            let mut padded = vec![f32::NAN; pw * ph];
+            for (i, chunk) in raw.chunks_exact(4).take(pw * ph).enumerate() {
+                padded[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            let mut filtered = cogzilla_kernel::speckle_filter_plane(&padded, w, h, filter_alg);
+            if let Some(ref keep) = speckle_poly_keep {
+                for (px, &ok) in filtered.iter_mut().zip(keep.iter()) {
+                    if !ok {
+                        *px = f32::NAN;
+                    }
+                }
+            }
+            filtered
+        } else {
+            let raw = Box::pin(render_bbox_impl(
+                engine,
+                &single_cog,
+                eff_bbox,
+                eff_crs,
+                false,
+                w as u32,
+                h as u32,
+                poly_mask,
+                &single_band,
+                resample,
+                OutputFormat::RawF32,
+                nodata_override,
+                None,
+                None,
+                return_mask,
+                sub_unscale,
+            ))
+            .await?;
+            let mut vals = vec![f32::NAN; w * h];
+            for (i, chunk) in raw.chunks_exact(4).take(w * h).enumerate() {
+                vals[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            vals
+        };
         planes.push((b1, vals));
     }
 
@@ -512,6 +579,21 @@ pub(crate) async fn render_mixed_grid_bbox(
         _ => None,
     };
     let terrain_plane = |b1: u16| -> &[f32] { terrain_math.as_deref().unwrap_or_else(|| get_plane(b1)) };
+    let speckle_outputs: Option<Vec<Vec<f32>>> = match bands {
+        BandRequest::Speckle {
+            bands_1based,
+            post,
+            ..
+        } => {
+            let input_planes: Vec<Vec<f32>> =
+                bands_1based.iter().map(|&b1| get_plane(b1).to_vec()).collect();
+            Some(match post {
+                Some(expr) => cogzilla_kernel::apply_speckle_post_planes(&input_planes, *expr, false),
+                None => input_planes,
+            })
+        }
+        _ => None,
+    };
 
     let npix = w * h;
     if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {
@@ -666,6 +748,15 @@ pub(crate) async fn render_mixed_grid_bbox(
                 }
                 bands_1based.len().max(1)
             }
+            BandRequest::Speckle { .. } => {
+                let outs = speckle_outputs.as_deref().unwrap_or(&[]);
+                for plane in outs {
+                    for &v in &plane[..npix] {
+                        out.put_slice(&v.to_le_bytes());
+                    }
+                }
+                outs.len().max(1)
+            }
         };
         let raw = out.freeze();
         if format == OutputFormat::Npy {
@@ -689,6 +780,7 @@ pub(crate) async fn render_mixed_grid_bbox(
                 | BandRequest::Spectral1 { .. }
                 | BandRequest::Spectral2 { .. }
                 | BandRequest::Spectral3 { .. }
+                | BandRequest::Speckle { .. }
         )
     {
         color_formula.map(|cf| {
@@ -915,6 +1007,42 @@ pub(crate) async fn render_mixed_grid_bbox(
                 "unsupported bidx count {} for visual image output (expected 1 or 3 bands; use .tif, .npy, or .f32)",
                 bands_1based.len()
             )));
+        }
+        BandRequest::Speckle {
+            rescale_min,
+            rescale_max,
+            colormap,
+            ..
+        } => {
+            let outs = speckle_outputs.as_deref().unwrap_or(&[]);
+            if outs.len() == 1 {
+                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]);
+                for (i, &v) in outs[0][..npix].iter().enumerate() {
+                    if !v.is_nan() {
+                        rgba[i * 4..i * 4 + 4].copy_from_slice(&map_color(v, rescale_min[0], inv, *colormap));
+                    }
+                }
+            } else if outs.len() >= 3 {
+                let inv = [
+                    255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
+                    255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
+                    255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
+                ];
+                for i in 0..npix {
+                    let (r, g, b) = (outs[0][i], outs[1][i], outs[2][i]);
+                    if !(r.is_nan() && g.is_nan() && b.is_nan()) {
+                        rgba[i * 4] = if r.is_nan() { 0 } else { ((r - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8 };
+                        rgba[i * 4 + 1] = if g.is_nan() { 0 } else { ((g - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8 };
+                        rgba[i * 4 + 2] = if b.is_nan() { 0 } else { ((b - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8 };
+                        rgba[i * 4 + 3] = 255;
+                    }
+                }
+            } else {
+                return Err(EngineError::BadRequest(format!(
+                    "unsupported band count {} for visual speckle image output (expected 1 or 3; use expression=sar_rgb, .tif, or .npy)",
+                    outs.len()
+                )));
+            }
         }
     }
     if cf_single_lut.is_none()
