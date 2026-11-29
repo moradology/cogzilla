@@ -60,6 +60,23 @@ Override defaults with environment variables or a local `.env` file:
 | `COGZILLA_RANGE_GAP_KB` | `32` | Max gap bridged between adjacent byte ranges (KiB) |
 | `COGZILLA_ALLOWED_URL_PREFIXES` | *(empty)* | **Set in production** to restrict allowed `url=` prefixes |
 
+## Live public demo tracking `main` (Watchtower + Tailscale Funnel)
+
+To run a self-updating public demo that tracks `ghcr.io/moradology/cogzilla:main` with zero-downtime rolling restarts and an SSRF-safe `COGZILLA_ALLOWED_URL_PREFIXES` allowlist covering all built-in public demo buckets:
+
+```bash
+cd examples/ha-nginx
+docker compose -f docker-compose.yml -f docker-compose.live-demo.yml up -d
+```
+
+Watchtower polls GHCR every 5 minutes (`WATCHTOWER_INTERVAL_SECS=300`) and performs a rolling restart of `cogzilla-1` then `cogzilla-2` whenever `main` publishes a new image.
+
+To publish it as a zero-cost HTTPS endpoint via **Tailscale Funnel**:
+
+```bash
+tailscale funnel --bg 8080
+```
+
 ## Scaling beyond 2 nodes
 
 Add `cogzilla-3` (reusing `<<: *cogzilla-common`) in `docker-compose.yml` and add `server cogzilla-3:8080 max_fails=2 fail_timeout=10s;` to `upstream cogzilla_pool` in `nginx.conf`. For single hot-key basemaps that saturate one replica, see the spatial-sharding recipe in [docs/configuration.md](../../docs/configuration.md#high-availability--consistent-hashing).
