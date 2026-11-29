@@ -653,6 +653,14 @@ impl Parser<'_> {
 
     /// A call of `ident` on `args`, by numexpr's functions.
     fn call(&mut self, ident: &str, mut args: Vec<Node>) -> Result<Node, String> {
+        if matches!(
+            ident,
+            "focal_max" | "focal_min" | "focal_mean" | "focal_std" | "dx" | "dy" | "grad"
+        ) {
+            return Err(format!(
+                "spatial operator '{ident}' requires a 2D neighborhood and cannot be evaluated on point or profile queries"
+            ));
+        }
         let arity = |n: usize| {
             if args.len() == n {
                 Ok(())

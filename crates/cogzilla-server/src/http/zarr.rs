@@ -1397,11 +1397,7 @@ impl ZarrRenderSpec {
                     let ops = preset.to_ops().ok_or_else(|| ZarrError::InvalidSelection {
                         detail: format!("expression '{s}' is not single-output"),
                     })?;
-                    ExprProgram {
-                        ops: ops.to_vec(),
-                        used_bands: vec![1],
-                        max_depth: 8,
-                    }
+                    ExprProgram::from_pointwise_ops(ops.to_vec(), vec![1], 8)
                 } else {
                     ExprProgram::compile(s).map_err(|e| ZarrError::InvalidSelection {
                         detail: format!("invalid expression '{s}': {e}"),
@@ -1541,6 +1537,17 @@ impl ZarrRenderSpec {
             }
             None => None,
         };
+        if let Some(ref prog) = expr
+            && prog.halo_pixels() > 0
+            && matches!(alg, Some(ZarrAlg::Speckle(_)))
+        {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "spatial operator '{}' cannot be combined with speckle filtering on Zarr",
+                    prog.first_spatial_op_name().unwrap_or("focal")
+                ),
+            });
+        }
         let custom_cmap = match q.custom_colormap_json.as_deref() {
             Some(j) => Some(
                 CustomColormap::from_json_str_with_type(
@@ -3117,7 +3124,7 @@ async fn render_zarr_rect_scalar_plane(
     q: &ZarrQuery,
     mode_override: Option<ResampleMode>,
 ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
-    let spec = ZarrRenderSpec::from_query(q)?;
+    let mut spec = ZarrRenderSpec::from_query(q)?;
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
     let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
@@ -3132,12 +3139,14 @@ async fn render_zarr_rect_scalar_plane(
     let same_3857 = matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
     let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
 
-    let halo = match spec.alg {
+    let expr_halo = spec.expr.as_ref().map_or(0, ExprProgram::halo_pixels);
+    let alg_halo = match spec.alg {
         Some(ZarrAlg::DemStencil { alg, .. }) => {
             alg.halo_pixels_for_pixel_size(step_x.abs().max(1e-9)).max(1) as usize
         }
         _ => 0,
     };
+    let halo = expr_halo + alg_halo;
     let grid_w = (out_w as usize) + 2 * halo;
     let grid_h = (out_h as usize) + 2 * halo;
     let n_px = grid_w * grid_h;
@@ -3226,7 +3235,17 @@ async fn render_zarr_rect_scalar_plane(
         }
     }
 
-    Ok((plane, spec, halo))
+    if expr_halo > 0
+        && let Some(prog) = spec.expr.take()
+    {
+        let eval_w = (out_w as usize) + 2 * alg_halo;
+        let eval_h = (out_h as usize) + 2 * alg_halo;
+        let mut eval_out = vec![f32::NAN; eval_w * eval_h];
+        prog.eval_plane_with_halo(&[&plane], grid_w, grid_h, &mut eval_out);
+        return Ok((eval_out, spec, alg_halo));
+    }
+
+    Ok((plane, spec, alg_halo))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3817,6 +3836,19 @@ fn encode_zarr_plane_with_halo(
 }
 
 async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &str) -> Result<Response<Full<Bytes>>, ZarrError> {
+    if q.expression.is_some() {
+        let spec = ZarrRenderSpec::from_query(q)?;
+        if let Some(ref prog) = spec.expr
+            && prog.halo_pixels() > 0
+        {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "spatial operator '{}' requires a 2D neighborhood and cannot be evaluated on point queries",
+                    prog.first_spatial_op_name().unwrap_or("focal")
+                ),
+            });
+        }
+    }
     let Some((xs, ys)) = coords.split_once(',') else {
         return Err(ZarrError::InvalidSelection {
             detail: format!("expected /zarr/point/{{lon}},{{lat}}, got {coords:?}"),
@@ -5652,6 +5684,58 @@ mod tests {
         let pt_bytes = r_pt.into_body().collect().await.unwrap().to_bytes();
         let pt_json: Value = serde_json::from_slice(&pt_bytes).unwrap();
         assert_eq!(pt_json["values"][0], serde_json::json!(35.0));
+
+        // 4) Focal operators on /zarr/bbox & /zarr/tiles + 400 rejection on /zarr/{point,points,profile}
+        let r_zb = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/bbox/-1.0,-1.0,1.0,1.0/16x16.npy?url={manifest_url}&variable=temp&expression=focal_max(b1,2)&return_mask=false"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_zb.status(), StatusCode::OK);
+        let zb_bytes = r_zb.into_body().collect().await.unwrap().to_bytes();
+        let zb_hdr = usize::from(u16::from_le_bytes([zb_bytes[8], zb_bytes[9]]));
+        assert_eq!(zb_bytes.len() - (10 + zb_hdr), 16 * 16 * 4);
+
+        let r_zp_err = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/point/1.0,1.0?url={manifest_url}&variable=temp&expression=focal_max(b1,2)"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_zp_err.status(), StatusCode::BAD_REQUEST);
+
+        let r_zpts_err = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/zarr/points?url={manifest_url}&variable=temp&expression=focal_mean(b1,2)"))
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(r#"{"type":"Point","coordinates":[1.0,1.0]}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_zpts_err.status(), StatusCode::BAD_REQUEST);
+
+        let r_zprof_err = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/zarr/profile?url={manifest_url}&variable=temp&expression=grad(b1)"))
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(r#"{"type":"LineString","coordinates":[[0.0,0.0],[1.0,1.0]]}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_zprof_err.status(), StatusCode::BAD_REQUEST);
 
         assert_eq!(
             manifest_gets.load(Ordering::Relaxed),

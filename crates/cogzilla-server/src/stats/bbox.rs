@@ -2598,6 +2598,30 @@ async fn render_bbox_core(
             }
             ring
         };
+        let eval_expr_halo_plane = |prog: &cogzilla_kernel::ExprProgram| -> Vec<f32> {
+            let halo = prog.halo_pixels();
+            let rw = w + 2 * halo;
+            let rh = h + 2 * halo;
+            let ref_vecs: Vec<_> = prog
+                .used_bands
+                .iter()
+                .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                .collect();
+            let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+            let rings: Vec<Vec<f32>> = srcs
+                .iter()
+                .map(|s| sample_halo_ring(s, &coord_map, halo))
+                .collect();
+            let plane_refs: Vec<&[f32]> = rings.iter().map(Vec::as_slice).collect();
+            let mut out_plane = vec![f32::NAN; w * h];
+            prog.eval_plane_with_halo(&plane_refs, rw, rh, &mut out_plane);
+            coord_map.for_each_uv(w, h, |i, u, _| {
+                if u.is_nan() {
+                    out_plane[i] = f32::NAN;
+                }
+            });
+            out_plane
+        };
         let eval_speckle_planes =
             |bands_1based: &[u16],
              algorithm: cogzilla_kernel::SpeckleAlgorithm,
@@ -3072,27 +3096,12 @@ async fn render_bbox_core(
                     out.put_slice(&b_plane);
                 }
                 BandRequest::CustomExpr { prog, .. } => {
-                    let ref_vecs: Vec<_> = prog
-                        .used_bands
-                        .iter()
-                        .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
-                        .collect();
-                    let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
-                    let mut vals = [0.0f32; 16];
-                    let nb = srcs.len().min(16);
-                    coord_map.for_each_uv(w, h, |_, u, v| {
-                        if u.is_nan() {
-                            out.put_slice(&f32::NAN.to_le_bytes());
-                            return;
+                    if prog.halo_pixels() > 0 {
+                        let plane = eval_expr_halo_plane(prog);
+                        for v in plane {
+                            out.put_slice(&v.to_le_bytes());
                         }
-                        for k in 0..nb {
-                            vals[k] = sample(&srcs[k], u, v);
-                        }
-                        out.put_slice(&prog.eval(&vals[..nb]).to_le_bytes());
-                    });
-                }
-                BandRequest::CustomExprRgb { progs, .. } => {
-                    for prog in progs {
+                    } else {
                         let ref_vecs: Vec<_> = prog
                             .used_bands
                             .iter()
@@ -3111,6 +3120,35 @@ async fn render_bbox_core(
                             }
                             out.put_slice(&prog.eval(&vals[..nb]).to_le_bytes());
                         });
+                    }
+                }
+                BandRequest::CustomExprRgb { progs, .. } => {
+                    for prog in progs {
+                        if prog.halo_pixels() > 0 {
+                            let plane = eval_expr_halo_plane(prog);
+                            for v in plane {
+                                out.put_slice(&v.to_le_bytes());
+                            }
+                        } else {
+                            let ref_vecs: Vec<_> = prog
+                                .used_bands
+                                .iter()
+                                .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                .collect();
+                            let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                            let mut vals = [0.0f32; 16];
+                            let nb = srcs.len().min(16);
+                            coord_map.for_each_uv(w, h, |_, u, v| {
+                                if u.is_nan() {
+                                    out.put_slice(&f32::NAN.to_le_bytes());
+                                    return;
+                                }
+                                for k in 0..nb {
+                                    vals[k] = sample(&srcs[k], u, v);
+                                }
+                                out.put_slice(&prog.eval(&vals[..nb]).to_le_bytes());
+                            });
+                        }
                     }
                 }
                 BandRequest::Spectral {
@@ -3213,24 +3251,31 @@ async fn render_bbox_core(
                 BandRequest::CustomExprMulti { progs } => {
                     out.reserve(w * h * 4 * progs.len().saturating_sub(1));
                     for prog in progs {
-                        let ref_vecs: Vec<_> = prog
-                            .used_bands
-                            .iter()
-                            .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
-                            .collect();
-                        let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
-                        let mut vals = [0.0f32; 16];
-                        let nb = srcs.len().min(16);
-                        coord_map.for_each_uv(w, h, |_, u, v| {
-                            if u.is_nan() {
-                                out.put_slice(&f32::NAN.to_le_bytes());
-                                return;
+                        if prog.halo_pixels() > 0 {
+                            let plane = eval_expr_halo_plane(prog);
+                            for v in plane {
+                                out.put_slice(&v.to_le_bytes());
                             }
-                            for k in 0..nb {
-                                vals[k] = sample(&srcs[k], u, v);
-                            }
-                            out.put_slice(&prog.eval(&vals[..nb]).to_le_bytes());
-                        });
+                        } else {
+                            let ref_vecs: Vec<_> = prog
+                                .used_bands
+                                .iter()
+                                .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                .collect();
+                            let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                            let mut vals = [0.0f32; 16];
+                            let nb = srcs.len().min(16);
+                            coord_map.for_each_uv(w, h, |_, u, v| {
+                                if u.is_nan() {
+                                    out.put_slice(&f32::NAN.to_le_bytes());
+                                    return;
+                                }
+                                for k in 0..nb {
+                                    vals[k] = sample(&srcs[k], u, v);
+                                }
+                                out.put_slice(&prog.eval(&vals[..nb]).to_le_bytes());
+                            });
+                        }
                     }
                 }
                 BandRequest::MultiBand { bands_1based } => {
@@ -3925,66 +3970,119 @@ async fn render_bbox_core(
                 rescale,
                 colormap,
             } => {
-                let ref_vecs: Vec<_> = prog
-                    .used_bands
-                    .iter()
-                    .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
-                    .collect();
-                let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
-                let mut vals = [0.0f32; 16];
-                let nb = srcs.len().min(16);
-                coord_map.for_each_uv(w, h, |i, u, v| {
-                    if u.is_nan() {
-                        return;
+                if prog.halo_pixels() > 0 {
+                    let plane = eval_expr_halo_plane(prog);
+                    for (i, &val) in plane.iter().enumerate() {
+                        if !val.is_nan() {
+                            let [r, g, b, a] = map_color(val, rescale.0, inv, *colormap);
+                            rgba[i * 4] = r;
+                            rgba[i * 4 + 1] = g;
+                            rgba[i * 4 + 2] = b;
+                            rgba[i * 4 + 3] = a;
+                        }
                     }
-                    for k in 0..nb {
-                        vals[k] = sample(&srcs[k], u, v);
-                    }
-                    let val = prog.eval(&vals[..nb]);
-                    if !val.is_nan() {
-                        let [r, g, b, a] = map_color(val, rescale.0, inv, *colormap);
-                        rgba[i * 4] = r;
-                        rgba[i * 4 + 1] = g;
-                        rgba[i * 4 + 2] = b;
-                        rgba[i * 4 + 3] = a;
-                    }
-                });
+                } else {
+                    let ref_vecs: Vec<_> = prog
+                        .used_bands
+                        .iter()
+                        .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                        .collect();
+                    let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                    let mut vals = [0.0f32; 16];
+                    let nb = srcs.len().min(16);
+                    coord_map.for_each_uv(w, h, |i, u, v| {
+                        if u.is_nan() {
+                            return;
+                        }
+                        for k in 0..nb {
+                            vals[k] = sample(&srcs[k], u, v);
+                        }
+                        let val = prog.eval(&vals[..nb]);
+                        if !val.is_nan() {
+                            let [r, g, b, a] = map_color(val, rescale.0, inv, *colormap);
+                            rgba[i * 4] = r;
+                            rgba[i * 4 + 1] = g;
+                            rgba[i * 4 + 2] = b;
+                            rgba[i * 4 + 3] = a;
+                        }
+                    });
+                }
             }
             BandRequest::CustomExprRgb {
                 progs,
                 rescale_min,
                 rescale_max,
             } => {
-                let all_refs: Vec<Vec<_>> = progs
-                    .iter()
-                    .map(|prog| {
-                        prog.used_bands
-                            .iter()
-                            .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
-                            .collect()
-                    })
-                    .collect();
-                let all_srcs: Vec<Vec<_>> = all_refs
-                    .iter()
-                    .map(|rvec| rvec.iter().map(|r| make_src!(r)).collect())
-                    .collect();
                 let inv = [
                     255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
                     255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
                     255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
                 ];
-                paint_rgb_band_math(
-                    progs,
-                    &all_srcs,
-                    &sample,
-                    &coord_map,
-                    w,
-                    h,
-                    *rescale_min,
-                    inv,
-                    &mut rgba,
-                );
+                if progs.iter().any(|p| p.halo_pixels() > 0) {
+                    let ch_planes: [Vec<f32>; 3] = std::array::from_fn(|c| {
+                        if progs[c].halo_pixels() > 0 {
+                            eval_expr_halo_plane(&progs[c])
+                        } else {
+                            let ref_vecs: Vec<_> = progs[c]
+                                .used_bands
+                                .iter()
+                                .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                .collect();
+                            let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                            let mut plane = vec![f32::NAN; w * h];
+                            let mut vals = [0.0f32; 16];
+                            let nb = srcs.len().min(16);
+                            coord_map.for_each_uv(w, h, |i, u, v| {
+                                if u.is_nan() {
+                                    return;
+                                }
+                                for k in 0..nb {
+                                    vals[k] = sample(&srcs[k], u, v);
+                                }
+                                plane[i] = progs[c].eval(&vals[..nb]);
+                            });
+                            plane
+                        }
+                    });
+                    for i in 0..(w * h) {
+                        let r = ch_planes[0][i];
+                        let g = ch_planes[1][i];
+                        let b = ch_planes[2][i];
+                        if r.is_nan() || g.is_nan() || b.is_nan() {
+                            continue;
+                        }
+                        rgba[i * 4] = ((r - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
+                        rgba[i * 4 + 1] = ((g - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
+                        rgba[i * 4 + 2] = ((b - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                        rgba[i * 4 + 3] = 255;
+                    }
+                } else {
+                    let all_refs: Vec<Vec<_>> = progs
+                        .iter()
+                        .map(|prog| {
+                            prog.used_bands
+                                .iter()
+                                .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                .collect()
+                        })
+                        .collect();
+                    let all_srcs: Vec<Vec<_>> = all_refs
+                        .iter()
+                        .map(|rvec| rvec.iter().map(|r| make_src!(r)).collect())
+                        .collect();
+                    paint_rgb_band_math(
+                        progs,
+                        &all_srcs,
+                        &sample,
+                        &coord_map,
+                        w,
+                        h,
+                        *rescale_min,
+                        inv,
+                        &mut rgba,
+                    );
+                }
             }
             BandRequest::Spectral {
                 expr,
