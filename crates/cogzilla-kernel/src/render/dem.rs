@@ -4,7 +4,7 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_proj::CoordPlan;
 
-use crate::colormap::nodata_index;
+use crate::colormap::{CustomColormap, nodata_index};
 use crate::jpeg_fast::encode_jpeg_rgb;
 use crate::png_fast::{
     encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_rgb_row,
@@ -36,6 +36,7 @@ pub fn encode_terrain_pixel(algorithm: DemAlgorithm, elev_m: f32) -> [u8; 3] {
         } => encode_contours_rgb(elev_m, increment, thickness, minz, maxz),
         DemAlgorithm::Hillshade { .. }
         | DemAlgorithm::MultidirectionalHillshade { .. }
+        | DemAlgorithm::ShadedRelief { .. }
         | DemAlgorithm::Slope { .. }
         | DemAlgorithm::Aspect => {
             [0, 0, 0]
@@ -333,6 +334,198 @@ pub fn dem_gradient(lo: f32, c: f32, hi: f32) -> f32 {
     }
 }
 
+/// Continuous Lambertian dot product `dot in [-1, 1]` plus the flat-ground dot `sin(alt)`.
+#[inline(always)]
+fn hillshade_dot_from_grad(
+    gx: f32,
+    gy: f32,
+    azimuth_deg: f32,
+    altitude_deg: f32,
+    z_factor: f32,
+    multidirectional: bool,
+) -> (f32, f32) {
+    let nx = -z_factor * gx;
+    let ny = z_factor * gy;
+    let r_sq = nx * nx + ny * ny;
+    let alt = altitude_deg.to_radians();
+    let (sin_alt, cos_alt) = (alt.sin(), alt.cos());
+    if multidirectional {
+        let weighted_p = if r_sq > 1e-24 {
+            const S2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+            let inv_r_sq = 1.0 / r_sq;
+            let p0 = -S2 * (nx + ny); // 225°
+            let p1 = -nx; // 270°
+            let p2 = S2 * (ny - nx); // 315°
+            let p3 = ny; // 360°
+            let w0 = 1.0 - p0 * p0 * inv_r_sq;
+            let w1 = 1.0 - p1 * p1 * inv_r_sq;
+            let w2 = 1.0 - p2 * p2 * inv_r_sq;
+            let w3 = 1.0 - p3 * p3 * inv_r_sq;
+            0.5 * (w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3)
+        } else {
+            0.0
+        };
+        let dot = (weighted_p * cos_alt + sin_alt) / (r_sq + 1.0).sqrt();
+        (dot, sin_alt)
+    } else {
+        let az = azimuth_deg.to_radians();
+        let sun_e = az.sin() * cos_alt;
+        let sun_n = az.cos() * cos_alt;
+        let dot = (nx * sun_e + ny * sun_n + sin_alt) / (r_sq + 1.0).sqrt();
+        (dot, sin_alt)
+    }
+}
+
+#[inline(always)]
+fn srgb_to_linear_ch(u: u8) -> f32 {
+    let c = (u as f32) * (1.0 / 255.0);
+    if c <= 0.04045 {
+        c * (1.0 / 12.92)
+    } else {
+        ((c + 0.055) * (1.0 / 1.055)).powf(2.4)
+    }
+}
+
+#[inline(always)]
+fn linear_to_srgb_ch(c: f32) -> u8 {
+    let c = c.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+/// Perceptually modulate an sRGB triple's OKLab lightness `L` around flat-ground illumination
+/// `flat_dot = sin(alt)`, with smooth linear-sRGB radial gamut preservation.
+#[inline(always)]
+#[allow(clippy::excessive_precision)]
+pub fn oklab_modulate_rgb(
+    rgb: [u8; 3],
+    dot: f32,
+    flat_dot: f32,
+    blend_intensity: f32,
+) -> [u8; 3] {
+    let blend = blend_intensity.clamp(0.0, 1.0);
+    if blend <= 0.0 {
+        return rgb;
+    }
+    let lr = srgb_to_linear_ch(rgb[0]);
+    let lg = srgb_to_linear_ch(rgb[1]);
+    let lb = srgb_to_linear_ch(rgb[2]);
+
+    let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
+    let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
+    let s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
+
+    let l_ = l.max(0.0).powf(1.0 / 3.0);
+    let m_ = m.max(0.0).powf(1.0 / 3.0);
+    let s_ = s.max(0.0).powf(1.0 / 3.0);
+
+    let l_ok = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
+    let a_ok = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
+    let b_ok = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
+
+    let delta = dot - flat_dot;
+    let rel = if delta >= 0.0 {
+        delta / (1.0 - flat_dot).max(1e-4)
+    } else {
+        delta / (1.0 + flat_dot).max(1e-4)
+    }
+    .clamp(-1.0, 1.0);
+
+    let l_new = if rel >= 0.0 {
+        l_ok + (1.0 - l_ok) * rel * blend * 0.65
+    } else {
+        l_ok * (1.0 + rel * blend * 0.85)
+    }
+    .clamp(0.0, 1.0);
+
+    let l_p = l_new + 0.3963377774 * a_ok + 0.2158037573 * b_ok;
+    let m_p = l_new - 0.1055613458 * a_ok - 0.0638541728 * b_ok;
+    let s_p = l_new - 0.0894841775 * a_ok - 1.2914855480 * b_ok;
+
+    let l3 = l_p * l_p * l_p;
+    let m3 = m_p * m_p * m_p;
+    let s3 = s_p * s_p * s_p;
+
+    let mut or = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+    let mut og = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+    let mut ob = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3;
+
+    // Radial linear-sRGB gamut clip toward neutral gray at the target lightness L'.
+    let g_gray = (l_new * l_new * l_new).clamp(0.0, 1.0);
+    let mut t = 1.0f32;
+    for c in [or, og, ob] {
+        if c < 0.0 {
+            let denom = (g_gray - c).max(1e-6);
+            t = t.min(g_gray / denom);
+        } else if c > 1.0 {
+            let denom = (c - g_gray).max(1e-6);
+            t = t.min((1.0 - g_gray) / denom);
+        }
+    }
+    if t < 1.0 {
+        let t = t.max(0.0);
+        or = g_gray + t * (or - g_gray);
+        og = g_gray + t * (og - g_gray);
+        ob = g_gray + t * (ob - g_gray);
+    }
+
+    [
+        linear_to_srgb_ch(or),
+        linear_to_srgb_ch(og),
+        linear_to_srgb_ch(ob),
+    ]
+}
+
+/// Evaluate one fused hypsometric shaded-relief pixel from a 5-tap neighborhood and colormap.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_shaded_relief_pixel(
+    n: f32,
+    w: f32,
+    z_c: f32,
+    e: f32,
+    s: f32,
+    min_val: f32,
+    inv_range: f32,
+    lut_rgb: &[[u8; 3]; 256],
+    custom: Option<&CustomColormap>,
+    alg: DemAlgorithm,
+) -> [u8; 4] {
+    if !z_c.is_finite() {
+        return [0, 0, 0, 0];
+    }
+    let DemAlgorithm::ShadedRelief {
+        azimuth_deg,
+        altitude_deg,
+        z_factor,
+        blend_intensity,
+        multidirectional,
+    } = alg
+    else {
+        return [0, 0, 0, 0];
+    };
+    let [r, g, b, a] = if let Some(cmap) = custom {
+        cmap.lookup(z_c, min_val, inv_range)
+    } else {
+        let idx = rescale_u8(z_c, inv_range, min_val) as usize;
+        let [cr, cg, cb] = lut_rgb[idx];
+        [cr, cg, cb, 255]
+    };
+    if a == 0 {
+        return [0, 0, 0, 0];
+    }
+    let gx = dem_gradient(w, z_c, e);
+    let gy = dem_gradient(n, z_c, s);
+    let (dot, flat_dot) =
+        hillshade_dot_from_grad(gx, gy, azimuth_deg, altitude_deg, z_factor, multidirectional);
+    let [mr, mg, mb] = oklab_modulate_rgb([r, g, b], dot, flat_dot, blend_intensity);
+    [mr, mg, mb, a]
+}
+
 /// Evaluate a DEM algorithm at the pixel `z_c` from its four neighbours (North, West, East,
 /// South), with the inverse pixel sizes East-West (`inv_dx`) and North-South (`inv_dy`) in the
 /// grid's own units (TiTiler divides by the transform's pixel size). Hillshade, as TiTiler's,
@@ -362,49 +555,24 @@ pub fn eval_dem_stencil(
             altitude_deg,
             z_factor,
         } => {
-            // TiTiler lights `sin(alt)·sin(slope) + cos(alt)·cos(slope)·cos(az - aspect)` and
-            // writes `255·(shaded + 1) / 2` as bytes (truncated, before any rescale); the dot
-            // product below is the same in closed form.
-            let zenith = (90.0 - altitude_deg).to_radians();
-            // Sun vector in East/North/Up coordinates:
-            // azimuth_deg is clockwise from North (0=N, 90=E, 315=NW).
-            let az = azimuth_deg.to_radians();
-            let sun_e = az.sin() * zenith.sin();
-            let sun_n = az.cos() * zenith.sin();
-            let sun_u = zenith.cos();
-            // Surface normal in (East, North, Up) = (-z*gx, +z*gy, 1) normalized
-            let nx = -z_factor * gx;
-            let ny = z_factor * gy;
-            let dot = (nx * sun_e + ny * sun_n + sun_u) / (nx * nx + ny * ny + 1.0).sqrt();
+            let (dot, _) = hillshade_dot_from_grad(gx, gy, azimuth_deg, altitude_deg, z_factor, false);
             (dot * 127.5 + 127.5).clamp(0.0, 255.0).trunc()
         }
         DemAlgorithm::MultidirectionalHillshade {
             altitude_deg,
             z_factor,
         } => {
-            // Four-azimuth aspect-weighted hillshade (225°, 270°, 315°, 360°) in closed form:
-            // w_i = sin²(aspect - θ_i) = 1 - p_i² / r², summing to 2.0, with flat terrain
-            // guarded cleanly (r² <= 1e-24 => weighted_p = 0, no 0/0 NaN).
-            let nx = -z_factor * gx;
-            let ny = z_factor * gy;
-            let r_sq = nx * nx + ny * ny;
-            let alt = altitude_deg.to_radians();
-            let weighted_p = if r_sq > 1e-24 {
-                const S2: f32 = std::f32::consts::FRAC_1_SQRT_2;
-                let inv_r_sq = 1.0 / r_sq;
-                let p0 = -S2 * (nx + ny); // 225°
-                let p1 = -nx; // 270°
-                let p2 = S2 * (ny - nx); // 315°
-                let p3 = ny; // 360°
-                let w0 = 1.0 - p0 * p0 * inv_r_sq;
-                let w1 = 1.0 - p1 * p1 * inv_r_sq;
-                let w2 = 1.0 - p2 * p2 * inv_r_sq;
-                let w3 = 1.0 - p3 * p3 * inv_r_sq;
-                0.5 * (w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3)
-            } else {
-                0.0
-            };
-            let dot = (weighted_p * alt.cos() + alt.sin()) / (r_sq + 1.0).sqrt();
+            let (dot, _) = hillshade_dot_from_grad(gx, gy, 0.0, altitude_deg, z_factor, true);
+            (dot * 127.5 + 127.5).clamp(0.0, 255.0).trunc()
+        }
+        DemAlgorithm::ShadedRelief {
+            azimuth_deg,
+            altitude_deg,
+            z_factor,
+            multidirectional,
+            ..
+        } => {
+            let (dot, _) = hillshade_dot_from_grad(gx, gy, azimuth_deg, altitude_deg, z_factor, multidirectional);
             (dot * 127.5 + 127.5).clamp(0.0, 255.0).trunc()
         }
         DemAlgorithm::Slope { z_factor } => {
@@ -812,6 +980,66 @@ pub fn render_dem_algorithm<const N: usize>(
         let inv_range = 255.0 / safe_rescale_denom(style.rescale_min, style.rescale_max);
         let min_val = style.rescale_min;
         let lut = style.colormap.lut();
+
+        if matches!(alg, DemAlgorithm::ShadedRelief { .. }) {
+            return match style.format {
+                OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
+                    let plane_len = N * N * 4;
+                    let mut out = vec![0u8; plane_len * 3];
+                    let (r_buf, gb_buf) = out.split_at_mut(plane_len);
+                    let (g_buf, b_buf) = gb_buf.split_at_mut(plane_len);
+                    for py in 0..N {
+                        let r0 = py * pad;
+                        let r1 = (py + 1) * pad;
+                        let r2 = (py + 2) * pad;
+                        for px in 0..N {
+                            let c = px + 1;
+                            let [r, g, b, a] = eval_shaded_relief_pixel(
+                                elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c],
+                                min_val, inv_range, &lut.rgb, None, alg,
+                            );
+                            let off = (py * N + px) * 4;
+                            if a == 0 {
+                                r_buf[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+                                g_buf[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+                                b_buf[off..off + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+                            } else {
+                                r_buf[off..off + 4].copy_from_slice(&f32::from(r).to_le_bytes());
+                                g_buf[off..off + 4].copy_from_slice(&f32::from(g).to_le_bytes());
+                                b_buf[off..off + 4].copy_from_slice(&f32::from(b).to_le_bytes());
+                            }
+                        }
+                    }
+                    Bytes::from(out)
+                }
+                _ => {
+                    let total = N * N * 4;
+                    if sc.img_buf.len() < total {
+                        sc.img_buf.resize(total, 0);
+                    }
+                    let rgba = &mut sc.img_buf[..total];
+                    let mut all_opaque = clean;
+                    for py in 0..N {
+                        let r0 = py * pad;
+                        let r1 = (py + 1) * pad;
+                        let r2 = (py + 2) * pad;
+                        let row_off = py * N * 4;
+                        for px in 0..N {
+                            let c = px + 1;
+                            let px_rgba = eval_shaded_relief_pixel(
+                                elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c],
+                                min_val, inv_range, &lut.rgb, None, alg,
+                            );
+                            if px_rgba[3] < 255 {
+                                all_opaque = false;
+                            }
+                            rgba[row_off + px * 4..row_off + px * 4 + 4].copy_from_slice(&px_rgba);
+                        }
+                    }
+                    encode_rgba_tile(rgba, N as u32, all_opaque, style.format)
+                }
+            };
+        }
 
         match style.format {
             OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {

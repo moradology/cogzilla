@@ -738,6 +738,7 @@ impl TileEngine {
                 | BandRequest::SarRgb { .. }
                 | BandRequest::Terrain { .. }
                 | BandRequest::CustomExprRgb { .. } => 3,
+                BandRequest::Dem { algorithm, .. } => algorithm.output_channels(),
                 BandRequest::MultiBand { ref bands_1based } => bands_1based.len().max(1),
                 BandRequest::CustomExprMulti { ref progs } => progs.len().max(1),
                 _ => 1,
@@ -1173,6 +1174,7 @@ impl TileEngine {
                 | BandRequest::SarRgb { .. }
                 | BandRequest::Terrain { .. }
                 | BandRequest::CustomExprRgb { .. } => 3,
+                BandRequest::Dem { algorithm, .. } => algorithm.output_channels(),
                 BandRequest::MultiBand { ref bands_1based } => bands_1based.len().max(1),
                 BandRequest::CustomExprMulti { ref progs } => progs.len().max(1),
                 _ => 1,

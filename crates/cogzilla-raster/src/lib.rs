@@ -524,6 +524,31 @@ mod tests {
             Some(5)
         );
         assert_eq!(
+            DemAlgorithm::ShadedRelief {
+                azimuth_deg: 315.0,
+                altitude_deg: 45.0,
+                z_factor: 1.0,
+                blend_intensity: 0.6,
+                multidirectional: false,
+            }
+            .gpu_mode(),
+            Some(6)
+        );
+        assert_eq!(DemAlgorithm::Slope { z_factor: 1.0 }.output_channels(), 1);
+        assert_eq!(
+            DemAlgorithm::ShadedRelief {
+                azimuth_deg: 315.0,
+                altitude_deg: 45.0,
+                z_factor: 1.0,
+                blend_intensity: 0.6,
+                multidirectional: false,
+            }
+            .output_channels(),
+            3
+        );
+        assert!(DemAlgorithm::Terrarium.is_colorized_rgba());
+        assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.is_colorized_rgba());
+        assert_eq!(
             DemAlgorithm::Contours { increment: 10.0, thickness: 1, minz: 0.0, maxz: 100.0 }.gpu_mode(),
             None
         );

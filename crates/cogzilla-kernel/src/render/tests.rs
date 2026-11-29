@@ -614,6 +614,104 @@ fn multidirectional_hillshade_flat_contrast_and_seamless() {
 }
 
 #[test]
+fn shaded_relief_oklab_neutral_flat_3plane_npy_and_seamless() {
+    // 1. OKLab modulation preserves neutral flat-ground colormap colors at any sun altitude,
+    // returns exact input when blend_intensity == 0, and stays bounded/vivid without gray mud.
+    for rgb in [[0, 97, 71], [238, 224, 152], [180, 120, 80], [240, 240, 240], [30, 80, 175]] {
+        for alt_deg in [20.0f32, 30.0, 45.0, 75.0] {
+            let flat_dot = alt_deg.to_radians().sin();
+            let same = oklab_modulate_rgb(rgb, flat_dot, flat_dot, 0.85);
+            for c in 0..3 {
+                assert!(
+                    rgb[c].abs_diff(same[c]) <= 1,
+                    "flat neutral shift for {rgb:?} at alt={alt_deg}: got {same:?}"
+                );
+            }
+        }
+        assert_eq!(oklab_modulate_rgb(rgb, 0.99, 0.5, 0.0), rgb);
+    }
+
+    // 2. Render ShadedRelief on a 32x32 tilted DEM:
+    // PNG must be true-color RGB/RGBA (color_type 2 or 6, never indexed 3); Npy must be 3-plane f32.
+    let tw = 64u32;
+    let th = 64u32;
+    let mut slab = AlignedF32Slab::filled((tw * th) as usize, 0.0);
+    for r in 0..th {
+        for c in 0..tw {
+            slab.as_mut_slice()[(r * tw + c) as usize] = 400.0 + 35.0 * (c as f32) + 15.0 * (r as f32);
+        }
+    }
+    let band = DecodedBand {
+        width: tw,
+        height: th,
+        data: BandData::F32(slab),
+        stats: BlockStats { all_nodata: false, no_nodata: true, min: 400.0, max: 4000.0 },
+    };
+    let blks = [Some(&band)];
+    let src = BandSource::new(tw, th, tw, th, 0, 0, 1, 1, &blks);
+    let make_plan = |u0: f32, v0: f32| -> CoordPlan<32> {
+        let mut u = [0.0f32; 32];
+        let mut v = [0.0f32; 32];
+        for i in 0..32 {
+            u[i] = u0 + (i as f32) * 0.25;
+            v[i] = v0 + (i as f32) * 0.25;
+        }
+        CoordPlan::Separable1D {
+            u: Box::new(u),
+            v: Box::new(v),
+            src_min_col: 2,
+            src_max_col: 50,
+            src_min_row: 2,
+            src_max_row: 50,
+            all_in_bounds: true,
+        }
+    };
+    let sr_alg = DemAlgorithm::ShadedRelief {
+        azimuth_deg: 315.0,
+        altitude_deg: 45.0,
+        z_factor: 1.5,
+        blend_intensity: 0.6,
+        multidirectional: true,
+    };
+    let style_png = SingleBandStyle {
+        rescale_min: 0.0,
+        rescale_max: 4000.0,
+        colormap: ColormapName::from_str_opt("terrain").unwrap(),
+        resample: ResampleMode::Bilinear,
+        format: OutputFormat::Png,
+    };
+    let png = render_dem_algorithm(&make_plan(10.0, 10.0), &src, sr_alg, 2.5, &style_png);
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    assert!(matches!(png[25], 2 | 6), "shaded_relief PNG must be truecolor RGB/RGBA, got {}", png[25]);
+
+    let style_raw = SingleBandStyle { format: OutputFormat::RawF32, ..style_png };
+    let left_raw = render_dem_algorithm(&make_plan(10.0, 10.0), &src, sr_alg, 2.5, &style_raw);
+    let overlap_raw = render_dem_algorithm(&make_plan(14.0, 10.0), &src, sr_alg, 2.5, &style_raw);
+    let right_raw = render_dem_algorithm(&make_plan(18.0, 10.0), &src, sr_alg, 2.5, &style_raw);
+    assert_eq!(left_raw.len(), 32 * 32 * 4 * 3, "shaded_relief RawF32 must emit 3 float32 planes");
+    let read_chan = |b: &[u8], ch: usize, py: usize, px: usize| -> f32 {
+        let off = ((ch * 32 * 32) + py * 32 + px) * 4;
+        f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+    };
+    for py in 0..32 {
+        for ch in 0..3 {
+            // Left tile col=31 (u=17.75, extrapolated East) == overlap tile interior col=15 (u=17.75).
+            assert_eq!(
+                read_chan(&left_raw, ch, py, 31),
+                read_chan(&overlap_raw, ch, py, 15),
+                "left tile boundary mismatch at py={py} ch={ch}"
+            );
+            // Right tile col=0 (u=18.00, extrapolated West) == overlap tile interior col=16 (u=18.00).
+            assert_eq!(
+                read_chan(&right_raw, ch, py, 0),
+                read_chan(&overlap_raw, ch, py, 16),
+                "right tile boundary mismatch at py={py} ch={ch}"
+            );
+        }
+    }
+}
+
+#[test]
 fn npy_v1_header_is_64_byte_aligned_and_valid() {
     let raw = Bytes::from_iter([1.0f32, 2.0, 3.0, 4.0].iter().flat_map(|v| v.to_le_bytes()));
     let npy = wrap_raw_f32_as_npy(raw.clone(), 1, 2, 2);

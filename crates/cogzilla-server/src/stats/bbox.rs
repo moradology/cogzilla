@@ -2875,21 +2875,60 @@ async fn render_bbox_core(
                 BandRequest::Dem {
                     band_1based,
                     algorithm,
+                    rescale,
+                    colormap,
                     ..
                 } => {
                     let refs = get_band_refs(*band_1based, 0);
                     let src = dem_src!(&refs);
                     let ring = sample_dem_ring(&src, &coord_map);
                     let rw = w + 2;
-                    let (dx_m, dy_m) = dem_dxy();
-                    let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
-                    for py in 0..h {
-                        let r0 = py * rw;
-                        let r1 = (py + 1) * rw;
-                        let r2 = (py + 2) * rw;
-                        for px in 0..w {
-                            let val = cogzilla_kernel::eval_dem_stencil(ring[r0 + px + 1], ring[r1 + px], ring[r1 + px + 1], ring[r1 + px + 2], ring[r2 + px + 1], inv_dx, inv_dy, *algorithm);
-                            out.put_slice(&val.to_le_bytes());
+                    if algorithm.is_colorized_rgba() {
+                        let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+                        let lut_rgb = &colormap.lut().rgb;
+                        let mut g_plane = Vec::with_capacity(w * h * 4);
+                        let mut b_plane = Vec::with_capacity(w * h * 4);
+                        for py in 0..h {
+                            let r0 = py * rw;
+                            let r1 = (py + 1) * rw;
+                            let r2 = (py + 2) * rw;
+                            for px in 0..w {
+                                let [r, g, b, a] = cogzilla_kernel::eval_shaded_relief_pixel(
+                                    ring[r0 + px + 1],
+                                    ring[r1 + px],
+                                    ring[r1 + px + 1],
+                                    ring[r1 + px + 2],
+                                    ring[r2 + px + 1],
+                                    rescale.0,
+                                    inv,
+                                    lut_rgb,
+                                    custom_lut,
+                                    *algorithm,
+                                );
+                                if a == 0 {
+                                    out.put_slice(&f32::NAN.to_le_bytes());
+                                    g_plane.extend_from_slice(&f32::NAN.to_le_bytes());
+                                    b_plane.extend_from_slice(&f32::NAN.to_le_bytes());
+                                } else {
+                                    out.put_slice(&(r as f32).to_le_bytes());
+                                    g_plane.extend_from_slice(&(g as f32).to_le_bytes());
+                                    b_plane.extend_from_slice(&(b as f32).to_le_bytes());
+                                }
+                            }
+                        }
+                        out.put_slice(&g_plane);
+                        out.put_slice(&b_plane);
+                    } else {
+                        let (dx_m, dy_m) = dem_dxy();
+                        let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
+                        for py in 0..h {
+                            let r0 = py * rw;
+                            let r1 = (py + 1) * rw;
+                            let r2 = (py + 2) * rw;
+                            for px in 0..w {
+                                let val = cogzilla_kernel::eval_dem_stencil(ring[r0 + px + 1], ring[r1 + px], ring[r1 + px + 1], ring[r1 + px + 2], ring[r2 + px + 1], inv_dx, inv_dy, *algorithm);
+                                out.put_slice(&val.to_le_bytes());
+                            }
                         }
                     }
                 }
@@ -3123,15 +3162,14 @@ async fn render_bbox_core(
         }
 
         let cf_single_lut: Option<[u8; 256]> = if custom_lut.is_none()
-            && matches!(
+            && (matches!(
                 bands,
                 BandRequest::Single { .. }
-                    | BandRequest::Dem { .. }
                     | BandRequest::CustomExpr { .. }
                     | BandRequest::Spectral1 { .. }
                     | BandRequest::Spectral2 { .. }
                     | BandRequest::Spectral3 { .. }
-            )
+            ) || matches!(bands, BandRequest::Dem { algorithm, .. } if !algorithm.is_colorized_rgba()))
         {
             color_formula.map(|cf| {
                 let mut t = [0u8; 256];
@@ -3264,42 +3302,48 @@ async fn render_bbox_core(
                     rescale,
                     colormap,
                     math: None,
-                } => crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
-                    *colormap,
-                    custom_lut,
-                    color_formula,
-                )
-                .and_then(|rgb_lut| {
-                    let refs = get_band_refs(*band_1based, 0);
-                    let src = make_src!(&refs);
-                    let (dx_m, dy_m) = dem_dxy();
-                    let style = cogzilla_kernel::SingleBandStyle {
-                        rescale_min: rescale.0,
-                        rescale_max: rescale.1,
-                        colormap: *colormap,
-                        resample,
-                        format,
-                    };
-                    let (cid, b0) = single_band_key(*band_1based);
-                    gpu.try_render_bbox(
-                        coords,
-                        &crate::gpu_backend::GpuBboxBands::Dem {
-                            cog_id: cid,
-                            ifd_idx,
-                            band0: b0,
-                            src: &src,
-                            algorithm: *algorithm,
-                            dx_m,
-                            dy_m,
-                        },
-                        &crate::gpu_backend::GpuBboxOutput::StyledLut {
-                            style: &style,
-                            rgb_lut: &rgb_lut,
-                            return_mask,
-                        },
+                } => if algorithm.is_colorized_rgba()
+                    && (custom_lut.is_some() || color_formula.is_some())
+                {
+                    None
+                } else {
+                    crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
+                        *colormap,
+                        custom_lut,
+                        color_formula,
                     )
-                    .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
-                }),
+                    .and_then(|rgb_lut| {
+                        let refs = get_band_refs(*band_1based, 0);
+                        let src = make_src!(&refs);
+                        let (dx_m, dy_m) = dem_dxy();
+                        let style = cogzilla_kernel::SingleBandStyle {
+                            rescale_min: rescale.0,
+                            rescale_max: rescale.1,
+                            colormap: *colormap,
+                            resample,
+                            format,
+                        };
+                        let (cid, b0) = single_band_key(*band_1based);
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::Dem {
+                                cog_id: cid,
+                                ifd_idx,
+                                band0: b0,
+                                src: &src,
+                                algorithm: *algorithm,
+                                dx_m,
+                                dy_m,
+                            },
+                            &crate::gpu_backend::GpuBboxOutput::StyledLut {
+                                style: &style,
+                                rgb_lut: &rgb_lut,
+                                return_mask,
+                            },
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                    })
+                }
                 BandRequest::Terrain {
                     band_1based,
                     algorithm,
@@ -3560,21 +3604,46 @@ async fn render_bbox_core(
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
                 let ring = sample_dem_ring(&src, &coord_map);
                 let rw = w + 2;
-                let (dx_m, dy_m) = dem_dxy();
-                let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
-                for py in 0..h {
-                    let r0 = py * rw;
-                    let r1 = (py + 1) * rw;
-                    let r2 = (py + 2) * rw;
-                    for px in 0..w {
-                        let v = cogzilla_kernel::eval_dem_stencil(ring[r0 + px + 1], ring[r1 + px], ring[r1 + px + 1], ring[r1 + px + 2], ring[r2 + px + 1], inv_dx, inv_dy, *algorithm);
-                        if !v.is_nan() {
+                if algorithm.is_colorized_rgba() {
+                    let lut_rgb = &colormap.lut().rgb;
+                    for py in 0..h {
+                        let r0 = py * rw;
+                        let r1 = (py + 1) * rw;
+                        let r2 = (py + 2) * rw;
+                        for px in 0..w {
+                            let c = cogzilla_kernel::eval_shaded_relief_pixel(
+                                ring[r0 + px + 1],
+                                ring[r1 + px],
+                                ring[r1 + px + 1],
+                                ring[r1 + px + 2],
+                                ring[r2 + px + 1],
+                                rescale.0,
+                                inv,
+                                lut_rgb,
+                                custom_lut,
+                                *algorithm,
+                            );
                             let i = py * w + px;
-                            let [r, g, b, a] = map_color(v, rescale.0, inv, *colormap);
-                            rgba[i * 4] = r;
-                            rgba[i * 4 + 1] = g;
-                            rgba[i * 4 + 2] = b;
-                            rgba[i * 4 + 3] = a;
+                            rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
+                        }
+                    }
+                } else {
+                    let (dx_m, dy_m) = dem_dxy();
+                    let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
+                    for py in 0..h {
+                        let r0 = py * rw;
+                        let r1 = (py + 1) * rw;
+                        let r2 = (py + 2) * rw;
+                        for px in 0..w {
+                            let v = cogzilla_kernel::eval_dem_stencil(ring[r0 + px + 1], ring[r1 + px], ring[r1 + px + 1], ring[r1 + px + 2], ring[r2 + px + 1], inv_dx, inv_dy, *algorithm);
+                            if !v.is_nan() {
+                                let i = py * w + px;
+                                let [r, g, b, a] = map_color(v, rescale.0, inv, *colormap);
+                                rgba[i * 4] = r;
+                                rgba[i * 4 + 1] = g;
+                                rgba[i * 4 + 2] = b;
+                                rgba[i * 4 + 3] = a;
+                            }
                         }
                     }
                 }

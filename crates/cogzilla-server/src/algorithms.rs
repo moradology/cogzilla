@@ -18,6 +18,7 @@ use crate::engine::EngineError;
 pub enum AlgorithmId {
     Hillshade,
     MultidirectionalHillshade,
+    ShadedRelief,
     Slope,
     Aspect,
     Terrarium,
@@ -56,6 +57,8 @@ pub enum ParamKind {
     FloatSchemaInt,
     /// Optional floating-point number (`number | null`).
     OptionalFloat,
+    /// Boolean flag (`"type": "boolean"` in JSON schema, lax bool coercion).
+    Bool,
 }
 
 /// Default value advertised in `/algorithms/{id}` JSON schema.
@@ -63,6 +66,7 @@ pub enum ParamKind {
 pub enum ParamDefault {
     Int(i64),
     Float(f64),
+    Bool(bool),
     Null,
 }
 
@@ -127,6 +131,21 @@ impl OutputDtype {
     /// Whether raw/GeoTIFF outputs emit 8-bit unsigned integers instead of floating-point arrays.
     pub const fn is_uint8(self) -> bool {
         matches!(self, Self::Fixed(SampleType::Uint8))
+    }
+}
+
+impl AlgorithmDef {
+    /// True for algorithms that directly emit 3-band colorized RGB/RGBA bytes (`shaded_relief`,
+    /// `contours`, `terrarium`, `terrainrgb`), bypassing post-render `shown_array` re-rescaling.
+    pub const fn emits_color_bytes(&self) -> bool {
+        matches!(self.out_bands, Some(3))
+            && matches!(self.out_dtype, OutputDtype::Fixed(SampleType::Uint8))
+    }
+
+    /// True for visual cartographic RGB composites whose outputs are not quantitative inputs
+    /// for `/statistics` (`shaded_relief`).
+    pub const fn is_visual_only(&self) -> bool {
+        matches!(self.id, AlgorithmId::ShadedRelief)
     }
 }
 
@@ -200,6 +219,14 @@ impl AlgorithmDef {
                     obj.insert("title".into(), Value::String(p.title.into()));
                     obj.insert("type".into(), Value::String("number".into()));
                 }
+                ParamKind::Bool => {
+                    obj.insert("default".into(), default_to_json(p.default));
+                    if let Some(desc) = p.description {
+                        obj.insert("description".into(), Value::String(desc.into()));
+                    }
+                    obj.insert("title".into(), Value::String(p.title.into()));
+                    obj.insert("type".into(), Value::String("boolean".into()));
+                }
             }
             parameters.insert(p.name.into(), Value::Object(obj));
         }
@@ -226,6 +253,7 @@ fn default_to_json(d: ParamDefault) -> Value {
     match d {
         ParamDefault::Int(i) => json!(i),
         ParamDefault::Float(f) => json!(f),
+        ParamDefault::Bool(b) => json!(b),
         ParamDefault::Null => Value::Null,
     }
 }
@@ -296,6 +324,81 @@ const MULTIDIRECTIONAL_HILLSHADE_PARAMS: &[ParamDef] = &[
         default: ParamDefault::Float(1.0),
         min: 1e-6,
         max: 1_000_000.0,
+    },
+];
+
+const SHADED_RELIEF_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "azimuth",
+        title: "Azimuth",
+        description: None,
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(45),
+        min: 0.0,
+        max: 360.0,
+    },
+    ParamDef {
+        name: "angle_altitude",
+        title: "Angle Altitude",
+        description: None,
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(45.0),
+        min: -90.0,
+        max: 90.0,
+    },
+    ParamDef {
+        name: "z_exaggeration",
+        title: "Z Exaggeration",
+        description: None,
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(1.0),
+        min: 1e-6,
+        max: 1_000_000.0,
+    },
+    ParamDef {
+        name: "blend_intensity",
+        title: "Blend Intensity",
+        description: Some("Hillshade lightness modulation strength in [0, 1]."),
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(0.6),
+        min: 0.0,
+        max: 1.0,
+    },
+    ParamDef {
+        name: "multidirectional",
+        title: "Multidirectional",
+        description: Some("Use 4-azimuth aspect-weighted hillshading instead of single azimuth."),
+        kind: ParamKind::Bool,
+        default: ParamDefault::Bool(false),
+        min: 0.0,
+        max: 1.0,
+    },
+    ParamDef {
+        name: "minz",
+        title: "Min Elevation",
+        description: Some("Fallback lower elevation bound when ?rescale= is not set."),
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(0.0),
+        min: -12000.0,
+        max: 10000.0,
+    },
+    ParamDef {
+        name: "maxz",
+        title: "Max Elevation",
+        description: Some("Fallback upper elevation bound when ?rescale= is not set."),
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(4000.0),
+        min: -12000.0,
+        max: 10000.0,
+    },
+    ParamDef {
+        name: "buffer",
+        title: "Buffer",
+        description: None,
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(3),
+        min: 0.0,
+        max: 99.0,
     },
 ];
 
@@ -455,6 +558,22 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         dem_margin: Some(3.0),
         kind: AlgorithmKind::Dem,
         params: MULTIDIRECTIONAL_HILLSHADE_PARAMS,
+    },
+    AlgorithmDef {
+        id: AlgorithmId::ShadedRelief,
+        name: "shaded_relief",
+        aliases: &[],
+        title: "Shaded Relief",
+        pydantic_name: Some("ShadedRelief"),
+        description: "Fuse hypsometric elevation colormap with OKLab hillshade lightness modulation in a single pass.",
+        input_bands: Some(1),
+        out_bands: Some(3),
+        out_dtype: OutputDtype::Fixed(SampleType::Uint8),
+        out_min: Some(0.0),
+        out_max: Some(255.0),
+        dem_margin: Some(3.0),
+        kind: AlgorithmKind::Dem,
+        params: SHADED_RELIEF_PARAMS,
     },
     AlgorithmDef {
         id: AlgorithmId::Slope,
@@ -768,6 +887,7 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[17].name,
     ALGORITHMS[18].name,
     ALGORITHMS[19].name,
+    ALGORITHMS[20].name,
 ];
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).

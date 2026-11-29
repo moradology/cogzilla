@@ -1044,6 +1044,51 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
             let st_bytes = st_resp.bytes().await.unwrap();
             let st_json: serde_json::Value = serde_json::from_slice(&st_bytes).unwrap();
             eprintln!("DEM multidirectional_hillshade statistics demo on mercator_4k: {st_json}");
+
+            // Shaded Relief (.png truecolor, .tif 8-bit RGB, .npy uint8 (4,H,W), and GET /statistics 400)
+            let sr_png = client
+                .get(format!(
+                    "{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&algorithm=shaded_relief&rescale=100,1400&blend_intensity=0.6&multidirectional=true"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(sr_png.status(), 200);
+            let sr_png_b = sr_png.bytes().await.unwrap();
+            assert_eq!(&sr_png_b[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+            assert!(matches!(sr_png_b[25], 2 | 6), "expected RGB/RGBA PNG for shaded_relief, got {}", sr_png_b[25]);
+
+            let sr_npy = client
+                .get(format!(
+                    "{base}/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={merc_url}&algorithm=shaded_relief&rescale=100,1400&colormap_name=terrain"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(sr_npy.status(), 200);
+            let sr_npy_b = sr_npy.bytes().await.unwrap();
+            let hdr_end = sr_npy_b.iter().position(|&b| b == b'\n').unwrap() + 1;
+            let hdr_str = std::str::from_utf8(&sr_npy_b[10..hdr_end]).unwrap();
+            assert!(hdr_str.contains("'descr': '|u1'") && hdr_str.contains("'shape': (4, 256, 256)"), "unexpected shaded_relief NPY header: {hdr_str}");
+            eprintln!("DEM shaded_relief .npy header={hdr_str:?}, body_bytes={}", sr_npy_b.len() - hdr_end);
+
+            let sr_tif = client
+                .get(format!(
+                    "{base}/cog/tiles/WebMercatorQuad/12/655/1583.tif?url={merc_url}&algorithm=shaded_relief&rescale=100,1400"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(sr_tif.status(), 200);
+
+            let sr_stats = client
+                .get(format!(
+                    "{base}/cog/statistics?url={merc_url}&algorithm=shaded_relief"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(sr_stats.status(), 400);
         }
 
         // Verify TiTiler-compatible JSON ?algorithm_params={"azimuth":180,"angle_altitude":30}

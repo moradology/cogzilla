@@ -2956,11 +2956,11 @@ impl MapAfterFormula {
     fn take(formula: &cogzilla_kernel::ColorFormula, bands: &mut BandRequest) -> Option<Self> {
         let colormap = match bands {
             BandRequest::Single { colormap, .. }
-            | BandRequest::Dem { colormap, .. }
             | BandRequest::Spectral1 { colormap, .. }
             | BandRequest::Spectral2 { colormap, .. }
             | BandRequest::Spectral3 { colormap, .. }
             | BandRequest::CustomExpr { colormap, .. } => colormap,
+            BandRequest::Dem { algorithm, colormap, .. } if !algorithm.is_colorized_rgba() => colormap,
             _ => return None,
         };
         if *colormap == ColormapName::Grayscale {
@@ -2989,11 +2989,14 @@ fn one_grey_band(bands: &BandRequest) -> bool {
     matches!(
         bands,
         BandRequest::Single { colormap: ColormapName::Grayscale, .. }
-            | BandRequest::Dem { colormap: ColormapName::Grayscale, .. }
             | BandRequest::Spectral1 { colormap: ColormapName::Grayscale, .. }
             | BandRequest::Spectral2 { colormap: ColormapName::Grayscale, .. }
             | BandRequest::Spectral3 { colormap: ColormapName::Grayscale, .. }
             | BandRequest::CustomExpr { colormap: ColormapName::Grayscale, .. }
+    ) || matches!(
+        bands,
+        BandRequest::Dem { algorithm, colormap: ColormapName::Grayscale, .. }
+            if !algorithm.is_colorized_rgba()
     )
 }
 
@@ -3741,7 +3744,10 @@ async fn part_image_of(
                 epsg => gk.projected_cs_type == Some(epsg) || gk.geographic_type == Some(epsg),
             };
             let resample = if same_projection { query.resampling } else { query.reproject };
-            let raw_npy = array && !visual_array && !matches!(bands, BandRequest::Terrain { .. });
+            let raw_npy = array
+                && !visual_array
+                && !matches!(bands, BandRequest::Terrain { .. })
+                && !matches!(bands, BandRequest::Dem { algorithm, .. } if algorithm.is_colorized_rgba());
             if let Some(method) = query.selection.or((exact || raw_npy).then_some(Selection::First)) {
                 // The scene's values rather than its colours; only `first` stops early.
                 let count = TileEngine::value_bands(&bands);
@@ -4646,6 +4652,17 @@ enum BandAlgorithm {
     Hillshade { azimuth: f64, altitude: f64, buffer: usize, z: f64 },
     /// 4-azimuth weighted multidirectional hillshade (`225°`, `270°`, `315°`, `360°`).
     MultidirectionalHillshade { altitude: f64, buffer: usize, z: f64 },
+    /// Hypsometric terrain colormap fused with OKLab hillshade lightness modulation (3 RGB bands).
+    ShadedRelief {
+        azimuth: f64,
+        altitude: f64,
+        buffer: usize,
+        z: f64,
+        blend_intensity: f64,
+        multidirectional: bool,
+        minz: f64,
+        maxz: f64,
+    },
     /// Degrees of slope of the first band, the gradient over the grid's pixel size, as float32.
     Slope { buffer: usize, z: f64 },
     /// Compass aspect in degrees `[0, 360)` of the first band, as float32 (NaN where flat).
@@ -4700,6 +4717,16 @@ impl BandAlgorithm {
                 buffer: number("buffer", 3.0) as usize,
                 z: number("z_exaggeration", 1.0),
             },
+            AlgorithmId::ShadedRelief => Self::ShadedRelief {
+                azimuth: number("azimuth", 45.0),
+                altitude: number("angle_altitude", 45.0).clamp(-90.0, 90.0),
+                buffer: number("buffer", 3.0) as usize,
+                z: number("z_exaggeration", 1.0),
+                blend_intensity: number("blend_intensity", 0.6).clamp(0.0, 1.0),
+                multidirectional: super::algorithm_params::boolean(params, "multidirectional").unwrap_or(false),
+                minz: number("minz", 0.0),
+                maxz: number("maxz", 4000.0),
+            },
             AlgorithmId::Slope => Self::Slope {
                 buffer: number("buffer", 3.0) as usize,
                 z: number("z_exaggeration", 1.0),
@@ -4724,6 +4751,7 @@ impl BandAlgorithm {
         match self {
             Self::Hillshade { buffer, .. }
             | Self::MultidirectionalHillshade { buffer, .. }
+            | Self::ShadedRelief { buffer, .. }
             | Self::Slope { buffer, .. }
             | Self::Aspect { buffer, .. } => *buffer,
             _ => 0,
@@ -4736,6 +4764,7 @@ impl BandAlgorithm {
             self,
             Self::Hillshade { .. }
                 | Self::MultidirectionalHillshade { .. }
+                | Self::ShadedRelief { .. }
                 | Self::Slope { .. }
                 | Self::Aspect { .. }
         )
@@ -4884,6 +4913,73 @@ impl BandAlgorithm {
                     })
                     .collect();
                 one(crop(shaded, width, height, *buffer), "multidirectional_hillshade")
+            }
+            Self::ShadedRelief {
+                azimuth,
+                altitude,
+                buffer,
+                z,
+                blend_intensity,
+                multidirectional,
+                minz,
+                maxz,
+            } => {
+                if width < 2 || height < 2 {
+                    return Err("Shape of array too small to calculate a numerical gradient, at least (edge_order + 1) elements are required.".into());
+                }
+                let lut = &ColormapName::from_str_opt("terrain").ok_or("no terrain colour map")?.lut().rgb;
+                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*minz as f32, *maxz as f32);
+                let alg = cogzilla_kernel::DemAlgorithm::ShadedRelief {
+                    azimuth_deg: (*azimuth as f32 - 90.0).rem_euclid(360.0),
+                    altitude_deg: *altitude as f32,
+                    z_factor: *z as f32,
+                    blend_intensity: *blend_intensity as f32,
+                    multidirectional: *multidirectional,
+                };
+                let plane = &bands[0];
+                let at_opt = |r: isize, c: isize| -> f32 {
+                    if r >= 0 && r < height as isize && c >= 0 && c < width as isize {
+                        plane[r as usize * width + c as usize] as f32
+                    } else {
+                        f32::NAN
+                    }
+                };
+                let mut r_plane = Vec::with_capacity(len);
+                let mut g_plane = Vec::with_capacity(len);
+                let mut b_plane = Vec::with_capacity(len);
+                for r in 0..height as isize {
+                    for c in 0..width as isize {
+                        let px = cogzilla_kernel::eval_shaded_relief_pixel(
+                            at_opt(r - 1, c),
+                            at_opt(r, c - 1),
+                            at_opt(r, c),
+                            at_opt(r, c + 1),
+                            at_opt(r + 1, c),
+                            *minz as f32,
+                            inv,
+                            lut,
+                            None,
+                            alg,
+                        );
+                        if px[3] == 0 {
+                            r_plane.push(f64::NAN);
+                            g_plane.push(f64::NAN);
+                            b_plane.push(f64::NAN);
+                        } else {
+                            r_plane.push(f64::from(px[0]));
+                            g_plane.push(f64::from(px[1]));
+                            b_plane.push(f64::from(px[2]));
+                        }
+                    }
+                }
+                Ok((
+                    vec![
+                        crop(r_plane, width, height, *buffer),
+                        crop(g_plane, width, height, *buffer),
+                        crop(b_plane, width, height, *buffer),
+                    ],
+                    ["shaded_relief_r", "shaded_relief_g", "shaded_relief_b"].map(String::from).to_vec(),
+                ))
             }
             Self::Slope { buffer, z } => {
                 let (down, across) = gradient(&bands[0], width, height)?;
