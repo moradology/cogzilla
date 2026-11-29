@@ -515,7 +515,7 @@ pub fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
 pub fn zstd_into(src: &[u8], dst: &mut [u8]) -> Result<usize, CodecError> {
     use std::io::Read;
     validate_zstd_header(src, dst.len())?;
-    let mut dec = ruzstd::StreamingDecoder::new(src)
+    let mut dec = ruzstd::decoding::StreamingDecoder::new(src)
         .map_err(|_| CodecError::ZstdHeader("corrupt zstd frame header"))?;
     let mut total = 0usize;
     while total < dst.len() {
@@ -641,7 +641,7 @@ pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u
         return Err(CodecError::ZstdHeader("zstd payload exceeds 0 B limit"));
     }
     validate_zstd_header(src, max_out_bytes)?;
-    let mut dec = ruzstd::StreamingDecoder::new(src)
+    let mut dec = ruzstd::decoding::StreamingDecoder::new(src)
         .map_err(|_| CodecError::ZstdHeader("corrupt zstd frame header"))?;
     let mut out = Vec::with_capacity(src.len().min(max_out_bytes));
     let mut buf = [0u8; 8192];
