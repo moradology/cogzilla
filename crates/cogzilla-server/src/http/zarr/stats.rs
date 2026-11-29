@@ -1,11 +1,15 @@
 //! Zarr `/zarr/statistics` (GET/POST) and `/zarr/feature` (POST) handlers.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
+use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
 use cogzilla_zarr::{
-    ArrayMeta, ArrangedDims, SelectedVariable, ZarrCaps, ZarrError, ZarrGeo, select_variable,
+    ArrayMeta, ArrangedDims, SelectedVariable, ZarrCaps, ZarrError, ZarrGeo, resolve_geo,
+    select_variable,
 };
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
@@ -13,16 +17,21 @@ use hyper::{Method, Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::engine::{EngineError, TileEngine};
-use crate::stats::{PolygonMask, compute_f32_band_stats};
+use crate::stats::{
+    HistDtype, PolygonMask, compute_f32_band_stats, compute_f32_band_stats_with_engine,
+    compute_f64_band_stats, gpu_band_stats_to_json,
+};
 use crate::zonal::{
-    PixelAreaModel, ZonalGeomKind, compute_weighted_band_stats_with_geom,
-    densify_ring_lonlat_to_pixel_for_zarr, rasterize_exact_coverage, zarr_ring_lon_shifts,
+    COV_EPS, PIXEL_SET_EPS, PixelAreaModel, ZonalGeomKind, compute_weighted_band_stats_with_geom,
+    compute_weighted_f64_band_stats_with_geom, densify_ring_lonlat_to_pixel_for_zarr,
+    polygon_total_area_px, rasterize_exact_coverage, try_gpu_weighted_polygon_bands,
+    zarr_ring_lon_shifts,
 };
 
 use super::{
-    ServerZarrStore, ZarrBandSelection, ZarrQuery, ZarrRenderSpec, configure_band_source,
-    encode_zarr_plane, open_store_and_hierarchy, parse_output_format, read_zarr_window_for_query,
-    resolve_geo_cached, resolve_zarr_selection, zarr_err_to_engine_err,
+    ServerZarrStore, ZarrBandSelection, ZarrQuery, configure_band_source, make_zarr_slab_key,
+    open_store_and_hierarchy, parse_output_format, read_zarr_window_for_query,
+    render_zarr_coords_to_bytes, resolve_zarr_selection, zarr_err_to_engine_err,
 };
 
 #[derive(Clone)]
@@ -59,7 +68,7 @@ impl OwnedSelectedVariable {
     }
 }
 
-fn resolve_eff_group(hierarchy: &cogzilla_zarr::ZarrHierarchy, q: &ZarrQuery) -> Option<String> {
+pub(super) fn resolve_eff_group(hierarchy: &cogzilla_zarr::ZarrHierarchy, q: &ZarrQuery) -> Option<String> {
     if q.group.is_none()
         && let Ok(root_g) = hierarchy.group(None)
         && let Ok(Some(pyr)) =
@@ -104,17 +113,9 @@ pub(super) async fn handle_statistics(
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
 
     if let Some(zones_url) = q.zones_url.as_deref() {
-        let geo = resolve_geo_cached(
-            q.url.as_deref(),
-            &validator,
-            &store,
-            &group,
-            eff_group.as_deref(),
-            &sel_var.name,
-            sel_var.meta,
-        )
-        .await
-        .map_err(zarr_err_to_engine_err)?;
+        let geo = resolve_geo(&store, &group, sel_var.meta)
+            .await
+            .map_err(zarr_err_to_engine_err)?;
         let ds_bounds = super::metadata::wgs84_bounds_for_geo(&geo, ifd_w, ifd_h);
         let coord_crs_model = match q.coord_crs {
             Some(code) => Some(CrsModel::from_epsg(code).map_err(|e| {
@@ -126,15 +127,20 @@ pub(super) async fn handle_statistics(
         let owned_var = Arc::new(OwnedSelectedVariable::from_selected(&sel_var));
         let sel_c = Arc::clone(&selection);
         let q_owned = q.clone();
-        return super::super::statistics::execute_fgb_zones_statistics(
+        let engine_c = Arc::clone(engine);
+        return super::super::statistics::execute_zones_statistics(
             engine,
             zones_url,
             q.id_field.as_deref(),
+            q.columns.as_deref(),
             q.return_geometry,
             coord_crs_model.as_ref(),
             Some(ds_bounds),
+            q.bbox_param,
+            q.bbox_crs.as_ref().map(|(c, _)| c),
             ndjson,
             move |mask, _| {
+                let engine_i = Arc::clone(&engine_c);
                 let store_c = Arc::clone(&store);
                 let var_c = Arc::clone(&owned_var);
                 let geo_c = geo.clone();
@@ -143,6 +149,7 @@ pub(super) async fn handle_statistics(
                 async move {
                     let sv = var_c.as_selected();
                     let st = compute_zarr_mask_stats(
+                        &engine_i,
                         &store_c,
                         &sv,
                         &geo_c,
@@ -150,6 +157,7 @@ pub(super) async fn handle_statistics(
                         &mask,
                         &q_c,
                         true,
+                        engine_i.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
                     )
                     .await
                     .map_err(zarr_err_to_engine_err)?;
@@ -173,20 +181,88 @@ pub(super) async fn handle_statistics(
             16,
             &caps,
             q,
+            engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
         )
         .await
         .map_err(zarr_err_to_engine_err)?;
         let refs = wb.block_refs();
-        let src = configure_band_source(&wb, &refs, q, &selection);
+        let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, &selection);
 
-        let mut pixels = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
-        for r in 0..ifd_h as i32 {
-            for c in 0..ifd_w as i32 {
-                pixels.push(src.sample_checked(c, r));
-            }
-        }
         let opts = q.stats_opts.as_ref().unwrap();
-        let b1 = compute_f32_band_stats(&pixels, &sel_var.name, opts);
+        let is_wide_f64 = sel_var.meta.dtype.needs_f64() && !selection.is_temporal();
+        let b1 = if is_wide_f64 {
+            let mut pixels = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
+            for r in 0..ifd_h as i32 {
+                for c in 0..ifd_w as i32 {
+                    pixels.push(src.sample_f64_checked(c, r));
+                }
+            }
+            compute_f64_band_stats(&pixels, &sel_var.name, opts)
+        } else {
+            let gpu_b1 = if !opts.categorical
+                && opts.histogram_edges.is_none()
+                && let Some(ref gpu) = engine.gpu
+                && ifd_w > 0
+                && ifd_h > 0
+            {
+                let u_cols: Vec<f32> = (0..ifd_w).map(|c| c as f32).collect();
+                let v_rows: Vec<f32> = (0..ifd_h).map(|r| r as f32).collect();
+                let coords = crate::gpu_backend::BboxCoordSource::Separable {
+                    u: &u_cols,
+                    v: &v_rows,
+                };
+                let store_url = q.url.as_deref().unwrap_or("");
+                let cache_key = make_zarr_slab_key(
+                    store_url,
+                    &validator,
+                    &sel_var.store_prefix,
+                    &selection,
+                    false,
+                    &src,
+                );
+                let hist_bins = opts.histogram_bins.clamp(1, 1000);
+                gpu.try_render_bbox(
+                    coords,
+                    &crate::gpu_backend::GpuBboxBands::Single {
+                        cache_key,
+                        src: &src,
+                    },
+                    &crate::gpu_backend::GpuBboxOutput::Stats {
+                        resample: ResampleMode::Nearest,
+                        num_bins: hist_bins,
+                        hist_range: opts.histogram_range,
+                        percentiles: &opts.percentiles,
+                    },
+                )
+                .and_then(crate::gpu_backend::GpuBboxResult::into_stats)
+                .map(|gs| {
+                    engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                    let dtype = if selection.is_temporal() {
+                        HistDtype::Float64
+                    } else {
+                        HistDtype::for_sample_type(
+                            sel_var.meta.dtype,
+                            q.unscale && src.scale_offset.is_some(),
+                        )
+                    };
+                    let total_pixels = (ifd_w as usize) * (ifd_h as usize);
+                    gpu_band_stats_to_json(&gs, total_pixels, &sel_var.name, opts, dtype, None)
+                })
+            } else {
+                None
+            };
+            if let Some(val) = gpu_b1 {
+                val
+            } else {
+                let mut pixels = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
+                for r in 0..ifd_h as i32 {
+                    for c in 0..ifd_w as i32 {
+                        pixels.push(src.sample_checked(c, r));
+                    }
+                }
+                compute_f32_band_stats_with_engine(engine, &pixels, &sel_var.name, opts)
+            }
+        };
         return Ok(super::super::plain_resp(
             StatusCode::OK,
             Bytes::from(json!({ "b1": b1 }).to_string()),
@@ -194,17 +270,9 @@ pub(super) async fn handle_statistics(
         ));
     }
 
-    let geo = resolve_geo_cached(
-        q.url.as_deref(),
-        &validator,
-        &store,
-        &group,
-        eff_group.as_deref(),
-        &sel_var.name,
-        sel_var.meta,
-    )
-    .await
-    .map_err(zarr_err_to_engine_err)?;
+    let geo = resolve_geo(&store, &group, sel_var.meta)
+        .await
+        .map_err(zarr_err_to_engine_err)?;
     let mut geojson: Value = serde_json::from_slice(&body_bytes)
         .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
     let coord_crs_model = match q.coord_crs {
@@ -219,10 +287,12 @@ pub(super) async fn handle_statistics(
         let owned_var = Arc::new(OwnedSelectedVariable::from_selected(&sel_var));
         let sel_c = Arc::clone(&selection);
         let q_owned = q.clone();
+        let engine_c = Arc::clone(engine);
         super::super::run_feature_collection_stats(
             &mut geojson,
             coord_crs_model.as_ref(),
             move |mask, _| {
+                let engine_i = Arc::clone(&engine_c);
                 let store_c = Arc::clone(&store);
                 let var_c = Arc::clone(&owned_var);
                 let geo_c = geo.clone();
@@ -231,6 +301,7 @@ pub(super) async fn handle_statistics(
                 async move {
                     let sv = var_c.as_selected();
                     let st = compute_zarr_mask_stats(
+                        &engine_i,
                         &store_c,
                         &sv,
                         &geo_c,
@@ -238,6 +309,7 @@ pub(super) async fn handle_statistics(
                         &mask,
                         &q_c,
                         true,
+                        engine_i.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
                     )
                     .await
                     .map_err(zarr_err_to_engine_err)?;
@@ -256,6 +328,7 @@ pub(super) async fn handle_statistics(
 
     let (mask, _bbox) = PolygonMask::from_geojson_in_crs(&geojson, coord_crs_model.as_ref())?;
     let stats = compute_zarr_mask_stats(
+        engine,
         &store,
         &sel_var,
         &geo,
@@ -263,6 +336,7 @@ pub(super) async fn handle_statistics(
         &mask,
         q,
         false,
+        engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
     )
     .await
     .map_err(zarr_err_to_engine_err)?;
@@ -293,20 +367,11 @@ pub(super) async fn handle_post_points(
     q: &ZarrQuery,
     body: Bytes,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
     let eff_group = resolve_eff_group(&hierarchy, q);
     let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(eff_group.as_deref())?;
-    let geo = resolve_geo_cached(
-        q.url.as_deref(),
-        &validator,
-        &store,
-        &group,
-        eff_group.as_deref(),
-        &sel_var.name,
-        sel_var.meta,
-    )
-    .await?;
+    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let band_idx = match resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await? {
         sel @ ZarrBandSelection::Single(_) => sel.single_band_idx(),
         ZarrBandSelection::Temporal(_) => {
@@ -353,20 +418,11 @@ pub(super) async fn handle_post_profile(
     raw_query: &str,
     body: Bytes,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
+    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
     let eff_group = resolve_eff_group(&hierarchy, q);
     let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(eff_group.as_deref())?;
-    let geo = resolve_geo_cached(
-        q.url.as_deref(),
-        &validator,
-        &store,
-        &group,
-        eff_group.as_deref(),
-        &sel_var.name,
-        sel_var.meta,
-    )
-    .await?;
+    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let band_idx = match resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await? {
         sel @ ZarrBandSelection::Single(_) => sel.single_band_idx(),
         ZarrBandSelection::Temporal(_) => {
@@ -426,16 +482,7 @@ pub(super) async fn handle_post_profile(
         && let Ok(lvl_var) =
             select_variable(&hierarchy, Some(&lvl.group_path), Some(&lvl.variable))
         && let Ok(lvl_group) = hierarchy.group(Some(&lvl.group_path))
-        && let Ok(lvl_geo) = resolve_geo_cached(
-            q.url.as_deref(),
-            &validator,
-            &store,
-            &lvl_group,
-            Some(&lvl.group_path),
-            &lvl_var.name,
-            lvl_var.meta,
-        )
-        .await
+        && let Ok(lvl_geo) = resolve_geo(&store, &lvl_group, lvl_var.meta).await
     {
         eff_prefix = lvl_var.store_prefix.clone();
         eff_meta = lvl_var.meta;
@@ -471,6 +518,7 @@ pub(super) async fn handle_post_profile(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn compute_zarr_mask_stats_for_asset(
+    engine: &TileEngine,
     store: &ServerZarrStore,
     store_prefix: &str,
     var_name: &str,
@@ -498,11 +546,229 @@ pub(super) async fn compute_zarr_mask_stats_for_asset(
     q.unscale = unscale;
     q.nodata = nodata;
     q.stats_opts = Ok(opts.clone());
-    compute_zarr_mask_stats(store, &sel_var, geo, &selection, mask, &q, false).await
+    compute_zarr_mask_stats(
+        engine,
+        store,
+        &sel_var,
+        geo,
+        &selection,
+        mask,
+        &q,
+        false,
+        engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+    )
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ZoneChunkPixel {
+    pub(super) lx: usize,
+    pub(super) ly: usize,
+    pub(super) cov: f64,
+    pub(super) weight: f64,
+    pub(super) area_m2: f64,
+    pub(super) in_pixel_set: bool,
+}
+
+pub(super) struct ZoneChunkSlot {
+    pub(super) tx: u32,
+    pub(super) ty: u32,
+    pub(super) pixels: Vec<ZoneChunkPixel>,
+    pub(super) all_count: usize,
+    pub(super) in_set_count: usize,
+}
+
+/// Pre-rasterized exact analytical coverage & ellipsoidal area model for a Zarr zonal query,
+/// shared between single-slice `POST /zarr/statistics` and chunk-amortized `POST /zarr/timeseries` (#797).
+pub(super) struct PreparedZarrZone {
+    pub(super) c0: usize,
+    pub(super) r0: usize,
+    pub(super) win_w: usize,
+    pub(super) win_h: usize,
+    pub(super) cov: Vec<f64>,
+    pub(super) area_model: PixelAreaModel,
+    pub(super) geom_kind: ZonalGeomKind,
+    pub(super) total_poly_area_px: Option<f64>,
+}
+
+impl PreparedZarrZone {
+    pub(super) fn prepare(
+        var_meta: &ArrayMeta,
+        dims: &ArrangedDims,
+        geo: &ZarrGeo,
+        mask: &PolygonMask,
+        empty_if_outside: bool,
+    ) -> Result<Option<Self>, ZarrError> {
+        if mask.is_empty() {
+            return Ok(None);
+        }
+        let ifd_w = var_meta.shape[dims.x_axis] as usize;
+        let ifd_h = var_meta.shape[dims.y_axis] as usize;
+
+        // Densify polygon rings and project lines/points into Zarr native pixel space.
+        let mut px_polys: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
+        let mut px_lines: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut px_points: Vec<(f64, f64)> = Vec::new();
+        let mut min_c = f64::INFINITY;
+        let mut max_c = f64::NEG_INFINITY;
+        let mut min_r = f64::INFINITY;
+        let mut max_r = f64::NEG_INFINITY;
+        let mut win_max_c = f64::NEG_INFINITY;
+        let mut win_max_r = f64::NEG_INFINITY;
+        let mut include_pt = |c: f64, r: f64, pad_cell: bool| {
+            if c.is_finite() && r.is_finite() {
+                min_c = min_c.min(c);
+                max_c = max_c.max(c);
+                min_r = min_r.min(r);
+                max_r = max_r.max(r);
+                win_max_c = win_max_c.max(if pad_cell { c.floor() + 1.0 } else { c });
+                win_max_r = win_max_r.max(if pad_cell { r.floor() + 1.0 } else { r });
+            }
+        };
+        for poly in &mask.polygons {
+            let shifts = zarr_ring_lon_shifts(poly.first().map(Vec::as_slice).unwrap_or(&[]), geo);
+            for &shift in &shifts {
+                let mut rings = Vec::with_capacity(poly.len());
+                for ring in poly {
+                    let densified =
+                        densify_ring_lonlat_to_pixel_for_zarr(ring, geo, shift, ring.len());
+                    for &(c, r) in &densified {
+                        include_pt(c, r, false);
+                    }
+                    rings.push(densified);
+                }
+                px_polys.push(rings);
+            }
+        }
+        for line in &mask.lines {
+            let shifts = zarr_ring_lon_shifts(line, geo);
+            for &shift in &shifts {
+                let densified =
+                    densify_ring_lonlat_to_pixel_for_zarr(line, geo, shift, line.len());
+                for &(c, r) in &densified {
+                    include_pt(c, r, true);
+                }
+                if !densified.is_empty() {
+                    px_lines.push(densified);
+                }
+            }
+        }
+        for &(lon, lat) in &mask.points {
+            if let Some((c, r)) = geo.lonlat_to_pixel(lon, lat) {
+                include_pt(c, r, true);
+                px_points.push((c, r));
+            }
+        }
+
+        if !min_c.is_finite()
+            || max_c < 0.0
+            || max_r < 0.0
+            || min_c >= ifd_w as f64
+            || min_r >= ifd_h as f64
+        {
+            if empty_if_outside {
+                return Ok(None);
+            }
+            return Err(ZarrError::NotFound {
+                key: "GeoJSON feature does not intersect Zarr dataset bounds".into(),
+            });
+        }
+
+        let c0 = (min_c.floor().max(0.0) as usize).min(ifd_w.saturating_sub(1));
+        let r0 = (min_r.floor().max(0.0) as usize).min(ifd_h.saturating_sub(1));
+        let c1 = (win_max_c.ceil().max(0.0) as usize).min(ifd_w);
+        let r1 = (win_max_r.ceil().max(0.0) as usize).min(ifd_h);
+        let win_w = c1.saturating_sub(c0).max(1);
+        let win_h = r1.saturating_sub(r0).max(1);
+
+        let cov = rasterize_exact_coverage(&px_polys, &px_lines, &px_points, c0, r0, win_w, win_h);
+        let geom_kind = if !px_polys.is_empty() {
+            ZonalGeomKind::Polygon
+        } else if !px_lines.is_empty() {
+            ZonalGeomKind::Line
+        } else {
+            ZonalGeomKind::Point
+        };
+        let area_model = PixelAreaModel::build_zarr(geo, c0, r0, win_w, win_h);
+        let total_poly_area_px =
+            (geom_kind == ZonalGeomKind::Polygon).then(|| polygon_total_area_px(&px_polys));
+        Ok(Some(Self {
+            c0,
+            r0,
+            win_w,
+            win_h,
+            cov,
+            area_model,
+            geom_kind,
+            total_poly_area_px,
+        }))
+    }
+
+    /// Group covered pixels (`cov > COV_EPS`) by `(tx, ty)` spatial chunk, pruning all
+    /// zero-coverage spatial chunks before issuing any chunk fetches.
+    pub(super) fn active_chunk_slots(
+        &self,
+        tile_w: usize,
+        tile_h: usize,
+        area_weighted: bool,
+    ) -> Vec<ZoneChunkSlot> {
+        let use_area_w = self.geom_kind == ZonalGeomKind::Polygon
+            && area_weighted
+            && !self.area_model.is_constant();
+        let mut by_chunk: BTreeMap<(u32, u32), Vec<ZoneChunkPixel>> = BTreeMap::new();
+        for dy in 0..self.win_h {
+            let gy = self.r0 + dy;
+            let ty = (gy / tile_h) as u32;
+            let ly = gy % tile_h;
+            let row_off = dy * self.win_w;
+            for dx in 0..self.win_w {
+                let c = self.cov[row_off + dx];
+                if c <= COV_EPS {
+                    continue;
+                }
+                let gx = self.c0 + dx;
+                let tx = (gx / tile_w) as u32;
+                let lx = gx % tile_w;
+                let area_m2 = if self.geom_kind == ZonalGeomKind::Polygon {
+                    c * self.area_model.area_at(dx, dy)
+                } else {
+                    0.0
+                };
+                let weight = if use_area_w { area_m2 } else { c };
+                let in_pixel_set = c > PIXEL_SET_EPS;
+                by_chunk
+                    .entry((ty, tx))
+                    .or_default()
+                    .push(ZoneChunkPixel {
+                        lx,
+                        ly,
+                        cov: c,
+                        weight,
+                        area_m2,
+                        in_pixel_set,
+                    });
+            }
+        }
+        by_chunk
+            .into_iter()
+            .map(|((ty, tx), pixels)| {
+                let all_count = pixels.len();
+                let in_set_count = pixels.iter().filter(|p| p.in_pixel_set).count();
+                ZoneChunkSlot {
+                    tx,
+                    ty,
+                    pixels,
+                    all_count,
+                    in_set_count,
+                }
+            })
+            .collect()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn compute_zarr_mask_stats(
+    engine: &TileEngine,
     store: &ServerZarrStore,
     sel_var: &SelectedVariable<'_>,
     geo: &ZarrGeo,
@@ -510,10 +776,9 @@ async fn compute_zarr_mask_stats(
     mask: &PolygonMask,
     q: &ZarrQuery,
     empty_if_outside: bool,
+    gpu: Option<&dyn cogzilla_zarr::TemporalCubeGpu>,
 ) -> Result<Value, ZarrError> {
     let var_name = sel_var.name.as_str();
-    let x_axis = sel_var.dims.x_axis;
-    let y_axis = sel_var.dims.y_axis;
     let var_meta = sel_var.meta;
     let opts = q.stats_opts.as_ref().map_err(|detail| ZarrError::InvalidSelection {
         detail: detail.clone(),
@@ -525,130 +790,102 @@ async fn compute_zarr_mask_stats(
         }
         json!({ "b1": empty })
     };
-    if mask.is_empty() {
+    let Some(zone) =
+        PreparedZarrZone::prepare(var_meta, &sel_var.dims, geo, mask, empty_if_outside)?
+    else {
         return Ok(null_stats());
-    }
-    let ifd_w = var_meta.shape[x_axis] as usize;
-    let ifd_h = var_meta.shape[y_axis] as usize;
-
-    // Densify polygon rings and project lines/points into Zarr native pixel space.
-    let mut px_polys: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
-    let mut px_lines: Vec<Vec<(f64, f64)>> = Vec::new();
-    let mut px_points: Vec<(f64, f64)> = Vec::new();
-    let mut min_c = f64::INFINITY;
-    let mut max_c = f64::NEG_INFINITY;
-    let mut min_r = f64::INFINITY;
-    let mut max_r = f64::NEG_INFINITY;
-    let mut win_max_c = f64::NEG_INFINITY;
-    let mut win_max_r = f64::NEG_INFINITY;
-    let mut include_pt = |c: f64, r: f64, pad_cell: bool| {
-        if c.is_finite() && r.is_finite() {
-            min_c = min_c.min(c);
-            max_c = max_c.max(c);
-            min_r = min_r.min(r);
-            max_r = max_r.max(r);
-            win_max_c = win_max_c.max(if pad_cell { c.floor() + 1.0 } else { c });
-            win_max_r = win_max_r.max(if pad_cell { r.floor() + 1.0 } else { r });
-        }
     };
-    for poly in &mask.polygons {
-        let shifts = poly
-            .first()
-            .map(|outer| zarr_ring_lon_shifts(outer, geo))
-            .unwrap_or_else(|| vec![0.0]);
-        for shift in shifts {
-            let mut rings = Vec::with_capacity(poly.len());
-            for ring in poly {
-                let densified = densify_ring_lonlat_to_pixel_for_zarr(ring, geo, shift, ring.len());
-                for &(c, r) in &densified {
-                    include_pt(c, r, false);
-                }
-                rings.push(densified);
-            }
-            px_polys.push(rings);
-        }
-    }
-    for line in &mask.lines {
-        for shift in zarr_ring_lon_shifts(line, geo) {
-            let densified = densify_ring_lonlat_to_pixel_for_zarr(line, geo, shift, line.len());
-            for &(c, r) in &densified {
-                include_pt(c, r, true);
-            }
-            if !densified.is_empty() {
-                px_lines.push(densified);
-            }
-        }
-    }
-    for &(lon, lat) in &mask.points {
-        if let Some((c, r)) = geo.lonlat_to_pixel(lon, lat) {
-            include_pt(c, r, true);
-            px_points.push((c, r));
-        }
-    }
-
-    if !min_c.is_finite() || max_c < 0.0 || max_r < 0.0 || min_c >= ifd_w as f64 || min_r >= ifd_h as f64 {
-        if empty_if_outside {
-            return Ok(null_stats());
-        }
-        return Err(ZarrError::NotFound {
-            key: "GeoJSON feature does not intersect Zarr dataset bounds".into(),
-        });
-    }
-
-    let c0 = (min_c.floor().max(0.0) as usize).min(ifd_w.saturating_sub(1));
-    let r0 = (min_r.floor().max(0.0) as usize).min(ifd_h.saturating_sub(1));
-    let c1 = (win_max_c.ceil().max(0.0) as usize).min(ifd_w);
-    let r1 = (win_max_r.ceil().max(0.0) as usize).min(ifd_h);
-    let win_w = c1.saturating_sub(c0).max(1);
-    let win_h = r1.saturating_sub(r0).max(1);
 
     let caps = ZarrCaps::from_env();
     let wb = read_zarr_window_for_query(
         store,
         sel_var,
         selection,
-        c0 as u32,
-        r0 as u32,
-        (c0 + win_w) as u32,
-        (r0 + win_h) as u32,
+        zone.c0 as u32,
+        zone.r0 as u32,
+        (zone.c0 + zone.win_w) as u32,
+        (zone.r0 + zone.win_h) as u32,
         16,
         &caps,
         q,
+        gpu,
     )
     .await?;
 
     let refs = wb.block_refs();
-    let src = configure_band_source(&wb, &refs, q, selection);
+    let src = configure_band_source(&wb, &refs, var_meta.dtype, q, selection);
 
-    let mut pixels = Vec::with_capacity(win_w * win_h);
-    for r in r0..r0 + win_h {
-        for c in c0..c0 + win_w {
-            pixels.push(src.sample_checked(c as i32, r as i32));
+    let b1 = if var_meta.dtype.needs_f64() && !selection.is_temporal() {
+        let mut pixels = Vec::with_capacity(zone.win_w * zone.win_h);
+        for r in zone.r0..zone.r0 + zone.win_h {
+            for c in zone.c0..zone.c0 + zone.win_w {
+                pixels.push(src.sample_f64_checked(c as i32, r as i32));
+            }
         }
-    }
-
-    let cov = rasterize_exact_coverage(&px_polys, &px_lines, &px_points, c0, r0, win_w, win_h);
-    let geom_kind = if !px_polys.is_empty() {
-        ZonalGeomKind::Polygon
-    } else if !px_lines.is_empty() {
-        ZonalGeomKind::Line
+        compute_weighted_f64_band_stats_with_geom(
+            &pixels,
+            &zone.cov,
+            zone.win_w,
+            zone.win_h,
+            &zone.area_model,
+            q.area_weighted,
+            zone.geom_kind,
+            None,
+            zone.total_poly_area_px,
+            var_name,
+            opts,
+        )
     } else {
-        ZonalGeomKind::Point
+        let mut pixels = Vec::with_capacity(zone.win_w * zone.win_h);
+        for r in zone.r0..zone.r0 + zone.win_h {
+            for c in zone.c0..zone.c0 + zone.win_w {
+                pixels.push(src.sample_checked(c as i32, r as i32));
+            }
+        }
+        if zone.geom_kind == ZonalGeomKind::Polygon
+            && let Some(ref gpu) = engine.gpu
+        {
+            let mut opts_eff = opts.clone();
+            opts_eff.area_weighted = q.area_weighted;
+            opts_eff.hist_dtype = opts_eff.hist_dtype.or_else(|| {
+                Some(if selection.is_temporal() {
+                    HistDtype::Float64
+                } else {
+                    HistDtype::for_sample_type(
+                        var_meta.dtype,
+                        q.unscale && src.scale_offset.is_some(),
+                    )
+                })
+            });
+            if let Some(mut vals) = try_gpu_weighted_polygon_bands(
+                gpu,
+                &[(var_name, &pixels)],
+                &zone.cov,
+                zone.win_w,
+                zone.win_h,
+                &zone.area_model,
+                zone.total_poly_area_px,
+                &opts_eff,
+            ) && vals.len() == 1
+            {
+                engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                return Ok(json!({ "b1": vals.remove(0) }));
+            }
+        }
+        compute_weighted_band_stats_with_geom(
+            &pixels,
+            &zone.cov,
+            zone.win_w,
+            zone.win_h,
+            &zone.area_model,
+            q.area_weighted,
+            zone.geom_kind,
+            None,
+            zone.total_poly_area_px,
+            var_name,
+            opts,
+        )
     };
-    let area_model = PixelAreaModel::build_zarr(geo, c0, r0, win_w, win_h);
-    let b1 = compute_weighted_band_stats_with_geom(
-        &pixels,
-        &cov,
-        win_w,
-        win_h,
-        &area_model,
-        q.area_weighted,
-        geom_kind,
-        None,
-        None,
-        var_name,
-        opts,
-    );
     Ok(json!({ "b1": b1 }))
 }
 
@@ -674,20 +911,11 @@ pub(super) async fn handle_post_feature(
             }
         })?;
 
-    let spec = ZarrRenderSpec::from_query(q)?;
+    let _spec = super::ZarrRenderSpec::from_query(q)?;
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo_cached(
-        q.url.as_deref(),
-        &validator,
-        &store,
-        &group,
-        q.group.as_deref(),
-        &sel_var.name,
-        sel_var.meta,
-    )
-    .await?;
+    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
     let _ = match &selection {
@@ -740,52 +968,25 @@ pub(super) async fn handle_post_feature(
             }
         })?
     };
-    let plan = super::grid::plan_zarr_rect_uv(
-        &geo,
-        &dst_crs,
-        dst_bounds,
-        out_w,
-        out_h,
-        0,
-        None,
-        false,
-        2,
-    )
-    .ok_or_else(|| ZarrError::NotFound {
-        key: "GeoJSON feature does not intersect Zarr dataset bounds".into(),
-    })?;
-    let (wx0, wy0, wx1, wy1) = plan.window_bounds();
-
-    let caps = ZarrCaps::from_env();
-    let wb = read_zarr_window_for_query(
+    let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
+    let encoded = render_zarr_coords_to_bytes(
+        engine,
+        q.url.as_deref().unwrap_or(""),
+        &validator,
         &store,
         &sel_var,
+        &geo,
         &selection,
-        wx0,
-        wy0,
-        wx1,
-        wy1,
-        16,
-        &caps,
+        &dst_crs,
+        dst_bounds,
+        dst_epsg,
+        out_w,
+        out_h,
+        q.shape_mask.then_some(&mask),
         q,
+        fmt,
     )
     .await?;
-    let refs = wb.block_refs();
-    let src = configure_band_source(&wb, &refs, q, &selection);
-
-    let mode = q.resample_mode();
-    let mut plane = plan.sample_plane(&src, out_w as usize, out_h as usize, mode);
-    if q.shape_mask {
-        let pm = mask.rasterize_all_touched(out_w as usize, out_h as usize, dst_bounds, &dst_crs);
-        for (px, keep) in plane.iter_mut().zip(pm) {
-            if !keep {
-                *px = f32::NAN;
-            }
-        }
-    }
-
-    let (fmt, content_type) = parse_output_format(ext, q.format.as_deref());
-    let encoded = encode_zarr_plane(&plane, out_w, out_h, dst_bounds, dst_epsg, q, &spec, fmt);
     let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, HeaderValue::from_static(content_type))

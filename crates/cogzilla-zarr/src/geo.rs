@@ -8,11 +8,13 @@
 
 use std::sync::Arc;
 
+#[cfg(test)]
+use cogzilla_proj::CrsModel;
 use cogzilla_proj::{geodesic_inverse, normalize_geographic_lon};
 use cogzilla_raster::Affine2D;
 use serde_json::Value;
 
-use crate::crs::{ZarrCrs, resolve_crs};
+use crate::crs::{ZarrCrs, resolve_crs, resolve_crs_with_units};
 use crate::curvilinear::CurvilinearGrid2D;
 use crate::{
     ArrayMeta, ArrangedDims, GroupView, SampleType, ZarrCaps, ZarrError, ZarrStore, arrange_dims,
@@ -531,10 +533,19 @@ pub async fn resolve_geo_with_caps(
     caps: &ZarrCaps,
 ) -> Result<ZarrGeo, ZarrError> {
     let dims = arrange_dims(meta)?;
-    let crs = resolve_crs(group, meta)?;
+    let initial_crs = resolve_crs(group, meta)?;
     let (h, w) = (meta.shape[dims.y_axis] as usize, meta.shape[dims.x_axis] as usize);
 
-    let (y_name, x_name) = discover_xy_coord_names(group, &dims, meta, &crs, h, w)?;
+    let (y_name, x_name) = discover_xy_coord_names(group, &dims, meta, &initial_crs, h, w)?;
+    let x_units = group
+        .array(&x_name)
+        .and_then(|a| a.attributes.get("units"))
+        .and_then(serde_json::Value::as_str);
+    let y_units = group
+        .array(&y_name)
+        .and_then(|a| a.attributes.get("units"))
+        .and_then(serde_json::Value::as_str);
+    let crs = resolve_crs_with_units(group, meta, x_units, y_units)?;
     let y_meta = group.array(&y_name).ok_or_else(|| ZarrError::InvalidSelection {
         detail: format!("Y coordinate array {y_name:?} not found in group"),
     })?;
@@ -682,10 +693,15 @@ fn derive_1d_geo_with_dtypes(
 
         let mut lon_0_360 = false;
         let mut lon_wrap_shift = 0u32;
-        if crs.model.is_geographic() {
+        if crs.model.is_geographic() || matches!(crs.model, cogzilla_proj::CrsModel::RotatedPole(_)) {
             let x_min = x_vals.first().copied().unwrap_or(0.0).min(x_vals.last().copied().unwrap_or(0.0));
             let x_max = x_vals.first().copied().unwrap_or(0.0).max(x_vals.last().copied().unwrap_or(0.0));
-            if x_min >= -1e-6 && x_max > 180.0 && x_max <= 360.0 + dx.abs() {
+            let max_allowed = if matches!(crs.model, cogzilla_proj::CrsModel::RotatedPole(_)) {
+                540.0
+            } else {
+                360.0 + dx.abs()
+            };
+            if x_min >= -1e-6 && x_max > 180.0 && x_max <= max_allowed {
                 lon_0_360 = true;
                 if x_min >= 180.0 - 1e-6 {
                     if let Some(norm_first) = normalize_geographic_lon(x_vals[0]) {
@@ -738,13 +754,18 @@ fn derive_1d_geo_with_dtypes(
 
     let mut lon_0_360 = false;
     let mut lon_wrap_shift = 0u32;
-    if crs.model.is_geographic() {
+    if crs.model.is_geographic() || matches!(crs.model, cogzilla_proj::CrsModel::RotatedPole(_)) {
         let x_min = x_axis.centers.first().copied().unwrap_or(0.0).min(x_axis.centers.last().copied().unwrap_or(0.0));
         let x_max = x_axis.centers.first().copied().unwrap_or(0.0).max(x_axis.centers.last().copied().unwrap_or(0.0));
         let end_step = (x_axis.centers[1] - x_axis.centers[0])
             .abs()
             .max((x_axis.centers[x_axis.centers.len() - 1] - x_axis.centers[x_axis.centers.len() - 2]).abs());
-        if x_min >= -1e-6 && x_max > 180.0 && x_max <= 360.0 + end_step {
+        let max_allowed = if matches!(crs.model, cogzilla_proj::CrsModel::RotatedPole(_)) {
+            540.0
+        } else {
+            360.0 + end_step
+        };
+        if x_min >= -1e-6 && x_max > 180.0 && x_max <= max_allowed {
             lon_0_360 = true;
             if x_min >= 180.0 - 1e-6 {
                 x_axis.shift(-360.0);
@@ -1006,6 +1027,7 @@ async fn read_coord_2d_with_dims(
         max_chunks_per_request: usize::MAX,
         max_decoded_window_bytes: usize::MAX,
         max_curvilinear_coord_bytes: usize::MAX,
+        ..ZarrCaps::default()
     };
     let wb = read_chunk_window_with_slices_and_caps(
         store,
@@ -1499,6 +1521,20 @@ mod tests {
         assert!(gr.lon_0_360);
         assert_eq!(gr.lon_wrap_shift, 0);
         assert_eq!(gr.bounds, [-170.0, 19.0, -166.0, 21.0]);
+
+        // RotatedPole CORDEX/ICON-EU with rlon in [331.75..398.25] wraps cleanly to [-28.25..38.25]
+        let rot_crs = ZarrCrs {
+            model: CrsModel::RotatedPole(cogzilla_proj::RotatedPole::new(39.25, -162.0, 0.0)),
+            epsg: None,
+            description: "CF:rotated_latitude_longitude".into(),
+        };
+        let rlon: Vec<f64> = (0..134).map(|i| 331.75 + i as f64 * 0.5).collect();
+        let rlat: Vec<f64> = (0..21).map(|i| -5.0 + i as f64 * 0.5).collect();
+        let grot = derive_regular_geo(rot_crs, "rlon".into(), &rlon, "rlat".into(), &rlat).unwrap();
+        assert!(grot.lon_0_360);
+        assert_eq!(grot.lon_wrap_shift, 0);
+        assert!((grot.bounds[0] - (-28.5)).abs() < 1e-9);
+        assert!((grot.bounds[2] - 38.5).abs() < 1e-9);
     }
 
     #[test]

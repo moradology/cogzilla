@@ -490,6 +490,40 @@ const DEMOS = [
     params: 'algorithm=tpi&algorithm_params=' + encodeURIComponent(JSON.stringify({ radius_m: 600, normalize: true })) + '&rescale=-0.18,0.18&colormap_name=rdbu_r&reproject=cubic',
     view: RAINIER, tags: ['dem', 'tpi', 'ridge', 'valley', 'rainier'],
   },
+  {
+    id: 'svf', cat: 'terrain',
+    requiresAlgo: 'svf',
+    name: 'Sky-View Factor (SVF)', desc: '32-px 8-azimuth planar sky hemisphere visibility [0, 1]',
+    urls: [DEM_RAINIER],
+    params: 'algorithm=svf&algorithm_params=' + encodeURIComponent(JSON.stringify({ radius: 32, directions: 8 })) + '&rescale=0.35,1.0&reproject=cubic',
+    compareBaseline: { label: 'Hillshade', urls: [DEM_RAINIER], params: 'algorithm=hillshade&azimuth=315&altitude=45&z_factor=1.5&reproject=cubic' },
+    view: RAINIER, tags: ['dem', 'svf', 'sky-view', 'occlusion', 'rainier'],
+  },
+  {
+    id: 'openness-positive', cat: 'terrain',
+    requiresAlgo: 'openness',
+    name: 'Positive Openness', desc: 'Yokoyama mean zenith horizon angle (ridges > 90°, valleys < 90°)',
+    urls: [DEM_RAINIER],
+    params: 'algorithm=openness&algorithm_params=' + encodeURIComponent(JSON.stringify({ kind: 'positive', radius: 32, directions: 8 })) + '&rescale=55,125&reproject=cubic',
+    view: RAINIER, tags: ['dem', 'openness', 'geomorphometry', 'rainier'],
+  },
+  {
+    id: 'cast-shadows', cat: 'terrain',
+    requiresAlgo: 'shadows',
+    name: 'Solar Cast Shadows', desc: 'Low-sun ray-marched cast shadows with 0.53° solar penumbra',
+    urls: [DEM_RAINIER],
+    params: 'algorithm=shadows&algorithm_params=' + encodeURIComponent(JSON.stringify({ azimuth: 315, altitude: 22, radius: 48, penumbra_deg: 0.53 })) + '&rescale=0,1&reproject=cubic',
+    view: RAINIER, tags: ['dem', 'shadows', 'penumbra', 'rainier'],
+  },
+  {
+    id: 'shaded-relief-shadows', cat: 'terrain',
+    requiresAlgo: 'shaded_relief',
+    name: 'Shaded Relief + Shadows & SVF', desc: 'Hypsometric relief + OKLab cast shadows + SVF sky occlusion',
+    urls: [DEM_RAINIER],
+    params: 'algorithm=shaded_relief&rescale=0,4400&algorithm_params=' + encodeURIComponent(JSON.stringify({ z_exaggeration: 1.5, blend_intensity: 0.6, multidirectional: true, cast_shadows: true, ambient_svf: 0.45, shadow_radius: 32, angle_altitude: 25 })) + '&reproject=cubic',
+    compareBaseline: { label: 'Shaded Relief (3x3 only)', urls: [DEM_RAINIER], params: 'algorithm=shaded_relief&rescale=0,4400&algorithm_params=' + encodeURIComponent(JSON.stringify({ z_exaggeration: 1.5, blend_intensity: 0.6, multidirectional: true })) + '&reproject=cubic' },
+    view: RAINIER, tags: ['dem', 'shaded_relief', 'shadows', 'svf', 'rainier'],
+  },
 
   // --- Optical & Multispectral ---
   {

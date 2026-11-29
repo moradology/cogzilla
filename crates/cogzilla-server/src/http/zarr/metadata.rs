@@ -60,7 +60,7 @@ pub(super) async fn handle_info(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, 
     let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
 
     let count: u32 = if let Some(op_raw) = q.temporal_op.as_deref() {
-        cogzilla_zarr::TemporalOp::parse(op_raw)?;
+        cogzilla_zarr::parse_temporal_op(op_raw)?;
         1
     } else if sel_var.meta.rank() == 2 {
         1

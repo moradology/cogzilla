@@ -543,6 +543,27 @@ pub fn compute_f32_band_stats(
     })
 }
 
+/// Exact 64-bit `f64` variant of [`compute_f32_band_stats`] preserving >24-bit integer and
+/// double-precision values (`Int32`/`Uint32`/`Int64`/`Uint64`/`Float64`) on CPU.
+pub fn compute_f64_band_stats(
+    pixels: &[f64],
+    description: &str,
+    opts: &StatsOptions,
+) -> serde_json::Value {
+    let denom = pixels.len();
+    let valid: Vec<f64> = pixels.iter().copied().filter(|v| v.is_finite()).collect();
+    BandStatsAcc::Floats64(valid).finalize(&BandStatsFinalize {
+        denom_pixels: denom,
+        unscale: false,
+        scale: 1.0,
+        offset: 0.0,
+        nodata_override: None,
+        description,
+        opts,
+        dtype: opts.hist_dtype,
+    })
+}
+
 /// GPU-accelerated variant of `compute_f32_band_stats`: when built with `--features gpu` and
 /// above the adapter-calibrated pixel crossover (non-categorical, standard histogram bins),
 /// runs the two-pass WGSL `GpuStatsReducer` (20×–51× faster than CPU `sort_unstable_by` on
@@ -766,7 +787,7 @@ pub(super) struct BandStatsFinalize<'a> {
 
 /// `values`, when the band's values are at hand, are binned here as numpy bins them; without
 /// them the GPU's own counts are kept against numpy's edges.
-pub(super) fn gpu_band_stats_to_json(
+pub(crate) fn gpu_band_stats_to_json(
     gs: &crate::gpu_backend::GpuBandStats,
     denom_pixels: usize,
     description: &str,

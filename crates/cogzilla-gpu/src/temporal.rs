@@ -1,0 +1,1029 @@
+//! 1-Submit 3D `(T, H, W)` Welford & Streaming Chan-Merge Temporal Cube Reducer (`#729` / `#806`).
+//!
+//! Computes exact temporal moments, quantiles, and Ordinary Least Squares (`TrendSlope`), `Anomaly`,
+//! and `Zscore` over 3D `(T, H, W)` `f32` cubes without `f32` catastrophic cancellation:
+//! - Timestamps are centered on CPU (`t - t_anchor`) via `normalize_temporal_slices`
+//! - Pixel series use first-valid-sample anchor shifting (`y' = y - y_anchor`) and portable 48-bit
+//!   double-float (`hi + lo`) Welford/OLS accumulation in `temporal_welford.wgsl`
+//! - Arbitrary `T > 32` cubes stream in bounded VRAM batches via Chan's parallel Welford state merge.
+
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::context::{GpuContext, GpuError};
+use crate::wgpu_util::{bgl_storage_ro, bgl_storage_rw, bgl_uniform, readback_staging_sync};
+use cogzilla_raster::TemporalOp;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct TemporalParams {
+    width: u32,
+    height: u32,
+    state_row_stride: u32,
+    state_base: u32,
+    num_slices: u32,
+    merge_mode: u32,
+    op: u32,
+    num_groups: u32,
+    group_state_stride: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct SliceMeta {
+    t_val: f32,
+    is_last: u32,
+}
+
+const WELFORD_STATE_BYTES: usize = 64;
+
+/// Isolated per-request persistent VRAM Welford grid state for streaming multi-chunk Zarr cubes.
+///
+/// Created via [`GpuTemporalReducer::create_grid`] without holding any mutex across async chunk
+/// downloads, preventing concurrent HTTP requests from overwriting each other's accumulator state.
+pub struct GpuTemporalGrid {
+    state_buf: wgpu::Buffer,
+    out_buf: wgpu::Buffer,
+    staging_buf: wgpu::Buffer,
+    pub total_state_elems: usize,
+}
+
+/// 1-submit GPU temporal Welford reducer with streaming Chan-merge persistent VRAM state.
+pub struct GpuTemporalReducer {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    bgl: wgpu::BindGroupLayout,
+    pipe_shift: wgpu::ComputePipeline,
+    pipe_accum: wgpu::ComputePipeline,
+    pipe_merge: wgpu::ComputePipeline,
+    pipe_finalize: wgpu::ComputePipeline,
+    params_buf: wgpu::Buffer,
+    cube_buf: wgpu::Buffer,
+    cube_cap_elems: usize,
+    meta_buf: wgpu::Buffer,
+    meta_cap_elems: usize,
+    state_buf: wgpu::Buffer,
+    state_cap_elems: usize,
+    partials_buf: wgpu::Buffer,
+    partials_cap_elems: usize,
+    out_buf: wgpu::Buffer,
+    out_cap_elems: usize,
+    staging_buf: wgpu::Buffer,
+    staging_cap_elems: usize,
+}
+
+impl GpuTemporalReducer {
+    pub fn new(ctx: &GpuContext) -> Self {
+        let device = Arc::clone(&ctx.device);
+        let queue = Arc::clone(&ctx.queue);
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cogzilla-temporal-welford-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(crate::shaders::TEMPORAL_WELFORD_WGSL.into()),
+        });
+
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cogzilla-temporal-bgl"),
+            entries: &[
+                bgl_uniform(0),
+                bgl_storage_rw(1),
+                bgl_storage_ro(2),
+                bgl_storage_rw(3),
+                bgl_storage_rw(4),
+                bgl_storage_rw(5),
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cogzilla-temporal-pl"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let mk_pipe = |label: &str, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl),
+                module: &shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipe_shift = mk_pipe("cogzilla-temporal-shift", "temporal_welford_shift");
+        let pipe_accum = mk_pipe("cogzilla-temporal-accum", "temporal_welford_accumulate");
+        let pipe_merge = mk_pipe("cogzilla-temporal-merge", "temporal_welford_merge");
+        let pipe_finalize = mk_pipe("cogzilla-temporal-finalize", "temporal_welford_finalize");
+
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cogzilla-temporal-params"),
+            size: std::mem::size_of::<TemporalParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let cube_cap_elems = 512 * 512 * 8;
+        let cube_buf = Self::alloc_cube(&device, cube_cap_elems);
+        let meta_cap_elems = 512;
+        let meta_buf = Self::alloc_meta(&device, meta_cap_elems);
+        let state_cap_elems = 512 * 512;
+        let state_buf = Self::alloc_states(&device, "cogzilla-temporal-states", state_cap_elems);
+        let partials_cap_elems = 512 * 512;
+        let partials_buf =
+            Self::alloc_states(&device, "cogzilla-temporal-partials", partials_cap_elems);
+        let out_cap_elems = 512 * 512;
+        let out_buf = Self::alloc_out(&device, out_cap_elems);
+        let staging_cap_elems = 512 * 512;
+        let staging_buf = Self::alloc_staging(&device, staging_cap_elems);
+
+        Self {
+            device,
+            queue,
+            bgl,
+            pipe_shift,
+            pipe_accum,
+            pipe_merge,
+            pipe_finalize,
+            params_buf,
+            cube_buf,
+            cube_cap_elems,
+            meta_buf,
+            meta_cap_elems,
+            state_buf,
+            state_cap_elems,
+            partials_buf,
+            partials_cap_elems,
+            out_buf,
+            out_cap_elems,
+            staging_buf,
+            staging_cap_elems,
+        }
+    }
+
+    fn alloc_cube(device: &wgpu::Device, elems: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cogzilla-temporal-cube"),
+            size: (elems.max(1) * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn alloc_meta(device: &wgpu::Device, elems: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cogzilla-temporal-meta"),
+            size: (elems.max(1) * std::mem::size_of::<SliceMeta>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn alloc_states(device: &wgpu::Device, label: &str, elems: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (elems.max(1) * WELFORD_STATE_BYTES) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn alloc_out(device: &wgpu::Device, elems: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cogzilla-temporal-out"),
+            size: (elems.max(1) * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn alloc_staging(device: &wgpu::Device, elems: usize) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cogzilla-temporal-staging"),
+            size: (elems.max(1) * 4) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
+    pub fn max_grid_state_elems(&self) -> usize {
+        self.max_binding_bytes() / WELFORD_STATE_BYTES
+    }
+
+    fn max_binding_bytes(&self) -> usize {
+        let lim = self.device.limits();
+        (lim.max_storage_buffer_binding_size as u64).min(lim.max_buffer_size) as usize
+    }
+
+    fn ensure_state_and_out(&mut self, state_elems: usize, partial_elems: usize) -> Result<(), GpuError> {
+        let max_b = self.max_binding_bytes();
+        let req_state_bytes = state_elems
+            .checked_mul(WELFORD_STATE_BYTES)
+            .ok_or_else(|| GpuError::InvalidDimensions("temporal state size overflow".into()))?;
+        let req_part_bytes = partial_elems
+            .checked_mul(WELFORD_STATE_BYTES)
+            .ok_or_else(|| GpuError::InvalidDimensions("temporal partial size overflow".into()))?;
+        if req_state_bytes > max_b || req_part_bytes > max_b {
+            return Err(GpuError::InvalidDimensions(format!(
+                "temporal state buffer ({} B) exceeds device limit ({max_b} B)",
+                req_state_bytes.max(req_part_bytes)
+            )));
+        }
+        let max_elems = max_b / WELFORD_STATE_BYTES;
+        if state_elems > self.state_cap_elems {
+            self.state_cap_elems = state_elems.next_power_of_two().min(max_elems).max(state_elems);
+            self.state_buf = Self::alloc_states(&self.device, "cogzilla-temporal-states", self.state_cap_elems);
+        }
+        if partial_elems > self.partials_cap_elems {
+            self.partials_cap_elems = partial_elems
+                .next_power_of_two()
+                .min(max_elems)
+                .max(partial_elems);
+            self.partials_buf = Self::alloc_states(
+                &self.device,
+                "cogzilla-temporal-partials",
+                self.partials_cap_elems,
+            );
+        }
+        if state_elems > self.out_cap_elems {
+            let max_f32 = max_b / 4;
+            self.out_cap_elems = state_elems.next_power_of_two().min(max_f32).max(state_elems);
+            self.out_buf = Self::alloc_out(&self.device, self.out_cap_elems);
+        }
+        if state_elems > self.staging_cap_elems {
+            let max_f32 = (self.device.limits().max_buffer_size / 4) as usize;
+            self.staging_cap_elems = state_elems.next_power_of_two().min(max_f32).max(state_elems);
+            self.staging_buf = Self::alloc_staging(&self.device, self.staging_cap_elems);
+        }
+        Ok(())
+    }
+
+    fn ensure_cube_and_meta(&mut self, cube_elems: usize, meta_elems: usize) -> Result<(), GpuError> {
+        let max_b = self.max_binding_bytes();
+        let req_cube_bytes = cube_elems
+            .checked_mul(4)
+            .ok_or_else(|| GpuError::InvalidDimensions("temporal cube size overflow".into()))?;
+        if req_cube_bytes > max_b {
+            return Err(GpuError::InvalidDimensions(format!(
+                "temporal cube buffer ({req_cube_bytes} B) exceeds device limit ({max_b} B)"
+            )));
+        }
+        let max_f32 = max_b / 4;
+        if cube_elems > self.cube_cap_elems {
+            self.cube_cap_elems = cube_elems.next_power_of_two().min(max_f32).max(cube_elems);
+            self.cube_buf = Self::alloc_cube(&self.device, self.cube_cap_elems);
+        }
+        if meta_elems > self.meta_cap_elems {
+            self.meta_cap_elems = meta_elems.next_power_of_two().max(meta_elems);
+            self.meta_buf = Self::alloc_meta(&self.device, self.meta_cap_elems);
+        }
+        Ok(())
+    }
+
+    fn create_bg_for(
+        &self,
+        state_buf: &wgpu::Buffer,
+        out_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cogzilla-temporal-bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.cube_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.meta_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: state_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.partials_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: out_buf.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    fn create_bg(&self) -> wgpu::BindGroup {
+        self.create_bg_for(&self.state_buf, &self.out_buf)
+    }
+
+    /// Create an isolated per-request VRAM Welford state grid (`state_buf`, `out_buf`, `staging_buf`)
+    /// so async Zarr chunk streams never race across requests or hold mutexes across `.await`.
+    pub fn create_grid(&self, total_state_elems: usize) -> Result<GpuTemporalGrid, GpuError> {
+        if total_state_elems == 0 {
+            return Err(GpuError::InvalidDimensions("zero temporal grid size".into()));
+        }
+        let req_state_bytes = total_state_elems
+            .checked_mul(WELFORD_STATE_BYTES)
+            .ok_or_else(|| GpuError::InvalidDimensions("temporal state size overflow".into()))?;
+        let max_b = self.max_binding_bytes();
+        if req_state_bytes > max_b {
+            return Err(GpuError::InvalidDimensions(format!(
+                "temporal grid state ({req_state_bytes} B) exceeds device limit ({max_b} B)"
+            )));
+        }
+        let state_buf = Self::alloc_states(&self.device, "cogzilla-temporal-req-states", total_state_elems);
+        let out_buf = Self::alloc_out(&self.device, total_state_elems);
+        let staging_buf = Self::alloc_staging(&self.device, total_state_elems);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cogzilla-temporal-req-clear"),
+            });
+        encoder.clear_buffer(&state_buf, 0, Some(req_state_bytes as u64));
+        self.queue.submit(Some(encoder.finish()));
+        Ok(GpuTemporalGrid {
+            state_buf,
+            out_buf,
+            staging_buf,
+            total_state_elems,
+        })
+    }
+
+    /// Initialize persistent VRAM Welford state for `total_state_elems` spatial pixels across
+    /// one or more streaming Zarr spatial slots (`state_buf` zero-cleared in VRAM).
+    pub fn begin_grid(&mut self, total_state_elems: usize) -> Result<(), GpuError> {
+        if total_state_elems == 0 {
+            return Err(GpuError::InvalidDimensions("zero temporal grid size".into()));
+        }
+        self.ensure_state_and_out(total_state_elems, 1)?;
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cogzilla-temporal-clear"),
+            });
+        encoder.clear_buffer(
+            &self.state_buf,
+            0,
+            Some((total_state_elems * WELFORD_STATE_BYTES) as u64),
+        );
+        self.queue.submit(Some(encoder.finish()));
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_slot_batch_into(
+        &mut self,
+        state_buf: &wgpu::Buffer,
+        out_buf: &wgpu::Buffer,
+        state_base: u32,
+        state_row_stride: u32,
+        width: u32,
+        height: u32,
+        slices_f32: &[f32],
+        t_vals: &[f32],
+        is_last: &[bool],
+        merge: bool,
+    ) -> Result<(), GpuError> {
+        let w = width as usize;
+        let h = height as usize;
+        let plane = w
+            .checked_mul(h)
+            .ok_or_else(|| GpuError::InvalidDimensions("temporal slot dims overflow".into()))?;
+        let t_count = t_vals.len();
+        if w == 0
+            || h == 0
+            || t_count == 0
+            || t_count != is_last.len()
+            || slices_f32.len() != t_count.saturating_mul(plane)
+        {
+            return Err(GpuError::InvalidDimensions(
+                "temporal push_slot_batch slice dimensions mismatch".into(),
+            ));
+        }
+
+        let max_batch_bytes = self.max_binding_bytes().min(64 * 1024 * 1024);
+        let max_t_per_batch = (max_batch_bytes / (plane * 4)).max(1).min(t_count);
+        let mut t0 = 0usize;
+        let mut cur_merge = merge;
+        while t0 < t_count {
+            let bt = (t_count - t0).min(max_t_per_batch);
+            let sub_slices = &slices_f32[t0 * plane..(t0 + bt) * plane];
+            let sub_t = &t_vals[t0..t0 + bt];
+            let sub_last = &is_last[t0..t0 + bt];
+            let metas: Vec<SliceMeta> = sub_t
+                .iter()
+                .zip(sub_last.iter())
+                .map(|(&t_val, &last)| SliceMeta {
+                    t_val,
+                    is_last: u32::from(last),
+                })
+                .collect();
+
+            self.ensure_cube_and_meta(bt * plane, bt)?;
+            let params = TemporalParams {
+                width,
+                height,
+                state_row_stride,
+                state_base,
+                num_slices: bt as u32,
+                merge_mode: u32::from(cur_merge),
+                op: 0,
+                num_groups: 1,
+                group_state_stride: plane as u32,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            self.queue
+                .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
+            self.queue
+                .write_buffer(&self.cube_buf, 0, bytemuck::cast_slice(sub_slices));
+            self.queue
+                .write_buffer(&self.meta_buf, 0, bytemuck::cast_slice(&metas));
+
+            let bg = self.create_bg_for(state_buf, out_buf);
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("cogzilla-temporal-push-enc"),
+                });
+            let wg_x = width.div_ceil(16);
+            let wg_y = height.div_ceil(16);
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("cogzilla-temporal-push-shift-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_shift);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("cogzilla-temporal-push-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_accum);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            self.queue.submit(Some(encoder.finish()));
+            t0 += bt;
+            cur_merge = true;
+        }
+        Ok(())
+    }
+
+    /// Fold a contiguous `(batch_t, height, width)` slice batch into a per-request [`GpuTemporalGrid`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_grid_batch(
+        &mut self,
+        grid: &GpuTemporalGrid,
+        state_base: u32,
+        state_row_stride: u32,
+        width: u32,
+        height: u32,
+        slices_f32: &[f32],
+        t_vals: &[f32],
+        is_last: &[bool],
+        merge: bool,
+    ) -> Result<(), GpuError> {
+        let req_end = (state_base as usize)
+            + (height.saturating_sub(1) as usize) * (state_row_stride as usize)
+            + (width as usize);
+        if req_end > grid.total_state_elems {
+            return Err(GpuError::InvalidDimensions(
+                "temporal push_grid_batch out of grid bounds".into(),
+            ));
+        }
+        self.push_slot_batch_into(
+            &grid.state_buf,
+            &grid.out_buf,
+            state_base,
+            state_row_stride,
+            width,
+            height,
+            slices_f32,
+            t_vals,
+            is_last,
+            merge,
+        )
+    }
+
+    /// Fold a contiguous `(batch_t, height, width)` slice batch into slot `(state_base, state_row_stride)`
+    /// inside persistent VRAM `state_buf` using anchor-shifted double-float Welford + Chan merge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_slot_batch(
+        &mut self,
+        state_base: u32,
+        state_row_stride: u32,
+        width: u32,
+        height: u32,
+        slices_f32: &[f32],
+        t_vals: &[f32],
+        is_last: &[bool],
+        merge: bool,
+    ) -> Result<(), GpuError> {
+        let state_buf = self.state_buf.clone();
+        let out_buf = self.out_buf.clone();
+        self.push_slot_batch_into(
+            &state_buf,
+            &out_buf,
+            state_base,
+            state_row_stride,
+            width,
+            height,
+            slices_f32,
+            t_vals,
+            is_last,
+            merge,
+        )
+    }
+
+    fn finish_grid_into(
+        &mut self,
+        state_buf: &wgpu::Buffer,
+        out_buf: &wgpu::Buffer,
+        staging_buf: &wgpu::Buffer,
+        op: TemporalOp,
+        tw: u32,
+        total_out_elems: usize,
+    ) -> Result<Vec<f32>, GpuError> {
+        let bg = self.create_bg_for(state_buf, out_buf);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("cogzilla-temporal-fin-enc"),
+            });
+        let fin_w = total_out_elems.min(65_535) as u32;
+        let fin_h = (total_out_elems as u32).div_ceil(fin_w);
+        let tw = tw.max(1);
+        let (disp_w, disp_h) = if total_out_elems.is_multiple_of(tw as usize) {
+            (tw, (total_out_elems / (tw as usize)) as u32)
+        } else {
+            (fin_w, fin_h)
+        };
+        let params = TemporalParams {
+            width: disp_w,
+            height: disp_h,
+            state_row_stride: disp_w,
+            state_base: 0,
+            num_slices: 0,
+            merge_mode: 0,
+            op: op.gpu_mode(),
+            num_groups: 1,
+            group_state_stride: 0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        self.queue
+            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("cogzilla-temporal-fin-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipe_finalize);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(disp_w.div_ceil(16), disp_h.div_ceil(16), 1);
+        }
+        let copy_bytes = (total_out_elems * 4) as u64;
+        encoder.copy_buffer_to_buffer(out_buf, 0, staging_buf, 0, copy_bytes);
+        self.queue.submit(Some(encoder.finish()));
+
+        readback_staging_sync(&self.device, staging_buf, copy_bytes, |raw| {
+            raw.chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect::<Vec<f32>>()
+        })
+    }
+
+    /// Finalize a per-request [`GpuTemporalGrid`] inside ONE `queue.submit()` and ONE readback.
+    pub fn finish_grid_buf(
+        &mut self,
+        grid: &GpuTemporalGrid,
+        op: TemporalOp,
+        tw: u32,
+    ) -> Result<Vec<f32>, GpuError> {
+        self.finish_grid_into(
+            &grid.state_buf,
+            &grid.out_buf,
+            &grid.staging_buf,
+            op,
+            tw,
+            grid.total_state_elems,
+        )
+    }
+
+    /// Finalize all streaming spatial slots `(state_base, state_row_stride, vw, vh)` inside **ONE**
+    /// `CommandEncoder` → **ONE** `queue.submit()` → **ONE** packed `map_async()` readback of length
+    /// `total_out_elems`.
+    pub fn finish_grid(
+        &mut self,
+        op: TemporalOp,
+        slots: &[(u32, u32, u32, u32)],
+        total_out_elems: usize,
+    ) -> Result<Vec<f32>, GpuError> {
+        if slots.is_empty() || total_out_elems == 0 {
+            return Err(GpuError::InvalidDimensions("empty temporal finalize grid".into()));
+        }
+        self.ensure_state_and_out(total_out_elems, 1)?;
+        let state_buf = self.state_buf.clone();
+        let out_buf = self.out_buf.clone();
+        let staging_buf = self.staging_buf.clone();
+        self.finish_grid_into(
+            &state_buf,
+            &out_buf,
+            &staging_buf,
+            op,
+            slots[0].1,
+            total_out_elems,
+        )
+    }
+
+    /// 1-submit reduction of an in-memory 3D `(T, H, W)` slice stack into `[f32; width * height]`.
+    ///
+    /// Automatically shards across `T` (with in-encoder Chan parallel merge) when spatial dims are
+    /// small relative to `T`, and streams across temporal chunks if the cube exceeds GPU buffer limits.
+    pub fn reduce_cube(
+        &mut self,
+        op: TemporalOp,
+        slices: &[&[f32]],
+        t_vals: &[f32],
+        is_last: &[bool],
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<f32>, GpuError> {
+        let w = width as usize;
+        let h = height as usize;
+        let npix = w
+            .checked_mul(h)
+            .ok_or_else(|| GpuError::InvalidDimensions("temporal cube dims overflow".into()))?;
+        let t_total = slices.len();
+        if npix == 0 || t_total == 0 || t_total != t_vals.len() || t_total != is_last.len() {
+            return Err(GpuError::InvalidDimensions(
+                "temporal reduce_cube slice count mismatch".into(),
+            ));
+        }
+        for (idx, s) in slices.iter().enumerate() {
+            if s.len() < npix {
+                return Err(GpuError::InvalidDimensions(format!(
+                    "temporal slice {idx} len {} < {npix}",
+                    s.len()
+                )));
+            }
+        }
+
+        let max_batch_bytes = self.max_binding_bytes().min(64 * 1024 * 1024);
+        let max_t_per_batch = (max_batch_bytes / (npix * 4)).max(1).min(t_total);
+        if t_total <= max_t_per_batch {
+            // Fast 1-submit path: upload contiguous (T, H, W) + run init/accum/(merge)/finalize -> 1 readback.
+            let num_groups: u32 = if npix < 65_536 && t_total >= 16 {
+                ((t_total / 8).clamp(2, 16)) as u32
+            } else {
+                1
+            };
+            self.ensure_state_and_out(npix, npix * (num_groups as usize))?;
+            self.ensure_cube_and_meta(t_total * npix, t_total)?;
+
+            let mut flat = Vec::with_capacity(t_total * npix);
+            for s in slices {
+                flat.extend_from_slice(&s[..npix]);
+            }
+            let metas: Vec<SliceMeta> = t_vals
+                .iter()
+                .zip(is_last.iter())
+                .map(|(&t_val, &last)| SliceMeta {
+                    t_val,
+                    is_last: u32::from(last),
+                })
+                .collect();
+
+            let params = TemporalParams {
+                width,
+                height,
+                state_row_stride: width,
+                state_base: 0,
+                num_slices: t_total as u32,
+                merge_mode: 0,
+                op: op.gpu_mode(),
+                num_groups,
+                group_state_stride: npix as u32,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            self.queue
+                .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
+            self.queue
+                .write_buffer(&self.cube_buf, 0, bytemuck::cast_slice(&flat));
+            self.queue
+                .write_buffer(&self.meta_buf, 0, bytemuck::cast_slice(&metas));
+
+            let bg = self.create_bg();
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("cogzilla-temporal-1submit-enc"),
+                });
+            let wg_x = width.div_ceil(16);
+            let wg_y = height.div_ceil(16);
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("cogzilla-temporal-shift-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_shift);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("cogzilla-temporal-accum-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_accum);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, num_groups);
+            }
+            if num_groups > 1 {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("cogzilla-temporal-merge-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_merge);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("cogzilla-temporal-finalize-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipe_finalize);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.dispatch_workgroups(wg_x, wg_y, 1);
+            }
+            let copy_bytes = (npix * 4) as u64;
+            encoder.copy_buffer_to_buffer(&self.out_buf, 0, &self.staging_buf, 0, copy_bytes);
+            self.queue.submit(Some(encoder.finish()));
+
+            let out = readback_staging_sync(&self.device, &self.staging_buf, copy_bytes, |raw| {
+                raw.chunks_exact(4)
+                    .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                    .collect::<Vec<f32>>()
+            })?;
+            return Ok(out);
+        }
+
+        // Streaming batch fallback when (T * H * W * 4) exceeds max single-submit chunk buffer.
+        self.begin_grid(npix)?;
+        let mut flat = Vec::with_capacity(max_t_per_batch * npix);
+        let mut t0 = 0usize;
+        while t0 < t_total {
+            let bt = (t_total - t0).min(max_t_per_batch);
+            flat.clear();
+            for s in &slices[t0..t0 + bt] {
+                flat.extend_from_slice(&s[..npix]);
+            }
+            self.push_slot_batch(
+                0,
+                width,
+                width,
+                height,
+                &flat,
+                &t_vals[t0..t0 + bt],
+                &is_last[t0..t0 + bt],
+                t0 > 0,
+            )?;
+            t0 += bt;
+        }
+        self.finish_grid(op, &[(0, width, width, height)], npix)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cpu_welford_f64(
+        op: TemporalOp,
+        slices: &[Vec<f32>],
+        t_vals: &[f32],
+        is_last: &[bool],
+        npix: usize,
+    ) -> Vec<f64> {
+        let mut n = vec![0u32; npix];
+        let mut mean_y = vec![0.0f64; npix];
+        let mut m2_y = vec![0.0f64; npix];
+        let mut mean_t = vec![0.0f64; npix];
+        let mut m2_t = vec![0.0f64; npix];
+        let mut c_ty = vec![0.0f64; npix];
+        let mut min_v = vec![f64::INFINITY; npix];
+        let mut max_v = vec![f64::NEG_INFINITY; npix];
+        let mut last_y = vec![f64::NAN; npix];
+
+        for ((slice, &tv), &last) in slices.iter().zip(t_vals).zip(is_last) {
+            let t = f64::from(tv);
+            for idx in 0..npix {
+                let y = f64::from(slice[idx]);
+                if last {
+                    last_y[idx] = if y.is_finite() { y } else { f64::NAN };
+                }
+                if !y.is_finite() {
+                    continue;
+                }
+                if n[idx] == 0 {
+                    min_v[idx] = y;
+                    max_v[idx] = y;
+                } else {
+                    min_v[idx] = min_v[idx].min(y);
+                    max_v[idx] = max_v[idx].max(y);
+                }
+                n[idx] += 1;
+                let nf = f64::from(n[idx]);
+                let dy = y - mean_y[idx];
+                let dt = t - mean_t[idx];
+                mean_y[idx] += dy / nf;
+                mean_t[idx] += dt / nf;
+                let dy2 = y - mean_y[idx];
+                let dt2 = t - mean_t[idx];
+                m2_y[idx] += dy * dy2;
+                m2_t[idx] += dt * dt2;
+                c_ty[idx] += dt * dy2;
+            }
+        }
+
+        (0..npix)
+            .map(|idx| match op {
+                TemporalOp::Mean => {
+                    if n[idx] == 0 { f64::NAN } else { mean_y[idx] }
+                }
+                TemporalOp::Std => {
+                    if n[idx] == 0 {
+                        f64::NAN
+                    } else {
+                        (m2_y[idx] / f64::from(n[idx])).max(0.0).sqrt()
+                    }
+                }
+                TemporalOp::Min => {
+                    if n[idx] == 0 { f64::NAN } else { min_v[idx] }
+                }
+                TemporalOp::Max => {
+                    if n[idx] == 0 { f64::NAN } else { max_v[idx] }
+                }
+                TemporalOp::TrendSlope => {
+                    if n[idx] < 2 || m2_t[idx] <= 0.0 {
+                        f64::NAN
+                    } else {
+                        c_ty[idx] / m2_t[idx]
+                    }
+                }
+                TemporalOp::Anomaly => {
+                    if n[idx] == 0 || !last_y[idx].is_finite() {
+                        f64::NAN
+                    } else {
+                        last_y[idx] - mean_y[idx]
+                    }
+                }
+                TemporalOp::Zscore => {
+                    if n[idx] < 2 || !last_y[idx].is_finite() {
+                        f64::NAN
+                    } else {
+                        let std = (m2_y[idx] / f64::from(n[idx])).max(0.0).sqrt();
+                        if std == 0.0 || !std.is_finite() {
+                            f64::NAN
+                        } else {
+                            (last_y[idx] - mean_y[idx]) / std
+                        }
+                    }
+                }
+                _ => unreachable!("GPU temporal reducer test only covers Welford ops"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gpu_temporal_reducer_matches_f64_across_all_ops_with_300k_offset_and_t120() {
+        let Ok(ctx) = GpuContext::new_default() else {
+            return;
+        };
+        let mut reducer = GpuTemporalReducer::new(&ctx);
+
+        // T = 120 descending timestamps, large ~300 K DC offset, winter gaps, NaN tails,
+        // constant pixel, single-valid pixel, all-NaN pixel.
+        let t_len = 120usize;
+        let w = 16u32;
+        let h = 16u32;
+        let npix = (w * h) as usize;
+
+        // Descending physical slice order (slice 0 = newest, slice t_len-1 = oldest)
+        let t_vals: Vec<f32> = (0..t_len)
+            .map(|k| ((t_len - 1 - k) as f32) / 12.0)
+            .collect();
+        let is_last: Vec<bool> = (0..t_len).map(|k| k == 0).collect();
+
+        let mut slices: Vec<Vec<f32>> = vec![vec![0.0f32; npix]; t_len];
+        for (k, slice) in slices.iter_mut().enumerate() {
+            let t = t_vals[k];
+            for (px, dst) in slice.iter_mut().enumerate() {
+                *dst = match px % 6 {
+                    // Case 0: clean 300 K DC offset + small linear trend + seasonal harmonic
+                    0 => 300.0 + 0.18 * t + 1.5 * (t * std::f32::consts::TAU).sin(),
+                    // Case 1: winter NaN gaps + 1000 hPa DC offset + trend
+                    1 => {
+                        if k % 4 == 1 {
+                            f32::NAN
+                        } else {
+                            1013.25 - 0.25 * t + 0.4 * ((px as f32) * 0.1).cos()
+                        }
+                    }
+                    // Case 2: chronological last (k == 0) is NaN (NaN tail)
+                    2 => {
+                        if k == 0 {
+                            f32::NAN
+                        } else {
+                            290.5 + 0.12 * t
+                        }
+                    }
+                    // Case 3: constant 285.0 K (std=0, zscore=NaN, trend_slope=0, anomaly=0)
+                    3 => 285.0,
+                    // Case 4: single valid point at k == 47
+                    4 => {
+                        if k == 47 { 312.5 } else { f32::NAN }
+                    }
+                    // Case 5: all NaN
+                    _ => f32::NAN,
+                };
+            }
+        }
+        let slice_refs: Vec<&[f32]> = slices.iter().map(Vec::as_slice).collect();
+
+        for op in [
+            TemporalOp::Mean,
+            TemporalOp::Std,
+            TemporalOp::Min,
+            TemporalOp::Max,
+            TemporalOp::TrendSlope,
+            TemporalOp::Anomaly,
+            TemporalOp::Zscore,
+        ] {
+            let expected = cpu_welford_f64(op, &slices, &t_vals, &is_last, npix);
+
+            // 1. Test 1-submit reduce_cube (with shard merging since npix < 65k && T >= 16)
+            let got = reducer
+                .reduce_cube(op, &slice_refs, &t_vals, &is_last, w, h)
+                .expect("1-submit temporal reduce_cube");
+            assert_eq!(got.len(), npix);
+
+            // 2. Test multi-batch streaming (simulating Zarr tz_groups split at awkward boundaries)
+            reducer.begin_grid(npix).unwrap();
+            let splits = [(0, 17), (17, 65), (65, 120)];
+            for &(s, e) in &splits {
+                let mut flat = Vec::with_capacity((e - s) * npix);
+                for sl in &slices[s..e] {
+                    flat.extend_from_slice(sl);
+                }
+                reducer
+                    .push_slot_batch(0, w, w, h, &flat, &t_vals[s..e], &is_last[s..e], s > 0)
+                    .unwrap();
+            }
+            let got_stream = reducer.finish_grid(op, &[(0, w, w, h)], npix).unwrap();
+
+            for (label, vals) in [("1submit", &got), ("stream", &got_stream)] {
+                let mut max_rel = 0.0f64;
+                let mut worst = (0usize, 0.0f64, 0.0f64);
+                for i in 0..npix {
+                    let gv = f64::from(vals[i]);
+                    let cv = expected[i];
+                    assert_eq!(
+                        gv.is_finite(),
+                        cv.is_finite(),
+                        "{op:?} ({label}) px {i}: finite mismatch (gpu={gv}, cpu={cv})"
+                    );
+                    if cv.is_finite() {
+                        let rel = (gv - cv).abs() / cv.abs().max(1.0);
+                        if rel > max_rel {
+                            max_rel = rel;
+                            worst = (i, gv, cv);
+                        }
+                    }
+                }
+                assert!(
+                    max_rel <= 1e-5,
+                    "{op:?} ({label}) max rel err {max_rel} > 1e-5 at px {} (case {}): gpu={} cpu={}",
+                    worst.0,
+                    worst.0 % 6,
+                    worst.1,
+                    worst.2
+                );
+            }
+        }
+    }
+}

@@ -269,7 +269,7 @@ pub(crate) fn astype(kind: SampleType, v: f64) -> f64 {
 
 /// Round to the nearest and hold to `kind`'s range, as GDAL puts a resampled value into an
 /// integer type (where [`astype`] would wrap a cubic kernel's undershoot around).
-fn round_into(kind: SampleType) -> fn(f64) -> f64 {
+pub(super) fn round_into(kind: SampleType) -> fn(f64) -> f64 {
     use SampleType as T;
     match kind {
         T::Bool | T::Uint1 => |v: f64| v.round().clamp(0.0, 1.0),

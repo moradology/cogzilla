@@ -1272,6 +1272,99 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
                 max_seam_err = max_seam_err.max(err_l).max(err_r);
             }
             assert!(max_seam_err < 1e-3, "TPI(r=16) HTTP tile-boundary seam error: {max_seam_err}");
+
+            // Horizon algorithms (#794): svf, openness, shadows & shaded_relief with cast_shadows/ambient_svf.
+            let svf_meta = get_json(&client, format!("{base}/algorithms/svf")).await;
+            assert_eq!(svf_meta["parameters"]["radius"]["default"], 32);
+            assert_eq!(svf_meta["parameters"]["radius"]["maximum"], 64);
+            assert_eq!(svf_meta["outputs"]["dtype"], "float32");
+
+            let open_meta = get_json(&client, format!("{base}/algorithms/openness")).await;
+            assert_eq!(open_meta["parameters"]["kind"]["default"], "positive");
+            assert_eq!(open_meta["outputs"]["dtype"], "float32");
+
+            let shd_meta = get_json(&client, format!("{base}/algorithms/shadows")).await;
+            assert_eq!(shd_meta["parameters"]["azimuth"]["default"], 315.0);
+            assert_eq!(shd_meta["parameters"]["altitude"]["default"], 25.0);
+            assert_eq!(shd_meta["outputs"]["dtype"], "float32");
+
+            for bad_qs in [
+                "algorithm=svf&algorithm_params=%7B%22radius%22%3A65%7D",
+                "algorithm=svf&algorithm_params=%7B%22directions%22%3A5%7D",
+                "algorithm=openness&algorithm_params=%7B%22kind%22%3A%22bogus%22%7D",
+                "algorithm=shadows&algorithm_params=%7B%22altitude%22%3A95%7D",
+            ] {
+                let r_bad = client
+                    .get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&{bad_qs}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r_bad.status(), 400, "expected 400 for {bad_qs}");
+            }
+
+            for (label, qs) in [
+                ("svf", "algorithm=svf&algorithm_params=%7B%22radius%22%3A16%2C%22directions%22%3A8%7D"),
+                ("open_pos", "algorithm=openness&algorithm_params=%7B%22kind%22%3A%22positive%22%2C%22radius%22%3A16%2C%22directions%22%3A8%7D"),
+                ("open_neg", "algorithm=openness&algorithm_params=%7B%22kind%22%3A%22negative%22%2C%22radius%22%3A16%2C%22directions%22%3A8%7D"),
+                ("shadows", "algorithm=shadows&algorithm_params=%7B%22azimuth%22%3A315%2C%22altitude%22%3A20%2C%22radius%22%3A16%7D"),
+            ] {
+                let png_r = client
+                    .get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&{qs}"))
+                    .send().await.unwrap();
+                assert_eq!(png_r.status(), 200, "{label} .png failed");
+                let png_b = png_r.bytes().await.unwrap();
+                assert_eq!(&png_b[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+                let npy_r = client
+                    .get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={merc_url}&{qs}"))
+                    .send().await.unwrap();
+                assert_eq!(npy_r.status(), 200, "{label} .npy failed");
+                let npy_b = npy_r.bytes().await.unwrap();
+                let hdr_end = npy_b.iter().position(|&b| b == b'\n').unwrap() + 1;
+                let hdr = std::str::from_utf8(&npy_b[10..hdr_end]).unwrap();
+                assert!(hdr.contains("'descr': '<f4'"), "expected <f4 NPY for {label}: {hdr}");
+
+                let tif_r = client
+                    .get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.tif?url={merc_url}&{qs}"))
+                    .send().await.unwrap();
+                assert_eq!(tif_r.status(), 200, "{label} .tif failed");
+                assert!(tif_r.bytes().await.unwrap().len() > 100);
+            }
+
+            let svf_st = get_json(&client, format!("{base}/cog/statistics?url={merc_url}&algorithm=svf&radius=16&directions=8")).await;
+            assert!(svf_st["b1"]["min"].as_f64().unwrap() >= 0.0 && svf_st["b1"]["max"].as_f64().unwrap() <= 1.0001);
+            let shd_st = get_json(&client, format!("{base}/cog/statistics?url={merc_url}&algorithm=shadows&azimuth=315&altitude=20&radius=16")).await;
+            assert!(shd_st["b1"]["min"].as_f64().unwrap() >= 0.0 && shd_st["b1"]["max"].as_f64().unwrap() <= 1.0001);
+
+            // Shaded relief with cast_shadows=true and ambient_svf=0.4 must differ from plain shaded_relief.
+            let sr_plain = client
+                .get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&algorithm=shaded_relief"))
+                .send().await.unwrap().bytes().await.unwrap();
+            let sr_lit = client
+                .get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&algorithm=shaded_relief&algorithm_params=%7B%22cast_shadows%22%3Atrue%2C%22ambient_svf%22%3A0.4%2C%22shadow_radius%22%3A16%7D"))
+                .send().await.unwrap();
+            assert_eq!(sr_lit.status(), 200);
+            let sr_lit_b = sr_lit.bytes().await.unwrap();
+            assert_eq!(&sr_lit_b[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+            assert_ne!(sr_plain, sr_lit_b, "cast_shadows/ambient_svf must alter shaded_relief output");
+
+            // Adjacent WebMercatorQuad tiles seam check for svf(r=16) against straddling EPSG:3857 bbox.
+            let svf_l = read_npy_f32(
+                &client.get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={merc_url}&algorithm=svf&radius=16&directions=8")).send().await.unwrap().bytes().await.unwrap(),
+            );
+            let svf_r = read_npy_f32(
+                &client.get(format!("{base}/cog/tiles/WebMercatorQuad/12/656/1583.npy?url={merc_url}&algorithm=svf&radius=16&directions=8")).send().await.unwrap().bytes().await.unwrap(),
+            );
+            let svf_straddle = read_npy_f32(
+                &client.get(format!("{base}/cog/bbox/{},{},{},{}/256x256.npy?url={merc_url}&coord_crs=epsg:3857&dst_crs=epsg:3857&algorithm=svf&radius=16&directions=8", mid_x - half_w, ly0, mid_x + half_w, ly1)).send().await.unwrap().bytes().await.unwrap(),
+            );
+            let mut max_svf_seam = 0.0f32;
+            for py in 16..240 {
+                let err_l = (svf_l[py * 256 + 255] - svf_straddle[py * 256 + 127]).abs();
+                let err_r = (svf_r[py * 256] - svf_straddle[py * 256 + 128]).abs();
+                max_svf_seam = max_svf_seam.max(err_l).max(err_r);
+            }
+            assert!(max_svf_seam < 1e-3, "SVF(r=16) HTTP tile-boundary seam error: {max_svf_seam}");
         }
 
         // Verify TiTiler-compatible JSON ?algorithm_params={"azimuth":180,"angle_altitude":30}
@@ -10129,6 +10222,119 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
             let b = client.get(query).send().await.unwrap().bytes().await.unwrap();
             std::fs::write(out_dir.join(name), &b).unwrap();
         }
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn cog_tiles_bbox_point_support_omerc_and_krovak_5514() {
+    let tmp = std::env::temp_dir().join(format!("cogzilla_792_cog_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let w = 64u32;
+    let h = 64u32;
+    let data: Vec<f32> = (0..(w * h)).map(|i| (i as f32) + 1.0).collect();
+
+    // 1. EPSG:26931 (NAD83 / Alaska Zone 1 omerc Variant A), Juneau area
+    let crs_26931 = cogzilla_proj::CrsModel::from_epsg(26931).unwrap();
+    let (jx, jy) = crs_26931.from_lonlat_deg(-134.42, 58.30);
+    let px_om = 500.0;
+    let ox_om = jx - 32.0 * px_om;
+    let oy_om = jy + 32.0 * px_om;
+    let p_26931 = tmp.join("alaska_26931.tif");
+    write_synthetic_f32_projected_geotiff(&p_26931, w, h, 26931, ox_om, oy_om, px_om, &data);
+
+    // 2. EPSG:5514 (S-JTSK / Krovak East North), Prague area
+    let crs_5514 = cogzilla_proj::CrsModel::from_epsg(5514).unwrap();
+    let (px_kr_x, px_kr_y) = crs_5514.from_lonlat_deg(14.42, 50.08);
+    let px_kr = 500.0;
+    let ox_kr = px_kr_x - 32.0 * px_kr;
+    let oy_kr = px_kr_y + 32.0 * px_kr;
+    let p_5514 = tmp.join("prague_5514.tif");
+    write_synthetic_f32_projected_geotiff(&p_5514, w, h, 5514, ox_kr, oy_kr, px_kr, &data);
+
+    let engine = Arc::new(TileEngine::new(32 * 1024 * 1024));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let engine_srv = engine.clone();
+    tokio::spawn(async move {
+        let _ = serve_listener(engine_srv, listener).await;
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    for (epsg, path, lon_c, lat_c, expected_val) in [
+        (26931u16, &p_26931, -134.42_f64, 58.30_f64, (32 * w + 32 + 1) as f32),
+        (5514u16, &p_5514, 14.42_f64, 50.08_f64, (32 * w + 32 + 1) as f32),
+    ] {
+        let u = path.to_string_lossy().to_string();
+
+        // /cog/bounds (WGS84) & /cog/info
+        let r_info = client
+            .get(format!("{base}/cog/info?url={u}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_info.status(), 200, "EPSG:{epsg} /cog/info");
+        let r_bounds = client
+            .get(format!("{base}/cog/bounds?url={u}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bounds.status(), 200, "EPSG:{epsg} /cog/bounds");
+        let info: serde_json::Value =
+            serde_json::from_slice(&r_bounds.bytes().await.unwrap()).unwrap();
+        let bounds = info["bounds"].as_array().unwrap();
+        assert!(bounds[0].as_f64().unwrap() < lon_c && bounds[2].as_f64().unwrap() > lon_c);
+        assert!(bounds[1].as_f64().unwrap() < lat_c && bounds[3].as_f64().unwrap() > lat_c);
+
+        // /cog/point
+        let r_pt = client
+            .get(format!("{base}/cog/point/{lon_c},{lat_c}?url={u}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_pt.status(), 200, "EPSG:{epsg} /cog/point");
+        let pt: serde_json::Value =
+            serde_json::from_slice(&r_pt.bytes().await.unwrap()).unwrap();
+        let got_pt = pt["values"][0].as_f64().unwrap() as f32;
+        assert!(
+            (got_pt - expected_val).abs() < 1e-3,
+            "EPSG:{epsg} point got {got_pt}, expected {expected_val}"
+        );
+
+        // /cog/bbox
+        let bbox_str = format!("{:.5},{:.5},{:.5},{:.5}", lon_c - 0.05, lat_c - 0.05, lon_c + 0.05, lat_c + 0.05);
+        let r_bbox = client
+            .get(format!("{base}/cog/bbox/{bbox_str}/32x32.npy?url={u}&return_mask=false"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_bbox.status(), 200, "EPSG:{epsg} /cog/bbox");
+        let bbox_vals = decode_npy_f32(&r_bbox.bytes().await.unwrap());
+        assert_eq!(bbox_vals.len(), 32 * 32);
+        assert!(bbox_vals.iter().all(|v| v.is_finite() && *v > 0.0));
+
+        // /cog/tiles/WebMercatorQuad
+        let z = 10u32;
+        let n = (1u64 << z) as f64;
+        let tx = (((lon_c + 180.0) / 360.0) * n).floor() as u32;
+        let lr = lat_c.to_radians();
+        let ty = (((1.0 - (lr.tan() + 1.0 / lr.cos()).ln() / std::f64::consts::PI) / 2.0) * n)
+            .floor() as u32;
+        let r_tile = client
+            .get(format!(
+                "{base}/cog/tiles/WebMercatorQuad/{z}/{tx}/{ty}.npy?url={u}&return_mask=false"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_tile.status(), 200, "EPSG:{epsg} /cog/tiles");
+        let tile_vals = decode_npy_f32(&r_tile.bytes().await.unwrap());
+        assert_eq!(tile_vals.len(), 256 * 256);
+        assert!(tile_vals.iter().any(|v| v.is_finite() && *v > 0.0));
     }
 
     let _ = std::fs::remove_dir_all(&tmp);
