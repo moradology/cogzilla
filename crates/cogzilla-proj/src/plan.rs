@@ -204,18 +204,20 @@ impl<const N: usize> CoordPlan<N> {
                     }
                 }
                 CrsModel::Geographic => {
-                    let (wrap_lo, wrap_hi) = if crs_to_pixel.a.abs() > 1e-18 {
+                    let (wrap_lo, wrap_hi, global_clamp) = if crs_to_pixel.a.abs() > 1e-18 {
                         let x0 = -crs_to_pixel.c / crs_to_pixel.a;
                         let x1 = (ifd_w as f64 - crs_to_pixel.c) / crs_to_pixel.a;
                         let lo = x0.min(x1);
                         let hi = x0.max(x1);
                         let px_w = ((hi - lo) / (ifd_w.max(1) as f64)).max(1e-6);
+                        let is_global = (hi - lo) >= 360.0 - 0.5 * px_w;
                         (
                             (lo >= -px_w && hi > 180.0 + 1e-6).then_some(lo),
                             (lo < -180.0 - 1e-6 && hi <= px_w).then_some(hi),
+                            is_global.then_some((lo, hi, px_w)),
                         )
                     } else {
-                        (None, None)
+                        (None, None, None)
                     };
                     for px in 0..N {
                         let mx = min_x + (px as f64 + 0.5) * step_x;
@@ -228,6 +230,13 @@ impl<const N: usize> CoordPlan<N> {
                             && lon > hi
                         {
                             lon -= 360.0;
+                        }
+                        if let Some((lo, hi, px_w)) = global_clamp {
+                            if lon > hi && lon <= hi + px_w {
+                                lon = hi - 1e-9;
+                            } else if lon < lo && lon >= lo - px_w {
+                                lon = lo + 1e-9;
+                            }
                         }
                         let uu = (crs_to_pixel.a * lon + crs_to_pixel.c - 0.5) as f32;
                         u[px] = uu;
@@ -1160,6 +1169,35 @@ mod rpc_plan_tests {
             }
         }
         assert!(max_err < 0.05, "steep DEM Exact2D max_err={max_err}");
+    }
+
+    #[test]
+    fn global_geographic_half_cell_antimeridian_clamps_without_seam() {
+        // Global 0.25° GFS grid: cell centers -180.0 .. 179.75 -> outer bounds [-180.125, 179.875]
+        let pixel_to_crs = Affine2D {
+            a: 0.25,
+            b: 0.0,
+            c: -180.125,
+            d: 0.0,
+            e: -0.25,
+            f: 90.125,
+        };
+        let crs_to_pixel = pixel_to_crs.invert().unwrap();
+        // Rightmost z=4 tile touching 180° (lon in [157.5°, 180.0°])
+        let tile = TileCoord { z: 4, x: 15, y: 6 };
+        let plan = CoordPlan::<256>::build(&CrsModel::Geographic, &crs_to_pixel, None, 1440, 721, tile)
+            .expect("antimeridian tile intersects global GFS grid");
+        let CoordPlan::Separable1D { ref u, src_min_col, src_max_col, .. } = plan else {
+            panic!("expected Separable1D for global Geographic grid");
+        };
+        // Every pixel including lon in (179.875°, 180.0°] must stay inside valid sample bounds
+        assert!(
+            u[255] <= 1439.5,
+            "rightmost pixel at ~179.96° must clamp into [-0.5, 1439.5], got {}",
+            u[255]
+        );
+        // Must NOT wrap src_min_col back to 0 (which would fetch every chunk around the globe)
+        assert!(src_min_col > 1300 && src_max_col == 1439, "bounds={src_min_col}..={src_max_col}");
     }
 }
 
