@@ -525,7 +525,7 @@ async fn time_3d_noleap_fixture_round_trips_sel_and_reads_slices() {
     // Auto-select single data variable `tas`
     let sel_var = select_variable(&h, None, None).unwrap();
     assert_eq!(sel_var.name, "tas");
-    assert_eq!(sel_var.dims.extra_name.as_deref(), Some("time"));
+    assert_eq!(sel_var.dims.extra_name(), Some("time"));
 
     // Read & decode CF noleap time coordinates
     let root = h.group(None).unwrap();

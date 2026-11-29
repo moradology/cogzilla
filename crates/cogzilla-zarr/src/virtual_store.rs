@@ -524,6 +524,7 @@ mod tests {
             shape: vec![4, 4],
             chunk_shape: vec![2, 2],
             dtype: SampleType::Float32,
+            string_dtype: None,
             endianness: Endianness::Little,
             fill_value: Some(f64::NAN),
             codecs: vec![CodecSpec {

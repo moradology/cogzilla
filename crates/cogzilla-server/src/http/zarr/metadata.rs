@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_zarr::{
-    ArrayMeta, CfTimeUnits, SampleType, OpenMode, ShardingConfig, ZarrError, ZarrGeo, ZarrVersion,
-    parse_sel_params, read_coord_1d, resolve_geo, resolve_sel_indices, select_variable,
+    ArrayMeta, CfTimeUnits, CoordValues, OpenMode, ShardingConfig, ZarrError, ZarrGeo, ZarrVersion,
+    parse_sel_params, read_coord_1d_values, resolve_geo, resolve_sel_indices_values,
+    select_variable,
 };
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
@@ -18,8 +19,8 @@ use crate::tms::{TmsDef, lookup_tms};
 
 use super::{ZarrQuery, json_ok, open_store_and_hierarchy};
 
-fn dtype_str(dt: SampleType) -> &'static str {
-    dt.numpy_name()
+fn dtype_str(meta: &ArrayMeta) -> String {
+    meta.dtype_label()
 }
 
 pub(super) fn wgs84_bounds_for_geo(geo: &cogzilla_zarr::ZarrGeo, width: u32, height: u32) -> [f64; 4] {
@@ -32,40 +33,76 @@ pub(super) async fn handle_info(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, 
     let group = hierarchy.group(q.group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
 
-    let (height, width, count) = if sel_var.meta.rank() == 2 {
-        (sel_var.meta.shape[0] as u32, sel_var.meta.shape[1] as u32, 1u32)
+    let specs = if q.sel.is_empty() {
+        Vec::new()
     } else {
-        let mut c = sel_var.meta.shape[sel_var.dims.extra_axis.unwrap_or(0)] as u32;
-        if let Some(op_raw) = q.temporal_op.as_deref() {
-            cogzilla_zarr::TemporalOp::parse(op_raw)?;
-            c = 1;
-        } else if !q.sel.is_empty() {
-            let specs = parse_sel_params(&q.sel)?;
-            for spec in &specs {
-                if spec.values.iter().any(|v| v.contains("..")) {
-                    return Err(ZarrError::InvalidSel {
-                        detail: "sel range syntax '..' requires ?temporal_op=...".into(),
-                    });
-                }
-                if sel_var.dims.extra_name.as_deref() == Some(spec.dim.as_str())
-                    && let Some(coord_meta) = group.array(&spec.dim)
-                {
-                    let vals = read_coord_1d(&store, &group.child_prefix(&spec.dim), coord_meta).await?;
-                    let cf = if q.decode_times {
-                        CfTimeUnits::from_meta(coord_meta)?
-                    } else {
-                        None
-                    };
-                    let idxs = resolve_sel_indices(spec, &vals, cf.as_ref())?;
-                    c = idxs.len() as u32;
-                }
+        parse_sel_params(&q.sel)?
+    };
+    if q.temporal_op.is_none() {
+        for spec in &specs {
+            if spec.values.iter().any(|v| v.contains("..")) {
+                return Err(ZarrError::InvalidSel {
+                    detail: "sel range syntax '..' requires ?temporal_op=...".into(),
+                });
             }
         }
-        (
-            sel_var.meta.shape[sel_var.dims.y_axis] as u32,
-            sel_var.meta.shape[sel_var.dims.x_axis] as u32,
-            c,
-        )
+    }
+    let width = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
+    let height = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
+
+    let count: u32 = if let Some(op_raw) = q.temporal_op.as_deref() {
+        cogzilla_zarr::TemporalOp::parse(op_raw)?;
+        1
+    } else if sel_var.meta.rank() == 2 {
+        1
+    } else if sel_var.meta.rank() == 3 {
+        let mut c = sel_var.dims.non_spatial[0].len as u32;
+        for spec in &specs {
+            if sel_var.dims.extra_name() == Some(spec.dim.as_str())
+                && let Some(coord_meta) = group.array(&spec.dim)
+            {
+                let vals = read_coord_1d_values(&store, &group.child_prefix(&spec.dim), coord_meta).await?;
+                let cf = if q.decode_times && !coord_meta.is_string() {
+                    CfTimeUnits::from_meta(coord_meta)?
+                } else {
+                    None
+                };
+                let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
+                c = idxs.len() as u32;
+            }
+        }
+        c
+    } else {
+        // For N >= 4, compute selected count when every non-spatial axis is explicitly resolved
+        // via ?sel= (or singleton), capping default unpinned /info band count at 1 to avoid
+        // materializing huge Cartesian band arrays (e.g. 8152 x 209 = 1.7M entries).
+        let mut all_pinned = true;
+        let mut prod: u64 = 1;
+        for ns in &sel_var.dims.non_spatial {
+            if let Some(dname) = ns.name.as_deref()
+                && let Some(spec) = specs.iter().find(|s| s.dim == dname)
+                && let Some(coord_meta) = group.array(dname)
+            {
+                let vals = read_coord_1d_values(&store, &group.child_prefix(dname), coord_meta).await?;
+                let cf = if q.decode_times && !coord_meta.is_string() {
+                    CfTimeUnits::from_meta(coord_meta)?
+                } else {
+                    None
+                };
+                let idxs = resolve_sel_indices_values(spec, &vals, cf.as_ref())?;
+                prod = prod.saturating_mul(idxs.len() as u64);
+            } else if ns.len == 1 {
+                prod = prod.saturating_mul(1);
+            } else {
+                all_pinned = false;
+                break;
+            }
+        }
+        if all_pinned {
+            (prod as u32).clamp(1, 1024)
+        } else {
+            1
+        }
     };
 
     let wgs84 = wgs84_bounds_for_geo(&geo, width, height);
@@ -84,6 +121,19 @@ pub(super) async fn handle_info(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, 
         Some(v) => ("Nodata", json!(v)),
     };
 
+    let non_spatial_dims: Vec<Value> = sel_var
+        .dims
+        .non_spatial
+        .iter()
+        .map(|ns| {
+            json!({
+                "axis": ns.axis,
+                "name": ns.name,
+                "size": ns.len,
+            })
+        })
+        .collect();
+
     let mut info = json!({
         "bounds": geo.bounds,
         "wgs84_bounds": wgs84,
@@ -91,7 +141,7 @@ pub(super) async fn handle_info(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, 
         "width": width,
         "height": height,
         "count": count,
-        "dtype": dtype_str(sel_var.meta.dtype),
+        "dtype": dtype_str(sel_var.meta),
         "driver": "Zarr",
         "nodata_type": nodata_type,
         "nodata_value": nodata_json,
@@ -101,6 +151,7 @@ pub(super) async fn handle_info(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, 
         "variable": sel_var.name,
         "group": q.group.as_deref().unwrap_or(""),
         "dimensions": sel_var.meta.dimension_names,
+        "non_spatial_dimensions": non_spatial_dims,
         "attributes": sel_var.meta.attributes,
     });
 
@@ -111,17 +162,39 @@ pub(super) async fn handle_info(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, 
         info["valid_max"] = json!(vmax);
     }
 
-    if q.show_times
-        && let Some(ref extra_dim) = sel_var.dims.extra_name
-        && let Some(t_meta) = group.array(extra_dim)
-    {
-        let raw_vals = read_coord_1d(&store, &group.child_prefix(extra_dim), t_meta).await?;
-        if q.decode_times
-            && let Some(cf) = CfTimeUnits::from_meta(t_meta)?
+    if q.show_times {
+        let mut chosen_time: Option<(String, &ArrayMeta, CfTimeUnits)> = None;
+        for ns in &sel_var.dims.non_spatial {
+            if let Some(ref dname) = ns.name
+                && let Some(t_meta) = group.array(dname)
+                && !t_meta.is_string()
+                && let Some(cf) = CfTimeUnits::from_meta(t_meta)?
+            {
+                let prefer = dname == "time" || dname == "valid_time";
+                if prefer || chosen_time.is_none() {
+                    chosen_time = Some((dname.clone(), t_meta, cf));
+                    if prefer {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((t_dim, t_meta, cf)) = chosen_time {
+            if let CoordValues::Numeric(raw_vals) =
+                read_coord_1d_values(&store, &group.child_prefix(&t_dim), t_meta).await?
+            {
+                if q.decode_times {
+                    let iso: Vec<String> = raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
+                    info["times"] = json!(iso);
+                } else {
+                    info["times"] = json!(raw_vals);
+                }
+            }
+        } else if let Some(extra_dim) = sel_var.dims.extra_name()
+            && let Some(t_meta) = group.array(extra_dim)
+            && let CoordValues::Numeric(raw_vals) =
+                read_coord_1d_values(&store, &group.child_prefix(extra_dim), t_meta).await?
         {
-            let iso: Vec<String> = raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
-            info["times"] = json!(iso);
-        } else {
             info["times"] = json!(raw_vals);
         }
     }
@@ -204,7 +277,7 @@ pub(super) async fn handle_validate(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQue
         "chunk_shape": sel_var.meta.chunk_shape,
         "inner_chunk_shape": sharding.as_ref().map(|s| &s.inner_chunk_shape),
         "sharded": sharding.is_some(),
-        "dtype": dtype_str(sel_var.meta.dtype),
+        "dtype": dtype_str(sel_var.meta),
         "codecs": codecs,
         "regular_grid": regular_grid,
         "crs": crs_desc,
@@ -261,7 +334,7 @@ fn array_summary_json(meta: &ArrayMeta) -> Value {
         "dims": meta.dimension_names,
         "shape": meta.shape,
         "chunks": meta.chunk_shape,
-        "dtype": dtype_str(meta.dtype),
+        "dtype": dtype_str(meta),
         "attrs": meta.attributes,
     })
 }
@@ -279,19 +352,24 @@ pub(super) async fn handle_dataset_coordinate(
             requested: coord_name.to_string(),
             available: group.variable_names(),
         })?;
-    let raw_vals = read_coord_1d(&store, &group.child_prefix(coord_name), meta).await?;
-    let data_val = if q.decode_times
-        && let Some(cf) = CfTimeUnits::from_meta(meta)?
-    {
-        let iso: Vec<String> = raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
-        json!(iso)
-    } else {
-        json!(raw_vals)
+    let coord_vals = read_coord_1d_values(&store, &group.child_prefix(coord_name), meta).await?;
+    let data_val = match coord_vals {
+        CoordValues::String(strs) => json!(strs),
+        CoordValues::Numeric(raw_vals) => {
+            if q.decode_times
+                && let Some(cf) = CfTimeUnits::from_meta(meta)?
+            {
+                let iso: Vec<String> = raw_vals.iter().map(|&v| cf.decode_to_iso(v)).collect();
+                json!(iso)
+            } else {
+                json!(raw_vals)
+            }
+        }
     };
     let body = json!({
         "name": coord_name,
         "dims": meta.dimension_names,
-        "dtype": dtype_str(meta.dtype),
+        "dtype": dtype_str(meta),
         "attrs": meta.attributes,
         "data": data_val,
     });

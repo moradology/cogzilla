@@ -285,7 +285,7 @@ pub(super) async fn handle_post_points(
     let group = hierarchy.group(eff_group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let band_idx = match resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await? {
-        ZarrBandSelection::Single(idx) => idx,
+        sel @ ZarrBandSelection::Single(_) => sel.single_band_idx(),
         ZarrBandSelection::Temporal(_) => {
             return Err(ZarrError::InvalidSelection {
                 detail: "temporal reducers are not supported on POST /zarr/points".into(),
@@ -336,7 +336,7 @@ pub(super) async fn handle_post_profile(
     let group = hierarchy.group(eff_group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let band_idx = match resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await? {
-        ZarrBandSelection::Single(idx) => idx,
+        sel @ ZarrBandSelection::Single(_) => sel.single_band_idx(),
         ZarrBandSelection::Temporal(_) => {
             return Err(ZarrError::InvalidSelection {
                 detail: "temporal reducers are not supported on POST /zarr/profile".into(),
@@ -401,10 +401,10 @@ pub(super) async fn handle_post_profile(
         eff_x_axis = lvl_var.dims.x_axis;
         eff_y_axis = lvl_var.dims.y_axis;
         eff_geo = lvl_geo;
-        if let Ok(ZarrBandSelection::Single(b)) =
+        if let Ok(sel @ ZarrBandSelection::Single(_)) =
             resolve_zarr_selection(&store, &hierarchy, &lvl_group, &lvl_var, q).await
         {
-            eff_band = b;
+            eff_band = sel.single_band_idx();
         }
     }
 
@@ -625,7 +625,7 @@ pub(super) async fn handle_post_feature(
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
     let _ = match &selection {
-        ZarrBandSelection::Single(band_idx) => {
+        ZarrBandSelection::Single(_) => {
             crate::stats::auto_rescale::resolve_zarr_rescale(
                 engine,
                 &store,
@@ -633,7 +633,7 @@ pub(super) async fn handle_post_feature(
                 &sel_var,
                 q.group.as_deref(),
                 q.variable.as_deref(),
-                *band_idx,
+                selection.single_band_idx(),
                 &mut q_res.rescale,
                 q.expression.as_deref(),
                 q.algorithm.as_deref(),

@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 
-use crate::{ArrayMeta, SampleType, Endianness, ZarrError, ZarrVersion};
+use crate::{ArrayMeta, Endianness, SampleType, StringDtype, ZarrError, ZarrVersion};
 
 /// Hard upper bound on a single decoded chunk (128 MiB), matching `cogzilla-codec`'s
 /// `MAX_DECODED_TILE_BYTES` to prevent hostile chunk headers from triggering OOM allocations.
@@ -108,7 +108,8 @@ pub fn decode_chunk_with_shape(
     raw: &[u8],
     chunk_key: &str,
 ) -> Result<Vec<u8>, ZarrError> {
-    let expected = expected_chunk_bytes(chunk_shape, meta.dtype, chunk_key)?;
+    let dtype = meta.numeric_dtype()?;
+    let expected = expected_chunk_bytes(chunk_shape, dtype, chunk_key)?;
     let mut buf = raw.to_vec();
     let mut endian_handled = false;
 
@@ -249,6 +250,293 @@ pub fn decode_chunk_with_shape(
     }
 
     Ok(buf)
+}
+
+/// Decode a raw string chunk (`|S<N>`, `<U<N>`, `>U<N>`, `|O`+`vlen-utf8`, or Zarr v3 `string`)
+/// into `valid_elems` UTF-8 strings.
+pub fn decode_string_chunk(
+    meta: &ArrayMeta,
+    raw: &[u8],
+    chunk_key: &str,
+    valid_elems: usize,
+) -> Result<Vec<String>, ZarrError> {
+    let Some(sd) = &meta.string_dtype else {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("array at {chunk_key:?} is not a string array"),
+        });
+    };
+
+    let mut chunk_elems = 1usize;
+    for &d in &meta.chunk_shape {
+        let du = usize::try_from(d).map_err(|_| ZarrError::ChunkTooLarge {
+            chunk_key: chunk_key.to_string(),
+            bytes: usize::MAX,
+            cap: MAX_DECODED_CHUNK_BYTES,
+        })?;
+        chunk_elems = chunk_elems.checked_mul(du).ok_or(ZarrError::ChunkTooLarge {
+            chunk_key: chunk_key.to_string(),
+            bytes: usize::MAX,
+            cap: MAX_DECODED_CHUNK_BYTES,
+        })?;
+    }
+    if valid_elems > chunk_elems {
+        return Err(ZarrError::Codec {
+            codec: "string".into(),
+            chunk_key: chunk_key.to_string(),
+            detail: format!("valid_elems {valid_elems} exceeds chunk elems {chunk_elems}"),
+        });
+    }
+
+    let fixed_spec = match sd {
+        StringDtype::FixedBytes(n) => Some((*n, 1usize, Endianness::Little)),
+        StringDtype::FixedUtf32 { len, endianness } => {
+            let elem_bytes = len.checked_mul(4).ok_or(ZarrError::ChunkTooLarge {
+                chunk_key: chunk_key.to_string(),
+                bytes: usize::MAX,
+                cap: MAX_DECODED_CHUNK_BYTES,
+            })?;
+            Some((elem_bytes, 4usize, *endianness))
+        }
+        StringDtype::VlenUtf8 => None,
+    };
+
+    let fixed_expected = if let Some((str_bytes, _, _)) = fixed_spec {
+        let bytes = chunk_elems.checked_mul(str_bytes).ok_or(ZarrError::ChunkTooLarge {
+            chunk_key: chunk_key.to_string(),
+            bytes: usize::MAX,
+            cap: MAX_DECODED_CHUNK_BYTES,
+        })?;
+        if bytes > MAX_DECODED_CHUNK_BYTES {
+            return Err(ZarrError::ChunkTooLarge {
+                chunk_key: chunk_key.to_string(),
+                bytes,
+                cap: MAX_DECODED_CHUNK_BYTES,
+            });
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+
+    let mut buf = raw.to_vec();
+    let mut endian_handled = false;
+    for codec in meta.codecs.iter().rev() {
+        match codec.name.as_str() {
+            "vlen-utf8" => {}
+            "crc32c" => {
+                if buf.len() < 4 {
+                    return Err(ZarrError::Codec {
+                        codec: "crc32c".into(),
+                        chunk_key: chunk_key.to_string(),
+                        detail: format!("truncated crc32c payload: {} bytes (need >= 4)", buf.len()),
+                    });
+                }
+                let body_len = buf.len() - 4;
+                let expected_crc = u32::from_le_bytes(buf[body_len..].try_into().unwrap());
+                let actual_crc = crate::sharding::crc32c(&buf[..body_len]);
+                if actual_crc != expected_crc {
+                    return Err(ZarrError::Codec {
+                        codec: "crc32c".into(),
+                        chunk_key: chunk_key.to_string(),
+                        detail: format!(
+                            "crc32c mismatch (expected 0x{expected_crc:08x}, got 0x{actual_crc:08x})"
+                        ),
+                    });
+                }
+                buf.truncate(body_len);
+            }
+            "gzip" => {
+                buf = match fixed_expected {
+                    Some(exp) => decompress_gzip(&buf, exp, chunk_key)?,
+                    None => decompress_bounded(&buf, "gzip", chunk_key, |s, cap| {
+                        decompress_gzip(s, cap, chunk_key)
+                    })?,
+                };
+            }
+            "zlib" => {
+                buf = match fixed_expected {
+                    Some(exp) => decompress_zlib(&buf, exp, chunk_key)?,
+                    None => decompress_bounded(&buf, "zlib", chunk_key, |s, cap| {
+                        decompress_zlib(s, cap, chunk_key)
+                    })?,
+                };
+            }
+            "zstd" => {
+                buf = match fixed_expected {
+                    Some(exp) => decompress_zstd(&buf, exp, chunk_key)?,
+                    None => decompress_bounded(&buf, "zstd", chunk_key, |s, cap| {
+                        decompress_zstd(s, cap, chunk_key)
+                    })?,
+                };
+            }
+            "lz4" => {
+                let cap = fixed_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES);
+                buf = decompress_lz4(&buf, cap, chunk_key)?;
+            }
+            "blosc" => {
+                let cap = fixed_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES);
+                buf = crate::blosc::decompress_blosc(&buf, cap, chunk_key)?;
+            }
+            "bytes" => {
+                if let (Some((_, swap_unit, _)), Some(exp)) = (fixed_spec, fixed_expected) {
+                    let endian = codec
+                        .configuration
+                        .get("endian")
+                        .and_then(Value::as_str)
+                        .map(|e| {
+                            if e == "big" {
+                                Endianness::Big
+                            } else {
+                                Endianness::Little
+                            }
+                        })
+                        .unwrap_or(Endianness::Little);
+                    ensure_exact_len(&buf, exp, "bytes", chunk_key)?;
+                    convert_endian_to_native(&mut buf, swap_unit, endian);
+                    endian_handled = true;
+                }
+            }
+            other => {
+                return Err(ZarrError::UnsupportedCodec {
+                    codec: other.to_string(),
+                    chunk_key: chunk_key.to_string(),
+                    supported: SUPPORTED_CODECS,
+                });
+            }
+        }
+    }
+
+    match sd {
+        StringDtype::FixedBytes(n) => {
+            let exp = fixed_expected.unwrap();
+            ensure_exact_len(&buf, exp, "string", chunk_key)?;
+            if *n == 0 {
+                return Ok(vec![String::new(); valid_elems]);
+            }
+            let mut out = Vec::with_capacity(valid_elems);
+            for slot in buf.chunks_exact(*n).take(valid_elems) {
+                let end = slot.iter().position(|&b| b == 0).unwrap_or(slot.len());
+                let s = std::str::from_utf8(&slot[..end]).map_err(|e| ZarrError::Codec {
+                    codec: "string".into(),
+                    chunk_key: chunk_key.to_string(),
+                    detail: format!("invalid UTF-8 in fixed-byte string: {e}"),
+                })?;
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        StringDtype::FixedUtf32 { len, endianness } => {
+            let exp = fixed_expected.unwrap();
+            ensure_exact_len(&buf, exp, "string", chunk_key)?;
+            if *len == 0 {
+                return Ok(vec![String::new(); valid_elems]);
+            }
+            if meta.version == ZarrVersion::V2 && !endian_handled {
+                convert_endian_to_native(&mut buf, 4, *endianness);
+            }
+            let elem_bytes = len * 4;
+            let mut out = Vec::with_capacity(valid_elems);
+            for slot in buf.chunks_exact(elem_bytes).take(valid_elems) {
+                let mut cps: Vec<char> = Vec::with_capacity(*len);
+                for c in slot.chunks_exact(4) {
+                    let cp = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+                    let ch = char::from_u32(cp).ok_or_else(|| ZarrError::Codec {
+                        codec: "string".into(),
+                        chunk_key: chunk_key.to_string(),
+                        detail: format!("invalid Unicode scalar value 0x{cp:x}"),
+                    })?;
+                    cps.push(ch);
+                }
+                while cps.last() == Some(&'\0') {
+                    cps.pop();
+                }
+                let s: String = cps.into_iter().collect();
+                out.push(s);
+            }
+            Ok(out)
+        }
+        StringDtype::VlenUtf8 => {
+            if buf.len() < 4 {
+                return Err(ZarrError::Codec {
+                    codec: "vlen-utf8".into(),
+                    chunk_key: chunk_key.to_string(),
+                    detail: format!("truncated vlen-utf8 header ({} < 4 bytes)", buf.len()),
+                });
+            }
+            let count = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+            if count < valid_elems || count > chunk_elems {
+                return Err(ZarrError::Codec {
+                    codec: "vlen-utf8".into(),
+                    chunk_key: chunk_key.to_string(),
+                    detail: format!(
+                        "vlen-utf8 item count {count} invalid (valid_elems={valid_elems}, chunk_elems={chunk_elems})"
+                    ),
+                });
+            }
+            let mut pos = 4usize;
+            let mut out = Vec::with_capacity(valid_elems);
+            for i in 0..count {
+                if pos + 4 > buf.len() {
+                    return Err(ZarrError::Codec {
+                        codec: "vlen-utf8".into(),
+                        chunk_key: chunk_key.to_string(),
+                        detail: format!("truncated item {i} length prefix in vlen-utf8"),
+                    });
+                }
+                let slen = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                let end = pos.checked_add(slen).filter(|&e| e <= buf.len()).ok_or_else(|| {
+                    ZarrError::Codec {
+                        codec: "vlen-utf8".into(),
+                        chunk_key: chunk_key.to_string(),
+                        detail: format!(
+                            "vlen-utf8 item {i} length {slen} exceeds payload len {}",
+                            buf.len()
+                        ),
+                    }
+                })?;
+                if i < valid_elems {
+                    let s = std::str::from_utf8(&buf[pos..end]).map_err(|e| ZarrError::Codec {
+                        codec: "vlen-utf8".into(),
+                        chunk_key: chunk_key.to_string(),
+                        detail: format!("invalid UTF-8 in item {i}: {e}"),
+                    })?;
+                    out.push(s.to_string());
+                }
+                pos = end;
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn decompress_bounded(
+    src: &[u8],
+    codec_name: &str,
+    chunk_key: &str,
+    mut f: impl FnMut(&[u8], usize) -> Result<Vec<u8>, ZarrError>,
+) -> Result<Vec<u8>, ZarrError> {
+    let mut cap = (src.len().saturating_mul(8)).clamp(4096, MAX_DECODED_CHUNK_BYTES);
+    loop {
+        match f(src, cap) {
+            Ok(v) => return Ok(v),
+            Err(err) => {
+                if cap >= MAX_DECODED_CHUNK_BYTES {
+                    return Err(err);
+                }
+                let next_cap = cap.saturating_mul(4).min(MAX_DECODED_CHUNK_BYTES);
+                if next_cap == cap {
+                    return Err(ZarrError::ChunkTooLarge {
+                        chunk_key: chunk_key.to_string(),
+                        bytes: cap,
+                        cap: MAX_DECODED_CHUNK_BYTES,
+                    });
+                }
+                let _ = codec_name;
+                cap = next_cap;
+            }
+        }
+    }
 }
 
 fn ensure_exact_len(
@@ -788,6 +1076,7 @@ mod tests {
             shape: shape.clone(),
             chunk_shape: shape,
             dtype,
+            string_dtype: None,
             endianness: endian,
             fill_value: None,
             codecs,
@@ -1045,5 +1334,61 @@ mod tests {
         let err_short = decode_chunk_bytes(&meta_only_f, &[1, 2, 3], "c/0/0").unwrap_err();
         assert!(matches!(err_short, ZarrError::Codec { ref codec, .. } if codec == "fletcher32"), "{err_short}");
         assert_eq!(with_trailer.len(), 1029);
+    }
+
+    #[test]
+    fn decodes_fixed_bytes_utf32_and_vlen_utf8_string_chunks() {
+        // 1. |S6 fixed ASCII/UTF-8 bytes (NUL-padded)
+        let s_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[3],"chunks":[3],"dtype":"|S6"}"#,
+            None,
+        )
+        .unwrap();
+        let mut s_raw = Vec::new();
+        for w in [b"ctrl\0\0", b"ens01\0", b"ens02\0"] {
+            s_raw.extend_from_slice(w);
+        }
+        assert_eq!(
+            decode_string_chunk(&s_meta, &s_raw, "0", 3).unwrap(),
+            vec!["ctrl", "ens01", "ens02"]
+        );
+
+        // 2. >U4 big-endian UTF-32 codepoints compressed with zstd
+        let u_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2],"chunks":[3],"dtype":">U4","compressor":{"id":"zstd","level":3}}"#,
+            None,
+        )
+        .unwrap();
+        let mut u_raw = Vec::new();
+        for s in ["ssp1", "ssp5", ""] {
+            let mut chars: Vec<char> = s.chars().collect();
+            chars.resize(4, '\0');
+            for c in chars {
+                u_raw.extend_from_slice(&(c as u32).to_be_bytes());
+            }
+        }
+        let u_comp = compress_zstd(&u_raw);
+        assert_eq!(
+            decode_string_chunk(&u_meta, &u_comp, "0", 2).unwrap(),
+            vec!["ssp1", "ssp5"]
+        );
+
+        // 3. |O + vlen-utf8 + zstd
+        let v_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2],"chunks":[3],"dtype":"|O","filters":[{"id":"vlen-utf8"}],"compressor":{"id":"zstd","level":3}}"#,
+            None,
+        )
+        .unwrap();
+        let mut v_raw = Vec::new();
+        v_raw.extend_from_slice(&3u32.to_le_bytes());
+        for s in ["historical", "ssp245", "tail"] {
+            v_raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            v_raw.extend_from_slice(s.as_bytes());
+        }
+        let v_comp = compress_zstd(&v_raw);
+        assert_eq!(
+            decode_string_chunk(&v_meta, &v_comp, "0", 2).unwrap(),
+            vec!["historical", "ssp245"]
+        );
     }
 }

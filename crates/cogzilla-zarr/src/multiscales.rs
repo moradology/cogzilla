@@ -133,11 +133,11 @@ impl MultiscalePyramid {
 }
 
 fn spatial_wh(meta: &ArrayMeta) -> Option<(u32, u32)> {
-    match meta.rank() {
-        2 => Some((meta.shape[1] as u32, meta.shape[0] as u32)),
-        3 => Some((meta.shape[2] as u32, meta.shape[1] as u32)),
-        _ => None,
-    }
+    let dims = crate::arrange_dims(meta).ok()?;
+    Some((
+        meta.shape[dims.x_axis] as u32,
+        meta.shape[dims.y_axis] as u32,
+    ))
 }
 
 fn extract_dataset_paths(ms_val: &Value) -> Vec<String> {

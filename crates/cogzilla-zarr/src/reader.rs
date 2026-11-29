@@ -5,6 +5,7 @@
 //! chunks (when `fill_value` is present) to `None` so the kernel's sparse all-nodata fast path
 //! applies unchanged, and hands the result straight to [`cogzilla_kernel::BandSource::new`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -12,10 +13,9 @@ use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 use cogzilla_kernel::BandSource;
 use futures_util::stream::{self, StreamExt};
 
-use crate::select::ArrangedDims;
 use crate::sharding::{ShardIndexCache, ShardingConfig, read_sharded_inner_chunk};
 use crate::temporal::{TemporalOp, TemporalSlice, TileWelford, decode_sample_f64};
-use crate::{ArrayMeta, SampleType, ZarrError, ZarrStore, decode_chunk_bytes};
+use crate::{ArrangedDims, ArrayMeta, SampleType, ZarrError, ZarrStore, arrange_dims, decode_chunk_bytes};
 
 /// Default concurrency limit for chunk fetches inside a single window read.
 pub const DEFAULT_CHUNK_CONCURRENCY: usize = 16;
@@ -77,9 +77,7 @@ pub struct ChunkWindow {
 }
 
 impl ChunkWindow {
-    /// Compute the covering chunk grid for pixel window `[x0..x1, y0..y1]` on a 2-D or 3-D array.
-    ///
-    /// For 2-D arrays, axes are `(y, x)`; for 3-D arrays, axes are `(band/z, y, x)`.
+    /// Compute the covering chunk grid for pixel window `[x0..x1, y0..y1]` on any N-D array (`rank >= 2`).
     pub fn from_pixel_window(
         meta: &ArrayMeta,
         x0: u32,
@@ -340,6 +338,94 @@ pub async fn read_chunk_window_for_band_with_caps(
     max_concurrency: usize,
     caps: &ZarrCaps,
 ) -> Result<ZarrWindowBlocks, ZarrError> {
+    let dims = arrange_dims(meta)?;
+    let pinned: Vec<(usize, u64)> = match meta.rank() {
+        2 => {
+            if let Some(b) = band_idx
+                && b != 0
+            {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!("band index {b} invalid for 2D array"),
+                });
+            }
+            Vec::new()
+        }
+        3 => {
+            let ax = dims.extra_axis().expect("3D array has one non-spatial axis");
+            vec![(ax, band_idx.unwrap_or(0))]
+        }
+        r => {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "{r}D array requires explicit ?sel= pinning for all non-spatial dimensions"
+                ),
+            });
+        }
+    };
+    read_chunk_window_with_slices_and_caps(
+        store,
+        array_prefix,
+        meta,
+        &dims,
+        &pinned,
+        x0,
+        y0,
+        x1,
+        y1,
+        max_concurrency,
+        caps,
+    )
+    .await
+}
+
+/// Read all covering chunks for pixel window `[x0..x1, y0..y1]` of any N-D array (`rank >= 2`),
+/// with explicit `(axis, index)` pinning for every non-spatial axis.
+#[allow(clippy::too_many_arguments)]
+pub async fn read_chunk_window_with_slices(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    dims: &ArrangedDims,
+    pinned: &[(usize, u64)],
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    max_concurrency: usize,
+) -> Result<ZarrWindowBlocks, ZarrError> {
+    read_chunk_window_with_slices_and_caps(
+        store,
+        array_prefix,
+        meta,
+        dims,
+        pinned,
+        x0,
+        y0,
+        x1,
+        y1,
+        max_concurrency,
+        &ZarrCaps::default(),
+    )
+    .await
+}
+
+/// Read all covering chunks for pixel window `[x0..x1, y0..y1]` of any N-D array (`rank >= 2`),
+/// enforcing `caps` on metadata before issuing any upstream GET (#386, #709).
+#[allow(clippy::too_many_arguments)]
+pub async fn read_chunk_window_with_slices_and_caps(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    dims: &ArrangedDims,
+    pinned: &[(usize, u64)],
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+) -> Result<ZarrWindowBlocks, ZarrError> {
+    let _ = meta.numeric_dtype()?;
     let window = ChunkWindow::from_pixel_window(meta, x0, y0, x1, y1)?;
     window.check_caps(meta, caps)?;
     let scale_offset = meta.scale_offset();
@@ -357,11 +443,12 @@ pub async fn read_chunk_window_for_band_with_caps(
             coords.push((window.tx0 + gx, ty));
         }
     }
-    let blocks = read_chunk_coords_for_band_with_caps(
+    let blocks = read_chunk_coords_with_slices_and_caps(
         store,
         array_prefix,
         meta,
-        band_idx,
+        dims,
+        pinned,
         window.ifd_w,
         window.ifd_h,
         window.tile_w,
@@ -529,6 +616,63 @@ async fn read_chunk_coords_for_band_with_caps(
     max_concurrency: usize,
     caps: &ZarrCaps,
 ) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
+    let dims = arrange_dims(meta)?;
+    let pinned: Vec<(usize, u64)> = match meta.rank() {
+        2 => {
+            if let Some(b) = band_idx
+                && b != 0
+            {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!("band index {b} invalid for 2D array"),
+                });
+            }
+            Vec::new()
+        }
+        3 => {
+            let ax = dims.extra_axis().expect("3D array has one non-spatial axis");
+            vec![(ax, band_idx.unwrap_or(0))]
+        }
+        r => {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "{r}D array requires explicit ?sel= pinning for all non-spatial dimensions"
+                ),
+            });
+        }
+    };
+    read_chunk_coords_with_slices_and_caps(
+        store,
+        array_prefix,
+        meta,
+        &dims,
+        &pinned,
+        ifd_w,
+        ifd_h,
+        tile_w,
+        tile_h,
+        coords,
+        max_concurrency,
+        caps,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_chunk_coords_with_slices_and_caps(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    dims: &ArrangedDims,
+    pinned: &[(usize, u64)],
+    ifd_w: u32,
+    ifd_h: u32,
+    tile_w: u32,
+    tile_h: u32,
+    coords: &[(u32, u32)],
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
+    let dtype = meta.numeric_dtype()?;
     let count = coords.len();
     if count > caps.max_chunks_per_request {
         return Err(ZarrError::CapExceeded {
@@ -557,31 +701,59 @@ async fn read_chunk_coords_for_band_with_caps(
     }
 
     let rank = meta.rank();
-    let (tz, lz) = if rank == 3 {
-        let depth = meta.shape[0];
-        let cd = effective_chunk_shape[0];
-        let b = band_idx.unwrap_or(0);
-        if b >= depth {
+    let mut pinned_by_axis: Vec<Option<u64>> = vec![None; rank];
+    for &(ax, idx) in pinned {
+        if ax >= rank || ax == dims.y_axis || ax == dims.x_axis {
             return Err(ZarrError::InvalidSelection {
-                detail: format!("band index {b} out of range for depth {depth}"),
+                detail: format!("invalid non-spatial slice axis {ax} for rank-{rank} array"),
             });
         }
+        if pinned_by_axis[ax].is_some() {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("duplicate slice index for axis {ax}"),
+            });
+        }
+        let depth = meta.shape[ax];
+        if idx >= depth {
+            let dim_label = meta
+                .dimension_names
+                .as_ref()
+                .and_then(|n| n.get(ax))
+                .and_then(|o| o.as_deref())
+                .unwrap_or("dim");
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("index {idx} out of range for dimension {dim_label:?} (size {depth})"),
+            });
+        }
+        pinned_by_axis[ax] = Some(idx);
+    }
+
+    let mut base_chunk_coords = vec![0u64; rank];
+    let mut local_non_spatial: Vec<(usize, usize)> = Vec::with_capacity(dims.non_spatial.len());
+    for ns in &dims.non_spatial {
+        let ax = ns.axis;
+        let idx = match pinned_by_axis[ax] {
+            Some(v) => v,
+            None if ns.len == 1 => 0,
+            None => {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!(
+                        "missing ?sel= pinning for non-spatial dimension {:?} (axis {ax}, size {})",
+                        ns.name.as_deref().unwrap_or("unnamed"),
+                        ns.len
+                    ),
+                });
+            }
+        };
+        let cd = effective_chunk_shape[ax];
         if cd == 0 {
             return Err(ZarrError::InvalidSelection {
-                detail: "3D array has chunk depth 0".into(),
+                detail: format!("array has chunk size 0 on axis {ax}"),
             });
         }
-        (Some(b / cd), (b % cd) as usize)
-    } else {
-        if let Some(b) = band_idx
-            && b != 0
-        {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!("band index {b} invalid for 2D array"),
-            });
-        }
-        (None, 0)
-    };
+        base_chunk_coords[ax] = idx / cd;
+        local_non_spatial.push((ax, (idx % cd) as usize));
+    }
 
     let nodata = meta.effective_nodata();
     let has_fill = meta.fill_value.is_some();
@@ -598,28 +770,35 @@ async fn read_chunk_coords_for_band_with_caps(
     let mut blocks: Vec<Option<DecodedBand>> = (0..count).map(|_| None).collect();
 
     if let Some(ref scfg) = sharding {
+        let base_coords_ref = &base_chunk_coords;
+        let local_ns_ref = &local_non_spatial;
         let results: Vec<Result<(usize, Option<DecodedBand>), ZarrError>> = stream::iter(jobs)
             .map(|(slot, tx, ty)| {
                 let scfg = Arc::clone(scfg);
                 let index_cache = Arc::clone(&index_cache);
+                let mut chunk_coords = base_coords_ref.to_vec();
+                chunk_coords[dims.y_axis] = ty as u64;
+                chunk_coords[dims.x_axis] = tx as u64;
                 async move {
-                    let idx: Vec<u64> = match tz {
-                        Some(z) => vec![z, ty as u64, tx as u64],
-                        None => vec![ty as u64, tx as u64],
-                    };
                     let decoded_opt =
-                        read_sharded_inner_chunk(store, prefix, meta, &scfg, &index_cache, &idx)
+                        read_sharded_inner_chunk(store, prefix, meta, &scfg, &index_cache, &chunk_coords)
                             .await?;
                     let Some(decoded_bytes) = decoded_opt else {
                         return Ok((slot, None));
                     };
-                    let plane_bytes =
-                        extract_2d_plane(meta, tile_h as usize, tile_w as usize, &decoded_bytes, lz)?;
+                    let plane_bytes = extract_2d_plane_nd(
+                        effective_chunk_shape,
+                        dtype,
+                        dims.y_axis,
+                        dims.x_axis,
+                        local_ns_ref,
+                        &decoded_bytes,
+                    )?;
                     let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
                     let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
                     let band = bytes_to_decoded_band(
-                        plane_bytes,
-                        meta.dtype,
+                        plane_bytes.as_ref(),
+                        dtype,
                         tile_w,
                         tile_h,
                         valid_w,
@@ -641,10 +820,10 @@ async fn read_chunk_coords_for_band_with_caps(
         let keys: Vec<String> = jobs
             .iter()
             .map(|&(_, tx, ty)| {
-                let rel_key = match tz {
-                    Some(z) => meta.chunk_key(&[z, ty as u64, tx as u64]),
-                    None => meta.chunk_key(&[ty as u64, tx as u64]),
-                };
+                let mut chunk_coords = base_chunk_coords.clone();
+                chunk_coords[dims.y_axis] = ty as u64;
+                chunk_coords[dims.x_axis] = tx as u64;
+                let rel_key = meta.chunk_key(&chunk_coords);
                 if prefix.is_empty() {
                     rel_key
                 } else {
@@ -659,13 +838,19 @@ async fn read_chunk_coords_for_band_with_caps(
                 continue;
             };
             let decoded_bytes = decode_chunk_bytes(meta, &raw, &key)?;
-            let plane_bytes =
-                extract_2d_plane(meta, tile_h as usize, tile_w as usize, &decoded_bytes, lz)?;
+            let plane_bytes = extract_2d_plane_nd(
+                effective_chunk_shape,
+                dtype,
+                dims.y_axis,
+                dims.x_axis,
+                &local_non_spatial,
+                &decoded_bytes,
+            )?;
             let valid_w = ifd_w.saturating_sub(tx * tile_w).min(tile_w);
             let valid_h = ifd_h.saturating_sub(ty * tile_h).min(tile_h);
             blocks[slot] = Some(bytes_to_decoded_band(
-                plane_bytes,
-                meta.dtype,
+                plane_bytes.as_ref(),
+                dtype,
                 tile_w,
                 tile_h,
                 valid_w,
@@ -732,7 +917,7 @@ pub async fn read_temporal_window_with_caps(
             detail: format!("temporal_op requires a 3-D array, got {}D", meta.rank()),
         });
     }
-    let ea = dims.extra_axis.ok_or_else(|| ZarrError::InvalidSelection {
+    let ea = dims.extra_axis().ok_or_else(|| ZarrError::InvalidSelection {
         detail: "3-D array has no extra/temporal axis".into(),
     })?;
     let ya = dims.y_axis;
@@ -918,37 +1103,82 @@ pub async fn read_temporal_window_with_caps(
 }
 
 fn spatial_dims(meta: &ArrayMeta, chunk_shape: &[u64]) -> Result<(u64, u64, u64, u64), ZarrError> {
-    match meta.rank() {
-        2 => Ok((meta.shape[0], meta.shape[1], chunk_shape[0], chunk_shape[1])),
-        3 => Ok((meta.shape[1], meta.shape[2], chunk_shape[1], chunk_shape[2])),
-        other => Err(ZarrError::UnsupportedRank(other)),
-    }
+    let dims = arrange_dims(meta)?;
+    Ok((
+        meta.shape[dims.y_axis],
+        meta.shape[dims.x_axis],
+        chunk_shape[dims.y_axis],
+        chunk_shape[dims.x_axis],
+    ))
 }
 
-pub(crate) fn extract_2d_plane<'a>(
-    meta: &ArrayMeta,
-    ch: usize,
-    cw: usize,
+pub(crate) fn extract_2d_plane_nd<'a>(
+    chunk_shape: &[u64],
+    dtype: SampleType,
+    y_axis: usize,
+    x_axis: usize,
+    local_non_spatial: &[(usize, usize)],
     decoded: &'a [u8],
-    lz: usize,
-) -> Result<&'a [u8], ZarrError> {
-    if meta.rank() == 2 {
-        return Ok(decoded);
-    }
-    let plane_bytes = ch * cw * meta.dtype.bytes_per_sample();
-    let start = lz * plane_bytes;
-    let end = start + plane_bytes;
-    if end > decoded.len() {
+) -> Result<Cow<'a, [u8]>, ZarrError> {
+    let rank = chunk_shape.len();
+    let elem_size = dtype.bytes_per_sample();
+    let ch = chunk_shape[y_axis] as usize;
+    let cw = chunk_shape[x_axis] as usize;
+    let total_elems: usize = chunk_shape.iter().map(|&d| d as usize).product();
+    let expected_len = total_elems.saturating_mul(elem_size);
+    if decoded.len() < expected_len {
         return Err(ZarrError::Codec {
             codec: "chunk".into(),
-            chunk_key: format!("slice[{lz}]"),
+            chunk_key: format!("slice{local_non_spatial:?}"),
             detail: format!(
-                "3D slice {lz} out of bounds for decoded chunk len {}",
+                "decoded chunk len {} smaller than expected {expected_len}",
                 decoded.len()
             ),
         });
     }
-    Ok(&decoded[start..end])
+
+    let mut strides_elems = vec![1usize; rank];
+    for d in (0..rank.saturating_sub(1)).rev() {
+        strides_elems[d] = strides_elems[d + 1] * (chunk_shape[d + 1] as usize);
+    }
+
+    let mut base_elem = 0usize;
+    for &(ax, coord) in local_non_spatial {
+        base_elem = base_elem.saturating_add(coord * strides_elems[ax]);
+    }
+
+    let plane_bytes = ch * cw * elem_size;
+    // Zero-copy fast path for canonical (..., y, x) layout where y has stride C_x and x has stride 1.
+    if y_axis == rank - 2 && x_axis == rank - 1 {
+        let start = base_elem * elem_size;
+        let end = start + plane_bytes;
+        return Ok(Cow::Borrowed(&decoded[start..end]));
+    }
+
+    let mut out = Vec::with_capacity(plane_bytes);
+    let y_stride_bytes = strides_elems[y_axis] * elem_size;
+    let base_bytes = base_elem * elem_size;
+
+    // Row-contiguous fast path when x is the innermost axis (stride 1), e.g. [t, y, lev, x].
+    if x_axis == rank - 1 {
+        let row_bytes = cw * elem_size;
+        for ry in 0..ch {
+            let row_start = base_bytes + ry * y_stride_bytes;
+            out.extend_from_slice(&decoded[row_start..row_start + row_bytes]);
+        }
+        return Ok(Cow::Owned(out));
+    }
+
+    // General strided path for any arbitrary (y_axis, x_axis) layout, e.g. [t, y, x, band] or [x, y].
+    let x_stride_bytes = strides_elems[x_axis] * elem_size;
+    for ry in 0..ch {
+        let row_base = base_bytes + ry * y_stride_bytes;
+        for rx in 0..cw {
+            let px_off = row_base + rx * x_stride_bytes;
+            out.extend_from_slice(&decoded[px_off..px_off + elem_size]);
+        }
+    }
+    Ok(Cow::Owned(out))
 }
 
 /// Convert native-endian C-order 2-D chunk bytes (stride `tile_w`, rows `tile_h`) into a
@@ -1282,6 +1512,7 @@ mod tests {
             shape: vec![h, w],
             chunk_shape: vec![ch, cw],
             dtype,
+            string_dtype: None,
             endianness: Endianness::Little,
             fill_value: fill,
             codecs: vec![],
@@ -1411,6 +1642,7 @@ mod tests {
             shape: vec![36, 4, 4],
             chunk_shape: vec![12, 4, 4],
             dtype: SampleType::Float64,
+            string_dtype: None,
             endianness: crate::Endianness::Little,
             fill_value: Some(f64::NAN),
             codecs: vec![],
@@ -1419,14 +1651,7 @@ mod tests {
             attributes: attrs,
             order_f: false,
         };
-        let dims = ArrangedDims {
-            y_axis: 1,
-            x_axis: 2,
-            extra_axis: Some(0),
-            y_name: Some("y".into()),
-            x_name: Some("x".into()),
-            extra_name: Some("time".into()),
-        };
+        let dims = arrange_dims(&meta).unwrap();
 
         let mut store = MemoryStore::new();
         for tz in 0..3usize {
@@ -1535,5 +1760,198 @@ mod tests {
             den += (t - tm) * (t - tm);
         }
         assert!((src.sample_f64_checked(0, 1) - (num / den)).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn reads_4d_non_unit_chunks_and_5d_sharded_and_non_canonical_axes() {
+        // 1. 4-D [time=3, level=3, y=5, x=6] with chunks=[2, 2, 4, 4] (non-unit non-spatial & edge truncation)
+        let meta4 = ArrayMeta {
+            version: ZarrVersion::V3,
+            shape: vec![3, 3, 5, 6],
+            chunk_shape: vec![2, 2, 4, 4],
+            dtype: SampleType::Float32,
+            string_dtype: None,
+            endianness: Endianness::Little,
+            fill_value: Some(f64::NAN),
+            codecs: vec![],
+            chunk_key: ChunkKeyEncoding::Default { separator: '/' },
+            dimension_names: Some(vec![
+                Some("time".into()),
+                Some("level".into()),
+                Some("y".into()),
+                Some("x".into()),
+            ]),
+            attributes: Default::default(),
+            order_f: false,
+        };
+        let dims4 = arrange_dims(&meta4).unwrap();
+        let mut store4 = MemoryStore::new();
+        for ct in 0..2u64 {
+            for cl in 0..2u64 {
+                for cy in 0..2u64 {
+                    for cx in 0..2u64 {
+                        let mut buf = Vec::with_capacity(2 * 2 * 4 * 4 * 4);
+                        for lt in 0..2u64 {
+                            let gt = ct * 2 + lt;
+                            for ll in 0..2u64 {
+                                let gl = cl * 2 + ll;
+                                for ly in 0..4u64 {
+                                    let gy = cy * 4 + ly;
+                                    for lx in 0..4u64 {
+                                        let gx = cx * 4 + lx;
+                                        let val = (gt * 1000 + gl * 100 + gy * 10 + gx) as f32;
+                                        buf.extend_from_slice(&val.to_le_bytes());
+                                    }
+                                }
+                            }
+                        }
+                        store4.insert(format!("t/c/{ct}/{cl}/{cy}/{cx}"), buf);
+                    }
+                }
+            }
+        }
+        let wb4 = read_chunk_window_with_slices(
+            &store4,
+            "t",
+            &meta4,
+            &dims4,
+            &[(0, 2), (1, 1)],
+            0,
+            0,
+            6,
+            5,
+            4,
+        )
+        .await
+        .unwrap();
+        let refs4 = wb4.block_refs();
+        let src4 = wb4.as_band_source(&refs4);
+        assert_eq!(src4.sample_checked(5, 4), 2145.0);
+        assert_eq!(src4.sample_checked(0, 0), 2100.0);
+
+        // 2. Non-canonical 4-D [time=2, y=3, x=4, level=2] (y_axis=1, x_axis=2, non_spatial=[0,3])
+        let meta_nc = ArrayMeta {
+            version: ZarrVersion::V2,
+            shape: vec![2, 3, 4, 2],
+            chunk_shape: vec![2, 3, 4, 2],
+            dtype: SampleType::Int64,
+            string_dtype: None,
+            endianness: Endianness::Little,
+            fill_value: None,
+            codecs: vec![],
+            chunk_key: ChunkKeyEncoding::V2 { separator: '.' },
+            dimension_names: Some(vec![
+                Some("time".into()),
+                Some("lat".into()),
+                Some("lon".into()),
+                Some("level".into()),
+            ]),
+            attributes: Default::default(),
+            order_f: false,
+        };
+        let dims_nc = arrange_dims(&meta_nc).unwrap();
+        assert!(!dims_nc.is_canonical());
+        assert_eq!((dims_nc.y_axis, dims_nc.x_axis), (1, 2));
+        let mut store_nc = MemoryStore::new();
+        let mut nc_bytes = Vec::new();
+        for t in 0..2i64 {
+            for y in 0..3i64 {
+                for x in 0..4i64 {
+                    for l in 0..2i64 {
+                        let v = 10_000_000_000i64 + t * 1000 + l * 100 + y * 10 + x;
+                        nc_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+        store_nc.insert("nc/0.0.0.0", nc_bytes);
+        let wb_nc = read_chunk_window_with_slices(
+            &store_nc,
+            "nc",
+            &meta_nc,
+            &dims_nc,
+            &[(0, 1), (3, 1)],
+            0,
+            0,
+            4,
+            3,
+            1,
+        )
+        .await
+        .unwrap();
+        let refs_nc = wb_nc.block_refs();
+        let src_nc = wb_nc.as_band_source(&refs_nc);
+        assert_eq!(src_nc.sample_f64_checked(3, 2), 10_000_001_123.0);
+
+        // 3. 5-D sharded array [ens=2, time=2, lev=2, y=4, x=4] with index_location="start"
+        let s5_json = br#"{
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 2, 2, 4, 4],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 2, 2, 4, 4]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": "NaN",
+            "dimension_names": ["member", "time", "level", "y", "x"],
+            "codecs": [{
+                "name": "sharding_indexed",
+                "configuration": {
+                    "chunk_shape": [1, 1, 2, 2, 2],
+                    "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                    "index_location": "start"
+                }
+            }]
+        }"#;
+        let meta5 = ArrayMeta::from_v3(s5_json).unwrap();
+        let dims5 = arrange_dims(&meta5).unwrap();
+        // Shard 1 covers member=1, time=0..2, lev=0..2, y=0..4, x=0..4 -> chunks_per_shard = [1, 2, 1, 2, 2] = 8 inner chunks
+        let index_bytes = 8 * 16usize;
+        let mut shard_buf = vec![0u8; index_bytes];
+        let mut idx_table = Vec::with_capacity(8);
+        for it in 0..2u64 {
+            for iy in 0..2u64 {
+                for ix in 0..2u64 {
+                    let off = shard_buf.len() as u64;
+                    let mut inner = Vec::new();
+                    for ll in 0..2u64 {
+                        for ly in 0..2u64 {
+                            let gy = iy * 2 + ly;
+                            for lx in 0..2u64 {
+                                let gx = ix * 2 + lx;
+                                let v = (10_000 + it * 1000 + ll * 100 + gy * 10 + gx) as f32;
+                                inner.extend_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                    }
+                    let len = inner.len() as u64;
+                    shard_buf.extend_from_slice(&inner);
+                    idx_table.push((off, len));
+                }
+            }
+        }
+        for (i, (off, len)) in idx_table.iter().enumerate() {
+            shard_buf[i * 16..i * 16 + 8].copy_from_slice(&off.to_le_bytes());
+            shard_buf[i * 16 + 8..i * 16 + 16].copy_from_slice(&len.to_le_bytes());
+        }
+        let mut store5 = MemoryStore::new();
+        store5.insert("s5/c/1/0/0/0/0", shard_buf);
+        let wb5 = read_chunk_window_with_slices(
+            &store5,
+            "s5",
+            &meta5,
+            &dims5,
+            &[(0, 1), (1, 1), (2, 1)],
+            0,
+            0,
+            4,
+            4,
+            4,
+        )
+        .await
+        .unwrap();
+        let refs5 = wb5.block_refs();
+        let src5 = wb5.as_band_source(&refs5);
+        assert_eq!(src5.sample_checked(3, 2), 11123.0);
     }
 }

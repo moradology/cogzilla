@@ -11,7 +11,10 @@ use cogzilla_raster::Affine2D;
 use serde_json::Value;
 
 use crate::crs::{ZarrCrs, resolve_crs};
-use crate::{ArrayMeta, SampleType, GroupView, ZarrError, ZarrStore, decode_chunk_bytes};
+use crate::{
+    ArrayMeta, GroupView, SampleType, ZarrError, ZarrStore, arrange_dims, decode_chunk_bytes,
+    decode_string_chunk,
+};
 
 const X_NAMES: &[&str] = &["x", "X", "lon", "LON", "longitude", "LONGITUDE", "long"];
 const Y_NAMES: &[&str] = &["y", "Y", "lat", "LAT", "latitude", "LATITUDE"];
@@ -47,11 +50,12 @@ pub async fn resolve_geo(
     group: &GroupView<'_>,
     meta: &ArrayMeta,
 ) -> Result<ZarrGeo, ZarrError> {
-    meta.require_renderable_rank()?;
+    let dims = arrange_dims(meta)?;
     let crs = resolve_crs(group, meta)?;
 
-    // Reject explicit curvilinear 2-D `coordinates` before looking for 1-D axes.
-    check_not_curvilinear(group, meta)?;
+    // Reject explicit curvilinear 2-D spatial `coordinates` before looking for 1-D axes,
+    // while allowing 2-D+ non-spatial auxiliary coordinates (e.g. forecast `valid_time(init_time, lead_time)`).
+    check_not_curvilinear(group, &dims, meta)?;
 
     let (y_name, x_name) = find_xy_coord_names(group, meta)?;
     let y_meta = group.array(&y_name).ok_or_else(|| ZarrError::InvalidSelection {
@@ -79,11 +83,7 @@ pub async fn resolve_geo(
     let y_vals = read_coord_1d(store, &group.child_prefix(&y_name), y_meta).await?;
     let x_vals = read_coord_1d(store, &group.child_prefix(&x_name), x_meta).await?;
 
-    let (h, w) = if meta.rank() == 2 {
-        (meta.shape[0] as usize, meta.shape[1] as usize)
-    } else {
-        (meta.shape[1] as usize, meta.shape[2] as usize)
-    };
+    let (h, w) = (meta.shape[dims.y_axis] as usize, meta.shape[dims.x_axis] as usize);
     if y_vals.len() != h {
         return Err(ZarrError::IrregularGrid {
             dim: y_name,
@@ -273,12 +273,32 @@ fn check_regular_axis_with_dtype(
     Ok(step)
 }
 
-/// Read all chunks of a 1-D Zarr coordinate array into `Vec<f64>`.
-pub async fn read_coord_1d(
+/// Values decoded from a 1-D Zarr coordinate array (either numeric or string labels).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoordValues {
+    Numeric(Vec<f64>),
+    String(Vec<String>),
+}
+
+impl CoordValues {
+    pub fn len(&self) -> usize {
+        match self {
+            CoordValues::Numeric(v) => v.len(),
+            CoordValues::String(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Read all chunks of a 1-D Zarr coordinate array (numeric or string).
+pub async fn read_coord_1d_values(
     store: &dyn ZarrStore,
     array_prefix: &str,
     meta: &ArrayMeta,
-) -> Result<Vec<f64>, ZarrError> {
+) -> Result<CoordValues, ZarrError> {
     if meta.rank() != 1 {
         return Err(ZarrError::InvalidSelection {
             detail: format!("expected 1D coordinate array, got rank {}", meta.rank()),
@@ -293,6 +313,27 @@ pub async fn read_coord_1d(
     }
     let n_chunks = len.div_ceil(c);
     let prefix = array_prefix.trim_matches('/');
+    if meta.is_string() {
+        let mut out = Vec::with_capacity(len);
+        for ci in 0..n_chunks {
+            let rel = meta.chunk_key(&[ci as u64]);
+            let full_key = if prefix.is_empty() {
+                rel
+            } else {
+                format!("{prefix}/{rel}")
+            };
+            let valid_elems = (len - ci * c).min(c);
+            let Some(raw) = store.get(&full_key).await? else {
+                return Err(ZarrError::MissingChunk {
+                    chunk_key: full_key,
+                });
+            };
+            let mut decoded = decode_string_chunk(meta, &raw, &full_key, valid_elems)?;
+            out.append(&mut decoded);
+        }
+        return Ok(CoordValues::String(out));
+    }
+
     let mut keys = Vec::with_capacity(n_chunks);
     for ci in 0..n_chunks {
         let rel = meta.chunk_key(&[ci as u64]);
@@ -326,7 +367,19 @@ pub async fn read_coord_1d(
         let decoded = decode_chunk_bytes(meta, &raw, &full_key)?;
         append_native_as_f64(&decoded, meta.dtype, valid_elems, &mut out);
     }
-    Ok(out)
+    Ok(CoordValues::Numeric(out))
+}
+
+/// Read all chunks of a numeric 1-D Zarr coordinate array into `Vec<f64>`.
+pub async fn read_coord_1d(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+) -> Result<Vec<f64>, ZarrError> {
+    match read_coord_1d_values(store, array_prefix, meta).await? {
+        CoordValues::Numeric(v) => Ok(v),
+        CoordValues::String(_) => Err(ZarrError::UnsupportedSampleType(meta.dtype_label())),
+    }
 }
 
 fn append_native_as_f64(bytes: &[u8], dtype: SampleType, count: usize, out: &mut Vec<f64>) {
@@ -403,20 +456,41 @@ fn append_native_as_f64(bytes: &[u8], dtype: SampleType, count: usize, out: &mut
     }
 }
 
-fn check_not_curvilinear(group: &GroupView<'_>, meta: &ArrayMeta) -> Result<(), ZarrError> {
+fn check_not_curvilinear(
+    group: &GroupView<'_>,
+    dims: &crate::ArrangedDims,
+    meta: &ArrayMeta,
+) -> Result<(), ZarrError> {
     if let Some(coords) = meta.attributes.get("coordinates").and_then(Value::as_str) {
         for name in coords.split_whitespace() {
             if let Some(arr) = group.array(name)
                 && arr.rank() >= 2
             {
-                return Err(ZarrError::IrregularGrid {
-                    dim: name.to_string(),
-                    index: 0,
-                    detail: format!(
-                        "curvilinear {}D coordinate array {name:?} is not supported",
-                        arr.rank()
-                    ),
-                });
+                let axis = arr.attributes.get("axis").and_then(Value::as_str);
+                let std_name = arr.attributes.get("standard_name").and_then(Value::as_str);
+                let spatial_attr = matches!(axis, Some("X" | "Y"))
+                    || std_name.is_some_and(|s| X_STD_NAMES.contains(&s) || Y_STD_NAMES.contains(&s))
+                    || X_NAMES.contains(&name)
+                    || Y_NAMES.contains(&name);
+                let spans_spatial_dims = arr
+                    .dimension_names
+                    .as_ref()
+                    .is_some_and(|ad| {
+                        ad.iter().flatten().any(|d| {
+                            dims.x_name.as_deref() == Some(d.as_str())
+                                || dims.y_name.as_deref() == Some(d.as_str())
+                        })
+                    });
+                if spatial_attr || spans_spatial_dims || arr.dimension_names.is_none() {
+                    return Err(ZarrError::IrregularGrid {
+                        dim: name.to_string(),
+                        index: 0,
+                        detail: format!(
+                            "curvilinear {}D coordinate array {name:?} is not supported",
+                            arr.rank()
+                        ),
+                    });
+                }
             }
         }
     }
@@ -427,18 +501,13 @@ fn find_xy_coord_names(
     group: &GroupView<'_>,
     meta: &ArrayMeta,
 ) -> Result<(String, String), ZarrError> {
-    // 1. Spatial dimension names on the array itself (last two dims: [..., y, x]).
-    if let Some(names) = &meta.dimension_names
-        && names.len() >= 2
+    // 1. Spatial dimension names on the array itself (supports canonical and non-canonical axis orders).
+    if let Ok(dims) = arrange_dims(meta)
+        && let (Some(y), Some(x)) = (dims.y_name.as_deref(), dims.x_name.as_deref())
+        && group.array(y).is_some()
+        && group.array(x).is_some()
     {
-        let y_opt = names[names.len() - 2].as_deref();
-        let x_opt = names[names.len() - 1].as_deref();
-        if let (Some(y), Some(x)) = (y_opt, x_opt)
-            && group.array(y).is_some()
-            && group.array(x).is_some()
-        {
-            return Ok((y.to_string(), x.to_string()));
-        }
+        return Ok((y.to_string(), x.to_string()));
     }
 
     // 2. CF `axis` ("X"/"Y") or `standard_name` attributes on 1-D arrays in the group.
@@ -564,5 +633,38 @@ mod tests {
         let mut bad = x.clone();
         bad[500] += 0.05;
         assert!(check_regular_axis_with_dtype("lon", &bad, SampleType::Float32).is_err());
+    }
+
+    #[tokio::test]
+    async fn allows_non_spatial_2d_aux_coords_but_rejects_curvilinear_spatial_coords() {
+        let mut store = crate::MemoryStore::new();
+        let root = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {},
+            "consolidated_metadata": {
+                "kind": "inline",
+                "metadata": {
+                    "latitude": {"zarr_format":3,"node_type":"array","shape":[2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}},"codecs":["bytes"],"dimension_names":["latitude"],"attributes":{"axis":"Y"}},
+                    "longitude": {"zarr_format":3,"node_type":"array","shape":[2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2]}},"codecs":["bytes"],"dimension_names":["longitude"],"attributes":{"axis":"X"}},
+                    "valid_time": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"int64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":["bytes"],"dimension_names":["init_time","lead_time"],"attributes":{"standard_name":"time"}},
+                    "curv_lat": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float64","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":["bytes"],"dimension_names":["latitude","longitude"],"attributes":{"standard_name":"latitude"}},
+                    "temp": {"zarr_format":3,"node_type":"array","shape":[2,2,2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,1,2,2]}},"codecs":["bytes"],"dimension_names":["init_time","lead_time","latitude","longitude"],"attributes":{"coordinates":"valid_time"}},
+                    "curv_var": {"zarr_format":3,"node_type":"array","shape":[2,2],"data_type":"float32","chunk_grid":{"name":"regular","configuration":{"chunk_shape":[2,2]}},"codecs":["bytes"],"dimension_names":["latitude","longitude"],"attributes":{"coordinates":"curv_lat"}}
+                }
+            }
+        });
+        store.insert("zarr.json", serde_json::to_vec(&root).unwrap());
+        let h = crate::ZarrHierarchy::open(&store).await.unwrap();
+        let g = h.group(None).unwrap();
+
+        let t = g.array("temp").unwrap();
+        let d = arrange_dims(t).unwrap();
+        check_not_curvilinear(&g, &d, t).unwrap();
+
+        let c = g.array("curv_var").unwrap();
+        let dc = arrange_dims(c).unwrap();
+        let err = check_not_curvilinear(&g, &dc, c).unwrap_err();
+        assert!(matches!(err, ZarrError::IrregularGrid { .. }), "{err}");
     }
 }

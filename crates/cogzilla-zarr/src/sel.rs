@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::{ArrayMeta, ZarrError};
+use crate::{ArrayMeta, CoordValues, ZarrError};
 
 /// Selection method matching `xarray.Dataset.sel(method=...)` and `titiler.xarray`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,6 +202,49 @@ impl CfTimeUnits {
         let sec_of_day = (dt.hour as i64) * 3600 + (dt.minute as i64) * 60 + (dt.second as i64);
         let delta_secs = (days - self.ref_days) * 86400 + (sec_of_day - self.ref_sec_of_day);
         Ok((delta_secs as f64) / self.step_seconds)
+    }
+}
+
+/// Resolve a [`SelDimSpec`] against either numeric or string 1-D coordinate values.
+///
+/// Approximate methods (`nearest`, `pad`, `backfill`) are refused on string coordinates.
+pub fn resolve_sel_indices_values(
+    spec: &SelDimSpec,
+    coords: &CoordValues,
+    cf_time: Option<&CfTimeUnits>,
+) -> Result<Vec<usize>, ZarrError> {
+    match coords {
+        CoordValues::Numeric(vals) => resolve_sel_indices(spec, vals, cf_time),
+        CoordValues::String(strs) => {
+            if strs.is_empty() {
+                return Err(ZarrError::InvalidSel {
+                    detail: format!("coordinate array for dimension {:?} is empty", spec.dim),
+                });
+            }
+            if spec.method != SelMethod::Exact {
+                return Err(ZarrError::InvalidSel {
+                    detail: format!(
+                        "sel method {:?} is not supported for string dimension {:?}; use exact value match",
+                        spec.method, spec.dim
+                    ),
+                });
+            }
+            let min = strs.first().cloned().unwrap_or_default();
+            let max = strs.last().cloned().unwrap_or_default();
+            let mut indices = Vec::with_capacity(spec.values.len());
+            for raw_val in &spec.values {
+                let idx = strs.iter().position(|s| s == raw_val).ok_or_else(|| {
+                    ZarrError::SelOutOfRange {
+                        dim: spec.dim.clone(),
+                        requested: raw_val.clone(),
+                        min: min.clone(),
+                        max: max.clone(),
+                    }
+                })?;
+                indices.push(idx);
+            }
+            Ok(indices)
+        }
     }
 }
 
@@ -593,6 +636,7 @@ mod tests {
             shape: vec![6],
             chunk_shape: vec![6],
             dtype: SampleType::Int64,
+            string_dtype: None,
             endianness: Endianness::Little,
             fill_value: None,
             codecs: vec![],
@@ -733,5 +777,27 @@ mod tests {
             resolve_sel_range_indices(&out_range[0], &coords, Some(&cf)),
             Err(ZarrError::SelOutOfRange { .. })
         ));
+    }
+
+    #[test]
+    fn string_coordinates_support_exact_match_and_refuse_nearest_or_missing() {
+        let coords = CoordValues::String(vec![
+            "ctrl".to_string(),
+            "ens01".to_string(),
+            "ens02".to_string(),
+        ]);
+        let ok_spec = parse_sel_params(&["member=ens01".into()]).unwrap();
+        assert_eq!(
+            resolve_sel_indices_values(&ok_spec[0], &coords, None).unwrap(),
+            vec![1]
+        );
+
+        let near_spec = parse_sel_params(&["member=nearest::ens01".into()]).unwrap();
+        let err_near = resolve_sel_indices_values(&near_spec[0], &coords, None).unwrap_err();
+        assert!(matches!(err_near, ZarrError::InvalidSel { .. }), "{err_near}");
+
+        let miss_spec = parse_sel_params(&["member=ens99".into()]).unwrap();
+        let err_miss = resolve_sel_indices_values(&miss_spec[0], &coords, None).unwrap_err();
+        assert!(matches!(err_miss, ZarrError::SelOutOfRange { .. }), "{err_miss}");
     }
 }
