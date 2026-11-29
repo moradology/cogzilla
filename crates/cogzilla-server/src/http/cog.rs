@@ -190,6 +190,25 @@ where
                 return error_to_http_response(&EngineError::Io(e));
             }
             engine.sync_tile_cache_epoch();
+            if let (Some(z), Some(x), Some((y, sc, Some("geojson")))) = (
+                parse_u8_like(zs),
+                parse_u32_like(xs),
+                parse_y_scale_ext(ys),
+            ) {
+                let cached = engine
+                    .tile_cache
+                    .get_or_render(cache_key, || {
+                        contours::handle_cog_contour_tile(
+                            &engine,
+                            &pq,
+                            tms,
+                            TileCoord { z, x, y },
+                            sc,
+                        )
+                    })
+                    .await;
+                return to_http_response_cached(&engine, cached, if_none_match);
+            }
             let pq_orig = &pq;
             let cached = engine
                 .tile_cache
@@ -880,6 +899,8 @@ where
             analytics::handle_cog_profile(&engine, &pq, raw_query, &body_bytes).await
         }
         .await,
+        // GET /cog/contours (GeoJSON MultiLineString vector isolines)
+        (Method::GET, ["contours"]) => contours::handle_cog_contours(&engine, &pq).await,
 
         // 10. GET /cog/point/{lon},{lat} (supports coord_crs=EPSG:3857 and multi-URL stacking)
         (Method::GET, ["point", coord]) => async {
@@ -1420,7 +1441,7 @@ where
         (_, ["feature", _]) | (_, ["points"]) | (_, ["profile"]) => {
             Err(EngineError::MethodNotAllowed("POST"))
         }
-        (_, ["info"] | ["info.geojson"] | ["bounds"] | ["validate"] | ["stac"] | ["tiles"] | ["tiles", ..] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["wms"] | ["viewer"] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
+        (_, ["info"] | ["info.geojson"] | ["bounds"] | ["validate"] | ["stac"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["wms"] | ["viewer"] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
             Err(EngineError::MethodNotAllowed("GET, HEAD"))
         }
 

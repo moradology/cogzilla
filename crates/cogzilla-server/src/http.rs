@@ -19,6 +19,7 @@ use hyper::{Method, Request, Response, StatusCode};
 pub(crate) mod algorithm_math;
 mod analytics;
 mod cog;
+mod contours;
 mod algorithm_params;
 #[cfg(feature = "pgstac")]
 mod pgstac;
@@ -533,26 +534,28 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
     let is_tileset_meta = matches!(segs[0], "cog" | "stac" | "mosaicjson")
         && segs.get(1) == Some(&"tiles")
         && segs.len() <= 3;
+    let is_geojson_tile =
+        route("tiles") && segs.last().is_some_and(|s| s.ends_with(".geojson"));
     if family != "colorMaps"
         && let Some(k) = has(&["orientation"]) {
             return Err(format!("parameter '{k}' is only supported on /colorMaps routes"));
         }
-    if !(route("preview") || route("bbox") || route("feature") || is_ogc_map || route("wms") || route("statistics") || family == "colorMaps")
+    if !(route("preview") || route("bbox") || route("feature") || route("contours") || is_ogc_map || route("wms") || route("statistics") || family == "colorMaps")
         && let Some(k) = has(&["width", "height"]) {
             return Err(format!(
-                "parameter '{k}' is only supported on preview, bbox, feature, map, wms, statistics, and colorMaps routes"
+                "parameter '{k}' is only supported on preview, bbox, feature, contours, map, wms, statistics, and colorMaps routes"
             ));
         }
-    if !(route("preview") || route("bbox") || route("feature") || is_ogc_map || route("statistics"))
+    if !(route("preview") || route("bbox") || route("feature") || route("contours") || is_geojson_tile || is_ogc_map || route("statistics"))
         && let Some(k) = has(&["dst_crs"]) {
             return Err(format!(
-                "parameter '{k}' is only supported on preview, bbox, feature, map, and statistics routes"
+                "parameter '{k}' is only supported on preview, bbox, feature, contours, map, and statistics routes"
             ));
         }
-    if !(route("bounds") || route("info") || is_ogc_map || route("wms") || is_tileset_meta)
+    if !(route("bounds") || route("info") || route("contours") || is_ogc_map || route("wms") || is_tileset_meta)
         && let Some(k) = has(&["crs"]) {
             return Err(format!(
-                "parameter '{k}' is only supported on bounds, info, tiles, map, and wms routes"
+                "parameter '{k}' is only supported on bounds, info, contours, tiles, map, and wms routes"
             ));
         }
     if route("statistics") || route("asset_statistics") {
@@ -575,7 +578,7 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
         if let Some(k) = has(&["algorithm"]) {
             return Err(format!("parameter '{k}' is not supported on point/profile routes"));
         }
-    } else if !(route("bbox") || route("feature") || route("statistics") || (segs[0] == "mosaicjson" && route("assets")))
+    } else if !(route("bbox") || route("feature") || route("statistics") || route("contours") || (segs[0] == "mosaicjson" && route("assets")))
         && let Some(k) = has(&["coord_crs"]) {
             return Err(format!("parameter '{k}' is not supported on this route"));
         }

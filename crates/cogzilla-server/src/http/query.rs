@@ -359,6 +359,11 @@ pub(crate) struct ParsedQuery {
     pub(super) speckle_window: u8,
     pub(super) speckle_looks: f32,
     pub(super) speckle_to_db: bool,
+    /// Optional explicit `f64` contour levels (`increment`, `minz`, `maxz`) from top-level query
+    /// parameters or `algorithm_params` for lossless vector contour extraction (#734).
+    pub(super) contour_increment_f64: Option<f64>,
+    pub(super) contour_minz_f64: Option<f64>,
+    pub(super) contour_maxz_f64: Option<f64>,
     pub(crate) cast_dtype: Option<String>,
     /// `algorithm_params` as given, when it is a JSON object.
     pub(super) algorithm_params: Option<serde_json::Map<String, serde_json::Value>>,
@@ -715,6 +720,9 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         speckle_window: 7,
         speckle_looks: 1.0,
         speckle_to_db: false,
+        contour_increment_f64: None,
+        contour_minz_f64: None,
+        contour_maxz_f64: None,
         cast_dtype: None,
         algorithm_params: None,
         algorithm_error: None,
@@ -888,6 +896,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                         }
                         if let Some(x) = number("increment").filter(|x| *x > 0.0) {
                             pq.contour_increment = x as f32;
+                            pq.contour_increment_f64 = Some(x);
                         }
                         if let Some(t) = number("thickness").filter(|t| (0.0..=10.0).contains(t)) {
                             pq.contour_thickness = t as u32;
@@ -895,6 +904,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                         if let Some(x) = number("minz") {
                             pq.contour_minz = x as f32;
                             pq.minz_opt = Some(x as f32);
+                            pq.contour_minz_f64 = Some(x);
                         }
                         if let Some(b) = number("buffer").filter(|b| (0.0..=99.0).contains(b)) {
                             pq.alg_buffer = Some(b as f32);
@@ -902,6 +912,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                         if let Some(x) = number("maxz") {
                             pq.contour_maxz = x as f32;
                             pq.maxz_opt = Some(x as f32);
+                            pq.contour_maxz_f64 = Some(x);
                         }
                         if let Some(b) = number("blend_intensity") {
                             pq.blend_intensity = (b as f32).clamp(0.0, 1.0);
@@ -993,6 +1004,37 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                     pq.tpi_radius = r as u8;
                 } else {
                     bad("expected an integer between 1 and 32");
+                }
+            }
+            "increment" => {
+                if let Ok(x) = percent_decode(v).trim().parse::<f64>()
+                    && x.is_finite()
+                    && x > 0.0
+                {
+                    pq.contour_increment = x as f32;
+                    pq.contour_increment_f64 = Some(x);
+                } else {
+                    bad("expected finite contour increment > 0");
+                }
+            }
+            "minz" => {
+                if let Ok(x) = percent_decode(v).trim().parse::<f64>()
+                    && x.is_finite()
+                {
+                    pq.contour_minz = x as f32;
+                    pq.contour_minz_f64 = Some(x);
+                } else {
+                    bad("expected finite number");
+                }
+            }
+            "maxz" => {
+                if let Ok(x) = percent_decode(v).trim().parse::<f64>()
+                    && x.is_finite()
+                {
+                    pq.contour_maxz = x as f32;
+                    pq.contour_maxz_f64 = Some(x);
+                } else {
+                    bad("expected finite number");
                 }
             }
             "bidx" | "indexes" => {
