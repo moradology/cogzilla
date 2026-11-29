@@ -122,6 +122,23 @@ jobs:
           cargo clippy -p cogzilla-server --no-default-features --all-targets --locked -- -D warnings -A clippy::chunks_exact_to_as_chunks
           cargo clippy -p cogzilla-lambda --all-targets --locked -- -D warnings -A clippy::chunks_exact_to_as_chunks
 
+  wasm32:
+    name: WASM32 Build Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Check wasm32-clean crates and cogzilla-wasm
+        run: |
+          cargo check -p cogzilla-tms --target wasm32-unknown-unknown --locked
+          cargo check -p cogzilla-codec -p cogzilla-kernel --no-default-features --target wasm32-unknown-unknown --locked
+          cargo check -p cogzilla-io --target wasm32-unknown-unknown --locked
+          cargo check -p cogzilla-io --no-default-features --target wasm32-unknown-unknown --locked
+          cargo check -p cogzilla-wasm --target wasm32-unknown-unknown --locked
+
   deny:
     name: Security & License Audit
     runs-on: ubuntu-latest
