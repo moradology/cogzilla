@@ -9349,9 +9349,37 @@ async fn lupton_rgb_highlight_preservation_and_spectral_presets() {
     assert!((rb - 3.0).abs() < 0.08, "R/B ratio shifted: {rb} ({lup_bright:?})");
     assert!(lup_dark[0] >= 12 && lup_dark[0] > lup_dark[1], "dark water crushed: {lup_dark:?}");
 
-    // Test Lupton + ColorFormula composition & PNG output on real Landsat C2 STAC fixture.
-    let landsat_stac = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+    // Test Lupton + ColorFormula composition & PNG output on real Landsat C2 STAC fixture
+    // (or a self-contained synthetic 3-asset STAC item when benches/fixtures is absent in CI).
+    let landsat_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../benches/fixtures/landsat_c2_stac.json");
+    let landsat_stac = if landsat_fixture.exists() {
+        landsat_fixture
+    } else {
+        let r_path = tmp.join("stac_red.tif");
+        let g_path = tmp.join("stac_green.tif");
+        let b_path = tmp.join("stac_blue.tif");
+        write_u16_tif(&r_path, w, h, 1, 1, &vec![14_000u16; npix]);
+        write_u16_tif(&g_path, w, h, 1, 1, &vec![11_000u16; npix]);
+        write_u16_tif(&b_path, w, h, 1, 1, &vec![8_500u16; npix]);
+        let stac_path = tmp.join("synthetic_landsat_stac.json");
+        let item = serde_json::json!({
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": "synthetic-landsat",
+            "bbox": [-122.0, 46.0, -121.0, 47.0],
+            "geometry": null,
+            "properties": {"datetime": "2025-01-01T00:00:00Z"},
+            "links": [],
+            "assets": {
+                "red": {"href": r_path.display().to_string(), "type": "image/tiff"},
+                "green": {"href": g_path.display().to_string(), "type": "image/tiff"},
+                "blue": {"href": b_path.display().to_string(), "type": "image/tiff"}
+            }
+        });
+        std::fs::write(&stac_path, item.to_string()).unwrap();
+        stac_path
+    };
     let stac_lin = client
         .get(format!(
             "{base}/stac/preview.png?url={}&assets=red&assets=green&assets=blue&rescale=7500,14500&max_size=256",
@@ -9478,9 +9506,18 @@ async fn lupton_rgb_highlight_preservation_and_spectral_presets() {
         assert!(max_diff < 1e-5, "{preset} vs {explicit}: max_diff={max_diff}");
     }
 
-    // Verify OPERA RTC-S1 real COGs with expression=rvi & expression=rfdi via /stac/statistics.
-    let vv = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benches/fixtures/opera_rtc_s1_VV.tif");
-    let vh = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benches/fixtures/opera_rtc_s1_VH.tif");
+    // Verify OPERA RTC-S1 real COGs (or synthetic VV/VH COGs in CI) with expression=rvi & expression=rfdi via /stac/statistics.
+    let vv_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benches/fixtures/opera_rtc_s1_VV.tif");
+    let vh_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benches/fixtures/opera_rtc_s1_VH.tif");
+    let (vv, vh) = if vv_fixture.exists() && vh_fixture.exists() {
+        (vv_fixture, vh_fixture)
+    } else {
+        let vv_syn = tmp.join("sar_vv.tif");
+        let vh_syn = tmp.join("sar_vh.tif");
+        write_u16_tif(&vv_syn, w, h, 1, 1, &vec![3000u16; npix]);
+        write_u16_tif(&vh_syn, w, h, 1, 1, &vec![1000u16; npix]);
+        (vv_syn, vh_syn)
+    };
     let info_vv: serde_json::Value = serde_json::from_slice(
         &client
             .get(format!("{base}/cog/bounds?url={}", vv.display()))
