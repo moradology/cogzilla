@@ -586,6 +586,158 @@ fn add_family_routes(
     }
 }
 
+fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
+    let tag = "PMTiles";
+    let url_p = q_str("url", true, "PMTiles v3 archive path or HTTP/S3/GCS/Azure URL");
+    let enc_p = q_str(
+        "terrain_encoding",
+        false,
+        "Terrain elevation encoding override (terrarium or terrainrgb)",
+    );
+
+    // Info & Bounds
+    {
+        let mut info_p = vec![url_p.clone(), enc_p.clone()];
+        info_p.push(q_str("crs", false, "Target CRS for bounds"));
+        paths.insert(
+            "/pmtiles/info".into(),
+            json!({ "get": op(tag, "PMTiles archive header, metadata & capabilities", vec![url_p.clone(), enc_p.clone()], "application/json") }),
+        );
+        paths.insert(
+            "/pmtiles/info.geojson".into(),
+            json!({ "get": op(tag, "PMTiles GeoJSON metadata", info_p, "application/geo+json") }),
+        );
+        paths.insert(
+            "/pmtiles/bounds".into(),
+            json!({ "get": op(tag, "PMTiles bounds", vec![url_p.clone(), q_str("crs", false, "Target CRS for bounds")], "application/json") }),
+        );
+    }
+
+    // Tiles (zero-decode pass-through + dynamic terrain/raster rendering)
+    let tile_query = || -> Vec<Value> {
+        let mut v = vec![url_p.clone(), enc_p.clone()];
+        v.extend(common_band_render_params());
+        v.push(q_int("tilesize", "Output tile pixel dimension"));
+        v
+    };
+    let tile_coords = |with_tms: bool| -> Vec<Value> {
+        let mut v = Vec::new();
+        if with_tms {
+            v.push(path_param("tileMatrixSetId", "string", "TileMatrixSet identifier (WebMercatorQuad)"));
+        }
+        v.push(path_param("z", "integer", "Tile zoom level"));
+        v.push(path_param("x", "integer", "Tile column"));
+        v.push(path_param("y", "integer", "Tile row"));
+        v
+    };
+    for (with_tms, tms_prefix) in [(false, ""), (true, "/{tileMatrixSetId}")] {
+        {
+            let mut p = tile_coords(with_tms);
+            p.extend(tile_query());
+            p.push(q_str("format", false, "Output image format override (png, jpg, webp, tif, npy)"));
+            paths.insert(
+                format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}"),
+                json!({ "get": op(tag, "Serve or dynamically render PMTiles tile (auto format)", p, "image/png") }),
+            );
+        }
+        {
+            let mut p = tile_coords(with_tms);
+            p.push(path_param("format", "string", "Output image format (png, jpg, webp, tif, npy)"));
+            p.extend(tile_query());
+            paths.insert(
+                format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}.{{format}}"),
+                json!({ "get": op(tag, "Serve or dynamically render PMTiles tile", p, "image/png") }),
+            );
+        }
+        {
+            let mut p = tile_coords(with_tms);
+            p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
+            p.extend(tile_query());
+            p.push(q_str("format", false, "Output image format override (png, jpg, webp, tif, npy)"));
+            paths.insert(
+                format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}@{{scale}}x"),
+                json!({ "get": op(tag, "Serve or dynamically render scaled PMTiles tile (auto format)", p, "image/png") }),
+            );
+        }
+        {
+            let mut p = tile_coords(with_tms);
+            p.push(path_param("scale", "integer", "Tile scale factor (1..4)"));
+            p.push(path_param("format", "string", "Output image format (png, jpg, webp, tif, npy)"));
+            p.extend(tile_query());
+            paths.insert(
+                format!("/pmtiles/tiles{tms_prefix}/{{z}}/{{x}}/{{y}}@{{scale}}x.{{format}}"),
+                json!({ "get": op(tag, "Serve or dynamically render scaled PMTiles tile", p, "image/png") }),
+            );
+        }
+    }
+
+    // TileJSON, map.html, WMTSCapabilities.xml
+    let tj_query = || -> Vec<Value> {
+        let mut v = vec![url_p.clone(), enc_p.clone()];
+        v.extend(common_band_render_params());
+        v.extend(tms_tilejson_params());
+        v
+    };
+    {
+        let mut p = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier (WebMercatorQuad)")];
+        p.extend(tj_query());
+        paths.insert(
+            "/pmtiles/{tileMatrixSetId}/tilejson.json".into(),
+            json!({ "get": op(tag, "PMTiles TileJSON 3.0", p, "application/json") }),
+        );
+        paths.insert(
+            "/pmtiles/tilejson.json".into(),
+            json!({ "get": op(tag, "PMTiles TileJSON 3.0 (WebMercatorQuad)", tj_query(), "application/json") }),
+        );
+    }
+    {
+        let mut p = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier (WebMercatorQuad)")];
+        p.extend(tj_query());
+        paths.insert(
+            "/pmtiles/{tileMatrixSetId}/map.html".into(),
+            json!({ "get": op(tag, "PMTiles interactive map viewer", p, "text/html") }),
+        );
+        paths.insert(
+            "/pmtiles/map.html".into(),
+            json!({ "get": op(tag, "PMTiles interactive map viewer (WebMercatorQuad)", tj_query(), "text/html") }),
+        );
+    }
+    {
+        let mut wq = vec![url_p.clone(), enc_p.clone()];
+        wq.extend(common_band_render_params());
+        wq.extend(wmts_params());
+        paths.insert(
+            "/pmtiles/WMTSCapabilities.xml".into(),
+            json!({ "get": op(tag, "PMTiles OGC WMTS Capabilities (WebMercatorQuad)", wq.clone(), "application/xml") }),
+        );
+        let mut wp = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier (WebMercatorQuad)")];
+        wp.extend(wq);
+        paths.insert(
+            "/pmtiles/{tileMatrixSetId}/WMTSCapabilities.xml".into(),
+            json!({ "get": op(tag, "PMTiles OGC WMTS Capabilities", wp, "application/xml") }),
+        );
+    }
+
+    // Point query (elevation or raster RGB)
+    {
+        let mut p = vec![
+            path_param("lon", "number", "Longitude or X coordinate"),
+            path_param("lat", "number", "Latitude or Y coordinate"),
+            url_p,
+            enc_p,
+        ];
+        p.push(q_int("z", "Tile zoom level override (defaults to archive max_zoom)"));
+        p.push(q_arr("bidx", "integer", false, "1-based band indexes"));
+        p.push(q_str("expression", false, "Band math expression"));
+        p.push(q_str("nodata", false, "Override nodata value"));
+        p.push(q_str("coord_crs", false, "CRS of lon,lat coordinates (default EPSG:4326)"));
+        paths.insert(
+            "/pmtiles/point/{lon},{lat}".into(),
+            json!({ "get": op(tag, "Sample elevation or raster pixel values at lon,lat from PMTiles", p, "application/json") }),
+        );
+    }
+}
+
 pub fn build_openapi_spec() -> Value {
     let mut paths = Map::new();
 
@@ -850,12 +1002,15 @@ pub fn build_openapi_spec() -> Value {
         ], "application/json") }),
     );
 
+    // PMTiles family (/pmtiles/*): cloud-native Raster & Terrain PMTiles v3
+    add_pmtiles_routes(&mut paths);
+
     json!({
         "openapi": "3.1.0",
         "info": {
             "title": "cogzilla",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Zero-GDAL Rust + SIMD drop-in TiTiler COG, STAC, MosaicJSON & Zarr tile server"
+            "description": "Zero-GDAL Rust + SIMD drop-in TiTiler COG, STAC, MosaicJSON, Zarr & PMTiles tile server"
         },
         "paths": Value::Object(paths),
         "components": {

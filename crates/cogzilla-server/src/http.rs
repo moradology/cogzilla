@@ -29,6 +29,7 @@ mod asset_query_pins;
 mod metrics;
 mod mosaicjson;
 mod paint;
+mod pmtiles;
 mod html;
 pub(crate) mod pixel_selection;
 #[cfg(feature = "pgstac")]
@@ -6227,6 +6228,7 @@ where
         engine.stac_cache.clear();
         engine.mosaicjson_cache.clear();
         zarr::clear_zarr_cache();
+        pmtiles::clear_pmtiles_cache();
         #[cfg(feature = "pgstac")]
         if let Some(pg) = engine.pgstac() {
             pg.clear_caches();
@@ -6762,6 +6764,14 @@ where
     if let query::FamilyParams::Zarr(zp) = req_family {
         let sub = &segs[1..];
         return Ok(Box::pin(zarr::handle(req_ctx, method, sub, pq, *zp, req)).await);
+    }
+
+    // ------------------------------------------------------------------------
+    // PMTiles API: /pmtiles/* (Raster & Terrain PMTiles v3)
+    // ------------------------------------------------------------------------
+    if let query::FamilyParams::PmTiles(pp) = req_family {
+        let sub = &segs[1..];
+        return Ok(Box::pin(pmtiles::handle(req_ctx, method, sub, pq, pp, req)).await);
     }
 
     // ------------------------------------------------------------------------

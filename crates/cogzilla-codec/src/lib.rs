@@ -1,5 +1,6 @@
 pub mod jxl;
 pub mod lzw;
+pub mod png;
 pub mod predictor;
 pub mod slab;
 
@@ -9,6 +10,7 @@ use cogzilla_raster::SampleType;
 use cogzilla_tiff::{ByteOrder, Compression, IfdMeta, MaskIfdMeta, PlanarConfig, Predictor};
 use thiserror::Error;
 
+pub use png::{decode_png_image, decode_png_rgba};
 pub use predictor::quantize_f16_nodata;
 pub use slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
 
@@ -184,6 +186,8 @@ pub enum CodecError {
     Lzw(&'static str),
     #[error("JPEG decompression failed: {0}")]
     Jpeg(String),
+    #[error("PNG decompression failed: {0}")]
+    Png(String),
     #[error("WebP decompression failed")]
     Webp,
     #[error("LERC decompression failed: {0}")]
@@ -428,9 +432,459 @@ pub fn brotli_to_vec(src: &[u8], max_bytes: usize) -> Result<Vec<u8>, CodecError
     Ok(out)
 }
 
+/// Decompress a Zstd frame with an upper bound `max_out_bytes`, using an exponential growth loop
+/// when the frame header omits `content_size` (`ZSTD_CONTENTSIZE_UNKNOWN`).
+pub fn decompress_zstd_limited(src: &[u8], max_out_bytes: usize) -> Result<Vec<u8>, CodecError> {
+    if max_out_bytes == 0 {
+        return Err(CodecError::ZstdHeader("zstd payload exceeds 0 B limit"));
+    }
+    validate_zstd_header(src, max_out_bytes)?;
+    // SAFETY: `validate_zstd_header` checked `src.len() >= 4` and non-error header.
+    let content_size =
+        unsafe { zstd_sys::ZSTD_getFrameContentSize(src.as_ptr().cast(), src.len()) };
+    if content_size != zstd_sys::ZSTD_CONTENTSIZE_UNKNOWN as u64 {
+        let exact = usize::try_from(content_size).unwrap_or(max_out_bytes).min(max_out_bytes);
+        let cap = exact.max(1);
+        let mut dst = vec![0u8; cap];
+        let n = zstd_into(src, &mut dst)?;
+        dst.truncate(n);
+        return Ok(dst);
+    }
+    let mut cap = src
+        .len()
+        .saturating_mul(8)
+        .clamp(4096usize.min(max_out_bytes), max_out_bytes);
+    loop {
+        let mut dst = vec![0u8; cap];
+        let res = CODEC_STATE.with(|cell| {
+            let state = cell.borrow_mut();
+            // SAFETY: `state.zstd_dctx` is valid, `dst` has `cap` writable bytes, `src` is valid.
+            let rc = unsafe {
+                zstd_sys::ZSTD_decompressDCtx(
+                    state.zstd_dctx,
+                    dst.as_mut_ptr().cast(),
+                    dst.len(),
+                    src.as_ptr().cast(),
+                    src.len(),
+                )
+            };
+            // SAFETY: `ZSTD_isError` inspects return code only.
+            if unsafe { zstd_sys::ZSTD_isError(rc) } == 0 {
+                Ok(rc)
+            } else {
+                // SAFETY: `ZSTD_getErrorCode` inspects return code only.
+                let err_code = unsafe { zstd_sys::ZSTD_getErrorCode(rc) };
+                Err((rc, err_code))
+            }
+        });
+        match res {
+            Ok(n) => {
+                dst.truncate(n);
+                return Ok(dst);
+            }
+            Err((_, zstd_sys::ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall)) if cap < max_out_bytes => {
+                cap = cap.saturating_mul(2).min(max_out_bytes);
+            }
+            Err((rc, zstd_sys::ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall)) => {
+                let _ = rc;
+                return Err(CodecError::SizeMismatch {
+                    expected: max_out_bytes,
+                    got: max_out_bytes.saturating_add(1),
+                });
+            }
+            Err((rc, _)) => return Err(CodecError::Zstd(rc)),
+        }
+    }
+}
+
 /// Hard upper bound on a single decoded TIFF tile/strip (128 MiB) to prevent integer wrap
 /// overflows and zip-bomb OOMs on hostile remote GeoTIFFs.
-const MAX_DECODED_TILE_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_DECODED_TILE_BYTES: usize = 128 * 1024 * 1024;
+
+/// Format hint for standalone compressed raster tile payloads (e.g. PMTiles).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormatHint {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+/// Decoded single raster image payload (`1` Gray, `3` RGB, or `4` RGBA interleaved `u8` channels).
+#[derive(Clone, Debug)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub channels: u8,
+    pub pixels: Vec<u8>,
+}
+
+/// RGB DEM terrain elevation encoding standard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TerrainEncoding {
+    /// Mapzen Terrarium (`(R * 256 + G + B / 256) - 32768` meters).
+    Terrarium,
+    /// Mapbox Terrain-RGB (`-10000 + ((R * 65536 + G * 256 + B) * 0.1)` meters).
+    TerrainRgb,
+}
+
+/// Decode a standalone JPEG tile payload into [`DecodedImage`] (`1` Gray, `3` RGB, or `4` RGBA).
+pub fn decode_jpeg_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+
+    let opts = DecoderOptions::default()
+        .set_max_width(16_384)
+        .set_max_height(16_384);
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(src, opts);
+    dec.decode_headers()
+        .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
+    let (jw, jh) = dec
+        .dimensions()
+        .ok_or_else(|| CodecError::Jpeg("JPEG header missing dimensions".into()))?;
+    if jw == 0 || jh == 0 || jw > 16_384 || jh > 16_384 {
+        return Err(CodecError::Jpeg(format!("invalid JPEG dimensions {jw}x{jh}")));
+    }
+    let in_cs = dec.get_input_colorspace().unwrap_or(ColorSpace::YCbCr);
+    let (out_cs, channels): (ColorSpace, u8) = match in_cs.num_components() {
+        1 => (ColorSpace::Luma, 1),
+        4 => (in_cs, 4),
+        _ => (ColorSpace::RGB, 3),
+    };
+    let expected = jw
+        .checked_mul(jh)
+        .and_then(|px| px.checked_mul(channels as usize))
+        .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
+        .ok_or_else(|| {
+            CodecError::Jpeg(format!(
+                "JPEG dimensions {jw}x{jh}x{channels} exceed max decoded tile size"
+            ))
+        })?;
+    dec.set_options(opts.jpeg_set_out_colorspace(out_cs));
+    let mut pixels = vec![0u8; expected];
+    let out_len = dec.output_buffer_size().unwrap_or(expected);
+    if out_len == expected {
+        dec.decode_into(&mut pixels)
+            .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
+    } else {
+        let decoded = dec
+            .decode()
+            .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
+        if decoded.len() < expected {
+            return Err(CodecError::Jpeg(format!(
+                "decoded JPEG buffer too small: {} < {expected}",
+                decoded.len()
+            )));
+        }
+        pixels.copy_from_slice(&decoded[..expected]);
+    }
+    Ok(DecodedImage {
+        width: jw as u32,
+        height: jh as u32,
+        channels,
+        pixels,
+    })
+}
+
+/// Shared TIFF/standalone JPEG decode into a pre-sized `raw_slice` (`tile_w * tile_h * bands_in_tile`).
+fn decode_jpeg_into_buf(
+    jpeg_bytes: &[u8],
+    tile_w: usize,
+    tile_h: usize,
+    bands_in_tile: usize,
+    photometric: u16,
+    raw_slice: &mut [u8],
+) -> Result<(), CodecError> {
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+
+    let expected_bytes = raw_slice.len();
+    let opts = DecoderOptions::default()
+        .set_max_width(tile_w.next_multiple_of(16))
+        .set_max_height(tile_h.next_multiple_of(16));
+    let mut dec = zune_jpeg::JpegDecoder::new_with_options(jpeg_bytes, opts);
+    dec.decode_headers()
+        .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
+    let out_cs = match (bands_in_tile, photometric) {
+        (1, _) => ColorSpace::Luma,
+        // Photometric=2 (RGB): match the stream's own input colorspace (RGB if an Adobe
+        // APP14 transform=0 marker is present, YCbCr if stripped) so zune-jpeg performs
+        // zero colorspace conversion instead of failing on RGB->YCbCr.
+        (3, 2) => dec.get_input_colorspace().unwrap_or(ColorSpace::YCbCr),
+        (3, _) => ColorSpace::RGB,
+        (4, _) => dec.get_input_colorspace().unwrap_or(ColorSpace::RGBA),
+        _ => {
+            return Err(CodecError::Jpeg(format!(
+                "unsupported JPEG band count: {bands_in_tile}"
+            )));
+        }
+    };
+    if out_cs.num_components() != bands_in_tile {
+        return Err(CodecError::Jpeg(format!(
+            "JPEG colorspace {out_cs:?} has {} components, expected {bands_in_tile}",
+            out_cs.num_components()
+        )));
+    }
+    let (jw, jh) = dec
+        .dimensions()
+        .ok_or_else(|| CodecError::Jpeg("JPEG header missing dimensions".into()))?;
+    let _decoded_jpeg_bytes = jw
+        .checked_mul(jh)
+        .and_then(|px| px.checked_mul(bands_in_tile))
+        .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
+        .ok_or_else(|| {
+            CodecError::Jpeg(format!(
+                "JPEG dimensions {jw}x{jh}x{bands_in_tile} exceed max decoded tile size"
+            ))
+        })?;
+    dec.set_options(opts.jpeg_set_out_colorspace(out_cs));
+    if jw == tile_w {
+        let out_len = dec.output_buffer_size().unwrap_or(expected_bytes);
+        if out_len <= expected_bytes {
+            dec.decode_into(&mut raw_slice[..out_len])
+                .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
+            if out_len < expected_bytes {
+                raw_slice[out_len..expected_bytes].fill(0);
+            }
+        } else {
+            let pixels = dec
+                .decode()
+                .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
+            if pixels.len() < expected_bytes {
+                return Err(CodecError::Jpeg(format!(
+                    "decoded JPEG buffer too small: {} < {expected_bytes}",
+                    pixels.len()
+                )));
+            }
+            raw_slice[..expected_bytes].copy_from_slice(&pixels[..expected_bytes]);
+        }
+    } else {
+        // MCU-padded or narrower JPEG stream: copy row-by-row so rows don't shear.
+        let pixels = dec
+            .decode()
+            .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
+        let src_stride = jw * bands_in_tile;
+        let dst_stride = tile_w * bands_in_tile;
+        let copy_bytes = jw.min(tile_w) * bands_in_tile;
+        let copy_rows = jh.min(tile_h);
+        raw_slice.fill(0);
+        for y in 0..copy_rows {
+            let src_off = y * src_stride;
+            if src_off + copy_bytes > pixels.len() {
+                break;
+            }
+            let dst_off = y * dst_stride;
+            raw_slice[dst_off..dst_off + copy_bytes]
+                .copy_from_slice(&pixels[src_off..src_off + copy_bytes]);
+        }
+    }
+    Ok(())
+}
+
+/// Shared WebP decode into a pre-sized `raw_slice` (`tile_w * tile_h * bands_in_tile`, where
+/// `bands_in_tile` is `3` or `4`).
+fn decode_webp_into_buf(
+    compressed: &[u8],
+    tile_w: u32,
+    tile_h: u32,
+    bands_in_tile: usize,
+    raw_slice: &mut [u8],
+) -> Result<(), CodecError> {
+    if bands_in_tile != 3 && bands_in_tile != 4 {
+        return Err(CodecError::Webp);
+    }
+    let mut webp_w: std::ffi::c_int = 0;
+    let mut webp_h: std::ffi::c_int = 0;
+    let info_ok = unsafe {
+        libwebp_sys::WebPGetInfo(
+            compressed.as_ptr(),
+            compressed.len(),
+            &mut webp_w,
+            &mut webp_h,
+        )
+    };
+    if info_ok == 0
+        || webp_w <= 0
+        || webp_h <= 0
+        || webp_w as u32 > tile_w
+        || webp_h as u32 > tile_h
+    {
+        return Err(CodecError::Webp);
+    }
+    if webp_w as u32 != tile_w || webp_h as u32 != tile_h {
+        raw_slice.fill(0);
+    }
+    let expected_bytes = raw_slice.len();
+    let stride = (tile_w as i32) * (bands_in_tile as i32);
+    let ptr = unsafe {
+        if bands_in_tile == 4 {
+            libwebp_sys::WebPDecodeRGBAInto(
+                compressed.as_ptr(),
+                compressed.len(),
+                raw_slice.as_mut_ptr(),
+                expected_bytes,
+                stride,
+            )
+        } else {
+            libwebp_sys::WebPDecodeRGBInto(
+                compressed.as_ptr(),
+                compressed.len(),
+                raw_slice.as_mut_ptr(),
+                expected_bytes,
+                stride,
+            )
+        }
+    };
+    if ptr.is_null() {
+        return Err(CodecError::Webp);
+    }
+    Ok(())
+}
+
+/// Decode a standalone WebP tile payload into [`DecodedImage`] (`3` RGB or `4` RGBA).
+pub fn decode_webp_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
+    let mut features: libwebp_sys::WebPBitstreamFeatures = unsafe { std::mem::zeroed() };
+    let st = unsafe {
+        libwebp_sys::WebPGetFeatures(src.as_ptr(), src.len(), &mut features)
+    };
+    if st != libwebp_sys::VP8StatusCode::VP8_STATUS_OK
+        || features.width <= 0
+        || features.height <= 0
+        || features.width > 16_384
+        || features.height > 16_384
+    {
+        return Err(CodecError::Webp);
+    }
+    let w = features.width as u32;
+    let h = features.height as u32;
+    let channels: u8 = if features.has_alpha != 0 { 4 } else { 3 };
+    let byte_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(channels as usize))
+        .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
+        .ok_or(CodecError::Webp)?;
+    let mut pixels = vec![0u8; byte_len];
+    decode_webp_into_buf(src, w, h, channels as usize, &mut pixels)?;
+    Ok(DecodedImage {
+        width: w,
+        height: h,
+        channels,
+        pixels,
+    })
+}
+
+/// Decode a PNG, JPEG, or WebP payload into [`DecodedImage`] using `cogzilla-codec`'s caps.
+pub fn decode_image(src: &[u8], hint: ImageFormatHint) -> Result<DecodedImage, CodecError> {
+    match hint {
+        ImageFormatHint::Png => decode_png_image(src),
+        ImageFormatHint::Jpeg => decode_jpeg_image(src),
+        ImageFormatHint::Webp => decode_webp_image(src),
+    }
+}
+
+/// Decode a standalone raster tile payload (`PNG`/`JPEG`/`WebP`) into a [`DecodedTile`] whose
+/// `BandData` representation (`RgbU8Channel`, `U8`, or alpha-masked `F32`) matches COG decoding.
+pub fn decode_raster_tile(
+    src: &[u8],
+    hint: ImageFormatHint,
+    apply_alpha_mask: bool,
+) -> Result<DecodedTile, CodecError> {
+    let img = decode_image(src, hint)?;
+    let mut bands = predictor::reconstruct_u8(
+        &img.pixels,
+        img.width,
+        img.height,
+        img.channels as usize,
+        false,
+        None,
+    );
+    if apply_alpha_mask && img.channels == 4 {
+        let alpha_stats = bands[3].stats;
+        let has_zero = !alpha_stats.no_nodata || alpha_stats.min <= 0.0;
+        if has_zero {
+            let (color, alpha_rest) = bands.split_at_mut(3);
+            let alpha = &alpha_rest[0];
+            for b in color {
+                apply_alpha_data_to_band(b, &alpha.data);
+            }
+        }
+    }
+    Ok(DecodedTile { bands })
+}
+
+/// Decode a Terrarium or Mapbox Terrain-RGB raster tile into an elevation [`DecodedBand`]
+/// (`BandData::F32` in meters, with `alpha == 0` pixels mapped to `f32::NAN`).
+pub fn decode_terrain_tile(
+    src: &[u8],
+    hint: ImageFormatHint,
+    encoding: TerrainEncoding,
+) -> Result<(u32, u32, DecodedBand), CodecError> {
+    let img = decode_image(src, hint)?;
+    if img.channels != 3 && img.channels != 4 {
+        return Err(CodecError::SizeMismatch {
+            expected: 3,
+            got: img.channels as usize,
+        });
+    }
+    let ch = img.channels as usize;
+    let pixels = (img.width as usize) * (img.height as usize);
+    let mut slab = AlignedF32Slab::new_uninit(pixels);
+    let dst = slab.as_mut_slice();
+    let mut any_valid = false;
+    let mut any_nodata = false;
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+
+    for i in 0..pixels {
+        let off = i * ch;
+        let r = img.pixels[off];
+        let g = img.pixels[off + 1];
+        let b = img.pixels[off + 2];
+        if ch == 4 && img.pixels[off + 3] == 0 {
+            dst[i] = f32::NAN;
+            any_nodata = true;
+            continue;
+        }
+        let elev = match encoding {
+            TerrainEncoding::Terrarium => {
+                (r as f32) * 256.0 + (g as f32) + (b as f32) * (1.0 / 256.0) - 32_768.0
+            }
+            TerrainEncoding::TerrainRgb => {
+                let raw = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                (-10_000.0 + (raw as f64) * 0.1) as f32
+            }
+        };
+        dst[i] = elev;
+        any_valid = true;
+        if elev < min {
+            min = elev;
+        }
+        if elev > max {
+            max = elev;
+        }
+    }
+
+    let stats = if !any_valid {
+        BlockStats::ALL_NODATA
+    } else {
+        BlockStats {
+            all_nodata: false,
+            no_nodata: !any_nodata,
+            min,
+            max,
+        }
+    };
+
+    Ok((
+        img.width,
+        img.height,
+        DecodedBand {
+            width: img.width,
+            height: img.height,
+            data: BandData::F32(slab),
+            stats,
+        },
+    ))
+}
 
 /// Resident in-memory bytes per sample of the [`BandData`] produced by [`decode_tile_rows`]
 /// for a given TIFF [`SampleType`].
@@ -705,143 +1159,26 @@ fn decode_tile_rows_exact_impl(
                     compressed
                 };
 
-                use zune_jpeg::zune_core::colorspace::ColorSpace;
-                use zune_jpeg::zune_core::options::DecoderOptions;
-
-                let opts = DecoderOptions::default()
-                    .set_max_width((ifd.tile_width as usize).next_multiple_of(16))
-                    .set_max_height((tile_h as usize).next_multiple_of(16));
-                let mut dec = zune_jpeg::JpegDecoder::new_with_options(jpeg_bytes, opts);
-                dec.decode_headers()
-                    .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
-                let out_cs = match (bands_in_tile, ifd.photometric) {
-                    (1, _) => ColorSpace::Luma,
-                    // Photometric=2 (RGB): match the stream's own input colorspace (RGB if an Adobe
-                    // APP14 transform=0 marker is present, YCbCr if stripped) so zune-jpeg performs
-                    // zero colorspace conversion instead of failing on RGB->YCbCr.
-                    (3, 2) => dec.get_input_colorspace().unwrap_or(ColorSpace::YCbCr),
-                    (3, _) => ColorSpace::RGB,
-                    (4, _) => dec.get_input_colorspace().unwrap_or(ColorSpace::RGBA),
-                    _ => {
-                        return Err(CodecError::Jpeg(format!(
-                            "unsupported JPEG band count: {bands_in_tile}"
-                        )));
-                    }
-                };
-                if out_cs.num_components() != bands_in_tile {
-                    return Err(CodecError::Jpeg(format!(
-                        "JPEG colorspace {out_cs:?} has {} components, expected {bands_in_tile}",
-                        out_cs.num_components()
-                    )));
-                }
-                let (jw, jh) = dec.dimensions().ok_or_else(|| {
-                    CodecError::Jpeg("JPEG header missing dimensions".into())
-                })?;
-                let decoded_jpeg_bytes = jw
-                    .checked_mul(jh)
-                    .and_then(|px| px.checked_mul(bands_in_tile))
-                    .filter(|&b| b > 0 && b <= MAX_DECODED_TILE_BYTES)
-                    .ok_or_else(|| {
-                        CodecError::Jpeg(format!(
-                            "JPEG dimensions {jw}x{jh}x{bands_in_tile} exceed max decoded tile size"
-                        ))
-                    })?;
-                let _ = decoded_jpeg_bytes;
-                dec.set_options(opts.jpeg_set_out_colorspace(out_cs));
-                let tile_w = ifd.tile_width as usize;
-                let tile_h_usize = tile_h as usize;
-                if jw == tile_w {
-                    let out_len = dec.output_buffer_size().unwrap_or(expected_bytes);
-                    if out_len <= expected_bytes {
-                        dec.decode_into(&mut raw_slice[..out_len])
-                            .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
-                        if out_len < expected_bytes {
-                            raw_slice[out_len..expected_bytes].fill(0);
-                        }
-                    } else {
-                        let pixels = dec
-                            .decode()
-                            .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
-                        if pixels.len() < expected_bytes {
-                            return Err(CodecError::Jpeg(format!(
-                                "decoded JPEG buffer too small: {} < {expected_bytes}",
-                                pixels.len()
-                            )));
-                        }
-                        raw_slice[..expected_bytes].copy_from_slice(&pixels[..expected_bytes]);
-                    }
-                } else {
-                    // MCU-padded or narrower JPEG stream: copy row-by-row so rows don't shear.
-                    let pixels = dec
-                        .decode()
-                        .map_err(|e| CodecError::Jpeg(format!("{e:?}")))?;
-                    let src_stride = jw * bands_in_tile;
-                    let dst_stride = tile_w * bands_in_tile;
-                    let copy_bytes = jw.min(tile_w) * bands_in_tile;
-                    let copy_rows = jh.min(tile_h_usize);
-                    raw_slice[..expected_bytes].fill(0);
-                    for y in 0..copy_rows {
-                        let src_off = y * src_stride;
-                        if src_off + copy_bytes > pixels.len() {
-                            break;
-                        }
-                        let dst_off = y * dst_stride;
-                        raw_slice[dst_off..dst_off + copy_bytes]
-                            .copy_from_slice(&pixels[src_off..src_off + copy_bytes]);
-                    }
-                }
+                decode_jpeg_into_buf(
+                    jpeg_bytes,
+                    ifd.tile_width as usize,
+                    tile_h as usize,
+                    bands_in_tile,
+                    ifd.photometric,
+                    raw_slice,
+                )?;
             }
             Compression::Webp => {
-                if ifd.sample_type != SampleType::Uint8 || (bands_in_tile != 3 && bands_in_tile != 4)
-                {
+                if ifd.sample_type != SampleType::Uint8 {
                     return Err(CodecError::Webp);
                 }
-                let mut webp_w: std::ffi::c_int = 0;
-                let mut webp_h: std::ffi::c_int = 0;
-                let info_ok = unsafe {
-                    libwebp_sys::WebPGetInfo(
-                        compressed.as_ptr(),
-                        compressed.len(),
-                        &mut webp_w,
-                        &mut webp_h,
-                    )
-                };
-                if info_ok == 0
-                    || webp_w <= 0
-                    || webp_h <= 0
-                    || webp_w as u32 > ifd.tile_width
-                    || webp_h as u32 > tile_h
-                {
-                    return Err(CodecError::Webp);
-                }
-                // Zero thread-local scratch if WebP dimensions are smaller than the tile/strip so
-                // unwritten rows/columns never leak bytes from prior tiles on this thread.
-                if webp_w as u32 != ifd.tile_width || webp_h as u32 != tile_h {
-                    raw_slice.fill(0);
-                }
-                let stride = (ifd.tile_width as i32) * (bands_in_tile as i32);
-                let ptr = unsafe {
-                    if bands_in_tile == 4 {
-                        libwebp_sys::WebPDecodeRGBAInto(
-                            compressed.as_ptr(),
-                            compressed.len(),
-                            raw_slice.as_mut_ptr(),
-                            expected_bytes,
-                            stride,
-                        )
-                    } else {
-                        libwebp_sys::WebPDecodeRGBInto(
-                            compressed.as_ptr(),
-                            compressed.len(),
-                            raw_slice.as_mut_ptr(),
-                            expected_bytes,
-                            stride,
-                        )
-                    }
-                };
-                if ptr.is_null() {
-                    return Err(CodecError::Webp);
-                }
+                decode_webp_into_buf(
+                    compressed,
+                    ifd.tile_width,
+                    tile_h,
+                    bands_in_tile,
+                    raw_slice,
+                )?;
             }
             Compression::Lerc | Compression::LercDeflate | Compression::LercZstd => {
                 let unwrapped: Option<Vec<u8>> = match ifd.compression {
@@ -2118,5 +2455,170 @@ mod tests {
             zstd_to_vec(&[0, 1], 128 * 1024 * 1024),
             Err(CodecError::ZstdHeader(_))
         ));
+    }
+
+    fn build_test_png(
+        width: u32,
+        height: u32,
+        color_type: u8,
+        filtered_scanlines: &[u8],
+        plte: Option<&[u8]>,
+        trns: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let push_chunk = |buf: &mut Vec<u8>, tag: [u8; 4], data: &[u8]| {
+            buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            buf.extend_from_slice(&tag);
+            buf.extend_from_slice(data);
+            let mut h = crc32fast::Hasher::new();
+            h.update(&tag);
+            h.update(data);
+            buf.extend_from_slice(&h.finalize().to_be_bytes());
+        };
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+        ihdr[8] = 8;
+        ihdr[9] = color_type;
+        push_chunk(&mut out, *b"IHDR", &ihdr);
+        if let Some(p) = plte {
+            push_chunk(&mut out, *b"PLTE", p);
+        }
+        if let Some(t) = trns {
+            push_chunk(&mut out, *b"tRNS", t);
+        }
+        let zlib = compress_zlib(filtered_scanlines).unwrap();
+        // Split across 2 IDAT chunks to exercise multi-IDAT concatenation.
+        let mid = zlib.len() / 2;
+        push_chunk(&mut out, *b"IDAT", &zlib[..mid]);
+        push_chunk(&mut out, *b"IDAT", &zlib[mid..]);
+        push_chunk(&mut out, *b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn png_decoder_handles_all_row_filters_indexed_trns_and_rejects_corrupt_crc() {
+        // 5x5 RGBA image where rows use filters 0 (None), 1 (Sub), 2 (Up), 3 (Avg), 4 (Paeth).
+        let w = 4usize;
+        let h = 5usize;
+        let bpp = 4usize;
+        let mut raw_rgba = Vec::with_capacity(w * h * bpp);
+        for y in 0..h {
+            for x in 0..w {
+                raw_rgba.push(((x * 40 + y * 20) & 0xFF) as u8);
+                raw_rgba.push(((x * 15 + y * 50) & 0xFF) as u8);
+                raw_rgba.push(((x * 70 + y * 10) & 0xFF) as u8);
+                raw_rgba.push(if y == 4 && x == 3 { 0 } else { 255 });
+            }
+        }
+        let mut filtered = Vec::with_capacity(h * (1 + w * bpp));
+        for y in 0..h {
+            let filter = y as u8;
+            filtered.push(filter);
+            let cur = &raw_rgba[y * w * bpp..(y + 1) * w * bpp];
+            let prev = if y > 0 {
+                &raw_rgba[(y - 1) * w * bpp..y * w * bpp]
+            } else {
+                &[][..]
+            };
+            for i in 0..w * bpp {
+                let left = if i >= bpp { cur[i - bpp] } else { 0 };
+                let up = if !prev.is_empty() { prev[i] } else { 0 };
+                let up_left = if i >= bpp && !prev.is_empty() {
+                    prev[i - bpp]
+                } else {
+                    0
+                };
+                let pred = match filter {
+                    0 => 0,
+                    1 => left,
+                    2 => up,
+                    3 => ((left as u16 + up as u16) >> 1) as u8,
+                    4 => {
+                        let p = left as i32 + up as i32 - up_left as i32;
+                        let pa = (p - left as i32).abs();
+                        let pb = (p - up as i32).abs();
+                        let pc = (p - up_left as i32).abs();
+                        if pa <= pb && pa <= pc {
+                            left
+                        } else if pb <= pc {
+                            up
+                        } else {
+                            up_left
+                        }
+                    }
+                    _ => unreachable!(),
+                };
+                filtered.push(cur[i].wrapping_sub(pred));
+            }
+        }
+        let mut png_bytes = build_test_png(w as u32, h as u32, 6, &filtered, None, None);
+        let dec = decode_png_image(&png_bytes).unwrap();
+        assert_eq!(dec.width, 4);
+        assert_eq!(dec.height, 5);
+        assert_eq!(dec.channels, 4);
+        assert_eq!(dec.pixels, raw_rgba);
+
+        // Corrupt a byte inside the PNG and verify CRC check catches it cleanly.
+        png_bytes[20] ^= 0xFF;
+        assert!(matches!(decode_png_image(&png_bytes), Err(CodecError::Png(_))));
+
+        // Indexed color_type=3 with PLTE + tRNS
+        let plte = [10u8, 20, 30, 200, 100, 50];
+        let trns = [0u8, 255];
+        let indexed_filtered = [0u8, 0, 1, 0, 1, 0]; // 2x2
+        let idx_png = build_test_png(2, 2, 3, &indexed_filtered, Some(&plte), Some(&trns));
+        let dec_idx = decode_png_image(&idx_png).unwrap();
+        assert_eq!(dec_idx.channels, 4);
+        assert_eq!(
+            dec_idx.pixels,
+            vec![10, 20, 30, 0, 200, 100, 50, 255, 200, 100, 50, 255, 10, 20, 30, 0]
+        );
+    }
+
+    #[test]
+    fn decode_terrain_tile_roundtrips_terrarium_and_terrainrgb_with_nodata() {
+        // 2x1 Terrarium RGBA PNG: pixel 0 = 4392.125 m (Mt. Rainier), pixel 1 = nodata (alpha=0)
+        // Terrarium: v = 4392.125 + 32768 = 37160.125 -> R=145, G=40, B=32
+        let elev = 4392.125f32;
+        let v = elev as f64 + 32768.0;
+        let r = (v / 256.0).floor() as u8;
+        let g = (v.floor() as u32 & 0xFF) as u8;
+        let b = ((v - v.floor()) * 256.0).floor() as u8;
+        let filtered = [0u8, r, g, b, 255, 0, 0, 0, 0];
+        let png = build_test_png(2, 1, 6, &filtered, None, None);
+        let (w, h, band) = decode_terrain_tile(&png, ImageFormatHint::Png, TerrainEncoding::Terrarium).unwrap();
+        assert_eq!((w, h), (2, 1));
+        assert!((band.data.get_f32(0) - elev).abs() < 1e-3);
+        assert!(band.data.get_f32(1).is_nan());
+        assert!(!band.stats.all_nodata);
+        assert!(!band.stats.no_nodata);
+
+        // 2x1 Terrain-RGB RGB PNG: pixel 0 = 1234.5 m -> raw = (1234.5 + 10000) * 10 = 112345
+        let raw_trgb: u32 = 112_345;
+        let trgb_filtered = [
+            0u8,
+            ((raw_trgb >> 16) & 0xFF) as u8,
+            ((raw_trgb >> 8) & 0xFF) as u8,
+            (raw_trgb & 0xFF) as u8,
+            1,
+            134,
+            160, // 100000 * 0.1 - 10000 = 0.0 m
+        ];
+        let png_trgb = build_test_png(2, 1, 2, &trgb_filtered, None, None);
+        let (_, _, band_trgb) =
+            decode_terrain_tile(&png_trgb, ImageFormatHint::Png, TerrainEncoding::TerrainRgb).unwrap();
+        assert!((band_trgb.data.get_f32(0) - 1234.5).abs() < 1e-3);
+        assert!((band_trgb.data.get_f32(1) - 0.0).abs() < 1e-3);
+        assert!(band_trgb.stats.no_nodata);
+    }
+
+    #[test]
+    fn decompress_zstd_limited_roundtrip_and_bounds() {
+        let payload = b"cogzilla pmtiles zstd directory payload ".repeat(32);
+        let zs = compress_zstd(&payload, 3).unwrap();
+        assert_eq!(decompress_zstd_limited(&zs, payload.len()).unwrap(), payload);
+        assert!(decompress_zstd_limited(&zs, 16).is_err());
+        assert!(decompress_zstd_limited(&zs, 0).is_err());
     }
 }

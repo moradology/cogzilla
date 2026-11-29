@@ -437,7 +437,7 @@ fn cpu_render_semaphore() -> &'static tokio::sync::Semaphore {
 /// scheduler oversubscription (e.g. 32–64 threads time-slicing on 10 cores) and bounds thread-local
 /// scratch RSS while keeping Tokio's async I/O workers free for `/healthz` and socket I/O.
 #[inline]
-async fn run_cpu_render<R>(n: usize, resample: ResampleMode, f: impl FnOnce() -> R) -> R {
+pub(crate) async fn run_cpu_render<R>(n: usize, resample: ResampleMode, f: impl FnOnce() -> R) -> R {
     // Sub-millisecond <=256px Nearest/Bilinear renders run inline on Tokio's N_cores workers
     // (avoiding block_in_place worker-handoff churn while remaining naturally bounded to N_cores).
     // Heavier renders (>256px or Cubic/Lanczos/DEM/footprint) acquire the FIFO N_cores semaphore

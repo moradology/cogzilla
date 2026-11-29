@@ -266,3 +266,35 @@ GET http://localhost:8080/zarr/info?url=/path/to/store.zarr&variable=tas&show_ti
 GET http://localhost:8080/zarr/tiles/WebMercatorQuad/9/81/197.png?url=/path/to/store.zarr&variable=tas&sel=time=nearest::2000-03-01&rescale=250,310&colormap_name=viridis
 GET http://localhost:8080/zarr/tiles/WebMercatorQuad/4/3/5.png?url=/path/to/era5.zarr&variable=tas&sel=time=2015-01-01..2025-12-31&temporal_op=trend_slope&trend_unit=year&rescale=-0.5,0.5&colormap_name=rdbu_r
 ```
+
+## PMTiles (`/pmtiles/*`)
+
+Cloud-native PMTiles v3 raster and terrain archive serving over local files, HTTP/HTTPS range requests, S3 (`s3://`), GCS (`gs://`), and Azure Blob (`az://`, `abfs://`). Archives open via a single speculative 16 KiB range GET covering the 127-byte header, root RLE directory, and JSON metadata, with bounded LRU + singleflight leaf-directory and decoded-tile caches and validator-folded `ETag` / TTL freshness.
+
+### Routes
+
+- **Metadata & discovery:**
+  - `GET /pmtiles/info`, `GET /pmtiles/info.geojson`, `GET /pmtiles/bounds`
+  - `GET /pmtiles/tilejson.json`, `GET /pmtiles/{tileMatrixSetId}/tilejson.json`
+  - `GET /pmtiles/WMTSCapabilities.xml`, `GET /pmtiles/{tileMatrixSetId}/WMTSCapabilities.xml`
+  - `GET /pmtiles/map.html`, `GET /pmtiles/{tileMatrixSetId}/map.html`
+- **Tiles & point queries:**
+  - `GET /pmtiles/tiles/{z}/{x}/{y}[@{scale}x][.{ext}]` and `GET /pmtiles/tiles/{tileMatrixSetId}/{z}/{x}/{y}[@{scale}x][.{ext}]` (`WebMercatorQuad`)
+  - `GET /pmtiles/point/{lon},{lat}` (samples Terrain elevation in meters or RGB raster pixel values)
+
+### Behavior & query parameters
+
+| Feature | Behavior |
+| :--- | :--- |
+| **Zero-decode fast path** | When no `algorithm`, `rescale`, `colormap_name`/`colormap`, `expression`, `color_formula`, `bidx`, `nodata`, `return_mask`, `tilesize`/`@{scale}x` resize, or format conversion is requested (and `tile_compression == none`), raw PNG/JPEG/WebP/AVIF tile bytes are streamed unmodified. |
+| **Terrain rendering (`terrarium` / `terrainrgb`)** | Auto-detected from archive metadata (`encoding` / `terrain_encoding` / `format`) or set via `?terrain_encoding=terrarium\|terrainrgb` (alias `encoding`). Decodes tiles into `Float32` elevation (meters) and fetches up to a `3×3` neighbor tile halo for seamless tile-edge `algorithm=hillshade\|slope\|aspect\|contours` and elevation interpolation (`resampling`). |
+| **Vector archives (`MVT`)** | Return `501 Not Implemented` (`cogzilla` serves raster and terrain archives only). |
+| **Zoom / bounds / holes** | Outside `min_zoom..=max_zoom` or archive bounds returns `404`; interior sparse holes return `204 No Content`. |
+
+Example requests:
+
+```text
+GET http://localhost:8080/pmtiles/info?url=s3://bucket/rainier-terrarium.pmtiles
+GET http://localhost:8080/pmtiles/tiles/WebMercatorQuad/11/331/722.png?url=s3://bucket/rainier-terrarium.pmtiles&algorithm=hillshade&azimuth=315&altitude=45&z_factor=1.5
+GET http://localhost:8080/pmtiles/point/-121.7603,46.8529?url=s3://bucket/rainier-terrarium.pmtiles
+```

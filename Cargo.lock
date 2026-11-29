@@ -427,6 +427,7 @@ dependencies = [
  "brotli",
  "cogzilla-raster",
  "cogzilla-tiff",
+ "crc32fast",
  "jxl-oxide",
  "jxl-render",
  "lerc-core",
@@ -535,6 +536,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cogzilla-pmtiles"
+version = "0.14.0"
+dependencies = [
+ "cogzilla-codec",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cogzilla-proj"
 version = "0.14.0"
 dependencies = [
@@ -560,6 +571,7 @@ dependencies = [
  "cogzilla-kernel",
  "cogzilla-parquet",
  "cogzilla-pgstac",
+ "cogzilla-pmtiles",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",

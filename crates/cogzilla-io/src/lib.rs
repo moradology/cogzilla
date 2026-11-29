@@ -17,7 +17,7 @@ pub use allowlist::{
 };
 pub use backend::{
     CogSource, IoError, IoMetrics, RangeResponse, RemoteValidator, TileByteReq, coalesce_ranges,
-    io_error_from_reqwest, redact_http_url,
+    io_error_from_reqwest, redact_http_url, resolve_local_or_reject_scheme,
 };
 pub use budget::{ByteBudget, EvictTarget};
 pub use cache::{BlockKey, RawBlockCache, SingleflightBlockCache};
