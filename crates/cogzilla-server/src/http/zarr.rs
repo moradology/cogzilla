@@ -2149,7 +2149,11 @@ fn encode_zarr_plane(
     let w = out_w as usize;
     let h = out_h as usize;
     if let Some(ZarrAlg::ShadedRelief { alg, default_rescale }) = spec.alg {
-        let (rmin, rmax) = q.rescale.unwrap_or(default_rescale);
+        let (rmin, rmax) = q
+            .rescale
+            .as_ref()
+            .and_then(super::query::RescaleSpec::as_numeric)
+            .unwrap_or(default_rescale);
         let inv_range = 255.0 / cogzilla_kernel::safe_rescale_denom(rmin, rmax);
         let cmap = if q.colormap_explicit {
             q.colormap()

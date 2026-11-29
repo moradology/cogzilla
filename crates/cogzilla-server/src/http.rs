@@ -1619,7 +1619,7 @@ fn build_band_request(
                 });
             }
             AlgorithmId::ShadedRelief => {
-                let rescale = pq.rescale.first().copied().unwrap_or_else(|| {
+                let rescale = rescale_vals.first().copied().unwrap_or_else(|| {
                     (pq.minz_opt.unwrap_or(0.0), pq.maxz_opt.unwrap_or(4000.0))
                 });
                 let colormap = if pq.colormap_explicit {
