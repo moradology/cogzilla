@@ -318,17 +318,20 @@ pub(super) async fn handle_post_feature(
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
-    let _ = match selection {
+    let _ = match &selection {
         ZarrBandSelection::Single(band_idx) => {
             crate::stats::auto_rescale::resolve_zarr_rescale(
                 engine,
                 &store,
                 &hierarchy,
                 &sel_var,
-                band_idx,
+                q.group.as_deref(),
+                q.variable.as_deref(),
+                *band_idx,
                 &mut q_res.rescale,
                 q.expression.as_deref(),
                 q.algorithm.as_deref(),
+                q.threshold,
                 q.unscale,
                 q.nodata,
                 &validator,

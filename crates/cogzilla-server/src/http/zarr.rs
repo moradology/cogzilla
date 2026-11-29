@@ -2145,24 +2145,36 @@ async fn handle_tile(
         .tile_cache
         .get_or_render_with_etag(cache_key, || async {
             let mut q_res = q.clone();
-            let auto_etag = crate::stats::auto_rescale::resolve_zarr_rescale(
-                engine,
-                &store,
-                &hierarchy,
-                &sel_var,
-                q.group.as_deref(),
-                q.variable.as_deref(),
-                band_idx,
-                &mut q_res.rescale,
-                q.expression.as_deref(),
-                q.algorithm.as_deref(),
-                q.threshold,
-                q.unscale,
-                q.nodata,
-                &validator,
-            )
-            .await
-            .map_err(zarr_err_to_engine_err)?;
+            let auto_etag = match &selection {
+                ZarrBandSelection::Single(band_idx) => {
+                    crate::stats::auto_rescale::resolve_zarr_rescale(
+                        engine,
+                        &store,
+                        &hierarchy,
+                        &sel_var,
+                        q.group.as_deref(),
+                        q.variable.as_deref(),
+                        *band_idx,
+                        &mut q_res.rescale,
+                        q.expression.as_deref(),
+                        q.algorithm.as_deref(),
+                        q.threshold,
+                        q.unscale,
+                        q.nodata,
+                        &validator,
+                    )
+                    .await
+                    .map_err(zarr_err_to_engine_err)?
+                }
+                ZarrBandSelection::Temporal(_) => {
+                    if q.rescale.as_ref().is_some_and(|r| r.is_percentile()) {
+                        return Err(zarr_err_to_engine_err(ZarrError::InvalidSelection {
+                            detail: "rescale=auto / percentile rescale is not supported with temporal_op".into(),
+                        }));
+                    }
+                    None
+                }
+            };
             let q = &q_res;
             let (rmin, rmax) = q.numeric_rescale().unwrap_or((0.0, 255.0));
             let style = SingleBandStyle {
@@ -2814,17 +2826,20 @@ async fn handle_preview(
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
-    let auto_etag = match selection {
+    let auto_etag = match &selection {
         ZarrBandSelection::Single(band_idx) => {
             crate::stats::auto_rescale::resolve_zarr_rescale(
                 engine,
                 &store,
                 &hierarchy,
                 &sel_var,
-                band_idx,
+                q.group.as_deref(),
+                q.variable.as_deref(),
+                *band_idx,
                 &mut q_res.rescale,
                 q.expression.as_deref(),
                 q.algorithm.as_deref(),
+                q.threshold,
                 q.unscale,
                 q.nodata,
                 &validator,
@@ -2956,17 +2971,20 @@ async fn handle_bbox(
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
     let mut q_res = q.clone();
-    let auto_etag = match selection {
+    let auto_etag = match &selection {
         ZarrBandSelection::Single(band_idx) => {
             crate::stats::auto_rescale::resolve_zarr_rescale(
                 engine,
                 &store,
                 &hierarchy,
                 &sel_var,
-                band_idx,
+                q.group.as_deref(),
+                q.variable.as_deref(),
+                *band_idx,
                 &mut q_res.rescale,
                 q.expression.as_deref(),
                 q.algorithm.as_deref(),
+                q.threshold,
                 q.unscale,
                 q.nodata,
                 &validator,
