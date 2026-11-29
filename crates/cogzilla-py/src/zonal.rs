@@ -501,7 +501,7 @@ pub fn burn_zones(
     });
 
     let burned = py
-        .allow_threads(move || {
+        .detach(move || {
             let burn_mode = match mode_lower.as_str() {
                 "constant" | "binary" => BurnMode::Constant {
                     fill_value,

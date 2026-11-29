@@ -25,7 +25,7 @@ pub fn format_crs(crs: &CrsModel) -> String {
 }
 
 /// Target raster grid geometry: `(crs, affine, width, height)`.
-#[pyclass(name = "GeoBox")]
+#[pyclass(name = "GeoBox", from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyGeoBox {
     pub inner: GeoBox,

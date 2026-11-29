@@ -607,9 +607,15 @@ impl<S: CogBlockStore> TilerContext<S> {
         self.zarr_opener.get()
     }
 
-    /// Open a COG from `uri` via [`CogBlockStore`], hitting `CogStore::open_uri` on native
-    /// and caching parsed [`OpenedCog`] metadata for generic stores.
+    /// Open a COG from `uri` via [`CogBlockStore`], hitting `CogStore::open_uri` directly
+    /// when the store manages its own freshness-aware open cache, and caching parsed
+    /// [`OpenedCog`] metadata in `cog_cache` for generic stores (`MemoryByteStore`,
+    /// `FetchByteStore`).
     pub async fn open_cog(&self, uri: &str) -> Result<Arc<OpenedCog>, EngineError> {
+        if self.store.caches_opened_cogs() {
+            let id = self.next_cog_id.fetch_add(1, Ordering::Relaxed);
+            return Ok(self.store.open_cog(uri, id).await?);
+        }
         if let Some(hit) = self.cog_cache.get_cloned(uri) {
             return Ok(hit);
         }

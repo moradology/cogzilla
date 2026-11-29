@@ -168,6 +168,10 @@ impl ByteStore for PyByteStore {
 /// Explicitly overrides ALL six [`CogBlockStore`] methods so [`PyByteStore::Native`] hits
 /// `CogStore`'s tuned native mmap / coalescer / disk-cache / singleflight-LRU fast paths.
 impl CogBlockStore for PyByteStore {
+    fn caches_opened_cogs(&self) -> bool {
+        matches!(self, Self::Native(_))
+    }
+
     fn open_cog(
         &self,
         uri: &str,

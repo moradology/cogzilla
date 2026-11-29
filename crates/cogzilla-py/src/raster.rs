@@ -170,7 +170,7 @@ impl PyRasterArray {
         );
         plan.return_mask = !buf.mask.is_all_valid();
         let encoded = py
-            .allow_threads(move || encode_raster_buffer(&buf, &plan))
+            .detach(move || encode_raster_buffer(&buf, &plan))
             .map_err(tiler_err)?;
         Ok(PyBytes::new(py, &encoded.bytes))
     }

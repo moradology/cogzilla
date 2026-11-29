@@ -119,6 +119,15 @@ pub async fn generic_sample_coarse_blocks<S: ByteStore>(
 /// hit its tuned native sync-mmap, coalescer, tier-2 disk cache, and singleflight LRU paths
 /// with 0% latency regression.
 pub trait CogBlockStore: ByteStore {
+    /// Returns `true` when this store maintains its own opened-COG cache with freshness /
+    /// invalidation tracking (such as [`cogzilla_io::CogStore`]). When `true`,
+    /// `TilerContext::open_cog` delegates directly to `self.open_cog` instead of caching
+    /// handles in `TilerContext::cog_cache` (preventing stale handles across file
+    /// replacements or `max_open_uris` eviction).
+    fn caches_opened_cogs(&self) -> bool {
+        false
+    }
+
     fn open_cog(
         &self,
         uri: &str,
@@ -223,6 +232,10 @@ impl CogBlockStore for cogzilla_io::CogSource {}
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl CogBlockStore for cogzilla_io::CogStore {
+    fn caches_opened_cogs(&self) -> bool {
+        true
+    }
+
     fn open_cog(
         &self,
         uri: &str,

@@ -4,7 +4,7 @@
 //!
 //! Every `unsafe` block carries an explicit `// SAFETY:` justification.
 
-use std::ffi::{CString, c_void};
+use std::ffi::c_void;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -121,7 +121,7 @@ fn plane_raw_info(planes: &RasterPlanes) -> RawPlaneInfo {
 unsafe fn build_readonly_numpy_view<T: Send + 'static>(
     py: Python<'_>,
     owner: T,
-    capsule_name: &str,
+    capsule_name: &'static std::ffi::CStr,
     data_ptr: *const u8,
     npy_type: NPY_TYPES,
     itemsize: usize,
@@ -146,9 +146,7 @@ unsafe fn build_readonly_numpy_view<T: Send + 'static>(
             .ok_or_else(|| PyValueError::new_err("array stride overflow"))?;
     }
 
-    let cname = CString::new(capsule_name)
-        .map_err(|_| PyValueError::new_err("invalid capsule name"))?;
-    let capsule = PyCapsule::new(py, owner, Some(cname))?;
+    let capsule = PyCapsule::new_with_value(py, owner, capsule_name)?;
 
     // SAFETY: We hold the GIL (`py`), `PY_ARRAY_API` initializes NumPy's C-API table on first use,
     // `PyArray_DescrFromType` returns a new reference stolen by `PyArray_NewFromDescr`, and
@@ -156,7 +154,7 @@ unsafe fn build_readonly_numpy_view<T: Send + 'static>(
     // `PyArray_SetBaseObject` steals a reference to `capsule`, guaranteeing `owner` outlives
     // the returned NumPy array and every view derived from it.
     let arr_obj: Bound<'_, PyAny> = unsafe {
-        let subtype = PY_ARRAY_API.get_type_object(py, numpy::npyffi::NpyTypes::PyArray_Type);
+        let subtype = numpy::npyffi::get_type_object(py, numpy::npyffi::NpyTypes::PyArray_Type);
         let descr = PY_ARRAY_API.PyArray_DescrFromType(py, npy_type as i32);
         if descr.is_null() {
             return Err(PyMemoryError::new_err("NumPy PyArray_DescrFromType failed"));
@@ -222,7 +220,7 @@ pub fn raster_buffer_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResul
                 build_readonly_numpy_view(
                     py,
                     buf,
-                    "cogzilla.RasterBuffer",
+                    c"cogzilla.RasterBuffer",
                     ptr,
                     info.npy_type,
                     info.itemsize,
@@ -246,7 +244,7 @@ pub fn raster_buffer_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResul
                 build_readonly_numpy_view(
                     py,
                     flat,
-                    "cogzilla.RasterBufferF32",
+                    c"cogzilla.RasterBufferF32",
                     ptr,
                     NPY_TYPES::NPY_FLOAT,
                     std::mem::size_of::<f32>(),
@@ -297,7 +295,7 @@ pub fn raster_band_to_numpy(
                 build_readonly_numpy_view(
                     py,
                     buf,
-                    "cogzilla.RasterBand",
+                    c"cogzilla.RasterBand",
                     ptr,
                     info.npy_type,
                     info.itemsize,
@@ -318,7 +316,7 @@ pub fn raster_band_to_numpy(
                     build_readonly_numpy_view(
                         py,
                         buf,
-                        "cogzilla.RasterBand",
+                        c"cogzilla.RasterBand",
                         ptr,
                         info.npy_type,
                         info.itemsize,
@@ -337,7 +335,7 @@ pub fn raster_band_to_numpy(
                     build_readonly_numpy_view(
                         py,
                         interleaved,
-                        "cogzilla.ComplexBandF32",
+                        c"cogzilla.ComplexBandF32",
                         ptr,
                         NPY_TYPES::NPY_CFLOAT,
                         std::mem::size_of::<[f32; 2]>(),
@@ -356,7 +354,7 @@ pub fn raster_band_to_numpy(
                     build_readonly_numpy_view(
                         py,
                         interleaved,
-                        "cogzilla.ComplexBandF64",
+                        c"cogzilla.ComplexBandF64",
                         ptr,
                         NPY_TYPES::NPY_CDOUBLE,
                         std::mem::size_of::<[f64; 2]>(),
@@ -385,7 +383,7 @@ pub fn raster_mask_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResult<
                 build_readonly_numpy_view(
                     py,
                     buf,
-                    "cogzilla.RasterMask",
+                    c"cogzilla.RasterMask",
                     ptr,
                     NPY_TYPES::NPY_UBYTE,
                     std::mem::size_of::<u8>(),
@@ -401,7 +399,7 @@ pub fn raster_mask_to_numpy(py: Python<'_>, buf: Arc<RasterBuffer>) -> PyResult<
                 build_readonly_numpy_view(
                     py,
                     valid,
-                    "cogzilla.RasterMaskAllValid",
+                    c"cogzilla.RasterMaskAllValid",
                     ptr,
                     NPY_TYPES::NPY_UBYTE,
                     std::mem::size_of::<u8>(),
@@ -428,7 +426,7 @@ pub fn burned_labels_to_numpy(py: Python<'_>, labels: BurnedLabels) -> PyResult<
                 build_readonly_numpy_view(
                     py,
                     labels,
-                    "cogzilla.BurnedLabelsI32",
+                    c"cogzilla.BurnedLabelsI32",
                     ptr,
                     NPY_TYPES::NPY_INT,
                     std::mem::size_of::<i32>(),
@@ -448,7 +446,7 @@ pub fn burned_labels_to_numpy(py: Python<'_>, labels: BurnedLabels) -> PyResult<
                 build_readonly_numpy_view(
                     py,
                     labels,
-                    "cogzilla.BurnedLabelsU32",
+                    c"cogzilla.BurnedLabelsU32",
                     ptr,
                     NPY_TYPES::NPY_UINT,
                     std::mem::size_of::<u32>(),
@@ -469,7 +467,7 @@ pub fn burned_labels_to_numpy(py: Python<'_>, labels: BurnedLabels) -> PyResult<
                 build_readonly_numpy_view(
                     py,
                     labels,
-                    "cogzilla.BurnedLabelsF32",
+                    c"cogzilla.BurnedLabelsF32",
                     ptr,
                     NPY_TYPES::NPY_FLOAT,
                     std::mem::size_of::<f32>(),
@@ -528,7 +526,7 @@ fn py_bytes_zero_copy(b: &Bound<'_, PyBytes>) -> Bytes {
 /// - `memoryview` backed by `bytes` covering the full buffer: 100% zero-copy via `mv.obj`.
 /// - `bytearray` / sliced `memoryview` / other buffer objects: extracts bytes cleanly under `abi3-py39`.
 pub fn py_buffer_to_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Bytes> {
-    if let Ok(b) = obj.downcast::<PyBytes>() {
+    if let Ok(b) = obj.cast::<PyBytes>() {
         return Ok(py_bytes_zero_copy(b));
     }
     // Fast zero-copy path for `memoryview(some_bytes)` (the common case in Python).
@@ -541,17 +539,17 @@ pub fn py_buffer_to_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Bytes> {
         }
         let nbytes: usize = obj.getattr("nbytes")?.extract().unwrap_or(0);
         if let Ok(backing) = obj.getattr("obj")
-            && let Ok(b) = backing.downcast::<PyBytes>()
+            && let Ok(b) = backing.cast::<PyBytes>()
             && b.as_bytes().len() == nbytes
         {
             return Ok(py_bytes_zero_copy(b));
         }
         let tobytes = obj.call_method0("tobytes")?;
-        if let Ok(b) = tobytes.downcast::<PyBytes>() {
+        if let Ok(b) = tobytes.cast::<PyBytes>() {
             return Ok(py_bytes_zero_copy(b));
         }
     }
-    if let Ok(ba) = obj.downcast::<PyByteArray>() {
+    if let Ok(ba) = obj.cast::<PyByteArray>() {
         // SAFETY: We hold the GIL while copying from the mutable `bytearray` into an owned `Bytes`
         // so concurrent Python mutations cannot race with Rust background reads.
         let vec = unsafe { ba.as_bytes().to_vec() };
@@ -560,7 +558,7 @@ pub fn py_buffer_to_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Bytes> {
     // Generic fallback for any object exposing `.tobytes()` (e.g. `numpy.ndarray`).
     if obj.hasattr("tobytes")? {
         let tobytes = obj.call_method0("tobytes")?;
-        if let Ok(b) = tobytes.downcast::<PyBytes>() {
+        if let Ok(b) = tobytes.cast::<PyBytes>() {
             return Ok(py_bytes_zero_copy(b));
         }
     }

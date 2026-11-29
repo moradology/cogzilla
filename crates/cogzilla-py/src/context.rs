@@ -179,7 +179,7 @@ impl ContextInner {
         E: Send,
     {
         let rt = Arc::clone(&self.runtime);
-        let res = py.allow_threads(move || rt.block_on(fut));
+        let res = py.detach(move || rt.block_on(fut));
         match res {
             Ok(Ok(val)) => Ok(val),
             Ok(Err(e)) => Err(map_err(e)),
