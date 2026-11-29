@@ -910,6 +910,179 @@ fn curvature_adjacent_tiles_have_zero_boundary_seam() {
 }
 
 #[test]
+fn tri_roughness_and_tpi_match_gdal_and_brute_force_multiscale() {
+    // 1. Exact 3x3 GDAL reference matrix with peak/sink contrast + Inf/NaN coastline handling.
+    // 3x3:
+    //  10  12  14
+    //   8  25  11
+    //   6   9  15
+    let s = DemStencil3x3::new(
+        10.0, 12.0, 14.0,
+        8.0,  25.0, 11.0,
+        6.0,   9.0, 15.0,
+    );
+    let nbrs = [10.0f64, 12.0, 14.0, 8.0, 11.0, 6.0, 9.0, 15.0];
+    let want_tri = nbrs.iter().map(|&v| (v - 25.0).powi(2)).sum::<f64>().sqrt() as f32;
+    let got_tri = eval_dem_stencil(s, 1.0, 1.0, DemAlgorithm::Tri);
+    assert!((got_tri - want_tri).abs() < 1e-5, "TRI: got={got_tri} want={want_tri}");
+
+    // Roughness includes center z_c (=25): max_9 - min_9 = 25 - 6 = 19 (NOT max_8 - min_8 = 9!).
+    let got_rough = eval_dem_stencil(s, 1.0, 1.0, DemAlgorithm::Roughness);
+    assert!((got_rough - 19.0).abs() < 1e-6, "Roughness: got={got_rough}");
+
+    // TPI(r=1) excludes center z_c (=25): 25 - mean(8 neighbors) = 25 - 85/8 = 14.375.
+    let want_tpi = (25.0 - nbrs.iter().sum::<f64>() / 8.0) as f32;
+    let got_tpi = eval_dem_stencil(s, 1.0, 1.0, DemAlgorithm::Tpi { radius: 1 });
+    assert!((got_tpi - want_tpi).abs() < 1e-5, "TPI(r=1): got={got_tpi} want={want_tpi}");
+
+    // ±Inf and NaN neighbors must stay ignored cleanly without poisoning TRI/Roughness/TPI.
+    let s_inf = DemStencil3x3::new(
+        f32::INFINITY, 12.0, 14.0,
+        8.0,           25.0, f32::NEG_INFINITY,
+        f32::NAN,      9.0,  15.0,
+    );
+    for alg in [
+        DemAlgorithm::Tri,
+        DemAlgorithm::Roughness,
+        DemAlgorithm::Tpi { radius: 1 },
+    ] {
+        let v = eval_dem_stencil(s_inf, 1.0, 1.0, alg);
+        assert!(v.is_finite(), "{alg:?} poisoned by Inf/NaN neighbor: {v}");
+    }
+
+    // 2. Multi-scale eval_tpi_windowed parity vs brute-force O((2r+1)^2) across sizes and radii
+    // (including non-multiple dimensions, NaN, and ±Inf pixels).
+    for (w, h, r) in [(17usize, 13usize, 1usize), (17, 13, 2), (29, 23, 7), (41, 31, 16)] {
+        let rw = w + 2 * r;
+        let rh = h + 2 * r;
+        let mut plane = vec![0.0f32; rw * rh];
+        for py in 0..rh {
+            for px in 0..rw {
+                let idx = py * rw + px;
+                plane[idx] = match idx % 37 {
+                    0 => f32::NAN,
+                    19 => f32::INFINITY,
+                    29 => f32::NEG_INFINITY,
+                    _ => 500.0 + ((px * 13 + py * 7) % 100) as f32 * 1.25,
+                };
+            }
+        }
+        let got = eval_tpi_windowed(&plane, w, h, r);
+        assert_eq!(got.len(), w * h);
+        for py in 0..h {
+            for px in 0..w {
+                let zc = plane[(py + r) * rw + (px + r)];
+                let gv = got[py * w + px];
+                if !zc.is_finite() {
+                    assert!(gv.is_nan(), "expected NaN at ({px},{py})");
+                    continue;
+                }
+                let mut sum = 0.0f64;
+                let mut cnt = 0usize;
+                for dy in -(r as isize)..=(r as isize) {
+                    for dx in -(r as isize)..=(r as isize) {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let wy = (py as isize + r as isize + dy) as usize;
+                        let wx = (px as isize + r as isize + dx) as usize;
+                        let v = plane[wy * rw + wx];
+                        if v.is_finite() {
+                            sum += v as f64;
+                            cnt += 1;
+                        }
+                    }
+                }
+                let want = if cnt == 0 {
+                    0.0
+                } else {
+                    ((zc as f64) - sum / (cnt as f64)) as f32
+                };
+                assert!(
+                    (gv - want).abs() < 1e-4,
+                    "TPI({w}x{h}, r={r}) mismatch at ({px},{py}): got={gv} want={want}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn tpi_radius_16_adjacent_tiles_have_zero_boundary_seam() {
+    let tw = 128u32;
+    let th = 128u32;
+    let mut slab = AlignedF32Slab::filled((tw * th) as usize, 0.0);
+    for r in 0..th {
+        for c in 0..tw {
+            let x = c as f64;
+            let y = r as f64;
+            slab.as_mut_slice()[(r * tw + c) as usize] =
+                (1000.0 + 120.0 * (x * 0.11).sin() * (y * 0.09).cos() + 0.5 * x - 0.3 * y) as f32;
+        }
+    }
+    let band = DecodedBand {
+        width: tw,
+        height: th,
+        data: BandData::F32(slab),
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: 500.0,
+            max: 1500.0,
+        },
+    };
+    let blks = [Some(&band)];
+    let src = BandSource::new(tw, th, tw, th, 0, 0, 1, 1, &blks);
+    let make_plan = |u0: f32, v0: f32| -> CoordPlan<32> {
+        let mut u = [0.0f32; 32];
+        let mut v = [0.0f32; 32];
+        for i in 0..32 {
+            u[i] = u0 + (i as f32);
+            v[i] = v0 + (i as f32);
+        }
+        CoordPlan::Separable1D {
+            u: Box::new(u),
+            v: Box::new(v),
+            src_min_col: u0 as i32,
+            src_max_col: (u0 as i32) + 32,
+            src_min_row: v0 as i32,
+            src_max_row: (v0 as i32) + 32,
+            all_in_bounds: true,
+        }
+    };
+    let style = SingleBandStyle {
+        rescale_min: -50.0,
+        rescale_max: 50.0,
+        colormap: ColormapName::from_str_opt("rdbu_r").unwrap(),
+        resample: ResampleMode::Bilinear,
+        format: OutputFormat::RawF32,
+    };
+    let alg = DemAlgorithm::Tpi { radius: 16 };
+    // Right tile starts at u=64; reference overlap tile starts at u=48 (col 64 is interior index 16).
+    let left_raw = render_dem_algorithm(&make_plan(32.0, 48.0), &src, alg, 30.0, &style);
+    let right_raw = render_dem_algorithm(&make_plan(64.0, 48.0), &src, alg, 30.0, &style);
+    let overlap_raw = render_dem_algorithm(&make_plan(48.0, 48.0), &src, alg, 30.0, &style);
+    let read_f32 = |buf: &[u8], r: usize, c: usize| -> f32 {
+        let off = (r * 32 + c) * 4;
+        f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+    for py in 0..32 {
+        let l_edge = read_f32(&left_raw, py, 31);
+        let l_ref = read_f32(&overlap_raw, py, 15);
+        assert!(
+            (l_edge - l_ref).abs() < 1e-4,
+            "TPI(r=16) left seam at py={py}: {l_edge} vs {l_ref}"
+        );
+        let r_edge = read_f32(&right_raw, py, 0);
+        let r_ref = read_f32(&overlap_raw, py, 16);
+        assert!(
+            (r_edge - r_ref).abs() < 1e-4,
+            "TPI(r=16) right seam at py={py}: {r_edge} vs {r_ref}"
+        );
+    }
+}
+
+#[test]
 fn npy_v1_header_is_64_byte_aligned_and_valid() {
     let raw = Bytes::from_iter([1.0f32, 2.0, 3.0, 4.0].iter().flat_map(|v| v.to_le_bytes()));
     let npy = wrap_raw_f32_as_npy(raw.clone(), 1, 2, 2);

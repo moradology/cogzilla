@@ -22,6 +22,9 @@ pub enum AlgorithmId {
     Slope,
     Aspect,
     Curvature,
+    Tri,
+    Roughness,
+    Tpi,
     Terrarium,
     TerrainRgb,
     NormalizedIndex,
@@ -528,6 +531,16 @@ const CURVATURE_PARAMS: &[ParamDef] = &[
         max: 1_000_000.0,
     },
 ];
+
+const TPI_PARAMS: &[ParamDef] = &[ParamDef {
+    name: "radius",
+    title: "Radius",
+    description: Some("Window radius in pixels (1 = 3x3 GDAL TPI; 2..=32 = multi-scale TPI)"),
+    kind: ParamKind::Int,
+    default: ParamDefault::Int(1),
+    min: 1.0,
+    max: 32.0,
+}];
 
 const TERRARIUM_PARAMS: &[ParamDef] = &[ParamDef {
     name: "nodata_height",
@@ -1042,6 +1055,54 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         kind: AlgorithmKind::BandMath,
         params: LUPTON_PARAMS,
     },
+    AlgorithmDef {
+        id: AlgorithmId::Tri,
+        name: "tri",
+        aliases: &[],
+        title: "Terrain Ruggedness Index",
+        pydantic_name: Some("Tri"),
+        description: "Calculate Terrain Ruggedness Index (Riley 1999 / gdaldem TRI) over a 3x3 neighborhood.",
+        input_bands: Some(1),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: Some(0.0),
+        out_max: None,
+        dem_margin: None,
+        kind: AlgorithmKind::Dem,
+        params: &[],
+    },
+    AlgorithmDef {
+        id: AlgorithmId::Roughness,
+        name: "roughness",
+        aliases: &[],
+        title: "Roughness",
+        pydantic_name: Some("Roughness"),
+        description: "Calculate terrain roughness (max - min elevation over a 3x3 neighborhood, matching gdaldem roughness).",
+        input_bands: Some(1),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: Some(0.0),
+        out_max: None,
+        dem_margin: None,
+        kind: AlgorithmKind::Dem,
+        params: &[],
+    },
+    AlgorithmDef {
+        id: AlgorithmId::Tpi,
+        name: "tpi",
+        aliases: &[],
+        title: "Topographic Position Index",
+        pydantic_name: Some("Tpi"),
+        description: "Calculate Topographic Position Index (z_center - mean(neighbors)) over radius 1..=32 px.",
+        input_bands: Some(1),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: None,
+        out_max: None,
+        dem_margin: None,
+        kind: AlgorithmKind::Dem,
+        params: TPI_PARAMS,
+    },
 ];
 
 /// Canonical list of advertised algorithm names, derived from [`ALGORITHMS`].
@@ -1071,6 +1132,9 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[22].name,
     ALGORITHMS[23].name,
     ALGORITHMS[24].name,
+    ALGORITHMS[25].name,
+    ALGORITHMS[26].name,
+    ALGORITHMS[27].name,
 ];
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).

@@ -11,7 +11,7 @@ use bytes::Bytes;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemAlgorithm, DemStencil3x3, ExprProgram,
     OutputFormat, ResampleMode, SingleBandStyle, encode_npy_typed, encode_terrain_pixel,
-    eval_dem_stencil, render_single_band, sample_general,
+    eval_dem_stencil, eval_tpi_windowed, render_single_band, sample_general,
 };
 use cogzilla_io::{ByteBudget, EvictTarget};
 use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
@@ -1157,6 +1157,7 @@ struct ZarrQuery {
     minz_opt: Option<f32>,
     maxz_opt: Option<f32>,
     curvature_kind: cogzilla_raster::CurvatureKind,
+    tpi_radius: u8,
     threshold: f32,
     contour_increment: f32,
     contour_thickness: u32,
@@ -1217,6 +1218,7 @@ impl ZarrQuery {
             minz_opt: common.minz_opt,
             maxz_opt: common.maxz_opt,
             curvature_kind: common.curvature_kind,
+            tpi_radius: common.tpi_radius,
             threshold: common.threshold,
             contour_increment: common.contour_increment,
             contour_thickness: common.contour_thickness,
@@ -1378,6 +1380,25 @@ impl ZarrRenderSpec {
                             z_factor: q.z_factor,
                         },
                         default_rescale: (-0.05, 0.05),
+                        default_cmap: Some(
+                            ColormapName::from_str_opt("rdbu_r").unwrap_or(ColormapName::Viridis),
+                        ),
+                    },
+                    AlgorithmId::Tri => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Tri,
+                        default_rescale: (0.0, 50.0),
+                        default_cmap: None,
+                    },
+                    AlgorithmId::Roughness => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Roughness,
+                        default_rescale: (0.0, 50.0),
+                        default_cmap: None,
+                    },
+                    AlgorithmId::Tpi => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Tpi {
+                            radius: q.tpi_radius.clamp(1, 32),
+                        },
+                        default_rescale: (-20.0, 20.0),
                         default_cmap: Some(
                             ColormapName::from_str_opt("rdbu_r").unwrap_or(ColormapName::Viridis),
                         ),
@@ -2628,7 +2649,13 @@ async fn render_zarr_rect_bytes(
     let same_3857 = matches!(dst_crs, CrsModel::Epsg3857) && matches!(geo.crs.model, CrsModel::Epsg3857);
     let same_geo = dst_crs.is_wgs84_degrees() && geo.crs.model.is_wgs84_degrees();
 
-    let n_px = (out_w as usize) * (out_h as usize);
+    let halo = match spec.alg {
+        Some(ZarrAlg::DemStencil { alg, .. }) => alg.halo_pixels().max(1) as usize,
+        _ => 0,
+    };
+    let grid_w = (out_w as usize) + 2 * halo;
+    let grid_h = (out_h as usize) + 2 * halo;
+    let n_px = grid_w * grid_h;
     let mut u_coords = vec![f32::NAN; n_px];
     let mut v_coords = vec![f32::NAN; n_px];
     let mut min_u = f32::INFINITY;
@@ -2639,11 +2666,14 @@ async fn render_zarr_rect_bytes(
     let fw = ifd_w as f32;
     let fh = ifd_h as f32;
 
-    for py in 0..out_h as usize {
-        let dy = max_y - (py as f64 + 0.5) * step_y;
-        let row_off = py * (out_w as usize);
-        for px in 0..out_w as usize {
-            let dx = min_x + (px as f64 + 0.5) * step_x;
+    for py_g in 0..grid_h {
+        let py_s = py_g as isize - halo as isize;
+        let dy = max_y - (py_s as f64 + 0.5) * step_y;
+        let row_off = py_g * grid_w;
+        let row_in_interior = py_g >= halo && py_g < halo + (out_h as usize);
+        for px_g in 0..grid_w {
+            let px_s = px_g as isize - halo as isize;
+            let dx = min_x + (px_s as f64 + 0.5) * step_x;
             let (sx, sy) = if same_3857 || same_geo {
                 (dx, dy)
             } else {
@@ -2657,10 +2687,12 @@ async fn render_zarr_rect_bytes(
                 let (col, row) = crs_to_pixel.forward(sx, sy);
                 let uu = (col - 0.5) as f32;
                 let vv = (row - 0.5) as f32;
-                u_coords[row_off + px] = uu;
-                v_coords[row_off + px] = vv;
+                u_coords[row_off + px_g] = uu;
+                v_coords[row_off + px_g] = vv;
                 if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                    any_in = true;
+                    if row_in_interior && px_g >= halo && px_g < halo + (out_w as usize) {
+                        any_in = true;
+                    }
                     min_u = min_u.min(uu);
                     max_u = max_u.max(uu);
                     min_v = min_v.min(vv);
@@ -2709,7 +2741,7 @@ async fn render_zarr_rect_bytes(
         }
     }
 
-    Ok(encode_zarr_plane(&plane, out_w, out_h, dst_bounds, dst_epsg, q, &spec, fmt))
+    Ok(encode_zarr_plane_with_halo(&plane, out_w, out_h, halo, dst_bounds, dst_epsg, q, &spec, fmt))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2778,8 +2810,25 @@ fn encode_zarr_plane(
     spec: &ZarrRenderSpec,
     fmt: OutputFormat,
 ) -> Bytes {
+    encode_zarr_plane_with_halo(plane, out_w, out_h, 0, dst_bounds, dst_epsg, q, spec, fmt)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_zarr_plane_with_halo(
+    plane: &[f32],
+    out_w: u32,
+    out_h: u32,
+    halo: usize,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    q: &ZarrQuery,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+) -> Bytes {
     let w = out_w as usize;
     let h = out_h as usize;
+    let rw = w + 2 * halo;
+    let rh = h + 2 * halo;
     // Speckle filters always run in linear power space BEFORE optional expression (e.g. `db(b1)`).
     let (speckle_pre, speckle_rescale): (Option<Vec<f32>>, Option<(f32, f32)>) =
         if let Some(ZarrAlg::Speckle(alg)) = spec.alg {
@@ -2819,8 +2868,6 @@ fn encode_zarr_plane(
     let base_plane: &[f32] = expr_plane.as_deref().unwrap_or(linear_plane);
 
     // 2. Optional algorithm transform.
-    let w = out_w as usize;
-    let h = out_h as usize;
     if let Some(ZarrAlg::ShadedRelief { alg, default_rescale }) = spec.alg {
         let (rmin, rmax) = q
             .rescale
@@ -2897,44 +2944,66 @@ fn encode_zarr_plane(
                 default_rescale,
                 default_cmap,
             }) => {
-                let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64)).abs().max(1e-12);
-                let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64)).abs().max(1e-12);
-                if matches!(alg, DemAlgorithm::Curvature { .. })
-                    && CrsModel::from_epsg(dst_epsg).is_ok_and(|c| c.is_geographic())
+                if let DemAlgorithm::Tpi { radius } = alg
+                    && radius > 1
                 {
-                    let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
-                        .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
-                    dx = (dx * mx).max(1e-9);
-                    dy = (dy * my).max(1e-9);
-                }
-                let inv_dx = (1.0 / dx) as f32;
-                let inv_dy = (1.0 / dy) as f32;
-                let mut out = vec![f32::NAN; base_plane.len()];
-                let at = |r: usize, c: usize, ok: bool| -> f32 {
-                    if ok { base_plane[r * w + c] } else { f32::NAN }
-                };
-                for row in 0..h {
-                    let rm = row.saturating_sub(1);
-                    let rp = (row + 1).min(h.saturating_sub(1));
-                    for col in 0..w {
-                        let cm = col.saturating_sub(1);
-                        let cp = (col + 1).min(w.saturating_sub(1));
-                        let idx = row * w + col;
-                        let stencil = DemStencil3x3::new(
-                            at(rm, cm, row > 0 && col > 0),
-                            at(rm, col, row > 0),
-                            at(rm, cp, row > 0 && col + 1 < w),
-                            at(row, cm, col > 0),
-                            base_plane[idx],
-                            at(row, cp, col + 1 < w),
-                            at(rp, cm, row + 1 < h && col > 0),
-                            at(rp, col, row + 1 < h),
-                            at(rp, cp, row + 1 < h && col + 1 < w),
-                        );
-                        out[idx] = eval_dem_stencil(stencil, inv_dx, inv_dy, alg);
+                    let r = usize::from(radius);
+                    let out = if halo == r {
+                        eval_tpi_windowed(base_plane, w, h, r)
+                    } else {
+                        let pad_w = w + 2 * r;
+                        let pad_h = h + 2 * r;
+                        let mut padded = vec![f32::NAN; pad_w * pad_h];
+                        for row in 0..h {
+                            for col in 0..w {
+                                padded[(row + r) * pad_w + (col + r)] =
+                                    base_plane[(row + halo) * rw + (col + halo)];
+                            }
+                        }
+                        eval_tpi_windowed(&padded, w, h, r)
+                    };
+                    (Some(out), default_rescale, default_cmap)
+                } else {
+                    let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64)).abs().max(1e-12);
+                    let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64)).abs().max(1e-12);
+                    if matches!(alg, DemAlgorithm::Curvature { .. })
+                        && CrsModel::from_epsg(dst_epsg).is_ok_and(|c| c.is_geographic())
+                    {
+                        let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
+                            .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                        dx = (dx * mx).max(1e-9);
+                        dy = (dy * my).max(1e-9);
                     }
+                    let inv_dx = (1.0 / dx) as f32;
+                    let inv_dy = (1.0 / dy) as f32;
+                    let mut out = vec![f32::NAN; w * h];
+                    let at = |r: usize, c: usize, ok: bool| -> f32 {
+                        if ok { base_plane[r * rw + c] } else { f32::NAN }
+                    };
+                    for row in 0..h {
+                        let rg = row + halo;
+                        let rm = rg.saturating_sub(1);
+                        let rp = (rg + 1).min(rh.saturating_sub(1));
+                        for col in 0..w {
+                            let cg = col + halo;
+                            let cm = cg.saturating_sub(1);
+                            let cp = (cg + 1).min(rw.saturating_sub(1));
+                            let stencil = DemStencil3x3::new(
+                                at(rm, cm, rg > 0 && cg > 0),
+                                at(rm, cg, rg > 0),
+                                at(rm, cp, rg > 0 && cg + 1 < rw),
+                                at(rg, cm, cg > 0),
+                                base_plane[rg * rw + cg],
+                                at(rg, cp, cg + 1 < rw),
+                                at(rp, cm, rg + 1 < rh && cg > 0),
+                                at(rp, cg, rg + 1 < rh),
+                                at(rp, cp, rg + 1 < rh && cg + 1 < rw),
+                            );
+                            out[row * w + col] = eval_dem_stencil(stencil, inv_dx, inv_dy, alg);
+                        }
+                    }
+                    (Some(out), default_rescale, default_cmap)
                 }
-                (Some(out), default_rescale, default_cmap)
             }
             Some(ZarrAlg::Ceil) => (
                 Some(base_plane.iter().map(|&v| if v.is_finite() { v.ceil() } else { f32::NAN }).collect()),
@@ -3848,6 +3917,20 @@ mod tests {
         let spec_cm = ZarrRenderSpec::from_query(&q_cm).unwrap();
         let png_cm = encode_zarr_plane(&saddle, 3, 3, [0.0, 0.0, 30.0, 30.0], 3857, &q_cm, &spec_cm, OutputFormat::Png);
         assert_eq!(&png_cm[0..4], b"\x89PNG");
+
+        // 4c. TRI, Roughness, and TPI match GDAL 3x3 exact formulas in Zarr.
+        let spike: Vec<f32> = vec![10.0, 12.0, 14.0, 8.0, 25.0, 11.0, 6.0, 9.0, 15.0];
+        for (qs, expected) in [
+            ("url=/tmp/a.zarr&algorithm=roughness", 19.0f32),
+            ("url=/tmp/a.zarr&algorithm=tpi", 14.375f32),
+        ] {
+            let q = parse_q(qs);
+            let sp = ZarrRenderSpec::from_query(&q).unwrap();
+            let npy = encode_zarr_plane(&spike, 3, 3, [0.0, 0.0, 3.0, 3.0], 3857, &q, &sp, OutputFormat::Npy);
+            let h = npy.iter().position(|&b| b == b'\n').unwrap() + 1;
+            let got = f32::from_le_bytes(npy[h + 16..h + 20].try_into().unwrap());
+            assert!((got - expected).abs() < 1e-4, "{qs}: got={got} want={expected}");
+        }
 
         // 5. Rescaled custom JSON colormap must scale [rmin, rmax] -> [0, 255] (inv_range = 255 / denom),
         // producing the exact same PNG as direct lookup on [0.0, 255.0].

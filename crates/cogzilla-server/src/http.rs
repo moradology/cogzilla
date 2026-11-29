@@ -1787,6 +1787,43 @@ fn build_band_request(
                     math: dem_math,
                 });
             }
+            AlgorithmId::Tri => {
+                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 50.0));
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::Tri,
+                    rescale,
+                    colormap: pq.colormap,
+                    math: dem_math,
+                });
+            }
+            AlgorithmId::Roughness => {
+                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 50.0));
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::Roughness,
+                    rescale,
+                    colormap: pq.colormap,
+                    math: dem_math,
+                });
+            }
+            AlgorithmId::Tpi => {
+                let rescale = rescale_vals.first().copied().unwrap_or((-20.0, 20.0));
+                let colormap = if pq.colormap_explicit {
+                    pq.colormap
+                } else {
+                    ColormapName::from_str_opt("rdbu_r").unwrap_or(ColormapName::Viridis)
+                };
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::Tpi {
+                        radius: pq.tpi_radius.clamp(1, 32),
+                    },
+                    rescale,
+                    colormap,
+                    math: dem_math,
+                });
+            }
             AlgorithmId::Contours => {
                 return Ok(BandRequest::Terrain {
                     band_1based,

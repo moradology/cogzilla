@@ -545,6 +545,13 @@ mod tests {
         assert_eq!(CurvatureKind::Planform.gpu_submode(), 2);
         assert_eq!(CurvatureKind::Tangential.gpu_submode(), 3);
         assert_eq!(CurvatureKind::Gaussian.gpu_submode(), 4);
+        assert_eq!(DemAlgorithm::Tri.gpu_mode(), Some(8));
+        assert_eq!(DemAlgorithm::Roughness.gpu_mode(), Some(9));
+        assert_eq!(DemAlgorithm::Tpi { radius: 1 }.gpu_mode(), Some(10));
+        assert_eq!(DemAlgorithm::Tpi { radius: 16 }.gpu_mode(), None);
+        assert_eq!(DemAlgorithm::Tri.halo_pixels(), 1);
+        assert_eq!(DemAlgorithm::Tpi { radius: 16 }.halo_pixels(), 16);
+        assert_eq!(DemAlgorithm::Terrarium.halo_pixels(), 0);
         assert_eq!(DemAlgorithm::Slope { z_factor: 1.0 }.output_channels(), 1);
         assert_eq!(
             DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.output_channels(),

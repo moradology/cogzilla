@@ -4689,6 +4689,12 @@ enum BandAlgorithm {
         buffer: usize,
         z: f64,
     },
+    /// Terrain Ruggedness Index (Riley 1999 / gdaldem TRI).
+    Tri,
+    /// Terrain roughness (`max_9 - min_9`).
+    Roughness,
+    /// Multi-scale Topographic Position Index (`z_c - mean(neighbors)` over radius `1..=32`).
+    Tpi { radius: usize },
     /// The first band rescaled from `minz..maxz` to 1..255 and coloured with `terrain`, black
     /// where `height % increment < thickness`.
     Contours { increment: f64, thickness: f64, minz: f64, maxz: f64 },
@@ -4771,6 +4777,11 @@ impl BandAlgorithm {
                     z: number("z_exaggeration", 1.0),
                 }
             }
+            AlgorithmId::Tri => Self::Tri,
+            AlgorithmId::Roughness => Self::Roughness,
+            AlgorithmId::Tpi => Self::Tpi {
+                radius: (number("radius", 1.0) as usize).clamp(1, 32),
+            },
             AlgorithmId::Contours => Self::Contours {
                 increment: number("increment", 35.0),
                 thickness: number("thickness", 1.0),
@@ -4818,7 +4829,7 @@ impl BandAlgorithm {
         }
     }
 
-    /// Whether a pixel's value comes from its neighbours too (`hillshade`, `slope`, `aspect`, `curvature`, `lee`, `gamma_map`, ...).
+    /// Whether a pixel's value comes from its neighbours too (`hillshade`, `slope`, `aspect`, `curvature`, `tri`, `roughness`, `tpi`, `lee`, `gamma_map`, ...).
     fn looks_around(&self) -> bool {
         matches!(
             self,
@@ -4828,6 +4839,9 @@ impl BandAlgorithm {
                 | Self::Slope { .. }
                 | Self::Aspect { .. }
                 | Self::Curvature { .. }
+                | Self::Tri
+                | Self::Roughness
+                | Self::Tpi { .. }
                 | Self::Speckle(_)
         )
     }
@@ -4836,7 +4850,13 @@ impl BandAlgorithm {
     fn float32(&self) -> bool {
         matches!(
             self,
-            Self::Slope { .. } | Self::Aspect { .. } | Self::Curvature { .. } | Self::Speckle(_)
+            Self::Slope { .. }
+                | Self::Aspect { .. }
+                | Self::Curvature { .. }
+                | Self::Tri
+                | Self::Roughness
+                | Self::Tpi { .. }
+                | Self::Speckle(_)
         )
     }
 
@@ -5118,6 +5138,62 @@ impl BandAlgorithm {
                     }
                 }
                 one(crop(curv, width, height, *buffer), "curvature")
+            }
+            Self::Tri | Self::Roughness | Self::Tpi { radius: 1 } => {
+                let alg = match self {
+                    Self::Tri => cogzilla_raster::DemAlgorithm::Tri,
+                    Self::Roughness => cogzilla_raster::DemAlgorithm::Roughness,
+                    _ => cogzilla_raster::DemAlgorithm::Tpi { radius: 1 },
+                };
+                let label = match self {
+                    Self::Tri => "tri",
+                    Self::Roughness => "roughness",
+                    _ => "tpi",
+                };
+                let src = &bands[0];
+                let mut out_band = vec![f64::NAN; len];
+                let at = |rr: usize, cc: usize, ok: bool| -> f32 {
+                    if ok { src[rr * width + cc] as f32 } else { f32::NAN }
+                };
+                for r in 0..height {
+                    let rm = r.saturating_sub(1);
+                    let rp = (r + 1).min(height.saturating_sub(1));
+                    for c in 0..width {
+                        let cm = c.saturating_sub(1);
+                        let cp = (c + 1).min(width.saturating_sub(1));
+                        let stencil = cogzilla_kernel::DemStencil3x3::new(
+                            at(rm, cm, r > 0 && c > 0),
+                            at(rm, c, r > 0),
+                            at(rm, cp, r > 0 && c + 1 < width),
+                            at(r, cm, c > 0),
+                            src[r * width + c] as f32,
+                            at(r, cp, c + 1 < width),
+                            at(rp, cm, r + 1 < height && c > 0),
+                            at(rp, c, r + 1 < height),
+                            at(rp, cp, r + 1 < height && c + 1 < width),
+                        );
+                        let v = cogzilla_kernel::eval_dem_stencil(stencil, 1.0, 1.0, alg);
+                        out_band[r * width + c] = if v.is_nan() { f64::NAN } else { f64::from(v) };
+                    }
+                }
+                one(out_band, label)
+            }
+            Self::Tpi { radius } => {
+                let r = *radius;
+                let rw = width + 2 * r;
+                let rh = height + 2 * r;
+                let mut padded = vec![f32::NAN; rw * rh];
+                for py in 0..height {
+                    for px in 0..width {
+                        padded[(py + r) * rw + (px + r)] = bands[0][py * width + px] as f32;
+                    }
+                }
+                let out_f32 = cogzilla_kernel::eval_tpi_windowed(&padded, width, height, r);
+                let out_f64 = out_f32
+                    .into_iter()
+                    .map(|v| if v.is_nan() { f64::NAN } else { f64::from(v) })
+                    .collect();
+                one(out_f64, "tpi")
             }
             Self::Contours { increment, thickness, minz, maxz } => {
                 if n != 1 {

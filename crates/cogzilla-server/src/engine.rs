@@ -157,7 +157,7 @@ impl BandRequest {
     /// Extra destination pixels around each side needed for spatial neighbourhood stencils (`Dem` / `Speckle`).
     pub const fn halo_out_px(&self) -> usize {
         match self {
-            Self::Dem { .. } => 1,
+            Self::Dem { algorithm, .. } => algorithm.halo_pixels() as usize,
             Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
             _ => 0,
         }
@@ -459,8 +459,8 @@ pub(crate) fn resample_fetch_margin(resample: ResampleMode, halo_out_px: usize) 
 }
 
 /// Compute the inclusive source tile range `(tx0, tx1, ty0, ty1)` required to sample `plan`
-/// under `resample` (using the exact `coord_plan_scale` half-footprint for footprint modes so
-/// overview-less COGs or coarse overview jumps never under-fetch adjacent internal tiles).
+/// under `resample` (using `coord_plan_scale` for footprint modes, widened kernels, and
+/// multi-pixel `halo_out_px` extrapolation across internal COG block boundaries).
 fn tile_fetch_range_for_plan<const N: usize>(
     plan: &CoordPlan<N>,
     resample: ResampleMode,
@@ -479,14 +479,17 @@ fn tile_fetch_range_for_plan<const N: usize>(
             | ResampleMode::Q3
             | ResampleMode::Sum
     );
+    let (sx, sy) = if is_footprint || resample != ResampleMode::Nearest || halo_out_px > 0 {
+        cogzilla_kernel::coord_plan_scale(plan)
+    } else {
+        (1.0, 1.0)
+    };
     let widened = if is_footprint || resample == ResampleMode::Nearest {
         None
     } else {
-        let (sx, sy) = cogzilla_kernel::coord_plan_scale(plan);
         cogzilla_kernel::kernel_widens(resample, sx, sy).then_some((sx, sy))
     };
     let (pad_lo_x, pad_hi_x, pad_lo_y, pad_hi_y) = if is_footprint {
-        let (sx, sy) = cogzilla_kernel::coord_plan_scale(plan);
         let hx = (0.5 * sx).ceil().max(1.0) as i32;
         let hy = (0.5 * sy).ceil().max(1.0) as i32;
         if halo_out_px > 0 {
@@ -2740,6 +2743,27 @@ mod tests {
             tile_fetch_range_for_plan(&plan, ResampleMode::Average, 0, &ifd);
         assert_eq!(tx0, 0, "footprint sx=16 at u=260 must fetch left neighbor tile 0");
         assert_eq!(ty0, 0, "footprint sy=16 at v=260 must fetch top neighbor tile 0");
+
+        // TPI radius=16 at scale=2.0 reaches ceil(16*2.0)+1 = 33 source pixels across tile edge u=265 -> tile 0.
+        let mut u2 = [0.0f32; 256];
+        let mut v2 = [0.0f32; 256];
+        for i in 0..256 {
+            u2[i] = 265.0 + (i as f32) * 2.0;
+            v2[i] = 265.0 + (i as f32) * 2.0;
+        }
+        let plan2 = CoordPlan::Separable1D {
+            u: Box::new(u2),
+            v: Box::new(v2),
+            src_min_col: 265,
+            src_max_col: 777,
+            src_min_row: 265,
+            src_max_row: 777,
+            all_in_bounds: true,
+        };
+        let (tpi_tx0, _, tpi_ty0, _) =
+            tile_fetch_range_for_plan(&plan2, ResampleMode::Bilinear, 16, &ifd);
+        assert_eq!(tpi_tx0, 0, "TPI r=16 scale=2.0 at u=265 must fetch left neighbor tile 0");
+        assert_eq!(tpi_ty0, 0, "TPI r=16 scale=2.0 at v=265 must fetch top neighbor tile 0");
     }
 
     #[test]

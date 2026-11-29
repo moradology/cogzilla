@@ -122,7 +122,10 @@ pub fn encode_terrain_pixel(algorithm: DemAlgorithm, elev_m: f32) -> [u8; 3] {
         | DemAlgorithm::ShadedRelief { .. }
         | DemAlgorithm::Slope { .. }
         | DemAlgorithm::Aspect
-        | DemAlgorithm::Curvature { .. } => [0, 0, 0],
+        | DemAlgorithm::Curvature { .. }
+        | DemAlgorithm::Tri
+        | DemAlgorithm::Roughness
+        | DemAlgorithm::Tpi { .. } => [0, 0, 0],
     }
 }
 
@@ -732,6 +735,58 @@ pub fn eval_dem_stencil(
             };
             val as f32
         }
+        DemAlgorithm::Tri => {
+            // Riley (1999) / gdaldem TRI: sqrt(sum_{i=1..8} (z_i - z_c)^2); scales by 8 / cnt on partial coastline windows.
+            let z0 = z_c as f64;
+            let mut sum_sq = 0.0_f64;
+            let mut cnt = 0u32;
+            for v in [nw, n, ne, w, e, sw, s, se] {
+                if v.is_finite() {
+                    let d = (v as f64) - z0;
+                    sum_sq += d * d;
+                    cnt += 1;
+                }
+            }
+            if cnt == 0 {
+                0.0
+            } else if cnt == 8 {
+                sum_sq.sqrt() as f32
+            } else {
+                (sum_sq * (8.0 / cnt as f64)).sqrt() as f32
+            }
+        }
+        DemAlgorithm::Roughness => {
+            // GDALRoughnessAlg: max - min over all finite cells in the 3x3 window (including z_c).
+            let mut lo = z_c;
+            let mut hi = z_c;
+            for v in [nw, n, ne, w, e, sw, s, se] {
+                if v.is_finite() {
+                    if v < lo {
+                        lo = v;
+                    }
+                    if v > hi {
+                        hi = v;
+                    }
+                }
+            }
+            hi - lo
+        }
+        DemAlgorithm::Tpi { .. } => {
+            // GDALTPIAlg: z_c - mean(8 neighbors), excluding z_c and non-finite neighbors.
+            let mut sum = 0.0_f64;
+            let mut cnt = 0u32;
+            for v in [nw, n, ne, w, e, sw, s, se] {
+                if v.is_finite() {
+                    sum += v as f64;
+                    cnt += 1;
+                }
+            }
+            if cnt == 0 {
+                0.0
+            } else {
+                ((z_c as f64) - sum / (cnt as f64)) as f32
+            }
+        }
         DemAlgorithm::Contours {
             increment,
             thickness,
@@ -1121,9 +1176,312 @@ pub(super) fn sample_halo_plane_into<const N: usize>(
     (clean, halo_clean)
 }
 
-/// Render an on-the-fly DEM derivative tile (Hillshade, Slope, or Aspect) from numpy's
-/// gradient over a 1-pixel-padded resampled elevation buffer for seamless tile boundaries.
-/// `pixel_size` is the tile's pixel size in its own system's units (Web Mercator metres).
+/// Multi-scale Topographic Position Index `z_c - mean(window \ {z_c})` over an
+/// `(h + 2*halo) x (w + 2*halo)` padded elevation plane (`halo >= 1`) in `O(w * h)` total work
+/// using a subtraction-free Gil-Werman two-way block scan in `f64` (`O(halo * w)` scratch).
+/// Non-finite neighbours (`NaN`, `±Inf`) are ignored; valid pixels with zero valid neighbours return `0.0`.
+pub fn eval_tpi_windowed(elev: &[f32], w: usize, h: usize, halo: usize) -> Vec<f32> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![f32::NAN; w * h];
+    if halo == 0 {
+        for (dst, &z) in out.iter_mut().zip(elev.iter().take(w * h)) {
+            *dst = if z.is_finite() { 0.0 } else { f32::NAN };
+        }
+        return out;
+    }
+    let rw = w + 2 * halo;
+    let rh = h + 2 * halo;
+    let k = 2 * halo + 1;
+
+    let mut h_ls = vec![0.0_f64; rw];
+    let mut h_lc = vec![0_u32; rw];
+    let mut h_rs = vec![0.0_f64; rw];
+    let mut h_rc = vec![0_u32; rw];
+    let mut cur_s = vec![0.0_f64; w];
+    let mut cur_c = vec![0_u32; w];
+    let mut v_right_s = vec![0.0_f64; k * w];
+    let mut v_right_c = vec![0_u32; k * w];
+    let mut v_left_s = vec![0.0_f64; w];
+    let mut v_left_c = vec![0_u32; w];
+
+    let horiz_row = |ry: usize,
+                     out_s: &mut [f64],
+                     out_c: &mut [u32],
+                     h_ls: &mut [f64],
+                     h_lc: &mut [u32],
+                     h_rs: &mut [f64],
+                     h_rc: &mut [u32]| {
+        let row = &elev[ry * rw..(ry + 1) * rw];
+        let mut bs = 0usize;
+        while bs < rw {
+            let be = (bs + k).min(rw);
+            let mut acc_s = 0.0_f64;
+            let mut acc_c = 0_u32;
+            for i in bs..be {
+                let v = row[i];
+                if v.is_finite() {
+                    acc_s += v as f64;
+                    acc_c += 1;
+                }
+                h_ls[i] = acc_s;
+                h_lc[i] = acc_c;
+            }
+            let mut acc_rs = 0.0_f64;
+            let mut acc_rc = 0_u32;
+            for i in (bs..be).rev() {
+                let v = row[i];
+                if v.is_finite() {
+                    acc_rs += v as f64;
+                    acc_rc += 1;
+                }
+                h_rs[i] = acc_rs;
+                h_rc[i] = acc_rc;
+            }
+            bs = be;
+        }
+        for px in 0..w {
+            if px.is_multiple_of(k) {
+                out_s[px] = h_rs[px];
+                out_c[px] = h_rc[px];
+            } else {
+                let hi = px + k - 1;
+                out_s[px] = h_rs[px] + h_ls[hi];
+                out_c[px] = h_rc[px] + h_lc[hi];
+            }
+        }
+    };
+
+    let mut blk_start = 0usize;
+    while blk_start < h {
+        let blk_end = (blk_start + k).min(rh);
+        let blk_len = blk_end - blk_start;
+        for off in 0..blk_len {
+            let s_off = off * w;
+            horiz_row(
+                blk_start + off,
+                &mut v_right_s[s_off..s_off + w],
+                &mut v_right_c[s_off..s_off + w],
+                &mut h_ls,
+                &mut h_lc,
+                &mut h_rs,
+                &mut h_rc,
+            );
+        }
+        for off in (0..blk_len.saturating_sub(1)).rev() {
+            let dst_off = off * w;
+            let src_off = (off + 1) * w;
+            for px in 0..w {
+                v_right_s[dst_off + px] += v_right_s[src_off + px];
+                v_right_c[dst_off + px] += v_right_c[src_off + px];
+            }
+        }
+        v_left_s.fill(0.0);
+        v_left_c.fill(0);
+
+        let py_end = (blk_start + k).min(h);
+        for py in blk_start..py_end {
+            let off = py - blk_start;
+            if off > 0 {
+                let enter_ry = blk_start + k + (off - 1);
+                horiz_row(
+                    enter_ry,
+                    &mut cur_s,
+                    &mut cur_c,
+                    &mut h_ls,
+                    &mut h_lc,
+                    &mut h_rs,
+                    &mut h_rc,
+                );
+                for px in 0..w {
+                    v_left_s[px] += cur_s[px];
+                    v_left_c[px] += cur_c[px];
+                }
+            }
+            let r_off = off * w;
+            let center_row = (py + halo) * rw + halo;
+            let out_row = py * w;
+            for px in 0..w {
+                let z_c = elev[center_row + px];
+                if !z_c.is_finite() {
+                    out[out_row + px] = f32::NAN;
+                } else {
+                    let tot_s = v_right_s[r_off + px] + v_left_s[px];
+                    let tot_c = v_right_c[r_off + px] + v_left_c[px];
+                    let nb_c = tot_c.saturating_sub(1);
+                    out[out_row + px] = if nb_c == 0 {
+                        0.0
+                    } else {
+                        ((z_c as f64) - (tot_s - (z_c as f64)) / (nb_c as f64)) as f32
+                    };
+                }
+            }
+        }
+        blk_start += k;
+    }
+    out
+}
+
+#[inline(always)]
+fn encode_dem_plane<F>(
+    n: usize,
+    style: &SingleBandStyle,
+    clean: bool,
+    alg: DemAlgorithm,
+    img_buf: &mut Vec<u8>,
+    row_buf: &mut Vec<u8>,
+    eval_px: F,
+) -> Bytes
+where
+    F: Fn(usize, usize) -> f32,
+{
+    let inv_range = 255.0 / safe_rescale_denom(style.rescale_min, style.rescale_max);
+    let min_val = style.rescale_min;
+    let lut = style.colormap.lut();
+
+    match style.format {
+        OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
+            let mut out = BytesMut::with_capacity(n * n * 4);
+            for py in 0..n {
+                for px in 0..n {
+                    out.put_slice(&eval_px(px, py).to_le_bytes());
+                }
+            }
+            out.freeze()
+        }
+        OutputFormat::Png => {
+            let stride = 1 + n;
+            let total = n * stride;
+            if img_buf.len() < total {
+                img_buf.resize(total, 0);
+            }
+            if row_buf.len() < n {
+                row_buf.resize(n, 0);
+            }
+            let mut has_nodata = false;
+            let is_opaque_dem = clean && !matches!(alg, DemAlgorithm::Aspect);
+            let is_gray = matches!(style.colormap, crate::colormap::ColormapName::Grayscale);
+            if is_gray && !is_opaque_dem {
+                let ga_stride = 1 + n * 2;
+                let ga_total = n * ga_stride;
+                if img_buf.len() < ga_total {
+                    img_buf.resize(ga_total, 0);
+                }
+                let mut row_ga = vec![0u8; n * 2];
+                for py in 0..n {
+                    for px in 0..n {
+                        let val = eval_px(px, py);
+                        if val.is_nan() {
+                            row_ga[px * 2] = 0;
+                            row_ga[px * 2 + 1] = 0;
+                        } else {
+                            row_ga[px * 2] = rescale_u8(val, inv_range, min_val);
+                            row_ga[px * 2 + 1] = 255;
+                        }
+                    }
+                    filter_sub_ga_row(&row_ga, &mut img_buf[py * ga_stride..(py + 1) * ga_stride]);
+                }
+                return encode_filtered_png(n as u32, n as u32, 4, &img_buf[..ga_total]);
+            }
+            let (nodata_plte, merged) = build_plte_nodata(lut);
+            for py in 0..n {
+                let row_idx = &mut row_buf[..n];
+                for px in 0..n {
+                    let val = eval_px(px, py);
+                    if val.is_nan() {
+                        has_nodata = true;
+                        row_idx[px] = 0;
+                    } else if is_opaque_dem {
+                        row_idx[px] = rescale_u8(val, inv_range, min_val);
+                    } else {
+                        row_idx[px] = nodata_index(rescale_u8(val, inv_range, min_val), merged);
+                    }
+                }
+                filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
+            }
+            if !has_nodata && is_opaque_dem {
+                if is_gray {
+                    encode_filtered_png(n as u32, n as u32, 0, &img_buf[..total])
+                } else {
+                    let plte = build_plte_opaque(lut);
+                    encode_indexed_png(n as u32, n as u32, plte, None, &img_buf[..total])
+                }
+            } else if is_opaque_dem && has_nodata {
+                if is_gray {
+                    let ga_stride = 1 + n * 2;
+                    let ga_total = n * ga_stride;
+                    if img_buf.len() < ga_total {
+                        img_buf.resize(ga_total, 0);
+                    }
+                    let mut row_ga = vec![0u8; n * 2];
+                    for py in 0..n {
+                        for px in 0..n {
+                            let val = eval_px(px, py);
+                            if val.is_nan() {
+                                row_ga[px * 2] = 0;
+                                row_ga[px * 2 + 1] = 0;
+                            } else {
+                                row_ga[px * 2] = rescale_u8(val, inv_range, min_val);
+                                row_ga[px * 2 + 1] = 255;
+                            }
+                        }
+                        filter_sub_ga_row(&row_ga, &mut img_buf[py * ga_stride..(py + 1) * ga_stride]);
+                    }
+                    encode_filtered_png(n as u32, n as u32, 4, &img_buf[..ga_total])
+                } else {
+                    for py in 0..n {
+                        let row_idx = &mut row_buf[..n];
+                        for px in 0..n {
+                            let val = eval_px(px, py);
+                            row_idx[px] = if val.is_nan() {
+                                0
+                            } else {
+                                nodata_index(rescale_u8(val, inv_range, min_val), merged)
+                            };
+                        }
+                        filter_sub_u8_row(row_idx, &mut img_buf[py * stride..(py + 1) * stride]);
+                    }
+                    encode_indexed_png(n as u32, n as u32, nodata_plte, Some(&[0u8][..]), &img_buf[..total])
+                }
+            } else {
+                let trns = has_nodata.then_some(&[0u8][..]);
+                encode_indexed_png(n as u32, n as u32, nodata_plte, trns, &img_buf[..total])
+            }
+        }
+        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+            let total = n * n * 4;
+            if img_buf.len() < total {
+                img_buf.resize(total, 0);
+            }
+            let rgba = &mut img_buf[..total];
+            rgba.fill(0);
+            let mut all_opaque = true;
+            for py in 0..n {
+                let row_off = py * n * 4;
+                for px in 0..n {
+                    let val = eval_px(px, py);
+                    let off = row_off + px * 4;
+                    if val.is_nan() {
+                        all_opaque = false;
+                    } else {
+                        let idx = rescale_u8(val, inv_range, min_val) as usize;
+                        let rgb = lut.rgb[idx];
+                        rgba[off] = rgb[0];
+                        rgba[off + 1] = rgb[1];
+                        rgba[off + 2] = rgb[2];
+                        rgba[off + 3] = 255;
+                    }
+                }
+            }
+            encode_rgba_tile(rgba, n as u32, all_opaque, style.format)
+        }
+    }
+}
+
+/// Render an on-the-fly DEM derivative tile (`Hillshade`, `Slope`, `Aspect`, `Curvature`,
+/// `Tri`, `Roughness`, or multi-scale `Tpi`) over an `(N + 2*halo)` padded elevation buffer
+/// for seamless tile boundaries. `pixel_size` is the tile's pixel size in its CRS units.
 pub fn render_dem_algorithm<const N: usize>(
     plan: &CoordPlan<N>,
     src: &BandSource<'_>,
@@ -1134,9 +1492,8 @@ pub fn render_dem_algorithm<const N: usize>(
     if src.all_nodata {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
-    // Reuse thread-local scratch for the (N+2)×(N+2) elevation buffer + PNG/RGBA output buffers
-    // (eliminates up to 1.05 MiB heap alloc+zero per @2x DEM tile).
-    let pad = N + 2;
+    let halo = alg.halo_pixels().max(1) as usize;
+    let pad = N + 2 * halo;
     SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let sc = &mut *guard;
@@ -1145,16 +1502,14 @@ pub fn render_dem_algorithm<const N: usize>(
         }
         let (clean, halo_clean) = {
             let elev = &mut sc.dem_elev[..pad * pad];
-            sample_halo_plane_into::<N>(plan, src, style.resample, 1, elev)
+            sample_halo_plane_into::<N>(plan, src, style.resample, halo, elev)
         };
         let elev = &sc.dem_elev[..pad * pad];
 
-        let inv_dx = 1.0 / pixel_size.max(1e-9);
-        let inv_range = 255.0 / safe_rescale_denom(style.rescale_min, style.rescale_max);
-        let min_val = style.rescale_min;
-        let lut = style.colormap.lut();
-
         if matches!(alg, DemAlgorithm::ShadedRelief { .. }) {
+            let inv_range = 255.0 / safe_rescale_denom(style.rescale_min, style.rescale_max);
+            let min_val = style.rescale_min;
+            let lut = style.colormap.lut();
             return match style.format {
                 OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
                     let plane_len = N * N * 4;
@@ -1214,210 +1569,84 @@ pub fn render_dem_algorithm<const N: usize>(
             };
         }
 
-        match style.format {
-            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
-                let mut out = BytesMut::with_capacity(N * N * 4);
-                for py in 0..N {
+        if halo == 1
+            && halo_clean
+            && style.format == OutputFormat::Png
+            && let DemAlgorithm::Hillshade {
+                azimuth_deg,
+                altitude_deg,
+                z_factor,
+            } = alg
+        {
+            let inv_range = 255.0 / safe_rescale_denom(style.rescale_min, style.rescale_max);
+            let min_val = style.rescale_min;
+            let lut = style.colormap.lut();
+            let stride = 1 + N;
+            let total = N * stride;
+            if sc.img_buf.len() < total {
+                sc.img_buf.resize(total, 0);
+            }
+            if sc.row_buf.len() < N {
+                sc.row_buf.resize(N, 0);
+            }
+            for py in 0..N {
+                let r0 = py * pad;
+                let r1 = (py + 1) * pad;
+                let r2 = (py + 2) * pad;
+                let row_idx = &mut sc.row_buf[..N];
+                eval_hillshade_row_clean::<N>(
+                    &elev[r0..r0 + pad],
+                    &elev[r1..r1 + pad],
+                    &elev[r2..r2 + pad],
+                    azimuth_deg,
+                    altitude_deg,
+                    z_factor,
+                    inv_range,
+                    min_val,
+                    row_idx,
+                );
+                filter_sub_u8_row(row_idx, &mut sc.img_buf[py * stride..(py + 1) * stride]);
+            }
+            if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
+                return encode_filtered_png(N as u32, N as u32, 0, &sc.img_buf[..total]);
+            }
+            let plte = build_plte_opaque(lut);
+            return encode_indexed_png(N as u32, N as u32, plte, None, &sc.img_buf[..total]);
+        }
+
+        if matches!(alg, DemAlgorithm::Tpi { radius } if radius > 1) {
+            let plane = eval_tpi_windowed(&sc.dem_elev[..pad * pad], N, N, halo);
+            encode_dem_plane(
+                N,
+                style,
+                clean,
+                alg,
+                &mut sc.img_buf,
+                &mut sc.row_buf,
+                |px, py| plane[py * N + px],
+            )
+        } else {
+            let inv_dx = 1.0 / pixel_size.max(1e-9);
+            let elev_ro = &sc.dem_elev[..pad * pad];
+            encode_dem_plane(
+                N,
+                style,
+                clean,
+                alg,
+                &mut sc.img_buf,
+                &mut sc.row_buf,
+                |px, py| {
                     let r0 = py * pad;
                     let r1 = (py + 1) * pad;
                     let r2 = (py + 2) * pad;
-                    for px in 0..N {
-                        let c = px + 1;
-                        let val = eval_dem_stencil(DemStencil3x3::from_ring(elev, r0, r1, r2, c), inv_dx, inv_dx, alg);
-                        out.put_slice(&val.to_le_bytes());
-                    }
-                }
-                out.freeze()
-            }
-            OutputFormat::Png => {
-                let stride = 1 + N;
-                let total = N * stride;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                if sc.row_buf.len() < N {
-                    sc.row_buf.resize(N, 0);
-                }
-                let mut has_nodata = false;
-                if halo_clean
-                    && let DemAlgorithm::Hillshade {
-                        azimuth_deg,
-                        altitude_deg,
-                        z_factor,
-                    } = alg
-                    {
-                        for py in 0..N {
-                            let r0 = py * pad;
-                            let r1 = (py + 1) * pad;
-                            let r2 = (py + 2) * pad;
-                            let row_idx = &mut sc.row_buf[..N];
-                            eval_hillshade_row_clean::<N>(
-                                &elev[r0..r0 + pad],
-                                &elev[r1..r1 + pad],
-                                &elev[r2..r2 + pad],
-                                azimuth_deg,
-                                altitude_deg,
-                                z_factor,
-                                inv_range,
-                                min_val,
-                                row_idx,
-                            );
-                            filter_sub_u8_row(
-                                row_idx,
-                                &mut sc.img_buf[py * stride..(py + 1) * stride],
-                            );
-                        }
-                        if matches!(style.colormap, crate::colormap::ColormapName::Grayscale) {
-                            return encode_filtered_png(N as u32, N as u32, 0, &sc.img_buf[..total]);
-                        }
-                        let plte = build_plte_opaque(lut);
-                        return encode_indexed_png(
-                            N as u32,
-                            N as u32,
-                            plte,
-                            None,
-                            &sc.img_buf[..total],
-                        );
-                    }
-                let is_opaque_dem = clean && !matches!(alg, DemAlgorithm::Aspect);
-                let is_gray = matches!(style.colormap, crate::colormap::ColormapName::Grayscale);
-                if is_gray && !is_opaque_dem {
-                    let ga_stride = 1 + N * 2;
-                    let ga_total = N * ga_stride;
-                    if sc.img_buf.len() < ga_total {
-                        sc.img_buf.resize(ga_total, 0);
-                    }
-                    let mut row_ga = vec![0u8; N * 2];
-                    for py in 0..N {
-                        let r0 = py * pad;
-                        let r1 = (py + 1) * pad;
-                        let r2 = (py + 2) * pad;
-                        for px in 0..N {
-                            let c = px + 1;
-                            let val = eval_dem_stencil(DemStencil3x3::from_ring(elev, r0, r1, r2, c), inv_dx, inv_dx, alg);
-                            if val.is_nan() {
-                                row_ga[px * 2] = 0;
-                                row_ga[px * 2 + 1] = 0;
-                            } else {
-                                row_ga[px * 2] = rescale_u8(val, inv_range, min_val);
-                                row_ga[px * 2 + 1] = 255;
-                            }
-                        }
-                        filter_sub_ga_row(&row_ga, &mut sc.img_buf[py * ga_stride..(py + 1) * ga_stride]);
-                    }
-                    return encode_filtered_png(N as u32, N as u32, 4, &sc.img_buf[..ga_total]);
-                }
-                let (nodata_plte, merged) = build_plte_nodata(lut);
-                for py in 0..N {
-                    let r0 = py * pad;
-                    let r1 = (py + 1) * pad;
-                    let r2 = (py + 2) * pad;
-                    let row_idx = &mut sc.row_buf[..N];
-                    for px in 0..N {
-                        let c = px + 1;
-                        let val = eval_dem_stencil(DemStencil3x3::from_ring(elev, r0, r1, r2, c), inv_dx, inv_dx, alg);
-                        if val.is_nan() {
-                            has_nodata = true;
-                            row_idx[px] = 0;
-                        } else if is_opaque_dem {
-                            row_idx[px] = rescale_u8(val, inv_range, min_val);
-                        } else {
-                            row_idx[px] = nodata_index(rescale_u8(val, inv_range, min_val), merged);
-                        }
-                    }
-                    filter_sub_u8_row(row_idx, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-                }
-                if !has_nodata && is_opaque_dem {
-                    if is_gray {
-                        encode_filtered_png(N as u32, N as u32, 0, &sc.img_buf[..total])
-                    } else {
-                        let plte = build_plte_opaque(lut);
-                        encode_indexed_png(N as u32, N as u32, plte, None, &sc.img_buf[..total])
-                    }
-                } else if is_opaque_dem && has_nodata {
-                    // Rare case: `clean == true` float32 DEM contained `±Inf`, producing `NaN`
-                    // gradients (`inf - inf`). Re-encode with nodata-safe indices so valid index 0
-                    // pixels are never made transparent.
-                    if is_gray {
-                        let ga_stride = 1 + N * 2;
-                        let ga_total = N * ga_stride;
-                        if sc.img_buf.len() < ga_total {
-                            sc.img_buf.resize(ga_total, 0);
-                        }
-                        let mut row_ga = vec![0u8; N * 2];
-                        for py in 0..N {
-                            let r0 = py * pad;
-                            let r1 = (py + 1) * pad;
-                            let r2 = (py + 2) * pad;
-                            for px in 0..N {
-                                let c = px + 1;
-                                let val = eval_dem_stencil(DemStencil3x3::from_ring(elev, r0, r1, r2, c), inv_dx, inv_dx, alg);
-                                if val.is_nan() {
-                                    row_ga[px * 2] = 0;
-                                    row_ga[px * 2 + 1] = 0;
-                                } else {
-                                    row_ga[px * 2] = rescale_u8(val, inv_range, min_val);
-                                    row_ga[px * 2 + 1] = 255;
-                                }
-                            }
-                            filter_sub_ga_row(&row_ga, &mut sc.img_buf[py * ga_stride..(py + 1) * ga_stride]);
-                        }
-                        encode_filtered_png(N as u32, N as u32, 4, &sc.img_buf[..ga_total])
-                    } else {
-                        for py in 0..N {
-                            let r0 = py * pad;
-                            let r1 = (py + 1) * pad;
-                            let r2 = (py + 2) * pad;
-                            let row_idx = &mut sc.row_buf[..N];
-                            for px in 0..N {
-                                let c = px + 1;
-                                let val = eval_dem_stencil(DemStencil3x3::from_ring(elev, r0, r1, r2, c), inv_dx, inv_dx, alg);
-                                row_idx[px] = if val.is_nan() {
-                                    0
-                                } else {
-                                    nodata_index(rescale_u8(val, inv_range, min_val), merged)
-                                };
-                            }
-                            filter_sub_u8_row(row_idx, &mut sc.img_buf[py * stride..(py + 1) * stride]);
-                        }
-                        encode_indexed_png(N as u32, N as u32, nodata_plte, Some(&[0u8][..]), &sc.img_buf[..total])
-                    }
-                } else {
-                    let trns = has_nodata.then_some(&[0u8][..]);
-                    encode_indexed_png(N as u32, N as u32, nodata_plte, trns, &sc.img_buf[..total])
-                }
-            }
-            OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
-                let total = N * N * 4;
-                if sc.img_buf.len() < total {
-                    sc.img_buf.resize(total, 0);
-                }
-                let rgba = &mut sc.img_buf[..total];
-                rgba.fill(0);
-                let mut all_opaque = true;
-                for py in 0..N {
-                    let r0 = py * pad;
-                    let r1 = (py + 1) * pad;
-                    let r2 = (py + 2) * pad;
-                    let row_off = py * N * 4;
-                    for px in 0..N {
-                        let c = px + 1;
-                        let val = eval_dem_stencil(DemStencil3x3::from_ring(elev, r0, r1, r2, c), inv_dx, inv_dx, alg);
-                        let off = row_off + px * 4;
-                        if val.is_nan() {
-                            all_opaque = false;
-                        } else {
-                            let idx = rescale_u8(val, inv_range, min_val) as usize;
-                            let rgb = lut.rgb[idx];
-                            rgba[off] = rgb[0];
-                            rgba[off + 1] = rgb[1];
-                            rgba[off + 2] = rgb[2];
-                            rgba[off + 3] = 255;
-                        }
-                    }
-                }
-                encode_rgba_tile(rgba, N as u32, all_opaque, style.format)
-            }
+                    eval_dem_stencil(
+                        DemStencil3x3::from_ring(elev_ro, r0, r1, r2, px + 1),
+                        inv_dx,
+                        inv_dx,
+                        alg,
+                    )
+                },
+            )
         }
     })
 }

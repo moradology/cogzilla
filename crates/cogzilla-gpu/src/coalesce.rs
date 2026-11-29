@@ -1144,6 +1144,9 @@ impl WorkerState {
                             (0.0, 0.0, 1.0, z_factor, kind.gpu_submode() as f32, 0.0)
                         }
                         DemAlgorithm::Aspect
+                        | DemAlgorithm::Tri
+                        | DemAlgorithm::Roughness
+                        | DemAlgorithm::Tpi { .. }
                         | DemAlgorithm::Terrarium
                         | DemAlgorithm::TerrainRgb
                         | DemAlgorithm::Contours { .. } => (0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
@@ -3089,6 +3092,10 @@ mod tests {
                 },
                 Some(7),
             ),
+            ("Tri", DemAlgorithm::Tri, Some(8)),
+            ("Roughness", DemAlgorithm::Roughness, Some(9)),
+            ("TpiR1", DemAlgorithm::Tpi { radius: 1 }, Some(10)),
+            ("TpiR4", DemAlgorithm::Tpi { radius: 4 }, None),
             (
                 "Contours",
                 DemAlgorithm::Contours {

@@ -258,16 +258,23 @@ async fn zarr_raster_routes_and_geotiff_twin_http_tile_parity() {
     assert_eq!(st_bbox, StatusCode::OK);
     assert_eq!(&bbox_png[0..4], b"\x89PNG");
 
-    // 7b. /zarr/tiles?algorithm=curvature returns 200 PNG and Float32 NPY
-    for ext in ["png", "npy"] {
-        let (st_c, _, body_c) = get_bytes(
-            &engine,
-            &format!("/zarr/tiles/WebMercatorQuad/10/163/395.{ext}?url={zarr_url}&algorithm=curvature&algorithm_params=%7B%22kind%22%3A%22profile%22%7D"),
-            None,
-        )
-        .await;
-        assert_eq!(st_c, StatusCode::OK, "zarr curvature .{ext} failed");
-        assert!(!body_c.is_empty());
+    // 7b. /zarr/tiles?algorithm=curvature, tri, roughness, tpi returns 200 PNG and Float32 NPY
+    for qs in [
+        "algorithm=curvature&algorithm_params=%7B%22kind%22%3A%22profile%22%7D",
+        "algorithm=tri",
+        "algorithm=roughness",
+        "algorithm=tpi&algorithm_params=%7B%22radius%22%3A8%7D",
+    ] {
+        for ext in ["png", "npy"] {
+            let (st_c, _, body_c) = get_bytes(
+                &engine,
+                &format!("/zarr/tiles/WebMercatorQuad/10/163/395.{ext}?url={zarr_url}&{qs}"),
+                None,
+            )
+            .await;
+            assert_eq!(st_c, StatusCode::OK, "zarr {qs} .{ext} failed");
+            assert!(!body_c.is_empty());
+        }
     }
 
     // 8. GET /zarr/statistics matches GET /cog/statistics

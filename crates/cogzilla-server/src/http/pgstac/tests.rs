@@ -1557,6 +1557,22 @@ fn algorithms_on_a_mosaic_s_bands() {
     .apply(vec![saddle], false, 3, (10.0, 10.0))
     .unwrap();
     assert!((k_vals[0][4] + 1e-6).abs() < 1e-9, "saddle gaussian curvature expected -1e-6, got {}", k_vals[0][4]);
+    // `tri`, `roughness`, `tpi` parsing + exact GDAL 3x3 & radius bounds.
+    assert_eq!(BandAlgorithm::parse("tri", None), Ok(Some(BandAlgorithm::Tri)));
+    assert_eq!(BandAlgorithm::parse("roughness", None), Ok(Some(BandAlgorithm::Roughness)));
+    assert_eq!(BandAlgorithm::parse("tpi", Some(r#"{"radius":4}"#)), Ok(Some(BandAlgorithm::Tpi { radius: 4 })));
+    assert!(BandAlgorithm::parse("tpi", Some(r#"{"radius":33}"#)).is_err());
+    let spike = vec![
+        10.0, 12.0, 14.0,
+         8.0, 25.0, 11.0,
+         6.0,  9.0, 15.0,
+    ];
+    let (r_vals, r_names) = BandAlgorithm::Roughness.apply(vec![spike.clone()], false, 3, (1.0, 1.0)).unwrap();
+    assert_eq!(r_names, ["roughness"]);
+    assert!((r_vals[0][4] - 19.0).abs() < 1e-6);
+    let (tpi_vals, tpi_names) = BandAlgorithm::Tpi { radius: 1 }.apply(vec![spike], false, 3, (1.0, 1.0)).unwrap();
+    assert_eq!(tpi_names, ["tpi"]);
+    assert!((tpi_vals[0][4] - 14.375).abs() < 1e-5);
     // numpy's gradient: one-sided on the edges, centred inside.
     let (down, across) = gradient(&[0.0, 1.0, 4.0, 2.0, 4.0, 8.0], 3, 2).unwrap();
     assert_eq!(down, [2.0, 3.0, 4.0, 2.0, 3.0, 4.0]);

@@ -339,6 +339,7 @@ pub(crate) struct ParsedQuery {
     pub(super) blend_intensity: f32,
     pub(super) multidirectional: bool,
     pub(super) curvature_kind: cogzilla_raster::CurvatureKind,
+    pub(super) tpi_radius: u8,
     pub(crate) threshold: f32,
     pub(super) contour_increment: f32,
     pub(super) contour_thickness: u32,
@@ -690,6 +691,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         blend_intensity: 0.6,
         multidirectional: false,
         curvature_kind: cogzilla_raster::CurvatureKind::Mean,
+        tpi_radius: 1,
         threshold: 127.0,
         contour_increment: 35.0,
         contour_thickness: 1,
@@ -913,6 +915,9 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                         {
                             pq.curvature_kind = kind;
                         }
+                        if let Some(r) = number("radius").filter(|r| r.fract() == 0.0 && (1.0..=32.0).contains(r)) {
+                            pq.tpi_radius = r as u8;
+                        }
                         pq.algorithm_params = Some(obj);
                     }
                     // Not a mapping: TiTiler fails with a 500 there, and a 400 says why here.
@@ -966,6 +971,15 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                 match cogzilla_raster::CurvatureKind::from_str_opt(&dec) {
                     Some(kind) => pq.curvature_kind = kind,
                     None => bad("expected one of mean, profile, planform, tangential, gaussian"),
+                }
+            }
+            "radius" => {
+                if let Ok(r) = v.parse::<i64>()
+                    && (1..=32).contains(&r)
+                {
+                    pq.tpi_radius = r as u8;
+                } else {
+                    bad("expected an integer between 1 and 32");
                 }
             }
             "bidx" | "indexes" => {
