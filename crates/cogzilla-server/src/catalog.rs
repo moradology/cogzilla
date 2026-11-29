@@ -341,6 +341,28 @@ impl SceneCatalog for InMemoryCatalog {
             .collect()
     }
 
+    fn bounds_wgs84(&self) -> Option<[f64; 4]> {
+        let mut iter = self.bboxes.iter();
+        let first = *iter.next()?;
+        let mut min_x = first[0];
+        let mut min_y = first[1];
+        let mut max_x = first[2];
+        let mut max_y = first[3];
+        for b in iter {
+            min_x = min_x.min(b[0]);
+            min_y = min_y.min(b[1]);
+            max_x = max_x.max(b[2]);
+            max_y = max_y.max(b[3]);
+        }
+        let (w, s) = cogzilla_proj::mercator_to_lonlat_deg(min_x, min_y);
+        let (e, n) = cogzilla_proj::mercator_to_lonlat_deg(max_x, max_y);
+        if [w, s, e, n].iter().all(|v| v.is_finite()) {
+            Some([w, s, e, n])
+        } else {
+            None
+        }
+    }
+
     fn len(&self) -> usize {
         self.uris.len()
     }
@@ -717,6 +739,14 @@ impl SceneCatalog for MosaicJsonCatalog {
         out
     }
 
+    fn bounds_wgs84(&self) -> Option<[f64; 4]> {
+        if self.bounds.iter().all(|v| v.is_finite()) && self.bounds[0] < self.bounds[2] && self.bounds[1] < self.bounds[3] {
+            Some(self.bounds)
+        } else {
+            None
+        }
+    }
+
     fn len(&self) -> usize {
         self.tiles.len()
     }
@@ -961,5 +991,35 @@ mod tests {
                 "expected invalid MosaicJSON to be rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn catalog_bounds_wgs84_returns_union_for_in_memory_and_mosaicjson() {
+        let empty = InMemoryCatalog::new(vec![]);
+        assert_eq!(empty.bounds_wgs84(), None);
+
+        let cat = InMemoryCatalog::new(vec![
+            SceneEntry {
+                uri: "a.tif".into(),
+                bbox_3857: wgs84_bbox_to_3857([-122.5, 37.5, -122.1, 38.0]),
+                priority: 1,
+            },
+            SceneEntry {
+                uri: "b.tif".into(),
+                bbox_3857: wgs84_bbox_to_3857([-122.4, 37.4, -122.0, 37.9]),
+                priority: 2,
+            },
+        ]);
+        let b = cat.bounds_wgs84().expect("non-empty catalog must return bounds");
+        assert!((b[0] - (-122.5)).abs() < 1e-5);
+        assert!((b[1] - 37.4).abs() < 1e-5);
+        assert!((b[2] - (-122.0)).abs() < 1e-5);
+        assert!((b[3] - 38.0).abs() < 1e-5);
+
+        let mj = MosaicJsonCatalog::from_json_str(
+            r#"{"mosaicjson":"0.0.3","minzoom":8,"maxzoom":12,"bounds":[-122.5,37.5,-122.0,38.0],"tiles":{"02301020":["a.tif"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(mj.bounds_wgs84(), Some([-122.5, 37.5, -122.0, 38.0]));
     }
 }
