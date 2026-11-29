@@ -13,6 +13,8 @@ impl Ellipsoid {
     pub const AIRY_1830: Self = Self::from_a_inv_f(6_377_563.396, 299.324_964_6);
     pub const BESSEL_1841: Self = Self::from_a_inv_f(6_377_397.155, 299.152_812_8);
     pub const CLARKE_1866: Self = Self::from_a_inv_f(6_378_206.4, 294.978_698_213_898_2);
+    pub const INTL_1924: Self = Self::from_a_inv_f(6_378_388.0, 297.0);
+    pub const EVEREST_1830_RSO: Self = Self::from_a_inv_f(6_377_295.664, 300.8017);
 
     pub const fn from_a_inv_f(a: f64, inv_f: f64) -> Self {
         let f = 1.0 / inv_f;
@@ -1402,6 +1404,519 @@ impl SwissObliqueMercator {
     }
 }
 
+/// Scan sweep axis for Geostationary satellite projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SweepAxis {
+    /// GOES-R ABI (`sweep="x"`).
+    X,
+    /// EUMETSAT Meteosat SEVIRI/FCI and JMA Himawari AHI (`sweep="y"`).
+    Y,
+}
+
+/// Geostationary Satellite View (`+proj=geos`, CF `geostationary`).
+#[derive(Debug, Clone, Copy)]
+pub struct Geostationary {
+    pub a: f64,
+    pub b: f64,
+    pub e2: f64,
+    pub ab2: f64,
+    pub ba2: f64,
+    /// Perspective point height above the ellipsoid equator (metres).
+    pub h: f64,
+    /// Orbital radius `a + h` (metres).
+    pub big_h: f64,
+    /// Sub-satellite longitude in radians.
+    pub lon0: f64,
+    pub sweep: SweepAxis,
+    pub false_easting: f64,
+    pub false_northing: f64,
+    /// Linear unit in metres (`1.0` for metre coordinates; `h` for GOES-R radian scan angles).
+    pub unit: f64,
+}
+
+impl Geostationary {
+    pub fn new(
+        ellip: Ellipsoid,
+        h: f64,
+        lon0_deg: f64,
+        sweep: SweepAxis,
+        false_easting: f64,
+        false_northing: f64,
+    ) -> Self {
+        let b = ellip.a * (1.0 - ellip.f);
+        let ab2 = (ellip.a / b) * (ellip.a / b);
+        let ba2 = (b / ellip.a) * (b / ellip.a);
+        Self {
+            a: ellip.a,
+            b,
+            e2: ellip.e2,
+            ab2,
+            ba2,
+            h,
+            big_h: ellip.a + h,
+            lon0: lon0_deg.to_radians(),
+            sweep,
+            false_easting,
+            false_northing,
+            unit: 1.0,
+        }
+    }
+
+    /// Maximum angular radius of the Earth disk in scan-angle radians (`asin(a / H)`).
+    #[inline(always)]
+    pub fn max_limb_angle_rad(&self) -> f64 {
+        (self.a / self.big_h).min(1.0).asin()
+    }
+
+    /// Minimum angular radius of the Earth disk along the polar axis (`asin(b / H)`).
+    #[inline(always)]
+    pub fn min_limb_angle_rad(&self) -> f64 {
+        (self.b / self.big_h).min(1.0).asin()
+    }
+
+    #[inline(always)]
+    pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
+        if !lon.is_finite() || !lat.is_finite() || lat.abs() > std::f64::consts::FRAC_PI_2 + 1e-12 {
+            return (f64::NAN, f64::NAN);
+        }
+        let dlon = wrap_dlon(lon - self.lon0);
+        let phi_c = (self.ba2 * lat.tan()).atan();
+        let (sin_pc, cos_pc) = phi_c.sin_cos();
+        let r_c = self.b / (1.0 - self.e2 * cos_pc * cos_pc).sqrt();
+        let (sin_dl, cos_dl) = dlon.sin_cos();
+        let sx = self.big_h - r_c * cos_pc * cos_dl;
+        let sy = -r_c * cos_pc * sin_dl;
+        let sz = r_c * sin_pc;
+        if self.big_h * (self.big_h - sx) < sy * sy + self.ab2 * sz * sz {
+            return (f64::NAN, f64::NAN);
+        }
+        let rn = (sx * sx + sy * sy + sz * sz).sqrt();
+        if rn <= 0.0 || !rn.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        let (lam_s, phi_s) = match self.sweep {
+            SweepAxis::X => ((-sy / rn).clamp(-1.0, 1.0).asin(), sz.atan2(sx)),
+            SweepAxis::Y => ((-sy).atan2(sx), (sz / rn).clamp(-1.0, 1.0).asin()),
+        };
+        (
+            self.false_easting + (self.h * lam_s) / self.unit,
+            self.false_northing + (self.h * phi_s) / self.unit,
+        )
+    }
+
+    #[inline(always)]
+    pub fn inverse(&self, x: f64, y: f64) -> (f64, f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        let lam_s = (x - self.false_easting) * self.unit / self.h;
+        let phi_s = (y - self.false_northing) * self.unit / self.h;
+        let (sin_ls, cos_ls) = lam_s.sin_cos();
+        let (sin_ps, cos_ps) = phi_s.sin_cos();
+        let (vx, vy, vz) = match self.sweep {
+            SweepAxis::X => (cos_ls * cos_ps, sin_ls, cos_ls * sin_ps),
+            SweepAxis::Y => (cos_ls * cos_ps, sin_ls * cos_ps, sin_ps),
+        };
+        if vx <= 0.0 {
+            return (f64::NAN, f64::NAN);
+        }
+        let big_a = vx * vx + vy * vy + self.ab2 * vz * vz;
+        let big_b = -2.0 * self.big_h * vx;
+        let big_c = self.big_h * self.big_h - self.a * self.a;
+        let disc = big_b * big_b - 4.0 * big_a * big_c;
+        if disc < 0.0 {
+            return (f64::NAN, f64::NAN);
+        }
+        let s = (-big_b - disc.sqrt()) / (2.0 * big_a);
+        let (sx, sy, sz) = (s * vx, -s * vy, s * vz);
+        let lon = self.lon0 + (-sy).atan2(self.big_h - sx);
+        let lat = (self.ab2 * sz / (self.big_h - sx).hypot(sy)).atan();
+        (lon, lat)
+    }
+}
+
+/// Hotine Oblique Mercator (`+proj=omerc`, EPSG Variant A `no_uoff = true` & Variant B `no_uoff = false`).
+#[derive(Debug, Clone, Copy)]
+pub struct HotineObliqueMercator {
+    pub e: f64,
+    pub big_a: f64,
+    pub big_b: f64,
+    pub big_e: f64,
+    pub lon0: f64,
+    pub gamma0: f64,
+    pub sin_gamma0: f64,
+    pub cos_gamma0: f64,
+    pub alpha_c: f64,
+    pub gamma_c: f64,
+    pub sin_gamma_c: f64,
+    pub cos_gamma_c: f64,
+    pub u_c: f64,
+    pub no_uoff: bool,
+    pub false_easting: f64,
+    pub false_northing: f64,
+    pub unit: f64,
+}
+
+impl HotineObliqueMercator {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        ellip: Ellipsoid,
+        lat0_deg: f64,
+        lonc_deg: f64,
+        alpha_deg: f64,
+        gamma_deg: f64,
+        k0: f64,
+        false_easting: f64,
+        false_northing: f64,
+        no_uoff: bool,
+    ) -> Self {
+        let phi0 = lat0_deg.to_radians();
+        let lam_c = lonc_deg.to_radians();
+        let alpha_c = alpha_deg.to_radians();
+        let gamma_c = gamma_deg.to_radians();
+        let e = ellip.e;
+        let e2 = ellip.e2;
+        let (sin0, cos0) = phi0.sin_cos();
+        let big_b = (1.0 + (e2 / (1.0 - e2)) * cos0.powi(4)).sqrt();
+        let big_a = ellip.a * big_b * k0 * (1.0 - e2).sqrt() / (1.0 - e2 * sin0 * sin0);
+
+        let (big_e, big_d, big_f, g, u_c) = if phi0.abs() < 1e-10 {
+            (1.0, 1.0, 1.0, 0.0, 0.0)
+        } else {
+            let t0 = (std::f64::consts::FRAC_PI_4 - 0.5 * phi0).tan()
+                / ((1.0 - e * sin0) / (1.0 + e * sin0)).powf(0.5 * e);
+            let big_d = (big_b * (1.0 - e2).sqrt() / (cos0 * (1.0 - e2 * sin0 * sin0).sqrt())).max(1.0);
+            let sqrt_d2_m1 = (big_d * big_d - 1.0).max(0.0).sqrt();
+            let big_f = big_d + sqrt_d2_m1.copysign(phi0);
+            let big_e = big_f * t0.powf(big_b);
+            let g = 0.5 * (big_f - 1.0 / big_f);
+            let u_c = if no_uoff {
+                0.0
+            } else {
+                ((big_a / big_b) * sqrt_d2_m1.atan2(alpha_c.cos())).copysign(phi0)
+            };
+            (big_e, big_d, big_f, g, u_c)
+        };
+        let _ = big_f;
+        let gamma0 = (alpha_c.sin() / big_d).clamp(-1.0, 1.0).asin();
+        let lon0 = if g.abs() < 1e-14 {
+            lam_c
+        } else {
+            lam_c - (g * gamma0.tan()).clamp(-1.0, 1.0).asin() / big_b
+        };
+        let (sin_gamma0, cos_gamma0) = gamma0.sin_cos();
+        let (sin_gamma_c, cos_gamma_c) = gamma_c.sin_cos();
+        Self {
+            e,
+            big_a,
+            big_b,
+            big_e,
+            lon0,
+            gamma0,
+            sin_gamma0,
+            cos_gamma0,
+            alpha_c,
+            gamma_c,
+            sin_gamma_c,
+            cos_gamma_c,
+            u_c,
+            no_uoff,
+            false_easting,
+            false_northing,
+            unit: 1.0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
+        if !lon.is_finite() || !lat.is_finite() || lat.abs() >= std::f64::consts::FRAC_PI_2 - 1e-9 {
+            return (f64::NAN, f64::NAN);
+        }
+        let s_lat = self.e * lat.sin();
+        let t = (std::f64::consts::FRAC_PI_4 - 0.5 * lat).tan()
+            / ((1.0 - s_lat) / (1.0 + s_lat)).powf(0.5 * self.e);
+        if t <= 0.0 || !t.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        let q = self.big_e / t.powf(self.big_b);
+        let s = 0.5 * (q - 1.0 / q);
+        let big_t = 0.5 * (q + 1.0 / q);
+        let dl = self.big_b * wrap_dlon(lon - self.lon0);
+        let v_sin = dl.sin();
+        let big_u = (-v_sin * self.cos_gamma0 + s * self.sin_gamma0) / big_t;
+        if big_u.abs() >= 1.0 - 1e-12 {
+            return (f64::NAN, f64::NAN);
+        }
+        let v = (self.big_a / (2.0 * self.big_b)) * ((1.0 - big_u) / (1.0 + big_u)).ln();
+        let u = (self.big_a / self.big_b)
+            * (s * self.cos_gamma0 + v_sin * self.sin_gamma0).atan2(dl.cos())
+            - self.u_c;
+        (
+            self.false_easting + (v * self.cos_gamma_c + u * self.sin_gamma_c) / self.unit,
+            self.false_northing + (u * self.cos_gamma_c - v * self.sin_gamma_c) / self.unit,
+        )
+    }
+
+    #[inline(always)]
+    pub fn inverse(&self, easting: f64, northing: f64) -> (f64, f64) {
+        if !easting.is_finite() || !northing.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        let x = (easting - self.false_easting) * self.unit;
+        let y = (northing - self.false_northing) * self.unit;
+        let v = x * self.cos_gamma_c - y * self.sin_gamma_c;
+        let u = y * self.cos_gamma_c + x * self.sin_gamma_c + self.u_c;
+        let qp = (-self.big_b * v / self.big_a).exp();
+        if !qp.is_finite() || qp <= 0.0 {
+            return (f64::NAN, f64::NAN);
+        }
+        let sp = 0.5 * (qp - 1.0 / qp);
+        let tp = 0.5 * (qp + 1.0 / qp);
+        let b_u_a = self.big_b * u / self.big_a;
+        let vp = b_u_a.sin();
+        let up = (vp * self.cos_gamma0 + sp * self.sin_gamma0) / tp;
+        if up.abs() >= 1.0 - 1e-12 {
+            return (f64::NAN, f64::NAN);
+        }
+        let t = (self.big_e / ((1.0 + up) / (1.0 - up)).sqrt()).powf(1.0 / self.big_b);
+        if t <= 0.0 || !t.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        let lat = inverse_isometric_lat(-t.ln(), self.e);
+        let lon = self.lon0 - (sp * self.cos_gamma0 - vp * self.sin_gamma0).atan2(b_u_a.cos()) / self.big_b;
+        (lon, lat)
+    }
+}
+
+/// CF Rotated Latitude/Longitude (`+proj=ob_tran +o_proj=longlat`, `rotated_latitude_longitude`).
+///
+/// Projected coordinates `(x, y)` are `(rlon_deg, rlat_deg)` in degrees.
+#[derive(Debug, Clone, Copy)]
+pub struct RotatedPole {
+    pub grid_north_pole_lat: f64,
+    pub grid_north_pole_lon: f64,
+    pub north_pole_grid_lon: f64,
+    sin_phi_p: f64,
+    cos_phi_p: f64,
+    lam_p: f64,
+    lam_r0: f64,
+}
+
+impl RotatedPole {
+    pub fn new(
+        grid_north_pole_lat_deg: f64,
+        grid_north_pole_lon_deg: f64,
+        north_pole_grid_lon_deg: f64,
+    ) -> Self {
+        let phi_p = grid_north_pole_lat_deg.to_radians();
+        let (sin_phi_p, cos_phi_p) = phi_p.sin_cos();
+        Self {
+            grid_north_pole_lat: grid_north_pole_lat_deg,
+            grid_north_pole_lon: grid_north_pole_lon_deg,
+            north_pole_grid_lon: north_pole_grid_lon_deg,
+            sin_phi_p,
+            cos_phi_p,
+            lam_p: grid_north_pole_lon_deg.to_radians(),
+            lam_r0: north_pole_grid_lon_deg.to_radians(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
+        if !lon.is_finite() || !lat.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        let dl = lon - self.lam_p - std::f64::consts::PI;
+        let (sin_phi, cos_phi) = lat.sin_cos();
+        let (sin_dl, cos_dl) = dl.sin_cos();
+        let phi_r = (self.sin_phi_p * sin_phi - self.cos_phi_p * cos_phi * cos_dl)
+            .clamp(-1.0, 1.0)
+            .asin();
+        let lam_r = wrap_dlon(
+            (cos_phi * sin_dl).atan2(self.sin_phi_p * cos_phi * cos_dl + self.cos_phi_p * sin_phi)
+                + self.lam_r0,
+        );
+        (lam_r.to_degrees(), phi_r.to_degrees())
+    }
+
+    #[inline(always)]
+    pub fn inverse(&self, rlon_deg: f64, rlat_deg: f64) -> (f64, f64) {
+        if !rlon_deg.is_finite() || !rlat_deg.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        let phi_r = rlat_deg.to_radians();
+        let dlr = rlon_deg.to_radians() - self.lam_r0;
+        let (sin_pr, cos_pr) = phi_r.sin_cos();
+        let (sin_dlr, cos_dlr) = dlr.sin_cos();
+        let phi = (self.sin_phi_p * sin_pr + self.cos_phi_p * cos_pr * cos_dlr)
+            .clamp(-1.0, 1.0)
+            .asin();
+        let lam = wrap_dlon(
+            self.lam_p
+                + std::f64::consts::PI
+                + (cos_pr * sin_dlr)
+                    .atan2(self.sin_phi_p * cos_pr * cos_dlr - self.cos_phi_p * sin_pr),
+        );
+        (lam, phi)
+    }
+}
+
+/// Krovak pseudo-oblique conformal conic (`EPSG:5514` East-North & `EPSG:5513` / `2065` / `5221`).
+#[derive(Debug, Clone, Copy)]
+pub struct Krovak {
+    pub e: f64,
+    pub lon0: f64,
+    pub alpha: f64,
+    pub sin_alpha_c: f64,
+    pub cos_alpha_c: f64,
+    pub s0: f64,
+    pub ln_k: f64,
+    pub n: f64,
+    pub rho0: f64,
+    pub east_north: bool,
+    pub false_easting: f64,
+    pub false_northing: f64,
+    pub unit: f64,
+}
+
+impl Krovak {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        ellip: Ellipsoid,
+        lat0_deg: f64,
+        lon0_deg: f64,
+        azimuth_deg: f64,
+        pseudo_std_parallel_deg: f64,
+        k0: f64,
+        false_easting: f64,
+        false_northing: f64,
+        east_north: bool,
+    ) -> Self {
+        let phi0 = lat0_deg.to_radians();
+        let lon0 = lon0_deg.to_radians();
+        let alpha_c = azimuth_deg.to_radians();
+        let s0 = pseudo_std_parallel_deg.to_radians();
+        let e = ellip.e;
+        let e2 = ellip.e2;
+        let (sin0, cos0) = phi0.sin_cos();
+        let alpha = (1.0 + (e2 / (1.0 - e2)) * cos0.powi(4)).sqrt();
+        let u0 = (sin0 / alpha).clamp(-1.0, 1.0).asin();
+        let ln_k = (std::f64::consts::FRAC_PI_4 + 0.5 * u0).tan().ln()
+            - alpha * (std::f64::consts::FRAC_PI_4 + 0.5 * phi0).tan().ln()
+            + alpha * e * 0.5 * ((1.0 + e * sin0) / (1.0 - e * sin0)).ln();
+        let n = s0.sin();
+        let rho0 = k0 * ellip.a * (1.0 - e2).sqrt() / ((1.0 - e2 * sin0 * sin0) * s0.tan());
+        let (sin_alpha_c, cos_alpha_c) = alpha_c.sin_cos();
+        Self {
+            e,
+            lon0,
+            alpha,
+            sin_alpha_c,
+            cos_alpha_c,
+            s0,
+            ln_k,
+            n,
+            rho0,
+            east_north,
+            false_easting,
+            false_northing,
+            unit: 1.0,
+        }
+    }
+
+    /// Standard S-JTSK Krovak parameters on Bessel 1841 (`lat0=49.5°`, `lon0=24°50'E` of Greenwich).
+    pub fn sjtsk(east_north: bool) -> Self {
+        Self::new(
+            Ellipsoid::BESSEL_1841,
+            49.5,
+            24.0 + 50.0 / 60.0,
+            30.288_139_752_777_78,
+            78.5,
+            0.9999,
+            0.0,
+            0.0,
+            east_north,
+        )
+    }
+
+    #[inline(always)]
+    pub fn forward(&self, lon: f64, lat: f64) -> (f64, f64) {
+        if !lon.is_finite() || !lat.is_finite() || lat.abs() >= std::f64::consts::FRAC_PI_2 - 1e-9 {
+            return (f64::NAN, f64::NAN);
+        }
+        let sin_lat = lat.sin();
+        let iso = (std::f64::consts::FRAC_PI_4 + 0.5 * lat).tan().ln()
+            - 0.5 * self.e * ((1.0 + self.e * sin_lat) / (1.0 - self.e * sin_lat)).ln();
+        let u = 2.0 * ((self.alpha * iso + self.ln_k).exp().atan() - std::f64::consts::FRAC_PI_4);
+        let dv = self.alpha * wrap_dlon(self.lon0 - lon);
+        let (sin_u, cos_u) = u.sin_cos();
+        let (sin_dv, cos_dv) = dv.sin_cos();
+        let sin_s = (self.cos_alpha_c * sin_u + self.sin_alpha_c * cos_u * cos_dv).clamp(-1.0, 1.0);
+        let s = sin_s.asin();
+        let cos_s = s.cos();
+        if cos_s.abs() < 1e-12 {
+            return (f64::NAN, f64::NAN);
+        }
+        let d = (cos_u * sin_dv / cos_s).clamp(-1.0, 1.0).asin();
+        let eps = self.n * d;
+        let tan_s = (std::f64::consts::FRAC_PI_4 + 0.5 * s).tan();
+        if tan_s <= 0.0 || !tan_s.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        let rho = self.rho0 * ((std::f64::consts::FRAC_PI_4 + 0.5 * self.s0).tan() / tan_s).powf(self.n);
+        let (sin_eps, cos_eps) = eps.sin_cos();
+        let xs = rho * cos_eps;
+        let yw = rho * sin_eps;
+        if self.east_north {
+            (
+                self.false_easting - yw / self.unit,
+                self.false_northing - xs / self.unit,
+            )
+        } else {
+            (
+                self.false_easting + xs / self.unit,
+                self.false_northing + yw / self.unit,
+            )
+        }
+    }
+
+    #[inline(always)]
+    pub fn inverse(&self, x: f64, y: f64) -> (f64, f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        let (xs, yw) = if self.east_north {
+            (-(y - self.false_northing) * self.unit, -(x - self.false_easting) * self.unit)
+        } else {
+            ((x - self.false_easting) * self.unit, (y - self.false_northing) * self.unit)
+        };
+        let rho = xs.hypot(yw);
+        if rho <= 0.0 || !rho.is_finite() {
+            return (f64::NAN, f64::NAN);
+        }
+        let eps = yw.atan2(xs);
+        let d = eps / self.n;
+        let s = 2.0
+            * (((std::f64::consts::FRAC_PI_4 + 0.5 * self.s0).tan()
+                * (self.rho0 / rho).powf(1.0 / self.n))
+            .atan()
+                - std::f64::consts::FRAC_PI_4);
+        let (sin_s, cos_s) = s.sin_cos();
+        let (sin_d, cos_d) = d.sin_cos();
+        let sin_u = (self.cos_alpha_c * sin_s - self.sin_alpha_c * cos_s * cos_d).clamp(-1.0, 1.0);
+        let u = sin_u.asin();
+        let cos_u = u.cos();
+        if cos_u.abs() < 1e-12 {
+            return (f64::NAN, f64::NAN);
+        }
+        let dv = (cos_s * sin_d / cos_u).clamp(-1.0, 1.0).asin();
+        let lon = self.lon0 - dv / self.alpha;
+        let iso = ((std::f64::consts::FRAC_PI_4 + 0.5 * u).tan().ln() - self.ln_k) / self.alpha;
+        let lat = inverse_isometric_lat(iso, self.e);
+        (lon, lat)
+    }
+}
+
 /// 7-parameter Position Vector Helmert datum shift between a local ellipsoid datum and WGS84
 /// (EPSG method 9606).
 #[derive(Debug, Clone, Copy)]
@@ -1484,6 +1999,42 @@ impl HelmertTransform {
         -8.0,
         160.0,
         176.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    );
+
+    /// S-JTSK (Bessel 1841) → WGS84 (EPSG:1244 `S-JTSK to WGS 84 (3)`, `EPSG:5514`/`5513`/`2065`/`5221`).
+    pub const SJTSK_TO_WGS84: Self = Self::position_vector(
+        Ellipsoid::BESSEL_1841,
+        589.0,
+        76.0,
+        480.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    );
+
+    /// Kertau (RSO) (Everest 1830 RSO 1969) → WGS84 (EPSG:8659 / EPSG:1158, `EPSG:3168`).
+    pub const KERTAU_TO_WGS84: Self = Self::position_vector(
+        Ellipsoid::EVEREST_1830_RSO,
+        -11.0,
+        851.0,
+        5.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    );
+
+    /// Tananarive 1925 (International 1924) → WGS84 (EPSG:1857 `Tananarive to WGS 84 (2)`, `EPSG:29702`).
+    pub const TANANARIVE_TO_WGS84: Self = Self::position_vector(
+        Ellipsoid::INTL_1924,
+        -198.383,
+        -240.517,
+        -107.909,
         0.0,
         0.0,
         0.0,
@@ -1754,5 +2305,40 @@ mod tests {
         let (lon90, lat90) = Ellipsoid::WGS84.meters_per_degree(90.0);
         assert!(lon90.is_finite() && lon90 > 100.0);
         assert!(lat90.is_finite() && lat90 > 111_000.0);
+    }
+
+    #[test]
+    fn geostationary_sweep_difference_and_horizon_nan() {
+        let gx = Geostationary::new(Ellipsoid::GRS80, 35_786_023.0, -75.0, SweepAxis::X, 0.0, 0.0);
+        let gy = Geostationary::new(Ellipsoid::GRS80, 35_786_023.0, -75.0, SweepAxis::Y, 0.0, 0.0);
+        let (xx, xy) = gx.forward((-55.0_f64).to_radians(), 30.0_f64.to_radians());
+        let (yx, yy) = gy.forward((-55.0_f64).to_radians(), 30.0_f64.to_radians());
+        assert!((xx - yx).abs() > 6000.0 && (xy - yy).abs() > 3500.0);
+
+        // Far hemisphere & poles must return (NaN, NaN).
+        let (fx, fy) = gx.forward(105.0_f64.to_radians(), 0.0);
+        assert!(fx.is_nan() && fy.is_nan());
+        let (px, py) = gx.forward((-75.0_f64).to_radians(), std::f64::consts::FRAC_PI_2);
+        assert!(px.is_nan() && py.is_nan());
+
+        // Deep-space & anti-nadir rays must return (NaN, NaN).
+        let (sx, sy) = gx.inverse(6_000_000.0, 6_000_000.0);
+        assert!(sx.is_nan() && sy.is_nan());
+        let (bx, by) = gx.inverse(std::f64::consts::PI * gx.h, 0.0);
+        assert!(bx.is_nan() && by.is_nan());
+    }
+
+    #[test]
+    fn sjtsk_kertau_tananarive_helmert_roundtrips() {
+        for (h, lon, lat) in [
+            (HelmertTransform::SJTSK_TO_WGS84, 14.42, 50.08),
+            (HelmertTransform::KERTAU_TO_WGS84, 102.095, 3.965),
+            (HelmertTransform::TANANARIVE_TO_WGS84, 46.87, -18.765),
+        ] {
+            let (dlon, dlat) = h.wgs84_to_datum_deg(lon, lat);
+            let (lon2, lat2) = h.datum_to_wgs84_deg(dlon, dlat);
+            assert!((lon2 - lon).abs() < 1e-7, "lon {lon} -> {lon2}");
+            assert!((lat2 - lat).abs() < 1e-7, "lat {lat} -> {lat2}");
+        }
     }
 }

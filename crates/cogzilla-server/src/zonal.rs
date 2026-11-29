@@ -1915,7 +1915,7 @@ fn try_gpu_weighted_polygon_exprs(
         || band_bufs.len() > 8
         || exprs
             .iter()
-            .any(|(_, prog)| prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where))
+            .any(|(_, prog)| prog.contains_where())
     {
         return None;
     }
@@ -2657,7 +2657,7 @@ pub async fn compute_native_exact_polygon_stats(
                             .map(|(_, buf)| buf.as_slice())
                     })
                     .collect();
-                let allow_nan = prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where);
+                let allow_nan = prog.contains_where();
                 let eval_chunk = |start: usize, dst: &mut [f32]| {
                     let mut b_vals = vec![0.0_f32; slot_bufs.len()];
                     for (j, out_v) in dst.iter_mut().enumerate() {
@@ -3214,7 +3214,7 @@ async fn exact_multi_cog_expr_stats<const SLOTS: bool>(
                         .map(|(_, buf)| buf.as_slice())
                 })
                 .collect();
-            let allow_nan = prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where);
+            let allow_nan = prog.contains_where();
             let eval_chunk = |start: usize, dst: &mut [f32]| {
                 let mut b_vals = vec![0.0_f32; slot_bufs.len()];
                 for (j, out_v) in dst.iter_mut().enumerate() {

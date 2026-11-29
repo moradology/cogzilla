@@ -2074,7 +2074,13 @@ impl GpuBackend {
                 | Op::Shr
                 | Op::Bit => GpuInstr::op(opcode),
                 Op::In(n) => GpuInstr::op_u32(opcode, n as u32),
-                Op::IsFinite | Op::IsNan | Op::IsInf | Op::Median(_) | Op::Std(_) | Op::Var(_) => return None,
+                Op::IsFinite
+                | Op::IsNan
+                | Op::IsInf
+                | Op::Median(_)
+                | Op::Std(_)
+                | Op::Var(_)
+                | Op::LoadStage(_) => return None,
             };
             out.push(ins);
         }
@@ -2083,7 +2089,7 @@ impl GpuBackend {
 
     /// Translate a compiled `cogzilla-kernel::ExprProgram` into GPU WGSL VM bytecode.
     pub fn compile_expr_to_gpu(prog: &ExprProgram) -> Option<Vec<GpuInstr>> {
-        if prog.used_bands.len() > 8 {
+        if prog.used_bands.len() > 8 || prog.halo_pixels() > 0 {
             return None;
         }
         Self::compile_ops_to_gpu(&prog.ops)
@@ -3688,10 +3694,17 @@ mod tests {
             );
         }
 
-        // Unsupported multi-band reductions must cleanly return None for CPU fallback
-        for expr in ["median(b1, b2, b3)", "std(b1, b2, b3)", "var(b1, b2, b3)"] {
+        // Unsupported multi-band reductions and staged focal/gradient ops must cleanly return None for CPU fallback
+        for expr in [
+            "median(b1, b2, b3)",
+            "std(b1, b2, b3)",
+            "var(b1, b2, b3)",
+            "focal_max(b1, 2)",
+            "where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)",
+            "grad(b1)",
+        ] {
             let p = ExprProgram::compile(expr).unwrap();
-            assert!(GpuBackend::compile_expr_to_gpu(&p).is_none());
+            assert!(GpuBackend::compile_expr_to_gpu(&p).is_none(), "expected None for {expr}");
         }
     }
 

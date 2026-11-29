@@ -113,6 +113,26 @@ impl Repetition {
     }
 }
 
+/// Parquet `LogicalType` union parsed from `SchemaElement.logicalType` (Thrift field 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogicalType {
+    String,
+    Map,
+    List,
+    Enum,
+    Decimal { scale: i32, precision: i32 },
+    Date,
+    Time,
+    Timestamp,
+    Integer { bit_width: u8, is_signed: bool },
+    Unknown,
+    Json,
+    Bson,
+    Uuid,
+    Float16,
+    Other,
+}
+
 #[derive(Debug, Clone)]
 pub struct SchemaElement {
     pub name: String,
@@ -121,6 +141,7 @@ pub struct SchemaElement {
     pub repetition: Option<Repetition>,
     pub num_children: Option<i32>,
     pub converted_type: Option<i32>,
+    pub logical_type: Option<LogicalType>,
 }
 
 /// Flattened leaf descriptor built from `FileMetaData.schema`, tracking exact repetition and
@@ -134,6 +155,7 @@ pub struct LeafColumn {
     pub max_def_level: u16,
     pub max_rep_level: u16,
     pub converted_type: Option<i32>,
+    pub logical_type: Option<LogicalType>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -335,6 +357,7 @@ fn read_schema_element(r: &mut CompactReader<'_>) -> Result<SchemaElement, Parqu
     let mut repetition = None;
     let mut num_children = None;
     let mut converted_type = None;
+    let mut logical_type = None;
 
     while let Some((fid, wire)) = r.read_field_header(&mut last)? {
         match (fid, wire) {
@@ -344,6 +367,7 @@ fn read_schema_element(r: &mut CompactReader<'_>) -> Result<SchemaElement, Parqu
             (4, CompactType::Binary) => name = r.read_string()?,
             (5, CompactType::I32) => num_children = Some(r.read_i32()?),
             (6, CompactType::I32) => converted_type = Some(r.read_i32()?),
+            (10, CompactType::Struct) => logical_type = Some(read_logical_type(r)?),
             (_, w) => r.skip_value(w)?,
         }
     }
@@ -355,7 +379,97 @@ fn read_schema_element(r: &mut CompactReader<'_>) -> Result<SchemaElement, Parqu
         repetition,
         num_children,
         converted_type,
+        logical_type,
     })
+}
+
+fn read_logical_type(r: &mut CompactReader<'_>) -> Result<LogicalType, ParquetError> {
+    let mut last = 0i16;
+    let mut out = LogicalType::Other;
+    while let Some((fid, wire)) = r.read_field_header(&mut last)? {
+        match (fid, wire) {
+            (1, CompactType::Struct) => {
+                r.skip_value(CompactType::Struct)?;
+                out = LogicalType::String;
+            }
+            (2, CompactType::Struct) => {
+                r.skip_value(CompactType::Struct)?;
+                out = LogicalType::Map;
+            }
+            (3, CompactType::Struct) => {
+                r.skip_value(CompactType::Struct)?;
+                out = LogicalType::List;
+            }
+            (4, CompactType::Struct) => {
+                r.skip_value(CompactType::Struct)?;
+                out = LogicalType::Enum;
+            }
+            (5, CompactType::Struct) => {
+                let mut dl = 0i16;
+                let mut scale = 0i32;
+                let mut precision = 0i32;
+                while let Some((df, dw)) = r.read_field_header(&mut dl)? {
+                    match (df, dw) {
+                        (1, CompactType::I32) => scale = r.read_i32()?,
+                        (2, CompactType::I32) => precision = r.read_i32()?,
+                        (_, w) => r.skip_value(w)?,
+                    }
+                }
+                out = LogicalType::Decimal { scale, precision };
+            }
+            (6, CompactType::Struct) => {
+                r.skip_value(CompactType::Struct)?;
+                out = LogicalType::Date;
+            }
+            (7, CompactType::Struct) => {
+                r.skip_value(CompactType::Struct)?;
+                out = LogicalType::Time;
+            }
+            (8, CompactType::Struct) => {
+                r.skip_value(CompactType::Struct)?;
+                out = LogicalType::Timestamp;
+            }
+            (10, CompactType::Struct) => {
+                let mut il = 0i16;
+                let mut bit_width = 32u8;
+                let mut is_signed = true;
+                while let Some((inf, inw)) = r.read_field_header(&mut il)? {
+                    match (inf, inw) {
+                        (1, CompactType::Byte) => bit_width = r.read_u8()?,
+                        (2, CompactType::BoolTrue) => is_signed = true,
+                        (2, CompactType::BoolFalse) => is_signed = false,
+                        (_, w) => r.skip_value(w)?,
+                    }
+                }
+                out = LogicalType::Integer {
+                    bit_width,
+                    is_signed,
+                };
+            }
+            (11, CompactType::Struct) => {
+                r.skip_value(CompactType::Struct)?;
+                out = LogicalType::Unknown;
+            }
+            (12, CompactType::Struct) => {
+                r.skip_value(CompactType::Struct)?;
+                out = LogicalType::Json;
+            }
+            (13, CompactType::Struct) => {
+                r.skip_value(CompactType::Struct)?;
+                out = LogicalType::Bson;
+            }
+            (14, CompactType::Struct) => {
+                r.skip_value(CompactType::Struct)?;
+                out = LogicalType::Uuid;
+            }
+            (15, CompactType::Struct) => {
+                r.skip_value(CompactType::Struct)?;
+                out = LogicalType::Float16;
+            }
+            (_, w) => r.skip_value(w)?,
+        }
+    }
+    Ok(out)
 }
 
 fn read_key_value(r: &mut CompactReader<'_>) -> Result<(String, Option<String>), ParquetError> {
@@ -563,6 +677,7 @@ fn visit_schema_node(
             max_def_level: d,
             max_rep_level: r,
             converted_type: elem.converted_type,
+            logical_type: elem.logical_type,
         });
     }
 

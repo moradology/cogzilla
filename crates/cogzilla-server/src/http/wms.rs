@@ -282,7 +282,17 @@ pub(super) async fn handle_cog_wms(
                 pq.unscale,
             )
             .await?;
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, bbox, dst_epsg, return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                bbox,
+                dst_epsg,
+                return_mask,
+                pq.geotiff_write_options(),
+            );
             *geo_meta = Some((bbox, Some(dst_epsg), is_crs84));
             Ok((data, ct))
         }

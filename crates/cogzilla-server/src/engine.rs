@@ -164,11 +164,21 @@ impl BandRequest {
         }
     }
 
-    /// Extra destination pixels around each side needed for spatial neighbourhood stencils (`Dem` / `Speckle`).
-    pub const fn halo_out_px(&self) -> usize {
+    /// Extra destination pixels around each side needed for spatial neighbourhood stencils
+    /// (`Dem`, `Speckle`, or `CustomExpr*` with focal/gradient operators).
+    pub fn halo_out_px(&self) -> usize {
         match self {
-            Self::Dem { algorithm, .. } => algorithm.halo_pixels() as usize,
+            Self::Dem { algorithm, math, .. } | Self::Terrain { algorithm, math, .. } => {
+                algorithm.halo_pixels() as usize + math.as_ref().map_or(0, ExprProgram::halo_pixels)
+            }
             Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
+            Self::CustomExpr { prog, .. } => prog.halo_pixels(),
+            Self::CustomExprRgb { progs, .. } => {
+                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
+            }
+            Self::CustomExprMulti { progs } => {
+                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
+            }
             _ => 0,
         }
     }
@@ -177,9 +187,11 @@ impl BandRequest {
     /// (such as `Tpi { radius_m: Some(_) }`) against `pixel_size_m`.
     pub fn halo_out_px_for_pixel_size(&self, pixel_size_m: f64) -> usize {
         match self {
-            Self::Dem { algorithm, .. } => algorithm.halo_pixels_for_pixel_size(pixel_size_m) as usize,
-            Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
-            _ => 0,
+            Self::Dem { algorithm, math, .. } | Self::Terrain { algorithm, math, .. } => {
+                algorithm.halo_pixels_for_pixel_size(pixel_size_m) as usize
+                    + math.as_ref().map_or(0, ExprProgram::halo_pixels)
+            }
+            _ => self.halo_out_px(),
         }
     }
 }

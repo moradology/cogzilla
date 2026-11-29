@@ -714,6 +714,7 @@ where
     let stac_req_bidx = pq.bidx.clone();
     let stac_req_expr = pq.expr_raw.clone();
     let stac_array = array_asked(&pq, sub.last());
+    let stac_has_typed_retype = matches!(stac_array, Some(ArrayAsked::Typed(..)));
     let attach_resolved_stac_assets = |resp: &mut super::Resp| {
         if !resp.status().is_success() {
             return;
@@ -896,6 +897,12 @@ where
                 let mut opts_c = stats_opts.clone();
                 if let Some(expr_str) = entry_opts[idx].0.as_deref() {
                     let prog = ExprProgram::compile(expr_str).map_err(EngineError::BadRequest)?;
+                    if prog.halo_pixels() > 0 {
+                        return Err(EngineError::BadRequest(format!(
+                            "spatial operator '{}' requires a 2D raster neighborhood and is not supported on statistics routes",
+                            prog.first_spatial_op_name().unwrap_or("focal")
+                        )));
+                    }
                     opts_c.expressions = Some(vec![(expr_str.to_string(), prog)]);
                 } else if let Some(sel) = entry_opts[idx].1.as_deref() {
                     opts_c.bidx = Some(sel.to_vec());
@@ -1434,6 +1441,12 @@ where
                 let mut opts_c = stats_opts.clone();
                 if let Some(expr_str) = entry_opts[idx].0.as_deref() {
                     let prog = ExprProgram::compile(expr_str).map_err(EngineError::BadRequest)?;
+                    if prog.halo_pixels() > 0 {
+                        return Err(EngineError::BadRequest(format!(
+                            "spatial operator '{}' requires a 2D raster neighborhood and is not supported on statistics routes",
+                            prog.first_spatial_op_name().unwrap_or("focal")
+                        )));
+                    }
                     opts_c.expressions = Some(vec![(expr_str.to_string(), prog)]);
                 } else if let Some(sel) = entry_opts[idx].1.as_deref() {
                     opts_c.bidx = Some(sel.to_vec());
@@ -1955,7 +1968,17 @@ where
                 pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
             )
             .await?;
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, dst_epsg, pq_stac.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                dst_epsg,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(dst_epsg), false));
             Ok((data, ct))
         }
@@ -2362,7 +2385,19 @@ where
                             let (w, h) = (out_dim as usize, out_dim as usize);
                             return Ok((encode_rgba_output(w, h, &data, OutputFormat::Png, false), "image/png", auto_etag));
                         }
-                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, out_dim, out_dim, bbox, epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+                        let (out_bytes, out_ct) = finalize_image_output(
+                            data,
+                            ct,
+                            treq.format,
+                            auto_fmt,
+                            out_dim,
+                            out_dim,
+                            bbox,
+                            epsg,
+                            pq_stac.jpeg_quality,
+                            pq_stac.return_mask,
+                            geotiff_stage_options(&pq_stac, treq.format, ct, stac_has_typed_retype),
+                        );
                         Ok((out_bytes, out_ct, auto_etag))
                     } else if item_auto_format {
                         #[cfg(feature = "pgstac")]
@@ -2402,13 +2437,35 @@ where
                             } else {
                                 encode_rgba_output(dim, dim, &raw, orig_format, pq_stac.return_mask)
                             };
-                            let data = wrap_geotiff_fmt(data, ct, orig_format, treq.tile_size, treq.tile_size, bbox, 3857, pq_stac.return_mask);
+                            let data = wrap_geotiff_fmt(
+                                data,
+                                ct,
+                                orig_format,
+                                treq.tile_size,
+                                treq.tile_size,
+                                bbox,
+                                3857,
+                                pq_stac.return_mask,
+                                pq_stac.geotiff_write_options(),
+                            );
                             Ok((data, ct, auto_etag))
                         }
                     } else {
                         let data = engine.render_multi_cog_tile(&cogs, &treq).await?;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
-                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, treq.tile_size, treq.tile_size, bbox, 3857, pq_stac.jpeg_quality, pq_stac.return_mask);
+                        let (out_bytes, out_ct) = finalize_image_output(
+                            data,
+                            ct,
+                            treq.format,
+                            auto_fmt,
+                            treq.tile_size,
+                            treq.tile_size,
+                            bbox,
+                            3857,
+                            pq_stac.jpeg_quality,
+                            pq_stac.return_mask,
+                            geotiff_stage_options(&pq_stac, treq.format, ct, stac_has_typed_retype),
+                        );
                         Ok((out_bytes, out_ct, auto_etag))
                     }
                         } else {
@@ -2530,6 +2587,7 @@ where
                                 tms_def.epsg,
                                 pq_stac.jpeg_quality,
                                 pq_stac.return_mask,
+                                geotiff_stage_options(&pq_stac, treq.format, ct, stac_has_typed_retype),
                             );
                             Ok((out_bytes, out_ct, None))
                         }
@@ -2777,6 +2835,12 @@ where
                         for expr in parts {
                             let prog =
                                 ExprProgram::compile(expr).map_err(EngineError::BadRequest)?;
+                            if prog.halo_pixels() > 0 {
+                                return Err(EngineError::BadRequest(format!(
+                                    "spatial operator '{}' requires a 2D neighborhood and cannot be evaluated on point queries",
+                                    prog.first_spatial_op_name().unwrap_or("focal")
+                                )));
+                            }
                             let mut slot_vals = Vec::with_capacity(prog.used_bands.len());
                             for &b in &prog.used_bands {
                                 if b == 0 || (b as usize) > vs.len() {
@@ -3052,7 +3116,19 @@ where
                     (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
                 }
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+            let (data, ct) = finalize_image_output(
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq_stac.jpeg_quality,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -3173,7 +3249,17 @@ where
                     (d, nat_bbox, nat_epsg.unwrap_or(4326))
                 }
             };
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -3286,7 +3372,19 @@ where
                 .await?;
                 (d, wgs_bbox_src, out_w, out_h, 4326u16)
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+            let (data, ct) = finalize_image_output(
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                epsg,
+                pq_stac.jpeg_quality,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(epsg), false));
             Ok((data, ct))
         }
@@ -3381,7 +3479,17 @@ where
                 .await?;
                 (d, wgs_bbox_chk, 4326u16)
             };
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, epsg, pq_stac.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                epsg,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(epsg), false));
             Ok((data, ct))
         }
@@ -3455,7 +3563,17 @@ where
                 .await?;
                 (d, bbox, 4326u16)
             };
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -3537,7 +3655,19 @@ where
                 .await?;
                 (d, bbox, out_w, out_h, 4326u16)
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+            let (data, ct) = finalize_image_output(
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq_stac.jpeg_quality,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -4170,6 +4300,12 @@ where
                 let mut opts_c = stats_opts.clone();
                 if let Some(expr_str) = entry_opts[idx].0.as_deref() {
                     let prog = ExprProgram::compile(expr_str).map_err(EngineError::BadRequest)?;
+                    if prog.halo_pixels() > 0 {
+                        return Err(EngineError::BadRequest(format!(
+                            "spatial operator '{}' requires a 2D raster neighborhood and is not supported on statistics routes",
+                            prog.first_spatial_op_name().unwrap_or("focal")
+                        )));
+                    }
                     opts_c.expressions = Some(vec![(expr_str.to_string(), prog)]);
                 } else if let Some(sel) = entry_opts[idx].1.as_deref() {
                     opts_c.bidx = Some(sel.to_vec());
@@ -4250,13 +4386,16 @@ where
 
     if let Some(zones_url) = pq.zones_url.as_deref() {
         let compute_shared = Arc::new(compute_stac_merged_stats);
-        return super::statistics::execute_fgb_zones_statistics(
+        return super::statistics::execute_zones_statistics(
             engine,
             zones_url,
             pq.id_field.as_deref(),
+            pq.columns.as_deref(),
             pq.return_geometry,
             pq.coord_crs.as_ref(),
             ds_bounds,
+            pq.bbox_param,
+            pq.bbox_crs.as_ref().map(|(c, _)| c),
             ndjson,
             move |mask, poly_bbox| {
                 let compute_c = Arc::clone(&compute_shared);

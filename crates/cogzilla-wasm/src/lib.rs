@@ -593,11 +593,11 @@ mod browser {
                 if let Some(ops) = preset.to_ops() {
                     let req = preset.required_bands();
                     (
-                        ExprProgram {
-                            ops: ops.to_vec(),
-                            used_bands: (1..=req as u16).collect(),
-                            max_depth: 16,
-                        },
+                        ExprProgram::from_pointwise_ops(
+                            ops.to_vec(),
+                            (1..=req as u16).collect(),
+                            16,
+                        ),
                         rescale,
                     )
                 } else {
@@ -632,7 +632,8 @@ mod browser {
                 ) else {
                     return Ok(empty_tile_bytes(256, OutputFormat::Png, 1));
                 };
-                let (tx0, tx1, ty0, ty1) = compute_fetch_bounds(&c_plan, resample, 0, c_ifd);
+                let (tx0, tx1, ty0, ty1) =
+                    compute_fetch_bounds(&c_plan, resample, prog.halo_pixels(), c_ifd);
                 let mut indices = Vec::new();
                 for ty in ty0..=ty1 {
                     for tx in tx0..=tx1 {

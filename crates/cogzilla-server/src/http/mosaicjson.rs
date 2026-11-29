@@ -1026,6 +1026,12 @@ if method == Method::GET
                             3857,
                             pq.jpeg_quality,
                             pq.return_mask,
+                            geotiff_stage_options(
+                                &pq,
+                                fmt,
+                                ct,
+                                matches!(array_asked(&pq, segs.last()), Some(ArrayAsked::Typed(..))),
+                            ),
                         );
                         let data = mosaic_array_in_its_type(
                             &engine,
@@ -1261,6 +1267,12 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == So
                             buf_bbox,
                             3857,
                             pq.return_mask,
+                            geotiff_stage_options(
+                                &pq,
+                                fmt,
+                                ct,
+                                matches!(array_asked(&pq, segs.last()), Some(ArrayAsked::Typed(..))),
+                            ),
                         );
                         let b = mosaic_array_in_its_type(
                             &engine,
@@ -1527,13 +1539,16 @@ where
     };
 
     if let Some(zones_url) = pq.zones_url.as_deref() {
-        return super::statistics::execute_fgb_zones_statistics(
+        return super::statistics::execute_zones_statistics(
             engine,
             zones_url,
             pq.id_field.as_deref(),
+            pq.columns.as_deref(),
             pq.return_geometry,
             pq.coord_crs.as_ref(),
             Some(mj.bounds),
+            pq.bbox_param,
+            pq.bbox_crs.as_ref().map(|(c, _)| c),
             ndjson,
             move |mask, bbox| compute_for_mask(mask, bbox),
         )
@@ -1805,6 +1820,7 @@ async fn render_scene_catalog_tile(
                     buf_bbox,
                     3857,
                     pq.return_mask,
+                    pq.geotiff_write_options(),
                 );
                 Ok((b, ct))
             } else {
@@ -1861,6 +1877,7 @@ async fn render_scene_catalog_tile(
                     buf_bbox,
                     3857,
                     pq.return_mask,
+                    pq.geotiff_write_options(),
                 );
                 Ok((b, ct))
             }

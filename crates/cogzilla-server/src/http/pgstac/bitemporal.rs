@@ -428,7 +428,17 @@ fn encode_pg_output(
             raw
         };
         return Ok((
-            wrap_geotiff_fmt(data, ct, fmt, w, h, bbox, epsg, pq.return_mask),
+            wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                w,
+                h,
+                bbox,
+                epsg,
+                pq.return_mask,
+                pq.geotiff_write_options(),
+            ),
             ct,
         ));
     }
@@ -470,6 +480,7 @@ fn encode_pg_output(
         epsg,
         pq.jpeg_quality,
         pq.return_mask,
+        pq.geotiff_write_options(),
     ))
 }
 

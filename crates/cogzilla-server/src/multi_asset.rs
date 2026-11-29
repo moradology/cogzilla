@@ -576,23 +576,31 @@ pub(crate) async fn render_mixed_raster_bbox(
         }
         _ => None,
     };
-    let speckle_poly_keep = speckle_cfg
-        .and_then(|_| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)));
+    let expr_halo = match bands {
+        BandRequest::CustomExpr { .. }
+        | BandRequest::CustomExprRgb { .. }
+        | BandRequest::CustomExprMulti { .. } => bands.halo_out_px(),
+        _ => 0,
+    };
+    let spatial_halo = speckle_cfg.map_or(expr_halo, |(h, _)| h);
+    let halo_poly_keep = (spatial_halo > 0)
+        .then(|| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)))
+        .flatten();
     for &b1 in &needed {
         let src_band = asset_bands
             .and_then(|ab| ab.get((b1 - 1) as usize).copied())
             .unwrap_or(1);
-        let vals = if let Some((halo, filter_alg)) = speckle_cfg {
+        let vals = if spatial_halo > 0 {
             let step_x = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
             let step_y = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
             let pad_bbox = [
-                eff_bbox[0] - (halo as f64) * step_x,
-                eff_bbox[1] - (halo as f64) * step_y,
-                eff_bbox[2] + (halo as f64) * step_x,
-                eff_bbox[3] + (halo as f64) * step_y,
+                eff_bbox[0] - (spatial_halo as f64) * step_x,
+                eff_bbox[1] - (spatial_halo as f64) * step_y,
+                eff_bbox[2] + (spatial_halo as f64) * step_x,
+                eff_bbox[3] + (spatial_halo as f64) * step_y,
             ];
-            let pw = w + 2 * halo;
-            let ph = h + 2 * halo;
+            let pw = w + 2 * spatial_halo;
+            let ph = h + 2 * spatial_halo;
             let padded = sample_slot_plane(
                 engine,
                 &assets[(b1 - 1) as usize],
@@ -608,15 +616,19 @@ pub(crate) async fn render_mixed_raster_bbox(
                 sub_unscale,
             )
             .await?;
-            let mut filtered = cogzilla_kernel::speckle_filter_plane(&padded, w, h, filter_alg);
-            if let Some(ref keep) = speckle_poly_keep {
-                for (px, &ok) in filtered.iter_mut().zip(keep.iter()) {
-                    if !ok {
-                        *px = f32::NAN;
+            if let Some((_, filter_alg)) = speckle_cfg {
+                let mut filtered = cogzilla_kernel::speckle_filter_plane(&padded, w, h, filter_alg);
+                if let Some(ref keep) = halo_poly_keep {
+                    for (px, &ok) in filtered.iter_mut().zip(keep.iter()) {
+                        if !ok {
+                            *px = f32::NAN;
+                        }
                     }
                 }
+                filtered
+            } else {
+                padded
             }
-            filtered
         } else {
             sample_slot_plane(
                 engine,
@@ -638,7 +650,7 @@ pub(crate) async fn render_mixed_raster_bbox(
     }
 
     let prog_needs_mask = |p: &cogzilla_kernel::ExprProgram| {
-        p.used_bands.is_empty() || p.ops.contains(&cogzilla_kernel::expr_vm::Op::Where)
+        p.used_bands.is_empty() || p.contains_where()
     };
     let mut single_cog_masks: Vec<(usize, Vec<bool>)> = Vec::new();
     let one_prog = cogzilla_kernel::ExprProgram::compile("1").map_err(EngineError::BadRequest)?;
@@ -831,6 +843,80 @@ pub(crate) async fn render_mixed_raster_bbox(
         _ => None,
     };
 
+    let eval_expr_halo_plane =
+        |prog: &cogzilla_kernel::ExprProgram, valid_mask: Option<&[bool]>| -> Vec<f32> {
+            let hp = prog.halo_pixels();
+            let fw = w + 2 * hp;
+            let fh = h + 2 * hp;
+            let pw = w + 2 * expr_halo;
+            let mut out_plane = vec![f32::NAN; w * h];
+            if hp == expr_halo {
+                let p_refs: Vec<&[f32]> = prog.used_bands.iter().map(|&b| get_plane(b)).collect();
+                prog.eval_plane_with_halo(&p_refs, fw, fh, &mut out_plane);
+            } else {
+                let margin = expr_halo - hp;
+                let cropped: Vec<Vec<f32>> = prog
+                    .used_bands
+                    .iter()
+                    .map(|&b| {
+                        let src = get_plane(b);
+                        let mut buf = Vec::with_capacity(fw * fh);
+                        for y in 0..fh {
+                            let off = (y + margin) * pw + margin;
+                            buf.extend_from_slice(&src[off..off + fw]);
+                        }
+                        buf
+                    })
+                    .collect();
+                let p_refs: Vec<&[f32]> = cropped.iter().map(Vec::as_slice).collect();
+                prog.eval_plane_with_halo(&p_refs, fw, fh, &mut out_plane);
+            }
+            if let Some(m) = valid_mask {
+                for (px, &ok) in out_plane.iter_mut().zip(m.iter()) {
+                    if !ok {
+                        *px = f32::NAN;
+                    }
+                }
+            }
+            if let Some(ref keep) = halo_poly_keep {
+                for (px, &ok) in out_plane.iter_mut().zip(keep.iter()) {
+                    if !ok {
+                        *px = f32::NAN;
+                    }
+                }
+            }
+            out_plane
+        };
+    let custom_expr_halo_outs: Option<Vec<Vec<f32>>> = if expr_halo > 0 {
+        match bands {
+            BandRequest::CustomExpr { prog, .. } => {
+                Some(vec![eval_expr_halo_plane(prog, expr_valid_mask.as_deref())])
+            }
+            BandRequest::CustomExprRgb { progs, .. } => Some(
+                progs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| eval_expr_halo_plane(p, expr_rgb_masks[i].as_deref()))
+                    .collect(),
+            ),
+            BandRequest::CustomExprMulti { progs } => Some(
+                progs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        eval_expr_halo_plane(
+                            p,
+                            expr_multi_masks.get(i).and_then(|m| m.as_deref()),
+                        )
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     let npix = w * h;
     if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {
         let mut out = BytesMut::with_capacity(npix * 4);
@@ -949,29 +1035,16 @@ pub(crate) async fn render_mixed_raster_bbox(
                 3
             }
             BandRequest::CustomExpr { prog, .. } => {
-                let p_refs: Vec<&[f32]> = prog.used_bands.iter().map(|&b| get_plane(b)).collect();
-                let mut vals = [0.0f32; 16];
-                let k = p_refs.len().min(16);
-                for i in 0..npix {
-                    if expr_valid_mask.as_ref().is_some_and(|m| !m[i]) {
-                        out.put_slice(&f32::NAN.to_le_bytes());
-                        continue;
+                if let Some(outs) = custom_expr_halo_outs.as_deref() {
+                    for &v in &outs[0][..npix] {
+                        out.put_slice(&v.to_le_bytes());
                     }
-                    for j in 0..k {
-                        vals[j] = p_refs[j][i];
-                    }
-                    out.put_slice(&prog.eval(&vals[..k]).to_le_bytes());
-                }
-                1
-            }
-            BandRequest::CustomExprRgb { progs, .. } => {
-                for (c_idx, prog) in progs.iter().enumerate() {
-                    let p_refs: Vec<&[f32]> =
-                        prog.used_bands.iter().map(|&b| get_plane(b)).collect();
+                } else {
+                    let p_refs: Vec<&[f32]> = prog.used_bands.iter().map(|&b| get_plane(b)).collect();
                     let mut vals = [0.0f32; 16];
                     let k = p_refs.len().min(16);
                     for i in 0..npix {
-                        if expr_rgb_masks[c_idx].as_ref().is_some_and(|m| !m[i]) {
+                        if expr_valid_mask.as_ref().is_some_and(|m| !m[i]) {
                             out.put_slice(&f32::NAN.to_le_bytes());
                             continue;
                         }
@@ -979,29 +1052,64 @@ pub(crate) async fn render_mixed_raster_bbox(
                             vals[j] = p_refs[j][i];
                         }
                         out.put_slice(&prog.eval(&vals[..k]).to_le_bytes());
+                    }
+                }
+                1
+            }
+            BandRequest::CustomExprRgb { progs, .. } => {
+                if let Some(outs) = custom_expr_halo_outs.as_deref() {
+                    for ch_plane in outs {
+                        for &v in &ch_plane[..npix] {
+                            out.put_slice(&v.to_le_bytes());
+                        }
+                    }
+                } else {
+                    for (c_idx, prog) in progs.iter().enumerate() {
+                        let p_refs: Vec<&[f32]> =
+                            prog.used_bands.iter().map(|&b| get_plane(b)).collect();
+                        let mut vals = [0.0f32; 16];
+                        let k = p_refs.len().min(16);
+                        for i in 0..npix {
+                            if expr_rgb_masks[c_idx].as_ref().is_some_and(|m| !m[i]) {
+                                out.put_slice(&f32::NAN.to_le_bytes());
+                                continue;
+                            }
+                            for j in 0..k {
+                                vals[j] = p_refs[j][i];
+                            }
+                            out.put_slice(&prog.eval(&vals[..k]).to_le_bytes());
+                        }
                     }
                 }
                 3
             }
             BandRequest::CustomExprMulti { progs } => {
-                for (p_idx, prog) in progs.iter().enumerate() {
-                    let p_refs: Vec<&[f32]> =
-                        prog.used_bands.iter().map(|&b| get_plane(b)).collect();
-                    let mut vals = [0.0f32; 16];
-                    let k = p_refs.len().min(16);
-                    for i in 0..npix {
-                        if expr_multi_masks
-                            .get(p_idx)
-                            .and_then(|m| m.as_ref())
-                            .is_some_and(|m| !m[i])
-                        {
-                            out.put_slice(&f32::NAN.to_le_bytes());
-                            continue;
+                if let Some(outs) = custom_expr_halo_outs.as_deref() {
+                    for p_plane in outs {
+                        for &v in &p_plane[..npix] {
+                            out.put_slice(&v.to_le_bytes());
                         }
-                        for j in 0..k {
-                            vals[j] = p_refs[j][i];
+                    }
+                } else {
+                    for (p_idx, prog) in progs.iter().enumerate() {
+                        let p_refs: Vec<&[f32]> =
+                            prog.used_bands.iter().map(|&b| get_plane(b)).collect();
+                        let mut vals = [0.0f32; 16];
+                        let k = p_refs.len().min(16);
+                        for i in 0..npix {
+                            if expr_multi_masks
+                                .get(p_idx)
+                                .and_then(|m| m.as_ref())
+                                .is_some_and(|m| !m[i])
+                            {
+                                out.put_slice(&f32::NAN.to_le_bytes());
+                                continue;
+                            }
+                            for j in 0..k {
+                                vals[j] = p_refs[j][i];
+                            }
+                            out.put_slice(&prog.eval(&vals[..k]).to_le_bytes());
                         }
-                        out.put_slice(&prog.eval(&vals[..k]).to_le_bytes());
                     }
                 }
                 progs.len().max(1)
@@ -1220,20 +1328,30 @@ pub(crate) async fn render_mixed_raster_bbox(
             rescale,
             colormap,
         } => {
-            let p_refs: Vec<&[f32]> = prog.used_bands.iter().map(|&b| get_plane(b)).collect();
             let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
-            let mut vals = [0.0f32; 16];
-            let k = p_refs.len().min(16);
-            for i in 0..npix {
-                if expr_valid_mask.as_ref().is_some_and(|m| !m[i]) {
-                    continue;
+            if let Some(outs) = custom_expr_halo_outs.as_deref() {
+                for (i, &out_v) in outs[0][..npix].iter().enumerate() {
+                    if !out_v.is_nan() {
+                        rgba[i * 4..i * 4 + 4]
+                            .copy_from_slice(&map_color(out_v, rescale.0, inv, *colormap));
+                    }
                 }
-                for j in 0..k {
-                    vals[j] = p_refs[j][i];
-                }
-                let out_v = prog.eval(&vals[..k]);
-                if !out_v.is_nan() {
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&map_color(out_v, rescale.0, inv, *colormap));
+            } else {
+                let p_refs: Vec<&[f32]> = prog.used_bands.iter().map(|&b| get_plane(b)).collect();
+                let mut vals = [0.0f32; 16];
+                let k = p_refs.len().min(16);
+                for i in 0..npix {
+                    if expr_valid_mask.as_ref().is_some_and(|m| !m[i]) {
+                        continue;
+                    }
+                    for j in 0..k {
+                        vals[j] = p_refs[j][i];
+                    }
+                    let out_v = prog.eval(&vals[..k]);
+                    if !out_v.is_nan() {
+                        rgba[i * 4..i * 4 + 4]
+                            .copy_from_slice(&map_color(out_v, rescale.0, inv, *colormap));
+                    }
                 }
             }
         }
@@ -1242,35 +1360,51 @@ pub(crate) async fn render_mixed_raster_bbox(
             rescale_min,
             rescale_max,
         } => {
-            let p_refs: [Vec<&[f32]>; 3] = [
-                progs[0].used_bands.iter().map(|&b| get_plane(b)).collect(),
-                progs[1].used_bands.iter().map(|&b| get_plane(b)).collect(),
-                progs[2].used_bands.iter().map(|&b| get_plane(b)).collect(),
-            ];
             let inv = [
                 255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
                 255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
                 255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
             ];
-            let mut vals = [0.0f32; 16];
-            for i in 0..npix {
-                let mut ch = [f32::NAN; 3];
-                for c in 0..3 {
-                    if expr_rgb_masks[c].as_ref().is_some_and(|m| !m[i]) {
-                        ch[c] = f32::NAN;
-                        break;
+            if let Some(outs) = custom_expr_halo_outs.as_deref() {
+                for i in 0..npix {
+                    let ch = [outs[0][i], outs[1][i], outs[2][i]];
+                    if !(ch[0].is_nan() || ch[1].is_nan() || ch[2].is_nan()) {
+                        rgba[i * 4] = ((ch[0] - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
+                        rgba[i * 4 + 1] =
+                            ((ch[1] - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
+                        rgba[i * 4 + 2] =
+                            ((ch[2] - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                        rgba[i * 4 + 3] = 255;
                     }
-                    let k = p_refs[c].len().min(16);
-                    for j in 0..k {
-                        vals[j] = p_refs[c][j][i];
-                    }
-                    ch[c] = progs[c].eval(&vals[..k]);
                 }
-                if !(ch[0].is_nan() || ch[1].is_nan() || ch[2].is_nan()) {
-                    rgba[i * 4] = ((ch[0] - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 1] = ((ch[1] - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 2] = ((ch[2] - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
-                    rgba[i * 4 + 3] = 255;
+            } else {
+                let p_refs: [Vec<&[f32]>; 3] = [
+                    progs[0].used_bands.iter().map(|&b| get_plane(b)).collect(),
+                    progs[1].used_bands.iter().map(|&b| get_plane(b)).collect(),
+                    progs[2].used_bands.iter().map(|&b| get_plane(b)).collect(),
+                ];
+                let mut vals = [0.0f32; 16];
+                for i in 0..npix {
+                    let mut ch = [f32::NAN; 3];
+                    for c in 0..3 {
+                        if expr_rgb_masks[c].as_ref().is_some_and(|m| !m[i]) {
+                            ch[c] = f32::NAN;
+                            break;
+                        }
+                        let k = p_refs[c].len().min(16);
+                        for j in 0..k {
+                            vals[j] = p_refs[c][j][i];
+                        }
+                        ch[c] = progs[c].eval(&vals[..k]);
+                    }
+                    if !(ch[0].is_nan() || ch[1].is_nan() || ch[2].is_nan()) {
+                        rgba[i * 4] = ((ch[0] - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
+                        rgba[i * 4 + 1] =
+                            ((ch[1] - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
+                        rgba[i * 4 + 2] =
+                            ((ch[2] - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                        rgba[i * 4 + 3] = 255;
+                    }
                 }
             }
         }

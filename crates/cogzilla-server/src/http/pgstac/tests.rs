@@ -1112,8 +1112,9 @@ fn item_pictures_with_options_on_assets_go_to_the_search_routes() {
 
 #[test]
 fn an_array_asked_for_as_a_geotiff_is_one() {
+    let opts = crate::geotiff::GeoTiffWriteOptions::default();
     let npy = npy_array(&[1.0, f32::NAN, 3.0, 4.0], 2, 2, 1, SampleType::Uint16, true, None);
-    let (tiff, kind) = as_geotiff((npy.clone(), "application/x-binary"), true, [8.0, 45.0, 9.0, 46.0], 4326, true);
+    let (tiff, kind) = as_geotiff((npy.clone(), "application/x-binary"), true, [8.0, 45.0, 9.0, 46.0], 4326, true, opts);
     assert_eq!(kind, super::super::GEOTIFF_CONTENT_TYPE);
     assert_eq!(&tiff[..4], b"II*\0");
     // Two bands and the mask, in strips of the array's own bytes.
@@ -1121,10 +1122,10 @@ fn an_array_asked_for_as_a_geotiff_is_one() {
     let entries = u16::from_le_bytes([tiff[8], tiff[9]]);
     assert_eq!(entries, 15);
     // Anything else is left as it was made.
-    let (same, kind) = as_geotiff((npy.clone(), "application/x-binary"), false, [8.0, 45.0, 9.0, 46.0], 4326, true);
+    let (same, kind) = as_geotiff((npy.clone(), "application/x-binary"), false, [8.0, 45.0, 9.0, 46.0], 4326, true, opts);
     assert_eq!((same, kind), (npy, "application/x-binary"));
     let png = Bytes::from_static(b"\x89PNG....");
-    assert_eq!(as_geotiff((png.clone(), "image/png"), true, [0.0, 0.0, 1.0, 1.0], 3857, true).0, png);
+    assert_eq!(as_geotiff((png.clone(), "image/png"), true, [0.0, 0.0, 1.0, 1.0], 3857, true, opts).0, png);
 }
 
 #[test]
@@ -1822,5 +1823,24 @@ fn in_raster_type_clamps_packed_overshoot_to_storable_range() {
     // Unscaled rasters are floats and bypass integer clamping.
     let unscaled = in_raster_type(vec![vec![-12.3, 5120.7]], T::Uint12, true);
     assert_eq!(unscaled[0], vec![-12.3, 5120.7]);
+}
+
+#[test]
+fn pgstac_spatial_expressions_reject_point_and_route_away_from_planes_preferred() {
+    for op in ["focal_max(b1, 2)", "focal_min(b1, 2)", "focal_mean(b1, 2)", "focal_std(b1, 2)", "dx(b1)", "dy(b1)", "grad(b1)"] {
+        let Err(err) = super::super::point_expr::Program::parse(op, 2) else {
+            panic!("expected point_expr error for {op}");
+        };
+        let fn_name = op.split('(').next().unwrap();
+        assert!(
+            err.contains(fn_name),
+            "expected point_expr error to name '{fn_name}', got: {err}"
+        );
+    }
+    let q_str = "assets=b04&assets=scl&expression=where(focal_max(in(b2,3,8,9),4),nan,b1)";
+    let pq = super::super::parse_query(Some(q_str));
+    let q = check_mosaic_query(&pq, &query_pairs(q_str)).unwrap();
+    assert!(!wants_planes(&pq, &q));
+    assert!(!planes_read_all(&pq, &q));
 }
 

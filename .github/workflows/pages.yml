@@ -1,0 +1,62 @@
+name: Deploy WASM Demo (GitHub Pages)
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "crates/cogzilla-raster/**"
+      - "crates/cogzilla-tiff/**"
+      - "crates/cogzilla-codec/**"
+      - "crates/cogzilla-proj/**"
+      - "crates/cogzilla-kernel/**"
+      - "crates/cogzilla-wasm/**"
+      - "examples/wasm-demo/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-pages
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.130
+      - name: Build cogzilla-wasm (release)
+        run: |
+          cargo build --target wasm32-unknown-unknown --release --locked -p cogzilla-wasm
+          mkdir -p examples/wasm-demo/pkg
+          wasm-bindgen --target web --out-dir examples/wasm-demo/pkg \
+            target/wasm32-unknown-unknown/release/cogzilla_wasm.wasm
+          ls -lh examples/wasm-demo/pkg/
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: examples/wasm-demo
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

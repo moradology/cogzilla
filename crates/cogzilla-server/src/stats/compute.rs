@@ -1015,7 +1015,7 @@ fn compute_expression_statistics_cpu(
 
     let has_where: Vec<bool> = exprs
         .iter()
-        .map(|(_, prog)| prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where))
+        .map(|(_, prog)| prog.contains_where())
         .collect();
     let has_const_expr = exprs.iter().any(|(_, prog)| prog.used_bands.is_empty());
     let needs_empty_tiles = has_const_expr || has_where.iter().any(|&w| w);

@@ -441,7 +441,17 @@ fn encode_temporal_selected_output(
             raw
         };
         return Ok((
-            wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, bbox, epsg, pq.return_mask),
+            wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                bbox,
+                epsg,
+                pq.return_mask,
+                pq.geotiff_write_options(),
+            ),
             ct,
         ));
     }
@@ -483,6 +493,7 @@ fn encode_temporal_selected_output(
         epsg,
         pq.jpeg_quality,
         pq.return_mask,
+        pq.geotiff_write_options(),
     ))
 }
 
@@ -1307,13 +1318,16 @@ where
     };
 
     if let Some(zones_url) = pq.zones_url.as_deref() {
-        return super::statistics::execute_fgb_zones_statistics(
+        return super::statistics::execute_zones_statistics(
             engine,
             zones_url,
             pq.id_field.as_deref(),
+            pq.columns.as_deref(),
             pq.return_geometry,
             pq.coord_crs.as_ref(),
             cat_bounds,
+            pq.bbox_param,
+            pq.bbox_crs.as_ref().map(|(c, _)| c),
             ndjson,
             move |mask, bbox| compute_for_mask(mask, bbox),
         )
