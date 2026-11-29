@@ -113,18 +113,41 @@ fn single_expr_type(expr: &str, read: SampleType) -> SampleType {
         return SampleType::Int32;
     }
     let whole = |e: &str| {
-        let mut rest = e;
-        while let Some(at) = rest.find('b') {
-            let digits = rest[at + 1..].bytes().take_while(u8::is_ascii_digit).count();
-            if digits == 0 {
+        if e.contains("**") {
+            return false;
+        }
+        let bytes = e.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'/' || b == b'.' || b == b'^' {
                 return false;
             }
-            rest = &rest[at + 1 + digits..];
+            if b.is_ascii_alphabetic() || b == b'_' {
+                // Scientific notation (e.g. `1e2`, `5E-1`) produces float64 even without `.`.
+                if i > 0 && bytes[i - 1].is_ascii_digit() {
+                    return false;
+                }
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &e[start..i];
+                let is_band = ident
+                    .strip_prefix('b')
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit()));
+                let is_int_fn = matches!(
+                    ident,
+                    "bit" | "in" | "bitand" | "bitor" | "xor" | "bitxor" | "bitnot" | "shl" | "shr"
+                );
+                if !is_band && !is_int_fn {
+                    return false;
+                }
+                continue;
+            }
+            i += 1;
         }
-        !e.contains("**")
-            && !e
-                .bytes()
-                .any(|c| c == b'/' || c == b'.' || c == b'^' || (c.is_ascii_alphabetic() && c != b'b'))
+        true
     };
     // float32 stays float32 through operations and most functions; a literal with a
     // fraction/exponent promotes to float64 EXCEPT when it is the constant exponent of `**`
@@ -640,6 +663,12 @@ mod tests {
         for (expr, unscale, expected) in [
             ("b1+b2", false, T::Int32),
             ("b1+b2", true, T::Float32),
+            ("b1&8", false, T::Int32),
+            ("b1<<2", false, T::Int32),
+            ("bitand(b1,24)", false, T::Int32),
+            ("xor(b1,b2)", false, T::Int32),
+            ("bit(b1,3)", false, T::Int32),
+            ("in(b1,3,8,9)", false, T::Int32),
             ("b1/b2", false, T::Float64),
             ("b1/b2", true, T::Float32),
             ("b1*0.5", false, T::Float64),

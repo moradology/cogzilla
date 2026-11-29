@@ -30,17 +30,30 @@ enum Node {
     More(Box<More>),
 }
 
+#[derive(Debug, Clone, Copy)]
+enum BitOp {
+    And,
+    Or,
+    Xor,
+}
+
 #[derive(Debug, Clone)]
 enum More {
     Call2(fn(f64, f64) -> f64, Node, Node),
     /// A comparison, 1 where it holds and 0 where not.
     Cmp(Cmp, Node, Node),
-    /// `&` (`true`) or `|` (`false`): logic over comparisons, bits over whole numbers.
-    Bits(bool, Node, Node),
+    /// `&`, `|`, or `xor`: logic over comparisons/predicates, bits over whole numbers.
+    Bits(BitOp, Node, Node),
     /// `<<` (`true`) or `>>` (`false`): bit shifts over whole numbers.
     Shift(bool, Node, Node),
-    /// `~`: not, over a comparison; the bits turned over, over a whole number.
+    /// `~`: not, over a comparison/predicate; the bits turned over, over a whole number.
     Not(Node),
+    /// Explicit `bitnot(x)`: always integer two's-complement NOT.
+    BitNotInt(Node),
+    /// `bit(x, k)`: `1.0` when bit `k` (`0..32`) is set, else `0.0`.
+    Bit(Node, Node),
+    /// `in(x, v1, ..., vN)`: `1.0` when `x` equals any candidate, else `0.0`.
+    In(Node, Box<[Node]>),
     /// Python's floor division, which numexpr follows.
     FloorDiv(Node, Node),
     Where(Node, Node, Node),
@@ -135,9 +148,10 @@ impl Node {
             Node::Bin(_, a, b) => a.kind().max(b.kind()).max(Kind::Whole),
             Node::More(more) => match more.as_ref() {
                 More::FloorDiv(a, b) | More::Shift(_, a, b) => a.kind().max(b.kind()).max(Kind::Whole),
+                More::BitNotInt(a) => a.kind().max(Kind::Whole),
                 More::Bits(_, a, b) | More::Where(_, a, b) => a.kind().max(b.kind()),
                 More::Not(a) => a.kind(),
-                More::Cmp(..) => Kind::Bool,
+                More::Cmp(..) | More::Bit(..) | More::In(..) => Kind::Bool,
                 More::Call2(..) => Kind::Double,
             },
         }
@@ -167,8 +181,12 @@ impl More {
                 };
                 f64::from(u8::from(holds))
             }
-            More::Bits(and, a, b) => match (whole(a.eval(bands)), whole(b.eval(bands))) {
-                (Some(a), Some(b)) => (if *and { a & b } else { a | b }) as f64,
+            More::Bits(op, a, b) => match (whole(a.eval(bands)), whole(b.eval(bands))) {
+                (Some(a), Some(b)) => (match op {
+                    BitOp::And => a & b,
+                    BitOp::Or => a | b,
+                    BitOp::Xor => a ^ b,
+                }) as f64,
                 _ => f64::NAN,
             },
             More::Shift(left, a, b) => match (whole(a.eval(bands)), whole(b.eval(bands))) {
@@ -191,6 +209,23 @@ impl More {
                     whole(v).map_or(f64::NAN, |v| !v as f64)
                 }
             }
+            More::BitNotInt(a) => whole(a.eval(bands)).map_or(f64::NAN, |v| !v as f64),
+            More::Bit(x, k) => match (whole(x.eval(bands)), whole(k.eval(bands))) {
+                (Some(x), Some(k)) if (0..32).contains(&k) => {
+                    f64::from(u8::from(((x >> k) & 1) != 0))
+                }
+                _ => f64::NAN,
+            },
+            More::In(x, vals) => {
+                let xv = x.eval(bands);
+                if xv.is_nan() {
+                    f64::NAN
+                } else if vals.iter().any(|v| v.eval(bands) == xv) {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
             More::Where(c, a, b) => {
                 let c = c.eval(bands);
                 if c.is_nan() {
@@ -206,14 +241,21 @@ impl More {
 
     fn reads(&self, into: &mut Vec<usize>) {
         match self {
-            More::Not(a) => a.reads(into),
+            More::Not(a) | More::BitNotInt(a) => a.reads(into),
             More::Call2(_, a, b)
             | More::Cmp(_, a, b)
             | More::Bits(_, a, b)
             | More::Shift(_, a, b)
+            | More::Bit(a, b)
             | More::FloorDiv(a, b) => {
                 a.reads(into);
                 b.reads(into);
+            }
+            More::In(x, vals) => {
+                x.reads(into);
+                for v in vals.iter() {
+                    v.reads(into);
+                }
             }
             More::Where(c, a, b) => {
                 c.reads(into);
@@ -228,7 +270,7 @@ impl More {
 fn is_logical(node: &Node) -> bool {
     match node {
         Node::More(more) => match more.as_ref() {
-            More::Cmp(..) => true,
+            More::Cmp(..) | More::Bit(..) | More::In(..) => true,
             More::Bits(_, a, b) => is_logical(a) && is_logical(b),
             More::Not(a) => is_logical(a),
             _ => false,
@@ -444,7 +486,7 @@ impl Parser<'_> {
         let mut v = self.bit_and()?;
         while self.eat("|") {
             self.extended = true;
-            v = Node::More(Box::new(More::Bits(false, v, self.bit_and()?)));
+            v = Node::More(Box::new(More::Bits(BitOp::Or, v, self.bit_and()?)));
         }
         Ok(v)
     }
@@ -453,7 +495,7 @@ impl Parser<'_> {
         let mut v = self.shift()?;
         while self.eat("&") {
             self.extended = true;
-            v = Node::More(Box::new(More::Bits(true, v, self.shift()?)));
+            v = Node::More(Box::new(More::Bits(BitOp::And, v, self.shift()?)));
         }
         Ok(v)
     }
@@ -588,13 +630,16 @@ impl Parser<'_> {
             if self.eat("(") {
                 let mut args = vec![self.comparison()?];
                 while self.eat(",") {
-                    if args.len() == 3 {
-                        return Err(format!("function '{ident}' takes at most three arguments"));
+                    if args.len() == 17 {
+                        return Err(format!("function '{ident}' takes at most 17 arguments"));
                     }
                     args.push(self.comparison()?);
                 }
                 if !self.eat(")") {
                     return Err("Invalid expression: missing ')'".into());
+                }
+                if ident != "in" && args.len() > 3 {
+                    return Err(format!("function '{ident}' takes at most three arguments"));
                 }
                 return self.call(ident, args);
             }
@@ -636,6 +681,35 @@ impl Parser<'_> {
             let a = args.pop().unwrap_or(Node::Num(f64::NAN));
             let c = args.pop().unwrap_or(Node::Num(f64::NAN));
             return Ok(Node::More(Box::new(More::Where(c, a, b))));
+        }
+        if ident == "in" {
+            if !(2..=17).contains(&args.len()) {
+                return Err("function 'in' takes 2 to 17 arguments".into());
+            }
+            self.extended = true;
+            let x = args.remove(0);
+            return Ok(Node::More(Box::new(More::In(x, args.into_boxed_slice()))));
+        }
+        if matches!(ident, "bitand" | "bitor" | "xor" | "bitxor" | "shl" | "shr" | "bit") {
+            arity(2)?;
+            self.extended = true;
+            let b = args.pop().unwrap_or(Node::Num(f64::NAN));
+            let a = args.pop().unwrap_or(Node::Num(f64::NAN));
+            let more = match ident {
+                "bitand" => More::Bits(BitOp::And, a, b),
+                "bitor" => More::Bits(BitOp::Or, a, b),
+                "xor" | "bitxor" => More::Bits(BitOp::Xor, a, b),
+                "shl" => More::Shift(true, a, b),
+                "shr" => More::Shift(false, a, b),
+                _ => More::Bit(a, b),
+            };
+            return Ok(Node::More(Box::new(more)));
+        }
+        if ident == "bitnot" {
+            arity(1)?;
+            self.extended = true;
+            let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
+            return Ok(Node::More(Box::new(More::BitNotInt(arg))));
         }
         arity(1)?;
         let arg = args.pop().unwrap_or(Node::Num(f64::NAN));
@@ -785,9 +859,32 @@ mod tests {
         // Negative / fractional shift count produces NaN -> 0.0 via nan_to_num when all bands are present.
         assert_eq!(one("b1<<(-1)"), 0.0);
         assert_eq!(one("b1<<1.5"), 0.0);
-        assert_eq!(Program::parse("b1<<2", 2).unwrap().kind(), Kind::Whole);
+        assert!(Program::parse("b1<<2", 2).unwrap().kind() == Kind::Whole);
         assert_eq!(Program::parse("(b1>0)<<1", 2).unwrap().kind(), Kind::Whole);
         assert!(!Program::parse("b1<<2", 2).unwrap().plain());
+        // Functional bitwise aliases, bit(x, k), and in(x, v1..v16) QA helpers.
+        let qa = [Some(21824.0), Some(21832.0), Some(9.0)];
+        let one_qa = |e: &str| apply(e, &qa, &["qa".into(), "qa2".into(), "scl".into()]).unwrap().0[0];
+        assert_eq!(one_qa("bitand(b1, 24) == 0"), Some(1.0));
+        assert_eq!(one_qa("bitand(b2, 24) == 0"), Some(0.0));
+        assert_eq!(one_qa("bitor(8, 4)"), Some(12.0));
+        assert_eq!(one_qa("xor(10, 12)"), Some(6.0));
+        assert_eq!(one_qa("bitxor(b1, b2)"), Some(f64::from(21824 ^ 21832)));
+        assert_eq!(one_qa("bitnot(8)"), Some(-9.0));
+        assert_eq!(one_qa("shl(3, 4)"), Some(48.0));
+        assert_eq!(one_qa("shr(b1, 8) & 3"), Some(1.0));
+        assert_eq!(one_qa("~bit(b1, 3)"), Some(1.0));
+        assert_eq!(one_qa("~bit(b2, 3)"), Some(0.0));
+        assert_eq!(one_qa("in(b3, 1, 2, 3, 8, 9, 10)"), Some(1.0));
+        assert_eq!(one_qa("~in(b3, 3, 8, 9, 10)"), Some(0.0));
+        assert_eq!(
+            one_qa("in(b3, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17)"),
+            Some(0.0)
+        );
+        assert_eq!(Program::parse("bit(b1, 3)", 2).unwrap().kind(), Kind::Bool);
+        assert_eq!(Program::parse("in(b1, 3, 8, 9)", 2).unwrap().kind(), Kind::Bool);
+        assert_eq!(Program::parse("bitand(b1, 24)", 2).unwrap().kind(), Kind::Whole);
+        assert_eq!(Program::parse("bitnot(b1)", 2).unwrap().kind(), Kind::Whole);
         // A band with no value is no value through all of it.
         assert_eq!(run("where(b1>0,1,0);~(b1>0)", &[None, Some(1.0)]).unwrap().0, [None, None]);
         // Who reads what: plain arithmetic, or more.
