@@ -45,6 +45,10 @@ required-features = ["gpu"]
 name = "gpu_torture_test"
 required-features = ["gpu"]
 
+[[test]]
+name = "pgstac_api"
+required-features = ["pgstac"]
+
 [dev-dependencies]
 libdeflater.workspace = true
 tokio-postgres.workspace = true

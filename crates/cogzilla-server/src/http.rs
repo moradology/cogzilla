@@ -29,8 +29,10 @@ mod mosaicjson;
 mod paint;
 mod html;
 pub(crate) mod pixel_selection;
+#[cfg(feature = "pgstac")]
 mod cql2_text;
 pub(crate) mod geo;
+#[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
 mod point_expr;
 pub(crate) mod query;
 mod server;
@@ -38,6 +40,7 @@ mod stac;
 mod statistics;
 mod wms;
 pub(crate) mod zarr;
+#[cfg(feature = "pgstac")]
 mod zonal;
 
 use query::{ParsedQuery, RescaleSpec, parse_bool_encoded as parse_bool_param};
@@ -5920,6 +5923,7 @@ where
             "application/json"
         };
         // The shared document, with the pgSTAC routes' paths beside its own.
+        #[cfg_attr(not(feature = "pgstac"), allow(unused_mut))]
         let mut body = crate::openapi::openapi_json_bytes();
         #[cfg(feature = "pgstac")]
         if let Ok(mut spec) = serde_json::from_slice::<serde_json::Value>(&body)
@@ -5985,6 +5989,7 @@ where
 
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
     let req_params = query::parse_family_request(segs.first().copied(), &raw_query);
+    #[cfg_attr(not(feature = "pgstac"), allow(unused_mut))]
     let query::FamilyRequestParams {
         common: mut pq,
         family: req_family,
@@ -6000,9 +6005,11 @@ where
 
     // titiler-pgstac's item routes, /collections/{c}/items/{i}/..., are the /stac router over
     // an item read from pgSTAC instead of from `url`.
+    #[cfg_attr(not(feature = "pgstac"), allow(unused_mut))]
     let mut pgstac_item: Option<Arc<StacItem>> = None;
     #[cfg(feature = "pgstac")]
     let mut pgstac_item_extent: Option<pgstac::ItemExtent> = None;
+    #[cfg_attr(not(feature = "pgstac"), allow(unused_mut))]
     let mut stac_prefix = String::from("stac");
     #[cfg(feature = "pgstac")]
     let item_preview: Option<String>;
@@ -6086,8 +6093,7 @@ where
         }
         _ => None,
     };
-    #[cfg(not(feature = "pgstac"))]
-    let item_rest: Option<Vec<&str>> = None;
+    #[cfg(feature = "pgstac")]
     let segs = item_rest.unwrap_or(segs);
 
     if let Err(msg) = validate_query(&segs, &pq) {
@@ -6548,6 +6554,7 @@ where
 /// A pgSTAC route's answer with the `Cache-Control` the tiles carry, as titiler-pgstac
 /// puts one on what it serves: on what a `GET` found, never on an error, and not where
 /// one is already set.
+#[cfg(feature = "pgstac")]
 fn pgstac_cacheable(mut resp: Resp, method: &Method) -> Resp {
     if *method == Method::GET && resp.status().is_success() && !resp.headers().contains_key(CACHE_CONTROL) {
         resp.headers_mut().insert(CACHE_CONTROL, cache_control_header().clone());
