@@ -1,0 +1,891 @@
+//! COG and polygon-masked band statistics computation (CPU + GPU fast paths).
+
+mod cpu;
+mod expr;
+mod polygon_mask;
+mod resampled;
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use cogzilla_io::OpenedCog;
+use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode};
+use cogzilla_tiff::PlanarConfig;
+use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
+
+use crate::band_stats::compute_f32_band_stats_with_context;
+use crate::bbox::{render_wgs84_bbox_stats_with_ortho, render_wgs84_bbox_with_ortho};
+use crate::block_store::CogBlockStore;
+use crate::cog::{BandRequest, TilerContext};
+use crate::error::TilerError as EngineError;
+use crate::helpers::native_bbox_dims_in_crs;
+
+use self::cpu::{StatsTiles, compute_statistics_cpu};
+use self::polygon_mask::{
+    build_tile_polygon_mask, build_tile_polygon_mask_strided, tile_probe_outside_polygon,
+};
+use self::resampled::{compute_resampled_statistics, polygon_window_dims};
+
+/// TiTiler-compatible `/cog/statistics` computed from the finest overview whose target window
+/// fits within `max_size` (for `POST /statistics` with a polygon, sized to the polygon's pixel
+/// window rather than the whole raster so small polygons sample at full native resolution).
+/// When the coarsest IFD still exceeds `max_size` (e.g. an overview-less GeoTIFF), stride-decimates
+/// by `step = ceil(win_max_dim / max_size)` so memory and I/O stay bounded to `<= max_size^2` samples.
+pub async fn compute_statistics<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &Arc<OpenedCog>,
+    max_size: u32,
+    poly_mask: Option<&PolygonMask>,
+    unscale: bool,
+    nodata_override: Option<f32>,
+) -> Result<serde_json::Value, EngineError> {
+    compute_statistics_with_options(
+        engine,
+        cog,
+        max_size,
+        poly_mask,
+        unscale,
+        nodata_override,
+        &StatsOptions::default(),
+    )
+    .await
+}
+
+pub async fn compute_statistics_with_options<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &Arc<OpenedCog>,
+    max_size: u32,
+    poly_mask: Option<&PolygonMask>,
+    unscale: bool,
+    nodata_override: Option<f32>,
+    opts: &StatsOptions,
+) -> Result<serde_json::Value, EngineError> {
+    compute_statistics_with_options_and_ortho(
+        engine,
+        cog,
+        max_size,
+        poly_mask,
+        unscale,
+        nodata_override,
+        opts,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn compute_statistics_with_options_and_ortho<S: CogBlockStore>(
+    engine: &TilerContext<S>,
+    cog: &Arc<OpenedCog>,
+    max_size: u32,
+    poly_mask: Option<&PolygonMask>,
+    unscale: bool,
+    nodata_override: Option<f32>,
+    opts: &StatsOptions,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<serde_json::Value, EngineError> {
+    if let Some(ref bidx) = opts.bidx {
+        let count = cog.index.full_res().samples_per_pixel;
+        for &b in bidx {
+            if b == 0 || b > count {
+                return Err(EngineError::BadRequest(format!(
+                    "band {b} out of range (dataset has {count} bands)"
+                )));
+            }
+        }
+    }
+    if let Some(ref exprs) = opts.expressions {
+        let count = cog.index.full_res().samples_per_pixel;
+        for (_, prog) in exprs {
+            for &b in &prog.used_bands {
+                if b == 0 || b > count {
+                    return Err(EngineError::BadRequest(format!(
+                        "expression references band {b} out of range (dataset has {count} bands)"
+                    )));
+                }
+            }
+        }
+    }
+    const MAX_STATS_BLOCKS: usize = 512;
+    const MAX_STATS_MASK_TILES: usize = 65_536;
+    let crs = if poly_mask.is_none() && !cog.index.is_georeferenced {
+        cogzilla_proj::CrsModel::Geographic
+    } else {
+        engine.get_or_build_crs(cog)?
+    };
+    let rpc_ctx = if poly_mask.is_some() {
+        crate::ortho::resolve_cog_rpc(cog, ortho)?
+    } else {
+        None
+    };
+    if let Some(pm) = poly_mask {
+        let explicit_dims = opts.width.is_some() || opts.height.is_some();
+        if rpc_ctx.is_none()
+            && (pm.is_empty() || !explicit_dims)
+            && let Some(exact) = crate::zonal_native::compute_native_exact_polygon_stats(
+                engine,
+                cog,
+                &crs,
+                pm,
+                max_size,
+                unscale,
+                nodata_override,
+                opts,
+            )
+            .await?
+        {
+            return Ok(exact);
+        }
+        let full = cog.index.full_res();
+        let count = full.samples_per_pixel;
+        // Pad degenerate zero-span axes (e.g. Point or axis-aligned LineString) by half a source pixel.
+        let mut eff_bbox = pm.bbox;
+        if (eff_bbox[2] - eff_bbox[0]).abs() < 1e-12 || (eff_bbox[3] - eff_bbox[1]).abs() < 1e-12 {
+            let cx = 0.5 * (eff_bbox[0] + eff_bbox[2]);
+            let cy = 0.5 * (eff_bbox[1] + eff_bbox[3]);
+            let (dlon, dlat) = if let Some(ref resolved) = rpc_ctx {
+                let (rx0, ry0) = resolved.model.nominal_deg_per_px();
+                (rx0.max(1e-6), ry0.max(1e-6))
+            } else if let Some(crs_to_px) = full.pixel_to_crs.invert() {
+                let (sx, sy) = crs.from_lonlat_deg(cx, cy);
+                let (col, row) = crs_to_px.forward(sx, sy);
+                let (sx1, sy1) = full.pixel_to_crs.forward(col + 1.0, row + 1.0);
+                let (lo1, la1) = crs.to_lonlat_deg(sx1, sy1);
+                ((lo1 - cx).abs().max(1e-6), (la1 - cy).abs().max(1e-6))
+            } else {
+                (1e-5, 1e-5)
+            };
+            if (eff_bbox[2] - eff_bbox[0]).abs() < 1e-12 {
+                eff_bbox[0] = cx - 0.5 * dlon;
+                eff_bbox[2] = cx + 0.5 * dlon;
+            }
+            if (eff_bbox[3] - eff_bbox[1]).abs() < 1e-12 {
+                eff_bbox[1] = cy - 0.5 * dlat;
+                eff_bbox[3] = cy + 0.5 * dlat;
+            }
+        }
+        let (nat_w, nat_h) = if let Some(ref resolved) = rpc_ctx {
+            let (rx0, ry0) = resolved.model.nominal_deg_per_px();
+            let dx = (eff_bbox[2] - eff_bbox[0]).abs();
+            let dy = (eff_bbox[3] - eff_bbox[1]).abs();
+            (
+                (dx / rx0.max(1e-12)).round().clamp(1.0, 4096.0) as u32,
+                (dy / ry0.max(1e-12)).round().clamp(1.0, 4096.0) as u32,
+            )
+        } else {
+            native_bbox_dims_in_crs(
+                full,
+                &crs,
+                &cogzilla_proj::CrsModel::Geographic,
+                eff_bbox,
+                eff_bbox,
+            )
+        };
+        let (out_w, out_h) = match (opts.width, opts.height) {
+            (Some(w), Some(h)) => (w.clamp(1, 4096), h.clamp(1, 4096)),
+            (Some(w), None) => {
+                let w = w.clamp(1, 4096);
+                let h = ((nat_h as f64 / nat_w.max(1) as f64) * w as f64)
+                    .round()
+                    .clamp(1.0, 4096.0) as u32;
+                (w, h)
+            }
+            (None, Some(h)) => {
+                let h = h.clamp(1, 4096);
+                let w = ((nat_w as f64 / nat_h.max(1) as f64) * h as f64)
+                    .round()
+                    .clamp(1.0, 4096.0) as u32;
+                (w, h)
+            }
+            (None, None) => {
+                let cap = if opts.max_size_explicit && max_size > 0 {
+                    max_size.clamp(1, 4096)
+                } else {
+                    4096
+                };
+                if nat_w.max(nat_h) <= cap {
+                    (nat_w.max(1), nat_h.max(1))
+                } else if nat_w >= nat_h {
+                    let h = ((nat_h as f64 / nat_w as f64) * cap as f64)
+                        .round()
+                        .clamp(1.0, 4096.0) as u32;
+                    (cap, h)
+                } else {
+                    let w = ((nat_w as f64 / nat_h as f64) * cap as f64)
+                        .round()
+                        .clamp(1.0, 4096.0) as u32;
+                    (w, cap)
+                }
+            }
+        };
+        let cogs = [cog.clone()];
+        let n_px = (out_w as usize) * (out_h as usize);
+        // When we fell back from native exact stats because explicit `max_size > 0` required
+        // downsampling, run exact analytical coverage on the `max_size`-capped WGS84 grid so
+        // `area`, `length`, `category_areas`, and FeatureCollection schemas stay 100% consistent.
+        if !explicit_dims {
+            let mut rendered: Vec<(String, String, Vec<f32>)> = Vec::new();
+            let grid_opts = if let Some(ref exprs) = opts.expressions {
+                let expr_dtype = exprs.first().map(|(desc, _)| {
+                    HistDtype::for_expression(
+                        desc,
+                        HistDtype::for_sample_type(full.sample_type, unscale),
+                    )
+                });
+                for (i, (desc, prog)) in exprs.iter().enumerate() {
+                    let bands = BandRequest::CustomExpr {
+                        prog: prog.clone(),
+                        rescale: (0.0, 1.0),
+                        colormap: ColormapName::Grayscale,
+                    };
+                    let raw = match render_wgs84_bbox_with_ortho(
+                        engine,
+                        &cogs,
+                        eff_bbox,
+                        out_w,
+                        out_h,
+                        None,
+                        &bands,
+                        ResampleMode::Nearest,
+                        OutputFormat::RawF32,
+                        nodata_override,
+                        None,
+                        None,
+                        true,
+                        unscale,
+                        ortho,
+                    )
+                    .await
+                    {
+                        Ok(b) => b,
+                        Err(EngineError::NotFound(_)) => Bytes::new(),
+                        Err(e) => return Err(e),
+                    };
+                    let mut pixels: Vec<f32> = raw
+                        .chunks_exact(4)
+                        .take(n_px)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    if pixels.len() < n_px {
+                        pixels.resize(n_px, f32::NAN);
+                    }
+                    rendered.push((format!("b{}", i + 1), desc.clone(), pixels));
+                }
+                StatsOptions {
+                    hist_dtype: opts.hist_dtype.or(expr_dtype),
+                    ..opts.clone()
+                }
+            } else {
+                let alpha_idx = cogzilla_codec::alpha_channel_index(count as usize, &full.extra_samples);
+                let sel_bands: Vec<u16> = match &opts.bidx {
+                    Some(b) if !b.is_empty() => b.clone(),
+                    _ => (1..=count)
+                        .filter(|&b| Some((b - 1) as usize) != alpha_idx)
+                        .collect(),
+                };
+                for chunk in sel_bands.chunks(15) {
+                    let bands_req = if chunk.len() == 1 {
+                        BandRequest::Single {
+                            band_1based: chunk[0],
+                            rescale: (0.0, 1.0),
+                            colormap: ColormapName::Grayscale,
+                        }
+                    } else {
+                        BandRequest::MultiBand {
+                            bands_1based: chunk.to_vec(),
+                        }
+                    };
+                    let raw = match render_wgs84_bbox_with_ortho(
+                        engine,
+                        &cogs,
+                        eff_bbox,
+                        out_w,
+                        out_h,
+                        None,
+                        &bands_req,
+                        ResampleMode::Nearest,
+                        OutputFormat::RawF32,
+                        nodata_override,
+                        None,
+                        None,
+                        true,
+                        unscale,
+                        ortho,
+                    )
+                    .await
+                    {
+                        Ok(b) => b,
+                        Err(EngineError::NotFound(_)) => Bytes::new(),
+                        Err(e) => return Err(e),
+                    };
+                    for (ci, &b1) in chunk.iter().enumerate() {
+                        let start = ci * n_px * 4;
+                        let end = (start + n_px * 4).min(raw.len());
+                        let slice = if start < end { &raw[start..end] } else { &[] };
+                        let mut pixels: Vec<f32> = slice
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect();
+                        if pixels.len() < n_px {
+                            pixels.resize(n_px, f32::NAN);
+                        }
+                        let desc = cog
+                            .index
+                            .band_descriptions
+                            .get((b1 - 1) as usize)
+                            .map(String::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("b{b1}"));
+                        rendered.push((format!("b{b1}"), desc, pixels));
+                    }
+                }
+                StatsOptions {
+                    hist_dtype: opts
+                        .hist_dtype
+                        .or(Some(HistDtype::for_sample_type(full.sample_type, unscale))),
+                    ..opts.clone()
+                }
+            };
+            let plane_refs: Vec<(&str, &str, &[f32])> = rendered
+                .iter()
+                .map(|(k, d, p)| (k.as_str(), d.as_str(), p.as_slice()))
+                .collect();
+            return Ok(cogzilla_zonal::compute_exact_grid_polygon_stats(
+                &plane_refs,
+                eff_bbox,
+                out_w as usize,
+                out_h as usize,
+                pm,
+                &grid_opts,
+            ));
+        }
+        let (_, feature_covered_px) = pm.rasterize_all_touched_bits(
+            out_w as usize,
+            out_h as usize,
+            eff_bbox,
+            &cogzilla_proj::CrsModel::Geographic,
+        );
+        let patch_valid_percent = |mut stat: serde_json::Value| -> serde_json::Value {
+            if feature_covered_px > 0
+                && let Some(obj) = stat.as_object_mut()
+                && let Some(vp) = obj.get("valid_pixels").and_then(|v| v.as_f64())
+            {
+                let pct = ((vp / feature_covered_px as f64) * 100.0).min(100.0);
+                obj.insert(
+                    "valid_percent".into(),
+                    serde_json::json!((pct * 100.0).round() / 100.0),
+                );
+            }
+            stat
+        };
+        let mut out = serde_json::Map::new();
+        if let Some(ref exprs) = opts.expressions {
+            for (i, (desc, prog)) in exprs.iter().enumerate() {
+                let bands = BandRequest::CustomExpr {
+                    prog: prog.clone(),
+                    rescale: (0.0, 1.0),
+                    colormap: ColormapName::Grayscale,
+                };
+                let expr_opts = StatsOptions {
+                    hist_dtype: opts.hist_dtype.or(Some(HistDtype::for_expression(
+                        desc,
+                        HistDtype::for_sample_type(full.sample_type, unscale),
+                    ))),
+                    ..opts.clone()
+                };
+                let stat = match render_wgs84_bbox_stats_with_ortho(
+                    engine,
+                    &cogs,
+                    eff_bbox,
+                    out_w,
+                    out_h,
+                    Some(pm),
+                    &bands,
+                    ResampleMode::Nearest,
+                    nodata_override,
+                    unscale,
+                    desc,
+                    &expr_opts,
+                    ortho,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(EngineError::NotFound(_)) => {
+                        compute_f32_band_stats_with_context(engine, &[], desc, &expr_opts)
+                    }
+                    Err(e) => return Err(e),
+                };
+                out.insert(format!("b{}", i + 1), patch_valid_percent(stat));
+            }
+            return Ok(serde_json::Value::Object(out));
+        }
+        let alpha_idx = cogzilla_codec::alpha_channel_index(count as usize, &full.extra_samples);
+        let sel_bands: Vec<u16> = match &opts.bidx {
+            Some(b) if !b.is_empty() => b.clone(),
+            _ => (1..=count)
+                .filter(|&b| Some((b - 1) as usize) != alpha_idx)
+                .collect(),
+        };
+        // Plain bands: numpy builds the histogram's edges in the band's own type.
+        let band_opts = StatsOptions {
+            hist_dtype: opts
+                .hist_dtype
+                .or(Some(HistDtype::for_sample_type(full.sample_type, unscale))),
+            ..opts.clone()
+        };
+        for chunk in sel_bands.chunks(15) {
+            if chunk.len() == 1 {
+                let b1 = chunk[0];
+                let bands_req = BandRequest::Single {
+                    band_1based: b1,
+                    rescale: (0.0, 1.0),
+                    colormap: ColormapName::Grayscale,
+                };
+                let desc = cog
+                    .index
+                    .band_descriptions
+                    .get((b1 - 1) as usize)
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("b{b1}"));
+                let stat = match render_wgs84_bbox_stats_with_ortho(
+                    engine,
+                    &cogs,
+                    eff_bbox,
+                    out_w,
+                    out_h,
+                    Some(pm),
+                    &bands_req,
+                    ResampleMode::Nearest,
+                    nodata_override,
+                    unscale,
+                    &desc,
+                    &band_opts,
+                    ortho,
+                )
+                .await
+                {
+                    Ok(v) => v,
+                    Err(EngineError::NotFound(_)) => {
+                        compute_f32_band_stats_with_context(engine, &[], &desc, &band_opts)
+                    }
+                    Err(e) => return Err(e),
+                };
+                out.insert(format!("b{b1}"), patch_valid_percent(stat));
+                continue;
+            }
+            let bands_req = BandRequest::MultiBand {
+                bands_1based: chunk.to_vec(),
+            };
+            let raw = match render_wgs84_bbox_with_ortho(
+                engine,
+                &cogs,
+                eff_bbox,
+                out_w,
+                out_h,
+                Some(pm),
+                &bands_req,
+                ResampleMode::Nearest,
+                OutputFormat::RawF32,
+                nodata_override,
+                None,
+                None,
+                true,
+                unscale,
+                ortho,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(EngineError::NotFound(_)) => Bytes::new(),
+                Err(e) => return Err(e),
+            };
+            for (ci, &b1) in chunk.iter().enumerate() {
+                let start = ci * n_px * 4;
+                let end = (start + n_px * 4).min(raw.len());
+                let slice = if start < end { &raw[start..end] } else { &[] };
+                let pixels: Vec<f32> = slice
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let desc = cog
+                    .index
+                    .band_descriptions
+                    .get((b1 - 1) as usize)
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| format!("b{b1}"));
+                out.insert(
+                    format!("b{b1}"),
+                    patch_valid_percent(compute_f32_band_stats_with_context(
+                        engine, &pixels, &desc, &band_opts,
+                    )),
+                );
+            }
+        }
+        return Ok(serde_json::Value::Object(out));
+    }
+    let max_size = max_size.max(1);
+    let (ifd_idx, step, sample_dims, total_pixels, poly_win_pixels) = if let Some(pm) = poly_mask {
+        let mut idx = cog.index.ifds.len() - 1;
+        let mut win_w = cog.index.ifds[idx].width;
+        let mut win_h = cog.index.ifds[idx].height;
+        let mut win_max_dim = win_w.max(win_h);
+        for (i, ifd) in cog.index.ifds.iter().enumerate() {
+            let (ww, wh, intersects) = polygon_window_dims(ifd, &crs, pm.bbox);
+            let dim = ww.max(wh);
+            let ifd_tiles = (ifd.tiles_across as usize).saturating_mul(ifd.tiles_down as usize);
+            if intersects && dim <= max_size && ifd_tiles <= MAX_STATS_MASK_TILES {
+                idx = i;
+                win_w = ww;
+                win_h = wh;
+                win_max_dim = dim;
+                break;
+            }
+            win_w = ww;
+            win_h = wh;
+            win_max_dim = dim;
+        }
+        let ifd = &cog.index.ifds[idx];
+        let step = win_max_dim.div_ceil(max_size).max(1) as usize;
+        let total = if step > 1 {
+            (ifd.width as usize).div_ceil(step) * (ifd.height as usize).div_ceil(step)
+        } else {
+            (ifd.width as usize) * (ifd.height as usize)
+        };
+        let est_w = (win_w.saturating_add(ifd.tile_width).min(ifd.width) as usize).div_ceil(step);
+        let est_h = (win_h.saturating_add(ifd.tile_height).min(ifd.height) as usize).div_ceil(step);
+        (idx, step, None, total, est_w.saturating_mul(est_h))
+    } else {
+        // Unmasked full-image statistics: match rio-tiler's exact `max_size` target dimensions
+        // and select the coarsest IFD that is >= target dimensions (falling back to IFD 0).
+        let full = cog.index.full_res();
+        let (out_w, out_h) = match (opts.width, opts.height) {
+            (Some(w), Some(h)) => (w.clamp(1, 4096) as usize, h.clamp(1, 4096) as usize),
+            (Some(w), None) => {
+                let w = w.clamp(1, 4096) as usize;
+                let h = ((full.height as f64 / full.width.max(1) as f64) * w as f64)
+                    .round()
+                    .clamp(1.0, 4096.0) as usize;
+                (w, h)
+            }
+            (None, Some(h)) => {
+                let h = h.clamp(1, 4096) as usize;
+                let w = ((full.width as f64 / full.height.max(1) as f64) * h as f64)
+                    .round()
+                    .clamp(1.0, 4096.0) as usize;
+                (w, h)
+            }
+            (None, None) => {
+                if full.width.max(full.height) <= max_size {
+                    (full.width as usize, full.height as usize)
+                } else if full.width >= full.height {
+                    let h = ((full.height as f64 / full.width as f64) * max_size as f64)
+                        .round()
+                        .max(1.0) as usize;
+                    (max_size as usize, h)
+                } else {
+                    let w = ((full.width as f64 / full.height as f64) * max_size as f64)
+                        .round()
+                        .max(1.0) as usize;
+                    (w, max_size as usize)
+                }
+            }
+        };
+        let mut idx = 0usize;
+        for (i, ifd) in cog.index.ifds.iter().enumerate() {
+            if (ifd.width as usize) >= out_w && (ifd.height as usize) >= out_h {
+                idx = i;
+            }
+        }
+        let ifd = &cog.index.ifds[idx];
+        let dims = if (ifd.width as usize) == out_w && (ifd.height as usize) == out_h {
+            None
+        } else {
+            Some((out_w, out_h))
+        };
+        if dims.is_some() && opts.resample != ResampleMode::Nearest {
+            return compute_resampled_statistics(engine, cog, &crs, out_w, out_h, unscale, nodata_override, opts).await;
+        }
+        (idx, 1usize, dims, out_w * out_h, 0usize)
+    };
+    let ifd = &cog.index.ifds[ifd_idx];
+    let count = ifd.samples_per_pixel as usize;
+
+    let n_tiles = (ifd.tiles_across as usize).saturating_mul(ifd.tiles_down as usize);
+    let (sample_has_tx, sample_has_ty): (Option<Vec<bool>>, Option<Vec<bool>>) =
+        if let Some((ow, oh)) = sample_dims {
+            let mut has_tx = vec![false; ifd.tiles_across as usize];
+            let mut has_ty = vec![false; ifd.tiles_down as usize];
+            for px in 0..ow {
+                let col = (((px as f64 + 0.5) * (ifd.width as f64) / (ow as f64)).floor() as u32)
+                    .min(ifd.width - 1);
+                let tx = (col / ifd.tile_width) as usize;
+                if let Some(slot) = has_tx.get_mut(tx) {
+                    *slot = true;
+                }
+            }
+            for py in 0..oh {
+                let row = (((py as f64 + 0.5) * (ifd.height as f64) / (oh as f64)).floor() as u32)
+                    .min(ifd.height - 1);
+                let ty = (row / ifd.tile_height) as usize;
+                if let Some(slot) = has_ty.get_mut(ty) {
+                    *slot = true;
+                }
+            }
+            (Some(has_tx), Some(has_ty))
+        } else {
+            (None, None)
+        };
+    let tile_has_strided_sample = |tx: u32, ty: u32, x_max: usize, y_max: usize| -> bool {
+        if let (Some(has_tx), Some(has_ty)) = (&sample_has_tx, &sample_has_ty) {
+            return has_tx.get(tx as usize).copied().unwrap_or(false)
+                && has_ty.get(ty as usize).copied().unwrap_or(false);
+        }
+        if step == 1 {
+            return true;
+        }
+        let x0_tile = (tx * ifd.tile_width) as usize;
+        let y0_tile = (ty * ifd.tile_height) as usize;
+        let lx0 = (step - (x0_tile % step)) % step;
+        let ly0 = (step - (y0_tile % step)) % step;
+        lx0 < x_max && ly0 < y_max
+    };
+
+    let (tile_masks, mask_total_pixels): (Option<Vec<Option<Vec<u8>>>>, usize) =
+        if let Some(pm) = poly_mask {
+            pm.check_work_budget(poly_win_pixels)?;
+            if n_tiles > MAX_STATS_MASK_TILES {
+                return Err(EngineError::BadRequest(format!(
+                    "statistics IFD tile count ({n_tiles}) exceeds polygon mask limit ({MAX_STATS_MASK_TILES})"
+                )));
+            }
+            let build_masks = {
+                let ifd = ifd.clone();
+                let crs = crs.clone();
+                let pm = pm.clone();
+                move || -> Result<(Option<Vec<Option<Vec<u8>>>>, usize), EngineError> {
+                    let mut masks = Vec::with_capacity(n_tiles);
+                    let mut inside_total = 0usize;
+                    let mut active_blocks = 0usize;
+                    let mut tested_pixels = 0usize;
+                    for ty in 0..ifd.tiles_down {
+                        for tx in 0..ifd.tiles_across {
+                            let x_max = (ifd.width - tx * ifd.tile_width).min(ifd.tile_width) as usize;
+                            let y_max = (ifd.height - ty * ifd.tile_height).min(ifd.tile_height) as usize;
+                            let has_sample = if step == 1 {
+                                true
+                            } else {
+                                let x0_tile = (tx * ifd.tile_width) as usize;
+                                let y0_tile = (ty * ifd.tile_height) as usize;
+                                let lx0 = (step - (x0_tile % step)) % step;
+                                let ly0 = (step - (y0_tile % step)) % step;
+                                lx0 < x_max && ly0 < y_max
+                            };
+                            if !has_sample
+                                || tile_probe_outside_polygon(&ifd, &crs, &pm, tx, ty, x_max, y_max)
+                            {
+                                masks.push(None);
+                                continue;
+                            }
+                            let tile_px = if step > 1 {
+                                x_max.div_ceil(step).saturating_mul(y_max.div_ceil(step))
+                            } else {
+                                x_max.saturating_mul(y_max)
+                            };
+                            tested_pixels = tested_pixels.saturating_add(tile_px);
+                            pm.check_work_budget(tested_pixels)?;
+                            let built = if step > 1 {
+                                let x0_tile = (tx * ifd.tile_width) as usize;
+                                let y0_tile = (ty * ifd.tile_height) as usize;
+                                let lx0 = (step - (x0_tile % step)) % step;
+                                let ly0 = (step - (y0_tile % step)) % step;
+                                build_tile_polygon_mask_strided(
+                                    &ifd, &crs, &pm, tx, ty, x_max, y_max, lx0, ly0, step,
+                                )
+                            } else {
+                                build_tile_polygon_mask(&ifd, &crs, &pm, tx, ty, x_max, y_max)
+                            };
+                            if let Some((bits, inside)) = built {
+                                active_blocks += 1;
+                                if active_blocks > MAX_STATS_BLOCKS {
+                                    return Err(EngineError::BadRequest(format!(
+                                        "statistics request exceeds maximum block limit ({MAX_STATS_BLOCKS})"
+                                    )));
+                                }
+                                inside_total += inside;
+                                masks.push(Some(bits));
+                            } else {
+                                masks.push(None);
+                            }
+                        }
+                    }
+                    Ok((Some(masks), inside_total))
+                }
+            };
+            if n_tiles >= 4 || total_pixels >= 65_536 {
+                engine.run_heavy_cpu(build_masks).await?
+            } else {
+                build_masks()?
+            }
+        } else {
+            (None, 0)
+        };
+
+    let fetched = match ifd.planar_config {
+        PlanarConfig::Chunky => {
+            let mut indices = Vec::with_capacity(n_tiles.min(MAX_STATS_MASK_TILES));
+            let mut active_blocks = 0usize;
+            for ty in 0..ifd.tiles_down {
+                for tx in 0..ifd.tiles_across {
+                    let ti = (ty * ifd.tiles_across + tx) as usize;
+                    let x_max = (ifd.width - tx * ifd.tile_width).min(ifd.tile_width) as usize;
+                    let y_max = (ifd.height - ty * ifd.tile_height).min(ifd.tile_height) as usize;
+                    if !tile_has_strided_sample(tx, ty, x_max, y_max) {
+                        indices.push(None);
+                        continue;
+                    }
+                    if let Some(ref masks) = tile_masks
+                        && masks[ti].is_none() {
+                            indices.push(None);
+                            continue;
+                        }
+                    active_blocks += 1;
+                    if active_blocks > MAX_STATS_BLOCKS {
+                        return Err(EngineError::BadRequest(format!(
+                            "statistics request exceeds maximum block limit ({MAX_STATS_BLOCKS})"
+                        )));
+                    }
+                    indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
+                }
+            }
+            let tiles = engine.get_blocks(cog, ifd_idx, &indices).await?;
+            StatsTiles::Chunky {
+                tiles,
+                tile_masks,
+                mask_total_pixels,
+            }
+        }
+        PlanarConfig::Planar => {
+            // Only fetch and decode bands actually referenced by `?expression=` or `?bidx=`.
+            let needed_bands: Vec<bool> = if let Some(ref exprs) = opts.expressions
+                && !exprs.is_empty()
+            {
+                let mut mask = vec![false; count];
+                for (_, prog) in exprs {
+                    for &b1 in &prog.used_bands {
+                        if let Some(slot) = mask.get_mut((b1.saturating_sub(1)) as usize) {
+                            *slot = true;
+                        }
+                    }
+                }
+                mask
+            } else if let Some(ref bidx) = opts.bidx
+                && !bidx.is_empty()
+            {
+                let mut mask = vec![false; count];
+                for &b1 in bidx {
+                    if let Some(slot) = mask.get_mut((b1.saturating_sub(1)) as usize) {
+                        *slot = true;
+                    }
+                }
+                mask
+            } else {
+                vec![true; count]
+            };
+
+            // Coalesce all `count * n_tiles` band-plane block indices into one concurrent
+            // `get_blocks` batch instead of `count` sequential remote round trips.
+            let mut all_indices =
+                Vec::with_capacity(count.saturating_mul(n_tiles).min(MAX_STATS_MASK_TILES));
+            let mut active_blocks = 0usize;
+            for (b, &need_b) in needed_bands.iter().enumerate().take(count) {
+                if !need_b {
+                    all_indices.resize(all_indices.len() + n_tiles, None);
+                    continue;
+                }
+                for ty in 0..ifd.tiles_down {
+                    for tx in 0..ifd.tiles_across {
+                        let ti = (ty * ifd.tiles_across + tx) as usize;
+                        let x_max = (ifd.width - tx * ifd.tile_width).min(ifd.tile_width) as usize;
+                        let y_max =
+                            (ifd.height - ty * ifd.tile_height).min(ifd.tile_height) as usize;
+                        if !tile_has_strided_sample(tx, ty, x_max, y_max) {
+                            all_indices.push(None);
+                            continue;
+                        }
+                        if let Some(ref masks) = tile_masks
+                            && masks[ti].is_none() {
+                                all_indices.push(None);
+                                continue;
+                            }
+                        active_blocks += 1;
+                        if active_blocks > MAX_STATS_BLOCKS {
+                            return Err(EngineError::BadRequest(format!(
+                                "statistics request exceeds maximum block limit ({MAX_STATS_BLOCKS})"
+                            )));
+                        }
+                        all_indices.push(Some(ifd.tile_index(tx, ty, b as u16) as u32));
+                    }
+                }
+            }
+            let mut flat = engine.get_blocks(cog, ifd_idx, &all_indices).await?;
+            let mut band_tiles = Vec::with_capacity(count);
+            for _ in 0..count {
+                let tail = flat.split_off(n_tiles);
+                band_tiles.push(flat);
+                flat = tail;
+            }
+            StatsTiles::Planar {
+                band_tiles,
+                tile_masks,
+                mask_total_pixels,
+            }
+        }
+    };
+
+    // Offload large (>256x256) statistics accumulation/Quickselect to bounded spawn_blocking so
+    // heavy analytics requests never stall Tokio's async I/O reactor on mixed workloads.
+    if total_pixels > 256 * 256 {
+        let cog_owned = cog.clone();
+        let pm_owned = poly_mask.cloned();
+        let opts_owned = opts.clone();
+        let gpu_owned = engine.gpu.clone();
+        let val = engine
+            .run_heavy_cpu(move || {
+                compute_statistics_cpu(
+                    &cog_owned,
+                    ifd_idx,
+                    &crs,
+                    pm_owned.as_ref(),
+                    unscale,
+                    nodata_override,
+                    step,
+                    sample_dims,
+                    fetched,
+                    &opts_owned,
+                    gpu_owned.as_deref(),
+                )
+            })
+            .await;
+        Ok(val)
+    } else {
+        Ok(compute_statistics_cpu(
+            cog,
+            ifd_idx,
+            &crs,
+            poly_mask,
+            unscale,
+            nodata_override,
+            step,
+            sample_dims,
+            fetched,
+            opts,
+            engine.gpu.as_deref(),
+        ))
+    }
+}

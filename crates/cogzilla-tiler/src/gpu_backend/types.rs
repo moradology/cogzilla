@@ -1,0 +1,498 @@
+//! Public request/result types, coordinate source wrappers, and band stitching helpers.
+
+use bytes::Bytes;
+use cogzilla_gpu::{GpuBandStats, GpuPixelSelection, MultiBandSlabKey, SlabKey};
+use cogzilla_kernel::{
+    BandSource, ColorFormula, ColormapName, DemAlgorithm, ExprProgram,
+    LuptonParams, OutputFormat, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle,
+    SpeckleAlgorithm, SpectralExpr,
+};
+use cogzilla_proj::CoordPlan;
+
+/// Coordinate mapping passed from `stats::bbox` or `TileEngine` into `GpuBackend`.
+#[derive(Clone, Copy)]
+pub enum BboxCoordSource<'a> {
+    /// Separable 1D axes (used by `/cog/preview` native previews & WebMercator/EPSG:4326 tiles).
+    Separable { u: &'a [f32], v: &'a [f32] },
+    /// 17×17 coarse bilinear warp grid (used by projected UTM/Albers/LCC/Polar tiles & bboxes).
+    Grid2D {
+        dst_w: usize,
+        dst_h: usize,
+        grid_u: &'a [f32; 289],
+        grid_v: &'a [f32; 289],
+    },
+    /// Per-pixel 2D coordinate maps (used by extreme-curvature CRSs & GCP rasters).
+    Exact2D {
+        dst_w: usize,
+        dst_h: usize,
+        u_map: &'a [f32],
+        v_map: &'a [f32],
+    },
+    /// Separable 1D axes + 1-bit-per-pixel polygon mask (64× smaller than `Exact2D`!).
+    SeparableMasked {
+        u: &'a [f32],
+        v: &'a [f32],
+        mask_bits: &'a [u32],
+    },
+    /// 17×17 coarse warp grid + 1-bit-per-pixel polygon mask (64× smaller than `Exact2D`!).
+    Grid2DMasked {
+        dst_w: usize,
+        dst_h: usize,
+        grid_u: &'a [f32; 289],
+        grid_v: &'a [f32; 289],
+        mask_bits: &'a [u32],
+    },
+}
+
+impl<'a> BboxCoordSource<'a> {
+    pub(super) fn from_coord_plan<const N: usize>(plan: &'a CoordPlan<N>) -> Self {
+        match plan {
+            CoordPlan::Separable1D { u, v, .. } => Self::Separable {
+                u: u.as_slice(),
+                v: v.as_slice(),
+            },
+            CoordPlan::Grid2D { grid_u, grid_v, .. } => Self::Grid2D {
+                dst_w: N,
+                dst_h: N,
+                grid_u,
+                grid_v,
+            },
+            CoordPlan::Exact2D { u, v, .. } => Self::Exact2D {
+                dst_w: N,
+                dst_h: N,
+                u_map: &u[..],
+                v_map: &v[..],
+            },
+        }
+    }
+
+    /// Source pixels per output pixel, as `cogzilla_kernel::coord_plan_scale` estimates it.
+    pub(super) fn scale(&self) -> (f32, f32) {
+        match *self {
+            Self::Separable { u, v } | Self::SeparableMasked { u, v, .. } => {
+                cogzilla_kernel::separable_coord_scale(u, v)
+            }
+            Self::Grid2D { dst_w, dst_h, grid_u, grid_v }
+            | Self::Grid2DMasked { dst_w, dst_h, grid_u, grid_v, .. } => {
+                cogzilla_kernel::grid_coord_scale(grid_u, grid_v, dst_w, dst_h)
+            }
+            Self::Exact2D { dst_w, dst_h, u_map, v_map } => {
+                cogzilla_kernel::exact_coord_scale(u_map, v_map, dst_w, dst_h)
+            }
+        }
+    }
+
+    pub(super) fn dims_and_upload_bytes(&self) -> Option<(usize, usize, usize)> {
+        match *self {
+            Self::Separable { u, v } => Some((u.len(), v.len(), 0)),
+            Self::Grid2D { dst_w, dst_h, .. } => Some((dst_w, dst_h, 0)),
+            Self::Exact2D {
+                dst_w,
+                dst_h,
+                u_map,
+                v_map,
+            } => {
+                if u_map.len() < dst_w * dst_h || v_map.len() < dst_w * dst_h {
+                    return None;
+                }
+                Some((dst_w, dst_h, dst_w * dst_h * 8))
+            }
+            Self::SeparableMasked { u, v, mask_bits } => {
+                let dst_w = u.len();
+                let dst_h = v.len();
+                let need = (dst_w * dst_h).div_ceil(32);
+                if mask_bits.len() < need {
+                    return None;
+                }
+                Some((dst_w, dst_h, need * 4))
+            }
+            Self::Grid2DMasked {
+                dst_w,
+                dst_h,
+                mask_bits,
+                ..
+            } => {
+                let need = (dst_w * dst_h).div_ceil(32);
+                if mask_bits.len() < need {
+                    return None;
+                }
+                Some((dst_w, dst_h, need * 4))
+            }
+        }
+    }
+}
+
+
+/// Compute the stitched slab geometry `(base_col, base_row, width, height)` for a `BandSource`.
+pub fn stitch_band_source_geom(src: &BandSource<'_>) -> Option<(u32, u32, u32, u32)> {
+    let base_col = src.tx0.checked_mul(src.tile_w)?;
+    let base_row = src.ty0.checked_mul(src.tile_h)?;
+    if ((base_col as f32) as u32) != base_col || ((base_row as f32) as u32) != base_row {
+        return None;
+    }
+    let max_w = (src.ifd_w.max(0) as u32).saturating_sub(base_col);
+    let max_h = (src.ifd_h.max(0) as u32).saturating_sub(base_row);
+    let w = src.grid_w.saturating_mul(src.tile_w).min(max_w);
+    let h = src.grid_h.saturating_mul(src.tile_h).min(max_h);
+    if w == 0 || h == 0 || (w as u64) * (h as u64) > 64 * 1024 * 1024 {
+        return None;
+    }
+    Some((base_col, base_row, w, h))
+}
+
+/// Stitch any single- or multi-block `BandSource` (`F32`, `U16`, `U8`, `RgbU8Channel`,
+/// sparse blocks, nodata override, scale/offset) directly into a caller-provided `out` slice
+/// (e.g. a `mapped_at_creation` GPU buffer) using block-wise hoisted SIMD-friendly loops.
+pub fn stitch_band_source_into(src: &BandSource<'_>, w: u32, h: u32, out: &mut [f32]) {
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let th = src.tile_h as usize;
+    if w_us == 0 || h_us == 0 || th == 0 {
+        return;
+    }
+    let strip_elems = th * w_us;
+    for (gy, strip) in out[..w_us * h_us].chunks_mut(strip_elems).enumerate() {
+        if gy >= src.grid_h as usize {
+            strip.fill(f32::NAN);
+            continue;
+        }
+        stitch_band_row_strip(src, w_us, gy, strip);
+    }
+}
+
+/// Parallel block-row wrapper around `stitch_band_source_into`: when a single band spans
+/// multiple block rows (`grid_h >= 2`) and `w * h >= 524_288`, stitches disjoint horizontal
+/// block-row strips in parallel via `std::thread::scope` directly into `out`.
+pub fn stitch_band_source_into_parallel(src: &BandSource<'_>, w: u32, h: u32, out: &mut [f32]) {
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let th = src.tile_h as usize;
+    if src.grid_h >= 2 && w_us * h_us >= 524_288 && th > 0 {
+        let strip_elems = th * w_us;
+        std::thread::scope(|s| {
+            for (gy, strip) in out[..w_us * h_us].chunks_mut(strip_elems).enumerate() {
+                if gy >= src.grid_h as usize {
+                    strip.fill(f32::NAN);
+                    continue;
+                }
+                s.spawn(move || {
+                    stitch_band_row_strip(src, w_us, gy, strip);
+                });
+            }
+        });
+    } else {
+        stitch_band_source_into(src, w, h, out);
+    }
+}
+
+fn stitch_band_row_strip(src: &BandSource<'_>, w_us: usize, gy: usize, strip: &mut [f32]) {
+    let tw = src.tile_w as usize;
+    let th = src.tile_h as usize;
+    let strip_rows = strip.len() / w_us;
+    let max_rows = strip_rows.min(th);
+
+    let row_blocks = &src.blocks[gy * (src.grid_w as usize)..(gy + 1) * (src.grid_w as usize)];
+    let all_full = (src.grid_w as usize * tw == w_us)
+        && (max_rows == th)
+        && row_blocks.iter().all(|b| {
+            b.is_some_and(|blk| {
+                !blk.stats.all_nodata && blk.width as usize == tw && blk.height as usize == th
+            })
+        });
+    if !all_full {
+        strip.fill(f32::NAN);
+    }
+
+    for (gx, &blk_opt) in row_blocks.iter().enumerate() {
+        let dst_x0 = gx * tw;
+        if dst_x0 >= w_us {
+            break;
+        }
+        let max_cols = (w_us - dst_x0).min(tw);
+        let Some(blk) = blk_opt else {
+            continue;
+        };
+        if blk.stats.all_nodata {
+            continue;
+        }
+        let copy_h = max_rows.min(blk.height as usize);
+        let copy_w = max_cols.min(blk.width as usize);
+        cogzilla_kernel::copy_band_data_rect_to_f32(
+            &blk.data,
+            tw,
+            0,
+            0,
+            copy_w,
+            copy_h,
+            strip,
+            w_us,
+            dst_x0,
+            0,
+            src.nodata_override,
+            src.scale_offset,
+            false,
+        );
+    }
+}
+
+/// Stitch any single- or multi-block `BandSource` into a newly allocated contiguous `Vec<f32>`.
+pub fn stitch_band_source(src: &BandSource<'_>) -> Option<(Vec<f32>, u32, u32, u32, u32)> {
+    let (base_col, base_row, w, h) = stitch_band_source_geom(src)?;
+    let mut out = vec![0.0f32; (w as usize) * (h as usize)];
+    stitch_band_source_into(src, w, h, &mut out);
+    Some((out, base_col, base_row, w, h))
+}
+
+
+/// Input planes for [`GpuBackend::try_composite_mosaic`].
+pub enum MosaicCompositeInput<'a> {
+    /// Single band across `2..=32` aligned scenes.
+    Single(&'a [&'a [f32]]),
+    /// `B` bands × `2..=32` aligned scenes.
+    Bands(&'a [Vec<&'a [f32]>]),
+    /// 3 RGB bands × `2..=32` aligned scenes.
+    Rgb(&'a [&'a [&'a [f32]]; 3]),
+}
+
+/// Desired output mode for [`GpuBackend::try_composite_mosaic`].
+pub enum MosaicCompositeOutput {
+    /// Raw reduced `f32` plane(s).
+    F32,
+    /// Fused single-band rescale + colormap to PNG / WebP / JPEG / RawRgba.
+    Styled {
+        rescale: (f32, f32),
+        colormap: ColormapName,
+        format: OutputFormat,
+        return_mask: bool,
+    },
+    /// Fused 3-band RGB per-channel rescale to JPEG / PNG / WebP / RawRgba.
+    RgbStyled {
+        rescale_min: [f32; 3],
+        rescale_max: [f32; 3],
+        format: OutputFormat,
+        return_mask: bool,
+    },
+}
+
+/// Request descriptor for [`GpuBackend::try_composite_mosaic`].
+pub struct MosaicCompositeRequest<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub input: MosaicCompositeInput<'a>,
+    pub method: GpuPixelSelection,
+    pub output: MosaicCompositeOutput,
+}
+
+/// Output produced by [`GpuBackend::try_composite_mosaic`].
+pub enum MosaicCompositeResult {
+    F32(Vec<f32>),
+    F32Bands(Vec<Vec<f32>>),
+    Bytes(Bytes),
+}
+
+impl MosaicCompositeResult {
+    pub fn into_f32(self) -> Option<Vec<f32>> {
+        match self {
+            Self::F32(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn into_f32_bands(self) -> Option<Vec<Vec<f32>>> {
+        match self {
+            Self::F32Bands(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn into_bytes(self) -> Option<Bytes> {
+        match self {
+            Self::Bytes(b) => Some(b),
+            _ => None,
+        }
+    }
+}
+
+/// Identity descriptor for a Zarr array slice + freshness validator + longitude-wrap state,
+/// used to derive collision-free GPU [`SlabKey`] / [`MultiBandSlabKey`] values.
+#[derive(Clone, Debug)]
+pub struct ZarrGpuSourceKey<'a> {
+    pub store_url: &'a str,
+    pub store_validator: &'a str,
+    pub array_path: &'a str,
+    pub pinned_slices: &'a [(usize, u64)],
+    pub temporal_op: Option<cogzilla_zarr::TemporalOp>,
+    pub temporal_slices: &'a [cogzilla_zarr::TemporalSlice],
+    pub lon_wrap_shift: u32,
+}
+
+/// Band shape + resolved source planes for [`GpuBackend::try_render_bbox`].
+pub enum GpuBboxBands<'a> {
+    Single {
+        cache_key: Option<SlabKey>,
+        src: &'a BandSource<'a>,
+    },
+    Dem {
+        cache_key: Option<SlabKey>,
+        src: &'a BandSource<'a>,
+        algorithm: DemAlgorithm,
+        dx_m: f32,
+        dy_m: f32,
+    },
+    DemFromExpr {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+        prog: &'a ExprProgram,
+        algorithm: DemAlgorithm,
+        dx_m: f32,
+        dy_m: f32,
+    },
+    Terrain {
+        cache_key: Option<SlabKey>,
+        src: &'a BandSource<'a>,
+        algorithm: DemAlgorithm,
+    },
+    TerrainFromExpr {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+        prog: &'a ExprProgram,
+        algorithm: DemAlgorithm,
+    },
+    Spectral {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+        expr: SpectralExpr,
+    },
+    Expr {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+        prog: &'a ExprProgram,
+    },
+    Rgb {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>; 3],
+    },
+    SarRgb {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>; 2],
+    },
+    ExprRgb {
+        cache_key: Option<MultiBandSlabKey>,
+        unique_bands: &'a [u16],
+        srcs: &'a [BandSource<'a>],
+        progs: &'a [ExprProgram; 3],
+    },
+    MultiBand {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+    },
+    Speckle {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+        algorithm: SpeckleAlgorithm,
+        post: Option<SpectralExpr>,
+    },
+    Pansharpen {
+        ms_cache_key: Option<MultiBandSlabKey>,
+        ms_srcs: &'a [BandSource<'a>],
+        pan_cog_id: u64,
+        pan_ifd_idx: usize,
+        pan_band0: u16,
+        pan_src: &'a BandSource<'a>,
+    },
+}
+
+/// Desired output mode for [`GpuBackend::try_render_bbox`].
+pub enum GpuBboxOutput<'a> {
+    /// Styled single-band / DEM / Spectral / Expr output via a resolved 256-entry RGB LUT.
+    StyledLut {
+        style: &'a SingleBandStyle,
+        rgb_lut: &'a [[u8; 3]; 256],
+        return_mask: bool,
+    },
+    /// Styled `ShadedRelief` output with pre-OKLab hypsometric LUT and post-OKLab `ColorFormula`.
+    StyledShadedRelief {
+        style: &'a SingleBandStyle,
+        rgb_lut: &'a [[u8; 3]; 256],
+        color_formula: Option<&'a ColorFormula>,
+        return_mask: bool,
+    },
+    /// Raw 3-plane `f32` `ShadedRelief` output for `.npy` / `.f32`.
+    ShadedReliefF32 {
+        style: &'a SingleBandStyle,
+        rgb_lut: &'a [[u8; 3]; 256],
+    },
+    /// Styled RGB / SAR-RGB / Expr-RGB output with optional color formula.
+    StyledRgb {
+        style: &'a RgbStyle,
+        color_formula: Option<&'a ColorFormula>,
+        return_mask: bool,
+    },
+    /// Styled Lupton `asinh` RGB stretch with optional post-stretch `ColorFormula`.
+    StyledLuptonRgb {
+        params: &'a LuptonParams,
+        resample: ResampleMode,
+        format: OutputFormat,
+        color_formula: Option<&'a ColorFormula>,
+        return_mask: bool,
+    },
+    /// Raw 3-plane `f32` Lupton `asinh` RGB stretch for `.npy` / `.f32`.
+    LuptonF32 {
+        params: &'a LuptonParams,
+        resample: ResampleMode,
+    },
+    /// Styled dual-`CoordPlan` pansharpening (`Brovey`, `Ihs`, `Weighted`) with optional `ColorFormula`.
+    StyledPansharpen {
+        params: &'a PansharpenParams,
+        ms_resample: ResampleMode,
+        pan_resample: ResampleMode,
+        rescale_min: [f32; 3],
+        rescale_max: [f32; 3],
+        format: OutputFormat,
+        color_formula: Option<&'a ColorFormula>,
+        return_mask: bool,
+    },
+    /// Raw 3-plane `f32` dual-`CoordPlan` pansharpening for `.npy` / `.f32` / statistics.
+    PansharpenF32 {
+        params: &'a PansharpenParams,
+        ms_resample: ResampleMode,
+        pan_resample: ResampleMode,
+    },
+    /// Styled Terrain (Terrarium / TerrainRGB / Contours) output.
+    StyledTerrain {
+        resample: ResampleMode,
+        format: OutputFormat,
+        return_mask: bool,
+    },
+    /// Raw `f32` plane(s) for `.npy`, `.tif`, `.f32`, or multi-scene mosaic fetches.
+    F32 { resample: ResampleMode },
+    /// 1-pass fused GPU resampling + band statistics / histogram / percentiles.
+    Stats {
+        resample: ResampleMode,
+        num_bins: usize,
+        hist_range: Option<(f64, f64)>,
+        percentiles: &'a [f64],
+    },
+}
+
+/// Output produced by [`GpuBackend::try_render_bbox`].
+pub enum GpuBboxResult {
+    Bytes(Bytes),
+    Stats(GpuBandStats),
+}
+
+impl GpuBboxResult {
+    pub fn into_bytes(self) -> Option<Bytes> {
+        match self {
+            Self::Bytes(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    pub fn into_stats(self) -> Option<GpuBandStats> {
+        match self {
+            Self::Stats(s) => Some(s),
+            _ => None,
+        }
+    }
+}

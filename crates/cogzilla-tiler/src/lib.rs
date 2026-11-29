@@ -19,7 +19,7 @@ pub mod cog_reader;
 pub mod encode;
 pub mod error;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-#[path = "gpu_backend.rs"]
+#[path = "gpu_backend/mod.rs"]
 pub mod gpu_impl;
 #[cfg(not(all(feature = "gpu", not(target_arch = "wasm32"))))]
 #[path = "gpu_stub.rs"]
