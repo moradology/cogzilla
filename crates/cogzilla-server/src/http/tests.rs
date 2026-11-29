@@ -1357,3 +1357,46 @@ fn a_cast_to_float_over_band_math_keeps_the_band_math_s_range() {
     let composed = algorithm_over_expression(&pq, Some(T::Float32)).unwrap().expect("composed");
     assert_eq!(composed.rescale, [(-32768.0, 32767.0)]);
 }
+
+#[tokio::test]
+async fn landing_page_preserves_templates_and_organized_gallery_invariants() {
+    let engine = Arc::new(TileEngine::new(4 * 1024 * 1024));
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/")
+        .header("host", "example.com")
+        .header("x-forwarded-prefix", "/tiles")
+        .header(hyper::header::ACCEPT, "text/html,application/xhtml+xml,*/*;q=0.8")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = handle_request(engine.clone(), req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get(CONTENT_TYPE).unwrap().to_str().unwrap().starts_with("text/html"));
+    let vary = resp.headers().get(hyper::header::VARY).unwrap().to_str().unwrap().to_ascii_lowercase();
+    assert!(vary.contains("accept"), "missing Vary: Accept: {vary}");
+    let body = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+    let html = std::str::from_utf8(&body).unwrap();
+
+    assert!(html.contains(concat!("v", env!("CARGO_PKG_VERSION"))));
+    assert!(!html.contains("{{VERSION}}"));
+    assert!(!html.contains("{{BASE_PATH}}"));
+    assert!(!html.contains("{{BASE_PATH_JS}}"));
+    assert!(html.contains(r#"href="/tiles/docs""#));
+    assert!(html.contains(r#"const BASE_PATH = "/tiles";"#));
+
+    for needle in [
+        r#"id="demo-search""#,
+        r#"id="cat-pills""#,
+        r#"id="show-upcoming""#,
+        r#"id="demos""#,
+        r#"id="compare-toggle""#,
+        r#"id="split-curtain""#,
+        r#"id="custom""#,
+        r#"id="point-hud""#,
+        r#"id="tile-url""#,
+        "/algorithms?f=json",
+        "/openapi.json",
+    ] {
+        assert!(html.contains(needle), "landing.html missing expected element/hook: {needle}");
+    }
+}
