@@ -35,6 +35,7 @@ pub(super) fn contour_spec_from_query(pq: &ParsedQuery) -> Result<ContourExtract
         pq.contour_minz_f64,
         pq.contour_maxz_f64,
     )
+    .map_err(Into::into)
 }
 
 pub(super) fn vector_resample(pq: &ParsedQuery, mode: VectorExtractMode) -> ResampleMode {

@@ -4,9 +4,11 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, OutputFormat,
+    ColorFormula, ColormapName, CustomColormap, ExprProgram, OutputFormat,
     ResampleMode, SpectralExpr,
 };
+#[cfg(test)]
+use cogzilla_kernel::DemAlgorithm;
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 use cogzilla_proj::{TileCoord, mercator_to_lonlat_deg, tile_bounds_3857};
 use http_body_util::{BodyExt, Full};
@@ -189,7 +191,7 @@ pub(super) struct RequestCtx<'a> {
 }
 
 pub use self::server::{serve, serve_listener, serve_listener_with_shutdown};
-pub(crate) use self::geo::{parse_coord_crs_with_epsg, tile_box_intersects_cog};
+pub(crate) use self::geo::parse_coord_crs_with_epsg;
 use self::geo::{
     bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat,
     dataset_native_crs_and_bounds_with_ortho, native_bbox_dims_in_crs, native_bbox_dims_in_crs_f64,
@@ -1996,9 +1998,7 @@ fn resolve_bbox_query_dims_with_ortho(
 }
 
 /// Default rescale range matching TiTiler's `dtype_ranges` when `?rescale=` is omitted.
-pub(crate) fn default_rescale_for_dtype(st: cogzilla_raster::SampleType, single: bool) -> (f32, f32) {
-    st.reported_range().unwrap_or(if single { (0.0, 1000.0) } else { (0.0, 1.0) })
-}
+pub(crate) use cogzilla_tiler::helpers::default_rescale_for_dtype;
 
 /// The band math of a request whose `algorithm` works over its `expression`'s outputs
 /// ([`algorithm_math::over_results`]), with the algorithm's own default range for a picture
@@ -2098,227 +2098,70 @@ fn build_band_request(
             }
             None => None,
         };
+        let dem_params = crate::algorithms::DemParams {
+            azimuth: pq.azimuth,
+            azimuth_param: pq.azimuth_param,
+            altitude: pq.altitude,
+            z_factor: pq.z_factor,
+            blend_intensity: pq.blend_intensity,
+            multidirectional: pq.multidirectional,
+            cast_shadows: pq.cast_shadows,
+            ambient_svf: pq.ambient_svf,
+            shadow_radius: pq.shadow_radius,
+            penumbra_deg: pq.penumbra_deg,
+            curvature_kind: pq.curvature_kind,
+            dem_normalize: pq.dem_normalize,
+            radius: pq.radius,
+            tpi_radius_m: pq.tpi_radius_m,
+            directions: pq.directions,
+            openness_kind: pq.openness_kind,
+            minz_opt: pq.minz_opt,
+            maxz_opt: pq.maxz_opt,
+            contour_increment: pq.contour_increment,
+            contour_thickness: pq.contour_thickness,
+            contour_minz: pq.contour_minz,
+            contour_maxz: pq.contour_maxz,
+        };
+        if let Some((algorithm, defaults)) = crate::algorithms::resolve_dem_spec(def.id, &dem_params)
+        {
+            if defaults.is_direct_terrain {
+                return Ok(BandRequest::Terrain {
+                    band_1based,
+                    algorithm,
+                    math: dem_math,
+                });
+            }
+            let rescale = rescale_vals.first().copied().unwrap_or(defaults.rescale);
+            let colormap = if pq.colormap_explicit {
+                pq.colormap
+            } else {
+                defaults.colormap.unwrap_or(pq.colormap)
+            };
+            return Ok(BandRequest::Dem {
+                band_1based,
+                algorithm,
+                rescale,
+                colormap,
+                math: dem_math,
+            });
+        }
         match def.id {
-            AlgorithmId::Terrarium => {
-                return Ok(BandRequest::Terrain {
-                    band_1based,
-                    algorithm: DemAlgorithm::Terrarium,
-                    math: dem_math,
-                });
-            }
-            AlgorithmId::TerrainRgb => {
-                return Ok(BandRequest::Terrain {
-                    band_1based,
-                    algorithm: DemAlgorithm::TerrainRgb,
-                    math: dem_math,
-                });
-            }
-            AlgorithmId::Hillshade => {
-                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 255.0));
-                let colormap = if pq.colormap_explicit {
-                    pq.colormap
-                } else {
-                    ColormapName::from_str_opt("gray").unwrap_or(ColormapName::Viridis)
-                };
-                return Ok(BandRequest::Dem {
-                    band_1based,
-                    algorithm: DemAlgorithm::Hillshade {
-                        azimuth_deg: pq.azimuth,
-                        altitude_deg: pq.altitude.unwrap_or(45.0),
-                        z_factor: pq.z_factor,
-                    },
-                    rescale,
-                    colormap,
-                    math: dem_math,
-                });
-            }
-            AlgorithmId::MultidirectionalHillshade => {
-                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 255.0));
-                let colormap = if pq.colormap_explicit {
-                    pq.colormap
-                } else {
-                    ColormapName::from_str_opt("gray").unwrap_or(ColormapName::Viridis)
-                };
-                return Ok(BandRequest::Dem {
-                    band_1based,
-                    algorithm: DemAlgorithm::MultidirectionalHillshade {
-                        altitude_deg: pq.altitude.unwrap_or(30.0).clamp(0.0, 90.0),
-                        z_factor: pq.z_factor,
-                    },
-                    rescale,
-                    colormap,
-                    math: dem_math,
-                });
-            }
-            AlgorithmId::ShadedRelief => {
-                let rescale = rescale_vals.first().copied().unwrap_or_else(|| {
-                    (pq.minz_opt.unwrap_or(0.0), pq.maxz_opt.unwrap_or(4000.0))
-                });
-                let colormap = if pq.colormap_explicit {
-                    pq.colormap
-                } else {
-                    ColormapName::from_str_opt("terrain").unwrap_or(ColormapName::Viridis)
-                };
-                return Ok(BandRequest::Dem {
-                    band_1based,
-                    algorithm: DemAlgorithm::ShadedRelief {
-                        azimuth_deg: pq.azimuth,
-                        altitude_deg: pq.altitude.unwrap_or(45.0),
-                        z_factor: pq.z_factor,
-                        blend_intensity: pq.blend_intensity,
-                        multidirectional: pq.multidirectional,
-                        cast_shadows: pq.cast_shadows,
-                        ambient_svf: pq.ambient_svf,
-                        shadow_radius: pq.shadow_radius,
-                        penumbra_deg: pq.penumbra_deg,
-                    },
-                    rescale,
-                    colormap,
-                    math: dem_math,
-                });
-            }
-            AlgorithmId::Slope => {
-                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 90.0));
-                return Ok(BandRequest::Dem {
-                    band_1based,
-                    algorithm: DemAlgorithm::Slope {
-                        z_factor: pq.z_factor,
-                    },
-                    rescale,
-                    colormap: pq.colormap,
-                    math: dem_math,
-                });
-            }
-            AlgorithmId::Aspect => {
-                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 360.0));
-                return Ok(BandRequest::Dem {
-                    band_1based,
-                    algorithm: DemAlgorithm::Aspect,
-                    rescale,
-                    colormap: pq.colormap,
-                    math: dem_math,
-                });
-            }
-            AlgorithmId::Curvature => {
-                let rescale = rescale_vals.first().copied().unwrap_or((-0.05, 0.05));
-                let colormap = if pq.colormap_explicit {
-                    pq.colormap
-                } else {
-                    ColormapName::from_str_opt("rdbu_r").unwrap_or(ColormapName::Viridis)
-                };
-                return Ok(BandRequest::Dem {
-                    band_1based,
-                    algorithm: DemAlgorithm::Curvature {
-                        kind: pq.curvature_kind,
-                        z_factor: pq.z_factor,
-                    },
-                    rescale,
-                    colormap,
-                    math: dem_math,
-                });
-            }
-            AlgorithmId::Tri => {
-                let default_rescale = if pq.dem_normalize { (0.0, 2.5) } else { (0.0, 50.0) };
-                let rescale = rescale_vals.first().copied().unwrap_or(default_rescale);
-                return Ok(BandRequest::Dem {
-                    band_1based,
-                    algorithm: DemAlgorithm::Tri {
-                        normalize: pq.dem_normalize,
-                    },
-                    rescale,
-                    colormap: pq.colormap,
-                    math: dem_math,
-                });
-            }
-            AlgorithmId::Roughness => {
-                let default_rescale = if pq.dem_normalize { (0.0, 2.5) } else { (0.0, 50.0) };
-                let rescale = rescale_vals.first().copied().unwrap_or(default_rescale);
-                return Ok(BandRequest::Dem {
-                    band_1based,
-                    algorithm: DemAlgorithm::Roughness {
-                        normalize: pq.dem_normalize,
-                    },
-                    rescale,
-                    colormap: pq.colormap,
-                    math: dem_math,
-                });
-            }
-            AlgorithmId::Tpi => {
-                let default_rescale = if pq.dem_normalize { (-0.2, 0.2) } else { (-20.0, 20.0) };
-                let rescale = rescale_vals.first().copied().unwrap_or(default_rescale);
-                let colormap = if pq.colormap_explicit {
-                    pq.colormap
-                } else {
-                    ColormapName::from_str_opt("rdbu_r").unwrap_or(ColormapName::Viridis)
-                };
-                return Ok(BandRequest::Dem {
-                    band_1based,
-                    algorithm: DemAlgorithm::Tpi {
-                        radius: pq.radius.unwrap_or(1).clamp(1, 32),
-                        radius_m: pq.tpi_radius_m,
-                        normalize: pq.dem_normalize,
-                    },
-                    rescale,
-                    colormap,
-                    math: dem_math,
-                });
-            }
-            AlgorithmId::Svf => {
-                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 1.0));
-                return Ok(BandRequest::Dem {
-                    band_1based,
-                    algorithm: DemAlgorithm::Svf {
-                        radius: pq.radius.unwrap_or(32).clamp(8, 64),
-                        directions: pq.directions.clamp(4, 32),
-                        z_factor: pq.z_factor,
-                    },
-                    rescale,
-                    colormap: pq.colormap,
-                    math: dem_math,
-                });
-            }
-            AlgorithmId::Openness => {
-                let rescale = rescale_vals.first().copied().unwrap_or((45.0, 135.0));
-                return Ok(BandRequest::Dem {
-                    band_1based,
-                    algorithm: DemAlgorithm::Openness {
-                        kind: pq.openness_kind,
-                        radius: pq.radius.unwrap_or(32).clamp(8, 64),
-                        directions: pq.directions.clamp(4, 32),
-                        z_factor: pq.z_factor,
-                    },
-                    rescale,
-                    colormap: pq.colormap,
-                    math: dem_math,
-                });
-            }
-            AlgorithmId::Shadows => {
-                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 1.0));
-                return Ok(BandRequest::Dem {
-                    band_1based,
-                    algorithm: DemAlgorithm::Shadows {
-                        azimuth_deg: pq.azimuth_param.unwrap_or(pq.azimuth),
-                        altitude_deg: pq.altitude.unwrap_or(25.0).clamp(0.0, 90.0),
-                        radius: pq.radius.unwrap_or(32).clamp(8, 64),
-                        z_factor: pq.z_factor,
-                        penumbra_deg: pq.penumbra_deg,
-                    },
-                    rescale,
-                    colormap: pq.colormap,
-                    math: dem_math,
-                });
-            }
-            AlgorithmId::Contours => {
-                return Ok(BandRequest::Terrain {
-                    band_1based,
-                    algorithm: DemAlgorithm::Contours {
-                        increment: pq.contour_increment.max(1e-6),
-                        thickness: pq.contour_thickness,
-                        minz: pq.contour_minz,
-                        maxz: pq.contour_maxz,
-                    },
-                    math: dem_math,
-                });
+            AlgorithmId::Hillshade
+            | AlgorithmId::MultidirectionalHillshade
+            | AlgorithmId::ShadedRelief
+            | AlgorithmId::Slope
+            | AlgorithmId::Aspect
+            | AlgorithmId::Curvature
+            | AlgorithmId::Tri
+            | AlgorithmId::Roughness
+            | AlgorithmId::Tpi
+            | AlgorithmId::Svf
+            | AlgorithmId::Openness
+            | AlgorithmId::Shadows
+            | AlgorithmId::Terrarium
+            | AlgorithmId::TerrainRgb
+            | AlgorithmId::Contours => {
+                unreachable!("all DEM/terrain algorithms are resolved by resolve_dem_spec above")
             }
             AlgorithmId::Isobands | AlgorithmId::Polygonize => {
                 return Err(EngineError::BadRequest(format!(
@@ -3459,9 +3302,8 @@ fn build_tile_request_for_tms(
 }
 
 /// The range of an integer sample type (`None` for floats), for the statistics read.
-pub(crate) fn array_type_range(kind: cogzilla_raster::SampleType) -> Option<(f64, f64)> {
-    kind.storable_range()
-}
+#[allow(unused_imports)]
+pub(crate) use cogzilla_tiler::helpers::array_type_range;
 
 /// The type that holds every band of `assets` as read.
 fn reads_type<A: StacAssetLike>(assets: &[A]) -> cogzilla_raster::SampleType {

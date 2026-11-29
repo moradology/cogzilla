@@ -1,0 +1,280 @@
+//! Core `DatasetReader` RPITIT trait (zero `Box<dyn Future>` on hot tile loops) with
+//! dual `read(&GeoBox, &ReadOpts)` and `render(&GeoBox, &RenderPlan)` execution paths.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use cogzilla_io::{MaybeSend, MaybeSync};
+use cogzilla_kernel::OutputFormat;
+use cogzilla_kernel::geotiff::write_geotiff_typed_f32_chw_with_options;
+use cogzilla_proj::CrsModel;
+use cogzilla_raster::SampleType;
+use cogzilla_tms::GeoBox;
+
+use crate::buffer::RasterBuffer;
+use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_type};
+use crate::error::TilerError;
+use crate::plan::{
+    BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
+    PointResult, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
+};
+
+/// Zero-vtable async dataset reader trait (implemented by `CogReader<S>`, `MultiCogReader<S>`,
+/// and in Wave 2b/2c by `ZarrReader<S>`, `StacReader<S>`, `MosaicReader<S, C>`).
+///
+/// Uses RPITIT + [`MaybeSend`] matching [`cogzilla_io::ByteStore`] so native callers monomorphize
+/// statically without heap-allocated futures while single-threaded `wasm32` builds compile cleanly.
+pub trait DatasetReader: MaybeSend + MaybeSync {
+    /// Return summary spatial & band metadata for this dataset.
+    fn info(&self) -> DatasetInfo;
+
+    /// Read a typed `(C, H, W)` [`RasterBuffer`] aligned to `geobox`.
+    fn read(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> impl Future<Output = Result<RasterBuffer, TilerError>> + MaybeSend;
+
+    /// Render an encoded raster or vector tile directly from `geobox` and `plan`.
+    ///
+    /// Default implementation delegates to [`Self::read`] + encode; `CogReader`, `ZarrReader`,
+    /// and `MosaicReader` override this with zero-decode passthrough and fused single-pass
+    /// SIMD/GPU warp-resample-style-encode fast paths.
+    fn render(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
+        let target_geobox = if plan.buffer_px > 0 {
+            geobox.pad_pixels(plan.buffer_px).unwrap_or_else(|_| geobox.clone())
+        } else {
+            geobox.clone()
+        };
+        let plan_cloned = plan.clone();
+        async move {
+            let bands = match &plan_cloned.style {
+                RenderStyle::SingleBand { band_1based, .. } => {
+                    BandSelection::Indices(vec![*band_1based])
+                }
+                RenderStyle::Rgb { bands_1based, .. } => {
+                    BandSelection::Indices(bands_1based.to_vec())
+                }
+                RenderStyle::MultiBand { bands_1based } => {
+                    BandSelection::Indices(bands_1based.clone())
+                }
+                RenderStyle::ExprVm { prog, .. } => BandSelection::Expr(prog.clone()),
+                RenderStyle::ExprRgb { progs, .. } => BandSelection::ExprMulti(progs.to_vec()),
+                RenderStyle::ExprMulti { progs } => BandSelection::ExprMulti(progs.clone()),
+                _ => BandSelection::All,
+            };
+            let read_opts = ReadOpts {
+                bands,
+                resample: plan_cloned.resample,
+                unscale: plan_cloned.unscale,
+                nodata_override: plan_cloned.nodata_override.map(f64::from),
+                return_mask: plan_cloned.return_mask,
+                ortho: plan_cloned.ortho.clone(),
+            };
+            let buf = self.read(&target_geobox, &read_opts).await?;
+            encode_raster_buffer(&buf, &plan_cloned)
+        }
+    }
+
+    /// Sample exact dataset values at WGS84 `(lon, lat)`.
+    fn point(
+        &self,
+        lon: f64,
+        lat: f64,
+        opts: &PointOpts,
+    ) -> impl Future<Output = Result<PointResult, TilerError>> + MaybeSend;
+
+    /// Compute typed per-band dataset summary statistics (`BTreeMap<String, BandStats>`).
+    fn statistics(
+        &self,
+        opts: &DatasetStatsOpts,
+    ) -> impl Future<Output = Result<DatasetStatistics, TilerError>> + MaybeSend;
+}
+
+impl<R: DatasetReader> DatasetReader for Arc<R> {
+    fn info(&self) -> DatasetInfo {
+        (**self).info()
+    }
+
+    fn read(
+        &self,
+        geobox: &GeoBox,
+        opts: &ReadOpts,
+    ) -> impl Future<Output = Result<RasterBuffer, TilerError>> + MaybeSend {
+        (**self).read(geobox, opts)
+    }
+
+    fn render(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
+        (**self).render(geobox, plan)
+    }
+
+    fn point(
+        &self,
+        lon: f64,
+        lat: f64,
+        opts: &PointOpts,
+    ) -> impl Future<Output = Result<PointResult, TilerError>> + MaybeSend {
+        (**self).point(lon, lat, opts)
+    }
+
+    fn statistics(
+        &self,
+        opts: &DatasetStatsOpts,
+    ) -> impl Future<Output = Result<DatasetStatistics, TilerError>> + MaybeSend {
+        (**self).statistics(opts)
+    }
+}
+
+/// Generic fallback encoder turning a [`RasterBuffer`] into [`EncodedOutput`] according to `plan`.
+pub fn encode_raster_buffer(
+    buf: &RasterBuffer,
+    plan: &RenderPlan,
+) -> Result<EncodedOutput, TilerError> {
+    let w = buf.width();
+    let h = buf.height();
+    let n = buf.pixels();
+    let c = buf.bands().max(1);
+    let mut planes: Vec<Vec<f32>> = Vec::with_capacity(c);
+    for b in 0..c {
+        let p = buf
+            .band_to_f32(b)
+            .ok_or_else(|| TilerError::BadRequest(format!("missing band plane {b}")))?;
+        planes.push(p);
+    }
+    let plane_refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+    let alpha = buf.mask.to_alpha_vec(n);
+
+    match &plan.format {
+        TilerOutputFormat::GeoTiff(opts) => {
+            let epsg = match &buf.geobox.crs {
+                CrsModel::Epsg3857 => 3857,
+                _ => 4326,
+            };
+            let nodata = buf.band_meta.first().and_then(|m| m.nodata);
+            let mut raw_f32 = Vec::with_capacity(c * n * 4);
+            for p in &plane_refs {
+                for &v in *p {
+                    raw_f32.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            let alpha_f32: Vec<f32> = alpha.iter().map(|&a| if a != 0 { 255.0 } else { 0.0 }).collect();
+            let bytes = write_geotiff_typed_f32_chw_with_options(
+                &raw_f32,
+                w as u32,
+                h as u32,
+                SampleType::Float32,
+                plan.return_mask.then_some(alpha_f32.as_slice()),
+                buf.geobox.bounds(),
+                epsg,
+                plan.return_mask,
+                nodata,
+                |v| v,
+                *opts,
+            );
+            Ok(EncodedOutput {
+                bytes,
+                content_type: "image/tiff; application=geotiff",
+            })
+        }
+        TilerOutputFormat::Raster(OutputFormat::Npy) => Ok(EncodedOutput {
+            bytes: encode_npy_f32_planes(&plane_refs, w, h),
+            content_type: raster_content_type(OutputFormat::Npy),
+        }),
+        TilerOutputFormat::Raster(OutputFormat::RawF32) => {
+            let mut out = Vec::with_capacity(c * n * 4);
+            for p in &plane_refs {
+                for &v in *p {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            Ok(EncodedOutput {
+                bytes: bytes::Bytes::from(out),
+                content_type: raster_content_type(OutputFormat::RawF32),
+            })
+        }
+        TilerOutputFormat::Auto | TilerOutputFormat::Raster(_) => {
+            let mut rgba = vec![0u8; n * 4];
+            match &plan.style {
+                RenderStyle::Rgb {
+                    rescale_min,
+                    rescale_max,
+                    ..
+                } if plane_refs.len() >= 3 => {
+                    for i in 0..n {
+                        for k in 0..3 {
+                            let v = plane_refs[k][i];
+                            let lo = rescale_min[k];
+                            let hi = rescale_max[k];
+                            let t = if (hi - lo).abs() > 1e-12 {
+                                ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            rgba[i * 4 + k] = (t * 255.0).round() as u8;
+                        }
+                        rgba[i * 4 + 3] = alpha[i];
+                    }
+                }
+                RenderStyle::SingleBand {
+                    rescale, colormap, ..
+                }
+                | RenderStyle::ExprVm {
+                    rescale, colormap, ..
+                } => {
+                    let lut = colormap.lut().rgb;
+                    let (lo, hi) = *rescale;
+                    let inv = if (hi - lo).abs() > 1e-12 {
+                        1.0 / (hi - lo)
+                    } else {
+                        0.0
+                    };
+                    for i in 0..n {
+                        let idx = (((plane_refs[0][i] - lo) * inv).clamp(0.0, 1.0) * 255.0).round()
+                            as usize;
+                        let rgb = lut[idx.min(255)];
+                        rgba[i * 4] = rgb[0];
+                        rgba[i * 4 + 1] = rgb[1];
+                        rgba[i * 4 + 2] = rgb[2];
+                        rgba[i * 4 + 3] = alpha[i];
+                    }
+                }
+                _ => {
+                    for i in 0..n {
+                        let v = (plane_refs[0][i].clamp(0.0, 255.0)).round() as u8;
+                        rgba[i * 4] = v;
+                        rgba[i * 4 + 1] = v;
+                        rgba[i * 4 + 2] = v;
+                        rgba[i * 4 + 3] = alpha[i];
+                    }
+                }
+            }
+            let fmt = match &plan.format {
+                TilerOutputFormat::Auto => {
+                    if plan.return_mask && alpha.iter().any(|&a| a < 255) {
+                        OutputFormat::Png
+                    } else {
+                        OutputFormat::Jpeg { quality: 85 }
+                    }
+                }
+                TilerOutputFormat::Raster(f) => *f,
+                _ => OutputFormat::Png,
+            };
+            Ok(EncodedOutput {
+                bytes: encode_rgba_output(w, h, &rgba, fmt, plan.return_mask),
+                content_type: raster_content_type(fmt),
+            })
+        }
+        TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => Err(TilerError::NotImplemented(
+            "vector tile rendering requires a specialized DatasetReader::render implementation"
+                .into(),
+        )),
+    }
+}

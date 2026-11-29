@@ -627,6 +627,7 @@ dependencies = [
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
+ "cogzilla-tiler",
  "cogzilla-tms",
  "cogzilla-zarr",
  "cogzilla-zonal",
@@ -654,6 +655,32 @@ version = "0.14.0"
 dependencies = [
  "cogzilla-raster",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cogzilla-tiler"
+version = "0.14.0"
+dependencies = [
+ "ahash",
+ "bytes",
+ "cogzilla-codec",
+ "cogzilla-gpu",
+ "cogzilla-io",
+ "cogzilla-kernel",
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "cogzilla-tiff",
+ "cogzilla-tms",
+ "cogzilla-zarr",
+ "cogzilla-zonal",
+ "dashmap",
+ "futures-util",
+ "half",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
