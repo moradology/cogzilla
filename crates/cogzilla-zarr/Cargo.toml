@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 cogzilla-codec = { path = "../cogzilla-codec" }
 cogzilla-kernel = { path = "../cogzilla-kernel" }
+cogzilla-parquet = { path = "../cogzilla-parquet" }
 cogzilla-proj = { path = "../cogzilla-proj" }
 cogzilla-raster = { path = "../cogzilla-raster" }
 thiserror.workspace = true

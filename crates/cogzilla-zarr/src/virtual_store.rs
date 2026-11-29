@@ -37,6 +37,31 @@ pub trait VirtualChunkResolver: Send + Sync {
         &'a self,
         key: &'a str,
     ) -> BoxFuture<'a, Result<Option<ChunkLocation>, ZarrError>>;
+
+    /// Batch resolution hook allowing stores (e.g. Kerchunk Parquet, Icechunk) to deduplicate
+    /// footer/manifest/row-group reads across all keys in a single window fetch.
+    fn resolve_chunks<'a>(
+        &'a self,
+        keys: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<Option<ChunkLocation>>, ZarrError>> {
+        Box::pin(async move {
+            let fetched: Vec<Result<(usize, Option<ChunkLocation>), ZarrError>> =
+                stream::iter(0..keys.len())
+                    .map(|slot| async move {
+                        let loc = self.resolve_chunk(&keys[slot]).await?;
+                        Ok((slot, loc))
+                    })
+                    .buffer_unordered(16)
+                    .collect()
+                    .await;
+            let mut out = vec![None; keys.len()];
+            for item in fetched {
+                let (slot, loc) = item?;
+                out[slot] = loc;
+            }
+            Ok(out)
+        })
+    }
 }
 
 /// Returns `true` if `uri` is NOT an explicit remote/VSI protocol URI (covering `file://`,
@@ -127,24 +152,15 @@ pub fn fetch_chunk_payloads<'a>(
             return Ok(out);
         };
 
-        // Virtual path: resolve chunk locations first.
-        let resolved: Vec<Result<(usize, Option<ChunkLocation>), ZarrError>> =
-            stream::iter(0..keys.len())
-                .map(|slot| async move {
-                    let loc = resolver.resolve_chunk(&keys[slot]).await?;
-                    Ok((slot, loc))
-                })
-                .buffer_unordered(concurrency)
-                .collect()
-                .await;
+        // Virtual path: resolve chunk locations in one deduplicated batch first.
+        let resolved = resolver.resolve_chunks(keys).await?;
 
         let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
         let mut store_gets: Vec<(usize, String, String)> = Vec::new();
         let mut whole_gets: Vec<(usize, Arc<str>, String)> = Vec::new();
         let mut range_groups: BTreeMap<Arc<str>, Vec<(usize, u64, u64, String)>> = BTreeMap::new();
 
-        for item in resolved {
-            let (slot, loc_opt) = item?;
+        for (slot, loc_opt) in resolved.into_iter().enumerate() {
             let orig_key = &keys[slot];
             let Some(loc) = loc_opt else {
                 if !has_fill {

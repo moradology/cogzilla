@@ -231,6 +231,17 @@ impl<S: ZarrStore> VirtualChunkResolver for KerchunkStore<S> {
         let loc = self.refs.get(trimmed).cloned();
         Box::pin(async move { Ok(loc) })
     }
+
+    fn resolve_chunks<'a>(
+        &'a self,
+        keys: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<Option<ChunkLocation>>, ZarrError>> {
+        let out: Vec<Option<ChunkLocation>> = keys
+            .iter()
+            .map(|k| self.refs.get(k.trim_start_matches('/')).cloned())
+            .collect();
+        Box::pin(async move { Ok(out) })
+    }
 }
 
 impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
@@ -479,7 +490,7 @@ fn intern_uri(interner: &mut HashMap<String, Arc<str>>, uri: String) -> Arc<str>
 
 /// Resolve a relative target path against `manifest_uri` without letting remote manifests resolve
 /// absolute local paths (`/...`, `file://...`) into remote URLs.
-fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, ZarrError> {
+pub(crate) fn resolve_target_uri(manifest_uri: &str, target: &str) -> Result<String, ZarrError> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err(ZarrError::BadField {

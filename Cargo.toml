@@ -8,6 +8,7 @@ members = [
     "crates/cogzilla-kernel",
     "crates/cogzilla-gpu",
     "crates/cogzilla-io",
+    "crates/cogzilla-parquet",
     "crates/cogzilla-zarr",
     "crates/cogzilla-pgstac",
     "crates/cogzilla-server",
@@ -32,6 +33,7 @@ thiserror = "2"
 base64 = "0.22"
 bytes = "1"
 crc32fast = "1"
+snap = "1"
 libdeflater = "1.22"
 brotli = { version = "8", default-features = false, features = ["std"] }
 zstd-sys = "2"

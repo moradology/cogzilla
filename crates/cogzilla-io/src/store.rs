@@ -3363,6 +3363,16 @@ impl CogStore {
                 })?;
             return Ok(Some(len));
         }
+        if is_cloud_scheme(uri) {
+            let source = CogSource::open_remote_limited(
+                uri,
+                self.cloud_client.clone(),
+                self.s3_cfg.clone(),
+                self.metrics.clone(),
+                self.upstream_limiter.clone(),
+            )?;
+            return source.fetch_size().await;
+        }
         let local = crate::backend::resolve_local_or_reject_scheme(uri)?;
         match std::fs::metadata(local) {
             Ok(meta) => Ok(Some(meta.len())),

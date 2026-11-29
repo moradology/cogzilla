@@ -509,6 +509,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cogzilla-parquet"
+version = "0.8.0"
+dependencies = [
+ "cogzilla-codec",
+ "snap",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "cogzilla-pgstac"
 version = "0.14.0"
 dependencies = [
@@ -548,6 +557,7 @@ dependencies = [
  "cogzilla-gpu",
  "cogzilla-io",
  "cogzilla-kernel",
+ "cogzilla-parquet",
  "cogzilla-pgstac",
  "cogzilla-proj",
  "cogzilla-raster",
@@ -586,6 +596,7 @@ dependencies = [
  "base64 0.22.1",
  "cogzilla-codec",
  "cogzilla-kernel",
+ "cogzilla-parquet",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
@@ -2740,6 +2751,12 @@ name = "smallvec"
 version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+
+[[package]]
+name = "snap"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "socket2"
