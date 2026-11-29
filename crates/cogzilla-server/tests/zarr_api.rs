@@ -116,12 +116,10 @@ async fn zarr_metadata_routes_answer_for_v2_v3_sharded_and_3d_time() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(t_raw["data"][2], 59.0);
 
-    // 9. Irregular grid refused with 400 naming dimension & index
+    // 9. Monotonic non-uniform 1-D rectilinear grid succeeds with 200 (#783 / #820)
     let irr_url = dir.join("irregular_coords.zarr").to_string_lossy().to_string();
-    let (st, err) = get_json(&engine, &format!("/zarr/info?url={irr_url}")).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    let detail = err["detail"].as_str().unwrap();
-    assert!(detail.contains("\"x\"") && detail.contains("index 2"), "{detail}");
+    let (st, irr_info) = get_json(&engine, &format!("/zarr/info?url={irr_url}")).await;
+    assert_eq!(st, StatusCode::OK, "rectilinear 1D grid should succeed: {irr_info}");
 
     // 10. Non-existent store returns 404
     let (st, _) = get_json(&engine, "/zarr/info?url=/nonexistent/store.zarr").await;

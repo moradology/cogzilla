@@ -1282,6 +1282,16 @@ pub async fn read_timeseries_tz_slab(
     })
 }
 
+/// Boxed stream of decoded [`TimeseriesTzSlab`]s.
+#[cfg(not(target_arch = "wasm32"))]
+pub type TimeseriesSlabStream = std::pin::Pin<
+    Box<dyn futures_util::Stream<Item = Result<TimeseriesTzSlab, ZarrError>> + Send + 'static>,
+>;
+/// Boxed stream of decoded [`TimeseriesTzSlab`]s on `wasm32` (single-threaded JS event loop).
+#[cfg(target_arch = "wasm32")]
+pub type TimeseriesSlabStream =
+    std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<TimeseriesTzSlab, ZarrError>> + 'static>>;
+
 /// Stream decoded `TimeseriesTzSlab`s monotonically by temporal chunk `tz`, holding only one `tz`
 /// slab in memory at a time (`O(T_c * active_spatial_chunks)` peak RAM) (#797).
 pub fn stream_timeseries_chunks(
@@ -1292,12 +1302,7 @@ pub fn stream_timeseries_chunks(
     spatial_coords: Vec<(u32, u32)>,
     max_concurrency: usize,
     caps: &ZarrCaps,
-) -> Result<
-    std::pin::Pin<
-        Box<dyn futures_util::Stream<Item = Result<TimeseriesTzSlab, ZarrError>> + Send + 'static>,
-    >,
-    ZarrError,
-> {
+) -> Result<TimeseriesSlabStream, ZarrError> {
     plan.check_timeseries_caps(spatial_coords.len(), caps)?;
     let index_cache = Arc::new(ShardIndexCache::new());
     let total_tz = plan.tz_groups.len();
