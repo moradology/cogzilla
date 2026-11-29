@@ -1592,12 +1592,14 @@ fn every_advertised_algorithm_is_applied_on_both_route_stacks() {
         (0..64).map(|i| offset + (i % 8) as f64 * 10.0 + (i / 8) as f64 * 5.0).collect()
     };
     let three_bands = vec![plane(10.0), plane(50.0), plane(100.0)];
+    let four_bands = vec![plane(10.0), plane(50.0), plane(100.0), plane(75.0)];
     let one_band = vec![plane(10.0)];
 
     for def in ALGORITHMS {
         // 1. COG/STAC route stack (`http.rs::build_band_request`): never silently falls back to raw bands.
         let pq = super::super::parse_query(Some(&format!("algorithm={}", def.name)));
-        let req = super::super::build_band_request(&pq, 3, SampleType::Float32)
+        let req_bands = if def.id == AlgorithmId::Pansharpen { 4 } else { 3 };
+        let req = super::super::build_band_request(&pq, req_bands, SampleType::Float32)
             .unwrap_or_else(|e| panic!("build_band_request failed for '{}': {e}", def.name));
         assert!(
             matches!(
@@ -1605,6 +1607,7 @@ fn every_advertised_algorithm_is_applied_on_both_route_stacks() {
                 BandRequest::Dem { .. }
                     | BandRequest::Terrain { .. }
                     | BandRequest::LuptonRgb { .. }
+                    | BandRequest::Pansharpen { .. }
                     | BandRequest::CustomExpr { .. }
                     | BandRequest::CustomExprRgb { .. }
                     | BandRequest::Speckle { .. }
@@ -1624,7 +1627,13 @@ fn every_advertised_algorithm_is_applied_on_both_route_stacks() {
         let parsed = BandAlgorithm::parse(def.name, None)
             .unwrap_or_else(|e| panic!("BandAlgorithm::parse failed for '{}': {e}", def.name))
             .unwrap_or_else(|| panic!("BandAlgorithm::parse silently returned Ok(None) for '{}'", def.name));
-        let input = if def.input_bands == Some(1) { one_band.clone() } else { three_bands.clone() };
+        let input = if def.input_bands == Some(1) {
+            one_band.clone()
+        } else if def.id == AlgorithmId::Pansharpen {
+            four_bands.clone()
+        } else {
+            three_bands.clone()
+        };
         let (out_bands, _) = parsed
             .apply(input, false, 8, (1.0, 1.0))
             .unwrap_or_else(|e| panic!("BandAlgorithm::apply failed for '{}': {e}", def.name));

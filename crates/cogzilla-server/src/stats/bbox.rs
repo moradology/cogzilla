@@ -2045,6 +2045,15 @@ async fn render_bbox_core(
                 check_band(bands_1based[1])?;
                 check_band(bands_1based[2])?;
             }
+            BandRequest::Pansharpen {
+                bands_1based,
+                band_count,
+                ..
+            } => {
+                for &b in &bands_1based[..usize::from(*band_count)] {
+                    check_band(b)?;
+                }
+            }
             BandRequest::CustomExpr { prog, .. } => {
                 for &b in &prog.used_bands {
                     check_band(b)?;
@@ -2241,47 +2250,53 @@ async fn render_bbox_core(
         // per-pixel 2D 4x4/6x6 sampling into two 1D passes (~8x faster on 1024x1024 Lanczos).
         // If `with_grid` declines (`> WIDE_GRID_MAX_PIXELS`) when `!widen_kernel`, return `None`
         // rather than falling back to `new_uncached`.
-        let use_separable_conv = matches!(coord_map, BboxCoordMap::Separable { .. })
-            && matches!(resample, ResampleMode::CubicSpline | ResampleMode::Lanczos);
         let wide_cell: std::cell::OnceCell<Option<cogzilla_kernel::WidenedSampler>> =
             std::cell::OnceCell::new();
-        let get_wide = || -> Option<&cogzilla_kernel::WidenedSampler> {
-            wide_cell
-                .get_or_init(|| {
-                    if !widen_kernel && !use_separable_conv {
-                        return None;
-                    }
-                    let grid = match &coord_map {
-                        BboxCoordMap::Separable { u_cols, v_rows } => {
-                            cogzilla_kernel::WidenedSampler::with_grid(
-                                resample,
-                                footprint_sx,
-                                footprint_sy,
-                                u_cols.clone(),
-                                v_rows.clone(),
-                            )
-                        }
-                        _ => None,
-                    };
-                    if grid.is_some() {
-                        grid
-                    } else if widen_kernel {
-                        Some(cogzilla_kernel::WidenedSampler::new_uncached(
-                            resample,
-                            footprint_sx,
-                            footprint_sy,
-                        ))
-                    } else {
-                        None
-                    }
-                })
-                .as_ref()
+        let ms_wide_cell: std::cell::OnceCell<Option<cogzilla_kernel::WidenedSampler>> =
+            std::cell::OnceCell::new();
+        let init_wide = |mode: ResampleMode| -> Option<cogzilla_kernel::WidenedSampler> {
+            let use_sep = matches!(coord_map, BboxCoordMap::Separable { .. })
+                && matches!(mode, ResampleMode::CubicSpline | ResampleMode::Lanczos);
+            if !widen_kernel && !use_sep {
+                return None;
+            }
+            let grid = match &coord_map {
+                BboxCoordMap::Separable { u_cols, v_rows } => {
+                    cogzilla_kernel::WidenedSampler::with_grid(
+                        mode,
+                        footprint_sx,
+                        footprint_sy,
+                        u_cols.clone(),
+                        v_rows.clone(),
+                    )
+                }
+                _ => None,
+            };
+            if grid.is_some() {
+                grid
+            } else if widen_kernel {
+                Some(cogzilla_kernel::WidenedSampler::new_uncached(
+                    mode,
+                    footprint_sx,
+                    footprint_sy,
+                ))
+            } else {
+                None
+            }
         };
-        let sample = |src: &BandSource<'_>, u: f32, v: f32| -> f32 {
+        let get_wide_for = |mode: ResampleMode| -> Option<&cogzilla_kernel::WidenedSampler> {
+            if mode == resample {
+                wide_cell.get_or_init(|| init_wide(mode)).as_ref()
+            } else {
+                ms_wide_cell.get_or_init(|| init_wide(mode)).as_ref()
+            }
+        };
+        let get_wide = || -> Option<&cogzilla_kernel::WidenedSampler> { get_wide_for(resample) };
+        let sample_mode = |src: &BandSource<'_>, u: f32, v: f32, mode: ResampleMode| -> f32 {
             if !u.is_finite() || !v.is_finite() {
                 return f32::NAN;
             }
-            match resample {
+            match mode {
                 ResampleMode::Nearest => {
                     let xi = (u + 0.5).floor() as i32;
                     let yi = (v + 0.5).floor() as i32;
@@ -2300,9 +2315,9 @@ async fn render_bbox_core(
                 | ResampleMode::Cubic
                 | ResampleMode::CubicSpline
                 | ResampleMode::Lanczos
-                    if get_wide().is_some() =>
+                    if get_wide_for(mode).is_some() =>
                 {
-                    get_wide().map_or(f32::NAN, |w| w.sample(src, u, v))
+                    get_wide_for(mode).map_or(f32::NAN, |w| w.sample(src, u, v))
                 }
                 ResampleMode::Cubic => cogzilla_kernel::sample_cubic(src, u, v),
                 ResampleMode::Bilinear => {
@@ -2363,6 +2378,9 @@ async fn render_bbox_core(
                     other,
                 ),
             }
+        };
+        let sample = |src: &BandSource<'_>, u: f32, v: f32| -> f32 {
+            sample_mode(src, u, v, resample)
         };
         // The widened plane of a band on separable maps (`None` otherwise: sample per pixel).
         let plane_of = |src: &BandSource<'_>| get_wide().and_then(|wd| wd.grid_plane(src));
@@ -3237,6 +3255,43 @@ async fn render_bbox_core(
                         }
                     }
                 }
+                BandRequest::Pansharpen {
+                    bands_1based,
+                    band_count,
+                    params,
+                    ms_resample,
+                    ..
+                } => {
+                    let count = usize::from(*band_count);
+                    let r0 = get_band_refs(bands_1based[0], 0);
+                    let r1 = get_band_refs(bands_1based[1], 1);
+                    let r2 = get_band_refs(bands_1based[2], 2);
+                    let r3 = (count == 5).then(|| get_band_refs(bands_1based[3], 3));
+                    let r_pan = get_band_refs(bands_1based[count - 1], count - 1);
+                    let s0 = make_src!(&r0);
+                    let s1 = make_src!(&r1);
+                    let s2 = make_src!(&r2);
+                    let s3 = r3.as_ref().map(|r| make_src!(r));
+                    let s_pan = make_src!(&r_pan);
+                    let mut g_plane = Vec::with_capacity(w * h * 4);
+                    let mut b_plane = Vec::with_capacity(w * h * 4);
+                    out.reserve(w * h * 8);
+                    coord_map.for_each_uv(w, h, |_, u, v| {
+                        let [ro, go, bo] = cogzilla_kernel::pansharpen_pixel(
+                            sample_mode(&s0, u, v, *ms_resample),
+                            sample_mode(&s1, u, v, *ms_resample),
+                            sample_mode(&s2, u, v, *ms_resample),
+                            s3.as_ref().map(|s| sample_mode(s, u, v, *ms_resample)),
+                            sample(&s_pan, u, v),
+                            params,
+                        );
+                        out.put_slice(&ro.to_le_bytes());
+                        g_plane.extend_from_slice(&go.to_le_bytes());
+                        b_plane.extend_from_slice(&bo.to_le_bytes());
+                    });
+                    out.put_slice(&g_plane);
+                    out.put_slice(&b_plane);
+                }
             }
             let raw = out.freeze();
             if format == OutputFormat::Npy {
@@ -3977,6 +4032,47 @@ async fn render_bbox_core(
                         rgba[i * 4] = ru;
                         rgba[i * 4 + 1] = gu;
                         rgba[i * 4 + 2] = bu;
+                        rgba[i * 4 + 3] = 255;
+                    }
+                });
+            }
+            BandRequest::Pansharpen {
+                bands_1based,
+                band_count,
+                params,
+                ms_resample,
+                rescale_min,
+                rescale_max,
+            } => {
+                let count = usize::from(*band_count);
+                let r0 = get_band_refs(bands_1based[0], 0);
+                let r1 = get_band_refs(bands_1based[1], 1);
+                let r2 = get_band_refs(bands_1based[2], 2);
+                let r3 = (count == 5).then(|| get_band_refs(bands_1based[3], 3));
+                let r_pan = get_band_refs(bands_1based[count - 1], count - 1);
+                let s0 = make_src!(&r0);
+                let s1 = make_src!(&r1);
+                let s2 = make_src!(&r2);
+                let s3 = r3.as_ref().map(|r| make_src!(r));
+                let s_pan = make_src!(&r_pan);
+                let inv = [
+                    255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
+                    255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
+                    255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
+                ];
+                coord_map.for_each_uv(w, h, |i, u, v| {
+                    let [ro, go, bo] = cogzilla_kernel::pansharpen_pixel(
+                        sample_mode(&s0, u, v, *ms_resample),
+                        sample_mode(&s1, u, v, *ms_resample),
+                        sample_mode(&s2, u, v, *ms_resample),
+                        s3.as_ref().map(|s| sample_mode(s, u, v, *ms_resample)),
+                        sample(&s_pan, u, v),
+                        params,
+                    );
+                    if !(ro.is_nan() || go.is_nan() || bo.is_nan()) {
+                        rgba[i * 4] = ((ro - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
+                        rgba[i * 4 + 1] = ((go - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
+                        rgba[i * 4 + 2] = ((bo - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
                         rgba[i * 4 + 3] = 255;
                     }
                 });

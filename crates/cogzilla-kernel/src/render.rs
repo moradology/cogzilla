@@ -18,6 +18,7 @@ fn build_plte_opaque(lut: &ColormapLut) -> &[u8] {
 mod dem;
 mod expr;
 mod npy;
+mod pansharpen;
 mod rgb;
 mod single_band;
 mod speckle;
@@ -28,6 +29,9 @@ pub use self::dem::{
     encode_terrain_pixel, encode_terrain_rgb, encode_terrarium_rgb, eval_dem_stencil,
     eval_shaded_relief_pixel, eval_tpi_windowed, oklab_modulate_rgb, render_dem_algorithm,
     render_terrain_tile, safe_rescale_denom,
+};
+pub use self::pansharpen::{
+    PansharpenMethod, PansharpenParams, pansharpen_pixel, pansharpen_scanline,
 };
 pub use self::speckle::{
     SpeckleAlgorithm, apply_speckle_post_planes, render_speckle_tile, speckle_filter_plane,

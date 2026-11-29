@@ -278,12 +278,14 @@ where
                                     | BandRequest::LuptonRgb { .. }
                                     | BandRequest::CustomExprRgb { .. }
                                     | BandRequest::Terrain { .. }
+                                    | BandRequest::Pansharpen { .. }
                             ))
                         || matches!(
         treq.bands,
         BandRequest::CustomExprRgb { .. }
             | BandRequest::CustomExprMulti { .. }
             | BandRequest::MultiBand { .. }
+            | BandRequest::Pansharpen { .. }
     )
                         || (treq.tile_size != 256 && treq.tile_size != 512)
                         || has_embedded_palette(&pq, &cogs[0], &treq.bands)
@@ -947,13 +949,18 @@ where
                 .or(pq.format_param.as_deref())
                 .unwrap_or("png");
             let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
-            let full = cogs[0].index.full_res();
-            let is_georef = cogs[0].index.is_georeferenced;
+            let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
+            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+            let st = widest_sample_type(&cogs);
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
+            let grid_cog = target_grid_cog(&cogs, &bands);
+            let full = grid_cog.index.full_res();
+            let is_georef = grid_cog.index.is_georeferenced;
             if !is_georef && pq.dst_crs.is_some() {
-                let _ = engine.get_or_build_crs(&cogs[0])?;
+                let _ = engine.get_or_build_crs(grid_cog)?;
             }
             let (crs_opt, bbox) = if is_georef {
-                let crs = engine.get_or_build_crs(&cogs[0])?;
+                let crs = engine.get_or_build_crs(grid_cog)?;
                 let b = crs.wgs84_bounds(
                     &full.pixel_to_crs,
                     full.gcp_poly.as_deref(),
@@ -964,10 +971,6 @@ where
             } else {
                 (None, [0.0, 0.0, full.width as f64, full.height as f64])
             };
-            let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
-            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
-            let st = widest_sample_type(&cogs);
-            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
             let fmt = if auto_fmt {
                 OutputFormat::RawRgba
             } else {
@@ -980,8 +983,8 @@ where
             let cf = pq.parse_color_formula()?;
             let (data, out_bbox, out_w, out_h, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = pq.dst_crs {
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
-                let (out_w, out_h) = resolve_bbox_query_dims(&engine, &cogs[0], dst_crs, bbox, dst_bbox, pq.max_size, pq.width, pq.height);
-                let rs = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), dst_epsg);
+                let (out_w, out_h) = resolve_bbox_query_dims(&engine, grid_cog, dst_crs, bbox, dst_bbox, pq.max_size, pq.width, pq.height);
+                let rs = resolve_resample(Some(&engine), &pq, Some(grid_cog), dst_epsg);
                 let d = render_crs_bbox(
                     &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands,
                     rs, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
@@ -994,7 +997,7 @@ where
                 let def_w = ((full.width as f64 * scale.min(1.0)).ceil() as u32).max(1);
                 let def_h = ((full.height as f64 * scale.min(1.0)).ceil() as u32).max(1);
                 let (out_w, out_h) = resolve_query_dims(def_w, def_h, pq.width, pq.height);
-                let (nat_epsg, nat_bbox) = cog_native_epsg_and_bounds(&cogs[0]);
+                let (nat_epsg, nat_bbox) = cog_native_epsg_and_bounds(grid_cog);
                 let north_up_aligned = full.pixel_to_crs.is_axis_aligned()
                     && full.pixel_to_crs.a > 0.0
                     && full.pixel_to_crs.e < 0.0;
@@ -1011,7 +1014,7 @@ where
                     .await?;
                     (d, bbox, out_w, out_h, 4326)
                 } else if ct == GEOTIFF_CONTENT_TYPE && nat_epsg.is_none() {
-                    let rs = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), 4326);
+                    let rs = resolve_resample(Some(&engine), &pq, Some(grid_cog), 4326);
                     let d = render_wgs84_bbox(
                         &engine, &cogs, bbox, out_w, out_h, None, &bands,
                         rs, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
@@ -1047,13 +1050,19 @@ where
         (Method::GET, ["preview", dims_ext]) => async {
             let (out_w, out_h, ext_opt) = parse_wxh_ext(dims_ext).map_err(EngineError::BadRequest)?;
             let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
-            let full = cogs[0].index.full_res();
-            let is_georef = cogs[0].index.is_georeferenced;
+            let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
+            let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
+            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+            let st = widest_sample_type(&cogs);
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
+            let grid_cog = target_grid_cog(&cogs, &bands);
+            let full = grid_cog.index.full_res();
+            let is_georef = grid_cog.index.is_georeferenced;
             if !is_georef && pq.dst_crs.is_some() {
-                let _ = engine.get_or_build_crs(&cogs[0])?;
+                let _ = engine.get_or_build_crs(grid_cog)?;
             }
             let (crs_opt, bbox) = if is_georef {
-                let crs = engine.get_or_build_crs(&cogs[0])?;
+                let crs = engine.get_or_build_crs(grid_cog)?;
                 let b = crs.wgs84_bounds(
                     &full.pixel_to_crs,
                     full.gcp_poly.as_deref(),
@@ -1064,11 +1073,6 @@ where
             } else {
                 (None, [0.0, 0.0, full.width as f64, full.height as f64])
             };
-            let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
-            let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
-            let st = widest_sample_type(&cogs);
-            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
             let fmt = render_output_format(fmt, ct, &pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);
@@ -1077,7 +1081,7 @@ where
             let cf = pq.parse_color_formula()?;
             let (data, out_bbox, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = pq.dst_crs {
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
-                let rs = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), dst_epsg);
+                let rs = resolve_resample(Some(&engine), &pq, Some(grid_cog), dst_epsg);
                 let d = render_crs_bbox(
                     &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands,
                     rs, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
@@ -1086,7 +1090,7 @@ where
                 .await?;
                 (d, dst_bbox, dst_epsg)
             } else {
-                let (nat_epsg, nat_bbox) = cog_native_epsg_and_bounds(&cogs[0]);
+                let (nat_epsg, nat_bbox) = cog_native_epsg_and_bounds(grid_cog);
                 let north_up_aligned = full.pixel_to_crs.is_axis_aligned()
                     && full.pixel_to_crs.a > 0.0
                     && full.pixel_to_crs.e < 0.0;
@@ -1103,7 +1107,7 @@ where
                     .await?;
                     (d, bbox, 4326)
                 } else if ct == GEOTIFF_CONTENT_TYPE && nat_epsg.is_none() {
-                    let rs = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), 4326);
+                    let rs = resolve_resample(Some(&engine), &pq, Some(grid_cog), 4326);
                     let d = render_wgs84_bbox(
                         &engine, &cogs, bbox, out_w, out_h, None, &bands,
                         rs, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
@@ -1164,6 +1168,7 @@ where
             }
             let custom_lut = resolve_custom_lut(&pq, &cogs[0], &bands)?;
             let cf = pq.parse_color_formula()?;
+            let grid_cog = target_grid_cog(&cogs, &bands);
             let wgs_bbox_src = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
             let bbox_max = effective_bbox_max_size(&pq);
             let (data, out_bbox, out_w, out_h, epsg) = if let Some((dst_crs, dst_epsg)) = resolve_bbox_dst_crs(&pq).filter(|(_, e)| *e != 4326 && *e != 3857) {
@@ -1172,8 +1177,8 @@ where
                 } else {
                     reproject_wgs84_bounds(wgs_bbox_src, &dst_crs)?
                 };
-                let (out_w, out_h) = resolve_bbox_query_dims(&engine, &cogs[0], &dst_crs, wgs_bbox_src, dst_bbox, bbox_max, pq.width, pq.height);
-                let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), dst_epsg);
+                let (out_w, out_h) = resolve_bbox_query_dims(&engine, grid_cog, &dst_crs, wgs_bbox_src, dst_bbox, bbox_max, pq.width, pq.height);
+                let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), dst_epsg);
                 let d = render_crs_bbox(
                     &engine, &cogs, dst_bbox, &dst_crs, out_w, out_h, None, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
@@ -1186,8 +1191,8 @@ where
                 } else {
                     reproject_wgs84_bounds(wgs_bbox_src, dst_crs)?
                 };
-                let (out_w, out_h) = resolve_bbox_query_dims(&engine, &cogs[0], dst_crs, wgs_bbox_src, dst_bbox, bbox_max, pq.width, pq.height);
-                let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), dst_epsg);
+                let (out_w, out_h) = resolve_bbox_query_dims(&engine, grid_cog, dst_crs, wgs_bbox_src, dst_bbox, bbox_max, pq.width, pq.height);
+                let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), dst_epsg);
                 let d = render_crs_bbox(
                     &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
@@ -1195,8 +1200,8 @@ where
                 .await?;
                 (d, dst_bbox, out_w, out_h, dst_epsg)
             } else if pq.coord_crs_3857 {
-                let (out_w, out_h) = resolve_bbox_query_dims(&engine, &cogs[0], &cogzilla_proj::CrsModel::Epsg3857, wgs_bbox_src, bbox, bbox_max, pq.width, pq.height);
-                let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), 3857);
+                let (out_w, out_h) = resolve_bbox_query_dims(&engine, grid_cog, &cogzilla_proj::CrsModel::Epsg3857, wgs_bbox_src, bbox, bbox_max, pq.width, pq.height);
+                let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), 3857);
                 let d = render_mercator_bbox(
                     &engine, &cogs, bbox, out_w, out_h, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
@@ -1204,8 +1209,8 @@ where
                 .await?;
                 (d, bbox, out_w, out_h, 3857u16)
             } else {
-                let (out_w, out_h) = resolve_bbox_query_dims(&engine, &cogs[0], &cogzilla_proj::CrsModel::Geographic, wgs_bbox_src, wgs_bbox_src, bbox_max, pq.width, pq.height);
-                let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), 4326);
+                let (out_w, out_h) = resolve_bbox_query_dims(&engine, grid_cog, &cogzilla_proj::CrsModel::Geographic, wgs_bbox_src, wgs_bbox_src, bbox_max, pq.width, pq.height);
+                let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), 4326);
                 let d = render_wgs84_bbox(
                     &engine, &cogs, wgs_bbox_src, out_w, out_h, None, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
@@ -1316,9 +1321,10 @@ where
             }
             let custom_lut = resolve_custom_lut(&pq, &cogs[0], &bands)?;
             let cf = pq.parse_color_formula()?;
+            let grid_cog = target_grid_cog(&cogs, &bands);
             let eff_dst = resolve_bbox_dst_crs(&pq);
             let target_epsg = eff_dst.as_ref().map(|(_, e)| *e).unwrap_or(4326);
-            let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), target_epsg);
+            let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), target_epsg);
             let mask_opt = pq.shape_mask.then_some(&mask);
             let feat_max = effective_bbox_max_size(&pq);
             let (data, out_bbox, out_w, out_h, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = eff_dst {
@@ -1329,7 +1335,7 @@ where
                 } else {
                     reproject_wgs84_bounds(bbox, dst_crs)?
                 };
-                let (out_w, out_h) = resolve_bbox_query_dims(&engine, &cogs[0], dst_crs, bbox, dst_bbox, feat_max, pq.width, pq.height);
+                let (out_w, out_h) = resolve_bbox_query_dims(&engine, grid_cog, dst_crs, bbox, dst_bbox, feat_max, pq.width, pq.height);
                 let d = render_crs_bbox(
                     &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, mask_opt, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
@@ -1337,7 +1343,7 @@ where
                 .await?;
                 (d, dst_bbox, out_w, out_h, dst_epsg)
             } else {
-                let (out_w, out_h) = resolve_bbox_query_dims(&engine, &cogs[0], &cogzilla_proj::CrsModel::Geographic, bbox, bbox, feat_max, pq.width, pq.height);
+                let (out_w, out_h) = resolve_bbox_query_dims(&engine, grid_cog, &cogzilla_proj::CrsModel::Geographic, bbox, bbox, feat_max, pq.width, pq.height);
                 let d = render_wgs84_bbox(
                     &engine, &cogs, bbox, out_w, out_h, mask_opt, &bands, resample, fmt,
                     pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
@@ -1369,9 +1375,10 @@ where
             }
             let custom_lut = resolve_custom_lut(&pq, &cogs[0], &bands)?;
             let cf = pq.parse_color_formula()?;
+            let grid_cog = target_grid_cog(&cogs, &bands);
             let eff_dst = resolve_bbox_dst_crs(&pq);
             let target_epsg = eff_dst.as_ref().map(|(_, e)| *e).unwrap_or(4326);
-            let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), target_epsg);
+            let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), target_epsg);
             let mask_opt = pq.shape_mask.then_some(&mask);
             let (data, out_bbox, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = eff_dst {
                 let dst_bbox = if pq.coord_crs_epsg == Some(dst_epsg) {
@@ -1551,7 +1558,10 @@ where
         matches!(
             d.kind,
             crate::algorithms::AlgorithmKind::Dem | crate::algorithms::AlgorithmKind::Windowed
-        ) || d.id == crate::algorithms::AlgorithmId::LuptonRgb
+        ) || matches!(
+            d.id,
+            crate::algorithms::AlgorithmId::LuptonRgb | crate::algorithms::AlgorithmId::Pansharpen
+        )
     });
 
     if let Some(zones_url) = pq.zones_url.as_deref() {
