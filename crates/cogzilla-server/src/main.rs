@@ -5,9 +5,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use clap::Parser;
-use cogzilla_server::{EngineBootConfig, TileEngine, load_catalog_json_file, serve};
+use cogzilla_server::geoparquet_catalog::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_path};
+use cogzilla_server::{EngineBootConfig, SceneCatalog, TileEngine, load_catalog_json_file, serve};
 
 #[derive(Parser, Debug)]
 #[command(name = "cogzilla-server", about = "Ultra-fast COG & STAC tile server")]
@@ -146,15 +148,29 @@ async fn async_main() {
             eprintln!("Invalid --mosaic '{spec}', expected name=/path/to/catalog.json");
             std::process::exit(1);
         };
-        match load_catalog_json_file(path) {
-            Ok(cat) => {
-                let count = cat.len();
-                engine.register_catalog(name, cat);
-                tracing::info!(mosaic = name, scenes = count, "registered spatial mosaic catalog");
+        if is_geoparquet_path(path) {
+            match GeoparquetCatalog::open(Arc::clone(&engine.store), path, GeoparquetOptions::default()).await {
+                Ok(cat) => {
+                    let count = cat.len();
+                    engine.register_catalog(name, cat);
+                    tracing::info!(mosaic = name, scenes = count, "registered STAC-GeoParquet mosaic catalog");
+                }
+                Err(e) => {
+                    eprintln!("Failed to load GeoParquet mosaic catalog '{name}' ({path}): {e}");
+                    std::process::exit(1);
+                }
             }
-            Err(e) => {
-                eprintln!("Failed to load mosaic catalog '{name}' ({path}): {e}");
-                std::process::exit(1);
+        } else {
+            match load_catalog_json_file(path) {
+                Ok(cat) => {
+                    let count = cat.len();
+                    engine.register_catalog(name, cat);
+                    tracing::info!(mosaic = name, scenes = count, "registered spatial mosaic catalog");
+                }
+                Err(e) => {
+                    eprintln!("Failed to load mosaic catalog '{name}' ({path}): {e}");
+                    std::process::exit(1);
+                }
             }
         }
     }

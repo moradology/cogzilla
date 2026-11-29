@@ -521,6 +521,7 @@ dependencies = [
 name = "cogzilla-pgstac"
 version = "0.14.0"
 dependencies = [
+ "cogzilla-raster",
  "deadpool-postgres",
  "parking_lot",
  "rustls",

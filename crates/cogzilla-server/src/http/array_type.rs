@@ -300,6 +300,7 @@ pub(super) enum ArrayRule {
     Algorithm { name: String, cast: Option<SampleType>, unscale: bool, resampled: bool },
     /// A `/searches` pixel-selection mosaic fold (`stdev` → float64, `count` → uint8,
     /// named spectral index → float32, else band math or widened read type).
+    #[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
     Selection {
         unscale: bool,
         selection: super::pixel_selection::Selection,

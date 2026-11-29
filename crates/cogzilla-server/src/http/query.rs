@@ -371,6 +371,7 @@ pub(crate) struct ParsedQuery {
 impl ParsedQuery {
     /// Drop the entry-by-entry record of the assets, for a caller that has replaced the
     /// assets' options by name: their readers then read those (`stac_entry_options`).
+    #[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
     pub(super) fn forget_asset_entries(&mut self) {
         self.asset_entries.clear();
         self.asset_bidx_by_name.clear();
@@ -526,6 +527,7 @@ pub(super) fn parse_histogram_range_spec(
 }
 
 /// Strict `histogram_range=min,max` parser for pgSTAC routes (rejects brackets and whitespace).
+#[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
 pub(super) fn parse_histogram_range_strict(
     raw: &str,
     allow_equal: bool,
@@ -543,6 +545,7 @@ pub(super) fn parse_histogram_range_strict(
 }
 
 /// Whether `s` is a date, or a date and a time, as RFC 3339 writes them.
+#[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
 pub(super) fn looks_like_rfc3339_datetime(s: &str) -> bool {
     let b = s.as_bytes();
     let digits = |from: usize, n: usize| {
@@ -615,6 +618,7 @@ pub(super) fn parse_resample_mode(raw: &str) -> Option<ResampleMode> {
 /// Strict rasterio per-parameter resampling validation (`resampling` vs `reproject`):
 /// `gauss` is read-only; `max`, `min`, `med`, `q1`, `q3`, `sum` are warp-only;
 /// `cubicspline` (without underscore) is not rasterio's spelling.
+#[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
 pub(super) fn parse_resample_mode_strict(parameter: &str, method: &str) -> Option<ResampleMode> {
     let of_the_warp = parameter == "reproject";
     match method {

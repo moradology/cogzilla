@@ -1,4 +1,5 @@
 use super::*;
+use crate::http::item_stack_names;
 
 /// An item's stacked bands are named as titiler-pgstac names them: each result of an
 /// asset's own band math after the asset, each band read of a plain asset as `{asset}_bK`

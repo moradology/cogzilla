@@ -207,6 +207,7 @@ pub(crate) fn encode_rgba_output(
 /// [`encode_rgba_output`] for a picture known to be of three bands: it is written in
 /// colour whatever its pixels hold, where the other writes a grey picture when every
 /// pixel that is there happens to be grey (which an empty picture always is).
+#[cfg_attr(not(feature = "pgstac"), allow(dead_code))]
 pub(crate) fn encode_rgba_output_colour(
     w: usize,
     h: usize,

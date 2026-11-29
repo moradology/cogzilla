@@ -39,6 +39,7 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
             },
         })
     });
+    #[cfg(feature = "pgstac")]
     let pgstac_stats = engine.pgstac().map(|pg| {
         let s = pg.stats();
         serde_json::json!({
@@ -52,6 +53,8 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
             "cache_plans": s.cache_plans,
         })
     });
+    #[cfg(not(feature = "pgstac"))]
+    let pgstac_stats: Option<serde_json::Value> = None;
     let aimd = engine.aimd.snapshot();
     serde_json::json!({
         "tiles_served": engine.stats.tiles_served.load(Ordering::Relaxed),
@@ -208,6 +211,7 @@ pub(super) fn render_prometheus_metrics(engine: &TileEngine) -> String {
         let _ = writeln!(out, "cogzilla_gpu_multi_slab_cache_bytes {}", ms.used_bytes);
     }
 
+    #[cfg(feature = "pgstac")]
     if let Some(pg) = engine.pgstac() {
         let s = pg.stats();
         let _ = writeln!(out, "# HELP cogzilla_pgstac_pool_size Current pgSTAC connection pool size.");

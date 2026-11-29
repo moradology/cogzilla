@@ -6,6 +6,7 @@ use super::*;
 pub(super) struct StacContext<'a> {
     pub(super) prefix: &'a str,
     pub(super) pgstac_item: Option<Arc<StacItem>>,
+    #[cfg(feature = "pgstac")]
     pub(super) pgstac_item_extent: Option<pgstac::ItemExtent>,
 }
 
@@ -33,6 +34,7 @@ where
     let StacContext {
         prefix: stac_prefix,
         mut pgstac_item,
+        #[cfg(feature = "pgstac")]
         pgstac_item_extent,
     } = stac;
     let stac_x_assets = pq.assets.clone();
@@ -239,6 +241,7 @@ where
             // An item's band math is over `b1..bn` of the stack only: an asset named `b2` is
             // not read for `b2`, and a name is refused as titiler-pgstac refuses it.
             let rewritten_expr = if stac_prefix != "stac" { pq.expr_raw.clone() } else { rewritten_expr };
+            #[cfg(feature = "pgstac")]
             if stac_prefix != "stac"
                 && let Some(expression) = pq.expr_raw.as_deref()
             {
@@ -772,9 +775,12 @@ where
             // An item read from the database can change under the same path: its tile
             // is of the assets it has now.
             let cache_key = match &stac_source {
+                #[cfg(feature = "pgstac")]
                 StacSource::Item(item) => {
                     format!("{path}?{raw_query}#{:x}", pgstac::source_identity(&item.assets))
                 }
+                #[cfg(not(feature = "pgstac"))]
+                StacSource::Item(_) => format!("{path}?{raw_query}"),
                 StacSource::Url(_) => format!("{path}?{raw_query}"),
             };
             if let StacSource::Url(Some(u)) = &stac_source
@@ -989,8 +995,16 @@ where
                         let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, out_dim, out_dim, bbox, epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
                         Ok((out_bytes, out_ct, auto_etag))
                     } else if item_auto_format {
-                        let (out_bytes, out_ct) = pgstac::item_tile_auto_format(&engine, &cogs, treq, &pq_stac).await?;
-                        Ok((out_bytes, out_ct, auto_etag))
+                        #[cfg(feature = "pgstac")]
+                        {
+                            let (out_bytes, out_ct) = pgstac::item_tile_auto_format(&engine, &cogs, treq, &pq_stac).await?;
+                            Ok((out_bytes, out_ct, auto_etag))
+                        }
+                        #[cfg(not(feature = "pgstac"))]
+                        {
+                            let _ = &auto_etag;
+                            unreachable!()
+                        }
                     } else if (pq_stac.color_formula.is_some() || !pq_stac.return_mask)
                         && !matches!(treq.format, OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64)
                     {
@@ -1029,6 +1043,7 @@ where
                     }
                 }))
                 .await;
+            #[cfg(feature = "pgstac")]
             if stac_prefix != "stac"
                 && let Err(e) = &cached
             {
@@ -1042,6 +1057,7 @@ where
                 attach_tile_geo_headers_opts(&mut resp, tms, z, x, y, sc, stac_tile_geo);
             }
             // An item's tile says where it lies as titiler-pgstac writes it.
+            #[cfg(feature = "pgstac")]
             if stac_prefix != "stac" {
                 resp = pgstac::item_placed(resp, sub, raw_query);
             }
@@ -1764,6 +1780,7 @@ where
         res => res,
     };
     // titiler-pgstac answers errors as JSON `{"detail": ...}`.
+    #[cfg(feature = "pgstac")]
     if stac_prefix != "stac" {
         return match res {
             Err(e) => pgstac::engine_error(&e),
@@ -1791,6 +1808,8 @@ where
             }
         };
     }
+    #[cfg(not(feature = "pgstac"))]
+    let _ = (&stac_prefix, &stac_x_assets, &geo_meta);
     let mut resp = to_http_response(&engine, res, if_none_match);
     if !matches!(
         sub,

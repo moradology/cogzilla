@@ -90,13 +90,31 @@ if method == Method::POST && path == "/mosaic/register" {
                 })?;
             let text = String::from_utf8_lossy(&body_bytes);
             load_catalog_json_str(&text).map_err(EngineError::BadRequest)?
+        } else if let Some(gp_url) = spec
+            .get("geoparquet_url")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                spec.get("url")
+                    .and_then(|v| v.as_str())
+                    .filter(|u| crate::geoparquet_catalog::is_geoparquet_path(u))
+            })
+        {
+            let opts = geoparquet_opts_from_json(&spec);
+            crate::geoparquet_catalog::GeoparquetCatalog::open(
+                Arc::clone(&engine.store),
+                gp_url,
+                opts,
+            )
+            .await?
         } else {
             return Err(EngineError::BadRequest(
-                "expected 'catalog' or 'stac_api_url' in /mosaic/register body".into(),
+                "expected 'catalog', 'stac_api_url', or 'geoparquet_url' in /mosaic/register body"
+                    .into(),
             ));
         };
 
         let count = catalog.len();
+        let bounds = catalog.bounds_wgs84();
         if engine.catalog_count() >= 256 && engine.get_catalog(&name).is_none() {
             return Err(EngineError::BadRequest(
                 "maximum registered mosaic catalogs (256) reached".into(),
@@ -104,12 +122,17 @@ if method == Method::POST && path == "/mosaic/register" {
         }
         engine.register_catalog(name.clone(), catalog);
         engine.tile_cache.clear();
-        let body = serde_json::json!({
+        let mut resp_json = serde_json::json!({
             "name": name,
             "scenes": count,
             "tiles_url": format!("{forwarded_prefix}/mosaic/{name}/tiles/WebMercatorQuad/{{z}}/{{x}}/{{y}}.png"),
-        })
-        .to_string();
+        });
+        if let Some(b) = bounds
+            && let Some(obj) = resp_json.as_object_mut()
+        {
+            obj.insert("bounds".into(), serde_json::json!(b));
+        }
+        let body = resp_json.to_string();
         Ok((Bytes::from(body), "application/json"))
     }
     .await;
@@ -983,6 +1006,26 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == So
         ),
         _ => (None, None, None),
     };
+    if pq.urls.len() == 1
+        && crate::geoparquet_catalog::is_geoparquet_path(&pq.urls[0])
+        && let (Some(z), Some(x), Some((y, sc, ext))) = coords
+    {
+        let opts = geoparquet_opts_from_query(raw_query);
+        let catalog = match resolve_geoparquet_catalog(&engine, &pq.urls[0], opts).await {
+            Ok(c) => c as Arc<dyn SceneCatalog>,
+            Err(e) => return to_http_response(&engine, Err(e), if_none_match),
+        };
+        return render_scene_catalog_tile(
+            &engine,
+            catalog,
+            (z, x, y, sc, ext),
+            &pq,
+            path,
+            raw_query,
+            if_none_match,
+        )
+        .await;
+    }
     let cache_key = format!("{path}?{raw_query}");
     let res = match coords {
         (Some(z), Some(x), Some((y, sc, ext))) => {
@@ -1104,6 +1147,22 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == So
     return to_http_response(&engine, res, if_none_match);
 }
 
+if method == Method::GET && segs.len() == 3 && segs[0] == "mosaic" && segs[2] == "bounds" {
+    let cat_name = segs[1];
+    let res = match engine.get_catalog(cat_name) {
+        None => Err(EngineError::NotFound(format!("mosaic catalog '{cat_name}'"))),
+        Some(catalog) => {
+            let body = serde_json::json!({
+                "bounds": catalog.bounds_wgs84(),
+                "scenes": catalog.len(),
+            })
+            .to_string();
+            Ok((Bytes::from(body), "application/json"))
+        }
+    };
+    return to_http_response(&engine, res, if_none_match);
+}
+
 if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == Some(&"tiles") {
     let cat_name = segs[1];
     let coords = match segs {
@@ -1115,178 +1174,32 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == So
         ),
         _ => (None, None, None),
     };
-    let res = match (engine.get_catalog(cat_name), coords) {
-        (None, _) => Err(EngineError::NotFound(format!("mosaic catalog '{cat_name}'"))),
+    return match (engine.get_catalog(cat_name), coords) {
+        (None, _) => to_http_response(
+            &engine,
+            Err(EngineError::NotFound(format!("mosaic catalog '{cat_name}'"))),
+            if_none_match,
+        ),
         (Some(catalog), (Some(z), Some(x), Some((y, sc, ext)))) => {
-            let cache_key = format!("{path}?{raw_query}");
-            if z <= 30 {
-                let (min_x, min_y, max_x, max_y) =
-                    cogzilla_proj::tile_bounds_3857(TileCoord { z, x, y });
-                let urls = catalog.query_bbox_3857(min_x, min_y, max_x, max_y);
-                let _ = engine.store.ensure_uris_fresh(&urls).await;
-                engine.sync_tile_cache_epoch();
-            }
-            let failed_assets = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-            let failed_assets_c = failed_assets.clone();
-            let cached = engine
-                .tile_cache
-                .get_or_render(cache_key, || async {
-                    if z > 30 {
-                        return Err(EngineError::BadRequest(format!(
-                            "invalid zoom level z={z} (expected 0..=30)"
-                        )));
-                    }
-                    let tile = TileCoord { z, x, y };
-                    let query_ts = match sc {
-                        Some(s) if (1..=4).contains(&s) => s * 256,
-                        _ => pq.tile_size,
-                    };
-                    let buf_bbox =
-                        web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, query_ts);
-                    let urls = catalog.query_bbox_3857(
-                        buf_bbox[0],
-                        buf_bbox[1],
-                        buf_bbox[2],
-                        buf_bbox[3],
-                    );
-                    if urls.is_empty() {
-                        let empty_default_bands = if pq.bidx.is_empty()
-                            && (pq.colormap_explicit || pq.custom_colormap_json.is_some())
-                        {
-                            1
-                        } else {
-                            3
-                        };
-                        let (treq, ct) = build_tile_request(
-                            Some(&engine),
-                            tile,
-                            sc,
-                            ext,
-                            &pq,
-                            empty_default_bands,
-                            cogzilla_raster::SampleType::Uint8,
-                            false,
-                            None,
-                        )?;
-                        validate_mosaic_tile_params(&pq, treq.tile_size)?;
-                        let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
-                        let nb = default_raw_band_count(&treq.bands, pq.pixel_selection);
-                        let b = if treq.format == OutputFormat::Npy {
-                            let raw = cogzilla_kernel::empty_tile_bytes(
-                                out_dim,
-                                OutputFormat::RawF32,
-                                nb,
-                            );
-                            cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
-                                raw,
-                                nb,
-                                out_dim,
-                                out_dim,
-                                pq.return_mask,
-                            )
-                        } else {
-                            cogzilla_kernel::empty_tile_bytes(out_dim, treq.format, nb)
-                        };
-                        let b = wrap_geotiff_fmt(
-                            b,
-                            ct,
-                            treq.format,
-                            out_dim,
-                            out_dim,
-                            buf_bbox,
-                            3857,
-                            pq.return_mask,
-                        );
-                        Ok((b, ct))
-                    } else {
-                        let first_cog = open_first_mosaic_cog(&engine, &urls).await?;
-                        let db = first_cog.index.full_res().samples_per_pixel;
-                        let st = first_cog.index.full_res().sample_type;
-                        let (mut treq, ct) = build_tile_request(
-                            Some(&engine),
-                            tile,
-                            sc,
-                            ext,
-                            &pq,
-                            db,
-                            st,
-                            false,
-                            Some(&first_cog),
-                        )?;
-                        validate_mosaic_tile_params(&pq, treq.tile_size)?;
-                        if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
-                            treq.format = geotiff_render_format(
-                                treq.format,
-                                ct,
-                                &pq,
-                                Some(&first_cog),
-                                &treq.bands,
-                                st,
-                                pq.return_mask && pq.pixel_selection == Selection::First,
-                            );
-                        }
-                        let ts = treq.tile_size;
-                        let fmt = treq.format;
-                        let out_dim = (ts as f32 + 2.0 * pq.buffer).round() as u32;
-                        let buf_bbox = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, ts);
-                        let mut failed = Vec::new();
-                        let b = render_mosaic_tile_styled(
-                            &engine,
-                            &urls,
-                            treq,
-                            &pq,
-                            first_cog.index.color_map.is_some(),
-                            &mut failed,
-                        )
-                        .await?;
-                        if !failed.is_empty()
-                            && let Ok(mut guard) = failed_assets_c.lock()
-                        {
-                            *guard = failed;
-                        }
-                        let b = wrap_geotiff_fmt(
-                            b,
-                            ct,
-                            fmt,
-                            out_dim,
-                            out_dim,
-                            buf_bbox,
-                            3857,
-                            pq.return_mask,
-                        );
-                        Ok((b, ct))
-                    }
-                })
-                .await;
-            let mut resp = to_http_response_cached(&engine, cached, if_none_match);
-            attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, &pq);
-            let failed_list: Vec<String> = failed_assets
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            if resp.status() == StatusCode::OK && z <= 30 {
-                let query_ts = match sc {
-                    Some(s) if (1..=4).contains(&s) => s * 256,
-                    _ => pq.tile_size,
-                };
-                let buf_bbox = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, query_ts);
-                let urls = catalog.query_bbox_3857(buf_bbox[0], buf_bbox[1], buf_bbox[2], buf_bbox[3]);
-                let served: Vec<String> = urls
-                    .into_iter()
-                    .filter(|u| !failed_list.contains(u))
-                    .collect();
-                if !served.is_empty() {
-                    attach_x_assets(&mut resp, &served);
-                }
-            }
-            attach_x_failed_assets(&mut resp, &failed_list);
-            return resp;
+            render_scene_catalog_tile(
+                &engine,
+                catalog,
+                (z, x, y, sc, ext),
+                &pq,
+                path,
+                raw_query,
+                if_none_match,
+            )
+            .await
         }
-        _ => Err(EngineError::BadRequest(
-            "invalid /mosaic/{name}/tiles coordinate path".into(),
-        )),
+        _ => to_http_response(
+            &engine,
+            Err(EngineError::BadRequest(
+                "invalid /mosaic/{name}/tiles coordinate path".into(),
+            )),
+            if_none_match,
+        ),
     };
-    return to_http_response(&engine, res, if_none_match);
 }
     let allow = if matches!(segs, ["mosaicjson", "validate" | "feature", ..]) {
         "POST"
@@ -1493,4 +1406,269 @@ where
             Some(&used),
         ))
     }
+}
+
+fn parse_string_list_json(v: &serde_json::Value) -> Vec<String> {
+    match v {
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .filter_map(|x| x.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        serde_json::Value::String(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn geoparquet_opts_from_json(spec: &serde_json::Value) -> crate::geoparquet_catalog::GeoparquetOptions {
+    let mut opts = crate::geoparquet_catalog::GeoparquetOptions::default();
+    if let Some(v) = spec.get("assets") {
+        opts.assets = parse_string_list_json(v);
+    }
+    if let Some(v) = spec.get("collections") {
+        opts.collections = parse_string_list_json(v);
+    }
+    if let Some(n) = spec.get("scan_limit").and_then(|v| v.as_u64()) {
+        opts.scan_limit = n as usize;
+    }
+    if let Some(b) = spec.get("sort_by_datetime").and_then(|v| v.as_bool()) {
+        opts.sort_by_datetime = b;
+    }
+    opts
+}
+
+fn geoparquet_opts_from_query(raw_query: &str) -> crate::geoparquet_catalog::GeoparquetOptions {
+    let mut opts = crate::geoparquet_catalog::GeoparquetOptions::default();
+    for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
+        let (k_raw, v_raw) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = query_key(k_raw);
+        let v = percent_decode(v_raw);
+        match k.as_ref() {
+            "assets" => {
+                for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    opts.assets.push(item.to_string());
+                }
+            }
+            "collections" => {
+                for item in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    opts.collections.push(item.to_string());
+                }
+            }
+            "scan_limit" => {
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    opts.scan_limit = n;
+                }
+            }
+            "sort_by_datetime" => {
+                opts.sort_by_datetime = crate::http::query::parse_bool(&v).unwrap_or(false);
+            }
+            _ => {}
+        }
+    }
+    opts
+}
+
+async fn resolve_geoparquet_catalog(
+    engine: &TileEngine,
+    url: &str,
+    opts: crate::geoparquet_catalog::GeoparquetOptions,
+) -> Result<Arc<crate::geoparquet_catalog::GeoparquetCatalog>, EngineError> {
+    let key = format!(
+        "{url}|a={}|c={}|l={}|s={}",
+        opts.assets.join(","),
+        opts.collections.join(","),
+        opts.scan_limit,
+        opts.sort_by_datetime
+    );
+    if let Some(cached) = engine.geoparquet_cache.get(&key) {
+        return Ok(cached.value().clone());
+    }
+    let cat = crate::geoparquet_catalog::GeoparquetCatalog::open(
+        Arc::clone(&engine.store),
+        url,
+        opts,
+    )
+    .await?;
+    if engine.geoparquet_cache.len() >= 64 {
+        engine.geoparquet_cache.clear();
+    }
+    engine.geoparquet_cache.insert(key, Arc::clone(&cat));
+    Ok(cat)
+}
+
+async fn render_scene_catalog_tile(
+    engine: &TileEngine,
+    catalog: Arc<dyn crate::catalog::SceneCatalog>,
+    (z, x, y, sc, ext): (u8, u32, u32, Option<u32>, Option<&str>),
+    pq: &ParsedQuery,
+    path: &str,
+    raw_query: &str,
+    if_none_match: Option<&str>,
+) -> Resp {
+    if z > 30 {
+        return to_http_response(
+            engine,
+            Err(EngineError::BadRequest(format!(
+                "invalid zoom level z={z} (expected 0..=30)"
+            ))),
+            if_none_match,
+        );
+    }
+    let cache_key = format!("{path}?{raw_query}");
+    let tile = TileCoord { z, x, y };
+    let query_ts = match sc {
+        Some(s) if (1..=4).contains(&s) => s * 256,
+        _ => pq.tile_size,
+    };
+    let buf_bbox = web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, query_ts);
+    let out_dim = (query_ts as f32 + 2.0 * pq.buffer).round() as u32;
+    let grid = cogzilla_raster::coverage::SampleGrid::for_image(out_dim, out_dim, true);
+    let urls_prefetched = match catalog
+        .query_bbox_3857_async(buf_bbox[0], buf_bbox[1], buf_bbox[2], buf_bbox[3], grid)
+        .await
+    {
+        Ok(u) => u,
+        Err(e) => {
+            return to_http_response(engine, Err(e), if_none_match);
+        }
+    };
+    let _ = engine.store.ensure_uris_fresh(&urls_prefetched).await;
+    engine.sync_tile_cache_epoch();
+
+    let failed_assets = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let failed_assets_c = failed_assets.clone();
+    let served_urls = urls_prefetched.clone();
+    let cached = engine
+        .tile_cache
+        .get_or_render(cache_key, || async move {
+            let urls = urls_prefetched;
+            if urls.is_empty() {
+                let empty_default_bands = if pq.bidx.is_empty()
+                    && (pq.colormap_explicit || pq.custom_colormap_json.is_some())
+                {
+                    1
+                } else {
+                    3
+                };
+                let (treq, ct) = build_tile_request(
+                    Some(engine),
+                    tile,
+                    sc,
+                    ext,
+                    pq,
+                    empty_default_bands,
+                    cogzilla_raster::SampleType::Uint8,
+                    false,
+                    None,
+                )?;
+                validate_mosaic_tile_params(pq, treq.tile_size)?;
+                let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
+                let nb = default_raw_band_count(&treq.bands, pq.pixel_selection);
+                let b = if treq.format == OutputFormat::Npy {
+                    let raw = cogzilla_kernel::empty_tile_bytes(
+                        out_dim,
+                        OutputFormat::RawF32,
+                        nb,
+                    );
+                    cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(
+                        raw,
+                        nb,
+                        out_dim,
+                        out_dim,
+                        pq.return_mask,
+                    )
+                } else {
+                    cogzilla_kernel::empty_tile_bytes(out_dim, treq.format, nb)
+                };
+                let b = wrap_geotiff_fmt(
+                    b,
+                    ct,
+                    treq.format,
+                    out_dim,
+                    out_dim,
+                    buf_bbox,
+                    3857,
+                    pq.return_mask,
+                );
+                Ok((b, ct))
+            } else {
+                let first_cog = open_first_mosaic_cog(engine, &urls).await?;
+                let db = first_cog.index.full_res().samples_per_pixel;
+                let st = first_cog.index.full_res().sample_type;
+                let (mut treq, ct) = build_tile_request(
+                    Some(engine),
+                    tile,
+                    sc,
+                    ext,
+                    pq,
+                    db,
+                    st,
+                    false,
+                    Some(&first_cog),
+                )?;
+                validate_mosaic_tile_params(pq, treq.tile_size)?;
+                if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
+                    treq.format = geotiff_render_format(
+                        treq.format,
+                        ct,
+                        pq,
+                        Some(&first_cog),
+                        &treq.bands,
+                        st,
+                        pq.return_mask && pq.pixel_selection == Selection::First,
+                    );
+                }
+                let ts = treq.tile_size;
+                let fmt = treq.format;
+                let out_dim = (ts as f32 + 2.0 * pq.buffer).round() as u32;
+                let mut failed = Vec::new();
+                let b = render_mosaic_tile_styled(
+                    engine,
+                    &urls,
+                    treq,
+                    pq,
+                    first_cog.index.color_map.is_some(),
+                    &mut failed,
+                )
+                .await?;
+                if !failed.is_empty()
+                    && let Ok(mut guard) = failed_assets_c.lock()
+                {
+                    *guard = failed;
+                }
+                let b = wrap_geotiff_fmt(
+                    b,
+                    ct,
+                    fmt,
+                    out_dim,
+                    out_dim,
+                    buf_bbox,
+                    3857,
+                    pq.return_mask,
+                );
+                Ok((b, ct))
+            }
+        })
+        .await;
+    let mut resp = to_http_response_cached(engine, cached, if_none_match);
+    attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, pq);
+    let failed = failed_assets
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    attach_x_failed_assets(&mut resp, &failed);
+    if resp.status() == StatusCode::OK {
+        let ok_assets: Vec<String> = served_urls
+            .into_iter()
+            .filter(|a| !failed.contains(a))
+            .collect();
+        attach_x_assets(&mut resp, &ok_assets);
+    }
+    resp
 }

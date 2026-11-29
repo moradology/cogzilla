@@ -6,8 +6,10 @@
 //! IO, GPU, and server crates share one definition of pixel sample types, 2D geotransforms,
 //! and DEM algorithm descriptors.
 
+pub mod coverage;
 pub mod dem;
 pub mod speckle;
+pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb};
 pub use dem::{CurvatureKind, DemAlgorithm};
 pub use speckle::SpeckleAlgorithm;
 
