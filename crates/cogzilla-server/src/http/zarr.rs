@@ -316,14 +316,18 @@ impl ZarrRemoteChunkCache {
         }
         let res = fetch().await;
         if let Ok(sz) = &res {
-            if self.size_cache.len() >= 8192 {
-                self.size_cache.clear();
-            }
-            self.size_cache.insert(Arc::from(uri), *sz);
+            self.record_size(uri, *sz);
         }
         drop(_guard);
         self.release_lock(&arc_key, &lock);
         res
+    }
+
+    fn record_size(&self, uri: &str, sz: Option<u64>) {
+        if self.size_cache.len() >= 8192 {
+            self.size_cache.clear();
+        }
+        self.size_cache.insert(Arc::from(uri), sz);
     }
 
     fn put(&self, uri: Arc<str>, bytes: Bytes) {
@@ -390,10 +394,153 @@ fn zarr_remote_chunk_cache() -> &'static ZarrRemoteChunkCache {
     CACHE.get_or_init(|| ZarrRemoteChunkCache::new(MAX_ZARR_REMOTE_CHUNK_CACHE_BYTES))
 }
 
+const MAX_ZARR_SHARD_INDEX_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+
+struct ZarrShardIndexEntry {
+    bytes: Bytes,
+    total_size: u64,
+    last_used: AtomicU64,
+}
+
+/// Dedicated bounded LRU cache for Zarr v3 `sharding_indexed` footer bytes + shard sizes,
+/// separated from [`ZarrRemoteChunkCache`] so large inner-chunk reads under memory pressure can
+/// never evict tiny shard indexes (TensorStore / `zarrs` `ArrayShardedReadableExtCache` pattern).
+struct ZarrShardIndexCache {
+    map: DashMap<Arc<str>, ZarrShardIndexEntry, ahash::RandomState>,
+    inflight: DashMap<Arc<str>, Arc<tokio::sync::Mutex<()>>, ahash::RandomState>,
+    budget: ByteBudget,
+}
+
+impl ZarrShardIndexCache {
+    fn new(max_bytes: u64) -> Self {
+        Self {
+            map: DashMap::with_hasher(ahash::RandomState::new()),
+            inflight: DashMap::with_hasher(ahash::RandomState::new()),
+            budget: ByteBudget::new(max_bytes),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<(Bytes, u64)> {
+        let entry = self.map.get(key)?;
+        self.budget.touch_hit(&entry.last_used);
+        Some((entry.bytes.clone(), entry.total_size))
+    }
+
+    fn acquire_lock(&self, key: &Arc<str>) -> Arc<tokio::sync::Mutex<()>> {
+        self.inflight
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    fn release_lock(&self, key: &Arc<str>, lock: &Arc<tokio::sync::Mutex<()>>) {
+        self.inflight
+            .remove_if(key, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
+    }
+
+    fn put(&self, key: Arc<str>, bytes: Bytes, total_size: u64) {
+        let len = bytes.len() as u64;
+        if len == 0 || len > self.budget.max_bytes() {
+            return;
+        }
+        let mut now = self.budget.add(len);
+        let stamp = self.budget.touch();
+        if let Some(old) = self.map.insert(
+            key,
+            ZarrShardIndexEntry {
+                bytes,
+                total_size,
+                last_used: AtomicU64::new(stamp),
+            },
+        ) {
+            now = self.budget.sub(old.bytes.len() as u64);
+        }
+        if now > self.budget.max_bytes() {
+            self.budget.evict_to_limit(self, self.budget.max_bytes());
+        }
+    }
+
+    async fn get_or_fetch<F, Fut>(
+        &self,
+        key: &str,
+        fetch: F,
+    ) -> Result<Option<(Vec<u8>, u64)>, ZarrError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Option<(Bytes, u64)>, ZarrError>>,
+    {
+        if let Some((bytes, total_size)) = self.get(key) {
+            return Ok(Some((bytes.to_vec(), total_size)));
+        }
+        let key_arc: Arc<str> = Arc::from(key);
+        let lock = self.acquire_lock(&key_arc);
+        let _guard = lock.lock().await;
+        if let Some((bytes, total_size)) = self.get(key) {
+            drop(_guard);
+            self.release_lock(&key_arc, &lock);
+            return Ok(Some((bytes.to_vec(), total_size)));
+        }
+        let res = fetch().await;
+        drop(_guard);
+        self.release_lock(&key_arc, &lock);
+        match res {
+            Ok(Some((bytes, total_size))) => {
+                let out = bytes.to_vec();
+                self.put(key_arc, bytes, total_size);
+                Ok(Some((out, total_size)))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn clear(&self) {
+        let mut removed = 0u64;
+        self.map.retain(|_, entry| {
+            removed = removed.saturating_add(entry.bytes.len() as u64);
+            false
+        });
+        if removed > 0 {
+            self.budget.sub(removed);
+        }
+    }
+}
+
+impl cogzilla_io::EvictTarget for ZarrShardIndexCache {
+    type Key = Arc<str>;
+
+    fn current_usage(&self) -> Option<u64> {
+        None
+    }
+
+    fn candidates(&self) -> Vec<(u64, Arc<str>)> {
+        self.map
+            .iter()
+            .map(|e| (e.value().last_used.load(Ordering::Relaxed), e.key().clone()))
+            .collect()
+    }
+
+    fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
+        self.map
+            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
+            .map(|(_, v)| v.bytes.len() as u64)
+    }
+
+    fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
+        self.map.remove(key).map(|(_, v)| v.bytes.len() as u64)
+    }
+}
+
+fn zarr_shard_index_cache() -> &'static ZarrShardIndexCache {
+    static CACHE: OnceLock<ZarrShardIndexCache> = OnceLock::new();
+    CACHE.get_or_init(|| ZarrShardIndexCache::new(MAX_ZARR_SHARD_INDEX_CACHE_BYTES))
+}
+
 /// Flush all cached Zarr store hierarchies and remote chunks (called by `POST /admin/clear-cache`, #387).
 pub(crate) fn clear_zarr_cache() {
     zarr_hierarchy_cache().clear();
     zarr_remote_chunk_cache().clear();
+    zarr_shard_index_cache().clear();
 }
 
 fn zarr_cache_control_header() -> &'static HeaderValue {
@@ -662,6 +809,68 @@ impl ZarrStore for ServerZarrStore {
                         .get_or_fetch_size(&uri, || async {
                             match io.fetch_uri_size(&uri).await {
                                 Ok(size) => Ok(size),
+                                Err(err) => map_io_err(key_owned, err),
+                            }
+                        })
+                        .await
+                })
+            }
+        }
+    }
+
+    fn get_suffix_with_size<'a>(
+        &'a self,
+        key: &'a str,
+        suffix_bytes: u64,
+    ) -> BoxFuture<'a, Result<Option<(Vec<u8>, u64)>, ZarrError>> {
+        match self {
+            Self::Local(fs) => fs.get_suffix_with_size(key, suffix_bytes),
+            Self::Remote { base_uri, io } => {
+                let uri = format!("{base_uri}/{}", key.trim_start_matches('/'));
+                let io = Arc::clone(io);
+                let key_owned = key.to_string();
+                Box::pin(async move {
+                    let cache_key = format!("{uri}#suffix:{suffix_bytes}");
+                    zarr_shard_index_cache()
+                        .get_or_fetch(&cache_key, || async {
+                            // Fast path: 1-RTT HTTP/S3 `Range: bytes=-{suffix_bytes}` returning
+                            // both the footer bytes and `total_size` from `Content-Range`.
+                            match io.fetch_uri_suffix_with_size(&uri, suffix_bytes).await {
+                                Ok(Some((bytes, total_size))) => {
+                                    zarr_remote_chunk_cache().record_size(&uri, Some(total_size));
+                                    return Ok(Some((bytes, total_size)));
+                                }
+                                Ok(None) => {}
+                                Err(err) => return map_io_err(key_owned.clone(), err),
+                            }
+                            // Fallback for backends/origins without suffix-range support (e.g.
+                            // GCS/Azure or origins omitting `Content-Range` total length):
+                            // `HEAD` size + explicit byte-range GET.
+                            let Some(total_size) = zarr_remote_chunk_cache()
+                                .get_or_fetch_size(&uri, || async {
+                                    match io.fetch_uri_size(&uri).await {
+                                        Ok(sz) => Ok(sz),
+                                        Err(err) => map_io_err(key_owned.clone(), err),
+                                    }
+                                })
+                                .await?
+                            else {
+                                return Ok(None);
+                            };
+                            if total_size < suffix_bytes {
+                                return Err(ZarrError::Codec {
+                                    codec: "sharding_indexed".into(),
+                                    chunk_key: key_owned,
+                                    detail: format!(
+                                        "shard size {total_size} smaller than index size {suffix_bytes}"
+                                    ),
+                                });
+                            }
+                            match io
+                                .fetch_uri_range(&uri, total_size - suffix_bytes, total_size)
+                                .await
+                            {
+                                Ok(bytes) => Ok(Some((bytes, total_size))),
                                 Err(err) => map_io_err(key_owned, err),
                             }
                         })
@@ -2266,5 +2475,43 @@ mod tests {
                 wgs[i]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn shard_index_cache_deduplicates_concurrent_fetches_and_bounds_memory() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = Arc::new(ZarrShardIndexCache::new(64));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // 8 concurrent callers for the same shard footer should trigger exactly 1 upstream fetch.
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&cache);
+            let n = Arc::clone(&calls);
+            handles.push(tokio::spawn(async move {
+                c.get_or_fetch("https://example.com/c/0/0#suffix:16", || async move {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    Ok(Some((Bytes::from(vec![7u8; 16]), 4096)))
+                })
+                .await
+                .unwrap()
+            }));
+        }
+        for h in handles {
+            let (raw, tot) = h.await.unwrap().unwrap();
+            assert_eq!(raw.len(), 16);
+            assert_eq!(tot, 4096);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "singleflight must collapse 8 callers to 1 fetch");
+
+        // Overflow the 64-byte budget with 6× 16-byte entries and verify eviction bounds memory.
+        for i in 0..6 {
+            cache.put(Arc::from(format!("k{i}")), Bytes::from(vec![i as u8; 16]), 1024);
+        }
+        assert!(cache.map.len() <= 4, "LRU budget must cap entries to <= 4 (64B / 16B)");
+        cache.clear();
+        assert!(cache.map.is_empty());
     }
 }

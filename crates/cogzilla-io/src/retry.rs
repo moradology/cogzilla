@@ -169,6 +169,12 @@ where
             });
         }
 
+        let content_range_total = if status == 206 {
+            crate::backend::parse_content_range_total(&resp)
+        } else {
+            None
+        };
+
         let body_res = if let Some(cap) = eff_cap {
             read_response_capped(resp, cap).await
         } else {
@@ -181,10 +187,16 @@ where
                 metrics
                     .remote_bytes_fetched
                     .fetch_add(data.len() as u64, Ordering::Relaxed);
+                let total_size = if status == 206 {
+                    content_range_total
+                } else {
+                    Some(data.len() as u64)
+                };
                 return Ok(RangeResponse {
                     bytes: data,
                     etag: resp_etag,
                     last_modified: resp_lm,
+                    total_size,
                 });
             }
             Err(IoError::ResponseTooLarge { .. }) if status == 200 && spec.range.is_some() => {
