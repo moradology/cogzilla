@@ -10,7 +10,7 @@ use cogzilla_kernel::{
     render_bandmath, render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands,
     render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
 };
-use cogzilla_proj::{CoordPlan, tile_bounds_3857};
+use cogzilla_proj::tile_bounds_3857;
 
 use super::{
     BandRequest, EngineError, TileEngine, TileRequest, format_float_tile, needs_source_unscale,
@@ -53,9 +53,14 @@ pub(crate) fn cogs_share_base_grid(cogs: &[Arc<OpenedCog>]) -> bool {
         return true;
     }
     let p_gk = &cogs[0].index.geo_keys;
+    let p_rpc = &cogs[0].index.rpc;
     let n_ifds = cogs[0].index.ifds.len();
     cogs.iter().skip(1).all(|c| {
-        if c.index.ifds.len() != n_ifds || !geo_keys_match(&c.index.geo_keys, p_gk) {
+        if c.index.ifds.len() != n_ifds
+            || !geo_keys_match(&c.index.geo_keys, p_gk)
+            || &c.index.rpc != p_rpc
+            || c.index.has_geo_transform != cogs[0].index.has_geo_transform
+        {
             return false;
         }
         (0..n_ifds).all(|idx| {
@@ -128,8 +133,18 @@ impl TileEngine {
         cogs: &[Arc<OpenedCog>],
         req: &TileRequest,
     ) -> Result<Bytes, EngineError> {
+        self.render_multi_cog_tile_with_ortho(cogs, req, &crate::ortho::OrthoOptions::default())
+            .await
+    }
+
+    pub async fn render_multi_cog_tile_with_ortho(
+        &self,
+        cogs: &[Arc<OpenedCog>],
+        req: &TileRequest,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Bytes, EngineError> {
         if cogs.len() == 1 {
-            return self.render_tile(&cogs[0], req).await;
+            return self.render_tile_with_ortho(&cogs[0], req, ortho).await;
         }
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
@@ -162,7 +177,7 @@ impl TileEngine {
                     } else if kind != st {
                         kind = cogzilla_raster::SampleType::Float64;
                     }
-                    let plane_bytes = Box::pin(crate::stats::render_exact_f64_array(
+                    let plane_bytes = Box::pin(crate::stats::render_exact_f64_array_with_ortho(
                         self,
                         cog,
                         [minx, miny, maxx, maxy],
@@ -179,6 +194,7 @@ impl TileEngine {
                         true,
                         true,
                         true,
+                        ortho,
                     ))
                     .await?;
                     if plane_bytes.len() == n_px * 8 {
@@ -214,8 +230,8 @@ impl TileEngine {
             let mut raw_req = req.clone();
             raw_req.format = OutputFormat::RawF32;
             let raw = match raw_req.tile_size {
-                256 => self.render_multi_cog_sized::<256>(cogs, &raw_req).await?,
-                512 => self.render_multi_cog_sized::<512>(cogs, &raw_req).await?,
+                256 => self.render_multi_cog_sized_with_ortho::<256>(cogs, &raw_req, ortho).await?,
+                512 => self.render_multi_cog_sized_with_ortho::<512>(cogs, &raw_req, ortho).await?,
                 other => {
                     return Err(EngineError::BadRequest(format!(
                         "unsupported tile_size={other}, expected 256 or 512"
@@ -226,18 +242,19 @@ impl TileEngine {
             return Ok(format_float_tile(raw, nb, req.tile_size, req.format));
         }
         match req.tile_size {
-            256 => self.render_multi_cog_sized::<256>(cogs, req).await,
-            512 => self.render_multi_cog_sized::<512>(cogs, req).await,
+            256 => self.render_multi_cog_sized_with_ortho::<256>(cogs, req, ortho).await,
+            512 => self.render_multi_cog_sized_with_ortho::<512>(cogs, req, ortho).await,
             other => Err(EngineError::BadRequest(format!(
                 "unsupported tile_size={other}, expected 256 or 512"
             ))),
         }
     }
 
-    async fn render_multi_cog_sized<const N: usize>(
+    async fn render_multi_cog_sized_with_ortho<const N: usize>(
         &self,
         cogs: &[Arc<OpenedCog>],
         req: &TileRequest,
+        ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Bytes, EngineError> {
         if cogs.is_empty() || cogs.len() > 16 {
             return Err(EngineError::BadRequest(format!(
@@ -246,23 +263,14 @@ impl TileEngine {
             )));
         }
         let primary = &cogs[0];
-        let crs = self.get_or_build_crs(primary)?;
-        let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
-        let ifd_idx = primary.index.select_ifd(target_rx, target_ry);
-        validate_multi_cog_grid(cogs, ifd_idx)?;
-        let ifd = &primary.index.ifds[ifd_idx];
-
-        let Some(plan) = CoordPlan::<N>::build(
-            &crs,
-            &ifd.crs_to_pixel,
-            ifd.gcp_poly.as_deref(),
-            ifd.width,
-            ifd.height,
-            req.tile,
-        ) else {
+        let Some((_crs, ifd_idx, plan)) =
+            self.build_tile_plan_with_ortho::<N>(primary, req.tile, ortho).await?
+        else {
             self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
             return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
         };
+        validate_multi_cog_grid(cogs, ifd_idx)?;
+        let ifd = &primary.index.ifds[ifd_idx];
 
         let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
         let tile_pixel_size_m = (bx1 - bx0) / N as f64;

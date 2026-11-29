@@ -353,8 +353,38 @@ pub async fn sample_cog_points_at_ifd(
     nodata_override: Option<f32>,
     max_blocks: usize,
 ) -> Result<SampledPointMatrix, EngineError> {
+    sample_cog_points_at_ifd_with_ortho(
+        engine,
+        cog,
+        ifd_idx,
+        lonlat_pts,
+        selected_bands_1based,
+        resample,
+        unscale,
+        nodata_override,
+        max_blocks,
+        &crate::ortho::OrthoOptions::default(),
+    )
+    .await
+}
+
+/// [`sample_cog_points_at_ifd`] with explicit RPC00B height / DEM orthorectification options.
+#[allow(clippy::too_many_arguments)]
+pub async fn sample_cog_points_at_ifd_with_ortho(
+    engine: &TileEngine,
+    cog: &OpenedCog,
+    ifd_idx: usize,
+    lonlat_pts: &[(f64, f64)],
+    selected_bands_1based: Option<&[u16]>,
+    resample: ResampleMode,
+    unscale: bool,
+    nodata_override: Option<f32>,
+    max_blocks: usize,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<SampledPointMatrix, EngineError> {
     let mode = PointResample::from_mode(resample)?;
     let crs = engine.get_or_build_crs(cog)?;
+    let rpc_ctx = crate::ortho::resolve_cog_rpc(cog, ortho)?;
     let ifd = cog
         .index
         .ifds
@@ -379,6 +409,26 @@ pub async fn sample_cog_points_at_ifd(
     let max_neg_180 = crs.geographic_neg_180_max_lon(&ifd.pixel_to_crs, ifd.width);
     let ifd_w = ifd.width as i64;
     let ifd_h = ifd.height as i64;
+    let dem = if rpc_ctx.is_some() {
+        if let Some(ref dem_url) = ortho.dem_url {
+            Some(
+                crate::ortho::prefetch_dem_for_points(
+                    engine,
+                    dem_url,
+                    lonlat_pts,
+                    ortho.rpc_height_offset,
+                )
+                .await?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let full = cog.index.full_res();
+    let rpc_scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
+    let rpc_scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
 
     let mut pixel_coords: Vec<Option<(f64, f64)>> = Vec::with_capacity(lonlat_pts.len());
     let mut touched_tiles: HashSet<(u32, u32)> = HashSet::new();
@@ -388,19 +438,34 @@ pub async fn sample_cog_points_at_ifd(
             pixel_coords.push(None);
             continue;
         }
-        let q_lon = if let Some(lo) = min_0_360
-            && norm_lon < lo
-        {
-            norm_lon + 360.0
-        } else if let Some(hi) = max_neg_180
-            && norm_lon > hi
-        {
-            norm_lon - 360.0
+        let (col_f, row_f) = if let Some(ref resolved) = rpc_ctx {
+            use cogzilla_proj::ElevationSampler;
+            let elev = dem
+                .as_ref()
+                .and_then(|d| d.sample_lonlat(norm_lon, lat))
+                .unwrap_or(resolved.base_height);
+            resolved.model.forward_to_ifd_corner(
+                norm_lon,
+                lat,
+                elev,
+                rpc_scale_x,
+                rpc_scale_y,
+            )
         } else {
-            norm_lon
+            let q_lon = if let Some(lo) = min_0_360
+                && norm_lon < lo
+            {
+                norm_lon + 360.0
+            } else if let Some(hi) = max_neg_180
+                && norm_lon > hi
+            {
+                norm_lon - 360.0
+            } else {
+                norm_lon
+            };
+            let (sx, sy) = crs.from_lonlat_deg(q_lon, lat);
+            ifd.crs_to_pixel_pt(sx, sy)
         };
-        let (sx, sy) = crs.from_lonlat_deg(q_lon, lat);
-        let (col_f, row_f) = ifd.crs_to_pixel_pt(sx, sy);
         if collect_stencil_tiles(
             col_f,
             row_f,

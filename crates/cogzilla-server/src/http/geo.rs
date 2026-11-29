@@ -93,10 +93,18 @@ pub(crate) fn parse_coord_crs_with_epsg(raw: &str) -> Result<(cogzilla_proj::Crs
     Ok((model, code))
 }
 
-pub(super) fn dataset_native_crs_and_bounds(
+pub(super) fn dataset_native_crs_and_bounds_with_ortho(
     engine: &TileEngine,
     cog: &cogzilla_io::OpenedCog,
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<(cogzilla_proj::CrsModel, Option<u16>, [f64; 4]), EngineError> {
+    if let Some(resolved) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
+        let full = cog.index.full_res();
+        let rb = resolved
+            .model
+            .wgs84_bounds(full.width, full.height, resolved.base_height);
+        return Ok((cogzilla_proj::CrsModel::Geographic, Some(4326), rb));
+    }
     let crs = engine.get_or_build_crs(cog)?;
     let full = cog.index.full_res();
     let gk = &cog.index.geo_keys;
@@ -561,16 +569,38 @@ pub(crate) fn tile_box_intersects_cog(
 /// semantically exact `404 Not Found` on out-of-bounds `/cog/tiles` and `/stac/tiles` requests
 /// across all 13 TileMatrixSets). Uses an O(1) WGS84 fast-reject on Mercator/Geographic grids
 /// and an exact densified-outline footprint check whenever the cheap test is inconclusive.
-pub(super) fn tile_intersects_cog(
+pub(super) fn tile_intersects_cog_with_ortho(
     engine: &TileEngine,
     cog: &cogzilla_io::OpenedCog,
     tms: &str,
     tile: TileCoord,
     buffer: f32,
     tile_size: u32,
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<bool, EngineError> {
-    let crs = engine.get_or_build_crs(cog)?;
     let full = cog.index.full_res();
+    if let Some(resolved) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
+        let (dst_crs, tb) = if let Some(tms_def) = crate::tms::lookup_tms(tms) {
+            let Some(tb) = tms_def.tile_bounds(tile.z, tile.x, tile.y, buffer, tile_size) else {
+                return Ok(false);
+            };
+            (tms_def.crs_model()?, tb)
+        } else {
+            (
+                cogzilla_proj::CrsModel::Epsg3857,
+                web_mercator_buffered_3857_bbox(tile.z, tile.x, tile.y, buffer, tile_size),
+            )
+        };
+        return Ok(crate::ortho::tile_box_intersects_rpc(
+            &resolved.model,
+            full.width,
+            full.height,
+            resolved.base_height,
+            &dst_crs,
+            tb,
+        ));
+    }
+    let crs = engine.get_or_build_crs(cog)?;
     let [cw, cs, ce, cn] = crs.wgs84_bounds(
         &full.pixel_to_crs,
         full.gcp_poly.as_deref(),

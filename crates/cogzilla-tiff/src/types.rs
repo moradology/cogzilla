@@ -268,12 +268,18 @@ impl IfdMeta {
 pub struct CogIndex {
     pub byte_order: ByteOrder,
     pub is_bigtiff: bool,
-    /// False for ungeoreferenced TIFFs (no GeoTransform and no GCPs); pixel-space routes
+    /// False for ungeoreferenced TIFFs (no GeoTransform, GCPs, or valid RPCs); pixel-space routes
     /// (`/cog/info`, `/cog/preview`, `GET /cog/statistics`, `/cog/validate`) work while geographic
     /// routes return 400.
     pub is_georeferenced: bool,
-    /// True when the primary IFD carries `RPCCoefficientTag` (TIFF tag 50844).
+    /// True when the primary IFD has an explicit GeoTransform (`ModelPixelScale`/`ModelTiepoint` or
+    /// `ModelTransformation`) or GCPs (`>= 3` tiepoints). False for RPC-only and ungeoreferenced TIFFs.
+    pub has_geo_transform: bool,
+    /// True when the primary IFD carries `RPCCoefficientTag` (TIFF tag 50844) or `GDAL_METADATA` `domain="RPC"`.
     pub has_rpc: bool,
+    /// Parsed & validated RPC00B rational polynomial camera model (from Tag 50844, Tag 42112,
+    /// `.RPB` sidecar, or STAC `rpc:*` fallback).
+    pub rpc: Option<Box<crate::rpc::RpcCoeffs>>,
     /// Byte offset of the main (first) IFD read from the TIFF/BigTIFF header.
     pub main_ifd_offset: u64,
     /// Byte offsets of each image IFD corresponding 1:1 with `ifds`.
@@ -330,5 +336,42 @@ impl CogIndex {
             }
         }
         best
+    }
+
+    /// Attach or override `RpcCoeffs` (e.g. from STAC `rpc:*` metadata or a `.RPB` sidecar).
+    /// When the TIFF has no GeoTransform/GCPs, promotes `is_georeferenced = true` and populates
+    /// nominal degrees-per-pixel tangent transforms across IFDs so `select_ifd` picks overviews accurately.
+    pub fn attach_rpc(&mut self, rpc: crate::rpc::RpcCoeffs) {
+        if !rpc.is_valid() {
+            return;
+        }
+        self.has_rpc = true;
+        if !self.has_geo_transform
+            && let Some(base_aff) = rpc.nominal_tangent_affine()
+            && !self.ifds.is_empty()
+        {
+            self.is_georeferenced = true;
+            let bw = self.ifds[0].width.max(1) as f64;
+            let bh = self.ifds[0].height.max(1) as f64;
+            let mut updated: Vec<IfdMeta> = self.ifds.iter().cloned().collect();
+            for ifd in &mut updated {
+                let scale_x = bw / (ifd.width.max(1) as f64);
+                let scale_y = bh / (ifd.height.max(1) as f64);
+                let aff = Affine2D {
+                    a: base_aff.a * scale_x,
+                    b: base_aff.b * scale_y,
+                    c: base_aff.c,
+                    d: base_aff.d * scale_x,
+                    e: base_aff.e * scale_y,
+                    f: base_aff.f,
+                };
+                if let Some(inv) = aff.invert() {
+                    ifd.pixel_to_crs = aff;
+                    ifd.crs_to_pixel = inv;
+                }
+            }
+            self.ifds = updated.into();
+        }
+        self.rpc = Some(Box::new(rpc));
     }
 }

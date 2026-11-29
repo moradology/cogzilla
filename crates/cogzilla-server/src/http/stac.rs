@@ -73,16 +73,19 @@ fn asset_crs_and_bounds(
     engine: &TileEngine,
     asset: &StacRasterAsset,
 ) -> Result<(cogzilla_proj::CrsModel, u32, u32, [f64; 4], f64, Option<u16>, Option<[f64; 4]>), EngineError> {
+    asset_crs_and_bounds_with_ortho(engine, asset, &crate::ortho::OrthoOptions::default())
+}
+
+fn asset_crs_and_bounds_with_ortho(
+    engine: &TileEngine,
+    asset: &StacRasterAsset,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<(cogzilla_proj::CrsModel, u32, u32, [f64; 4], f64, Option<u16>, Option<[f64; 4]>), EngineError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
             let crs = engine.get_or_build_crs(cog)?;
             let full = cog.index.full_res();
-            let wgs84 = crs.wgs84_bounds(
-                &full.pixel_to_crs,
-                full.gcp_poly.as_deref(),
-                full.width,
-                full.height,
-            );
+            let wgs84 = crate::ortho::cog_wgs84_bounds_with_ortho(engine, cog, ortho)?;
             let coarsest = cog.index.ifds.last().unwrap();
             let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
                 .max(full.height as f64 / coarsest.height.max(1) as f64);
@@ -117,21 +120,18 @@ fn asset_zoom_range(
     engine: &TileEngine,
     asset: &StacRasterAsset,
     tms: &crate::tms::TmsDef,
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<(u8, u8), EngineError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
-            let crs = engine.get_or_build_crs(cog)?;
-            let full = cog.index.full_res();
-            let coarsest = cog.index.ifds.last().unwrap();
-            let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
-                .max(full.height as f64 / coarsest.height.max(1) as f64);
-            Ok(tms.zoom_range_for_cog(&crs, &full.pixel_to_crs, full.width, full.height, ov_factor))
+            crate::ortho::cog_tms_zoom_range_with_ortho(engine, cog, tms.id, ortho)
         }
         StacRasterAsset::Zarr(z) => Ok(crate::http::zarr::zarr_zoom_range(tms, z)),
     }
 }
 
-fn primary_query_dims(
+#[allow(clippy::too_many_arguments)]
+fn primary_query_dims_with_ortho(
     engine: &TileEngine,
     asset: &StacRasterAsset,
     dst_crs: &cogzilla_proj::CrsModel,
@@ -140,10 +140,11 @@ fn primary_query_dims(
     max_size: u32,
     req_w: Option<u32>,
     req_h: Option<u32>,
+    ortho: &crate::ortho::OrthoOptions,
 ) -> (u32, u32) {
     match asset {
         StacRasterAsset::Cog(cog) => {
-            resolve_bbox_query_dims(engine, cog, dst_crs, src_wgs84, dst_bbox, max_size, req_w, req_h)
+            resolve_bbox_query_dims_with_ortho(engine, cog, dst_crs, src_wgs84, dst_bbox, max_size, req_w, req_h, ortho)
         }
         StacRasterAsset::Zarr(_) => {
             let (dw, dh) = aspect_preserving_dims(dst_bbox, max_size);
@@ -208,19 +209,13 @@ fn asset_info_json(
     engine: &TileEngine,
     asset: &StacRasterAsset,
     bounds_crs: Option<&(cogzilla_proj::CrsModel, u16)>,
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, EngineError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
-            let mut info = build_cog_info(engine, cog)?;
+            let mut info = build_cog_info_with_ortho(engine, cog, ortho)?;
             if bounds_crs.is_some() {
-                let crs = engine.get_or_build_crs(cog)?;
-                let full = cog.index.full_res();
-                let wgs84 = crs.wgs84_bounds(
-                    &full.pixel_to_crs,
-                    full.gcp_poly.as_deref(),
-                    full.width,
-                    full.height,
-                );
+                let wgs84 = crate::ortho::cog_wgs84_bounds_with_ortho(engine, cog, ortho)?;
                 apply_info_bounds_crs(&mut info, wgs84, bounds_crs)?;
             }
             Ok(info)
@@ -235,6 +230,7 @@ fn asset_info_json(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn asset_intersects_tile(
     engine: &TileEngine,
     asset: &StacRasterAsset,
@@ -244,9 +240,10 @@ async fn asset_intersects_tile(
     tile_size: u32,
     dst_crs: &cogzilla_proj::CrsModel,
     tile_bbox: [f64; 4],
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<bool, EngineError> {
     match asset {
-        StacRasterAsset::Cog(cog) => tile_intersects_cog(engine, cog, tms, coord, buffer, tile_size),
+        StacRasterAsset::Cog(cog) => tile_intersects_cog_with_ortho(engine, cog, tms, coord, buffer, tile_size, ortho),
         StacRasterAsset::Zarr(z) => Ok(crate::http::zarr::zarr_asset_covers_bbox(z, dst_crs, tile_bbox)),
     }
 }
@@ -308,11 +305,12 @@ async fn compute_epochs_wgs84_bounds(
     )>,
     pq: &ParsedQuery,
 ) -> Result<[f64; 4], EngineError> {
+    let ortho = pq.ortho_options();
     if items.len() <= 1 {
         let item = items
             .first()
             .ok_or_else(|| EngineError::BadRequest("missing STAC item".into()))?;
-        if let Some(b) = item.bbox {
+        if let Some(b) = item.bbox.filter(|_| !ortho.is_explicitly_requested()) {
             return Ok(b);
         }
         let union_bounds = |assets: &[StacRasterAsset]| -> Result<[f64; 4], EngineError> {
@@ -323,7 +321,7 @@ async fn compute_epochs_wgs84_bounds(
                 f64::NEG_INFINITY,
             ];
             for asset in assets {
-                let b = asset.wgs84_bounds(engine)?;
+                let b = asset.wgs84_bounds_with_ortho(engine, &ortho)?;
                 acc[0] = acc[0].min(b[0]);
                 acc[1] = acc[1].min(b[1]);
                 acc[2] = acc[2].max(b[2]);
@@ -396,7 +394,7 @@ async fn compute_epochs_wgs84_bounds(
         if let Some((assets, epochs, _, _)) = pre_resolved {
             for (asset, &ep) in assets.iter().zip(epochs) {
                 if ep == epoch {
-                    let b = asset.wgs84_bounds(engine)?;
+                    let b = asset.wgs84_bounds_with_ortho(engine, &ortho)?;
                     acc[0] = acc[0].min(b[0]);
                     acc[1] = acc[1].min(b[1]);
                     acc[2] = acc[2].max(b[2]);
@@ -423,7 +421,7 @@ async fn compute_epochs_wgs84_bounds(
             )
             .await?;
             for asset in &resolved.as_polymorphic() {
-                let b = asset.wgs84_bounds(engine)?;
+                let b = asset.wgs84_bounds_with_ortho(engine, &ortho)?;
                 acc[0] = acc[0].min(b[0]);
                 acc[1] = acc[1].min(b[1]);
                 acc[2] = acc[2].max(b[2]);
@@ -462,7 +460,7 @@ fn check_epochs_intersect_wgs84(
         if epoch_hit[pos] {
             continue;
         }
-        if let Ok(b) = asset.wgs84_bounds(engine)
+        if let Ok(b) = asset.wgs84_bounds_with_ortho(engine, &crate::ortho::OrthoOptions::default())
             && wgs84_boxes_intersect(b, query_wgs)
         {
             epoch_hit[pos] = true;
@@ -482,6 +480,7 @@ fn check_epochs_intersect_wgs84(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn check_epochs_intersect_tile(
     engine: &TileEngine,
     assets: &[StacRasterAsset],
@@ -494,11 +493,12 @@ async fn check_epochs_intersect_tile(
     tile_size: u32,
     dst_crs: &cogzilla_proj::CrsModel,
     tile_bbox: [f64; 4],
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<bool, EngineError> {
     let mut epoch_hit = vec![false; referenced_epochs.len()];
     let mut any_intersects = false;
     for (idx, asset) in assets.iter().enumerate() {
-        if asset_intersects_tile(engine, asset, tms, coord, buffer, tile_size, dst_crs, tile_bbox)
+        if asset_intersects_tile(engine, asset, tms, coord, buffer, tile_size, dst_crs, tile_bbox, ortho)
             .await?
         {
             any_intersects = true;
@@ -837,10 +837,11 @@ where
 
         // GET /stac/info?url=item.json&assets=...
         (Method::GET, ["info"]) => async {
+            let ortho = pq.ortho_options();
             let raw = resolve_stac_epochs_raw(&engine, &stac_source, &pq, None, None, false).await?;
             let mut map = serde_json::Map::new();
             for (name, asset) in raw.names.into_iter().zip(raw.resolved.as_polymorphic()) {
-                map.insert(name, asset_info_json(&engine, &asset, pq.bounds_crs.as_ref())?);
+                map.insert(name, asset_info_json(&engine, &asset, pq.bounds_crs.as_ref(), &ortho)?);
             }
             Ok((Bytes::from(serde_json::Value::Object(map).to_string()), "application/json"))
         }
@@ -848,11 +849,12 @@ where
 
         // GET /stac/info.geojson?url=item.json&assets=...
         (Method::GET, ["info.geojson"]) => async {
+            let ortho = pq.ortho_options();
             let raw = resolve_stac_epochs_raw(&engine, &stac_source, &pq, None, None, false).await?;
             let assets = raw.resolved.as_polymorphic();
             let mut props = serde_json::Map::new();
             for (name, asset) in raw.names.iter().zip(&assets) {
-                props.insert(name.clone(), asset_info_json(&engine, asset, pq.bounds_crs.as_ref())?);
+                props.insert(name.clone(), asset_info_json(&engine, asset, pq.bounds_crs.as_ref(), &ortho)?);
             }
             let geom = if raw.items.len() == 1 {
                 raw.items[0].geometry.clone().unwrap_or_else(|| {
@@ -1754,6 +1756,7 @@ where
 
         // GET /stac/{tms}/tilejson.json, /stac/tilejson.json, /stac/{tms}/map.html, /stac/map.html
         (Method::GET, [_, "tilejson.json"]) | (Method::GET, ["tilejson.json"]) => async {
+            let ortho = pq.ortho_options();
             let tms = if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" };
             let raw = resolve_stac_epochs_raw(
                 &engine,
@@ -1766,7 +1769,7 @@ where
             .await?;
             let assets = raw.resolved.as_polymorphic();
             let mut tj = match &assets[0] {
-                StacRasterAsset::Cog(cog) => build_tilejson(&engine, cog, host, tms, raw_query)?,
+                StacRasterAsset::Cog(cog) => build_tilejson_with_ortho(&engine, cog, host, tms, raw_query, &ortho)?,
                 StacRasterAsset::Zarr(z) => {
                     let tms_def = crate::tms::lookup_tms(tms)
                         .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
@@ -1904,6 +1907,7 @@ where
         .await,
         // GET /stac/map (OGC API - Maps)
         (Method::GET, ["map"]) => async {
+            let ortho = pq.ortho_options();
             let mut pq_stac = pq;
             let r = resolve_stac_epochs_for_render(
                 &engine,
@@ -1980,9 +1984,9 @@ where
             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &bands)?;
             let cf = pq_stac.parse_color_formula()?;
             let resample = primary_resample(&engine, &pq_stac, &assets[0], dst_epsg);
-            let data = render_stac_raster_bbox_opt(
+            let data = render_stac_raster_bbox_opt_with_ortho(
                 &engine, &assets, slot_bands.as_deref(), out_bbox, &dst_crs, false, out_w, out_h, None, &bands, resample, fmt,
-                pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
             )
             .await?;
             let data = wrap_geotiff_fmt(
@@ -2002,6 +2006,7 @@ where
         .await,
         (Method::GET, [_, "WMTSCapabilities.xml"]) | (Method::GET, ["WMTSCapabilities.xml"]) => {
             async {
+                let ortho = pq.ortho_options();
                 let explicit_tms = (sub.len() == 2).then_some(sub[0]);
                 if let Some(tms) = explicit_tms
                     && crate::tms::lookup_tms(tms).is_none()
@@ -2019,7 +2024,7 @@ where
                 .await?;
                 let assets = raw.resolved.as_polymorphic();
                 let (_crs, _width, _height, _wgs84, _ov_factor, _, _) =
-                    asset_crs_and_bounds(&engine, &assets[0])?;
+                    asset_crs_and_bounds_with_ortho(&engine, &assets[0], &ortho)?;
                 let bounds = compute_epochs_wgs84_bounds(
                     &engine,
                     &raw.items,
@@ -2046,9 +2051,9 @@ where
                 let tile_q = filter_tile_template_query(raw_query);
                 let xml = if let Some(tms) = explicit_tms {
                     let (def_min, def_max) = if let Some(tms_def) = crate::tms::lookup_tms(tms) {
-                        asset_zoom_range(&engine, &assets[0], tms_def)?
+                        asset_zoom_range(&engine, &assets[0], tms_def, &ortho)?
                     } else if let Some(tms_def) = crate::tms::lookup_tms("WebMercatorQuad") {
-                        asset_zoom_range(&engine, &assets[0], tms_def)?
+                        asset_zoom_range(&engine, &assets[0], tms_def, &ortho)?
                     } else {
                         (0, 24)
                     };
@@ -2071,7 +2076,7 @@ where
                 } else {
                     let mut entries: Vec<(&str, u8, u8)> = Vec::with_capacity(crate::tms::ALL_TMS.len());
                     for t in crate::tms::ALL_TMS {
-                        let (dmin, dmax) = asset_zoom_range(&engine, &assets[0], t)?;
+                        let (dmin, dmax) = asset_zoom_range(&engine, &assets[0], t, &ortho)?;
                         let (z0, z1) = resolve_zoom_range(dmin, dmax, pq.minzoom, pq.maxzoom);
                         entries.push((t.id, z0, z1));
                     }
@@ -2250,6 +2255,7 @@ where
                             true,
                         );
                     }
+                    let ortho = pq_stac.ortho_options();
                     let tms_def_tile = crate::tms::lookup_tms(tms);
                     let tile_bbox_chk = tms_def_tile
                         .and_then(|d| d.tile_bounds(z, x, y, pq_stac.buffer, treq.tile_size))
@@ -2269,13 +2275,11 @@ where
                         treq.tile_size,
                         &tile_crs_chk,
                         tile_bbox_chk,
+                        &ortho,
                     )
                     .await?;
                     if !intersects {
-                        let full = cogs[0].index.full_res();
-                        let b = engine
-                            .get_or_build_crs(&cogs[0])
-                            .map(|c| c.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height))
+                        let b = crate::ortho::cog_wgs84_bounds_with_ortho(&engine, &cogs[0], &ortho)
                             .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
                         return Err(EngineError::NotFound(format!(
                             "Tile {tms}/{z}/{x}/{y} is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
@@ -2335,7 +2339,7 @@ where
                                     ))
                                 })?;
                             let dst_crs = tms_def.crs_model()?;
-                            let d = render_stac_bbox_opt(
+                            let d = render_stac_bbox_opt_with_ortho(
                                 &engine,
                                 &cogs,
                                 slot_bands.as_deref(),
@@ -2353,6 +2357,7 @@ where
                                 cf.as_ref(),
                                 pq_stac.return_mask,
                                 pq_stac.unscale,
+                                &ortho,
                             )
                             .await?;
                             (d, bbox, tms_def.epsg)
@@ -2364,7 +2369,7 @@ where
                                 pq_stac.buffer,
                                 treq.tile_size,
                             );
-                            let d = render_stac_bbox_opt(
+                            let d = render_stac_bbox_opt_with_ortho(
                                 &engine,
                                 &cogs,
                                 slot_bands.as_deref(),
@@ -2382,6 +2387,7 @@ where
                                 cf.as_ref(),
                                 pq_stac.return_mask,
                                 pq_stac.unscale,
+                                &ortho,
                             )
                             .await?;
                             (d, bbox_3857, 3857u16)
@@ -2427,7 +2433,7 @@ where
                         let cf = pq_stac.parse_color_formula()?;
                         let orig_format = treq.format;
                         treq.format = OutputFormat::RawRgba;
-                        let raw = engine.render_multi_cog_tile(&cogs, &treq).await?;
+                        let raw = engine.render_multi_cog_tile_with_ortho(&cogs, &treq, &ortho).await?;
                         let dim = treq.tile_size as usize;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
                         if auto_fmt {
@@ -2462,7 +2468,7 @@ where
                             Ok((data, ct, auto_etag))
                         }
                     } else {
-                        let data = engine.render_multi_cog_tile(&cogs, &treq).await?;
+                        let data = engine.render_multi_cog_tile_with_ortho(&cogs, &treq, &ortho).await?;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
                         let (out_bytes, out_ct) = finalize_image_output(
                             data,
@@ -2481,6 +2487,7 @@ where
                     }
                         } else {
                             let assets = r.assets;
+                            let ortho = pq_stac.ortho_options();
                             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
                             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
                             let st = widest_sample_type(&assets);
@@ -2539,11 +2546,12 @@ where
                                 treq.tile_size,
                                 &dst_crs,
                                 bbox,
+                                &ortho,
                             )
                             .await?;
                             if !intersects {
                                 let b = assets[0]
-                                    .wgs84_bounds(&engine)
+                                    .wgs84_bounds_with_ortho(&engine, &ortho)
                                     .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
                                 return Err(EngineError::NotFound(format!(
                                     "Tile {tms}/{z}/{x}/{y} is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
@@ -2559,7 +2567,7 @@ where
                             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &treq.bands)?;
                             let cf = pq_stac.parse_color_formula()?;
                             let out_dim = (treq.tile_size as f32 + 2.0 * pq_stac.buffer).round() as u32;
-                            let data = render_stac_raster_bbox_opt(
+                            let data = render_stac_raster_bbox_opt_with_ortho(
                                 &engine,
                                 &assets,
                                 slot_bands.as_deref(),
@@ -2577,6 +2585,7 @@ where
                                 cf.as_ref(),
                                 pq_stac.return_mask,
                                 pq_stac.unscale,
+                                &ortho,
                             )
                             .await?;
                             if item_auto_format
@@ -2650,6 +2659,7 @@ where
         }
         .await,
         (Method::GET, ["point", coord]) => async {
+            let ortho = pq.ortho_options();
             let Some((x, y)) = parse_point_coord(coord) else {
                 return Err(EngineError::BadRequest("expected /stac/point/{lon},{lat}".into()));
             };
@@ -2775,9 +2785,10 @@ where
                 let eng = engine.clone();
                 let unscale = pq.unscale;
                 let nodata = pq.nodata;
+                let ortho_i = ortho.clone();
                 set.spawn(async move {
                     let pt = match asset {
-                        StacRasterAsset::Cog(cog) => query_point(&eng, &cog, lon, lat, unscale, nodata).await?,
+                        StacRasterAsset::Cog(cog) => query_point_with_ortho(&eng, &cog, lon, lat, unscale, nodata, &ortho_i).await?,
                         StacRasterAsset::Zarr(zarr) => {
                             crate::http::zarr::query_zarr_point_value(&zarr, lon, lat, x, y, unscale, nodata).await?
                         }
@@ -3000,6 +3011,7 @@ where
 
         // GET /stac/preview[/{w}x{h}][.{ext}]
         (Method::GET, [p]) if *p == "preview" || p.starts_with("preview.") => async {
+            let ortho = pq.ortho_options();
             let ext_opt = p.strip_prefix("preview.");
             let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
             let mut pq_stac = pq;
@@ -3022,7 +3034,12 @@ where
             let grid_asset = target_grid_asset(&assets, &bands);
             let first_cog = grid_asset.as_cog().map(|c| c.as_ref());
             let (crs, full_w, full_h, prim_wgs, _, nat_epsg, nat_bbox_opt) =
-                asset_crs_and_bounds(&engine, grid_asset)?;
+                asset_crs_and_bounds_with_ortho(&engine, grid_asset, &ortho)?;
+            let rpc_active = first_cog
+                .map(|c| crate::ortho::resolve_cog_rpc(c, &ortho))
+                .transpose()?
+                .flatten()
+                .is_some();
             let bbox = if multi_epoch {
                 compute_epochs_wgs84_bounds(
                     &engine,
@@ -3065,12 +3082,12 @@ where
             };
             let (data, out_bbox, out_w, out_h, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = pq_stac.dst_crs {
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
-                let (out_w, out_h) = primary_query_dims(&engine, grid_asset, dst_crs, bbox, dst_bbox, pq_stac.max_size, pq_stac.width, pq_stac.height);
+                let (out_w, out_h) = primary_query_dims_with_ortho(&engine, grid_asset, dst_crs, bbox, dst_bbox, pq_stac.max_size, pq_stac.width, pq_stac.height, &ortho);
                 let rs = primary_resample(&engine, &pq_stac, grid_asset, dst_epsg);
-                let d = render_stac_raster_bbox_opt(
+                let d = render_stac_raster_bbox_opt_with_ortho(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, dst_crs, false, out_w, out_h, None, &bands,
                     rs, fmt, pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(),
-                    pq_stac.return_mask, pq_stac.unscale,
+                    pq_stac.return_mask, pq_stac.unscale, &ortho,
                 )
                 .await?;
                 (d, dst_bbox, out_w, out_h, dst_epsg)
@@ -3103,28 +3120,30 @@ where
                     StacRasterAsset::Cog(_) => true,
                     StacRasterAsset::Zarr(z) => z.geo.is_regular(),
                 };
-                if ct == GEOTIFF_CONTENT_TYPE && nat_epsg.is_none() {
+                if (ct == GEOTIFF_CONTENT_TYPE && (nat_epsg.is_none() || rpc_active))
+                    || (rpc_active && ortho.is_explicitly_requested())
+                {
                     let rs = primary_resample(&engine, &pq_stac, grid_asset, 4326);
-                    let d = render_stac_raster_bbox_opt(
+                    let d = render_stac_raster_bbox_opt_with_ortho(
                         &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Geographic, false, out_w, out_h, None, &bands,
                         rs, fmt, pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(),
-                        pq_stac.return_mask, pq_stac.unscale,
+                        pq_stac.return_mask, pq_stac.unscale, &ortho,
                     )
                     .await?;
                     (d, bbox, out_w, out_h, 4326)
                 } else if ct == GEOTIFF_CONTENT_TYPE && !north_up_aligned {
                     let epsg = nat_epsg.unwrap_or(4326);
-                    let d = render_stac_raster_bbox_opt(
+                    let d = render_stac_raster_bbox_opt_with_ortho(
                         &engine, &assets, slot_bands.as_deref(), nat_bbox, &crs, false, out_w, out_h, None, &bands,
                         pq_stac.resample, fmt, pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(),
-                        pq_stac.return_mask, pq_stac.unscale,
+                        pq_stac.return_mask, pq_stac.unscale, &ortho,
                     )
                     .await?;
                     (d, nat_bbox, out_w, out_h, epsg)
                 } else {
-                    let d = render_stac_raster_bbox_opt(
+                    let d = render_stac_raster_bbox_opt_with_ortho(
                         &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Geographic, true, out_w, out_h, None, &bands, pq_stac.resample, fmt,
-                        pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                        pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
                     )
                     .await?;
                     (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
@@ -3148,6 +3167,7 @@ where
         }
         .await,
         (Method::GET, ["preview", dims_ext]) => async {
+            let ortho = pq.ortho_options();
             let (out_w, out_h, ext_opt) = parse_wxh_ext(dims_ext).map_err(EngineError::BadRequest)?;
             let mut pq_stac = pq;
             let r = resolve_stac_epochs_for_render(
@@ -3169,7 +3189,12 @@ where
             let grid_asset = target_grid_asset(&assets, &bands);
             let first_cog = grid_asset.as_cog().map(|c| c.as_ref());
             let (crs, _, _, prim_wgs, _, nat_epsg, nat_bbox_opt) =
-                asset_crs_and_bounds(&engine, grid_asset)?;
+                asset_crs_and_bounds_with_ortho(&engine, grid_asset, &ortho)?;
+            let rpc_active = first_cog
+                .map(|c| crate::ortho::resolve_cog_rpc(c, &ortho))
+                .transpose()?
+                .flatten()
+                .is_some();
             let bbox = if multi_epoch {
                 compute_epochs_wgs84_bounds(
                     &engine,
@@ -3209,10 +3234,10 @@ where
             let (data, out_bbox, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = pq_stac.dst_crs {
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
                 let rs = primary_resample(&engine, &pq_stac, grid_asset, dst_epsg);
-                let d = render_stac_raster_bbox_opt(
+                let d = render_stac_raster_bbox_opt_with_ortho(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, dst_crs, false, out_w, out_h, None, &bands,
                     rs, fmt, pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(),
-                    pq_stac.return_mask, pq_stac.unscale,
+                    pq_stac.return_mask, pq_stac.unscale, &ortho,
                 )
                 .await?;
                 (d, dst_bbox, dst_epsg)
@@ -3239,28 +3264,30 @@ where
                     StacRasterAsset::Cog(_) => true,
                     StacRasterAsset::Zarr(z) => z.geo.is_regular(),
                 };
-                if ct == GEOTIFF_CONTENT_TYPE && nat_epsg.is_none() {
+                if (ct == GEOTIFF_CONTENT_TYPE && (nat_epsg.is_none() || rpc_active))
+                    || (rpc_active && ortho.is_explicitly_requested())
+                {
                     let rs = primary_resample(&engine, &pq_stac, grid_asset, 4326);
-                    let d = render_stac_raster_bbox_opt(
+                    let d = render_stac_raster_bbox_opt_with_ortho(
                         &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Geographic, false, out_w, out_h, None, &bands,
                         rs, fmt, pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(),
-                        pq_stac.return_mask, pq_stac.unscale,
+                        pq_stac.return_mask, pq_stac.unscale, &ortho,
                     )
                     .await?;
                     (d, bbox, 4326)
                 } else if ct == GEOTIFF_CONTENT_TYPE && !north_up_aligned {
                     let epsg = nat_epsg.unwrap_or(4326);
-                    let d = render_stac_raster_bbox_opt(
+                    let d = render_stac_raster_bbox_opt_with_ortho(
                         &engine, &assets, slot_bands.as_deref(), nat_bbox, &crs, false, out_w, out_h, None, &bands,
                         pq_stac.resample, fmt, pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(),
-                        pq_stac.return_mask, pq_stac.unscale,
+                        pq_stac.return_mask, pq_stac.unscale, &ortho,
                     )
                     .await?;
                     (d, nat_bbox, epsg)
                 } else {
-                    let d = render_stac_raster_bbox_opt(
+                    let d = render_stac_raster_bbox_opt_with_ortho(
                         &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Geographic, true, out_w, out_h, None, &bands, pq_stac.resample, fmt,
-                        pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                        pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
                     )
                     .await?;
                     (d, nat_bbox, nat_epsg.unwrap_or(4326))
@@ -3284,6 +3311,7 @@ where
 
         // GET /stac/bbox/{minx},{miny},{maxx},{maxy}[/{w}x{h}][.{ext}]
         (Method::GET, ["bbox", bbox_seg]) => async {
+            let ortho = pq.ortho_options();
             let Some((raw_bbox, ext_opt)) = parse_bbox4(bbox_seg) else {
                 return Err(EngineError::BadRequest("invalid bbox".into()));
             };
@@ -3345,11 +3373,11 @@ where
                     reproject_wgs84_bounds(wgs_bbox_src, &dst_crs)?
                 };
                 let grid_asset = target_grid_asset(&assets, &bands);
-                let (out_w, out_h) = primary_query_dims(&engine, grid_asset, &dst_crs, wgs_bbox_src, dst_bbox, bbox_max, pq_stac.width, pq_stac.height);
+                let (out_w, out_h) = primary_query_dims_with_ortho(&engine, grid_asset, &dst_crs, wgs_bbox_src, dst_bbox, bbox_max, pq_stac.width, pq_stac.height, &ortho);
                 let resample = primary_resample(&engine, &pq_stac, grid_asset, dst_epsg);
-                let d = render_stac_raster_bbox_opt(
+                let d = render_stac_raster_bbox_opt_with_ortho(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, &dst_crs, false, out_w, out_h, None, &bands, resample, fmt,
-                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
                 )
                 .await?;
                 (d, dst_bbox, out_w, out_h, dst_epsg)
@@ -3360,31 +3388,31 @@ where
                     reproject_wgs84_bounds(wgs_bbox_src, dst_crs)?
                 };
                 let grid_asset = target_grid_asset(&assets, &bands);
-                let (out_w, out_h) = primary_query_dims(&engine, grid_asset, dst_crs, wgs_bbox_src, dst_bbox, bbox_max, pq_stac.width, pq_stac.height);
+                let (out_w, out_h) = primary_query_dims_with_ortho(&engine, grid_asset, dst_crs, wgs_bbox_src, dst_bbox, bbox_max, pq_stac.width, pq_stac.height, &ortho);
                 let resample = primary_resample(&engine, &pq_stac, grid_asset, dst_epsg);
-                let d = render_stac_raster_bbox_opt(
+                let d = render_stac_raster_bbox_opt_with_ortho(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, dst_crs, false, out_w, out_h, None, &bands, resample, fmt,
-                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
                 )
                 .await?;
                 (d, dst_bbox, out_w, out_h, dst_epsg)
             } else if pq_stac.coord_crs_3857 {
                 let grid_asset = target_grid_asset(&assets, &bands);
-                let (out_w, out_h) = primary_query_dims(&engine, grid_asset, &cogzilla_proj::CrsModel::Epsg3857, wgs_bbox_src, bbox, bbox_max, pq_stac.width, pq_stac.height);
+                let (out_w, out_h) = primary_query_dims_with_ortho(&engine, grid_asset, &cogzilla_proj::CrsModel::Epsg3857, wgs_bbox_src, bbox, bbox_max, pq_stac.width, pq_stac.height, &ortho);
                 let resample = primary_resample(&engine, &pq_stac, grid_asset, 3857);
-                let d = render_stac_raster_bbox_opt(
+                let d = render_stac_raster_bbox_opt_with_ortho(
                     &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Epsg3857, false, out_w, out_h, None, &bands, resample, fmt,
-                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
                 )
                 .await?;
                 (d, bbox, out_w, out_h, 3857u16)
             } else {
                 let grid_asset = target_grid_asset(&assets, &bands);
-                let (out_w, out_h) = primary_query_dims(&engine, grid_asset, &cogzilla_proj::CrsModel::Geographic, wgs_bbox_src, wgs_bbox_src, bbox_max, pq_stac.width, pq_stac.height);
+                let (out_w, out_h) = primary_query_dims_with_ortho(&engine, grid_asset, &cogzilla_proj::CrsModel::Geographic, wgs_bbox_src, wgs_bbox_src, bbox_max, pq_stac.width, pq_stac.height, &ortho);
                 let resample = primary_resample(&engine, &pq_stac, grid_asset, 4326);
-                let d = render_stac_raster_bbox_opt(
+                let d = render_stac_raster_bbox_opt_with_ortho(
                     &engine, &assets, slot_bands.as_deref(), wgs_bbox_src, &cogzilla_proj::CrsModel::Geographic, false, out_w, out_h, None, &bands, resample, fmt,
-                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
                 )
                 .await?;
                 (d, wgs_bbox_src, out_w, out_h, 4326u16)
@@ -3407,6 +3435,7 @@ where
         }
         .await,
         (Method::GET, ["bbox", bbox_seg, dims_ext]) => async {
+            let ortho = pq.ortho_options();
             let Some((raw_bbox, _)) = parse_bbox4(bbox_seg) else {
                 return Err(EngineError::BadRequest("invalid bbox".into()));
             };
@@ -3460,9 +3489,9 @@ where
                     reproject_wgs84_bounds(wgs_bbox_chk, &dst_crs)?
                 };
                 let resample = primary_resample(&engine, &pq_stac, &assets[0], dst_epsg);
-                let d = render_stac_raster_bbox_opt(
+                let d = render_stac_raster_bbox_opt_with_ortho(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, &dst_crs, false, out_w, out_h, None, &bands, resample, fmt,
-                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
                 )
                 .await?;
                 (d, dst_bbox, dst_epsg)
@@ -3473,25 +3502,25 @@ where
                     reproject_wgs84_bounds(wgs_bbox_chk, dst_crs)?
                 };
                 let resample = primary_resample(&engine, &pq_stac, &assets[0], dst_epsg);
-                let d = render_stac_raster_bbox_opt(
+                let d = render_stac_raster_bbox_opt_with_ortho(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, dst_crs, false, out_w, out_h, None, &bands, resample, fmt,
-                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
                 )
                 .await?;
                 (d, dst_bbox, dst_epsg)
             } else if pq_stac.coord_crs_3857 {
                 let resample = primary_resample(&engine, &pq_stac, &assets[0], 3857);
-                let d = render_stac_raster_bbox_opt(
+                let d = render_stac_raster_bbox_opt_with_ortho(
                     &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Epsg3857, false, out_w, out_h, None, &bands, resample, fmt,
-                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
                 )
                 .await?;
                 (d, bbox, 3857u16)
             } else {
                 let resample = primary_resample(&engine, &pq_stac, &assets[0], 4326);
-                let d = render_stac_raster_bbox_opt(
+                let d = render_stac_raster_bbox_opt_with_ortho(
                     &engine, &assets, slot_bands.as_deref(), wgs_bbox_chk, &cogzilla_proj::CrsModel::Geographic, false, out_w, out_h, None, &bands, resample, fmt,
-                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
                 )
                 .await?;
                 (d, wgs_bbox_chk, 4326u16)
@@ -3514,6 +3543,7 @@ where
 
         // POST /stac/feature/{w}x{h}[.{ext}] and POST /stac/feature[.{ext}]
         (Method::POST, ["feature", dims_ext]) => async {
+            let ortho = pq.ortho_options();
             let (out_w, out_h, ext_opt) = parse_wxh_ext(dims_ext).map_err(EngineError::BadRequest)?;
             let body_bytes = read_limited_body(req.into_body()).await?;
             let geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
@@ -3566,16 +3596,16 @@ where
             let mask_opt = pq_stac.shape_mask.then_some(&mask);
             let (data, out_bbox, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = eff_dst {
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
-                let d = render_stac_raster_bbox_opt(
+                let d = render_stac_raster_bbox_opt_with_ortho(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, dst_crs, false, out_w, out_h, mask_opt, &bands, resample, fmt,
-                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
                 )
                 .await?;
                 (d, dst_bbox, dst_epsg)
             } else {
-                let d = render_stac_raster_bbox_opt(
+                let d = render_stac_raster_bbox_opt_with_ortho(
                     &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Geographic, false, out_w, out_h, mask_opt, &bands, resample, fmt,
-                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
                 )
                 .await?;
                 (d, bbox, 4326u16)
@@ -3598,6 +3628,7 @@ where
         (Method::POST, [feat_ext])
             if *feat_ext == "feature" || feat_ext.starts_with("feature.") =>
         async {
+            let ortho = pq.ortho_options();
             let ext_opt = feat_ext.strip_prefix("feature.");
             let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
             let s = effective_bbox_max_size(&pq);
@@ -3656,18 +3687,18 @@ where
             let mask_opt = pq_stac.shape_mask.then_some(&mask);
             let (data, out_bbox, out_w, out_h, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = eff_dst {
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
-                let (out_w, out_h) = primary_query_dims(&engine, grid_asset, dst_crs, bbox, dst_bbox, s, pq_stac.width, pq_stac.height);
-                let d = render_stac_raster_bbox_opt(
+                let (out_w, out_h) = primary_query_dims_with_ortho(&engine, grid_asset, dst_crs, bbox, dst_bbox, s, pq_stac.width, pq_stac.height, &ortho);
+                let d = render_stac_raster_bbox_opt_with_ortho(
                     &engine, &assets, slot_bands.as_deref(), dst_bbox, dst_crs, false, out_w, out_h, mask_opt, &bands, resample, fmt,
-                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
                 )
                 .await?;
                 (d, dst_bbox, out_w, out_h, dst_epsg)
             } else {
-                let (out_w, out_h) = primary_query_dims(&engine, grid_asset, &cogzilla_proj::CrsModel::Geographic, bbox, bbox, s, pq_stac.width, pq_stac.height);
-                let d = render_stac_raster_bbox_opt(
+                let (out_w, out_h) = primary_query_dims_with_ortho(&engine, grid_asset, &cogzilla_proj::CrsModel::Geographic, bbox, bbox, s, pq_stac.width, pq_stac.height, &ortho);
+                let d = render_stac_raster_bbox_opt_with_ortho(
                     &engine, &assets, slot_bands.as_deref(), bbox, &cogzilla_proj::CrsModel::Geographic, false, out_w, out_h, mask_opt, &bands, resample, fmt,
-                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
+                    pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale, &ortho,
                 )
                 .await?;
                 (d, bbox, out_w, out_h, 4326u16)
@@ -4047,6 +4078,7 @@ where
 
     let eng_stac = Arc::clone(engine);
     let pq_stac = pq.clone();
+    let ortho_outer = pq.ortho_options();
     let compute_stac_merged_stats = move |mask: Arc<PolygonMask>, poly_bbox: [f64; 4]| {
         let cogs_opt_c = cogs_opt.clone();
         let assets_c = assets.clone();
@@ -4067,6 +4099,7 @@ where
         let alg_c = pq_stac.algorithm.clone();
         let pq_clone = pq_stac.clone();
         let dem_slots_c = dem_slots.clone();
+        let ortho_c = ortho_outer.clone();
         let entry_opts_c = entry_opts.clone();
         let n = names_c.len();
         async move {
@@ -4117,7 +4150,7 @@ where
                                 | BandRequest::Speckle { .. }
                         )
                     {
-                        let stat = render_wgs84_bbox_stats(
+                        let stat = render_wgs84_bbox_stats_with_ortho(
                             &eng,
                             cogs_c,
                             poly_bbox,
@@ -4130,13 +4163,14 @@ where
                             unscale,
                             alg_name,
                             &stats_opts,
+                            &ortho_c,
                         )
                         .await?;
                         let mut map = serde_json::Map::new();
                         map.insert("b1".into(), stat);
                         return Ok::<_, EngineError>(serde_json::Value::Object(map));
                     }
-                    let raw = render_stac_raster_bbox_opt(
+                    let raw = render_stac_raster_bbox_opt_with_ortho(
                         &eng,
                         &assets_c,
                         dem_slots_c.as_deref(),
@@ -4154,6 +4188,7 @@ where
                         None,
                         true,
                         unscale,
+                        &ortho_c,
                     )
                     .await?;
                     let nb = if n_px > 0 && raw.len() >= n_px * 4 {
@@ -4196,7 +4231,9 @@ where
                 }
                 if width_opt.is_none()
                     && height_opt.is_none()
+                    && !ortho_c.is_explicitly_requested()
                     && let Some(ref cogs_c) = cogs_opt_c
+                    && cogs_c.iter().all(|c| c.index.has_geo_transform)
                     && let Some(exact) = crate::zonal::compute_native_exact_multi_cog_expr_stats(
                         &eng,
                         cogs_c,
@@ -4219,7 +4256,7 @@ where
                 {
                     cc.clone()
                 } else if let Some(first) = assets_c.first()
-                    && let Ok((c, _, _, _, _, epsg_opt, _)) = asset_crs_and_bounds(&eng, first)
+                    && let Ok((c, _, _, _, _, epsg_opt, _)) = asset_crs_and_bounds_with_ortho(&eng, first, &ortho_c)
                     && epsg_opt.is_some()
                     && !matches!(c, cogzilla_proj::CrsModel::Geographic)
                 {
@@ -4235,7 +4272,7 @@ where
                 if eval_bbox[2] <= eval_bbox[0] || eval_bbox[3] <= eval_bbox[1] {
                     let (px_dx, px_dy) = if matches!(eval_crs, cogzilla_proj::CrsModel::Geographic) {
                         if let Some(first) = assets_c.first()
-                            && let Ok((_, fw, fh, b, _, _, _)) = asset_crs_and_bounds(&eng, first)
+                            && let Ok((_, fw, fh, b, _, _, _)) = asset_crs_and_bounds_with_ortho(&eng, first, &ortho_c)
                         {
                             (
                                 ((b[2] - b[0]).abs() / fw.max(1) as f64).max(1e-6),
@@ -4269,7 +4306,7 @@ where
                     if unscale {
                         apply_unscale_cogs(&mut bands, &assets_c, slots_c.as_deref());
                     }
-                    let raw = render_stac_raster_bbox_opt(
+                    let raw = render_stac_raster_bbox_opt_with_ortho(
                         &eng,
                         &assets_c,
                         slots_c.as_deref(),
@@ -4287,6 +4324,7 @@ where
                         None,
                         true,
                         unscale,
+                        &ortho_c,
                     )
                     .await?;
                     let pixels: Vec<f32> = raw
@@ -4315,6 +4353,7 @@ where
                 let eng_c = Arc::clone(&eng);
                 let mask_c = mask.clone();
                 let mut opts_c = stats_opts.clone();
+                let ortho_i = ortho_c.clone();
                 if let Some(expr_str) = entry_opts[idx].0.as_deref() {
                     let prog = ExprProgram::compile(expr_str).map_err(EngineError::BadRequest)?;
                     if prog.halo_pixels() > 0 {
@@ -4331,7 +4370,7 @@ where
                 set.spawn(async move {
                     let st = match asset {
                         StacRasterAsset::Cog(cog) => {
-                            compute_statistics_with_options(
+                            compute_statistics_with_options_and_ortho(
                                 &eng_c,
                                 &cog,
                                 max_size,
@@ -4339,6 +4378,7 @@ where
                                 unscale,
                                 nodata,
                                 &opts_c,
+                                &ortho_i,
                             )
                             .await?
                         }

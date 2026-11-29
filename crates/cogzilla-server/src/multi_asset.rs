@@ -9,7 +9,8 @@ use cogzilla_kernel::{
 use crate::engine::{BandRequest, EngineError, TileEngine};
 use crate::stac::StacRasterAsset;
 use crate::stats::{
-    PolygonMask, encode_rgba_output, render_bbox_impl, resolve_cog_grid_for_bbox,
+    PolygonMask, encode_rgba_output, render_bbox_impl_with_ortho,
+    resolve_cog_grid_for_bbox,
 };
 
 /// Sample one slot (`Cog` or `Zarr`) into a `(w * h)` `f32` plane in `(eff_bbox, eff_crs)`.
@@ -27,6 +28,7 @@ async fn sample_slot_plane(
     nodata_override: Option<f32>,
     return_mask: bool,
     sub_unscale: bool,
+    ortho: &crate::ortho::OrthoOptions,
     native_preview: bool,
 ) -> Result<Vec<f32>, EngineError> {
     match asset {
@@ -37,7 +39,7 @@ async fn sample_slot_plane(
                 rescale: (0.0, 1.0),
                 colormap: ColormapName::Grayscale,
             };
-            let raw = Box::pin(render_bbox_impl(
+            let raw = Box::pin(render_bbox_impl_with_ortho(
                 engine,
                 &single_cog,
                 eff_bbox,
@@ -54,6 +56,7 @@ async fn sample_slot_plane(
                 None,
                 return_mask,
                 sub_unscale,
+                ortho,
             ))
             .await?;
             let mut vals = vec![f32::NAN; w * h];
@@ -91,11 +94,12 @@ async fn sample_slot_footprint(
     h: usize,
     poly_mask: Option<&PolygonMask>,
     mask_band: &BandRequest,
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<Vec<bool>, EngineError> {
     match asset {
         StacRasterAsset::Cog(cog) => {
             let single_cog = [cog.clone()];
-            let raw = Box::pin(render_bbox_impl(
+            let raw = Box::pin(render_bbox_impl_with_ortho(
                 engine,
                 &single_cog,
                 eff_bbox,
@@ -112,6 +116,7 @@ async fn sample_slot_footprint(
                 None,
                 false,
                 false,
+                ortho,
             ))
             .await?;
             Ok(raw
@@ -143,6 +148,7 @@ async fn resolve_expr_footprint_mask(
     h: usize,
     poly_mask: Option<&PolygonMask>,
     mask_band: &BandRequest,
+    ortho: &crate::ortho::OrthoOptions,
     cache: &mut Vec<(usize, Vec<bool>)>,
 ) -> Result<Vec<bool>, EngineError> {
     let slots: Vec<usize> = if prog.used_bands.is_empty() {
@@ -174,6 +180,7 @@ async fn resolve_expr_footprint_mask(
             h,
             poly_mask,
             mask_band,
+            ortho,
         )
         .await?;
         for (dst, &v) in combined.iter_mut().zip(mask_vec.iter()) {
@@ -214,7 +221,7 @@ pub async fn render_multi_asset_bbox(
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))?;
     }
-    render_mixed_grid_bbox(
+    render_mixed_grid_bbox_with_ortho(
         engine,
         cogs,
         bbox,
@@ -232,12 +239,62 @@ pub async fn render_multi_asset_bbox(
         return_mask,
         unscale,
         Some(asset_bands),
+        &crate::ortho::OrthoOptions::default(),
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn render_mixed_grid_bbox(
+pub async fn render_multi_asset_bbox_with_ortho(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    asset_bands: &[u16],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    width: u32,
+    height: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    ortho: &crate::ortho::OrthoOptions,
+) -> Result<Bytes, EngineError> {
+    let w = (width as usize).clamp(1, 4096);
+    let h = (height as usize).clamp(1, 4096);
+    if let Some(pm) = poly_mask {
+        pm.check_work_budget(w.saturating_mul(h))?;
+    }
+    render_mixed_grid_bbox_with_ortho(
+        engine,
+        cogs,
+        bbox,
+        dst_crs,
+        native_preview,
+        w,
+        h,
+        poly_mask,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        Some(asset_bands),
+        ortho,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_mixed_grid_bbox_with_ortho(
     engine: &TileEngine,
     cogs: &[Arc<OpenedCog>],
     bbox: [f64; 4],
@@ -255,9 +312,10 @@ pub(crate) async fn render_mixed_grid_bbox(
     return_mask: bool,
     unscale: bool,
     asset_bands: Option<&[u16]>,
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<Bytes, EngineError> {
     let assets: Vec<StacRasterAsset> = cogs.iter().cloned().map(StacRasterAsset::Cog).collect();
-    render_mixed_raster_bbox(
+    render_mixed_raster_bbox_with_ortho(
         engine,
         &assets,
         bbox,
@@ -275,14 +333,15 @@ pub(crate) async fn render_mixed_grid_bbox(
         return_mask,
         unscale,
         asset_bands,
+        ortho,
     )
     .await
 }
 
 /// Format-polymorphic multi-asset renderer supporting COG+COG, Zarr+Zarr, and mixed COG+Zarr
-/// compositing / band math / DEM evaluation (#715).
+/// compositing / band math / DEM evaluation (#715), honouring active RPC orthorectification options.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn render_mixed_raster_bbox(
+pub(crate) async fn render_mixed_raster_bbox_with_ortho(
     engine: &TileEngine,
     assets: &[StacRasterAsset],
     bbox: [f64; 4],
@@ -300,6 +359,7 @@ pub(crate) async fn render_mixed_raster_bbox(
     return_mask: bool,
     unscale: bool,
     asset_bands: Option<&[u16]>,
+    ortho: &crate::ortho::OrthoOptions,
 ) -> Result<Bytes, EngineError> {
     let w = w.clamp(1, 4096);
     let h = h.clamp(1, 4096);
@@ -382,7 +442,7 @@ pub(crate) async fn render_mixed_raster_bbox(
             }
         };
         let single_cog = read_cogs;
-        return Box::pin(render_bbox_impl(
+        return Box::pin(render_bbox_impl_with_ortho(
             engine,
             &single_cog,
             bbox,
@@ -399,6 +459,7 @@ pub(crate) async fn render_mixed_raster_bbox(
             color_formula,
             return_mask,
             unscale,
+            ortho,
         ))
         .await;
     }
@@ -630,6 +691,7 @@ pub(crate) async fn render_mixed_raster_bbox(
                 nodata_override,
                 return_mask,
                 sub_unscale,
+                ortho,
                 false,
             )
             .await?;
@@ -670,6 +732,7 @@ pub(crate) async fn render_mixed_raster_bbox(
                 nodata_override,
                 return_mask,
                 sub_unscale,
+                ortho,
                 false,
             )
             .await?
@@ -687,6 +750,7 @@ pub(crate) async fn render_mixed_raster_bbox(
                 nodata_override,
                 return_mask,
                 sub_unscale,
+                ortho,
                 native_preview && assets.len() == 1,
             )
             .await?
@@ -720,6 +784,7 @@ pub(crate) async fn render_mixed_raster_bbox(
                     h,
                     poly_mask,
                     &mask_band,
+                    ortho,
                     &mut single_cog_masks,
                 )
                 .await?,
@@ -741,6 +806,7 @@ pub(crate) async fn render_mixed_raster_bbox(
                         h,
                         poly_mask,
                         &mask_band,
+                        ortho,
                         &mut single_cog_masks,
                     )
                     .await?,
@@ -764,6 +830,7 @@ pub(crate) async fn render_mixed_raster_bbox(
                         h,
                         poly_mask,
                         &mask_band,
+                        ortho,
                         &mut single_cog_masks,
                     )
                     .await?,
@@ -1969,7 +2036,7 @@ async fn render_pansharpen_strips(
             } else {
                 ms_resample
             };
-            let raw = Box::pin(render_bbox_impl(
+            let raw = Box::pin(render_bbox_impl_with_ortho(
                 engine,
                 &single_cog,
                 sub_bbox,
@@ -1986,6 +2053,7 @@ async fn render_pansharpen_strips(
                 None,
                 return_mask,
                 unscale,
+                &crate::ortho::OrthoOptions::default(),
             ))
             .await?;
             band_strips.push(bytes_to_f32s(&raw, strip_px));

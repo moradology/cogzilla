@@ -820,6 +820,33 @@ impl CogStore {
         self.nodata_views.entry(key).or_insert(view).clone()
     }
 
+    /// Return a view of `cog` with an external RPC00B sensor model attached (e.g. from STAC
+    /// `rpc:*` metadata or `.RPB` sidecar), preserving existing block cache entries via
+    /// `source_id` while allocating a distinct view `id` for downstream render caches.
+    pub fn with_rpc(
+        &self,
+        cog: &Arc<OpenedCog>,
+        rpc: cogzilla_tiff::RpcCoeffs,
+    ) -> Arc<OpenedCog> {
+        if !rpc.is_valid() {
+            return cog.clone();
+        }
+        if cog.index.rpc.as_deref() == Some(&rpc) {
+            return cog.clone();
+        }
+        let mut index = cog.index.clone();
+        index.attach_rpc(rpc);
+        Arc::new(OpenedCog {
+            id: self.next_id.fetch_add(1, Ordering::Relaxed),
+            source_id: cog.source_id,
+            sparse_fill: cog.sparse_fill,
+            uri: cog.uri.clone(),
+            index,
+            source: cog.source.clone(),
+            freshness: cog.freshness.snapshot(),
+        })
+    }
+
     /// The block of an unwritten tile of `cog`'s IFD `ifd_idx`: `None` (no data), or for a
     /// `?nodata=` view with a [`OpenedCog::sparse_fill`], a tile of that value. The fill is the
     /// parent's, so one tile per parent and IFD serves every view of it; it is kept in the block

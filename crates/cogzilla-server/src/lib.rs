@@ -15,6 +15,7 @@ pub mod gpu_backend;
 pub mod geotiff;
 pub mod http;
 pub mod openapi;
+pub mod ortho;
 pub mod stac;
 pub mod tile_cache;
 pub mod multi_asset;

@@ -13,8 +13,10 @@ use cogzilla_zarr::{ArrayMeta, ZarrGeo, ZarrStore};
 use crate::catalog::SceneCatalog;
 use crate::engine::{EngineError, TileEngine};
 use crate::stats::extract_geojson_crs;
+use crate::stats::point_batch::sample_cog_points_at_ifd;
 use crate::stats::point_batch::{
-    SampledPointMatrix, normalize_batch_coords, sample_cog_points_at_ifd, sample_zarr_points,
+    SampledPointMatrix, normalize_batch_coords, sample_cog_points_at_ifd_with_ortho,
+    sample_zarr_points,
 };
 use crate::stats::profile::{
     DiscretizedProfile, MAX_PROFILE_OUTPUT_SAMPLES, ProfileSampling, discretize_geodesic_profile,
@@ -294,6 +296,7 @@ async fn sample_cog_matrix(
     ds_m: Option<f64>,
 ) -> Result<SampledPointMatrix, EngineError> {
     let cfg = crate::config::Config::global();
+    let ortho = pq.ortho_options();
     if cogs.len() == 1 {
         let band_sel = (pq.expr_raw.is_none() && !pq.bidx.is_empty()).then_some(pq.bidx.as_slice());
         let ifd_idx = match ds_m {
@@ -303,7 +306,7 @@ async fn sample_cog_matrix(
             }
             _ => 0,
         };
-        let mut mat = sample_cog_points_at_ifd(
+        let mut mat = sample_cog_points_at_ifd_with_ortho(
             engine,
             &cogs[0],
             ifd_idx,
@@ -313,6 +316,7 @@ async fn sample_cog_matrix(
             pq.unscale,
             pq.nodata,
             cfg.max_batch_blocks,
+            &ortho,
         )
         .await?;
         if pq.expr_raw.is_some() {
@@ -328,6 +332,7 @@ async fn sample_cog_matrix(
             let unscale = pq.unscale;
             let nodata = pq.nodata;
             let max_blocks = cfg.max_batch_blocks;
+            let ortho_i = ortho.clone();
             set.spawn(async move {
                 let ifd_idx = match ds_m {
                     Some(d) if d > 0.0 => {
@@ -336,8 +341,8 @@ async fn sample_cog_matrix(
                     }
                     _ => 0,
                 };
-                let mat = sample_cog_points_at_ifd(
-                    &eng, &cog, ifd_idx, &pts, None, resample, unscale, nodata, max_blocks,
+                let mat = sample_cog_points_at_ifd_with_ortho(
+                    &eng, &cog, ifd_idx, &pts, None, resample, unscale, nodata, max_blocks, &ortho_i,
                 )
                 .await?;
                 Ok::<_, EngineError>((idx, mat))
@@ -514,6 +519,7 @@ async fn sample_stac_matrix(
                 .all(|(own, sel)| own.is_none() && sel.is_none()));
 
     let n_assets = names.len();
+    let ortho = pq.ortho_options();
     let mut set = tokio::task::JoinSet::new();
     for (idx, cog) in cogs.into_iter().enumerate() {
         let eng = Arc::clone(engine);
@@ -521,6 +527,7 @@ async fn sample_stac_matrix(
         let unscale = pq.unscale;
         let nodata = pq.nodata;
         let max_blocks = cfg.max_batch_blocks;
+        let ortho_i = ortho.clone();
         let sel = if !single_asset_expr {
             entry_opts[idx].1.clone()
         } else {
@@ -534,7 +541,7 @@ async fn sample_stac_matrix(
                 }
                 _ => 0,
             };
-            let mat = sample_cog_points_at_ifd(
+            let mat = sample_cog_points_at_ifd_with_ortho(
                 &eng,
                 &cog,
                 ifd_idx,
@@ -544,6 +551,7 @@ async fn sample_stac_matrix(
                 unscale,
                 nodata,
                 max_blocks,
+                &ortho_i,
             )
             .await?;
             Ok::<_, EngineError>((idx, mat))
@@ -1077,7 +1085,7 @@ async fn sample_mosaic_matrix(
     } else {
         None
     };
-
+    let ortho = pq.ortho_options();
     let mut asset_samples: HashMap<String, SampledPointMatrix> = HashMap::new();
     let mut total_blocks = 0usize;
     let mut max_in_bounds = 0usize;
@@ -1111,7 +1119,7 @@ async fn sample_mosaic_matrix(
             }
             _ => 0,
         };
-        let mat = sample_cog_points_at_ifd(
+        let mat = sample_cog_points_at_ifd_with_ortho(
             engine,
             &cog,
             ifd_idx,
@@ -1121,6 +1129,7 @@ async fn sample_mosaic_matrix(
             pq.unscale,
             pq.nodata,
             cfg.max_batch_blocks,
+            &ortho,
         )
         .await?;
         total_blocks += mat.blocks_fetched;

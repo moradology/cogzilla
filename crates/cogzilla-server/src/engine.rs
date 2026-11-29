@@ -769,16 +769,20 @@ impl TileEngine {
     pub fn get_or_build_crs(&self, cog: &OpenedCog) -> Result<CrsModel, EngineError> {
         if !cog.index.is_georeferenced {
             let msg = if cog.index.has_rpc {
-                "dataset has no supported georeferencing (missing GeoTransform/GCPs; RPC georeferencing is not supported); geographic operations require a georeferenced raster"
+                "dataset has no supported georeferencing (invalid or singular RPC coefficients and missing GeoTransform/GCPs); geographic operations require a valid georeferenced raster"
             } else {
-                "dataset has no georeferencing (missing GeoTransform/GCPs; RPCs are not supported); geographic operations require a georeferenced raster"
+                "dataset has no georeferencing (missing GeoTransform/GCPs; no valid RPCs); geographic operations require a georeferenced raster"
             };
             return Err(EngineError::BadRequest(msg.into()));
         }
         if let Some(c) = self.crs_cache.get(&cog.id) {
             return Ok(c.clone());
         }
-        let crs = CrsModel::from_geo_keys(&cog.index.geo_keys)?;
+        let crs = if !cog.index.has_geo_transform && cog.index.rpc.is_some() {
+            CrsModel::Geographic
+        } else {
+            CrsModel::from_geo_keys(&cog.index.geo_keys)?
+        };
         if self.crs_cache.len() >= 8192 {
             self.crs_cache.clear();
         }
@@ -791,6 +795,17 @@ impl TileEngine {
         &self,
         cog: &OpenedCog,
         req: &TileRequest,
+    ) -> Result<Bytes, EngineError> {
+        self.render_tile_with_ortho(cog, req, &crate::ortho::OrthoOptions::default())
+            .await
+    }
+
+    /// Render a single XYZ tile for an already-opened COG with optional RPC/DEM orthorectification.
+    pub async fn render_tile_with_ortho(
+        &self,
+        cog: &OpenedCog,
+        req: &TileRequest,
+        ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Bytes, EngineError> {
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
@@ -807,7 +822,7 @@ impl TileEngine {
             if let Some(b1) = bands_1based {
                 let kind = cog.index.full_res().sample_type;
                 let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(req.tile);
-                return Box::pin(crate::stats::render_exact_f64_array(
+                return Box::pin(crate::stats::render_exact_f64_array_with_ortho(
                     self,
                     cog,
                     [minx, miny, maxx, maxy],
@@ -824,6 +839,7 @@ impl TileEngine {
                     true,
                     matches!(req.format, OutputFormat::RawF64),
                     true,
+                    ortho,
                 ))
                 .await;
             }
@@ -837,8 +853,8 @@ impl TileEngine {
             let mut raw_req = req.clone();
             raw_req.format = OutputFormat::RawF32;
             let raw = match raw_req.tile_size {
-                256 => Box::pin(self.render_tile_sized::<256>(cog, &raw_req)).await?,
-                512 => Box::pin(self.render_tile_sized::<512>(cog, &raw_req)).await?,
+                256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, &raw_req, ortho)).await?,
+                512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, &raw_req, ortho)).await?,
                 other => {
                     return Err(EngineError::BadRequest(format!(
                         "unsupported tile_size={other}, expected 256 or 512"
@@ -847,8 +863,8 @@ impl TileEngine {
             };
             let continuous_alpha = if has_alpha_channel {
                 match req.tile_size {
-                    256 => Box::pin(self.sample_continuous_alpha_tile::<256>(cog, req)).await?,
-                    512 => Box::pin(self.sample_continuous_alpha_tile::<512>(cog, req)).await?,
+                    256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req, ortho)).await?,
+                    512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req, ortho)).await?,
                     _ => None,
                 }
             } else {
@@ -871,8 +887,8 @@ impl TileEngine {
             )
         {
             let continuous_alpha = match req.tile_size {
-                256 => Box::pin(self.sample_continuous_alpha_tile::<256>(cog, req)).await?,
-                512 => Box::pin(self.sample_continuous_alpha_tile::<512>(cog, req)).await?,
+                256 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<256>(cog, req, ortho)).await?,
+                512 => Box::pin(self.sample_continuous_alpha_tile_with_ortho::<512>(cog, req, ortho)).await?,
                 other => {
                     return Err(EngineError::BadRequest(format!(
                         "unsupported tile_size={other}, expected 256 or 512"
@@ -883,8 +899,8 @@ impl TileEngine {
                 let mut rgba_req = req.clone();
                 rgba_req.format = OutputFormat::RawRgba;
                 let raw = match rgba_req.tile_size {
-                    256 => Box::pin(self.render_tile_sized::<256>(cog, &rgba_req)).await?,
-                    512 => Box::pin(self.render_tile_sized::<512>(cog, &rgba_req)).await?,
+                    256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, &rgba_req, ortho)).await?,
+                    512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, &rgba_req, ortho)).await?,
                     _ => unreachable!(),
                 };
                 let mut rgba = raw.to_vec();
@@ -900,40 +916,98 @@ impl TileEngine {
             }
         }
         match req.tile_size {
-            256 => Box::pin(self.render_tile_sized::<256>(cog, req)).await,
-            512 => Box::pin(self.render_tile_sized::<512>(cog, req)).await,
+            256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, req, ortho)).await,
+            512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, req, ortho)).await,
             other => Err(EngineError::BadRequest(format!(
                 "unsupported tile_size={other}, expected 256 or 512"
             ))),
         }
     }
 
-    /// Resample an RGBA / Gray+Alpha COG's `ExtraSamples` alpha band onto the tile's
-    /// `CoordPlan` when any intersecting block contains intermediate translucency values
-    /// (`0 < alpha < full_opaque`). Returns `Ok(None)` in O(blocks) for opaque or binary
-    /// `0/255` alpha tiles so they stay on the fast path.
-    async fn sample_continuous_alpha_tile<const N: usize>(
+    async fn build_tile_plan_with_ortho<const N: usize>(
         &self,
         cog: &OpenedCog,
-        req: &TileRequest,
-    ) -> Result<Option<Vec<f32>>, EngineError> {
+        tile: cogzilla_proj::TileCoord,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<(CrsModel, usize, CoordPlan<N>)>, EngineError> {
         let crs = self.get_or_build_crs(cog)?;
-        let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
+        if let Some(resolved_rpc) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
+            let (target_rx, target_ry) = CrsModel::Geographic.target_resolution_for_tile(tile, N as u32);
+            let ifd_idx =
+                crate::ortho::select_rpc_ifd(&cog.index, &resolved_rpc.model, target_rx, target_ry);
+            let full = cog.index.full_res();
+            let ifd = &cog.index.ifds[ifd_idx];
+            let scale_x = (full.width as f64) / (ifd.width.max(1) as f64);
+            let scale_y = (full.height as f64) / (ifd.height.max(1) as f64);
+            let plan = if let Some(ref dem_url) = ortho.dem_url {
+                let (mx0, my0, mx1, my1) = tile_bounds_3857(tile);
+                let (w, s) = cogzilla_proj::mercator_to_lonlat_deg(mx0, my0);
+                let (e, n) = cogzilla_proj::mercator_to_lonlat_deg(mx1, my1);
+                let dem = crate::ortho::prefetch_dem_for_wgs84_bounds(
+                    self,
+                    dem_url,
+                    [w, s, e, n],
+                    (target_rx, target_ry),
+                    ortho.rpc_height_offset,
+                )
+                .await?;
+                CoordPlan::<N>::build_rpc(
+                    &resolved_rpc.model,
+                    Some(&dem),
+                    resolved_rpc.base_height,
+                    scale_x,
+                    scale_y,
+                    ifd.width,
+                    ifd.height,
+                    tile,
+                )
+            } else {
+                CoordPlan::<N>::build_rpc(
+                    &resolved_rpc.model,
+                    None,
+                    resolved_rpc.base_height,
+                    scale_x,
+                    scale_y,
+                    ifd.width,
+                    ifd.height,
+                    tile,
+                )
+            };
+            return Ok(plan.map(|p| (crs, ifd_idx, p)));
+        }
+        let (target_rx, target_ry) = crs.target_resolution_for_tile(tile, N as u32);
         let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
         let ifd = &cog.index.ifds[ifd_idx];
-        let Some(alpha_idx) =
-            cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples)
-        else {
-            return Ok(None);
-        };
-        let Some(plan) = CoordPlan::<N>::build(
+        let plan = CoordPlan::<N>::build(
             &crs,
             &ifd.crs_to_pixel,
             ifd.gcp_poly.as_deref(),
             ifd.width,
             ifd.height,
-            req.tile,
-        ) else {
+            tile,
+        );
+        Ok(plan.map(|p| (crs, ifd_idx, p)))
+    }
+
+    /// Resample an RGBA / Gray+Alpha COG's `ExtraSamples` alpha band onto the tile's
+    /// `CoordPlan` when any intersecting block contains intermediate translucency values
+    /// (`0 < alpha < full_opaque`). Returns `Ok(None)` in O(blocks) for opaque or binary
+    /// `0/255` alpha tiles so they stay on the fast path.
+    async fn sample_continuous_alpha_tile_with_ortho<const N: usize>(
+        &self,
+        cog: &OpenedCog,
+        req: &TileRequest,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        let Some((_crs, ifd_idx, plan)) =
+            self.build_tile_plan_with_ortho::<N>(cog, req.tile, ortho).await?
+        else {
+            return Ok(None);
+        };
+        let ifd = &cog.index.ifds[ifd_idx];
+        let Some(alpha_idx) =
+            cogzilla_codec::alpha_channel_index(ifd.samples_per_pixel as usize, &ifd.extra_samples)
+        else {
             return Ok(None);
         };
         let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(&plan, req.resample, 0, ifd);
@@ -1010,6 +1084,7 @@ impl TileEngine {
             (0..reqs.len()).map(|_| None).collect();
 
         if reqs.len() >= 2
+            && cog.index.has_geo_transform
             && let Some(ref gpu) = self.gpu
             && let Ok(crs) = self.get_or_build_crs(cog)
         {
@@ -1251,38 +1326,52 @@ impl TileEngine {
         final_out
     }
 
-    async fn render_tile_sized<const N: usize>(
+    async fn render_tile_sized_with_ortho<const N: usize>(
         &self,
         cog: &OpenedCog,
         req: &TileRequest,
+        ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Bytes, EngineError> {
-        let crs = self.get_or_build_crs(cog)?;
-        let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
-        let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
-        let ifd = &cog.index.ifds[ifd_idx];
+        let rpc_active = crate::ortho::resolve_cog_rpc(cog, ortho)?.is_some();
+        let (ifd_idx, plan) = if rpc_active {
+            let Some((_crs, ifd_idx, plan)) =
+                self.build_tile_plan_with_ortho::<N>(cog, req.tile, ortho).await?
+            else {
+                self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+                return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
+            };
+            (ifd_idx, plan)
+        } else {
+            let crs = self.get_or_build_crs(cog)?;
+            let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
+            let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
+            let ifd = &cog.index.ifds[ifd_idx];
 
-        // Zero-decode pass-through for WebMercator-aligned JPEG/WebP COGs:
-        // when the requested XYZ tile matches an internal IFD tile 1:1 with identity RGB
-        // styling and matching compression, stream raw compressed bytes straight through
-        // without decoding, resampling, or re-encoding.
-        if let Some(bytes) = self
-            .try_zero_decode_passthrough::<N>(cog, &crs, ifd_idx, ifd, req)
-            .await?
-        {
-            return Ok(bytes);
-        }
+            // Zero-decode pass-through for WebMercator-aligned JPEG/WebP COGs:
+            // when the requested XYZ tile matches an internal IFD tile 1:1 with identity RGB
+            // styling and matching compression, stream raw compressed bytes straight through
+            // without decoding, resampling, or re-encoding.
+            if let Some(bytes) = self
+                .try_zero_decode_passthrough::<N>(cog, &crs, ifd_idx, ifd, req)
+                .await?
+            {
+                return Ok(bytes);
+            }
 
-        let Some(plan) = CoordPlan::<N>::build(
-            &crs,
-            &ifd.crs_to_pixel,
-            ifd.gcp_poly.as_deref(),
-            ifd.width,
-            ifd.height,
-            req.tile,
-        ) else {
-            self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
-            return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
+            let Some(plan) = CoordPlan::<N>::build(
+                &crs,
+                &ifd.crs_to_pixel,
+                ifd.gcp_poly.as_deref(),
+                ifd.width,
+                ifd.height,
+                req.tile,
+            ) else {
+                self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
+                return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
+            };
+            (ifd_idx, plan)
         };
+        let ifd = &cog.index.ifds[ifd_idx];
 
         let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
         let tile_pixel_size_m = (bx1 - bx0) / N as f64;
@@ -2830,7 +2919,9 @@ mod tests {
             byte_order: cogzilla_tiff::ByteOrder::Little,
             is_bigtiff: false,
             is_georeferenced: true,
+            has_geo_transform: true,
             has_rpc: false,
+            rpc: None,
             main_ifd_offset: 8,
             ifd_offsets: vec![8],
             gcp_residual_px: None,
