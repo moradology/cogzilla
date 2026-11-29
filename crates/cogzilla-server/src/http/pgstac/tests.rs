@@ -1320,7 +1320,7 @@ fn a_nodata_the_samples_cannot_hold_is_refused() {
 
 #[test]
 fn item_pictures_say_where_they_lie() {
-    let ok = || Response::builder().status(StatusCode::OK).body(Full::new(Bytes::new())).unwrap();
+    let ok = || Response::builder().status(StatusCode::OK).body(super::super::RespBody::empty()).unwrap();
     let said = |sub: &[&str], query: &str| {
         let resp = item_placed(ok(), sub, query);
         let header = |name: &str| resp.headers().get(name).map(|v| v.to_str().unwrap().to_string());
@@ -1358,14 +1358,14 @@ fn item_pictures_say_where_they_lie() {
     assert_eq!(said(&["bbox", "701000,5404000,720000,5420000.png"], "coord_crs=epsg:3857&dst_crs=OGC%3ACRS84").unwrap().1, ogc);
     assert_eq!(said(&["tiles", "WebMercatorQuad", "0", "0", "0.png"], "buffer=10"), None);
     assert!(said(&["tiles", "WebMercatorQuad", "0", "0", "0.png"], "buffer=0").is_some());
-    let missing = Response::builder().status(StatusCode::NOT_FOUND).body(Full::new(Bytes::new())).unwrap();
+    let missing = Response::builder().status(StatusCode::NOT_FOUND).body(super::super::RespBody::empty()).unwrap();
     assert!(item_placed(missing, &["bbox", "6.3,43.6,6.5,43.8.png"], "").headers().get("content-bbox").is_none());
     // `respelled` preserves arbitrary EPSG codes from upstream Content-Crs headers.
     let utm_tile = Response::builder()
         .status(StatusCode::OK)
         .header("content-bbox", "500000,4800000,510000,4810000")
         .header("content-crs", "<http://www.opengis.net/def/crs/EPSG/0/32631>")
-        .body(Full::new(Bytes::new()))
+        .body(super::super::RespBody::empty())
         .unwrap();
     let respelled_utm = item_placed(utm_tile, &["tiles", "UTM31N", "0", "0", "0.png"], "");
     assert_eq!(
@@ -1673,7 +1673,7 @@ fn band_math_on_an_item_s_statistics() {
 
 #[test]
 fn an_item_preview_and_feature_say_where_they_were_drawn() {
-    let ok = || Response::builder().status(StatusCode::OK).body(Full::new(Bytes::new())).unwrap();
+    let ok = || Response::builder().status(StatusCode::OK).body(super::super::RespBody::empty()).unwrap();
     let header = |resp: &Resp, name: &str| resp.headers().get(name).map(|v| v.to_str().unwrap().to_string());
     let drawn = Some(([699960.0, 4790220.0, 809760.0, 4900020.0], Some(32631), false));
     for sub in [&["preview.png"][..], &["preview"], &["preview", "100x80.png"], &["feature", "64x64.png"], &["feature.png"]] {
@@ -1687,7 +1687,7 @@ fn an_item_preview_and_feature_say_where_they_were_drawn() {
     // Not another route's, nor without a system, nor on an error.
     assert!(item_drawn_placed(ok(), &["info"], drawn).headers().get("content-bbox").is_none());
     assert!(item_drawn_placed(ok(), &["preview.png"], Some(([0.0, 0.0, 1.0, 1.0], None, false))).headers().get("content-crs").is_none());
-    let missing = Response::builder().status(StatusCode::NOT_FOUND).body(Full::new(Bytes::new())).unwrap();
+    let missing = Response::builder().status(StatusCode::NOT_FOUND).body(super::super::RespBody::empty()).unwrap();
     assert!(item_drawn_placed(missing, &["preview.png"], drawn).headers().get("content-bbox").is_none());
 }
 

@@ -1423,7 +1423,7 @@ fn wmts(ctx: &Ctx<'_>, base: &str, source: WmtsSource<'_>, pairs: &[(String, Str
     xml.push_str(&format!(
         "        </TileMatrixSet>\n    </Contents>\n    <ServiceMetadataURL xlink:href=\"{this_url}\" />\n</Capabilities>"
     ));
-    let mut resp = Response::new(Full::new(Bytes::from(xml)));
+    let mut resp = Response::new(super::RespBody::Full(Full::new(Bytes::from(xml))));
     resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/xml"));
     resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     resp
@@ -3926,7 +3926,7 @@ async fn part_image_of(
     match rendered {
         Ok(made) => {
             let (body, content_type) = as_geotiff(made, tiff, bbox, drawn_epsg, pq.return_mask);
-            let mut resp = Response::new(Full::new(body));
+            let mut resp = Response::new(super::RespBody::Full(Full::new(body)));
             resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
             resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             // The system drawn in is `dst_crs`, or `coord_crs` without one.
@@ -7409,7 +7409,7 @@ async fn mosaic_route(
                 "{}{base}/{tms}/tilejson.json?{}",
                 ctx.forwarded_prefix, ctx.raw_query
             );
-            let mut resp = Response::new(Full::new(Bytes::from(build_map_html(&tilejson_url))));
+            let mut resp = Response::new(super::RespBody::Full(Full::new(Bytes::from(build_map_html(&tilejson_url)))));
             resp.headers_mut()
                 .insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
             resp.headers_mut()

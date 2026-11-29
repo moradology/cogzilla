@@ -34,6 +34,7 @@ mod point_expr;
 pub(crate) mod query;
 mod server;
 mod stac;
+mod statistics;
 mod wms;
 pub(crate) mod zarr;
 mod zonal;
@@ -42,8 +43,113 @@ use query::{ParsedQuery, RescaleSpec, parse_bool_encoded as parse_bool_param};
 #[cfg(test)]
 use query::parse_query;
 
+/// Streaming response body wrapper holding an optional AIMD admission permit until completion.
+pub struct StreamBody {
+    stream: std::pin::Pin<
+        Box<dyn futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send>,
+    >,
+    permit: Option<crate::aimd::OwnedAimdPermit>,
+}
+
+impl StreamBody {
+    pub(super) fn new<S>(stream: S) -> Self
+    where
+        S: futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+    {
+        Self {
+            stream: Box::pin(stream),
+            permit: None,
+        }
+    }
+
+    pub(super) fn attach_permit(&mut self, permit: crate::aimd::OwnedAimdPermit) {
+        self.permit = Some(permit);
+    }
+}
+
+/// Unified HTTP response body supporting buffered payloads (`Full`) and chunked streaming (`Stream`).
+pub enum RespBody {
+    Full(Full<Bytes>),
+    Stream(StreamBody),
+}
+
+impl std::fmt::Debug for RespBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full(full) => f.debug_tuple("RespBody::Full").field(full).finish(),
+            Self::Stream(_) => f.write_str("RespBody::Stream(..)"),
+        }
+    }
+}
+
+impl RespBody {
+    pub(super) fn empty() -> Self {
+        Self::Full(Full::new(Bytes::new()))
+    }
+
+    pub(super) fn is_full(&self) -> bool {
+        matches!(self, Self::Full(_))
+    }
+}
+
+impl From<Full<Bytes>> for RespBody {
+    fn from(full: Full<Bytes>) -> Self {
+        Self::Full(full)
+    }
+}
+
+impl hyper::body::Body for RespBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
+        use std::task::Poll;
+        match &mut *self {
+            Self::Full(full) => match std::pin::Pin::new(full).poll_frame(cx) {
+                Poll::Ready(Some(Ok(f))) => Poll::Ready(Some(Ok(f))),
+                Poll::Ready(Some(Err(inf))) => match inf {},
+                Poll::Ready(None) => Poll::Ready(None),
+                Poll::Pending => Poll::Pending,
+            },
+            Self::Stream(sb) => match sb.stream.as_mut().poll_next(cx) {
+                Poll::Ready(Some(Ok(chunk))) => {
+                    Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    if let Some(mut p) = sb.permit.take() {
+                        p.ignore_rtt();
+                    }
+                    Poll::Ready(Some(Err(err)))
+                }
+                Poll::Ready(None) => {
+                    let _ = sb.permit.take();
+                    Poll::Ready(None)
+                }
+                Poll::Pending => Poll::Pending,
+            },
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Full(full) => full.is_end_stream(),
+            Self::Stream(_) => false,
+        }
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        match self {
+            Self::Full(full) => full.size_hint(),
+            Self::Stream(_) => hyper::body::SizeHint::default(),
+        }
+    }
+}
+
 /// Shared HTTP response type returned by every route-family handler.
-pub(super) type Resp = Response<Full<Bytes>>;
+pub(super) type Resp = Response<RespBody>;
 
 /// Request context shared by all route-family handlers (`/cog`, `/stac`,
 /// `/mosaicjson`/`/mosaic`, `/zarr`, `/searches`/`/collections`).
@@ -1281,7 +1387,7 @@ fn finalize_image_output(
     }
 }
 
-fn attach_x_assets(resp: &mut Response<Full<Bytes>>, assets: &[String]) {
+fn attach_x_assets<B>(resp: &mut Response<B>, assets: &[String]) {
     if assets.is_empty() || !resp.status().is_success() {
         return;
     }
@@ -1295,7 +1401,7 @@ fn attach_x_assets(resp: &mut Response<Full<Bytes>>, assets: &[String]) {
     }
 }
 
-fn attach_x_failed_assets(resp: &mut Response<Full<Bytes>>, failed: &[String]) {
+fn attach_x_failed_assets<B>(resp: &mut Response<B>, failed: &[String]) {
     if failed.is_empty() || !resp.status().is_success() {
         return;
     }
@@ -2231,7 +2337,7 @@ fn build_ogc_tilesets_list(
 }
 
 /// A 405 response with an optional `Allow` header, shared across all route families.
-fn method_not_allowed_opt(allow: Option<&str>) -> Response<Full<Bytes>> {
+fn method_not_allowed_opt(allow: Option<&str>) -> Resp {
     let body = serde_json::json!({ "detail": "Method Not Allowed" }).to_string();
     let mut resp = plain_resp(
         StatusCode::METHOD_NOT_ALLOWED,
@@ -2244,7 +2350,7 @@ fn method_not_allowed_opt(allow: Option<&str>) -> Response<Full<Bytes>> {
     resp
 }
 
-fn method_not_allowed_resp(allow: &'static str) -> Response<Full<Bytes>> {
+fn method_not_allowed_resp(allow: &'static str) -> Resp {
     method_not_allowed_opt(Some(allow))
 }
 
@@ -4788,7 +4894,7 @@ fn has_embedded_palette(
         && cog.index.color_map.is_some()
 }
 
-fn plain_resp(
+fn plain_full_resp(
     status: StatusCode,
     body: impl Into<Bytes>,
     content_type: &'static str,
@@ -4800,6 +4906,14 @@ fn plain_resp(
     resp.headers_mut()
         .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     resp
+}
+
+fn plain_resp(
+    status: StatusCode,
+    body: impl Into<Bytes>,
+    content_type: &'static str,
+) -> Resp {
+    plain_full_resp(status, body, content_type).map(RespBody::Full)
 }
 
 async fn load_mosaicjson(
@@ -5227,7 +5341,7 @@ fn resolve_request_id(headers: &hyper::HeaderMap) -> HeaderValue {
 pub async fn handle_request<B>(
     engine: Arc<TileEngine>,
     mut req: Request<B>,
-) -> Result<Response<Full<Bytes>>, Infallible>
+) -> Result<Resp, Infallible>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
@@ -5343,8 +5457,16 @@ where
     {
         permit.ignore_rtt();
     }
+    if !is_head
+        && !resp.body().is_full()
+        && let Some(permit) = aimd_permit.take()
+        && let RespBody::Stream(sb) = resp.body_mut()
+    {
+        sb.attach_permit(permit.into_owned(Arc::clone(&engine)));
+    }
     drop(aimd_permit);
     if let Some((path, query)) = as_page
+        && resp.body().is_full()
         && resp.status() == StatusCode::OK
         && resp
             .headers()
@@ -5360,9 +5482,9 @@ where
                 parts.headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
                 parts.headers.remove(hyper::header::CONTENT_LENGTH);
                 parts.headers.remove(ETAG);
-                Response::from_parts(parts, Full::new(Bytes::from(page)))
+                Response::from_parts(parts, RespBody::Full(Full::new(Bytes::from(page))))
             }
-            Err(_) => Response::from_parts(parts, Full::new(raw)),
+            Err(_) => Response::from_parts(parts, RespBody::Full(Full::new(raw))),
         };
     }
     if offers_page && (resp.status().is_success() || resp.status() == StatusCode::NOT_MODIFIED) {
@@ -5436,6 +5558,7 @@ where
         }
         if preferred_enc != PreferredEncoding::None
             && !is_head
+            && resp.body().is_full()
             && !resp.headers().contains_key(hyper::header::CONTENT_ENCODING)
         {
             let (mut parts, body) = resp.into_parts();
@@ -5467,9 +5590,9 @@ where
                 if let Ok(hv) = HeaderValue::from_str(&enc_bytes.len().to_string()) {
                     parts.headers.insert(hyper::header::CONTENT_LENGTH, hv);
                 }
-                resp = Response::from_parts(parts, Full::new(Bytes::from(enc_bytes)));
+                resp = Response::from_parts(parts, RespBody::Full(Full::new(Bytes::from(enc_bytes))));
             } else {
-                resp = Response::from_parts(parts, Full::new(raw));
+                resp = Response::from_parts(parts, RespBody::Full(Full::new(raw)));
             }
         }
     }
@@ -5481,7 +5604,7 @@ where
                 && let Ok(hv) = HeaderValue::from_str(&len.to_string()) {
                     parts.headers.insert(hyper::header::CONTENT_LENGTH, hv);
                 }
-        return Ok(Response::from_parts(parts, Full::new(Bytes::new())));
+        return Ok(Response::from_parts(parts, RespBody::empty()));
     }
     Ok(resp)
 }
@@ -5490,7 +5613,7 @@ async fn handle_request_inner<B>(
     engine: Arc<TileEngine>,
     req: Request<B>,
     is_head: bool,
-) -> Result<Response<Full<Bytes>>, Infallible>
+) -> Result<Resp, Infallible>
 where
     B: hyper::body::Body,
     B::Error: std::fmt::Display,
@@ -6315,7 +6438,7 @@ where
 /// A pgSTAC route's answer with the `Cache-Control` the tiles carry, as titiler-pgstac
 /// puts one on what it serves: on what a `GET` found, never on an error, and not where
 /// one is already set.
-fn pgstac_cacheable(mut resp: Response<Full<Bytes>>, method: &Method) -> Response<Full<Bytes>> {
+fn pgstac_cacheable(mut resp: Resp, method: &Method) -> Resp {
     if *method == Method::GET && resp.status().is_success() && !resp.headers().contains_key(CACHE_CONTROL) {
         resp.headers_mut().insert(CACHE_CONTROL, cache_control_header().clone());
     }
@@ -6341,8 +6464,8 @@ fn etag_matches(if_none_match: &str, etag: &str) -> bool {
     false
 }
 
-fn attach_geo_headers(
-    resp: &mut Response<Full<Bytes>>,
+fn attach_geo_headers<B>(
+    resp: &mut Response<B>,
     bbox: [f64; 4],
     epsg: Option<u16>,
     is_crs84: bool,
@@ -6404,8 +6527,8 @@ impl TileGeoOpts {
     }
 }
 
-fn attach_tile_geo_headers(
-    resp: &mut Response<Full<Bytes>>,
+fn attach_tile_geo_headers<B>(
+    resp: &mut Response<B>,
     tms: &str,
     z: u8,
     x: u32,
@@ -6416,8 +6539,8 @@ fn attach_tile_geo_headers(
     attach_tile_geo_headers_opts(resp, tms, z, x, y, scale_opt, TileGeoOpts::from_pq(pq));
 }
 
-fn attach_tile_geo_headers_opts(
-    resp: &mut Response<Full<Bytes>>,
+fn attach_tile_geo_headers_opts<B>(
+    resp: &mut Response<B>,
     tms: &str,
     z: u8,
     x: u32,
@@ -6452,7 +6575,7 @@ fn to_http_response(
     engine: &TileEngine,
     res: Result<(Bytes, &'static str), EngineError>,
     if_none_match: Option<&str>,
-) -> Response<Full<Bytes>> {
+) -> Resp {
     match res {
         Ok((bytes, content_type)) => {
             let is_binary_tile = content_type.starts_with("image/")
@@ -6470,7 +6593,7 @@ fn to_http_response_cached(
     engine: &TileEngine,
     res: Result<crate::tile_cache::CachedTile, EngineError>,
     if_none_match: Option<&str>,
-) -> Response<Full<Bytes>> {
+) -> Resp {
     match res {
         Ok(tile) => {
             binary_or_plain_response(engine, tile.bytes, tile.content_type, tile.etag, if_none_match)
@@ -6486,7 +6609,7 @@ fn binary_or_plain_response(
     content_type: &'static str,
     etag: Option<HeaderValue>,
     if_none_match: Option<&str>,
-) -> Response<Full<Bytes>> {
+) -> Resp {
     if let Some(etag_hv) = etag {
         if let Some(inm) = if_none_match
             && let Ok(etag_str) = etag_hv.to_str()
@@ -6495,7 +6618,7 @@ fn binary_or_plain_response(
                         .stats
                         .http_304_not_modified
                         .fetch_add(1, Ordering::Relaxed);
-                    let mut resp = Response::new(Full::new(Bytes::new()));
+                    let mut resp = Response::new(RespBody::empty());
                     *resp.status_mut() = StatusCode::NOT_MODIFIED;
                     resp.headers_mut().insert(ETAG, etag_hv);
                     resp.headers_mut()
@@ -6514,9 +6637,13 @@ fn binary_or_plain_response(
     }
 }
 
-fn json_error_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+fn json_error_full_resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
     let body = serde_json::json!({ "detail": msg }).to_string();
-    plain_resp(status, Bytes::from(body), "application/json")
+    plain_full_resp(status, Bytes::from(body), "application/json")
+}
+
+fn json_error_resp(status: StatusCode, msg: &str) -> Resp {
+    json_error_full_resp(status, msg).map(RespBody::Full)
 }
 
 /// Semantic failure class shared across all five route families (`/cog`, `/stac`,
@@ -6570,7 +6697,9 @@ pub(crate) fn classify_tiff_error(err: &cogzilla_tiff::TiffError) -> HttpErrorCl
 
 pub(crate) fn classify_io_error(io_e: &cogzilla_io::IoError) -> HttpErrorClass {
     match io_e.root() {
-        cogzilla_io::IoError::InvalidUri(_) => HttpErrorClass::ClientFault,
+        cogzilla_io::IoError::InvalidUri(_)
+        | cogzilla_io::IoError::InvalidZone(_) => HttpErrorClass::ClientFault,
+        cogzilla_io::IoError::Unsupported(_) => HttpErrorClass::NotImplemented,
         cogzilla_io::IoError::Tiff(e) => classify_tiff_error(e),
         cogzilla_io::IoError::Codec(cogzilla_codec::CodecError::Unsupported(_)) => {
             HttpErrorClass::NotImplemented
@@ -6613,24 +6742,29 @@ pub(crate) fn classify_io_error(io_e: &cogzilla_io::IoError) -> HttpErrorClass {
     }
 }
 
-/// Convert an [`EngineError`] into an HTTP JSON response using [`HttpErrorClass`].
-fn error_to_http_response(err: &EngineError) -> Response<Full<Bytes>> {
+pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<Bytes>> {
     match err {
-        EngineError::Shared(inner) => error_to_http_response(inner),
+        EngineError::Shared(inner) => error_to_full_http_response(inner),
         EngineError::NoContent => Response::builder()
             .status(StatusCode::NO_CONTENT)
             .header("access-control-allow-origin", "*")
             .body(Full::new(Bytes::new()))
             .unwrap(),
-        EngineError::MethodNotAllowed(allow) => method_not_allowed_resp(allow),
-        EngineError::NotFound(msg) => json_error_resp(HttpErrorClass::NotFound.status(), msg),
-        EngineError::BadGateway(msg) => json_error_resp(HttpErrorClass::UpstreamFault.status(), msg),
-        EngineError::BadRequest(msg) => json_error_resp(HttpErrorClass::ClientFault.status(), msg),
-        EngineError::PayloadTooLarge(msg) => json_error_resp(StatusCode::PAYLOAD_TOO_LARGE, msg),
-        EngineError::RequestTimeout(msg) => json_error_resp(StatusCode::REQUEST_TIMEOUT, msg),
+        EngineError::MethodNotAllowed(allow) => method_not_allowed_opt(Some(allow)).map(|b| match b {
+            RespBody::Full(f) => f,
+            RespBody::Stream(_) => Full::new(Bytes::new()),
+        }),
+        EngineError::NotFound(msg) => json_error_full_resp(HttpErrorClass::NotFound.status(), msg),
+        EngineError::NotImplemented(msg) => {
+            json_error_full_resp(HttpErrorClass::NotImplemented.status(), msg)
+        }
+        EngineError::BadGateway(msg) => json_error_full_resp(HttpErrorClass::UpstreamFault.status(), msg),
+        EngineError::BadRequest(msg) => json_error_full_resp(HttpErrorClass::ClientFault.status(), msg),
+        EngineError::PayloadTooLarge(msg) => json_error_full_resp(StatusCode::PAYLOAD_TOO_LARGE, msg),
+        EngineError::RequestTimeout(msg) => json_error_full_resp(StatusCode::REQUEST_TIMEOUT, msg),
         // The file is in a coordinate system this server cannot place. That is a
         // property of the requested source, not a server fault.
-        EngineError::Proj(e) => json_error_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
+        EngineError::Proj(e) => json_error_full_resp(HttpErrorClass::ClientFault.status(), &e.to_string()),
         EngineError::Io(io_e) => {
             let class = classify_io_error(io_e);
             let status = class.status();
@@ -6638,12 +6772,12 @@ fn error_to_http_response(err: &EngineError) -> Response<Full<Bytes>> {
                 cogzilla_io::IoError::HttpStatus {
                     status: code @ (401 | 403),
                     url,
-                } => json_error_resp(
+                } => json_error_full_resp(
                     status,
                     &format!("origin refused access (HTTP {code}) fetching {url}"),
                 ),
                 e @ cogzilla_io::IoError::SourceChanged { .. } => {
-                    let mut r = json_error_resp(status, &e.to_string());
+                    let mut r = json_error_full_resp(status, &e.to_string());
                     r.headers_mut()
                         .insert("x-cogzilla-retry", HeaderValue::from_static("1"));
                     r
@@ -6655,7 +6789,7 @@ fn error_to_http_response(err: &EngineError) -> Response<Full<Bytes>> {
                         if let Some(cogzilla_io::IoError::Forbidden(u)) =
                             s.downcast_ref::<cogzilla_io::IoError>()
                         {
-                            return json_error_resp(
+                            return json_error_full_resp(
                                 status,
                                 &cogzilla_io::IoError::Forbidden(u.clone()).to_string(),
                             );
@@ -6663,20 +6797,25 @@ fn error_to_http_response(err: &EngineError) -> Response<Full<Bytes>> {
                         src = s.source();
                     }
                     if req_err.is_timeout() {
-                        json_error_resp(status, &format!("upstream timeout: {e}"))
+                        json_error_full_resp(status, &format!("upstream timeout: {e}"))
                     } else {
-                        json_error_resp(status, &e.to_string())
+                        json_error_full_resp(status, &e.to_string())
                     }
                 }
                 e => {
                     if class == HttpErrorClass::Internal {
                         tracing::warn!(error = %e, "request failed with 500");
                     }
-                    json_error_resp(status, &e.to_string())
+                    json_error_full_resp(status, &e.to_string())
                 }
             }
         }
     }
+}
+
+/// Convert an [`EngineError`] into an HTTP JSON response using [`HttpErrorClass`].
+fn error_to_http_response(err: &EngineError) -> Resp {
+    error_to_full_http_response(err).map(RespBody::Full)
 }
 
 #[cfg(test)]

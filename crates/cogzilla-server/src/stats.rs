@@ -40,7 +40,9 @@ pub use self::metadata::{
     build_wmts_capabilities, build_wmts_capabilities_multi,
 };
 pub(crate) use self::metadata::xml_escape;
-pub use self::polygon::{PolygonMask, extract_geojson_crs};
+pub use self::polygon::{
+    PolygonMask, extract_geojson_crs, zone_geometry_to_geojson, zone_value_to_json,
+};
 pub use crate::algorithms::{
     SUPPORTED_ALGORITHMS, get_algorithm_json, is_supported_algorithm, list_algorithms_json,
 };

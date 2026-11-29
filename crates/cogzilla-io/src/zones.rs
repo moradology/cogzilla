@@ -1,0 +1,1907 @@
+//! Pure-Rust, zero-`unsafe`, ranged FlatGeobuf (`.fgb`) reader over [`CogSource`] (#731).
+//!
+//! Fetches only the header + intersecting packed Hilbert R-tree nodes + matching feature
+//! byte ranges using [`coalesce_ranges`], enforcing `COGZILLA_MAX_ZONES_BYTES` across every read
+//! and returning [`IoError::Unsupported`] (mapped to HTTP `501 Not Implemented`) for `.parquet`
+//! / `.geoparquet` zone sources until #716 lands.
+
+use std::collections::BTreeMap;
+
+use bytes::Bytes;
+
+use crate::backend::{CogSource, IoError, RemoteValidator, TileByteReq, coalesce_ranges};
+
+const MAGIC_FGB_V3: &[u8; 7] = b"fgb\x03fgb";
+const MAGIC_PARQUET: &[u8; 4] = b"PAR1";
+const INITIAL_PREFIX_LEN: u64 = 64 * 1024;
+const MAX_HEADER_BYTES: u64 = 16 * 1024 * 1024;
+const NODE_BYTES: usize = 40;
+const LEAF_BATCH_TARGET_FEATURES: usize = 64;
+const LEAF_BATCH_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// FlatGeobuf column data types matching `header.fbs::ColumnType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ColumnType {
+    Byte = 0,
+    UByte = 1,
+    Bool = 2,
+    Short = 3,
+    UShort = 4,
+    Int = 5,
+    UInt = 6,
+    Long = 7,
+    ULong = 8,
+    Float = 9,
+    Double = 10,
+    String = 11,
+    Json = 12,
+    DateTime = 13,
+    Binary = 14,
+}
+
+impl ColumnType {
+    fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::Byte,
+            1 => Self::UByte,
+            2 => Self::Bool,
+            3 => Self::Short,
+            4 => Self::UShort,
+            5 => Self::Int,
+            6 => Self::UInt,
+            7 => Self::Long,
+            8 => Self::ULong,
+            9 => Self::Float,
+            10 => Self::Double,
+            11 => Self::String,
+            12 => Self::Json,
+            13 => Self::DateTime,
+            14 => Self::Binary,
+            _ => return None,
+        })
+    }
+}
+
+/// FlatGeobuf geometry type codes matching `header.fbs::GeometryType`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum GeometryType {
+    Unknown = 0,
+    Point = 1,
+    LineString = 2,
+    Polygon = 3,
+    MultiPoint = 4,
+    MultiLineString = 5,
+    MultiPolygon = 6,
+    GeometryCollection = 7,
+}
+
+impl GeometryType {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Point,
+            2 => Self::LineString,
+            3 => Self::Polygon,
+            4 => Self::MultiPoint,
+            5 => Self::MultiLineString,
+            6 => Self::MultiPolygon,
+            7 => Self::GeometryCollection,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Typed scalar property value decoded from a FlatGeobuf `Feature`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ZoneValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    String(String),
+    Json(String),
+}
+
+/// Typed geometry decoded from a FlatGeobuf `Feature` (2-D XY coordinates).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ZoneGeometry {
+    Null,
+    Point([f64; 2]),
+    MultiPoint(Vec<[f64; 2]>),
+    LineString(Vec<[f64; 2]>),
+    MultiLineString(Vec<Vec<[f64; 2]>>),
+    Polygon(Vec<Vec<[f64; 2]>>),
+    MultiPolygon(Vec<Vec<Vec<[f64; 2]>>>),
+    GeometryCollection(Vec<ZoneGeometry>),
+}
+
+impl ZoneGeometry {
+    /// Compute `[min_x, min_y, max_x, max_y]` bounding box of finite XY coordinates, if non-empty.
+    pub fn bbox(&self) -> Option<[f64; 4]> {
+        let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        let mut any = false;
+        self.visit_coords(&mut |x: f64, y: f64| {
+            if x.is_finite() && y.is_finite() {
+                any = true;
+                b[0] = b[0].min(x);
+                b[1] = b[1].min(y);
+                b[2] = b[2].max(x);
+                b[3] = b[3].max(y);
+            }
+        });
+        any.then_some(b)
+    }
+
+    fn visit_coords(&self, f: &mut impl FnMut(f64, f64)) {
+        match self {
+            Self::Null => {}
+            Self::Point([x, y]) => f(*x, *y),
+            Self::MultiPoint(pts) | Self::LineString(pts) => {
+                for &[x, y] in pts {
+                    f(x, y);
+                }
+            }
+            Self::MultiLineString(lines) | Self::Polygon(lines) => {
+                for ring in lines {
+                    for &[x, y] in ring {
+                        f(x, y);
+                    }
+                }
+            }
+            Self::MultiPolygon(polys) => {
+                for poly in polys {
+                    for ring in poly {
+                        for &[x, y] in ring {
+                            f(x, y);
+                        }
+                    }
+                }
+            }
+            Self::GeometryCollection(parts) => {
+                for p in parts {
+                    p.visit_coords(f);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneColumn {
+    pub name: String,
+    pub col_type: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZoneCrsMeta {
+    pub org: Option<String>,
+    pub code: i32,
+    pub name: Option<String>,
+    pub wkt: Option<String>,
+    pub code_string: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZoneHeader {
+    pub name: Option<String>,
+    pub envelope: Option<[f64; 4]>,
+    pub geometry_type: GeometryType,
+    pub columns: Vec<ZoneColumn>,
+    pub features_count: u64,
+    pub index_node_size: u16,
+    pub crs: Option<ZoneCrsMeta>,
+    pub index_offset: u64,
+    pub features_offset: u64,
+    pub total_size: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZoneFeature {
+    pub id: Option<ZoneValue>,
+    pub properties: BTreeMap<String, ZoneValue>,
+    pub geometry: ZoneGeometry,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ZoneReadMetrics {
+    pub bytes_read: u64,
+    pub range_requests: usize,
+}
+
+fn is_parquet_uri(uri: &str) -> bool {
+    let base = uri.split(['?', '#']).next().unwrap_or(uri);
+    let lower = base.to_ascii_lowercase();
+    lower.ends_with(".parquet") || lower.ends_with(".geoparquet")
+}
+
+#[inline]
+fn bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}
+
+// ============================================================================
+// Pure-Rust, zero-`unsafe`, bounds-checked FlatBuffers reader helpers
+// ============================================================================
+
+#[derive(Clone, Copy)]
+struct FbTable<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    vtable: usize,
+    vtable_len: usize,
+}
+
+impl<'a> FbTable<'a> {
+    fn root(buf: &'a [u8]) -> Result<Self, IoError> {
+        if buf.len() < 8 {
+            return Err(IoError::InvalidZone(
+                "FlatBuffers payload truncated before root offset".into(),
+            ));
+        }
+        let root_off = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        Self::at(buf, root_off)
+    }
+
+    fn at(buf: &'a [u8], pos: usize) -> Result<Self, IoError> {
+        if pos.checked_add(4).is_none_or(|end| end > buf.len()) {
+            return Err(IoError::InvalidZone(format!(
+                "FlatBuffers table offset {pos} out of bounds ({})",
+                buf.len()
+            )));
+        }
+        let soff = i32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
+        let vtable_isize = (pos as isize).checked_sub(soff as isize).ok_or_else(|| {
+            IoError::InvalidZone("FlatBuffers vtable offset underflow".into())
+        })?;
+        let vtable = usize::try_from(vtable_isize).map_err(|_| {
+            IoError::InvalidZone("FlatBuffers vtable before buffer start".into())
+        })?;
+        if vtable.checked_add(4).is_none_or(|end| end > buf.len()) {
+            return Err(IoError::InvalidZone(
+                "FlatBuffers vtable header out of bounds".into(),
+            ));
+        }
+        let vtable_len = u16::from_le_bytes(buf[vtable..vtable + 2].try_into().unwrap()) as usize;
+        if vtable_len < 4 || vtable.checked_add(vtable_len).is_none_or(|end| end > buf.len()) {
+            return Err(IoError::InvalidZone(
+                "FlatBuffers vtable length out of bounds".into(),
+            ));
+        }
+        Ok(Self {
+            buf,
+            pos,
+            vtable,
+            vtable_len,
+        })
+    }
+
+    fn field_pos(&self, slot: usize) -> Option<usize> {
+        let entry = 4 + slot * 2;
+        if entry + 2 > self.vtable_len {
+            return None;
+        }
+        let voff = u16::from_le_bytes(
+            self.buf[self.vtable + entry..self.vtable + entry + 2]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        if voff == 0 {
+            return None;
+        }
+        let p = self.pos.checked_add(voff)?;
+        (p < self.buf.len()).then_some(p)
+    }
+
+    fn get_u8(&self, slot: usize, default: u8) -> Result<u8, IoError> {
+        let Some(p) = self.field_pos(slot) else {
+            return Ok(default);
+        };
+        self.buf
+            .get(p)
+            .copied()
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u8 out of bounds".into()))
+    }
+
+    fn get_bool(&self, slot: usize, default: bool) -> Result<bool, IoError> {
+        Ok(self.get_u8(slot, u8::from(default))? != 0)
+    }
+
+    fn get_u16(&self, slot: usize, default: u16) -> Result<u16, IoError> {
+        let Some(p) = self.field_pos(slot) else {
+            return Ok(default);
+        };
+        let s = self
+            .buf
+            .get(p..p + 2)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u16 out of bounds".into()))?;
+        Ok(u16::from_le_bytes(s.try_into().unwrap()))
+    }
+
+    fn get_i32(&self, slot: usize, default: i32) -> Result<i32, IoError> {
+        let Some(p) = self.field_pos(slot) else {
+            return Ok(default);
+        };
+        let s = self
+            .buf
+            .get(p..p + 4)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers i32 out of bounds".into()))?;
+        Ok(i32::from_le_bytes(s.try_into().unwrap()))
+    }
+
+    fn get_u64(&self, slot: usize, default: u64) -> Result<u64, IoError> {
+        let Some(p) = self.field_pos(slot) else {
+            return Ok(default);
+        };
+        let s = self
+            .buf
+            .get(p..p + 8)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u64 out of bounds".into()))?;
+        Ok(u64::from_le_bytes(s.try_into().unwrap()))
+    }
+
+    fn follow_uoffset(&self, slot: usize) -> Result<Option<usize>, IoError> {
+        let Some(p) = self.field_pos(slot) else {
+            return Ok(None);
+        };
+        let s = self
+            .buf
+            .get(p..p + 4)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers uoffset out of bounds".into()))?;
+        let off = u32::from_le_bytes(s.try_into().unwrap()) as usize;
+        let target = p
+            .checked_add(off)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers uoffset overflow".into()))?;
+        if target > self.buf.len() {
+            return Err(IoError::InvalidZone(
+                "FlatBuffers indirect offset out of bounds".into(),
+            ));
+        }
+        Ok(Some(target))
+    }
+
+    fn get_str(&self, slot: usize) -> Result<Option<String>, IoError> {
+        let Some(target) = self.follow_uoffset(slot)? else {
+            return Ok(None);
+        };
+        let len_s = self
+            .buf
+            .get(target..target + 4)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers string length out of bounds".into()))?;
+        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let bytes = self
+            .buf
+            .get(target + 4..target + 4 + len)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers string payload out of bounds".into()))?;
+        let s = std::str::from_utf8(bytes)
+            .map_err(|_| IoError::InvalidZone("FlatBuffers string is not valid UTF-8".into()))?;
+        Ok(Some(s.to_string()))
+    }
+
+    fn get_table(&self, slot: usize) -> Result<Option<FbTable<'a>>, IoError> {
+        let Some(target) = self.follow_uoffset(slot)? else {
+            return Ok(None);
+        };
+        Self::at(self.buf, target).map(Some)
+    }
+
+    fn get_bytes_vec(&self, slot: usize) -> Result<Option<&'a [u8]>, IoError> {
+        let Some(target) = self.follow_uoffset(slot)? else {
+            return Ok(None);
+        };
+        let len_s = self
+            .buf
+            .get(target..target + 4)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers byte vector length out of bounds".into()))?;
+        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let end = target + 4 + len;
+        let slice = self
+            .buf
+            .get(target + 4..end)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers byte vector payload out of bounds".into()))?;
+        Ok(Some(slice))
+    }
+
+    fn get_u32_vec(&self, slot: usize) -> Result<Vec<u32>, IoError> {
+        let Some(target) = self.follow_uoffset(slot)? else {
+            return Ok(Vec::new());
+        };
+        let len_s = self
+            .buf
+            .get(target..target + 4)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u32 vec len out of bounds".into()))?;
+        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let byte_len = len
+            .checked_mul(4)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u32 vec overflow".into()))?;
+        let slice = self
+            .buf
+            .get(target + 4..target + 4 + byte_len)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u32 vec payload out of bounds".into()))?;
+        Ok(slice
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect())
+    }
+
+    fn get_f64_vec(&self, slot: usize) -> Result<Vec<f64>, IoError> {
+        let Some(target) = self.follow_uoffset(slot)? else {
+            return Ok(Vec::new());
+        };
+        let len_s = self
+            .buf
+            .get(target..target + 4)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers f64 vec len out of bounds".into()))?;
+        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let byte_len = len
+            .checked_mul(8)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers f64 vec overflow".into()))?;
+        let slice = self
+            .buf
+            .get(target + 4..target + 4 + byte_len)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers f64 vec payload out of bounds".into()))?;
+        Ok(slice
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect())
+    }
+
+    fn get_table_vec(&self, slot: usize) -> Result<Vec<FbTable<'a>>, IoError> {
+        let Some(target) = self.follow_uoffset(slot)? else {
+            return Ok(Vec::new());
+        };
+        let len_s = self
+            .buf
+            .get(target..target + 4)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers table vec len out of bounds".into()))?;
+        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let elem_bytes = len
+            .checked_mul(4)
+            .ok_or_else(|| IoError::InvalidZone("FlatBuffers table vec overflow".into()))?;
+        let base = target + 4;
+        if base.checked_add(elem_bytes).is_none_or(|e| e > self.buf.len()) {
+            return Err(IoError::InvalidZone(
+                "FlatBuffers table vector offsets out of bounds".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(len);
+        for i in 0..len {
+            let elem_pos = base + i * 4;
+            let rel = u32::from_le_bytes(self.buf[elem_pos..elem_pos + 4].try_into().unwrap()) as usize;
+            let tbl_pos = elem_pos
+                .checked_add(rel)
+                .ok_or_else(|| IoError::InvalidZone("FlatBuffers element offset overflow".into()))?;
+            out.push(Self::at(self.buf, tbl_pos)?);
+        }
+        Ok(out)
+    }
+}
+
+// ============================================================================
+// Packed Hilbert R-Tree layout helpers
+// ============================================================================
+
+/// Compute `(start_node_idx, end_node_idx)` per level from root (`[0]`) down to leaves (`[last]`).
+pub fn packed_rtree_level_bounds(num_items: u64, node_size: u16) -> Vec<(u64, u64)> {
+    if num_items == 0 || node_size == 0 {
+        return Vec::new();
+    }
+    let b = u64::from(node_size.max(2));
+    let mut counts = Vec::new();
+    let mut n = num_items;
+    counts.push(n);
+    while n > 1 {
+        n = n.div_ceil(b);
+        counts.push(n);
+    }
+    counts.reverse(); // Top-down: root (1) .. leaves (num_items)
+    let mut bounds = Vec::with_capacity(counts.len());
+    let mut off = 0u64;
+    for c in counts {
+        bounds.push((off, off + c));
+        off += c;
+    }
+    bounds
+}
+
+fn parse_columns(tables: &[FbTable<'_>]) -> Result<Vec<ZoneColumn>, IoError> {
+    let mut cols = Vec::with_capacity(tables.len());
+    for t in tables {
+        let name = t.get_str(0)?.unwrap_or_default();
+        let col_type = t.get_u8(1, ColumnType::String as u8)?;
+        cols.push(ZoneColumn { name, col_type });
+    }
+    Ok(cols)
+}
+
+fn parse_header_bytes(
+    hdr_buf: &[u8],
+    index_offset: u64,
+    total_size: Option<u64>,
+) -> Result<ZoneHeader, IoError> {
+    let tbl = FbTable::root(hdr_buf)?;
+    let name = tbl.get_str(0)?;
+    let env_vec = tbl.get_f64_vec(1)?;
+    let envelope = (env_vec.len() >= 4).then(|| [env_vec[0], env_vec[1], env_vec[2], env_vec[3]]);
+    let geometry_type = GeometryType::from_u8(tbl.get_u8(2, 0)?);
+    let _has_z = tbl.get_bool(3, false)?;
+    let _has_m = tbl.get_bool(4, false)?;
+    let _has_t = tbl.get_bool(5, false)?;
+    let _has_tm = tbl.get_bool(6, false)?;
+    let col_tables = tbl.get_table_vec(7)?;
+    let columns = parse_columns(&col_tables)?;
+    let features_count = tbl.get_u64(8, 0)?;
+    let index_node_size = tbl.get_u16(9, 16)?;
+    let crs = if let Some(ct) = tbl.get_table(10)? {
+        Some(ZoneCrsMeta {
+            org: ct.get_str(0)?,
+            code: ct.get_i32(1, 0)?,
+            name: ct.get_str(2)?,
+            wkt: ct.get_str(4)?,
+            code_string: ct.get_str(5)?,
+        })
+    } else {
+        None
+    };
+
+    let tree_nodes = packed_rtree_level_bounds(features_count, index_node_size)
+        .last()
+        .map_or(0u64, |&(_, end)| end);
+    let features_offset = index_offset
+        .checked_add(tree_nodes.saturating_mul(NODE_BYTES as u64))
+        .ok_or_else(|| IoError::InvalidZone("FlatGeobuf tree size overflow".into()))?;
+
+    Ok(ZoneHeader {
+        name,
+        envelope,
+        geometry_type,
+        columns,
+        features_count,
+        index_node_size,
+        crs,
+        index_offset,
+        features_offset,
+        total_size,
+    })
+}
+
+fn parse_properties(
+    raw: &[u8],
+    columns: &[ZoneColumn],
+) -> Result<BTreeMap<String, ZoneValue>, IoError> {
+    let mut map = BTreeMap::new();
+    let mut pos = 0usize;
+    while pos + 2 <= raw.len() {
+        let col_idx = u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+        let col = columns.get(col_idx).ok_or_else(|| {
+            IoError::InvalidZone(format!(
+                "property column index {col_idx} out of bounds ({})",
+                columns.len()
+            ))
+        })?;
+        let ty = ColumnType::from_u8(col.col_type).ok_or_else(|| {
+            IoError::InvalidZone(format!("unknown FlatGeobuf column type {}", col.col_type))
+        })?;
+        let val = match ty {
+            ColumnType::Byte => {
+                let b = *raw
+                    .get(pos)
+                    .ok_or_else(|| IoError::InvalidZone("truncated Byte property".into()))?;
+                pos += 1;
+                ZoneValue::Int(i64::from(b as i8))
+            }
+            ColumnType::UByte => {
+                let b = *raw
+                    .get(pos)
+                    .ok_or_else(|| IoError::InvalidZone("truncated UByte property".into()))?;
+                pos += 1;
+                ZoneValue::UInt(u64::from(b))
+            }
+            ColumnType::Bool => {
+                let b = *raw
+                    .get(pos)
+                    .ok_or_else(|| IoError::InvalidZone("truncated Bool property".into()))?;
+                pos += 1;
+                ZoneValue::Bool(b != 0)
+            }
+            ColumnType::Short => {
+                let s = raw
+                    .get(pos..pos + 2)
+                    .ok_or_else(|| IoError::InvalidZone("truncated Short property".into()))?;
+                pos += 2;
+                ZoneValue::Int(i64::from(i16::from_le_bytes(s.try_into().unwrap())))
+            }
+            ColumnType::UShort => {
+                let s = raw
+                    .get(pos..pos + 2)
+                    .ok_or_else(|| IoError::InvalidZone("truncated UShort property".into()))?;
+                pos += 2;
+                ZoneValue::UInt(u64::from(u16::from_le_bytes(s.try_into().unwrap())))
+            }
+            ColumnType::Int => {
+                let s = raw
+                    .get(pos..pos + 4)
+                    .ok_or_else(|| IoError::InvalidZone("truncated Int property".into()))?;
+                pos += 4;
+                ZoneValue::Int(i64::from(i32::from_le_bytes(s.try_into().unwrap())))
+            }
+            ColumnType::UInt => {
+                let s = raw
+                    .get(pos..pos + 4)
+                    .ok_or_else(|| IoError::InvalidZone("truncated UInt property".into()))?;
+                pos += 4;
+                ZoneValue::UInt(u64::from(u32::from_le_bytes(s.try_into().unwrap())))
+            }
+            ColumnType::Long => {
+                let s = raw
+                    .get(pos..pos + 8)
+                    .ok_or_else(|| IoError::InvalidZone("truncated Long property".into()))?;
+                pos += 8;
+                ZoneValue::Int(i64::from_le_bytes(s.try_into().unwrap()))
+            }
+            ColumnType::ULong => {
+                let s = raw
+                    .get(pos..pos + 8)
+                    .ok_or_else(|| IoError::InvalidZone("truncated ULong property".into()))?;
+                pos += 8;
+                ZoneValue::UInt(u64::from_le_bytes(s.try_into().unwrap()))
+            }
+            ColumnType::Float => {
+                let s = raw
+                    .get(pos..pos + 4)
+                    .ok_or_else(|| IoError::InvalidZone("truncated Float property".into()))?;
+                pos += 4;
+                ZoneValue::Float(f64::from(f32::from_le_bytes(s.try_into().unwrap())))
+            }
+            ColumnType::Double => {
+                let s = raw
+                    .get(pos..pos + 8)
+                    .ok_or_else(|| IoError::InvalidZone("truncated Double property".into()))?;
+                pos += 8;
+                ZoneValue::Float(f64::from_le_bytes(s.try_into().unwrap()))
+            }
+            ColumnType::String | ColumnType::DateTime => {
+                let ls = raw
+                    .get(pos..pos + 4)
+                    .ok_or_else(|| IoError::InvalidZone("truncated String len".into()))?;
+                let len = u32::from_le_bytes(ls.try_into().unwrap()) as usize;
+                pos += 4;
+                let sbytes = raw
+                    .get(pos..pos + len)
+                    .ok_or_else(|| IoError::InvalidZone("truncated String value".into()))?;
+                pos += len;
+                let s = std::str::from_utf8(sbytes)
+                    .map_err(|_| IoError::InvalidZone("non-UTF8 String property".into()))?;
+                ZoneValue::String(s.to_string())
+            }
+            ColumnType::Json => {
+                let ls = raw
+                    .get(pos..pos + 4)
+                    .ok_or_else(|| IoError::InvalidZone("truncated Json len".into()))?;
+                let len = u32::from_le_bytes(ls.try_into().unwrap()) as usize;
+                pos += 4;
+                let sbytes = raw
+                    .get(pos..pos + len)
+                    .ok_or_else(|| IoError::InvalidZone("truncated Json value".into()))?;
+                pos += len;
+                let s = std::str::from_utf8(sbytes)
+                    .map_err(|_| IoError::InvalidZone("non-UTF8 Json property".into()))?;
+                ZoneValue::Json(s.to_string())
+            }
+            ColumnType::Binary => {
+                let ls = raw
+                    .get(pos..pos + 4)
+                    .ok_or_else(|| IoError::InvalidZone("truncated Binary len".into()))?;
+                let len = u32::from_le_bytes(ls.try_into().unwrap()) as usize;
+                pos += 4;
+                if pos.checked_add(len).is_none_or(|e| e > raw.len()) {
+                    return Err(IoError::InvalidZone("truncated Binary property".into()));
+                }
+                pos += len;
+                ZoneValue::Null
+            }
+        };
+        map.insert(col.name.clone(), val);
+    }
+    Ok(map)
+}
+
+fn split_xy_pairs(xy: &[f64]) -> Vec<[f64; 2]> {
+    xy.chunks_exact(2).map(|c| [c[0], c[1]]).collect()
+}
+
+fn split_rings(xy: &[f64], ends: &[u32]) -> Result<Vec<Vec<[f64; 2]>>, IoError> {
+    let pts = split_xy_pairs(xy);
+    if ends.is_empty() {
+        return Ok(if pts.is_empty() { Vec::new() } else { vec![pts] });
+    }
+    let mut rings = Vec::with_capacity(ends.len());
+    let mut start = 0usize;
+    for &end_u32 in ends {
+        let end = end_u32 as usize;
+        if end < start || end > pts.len() {
+            return Err(IoError::InvalidZone(format!(
+                "invalid FlatGeobuf geometry ring end {end} (len {})",
+                pts.len()
+            )));
+        }
+        rings.push(pts[start..end].to_vec());
+        start = end;
+    }
+    Ok(rings)
+}
+
+fn parse_geometry(tbl: FbTable<'_>, default_type: GeometryType, depth: usize) -> Result<ZoneGeometry, IoError> {
+    if depth > 8 {
+        return Err(IoError::InvalidZone(
+            "FlatGeobuf nested geometry depth exceeds limit".into(),
+        ));
+    }
+    let gtype = {
+        let raw_t = tbl.get_u8(6, 0)?;
+        if raw_t == 0 {
+            default_type
+        } else {
+            GeometryType::from_u8(raw_t)
+        }
+    };
+    let ends = tbl.get_u32_vec(0)?;
+    let xy = tbl.get_f64_vec(1)?;
+    let parts = tbl.get_table_vec(7)?;
+
+    match gtype {
+        GeometryType::Point => {
+            if xy.len() < 2 {
+                Ok(ZoneGeometry::Null)
+            } else {
+                Ok(ZoneGeometry::Point([xy[0], xy[1]]))
+            }
+        }
+        GeometryType::MultiPoint => Ok(ZoneGeometry::MultiPoint(split_xy_pairs(&xy))),
+        GeometryType::LineString => Ok(ZoneGeometry::LineString(split_xy_pairs(&xy))),
+        GeometryType::MultiLineString => Ok(ZoneGeometry::MultiLineString(split_rings(&xy, &ends)?)),
+        GeometryType::Polygon => Ok(ZoneGeometry::Polygon(split_rings(&xy, &ends)?)),
+        GeometryType::MultiPolygon => {
+            if !parts.is_empty() {
+                let mut polys = Vec::with_capacity(parts.len());
+                for pt in parts {
+                    match parse_geometry(pt, GeometryType::Polygon, depth + 1)? {
+                        ZoneGeometry::Polygon(rings) => polys.push(rings),
+                        ZoneGeometry::Null => {}
+                        _ => {
+                            return Err(IoError::InvalidZone(
+                                "unexpected part type inside FlatGeobuf MultiPolygon".into(),
+                            ));
+                        }
+                    }
+                }
+                Ok(ZoneGeometry::MultiPolygon(polys))
+            } else if !xy.is_empty() {
+                Ok(ZoneGeometry::MultiPolygon(vec![split_rings(&xy, &ends)?]))
+            } else {
+                Ok(ZoneGeometry::MultiPolygon(Vec::new()))
+            }
+        }
+        GeometryType::GeometryCollection => {
+            let mut geoms = Vec::with_capacity(parts.len());
+            for pt in parts {
+                geoms.push(parse_geometry(pt, GeometryType::Unknown, depth + 1)?);
+            }
+            Ok(ZoneGeometry::GeometryCollection(geoms))
+        }
+        GeometryType::Unknown => {
+            if !parts.is_empty() {
+                let mut geoms = Vec::with_capacity(parts.len());
+                for pt in parts {
+                    geoms.push(parse_geometry(pt, GeometryType::Unknown, depth + 1)?);
+                }
+                Ok(ZoneGeometry::GeometryCollection(geoms))
+            } else if !ends.is_empty() || xy.len() >= 6 {
+                Ok(ZoneGeometry::Polygon(split_rings(&xy, &ends)?))
+            } else if xy.len() >= 2 {
+                Ok(ZoneGeometry::Point([xy[0], xy[1]]))
+            } else {
+                Ok(ZoneGeometry::Null)
+            }
+        }
+    }
+}
+
+fn parse_feature_bytes(
+    feat_buf: &[u8],
+    header: &ZoneHeader,
+    id_field: Option<&str>,
+) -> Result<ZoneFeature, IoError> {
+    let tbl = FbTable::root(feat_buf)?;
+    let geom = match tbl.get_table(0)? {
+        Some(gt) => parse_geometry(gt, header.geometry_type, 0)?,
+        None => ZoneGeometry::Null,
+    };
+    let feat_cols_tbls = tbl.get_table_vec(2)?;
+    let cols_owned: Option<Vec<ZoneColumn>> = if !feat_cols_tbls.is_empty() {
+        Some(parse_columns(&feat_cols_tbls)?)
+    } else {
+        None
+    };
+    let cols: &[ZoneColumn] = cols_owned.as_deref().unwrap_or(&header.columns);
+    let properties = match tbl.get_bytes_vec(1)? {
+        Some(raw_props) => parse_properties(raw_props, cols)?,
+        None => BTreeMap::new(),
+    };
+    let id = id_field.and_then(|f| properties.get(f).cloned());
+    Ok(ZoneFeature {
+        id,
+        properties,
+        geometry: geom,
+    })
+}
+
+/// Ranged FlatGeobuf `.fgb` reader backed by [`CogSource`].
+pub struct FgbZoneSource {
+    source: CogSource,
+    header: ZoneHeader,
+    prefix: Bytes,
+    validator: Option<RemoteValidator>,
+    max_zones_bytes: u64,
+    metrics: ZoneReadMetrics,
+}
+
+impl FgbZoneSource {
+    /// Open and validate the FlatGeobuf header using a single 64 KiB prefix range read.
+    pub async fn open(
+        source: CogSource,
+        uri: &str,
+        max_zones_bytes: u64,
+    ) -> Result<Self, IoError> {
+        if is_parquet_uri(uri) {
+            return Err(IoError::Unsupported(
+                "GeoParquet (.parquet/.geoparquet) zone streaming is not yet implemented (#716); use FlatGeobuf (.fgb)".into(),
+            ));
+        }
+
+        let mut bytes_read = 0u64;
+        let cap = if max_zones_bytes > 0 {
+            max_zones_bytes
+        } else {
+            u64::MAX
+        };
+        let initial_end = INITIAL_PREFIX_LEN.min(cap);
+        if initial_end < 12 {
+            return Err(IoError::InvalidZone(format!(
+                "COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes}) too small to read FlatGeobuf header"
+            )));
+        }
+        let rr = source.fetch_range_with_meta(0, initial_end, None).await?;
+        bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
+        if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
+            return Err(IoError::InvalidZone(format!(
+                "zone file read ({bytes_read} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
+            )));
+        }
+
+        let validator = (rr.etag.is_some() || rr.last_modified.is_some()).then(|| RemoteValidator {
+            etag: rr.etag.clone(),
+            last_modified: rr.last_modified.clone(),
+        });
+
+        let mut prefix = rr.bytes;
+        if prefix.len() >= 4 && &prefix[0..4] == MAGIC_PARQUET {
+            return Err(IoError::Unsupported(
+                "GeoParquet zone streaming is not yet implemented (#716); use FlatGeobuf (.fgb)".into(),
+            ));
+        }
+        if prefix.len() < 12 || &prefix[0..7] != MAGIC_FGB_V3 {
+            return Err(IoError::InvalidZone(
+                "zones_url does not start with FlatGeobuf v3 magic header".into(),
+            ));
+        }
+
+        let header_size = u32::from_le_bytes(prefix[8..12].try_into().unwrap()) as u64;
+        if !(4..=MAX_HEADER_BYTES).contains(&header_size) {
+            return Err(IoError::InvalidZone(format!(
+                "invalid FlatGeobuf header size {header_size}"
+            )));
+        }
+        let index_offset = 12u64 + header_size;
+        if max_zones_bytes > 0 && index_offset > max_zones_bytes {
+            return Err(IoError::InvalidZone(format!(
+                "FlatGeobuf header ({index_offset} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
+            )));
+        }
+        if (prefix.len() as u64) < index_offset {
+            let need_end = index_offset;
+            let extra = source
+                .fetch_range_with_meta(prefix.len() as u64, need_end, validator.as_ref())
+                .await?;
+            bytes_read = bytes_read.saturating_add(extra.bytes.len() as u64);
+            if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
+                return Err(IoError::InvalidZone(format!(
+                    "zone read ({bytes_read} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
+                )));
+            }
+            let mut combined = Vec::with_capacity(prefix.len() + extra.bytes.len());
+            combined.extend_from_slice(&prefix);
+            combined.extend_from_slice(&extra.bytes);
+            prefix = Bytes::from(combined);
+            if (prefix.len() as u64) < index_offset {
+                return Err(IoError::InvalidZone("truncated FlatGeobuf header".into()));
+            }
+        }
+
+        let header = parse_header_bytes(&prefix[12..index_offset as usize], index_offset, rr.total_size)?;
+        Ok(Self {
+            source,
+            header,
+            prefix,
+            validator,
+            max_zones_bytes,
+            metrics: ZoneReadMetrics {
+                bytes_read,
+                range_requests: 1 + usize::from(index_offset > INITIAL_PREFIX_LEN),
+            },
+        })
+    }
+
+    pub fn header(&self) -> &ZoneHeader {
+        &self.header
+    }
+
+    pub fn metrics(&self) -> ZoneReadMetrics {
+        self.metrics
+    }
+
+    /// Read byte range `[start, end)` either from the already-fetched 64 KiB `prefix` or via
+    /// [`CogSource::fetch_range_with_meta`], enforcing `COGZILLA_MAX_ZONES_BYTES`.
+    async fn read_range(&mut self, start: u64, end: u64) -> Result<Bytes, IoError> {
+        if start >= end {
+            return Ok(Bytes::new());
+        }
+        let plen = self.prefix.len() as u64;
+        if end <= plen {
+            return Ok(self.prefix.slice(start as usize..end as usize));
+        }
+        let need = end - start;
+        if self.max_zones_bytes > 0
+            && self.metrics.bytes_read.saturating_add(need) > self.max_zones_bytes
+        {
+            return Err(IoError::InvalidZone(format!(
+                "zone source read exceeds COGZILLA_MAX_ZONES_BYTES ({} B)",
+                self.max_zones_bytes
+            )));
+        }
+        let rr = self
+            .source
+            .fetch_range_with_meta(start, end, self.validator.as_ref())
+            .await?;
+        self.metrics.bytes_read = self.metrics.bytes_read.saturating_add(rr.bytes.len() as u64);
+        self.metrics.range_requests += 1;
+        if self.max_zones_bytes > 0 && self.metrics.bytes_read > self.max_zones_bytes {
+            return Err(IoError::InvalidZone(format!(
+                "zone source read ({} B) exceeds COGZILLA_MAX_ZONES_BYTES ({} B)",
+                self.metrics.bytes_read, self.max_zones_bytes
+            )));
+        }
+        Ok(rr.bytes)
+    }
+
+    /// Query matching features intersecting optional `query_bbox` (in the `.fgb`'s CRS), validating
+    /// `id_field` against the schema and enforcing `max_features` on the **post-R-tree** matches.
+    pub async fn prepare_query(
+        mut self,
+        query_bbox: Option<[f64; 4]>,
+        id_field: Option<&str>,
+        max_features: usize,
+    ) -> Result<FgbFeatureStream, IoError> {
+        if let Some(field) = id_field
+            && !self.header.columns.iter().any(|c| c.name == field)
+        {
+            let avail: Vec<&str> = self.header.columns.iter().map(|c| c.name.as_str()).collect();
+            return Err(IoError::InvalidZone(format!(
+                "id_field '{field}' does not exist in FlatGeobuf columns {avail:?}"
+            )));
+        }
+
+        if let (Some(qb), Some(env)) = (query_bbox, self.header.envelope)
+            && !bboxes_intersect(qb, env)
+        {
+            return Ok(FgbFeatureStream::empty(self, id_field.map(str::to_string)));
+        }
+
+        let n_feats = self.header.features_count;
+        if self.header.index_node_size > 0 && n_feats > 0 {
+            let levels = packed_rtree_level_bounds(n_feats, self.header.index_node_size);
+            let b = u64::from(self.header.index_node_size.max(2));
+            let leaf_lvl = levels.len() - 1;
+            let (_leaves_start, leaves_end) = levels[leaf_lvl];
+
+            // Active node index intervals within the current tree level `[start_node .. end_node)`
+            let mut intervals: Vec<(u64, u64)> = vec![levels[0]];
+
+            for lvl in 0..=leaf_lvl {
+                let (lvl_start, lvl_end) = levels[lvl];
+                let is_leaf = lvl == leaf_lvl;
+                // Fetch intersecting node spans (+1 lookahead leaf when leaves so we always know feature end offsets!)
+                let mut reqs: Vec<TileByteReq> = Vec::with_capacity(intervals.len());
+                for (id, &(s, e)) in intervals.iter().enumerate() {
+                    let fetch_e = if is_leaf { e.min(leaves_end).max(s) } else { e };
+                    let extra_one = u64::from(is_leaf && fetch_e < leaves_end);
+                    let node_start_byte = self.header.index_offset + s * (NODE_BYTES as u64);
+                    let node_bytes = ((fetch_e - s + extra_one) as usize) * NODE_BYTES;
+                    reqs.push(TileByteReq {
+                        slot: id,
+                        offset: node_start_byte,
+                        len: node_bytes as u32,
+                    });
+                }
+
+                let spans = coalesce_ranges(reqs, 32 * 1024, 4 * 1024 * 1024);
+                let mut loaded_nodes: std::collections::HashMap<u64, ([f64; 4], u64)> =
+                    std::collections::HashMap::new();
+
+                for span in spans {
+                    let bytes = self.read_range(span.start, span.end).await?;
+                    for item in span.items {
+                        let rel = (item.offset - span.start) as usize;
+                        let slice = bytes.get(rel..rel + item.len as usize).ok_or_else(|| {
+                            IoError::InvalidZone("truncated FlatGeobuf R-tree node range".into())
+                        })?;
+                        let first_node = (item.offset - self.header.index_offset) / (NODE_BYTES as u64);
+                        for (k, chunk) in slice.chunks_exact(NODE_BYTES).enumerate() {
+                            let idx = first_node + (k as u64);
+                            let minx = f64::from_le_bytes(chunk[0..8].try_into().unwrap());
+                            let miny = f64::from_le_bytes(chunk[8..16].try_into().unwrap());
+                            let maxx = f64::from_le_bytes(chunk[16..24].try_into().unwrap());
+                            let maxy = f64::from_le_bytes(chunk[24..32].try_into().unwrap());
+                            let off = u64::from_le_bytes(chunk[32..40].try_into().unwrap());
+                            loaded_nodes.insert(idx, ([minx, miny, maxx, maxy], off));
+                        }
+                    }
+                }
+
+                if !is_leaf {
+                    let (next_start, next_end) = levels[lvl + 1];
+                    let mut next_intervals: Vec<(u64, u64)> = Vec::new();
+                    for &(s, e) in &intervals {
+                        for node_idx in s..e.min(lvl_end) {
+                            let Some(&(bbox, _)) = loaded_nodes.get(&node_idx) else {
+                                continue;
+                            };
+                            if let Some(qb) = query_bbox
+                                && !bboxes_intersect(bbox, qb)
+                            {
+                                continue;
+                            }
+                            let k = node_idx - lvl_start;
+                            let cs = next_start + k * b;
+                            let ce = (next_start + (k + 1) * b).min(next_end);
+                            if cs < ce {
+                                if let Some(last) = next_intervals.last_mut()
+                                    && cs <= last.1
+                                {
+                                    last.1 = last.1.max(ce);
+                                } else {
+                                    next_intervals.push((cs, ce));
+                                }
+                            }
+                        }
+                    }
+                    if next_intervals.is_empty() {
+                        return Ok(FgbFeatureStream::empty(self, id_field.map(str::to_string)));
+                    }
+                    intervals = next_intervals;
+                } else {
+                    // Leaf level: emit matched feature spans `(abs_start, Option<abs_end>)`
+                    let mut feat_spans: Vec<(u64, Option<u64>)> = Vec::new();
+                    for &(s, e) in &intervals {
+                        for leaf_idx in s..e.min(leaves_end) {
+                            let Some(&(bbox, rel_off)) = loaded_nodes.get(&leaf_idx) else {
+                                continue;
+                            };
+                            if let Some(qb) = query_bbox
+                                && !bboxes_intersect(bbox, qb)
+                            {
+                                continue;
+                            }
+                            let abs_start = self.header.features_offset + rel_off;
+                            let abs_end = if leaf_idx + 1 < leaves_end {
+                                loaded_nodes
+                                    .get(&(leaf_idx + 1))
+                                    .map(|&(_, next_rel)| self.header.features_offset + next_rel)
+                            } else {
+                                self.header.total_size
+                            };
+                            feat_spans.push((abs_start, abs_end));
+                        }
+                    }
+                    if max_features > 0 && feat_spans.len() > max_features {
+                        return Err(IoError::InvalidZone(format!(
+                            "matching zones ({}) exceed COGZILLA_MAX_STATISTICS_FEATURES ({max_features})",
+                            feat_spans.len()
+                        )));
+                    }
+                    return Ok(FgbFeatureStream::indexed(
+                        self,
+                        id_field.map(str::to_string),
+                        feat_spans,
+                    ));
+                }
+            }
+            Ok(FgbFeatureStream::empty(self, id_field.map(str::to_string)))
+        } else {
+            // Unindexed `.fgb` (`index_node_size == 0`) — sequential stream from `features_offset`.
+            Ok(FgbFeatureStream::sequential(
+                self,
+                id_field.map(str::to_string),
+                query_bbox,
+                max_features,
+            ))
+        }
+    }
+}
+
+enum StreamPlan {
+    Empty,
+    Indexed {
+        spans: Vec<(u64, Option<u64>)>,
+        cursor: usize,
+    },
+    Sequential {
+        offset: u64,
+        query_bbox: Option<[f64; 4]>,
+        max_features: usize,
+        yielded: usize,
+    },
+}
+
+/// Async batch stream of matched FlatGeobuf features.
+pub struct FgbFeatureStream {
+    reader: FgbZoneSource,
+    id_field: Option<String>,
+    plan: StreamPlan,
+}
+
+impl FgbFeatureStream {
+    fn empty(reader: FgbZoneSource, id_field: Option<String>) -> Self {
+        Self {
+            reader,
+            id_field,
+            plan: StreamPlan::Empty,
+        }
+    }
+
+    fn indexed(
+        reader: FgbZoneSource,
+        id_field: Option<String>,
+        spans: Vec<(u64, Option<u64>)>,
+    ) -> Self {
+        let plan = if spans.is_empty() {
+            StreamPlan::Empty
+        } else {
+            StreamPlan::Indexed { spans, cursor: 0 }
+        };
+        Self {
+            reader,
+            id_field,
+            plan,
+        }
+    }
+
+    fn sequential(
+        reader: FgbZoneSource,
+        id_field: Option<String>,
+        query_bbox: Option<[f64; 4]>,
+        max_features: usize,
+    ) -> Self {
+        let off = reader.header.features_offset;
+        Self {
+            reader,
+            id_field,
+            plan: StreamPlan::Sequential {
+                offset: off,
+                query_bbox,
+                max_features,
+                yielded: 0,
+            },
+        }
+    }
+
+    pub fn header(&self) -> &ZoneHeader {
+        self.reader.header()
+    }
+
+    pub fn metrics(&self) -> ZoneReadMetrics {
+        self.reader.metrics()
+    }
+
+    pub fn matched_count_hint(&self) -> Option<usize> {
+        match &self.plan {
+            StreamPlan::Empty => Some(0),
+            StreamPlan::Indexed { spans, .. } => Some(spans.len()),
+            StreamPlan::Sequential { .. } => None,
+        }
+    }
+
+    /// Fetch and decode the next batch of matching features (`None` when exhausted).
+    pub async fn next_batch(&mut self) -> Result<Option<Vec<ZoneFeature>>, IoError> {
+        match &mut self.plan {
+            StreamPlan::Empty => Ok(None),
+            StreamPlan::Indexed { spans, cursor } => {
+                if *cursor >= spans.len() {
+                    return Ok(None);
+                }
+                let batch_end = (*cursor + LEAF_BATCH_TARGET_FEATURES).min(spans.len());
+                let slice = &spans[*cursor..batch_end];
+                *cursor = batch_end;
+
+                let mut reqs = Vec::with_capacity(slice.len());
+                let mut tail_unknown = Vec::new();
+                for (i, &(s, e_opt)) in slice.iter().enumerate() {
+                    if let Some(e) = e_opt
+                        && e > s
+                    {
+                        reqs.push(TileByteReq {
+                            slot: i,
+                            offset: s,
+                            len: (e - s).min(64 * 1024 * 1024) as u32,
+                        });
+                    } else {
+                        tail_unknown.push((i, s));
+                    }
+                }
+
+                let mut raw_feats: Vec<Option<Bytes>> = vec![None; slice.len()];
+                if !reqs.is_empty() {
+                    for cspan in coalesce_ranges(reqs, 64 * 1024, LEAF_BATCH_MAX_BYTES) {
+                        let bytes = self.reader.read_range(cspan.start, cspan.end).await?;
+                        for item in cspan.items {
+                            let rel = (item.offset - cspan.start) as usize;
+                            let end = rel + item.len as usize;
+                            if end > bytes.len() {
+                                return Err(IoError::InvalidZone(
+                                    "truncated FlatGeobuf feature bytes".into(),
+                                ));
+                            }
+                            raw_feats[item.slot] = Some(bytes.slice(rel..end));
+                        }
+                    }
+                }
+                for (i, s) in tail_unknown {
+                    let probe_len = 64 * 1024u64;
+                    let end_probe = match self.reader.header.total_size {
+                        Some(tot) => tot.min(s + probe_len),
+                        None => s + probe_len,
+                    };
+                    let head = self.reader.read_range(s, end_probe).await?;
+                    if head.len() < 4 {
+                        return Err(IoError::InvalidZone(
+                            "truncated trailing FlatGeobuf feature".into(),
+                        ));
+                    }
+                    let flen = u32::from_le_bytes(head[0..4].try_into().unwrap()) as u64;
+                    let need = 4 + flen;
+                    if (head.len() as u64) >= need {
+                        raw_feats[i] = Some(head.slice(..need as usize));
+                    } else {
+                        let rest = self
+                            .reader
+                            .read_range(s + head.len() as u64, s + need)
+                            .await?;
+                        let mut full = Vec::with_capacity(need as usize);
+                        full.extend_from_slice(&head);
+                        full.extend_from_slice(&rest);
+                        raw_feats[i] = Some(Bytes::from(full));
+                    }
+                }
+
+                let mut out = Vec::with_capacity(slice.len());
+                for raw_opt in raw_feats {
+                    let Some(raw) = raw_opt else { continue };
+                    if raw.len() < 4 {
+                        return Err(IoError::InvalidZone(
+                            "FlatGeobuf feature shorter than 4-byte length prefix".into(),
+                        ));
+                    }
+                    let flen = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+                    if 4 + flen > raw.len() {
+                        return Err(IoError::InvalidZone(
+                            "FlatGeobuf feature payload truncated".into(),
+                        ));
+                    }
+                    out.push(parse_feature_bytes(
+                        &raw[4..4 + flen],
+                        &self.reader.header,
+                        self.id_field.as_deref(),
+                    )?);
+                }
+                Ok(Some(out))
+            }
+            StreamPlan::Sequential {
+                offset,
+                query_bbox,
+                max_features,
+                yielded,
+            } => {
+                let mut batch = Vec::new();
+                while batch.len() < LEAF_BATCH_TARGET_FEATURES {
+                    let end = match self.reader.header.total_size {
+                        Some(tot) => {
+                            if *offset >= tot {
+                                break;
+                            }
+                            tot.min(*offset + 1024 * 1024)
+                        }
+                        None => *offset + 1024 * 1024,
+                    };
+                    let buf = self.reader.read_range(*offset, end).await?;
+                    if buf.is_empty() {
+                        break;
+                    }
+                    let mut pos = 0usize;
+                    let mut advanced_any = false;
+                    while pos + 4 <= buf.len() {
+                        let flen =
+                            u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+                        if flen < 4 {
+                            return Err(IoError::InvalidZone(
+                                "invalid FlatGeobuf sequential feature length".into(),
+                            ));
+                        }
+                        if pos + 4 + flen > buf.len() {
+                            if !advanced_any {
+                                let abs_end = *offset + 4 + (flen as u64);
+                                let full = self.reader.read_range(*offset, abs_end).await?;
+                                if full.len() < 4 + flen {
+                                    return Err(IoError::InvalidZone(
+                                        "truncated FlatGeobuf sequential feature".into(),
+                                    ));
+                                }
+                                let feat = parse_feature_bytes(
+                                    &full[4..4 + flen],
+                                    &self.reader.header,
+                                    self.id_field.as_deref(),
+                                )?;
+                                *offset = abs_end;
+                                let keep = match (*query_bbox, feat.geometry.bbox()) {
+                                    (Some(qb), Some(fb)) => bboxes_intersect(qb, fb),
+                                    (Some(_), None) => false,
+                                    (None, _) => true,
+                                };
+                                if keep {
+                                    *yielded += 1;
+                                    if *max_features > 0 && *yielded > *max_features {
+                                        return Err(IoError::InvalidZone(format!(
+                                            "matching zones exceed COGZILLA_MAX_STATISTICS_FEATURES ({max_features})"
+                                        )));
+                                    }
+                                    batch.push(feat);
+                                }
+                                advanced_any = true;
+                            }
+                            break;
+                        }
+                        let feat = parse_feature_bytes(
+                            &buf[pos + 4..pos + 4 + flen],
+                            &self.reader.header,
+                            self.id_field.as_deref(),
+                        )?;
+                        pos += 4 + flen;
+                        *offset += 4 + (flen as u64);
+                        advanced_any = true;
+                        let keep = match (*query_bbox, feat.geometry.bbox()) {
+                            (Some(qb), Some(fb)) => bboxes_intersect(qb, fb),
+                            (Some(_), None) => false,
+                            (None, _) => true,
+                        };
+                        if keep {
+                            *yielded += 1;
+                            if *max_features > 0 && *yielded > *max_features {
+                                return Err(IoError::InvalidZone(format!(
+                                    "matching zones exceed COGZILLA_MAX_STATISTICS_FEATURES ({max_features})"
+                                )));
+                            }
+                            batch.push(feat);
+                            if batch.len() >= LEAF_BATCH_TARGET_FEATURES {
+                                break;
+                            }
+                        }
+                    }
+                    if !advanced_any || (buf.len() as u64) < (end - *offset + pos as u64) {
+                        break;
+                    }
+                }
+                if batch.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(batch))
+                }
+            }
+        }
+    }
+}
+
+/// Minimal in-memory FlatGeobuf v3 + packed Hilbert R-tree writer helper for tests (available to
+/// downstream integration tests via `cogzilla_io::zones::test_fgb_builder`).
+pub mod test_fgb_builder {
+    use super::*;
+
+    // Standard bottom-up FlatBuffer table encoder (`data written right-to-left`).
+    fn finish_fb_with_table<F>(build: F) -> Vec<u8>
+    where
+        F: FnOnce(&mut RevFb) -> usize,
+    {
+        let mut r = RevFb { buf: Vec::new() };
+        let root = build(&mut r);
+        r.finish(root)
+    }
+
+    struct RevFb {
+        // Stores bytes in reverse order; `finish` reverses once or builds from back!
+        // Simpler: hold chunks or grow from end of a vec using a cursor! Even cleaner: just store `tail: Vec<u8>` reversed at the end!
+        buf: Vec<u8>,
+    }
+
+    impl RevFb {
+        fn cur_off(&self) -> usize {
+            self.buf.len()
+        }
+
+        fn align(&mut self, a: usize) {
+            while !self.buf.len().is_multiple_of(a) {
+                self.buf.push(0);
+            }
+        }
+
+        fn write_bytes_rev(&mut self, b: &[u8]) {
+            for &byte in b.iter().rev() {
+                self.buf.push(byte);
+            }
+        }
+
+        fn pad_to_align_after(&mut self, payload_len: usize, align: usize) {
+            let rem = (self.buf.len() + payload_len) % align;
+            if rem != 0 {
+                for _ in 0..(align - rem) {
+                    self.buf.push(0);
+                }
+            }
+        }
+
+        fn push_str(&mut self, s: &str) -> usize {
+            self.pad_to_align_after(s.len() + 1, 4);
+            self.buf.push(0); // null terminator
+            self.write_bytes_rev(s.as_bytes());
+            self.write_bytes_rev(&(s.len() as u32).to_le_bytes());
+            self.cur_off()
+        }
+
+        fn push_bytes_vec(&mut self, b: &[u8]) -> usize {
+            self.pad_to_align_after(b.len(), 4);
+            self.write_bytes_rev(b);
+            self.write_bytes_rev(&(b.len() as u32).to_le_bytes());
+            self.cur_off()
+        }
+
+        fn push_u32_vec(&mut self, vals: &[u32]) -> usize {
+            self.align(4);
+            for v in vals.iter().rev() {
+                self.write_bytes_rev(&v.to_le_bytes());
+            }
+            self.write_bytes_rev(&(vals.len() as u32).to_le_bytes());
+            self.cur_off()
+        }
+
+        fn push_f64_vec(&mut self, vals: &[f64]) -> usize {
+            self.align(8);
+            for v in vals.iter().rev() {
+                self.write_bytes_rev(&v.to_le_bytes());
+            }
+            self.write_bytes_rev(&(vals.len() as u32).to_le_bytes());
+            self.cur_off()
+        }
+
+        fn push_offset_vec(&mut self, targets: &[usize]) -> usize {
+            // Each element at `pos` stores `pos_from_end - target` as u32
+            self.align(4);
+            for &t in targets.iter().rev() {
+                let elem_off = self.cur_off() + 4;
+                let rel = (elem_off - t) as u32;
+                self.write_bytes_rev(&rel.to_le_bytes());
+            }
+            self.write_bytes_rev(&(targets.len() as u32).to_le_bytes());
+            self.cur_off()
+        }
+
+        fn push_table(&mut self, num_slots: usize, fields: &[(usize, TableField)]) -> usize {
+            // Compute table size first: 4 bytes soffset + slot sizes
+            let mut body_size = 4usize;
+            for (_, f) in fields {
+                body_size += match f {
+                    TableField::U8(_) | TableField::Bool(_) => 1,
+                    TableField::U16(_) => 2,
+                    TableField::I32(_) | TableField::Offset(_) => 4,
+                    TableField::U64(_) => 8,
+                };
+            }
+            // Write fields in reverse, recording vtable relative offsets from table start!
+            let mut slot_voffs = vec![0u16; num_slots];
+            let mut bytes_written_for_fields = Vec::<u8>::new();
+            let mut cur_rel = 4usize;
+            for &(slot, f) in fields {
+                slot_voffs[slot] = cur_rel as u16;
+                match f {
+                    TableField::U8(v) => {
+                        bytes_written_for_fields.push(v);
+                        cur_rel += 1;
+                    }
+                    TableField::Bool(v) => {
+                        bytes_written_for_fields.push(u8::from(v));
+                        cur_rel += 1;
+                    }
+                    TableField::U16(v) => {
+                        bytes_written_for_fields.extend_from_slice(&v.to_le_bytes());
+                        cur_rel += 2;
+                    }
+                    TableField::I32(v) => {
+                        bytes_written_for_fields.extend_from_slice(&v.to_le_bytes());
+                        cur_rel += 4;
+                    }
+                    TableField::U64(v) => {
+                        bytes_written_for_fields.extend_from_slice(&v.to_le_bytes());
+                        cur_rel += 8;
+                    }
+                    TableField::Offset(target) => {
+                        // Placeholder 4 bytes; we patch relative offset after pushing vtable!
+                        let _ = target;
+                        bytes_written_for_fields.extend_from_slice(&0u32.to_le_bytes());
+                        cur_rel += 4;
+                    }
+                }
+            }
+            let _ = body_size;
+            // Push vtable FIRST (at higher offset in reverse -> lower offset in final file? No: wait!
+            // If table_pos - soffset = vtable_pos, then vtable MUST be at LOWER offset than table, i.e., pushed AFTER table in RevFb!)
+            // Wait: if we push vtable AFTER table in RevFb, then soffset is positive (`table_pos - vtable_pos`).
+            // Even simpler: compute vtable_len = 4 + num_slots * 2; write field bytes, patch offsets right now knowing exact cur_off!
+            self.align(4);
+            let tbl_end = self.cur_off();
+            let tbl_len = 4 + bytes_written_for_fields.len();
+            let tbl_start = tbl_end + tbl_len;
+            // Patch TableField::Offset slots inside `bytes_written_for_fields`!
+            let mut rel_cursor = 4usize;
+            for &(_, f) in fields {
+                match f {
+                    TableField::U8(_) | TableField::Bool(_) => rel_cursor += 1,
+                    TableField::U16(_) => rel_cursor += 2,
+                    TableField::I32(_) => rel_cursor += 4,
+                    TableField::U64(_) => rel_cursor += 8,
+                    TableField::Offset(target) => {
+                        let field_off_in_rev = tbl_start - rel_cursor;
+                        let uoff = (field_off_in_rev - target) as u32;
+                        bytes_written_for_fields[rel_cursor - 4..rel_cursor]
+                            .copy_from_slice(&uoff.to_le_bytes());
+                        rel_cursor += 4;
+                    }
+                }
+            }
+            // Write fields in reverse so table_start..tbl_end matches forward order
+            self.write_bytes_rev(&bytes_written_for_fields);
+            let vtable_len = (4 + num_slots * 2) as u16;
+            // vtable will sit right before tbl_start in the final forward layout (pushed right after soffset -> soffset = 4 + vtable_len? No, soffset = +vtable_len!)
+            //Wait: in final forward layout, `vtable` is at index `vt_idx` and `table` is at `tbl_idx = vt_idx + vtable_len`, so `table - soffset = vtable` => `soffset = +(vtable_len as i32)`!
+            let soff = (vtable_len as i32).to_le_bytes();
+            self.write_bytes_rev(&soff);
+            let tbl_pos = self.cur_off();
+            // Now push vtable immediately after (which puts it immediately BEFORE tbl_pos in final reversed file!)
+            let mut vt = Vec::with_capacity(vtable_len as usize);
+            vt.extend_from_slice(&vtable_len.to_le_bytes());
+            vt.extend_from_slice(&(tbl_len as u16).to_le_bytes());
+            for s in slot_voffs {
+                vt.extend_from_slice(&s.to_le_bytes());
+            }
+            self.write_bytes_rev(&vt);
+            tbl_pos
+        }
+
+        fn finish(mut self, root: usize) -> Vec<u8> {
+            let root_uoff = (self.cur_off() + 4 - root) as u32;
+            self.write_bytes_rev(&root_uoff.to_le_bytes());
+            self.buf.reverse();
+            self.buf
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    enum TableField {
+        U8(u8),
+        Bool(bool),
+        U16(u16),
+        I32(i32),
+        U64(u64),
+        Offset(usize),
+    }
+
+    /// Encode a size-prefixed FlatGeobuf file with Polygon / MultiPolygon features, typed columns,
+    /// optional CRS EPSG/WKT, and optional packed Hilbert R-tree spatial index (`index_node_size > 0`).
+    pub fn build_polygon_fgb(
+        features: &[([f64; 4], Vec<Vec<[f64; 2]>>, BTreeMap<String, ZoneValue>)],
+        columns: &[(&str, ColumnType)],
+        epsg: Option<i32>,
+        wkt: Option<&str>,
+        index_node_size: u16,
+    ) -> Vec<u8> {
+        let mut encoded_feats: Vec<([f64; 4], Vec<u8>)> = Vec::with_capacity(features.len());
+        let mut global_env = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+
+        for (bbox, rings, props) in features {
+            for k in 0..2 {
+                global_env[k] = global_env[k].min(bbox[k]);
+                global_env[k + 2] = global_env[k + 2].max(bbox[k + 2]);
+            }
+            let mut prop_bytes = Vec::new();
+            for (c_idx, (cname, ctype)) in columns.iter().enumerate() {
+                if let Some(val) = props.get(*cname) {
+                    prop_bytes.extend_from_slice(&(c_idx as u16).to_le_bytes());
+                    match (ctype, val) {
+                        (ColumnType::Int, ZoneValue::Int(v)) => {
+                            prop_bytes.extend_from_slice(&(*v as i32).to_le_bytes());
+                        }
+                        (ColumnType::Long, ZoneValue::Int(v)) => {
+                            prop_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                        (ColumnType::Double, ZoneValue::Float(v)) => {
+                            prop_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                        (ColumnType::String, ZoneValue::String(s)) => {
+                            prop_bytes.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                            prop_bytes.extend_from_slice(s.as_bytes());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut xy = Vec::new();
+            let mut ends = Vec::new();
+            let mut running = 0u32;
+            for r in rings {
+                for &[x, y] in r {
+                    xy.push(x);
+                    xy.push(y);
+                }
+                running += r.len() as u32;
+                ends.push(running);
+            }
+            let f_buf = finish_fb_with_table(|r| {
+                let ends_off = (rings.len() > 1).then(|| r.push_u32_vec(&ends));
+                let xy_off = r.push_f64_vec(&xy);
+                let mut gfields = Vec::new();
+                if let Some(eo) = ends_off {
+                    gfields.push((0, TableField::Offset(eo)));
+                }
+                gfields.push((1, TableField::Offset(xy_off)));
+                gfields.push((6, TableField::U8(GeometryType::Polygon as u8)));
+                let geom_tbl = r.push_table(8, &gfields);
+                let prop_off = (!prop_bytes.is_empty()).then(|| r.push_bytes_vec(&prop_bytes));
+                let mut ffields = vec![(0, TableField::Offset(geom_tbl))];
+                if let Some(po) = prop_off {
+                    ffields.push((1, TableField::Offset(po)));
+                }
+                r.push_table(3, &ffields)
+            });
+            let mut prefixed = Vec::with_capacity(4 + f_buf.len());
+            prefixed.extend_from_slice(&(f_buf.len() as u32).to_le_bytes());
+            prefixed.extend_from_slice(&f_buf);
+            encoded_feats.push((*bbox, prefixed));
+        }
+
+        // Build Header FlatBuffer
+        let hdr_buf = finish_fb_with_table(|r| {
+            let name_off = r.push_str("zones");
+            let env_off = (!features.is_empty()).then(|| r.push_f64_vec(&global_env));
+            let mut col_offs = Vec::with_capacity(columns.len());
+            for &(cname, ctype) in columns {
+                let cn = r.push_str(cname);
+                let ct = r.push_table(
+                    2,
+                    &[(0, TableField::Offset(cn)), (1, TableField::U8(ctype as u8))],
+                );
+                col_offs.push(ct);
+            }
+            let cols_vec = r.push_offset_vec(&col_offs);
+            let crs_tbl = if epsg.is_some() || wkt.is_some() {
+                let org_off = epsg.map(|_| r.push_str("EPSG"));
+                let wkt_off = wkt.map(|w| r.push_str(w));
+                let mut cf = Vec::new();
+                if let Some(oo) = org_off {
+                    cf.push((0, TableField::Offset(oo)));
+                }
+                if let Some(code) = epsg {
+                    cf.push((1, TableField::I32(code)));
+                }
+                if let Some(wo) = wkt_off {
+                    cf.push((4, TableField::Offset(wo)));
+                }
+                Some(r.push_table(6, &cf))
+            } else {
+                None
+            };
+            let mut hf = vec![
+                (0, TableField::Offset(name_off)),
+                (2, TableField::U8(GeometryType::Polygon as u8)),
+                (7, TableField::Offset(cols_vec)),
+                (8, TableField::U64(features.len() as u64)),
+                (9, TableField::U16(index_node_size)),
+            ];
+            if let Some(eo) = env_off {
+                hf.push((1, TableField::Offset(eo)));
+            }
+            if let Some(ct) = crs_tbl {
+                hf.push((10, TableField::Offset(ct)));
+            }
+            r.push_table(11, &hf)
+        });
+
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC_FGB_V3);
+        out.push(0x01);
+        out.extend_from_slice(&(hdr_buf.len() as u32).to_le_bytes());
+        out.extend_from_slice(&hdr_buf);
+
+        if index_node_size > 0 && !encoded_feats.is_empty() {
+            let levels = packed_rtree_level_bounds(encoded_feats.len() as u64, index_node_size);
+            let b = usize::from(index_node_size.max(2));
+            let total_nodes = levels.last().unwrap().1 as usize;
+            let mut nodes: Vec<([f64; 4], u64)> = vec![([0.0; 4], 0); total_nodes];
+            let (leaf_start, _) = levels[levels.len() - 1];
+            let mut rel_off = 0u64;
+            for (i, (bbox, bytes)) in encoded_feats.iter().enumerate() {
+                nodes[leaf_start as usize + i] = (*bbox, rel_off);
+                rel_off += bytes.len() as u64;
+            }
+            for lvl in (0..levels.len() - 1).rev() {
+                let (ps, pe) = levels[lvl];
+                let (cs, ce) = levels[lvl + 1];
+                for k in 0..(pe - ps) as usize {
+                    let c0 = (cs as usize) + k * b;
+                    let c1 = ((cs as usize) + (k + 1) * b).min(ce as usize);
+                    let mut pb = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                    for child in &nodes[c0..c1] {
+                        pb[0] = pb[0].min(child.0[0]);
+                        pb[1] = pb[1].min(child.0[1]);
+                        pb[2] = pb[2].max(child.0[2]);
+                        pb[3] = pb[3].max(child.0[3]);
+                    }
+                    nodes[ps as usize + k] = (pb, c0 as u64);
+                }
+            }
+            for (bbox, off) in nodes {
+                for v in bbox {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.extend_from_slice(&off.to_le_bytes());
+            }
+        }
+
+        for (_, fbytes) in encoded_feats {
+            out.extend_from_slice(&fbytes);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_fgb_builder::build_polygon_fgb;
+    use super::*;
+
+    #[tokio::test]
+    async fn indexed_fgb_prunes_non_intersecting_subtrees_out_of_10000_features() {
+        let mut feats = Vec::with_capacity(10_000);
+        for i in 0..10_000usize {
+            let gx = (i % 100) as f64;
+            let gy = (i / 100) as f64;
+            let bbox = [gx, gy, gx + 0.8, gy + 0.8];
+            let ring = vec![
+                [bbox[0], bbox[1]],
+                [bbox[2], bbox[1]],
+                [bbox[2], bbox[3]],
+                [bbox[0], bbox[3]],
+                [bbox[0], bbox[1]],
+            ];
+            let mut props = BTreeMap::new();
+            props.insert("parcel_id".into(), ZoneValue::String(format!("P-{i:05}")));
+            props.insert("area_ha".into(), ZoneValue::Float((i as f64) * 0.5));
+            feats.push((bbox, vec![ring], props));
+        }
+        let fgb_bytes = build_polygon_fgb(
+            &feats,
+            &[
+                ("parcel_id", ColumnType::String),
+                ("area_ha", ColumnType::Double),
+            ],
+            Some(4326),
+            None,
+            16,
+        );
+
+        let tmp = std::env::temp_dir().join(format!("fgb_rtree_10k_{}.fgb", std::process::id()));
+        std::fs::write(&tmp, &fgb_bytes).unwrap();
+        let src = CogSource::open_local(&tmp).unwrap();
+        let reader = FgbZoneSource::open(src, &tmp.to_string_lossy(), 128 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(reader.header().features_count, 10_000);
+        assert_eq!(reader.header().index_node_size, 16);
+
+        // Missing id_field must fail immediately before reading features.
+        let src_err = CogSource::open_local(&tmp).unwrap();
+        let reader_err = FgbZoneSource::open(src_err, &tmp.to_string_lossy(), 128 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(reader_err
+            .prepare_query(Some([0.0, 0.0, 2.0, 2.0]), Some("no_such_col"), 0)
+            .await
+            .is_err());
+
+        // Query small corner [0.1..1.5, 0.1..1.5] -> only 4 cells intersect!
+        let mut stream = reader
+            .prepare_query(Some([0.1, 0.1, 1.5, 1.5]), Some("parcel_id"), 100)
+            .await
+            .unwrap();
+        assert_eq!(stream.matched_count_hint(), Some(4));
+        let mut matched = Vec::new();
+        while let Some(batch) = stream.next_batch().await.unwrap() {
+            matched.extend(batch);
+        }
+        assert_eq!(matched.len(), 4);
+        assert!(matches!(matched[0].id, Some(ZoneValue::String(_))));
+        // Bytes read must be a small fraction of total file size!
+        assert!(
+            stream.metrics().bytes_read < (fgb_bytes.len() as u64) / 4,
+            "expected R-tree pruning, read {} / {} bytes",
+            stream.metrics().bytes_read,
+            fgb_bytes.len()
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn unindexed_fgb_and_parquet_501() {
+        let ring = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]];
+        let mut props = BTreeMap::new();
+        props.insert("fid".into(), ZoneValue::Int(7));
+        let fgb_bytes = build_polygon_fgb(
+            &[([0.0, 0.0, 1.0, 1.0], vec![ring], props)],
+            &[("fid", ColumnType::Int)],
+            Some(32610),
+            None,
+            0, // unindexed!
+        );
+        let tmp = std::env::temp_dir().join(format!("fgb_unindexed_{}.fgb", std::process::id()));
+        std::fs::write(&tmp, &fgb_bytes).unwrap();
+        let src = CogSource::open_local(&tmp).unwrap();
+        let reader = FgbZoneSource::open(src, &tmp.to_string_lossy(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(reader.header().crs.as_ref().unwrap().code, 32610);
+        let mut stream = reader.prepare_query(None, Some("fid"), 10).await.unwrap();
+        let b = stream.next_batch().await.unwrap().unwrap();
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].id, Some(ZoneValue::Int(7)));
+        let _ = std::fs::remove_file(&tmp);
+
+        // .parquet returns IoError::Unsupported -> 501
+        let pq_tmp = std::env::temp_dir().join(format!("zones_{}.parquet", std::process::id()));
+        std::fs::write(&pq_tmp, b"PAR1dummyPAR1").unwrap();
+        let dummy_src = CogSource::open_local(&pq_tmp).unwrap();
+        let err = FgbZoneSource::open(dummy_src, "https://example.com/zones.parquet", 1024 * 1024)
+            .await
+            .err()
+            .unwrap();
+        let _ = std::fs::remove_file(&pq_tmp);
+        assert!(matches!(err, IoError::Unsupported(_)));
+    }
+}

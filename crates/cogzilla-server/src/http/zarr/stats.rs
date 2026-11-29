@@ -5,12 +5,16 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_kernel::sample_general;
 use cogzilla_proj::CrsModel;
-use cogzilla_zarr::{ZarrCaps, ZarrError, ZarrGeo, resolve_geo, select_variable};
+use cogzilla_zarr::{
+    ArrayMeta, ArrangedDims, SelectedVariable, ZarrCaps, ZarrError, ZarrGeo, resolve_geo,
+    select_variable,
+};
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
-use hyper::{Response, StatusCode};
+use hyper::{Method, Response, StatusCode};
 use serde_json::{Value, json};
 
+use crate::engine::{EngineError, TileEngine};
 use crate::stats::{PolygonMask, compute_f32_band_stats};
 use crate::zonal::{
     PixelAreaModel, ZonalGeomKind, compute_weighted_band_stats_with_geom,
@@ -19,138 +23,273 @@ use crate::zonal::{
 
 use super::{
     ServerZarrStore, ZarrBandSelection, ZarrQuery, ZarrRenderSpec, configure_band_source,
-    encode_zarr_plane, json_ok, open_store_and_hierarchy, parse_output_format,
-    read_zarr_window_for_query, resolve_zarr_selection,
+    encode_zarr_plane, open_store_and_hierarchy, parse_output_format, read_zarr_window_for_query,
+    resolve_zarr_selection, zarr_err_to_engine_err,
 };
 
-pub(super) async fn handle_get_statistics(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
-    let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
-    let group = hierarchy.group(q.group.as_deref())?;
-    let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
+#[derive(Clone)]
+struct OwnedSelectedVariable {
+    name: String,
+    store_prefix: String,
+    meta: ArrayMeta,
+    dims: ArrangedDims,
+    valid_min: Option<f64>,
+    valid_max: Option<f64>,
+}
+
+impl OwnedSelectedVariable {
+    fn from_selected(v: &SelectedVariable<'_>) -> Self {
+        Self {
+            name: v.name.clone(),
+            store_prefix: v.store_prefix.clone(),
+            meta: v.meta.clone(),
+            dims: v.dims.clone(),
+            valid_min: v.valid_min,
+            valid_max: v.valid_max,
+        }
+    }
+
+    fn as_selected(&self) -> SelectedVariable<'_> {
+        SelectedVariable {
+            name: self.name.clone(),
+            store_prefix: self.store_prefix.clone(),
+            meta: &self.meta,
+            dims: self.dims.clone(),
+            valid_min: self.valid_min,
+            valid_max: self.valid_max,
+        }
+    }
+}
+
+pub(super) async fn handle_statistics(
+    engine: &Arc<TileEngine>,
+    method: &Method,
+    q: &ZarrQuery,
+    accept_hdr: Option<&str>,
+    body_bytes: Bytes,
+) -> Result<super::super::Resp, EngineError> {
+    let ndjson = super::super::statistics::wants_ndjson(accept_hdr, q.format.as_deref());
+    super::super::statistics::reject_zones_url_with_body(q.zones_url.as_deref(), &body_bytes)?;
+
+    let (store, hierarchy, _validator) = open_store_and_hierarchy(&engine.store, q)
+        .await
+        .map_err(zarr_err_to_engine_err)?;
+    let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())
+        .map_err(zarr_err_to_engine_err)?;
+    let group = hierarchy
+        .group(q.group.as_deref())
+        .map_err(zarr_err_to_engine_err)?;
+    let selection = Arc::new(
+        resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q)
+            .await
+            .map_err(zarr_err_to_engine_err)?,
+    );
+    let _opts = q
+        .stats_opts
+        .as_ref()
+        .map_err(|detail| EngineError::BadRequest(detail.clone()))?;
 
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
-    let caps = ZarrCaps::from_env();
-    let wb = read_zarr_window_for_query(
-        &store,
-        &sel_var,
-        &selection,
-        0,
-        0,
-        ifd_w,
-        ifd_h,
-        16,
-        &caps,
-        q,
-    )
-    .await?;
-    let refs = wb.block_refs();
-    let src = configure_band_source(&wb, &refs, q, &selection);
 
-    let mut pixels = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
-    for r in 0..ifd_h as i32 {
-        for c in 0..ifd_w as i32 {
-            pixels.push(src.sample_checked(c, r));
-        }
+    if let Some(zones_url) = q.zones_url.as_deref() {
+        let geo = resolve_geo(&store, &group, sel_var.meta)
+            .await
+            .map_err(zarr_err_to_engine_err)?;
+        let ds_bounds = super::metadata::wgs84_bounds_for_geo(&geo, ifd_w, ifd_h);
+        let coord_crs_model = match q.coord_crs {
+            Some(code) => Some(CrsModel::from_epsg(code).map_err(|e| {
+                EngineError::BadRequest(format!("unsupported coord_crs EPSG:{code}: {e}"))
+            })?),
+            None => None,
+        };
+        let store = Arc::new(store);
+        let owned_var = Arc::new(OwnedSelectedVariable::from_selected(&sel_var));
+        let sel_c = Arc::clone(&selection);
+        let q_owned = q.clone();
+        return super::super::statistics::execute_fgb_zones_statistics(
+            engine,
+            zones_url,
+            q.id_field.as_deref(),
+            q.return_geometry,
+            coord_crs_model.as_ref(),
+            Some(ds_bounds),
+            ndjson,
+            move |mask, _| {
+                let store_c = Arc::clone(&store);
+                let var_c = Arc::clone(&owned_var);
+                let geo_c = geo.clone();
+                let sel_i = Arc::clone(&sel_c);
+                let q_c = q_owned.clone();
+                async move {
+                    let sv = var_c.as_selected();
+                    let st = compute_zarr_mask_stats(
+                        &store_c,
+                        &sv,
+                        &geo_c,
+                        &sel_i,
+                        &mask,
+                        &q_c,
+                        true,
+                    )
+                    .await
+                    .map_err(zarr_err_to_engine_err)?;
+                    Ok((st, Vec::new()))
+                }
+            },
+        )
+        .await;
     }
-    let opts = q.stats_opts.as_ref().map_err(|detail| ZarrError::InvalidSelection {
-        detail: detail.clone(),
-    })?;
-    let b1 = compute_f32_band_stats(&pixels, &sel_var.name, opts);
-    Ok(json_ok(&json!({ "b1": b1 }), "application/json"))
-}
 
-// ============================================================================
-// POST /zarr/statistics & POST /zarr/feature (#374) — reuses zonal.rs directly
-// ============================================================================
+    if *method == Method::GET || body_bytes.is_empty() {
+        let caps = ZarrCaps::from_env();
+        let wb = read_zarr_window_for_query(
+            &store,
+            &sel_var,
+            &selection,
+            0,
+            0,
+            ifd_w,
+            ifd_h,
+            16,
+            &caps,
+            q,
+        )
+        .await
+        .map_err(zarr_err_to_engine_err)?;
+        let refs = wb.block_refs();
+        let src = configure_band_source(&wb, &refs, q, &selection);
 
-pub(super) async fn handle_post_statistics(
-    io: &Arc<cogzilla_io::CogStore>,
-    q: &ZarrQuery,
-    body: Bytes,
-) -> Result<Response<Full<Bytes>>, ZarrError> {
-    let geojson: Value = serde_json::from_slice(&body)?;
-    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
-    let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
-    let group = hierarchy.group(q.group.as_deref())?;
-    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
-    let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
+        let mut pixels = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
+        for r in 0..ifd_h as i32 {
+            for c in 0..ifd_w as i32 {
+                pixels.push(src.sample_checked(c, r));
+            }
+        }
+        let opts = q.stats_opts.as_ref().unwrap();
+        let b1 = compute_f32_band_stats(&pixels, &sel_var.name, opts);
+        return Ok(super::super::plain_resp(
+            StatusCode::OK,
+            Bytes::from(json!({ "b1": b1 }).to_string()),
+            "application/json",
+        ));
+    }
 
+    let geo = resolve_geo(&store, &group, sel_var.meta)
+        .await
+        .map_err(zarr_err_to_engine_err)?;
+    let mut geojson: Value = serde_json::from_slice(&body_bytes)
+        .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
     let coord_crs_model = match q.coord_crs {
-        Some(code) => Some(CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
-            crs: format!("EPSG:{code}"),
-            detail: e.to_string(),
+        Some(code) => Some(CrsModel::from_epsg(code).map_err(|e| {
+            EngineError::BadRequest(format!("unsupported coord_crs EPSG:{code}: {e}"))
         })?),
         None => None,
     };
 
     if geojson.get("type").and_then(Value::as_str) == Some("FeatureCollection") {
-        let mut out = geojson.clone();
-        if let Some(feats) = out.get_mut("features").and_then(Value::as_array_mut) {
-            for feat in feats.iter_mut() {
-                let stats = compute_zarr_feature_stats(
-                    &store,
-                    &sel_var,
-                    &geo,
-                    &selection,
-                    feat,
-                    coord_crs_model.as_ref(),
-                    q,
-                )
-                .await?;
-                if !feat.get("properties").is_some_and(Value::is_object) {
-                    feat["properties"] = json!({});
+        let store = Arc::new(store);
+        let owned_var = Arc::new(OwnedSelectedVariable::from_selected(&sel_var));
+        let sel_c = Arc::clone(&selection);
+        let q_owned = q.clone();
+        super::super::run_feature_collection_stats(
+            &mut geojson,
+            coord_crs_model.as_ref(),
+            move |mask, _| {
+                let store_c = Arc::clone(&store);
+                let var_c = Arc::clone(&owned_var);
+                let geo_c = geo.clone();
+                let sel_i = Arc::clone(&sel_c);
+                let q_c = q_owned.clone();
+                async move {
+                    let sv = var_c.as_selected();
+                    let st = compute_zarr_mask_stats(
+                        &store_c,
+                        &sv,
+                        &geo_c,
+                        &sel_i,
+                        &mask,
+                        &q_c,
+                        true,
+                    )
+                    .await
+                    .map_err(zarr_err_to_engine_err)?;
+                    Ok((st, ()))
                 }
-                feat["properties"]["statistics"] = stats;
-            }
-        }
-        return Ok(json_ok(&out, "application/geo+json"));
+            },
+        )
+        .await?;
+        return Ok(super::super::statistics::format_statistics_response(
+            geojson,
+            q.return_geometry,
+            ndjson,
+            None,
+        ));
     }
 
-    let stats = compute_zarr_feature_stats(
+    let (mask, _bbox) = PolygonMask::from_geojson_in_crs(&geojson, coord_crs_model.as_ref())?;
+    let stats = compute_zarr_mask_stats(
         &store,
         &sel_var,
         &geo,
         &selection,
-        &geojson,
-        coord_crs_model.as_ref(),
+        &mask,
         q,
+        false,
     )
-    .await?;
+    .await
+    .map_err(zarr_err_to_engine_err)?;
 
-    if geojson.get("type").and_then(Value::as_str) == Some("Feature") {
-        let mut out = geojson;
-        if !out.get("properties").is_some_and(Value::is_object) {
-            out["properties"] = json!({});
+    let out = if geojson.get("type").and_then(Value::as_str) == Some("Feature") {
+        if !geojson.get("properties").is_some_and(Value::is_object) {
+            geojson["properties"] = json!({});
         }
-        out["properties"]["statistics"] = stats;
-        Ok(json_ok(&out, "application/geo+json"))
+        geojson["properties"]["statistics"] = stats;
+        geojson
     } else {
-        let out = json!({
+        json!({
             "type": "Feature",
             "geometry": geojson,
             "properties": { "statistics": stats },
-        });
-        Ok(json_ok(&out, "application/geo+json"))
-    }
+        })
+    };
+    Ok(super::super::statistics::format_statistics_response(
+        out,
+        q.return_geometry,
+        ndjson,
+        None,
+    ))
 }
 
-async fn compute_zarr_feature_stats(
+#[allow(clippy::too_many_arguments)]
+async fn compute_zarr_mask_stats(
     store: &ServerZarrStore,
-    sel_var: &cogzilla_zarr::SelectedVariable<'_>,
+    sel_var: &SelectedVariable<'_>,
     geo: &ZarrGeo,
     selection: &ZarrBandSelection,
-    geojson: &Value,
-    coord_crs: Option<&CrsModel>,
+    mask: &PolygonMask,
     q: &ZarrQuery,
+    empty_if_outside: bool,
 ) -> Result<Value, ZarrError> {
-    let (mask, _bbox) =
-        PolygonMask::from_geojson_in_crs(geojson, coord_crs).map_err(|e| ZarrError::InvalidSelection {
-            detail: e.to_string(),
-        })?;
-    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as usize;
-    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as usize;
+    let var_name = sel_var.name.as_str();
+    let x_axis = sel_var.dims.x_axis;
+    let y_axis = sel_var.dims.y_axis;
+    let var_meta = sel_var.meta;
+    let opts = q.stats_opts.as_ref().map_err(|detail| ZarrError::InvalidSelection {
+        detail: detail.clone(),
+    })?;
+    let null_stats = || {
+        let mut empty = compute_f32_band_stats(&[], var_name, opts);
+        if let Some(o) = empty.as_object_mut() {
+            o.insert("area".into(), Value::Null);
+        }
+        json!({ "b1": empty })
+    };
+    if mask.is_empty() {
+        return Ok(null_stats());
+    }
+    let ifd_w = var_meta.shape[x_axis] as usize;
+    let ifd_h = var_meta.shape[y_axis] as usize;
     let crs_to_pixel = geo.affine.invert().ok_or_else(|| ZarrError::IrregularGrid {
         dim: geo.x_dim.clone(),
         index: 0,
@@ -224,6 +363,9 @@ async fn compute_zarr_feature_stats(
     }
 
     if !min_c.is_finite() || max_c < 0.0 || max_r < 0.0 || min_c >= ifd_w as f64 || min_r >= ifd_h as f64 {
+        if empty_if_outside {
+            return Ok(null_stats());
+        }
         return Err(ZarrError::NotFound {
             key: "GeoJSON feature does not intersect Zarr dataset bounds".into(),
         });
@@ -262,10 +404,6 @@ async fn compute_zarr_feature_stats(
     }
 
     let cov = rasterize_exact_coverage(&px_polys, &px_lines, &px_points, c0, r0, win_w, win_h);
-    let area_model = PixelAreaModel::build(&geo.crs.model, &geo.affine, c0, r0, win_w, win_h);
-    let opts = q.stats_opts.as_ref().map_err(|detail| ZarrError::InvalidSelection {
-        detail: detail.clone(),
-    })?;
     let geom_kind = if !px_polys.is_empty() {
         ZonalGeomKind::Polygon
     } else if !px_lines.is_empty() {
@@ -273,6 +411,7 @@ async fn compute_zarr_feature_stats(
     } else {
         ZonalGeomKind::Point
     };
+    let area_model = PixelAreaModel::build(&geo.crs.model, &geo.affine, c0, r0, win_w, win_h);
     let b1 = compute_weighted_band_stats_with_geom(
         &pixels,
         &cov,
@@ -283,7 +422,7 @@ async fn compute_zarr_feature_stats(
         geom_kind,
         None,
         None,
-        &sel_var.name,
+        var_name,
         opts,
     );
     Ok(json!({ "b1": b1 }))

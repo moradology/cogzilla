@@ -9,6 +9,7 @@ pub mod limiter;
 pub mod retry;
 pub mod s3;
 pub mod store;
+pub mod zones;
 
 pub use allowlist::{
     ALLOWED_URL_PREFIXES_ENV, ALLOWLIST_RESOLVE_SYMLINKS_ENV, allowlist_enabled, check_uri_allowed,
@@ -29,3 +30,7 @@ pub use disk_cache::{DiskBlockCache, DiskCacheStats};
 pub use limiter::{AimdLimiter, AimdPermit};
 pub use s3::{AwsCredentials, DynamicCredsCache, S3Config, fetch_s3_object, parse_s3_uri};
 pub use store::{CoarseBlockSample, CogStore, OpenedCog, ifd_has_alpha_or_mask, pick_strided_coords};
+pub use zones::{
+    ColumnType, FgbFeatureStream, FgbZoneSource, GeometryType, ZoneColumn, ZoneCrsMeta,
+    ZoneFeature, ZoneGeometry, ZoneHeader, ZoneReadMetrics, ZoneValue,
+};

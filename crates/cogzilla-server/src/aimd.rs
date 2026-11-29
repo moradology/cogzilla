@@ -46,6 +46,27 @@ pub struct AimdPermit<'a> {
     limiter: &'a AimdLimiter,
     started: Instant,
     record_rtt: bool,
+    released: bool,
+}
+
+/// `'static` RAII AIMD permit held by a streaming HTTP response body until completion or drop.
+pub(crate) struct OwnedAimdPermit {
+    engine: std::sync::Arc<crate::engine::TileEngine>,
+    started: Instant,
+    record_rtt: bool,
+}
+
+impl OwnedAimdPermit {
+    pub(crate) fn ignore_rtt(&mut self) {
+        self.record_rtt = false;
+    }
+}
+
+impl Drop for OwnedAimdPermit {
+    fn drop(&mut self) {
+        let rtt = self.started.elapsed();
+        self.engine.aimd.release(rtt, self.record_rtt);
+    }
 }
 
 impl<'a> AimdPermit<'a> {
@@ -54,12 +75,23 @@ impl<'a> AimdPermit<'a> {
     pub fn ignore_rtt(&mut self) {
         self.record_rtt = false;
     }
+
+    pub(crate) fn into_owned(mut self, engine: std::sync::Arc<crate::engine::TileEngine>) -> OwnedAimdPermit {
+        self.released = true;
+        OwnedAimdPermit {
+            engine,
+            started: self.started,
+            record_rtt: self.record_rtt,
+        }
+    }
 }
 
 impl Drop for AimdPermit<'_> {
     fn drop(&mut self) {
-        let rtt = self.started.elapsed();
-        self.limiter.release(rtt, self.record_rtt);
+        if !self.released {
+            let rtt = self.started.elapsed();
+            self.limiter.release(rtt, self.record_rtt);
+        }
     }
 }
 
@@ -126,6 +158,7 @@ impl AimdLimiter {
                 limiter: self,
                 started: Instant::now(),
                 record_rtt: false,
+                released: false,
             });
         }
         let cur = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
@@ -139,6 +172,7 @@ impl AimdLimiter {
             limiter: self,
             started: Instant::now(),
             record_rtt: true,
+            released: false,
         })
     }
 

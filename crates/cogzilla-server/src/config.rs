@@ -11,6 +11,7 @@ use hyper::header::HeaderValue;
 pub const CACHE_CONTROL_MAX_AGE_ENV: &str = "COGZILLA_CACHE_CONTROL_MAX_AGE";
 pub const ZARR_CACHE_CONTROL_MAX_AGE_ENV: &str = "COGZILLA_CACHE_CONTROL_MAX_AGE_ZARR";
 pub const MAX_STATISTICS_FEATURES_ENV: &str = "COGZILLA_MAX_STATISTICS_FEATURES";
+pub const MAX_ZONES_BYTES_ENV: &str = "COGZILLA_MAX_ZONES_BYTES";
 pub const BODY_TIMEOUT_SECS_ENV: &str = "COGZILLA_BODY_TIMEOUT_SECS";
 pub const SHUTDOWN_TIMEOUT_SECS_ENV: &str = "COGZILLA_SHUTDOWN_TIMEOUT_SECS";
 pub const AIMD_ENV: &str = "COGZILLA_AIMD";
@@ -23,6 +24,8 @@ pub const MAX_TILESIZE_ENV: &str = "COGZILLA_MAX_TILESIZE";
 pub const DEFAULT_CACHE_CONTROL_MAX_AGE_SECS: u64 = 3600;
 /// Default cap on features in a `POST /*/statistics` `FeatureCollection` (`0` = unlimited).
 pub const DEFAULT_MAX_STATISTICS_FEATURES: usize = 10_000;
+/// Default byte budget for reading remote/local cloud-native `zones_url=` FlatGeobuf files (`0` = unlimited).
+pub const DEFAULT_MAX_ZONES_BYTES: usize = 128 * 1024 * 1024;
 /// Default timeout in seconds for reading a `POST` request body (`0` = unlimited).
 pub const DEFAULT_BODY_TIMEOUT_SECS: u64 = 30;
 /// Default graceful shutdown drain timeout in seconds on `SIGINT`/`SIGTERM`.
@@ -57,6 +60,7 @@ pub struct Config {
     pub cache_control_max_age_secs: u64,
     pub zarr_cache_control_max_age_secs: u64,
     pub max_statistics_features: usize,
+    pub max_zones_bytes: usize,
     pub body_timeout_secs: u64,
     pub shutdown_timeout_secs: u64,
     pub aimd_enabled: bool,
@@ -236,6 +240,12 @@ impl Config {
             DEFAULT_MAX_STATISTICS_FEATURES,
             &mut warnings,
         );
+        let max_zones_bytes = parse_usize(
+            get,
+            MAX_ZONES_BYTES_ENV,
+            DEFAULT_MAX_ZONES_BYTES,
+            &mut warnings,
+        );
         let body_timeout_secs = parse_u64(
             get,
             BODY_TIMEOUT_SECS_ENV,
@@ -289,6 +299,7 @@ impl Config {
             cache_control_max_age_secs,
             zarr_cache_control_max_age_secs,
             max_statistics_features,
+            max_zones_bytes,
             body_timeout_secs,
             shutdown_timeout_secs,
             aimd_enabled,
@@ -330,6 +341,7 @@ impl Config {
             (CACHE_CONTROL_MAX_AGE_ENV, self.cache_control_max_age_secs.to_string()),
             (ZARR_CACHE_CONTROL_MAX_AGE_ENV, self.zarr_cache_control_max_age_secs.to_string()),
             (MAX_STATISTICS_FEATURES_ENV, self.max_statistics_features.to_string()),
+            (MAX_ZONES_BYTES_ENV, self.max_zones_bytes.to_string()),
             (BODY_TIMEOUT_SECS_ENV, self.body_timeout_secs.to_string()),
             (SHUTDOWN_TIMEOUT_SECS_ENV, self.shutdown_timeout_secs.to_string()),
             (AIMD_ENV, self.aimd_enabled.to_string()),
@@ -369,13 +381,14 @@ mod tests {
         assert_eq!(cfg.cache_control_header(), "public, max-age=3600");
         assert_eq!(cfg.zarr_cache_control_header(), "public, max-age=3600");
         assert_eq!(cfg.max_statistics_features, DEFAULT_MAX_STATISTICS_FEATURES);
+        assert_eq!(cfg.max_zones_bytes, DEFAULT_MAX_ZONES_BYTES);
         assert_eq!(cfg.body_timeout_secs, DEFAULT_BODY_TIMEOUT_SECS);
         assert_eq!(cfg.shutdown_timeout_secs, DEFAULT_SHUTDOWN_TIMEOUT_SECS);
         assert!(cfg.aimd_enabled);
         assert_eq!(cfg.aimd_target_ms, DEFAULT_AIMD_TARGET_MS);
         assert_eq!(cfg.aimd_min_limit, None);
         assert_eq!(cfg.aimd_max_limit, DEFAULT_AIMD_MAX_LIMIT);
-        assert_eq!(cfg.effective_entries().len(), 10);
+        assert_eq!(cfg.effective_entries().len(), 11);
     }
 
     #[test]
@@ -560,6 +573,13 @@ mod tests {
         let (cfg4k, w1) = Config::from_lookup(&|k| (k == MAX_TILESIZE_ENV).then(|| "4096".into()));
         assert_eq!(cfg4k.max_tilesize, 4096);
         assert!(w1.is_empty());
+
+        let (def_z, w2) = Config::from_lookup(&|_| None);
+        assert_eq!(def_z.max_zones_bytes, DEFAULT_MAX_ZONES_BYTES);
+        assert!(w2.is_empty());
+        let (cfg_z, w3) = Config::from_lookup(&|k| (k == MAX_ZONES_BYTES_ENV).then(|| "1048576".into()));
+        assert_eq!(cfg_z.max_zones_bytes, 1_048_576);
+        assert!(w3.is_empty());
 
         let (cfg_hi, w2) = Config::from_lookup(&|k| (k == MAX_TILESIZE_ENV).then(|| "8192".into()));
         assert_eq!(cfg_hi.max_tilesize, HARD_MAX_TILESIZE);

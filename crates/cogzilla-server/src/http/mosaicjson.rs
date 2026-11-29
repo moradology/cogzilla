@@ -129,6 +129,12 @@ if method == Method::POST && path == "/mosaic/register" {
 //   GET  /mosaicjson/tiles/{tms}/{z}/{x}/{y}[@scale][.{ext}]?url=...
 //   POST /mosaicjson/validate
 // ------------------------------------------------------------------------
+if matches!(segs, ["mosaicjson", "statistics"]) && matches!(method, Method::GET | Method::POST) {
+    return match handle_mosaic_statistics(&engine, &method, pq, req).await {
+        Ok(r) => r,
+        Err(e) => error_to_http_response(&e),
+    };
+}
 if method == Method::POST && segs.first() == Some(&"mosaicjson") {
     let mj_url = pq.urls.first().cloned();
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
@@ -141,115 +147,6 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
             let mj = MosaicJsonCatalog::from_json_str(text).map_err(EngineError::BadRequest)?;
             let clean = strip_null_object_fields(mj.raw_json.clone());
             Ok((Bytes::from(clean.to_string()), "application/json"))
-        }
-        .await,
-        ["mosaicjson", "statistics"] => async {
-            let u = mj_url.ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
-            let mj = load_mosaicjson(&engine, &u).await?;
-            let body_bytes = read_limited_body(req.into_body()).await?;
-            let stats_opts = build_stats_options(&pq, false)?;
-            let mut geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
-                .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
-            let fc_crs = match pq.coord_crs.as_ref() {
-                Some(c) => Some(c.clone()),
-                None => crate::stats::extract_geojson_crs(&geojson)?,
-            };
-            let pq_shared = Arc::new(pq.clone());
-            let compute_for_mask = {
-                let eng_m = engine.clone();
-                let mj_m = mj.clone();
-                let opts_m = stats_opts.clone();
-                let pq_m = pq_shared.clone();
-                Arc::new(move |mask: PolygonMask, bbox: [f64; 4]| {
-                    let eng = eng_m.clone();
-                    let mj_c = mj_m.clone();
-                    let opts = opts_m.clone();
-                    let pq_c = pq_m.clone();
-                    async move {
-                        if mask.is_empty() {
-                            if let Some(first_url) = mj_c.first_asset() {
-                                match eng.store.open_uri(first_url).await.map(|c| eng.store.with_nodata(&c, pq_c.nodata)) {
-                                    Ok(cog) => {
-                                        let stats = compute_statistics_with_options(
-                                            &eng,
-                                            &cog,
-                                            pq_c.max_size,
-                                            Some(&mask),
-                                            pq_c.unscale,
-                                            pq_c.nodata,
-                                            &opts,
-                                        )
-                                        .await?;
-                                        return Ok((stats, Vec::new()));
-                                    }
-                                    Err(e)
-                                        if e.is_fatal() =>
-                                    {
-                                        return Err(EngineError::Io(e));
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
-                            let mut empty = compute_f32_band_stats(&[], "b1", &opts);
-                            if let Some(o) = empty.as_object_mut() {
-                                o.insert("area".into(), serde_json::Value::Null);
-                            }
-                            return Ok((serde_json::json!({"b1": empty}), Vec::new()));
-                        }
-                        let urls = query_mosaicjson_wgs84_bbox(&mj_c, bbox);
-                        compute_mosaic_statistics_with_fold(
-                            &eng,
-                            &urls,
-                            bbox,
-                            Some(&mask),
-                            &pq_c,
-                            &opts,
-                        )
-                        .await
-                    }
-                })
-            };
-            if geojson.get("type").and_then(|v| v.as_str()) == Some("FeatureCollection") {
-                let used_batches = run_feature_collection_stats(
-                    &mut geojson,
-                    fc_crs.as_ref(),
-                    move |mask, bbox| compute_for_mask((*mask).clone(), bbox),
-                )
-                .await?;
-                let mut seen_assets = std::collections::HashSet::new();
-                for used in used_batches {
-                    for a in used {
-                        if seen_assets.insert(a.clone()) {
-                            x_assets.push(a);
-                        }
-                    }
-                }
-                Ok((Bytes::from(geojson.to_string()), "application/geo+json"))
-            } else {
-                let (mask, bbox) = parse_feature_mask_or_null(&geojson, fc_crs.as_ref())?;
-                let (stats, used) = compute_for_mask(mask, bbox).await?;
-                x_assets = used;
-                if geojson.get("type").and_then(|v| v.as_str()) == Some("Feature") {
-                    if let Some(props) =
-                        geojson.get_mut("properties").and_then(|v| v.as_object_mut())
-                    {
-                        props.insert("statistics".into(), stats);
-                    } else if let Some(obj) = geojson.as_object_mut() {
-                        obj.insert(
-                            "properties".into(),
-                            serde_json::json!({"statistics": stats}),
-                        );
-                    }
-                    Ok((Bytes::from(geojson.to_string()), "application/geo+json"))
-                } else {
-                    let feat = serde_json::json!({
-                        "type": "Feature",
-                        "geometry": geojson,
-                        "properties": { "statistics": stats },
-                    });
-                    Ok((Bytes::from(feat.to_string()), "application/geo+json"))
-                }
-            }
         }
         .await,
         ["mosaicjson", feat_ext]
@@ -410,20 +307,6 @@ if method == Method::GET && segs.first() == Some(&"mosaicjson") {
             };
             let body = serde_json::json!({ "bounds": bounds }).to_string();
             Ok((Bytes::from(body), "application/json"))
-        }
-        .await,
-        ["mosaicjson", "statistics"] => async {
-            let u = mj_url.ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
-            let mj = load_mosaicjson(&engine, &u).await?;
-            let [mx0, my0, mx1, my1] = crate::catalog::wgs84_bbox_to_3857(mj.bounds);
-            let urls = mj.query_bbox_3857(mx0, my0, mx1, my1);
-            let stats_opts = build_stats_options(&pq, false)?;
-            let (json, used) = compute_mosaic_statistics_with_fold(
-                &engine, &urls, mj.bounds, None, &pq, &stats_opts,
-            )
-            .await?;
-            x_assets = used;
-            Ok((Bytes::from(json.to_string()), "application/json"))
         }
         .await,
         ["mosaicjson", "bbox", bbox_seg] => async {
@@ -1405,8 +1288,10 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == So
     };
     return to_http_response(&engine, res, if_none_match);
 }
-    let allow = if matches!(segs, ["mosaicjson", "validate" | "statistics" | "feature", ..]) {
+    let allow = if matches!(segs, ["mosaicjson", "validate" | "feature", ..]) {
         "POST"
+    } else if matches!(segs, ["mosaicjson", "statistics"]) {
+        "GET, POST, HEAD"
     } else {
         "GET, HEAD"
     };
@@ -1414,5 +1299,198 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == So
         method_not_allowed_resp(allow)
     } else {
         json_error_resp(StatusCode::NOT_FOUND, path)
+    }
+}
+
+async fn handle_mosaic_statistics<B>(
+    engine: &Arc<TileEngine>,
+    method: &Method,
+    pq: ParsedQuery,
+    req: Request<B>,
+) -> Result<Resp, EngineError>
+where
+    B: hyper::body::Body,
+    B::Error: std::fmt::Display,
+{
+    let accept_hdr = req
+        .headers()
+        .get(hyper::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let ndjson = super::statistics::wants_ndjson(accept_hdr.as_deref(), pq.format_param.as_deref());
+    let body_bytes = if *method == Method::POST {
+        read_limited_body(req.into_body()).await?
+    } else {
+        Bytes::new()
+    };
+    super::statistics::reject_zones_url_with_body(pq.zones_url.as_deref(), &body_bytes)?;
+
+    let u = pq
+        .urls
+        .first()
+        .cloned()
+        .ok_or_else(|| EngineError::BadRequest("missing ?url=".into()))?;
+    let mj = load_mosaicjson(engine, &u).await?;
+    let stats_opts = build_stats_options(&pq, false)?;
+    let pq_shared = Arc::new(pq.clone());
+
+    let compute_for_mask = {
+        let eng_m = Arc::clone(engine);
+        let mj_m = mj.clone();
+        let opts_m = stats_opts.clone();
+        let pq_m = Arc::clone(&pq_shared);
+        Arc::new(move |mask: Arc<PolygonMask>, bbox: [f64; 4]| {
+            let eng = Arc::clone(&eng_m);
+            let mj_c = mj_m.clone();
+            let opts = opts_m.clone();
+            let pq_c = Arc::clone(&pq_m);
+            async move {
+                if mask.is_empty() {
+                    if let Some(first_url) = mj_c.first_asset() {
+                        match eng
+                            .store
+                            .open_uri(first_url)
+                            .await
+                            .map(|c| eng.store.with_nodata(&c, pq_c.nodata))
+                        {
+                            Ok(cog) => {
+                                let stats = compute_statistics_with_options(
+                                    &eng,
+                                    &cog,
+                                    pq_c.max_size,
+                                    Some(&mask),
+                                    pq_c.unscale,
+                                    pq_c.nodata,
+                                    &opts,
+                                )
+                                .await?;
+                                return Ok((stats, Vec::new()));
+                            }
+                            Err(e) if e.is_fatal() => {
+                                return Err(EngineError::Io(e));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    let mut empty = compute_f32_band_stats(&[], "b1", &opts);
+                    if let Some(o) = empty.as_object_mut() {
+                        o.insert("area".into(), serde_json::Value::Null);
+                    }
+                    return Ok((serde_json::json!({"b1": empty}), Vec::new()));
+                }
+                let urls = query_mosaicjson_wgs84_bbox(&mj_c, bbox);
+                match compute_mosaic_statistics_with_fold(
+                    &eng,
+                    &urls,
+                    bbox,
+                    Some(&mask),
+                    &pq_c,
+                    &opts,
+                )
+                .await
+                {
+                    Ok(res) => Ok(res),
+                    Err(EngineError::NotFound(_)) if pq_c.zones_url.is_some() => {
+                        let mut empty = compute_f32_band_stats(&[], "b1", &opts);
+                        if let Some(o) = empty.as_object_mut() {
+                            o.insert("area".into(), serde_json::Value::Null);
+                        }
+                        Ok((serde_json::json!({"b1": empty}), Vec::new()))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        })
+    };
+
+    if let Some(zones_url) = pq.zones_url.as_deref() {
+        return super::statistics::execute_fgb_zones_statistics(
+            engine,
+            zones_url,
+            pq.id_field.as_deref(),
+            pq.return_geometry,
+            pq.coord_crs.as_ref(),
+            Some(mj.bounds),
+            ndjson,
+            move |mask, bbox| compute_for_mask(mask, bbox),
+        )
+        .await;
+    }
+
+    if *method == Method::GET || body_bytes.is_empty() {
+        let [mx0, my0, mx1, my1] = crate::catalog::wgs84_bbox_to_3857(mj.bounds);
+        let urls = mj.query_bbox_3857(mx0, my0, mx1, my1);
+        let (json, used) = compute_mosaic_statistics_with_fold(
+            engine,
+            &urls,
+            mj.bounds,
+            None,
+            &pq,
+            &stats_opts,
+        )
+        .await?;
+        let mut resp = plain_resp(
+            StatusCode::OK,
+            Bytes::from(json.to_string()),
+            "application/json",
+        );
+        attach_x_assets(&mut resp, &used);
+        return Ok(resp);
+    }
+
+    let mut geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
+        .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
+    let fc_crs = match pq.coord_crs.as_ref() {
+        Some(c) => Some(c.clone()),
+        None => crate::stats::extract_geojson_crs(&geojson)?,
+    };
+    if geojson.get("type").and_then(|v| v.as_str()) == Some("FeatureCollection") {
+        let cfm = Arc::clone(&compute_for_mask);
+        let used_batches =
+            run_feature_collection_stats(&mut geojson, fc_crs.as_ref(), move |mask, bbox| {
+                cfm(mask, bbox)
+            })
+            .await?;
+        let mut x_assets = Vec::new();
+        let mut seen_assets = std::collections::HashSet::new();
+        for used in used_batches {
+            for a in used {
+                if seen_assets.insert(a.clone()) {
+                    x_assets.push(a);
+                }
+            }
+        }
+        Ok(super::statistics::format_statistics_response(
+            geojson,
+            pq.return_geometry,
+            ndjson,
+            Some(&x_assets),
+        ))
+    } else {
+        let (mask, bbox) = parse_feature_mask_or_null(&geojson, fc_crs.as_ref())?;
+        let (stats, used) = compute_for_mask(Arc::new(mask), bbox).await?;
+        let feat = if geojson.get("type").and_then(|v| v.as_str()) == Some("Feature") {
+            if let Some(props) = geojson.get_mut("properties").and_then(|v| v.as_object_mut()) {
+                props.insert("statistics".into(), stats);
+            } else if let Some(obj) = geojson.as_object_mut() {
+                obj.insert(
+                    "properties".into(),
+                    serde_json::json!({"statistics": stats}),
+                );
+            }
+            geojson
+        } else {
+            serde_json::json!({
+                "type": "Feature",
+                "geometry": geojson,
+                "properties": { "statistics": stats },
+            })
+        };
+        Ok(super::statistics::format_statistics_response(
+            feat,
+            pq.return_geometry,
+            ndjson,
+            Some(&used),
+        ))
     }
 }
