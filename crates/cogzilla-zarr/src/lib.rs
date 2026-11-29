@@ -61,7 +61,7 @@ pub use virtual_store::{
     ChunkLocation, VirtualChunkResolver, VirtualZarrStore, fetch_chunk_payloads,
     is_local_or_non_remote_uri,
 };
-pub use crs::{ZarrCrs, resolve_crs};
+pub use crs::{ZarrCrs, resolve_crs, resolve_crs_with_units};
 pub use geo::{CoordValues, ZarrGeo, read_coord_1d, read_coord_1d_values, resolve_geo};
 pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode, ZarrStore};
 pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};

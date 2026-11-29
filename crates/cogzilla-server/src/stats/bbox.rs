@@ -1359,7 +1359,38 @@ async fn render_bbox_core(
             // Try 17x17 coarse Grid2D fast path (2.3 KB vs 128 MB Exact2D!) for curved
             // projections (UTM, Albers, LCC, Polar Stereo) when all 289 control knots are finite
             // and 4 interior midpoint probes verify bilinear error < 0.05 source pixels.
-            let grid2d_fast = if ifd.gcp_poly.is_none() {
+            let geos_near_limb = match crs.unshifted() {
+                cogzilla_proj::CrsModel::Geostationary(p) => {
+                    let limb_cos = (p.a / p.big_h) + 0.08;
+                    let sample_near_limb = |x: f64, y: f64| -> bool {
+                        let (lon_deg, lat_deg) = match dst_crs {
+                            cogzilla_proj::CrsModel::Epsg3857 => {
+                                cogzilla_proj::mercator_to_lonlat_deg(x, y)
+                            }
+                            cogzilla_proj::CrsModel::Geographic => (x, y),
+                            other => other.to_lonlat_deg(x, y),
+                        };
+                        if !lon_deg.is_finite() || !lat_deg.is_finite() {
+                            return true;
+                        }
+                        let cos_psi =
+                            lat_deg.to_radians().cos() * (lon_deg.to_radians() - p.lon0).cos();
+                        cos_psi < limb_cos
+                    };
+                    let cx = 0.5 * (bbox[0] + bbox[2]);
+                    let cy = 0.5 * (bbox[1] + bbox[3]);
+                    sample_near_limb(bbox[0], bbox[1])
+                        || sample_near_limb(bbox[2], bbox[1])
+                        || sample_near_limb(bbox[0], bbox[3])
+                        || sample_near_limb(bbox[2], bbox[3])
+                        || sample_near_limb(cx, cy)
+                }
+                _ => false,
+            };
+            let grid2d_fast = if ifd.gcp_poly.is_none()
+                && !geos_near_limb
+                && !matches!(dst_crs.unshifted(), cogzilla_proj::CrsModel::Geostationary(_))
+            {
                 let wrap_lo = crs.geographic_0_360_min_lon(&ifd.pixel_to_crs, ifd.width);
                 let crs_to_pixel = ifd.crs_to_pixel;
                 let ifd_w_f = ifd.width as f32;
