@@ -206,6 +206,7 @@ async fn mosaic_scenes_are_read_together_and_composited_in_order() {
         resample: ResampleMode::Nearest,
         format: OutputFormat::Png,
         unscale: false,
+        vertical_datum: None,
     };
     let (edge, inside) = (request(652, 1580), request(655, 1583));
     // Six scenes that are the same picture under six names, so nothing is shared in a cache.

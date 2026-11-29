@@ -20,8 +20,10 @@ mod band_stats;
 mod bbox;
 pub mod contours;
 pub use self::bbox::{
-    render_crs_bbox, render_exact_f64_array, render_mercator_bbox, render_native_preview,
-    render_native_preview_stats, render_wgs84_bbox, render_wgs84_bbox_stats,
+    render_crs_bbox, render_crs_bbox_with_vd, render_exact_f64_array,
+    render_exact_f64_array_with_vd, render_mercator_bbox, render_mercator_bbox_with_vd,
+    render_native_preview, render_native_preview_stats, render_native_preview_with_vd,
+    render_wgs84_bbox, render_wgs84_bbox_stats, render_wgs84_bbox_with_vd,
 };
 pub(crate) use self::bbox::render_bbox_impl;
 mod compute;

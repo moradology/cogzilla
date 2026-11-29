@@ -36,9 +36,9 @@ where
         // 1. GET /cog/info
         (Method::GET, ["info"]) => async {
             let cogs = open_query_urls(&engine, &pq.urls, None).await?;
+            let crs = engine.resolve_crs(&cogs[0]).await?;
             let mut json = build_cog_info(&engine, &cogs[0])?;
             if let Some((ref dst, dst_epsg)) = pq.bounds_crs {
-                let crs = engine.get_or_build_crs(&cogs[0])?;
                 let full = cogs[0].index.full_res();
                 let wgs = crs.wgs84_bounds(
                     &full.pixel_to_crs,
@@ -46,7 +46,10 @@ where
                     full.width,
                     full.height,
                 );
-                let rep = reproject_wgs84_bounds(wgs, dst)?;
+                let mut bounds_pair = Some((dst.clone(), dst_epsg));
+                geo::resolve_query_crs_pair(&engine, &mut bounds_pair, wgs).await?;
+                let eff_dst = bounds_pair.map(|(c, _)| c).unwrap_or_else(|| dst.clone());
+                let rep = reproject_wgs84_bounds(wgs, &eff_dst)?;
                 json["bounds"] = serde_json::json!(rep);
                 json["crs"] = serde_json::json!(format!("http://www.opengis.net/def/crs/EPSG/0/{dst_epsg}"));
             }
@@ -57,9 +60,9 @@ where
         // 2. GET /cog/info.geojson
         (Method::GET, ["info.geojson"]) => async {
             let cogs = open_query_urls(&engine, &pq.urls, None).await?;
+            let crs = engine.resolve_crs(&cogs[0]).await?;
             let mut json = build_cog_info_geojson(&engine, &cogs[0])?;
             if let Some((ref dst, dst_epsg)) = pq.bounds_crs {
-                let crs = engine.get_or_build_crs(&cogs[0])?;
                 let full = cogs[0].index.full_res();
                 let wgs = crs.wgs84_bounds(
                     &full.pixel_to_crs,
@@ -67,7 +70,10 @@ where
                     full.width,
                     full.height,
                 );
-                let rep = reproject_wgs84_bounds(wgs, dst)?;
+                let mut bounds_pair = Some((dst.clone(), dst_epsg));
+                geo::resolve_query_crs_pair(&engine, &mut bounds_pair, wgs).await?;
+                let eff_dst = bounds_pair.map(|(c, _)| c).unwrap_or_else(|| dst.clone());
+                let rep = reproject_wgs84_bounds(wgs, &eff_dst)?;
                 json["properties"]["bounds"] = serde_json::json!(rep);
                 json["properties"]["crs"] = serde_json::json!(format!("http://www.opengis.net/def/crs/EPSG/0/{dst_epsg}"));
             }
@@ -78,7 +84,7 @@ where
         // Alias: GET /cog/bounds
         (Method::GET, ["bounds"]) => async {
             let cogs = open_query_urls(&engine, &pq.urls, None).await?;
-            let crs = engine.get_or_build_crs(&cogs[0])?;
+            let crs = engine.resolve_crs(&cogs[0]).await?;
             let full = cogs[0].index.full_res();
             let bounds = crs.wgs84_bounds(
                 &full.pixel_to_crs,
@@ -86,8 +92,11 @@ where
                 full.width,
                 full.height,
             );
-            let bounds = if let Some((ref dst, _)) = pq.bounds_crs {
-                reproject_wgs84_bounds(bounds, dst)?
+            let bounds = if let Some((ref dst, dst_epsg)) = pq.bounds_crs {
+                let mut bounds_pair = Some((dst.clone(), dst_epsg));
+                geo::resolve_query_crs_pair(&engine, &mut bounds_pair, bounds).await?;
+                let eff_dst = bounds_pair.map(|(c, _)| c).unwrap_or_else(|| dst.clone());
+                reproject_wgs84_bounds(bounds, &eff_dst)?
             } else {
                 bounds
             };
@@ -257,6 +266,7 @@ where
                         );
                     }
 
+                    let _ = engine.resolve_crs(&cogs[0]).await?;
                     let mut any_intersects = false;
                     for c in &cogs {
                         if tile_intersects_cog(
@@ -336,7 +346,7 @@ where
                                     ))
                                 })?;
                             let dst_crs = tms_def.crs_model()?;
-                            let d = render_crs_bbox(
+                            let d = crate::stats::render_crs_bbox_with_vd(
                                 &engine,
                                 &cogs,
                                 bbox,
@@ -352,6 +362,7 @@ where
                                 cf.as_ref(),
                                 pq.return_mask,
                                 pq.unscale,
+                                pq.vertical_datum,
                             )
                             .await?;
                             (d, bbox, tms_def.epsg)
@@ -363,7 +374,7 @@ where
                                 pq.buffer,
                                 treq.tile_size,
                             );
-                            let d = render_mercator_bbox(
+                            let d = crate::stats::render_mercator_bbox_with_vd(
                                 &engine,
                                 &cogs,
                                 bbox_3857,
@@ -377,6 +388,7 @@ where
                                 cf.as_ref(),
                                 pq.return_mask,
                                 pq.unscale,
+                                pq.vertical_datum,
                             )
                             .await?;
                             (d, bbox_3857, 3857u16)
@@ -458,7 +470,7 @@ where
             let cogs = open_query_urls(&engine, &pq.urls, None).await?;
             let cog = &cogs[0];
             let (crs, native_epsg, native_bounds) =
-                dataset_native_crs_and_bounds(&engine, cog)?;
+                geo::dataset_native_crs_and_bounds_async(&engine, cog).await?;
             let full = cog.index.full_res();
             let wgs_bbox = crs.wgs84_bounds(
                 &full.pixel_to_crs,
@@ -693,10 +705,18 @@ where
         (Method::GET, ["map"]) => async {
             let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
             let (native_crs, native_epsg, native_bounds) =
-                dataset_native_crs_and_bounds(&engine, &cogs[0])?;
+                geo::dataset_native_crs_and_bounds_async(&engine, &cogs[0]).await?;
             let full = cogs[0].index.full_res();
             let ext = pq.format_param.as_deref().unwrap_or("png");
             let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
+            let native_wgs = native_crs.wgs84_bounds(
+                &full.pixel_to_crs,
+                full.gcp_poly.as_deref(),
+                full.width,
+                full.height,
+            );
+            geo::resolve_query_crs_pair(&engine, &mut pq.dst_crs, native_wgs).await?;
+            geo::resolve_query_crs_pair(&engine, &mut pq.bounds_crs, native_wgs).await?;
             let explicit_crs = pq.dst_crs.clone().or_else(|| pq.bounds_crs.clone());
             let (dst_crs, dst_epsg, used_native_crs) = match explicit_crs {
                 Some((c, e)) => (c, Some(e), native_epsg == Some(e)),
@@ -788,9 +808,9 @@ where
             let custom_lut = resolve_custom_lut(&pq, &cogs[0], &bands)?;
             let cf = pq.parse_color_formula()?;
             let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), dst_epsg.unwrap_or(0));
-            let data = render_crs_bbox(
+            let data = crate::stats::render_crs_bbox_with_vd(
                 &engine, &cogs, out_bbox, &dst_crs, out_w, out_h, None, &bands, resample, fmt,
-                pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, pq.vertical_datum,
             )
             .await?;
             let data = wrap_geotiff_fmt(
@@ -904,11 +924,26 @@ where
 
         // 10. GET /cog/point/{lon},{lat} (supports coord_crs=EPSG:3857 and multi-URL stacking)
         (Method::GET, ["point", coord]) => async {
+            use cogzilla_proj::ShiftGrid as _;
             let cogs = open_query_urls(&engine, &pq.urls, pq.nodata).await?;
             let Some((x, y)) = parse_point_coord(coord) else {
                 return Err(EngineError::BadRequest("expected /cog/point/{lon},{lat}".into()));
             };
-            let (lon, lat) = coord_to_lonlat(x, y, pq.coord_crs.as_ref())?;
+            let eff_coord_crs = if let (Some(base), Some(epsg)) = (pq.coord_crs.as_ref(), pq.coord_crs_epsg)
+                && cogzilla_proj::grid_spec_for_epsg(epsg).is_some()
+            {
+                let (approx_lon, approx_lat) = base.to_lonlat_deg(x, y);
+                let bounds = if approx_lon.is_finite() && approx_lat.is_finite() {
+                    [approx_lon - 0.1, approx_lat - 0.1, approx_lon + 0.1, approx_lat + 0.1]
+                } else {
+                    [-180.0, -90.0, 180.0, 90.0]
+                };
+                Some(engine.resolve_crs_for_epsg(epsg, bounds).await?)
+            } else {
+                pq.coord_crs.clone()
+            };
+            let (lon, lat) = coord_to_lonlat(x, y, eff_coord_crs.as_ref())?;
+            let _ = engine.resolve_crs(&cogs[0]).await?;
             let mut json = if cogs.len() == 1 {
                 query_point(&engine, &cogs[0], lon, lat, pq.unscale, pq.nodata).await?
             } else {
@@ -959,6 +994,36 @@ where
                     "band_descriptions": names,
                 })
             };
+            if let Some(vd) = pq
+                .vertical_datum
+                .filter(|&d| d != cogzilla_proj::VerticalDatum::Ellipsoid)
+            {
+                let grid = engine
+                    .resolve_vertical_grid_for_bounds(
+                        vd,
+                        [lon - 0.01, lat - 0.01, lon + 0.01, lat + 0.01],
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        EngineError::BadRequest(format!(
+                            "vertical_datum='{}' grid unavailable",
+                            vd.as_str()
+                        ))
+                    })?;
+                let n_m = grid.vertical_offset_m(lon, lat).ok_or_else(|| {
+                    EngineError::BadRequest(format!(
+                        "vertical_datum='{}' has nodata or no grid coverage at ({lon}, {lat})",
+                        vd.as_str()
+                    ))
+                })?;
+                if let Some(arr) = json.get_mut("values").and_then(|v| v.as_array_mut()) {
+                    for item in arr {
+                        if let Some(h) = item.as_f64() {
+                            *item = serde_json::json!(h - n_m);
+                        }
+                    }
+                }
+            }
             if pq.coord_crs.is_some() {
                 json["coordinates"] = serde_json::json!([x, y]);
             }
@@ -983,16 +1048,17 @@ where
             let full = grid_cog.index.full_res();
             let is_georef = grid_cog.index.is_georeferenced;
             if !is_georef && pq.dst_crs.is_some() {
-                let _ = engine.get_or_build_crs(grid_cog)?;
+                let _ = engine.resolve_crs(grid_cog).await?;
             }
             let (crs_opt, bbox) = if is_georef {
-                let crs = engine.get_or_build_crs(grid_cog)?;
+                let crs = engine.resolve_crs(grid_cog).await?;
                 let b = crs.wgs84_bounds(
                     &full.pixel_to_crs,
                     full.gcp_poly.as_deref(),
                     full.width,
                     full.height,
                 );
+                geo::resolve_query_crs_pair(&engine, &mut pq.dst_crs, b).await?;
                 (Some(crs), b)
             } else {
                 (None, [0.0, 0.0, full.width as f64, full.height as f64])
@@ -1011,10 +1077,10 @@ where
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
                 let (out_w, out_h) = resolve_bbox_query_dims(&engine, grid_cog, dst_crs, bbox, dst_bbox, pq.max_size, pq.width, pq.height);
                 let rs = resolve_resample(Some(&engine), &pq, Some(grid_cog), dst_epsg);
-                let d = render_crs_bbox(
+                let d = crate::stats::render_crs_bbox_with_vd(
                     &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands,
                     rs, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
-                    pq.return_mask, pq.unscale,
+                    pq.return_mask, pq.unscale, pq.vertical_datum,
                 )
                 .await?;
                 (d, dst_bbox, out_w, out_h, dst_epsg)
@@ -1033,34 +1099,36 @@ where
                             "GeoTIFF output requires a georeferenced dataset; use .png, .jpg, .webp, or .npy".into(),
                         ));
                     }
-                    let d = render_native_preview(
+                    let d = crate::stats::render_native_preview_with_vd(
                         &engine, &cogs, bbox, out_w, out_h, &bands, pq.resample, fmt,
                         pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                        pq.vertical_datum,
                     )
                     .await?;
                     (d, bbox, out_w, out_h, 4326)
                 } else if ct == GEOTIFF_CONTENT_TYPE && nat_epsg.is_none() {
                     let rs = resolve_resample(Some(&engine), &pq, Some(grid_cog), 4326);
-                    let d = render_wgs84_bbox(
+                    let d = crate::stats::render_wgs84_bbox_with_vd(
                         &engine, &cogs, bbox, out_w, out_h, None, &bands,
                         rs, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
-                        pq.return_mask, pq.unscale,
+                        pq.return_mask, pq.unscale, pq.vertical_datum,
                     )
                     .await?;
                     (d, bbox, out_w, out_h, 4326)
                 } else if ct == GEOTIFF_CONTENT_TYPE && !north_up_aligned {
                     let epsg = nat_epsg.unwrap_or(4326);
-                    let d = render_crs_bbox(
+                    let d = crate::stats::render_crs_bbox_with_vd(
                         &engine, &cogs, nat_bbox, crs_opt.as_ref().unwrap(), out_w, out_h, None, &bands,
                         pq.resample, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
-                        pq.return_mask, pq.unscale,
+                        pq.return_mask, pq.unscale, pq.vertical_datum,
                     )
                     .await?;
                     (d, nat_bbox, out_w, out_h, epsg)
                 } else {
-                    let d = render_native_preview(
+                    let d = crate::stats::render_native_preview_with_vd(
                         &engine, &cogs, bbox, out_w, out_h, &bands, pq.resample, fmt,
                         pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                        pq.vertical_datum,
                     )
                     .await?;
                     (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
@@ -1085,16 +1153,17 @@ where
             let full = grid_cog.index.full_res();
             let is_georef = grid_cog.index.is_georeferenced;
             if !is_georef && pq.dst_crs.is_some() {
-                let _ = engine.get_or_build_crs(grid_cog)?;
+                let _ = engine.resolve_crs(grid_cog).await?;
             }
             let (crs_opt, bbox) = if is_georef {
-                let crs = engine.get_or_build_crs(grid_cog)?;
+                let crs = engine.resolve_crs(grid_cog).await?;
                 let b = crs.wgs84_bounds(
                     &full.pixel_to_crs,
                     full.gcp_poly.as_deref(),
                     full.width,
                     full.height,
                 );
+                geo::resolve_query_crs_pair(&engine, &mut pq.dst_crs, b).await?;
                 (Some(crs), b)
             } else {
                 (None, [0.0, 0.0, full.width as f64, full.height as f64])
@@ -1108,10 +1177,10 @@ where
             let (data, out_bbox, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = pq.dst_crs {
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
                 let rs = resolve_resample(Some(&engine), &pq, Some(grid_cog), dst_epsg);
-                let d = render_crs_bbox(
+                let d = crate::stats::render_crs_bbox_with_vd(
                     &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands,
                     rs, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
-                    pq.return_mask, pq.unscale,
+                    pq.return_mask, pq.unscale, pq.vertical_datum,
                 )
                 .await?;
                 (d, dst_bbox, dst_epsg)
@@ -1126,34 +1195,36 @@ where
                             "GeoTIFF output requires a georeferenced dataset; use .png, .jpg, .webp, or .npy".into(),
                         ));
                     }
-                    let d = render_native_preview(
+                    let d = crate::stats::render_native_preview_with_vd(
                         &engine, &cogs, bbox, out_w, out_h, &bands, pq.resample, fmt,
                         pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                        pq.vertical_datum,
                     )
                     .await?;
                     (d, bbox, 4326)
                 } else if ct == GEOTIFF_CONTENT_TYPE && nat_epsg.is_none() {
                     let rs = resolve_resample(Some(&engine), &pq, Some(grid_cog), 4326);
-                    let d = render_wgs84_bbox(
+                    let d = crate::stats::render_wgs84_bbox_with_vd(
                         &engine, &cogs, bbox, out_w, out_h, None, &bands,
                         rs, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
-                        pq.return_mask, pq.unscale,
+                        pq.return_mask, pq.unscale, pq.vertical_datum,
                     )
                     .await?;
                     (d, bbox, 4326)
                 } else if ct == GEOTIFF_CONTENT_TYPE && !north_up_aligned {
                     let epsg = nat_epsg.unwrap_or(4326);
-                    let d = render_crs_bbox(
+                    let d = crate::stats::render_crs_bbox_with_vd(
                         &engine, &cogs, nat_bbox, crs_opt.as_ref().unwrap(), out_w, out_h, None, &bands,
                         pq.resample, fmt, pq.nodata, custom_lut.as_ref(), cf.as_ref(),
-                        pq.return_mask, pq.unscale,
+                        pq.return_mask, pq.unscale, pq.vertical_datum,
                     )
                     .await?;
                     (d, nat_bbox, epsg)
                 } else {
-                    let d = render_native_preview(
+                    let d = crate::stats::render_native_preview_with_vd(
                         &engine, &cogs, bbox, out_w, out_h, &bands, pq.resample, fmt,
                         pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                        pq.vertical_datum,
                     )
                     .await?;
                     (d, nat_bbox, nat_epsg.unwrap_or(4326))
@@ -1196,6 +1267,7 @@ where
             let cf = pq.parse_color_formula()?;
             let grid_cog = target_grid_cog(&cogs, &bands);
             let wgs_bbox_src = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
+            geo::resolve_query_crs_pair(&engine, &mut pq.dst_crs, wgs_bbox_src).await?;
             let bbox_max = effective_bbox_max_size(&pq);
             let (data, out_bbox, out_w, out_h, epsg) = if let Some((dst_crs, dst_epsg)) = resolve_bbox_dst_crs(&pq).filter(|(_, e)| *e != 4326 && *e != 3857) {
                 let dst_bbox = if pq.coord_crs_epsg == Some(dst_epsg) {
@@ -1205,9 +1277,9 @@ where
                 };
                 let (out_w, out_h) = resolve_bbox_query_dims(&engine, grid_cog, &dst_crs, wgs_bbox_src, dst_bbox, bbox_max, pq.width, pq.height);
                 let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), dst_epsg);
-                let d = render_crs_bbox(
+                let d = crate::stats::render_crs_bbox_with_vd(
                     &engine, &cogs, dst_bbox, &dst_crs, out_w, out_h, None, &bands, resample, fmt,
-                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, pq.vertical_datum,
                 )
                 .await?;
                 (d, dst_bbox, out_w, out_h, dst_epsg)
@@ -1219,27 +1291,27 @@ where
                 };
                 let (out_w, out_h) = resolve_bbox_query_dims(&engine, grid_cog, dst_crs, wgs_bbox_src, dst_bbox, bbox_max, pq.width, pq.height);
                 let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), dst_epsg);
-                let d = render_crs_bbox(
+                let d = crate::stats::render_crs_bbox_with_vd(
                     &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands, resample, fmt,
-                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, pq.vertical_datum,
                 )
                 .await?;
                 (d, dst_bbox, out_w, out_h, dst_epsg)
             } else if pq.coord_crs_3857 {
                 let (out_w, out_h) = resolve_bbox_query_dims(&engine, grid_cog, &cogzilla_proj::CrsModel::Epsg3857, wgs_bbox_src, bbox, bbox_max, pq.width, pq.height);
                 let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), 3857);
-                let d = render_mercator_bbox(
+                let d = crate::stats::render_mercator_bbox_with_vd(
                     &engine, &cogs, bbox, out_w, out_h, &bands, resample, fmt,
-                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, pq.vertical_datum,
                 )
                 .await?;
                 (d, bbox, out_w, out_h, 3857u16)
             } else {
                 let (out_w, out_h) = resolve_bbox_query_dims(&engine, grid_cog, &cogzilla_proj::CrsModel::Geographic, wgs_bbox_src, wgs_bbox_src, bbox_max, pq.width, pq.height);
                 let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), 4326);
-                let d = render_wgs84_bbox(
+                let d = crate::stats::render_wgs84_bbox_with_vd(
                     &engine, &cogs, wgs_bbox_src, out_w, out_h, None, &bands, resample, fmt,
-                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, pq.vertical_datum,
                 )
                 .await?;
                 (d, wgs_bbox_src, out_w, out_h, 4326u16)
@@ -1268,6 +1340,8 @@ where
             }
             let custom_lut = resolve_custom_lut(&pq, &cogs[0], &bands)?;
             let cf = pq.parse_color_formula()?;
+            let wgs_bbox_for_crs = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
+            geo::resolve_query_crs_pair(&engine, &mut pq.dst_crs, wgs_bbox_for_crs).await?;
             let (data, out_bbox, epsg) = if let Some((dst_crs, dst_epsg)) = resolve_bbox_dst_crs(&pq).filter(|(_, e)| *e != 4326 && *e != 3857) {
                 let dst_bbox = if pq.coord_crs_epsg == Some(dst_epsg) {
                     bbox
@@ -1276,9 +1350,9 @@ where
                     reproject_wgs84_bounds(wgs_bbox, &dst_crs)?
                 };
                 let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), dst_epsg);
-                let d = render_crs_bbox(
+                let d = crate::stats::render_crs_bbox_with_vd(
                     &engine, &cogs, dst_bbox, &dst_crs, out_w, out_h, None, &bands, resample, fmt,
-                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, pq.vertical_datum,
                 )
                 .await?;
                 (d, dst_bbox, dst_epsg)
@@ -1290,26 +1364,26 @@ where
                     reproject_wgs84_bounds(wgs_bbox, dst_crs)?
                 };
                 let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), dst_epsg);
-                let d = render_crs_bbox(
+                let d = crate::stats::render_crs_bbox_with_vd(
                     &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, None, &bands, resample, fmt,
-                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, pq.vertical_datum,
                 )
                 .await?;
                 (d, dst_bbox, dst_epsg)
             } else if pq.coord_crs_3857 {
                 let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), 3857);
-                let d = render_mercator_bbox(
+                let d = crate::stats::render_mercator_bbox_with_vd(
                     &engine, &cogs, bbox, out_w, out_h, &bands, resample, fmt,
-                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, pq.vertical_datum,
                 )
                 .await?;
                 (d, bbox, 3857u16)
             } else {
                 let wgs_bbox = bbox_to_wgs84(bbox, pq.coord_crs.as_ref())?;
                 let resample = resolve_resample(Some(&engine), &pq, Some(&cogs[0]), 4326);
-                let d = render_wgs84_bbox(
+                let d = crate::stats::render_wgs84_bbox_with_vd(
                     &engine, &cogs, wgs_bbox, out_w, out_h, None, &bands, resample, fmt,
-                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, pq.vertical_datum,
                 )
                 .await?;
                 (d, wgs_bbox, 4326u16)
@@ -1348,6 +1422,7 @@ where
             let custom_lut = resolve_custom_lut(&pq, &cogs[0], &bands)?;
             let cf = pq.parse_color_formula()?;
             let grid_cog = target_grid_cog(&cogs, &bands);
+            geo::resolve_query_crs_pair(&engine, &mut pq.dst_crs, bbox).await?;
             let eff_dst = resolve_bbox_dst_crs(&pq);
             let target_epsg = eff_dst.as_ref().map(|(_, e)| *e).unwrap_or(4326);
             let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), target_epsg);
@@ -1362,17 +1437,17 @@ where
                     reproject_wgs84_bounds(bbox, dst_crs)?
                 };
                 let (out_w, out_h) = resolve_bbox_query_dims(&engine, grid_cog, dst_crs, bbox, dst_bbox, feat_max, pq.width, pq.height);
-                let d = render_crs_bbox(
+                let d = crate::stats::render_crs_bbox_with_vd(
                     &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, mask_opt, &bands, resample, fmt,
-                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, pq.vertical_datum,
                 )
                 .await?;
                 (d, dst_bbox, out_w, out_h, dst_epsg)
             } else {
                 let (out_w, out_h) = resolve_bbox_query_dims(&engine, grid_cog, &cogzilla_proj::CrsModel::Geographic, bbox, bbox, feat_max, pq.width, pq.height);
-                let d = render_wgs84_bbox(
+                let d = crate::stats::render_wgs84_bbox_with_vd(
                     &engine, &cogs, bbox, out_w, out_h, mask_opt, &bands, resample, fmt,
-                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, pq.vertical_datum,
                 )
                 .await?;
                 (d, bbox, out_w, out_h, 4326u16)
@@ -1402,6 +1477,7 @@ where
             let custom_lut = resolve_custom_lut(&pq, &cogs[0], &bands)?;
             let cf = pq.parse_color_formula()?;
             let grid_cog = target_grid_cog(&cogs, &bands);
+            geo::resolve_query_crs_pair(&engine, &mut pq.dst_crs, bbox).await?;
             let eff_dst = resolve_bbox_dst_crs(&pq);
             let target_epsg = eff_dst.as_ref().map(|(_, e)| *e).unwrap_or(4326);
             let resample = resolve_resample(Some(&engine), &pq, Some(grid_cog), target_epsg);
@@ -1414,16 +1490,16 @@ where
                 } else {
                     reproject_wgs84_bounds(bbox, dst_crs)?
                 };
-                let d = render_crs_bbox(
+                let d = crate::stats::render_crs_bbox_with_vd(
                     &engine, &cogs, dst_bbox, dst_crs, out_w, out_h, mask_opt, &bands, resample, fmt,
-                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, pq.vertical_datum,
                 )
                 .await?;
                 (d, dst_bbox, dst_epsg)
             } else {
-                let d = render_wgs84_bbox(
+                let d = crate::stats::render_wgs84_bbox_with_vd(
                     &engine, &cogs, bbox, out_w, out_h, mask_opt, &bands, resample, fmt,
-                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale,
+                    pq.nodata, custom_lut.as_ref(), cf.as_ref(), pq.return_mask, pq.unscale, pq.vertical_datum,
                 )
                 .await?;
                 (d, bbox, 4326u16)

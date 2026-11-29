@@ -184,7 +184,7 @@ pub(super) struct RequestCtx<'a> {
 pub use self::server::{serve, serve_listener, serve_listener_with_shutdown};
 pub(crate) use self::geo::{parse_coord_crs_with_epsg, tile_box_intersects_cog};
 use self::geo::{
-    bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds,
+    bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat,
     native_bbox_dims_in_crs, native_bbox_dims_in_crs_f64, normalize_render_bbox, query_mosaicjson_wgs84_bbox,
     reproject_wgs84_bounds, tile_intersects_cog, wgs84_bboxes_intersect,
 };
@@ -213,7 +213,7 @@ use crate::stats::{
     get_algorithm_json,
     list_algorithms_json, query_point,
     render_crs_bbox, render_mercator_bbox, render_native_preview,
-    render_native_preview_stats, render_wgs84_bbox, render_wgs84_bbox_stats,
+    render_native_preview_stats, render_wgs84_bbox_stats,
 };
 
 fn percent_decode(input: &str) -> String {
@@ -3074,6 +3074,7 @@ fn build_tile_request_for_tms(
             resample: resolve_resample(engine, pq, source_cog, target_epsg),
             format,
             unscale: pq.unscale,
+            vertical_datum: pq.vertical_datum,
         },
         content_type,
     ))
@@ -5539,7 +5540,11 @@ pub(super) async fn open_query_urls(
     }
     if urls.len() == 1 {
         let cog = engine.store.open_uri(&urls[0]).await?;
-        return Ok(vec![engine.store.with_nodata(&cog, nodata)]);
+        let cog = engine.store.with_nodata(&cog, nodata);
+        if cog.index.is_georeferenced {
+            let _ = engine.resolve_crs(&cog).await;
+        }
+        return Ok(vec![cog]);
     }
     let mut js = tokio::task::JoinSet::new();
     for (idx, u) in urls.iter().enumerate() {
@@ -5556,7 +5561,16 @@ pub(super) async fn open_query_urls(
         })??;
         slots[idx] = Some(cog);
     }
-    Ok(slots.into_iter().map(|s| engine.store.with_nodata(&s.unwrap(), nodata)).collect())
+    let out: Vec<Arc<cogzilla_io::OpenedCog>> = slots
+        .into_iter()
+        .map(|s| engine.store.with_nodata(&s.unwrap(), nodata))
+        .collect();
+    for cog in &out {
+        if cog.index.is_georeferenced {
+            let _ = engine.resolve_crs(cog).await;
+        }
+    }
+    Ok(out)
 }
 
 /// Convenience entry point for serverless / embedded runtimes (such as AWS Lambda)
@@ -6249,6 +6263,7 @@ where
         engine.tile_cache.clear();
         engine.auto_rescale_cache.clear();
         engine.clear_gpu_caches();
+        engine.clear_crs_cache();
         engine.stac_cache.clear();
         engine.mosaicjson_cache.clear();
         zarr::clear_zarr_cache();

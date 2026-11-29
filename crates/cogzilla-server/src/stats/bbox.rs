@@ -1,8 +1,120 @@
 //! Bbox and native-preview renderers (extracted from `stats.rs` for #419).
 
 use super::*;
+use cogzilla_proj::{ShiftGrid, VerticalDatum};
 use cogzilla_tiff::PlanarConfig;
 use crate::multi_asset::render_mixed_grid_bbox;
+
+/// Precompute per-pixel vertical geoid undulation `N` (metres) for a rendered grid when
+/// `vertical_datum` is non-ellipsoidal (`H_ortho = h_ellip - N`).
+#[allow(clippy::too_many_arguments)]
+async fn resolve_geoid_offsets_for_grid(
+    engine: &TileEngine,
+    vd: Option<VerticalDatum>,
+    native_preview: bool,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    src_crs: &cogzilla_proj::CrsModel,
+    ifd: &cogzilla_tiff::IfdMeta,
+    w: usize,
+    h: usize,
+) -> Result<Option<Vec<f64>>, EngineError> {
+    let Some(vd) = vd.filter(|&d| d != VerticalDatum::Ellipsoid) else {
+        return Ok(None);
+    };
+    let wgs_bounds = if native_preview {
+        src_crs.wgs84_bounds(&ifd.pixel_to_crs, ifd.gcp_poly.as_deref(), ifd.width, ifd.height)
+    } else if dst_crs.is_wgs84_degrees() {
+        bbox
+    } else {
+        let mut min_lon = f64::INFINITY;
+        let mut min_lat = f64::INFINITY;
+        let mut max_lon = f64::NEG_INFINITY;
+        let mut max_lat = f64::NEG_INFINITY;
+        for iy in 0..=2 {
+            let y = bbox[1] + (bbox[3] - bbox[1]) * (iy as f64 / 2.0);
+            for ix in 0..=2 {
+                let x = bbox[0] + (bbox[2] - bbox[0]) * (ix as f64 / 2.0);
+                let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
+                if lon.is_finite() && lat.is_finite() {
+                    min_lon = min_lon.min(lon);
+                    max_lon = max_lon.max(lon);
+                    min_lat = min_lat.min(lat);
+                    max_lat = max_lat.max(lat);
+                }
+            }
+        }
+        if !min_lon.is_finite() || !min_lat.is_finite() {
+            [-180.0, -85.05, 180.0, 85.05]
+        } else {
+            [min_lon, min_lat, max_lon, max_lat]
+        }
+    };
+    let Some(grid) = engine.resolve_vertical_grid_for_bounds(vd, wgs_bounds).await? else {
+        return Ok(None);
+    };
+    let mut offsets = vec![f64::NAN; w * h];
+    let dlx = (bbox[2] - bbox[0]) / (w.max(1) as f64);
+    let dly = (bbox[3] - bbox[1]) / (h.max(1) as f64);
+    if native_preview {
+        let sx = (ifd.width as f64) / (w.max(1) as f64);
+        let sy = (ifd.height as f64) / (h.max(1) as f64);
+        for py in 0..h {
+            let row_px = (py as f64 + 0.5) * sy;
+            let row_off = py * w;
+            for px in 0..w {
+                let col_px = (px as f64 + 0.5) * sx;
+                let (cx, cy) = ifd.pixel_to_crs_pt(col_px, row_px);
+                let (lon, lat) = src_crs.to_lonlat_deg(cx, cy);
+                if let Some(n) = grid.vertical_offset_m(lon, lat) {
+                    offsets[row_off + px] = n;
+                }
+            }
+        }
+    } else if matches!(dst_crs, cogzilla_proj::CrsModel::Geographic) {
+        let lons: Vec<f64> = (0..w)
+            .map(|px| {
+                let x = bbox[0] + (px as f64 + 0.5) * dlx;
+                if x > 180.0 { x - 360.0 } else { x }
+            })
+            .collect();
+        for py in 0..h {
+            let lat = bbox[3] - (py as f64 + 0.5) * dly;
+            let row_off = py * w;
+            for (px, &lon) in lons.iter().enumerate() {
+                if let Some(n) = grid.vertical_offset_m(lon, lat) {
+                    offsets[row_off + px] = n;
+                }
+            }
+        }
+    } else if matches!(dst_crs, cogzilla_proj::CrsModel::Epsg3857) {
+        let lons: Vec<f64> = (0..w)
+            .map(|px| cogzilla_proj::mercator_to_lonlat_deg(bbox[0] + (px as f64 + 0.5) * dlx, 0.0).0)
+            .collect();
+        for py in 0..h {
+            let lat = cogzilla_proj::mercator_to_lonlat_deg(0.0, bbox[3] - (py as f64 + 0.5) * dly).1;
+            let row_off = py * w;
+            for (px, &lon) in lons.iter().enumerate() {
+                if let Some(n) = grid.vertical_offset_m(lon, lat) {
+                    offsets[row_off + px] = n;
+                }
+            }
+        }
+    } else {
+        for py in 0..h {
+            let y = bbox[3] - (py as f64 + 0.5) * dly;
+            let row_off = py * w;
+            for px in 0..w {
+                let x = bbox[0] + (px as f64 + 0.5) * dlx;
+                let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
+                if let Some(n) = grid.vertical_offset_m(lon, lat) {
+                    offsets[row_off + px] = n;
+                }
+            }
+        }
+    }
+    Ok(Some(offsets))
+}
 
 async fn fetch_blocks_for_mask_mode(
     store: &cogzilla_io::CogStore,
@@ -26,6 +138,47 @@ async fn fetch_blocks_for_mask_mode(
 pub async fn render_exact_f64_array(
     engine: &TileEngine,
     cog: &OpenedCog,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    width: u32,
+    height: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands_1based: &[u16],
+    resample: ResampleMode,
+    nodata_override: Option<f32>,
+    unscale: bool,
+    out_kind: cogzilla_raster::SampleType,
+    return_mask: bool,
+    as_raw_f64: bool,
+    allow_empty: bool,
+) -> Result<Bytes, EngineError> {
+    render_exact_f64_array_with_vd(
+        engine,
+        cog,
+        bbox,
+        dst_crs,
+        native_preview,
+        width,
+        height,
+        poly_mask,
+        bands_1based,
+        resample,
+        nodata_override,
+        unscale,
+        out_kind,
+        return_mask,
+        as_raw_f64,
+        allow_empty,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_exact_f64_array_with_vd(
+    engine: &TileEngine,
+    cog: &OpenedCog,
     mut bbox: [f64; 4],
     dst_crs: &cogzilla_proj::CrsModel,
     native_preview: bool,
@@ -40,6 +193,7 @@ pub async fn render_exact_f64_array(
     return_mask: bool,
     as_raw_f64: bool,
     allow_empty: bool,
+    vertical_datum: Option<VerticalDatum>,
 ) -> Result<Bytes, EngineError> {
     if !native_preview {
         if !bbox.iter().all(|v| v.is_finite()) || bbox[1] >= bbox[3] {
@@ -63,7 +217,7 @@ pub async fn render_exact_f64_array(
     let crs = if native_preview && !cog.index.is_georeferenced {
         cogzilla_proj::CrsModel::Geographic
     } else {
-        engine.get_or_build_crs(cog)?
+        engine.resolve_crs(cog).await?
     };
     let dlx = (bbox[2] - bbox[0]) / (w as f64);
     let dly = (bbox[3] - bbox[1]) / (h as f64);
@@ -330,6 +484,41 @@ pub async fn render_exact_f64_array(
         }
     }
 
+    let out_kind = if let Some(geoid_offs) = resolve_geoid_offsets_for_grid(
+        engine,
+        vertical_datum,
+        native_preview,
+        bbox,
+        dst_crs,
+        &crs,
+        ifd,
+        w,
+        h,
+    )
+    .await?
+    {
+        for bi in 0..n_bands {
+            let plane = &mut out_f64[bi * pixels..(bi + 1) * pixels];
+            for (v, &n_m) in plane.iter_mut().zip(geoid_offs.iter()) {
+                if v.is_finite() && n_m.is_finite() {
+                    *v -= n_m;
+                }
+            }
+        }
+        if matches!(
+            out_kind,
+            cogzilla_raster::SampleType::Float16
+                | cogzilla_raster::SampleType::Float32
+                | cogzilla_raster::SampleType::Float64
+        ) {
+            out_kind
+        } else {
+            cogzilla_raster::SampleType::Float64
+        }
+    } else {
+        out_kind
+    };
+
     let bytes = if as_raw_f64 {
         let mut raw = Vec::with_capacity(out_f64.len() * 8);
         for &v in &out_f64 {
@@ -363,7 +552,43 @@ pub async fn render_native_preview(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
-    render_bbox_impl(
+    render_native_preview_with_vd(
+        engine,
+        cogs,
+        bbox_wgs84,
+        width,
+        height,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_native_preview_with_vd(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox_wgs84: [f64; 4],
+    width: u32,
+    height: u32,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    vertical_datum: Option<VerticalDatum>,
+) -> Result<Bytes, EngineError> {
+    render_bbox_impl_with_vd(
         engine,
         cogs,
         bbox_wgs84,
@@ -380,6 +605,7 @@ pub async fn render_native_preview(
         color_formula,
         return_mask,
         unscale,
+        vertical_datum,
     )
     .await
 }
@@ -403,7 +629,45 @@ pub async fn render_wgs84_bbox(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
-    render_bbox_impl(
+    render_wgs84_bbox_with_vd(
+        engine,
+        cogs,
+        bbox,
+        width,
+        height,
+        poly_mask,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_wgs84_bbox_with_vd(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4],
+    width: u32,
+    height: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    vertical_datum: Option<VerticalDatum>,
+) -> Result<Bytes, EngineError> {
+    render_bbox_impl_with_vd(
         engine,
         cogs,
         bbox,
@@ -420,6 +684,7 @@ pub async fn render_wgs84_bbox(
         color_formula,
         return_mask,
         unscale,
+        vertical_datum,
     )
     .await
 }
@@ -443,7 +708,47 @@ pub async fn render_crs_bbox(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
-    render_bbox_impl(
+    render_crs_bbox_with_vd(
+        engine,
+        cogs,
+        bbox,
+        dst_crs,
+        width,
+        height,
+        poly_mask,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_crs_bbox_with_vd(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    width: u32,
+    height: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    vertical_datum: Option<VerticalDatum>,
+) -> Result<Bytes, EngineError> {
+    render_bbox_impl_with_vd(
         engine,
         cogs,
         bbox,
@@ -460,6 +765,7 @@ pub async fn render_crs_bbox(
         color_formula,
         return_mask,
         unscale,
+        vertical_datum,
     )
     .await
 }
@@ -482,7 +788,43 @@ pub async fn render_mercator_bbox(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
-    render_bbox_impl(
+    render_mercator_bbox_with_vd(
+        engine,
+        cogs,
+        bbox_3857,
+        width,
+        height,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn render_mercator_bbox_with_vd(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox_3857: [f64; 4],
+    width: u32,
+    height: u32,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    vertical_datum: Option<VerticalDatum>,
+) -> Result<Bytes, EngineError> {
+    render_bbox_impl_with_vd(
         engine,
         cogs,
         bbox_3857,
@@ -499,6 +841,7 @@ pub async fn render_mercator_bbox(
         color_formula,
         return_mask,
         unscale,
+        vertical_datum,
     )
     .await
 }
@@ -770,6 +1113,7 @@ pub async fn render_native_preview_stats(
         true,
         unscale,
         Some((stats_opts, description)),
+        None,
     ))
     .await?
     {
@@ -825,6 +1169,7 @@ pub async fn render_wgs84_bbox_stats(
         true,
         unscale,
         Some((stats_opts, description)),
+        None,
     ))
     .await?
     {
@@ -921,6 +1266,48 @@ pub(crate) async fn render_bbox_impl(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
+    render_bbox_impl_with_vd(
+        engine,
+        cogs,
+        bbox,
+        dst_crs,
+        native_preview,
+        width,
+        height,
+        poly_mask,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_bbox_impl_with_vd(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    width: u32,
+    height: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    vertical_datum: Option<VerticalDatum>,
+) -> Result<Bytes, EngineError> {
     match Box::pin(render_bbox_core(
         engine,
         cogs,
@@ -939,6 +1326,7 @@ pub(crate) async fn render_bbox_impl(
         return_mask,
         unscale,
         None,
+        vertical_datum,
     ))
     .await?
     {
@@ -966,6 +1354,7 @@ async fn render_bbox_core(
     return_mask: bool,
     unscale: bool,
     fused_stats: Option<(&StatsOptions, &str)>,
+    vertical_datum: Option<VerticalDatum>,
 ) -> Result<BboxRenderOutput, EngineError> {
     if cogs.is_empty() || cogs.len() > 16 {
         return Err(EngineError::BadRequest(format!(
@@ -1028,7 +1417,7 @@ async fn render_bbox_core(
         if let Some(b1) = bands_1based {
             if cogs.len() == 1 {
                 let kind = cogs[0].index.full_res().sample_type;
-                return render_exact_f64_array(
+                return render_exact_f64_array_with_vd(
                     engine,
                     &cogs[0],
                     bbox,
@@ -1045,6 +1434,7 @@ async fn render_bbox_core(
                     return_mask,
                     matches!(format, OutputFormat::RawF64),
                     false,
+                    vertical_datum,
                 )
                 .await
                 .map(BboxRenderOutput::Bytes);
@@ -1065,7 +1455,7 @@ async fn render_bbox_core(
                 } else {
                     kind = crate::http::array_type::wider_type(kind, st);
                 }
-                let plane_bytes = render_exact_f64_array(
+                let plane_bytes = render_exact_f64_array_with_vd(
                     engine,
                     cog,
                     bbox,
@@ -1082,6 +1472,7 @@ async fn render_bbox_core(
                     return_mask,
                     true,
                     false,
+                    vertical_datum,
                 )
                 .await?;
                 if plane_bytes.len() == n_px * 8 {
@@ -1124,7 +1515,7 @@ async fn render_bbox_core(
     let crs = if native_preview && !primary.index.is_georeferenced {
         cogzilla_proj::CrsModel::Geographic
     } else {
-        engine.get_or_build_crs(primary)?
+        engine.resolve_crs(primary).await?
     };
 
     let cx = 0.5 * (bbox[0] + bbox[2]);
@@ -2229,12 +2620,27 @@ async fn render_bbox_core(
     } else {
         None
     };
-    // Shrinking convolution requests stay on the CPU, which widens the kernel like GDAL (the
-    // shaders keep the fixed taps).
-    let gpu_ctx = engine.gpu.as_ref().filter(|_| !widen_kernel).map(|g| {
-        let asset_ids: Vec<u64> = cogs.iter().map(|c| c.id).collect();
-        (Arc::clone(g), Arc::clone(&engine.stats), primary.id, asset_ids)
-    });
+    let geoid_offs: Option<Vec<f64>> = resolve_geoid_offsets_for_grid(
+        engine,
+        vertical_datum,
+        native_preview,
+        bbox,
+        dst_crs,
+        &crs,
+        ifd,
+        w,
+        h,
+    )
+    .await?;
+    // Shrinking convolution requests and vertical-datum transformations stay on the CPU.
+    let gpu_ctx = engine
+        .gpu
+        .as_ref()
+        .filter(|_| !widen_kernel && geoid_offs.is_none())
+        .map(|g| {
+            let asset_ids: Vec<u64> = cogs.iter().map(|c| c.id).collect();
+            (Arc::clone(g), Arc::clone(&engine.stats), primary.id, asset_ids)
+        });
     let render_cpu = move |coord_map: BboxCoordMap,
                            cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
                            bands: &BandRequest,
@@ -3036,13 +3442,28 @@ async fn render_bbox_core(
                 BandRequest::Single { band_1based, .. } => {
                     let refs = get_band_refs(*band_1based, 0);
                     let src = make_src!(&refs);
+                    let geoid = geoid_offs.as_deref();
                     if let Some(p) = plane_of(&src) {
-                        for v in &p[..w * h] {
+                        for (i, &v0) in p[..w * h].iter().enumerate() {
+                            let mut v = v0;
+                            if let Some(g) = geoid
+                                && v.is_finite()
+                                && g[i].is_finite()
+                            {
+                                v -= g[i] as f32;
+                            }
                             out.put_slice(&v.to_le_bytes());
                         }
                     } else {
-                        coord_map.for_each_uv(w, h, |_, u, v| {
-                            out.put_slice(&sample(&src, u, v).to_le_bytes());
+                        coord_map.for_each_uv(w, h, |i, u, v| {
+                            let mut val = sample(&src, u, v);
+                            if let Some(g) = geoid
+                                && val.is_finite()
+                                && g[i].is_finite()
+                            {
+                                val -= g[i] as f32;
+                            }
+                            out.put_slice(&val.to_le_bytes());
                         });
                     }
                 }
@@ -3053,10 +3474,17 @@ async fn render_bbox_core(
                 } => {
                     let refs = get_band_refs(*band_1based, 0);
                     let src = dem_src!(&refs);
+                    let geoid = geoid_offs.as_deref();
                     let mut g_plane = Vec::with_capacity(w * h * 4);
                     let mut b_plane = Vec::with_capacity(w * h * 4);
-                    coord_map.for_each_uv(w, h, |_, u, v| {
-                        let elev = sample(&src, u, v);
+                    coord_map.for_each_uv(w, h, |i, u, v| {
+                        let mut elev = sample(&src, u, v);
+                        if let Some(g) = geoid
+                            && elev.is_finite()
+                            && g[i].is_finite()
+                        {
+                            elev -= g[i] as f32;
+                        }
                         if elev.is_nan() {
                             out.put_slice(&f32::NAN.to_le_bytes());
                             g_plane.extend_from_slice(&f32::NAN.to_le_bytes());
@@ -3718,9 +4146,17 @@ async fn render_bbox_core(
             } => {
                 let refs = get_band_refs(*band_1based, 0);
                 let src = make_src!(&refs);
+                let geoid = geoid_offs.as_deref();
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
                 if let Some(p) = plane_of(&src) {
-                    for (i, &v) in p[..w * h].iter().enumerate() {
+                    for (i, &v0) in p[..w * h].iter().enumerate() {
+                        let mut v = v0;
+                        if let Some(g) = geoid
+                            && v.is_finite()
+                            && g[i].is_finite()
+                        {
+                            v -= g[i] as f32;
+                        }
                         if !v.is_nan() {
                             let [r, g, b, a] = map_color(v, rescale.0, inv, *colormap);
                             rgba[i * 4] = r;
@@ -3731,7 +4167,13 @@ async fn render_bbox_core(
                     }
                 } else {
                     coord_map.for_each_uv(w, h, |i, u, v| {
-                        let val = sample(&src, u, v);
+                        let mut val = sample(&src, u, v);
+                        if let Some(g) = geoid
+                            && val.is_finite()
+                            && g[i].is_finite()
+                        {
+                            val -= g[i] as f32;
+                        }
                         if !val.is_nan() {
                             let [r, g, b, a] = map_color(val, rescale.0, inv, *colormap);
                             rgba[i * 4] = r;
@@ -3749,8 +4191,15 @@ async fn render_bbox_core(
             } => {
                 let refs = get_band_refs(*band_1based, 0);
                 let src = dem_src!(&refs);
+                let geoid = geoid_offs.as_deref();
                 coord_map.for_each_uv(w, h, |i, u, v| {
-                    let val = sample(&src, u, v);
+                    let mut val = sample(&src, u, v);
+                    if let Some(g) = geoid
+                        && val.is_finite()
+                        && g[i].is_finite()
+                    {
+                        val -= g[i] as f32;
+                    }
                     if !val.is_nan() {
                         let [r, g, b] = cogzilla_kernel::encode_terrain_pixel(*algorithm, val);
                         rgba[i * 4] = r;

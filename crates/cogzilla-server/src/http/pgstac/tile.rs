@@ -551,6 +551,7 @@ pub(super) async fn tile(
                         resample: reproject,
                         format: OutputFormat::RawF32,
                         unscale: pq.unscale,
+                        vertical_datum: pq.vertical_datum,
                     }),
                     pool: scenes.len() * specs.len() > 1,
                     index,

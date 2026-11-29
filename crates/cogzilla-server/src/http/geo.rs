@@ -95,6 +95,54 @@ pub(crate) fn parse_coord_crs_with_epsg(raw: &str) -> Result<(cogzilla_proj::Crs
     Ok((model, code))
 }
 
+pub(super) async fn dataset_native_crs_and_bounds_async(
+    engine: &TileEngine,
+    cog: &cogzilla_io::OpenedCog,
+) -> Result<(cogzilla_proj::CrsModel, Option<u16>, [f64; 4]), EngineError> {
+    let crs = engine.resolve_crs(cog).await?;
+    let full = cog.index.full_res();
+    let gk = &cog.index.geo_keys;
+    let std_proj_epsg = gk.projected_cs_type.filter(|&c| c > 0 && c != 32767);
+    let is_user_defined_projected = std_proj_epsg.is_none()
+        && (gk.model_type == Some(1)
+            || gk.projected_cs_type == Some(32767)
+            || gk.proj_coord_trans.is_some());
+    let native_epsg = if let Some(epsg) = std_proj_epsg {
+        Some(epsg)
+    } else if is_user_defined_projected {
+        None
+    } else if let Some(epsg) = gk.geographic_type.filter(|&c| c > 0 && c != 32767) {
+        Some(epsg)
+    } else {
+        Some(4326)
+    };
+    let (x00, y00) = full.pixel_to_crs.forward(0.0, 0.0);
+    let (x10, y10) = full.pixel_to_crs.forward(full.width as f64, 0.0);
+    let (x01, y01) = full.pixel_to_crs.forward(0.0, full.height as f64);
+    let (x11, y11) = full.pixel_to_crs.forward(full.width as f64, full.height as f64);
+    let native_bounds = [
+        x00.min(x10).min(x01).min(x11),
+        y00.min(y10).min(y01).min(y11),
+        x00.max(x10).max(x01).max(x11),
+        y00.max(y10).max(y01).max(y11),
+    ];
+    Ok((crs, native_epsg, native_bounds))
+}
+
+pub(super) async fn resolve_query_crs_pair(
+    engine: &TileEngine,
+    pair: &mut Option<(cogzilla_proj::CrsModel, u16)>,
+    wgs_bounds: [f64; 4],
+) -> Result<(), EngineError> {
+    if let Some((crs, epsg)) = pair.as_mut()
+        && cogzilla_proj::grid_spec_for_epsg(*epsg).is_some()
+    {
+        *crs = engine.resolve_crs_for_epsg(*epsg, wgs_bounds).await?;
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
 pub(super) fn dataset_native_crs_and_bounds(
     engine: &TileEngine,
     cog: &cogzilla_io::OpenedCog,
@@ -143,7 +191,7 @@ pub(super) fn reproject_wgs84_bounds(
     // TransverseMercator::forward_raw rejects |lat| > 1.56 rad (~89.38°); clamp polar edges
     // to [-89.35°, 89.35°] so global COGs don't drop the 67.5°..89.3° band, while rejecting
     // bboxes wholly outside the TM domain (s >= n after clamping).
-    if matches!(dst, cogzilla_proj::CrsModel::TransverseMercator(_)) {
+    if matches!(dst.unshifted(), cogzilla_proj::CrsModel::TransverseMercator(_)) {
         const MAX_TM_LAT: f64 = 89.35;
         s = s.clamp(-MAX_TM_LAT, MAX_TM_LAT);
         n = n.clamp(-MAX_TM_LAT, MAX_TM_LAT);

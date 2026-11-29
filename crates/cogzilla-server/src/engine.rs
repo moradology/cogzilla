@@ -3,15 +3,18 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use cogzilla_io::{CogStore, IoError, OpenedCog};
+use cogzilla_io::{CogStore, IoError, OpenedCog, ProjGridCatalog};
 use cogzilla_kernel::{
     BandSource, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
     PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr,
     empty_tile_bytes, render_bandmath, render_dem_algorithm, render_expr_vm, render_lupton_rgb,
-    render_rgb_bands, render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
+    render_rgb_bands, render_sar_rgb, render_single_band, render_speckle_tile,
+    render_terrain_tile_with_geoid,
 };
 use cogzilla_proj::{
-    CoordPlan, CrsModel, ProjError, TileCoord, tile_bounds_3857,
+    CoordPlan, CrsModel, DatumShift, ProjError, ShiftGrid, TileCoord, VerticalDatum,
+    base_model_for_grid_only_epsg, base_model_for_grid_only_geo_keys, grid_spec_for_epsg,
+    grid_spec_for_geo_keys, mercator_to_lonlat_deg, tile_bounds_3857,
 };
 use cogzilla_raster::SampleType;
 use cogzilla_tiff::{Compression, IfdMeta, PlanarConfig};
@@ -278,6 +281,7 @@ pub struct TileRequest {
     pub resample: ResampleMode,
     pub format: OutputFormat,
     pub unscale: bool,
+    pub vertical_datum: Option<VerticalDatum>,
 }
 
 /// Returns `true` when `?unscale=true` must be applied per-sample in `BandSource` (rather than
@@ -401,6 +405,7 @@ pub fn tolerate_asset_failure<T>(result: Result<T, EngineError>) -> Result<Optio
 
 pub struct TileEngine {
     pub store: Arc<CogStore>,
+    pub proj_grids: Arc<ProjGridCatalog>,
     crs_cache: DashMap<u64, CrsModel, ahash::RandomState>,
     scenes: DashMap<String, Vec<Arc<OpenedCog>>, ahash::RandomState>,
     catalogs: DashMap<String, Arc<dyn SceneCatalog>, ahash::RandomState>,
@@ -582,9 +587,11 @@ impl TileEngine {
     pub fn with_store_and_tile_cache(store: Arc<CogStore>, tile_cache_max_bytes: usize) -> Self {
         let gpu = crate::gpu_backend::GpuBackend::try_init(256 * 1024 * 1024);
         let has_gpu = gpu.is_some();
+        let proj_grids = Arc::new(ProjGridCatalog::from_env(Arc::clone(&store)));
 
         Self {
             store,
+            proj_grids,
             crs_cache: DashMap::with_hasher(ahash::RandomState::new()),
             scenes: DashMap::with_hasher(ahash::RandomState::new()),
             catalogs: DashMap::with_hasher(ahash::RandomState::new()),
@@ -680,6 +687,19 @@ impl TileEngine {
         self
     }
 
+    /// Replace the engine's PROJ GTG grid catalog (useful for isolated tests without env mutation).
+    pub fn with_proj_grids(mut self, proj_grids: Arc<ProjGridCatalog>) -> Self {
+        self.proj_grids = proj_grids;
+        self.crs_cache.clear();
+        self
+    }
+
+    /// Clear cached CRS models and opened GTG grid handles (used by `/admin/clear-cache`).
+    pub fn clear_crs_cache(&self) {
+        self.crs_cache.clear();
+        self.proj_grids.clear_cache();
+    }
+
     /// Flush the rendered tile cache if any underlying source was invalidated or replaced.
     /// Costs a single relaxed/acquire atomic load on the warm path.
     #[inline(always)]
@@ -745,15 +765,263 @@ impl TileEngine {
             };
             return Err(EngineError::BadRequest(msg.into()));
         }
-        if let Some(c) = self.crs_cache.get(&cog.id) {
+        if let Some(c) = self.crs_cache.get(&cog.source_id) {
             return Ok(c.clone());
+        }
+        if self.proj_grids.config().strict_grids
+            && let Some(spec) = grid_spec_for_geo_keys(&cog.index.geo_keys)
+            && !spec.is_wgs84_like_offline
+        {
+            return Err(EngineError::Proj(ProjError::UnsupportedCrs {
+                reason: format!(
+                    "strict GTG grid mode enabled and required grid ({}) was not resolved",
+                    spec.grid_candidates.join(", ")
+                ),
+                projected: cog.index.geo_keys.projected_cs_type,
+                geographic: cog.index.geo_keys.geographic_type,
+                coord_trans: cog.index.geo_keys.proj_coord_trans,
+            }));
         }
         let crs = CrsModel::from_geo_keys(&cog.index.geo_keys)?;
         if self.crs_cache.len() >= 8192 {
             self.crs_cache.clear();
         }
-        self.crs_cache.insert(cog.id, crs.clone());
+        self.crs_cache.insert(cog.source_id, crs.clone());
         Ok(crs)
+    }
+
+    /// Asynchronously resolve the raster's [`CrsModel`], attaching any matching PROJ GTG
+    /// horizontal datum shift grid (`COGZILLA_PROJ_DATA` / opt-in `COGZILLA_PROJ_NETWORK=true`)
+    /// covering the raster's `wgs84_bounds` before caching in `crs_cache`.
+    pub async fn resolve_crs(&self, cog: &OpenedCog) -> Result<CrsModel, EngineError> {
+        if !cog.index.is_georeferenced {
+            return self.get_or_build_crs(cog);
+        }
+        if let Some(c) = self.crs_cache.get(&cog.source_id) {
+            return Ok(c.clone());
+        }
+        let strict = self.proj_grids.config().strict_grids;
+        let can_fetch_grids = !self.proj_grids.config().local_dirs.is_empty()
+            || self.proj_grids.config().network_enabled;
+
+        let crs = match CrsModel::from_geo_keys(&cog.index.geo_keys) {
+            Ok(base) => {
+                if let Some(spec) = grid_spec_for_geo_keys(&cog.index.geo_keys) {
+                    if can_fetch_grids {
+                        let full = cog.index.full_res();
+                        let approx_bounds = base.wgs84_bounds(
+                            &full.pixel_to_crs,
+                            full.gcp_poly.as_deref(),
+                            full.width,
+                            full.height,
+                        );
+                        let candidates = spec.candidates_for_bounds(approx_bounds);
+                        match self
+                            .proj_grids
+                            .resolve_grid_for_bounds(&candidates, approx_bounds, None)
+                            .await
+                        {
+                            Ok(Some(grid)) => {
+                                let fallback = if strict { None } else { spec.helmert_fallback };
+                                base.with_datum_shift(DatumShift::Grid { grid, fallback })
+                            }
+                            Ok(None) => {
+                                if strict && !spec.is_wgs84_like_offline {
+                                    return Err(EngineError::Proj(ProjError::UnsupportedCrs {
+                                        reason: format!(
+                                            "strict GTG grid mode enabled and grid ({}) was not found",
+                                            candidates.join(", ")
+                                        ),
+                                        projected: cog.index.geo_keys.projected_cs_type,
+                                        geographic: cog.index.geo_keys.geographic_type,
+                                        coord_trans: cog.index.geo_keys.proj_coord_trans,
+                                    }));
+                                }
+                                base
+                            }
+                            Err(e) => {
+                                if strict && !spec.is_wgs84_like_offline {
+                                    return Err(EngineError::Io(e));
+                                }
+                                base
+                            }
+                        }
+                    } else if strict && !spec.is_wgs84_like_offline {
+                        return Err(EngineError::Proj(ProjError::UnsupportedCrs {
+                            reason: format!(
+                                "strict GTG grid mode enabled and neither COGZILLA_PROJ_DATA nor COGZILLA_PROJ_NETWORK is active for ({})",
+                                spec.grid_candidates.join(", ")
+                            ),
+                            projected: cog.index.geo_keys.projected_cs_type,
+                            geographic: cog.index.geo_keys.geographic_type,
+                            coord_trans: cog.index.geo_keys.proj_coord_trans,
+                        }));
+                    } else {
+                        base
+                    }
+                } else {
+                    base
+                }
+            }
+            Err(proj_err) => {
+                if can_fetch_grids
+                    && let Some((base, spec)) =
+                        base_model_for_grid_only_geo_keys(&cog.index.geo_keys)
+                {
+                    let full = cog.index.full_res();
+                    let approx_bounds = base.wgs84_bounds(
+                        &full.pixel_to_crs,
+                        full.gcp_poly.as_deref(),
+                        full.width,
+                        full.height,
+                    );
+                    let candidates = spec.candidates_for_bounds(approx_bounds);
+                    if let Ok(Some(grid)) = self
+                        .proj_grids
+                        .resolve_grid_for_bounds(&candidates, approx_bounds, None)
+                        .await
+                    {
+                        base.with_datum_shift(DatumShift::Grid {
+                            grid,
+                            fallback: None,
+                        })
+                    } else {
+                        return Err(EngineError::Proj(proj_err));
+                    }
+                } else {
+                    return Err(EngineError::Proj(proj_err));
+                }
+            }
+        };
+
+        if self.crs_cache.len() >= 8192 {
+            self.crs_cache.clear();
+        }
+        self.crs_cache.insert(cog.source_id, crs.clone());
+        Ok(crs)
+    }
+
+    /// Asynchronously resolve an EPSG code over `wgs84_bounds`, attaching a GTG shift grid
+    /// when available.
+    pub async fn resolve_crs_for_epsg(
+        &self,
+        code: u16,
+        wgs84_bounds: [f64; 4],
+    ) -> Result<CrsModel, EngineError> {
+        let can_fetch_grids = !self.proj_grids.config().local_dirs.is_empty()
+            || self.proj_grids.config().network_enabled;
+        let strict = self.proj_grids.config().strict_grids;
+        match CrsModel::from_epsg(code) {
+            Ok(base) => {
+                if let Some(spec) = grid_spec_for_epsg(code) && can_fetch_grids {
+                    let candidates = spec.candidates_for_bounds(wgs84_bounds);
+                    if let Ok(Some(grid)) = self
+                        .proj_grids
+                        .resolve_grid_for_bounds(&candidates, wgs84_bounds, None)
+                        .await
+                    {
+                        let fallback = if strict { None } else { spec.helmert_fallback };
+                        return Ok(base.with_datum_shift(DatumShift::Grid { grid, fallback }));
+                    }
+                    if strict && !spec.is_wgs84_like_offline {
+                        return Err(EngineError::Proj(ProjError::UnsupportedCrs {
+                            reason: format!(
+                                "strict GTG grid mode enabled and grid ({}) was not found for EPSG:{code}",
+                                candidates.join(", ")
+                            ),
+                            projected: Some(code),
+                            geographic: None,
+                            coord_trans: None,
+                        }));
+                    }
+                }
+                Ok(base)
+            }
+            Err(proj_err) => {
+                if can_fetch_grids
+                    && let (Some(base), Some(spec)) =
+                        (base_model_for_grid_only_epsg(code), grid_spec_for_epsg(code))
+                {
+                    let candidates = spec.candidates_for_bounds(wgs84_bounds);
+                    if let Ok(Some(grid)) = self
+                        .proj_grids
+                        .resolve_grid_for_bounds(&candidates, wgs84_bounds, None)
+                        .await
+                    {
+                        return Ok(base.with_datum_shift(DatumShift::Grid {
+                            grid,
+                            fallback: None,
+                        }));
+                    }
+                }
+                Err(EngineError::Proj(proj_err))
+            }
+        }
+    }
+
+    /// Resolve the vertical geoid undulation [`cogzilla_proj::GtgGrid`] covering `wgs84_bounds`.
+    pub async fn resolve_vertical_grid_for_bounds(
+        &self,
+        vd: VerticalDatum,
+        wgs84_bounds: [f64; 4],
+    ) -> Result<Option<Arc<cogzilla_proj::GtgGrid>>, EngineError> {
+        if vd == VerticalDatum::Ellipsoid {
+            return Ok(None);
+        }
+        let grid = self
+            .proj_grids
+            .resolve_vertical_grid(vd, wgs84_bounds)
+            .await?
+            .ok_or_else(|| {
+                EngineError::BadRequest(format!(
+                    "vertical_datum='{}' requires PROJ geoid grid ({}) via COGZILLA_PROJ_DATA or COGZILLA_PROJ_NETWORK=true",
+                    vd.as_str(),
+                    vd.grid_candidates().join(", ")
+                ))
+            })?;
+        Ok(Some(grid))
+    }
+
+    /// Precompute per-pixel vertical geoid undulation `N` (metres) for a Web Mercator XYZ tile.
+    async fn resolve_vertical_geoid_tile<const N: usize>(
+        &self,
+        vd: VerticalDatum,
+        tile: TileCoord,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if vd == VerticalDatum::Ellipsoid {
+            return Ok(None);
+        }
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let (w, s) = mercator_to_lonlat_deg(min_x, min_y);
+        let (e, n) = mercator_to_lonlat_deg(max_x, max_y);
+        let Some(grid) = self
+            .resolve_vertical_grid_for_bounds(vd, [w, s, e, n])
+            .await?
+        else {
+            return Ok(None);
+        };
+        let step_x = (max_x - min_x) / (N as f64);
+        let step_y = (max_y - min_y) / (N as f64);
+        let mut lons = Vec::with_capacity(N);
+        let mut lats = Vec::with_capacity(N);
+        for px in 0..N {
+            let mx = min_x + (px as f64 + 0.5) * step_x;
+            lons.push(mercator_to_lonlat_deg(mx, 0.0).0);
+        }
+        for py in 0..N {
+            let my = max_y - (py as f64 + 0.5) * step_y;
+            lats.push(mercator_to_lonlat_deg(0.0, my).1);
+        }
+        let mut out = vec![f32::NAN; N * N];
+        for (py, &lat) in lats.iter().enumerate() {
+            let row_off = py * N;
+            for (px, &lon) in lons.iter().enumerate() {
+                if let Some(und) = grid.vertical_offset_m(lon, lat) {
+                    out[row_off + px] = und as f32;
+                }
+            }
+        }
+        Ok(Some(out))
     }
 
     /// Render a single XYZ tile for an already-opened COG.
@@ -777,7 +1045,7 @@ impl TileEngine {
             if let Some(b1) = bands_1based {
                 let kind = cog.index.full_res().sample_type;
                 let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(req.tile);
-                return Box::pin(crate::stats::render_exact_f64_array(
+                return Box::pin(crate::stats::render_exact_f64_array_with_vd(
                     self,
                     cog,
                     [minx, miny, maxx, maxy],
@@ -794,6 +1062,7 @@ impl TileEngine {
                     true,
                     matches!(req.format, OutputFormat::RawF64),
                     true,
+                    req.vertical_datum,
                 ))
                 .await;
             }
@@ -887,7 +1156,7 @@ impl TileEngine {
         cog: &OpenedCog,
         req: &TileRequest,
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        let crs = self.get_or_build_crs(cog)?;
+        let crs = self.resolve_crs(cog).await?;
         let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
         let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
         let ifd = &cog.index.ifds[ifd_idx];
@@ -1008,7 +1277,11 @@ impl TileEngine {
                 std::collections::HashMap::new();
 
             for (idx, req) in reqs.iter().enumerate() {
-                if req.unscale {
+                if req.unscale
+                    || req
+                        .vertical_datum
+                        .is_some_and(|v| v != VerticalDatum::Ellipsoid)
+                {
                     continue;
                 }
                 let BandRequest::Single {
@@ -1226,7 +1499,13 @@ impl TileEngine {
         cog: &OpenedCog,
         req: &TileRequest,
     ) -> Result<Bytes, EngineError> {
-        let crs = self.get_or_build_crs(cog)?;
+        let crs = self.resolve_crs(cog).await?;
+        let geoid_tile = match req.vertical_datum {
+            Some(vd) if vd != VerticalDatum::Ellipsoid => {
+                self.resolve_vertical_geoid_tile::<N>(vd, req.tile).await?
+            }
+            _ => None,
+        };
         let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
         let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
         let ifd = &cog.index.ifds[ifd_idx];
@@ -1327,7 +1606,8 @@ impl TileEngine {
                     resample: req.resample,
                     format: req.format,
                 };
-                if let Some(gpu) = &self.gpu
+                if geoid_tile.is_none()
+                    && let Some(gpu) = &self.gpu
                     && let Some(bytes) = gpu
                         .try_render_single_band::<N>(
                             cog.id, ifd_idx, band0, tx0, ty0, &plan, &src, &style,
@@ -1337,9 +1617,61 @@ impl TileEngine {
                         self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                         return Ok(bytes);
                     }
-                Ok(run_cpu_render(N, style.resample, || {
+                if let Some(ref offs) = geoid_tile {
+                    let is_float_fmt = matches!(
+                        req.format,
+                        OutputFormat::RawF32
+                            | OutputFormat::RawF64
+                            | OutputFormat::Npy
+                            | OutputFormat::NpyF64
+                    );
+                    let float_style = if is_float_fmt {
+                        style
+                    } else {
+                        SingleBandStyle {
+                            format: OutputFormat::RawF32,
+                            ..style
+                        }
+                    };
+                    let raw = run_cpu_render(N, float_style.resample, || {
+                        render_single_band::<N>(&plan, &src, &float_style)
+                    })
+                    .await;
+                    let mut float_bytes = raw.to_vec();
+                    if float_bytes.len() == N * N * 4 {
+                        for (chunk, &n_m) in float_bytes.chunks_exact_mut(4).zip(offs.iter()) {
+                            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            if v.is_finite() && n_m.is_finite() {
+                                chunk.copy_from_slice(&(v - n_m).to_le_bytes());
+                            }
+                        }
+                    }
+                    if is_float_fmt {
+                        return Ok(Bytes::from(float_bytes));
+                    }
+                    let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+                    let lut = &colormap.lut().rgba_u32;
+                    let mut rgba = vec![0u8; N * N * 4];
+                    for (i, chunk) in float_bytes.chunks_exact(4).enumerate() {
+                        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        if !v.is_nan() {
+                            let idx = ((v - rescale.0) * inv).clamp(0.0, 255.0) as usize;
+                            rgba[i * 4..i * 4 + 4].copy_from_slice(&lut[idx].to_le_bytes());
+                        }
+                    }
+                    return Ok(crate::stats::encode_rgba_output(
+                        N,
+                        N,
+                        &rgba,
+                        req.format,
+                        true,
+                    ));
+                }
+                let raw = run_cpu_render(N, style.resample, || {
                     render_single_band::<N>(&plan, &src, &style)
-                }).await)
+                })
+                .await;
+                Ok(raw)
             }
             BandRequest::Terrain {
                 band_1based,
@@ -1407,7 +1739,8 @@ impl TileEngine {
                 if src.all_nodata {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
-                if let Some(gpu) = self.gpu.as_ref()
+                if geoid_tile.is_none()
+                    && let Some(gpu) = self.gpu.as_ref()
                     && let Some(bytes) = gpu
                         .try_render_terrain::<N>(
                             math.is_none().then_some((cog.id, ifd_idx, band0)),
@@ -1425,7 +1758,14 @@ impl TileEngine {
                         return Ok(bytes);
                     }
                 Ok(run_cpu_render(N, req.resample, || {
-                    render_terrain_tile::<N>(&plan, &src, *algorithm, req.resample, req.format)
+                    render_terrain_tile_with_geoid::<N>(
+                        &plan,
+                        &src,
+                        *algorithm,
+                        req.resample,
+                        req.format,
+                        geoid_tile.as_deref(),
+                    )
                 }).await)
             }
             BandRequest::Dem {
@@ -2561,6 +2901,7 @@ mod tests {
             resample: ResampleMode::Bilinear,
             format: OutputFormat::Jpeg { quality: 85 },
             unscale: false,
+            vertical_datum: None,
         };
         assert_eq!(
             aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_jpeg, None, &req_jpeg),
@@ -2574,6 +2915,7 @@ mod tests {
             resample: ResampleMode::Bilinear,
             format: OutputFormat::Webp { quality: Some(85.0) },
             unscale: false,
+            vertical_datum: None,
         };
         assert_eq!(
             aligned_passthrough_tile_coord::<256>(&CrsModel::Epsg3857, &ifd_webp, None, &req_webp),
@@ -2674,6 +3016,7 @@ mod tests {
             offsets_f64: vec![0.0; 3],
             band_metadata: vec![Vec::new(); 3],
             band_descriptions: vec![String::new(); 3],
+            dataset_metadata: Vec::new(),
             color_map: None,
             ifds: vec![ifd].into(),
         };
@@ -2705,6 +3048,7 @@ mod tests {
             resample: ResampleMode::Bilinear,
             format: OutputFormat::Jpeg { quality: 85 },
             unscale: false,
+            vertical_datum: None,
         };
         let out = engine.render_tile(&cog, &req).await.unwrap();
         let _ = std::fs::remove_file(&tmp_path);
@@ -2738,6 +3082,7 @@ mod tests {
             resample: ResampleMode::Bilinear,
             format: OutputFormat::Npy,
             unscale: false,
+            vertical_datum: None,
         };
         let out = engine
             .render_catalog_mosaic_tile(&EmptyCatalog, &req)

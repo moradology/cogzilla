@@ -124,6 +124,7 @@ fn common_band_render_params() -> Vec<Value> {
         q_bool("return_mask", false, "Include alpha/validity mask in output"),
         q_str("algorithm", false, "Raster algorithm (hillshade, slope, aspect, contours, terrarium, terrainrgb, normalizedIndex, lee, gamma_map, ...)"),
         q_str("algorithm_params", false, "JSON-encoded algorithm parameters"),
+        q_str("vertical_datum", false, "Vertical datum for DEM elevations (egm2008, egm96, geoid18, osgm15, ellipsoid; H_ortho = h_ellip - N)"),
     ]
 }
 
@@ -392,6 +393,7 @@ fn add_family_routes(
         p.push(q_str("resampling", false, "Resampling method"));
         p.push(q_str("reproject", false, "Warp resampling method"));
         p.push(q_str("coord_crs", false, "CRS of lon,lat coordinates (default EPSG:4326)"));
+        p.push(q_str("vertical_datum", false, "Vertical datum for DEM elevations (egm2008, egm96, geoid18, osgm15, ellipsoid)"));
         paths.insert(
             format!("{prefix}/point/{{lon}},{{lat}}"),
             json!({ "get": op(tag, &format!("Sample {tag} pixel values at point"), p, "application/json") }),
@@ -545,6 +547,7 @@ fn add_family_routes(
         pts_p.push(q_str("resampling", false, "Point interpolation method: nearest (default), bilinear, or cubic"));
         pts_p.push(q_bool("unscale", false, "Apply TIFF/Zarr scale & offset"));
         pts_p.push(q_str("nodata", false, "Override nodata sentinel"));
+        pts_p.push(q_str("vertical_datum", false, "Vertical datum for DEM elevations (egm2008, egm96, geoid18, osgm15, ellipsoid)"));
         if caps.mosaic {
             pts_p.push(q_str("pixel_selection", false, "Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh)"));
         }
@@ -731,6 +734,7 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         p.push(q_str("expression", false, "Band math expression"));
         p.push(q_str("nodata", false, "Override nodata value"));
         p.push(q_str("coord_crs", false, "CRS of lon,lat coordinates (default EPSG:4326)"));
+        p.push(q_str("vertical_datum", false, "Vertical datum for DEM elevations (egm2008, egm96, geoid18, osgm15, ellipsoid)"));
         paths.insert(
             "/pmtiles/point/{lon},{lat}".into(),
             json!({ "get": op(tag, "Sample elevation or raster pixel values at lon,lat from PMTiles", p, "application/json") }),

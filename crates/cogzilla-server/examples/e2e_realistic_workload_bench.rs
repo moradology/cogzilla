@@ -217,6 +217,7 @@ fn make_mixed_request(tile: TileCoord, seed: u64, ndvi_prog: &ExprProgram) -> Ti
             resample: ResampleMode::Lanczos,
             format: OutputFormat::Jpeg { quality: 85 },
             unscale: false,
+            vertical_datum: None,
         },
         // 25%: 256x256 DEM Horn Hillshade Lanczos3 PNG
         8..=12 => TileRequest {
@@ -236,6 +237,7 @@ fn make_mixed_request(tile: TileCoord, seed: u64, ndvi_prog: &ExprProgram) -> Ti
             resample: ResampleMode::Lanczos,
             format: OutputFormat::Png,
             unscale: false,
+            vertical_datum: None,
         },
         // 20%: 512x512 NDVI CustomExpr Cubic + Viridis PNG
         13..=16 => TileRequest {
@@ -249,6 +251,7 @@ fn make_mixed_request(tile: TileCoord, seed: u64, ndvi_prog: &ExprProgram) -> Ti
             resample: ResampleMode::Cubic,
             format: OutputFormat::Png,
             unscale: false,
+            vertical_datum: None,
         },
         // 15%: 256x256 Single-band Lanczos3 Viridis PNG
         _ => TileRequest {
@@ -262,6 +265,7 @@ fn make_mixed_request(tile: TileCoord, seed: u64, ndvi_prog: &ExprProgram) -> Ti
             resample: ResampleMode::Lanczos,
             format: OutputFormat::Png,
             unscale: false,
+            vertical_datum: None,
         },
     }
 }
@@ -313,6 +317,7 @@ async fn run_tile_soak(
                         resample: ResampleMode::Lanczos,
                         format: OutputFormat::Jpeg { quality: 85 },
                         unscale: false,
+                        vertical_datum: None,
                     }
                 } else {
                     make_mixed_request(tile, s >> 16, &prog)

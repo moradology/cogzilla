@@ -453,6 +453,8 @@ pub(crate) struct ParsedQuery {
     pub(super) zarr_group: Option<String>,
     pub(super) zarr_sel: Vec<String>,
     pub(super) zarr_decode_times: bool,
+    /// Optional `?vertical_datum=egm2008|egm96|geoid18|osgm15|ellipsoid` geoid elevation adjustment.
+    pub(super) vertical_datum: Option<cogzilla_proj::VerticalDatum>,
     /// Parameter names present in the query, for per-route validation.
     pub(super) keys: Vec<String>,
     /// Values that could not be parsed or name something unsupported.
@@ -814,6 +816,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         zarr_group: None,
         zarr_sel: Vec::new(),
         zarr_decode_times: true,
+        vertical_datum: None,
         keys: Vec::new(),
         errors: Vec::new(),
     };
@@ -1430,6 +1433,13 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                 match parse_coord_crs_with_epsg(&dec) {
                     Ok(pair) => pq.dst_crs = Some(pair),
                     Err(msg) => bad(&msg),
+                }
+            }
+            "vertical_datum" => {
+                let dec = percent_decode(v);
+                match cogzilla_proj::VerticalDatum::parse(&dec) {
+                    Some(vd) => pq.vertical_datum = Some(vd),
+                    None => bad("unsupported vertical_datum (expected egm2008, egm96, geoid18, osgm15, or ellipsoid)"),
                 }
             }
             "crs" => {

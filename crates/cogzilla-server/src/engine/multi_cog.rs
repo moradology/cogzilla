@@ -8,7 +8,7 @@ use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{
     BandSource, OutputFormat, RgbStyle, SingleBandStyle, empty_tile_bytes, render_bandmath,
     render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands, render_sar_rgb,
-    render_single_band, render_speckle_tile, render_terrain_tile,
+    render_single_band, render_speckle_tile,
 };
 use cogzilla_proj::{CoordPlan, tile_bounds_3857};
 
@@ -162,7 +162,7 @@ impl TileEngine {
                     } else if kind != st {
                         kind = cogzilla_raster::SampleType::Float64;
                     }
-                    let plane_bytes = Box::pin(crate::stats::render_exact_f64_array(
+                    let plane_bytes = Box::pin(crate::stats::render_exact_f64_array_with_vd(
                         self,
                         cog,
                         [minx, miny, maxx, maxy],
@@ -179,6 +179,7 @@ impl TileEngine {
                         true,
                         true,
                         true,
+                        req.vertical_datum,
                     ))
                     .await?;
                     if plane_bytes.len() == n_px * 8 {
@@ -246,7 +247,16 @@ impl TileEngine {
             )));
         }
         let primary = &cogs[0];
-        let crs = self.get_or_build_crs(primary)?;
+        let crs = self.resolve_crs(primary).await?;
+        let geoid_tile = if let Some(vd) = req.vertical_datum {
+            match N {
+                256 => self.resolve_vertical_geoid_tile::<256>(vd, req.tile).await?,
+                512 => self.resolve_vertical_geoid_tile::<512>(vd, req.tile).await?,
+                _ => None,
+            }
+        } else {
+            None
+        };
         let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
         let ifd_idx = primary.index.select_ifd(target_rx, target_ry);
         validate_multi_cog_grid(cogs, ifd_idx)?;
@@ -409,7 +419,9 @@ impl TileEngine {
                     resample: req.resample,
                     format: req.format,
                 };
-                if let Some(gpu) = &self.gpu {
+                if geoid_tile.is_none()
+                    && let Some(gpu) = &self.gpu
+                {
                     let cid = cogs[band_1based.saturating_sub(1) as usize].id;
                     if let Some(bytes) = gpu
                         .try_render_single_band::<N>(cid, ifd_idx, 0, tx0, ty0, &plan, &src, &style)
@@ -418,6 +430,56 @@ impl TileEngine {
                         self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                         return Ok(bytes);
                     }
+                }
+                if let Some(ref offs) = geoid_tile {
+                    let is_float_fmt = matches!(
+                        req.format,
+                        OutputFormat::RawF32
+                            | OutputFormat::RawF64
+                            | OutputFormat::Npy
+                            | OutputFormat::NpyF64
+                    );
+                    let float_style = if is_float_fmt {
+                        style
+                    } else {
+                        SingleBandStyle {
+                            format: OutputFormat::RawF32,
+                            ..style
+                        }
+                    };
+                    let raw = run_cpu_render(N, float_style.resample, || {
+                        render_single_band::<N>(&plan, &src, &float_style)
+                    })
+                    .await;
+                    let mut float_bytes = raw.to_vec();
+                    if float_bytes.len() == N * N * 4 {
+                        for (chunk, &n_m) in float_bytes.chunks_exact_mut(4).zip(offs.iter()) {
+                            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            if v.is_finite() && n_m.is_finite() {
+                                chunk.copy_from_slice(&(v - n_m).to_le_bytes());
+                            }
+                        }
+                    }
+                    if is_float_fmt {
+                        return Ok(Bytes::from(float_bytes));
+                    }
+                    let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+                    let lut = &colormap.lut().rgba_u32;
+                    let mut rgba = vec![0u8; N * N * 4];
+                    for (i, chunk) in float_bytes.chunks_exact(4).enumerate() {
+                        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        if !v.is_nan() {
+                            let idx = ((v - rescale.0) * inv).clamp(0.0, 255.0) as usize;
+                            rgba[i * 4..i * 4 + 4].copy_from_slice(&lut[idx].to_le_bytes());
+                        }
+                    }
+                    return Ok(crate::stats::encode_rgba_output(
+                        N,
+                        N,
+                        &rgba,
+                        req.format,
+                        true,
+                    ));
                 }
                 Ok(run_cpu_render(N, style.resample, || {
                     render_single_band::<N>(&plan, &src, &style)
@@ -429,7 +491,9 @@ impl TileEngine {
                 math,
             } => {
                 let src = terrain_src(*band_1based)?;
-                if let Some(gpu) = self.gpu.as_ref() {
+                if geoid_tile.is_none()
+                    && let Some(gpu) = self.gpu.as_ref()
+                {
                     let source_id = math
                         .is_none()
                         .then(|| (cogs[band_1based.saturating_sub(1) as usize].id, ifd_idx, 0));
@@ -451,7 +515,14 @@ impl TileEngine {
                     }
                 }
                 Ok(run_cpu_render(N, req.resample, || {
-                    render_terrain_tile::<N>(&plan, &src, *algorithm, req.resample, req.format)
+                    cogzilla_kernel::render_terrain_tile_with_geoid::<N>(
+                        &plan,
+                        &src,
+                        *algorithm,
+                        req.resample,
+                        req.format,
+                        geoid_tile.as_deref(),
+                    )
                 }).await)
             }
             BandRequest::Dem {

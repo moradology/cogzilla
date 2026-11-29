@@ -354,7 +354,7 @@ pub async fn sample_cog_points_at_ifd(
     max_blocks: usize,
 ) -> Result<SampledPointMatrix, EngineError> {
     let mode = PointResample::from_mode(resample)?;
-    let crs = engine.get_or_build_crs(cog)?;
+    let crs = engine.resolve_crs(cog).await?;
     let ifd = cog
         .index
         .ifds

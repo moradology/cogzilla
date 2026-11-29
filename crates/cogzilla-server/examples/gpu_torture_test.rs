@@ -323,6 +323,7 @@ async fn main() {
                         resample: ResampleMode::Lanczos,
                         format: OutputFormat::Jpeg { quality: 85 },
                         unscale: false,
+                        vertical_datum: None,
                     };
                     // Half the workers cancel aggressively at 1-3ms, half run to completion
                     if w % 2 == 0 {
@@ -394,6 +395,7 @@ async fn main() {
                         resample: ResampleMode::Lanczos,
                         format: OutputFormat::Jpeg { quality: 85 },
                         unscale: false,
+                        vertical_datum: None,
                     };
                     eng.render_tile(cog, &req).await.expect("thrash render ok");
                     total.fetch_add(1, Ordering::Relaxed);
@@ -444,6 +446,7 @@ async fn main() {
                             resample: ResampleMode::Lanczos,
                             format: OutputFormat::Jpeg { quality: 85 },
                             unscale: false,
+                            vertical_datum: None,
                         },
                         1 => TileRequest {
                             tile,
@@ -462,6 +465,7 @@ async fn main() {
                             resample: ResampleMode::Lanczos,
                             format: OutputFormat::Png,
                             unscale: false,
+                            vertical_datum: None,
                         },
                         _ => TileRequest {
                             tile,
@@ -474,6 +478,7 @@ async fn main() {
                             resample: ResampleMode::Cubic,
                             format: OutputFormat::Png,
                             unscale: false,
+                            vertical_datum: None,
                         },
                     };
                     let t0 = Instant::now();
@@ -534,6 +539,7 @@ async fn main() {
                         resample: ResampleMode::Lanczos,
                         format: OutputFormat::Jpeg { quality: 85 },
                         unscale: false,
+                        vertical_datum: None,
                     };
                     eng.render_tile(&cog, &req).await.expect("chaos tile ok");
                     tile_n.fetch_add(1, Ordering::Relaxed);
@@ -714,6 +720,7 @@ async fn main() {
                         resample: ResampleMode::Lanczos,
                         format: OutputFormat::Jpeg { quality: 85 },
                         unscale: false,
+                        vertical_datum: None,
                     };
                     let t0 = Instant::now();
                     eng.render_tile(&cog, &req).await.expect("1024-flood tile ok");

@@ -178,6 +178,19 @@ pub fn render_terrain_tile<const N: usize>(
     resample: ResampleMode,
     format: OutputFormat,
 ) -> Bytes {
+    render_terrain_tile_with_geoid(plan, src, algorithm, resample, format, None)
+}
+
+/// Like [`render_terrain_tile`], subtracting an optional per-pixel geoid undulation `N` (metres)
+/// (`H_ortho = h_ellip - N`) when `geoid_offsets` is `Some` (length `N * N`).
+pub fn render_terrain_tile_with_geoid<const N: usize>(
+    plan: &CoordPlan<N>,
+    src: &BandSource<'_>,
+    algorithm: DemAlgorithm,
+    resample: ResampleMode,
+    format: OutputFormat,
+    geoid_offsets: Option<&[f32]>,
+) -> Bytes {
     if src.all_nodata {
         return empty_tile_bytes(N as u32, format, 3);
     }
@@ -185,6 +198,16 @@ pub fn render_terrain_tile<const N: usize>(
     let clean = plan.all_in_bounds() && src.is_clean_inbounds(c0, c1, r0, r1);
 
     let encode_px = |v: f32| -> [u8; 3] { encode_terrain_pixel(algorithm, v) };
+    let apply_geoid = |py: usize, px: usize, elev: f32| -> f32 {
+        if let Some(offs) = geoid_offsets
+            && let Some(&n) = offs.get(py * N + px)
+            && n.is_finite()
+        {
+            elev - n
+        } else {
+            elev
+        }
+    };
     let (scale_x, scale_y) = coord_plan_scale(plan);
     let widen = resample != ResampleMode::Nearest && plan_widened_scale(plan, resample).is_some();
     let wide = widen.then(|| WidenedSampler::new(resample, scale_x, scale_y));
@@ -245,7 +268,7 @@ pub fn render_terrain_tile<const N: usize>(
                             frow,
                         );
                         for px in 0..N {
-                            let [r, g, b] = encode_px(frow[px]);
+                            let [r, g, b] = encode_px(apply_geoid(py, px, frow[px]));
                             let off = px * 3;
                             row_rgb[off] = r;
                             row_rgb[off + 1] = g;
@@ -253,7 +276,7 @@ pub fn render_terrain_tile<const N: usize>(
                         }
                     } else {
                         for_each_pixel_in_row(plan, py, |px, u, v| {
-                            let [r, g, b] = encode_px(sample_px(u, v));
+                            let [r, g, b] = encode_px(apply_geoid(py, px, sample_px(u, v)));
                             let off = px * 3;
                             row_rgb[off] = r;
                             row_rgb[off + 1] = g;
@@ -275,7 +298,7 @@ pub fn render_terrain_tile<const N: usize>(
                 for py in 0..N {
                     let row_rgba = &mut sc.row_buf[..N * 4];
                     for_each_pixel_in_row(plan, py, |px, u, v| {
-                        let elev = sample_px(u, v);
+                        let elev = apply_geoid(py, px, sample_px(u, v));
                         let off = px * 4;
                         if elev.is_nan() {
                             row_rgba[off] = 0;
@@ -303,7 +326,7 @@ pub fn render_terrain_tile<const N: usize>(
             for py in 0..N {
                 let row_off = py * N;
                 for_each_pixel_in_row(plan, py, |px, u, v| {
-                    let elev = sample_px(u, v);
+                    let elev = apply_geoid(py, px, sample_px(u, v));
                     let off = (row_off + px) * 4;
                     if elev.is_nan() {
                         let nan_b = f32::NAN.to_le_bytes();
@@ -332,7 +355,7 @@ pub fn render_terrain_tile<const N: usize>(
                 for py in 0..N {
                     let row_off = py * N * 3;
                     for_each_pixel_in_row(plan, py, |px, u, v| {
-                        let [r, g, b] = encode_px(sample_px(u, v));
+                        let [r, g, b] = encode_px(apply_geoid(py, px, sample_px(u, v)));
                         let off = row_off + px * 3;
                         rgb[off] = r;
                         rgb[off + 1] = g;
@@ -363,7 +386,7 @@ pub fn render_terrain_tile<const N: usize>(
                     for py in 0..N {
                         let row_off = py * N * 4;
                         for_each_pixel_in_row(plan, py, |px, u, v| {
-                            let [r, g, b] = encode_px(sample_px(u, v));
+                            let [r, g, b] = encode_px(apply_geoid(py, px, sample_px(u, v)));
                             let off = row_off + px * 4;
                             rgba[off] = r;
                             rgba[off + 1] = g;
@@ -375,7 +398,7 @@ pub fn render_terrain_tile<const N: usize>(
                     for py in 0..N {
                         let row_off = py * N * 4;
                         for_each_pixel_in_row(plan, py, |px, u, v| {
-                            let elev = sample_px(u, v);
+                            let elev = apply_geoid(py, px, sample_px(u, v));
                             let off = row_off + px * 4;
                             if elev.is_nan() {
                                 rgba[off] = 0;

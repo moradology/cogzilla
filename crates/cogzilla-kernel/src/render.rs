@@ -28,7 +28,7 @@ pub use self::dem::{
     CurvatureKind, DemAlgorithm, DemStencil3x3, dem_gradient, encode_contours_rgb,
     encode_terrain_pixel, encode_terrain_rgb, encode_terrarium_rgb, eval_dem_stencil,
     eval_shaded_relief_pixel, eval_tpi_windowed, oklab_modulate_rgb, render_dem_algorithm,
-    render_terrain_tile, safe_rescale_denom,
+    render_terrain_tile, render_terrain_tile_with_geoid, safe_rescale_denom,
 };
 pub use self::pansharpen::{
     PansharpenMethod, PansharpenParams, pansharpen_pixel, pansharpen_scanline,

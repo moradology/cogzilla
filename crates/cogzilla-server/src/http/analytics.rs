@@ -257,7 +257,7 @@ async fn sample_cog_matrix(
         let band_sel = (pq.expr_raw.is_none() && !pq.bidx.is_empty()).then_some(pq.bidx.as_slice());
         let ifd_idx = match ds_m {
             Some(d) if d > 0.0 => {
-                let crs = engine.get_or_build_crs(&cogs[0])?;
+                let crs = engine.resolve_crs(&cogs[0]).await?;
                 select_cog_profile_ifd(&cogs[0], &crs, d)
             }
             _ => 0,
@@ -274,6 +274,7 @@ async fn sample_cog_matrix(
             cfg.max_batch_blocks,
         )
         .await?;
+        apply_vertical_datum_to_matrix(engine, pq.vertical_datum, &lonlat_pts, &mut mat).await?;
         if pq.expr_raw.is_some() {
             mat = apply_batch_expression(mat, pq.expr_raw.as_deref())?;
         }
@@ -290,7 +291,7 @@ async fn sample_cog_matrix(
             set.spawn(async move {
                 let ifd_idx = match ds_m {
                     Some(d) if d > 0.0 => {
-                        let crs = eng.get_or_build_crs(&cog)?;
+                        let crs = eng.resolve_crs(&cog).await?;
                         select_cog_profile_ifd(&cog, &crs, d)
                     }
                     _ => 0,
@@ -330,6 +331,7 @@ async fn sample_cog_matrix(
             blocks_fetched: total_blocks,
             in_bounds_points: max_in_bounds,
         };
+        apply_vertical_datum_to_matrix(engine, pq.vertical_datum, &lonlat_pts, &mut mat).await?;
         if pq.expr_raw.is_some() {
             mat = apply_batch_expression(mat, pq.expr_raw.as_deref())?;
         } else if !pq.bidx.is_empty() {
@@ -337,6 +339,57 @@ async fn sample_cog_matrix(
         }
         Ok(mat)
     }
+}
+
+async fn apply_vertical_datum_to_matrix(
+    engine: &TileEngine,
+    vertical_datum: Option<cogzilla_proj::VerticalDatum>,
+    lonlat_pts: &[(f64, f64)],
+    mat: &mut SampledPointMatrix,
+) -> Result<(), EngineError> {
+    use cogzilla_proj::ShiftGrid as _;
+    let Some(vd) = vertical_datum.filter(|&d| d != cogzilla_proj::VerticalDatum::Ellipsoid) else {
+        return Ok(());
+    };
+    if lonlat_pts.is_empty() {
+        return Ok(());
+    }
+    let mut w = f64::INFINITY;
+    let mut s = f64::INFINITY;
+    let mut e = f64::NEG_INFINITY;
+    let mut n = f64::NEG_INFINITY;
+    for &(lon, lat) in lonlat_pts {
+        if lon.is_finite() && lat.is_finite() {
+            w = w.min(lon);
+            e = e.max(lon);
+            s = s.min(lat);
+            n = n.max(lat);
+        }
+    }
+    let bounds = if w.is_finite() {
+        [w - 0.01, s - 0.01, e + 0.01, n + 0.01]
+    } else {
+        [-180.0, -90.0, 180.0, 90.0]
+    };
+    let grid = engine
+        .resolve_vertical_grid_for_bounds(vd, bounds)
+        .await?
+        .ok_or_else(|| {
+            EngineError::BadRequest(format!(
+                "vertical_datum='{}' grid unavailable",
+                vd.as_str()
+            ))
+        })?;
+    for (pt, row) in lonlat_pts.iter().zip(mat.rows.iter_mut()) {
+        if let Some(n_m) = grid.vertical_offset_m(pt.0, pt.1) {
+            for val in row.iter_mut() {
+                if val.is_finite() {
+                    *val -= n_m;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `POST /cog/points`
@@ -372,7 +425,7 @@ pub(super) async fn handle_cog_profile(
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
     let (prof, ds_m) = match params.sampling {
         ProfileSampling::NativeGrid => {
-            let crs = engine.get_or_build_crs(&cogs[0])?;
+            let crs = engine.resolve_crs(&cogs[0]).await?;
             let ifd0 = cogs[0].index.full_res();
             let p = discretize_native_profile(
                 &norm_parts,
