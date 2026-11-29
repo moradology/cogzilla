@@ -4675,7 +4675,11 @@ enum BandAlgorithm {
     /// Lupton (2004) intensity-coupled `asinh` highlight-preserving 3-band RGB stretch.
     LuptonRgb { q: f32, stretch: f32, minimum: [f32; 3] },
     /// Multi-resolution pansharpening over `[R, G, B, PAN]` (`4` bands) or `[R, G, B, NIR, PAN]` (`5` bands).
-    Pansharpen { method: cogzilla_kernel::PansharpenMethod, weights: Option<Vec<f32>> },
+    Pansharpen {
+        method: cogzilla_kernel::PansharpenMethod,
+        weights: Option<Vec<f32>>,
+        hpm_ratio: Option<f32>,
+    },
 }
 
 impl BandAlgorithm {
@@ -4777,7 +4781,15 @@ impl BandAlgorithm {
                 let method = cogzilla_kernel::PansharpenMethod::from_str_opt(method_str)
                     .ok_or_else(|| format!("unknown pansharpen method '{method_str}'"))?;
                 let weights = super::algorithm_params::float_list(params, "weights");
-                Self::Pansharpen { method, weights }
+                let hpm_ratio = if let Some(r) = super::algorithm_params::number(params, "ratio") {
+                    Some(r as f32)
+                } else if let Some(s) = super::algorithm_params::number(params, "sigma") {
+                    let box_r = (1.732_050_8 * (s as f32) - 0.5).round().clamp(1.0, 16.0);
+                    Some((box_r * 2.0).clamp(1.0, 32.0))
+                } else {
+                    None
+                };
+                Self::Pansharpen { method, weights, hpm_ratio }
             }
             // Handled out-of-band as `(b2 - b1) / (b2 + b1)` band math when `expression` is absent.
             AlgorithmId::NormalizedIndex => return Ok(None),
@@ -4804,6 +4816,15 @@ impl BandAlgorithm {
             | Self::Aspect { buffer, .. }
             | Self::Curvature { buffer, .. } => *buffer,
             Self::Speckle(alg) => alg.halo_pixels(),
+            Self::Pansharpen { method: cogzilla_kernel::PansharpenMethod::Hpm, hpm_ratio, .. } => {
+                let p = cogzilla_kernel::PansharpenParams::default()
+                    .with_hpm_ratio(hpm_ratio.unwrap_or(2.0));
+                cogzilla_kernel::PansharpenParams {
+                    method: cogzilla_kernel::PansharpenMethod::Hpm,
+                    ..p
+                }
+                .hpm_halo()
+            }
             _ => 0,
         }
     }
@@ -4822,6 +4843,7 @@ impl BandAlgorithm {
                 | Self::Roughness
                 | Self::Tpi { .. }
                 | Self::Speckle(_)
+                | Self::Pansharpen { method: cogzilla_kernel::PansharpenMethod::Hpm, .. }
         )
     }
 
@@ -5244,12 +5266,63 @@ impl BandAlgorithm {
                 }
                 Ok((out, ["lupton_r", "lupton_g", "lupton_b"].map(String::from).to_vec()))
             }
-            Self::Pansharpen { method, weights } => {
+            Self::Pansharpen { method, weights, hpm_ratio } => {
                 if n != 4 && n != 5 {
                     return Err(format!("pansharpen requires 4 or 5 bands (got {n})"));
                 }
                 let has_nir = n == 5;
-                let params = cogzilla_kernel::PansharpenParams::from_weights(*method, weights.as_deref(), has_nir)?;
+                let mut params = cogzilla_kernel::PansharpenParams::from_weights(*method, weights.as_deref(), has_nir)?;
+                if let Some(r) = *hpm_ratio {
+                    params = params.with_hpm_ratio(r);
+                }
+                if *method == cogzilla_kernel::PansharpenMethod::Hpm {
+                    let halo = params.hpm_halo();
+                    let out_w = width.saturating_sub(2 * halo);
+                    let out_h = height.saturating_sub(2 * halo);
+                    let crop_f32 = |band: &[f64]| -> Vec<f32> {
+                        let mut out = Vec::with_capacity(out_w * out_h);
+                        for y in halo..halo + out_h {
+                            let row = y * width;
+                            for x in halo..halo + out_w {
+                                out.push(band[row + x] as f32);
+                            }
+                        }
+                        out
+                    };
+                    let r_ms = crop_f32(&bands[0]);
+                    let g_ms = crop_f32(&bands[1]);
+                    let b_ms = crop_f32(&bands[2]);
+                    let nir_ms = has_nir.then(|| crop_f32(&bands[3]));
+                    let pan_pad: Vec<f32> = bands[n - 1].iter().map(|&v| v as f32).collect();
+                    let out_len = out_w * out_h;
+                    let (mut ro, mut go, mut bo) = (
+                        vec![f32::NAN; out_len],
+                        vec![f32::NAN; out_len],
+                        vec![f32::NAN; out_len],
+                    );
+                    cogzilla_kernel::pansharpen_hpm_strip(
+                        &r_ms,
+                        &g_ms,
+                        &b_ms,
+                        nir_ms.as_deref(),
+                        &pan_pad,
+                        out_w,
+                        out_h,
+                        halo,
+                        &params,
+                        &mut ro,
+                        &mut go,
+                        &mut bo,
+                    );
+                    return Ok((
+                        vec![
+                            ro.into_iter().map(f64::from).collect(),
+                            go.into_iter().map(f64::from).collect(),
+                            bo.into_iter().map(f64::from).collect(),
+                        ],
+                        ["pansharpen_r", "pansharpen_g", "pansharpen_b"].map(String::from).to_vec(),
+                    ));
+                }
                 let mut r_out = vec![f64::NAN; len];
                 let mut g_out = vec![f64::NAN; len];
                 let mut b_out = vec![f64::NAN; len];

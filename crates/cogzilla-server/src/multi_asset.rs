@@ -1349,8 +1349,32 @@ async fn render_pansharpen_strips(
     unscale: bool,
 ) -> Result<Bytes, EngineError> {
     let count = usize::from(band_count);
+    let mut eff_params = *params;
+    if eff_params.method == cogzilla_kernel::PansharpenMethod::Hpm
+        && eff_params.hpm_ratio < 1.0
+        && cogs.len() >= count
+    {
+        let ms_cog = &cogs[usize::from(bands_1based[0].saturating_sub(1)).min(cogs.len() - 1)];
+        let pan_cog =
+            &cogs[usize::from(bands_1based[count - 1].saturating_sub(1)).min(cogs.len() - 1)];
+        let ms_ifd = ms_cog.index.full_res();
+        let pan_ifd = pan_cog.index.full_res();
+        if (ms_cog.index.geo_keys.projected_cs_type, ms_cog.index.geo_keys.geographic_type)
+            == (pan_cog.index.geo_keys.projected_cs_type, pan_cog.index.geo_keys.geographic_type)
+        {
+            let (ms_rx, ms_ry) = ms_ifd.pixel_resolution();
+            let (pan_rx, pan_ry) = pan_ifd.pixel_resolution();
+            let ms_g = 0.5 * (ms_rx + ms_ry);
+            let pan_g = 0.5 * (pan_rx + pan_ry);
+            if ms_g.is_finite() && pan_g.is_finite() && pan_g > 0.0 && ms_g >= pan_g {
+                eff_params = eff_params.with_hpm_ratio((ms_g / pan_g) as f32);
+            }
+        }
+    }
+    let halo = eff_params.hpm_halo();
     let strip_h = if w.saturating_mul(h) > 512 * 512 { 256 } else { h };
-    let dly = (eff_bbox[3] - eff_bbox[1]) / (h as f64);
+    let dlx = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
+    let dly = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
     let is_float = matches!(format, OutputFormat::RawF32 | OutputFormat::Npy);
     let inv = [
         255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
@@ -1367,6 +1391,9 @@ async fn render_pansharpen_strips(
     let mut row_r = vec![0.0f32; w];
     let mut row_g = vec![0.0f32; w];
     let mut row_b = vec![0.0f32; w];
+    let mut hpm_r_strip = Vec::new();
+    let mut hpm_g_strip = Vec::new();
+    let mut hpm_b_strip = Vec::new();
 
     let bytes_to_f32s = |raw: &[u8], expected: usize| -> Vec<f32> {
         let mut vals = vec![f32::NAN; expected];
@@ -1398,20 +1425,28 @@ async fn render_pansharpen_strips(
                 rescale: (0.0, 1.0),
                 colormap: ColormapName::Grayscale,
             };
-            let slot_resample = if slot_idx + 1 == count {
-                pan_resample
+            let is_pan = slot_idx + 1 == count;
+            let slot_resample = if is_pan { pan_resample } else { ms_resample };
+            let (slot_bbox, slot_w, slot_h, slot_poly) = if is_pan && halo > 0 {
+                let pad_bbox = [
+                    sub_bbox[0] - (halo as f64) * dlx,
+                    sub_bbox[1] - (halo as f64) * dly,
+                    sub_bbox[2] + (halo as f64) * dlx,
+                    sub_bbox[3] + (halo as f64) * dly,
+                ];
+                (pad_bbox, w + 2 * halo, sh + 2 * halo, None)
             } else {
-                ms_resample
+                (sub_bbox, w, sh, poly_mask)
             };
             let raw = Box::pin(render_bbox_impl(
                 engine,
                 &single_cog,
-                sub_bbox,
+                slot_bbox,
                 eff_crs,
                 false,
-                w as u32,
-                sh as u32,
-                poly_mask,
+                slot_w as u32,
+                slot_h as u32,
+                slot_poly,
                 &single_band,
                 slot_resample,
                 OutputFormat::RawF32,
@@ -1422,38 +1457,76 @@ async fn render_pansharpen_strips(
                 unscale,
             ))
             .await?;
-            band_strips.push(bytes_to_f32s(&raw, strip_px));
+            band_strips.push(bytes_to_f32s(&raw, slot_w * slot_h));
         }
 
         let nir_strip = (count == 5).then(|| band_strips[3].as_slice());
         let pan_strip = band_strips[count - 1].as_slice();
-        for sy in 0..sh {
-            let s_off = sy * w;
-            let dst_off = (row0 + sy) * w;
-            cogzilla_kernel::pansharpen_scanline(
-                &band_strips[0][s_off..s_off + w],
-                &band_strips[1][s_off..s_off + w],
-                &band_strips[2][s_off..s_off + w],
-                nir_strip.map(|n| &n[s_off..s_off + w]),
-                &pan_strip[s_off..s_off + w],
-                params,
-                &mut row_r,
-                &mut row_g,
-                &mut row_b,
+        if eff_params.method == cogzilla_kernel::PansharpenMethod::Hpm {
+            hpm_r_strip.resize(strip_px, 0.0);
+            hpm_g_strip.resize(strip_px, 0.0);
+            hpm_b_strip.resize(strip_px, 0.0);
+            cogzilla_kernel::pansharpen_hpm_strip(
+                &band_strips[0],
+                &band_strips[1],
+                &band_strips[2],
+                nir_strip,
+                pan_strip,
+                w,
+                sh,
+                halo,
+                &eff_params,
+                &mut hpm_r_strip[..strip_px],
+                &mut hpm_g_strip[..strip_px],
+                &mut hpm_b_strip[..strip_px],
             );
             if is_float {
-                out_r_plane[dst_off..dst_off + w].copy_from_slice(&row_r);
-                out_g_plane[dst_off..dst_off + w].copy_from_slice(&row_g);
-                out_b_plane[dst_off..dst_off + w].copy_from_slice(&row_b);
+                let dst_off = row0 * w;
+                out_r_plane[dst_off..dst_off + strip_px].copy_from_slice(&hpm_r_strip[..strip_px]);
+                out_g_plane[dst_off..dst_off + strip_px].copy_from_slice(&hpm_g_strip[..strip_px]);
+                out_b_plane[dst_off..dst_off + strip_px].copy_from_slice(&hpm_b_strip[..strip_px]);
             } else {
-                for x in 0..w {
-                    let (ro, go, bo) = (row_r[x], row_g[x], row_b[x]);
+                let dst_off = row0 * w;
+                for i in 0..strip_px {
+                    let (ro, go, bo) = (hpm_r_strip[i], hpm_g_strip[i], hpm_b_strip[i]);
                     if !(ro.is_nan() || go.is_nan() || bo.is_nan()) {
-                        let px = (dst_off + x) * 4;
+                        let px = (dst_off + i) * 4;
                         rgba[px] = ((ro - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
                         rgba[px + 1] = ((go - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
                         rgba[px + 2] = ((bo - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
                         rgba[px + 3] = 255;
+                    }
+                }
+            }
+        } else {
+            for sy in 0..sh {
+                let s_off = sy * w;
+                let dst_off = (row0 + sy) * w;
+                cogzilla_kernel::pansharpen_scanline(
+                    &band_strips[0][s_off..s_off + w],
+                    &band_strips[1][s_off..s_off + w],
+                    &band_strips[2][s_off..s_off + w],
+                    nir_strip.map(|n| &n[s_off..s_off + w]),
+                    &pan_strip[s_off..s_off + w],
+                    &eff_params,
+                    &mut row_r,
+                    &mut row_g,
+                    &mut row_b,
+                );
+                if is_float {
+                    out_r_plane[dst_off..dst_off + w].copy_from_slice(&row_r);
+                    out_g_plane[dst_off..dst_off + w].copy_from_slice(&row_g);
+                    out_b_plane[dst_off..dst_off + w].copy_from_slice(&row_b);
+                } else {
+                    for x in 0..w {
+                        let (ro, go, bo) = (row_r[x], row_g[x], row_b[x]);
+                        if !(ro.is_nan() || go.is_nan() || bo.is_nan()) {
+                            let px = (dst_off + x) * 4;
+                            rgba[px] = ((ro - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
+                            rgba[px + 1] = ((go - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
+                            rgba[px + 2] = ((bo - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                            rgba[px + 3] = 255;
+                        }
                     }
                 }
             }

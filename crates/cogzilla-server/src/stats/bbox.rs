@@ -2624,6 +2624,57 @@ async fn render_bbox_core(
                     None => filtered,
                 }
             };
+        let eval_hpm_pansharpen_planes =
+            |bands_1based: &[u16; 5],
+             band_count: u8,
+             params: &cogzilla_kernel::PansharpenParams,
+             ms_resample: ResampleMode|
+             -> [Vec<f32>; 3] {
+                let count = usize::from(band_count);
+                let halo = params.hpm_halo();
+                let r0 = get_band_refs(bands_1based[0], 0);
+                let r1 = get_band_refs(bands_1based[1], 1);
+                let r2 = get_band_refs(bands_1based[2], 2);
+                let r3 = (count == 5).then(|| get_band_refs(bands_1based[3], 3));
+                let r_pan = get_band_refs(bands_1based[count - 1], count - 1);
+                let s0 = make_src!(&r0);
+                let s1 = make_src!(&r1);
+                let s2 = make_src!(&r2);
+                let s3 = r3.as_ref().map(|r| make_src!(r));
+                let s_pan = make_src!(&r_pan);
+                let npix = w * h;
+                let mut ms_r = vec![f32::NAN; npix];
+                let mut ms_g = vec![f32::NAN; npix];
+                let mut ms_b = vec![f32::NAN; npix];
+                let mut ms_nir = s3.as_ref().map(|_| vec![f32::NAN; npix]);
+                coord_map.for_each_uv(w, h, |i, u, v| {
+                    ms_r[i] = sample_mode(&s0, u, v, ms_resample);
+                    ms_g[i] = sample_mode(&s1, u, v, ms_resample);
+                    ms_b[i] = sample_mode(&s2, u, v, ms_resample);
+                    if let (Some(src3), Some(nir_buf)) = (&s3, &mut ms_nir) {
+                        nir_buf[i] = sample_mode(src3, u, v, ms_resample);
+                    }
+                });
+                let pan_pad = sample_halo_ring(&s_pan, &coord_map, halo);
+                let mut out_r = vec![f32::NAN; npix];
+                let mut out_g = vec![f32::NAN; npix];
+                let mut out_b = vec![f32::NAN; npix];
+                cogzilla_kernel::pansharpen_hpm_strip(
+                    &ms_r,
+                    &ms_g,
+                    &ms_b,
+                    ms_nir.as_deref(),
+                    &pan_pad,
+                    w,
+                    h,
+                    halo,
+                    params,
+                    &mut out_r,
+                    &mut out_g,
+                    &mut out_b,
+                );
+                [out_r, out_g, out_b]
+            };
 
         // The DEM grid's pixel size in its own system's units (degrees on a grid in degrees),
         // as TiTiler's slope divides by the transform's pixel size. For `Curvature`, geographic
@@ -3263,35 +3314,50 @@ async fn render_bbox_core(
                     ms_resample,
                     ..
                 } => {
-                    let count = usize::from(*band_count);
-                    let r0 = get_band_refs(bands_1based[0], 0);
-                    let r1 = get_band_refs(bands_1based[1], 1);
-                    let r2 = get_band_refs(bands_1based[2], 2);
-                    let r3 = (count == 5).then(|| get_band_refs(bands_1based[3], 3));
-                    let r_pan = get_band_refs(bands_1based[count - 1], count - 1);
-                    let s0 = make_src!(&r0);
-                    let s1 = make_src!(&r1);
-                    let s2 = make_src!(&r2);
-                    let s3 = r3.as_ref().map(|r| make_src!(r));
-                    let s_pan = make_src!(&r_pan);
-                    let mut g_plane = Vec::with_capacity(w * h * 4);
-                    let mut b_plane = Vec::with_capacity(w * h * 4);
-                    out.reserve(w * h * 8);
-                    coord_map.for_each_uv(w, h, |_, u, v| {
-                        let [ro, go, bo] = cogzilla_kernel::pansharpen_pixel(
-                            sample_mode(&s0, u, v, *ms_resample),
-                            sample_mode(&s1, u, v, *ms_resample),
-                            sample_mode(&s2, u, v, *ms_resample),
-                            s3.as_ref().map(|s| sample_mode(s, u, v, *ms_resample)),
-                            sample(&s_pan, u, v),
-                            params,
-                        );
-                        out.put_slice(&ro.to_le_bytes());
-                        g_plane.extend_from_slice(&go.to_le_bytes());
-                        b_plane.extend_from_slice(&bo.to_le_bytes());
-                    });
-                    out.put_slice(&g_plane);
-                    out.put_slice(&b_plane);
+                    if params.method == cogzilla_kernel::PansharpenMethod::Hpm {
+                        let [r_plane, g_plane, b_plane] =
+                            eval_hpm_pansharpen_planes(bands_1based, *band_count, params, *ms_resample);
+                        out.reserve(w * h * 8);
+                        for v in r_plane {
+                            out.put_slice(&v.to_le_bytes());
+                        }
+                        for v in g_plane {
+                            out.put_slice(&v.to_le_bytes());
+                        }
+                        for v in b_plane {
+                            out.put_slice(&v.to_le_bytes());
+                        }
+                    } else {
+                        let count = usize::from(*band_count);
+                        let r0 = get_band_refs(bands_1based[0], 0);
+                        let r1 = get_band_refs(bands_1based[1], 1);
+                        let r2 = get_band_refs(bands_1based[2], 2);
+                        let r3 = (count == 5).then(|| get_band_refs(bands_1based[3], 3));
+                        let r_pan = get_band_refs(bands_1based[count - 1], count - 1);
+                        let s0 = make_src!(&r0);
+                        let s1 = make_src!(&r1);
+                        let s2 = make_src!(&r2);
+                        let s3 = r3.as_ref().map(|r| make_src!(r));
+                        let s_pan = make_src!(&r_pan);
+                        let mut g_plane = Vec::with_capacity(w * h * 4);
+                        let mut b_plane = Vec::with_capacity(w * h * 4);
+                        out.reserve(w * h * 8);
+                        coord_map.for_each_uv(w, h, |_, u, v| {
+                            let [ro, go, bo] = cogzilla_kernel::pansharpen_pixel(
+                                sample_mode(&s0, u, v, *ms_resample),
+                                sample_mode(&s1, u, v, *ms_resample),
+                                sample_mode(&s2, u, v, *ms_resample),
+                                s3.as_ref().map(|s| sample_mode(s, u, v, *ms_resample)),
+                                sample(&s_pan, u, v),
+                                params,
+                            );
+                            out.put_slice(&ro.to_le_bytes());
+                            g_plane.extend_from_slice(&go.to_le_bytes());
+                            b_plane.extend_from_slice(&bo.to_le_bytes());
+                        });
+                        out.put_slice(&g_plane);
+                        out.put_slice(&b_plane);
+                    }
                 }
             }
             let raw = out.freeze();
@@ -4053,38 +4119,56 @@ async fn render_bbox_core(
                 rescale_min,
                 rescale_max,
             } => {
-                let count = usize::from(*band_count);
-                let r0 = get_band_refs(bands_1based[0], 0);
-                let r1 = get_band_refs(bands_1based[1], 1);
-                let r2 = get_band_refs(bands_1based[2], 2);
-                let r3 = (count == 5).then(|| get_band_refs(bands_1based[3], 3));
-                let r_pan = get_band_refs(bands_1based[count - 1], count - 1);
-                let s0 = make_src!(&r0);
-                let s1 = make_src!(&r1);
-                let s2 = make_src!(&r2);
-                let s3 = r3.as_ref().map(|r| make_src!(r));
-                let s_pan = make_src!(&r_pan);
                 let inv = [
                     255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
                     255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
                     255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
                 ];
-                coord_map.for_each_uv(w, h, |i, u, v| {
-                    let [ro, go, bo] = cogzilla_kernel::pansharpen_pixel(
-                        sample_mode(&s0, u, v, *ms_resample),
-                        sample_mode(&s1, u, v, *ms_resample),
-                        sample_mode(&s2, u, v, *ms_resample),
-                        s3.as_ref().map(|s| sample_mode(s, u, v, *ms_resample)),
-                        sample(&s_pan, u, v),
-                        params,
-                    );
-                    if !(ro.is_nan() || go.is_nan() || bo.is_nan()) {
-                        rgba[i * 4] = ((ro - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
-                        rgba[i * 4 + 1] = ((go - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
-                        rgba[i * 4 + 2] = ((bo - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
-                        rgba[i * 4 + 3] = 255;
+                if params.method == cogzilla_kernel::PansharpenMethod::Hpm {
+                    let [r_plane, g_plane, b_plane] =
+                        eval_hpm_pansharpen_planes(bands_1based, *band_count, params, *ms_resample);
+                    for i in 0..(w * h) {
+                        let (ro, go, bo) = (r_plane[i], g_plane[i], b_plane[i]);
+                        if !(ro.is_nan() || go.is_nan() || bo.is_nan()) {
+                            rgba[i * 4] = ((ro - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
+                            rgba[i * 4 + 1] =
+                                ((go - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
+                            rgba[i * 4 + 2] =
+                                ((bo - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                            rgba[i * 4 + 3] = 255;
+                        }
                     }
-                });
+                } else {
+                    let count = usize::from(*band_count);
+                    let r0 = get_band_refs(bands_1based[0], 0);
+                    let r1 = get_band_refs(bands_1based[1], 1);
+                    let r2 = get_band_refs(bands_1based[2], 2);
+                    let r3 = (count == 5).then(|| get_band_refs(bands_1based[3], 3));
+                    let r_pan = get_band_refs(bands_1based[count - 1], count - 1);
+                    let s0 = make_src!(&r0);
+                    let s1 = make_src!(&r1);
+                    let s2 = make_src!(&r2);
+                    let s3 = r3.as_ref().map(|r| make_src!(r));
+                    let s_pan = make_src!(&r_pan);
+                    coord_map.for_each_uv(w, h, |i, u, v| {
+                        let [ro, go, bo] = cogzilla_kernel::pansharpen_pixel(
+                            sample_mode(&s0, u, v, *ms_resample),
+                            sample_mode(&s1, u, v, *ms_resample),
+                            sample_mode(&s2, u, v, *ms_resample),
+                            s3.as_ref().map(|s| sample_mode(s, u, v, *ms_resample)),
+                            sample(&s_pan, u, v),
+                            params,
+                        );
+                        if !(ro.is_nan() || go.is_nan() || bo.is_nan()) {
+                            rgba[i * 4] = ((ro - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
+                            rgba[i * 4 + 1] =
+                                ((go - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
+                            rgba[i * 4 + 2] =
+                                ((bo - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                            rgba[i * 4 + 3] = 255;
+                        }
+                    });
+                }
             }
             BandRequest::MultiBand { .. } | BandRequest::CustomExprMulti { .. } => {}
             BandRequest::Speckle {

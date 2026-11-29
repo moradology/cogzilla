@@ -2156,12 +2156,17 @@ fn build_band_request(
                 let method_str = self::algorithm_params::string(params_map, "method").unwrap_or("brovey");
                 let method = cogzilla_kernel::PansharpenMethod::from_str_opt(method_str).ok_or_else(|| {
                     EngineError::BadRequest(format!(
-                        "unknown pansharpen method '{method_str}' (expected 'brovey', 'ihs', or 'weighted')"
+                        "unknown pansharpen method '{method_str}' (expected 'brovey', 'ihs', 'weighted', or 'hpm')"
                     ))
                 })?;
                 let weights = self::algorithm_params::float_list(params_map, "weights");
-                let params = cogzilla_kernel::PansharpenParams::from_weights(method, weights.as_deref(), has_nir)
+                let mut params = cogzilla_kernel::PansharpenParams::from_weights(method, weights.as_deref(), has_nir)
                     .map_err(EngineError::BadRequest)?;
+                if let Some(ratio) = self::algorithm_params::number(params_map, "ratio") {
+                    params = params.with_hpm_ratio(ratio as f32);
+                } else if let Some(sigma) = self::algorithm_params::number(params_map, "sigma") {
+                    params = params.with_hpm_sigma(sigma as f32);
+                }
                 let ms_resample = if pq.keys.iter().any(|k| k == "resampling" || k == "reproject") {
                     pq.resample
                 } else {

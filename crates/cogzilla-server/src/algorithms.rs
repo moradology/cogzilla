@@ -734,7 +734,7 @@ const PANSHARPEN_PARAMS: &[ParamDef] = &[
         name: "method",
         title: "Method",
         description: Some("Pansharpening intensity-injection method"),
-        kind: ParamKind::StringEnum(&["brovey", "ihs", "weighted", "vey"]),
+        kind: ParamKind::StringEnum(&["brovey", "ihs", "weighted", "vey", "hpm"]),
         default: ParamDefault::Str("brovey"),
         min: 0.0,
         max: 0.0,
@@ -747,6 +747,24 @@ const PANSHARPEN_PARAMS: &[ParamDef] = &[
         default: ParamDefault::Null,
         min: -10.0,
         max: 10.0,
+    },
+    ParamDef {
+        name: "ratio",
+        title: "Ratio",
+        description: Some("Optional MS-to-PAN GSD ratio for HPM low-pass filtering (auto-inferred when omitted)"),
+        kind: ParamKind::OptionalFloat,
+        default: ParamDefault::Null,
+        min: 1.0,
+        max: 32.0,
+    },
+    ParamDef {
+        name: "sigma",
+        title: "Sigma",
+        description: Some("Optional Gaussian low-pass sigma in PAN pixels for HPM"),
+        kind: ParamKind::OptionalFloat,
+        default: ParamDefault::Null,
+        min: 0.25,
+        max: 16.0,
     },
 ];
 

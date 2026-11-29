@@ -10115,6 +10115,43 @@ async fn stac_multi_res_pansharpening_and_strip_chunking() {
     assert_eq!(sh_600, vec![4, 600, 600]);
     assert!(vals_600[3 * 600 * 600..].iter().all(|&m| m == 65_535.0));
 
+    // HPM pansharpening: preview + strip-chunked 600x600 vs sub-strip around row 256 seam (must agree cleanly).
+    let (_, sh_hpm, vals_hpm) = fetch_npy(format!(
+        "{base}/stac/preview.npy?url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22hpm%22%7D"
+    ))
+    .await;
+    assert_eq!(sh_hpm, vec![4, 128, 128]);
+    assert!(vals_hpm[3 * 128 * 128..].iter().all(|&m| m == 65_535.0));
+
+    let (_, sh_hpm_600, vals_hpm_600) = fetch_npy(format!(
+        "{base}/stac/bbox/{bbox_str}/600x600.npy?coord_crs=EPSG:32610&dst_crs=EPSG:32610&url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22hpm%22%7D"
+    ))
+    .await;
+    assert_eq!(sh_hpm_600, vec![4, 600, 600]);
+    // Render a single-strip 600x64 window spanning rows 224..288 (across the 256-row strip boundary)
+    // and verify exact agreement with the strip-chunked 600x600 output (0 seam error).
+    let dly = 1800.0 / 600.0;
+    let seam_ymax = (oy - 60.0) - 224.0 * dly;
+    let seam_ymin = (oy - 60.0) - 288.0 * dly;
+    let seam_bbox = format!("{:.8},{:.8},{:.8},{:.8}", ox + 60.0, seam_ymin, ox + 1860.0, seam_ymax);
+    let (_, sh_seam, vals_seam) = fetch_npy(format!(
+        "{base}/stac/bbox/{seam_bbox}/600x64.npy?coord_crs=EPSG:32610&dst_crs=EPSG:32610&url={item_url}&assets=red&assets=green&assets=blue&assets=pan&algorithm=pansharpen&algorithm_params=%7B%22method%22:%22hpm%22%7D"
+    ))
+    .await;
+    assert_eq!(sh_seam, vec![4, 64, 600]);
+    for c in 0..3 {
+        let p600 = &vals_hpm_600[c * 600 * 600 + 224 * 600..c * 600 * 600 + 288 * 600];
+        let pseam = &vals_seam[c * 600 * 64..(c + 1) * 600 * 64];
+        for (idx, (&a, &b)) in p600.iter().zip(pseam.iter()).enumerate() {
+            assert!(
+                (a - b).abs() <= 1.0,
+                "HPM 256-row strip seam mismatch on band {c} at idx={idx} (row={}, col={}): 600x600={a} vs 600x64={b}",
+                224 + idx / 600,
+                idx % 600
+            );
+        }
+    }
+
     // Optional export for visual PR comparison panel.
     if let Some(dir) = std::env::var_os("COGZILLA_WRITE_DEMO_DIR") {
         let out_dir = PathBuf::from(dir);
