@@ -10176,6 +10176,468 @@ def run_wave112_deep_diff_and_resilience_checks(
     return ran
 
 
+def run_wave113_deep_oracle_hardening(
+    client: httpx.Client,
+    cw_base: str,
+    tt_base: str,
+    gpu_base: str | None,
+    bin_path: Path,
+    tmp_dir: Path,
+    only: str,
+    failures: list[dict],
+    gpu_diffs: list[dict],
+) -> int:
+    """Wave 113: Deep titiler-xarray & titiler-mosaic differential hardening, HTTP 429/partial-failure, catalog bounds, & TRI/Roughness/TPI DEM."""
+    def wanted(lb: str) -> bool:
+        return not only or only.lower() in lb.lower()
+
+    labels = [
+        "W113 DIFF titiler-xarray resampling=cubic /zarr/tiles .png",
+        "W113 DIFF titiler-xarray resampling=lanczos /zarr/tiles .png",
+        "W113 DIFF titiler-xarray POST /zarr/statistics coord_crs=EPSG:3857",
+        "W113 DIFF titiler-xarray POST /zarr/feature coord_crs=3857 dst_crs=3857 .png",
+        "W113 DIFF titiler-xarray color_formula=Gamma RGB 1.8 /zarr/tiles .png",
+        "W113 DIFF titiler-xarray algorithm=terrarium /zarr/tiles .png",
+        "W113 DIFF titiler-xarray algorithm=terrainrgb /zarr/tiles .png",
+        "W113 DIFF titiler-xarray custom JSON colormap + rescale /zarr/tiles .png",
+        "W113 DIFF titiler-xarray return_mask=false /zarr/tiles .npy",
+        "W113 DIFF titiler-mosaic pixel_selection=stdev /mosaicjson/tiles .png",
+        "W113 DIFF titiler-mosaic pixel_selection=count /mosaicjson/tiles .npy",
+        "W113 DIFF titiler-mosaic pixel_selection=lastbandlow /mosaicjson/tiles .png",
+        "W113 DIFF titiler-mosaic pixel_selection=lastbandhigh /mosaicjson/tiles .png",
+        "W113 DIFF titiler-mosaic resampling=cubic /mosaicjson/tiles .png",
+        "W113 DIFF titiler-mosaic color_formula=Gamma RGB 1.8 /mosaicjson/tiles .png",
+        "W113 DIFF titiler-mosaic custom JSON colormap + rescale /mosaicjson/tiles .png",
+        "W113 DIFF titiler-mosaic return_mask=false /mosaicjson/tiles .npy",
+        "W113 REMOTE HTTP transient 429 retry-backoff to COG /cog/tiles .npy",
+        "W113 REMOTE HTTP partial-failure MosaicJSON (X-Failed-Assets + valid tile)",
+        "W113 CATALOG populated /mosaic/demo/bounds & pixel_selection=highest",
+        "W113 DEM algorithm=tri & roughness (CPU-vs-GPU + analytical > 0)",
+        "W113 DEM algorithm=tpi (CPU-vs-GPU + zero on planar ramp)",
+    ]
+    if not any(wanted(l) for l in labels):
+        return 0
+
+    ran = 0
+
+    def rec(label: str, ok: bool, detail: str, path: str, method: str = "GET"):
+        nonlocal ran
+        ran += 1
+        if not ok:
+            failures.append({"label": label, "method": method, "path": path, "kind": "wave113", "detail": detail})
+        print(f"{'PASS' if ok else 'FAIL'} | {label:54s} | {detail}")
+
+    def check_gpu_img(label: str, path: str, cw_bytes: bytes):
+        if not gpu_base:
+            return
+        rg = client.get(gpu_base + path)
+        if rg.status_code != 200:
+            gpu_diffs.append({"label": label, "detail": f"GPU HTTP {rg.status_code}"})
+        else:
+            ok_g, det_g = compare_images(cw_bytes, rg.content)
+            if not ok_g:
+                gpu_diffs.append({"label": label, "detail": det_g})
+
+    w113_dir = tmp_dir / "w113_hardening"
+    w113_dir.mkdir(exist_ok=True)
+
+    # --- A. 9 Deep Live titiler-xarray Differential Checks ---
+    if any(wanted(l) for l in labels[:9]):
+        import rioxarray  # noqa: F401
+        import xarray as xr
+
+        lons = np.linspace(-122.5 + 0.5 / 128, -122.0 - 0.5 / 128, 64, dtype=np.float64)
+        lats = np.linspace(38.0 - 0.5 / 128, 37.5 + 0.5 / 128, 64, dtype=np.float64)
+        yy, xx = np.mgrid[0:64, 0:64]
+        elev = (50.0 + xx.astype(np.float32) * 3.0 + yy.astype(np.float32) * 1.5)
+        ds = xr.Dataset(
+            {"elev": (("y", "x"), elev, {"_FillValue": np.float32(-9999.0)})},
+            coords={"x": lons, "y": lats},
+        ).rio.write_crs("EPSG:4326")
+        zpath = w113_dir / "w113_elev.zarr"
+        ds.to_zarr(zpath, zarr_format=2, consolidated=True)
+        qz = q(zpath)
+
+        cmap_rescaled = json.dumps([[[0, 128], [0, 0, 255, 255]], [[128, 256], [255, 0, 0, 255]]])
+        for lb, p in [
+            (labels[0], f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={qz}&variable=elev&resampling=cubic&rescale=0,350"),
+            (labels[1], f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={qz}&variable=elev&resampling=lanczos&rescale=0,350"),
+            (labels[5], f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={qz}&variable=elev&algorithm=terrarium"),
+            (labels[6], f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={qz}&variable=elev&algorithm=terrainrgb"),
+            (labels[7], f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={qz}&variable=elev&rescale=50,300&colormap={quote(cmap_rescaled, safe='')}"),
+        ]:
+            if wanted(lb):
+                rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+                if rc.status_code == 200 and rt.status_code == 200:
+                    ok, det = compare_images(rc.content, rt.content)
+                    rec(lb, ok, det, p)
+                    check_gpu_img(lb, p, rc.content)
+                else:
+                    rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+        # BETTER: titiler-xarray crashes with 500 on Gamma RGB on 1-band Zarr; cogzilla renders 200 OK.
+        lb = labels[4]
+        if wanted(lb):
+            p = f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={qz}&variable=elev&rescale=0,350&colormap_name=viridis&color_formula={quote('Gamma RGB 1.8', safe='')}"
+            rc = client.get(cw_base + p)
+            rt = client.get(tt_base + p, headers={"Connection": "close"})
+            if rc.status_code == 200 and rt.status_code == 500:
+                im = np.array(Image.open(io.BytesIO(rc.content)).convert("RGBA"))
+                rec(lb, im.shape == (256, 256, 4) and int((im[:, :, 3] > 0).sum()) > 10000, f"BETTER cw=200({im.shape}) tt=500", p)
+                check_gpu_img(lb, p, rc.content)
+            elif rc.status_code == 200 and rt.status_code == 200:
+                ok, det = compare_images(rc.content, rt.content)
+                rec(lb, ok, det, p)
+                check_gpu_img(lb, p, rc.content)
+            else:
+                rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+        # Projected EPSG:3857 GeoJSON polygon for POST /statistics and POST /feature
+        (x0, y0), (x1, y1) = mercantile.xy(-122.4, 37.6), mercantile.xy(-122.1, 37.9)
+        poly_3857 = {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[
+            [x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0],
+        ]]}}
+
+        lb = labels[2]
+        if wanted(lb):
+            p = f"/zarr/statistics?url={qz}&variable=elev&coord_crs=EPSG:3857"
+            rc, rt = client.post(cw_base + p, json=poly_3857), client.post(tt_base + p, json=poly_3857)
+            if rc.status_code == 200 and rt.status_code == 200:
+                sc = next(iter(rc.json()["properties"]["statistics"].values()))
+                st = next(iter(rt.json()["properties"]["statistics"].values()))
+                merr = abs(float(sc["mean"]) - float(st["mean"]))
+                rec(lb, merr < 1.0, f"mean={sc['mean']:.2f}/{st['mean']:.2f} err={merr:.3f}", p, "POST")
+            else:
+                rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p, "POST")
+
+        lb = labels[3]
+        if wanted(lb):
+            p = f"/zarr/feature/64x64.png?url={qz}&variable=elev&coord_crs=EPSG:3857&dst_crs=EPSG:3857&rescale=0,350"
+            rc, rt = client.post(cw_base + p, json=poly_3857), client.post(tt_base + p, json=poly_3857)
+            if rc.status_code == 200 and rt.status_code == 200:
+                ok, det = compare_images(rc.content, rt.content)
+                rec(lb, ok, det, p, "POST")
+            else:
+                rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p, "POST")
+
+        lb = labels[8]
+        if wanted(lb):
+            p = f"/zarr/tiles/WebMercatorQuad/10/164/396.npy?url={qz}&variable=elev&return_mask=false"
+            rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+            if rc.status_code == 200 and rt.status_code == 200:
+                ac, at = np.load(io.BytesIO(rc.content)), np.load(io.BytesIO(rt.content))
+                if ac.shape != at.shape or ac.dtype != at.dtype:
+                    rec(lb, False, f"shape={ac.shape}/{at.shape} dtype={ac.dtype}/{at.dtype}", p)
+                else:
+                    fin = np.isfinite(ac) & np.isfinite(at)
+                    err = float(np.abs(ac[fin] - at[fin]).max()) if fin.any() else 999.0
+                    rec(lb, ac.shape == (1, 256, 256) and err < 1e-4, f"shape={ac.shape} max_err={err:.6f}", p)
+            else:
+                rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+    # --- B. 8 Deep Live titiler-mosaic Differential Checks ---
+    if any(wanted(l) for l in labels[9:17]):
+        from cogeo_mosaic.mosaic import MosaicJSON
+        yy, xx = np.mgrid[0:64, 0:64]
+        # 2-band uint8 COGs (band1=data, band2=quality score for lastbandlow/lastbandhigh)
+        s1, s2, s3 = w113_dir / "s1.tif", w113_dir / "s2.tif", w113_dir / "s3.tif"
+        for sp, b1_arr, b2_val, bnd in [
+            (s1, (60 + xx * 2 + yy).clip(0, 255).astype(np.uint8), 30, (-122.5, 37.5, -122.15, 38.0)),
+            (s2, (120 + xx + yy).clip(0, 255).astype(np.uint8), 10, (-122.35, 37.5, -122.0, 38.0)),
+            (s3, (180 + (xx // 2)).clip(0, 255).astype(np.uint8), 50, (-122.4, 37.55, -122.1, 37.95)),
+        ]:
+            with rasterio.open(
+                sp, "w", driver="GTiff", height=64, width=64, count=2, dtype="uint8",
+                crs="EPSG:4326", transform=from_bounds(*bnd, 64, 64),
+                tiled=True, blockxsize=64, blockysize=64,
+            ) as dst:
+                dst.write(b1_arr, 1)
+                dst.write(np.full((64, 64), b2_val, dtype=np.uint8), 2)
+        mj = MosaicJSON.from_urls([str(s1), str(s2), str(s3)], minzoom=8, maxzoom=12)
+        mpath = w113_dir / "w113_2band.mosaicjson"
+        mpath.write_text(mj.model_dump_json())
+        qm = q(mpath)
+
+        cmap_m = json.dumps([[[0, 128], [0, 0, 255, 255]], [[128, 256], [255, 0, 0, 255]]])
+        for lb, p in [
+            (labels[9], f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.png?url={qm}&bidx=1&pixel_selection=stdev&rescale=0,100"),
+            (labels[11], f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.png?url={qm}&pixel_selection=lastbandlow&bidx=1&bidx=2"),
+            (labels[12], f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.png?url={qm}&pixel_selection=lastbandhigh&bidx=1&bidx=2"),
+            (labels[13], f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.png?url={qm}&bidx=1&resampling=cubic"),
+            (labels[15], f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.png?url={qm}&bidx=1&rescale=50,220&colormap={quote(cmap_m, safe='')}"),
+        ]:
+            if wanted(lb):
+                rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+                if rc.status_code == 200 and rt.status_code == 200:
+                    ok, det = compare_images(rc.content, rt.content)
+                    rec(lb, ok, det, p)
+                    check_gpu_img(lb, p, rc.content)
+                else:
+                    rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+        # BETTER: titiler-mosaic crashes with 500 on Gamma RGB on 1-band mosaic; cogzilla renders 200 OK.
+        lb = labels[14]
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.png?url={qm}&bidx=1&colormap_name=viridis&color_formula={quote('Gamma RGB 1.8', safe='')}"
+            rc = client.get(cw_base + p)
+            rt = client.get(tt_base + p, headers={"Connection": "close"})
+            if rc.status_code == 200 and rt.status_code == 500:
+                im = np.array(Image.open(io.BytesIO(rc.content)).convert("RGBA"))
+                rec(lb, im.shape == (256, 256, 4) and int((im[:, :, 3] > 0).sum()) > 10000, f"BETTER cw=200({im.shape}) tt=500", p)
+                check_gpu_img(lb, p, rc.content)
+            elif rc.status_code == 200 and rt.status_code == 200:
+                ok, det = compare_images(rc.content, rt.content)
+                rec(lb, ok, det, p)
+                check_gpu_img(lb, p, rc.content)
+            else:
+                rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+        lb = labels[10]
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.npy?url={qm}&bidx=1&pixel_selection=count"
+            rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+            if rc.status_code == 200 and rt.status_code == 200:
+                ac, at = np.load(io.BytesIO(rc.content)), np.load(io.BytesIO(rt.content))
+                ok = ac.shape == at.shape and np.array_equal(ac[0], at[0])
+                rec(lb, ok, f"shape={ac.shape}/{at.shape} exact={np.array_equal(ac[0], at[0])}", p)
+            else:
+                rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+        lb = labels[16]
+        if wanted(lb):
+            p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.npy?url={qm}&bidx=1&return_mask=false"
+            rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+            if rc.status_code == 200 and rt.status_code == 200:
+                ac, at = np.load(io.BytesIO(rc.content)), np.load(io.BytesIO(rt.content))
+                ok = ac.shape == (1, 256, 256) and ac.shape == at.shape and ac.dtype == at.dtype and np.array_equal(ac, at)
+                rec(lb, ok, f"shape={ac.shape} dtype={ac.dtype} exact={np.array_equal(ac, at)}", p)
+            else:
+                rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+    # --- C. Remote HTTP 429 retry-backoff & Partial-Failure MosaicJSON ---
+    if any(wanted(l) for l in labels[17:19]):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from cogeo_mosaic.mosaic import MosaicJSON
+
+        good_tif = w113_dir / "w113_good.tif"
+        with rasterio.open(
+            good_tif, "w", driver="GTiff", height=64, width=64, count=1, dtype="uint8",
+            crs="EPSG:4326", transform=from_bounds(-122.5, 37.5, -122.0, 38.0, 64, 64),
+            tiled=True, blockxsize=64, blockysize=64,
+        ) as dst:
+            dst.write(np.full((64, 64), 173, dtype=np.uint8), 1)
+        good_bytes = good_tif.read_bytes()
+        st429 = {"remaining": 1, "lock": threading.Lock()}
+
+        def _consume_429() -> bool:
+            with st429["lock"]:
+                if st429["remaining"] > 0:
+                    st429["remaining"] -= 1
+                    return True
+                return False
+
+        class _W113Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _serve_good(self, head_only: bool):
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    s_s, e_s = rng[6:].split("-", 1)
+                    s_i = int(s_s)
+                    e_i = min(int(e_s) if e_s else len(good_bytes) - 1, len(good_bytes) - 1)
+                    chunk = good_bytes[s_i:e_i + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {s_i}-{e_i}/{len(good_bytes)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    if not head_only:
+                        self.wfile.write(chunk)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(good_bytes)))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    if not head_only:
+                        self.wfile.write(good_bytes)
+
+            def do_HEAD(self):
+                if self.path == "/rate_limited.tif" and _consume_429():
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0")
+                    self.end_headers()
+                elif self.path == "/broken.tif":
+                    self.send_response(404)
+                    self.end_headers()
+                else:
+                    self._serve_good(True)
+
+            def do_GET(self):
+                if self.path == "/rate_limited.tif" and _consume_429():
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0")
+                    self.end_headers()
+                elif self.path == "/broken.tif":
+                    self.send_response(404)
+                    self.end_headers()
+                else:
+                    self._serve_good(False)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _W113Handler)
+        srv.daemon_threads = True
+        port_h = srv.server_address[1]
+        t_h = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_h.start()
+        try:
+            lb = labels[17]
+            if wanted(lb):
+                u = f"http://127.0.0.1:{port_h}/rate_limited.tif"
+                p = f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={quote(u, safe='')}"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    a = np.load(io.BytesIO(r.content))
+                    vals = set(np.unique(a[0][a[1] > 0]).tolist())
+                    rec(lb, vals == {173} and st429["remaining"] == 0, f"vals={sorted(vals)} retried={st429['remaining']==0}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+
+            lb = labels[18]
+            if wanted(lb):
+                # Build a MosaicJSON whose quadkey lists broken.tif first and good.tif second
+                mj_pf = MosaicJSON.from_urls([str(good_tif)], minzoom=8, maxzoom=12)
+                mj_dict = mj_pf.model_dump()
+                broken_url = f"http://127.0.0.1:{port_h}/broken.tif"
+                good_url = f"http://127.0.0.1:{port_h}/good.tif"
+                for qk in list(mj_dict["tiles"].keys()):
+                    mj_dict["tiles"][qk] = [broken_url, good_url]
+                p_pf = w113_dir / "w113_partial_fail.mosaicjson"
+                p_pf.write_text(json.dumps(mj_dict))
+                p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.npy?url={q(p_pf)}"
+                r = client.get(cw_base + p)
+                if r.status_code == 200:
+                    a = np.load(io.BytesIO(r.content))
+                    vals = set(np.unique(a[0][a[1] > 0]).tolist())
+                    failed_hdr = r.headers.get("x-failed-assets", "")
+                    ok = vals == {173} and "broken.tif" in failed_hdr
+                    rec(lb, ok, f"vals={sorted(vals)} x-failed={failed_hdr[:50]}", p)
+                else:
+                    rec(lb, False, f"HTTP {r.status_code}", p)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t_h.join(timeout=5)
+
+    # --- D. Populated spatial catalog /mosaic/demo/bounds & pixel_selection=highest ---
+    lb = labels[19]
+    if wanted(lb):
+        c1, c2 = w113_dir / "cat_lo.tif", w113_dir / "cat_hi.tif"
+        for cp, val, bnd in [
+            (c1, 55, (-122.5, 37.5, -122.1, 38.0)),
+            (c2, 211, (-122.4, 37.5, -122.0, 38.0)),
+        ]:
+            with rasterio.open(
+                cp, "w", driver="GTiff", height=64, width=64, count=1, dtype="uint8",
+                crs="EPSG:4326", transform=from_bounds(*bnd, 64, 64),
+                tiled=True, blockxsize=64, blockysize=64,
+            ) as dst:
+                dst.write(np.full((64, 64), val, dtype=np.uint8), 1)
+        cat_json = w113_dir / "w113_catalog.json"
+        cat_json.write_text(json.dumps({
+            "type": "FeatureCollection",
+            "features": [
+                {"type": "Feature", "id": "lo", "bbox": [-122.5, 37.5, -122.1, 38.0],
+                 "geometry": {"type": "Polygon", "coordinates": [[[-122.5, 37.5], [-122.1, 37.5], [-122.1, 38.0], [-122.5, 38.0], [-122.5, 37.5]]]},
+                 "properties": {"datetime": "2026-01-02T00:00:00Z"}, "assets": {"data": {"href": str(c1)}}},
+                {"type": "Feature", "id": "hi", "bbox": [-122.4, 37.5, -122.0, 38.0],
+                 "geometry": {"type": "Polygon", "coordinates": [[[-122.4, 37.5], [-122.0, 37.5], [-122.0, 38.0], [-122.4, 38.0], [-122.4, 37.5]]]},
+                 "properties": {"datetime": "2026-01-01T00:00:00Z"}, "assets": {"data": {"href": str(c2)}}},
+            ],
+        }))
+        port_cat = pick_free_port()
+        env_cat = os.environ.copy()
+        env_cat["COGZILLA_GPU_POLICY"] = "never"
+        proc_cat = subprocess.Popen(
+            [str(bin_path), "--bind", f"127.0.0.1:{port_cat}", "--mosaic", f"demo={cat_json}"],
+            env=env_cat, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            import time as _time
+            cat_base = f"http://127.0.0.1:{port_cat}"
+            for _ in range(50):
+                try:
+                    if client.get(f"{cat_base}/healthz").status_code == 200:
+                        break
+                except Exception:
+                    pass
+                _time.sleep(0.1)
+            rb = client.get(f"{cat_base}/mosaic/demo/bounds")
+            rt_hi = client.get(f"{cat_base}/mosaic/demo/tiles/WebMercatorQuad/10/164/396.npy?pixel_selection=highest")
+            if rb.status_code == 200 and rt_hi.status_code == 200:
+                b = rb.json().get("bounds", [])
+                an = np.load(io.BytesIO(rt_hi.content))
+                vals = set(np.unique(an[0][an[1] > 0]).tolist())
+                ok = len(b) == 4 and abs(b[0] - (-122.5)) < 1e-4 and abs(b[2] - (-122.0)) < 1e-4 and vals == {211}
+                rec(lb, ok, f"bounds={b} highest_vals={sorted(vals)}", "/mosaic/demo/bounds")
+            else:
+                rec(lb, False, f"HTTP bounds={rb.status_code} hi={rt_hi.status_code}", "/mosaic/demo/bounds")
+        finally:
+            proc_cat.terminate()
+            try:
+                proc_cat.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc_cat.kill()
+                proc_cat.wait(timeout=5)
+
+    # --- E. New DEM algorithms: TRI, Roughness, TPI (CPU-vs-GPU + analytical ground truth) ---
+    if any(wanted(l) for l in labels[20:22]):
+        yy, xx = np.mgrid[0:128, 0:128]
+        # Planar ramp: constant slope -> TRI > 0, Roughness > 0, TPI == 0 in interior!
+        ramp_dem = (100.0 + xx.astype(np.float32) * 10.0 + yy.astype(np.float32) * 5.0)
+        p_dem = w113_dir / "w113_dem_ramp.tif"
+        with rasterio.open(
+            p_dem, "w", driver="GTiff", height=128, width=128, count=1, dtype="float32",
+            crs="EPSG:4326", transform=from_bounds(-122.5, 37.5, -122.0, 38.0, 128, 128),
+            tiled=True, blockxsize=128, blockysize=128,
+        ) as dst:
+            dst.write(ramp_dem, 1)
+
+        lb = labels[20]
+        if wanted(lb):
+            p_tri = f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(p_dem)}&algorithm=tri&rescale=0,50&colormap_name=viridis"
+            p_rgh = f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(p_dem)}&algorithm=roughness&rescale=0,50&colormap_name=viridis"
+            p_tri_n = f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(p_dem)}&algorithm=tri"
+            r_tri, r_rgh, r_tn = client.get(cw_base + p_tri), client.get(cw_base + p_rgh), client.get(cw_base + p_tri_n)
+            if r_tri.status_code == 200 and r_rgh.status_code == 200 and r_tn.status_code == 200:
+                atn = np.load(io.BytesIO(r_tn.content))
+                v = atn[0][atn[1] > np.finfo(atn.dtype).min]
+                ok = len(v) > 10000 and float(v.mean()) > 0.5
+                rec(lb, ok, f"tri_mean={float(v.mean()):.3f} valid={len(v)}", p_tri)
+                check_gpu_img(lb + " [tri]", p_tri, r_tri.content)
+                check_gpu_img(lb + " [roughness]", p_rgh, r_rgh.content)
+            else:
+                rec(lb, False, f"HTTP tri={r_tri.status_code} rgh={r_rgh.status_code} npy={r_tn.status_code}", p_tri)
+
+        lb = labels[21]
+        if wanted(lb):
+            p_tpi_n = f"/cog/tiles/WebMercatorQuad/10/164/396.npy?url={q(p_dem)}&algorithm=tpi&reproject=bilinear"
+            p_tpi_p = f"/cog/tiles/WebMercatorQuad/10/164/396.png?url={q(p_dem)}&algorithm=tpi&reproject=bilinear&rescale=-20,20&colormap_name=viridis"
+            rn, rp = client.get(cw_base + p_tpi_n), client.get(cw_base + p_tpi_p)
+            if rn.status_code == 200 and rp.status_code == 200:
+                an = np.load(io.BytesIO(rn.content))
+                # Interior of a bilinear-sampled planar ramp has mean(neighbors) == center -> TPI ~ 0
+                interior = an[0][20:236, 20:236]
+                imask = an[1][20:236, 20:236] > np.finfo(an.dtype).min
+                tpi_abs_mean = float(np.abs(interior[imask]).mean()) if imask.any() else 999.0
+                rec(lb, imask.sum() > 10000 and tpi_abs_mean < 0.1, f"interior_abs_mean={tpi_abs_mean:.5f}", p_tpi_n)
+                check_gpu_img(lb, p_tpi_p, rp.content)
+            else:
+                rec(lb, False, f"HTTP npy={rn.status_code} png={rp.status_code}", p_tpi_n)
+
+    return ran
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Adversarial differential oracle proving cogzilla is equal or intentionally better than TiTiler 2.4.1.")
     parser.add_argument("--cpu-only", action="store_true", help="Run cogzilla with COGZILLA_GPU_POLICY=never")
@@ -12682,6 +13144,7 @@ def main() -> int:
                 w110_ran = run_wave110_live_xarray_mosaic_diff_checks(client, cw_base, tt_base, gpu_base, tmp_dir, args.only, failures, gpu_diffs)
                 w111_ran = run_wave111_blind_spot_checks(client, cw_base, tt_base, gpu_base, bin_path, tmp_dir, args.only, failures, gpu_diffs)
                 w112_ran = run_wave112_deep_diff_and_resilience_checks(client, cw_base, tt_base, gpu_base, tmp_dir, args.only, failures, gpu_diffs)
+                w113_ran = run_wave113_deep_oracle_hardening(client, cw_base, tt_base, gpu_base, bin_path, tmp_dir, args.only, failures, gpu_diffs)
                 w18_extra = 0
                 lb_wmts = "W18 WMTS Capabilities XML WebMercatorQuad"
                 if not args.only or args.only.lower() in lb_wmts.lower():
@@ -12698,7 +13161,7 @@ def main() -> int:
                         failures.append({"label": lb_wmts, "method": "GET", "path": wmts_path, "kind": "w18_wmts", "detail": det_w})
                     print(f"{'PASS' if ok_w else 'FAIL'} | {lb_wmts:54s} | {det_w}")
 
-            total_checks = len(cases) + w7_ran + w8_ran + w14_ran + w15_ran + w17_ran + w26_ran + w28_ran + w29_ran + w30_ran + w110_ran + w111_ran + w112_ran + w18_extra
+            total_checks = len(cases) + w7_ran + w8_ran + w14_ran + w15_ran + w17_ran + w26_ran + w28_ran + w29_ran + w30_ran + w110_ran + w111_ran + w112_ran + w113_ran + w18_extra
 
             if gpu_diffs:
                 print("\nCPU-vs-GPU differences:")
