@@ -209,7 +209,7 @@ fn add_family_routes(
             v.extend(stac_asset_params());
         }
         if caps.mosaic {
-            v.push(q_str("pixel_selection", false, "Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, lastbandlow, lastbandhigh, count)"));
+            v.push(q_str("pixel_selection", false, "Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, lastbandlow, lastbandhigh, count, iqr, p10, p20, p25, p75, p90, p<N>, percentile_<N>)"));
         }
         v
     };

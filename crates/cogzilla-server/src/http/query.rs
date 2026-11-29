@@ -1113,7 +1113,7 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
             "pixel_selection" => match parse_pixel_selection(v) {
                 Some(ps) => pq.pixel_selection = ps,
                 None => pq_errors.push(format!(
-                    "unsupported pixel_selection '{v}' (expected first, highest, lowest, mean, median, stdev, count, lastbandlow, or lastbandhigh)"
+                    "unsupported pixel_selection '{v}' (expected first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, p1..p99, or percentile_1..percentile_99)"
                 )),
             },
             "colormap_type" => {

@@ -3,11 +3,12 @@ struct MosaicParams {
     height: u32,
     plane_stride: u32,
     num_scenes: u32,
-    /// 0=First, 1=Highest, 2=Lowest, 3=Mean, 4=Median, 5=Stdev, 6=Count
+    /// 0=First, 1=Highest, 2=Lowest, 3=Mean, 4=Median, 5=Stdev, 6=Count, 7=Percentile, 8=Iqr
     method: u32,
     /// For 3-band RGB entry point: element stride between R, G, and B stacks (`num_scenes * plane_stride`).
     band_stride: u32,
-    _pad1: u32,
+    /// Normalized quantile `q` in `[0, 1]` for `method == 7u` (`Percentile`).
+    quantile: f32,
     _pad2: u32,
     rescale_min: f32,
     inv_range_255: f32,
@@ -24,6 +25,19 @@ struct MosaicParams {
 @group(0) @binding(1) var<storage, read> scene_planes: array<f32>;
 @group(0) @binding(2) var<storage, read> cmap_lut: array<u32>;
 @group(0) @binding(3) var<storage, read_write> dst_words: array<u32>;
+
+fn interp_sorted_quantile(vals: ptr<function, array<f32, 32>>, count: u32, q: f32) -> f32 {
+    if (count == 1u) {
+        return (*vals)[0];
+    }
+    let pos = clamp(q, 0.0, 1.0) * f32(count - 1u);
+    let lo = u32(floor(pos));
+    let hi = min(u32(ceil(pos)), count - 1u);
+    let frac = pos - f32(lo);
+    let v_lo = (*vals)[lo];
+    let v_hi = (*vals)[hi];
+    return v_lo + frac * (v_hi - v_lo);
+}
 
 fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
     let n = min(params.num_scenes, 32u);
@@ -85,8 +99,8 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
         return select(nan_f32(), sum / f32(count), count > 0u);
     }
 
-    if (params.method == 4u) {
-        // Median (in-register insertion sort over up to 32 valid values)
+    if (params.method == 4u || params.method == 7u || params.method == 8u) {
+        // Median / Percentile / IQR (in-register insertion sort over up to 32 valid values)
         var vals: array<f32, 32>;
         var count: u32 = 0u;
         for (var s: u32 = 0u; s < n; s = s + 1u) {
@@ -104,11 +118,21 @@ fn select_pixel_at(base_off: u32, px_idx: u32) -> f32 {
         if (count == 0u) {
             return nan_f32();
         }
-        let mid = count >> 1u;
-        if ((count & 1u) == 1u) {
-            return vals[mid];
+        if (params.method == 4u) {
+            let mid = count >> 1u;
+            if ((count & 1u) == 1u) {
+                return vals[mid];
+            }
+            return 0.5 * (vals[mid - 1u] + vals[mid]);
         }
-        return 0.5 * (vals[mid - 1u] + vals[mid]);
+        if (params.method == 7u) {
+            return interp_sorted_quantile(&vals, count, params.quantile);
+        }
+        if (params.method == 8u) {
+            let p25 = interp_sorted_quantile(&vals, count, 0.25);
+            let p75 = interp_sorted_quantile(&vals, count, 0.75);
+            return max(p75 - p25, 0.0);
+        }
     }
 
     if (params.method == 5u) {

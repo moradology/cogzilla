@@ -98,7 +98,7 @@ struct MosaicParams {
     num_scenes: u32,
     method: u32,
     band_stride: u32,
-    _pad1: u32,
+    quantile: f32,
     _pad2: u32,
     rescale_min: f32,
     inv_range_255: f32,
@@ -125,7 +125,7 @@ impl MosaicParams {
             num_scenes,
             method: method.as_u32(),
             band_stride: 0,
-            _pad1: 0,
+            quantile: method.quantile(),
             _pad2: 0,
             rescale_min: 0.0,
             inv_range_255: 1.0,
@@ -1223,6 +1223,18 @@ impl GpuMosaicCompositor {
 mod tests {
     use super::*;
 
+    fn cpu_quantile(sorted: &[f32], q: f64) -> f32 {
+        if sorted.len() == 1 {
+            return sorted[0];
+        }
+        let pos = q * ((sorted.len() - 1) as f64);
+        let lo = pos.floor() as usize;
+        let hi = (pos.ceil() as usize).min(sorted.len() - 1);
+        let v_lo = f64::from(sorted[lo]);
+        let v_hi = f64::from(sorted[hi]);
+        (v_lo + (pos - (lo as f64)) * (v_hi - v_lo)) as f32
+    }
+
     fn cpu_select(planes: &[Vec<f32>], idx: usize, method: GpuPixelSelection) -> f32 {
         let mut vals: Vec<f32> = planes
             .iter()
@@ -1253,6 +1265,16 @@ mod tests {
                 var.sqrt()
             }
             GpuPixelSelection::Count => vals.len() as f32,
+            GpuPixelSelection::Percentile(p) => {
+                vals.sort_by(|a, b| a.total_cmp(b));
+                cpu_quantile(&vals, f64::from(p) / 100.0)
+            }
+            GpuPixelSelection::Iqr => {
+                vals.sort_by(|a, b| a.total_cmp(b));
+                let p25 = f64::from(cpu_quantile(&vals, 0.25));
+                let p75 = f64::from(cpu_quantile(&vals, 0.75));
+                ((p75 - p25).max(0.0)) as f32
+            }
         }
     }
 
@@ -1295,6 +1317,12 @@ mod tests {
             GpuPixelSelection::Median,
             GpuPixelSelection::Stdev,
             GpuPixelSelection::Count,
+            GpuPixelSelection::Percentile(10),
+            GpuPixelSelection::Percentile(20),
+            GpuPixelSelection::Percentile(25),
+            GpuPixelSelection::Percentile(75),
+            GpuPixelSelection::Percentile(90),
+            GpuPixelSelection::Iqr,
         ] {
             let MosaicCompositeResult::F32(staged_out) = comp
                 .composite(MosaicUpload::Staged(&stack), method, MosaicOutput::F32)

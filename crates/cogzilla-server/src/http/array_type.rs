@@ -347,7 +347,7 @@ impl ArrayRule {
             }
             Self::Selection { selection, index, .. } => {
                 use super::pixel_selection::Selection;
-                if matches!(selection, Selection::Stdev) {
+                if selection.is_dispersion() {
                     Some(SampleType::Float64)
                 } else if matches!(selection, Selection::Count) {
                     Some(SampleType::Uint8)
@@ -662,11 +662,26 @@ mod tests {
             );
         }
 
-        // Selection precedence: Stdev -> Float64, Count -> Uint8, named index -> Float32.
+        // Selection precedence: dispersion (Stdev, Iqr) -> Float64, Count -> Uint8, named index -> Float32.
         assert_eq!(
             ArrayRule::Selection { unscale: false, selection: Selection::Stdev, index: false }
                 .kind(&[T::Uint16], Some("b1+b2")),
             Some(T::Float64)
+        );
+        assert_eq!(
+            ArrayRule::Selection { unscale: false, selection: Selection::Iqr, index: false }
+                .kind(&[T::Uint16], None),
+            Some(T::Float64)
+        );
+        assert_eq!(
+            ArrayRule::Selection { unscale: false, selection: Selection::Percentile(25), index: false }
+                .kind(&[T::Uint16], None),
+            Some(T::Uint16)
+        );
+        assert_eq!(
+            ArrayRule::Selection { unscale: true, selection: Selection::Percentile(25), index: false }
+                .kind(&[T::Uint16], None),
+            Some(T::Float32)
         );
         assert_eq!(
             ArrayRule::Selection { unscale: true, selection: Selection::Count, index: true }

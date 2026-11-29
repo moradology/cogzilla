@@ -1808,11 +1808,12 @@ fn fold_within_limits<T: super::pixel_selection::Sample>(
     integer: bool,
     of_a_tile: bool,
 ) -> Result<Fold<T>, EngineError> {
+    let name = method.name();
     if Fold::<T>::held_bytes(method, scenes, bands, pixels) > MAX_HELD_BYTES {
         return Err(EngineError::BadRequest(if of_a_tile {
-            format!("{scenes} items are too many for a median at this tile size; narrow the search or lower items_limit")
+            format!("{scenes} items are too many for pixel_selection={name} at this tile size; narrow the search or lower items_limit")
         } else {
-            format!("{scenes} items are too many for a median at this size; narrow the search, lower items_limit or pass max_size")
+            format!("{scenes} items are too many for pixel_selection={name} at this size; narrow the search, lower items_limit or pass max_size")
         }));
     }
     check_working_bytes(Fold::<T>::working_bytes(method, bands, pixels))?;
@@ -1921,7 +1922,7 @@ fn check_mosaic_query(pq: &ParsedQuery, pairs: &[(String, String)]) -> Result<Mo
                 return Err(invalid_param(
                     "query",
                     "pixel_selection",
-                    "Input should be 'first', 'highest', 'lowest', 'mean', 'median', 'stdev', 'lastbandlow', 'lastbandhigh' or 'count'",
+                    "Input should be 'first', 'highest', 'lowest', 'mean', 'median', 'stdev', 'lastbandlow', 'lastbandhigh', 'count', 'iqr', 'p1'..'p99', or 'percentile_1'..'percentile_99'",
                 ));
             }
         },

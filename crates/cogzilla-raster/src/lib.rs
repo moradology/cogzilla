@@ -312,11 +312,13 @@ pub enum GpuPixelSelection {
     Median,
     Stdev,
     Count,
+    Percentile(u8),
+    Iqr,
 }
 
 impl GpuPixelSelection {
-    /// Exhaustive list of all GPU-supported pixel-selection modes, ordered by wire code `0..=6`.
-    pub const ALL: [Self; 7] = [
+    /// Exhaustive list of all GPU-supported pixel-selection wire modes, ordered by wire code `0..=8`.
+    pub const ALL: [Self; 9] = [
         Self::First,
         Self::Highest,
         Self::Lowest,
@@ -324,6 +326,8 @@ impl GpuPixelSelection {
         Self::Median,
         Self::Stdev,
         Self::Count,
+        Self::Percentile(25),
+        Self::Iqr,
     ];
 
     #[inline(always)]
@@ -336,6 +340,18 @@ impl GpuPixelSelection {
             Self::Median => 4,
             Self::Stdev => 5,
             Self::Count => 6,
+            Self::Percentile(_) => 7,
+            Self::Iqr => 8,
+        }
+    }
+
+    /// Normalized quantile `q in [0, 1]` for `Percentile(p)` (e.g. `p25` -> `0.25`).
+    #[inline(always)]
+    pub const fn quantile(self) -> f32 {
+        match self {
+            Self::Percentile(p) => (p as f32) / 100.0,
+            Self::Median => 0.5,
+            _ => 0.0,
         }
     }
 }

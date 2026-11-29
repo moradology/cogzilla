@@ -3513,11 +3513,13 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats(
     let crs = engine.get_or_build_crs(primary)?;
 
     // Single-asset fast path: exact parity with POST /cog/statistics for identity methods.
+    // Exclude non-identity aggregations (count, dispersion stdev/iqr, last-band selectors).
     if assets.len() == 1
         && !matches!(
             method,
             Selection::Count
                 | Selection::Stdev
+                | Selection::Iqr
                 | Selection::LastBandHigh
                 | Selection::LastBandLow
         )
@@ -3665,15 +3667,14 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats(
     let scene_bytes = scene_samples.checked_mul(4).ok_or_else(|| {
         EngineError::BadRequest("pixel_selection buffer size overflow".into())
     })?;
-    if scene_bytes > max_fold_bytes
-        || Fold::<f32>::working_bytes(method, nb, n_px) > max_fold_bytes
-        || Fold::<f32>::held_bytes(method, 1, nb, n_px) > max_fold_bytes
-    {
+    if scene_bytes > max_fold_bytes {
         return Err(EngineError::BadRequest(format!(
             "pixel_selection working buffer exceeds memory budget ({} MiB limit); reduce max_size or band count",
             max_fold_bytes / (1024 * 1024)
         )));
     }
+    Fold::<f32>::check_working_limit(method, nb, n_px, max_fold_bytes, "max_size or band count")?;
+    Fold::<f32>::check_held_limit(method, 1, nb, n_px, max_fold_bytes, "max_size or band count")?;
 
     let tw = ifd.tile_width as usize;
     let th = ifd.tile_height as usize;
@@ -3728,12 +3729,7 @@ pub(crate) async fn compute_native_exact_mosaic_fold_stats(
             continue;
         }
         taken += 1;
-        if Fold::<f32>::held_bytes(method, taken, nb, n_px) > max_fold_bytes {
-            return Err(EngineError::BadRequest(format!(
-                "pixel_selection=median exceeds memory budget ({} MiB limit); reduce max_size or band count",
-                max_fold_bytes / (1024 * 1024)
-            )));
-        }
+        Fold::<f32>::check_held_limit(method, taken, nb, n_px, max_fold_bytes, "max_size or band count")?;
         scene_buf.fill(f32::NAN);
         let eff_nodata = nodata_override.or(asset_cog.index.nodata);
         match asset_ifd.planar_config {

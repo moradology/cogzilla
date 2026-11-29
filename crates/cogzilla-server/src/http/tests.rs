@@ -285,6 +285,16 @@ fn pixel_selection_names_keep_their_aliases_and_any_case() {
         ("Highest", Selection::Highest),
         ("LastBandLow", Selection::LastBandLow),
         ("LASTBANDHIGH", Selection::LastBandHigh),
+        ("p10", Selection::Percentile(10)),
+        ("p20", Selection::Percentile(20)),
+        ("p25", Selection::Percentile(25)),
+        ("p50", Selection::Median),
+        ("p75", Selection::Percentile(75)),
+        ("p90", Selection::Percentile(90)),
+        ("percentile_25", Selection::Percentile(25)),
+        ("PERCENTILE_50", Selection::Median),
+        ("iqr", Selection::Iqr),
+        ("IQR", Selection::Iqr),
     ] {
         assert_eq!(parse_pixel_selection(name), Some(method), "{name}");
         let pq = parse_query(Some(&format!("pixel_selection={name}")));
@@ -292,13 +302,13 @@ fn pixel_selection_names_keep_their_aliases_and_any_case() {
         assert!(pq.errors.is_empty(), "{name}: {:?}", pq.errors);
     }
     assert_eq!(parse_query(None).pixel_selection, Selection::First);
-    for name in ["sum", "", "stddev", "last"] {
+    for name in ["sum", "", "stddev", "last", "p0", "p100", "percentile_0", "percentile_100", "p-5"] {
         assert_eq!(parse_pixel_selection(name), None, "{name}");
     }
     let pq = parse_query(Some("pixel_selection=sum"));
     assert_eq!(
         pq.errors,
-        ["unsupported pixel_selection 'sum' (expected first, highest, lowest, mean, median, stdev, count, lastbandlow, or lastbandhigh)"]
+        ["unsupported pixel_selection 'sum' (expected first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh, iqr, p1..p99, or percentile_1..percentile_99)"]
     );
 }
 

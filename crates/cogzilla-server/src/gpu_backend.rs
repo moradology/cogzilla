@@ -2422,14 +2422,23 @@ impl GpuBackend {
 
     fn mosaic_policy_op(method: GpuPixelSelection, num_scenes: usize) -> GpuOp {
         match method {
-            GpuPixelSelection::Median if num_scenes >= 6 => GpuOp::DemHornLanczos3,
-            GpuPixelSelection::Median | GpuPixelSelection::Stdev => GpuOp::DemHornCubic,
+            GpuPixelSelection::Median
+            | GpuPixelSelection::Percentile(_)
+            | GpuPixelSelection::Iqr
+                if num_scenes >= 6 =>
+            {
+                GpuOp::DemHornLanczos3
+            }
+            GpuPixelSelection::Median
+            | GpuPixelSelection::Percentile(_)
+            | GpuPixelSelection::Iqr
+            | GpuPixelSelection::Stdev => GpuOp::DemHornCubic,
             _ => GpuOp::FusedColormapBilinear,
         }
     }
 
     /// Unified GPU-accelerated multi-scene mosaic pixel-selection compositing (`First`, `Highest`,
-    /// `Lowest`, `Mean`, `Median`, `Stdev`, `Count`) over `2..=32` aligned `f32` scenes.
+    /// `Lowest`, `Mean`, `Median`, `Stdev`, `Count`, `Percentile`, `Iqr`) over `2..=32` aligned `f32` scenes.
     ///
     /// Collapses the single-band `f32`, multi-band `f32`, fused single-band styled (PNG `IndexedU8`
     /// / GPU JPEG FDCT / WebP / RawRgba), and fused 3-band RGB styled paths behind one dispatch
