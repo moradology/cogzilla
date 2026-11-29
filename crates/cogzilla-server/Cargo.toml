@@ -6,10 +6,11 @@ license.workspace = true
 
 [features]
 default = ["gpu", "pgstac"]
-gpu = ["dep:cogzilla-gpu"]
+gpu = ["dep:cogzilla-gpu", "cogzilla-tiler/gpu"]
 pgstac = ["dep:cogzilla-pgstac"]
 
 [dependencies]
+cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["native"] }
 cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-tiff = { path = "../cogzilla-tiff" }
 cogzilla-codec = { path = "../cogzilla-codec" }
