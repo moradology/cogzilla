@@ -20,14 +20,33 @@ pub enum ChunkLocation {
     StoreKey(String),
     /// Inline bytes embedded directly inside a manifest (`base64:` / small literal strings).
     Inline(Vec<u8>),
+    /// Inline bytes paired with an HDF5-style `filter_mask` (e.g. `u32::MAX` for raw pre-filled
+    /// sparse chunk bytes that bypass the dataset's compression/checksum pipeline).
+    FilteredInline { bytes: Vec<u8>, filter_mask: u32 },
     /// Byte slice `[offset .. offset + length)` inside an external URI or local path.
     ByteRange {
         uri: Arc<str>,
         offset: u64,
         length: u64,
     },
+    /// Byte slice `[offset .. offset + length)` inside an external URI or local path with a
+    /// per-chunk HDF5 `filter_mask` (bit `i == 1` indicates filter `i` was bypassed for this chunk).
+    FilteredByteRange {
+        uri: Arc<str>,
+        offset: u64,
+        length: u64,
+        filter_mask: u32,
+    },
     /// Entire external object (`[uri]` reference in Kerchunk v1).
     WholeObject { uri: Arc<str> },
+}
+
+/// Raw fetched chunk payload paired with an optional per-chunk HDF5 `filter_mask` (`0` = apply all
+/// declared filters).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChunkPayload {
+    pub bytes: Vec<u8>,
+    pub filter_mask: u32,
 }
 
 /// Async resolver translating logical Zarr keys (e.g. `"temp/0.0"` or `"0/c/0/0"`) into
@@ -120,6 +139,23 @@ pub fn fetch_chunk_payloads<'a>(
     max_concurrency: usize,
 ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
     Box::pin(async move {
+        let payloads =
+            fetch_chunk_payloads_with_filter_mask(store, keys, has_fill, max_concurrency).await?;
+        Ok(payloads
+            .into_iter()
+            .map(|opt| opt.map(|p| p.bytes))
+            .collect())
+    })
+}
+
+/// Fetch raw chunk payloads paired with per-chunk `filter_mask` bits for `keys` in caller order.
+pub fn fetch_chunk_payloads_with_filter_mask<'a>(
+    store: &'a dyn ZarrStore,
+    keys: &'a [String],
+    has_fill: bool,
+    max_concurrency: usize,
+) -> BoxFuture<'a, Result<Vec<Option<ChunkPayload>>, ZarrError>> {
+    Box::pin(async move {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -127,7 +163,7 @@ pub fn fetch_chunk_payloads<'a>(
 
         // Zero-overhead native Zarr fast path.
         let Some(resolver) = store.virtual_resolver() else {
-            let fetched: Vec<Result<(usize, Option<Vec<u8>>), ZarrError>> =
+            let fetched: Vec<Result<(usize, Option<ChunkPayload>), ZarrError>> =
                 stream::iter(0..keys.len())
                     .map(|slot| async move {
                         let key = &keys[slot];
@@ -139,15 +175,21 @@ pub fn fetch_chunk_payloads<'a>(
                                 chunk_key: key.clone(),
                             });
                         };
-                        Ok((slot, Some(raw)))
+                        Ok((
+                            slot,
+                            Some(ChunkPayload {
+                                bytes: raw,
+                                filter_mask: 0,
+                            }),
+                        ))
                     })
                     .buffer_unordered(concurrency)
                     .collect()
                     .await;
             let mut out = vec![None; keys.len()];
             for item in fetched {
-                let (slot, bytes) = item?;
-                out[slot] = bytes;
+                let (slot, payload) = item?;
+                out[slot] = payload;
             }
             return Ok(out);
         };
@@ -155,10 +197,11 @@ pub fn fetch_chunk_payloads<'a>(
         // Virtual path: resolve chunk locations in one deduplicated batch first.
         let resolved = resolver.resolve_chunks(keys).await?;
 
-        let mut out: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        let mut out: Vec<Option<ChunkPayload>> = vec![None; keys.len()];
         let mut store_gets: Vec<(usize, String, String)> = Vec::new();
         let mut whole_gets: Vec<(usize, Arc<str>, String)> = Vec::new();
-        let mut range_groups: BTreeMap<Arc<str>, Vec<(usize, u64, u64, String)>> = BTreeMap::new();
+        let mut range_groups: BTreeMap<Arc<str>, Vec<(usize, u64, u64, u32, String)>> =
+            BTreeMap::new();
 
         for (slot, loc_opt) in resolved.into_iter().enumerate() {
             let orig_key = &keys[slot];
@@ -172,7 +215,13 @@ pub fn fetch_chunk_payloads<'a>(
             };
             match loc {
                 ChunkLocation::Inline(bytes) => {
-                    out[slot] = Some(bytes);
+                    out[slot] = Some(ChunkPayload {
+                        bytes,
+                        filter_mask: 0,
+                    });
+                }
+                ChunkLocation::FilteredInline { bytes, filter_mask } => {
+                    out[slot] = Some(ChunkPayload { bytes, filter_mask });
                 }
                 ChunkLocation::StoreKey(k) => {
                     store_gets.push((slot, k, orig_key.clone()));
@@ -186,33 +235,39 @@ pub fn fetch_chunk_payloads<'a>(
                     offset,
                     length,
                 } => {
-                    if length > MAX_DECODED_CHUNK_BYTES as u64 {
-                        return Err(ZarrError::ChunkTooLarge {
-                            chunk_key: orig_key.clone(),
-                            bytes: usize::try_from(length).unwrap_or(usize::MAX),
-                            cap: MAX_DECODED_CHUNK_BYTES,
-                        });
-                    }
-                    if offset.checked_add(length).is_none() {
-                        return Err(ZarrError::Codec {
-                            codec: "byte_range".into(),
-                            chunk_key: orig_key.clone(),
-                            detail: format!("virtual byte range {offset}+{length} overflows u64"),
-                        });
-                    }
-                    if !range_groups.contains_key(&uri) {
-                        store.check_external_uri(&uri)?;
-                    }
-                    range_groups
-                        .entry(uri)
-                        .or_default()
-                        .push((slot, offset, length, orig_key.clone()));
+                    queue_byte_range(
+                        store,
+                        &mut range_groups,
+                        slot,
+                        uri,
+                        offset,
+                        length,
+                        0,
+                        orig_key,
+                    )?;
+                }
+                ChunkLocation::FilteredByteRange {
+                    uri,
+                    offset,
+                    length,
+                    filter_mask,
+                } => {
+                    queue_byte_range(
+                        store,
+                        &mut range_groups,
+                        slot,
+                        uri,
+                        offset,
+                        length,
+                        filter_mask,
+                        orig_key,
+                    )?;
                 }
             }
         }
 
         if !store_gets.is_empty() {
-            let res: Vec<Result<(usize, Option<Vec<u8>>), ZarrError>> = stream::iter(store_gets)
+            let res: Vec<Result<(usize, Option<ChunkPayload>), ZarrError>> = stream::iter(store_gets)
                 .map(|(slot, k, orig_key)| async move {
                     let Some(raw) = store.get(&k).await? else {
                         if has_fill {
@@ -222,19 +277,25 @@ pub fn fetch_chunk_payloads<'a>(
                             chunk_key: orig_key,
                         });
                     };
-                    Ok((slot, Some(raw)))
+                    Ok((
+                        slot,
+                        Some(ChunkPayload {
+                            bytes: raw,
+                            filter_mask: 0,
+                        }),
+                    ))
                 })
                 .buffer_unordered(concurrency)
                 .collect()
                 .await;
             for item in res {
-                let (slot, bytes) = item?;
-                out[slot] = bytes;
+                let (slot, payload) = item?;
+                out[slot] = payload;
             }
         }
 
         if !whole_gets.is_empty() {
-            let res: Vec<Result<(usize, Option<Vec<u8>>), ZarrError>> = stream::iter(whole_gets)
+            let res: Vec<Result<(usize, Option<ChunkPayload>), ZarrError>> = stream::iter(whole_gets)
                 .map(|(slot, uri, orig_key)| async move {
                     let Some(raw) = store
                         .get_external_object(&uri, MAX_DECODED_CHUNK_BYTES)
@@ -247,22 +308,29 @@ pub fn fetch_chunk_payloads<'a>(
                             chunk_key: orig_key,
                         });
                     };
-                    Ok((slot, Some(raw)))
+                    Ok((
+                        slot,
+                        Some(ChunkPayload {
+                            bytes: raw,
+                            filter_mask: 0,
+                        }),
+                    ))
                 })
                 .buffer_unordered(concurrency)
                 .collect()
                 .await;
             for item in res {
-                let (slot, bytes) = item?;
-                out[slot] = bytes;
+                let (slot, payload) = item?;
+                out[slot] = payload;
             }
         }
 
         if !range_groups.is_empty() {
-            let batches: Vec<Result<Vec<(usize, Option<Vec<u8>>)>, ZarrError>> =
+            let batches: Vec<Result<Vec<(usize, Option<ChunkPayload>)>, ZarrError>> =
                 stream::iter(range_groups)
                     .map(|(uri, items)| async move {
-                        let reqs: Vec<(u64, u64)> = items.iter().map(|&(_, o, l, _)| (o, l)).collect();
+                        let reqs: Vec<(u64, u64)> =
+                            items.iter().map(|&(_, o, l, _, _)| (o, l)).collect();
                         let payloads = store.get_external_ranges(&uri, &reqs).await?;
                         if payloads.len() != items.len() {
                             return Err(ZarrError::Io {
@@ -275,11 +343,14 @@ pub fn fetch_chunk_payloads<'a>(
                             });
                         }
                         let mut pairs = Vec::with_capacity(items.len());
-                        for ((slot, _, _, orig_key), payload_opt) in
+                        for ((slot, _, _, filter_mask, orig_key), payload_opt) in
                             items.into_iter().zip(payloads)
                         {
                             match payload_opt {
-                                Some(bytes) => pairs.push((slot, Some(bytes))),
+                                Some(bytes) => pairs.push((
+                                    slot,
+                                    Some(ChunkPayload { bytes, filter_mask }),
+                                )),
                                 None if has_fill => pairs.push((slot, None)),
                                 None => {
                                     return Err(ZarrError::MissingChunk {
@@ -294,14 +365,52 @@ pub fn fetch_chunk_payloads<'a>(
                     .collect()
                     .await;
             for item in batches {
-                for (slot, bytes) in item? {
-                    out[slot] = bytes;
+                for (slot, payload) in item? {
+                    out[slot] = payload;
                 }
             }
         }
 
         Ok(out)
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn queue_byte_range(
+    store: &dyn ZarrStore,
+    range_groups: &mut BTreeMap<Arc<str>, Vec<(usize, u64, u64, u32, String)>>,
+    slot: usize,
+    uri: Arc<str>,
+    offset: u64,
+    length: u64,
+    filter_mask: u32,
+    orig_key: &str,
+) -> Result<(), ZarrError> {
+    if length > MAX_DECODED_CHUNK_BYTES as u64 {
+        return Err(ZarrError::ChunkTooLarge {
+            chunk_key: orig_key.to_string(),
+            bytes: usize::try_from(length).unwrap_or(usize::MAX),
+            cap: MAX_DECODED_CHUNK_BYTES,
+        });
+    }
+    if offset.checked_add(length).is_none() {
+        return Err(ZarrError::Codec {
+            codec: "byte_range".into(),
+            chunk_key: orig_key.to_string(),
+            detail: format!("virtual byte range {offset}+{length} overflows u64"),
+        });
+    }
+    if !range_groups.contains_key(&uri) {
+        store.check_external_uri(&uri)?;
+    }
+    range_groups.entry(uri).or_default().push((
+        slot,
+        offset,
+        length,
+        filter_mask,
+        orig_key.to_string(),
+    ));
+    Ok(())
 }
 
 /// Helper adapter attaching a [`VirtualChunkResolver`] to any underlying [`ZarrStore`].

@@ -12,8 +12,8 @@ use serde_json::Value;
 
 use crate::crs::{ZarrCrs, resolve_crs};
 use crate::{
-    ArrayMeta, GroupView, SampleType, ZarrError, ZarrStore, arrange_dims, decode_chunk_bytes,
-    decode_string_chunk,
+    ArrayMeta, GroupView, SampleType, ZarrError, ZarrStore, arrange_dims,
+    decode_chunk_with_filter_mask, decode_string_chunk_with_filter_mask,
 };
 
 const X_NAMES: &[&str] = &["x", "X", "lon", "LON", "longitude", "LONGITUDE", "long"];
@@ -313,27 +313,6 @@ pub async fn read_coord_1d_values(
     }
     let n_chunks = len.div_ceil(c);
     let prefix = array_prefix.trim_matches('/');
-    if meta.is_string() {
-        let mut out = Vec::with_capacity(len);
-        for ci in 0..n_chunks {
-            let rel = meta.chunk_key(&[ci as u64]);
-            let full_key = if prefix.is_empty() {
-                rel
-            } else {
-                format!("{prefix}/{rel}")
-            };
-            let valid_elems = (len - ci * c).min(c);
-            let Some(raw) = store.get(&full_key).await? else {
-                return Err(ZarrError::MissingChunk {
-                    chunk_key: full_key,
-                });
-            };
-            let mut decoded = decode_string_chunk(meta, &raw, &full_key, valid_elems)?;
-            out.append(&mut decoded);
-        }
-        return Ok(CoordValues::String(out));
-    }
-
     let mut keys = Vec::with_capacity(n_chunks);
     for ci in 0..n_chunks {
         let rel = meta.chunk_key(&[ci as u64]);
@@ -344,7 +323,32 @@ pub async fn read_coord_1d_values(
         };
         keys.push(full_key);
     }
-    let payloads = crate::virtual_store::fetch_chunk_payloads(
+    if meta.is_string() {
+        let payloads = crate::virtual_store::fetch_chunk_payloads_with_filter_mask(
+            store, &keys, false, 16,
+        )
+        .await?;
+        let mut out = Vec::with_capacity(len);
+        for (ci, (full_key, payload_opt)) in keys.into_iter().zip(payloads).enumerate() {
+            let valid_elems = (len - ci * c).min(c);
+            let Some(payload) = payload_opt else {
+                return Err(ZarrError::MissingChunk {
+                    chunk_key: full_key,
+                });
+            };
+            let mut decoded = decode_string_chunk_with_filter_mask(
+                meta,
+                &payload.bytes,
+                payload.filter_mask,
+                &full_key,
+                valid_elems,
+            )?;
+            out.append(&mut decoded);
+        }
+        return Ok(CoordValues::String(out));
+    }
+
+    let payloads = crate::virtual_store::fetch_chunk_payloads_with_filter_mask(
         store,
         &keys,
         meta.fill_value.is_some(),
@@ -353,9 +357,9 @@ pub async fn read_coord_1d_values(
     .await?;
 
     let mut out = Vec::with_capacity(len);
-    for (ci, (full_key, raw_opt)) in keys.into_iter().zip(payloads).enumerate() {
+    for (ci, (full_key, payload_opt)) in keys.into_iter().zip(payloads).enumerate() {
         let valid_elems = (len - ci * c).min(c);
-        let Some(raw) = raw_opt else {
+        let Some(payload) = payload_opt else {
             if let Some(fv) = meta.fill_value {
                 out.extend(std::iter::repeat_n(fv, valid_elems));
                 continue;
@@ -364,7 +368,12 @@ pub async fn read_coord_1d_values(
                 chunk_key: full_key,
             });
         };
-        let decoded = decode_chunk_bytes(meta, &raw, &full_key)?;
+        let decoded = decode_chunk_with_filter_mask(
+            meta,
+            &payload.bytes,
+            payload.filter_mask,
+            &full_key,
+        )?;
         append_native_as_f64(&decoded, meta.dtype, valid_elems, &mut out);
     }
     Ok(CoordValues::Numeric(out))

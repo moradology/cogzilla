@@ -90,13 +90,62 @@ pub fn decode_chunk_bytes(
     raw: &[u8],
     chunk_key: &str,
 ) -> Result<Vec<u8>, ZarrError> {
-    decode_chunk_with_shape(
+    decode_chunk_with_shape_and_mask(meta, &meta.chunk_shape, &meta.codecs, raw, 0, chunk_key)
+}
+
+/// Decode a raw chunk payload through `meta.codecs` while skipping any codec at index `i < 32`
+/// whose bit `(filter_mask & (1 << i)) != 0` was bypassed (HDF5 per-chunk `filter_mask`).
+pub fn decode_chunk_with_filter_mask(
+    meta: &ArrayMeta,
+    raw: &[u8],
+    filter_mask: u32,
+    chunk_key: &str,
+) -> Result<Vec<u8>, ZarrError> {
+    if filter_mask == 0 {
+        return decode_chunk_bytes(meta, raw, chunk_key);
+    }
+    decode_chunk_with_shape_and_mask(
         meta,
         &meta.chunk_shape,
         &meta.codecs,
         raw,
+        filter_mask,
         chunk_key,
     )
+}
+
+#[inline(always)]
+fn is_filter_bypassed(idx: usize, filter_mask: u32) -> bool {
+    idx < 32 && (filter_mask & (1u32 << idx)) != 0
+}
+
+fn verify_and_strip_checksum(
+    buf: &mut Vec<u8>,
+    codec: &str,
+    chunk_key: &str,
+    checksum_fn: fn(&[u8]) -> u32,
+) -> Result<(), ZarrError> {
+    if buf.len() < 4 {
+        return Err(ZarrError::Codec {
+            codec: codec.into(),
+            chunk_key: chunk_key.to_string(),
+            detail: format!("truncated {codec} payload: {} bytes (need >= 4)", buf.len()),
+        });
+    }
+    let body_len = buf.len() - 4;
+    let expected_sum = u32::from_le_bytes(buf[body_len..].try_into().unwrap());
+    let actual_sum = checksum_fn(&buf[..body_len]);
+    if actual_sum != expected_sum {
+        return Err(ZarrError::Codec {
+            codec: codec.into(),
+            chunk_key: chunk_key.to_string(),
+            detail: format!(
+                "{codec} checksum mismatch (expected 0x{expected_sum:08x}, got 0x{actual_sum:08x})"
+            ),
+        });
+    }
+    buf.truncate(body_len);
+    Ok(())
 }
 
 /// Decode a raw chunk payload with an explicit chunk shape and codec list (also usable by
@@ -108,6 +157,17 @@ pub fn decode_chunk_with_shape(
     raw: &[u8],
     chunk_key: &str,
 ) -> Result<Vec<u8>, ZarrError> {
+    decode_chunk_with_shape_and_mask(meta, chunk_shape, codecs, raw, 0, chunk_key)
+}
+
+fn decode_chunk_with_shape_and_mask(
+    meta: &ArrayMeta,
+    chunk_shape: &[u64],
+    codecs: &[crate::CodecSpec],
+    raw: &[u8],
+    filter_mask: u32,
+    chunk_key: &str,
+) -> Result<Vec<u8>, ZarrError> {
     let dtype = meta.numeric_dtype()?;
     let expected = expected_chunk_bytes(chunk_shape, dtype, chunk_key)?;
     let mut buf = raw.to_vec();
@@ -115,62 +175,28 @@ pub fn decode_chunk_with_shape(
 
     // Decode runs in reverse of declared (encode) order: outermost bytes-to-bytes first, then
     // array-to-bytes (`bytes`), then array-to-array (`transpose`).
-    // Any checksum filter declared before a compressor (`codecs[..idx]`) adds a 4-byte trailer
-    // inside the compressed stream, so add 4 bytes per still-pending checksum to the compressor's
-    // expected output length.
+    // Any non-bypassed checksum filter declared before a compressor (`codecs[..idx]`) adds a
+    // 4-byte trailer inside the compressed stream, so add 4 bytes per still-pending checksum to
+    // the compressor's expected output length.
     for (idx, codec) in codecs.iter().enumerate().rev() {
+        if is_filter_bypassed(idx, filter_mask) {
+            continue;
+        }
         let pending_checksum_bytes = 4 * codecs[..idx]
             .iter()
-            .filter(|c| matches!(c.name.as_str(), "fletcher32" | "crc32c"))
+            .enumerate()
+            .filter(|&(j, c)| {
+                !is_filter_bypassed(j, filter_mask)
+                    && matches!(c.name.as_str(), "fletcher32" | "crc32c")
+            })
             .count();
         let stage_expected = expected.saturating_add(pending_checksum_bytes);
         match codec.name.as_str() {
             "crc32c" => {
-                if buf.len() < 4 {
-                    return Err(ZarrError::Codec {
-                        codec: "crc32c".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!("truncated crc32c payload: {} bytes (need >= 4)", buf.len()),
-                    });
-                }
-                let body_len = buf.len() - 4;
-                let expected_crc = u32::from_le_bytes(buf[body_len..].try_into().unwrap());
-                let actual_crc = crate::sharding::crc32c(&buf[..body_len]);
-                if actual_crc != expected_crc {
-                    return Err(ZarrError::Codec {
-                        codec: "crc32c".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!(
-                            "crc32c mismatch (expected 0x{expected_crc:08x}, got 0x{actual_crc:08x})"
-                        ),
-                    });
-                }
-                buf.truncate(body_len);
+                verify_and_strip_checksum(&mut buf, "crc32c", chunk_key, crate::sharding::crc32c)?;
             }
             "fletcher32" => {
-                if buf.len() < 4 {
-                    return Err(ZarrError::Codec {
-                        codec: "fletcher32".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!(
-                            "truncated fletcher32 payload: {} bytes (need >= 4)",
-                            buf.len()
-                        ),
-                    });
-                }
-                let body_len = buf.len() - 4;
-                let expected_sum = u32::from_le_bytes(buf[body_len..].try_into().unwrap());
-                let actual_sum = hdf5_fletcher32(&buf[..body_len]);
-                if actual_sum != expected_sum {
-                    return Err(ZarrError::Codec {
-                        codec: "fletcher32".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!(
-                            "fletcher32 checksum mismatch (expected 0x{expected_sum:08x}, got 0x{actual_sum:08x})"
-                        ),
-                    });
-                }
-                buf.truncate(body_len);
+                verify_and_strip_checksum(&mut buf, "fletcher32", chunk_key, hdf5_fletcher32)?;
             }
             "gzip" => {
                 buf = decompress_gzip(&buf, stage_expected, chunk_key)?;
@@ -260,6 +286,17 @@ pub fn decode_string_chunk(
     chunk_key: &str,
     valid_elems: usize,
 ) -> Result<Vec<String>, ZarrError> {
+    decode_string_chunk_with_filter_mask(meta, raw, 0, chunk_key, valid_elems)
+}
+
+/// Decode a raw string chunk while respecting HDF5 per-chunk `filter_mask` bits and `fletcher32`.
+pub fn decode_string_chunk_with_filter_mask(
+    meta: &ArrayMeta,
+    raw: &[u8],
+    filter_mask: u32,
+    chunk_key: &str,
+    valid_elems: usize,
+) -> Result<Vec<String>, ZarrError> {
     let Some(sd) = &meta.string_dtype else {
         return Err(ZarrError::InvalidSelection {
             detail: format!("array at {chunk_key:?} is not a string array"),
@@ -320,33 +357,40 @@ pub fn decode_string_chunk(
 
     let mut buf = raw.to_vec();
     let mut endian_handled = false;
-    for codec in meta.codecs.iter().rev() {
+    for (idx, codec) in meta.codecs.iter().enumerate().rev() {
+        if is_filter_bypassed(idx, filter_mask) {
+            continue;
+        }
+        let pending_checksum_bytes = 4 * meta.codecs[..idx]
+            .iter()
+            .enumerate()
+            .filter(|&(j, c)| {
+                !is_filter_bypassed(j, filter_mask)
+                    && matches!(c.name.as_str(), "fletcher32" | "crc32c")
+            })
+            .count();
+        let stage_fixed_expected =
+            fixed_expected.map(|exp| exp.saturating_add(pending_checksum_bytes));
         match codec.name.as_str() {
             "vlen-utf8" => {}
             "crc32c" => {
-                if buf.len() < 4 {
-                    return Err(ZarrError::Codec {
-                        codec: "crc32c".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!("truncated crc32c payload: {} bytes (need >= 4)", buf.len()),
-                    });
-                }
-                let body_len = buf.len() - 4;
-                let expected_crc = u32::from_le_bytes(buf[body_len..].try_into().unwrap());
-                let actual_crc = crate::sharding::crc32c(&buf[..body_len]);
-                if actual_crc != expected_crc {
-                    return Err(ZarrError::Codec {
-                        codec: "crc32c".into(),
-                        chunk_key: chunk_key.to_string(),
-                        detail: format!(
-                            "crc32c mismatch (expected 0x{expected_crc:08x}, got 0x{actual_crc:08x})"
-                        ),
-                    });
-                }
-                buf.truncate(body_len);
+                verify_and_strip_checksum(&mut buf, "crc32c", chunk_key, crate::sharding::crc32c)?;
+            }
+            "fletcher32" => {
+                verify_and_strip_checksum(&mut buf, "fletcher32", chunk_key, hdf5_fletcher32)?;
+            }
+            "shuffle" => {
+                let default_elem = fixed_spec.map(|(b, _, _)| b).unwrap_or(1);
+                let elem_size = codec
+                    .configuration
+                    .get("elementsize")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(default_elem);
+                buf = unshuffle_bytes(&buf, elem_size, chunk_key)?;
             }
             "gzip" => {
-                buf = match fixed_expected {
+                buf = match stage_fixed_expected {
                     Some(exp) => decompress_gzip(&buf, exp, chunk_key)?,
                     None => decompress_bounded(&buf, "gzip", chunk_key, |s, cap| {
                         decompress_gzip(s, cap, chunk_key)
@@ -354,7 +398,7 @@ pub fn decode_string_chunk(
                 };
             }
             "zlib" => {
-                buf = match fixed_expected {
+                buf = match stage_fixed_expected {
                     Some(exp) => decompress_zlib(&buf, exp, chunk_key)?,
                     None => decompress_bounded(&buf, "zlib", chunk_key, |s, cap| {
                         decompress_zlib(s, cap, chunk_key)
@@ -362,7 +406,7 @@ pub fn decode_string_chunk(
                 };
             }
             "zstd" => {
-                buf = match fixed_expected {
+                buf = match stage_fixed_expected {
                     Some(exp) => decompress_zstd(&buf, exp, chunk_key)?,
                     None => decompress_bounded(&buf, "zstd", chunk_key, |s, cap| {
                         decompress_zstd(s, cap, chunk_key)
@@ -370,11 +414,11 @@ pub fn decode_string_chunk(
                 };
             }
             "lz4" => {
-                let cap = fixed_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES);
+                let cap = stage_fixed_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES);
                 buf = decompress_lz4(&buf, cap, chunk_key)?;
             }
             "blosc" => {
-                let cap = fixed_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES);
+                let cap = stage_fixed_expected.unwrap_or(MAX_DECODED_CHUNK_BYTES);
                 buf = crate::blosc::decompress_blosc(&buf, cap, chunk_key)?;
             }
             "bytes" => {
@@ -1390,5 +1434,91 @@ mod tests {
             decode_string_chunk(&v_meta, &v_comp, "0", 2).unwrap(),
             vec!["historical", "ssp245"]
         );
+
+        // 4. String chunk with fletcher32 + zlib and filter_mask bypass
+        let sf_meta = ArrayMeta::from_v2(
+            br#"{"zarr_format":2,"shape":[2],"chunks":[2],"dtype":"|S4","filters":[{"id":"fletcher32"}],"compressor":{"id":"zlib","level":6}}"#,
+            None,
+        )
+        .unwrap();
+        let sf_raw = b"abcdwxyz".to_vec();
+        let mut sf_fletch = sf_raw.clone();
+        sf_fletch.extend_from_slice(&hdf5_fletcher32(&sf_raw).to_le_bytes());
+        let sf_comp = cogzilla_codec::compress_zlib(&sf_fletch).unwrap();
+        assert_eq!(
+            decode_string_chunk_with_filter_mask(&sf_meta, &sf_comp, 0, "0", 2).unwrap(),
+            vec!["abcd", "wxyz"]
+        );
+        // Bypass zlib (bit 1) while keeping fletcher32 (bit 0)
+        assert_eq!(
+            decode_string_chunk_with_filter_mask(&sf_meta, &sf_fletch, 0b10, "0", 2).unwrap(),
+            vec!["abcd", "wxyz"]
+        );
+        // Bypass both (0b11)
+        assert_eq!(
+            decode_string_chunk_with_filter_mask(&sf_meta, &sf_raw, 0b11, "0", 2).unwrap(),
+            vec!["abcd", "wxyz"]
+        );
+    }
+
+    #[test]
+    fn filter_mask_skips_bypassed_filters_and_adjusts_pending_checksum_bytes() {
+        // Pipeline: [shuffle(4), zlib, fletcher32] (indices 0, 1, 2)
+        let samples: [f32; 4] = [1.0, 2.5, -3.75, 42.0];
+        let raw: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let meta = make_meta(
+            vec![2, 2],
+            SampleType::Float32,
+            Endianness::Little,
+            vec![
+                CodecSpec {
+                    name: "shuffle".into(),
+                    configuration: serde_json::json!({"elementsize": 4}),
+                },
+                CodecSpec {
+                    name: "zlib".into(),
+                    configuration: serde_json::json!({"level": 6}),
+                },
+                CodecSpec {
+                    name: "fletcher32".into(),
+                    configuration: Value::Null,
+                },
+            ],
+        );
+
+        // Case A: filter_mask == 0 (all active: shuffle -> zlib -> fletcher32)
+        let shuf = shuffle_bytes(&raw, 4);
+        let z = cogzilla_codec::compress_zlib(&shuf).unwrap();
+        let mut full = z.clone();
+        full.extend_from_slice(&hdf5_fletcher32(&z).to_le_bytes());
+        assert_eq!(decode_chunk_with_filter_mask(&meta, &full, 0, "0.0").unwrap(), raw);
+
+        // Case B: zlib bypassed (bit 1 = 0b010), shuffle + fletcher32 active
+        let mut no_zlib = shuf.clone();
+        no_zlib.extend_from_slice(&hdf5_fletcher32(&shuf).to_le_bytes());
+        assert_eq!(decode_chunk_with_filter_mask(&meta, &no_zlib, 0b010, "0.0").unwrap(), raw);
+
+        // Case C: fletcher32 before zlib: [fletcher32, zlib], fletcher32 bypassed (bit 0 = 0b001)
+        // Ensures pending_checksum_bytes excludes the bypassed fletcher32 so zlib expects `raw.len()`.
+        let meta_fz = make_meta(
+            vec![2, 2],
+            SampleType::Float32,
+            Endianness::Little,
+            vec![
+                CodecSpec {
+                    name: "fletcher32".into(),
+                    configuration: Value::Null,
+                },
+                CodecSpec {
+                    name: "zlib".into(),
+                    configuration: serde_json::json!({"level": 6}),
+                },
+            ],
+        );
+        let z_only = cogzilla_codec::compress_zlib(&raw).unwrap();
+        assert_eq!(decode_chunk_with_filter_mask(&meta_fz, &z_only, 0b001, "0.0").unwrap(), raw);
+
+        // Case D: all filters bypassed (0b111)
+        assert_eq!(decode_chunk_with_filter_mask(&meta, &raw, 0b111, "0.0").unwrap(), raw);
     }
 }

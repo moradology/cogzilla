@@ -512,7 +512,9 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
             }
             if let Some(loc) = self.resolve_chunk(trimmed).await? {
                 return match loc {
-                    ChunkLocation::Inline(b) => Ok(Some(b)),
+                    ChunkLocation::Inline(b) | ChunkLocation::FilteredInline { bytes: b, .. } => {
+                        Ok(Some(b))
+                    }
                     ChunkLocation::StoreKey(k) => self.inner.get(&k).await,
                     ChunkLocation::WholeObject { uri } => {
                         self.inner.check_external_uri(&uri)?;
@@ -524,6 +526,12 @@ impl<S: ZarrStore> ZarrStore for ParquetRefStore<S> {
                         uri,
                         offset,
                         length,
+                    }
+                    | ChunkLocation::FilteredByteRange {
+                        uri,
+                        offset,
+                        length,
+                        ..
                     } => {
                         self.inner.check_external_uri(&uri)?;
                         let mut res = self

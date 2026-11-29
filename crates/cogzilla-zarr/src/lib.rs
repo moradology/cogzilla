@@ -52,13 +52,13 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 
 pub use codecs::{
-    MAX_DECODED_CHUNK_BYTES, SUPPORTED_CODECS, decode_chunk_bytes, decode_string_chunk,
-    hdf5_fletcher32,
+    MAX_DECODED_CHUNK_BYTES, SUPPORTED_CODECS, decode_chunk_bytes, decode_chunk_with_filter_mask,
+    decode_string_chunk, decode_string_chunk_with_filter_mask, hdf5_fletcher32,
 };
 pub use icechunk::{IcechunkRef, IcechunkStore};
 pub use virtual_store::{
-    ChunkLocation, VirtualChunkResolver, VirtualZarrStore, fetch_chunk_payloads,
-    is_local_or_non_remote_uri,
+    ChunkLocation, ChunkPayload, VirtualChunkResolver, VirtualZarrStore, fetch_chunk_payloads,
+    fetch_chunk_payloads_with_filter_mask, is_local_or_non_remote_uri,
 };
 pub use crs::{ZarrCrs, resolve_crs};
 pub use geo::{CoordValues, ZarrGeo, read_coord_1d, read_coord_1d_values, resolve_geo};

@@ -15,7 +15,10 @@ use futures_util::stream::{self, StreamExt};
 
 use crate::sharding::{ShardIndexCache, ShardingConfig, read_sharded_inner_chunk};
 use crate::temporal::{TemporalOp, TemporalSlice, TileWelford, decode_sample_f64};
-use crate::{ArrangedDims, ArrayMeta, SampleType, ZarrError, ZarrStore, arrange_dims, decode_chunk_bytes};
+use crate::{
+    ArrangedDims, ArrayMeta, SampleType, ZarrError, ZarrStore, arrange_dims, decode_chunk_bytes,
+    decode_chunk_with_filter_mask,
+};
 
 /// Default concurrency limit for chunk fetches inside a single window read.
 pub const DEFAULT_CHUNK_CONCURRENCY: usize = 16;
@@ -831,13 +834,23 @@ async fn read_chunk_coords_with_slices_and_caps(
                 }
             })
             .collect();
-        let payloads =
-            crate::virtual_store::fetch_chunk_payloads(store, &keys, has_fill, concurrency).await?;
-        for (((slot, tx, ty), key), raw_opt) in jobs.into_iter().zip(keys).zip(payloads) {
-            let Some(raw) = raw_opt else {
+        let payloads = crate::virtual_store::fetch_chunk_payloads_with_filter_mask(
+            store,
+            &keys,
+            has_fill,
+            concurrency,
+        )
+        .await?;
+        for (((slot, tx, ty), key), payload_opt) in jobs.into_iter().zip(keys).zip(payloads) {
+            let Some(payload) = payload_opt else {
                 continue;
             };
-            let decoded_bytes = decode_chunk_bytes(meta, &raw, &key)?;
+            let decoded_bytes = decode_chunk_with_filter_mask(
+                meta,
+                &payload.bytes,
+                payload.filter_mask,
+                &key,
+            )?;
             let plane_bytes = extract_2d_plane_nd(
                 effective_chunk_shape,
                 dtype,
@@ -881,15 +894,25 @@ async fn fetch_and_decode_nd_chunk(
     } else {
         format!("{prefix}/{rel_key}")
     };
-    let Some(raw) = store.get(&full_key).await? else {
-        if has_fill {
-            return Ok(None);
-        }
-        return Err(ZarrError::MissingChunk {
-            chunk_key: full_key,
-        });
+    if store.virtual_resolver().is_none() {
+        let Some(raw) = store.get(&full_key).await? else {
+            if has_fill {
+                return Ok(None);
+            }
+            return Err(ZarrError::MissingChunk {
+                chunk_key: full_key,
+            });
+        };
+        return decode_chunk_bytes(meta, &raw, &full_key).map(Some);
+    }
+    let keys = [full_key.clone()];
+    let mut payloads =
+        crate::virtual_store::fetch_chunk_payloads_with_filter_mask(store, &keys, has_fill, 1)
+            .await?;
+    let Some(payload) = payloads.pop().flatten() else {
+        return Ok(None);
     };
-    decode_chunk_bytes(meta, &raw, &full_key).map(Some)
+    decode_chunk_with_filter_mask(meta, &payload.bytes, payload.filter_mask, &full_key).map(Some)
 }
 
 /// Stream-reduce a 3-D Zarr temporal window in `O(W * H)` pixel memory via single-pass

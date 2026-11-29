@@ -1184,6 +1184,393 @@ impl ZarrStore for ServerZarrStore {
     }
 }
 
+/// Single-object [`ZarrStore`] adapter for single-file local or remote targets (Kerchunk JSON,
+/// HDF5/NetCDF-4 granules). Reads against `""` (or matching `uri`) address the single object
+/// directly without appending `/{key}`, while reusing `CogStore` range coalescing,
+/// `ZarrRemoteChunkCache`, and `COGZILLA_ALLOWED_URL_PREFIXES` / SSRF checks.
+#[derive(Clone)]
+struct SingleObjectZarrStore {
+    uri: String,
+    local_path: Option<PathBuf>,
+    io: Arc<cogzilla_io::CogStore>,
+}
+
+impl SingleObjectZarrStore {
+    fn local(path: PathBuf, uri: String, io: Arc<cogzilla_io::CogStore>) -> Self {
+        Self {
+            uri,
+            local_path: Some(path),
+            io,
+        }
+    }
+
+    fn remote(uri: String, io: Arc<cogzilla_io::CogStore>) -> Self {
+        Self {
+            uri,
+            local_path: None,
+            io,
+        }
+    }
+
+    fn matches_self_key(&self, key: &str) -> bool {
+        let trimmed = key.trim_start_matches('/');
+        trimmed.is_empty() || key == self.uri
+    }
+
+    fn resolve_local_target(&self, uri: &str) -> Result<PathBuf, ZarrError> {
+        let raw = if let Some(rest) = uri.strip_prefix("file://") {
+            if let Some(p) = rest.strip_prefix("localhost/") {
+                format!("/{p}")
+            } else if rest == "localhost" {
+                "/".to_string()
+            } else if rest.starts_with('/') {
+                rest.to_string()
+            } else {
+                return Err(ZarrError::UpstreamRefused {
+                    key: uri.to_string(),
+                    status: 403,
+                });
+            }
+        } else {
+            uri.to_string()
+        };
+        let p = PathBuf::from(&raw);
+        if p.is_absolute() {
+            Ok(p)
+        } else if let Some(base) = &self.local_path {
+            Ok(base
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join(p))
+        } else {
+            Ok(p)
+        }
+    }
+}
+
+async fn read_local_file_capped(
+    path: PathBuf,
+    key: String,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ZarrError> {
+    tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, ZarrError> {
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(ZarrError::Io {
+                    key,
+                    message: e.to_string(),
+                });
+            }
+        };
+        if meta.len() > max_bytes as u64 {
+            return Err(ZarrError::CapExceeded {
+                kind: "single_object_bytes",
+                computed: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+                cap: max_bytes,
+            });
+        }
+        std::fs::read(&path).map(Some).map_err(|e| ZarrError::Io {
+            key,
+            message: e.to_string(),
+        })
+    })
+    .await
+    .map_err(|e| ZarrError::Io {
+        key: "spawn_blocking".into(),
+        message: e.to_string(),
+    })?
+}
+
+async fn read_local_file_range_clamped(
+    path: PathBuf,
+    key: String,
+    start: u64,
+    end: u64,
+) -> Result<Option<Vec<u8>>, ZarrError> {
+    use std::io::{Read, Seek, SeekFrom};
+    tokio::task::spawn_blocking(move || -> Result<Option<Vec<u8>>, ZarrError> {
+        let mut f = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(ZarrError::Io {
+                    key,
+                    message: e.to_string(),
+                });
+            }
+        };
+        let file_len = f
+            .metadata()
+            .map_err(|e| ZarrError::Io {
+                key: key.clone(),
+                message: e.to_string(),
+            })?
+            .len();
+        if start >= end || start >= file_len {
+            return Ok(Some(Vec::new()));
+        }
+        let clamped_end = end.min(file_len);
+        let len = usize::try_from(clamped_end - start).map_err(|_| ZarrError::Io {
+            key: key.clone(),
+            message: format!("byte range {start}..{clamped_end} too large"),
+        })?;
+        f.seek(SeekFrom::Start(start)).map_err(|e| ZarrError::Io {
+            key: key.clone(),
+            message: e.to_string(),
+        })?;
+        let mut buf = vec![0u8; len];
+        f.read_exact(&mut buf).map_err(|e| ZarrError::Io {
+            key,
+            message: e.to_string(),
+        })?;
+        Ok(Some(buf))
+    })
+    .await
+    .map_err(|e| ZarrError::Io {
+        key: "spawn_blocking".into(),
+        message: e.to_string(),
+    })?
+}
+
+async fn read_local_file_ranges(
+    path: PathBuf,
+    key: String,
+    ranges: Vec<(u64, u64)>,
+) -> Result<Vec<Option<Vec<u8>>>, ZarrError> {
+    use std::io::{Read, Seek, SeekFrom};
+    tokio::task::spawn_blocking(move || -> Result<Vec<Option<Vec<u8>>>, ZarrError> {
+        let mut f = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(vec![None; ranges.len()]);
+            }
+            Err(e) => {
+                return Err(ZarrError::Io {
+                    key,
+                    message: e.to_string(),
+                });
+            }
+        };
+        let file_len = f
+            .metadata()
+            .map_err(|e| ZarrError::Io {
+                key: key.clone(),
+                message: e.to_string(),
+            })?
+            .len();
+        let mut out = Vec::with_capacity(ranges.len());
+        for (offset, len) in ranges {
+            if len == 0 {
+                out.push(Some(Vec::new()));
+                continue;
+            }
+            let end = offset.checked_add(len).ok_or_else(|| ZarrError::Codec {
+                codec: "byte_range".into(),
+                chunk_key: key.clone(),
+                detail: format!("byte range {offset}+{len} overflows u64"),
+            })?;
+            if end > file_len {
+                return Err(ZarrError::Io {
+                    key: key.clone(),
+                    message: format!("range {offset}..{end} out of bounds for len {file_len}"),
+                });
+            }
+            let len_usize = usize::try_from(len).map_err(|_| ZarrError::Io {
+                key: key.clone(),
+                message: format!("byte range len {len} too large"),
+            })?;
+            f.seek(SeekFrom::Start(offset)).map_err(|e| ZarrError::Io {
+                key: key.clone(),
+                message: e.to_string(),
+            })?;
+            let mut buf = vec![0u8; len_usize];
+            f.read_exact(&mut buf).map_err(|e| ZarrError::Io {
+                key: key.clone(),
+                message: e.to_string(),
+            })?;
+            out.push(Some(buf));
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| ZarrError::Io {
+        key: "spawn_blocking".into(),
+        message: e.to_string(),
+    })?
+}
+
+impl ZarrStore for SingleObjectZarrStore {
+    fn get<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        if !self.matches_self_key(key) {
+            return Box::pin(async { Ok(None) });
+        }
+        if let Some(path) = &self.local_path {
+            let path = path.clone();
+            let uri = self.uri.clone();
+            Box::pin(read_local_file_capped(
+                path,
+                uri,
+                cogzilla_zarr::MAX_DECODED_CHUNK_BYTES,
+            ))
+        } else {
+            let io = Arc::clone(&self.io);
+            let uri = self.uri.clone();
+            Box::pin(async move {
+                remote_get_object(&io, &uri, cogzilla_zarr::MAX_DECODED_CHUNK_BYTES).await
+            })
+        }
+    }
+
+    fn get_range<'a>(
+        &'a self,
+        key: &'a str,
+        start: u64,
+        end: u64,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        if !self.matches_self_key(key) {
+            return Box::pin(async { Ok(None) });
+        }
+        if start >= end {
+            return Box::pin(async { Ok(Some(Vec::new())) });
+        }
+        if let Some(path) = &self.local_path {
+            let path = path.clone();
+            let uri = self.uri.clone();
+            Box::pin(read_local_file_range_clamped(path, uri, start, end))
+        } else {
+            let io = Arc::clone(&self.io);
+            let uri = self.uri.clone();
+            Box::pin(async move {
+                let cache_key = format!("{uri}#r:{start}-{end}");
+                zarr_remote_chunk_cache()
+                    .get_or_fetch(&cache_key, || async {
+                        match io.fetch_uri_range(&uri, start, end).await {
+                            Ok(bytes) => Ok(Some(bytes)),
+                            Err(err) => map_io_err(uri.clone(), err),
+                        }
+                    })
+                    .await
+            })
+        }
+    }
+
+    fn size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, ZarrError>> {
+        if !self.matches_self_key(key) {
+            return Box::pin(async { Ok(None) });
+        }
+        if let Some(path) = &self.local_path {
+            let path = path.clone();
+            let uri = self.uri.clone();
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || match std::fs::metadata(&path) {
+                    Ok(m) => Ok(Some(m.len())),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(ZarrError::Io {
+                        key: uri,
+                        message: e.to_string(),
+                    }),
+                })
+                .await
+                .map_err(|e| ZarrError::Io {
+                    key: "spawn_blocking".into(),
+                    message: e.to_string(),
+                })?
+            })
+        } else {
+            let io = Arc::clone(&self.io);
+            let uri = self.uri.clone();
+            Box::pin(async move {
+                zarr_remote_chunk_cache()
+                    .get_or_fetch_size(&uri, || async {
+                        match io.fetch_uri_size(&uri).await {
+                            Ok(size) => Ok(size),
+                            Err(err) => map_io_err(uri.clone(), err),
+                        }
+                    })
+                    .await
+            })
+        }
+    }
+
+    fn get_ranges_for_key<'a>(
+        &'a self,
+        key: &'a str,
+        ranges: &'a [(u64, u64)],
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        if !self.matches_self_key(key) {
+            let n = ranges.len();
+            return Box::pin(async move { Ok(vec![None; n]) });
+        }
+        if let Some(path) = &self.local_path {
+            let path = path.clone();
+            let uri = self.uri.clone();
+            let ranges = ranges.to_vec();
+            Box::pin(read_local_file_ranges(path, uri, ranges))
+        } else {
+            let io = Arc::clone(&self.io);
+            let uri = self.uri.clone();
+            Box::pin(async move { remote_get_ranges(&io, &uri, ranges).await })
+        }
+    }
+
+    fn is_remote_store(&self) -> bool {
+        self.local_path.is_none()
+    }
+
+    fn check_external_uri(&self, uri: &str) -> Result<(), ZarrError> {
+        if self.is_remote_store() && cogzilla_zarr::is_local_or_non_remote_uri(uri) {
+            return Err(ZarrError::UpstreamRefused {
+                key: uri.to_string(),
+                status: 403,
+            });
+        }
+        if cogzilla_io::check_uri_allowed(uri).is_err() {
+            return Err(ZarrError::UpstreamRefused {
+                key: uri.to_string(),
+                status: 403,
+            });
+        }
+        Ok(())
+    }
+
+    fn get_external_ranges<'a>(
+        &'a self,
+        uri: &'a str,
+        ranges: &'a [(u64, u64)],
+    ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
+        let io = Arc::clone(&self.io);
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            if is_remote_zarr_uri(uri) {
+                remote_get_ranges(&io, uri, ranges).await
+            } else {
+                let path = self.resolve_local_target(uri)?;
+                read_local_file_ranges(path, uri.to_string(), ranges.to_vec()).await
+            }
+        })
+    }
+
+    fn get_external_object<'a>(
+        &'a self,
+        uri: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, ZarrError>> {
+        let io = Arc::clone(&self.io);
+        Box::pin(async move {
+            self.check_external_uri(uri)?;
+            if is_remote_zarr_uri(uri) {
+                remote_get_object(&io, uri, max_bytes).await
+            } else {
+                let path = self.resolve_local_target(uri)?;
+                read_local_file_capped(path, uri.to_string(), max_bytes).await
+            }
+        })
+    }
+}
+
 /// Parsed `/zarr/*` query parameters, projected from the shared [`super::query::parse_zarr_request`]
 /// parser so all 12 common parameters follow the exact same rules as `/cog`, `/stac`,
 /// `/mosaicjson`, and `/searches`.
@@ -1916,7 +2303,7 @@ async fn maybe_upgrade_kerchunk_parquet(
 async fn open_remote_hierarchy(
     store: &ServerZarrStore,
     base_uri: &str,
-    io: &cogzilla_io::CogStore,
+    io: &Arc<cogzilla_io::CogStore>,
 ) -> Result<(Arc<ZarrHierarchy>, Option<Arc<dyn ZarrStore>>), ZarrError> {
     if cogzilla_zarr::is_kerchunk_json_path(base_uri) {
         let bytes = match io
@@ -1931,8 +2318,9 @@ async fn open_remote_hierarchy(
                 });
             }
         };
+        let backing = SingleObjectZarrStore::remote(base_uri.to_string(), Arc::clone(io));
         let kstore = cogzilla_zarr::KerchunkStore::from_json_bytes(
-            store.clone(),
+            backing,
             base_uri,
             &bytes,
         )?;
@@ -2105,32 +2493,22 @@ async fn open_store_and_hierarchy_with_ref(
                 return Ok((out_store, Arc::clone(&entry.hierarchy), validator));
             }
             let (out_store, hierarchy, virtual_store) = if let Some(file_path) = single_file {
-                let path_owned = file_path.to_path_buf();
-                let url_owned = url.to_string();
-                let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ZarrError> {
-                    let meta = std::fs::metadata(&path_owned).map_err(|e| ZarrError::Io {
-                        key: url_owned.clone(),
-                        message: e.to_string(),
-                    })?;
-                    if meta.len() > cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES as u64 {
-                        return Err(ZarrError::CapExceeded {
-                            kind: "kerchunk_manifest_bytes",
-                            computed: usize::try_from(meta.len()).unwrap_or(usize::MAX),
-                            cap: cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES,
-                        });
-                    }
-                    std::fs::read(&path_owned).map_err(|e| ZarrError::Io {
-                        key: url_owned,
-                        message: e.to_string(),
-                    })
-                })
-                .await
-                .map_err(|e| ZarrError::Io {
+                let backing = SingleObjectZarrStore::local(
+                    file_path.to_path_buf(),
+                    url.to_string(),
+                    Arc::clone(io),
+                );
+                let bytes = read_local_file_capped(
+                    file_path.to_path_buf(),
+                    url.to_string(),
+                    cogzilla_zarr::MAX_KERCHUNK_MANIFEST_BYTES,
+                )
+                .await?
+                .ok_or_else(|| ZarrError::NotFound {
                     key: url.to_string(),
-                    message: e.to_string(),
-                })??;
+                })?;
                 let kstore = cogzilla_zarr::KerchunkStore::from_json_bytes(
-                    store.clone(),
+                    backing,
                     url,
                     &bytes,
                 )?;

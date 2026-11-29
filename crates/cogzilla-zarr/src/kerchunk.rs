@@ -257,7 +257,9 @@ impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
                 return Ok(None);
             };
             match loc {
-                ChunkLocation::Inline(bytes) => Ok(Some(bytes.clone())),
+                ChunkLocation::Inline(bytes) | ChunkLocation::FilteredInline { bytes, .. } => {
+                    Ok(Some(bytes.clone()))
+                }
                 ChunkLocation::StoreKey(k) => self.inner.get(k).await,
                 ChunkLocation::WholeObject { uri } => {
                     self.inner.check_external_uri(uri)?;
@@ -269,6 +271,12 @@ impl<S: ZarrStore> ZarrStore for KerchunkStore<S> {
                     uri,
                     offset,
                     length,
+                }
+                | ChunkLocation::FilteredByteRange {
+                    uri,
+                    offset,
+                    length,
+                    ..
                 } => {
                     self.inner.check_external_uri(uri)?;
                     if *length > MAX_DECODED_CHUNK_BYTES as u64 {
