@@ -211,6 +211,14 @@ fn add_family_routes(
         if caps.mosaic {
             v.push(q_str("pixel_selection", false, "Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, lastbandlow, lastbandhigh, count, iqr, medoid, quality_high, quality_low, p10..p90, p<N>, percentile_<N>)"));
             v.push(q_str("quality_expr", false, "Scalar band-math quality score expression evaluated per scene for pixel_selection=quality_high or quality_low"));
+            v.push(q_str("datetime_a", false, "Epoch t1 ISO-8601/RFC3339 instant or interval for dual/multi-window mosaic differencing"));
+            v.push(q_str("datetime_b", false, "Epoch t2 ISO-8601/RFC3339 instant or interval for dual/multi-window mosaic differencing"));
+            v.push(q_str("datetime_c", false, "Optional epoch t3 ISO-8601/RFC3339 instant or interval (max 4 windows)"));
+            v.push(q_str("datetime_d", false, "Optional epoch t4 ISO-8601/RFC3339 instant or interval (max 4 windows)"));
+            v.push(q_str("pixel_selection_a", false, "Override pixel_selection for epoch window t1"));
+            v.push(q_str("pixel_selection_b", false, "Override pixel_selection for epoch window t2"));
+            v.push(q_str("pixel_selection_c", false, "Override pixel_selection for epoch window t3"));
+            v.push(q_str("pixel_selection_d", false, "Override pixel_selection for epoch window t4"));
         }
         v
     };
@@ -857,7 +865,7 @@ pub fn build_openapi_spec() -> Value {
         &mut paths,
         "/stac",
         "SpatioTemporal Asset Catalog",
-        "STAC Item URL",
+        "STAC Item URL (repeatable up to 4 items for multi-epoch t1_/t2_ algebra)",
         FamilyCaps {
             assets: true,
             mosaic: false,

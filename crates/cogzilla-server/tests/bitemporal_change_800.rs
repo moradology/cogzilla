@@ -480,3 +480,312 @@ async fn multi_item_stac_cross_utm_dnbr_and_sar_log_ratio_all_routes() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn mosaic_dual_window_stac_catalog_and_validation() {
+    let dir = TestDir::new("mosaic_dual_window");
+    let p = dir.path();
+
+    // Overlapping scenes over WebMercator/WGS84 region [-122.2, 37.2, -122.0, 37.4]
+    // Plus a t1-only scene to test intersection (204/404) vs union (where(isfinite(...))).
+    let utm = CrsModel::from_epsg(32610).unwrap();
+    let (ox, oy) = lonlat_to_utm(32610, -122.2, 37.4);
+    let (ox_t1_only, oy_t1_only) = lonlat_to_utm(32610, -122.4, 37.4);
+    let n_px = 64 * 64;
+
+    let t1_low = p.join("t1_low.tif");
+    let t1_high = p.join("t1_high.tif");
+    let t1_only = p.join("t1_only.tif");
+    let t2_low = p.join("t2_low.tif");
+    let t2_high = p.join("t2_high.tif");
+
+    write_f32_projected_cog(&t1_low, 64, 64, 32610, ox, oy, 150.0, &vec![0.2f32; n_px]);
+    write_f32_projected_cog(&t1_high, 64, 64, 32610, ox, oy, 150.0, &vec![0.6f32; n_px]);
+    write_f32_projected_cog(&t1_only, 64, 64, 32610, ox_t1_only, oy_t1_only, 150.0, &vec![0.5f32; n_px]);
+    write_f32_projected_cog(&t2_low, 64, 64, 32610, ox, oy, 150.0, &vec![0.8f32; n_px]);
+    write_f32_projected_cog(&t2_high, 64, 64, 32610, ox, oy, 150.0, &vec![1.0f32; n_px]);
+
+    let wgs_main = utm.wgs84_bounds(
+        &cogzilla_raster::Affine2D { a: 150.0, b: 0.0, c: ox, d: 0.0, e: -150.0, f: oy },
+        None,
+        64,
+        64,
+    );
+    let wgs_t1_only = utm.wgs84_bounds(
+        &cogzilla_raster::Affine2D { a: 150.0, b: 0.0, c: ox_t1_only, d: 0.0, e: -150.0, f: oy_t1_only },
+        None,
+        64,
+        64,
+    );
+
+    let fc_path = p.join("catalog.json");
+    let fc_json = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "id": "t1_a",
+                "bbox": wgs_main,
+                "properties": {"datetime": "2024-06-10T12:00:00Z"},
+                "assets": {"visual": {"href": t1_low.to_str().unwrap()}}
+            },
+            {
+                "type": "Feature",
+                "id": "t1_b",
+                "bbox": wgs_main,
+                "properties": {"datetime": "2024-06-20T12:00:00Z"},
+                "assets": {"visual": {"href": t1_high.to_str().unwrap()}}
+            },
+            {
+                "type": "Feature",
+                "id": "t1_west",
+                "bbox": wgs_t1_only,
+                "properties": {"datetime": "2024-06-15T12:00:00Z"},
+                "assets": {"visual": {"href": t1_only.to_str().unwrap()}}
+            },
+            {
+                "type": "Feature",
+                "id": "t2_a",
+                "bbox": wgs_main,
+                "properties": {"datetime": "2024-09-10T12:00:00Z"},
+                "assets": {"visual": {"href": t2_low.to_str().unwrap()}}
+            },
+            {
+                "type": "Feature",
+                "id": "t2_b",
+                "bbox": wgs_main,
+                "properties": {"datetime": "2024-09-20T12:00:00Z"},
+                "assets": {"visual": {"href": t2_high.to_str().unwrap()}}
+            }
+        ]
+    });
+    fs::write(&fc_path, fc_json.to_string()).unwrap();
+    let fc_url = fc_path.to_str().unwrap();
+
+    // Legacy MosaicJSON catalog (must fail loud with 400 when temporal windows are used)
+    let mj_path = p.join("legacy.mosaicjson.json");
+    let mid_lon = 0.5 * (wgs_main[0] + wgs_main[2]);
+    let mid_lat = 0.5 * (wgs_main[1] + wgs_main[3]);
+    let z = 12u8;
+    let n_tiles = f64::from(1u32 << z);
+    let tx = ((mid_lon + 180.0) / 360.0 * n_tiles).floor() as u32;
+    let lat_rad = mid_lat.to_radians();
+    let ty = ((1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0
+        * n_tiles)
+        .floor() as u32;
+    let qk = cogzilla_server::catalog::tile_to_quadkey(z, tx, ty);
+    fs::write(
+        &mj_path,
+        json!({
+            "mosaicjson": "0.0.3",
+            "minzoom": 10,
+            "maxzoom": 14,
+            "quadkey_zoom": 12,
+            "bounds": wgs_main,
+            "tiles": { qk: [t1_low.to_str().unwrap()] }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let engine = test_engine();
+
+    // 1. Register the STAC FeatureCollection catalog under /mosaic/bi_cat/*
+    let reg_body = Bytes::from(
+        json!({
+            "name": "bi_cat",
+            "catalog": fc_json,
+        })
+        .to_string(),
+    );
+    let (st, _, _) = send(&engine, "POST", "/mosaic/register", Some(reg_body)).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. Per-window pixel_selection_a=lowest (0.2) vs pixel_selection_b=highest (1.0) -> diff = 0.8
+    let sub_w = wgs_main[0] + 0.01;
+    let sub_s = wgs_main[1] + 0.01;
+    let sub_e = wgs_main[2] - 0.01;
+    let sub_n = wgs_main[3] - 0.01;
+    let dt_q = "datetime_a=2024-06-01/2024-06-30&datetime_b=2024-09-01/2024-09-30";
+    let (st, hdrs, npy) = send(
+        &engine,
+        "GET",
+        &format!("/mosaicjson/bbox/{sub_w},{sub_s},{sub_e},{sub_n}/16x16.npy?url={fc_url}&{dt_q}&pixel_selection_a=lowest&pixel_selection_b=highest&expression=t2_b1-t1_b1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&npy));
+    let xa = hdrs.get("x-assets").unwrap().to_str().unwrap();
+    assert!(xa.contains("t1:") && xa.contains("t2:"), "expected t1:/t2: X-Assets, got {xa}");
+    let arr = decode_npy_f32_first_plane(&npy);
+    assert!((arr[128] - 0.8).abs() < 1e-4, "expected 1.0-0.2=0.8, got {}", arr[128]);
+
+    // 3. Registered /mosaic/bi_cat/tiles & ETag isolation between forward vs swapped windows
+    let (st, h_fwd, b_fwd) = send(
+        &engine,
+        "GET",
+        &format!("/mosaic/bi_cat/tiles/WebMercatorQuad/{z}/{tx}/{ty}.png?{dt_q}&pixel_selection=mean&expression=t2_b1-t1_b1&rescale=-1,1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(b_fwd.starts_with(b"\x89PNG"));
+    let (st, h_rev, b_rev) = send(
+        &engine,
+        "GET",
+        &format!("/mosaic/bi_cat/tiles/WebMercatorQuad/{z}/{tx}/{ty}.png?datetime_a=2024-09-01/2024-09-30&datetime_b=2024-06-01/2024-06-30&pixel_selection=mean&expression=t2_b1-t1_b1&rescale=-1,1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_ne!(h_fwd.get("etag"), h_rev.get("etag"));
+    assert_ne!(b_fwd, b_rev);
+
+    // 4. Point intersection vs Union with where(isfinite(...))
+    let (st, _, pt_body) = send(
+        &engine,
+        "GET",
+        &format!("/mosaicjson/point/{mid_lon},{mid_lat}?url={fc_url}&{dt_q}&pixel_selection=mean&expression=t2_b1-t1_b1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&pt_body));
+    let pt_json: Value = serde_json::from_slice(&pt_body).unwrap();
+    // mean(t2) = 0.9, mean(t1) = 0.4 -> 0.5
+    assert!((pt_json["values"][0].as_f64().unwrap() - 0.5).abs() < 1e-4);
+
+    let west_lon = 0.5 * (wgs_t1_only[0] + wgs_t1_only[2].min(wgs_main[0]));
+    let west_lat = 0.5 * (wgs_t1_only[1] + wgs_t1_only[3]);
+    let (st, _, _) = send(
+        &engine,
+        "GET",
+        &format!("/mosaicjson/point/{west_lon},{west_lat}?url={fc_url}&{dt_q}&expression=t2_b1-t1_b1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    let (st, _, union_pt) = send(
+        &engine,
+        "GET",
+        &format!("/mosaicjson/point/{west_lon},{west_lat}?url={fc_url}&{dt_q}&expression=where(isfinite(t2_b1),t2_b1-t1_b1,-t1_b1)"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let uj: Value = serde_json::from_slice(&union_pt).unwrap();
+    assert!((uj["values"][0].as_f64().unwrap() - (-0.5)).abs() < 1e-4);
+
+    // 5. POST /mosaicjson/points, /profile, /statistics, /feature.png
+    let pts_body = Bytes::from(json!({"coordinates": [[mid_lon, mid_lat]]}).to_string());
+    let (st, _, pts_res) = send(
+        &engine,
+        "POST",
+        &format!("/mosaicjson/points?url={fc_url}&{dt_q}&pixel_selection_a=highest&pixel_selection_b=lowest&expression=t2_b1-t1_b1"),
+        Some(pts_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pts_val: Value = serde_json::from_slice(&pts_res).unwrap();
+    // highest(t1)=0.6, lowest(t2)=0.8 -> 0.2
+    assert!((pts_val["values"][0][0].as_f64().unwrap() - 0.2).abs() < 1e-4);
+
+    let prof_body = Bytes::from(
+        json!({"type": "LineString", "coordinates": [[sub_w, mid_lat], [sub_e, mid_lat]]}).to_string(),
+    );
+    let (st, _, prof_res) = send(
+        &engine,
+        "POST",
+        &format!("/mosaicjson/profile?url={fc_url}&{dt_q}&samples=6&pixel_selection=mean&expression=t2_b1-t1_b1"),
+        Some(prof_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let prof_val: Value = serde_json::from_slice(&prof_res).unwrap();
+    assert!((prof_val["values"][3][0].as_f64().unwrap() - 0.5).abs() < 1e-3);
+
+    let poly_feat = Bytes::from(
+        json!({
+            "type": "Feature",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[sub_w, sub_s], [sub_e, sub_s], [sub_e, sub_n], [sub_w, sub_n], [sub_w, sub_s]]]
+            },
+            "properties": {}
+        })
+        .to_string(),
+    );
+    let (st, _, stats_res) = send(
+        &engine,
+        "POST",
+        &format!("/mosaicjson/statistics?url={fc_url}&{dt_q}&pixel_selection=mean&expression=t2_b1-t1_b1&max_size=32"),
+        Some(poly_feat.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sv: Value = serde_json::from_slice(&stats_res).unwrap();
+    let s_mean = sv["properties"]["statistics"]["b1"]["mean"].as_f64().unwrap();
+    assert!((s_mean - 0.5).abs() < 1e-3, "got {s_mean}");
+
+    let (st, _, feat_png) = send(
+        &engine,
+        "POST",
+        &format!("/mosaic/bi_cat/feature.png?{dt_q}&pixel_selection=mean&expression=t2_b1-t1_b1&rescale=0,1&max_size=32"),
+        Some(poly_feat),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(feat_png.starts_with(b"\x89PNG"));
+
+    // 6. Strict 400 validation guards
+    // Legacy MosaicJSON without per-scene timestamps -> 400
+    let mj_url = mj_path.to_str().unwrap();
+    let (st, _, _) = send(
+        &engine,
+        "GET",
+        &format!("/mosaicjson/point/{mid_lon},{mid_lat}?url={mj_url}&{dt_q}&expression=t2_b1-t1_b1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // rescale=auto on dual-window mosaic -> 400
+    let (st, _, _) = send(
+        &engine,
+        "GET",
+        &format!("/mosaic/bi_cat/tiles/WebMercatorQuad/{z}/{tx}/{ty}.png?{dt_q}&expression=t2_b1-t1_b1&rescale=auto"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Missing expression on dual-window mosaic -> 400
+    let (st, _, _) = send(
+        &engine,
+        "GET",
+        &format!("/mosaic/bi_cat/tiles/WebMercatorQuad/{z}/{tx}/{ty}.png?{dt_q}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // > 4 temporal windows -> 400/422; repeatable > 4 datetime= -> 400
+    let (st, _, _) = send(
+        &engine,
+        "GET",
+        &format!("/mosaic/bi_cat/tiles/WebMercatorQuad/{z}/{tx}/{ty}.png?url={fc_url}&datetime_a=2024-01-01/2024-01-31&datetime_b=2024-02-01/2024-02-28&datetime_c=2024-03-01/2024-03-31&datetime_d=2024-04-01/2024-04-30&datetime_e=2024-05-01/2024-05-31&expression=t2_b1-t1_b1"),
+        None,
+    )
+    .await;
+    assert!(matches!(st, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY), "got {st}");
+
+    let (st, _, _) = send(
+        &engine,
+        "GET",
+        &format!("/mosaic/bi_cat/tiles/WebMercatorQuad/{z}/{tx}/{ty}.png?url={fc_url}&datetime=2024-01-01/2024-01-31&datetime=2024-02-01/2024-02-28&datetime=2024-03-01/2024-03-31&datetime=2024-04-01/2024-04-30&datetime=2024-05-01/2024-05-31&expression=t2_b1-t1_b1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+

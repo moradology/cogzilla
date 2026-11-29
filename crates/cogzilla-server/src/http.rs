@@ -38,6 +38,7 @@ fn build_git_sha() -> Option<String> {
         None
     }
 }
+mod mosaic_bitemporal;
 mod mosaicjson;
 mod paint;
 mod pmtiles;
@@ -456,6 +457,11 @@ fn route_supports_pixel_selection(segs: &[&str]) -> bool {
     match segs {
         ["mosaic", "tiles", ..] => true,
         ["mosaic", _, "tiles", ..] => true,
+        ["mosaic", _, "bbox", _] => true,
+        ["mosaic", _, "bbox", _, seg] if *seg != "assets" => true,
+        ["mosaic", _, s] if *s == "feature" || s.starts_with("feature.") => true,
+        ["mosaic", _, "feature", ..] => true,
+        ["mosaic", _, "statistics" | "points" | "profile"] => true,
         ["mosaicjson", "tiles", .., "assets"] => false,
         ["mosaicjson", "tiles", ..] => true,
         ["mosaicjson", "bbox", _] => true,
@@ -577,7 +583,9 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
                     "parameter '{k}' is only supported on /cog/statistics and /stac/statistics routes"
                 ));
             }
-        if !(segs[0] == "cog" || (segs[0] == "stac" && route("statistics")))
+        if !(segs[0] == "cog"
+            || (segs[0] == "stac" && route("statistics"))
+            || (segs[0] == "mosaicjson" && route("statistics") && pq.has_temporal_windows()))
             && let Some(k) = has(&["expression", "expr", "index"]) {
                 return Err(format!(
                     "parameter '{k}' is only supported on /cog/statistics and /stac/statistics routes"
@@ -6506,20 +6514,50 @@ where
             "pgSTAC routes (/searches, /collections) are disabled in this build (pgstac feature off)",
         ));
     }
-    if pq.keys.iter().any(|k| k == "pixel_selection") && !route_supports_pixel_selection(&segs) {
+    let supports_ps = route_supports_pixel_selection(&segs)
+        || (pq.has_temporal_windows()
+            && matches!(
+                segs.as_slice(),
+                ["mosaicjson" | "mosaic", "point", _] | ["mosaic", _, "point", _]
+            ));
+    let has_ps_key = pq
+        .keys
+        .iter()
+        .any(|k| matches!(k.as_str(), "pixel_selection" | "pixel_selection_a" | "pixel_selection_b" | "pixel_selection_c" | "pixel_selection_d"));
+    if has_ps_key && !supports_ps {
         return Ok(json_error_resp(
             StatusCode::BAD_REQUEST,
             "parameter 'pixel_selection' is only supported on mosaic tiles, bbox, feature, and statistics routes",
         ));
     }
+    let any_quality_sel = pq.pixel_selection.accepts_quality_expr()
+        || [
+            pq.pixel_selection_a,
+            pq.pixel_selection_b,
+            pq.pixel_selection_c,
+            pq.pixel_selection_d,
+        ]
+        .into_iter()
+        .flatten()
+        .any(Selection::accepts_quality_expr);
+    let any_requires_quality = pq.pixel_selection.requires_quality_expr()
+        || [
+            pq.pixel_selection_a,
+            pq.pixel_selection_b,
+            pq.pixel_selection_c,
+            pq.pixel_selection_d,
+        ]
+        .into_iter()
+        .flatten()
+        .any(Selection::requires_quality_expr);
     if pq.keys.iter().any(|k| k == "quality_expr") {
-        if !route_supports_pixel_selection(&segs) {
+        if !supports_ps {
             return Ok(json_error_resp(
                 StatusCode::BAD_REQUEST,
                 "parameter 'quality_expr' is only supported on mosaic tiles, bbox, feature, and statistics routes",
             ));
         }
-        if !pq.pixel_selection.accepts_quality_expr() {
+        if !any_quality_sel {
             return Ok(json_error_resp(
                 StatusCode::BAD_REQUEST,
                 &format!(
@@ -6528,7 +6566,7 @@ where
                 ),
             ));
         }
-    } else if pq.pixel_selection.requires_quality_expr() && route_supports_pixel_selection(&segs) {
+    } else if any_requires_quality && supports_ps {
         return Ok(json_error_resp(
             StatusCode::BAD_REQUEST,
             &format!(

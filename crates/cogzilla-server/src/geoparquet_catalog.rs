@@ -93,6 +93,8 @@ struct QueryCacheKey {
     cols: u32,
     rows: u32,
     mercator: bool,
+    dt_start_ns: Option<i128>,
+    dt_end_ns: Option<i128>,
 }
 
 struct BoundedQueryCache {
@@ -244,10 +246,25 @@ impl GeoparquetCatalog {
         wgs84_bbox: [f64; 4],
         grid: Option<SampleGrid>,
     ) -> Result<Vec<String>, EngineError> {
+        self.query_wgs84_filtered(wgs84_bbox, None, grid).await
+    }
+
+    pub async fn query_wgs84_filtered(
+        &self,
+        wgs84_bbox: [f64; 4],
+        range: Option<&crate::catalog::DatetimeRange>,
+        grid: Option<SampleGrid>,
+    ) -> Result<Vec<String>, EngineError> {
         let [west, south, east, north] = wgs84_bbox;
         if !(west < east && south < north && [west, south, east, north].iter().all(|v| v.is_finite()))
         {
             return Ok(Vec::new());
+        }
+        if range.is_some() && self.datetime_leaf.is_none() {
+            return Err(EngineError::BadRequest(
+                "GeoParquet catalog has no 'datetime' column for temporal window filtering"
+                    .into(),
+            ));
         }
 
         let grid_spec = grid.unwrap_or(SampleGrid {
@@ -263,6 +280,8 @@ impl GeoparquetCatalog {
             cols: grid_spec.cols,
             rows: grid_spec.rows,
             mercator: grid_spec.mercator_rows,
+            dt_start_ns: range.and_then(|r| r.start_ns),
+            dt_end_ns: range.and_then(|r| r.end_ns),
         };
         if let Some(hit) = self.query_cache.lock().unwrap().get(&cache_key) {
             return Ok(hit);
@@ -280,7 +299,9 @@ impl GeoparquetCatalog {
         let surviving = self.surviving_row_group_indices(wgs84_bbox);
         let mut collected: Vec<(Option<String>, String, Option<Vec<Polygon>>)> = Vec::new();
         let mut uris_fast: Vec<String> = Vec::new();
-        let use_early_exit = !self.opts.sort_by_datetime && cover.is_some();
+        let need_datetime = self.opts.sort_by_datetime || range.is_some();
+        let use_early_exit =
+            !self.opts.sort_by_datetime && (range.is_none() || grid.is_some()) && cover.is_some();
 
         for rg_idx in surviving {
             let rg = &self.meta.row_groups[rg_idx];
@@ -296,7 +317,7 @@ impl GeoparquetCatalog {
             if let Some(gl) = self.geometry_leaf {
                 leaf_indices.push(gl);
             }
-            if self.opts.sort_by_datetime
+            if need_datetime
                 && let Some(dl) = self.datetime_leaf
             {
                 leaf_indices.push(dl);
@@ -392,26 +413,54 @@ impl GeoparquetCatalog {
                 Some(dc) => dc.into_flat_bytes().map_err(parse_err)?,
                 None => vec![None; n_rows],
             };
-            let datetimes = if self.opts.sort_by_datetime {
-                match self.datetime_leaf.and_then(|li| col_map.remove(&li)) {
-                    Some(dc) => match dc.values {
-                        cogzilla_parquet::TypedValues::ByteArray(_) => {
-                            dc.into_flat_strings().map_err(parse_err)?
-                        }
-                        cogzilla_parquet::TypedValues::Int64(_)
-                        | cogzilla_parquet::TypedValues::Int32(_) => dc
-                            .into_flat_i64()
-                            .map_err(parse_err)?
-                            .into_iter()
-                            .map(|v| v.map(|n| format!("{n:020}")))
-                            .collect(),
-                        _ => vec![None; n_rows],
-                    },
-                    None => vec![None; n_rows],
-                }
-            } else {
-                vec![None; n_rows]
-            };
+            let (datetimes, dt_intervals): (Vec<Option<String>>, Vec<Option<(i128, i128)>>) =
+                if need_datetime {
+                    match self.datetime_leaf.and_then(|li| col_map.remove(&li)) {
+                        Some(dc) => match dc.values {
+                            cogzilla_parquet::TypedValues::ByteArray(_) => {
+                                let strs = dc.into_flat_strings().map_err(parse_err)?;
+                                let ivs = if range.is_some() {
+                                    strs.iter()
+                                        .map(|s| {
+                                            s.as_deref().and_then(|txt| {
+                                                crate::catalog::parse_iso_datetime_bounds_ns(txt)
+                                                    .ok()
+                                            })
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                (strs, ivs)
+                            }
+                            cogzilla_parquet::TypedValues::Int64(_)
+                            | cogzilla_parquet::TypedValues::Int32(_) => {
+                                let ints = dc.into_flat_i64().map_err(parse_err)?;
+                                let ivs = if range.is_some() {
+                                    ints.iter()
+                                        .map(|v| {
+                                            v.map(|n| {
+                                                let ns = crate::catalog::epoch_int_to_ns(n);
+                                                (ns, ns)
+                                            })
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                let strs = ints
+                                    .into_iter()
+                                    .map(|v| v.map(|n| format!("{n:020}")))
+                                    .collect();
+                                (strs, ivs)
+                            }
+                            _ => (vec![None; n_rows], Vec::new()),
+                        },
+                        None => (vec![None; n_rows], Vec::new()),
+                    }
+                } else {
+                    (vec![None; n_rows], Vec::new())
+                };
 
             let colls = if !self.opts.collections.is_empty() {
                 match self.collection_leaf.and_then(|li| col_map.remove(&li)) {
@@ -431,6 +480,15 @@ impl GeoparquetCatalog {
                         .get(row)
                         .and_then(|o| o.as_deref())
                         .is_some_and(|c| self.opts.collections.iter().any(|want| want == c))
+                {
+                    continue;
+                }
+                if let Some(dt_range) = range
+                    && !dt_intervals
+                        .get(row)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|iv| dt_range.intersects(iv))
                 {
                     continue;
                 }
@@ -595,6 +653,23 @@ impl SceneCatalog for GeoparquetCatalog {
             let (west, south) = mercator_to_lonlat_deg(min_x, min_y);
             let (east, north) = mercator_to_lonlat_deg(max_x, max_y);
             self.query_wgs84([west, south, east, north], grid).await
+        })
+    }
+
+    fn query_bbox_3857_in_datetime_async<'a>(
+        &'a self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        range: &'a crate::catalog::DatetimeRange,
+        grid: Option<SampleGrid>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, EngineError>> + Send + 'a>> {
+        Box::pin(async move {
+            let (west, south) = mercator_to_lonlat_deg(min_x, min_y);
+            let (east, north) = mercator_to_lonlat_deg(max_x, max_y);
+            self.query_wgs84_filtered([west, south, east, north], Some(range), grid)
+                .await
         })
     }
 

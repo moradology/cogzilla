@@ -1305,10 +1305,8 @@ pub(crate) fn plan_multi_epoch_stac(
                         epoch: te,
                         asset,
                         ..
-                    } if *te == epoch => {
-                        if !epoch_assets.contains(asset) {
-                            epoch_assets.push(asset.clone());
-                        }
+                    } if *te == epoch && !epoch_assets.contains(asset) => {
+                        epoch_assets.push(asset.clone());
                     }
                     EpochToken::Positional { epoch: te, .. } if *te == epoch => {
                         if item.assets.len() == 1 {
@@ -1746,6 +1744,78 @@ pub(crate) fn finalize_multi_epoch_expr(
         rewritten_expr,
         slot_descriptions,
     ))
+}
+
+/// Pre-inspect a dual/multi-window mosaic expression before reading any scene rasters.
+/// Validates epoch bounds (`1..=n_epochs`), rejects bare unqualified `b1`/`b2` tokens when
+/// `n_epochs > 1`, and returns `(footprint_mode, sorted_referenced_epochs)`.
+pub(crate) fn inspect_temporal_window_expr(
+    expr: &str,
+    n_epochs: usize,
+) -> Result<(EpochFootprintMode, Vec<usize>), EngineError> {
+    if n_epochs == 0 || n_epochs > MAX_STAC_EPOCHS {
+        return Err(EngineError::BadRequest(format!(
+            "temporal window count ({n_epochs}) must be in 1..={MAX_STAC_EPOCHS}"
+        )));
+    }
+    let bytes = expr.as_bytes();
+    let mut dummy = String::with_capacity(expr.len());
+    let mut referenced_epochs: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+        if !prev_is_ident && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+            if let Some((epoch, prefix_len)) = parse_epoch_prefix(&expr[i..]) {
+                if epoch == 0 || epoch > n_epochs {
+                    return Err(EngineError::BadRequest(format!(
+                        "expression references temporal window t{epoch}, but only {n_epochs} windows were provided"
+                    )));
+                }
+                if !referenced_epochs.contains(&epoch) {
+                    referenced_epochs.push(epoch);
+                }
+                dummy.push_str("b1");
+                i += prefix_len;
+                while i < bytes.len() && is_ident_byte(bytes[i]) {
+                    i += 1;
+                }
+                continue;
+            }
+            let mut j = i + 1;
+            while j < bytes.len() && is_ident_byte(bytes[j]) {
+                j += 1;
+            }
+            let ident = &expr[i..j];
+            let mut ws = j;
+            while ws < bytes.len() && bytes[ws].is_ascii_whitespace() {
+                ws += 1;
+            }
+            let is_call = bytes.get(ws) == Some(&b'(');
+            if n_epochs > 1 && !is_call && !is_known_expr_keyword(ident) {
+                let is_bare_band = ident
+                    .strip_prefix(['b', 'B'])
+                    .is_some_and(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()));
+                if is_bare_band {
+                    return Err(EngineError::BadRequest(format!(
+                        "dual-window mosaic expression must qualify band '{ident}' with a window prefix (e.g. t1_{ident}, t2_{ident})"
+                    )));
+                }
+            }
+            dummy.push_str(ident);
+            i = j;
+            continue;
+        }
+        let ch = expr[i..].chars().next().unwrap();
+        dummy.push(ch);
+        i += ch.len_utf8();
+    }
+    if referenced_epochs.is_empty() {
+        referenced_epochs = (1..=n_epochs).collect();
+    } else {
+        referenced_epochs.sort_unstable();
+    }
+    let mode = classify_footprint_mode_and_validate(&dummy)?;
+    Ok((mode, referenced_epochs))
 }
 
 /// Rewrite a dual/multi-window mosaic expression (`t{e}_b{k}`, or `t{e}_{asset}[_b{k}]` when
