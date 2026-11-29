@@ -26,8 +26,8 @@ pub use aimd::{AimdLimiter, AimdPermit, AimdSnapshot};
 pub use config::{Config, ConfigWarning};
 
 pub use catalog::{
-    InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry, load_catalog_json_file,
-    load_catalog_json_str, tile_to_quadkey, wgs84_bbox_to_3857,
+    CatalogQuery, CatalogScene, InMemoryCatalog, MosaicJsonCatalog, SceneCatalog, SceneEntry,
+    load_catalog_json_file, load_catalog_json_str, tile_to_quadkey, wgs84_bbox_to_3857,
 };
 pub use engine::{
     BandRequest, EngineBootConfig, EngineError, EngineStats, TileEngine, TileRequest,
