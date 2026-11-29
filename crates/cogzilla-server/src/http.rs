@@ -2012,20 +2012,11 @@ fn build_band_request(
                     math: dem_math,
                 });
             }
-            AlgorithmId::Lee | AlgorithmId::GammaMap => {
-                let algorithm = match def.id {
-                    AlgorithmId::Lee => cogzilla_kernel::SpeckleAlgorithm::Lee {
-                        window: pq.speckle_window,
-                        looks: pq.speckle_looks,
-                        to_db: pq.speckle_to_db,
-                    },
-                    AlgorithmId::GammaMap => cogzilla_kernel::SpeckleAlgorithm::GammaMap {
-                        window: pq.speckle_window,
-                        looks: pq.speckle_looks,
-                        to_db: pq.speckle_to_db,
-                    },
-                    _ => unreachable!(),
-                };
+            AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
+                let algorithm = def
+                    .id
+                    .to_speckle_algorithm(pq.speckle_window, pq.speckle_looks, pq.speckle_to_db)
+                    .expect("speckle AlgorithmId");
                 let post = match pq.expr_raw.as_deref() {
                     Some(raw) => {
                         let Some(preset) = SpectralExpr::from_str_opt(raw) else {

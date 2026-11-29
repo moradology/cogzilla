@@ -132,6 +132,12 @@ struct KernelScratch {
     sat_sum: Vec<f64>,
     sat_sq: Vec<f64>,
     sat_cnt: Vec<u32>,
+    diag_sw_sum: Vec<f64>,
+    diag_sw_sq: Vec<f64>,
+    diag_sw_cnt: Vec<u32>,
+    diag_nw_sum: Vec<f64>,
+    diag_nw_sq: Vec<f64>,
+    diag_nw_cnt: Vec<u32>,
 }
 
 impl KernelScratch {
@@ -144,6 +150,12 @@ impl KernelScratch {
             sat_sum: Vec::new(),
             sat_sq: Vec::new(),
             sat_cnt: Vec::new(),
+            diag_sw_sum: Vec::new(),
+            diag_sw_sq: Vec::new(),
+            diag_sw_cnt: Vec::new(),
+            diag_nw_sum: Vec::new(),
+            diag_nw_sq: Vec::new(),
+            diag_nw_cnt: Vec::new(),
         }
     }
 }

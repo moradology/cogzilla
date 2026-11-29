@@ -1512,16 +1512,17 @@ impl ZarrRenderSpec {
                     AlgorithmId::Ceil => ZarrAlg::Ceil,
                     AlgorithmId::Floor => ZarrAlg::Floor,
                     AlgorithmId::Bitonal => ZarrAlg::Bitonal { threshold: q.threshold },
-                    AlgorithmId::Lee => ZarrAlg::Speckle(cogzilla_kernel::SpeckleAlgorithm::Lee {
-                        window: q.speckle_window,
-                        looks: q.speckle_looks,
-                        to_db: q.speckle_to_db,
-                    }),
-                    AlgorithmId::GammaMap => ZarrAlg::Speckle(cogzilla_kernel::SpeckleAlgorithm::GammaMap {
-                        window: q.speckle_window,
-                        looks: q.speckle_looks,
-                        to_db: q.speckle_to_db,
-                    }),
+                    AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
+                        ZarrAlg::Speckle(
+                            def.id
+                                .to_speckle_algorithm(
+                                    q.speckle_window,
+                                    q.speckle_looks,
+                                    q.speckle_to_db,
+                                )
+                                .expect("speckle AlgorithmId"),
+                        )
+                    }
                     _ => {
                         return Err(ZarrError::InvalidSelection {
                             detail: format!("algorithm '{name}' is not supported on single-band /zarr/*"),
@@ -3510,14 +3511,7 @@ fn encode_zarr_plane_with_halo(
     let (speckle_pre, speckle_rescale): (Option<Vec<f32>>, Option<(f32, f32)>) =
         if let Some(ZarrAlg::Speckle(alg)) = spec.alg {
             let filter_alg = if spec.expr.is_some() && alg.to_db() {
-                match alg {
-                    cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, .. } => {
-                        cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, to_db: false }
-                    }
-                    cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, .. } => {
-                        cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, to_db: false }
-                    }
-                }
+                alg.with_to_db(false)
             } else {
                 alg
             };

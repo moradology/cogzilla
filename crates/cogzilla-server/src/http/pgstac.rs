@@ -4781,17 +4781,15 @@ impl BandAlgorithm {
             }
             // Handled out-of-band as `(b2 - b1) / (b2 + b1)` band math when `expression` is absent.
             AlgorithmId::NormalizedIndex => return Ok(None),
-            AlgorithmId::Lee => {
+            AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
                 let window = number("window", 7.0).clamp(3.0, 15.0) as u8;
                 let looks = number("looks", 1.0).max(0.25) as f32;
                 let to_db = super::algorithm_params::boolean(params, "to_db").unwrap_or(false);
-                Self::Speckle(cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, to_db })
-            }
-            AlgorithmId::GammaMap => {
-                let window = number("window", 7.0).clamp(3.0, 15.0) as u8;
-                let looks = number("looks", 1.0).max(0.25) as f32;
-                let to_db = super::algorithm_params::boolean(params, "to_db").unwrap_or(false);
-                Self::Speckle(cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, to_db })
+                Self::Speckle(
+                    def.id
+                        .to_speckle_algorithm(window, looks, to_db)
+                        .expect("speckle AlgorithmId"),
+                )
             }
         }))
     }

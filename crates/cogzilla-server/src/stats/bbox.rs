@@ -2605,14 +2605,7 @@ async fn render_bbox_core(
              -> Vec<Vec<f32>> {
                 let halo = algorithm.halo_pixels();
                 let filter_alg = if post.is_some() && algorithm.to_db() {
-                    match algorithm {
-                        cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, .. } => {
-                            cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, to_db: false }
-                        }
-                        cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, .. } => {
-                            cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, to_db: false }
-                        }
-                    }
+                    algorithm.with_to_db(false)
                 } else {
                     algorithm
                 };

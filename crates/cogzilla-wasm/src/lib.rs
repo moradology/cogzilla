@@ -183,6 +183,9 @@ pub fn parse_speckle_alg(opts: &RenderOptions) -> Option<SpeckleAlgorithm> {
     match name.as_str() {
         "lee" => Some(SpeckleAlgorithm::Lee { window, looks, to_db }),
         "gamma_map" => Some(SpeckleAlgorithm::GammaMap { window, looks, to_db }),
+        "refined_lee" | "refinedlee" | "refined-lee" => {
+            Some(SpeckleAlgorithm::RefinedLee { window, looks, to_db })
+        }
         _ => None,
     }
 }

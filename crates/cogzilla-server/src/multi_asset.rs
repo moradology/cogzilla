@@ -561,14 +561,7 @@ pub(crate) async fn render_mixed_raster_bbox(
     let speckle_cfg = match bands {
         BandRequest::Speckle { algorithm, post, .. } => {
             let filter_alg = if post.is_some() && algorithm.to_db() {
-                match *algorithm {
-                    cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, .. } => {
-                        cogzilla_kernel::SpeckleAlgorithm::Lee { window, looks, to_db: false }
-                    }
-                    cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, .. } => {
-                        cogzilla_kernel::SpeckleAlgorithm::GammaMap { window, looks, to_db: false }
-                    }
-                }
+                algorithm.with_to_db(false)
             } else {
                 *algorithm
             };
