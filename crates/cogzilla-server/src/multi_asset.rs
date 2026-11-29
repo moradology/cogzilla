@@ -751,43 +751,69 @@ pub(crate) async fn render_mixed_raster_bbox(
                 }
                 None => get_plane(*band_1based).to_vec(),
             };
-            let dx = ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64))
-                .abs()
-                .max(1e-12);
-            let dy = ((eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64))
-                .abs()
-                .max(1e-12);
-            let inv_dx = (1.0 / dx) as f32;
-            let inv_dy = (1.0 / dy) as f32;
-            let mut out = vec![f32::NAN; w * h];
-            for row in 0..h {
-                for col in 0..w {
-                    let idx = row * w + col;
-                    let at = |r: isize, c: isize| -> f32 {
-                        if r >= 0 && (r as usize) < h && c >= 0 && (c as usize) < w {
-                            base[(r as usize) * w + (c as usize)]
-                        } else {
-                            f32::NAN
-                        }
-                    };
-                    let ri = row as isize;
-                    let ci = col as isize;
-                    let stencil = cogzilla_kernel::DemStencil3x3 {
-                        nw: at(ri - 1, ci - 1),
-                        n: at(ri - 1, ci),
-                        ne: at(ri - 1, ci + 1),
-                        w: at(ri, ci - 1),
-                        c: base[idx],
-                        e: at(ri, ci + 1),
-                        sw: at(ri + 1, ci - 1),
-                        s: at(ri + 1, ci),
-                        se: at(ri + 1, ci + 1),
-                    };
-                    out[idx] = cogzilla_kernel::eval_dem_stencil(
-                        stencil, inv_dx, inv_dy, *algorithm,
-                    );
+            let (dx_m, dy_m) = if algorithm.needs_ground_meters() {
+                crate::engine::ground_pixel_size_m(eff_crs, eff_bbox, w, h)
+            } else {
+                (
+                    ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64))
+                        .abs()
+                        .max(1e-12) as f32,
+                    ((eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64))
+                        .abs()
+                        .max(1e-12) as f32,
+                )
+            };
+            let resolved = algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
+            let out = if resolved.is_hydrology()
+                || matches!(resolved, cogzilla_raster::DemAlgorithm::Tpi { radius, .. } if radius > 1)
+            {
+                let halo = resolved.halo_pixels() as usize;
+                let rw = w + 2 * halo;
+                let rh = h + 2 * halo;
+                let mut padded = vec![f32::NAN; rw * rh];
+                for py in 0..h {
+                    for px in 0..w {
+                        padded[(py + halo) * rw + (px + halo)] = base[py * w + px];
+                    }
                 }
-            }
+                cogzilla_kernel::eval_windowed_dem(
+                    &mut padded, w, h, halo, dx_m, dy_m, resolved,
+                )
+                .expect("windowed DEM dispatch")
+            } else {
+                let inv_dx = 1.0 / dx_m.max(1e-9);
+                let inv_dy = 1.0 / dy_m.max(1e-9);
+                let mut out = vec![f32::NAN; w * h];
+                for row in 0..h {
+                    for col in 0..w {
+                        let idx = row * w + col;
+                        let at = |r: isize, c: isize| -> f32 {
+                            if r >= 0 && (r as usize) < h && c >= 0 && (c as usize) < w {
+                                base[(r as usize) * w + (c as usize)]
+                            } else {
+                                f32::NAN
+                            }
+                        };
+                        let ri = row as isize;
+                        let ci = col as isize;
+                        let stencil = cogzilla_kernel::DemStencil3x3 {
+                            nw: at(ri - 1, ci - 1),
+                            n: at(ri - 1, ci),
+                            ne: at(ri - 1, ci + 1),
+                            w: at(ri, ci - 1),
+                            c: base[idx],
+                            e: at(ri, ci + 1),
+                            sw: at(ri + 1, ci - 1),
+                            s: at(ri + 1, ci),
+                            se: at(ri + 1, ci + 1),
+                        };
+                        out[idx] = cogzilla_kernel::eval_dem_stencil(
+                            stencil, inv_dx, inv_dy, resolved,
+                        );
+                    }
+                }
+                out
+            };
             Some(out)
         }
         _ => None,

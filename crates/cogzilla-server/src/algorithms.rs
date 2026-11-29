@@ -25,6 +25,10 @@ pub enum AlgorithmId {
     Tri,
     Roughness,
     Tpi,
+    Twi,
+    Spi,
+    D8Flow,
+    DInf,
     Terrarium,
     TerrainRgb,
     NormalizedIndex,
@@ -594,6 +598,79 @@ const TPI_PARAMS: &[ParamDef] = &[
         max: 1.0,
     },
 ];
+
+const FLOW_METHODS: &[&str] = &["d_inf", "mfd", "d8"];
+const D8_CONVENTIONS: &[&str] = &["esri", "tau_dem"];
+
+const HYDROLOGY_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "halo",
+        title: "Halo",
+        description: Some("Priority-Flood conditioning halo radius in pixels (0..=128)"),
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(64),
+        min: 0.0,
+        max: 128.0,
+    },
+    ParamDef {
+        name: "method",
+        title: "Flow Method",
+        description: Some("Flow-partitioning method: d_inf (Tarboton 1997), mfd (Quinn 1991), or d8"),
+        kind: ParamKind::Enum(FLOW_METHODS),
+        default: ParamDefault::Str("d_inf"),
+        min: 0.0,
+        max: 0.0,
+    },
+    ParamDef {
+        name: "min_slope",
+        title: "Min Slope",
+        description: Some("Flat-slope tan(beta) floor preventing TWI divergence on alluvial plains"),
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(1e-4),
+        min: 1e-6,
+        max: 0.1,
+    },
+    ParamDef {
+        name: "z_exaggeration",
+        title: "Z Exaggeration",
+        description: None,
+        kind: ParamKind::Float,
+        default: ParamDefault::Float(1.0),
+        min: 1e-6,
+        max: 1_000_000.0,
+    },
+];
+
+const D8_FLOW_PARAMS: &[ParamDef] = &[
+    ParamDef {
+        name: "halo",
+        title: "Halo",
+        description: Some("Priority-Flood conditioning halo radius in pixels (0..=128)"),
+        kind: ParamKind::Int,
+        default: ParamDefault::Int(64),
+        min: 0.0,
+        max: 128.0,
+    },
+    ParamDef {
+        name: "convention",
+        title: "Convention",
+        description: Some("D8 flow-direction integer convention: esri (1..=128 CW from East) or tau_dem (1..=8 CCW from East)"),
+        kind: ParamKind::Enum(D8_CONVENTIONS),
+        default: ParamDefault::Str("esri"),
+        min: 0.0,
+        max: 0.0,
+    },
+];
+
+const D_INF_PARAMS: &[ParamDef] = &[ParamDef {
+    name: "halo",
+    title: "Halo",
+    description: Some("Priority-Flood conditioning halo radius in pixels (0..=128)"),
+    kind: ParamKind::Int,
+    default: ParamDefault::Int(64),
+    min: 0.0,
+    max: 128.0,
+}];
 
 const TERRARIUM_PARAMS: &[ParamDef] = &[ParamDef {
     name: "nodata_height",
@@ -1193,6 +1270,70 @@ pub const ALGORITHMS: &[AlgorithmDef] = &[
         kind: AlgorithmKind::BandMath,
         params: PANSHARPEN_PARAMS,
     },
+    AlgorithmDef {
+        id: AlgorithmId::Twi,
+        name: "twi",
+        aliases: &[],
+        title: "Topographic Wetness Index",
+        pydantic_name: Some("Twi"),
+        description: "Calculate Topographic Wetness Index ln(a / max(tan(beta), min_slope)) using Priority-Flood conditioning and ground-metre cell spacing.",
+        input_bands: Some(1),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: None,
+        out_max: None,
+        dem_margin: None,
+        kind: AlgorithmKind::Dem,
+        params: HYDROLOGY_PARAMS,
+    },
+    AlgorithmDef {
+        id: AlgorithmId::Spi,
+        name: "spi",
+        aliases: &[],
+        title: "Stream Power Index",
+        pydantic_name: Some("Spi"),
+        description: "Calculate Stream Power Index (a * tan(beta)) using Priority-Flood conditioning and ground-metre cell spacing.",
+        input_bands: Some(1),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: Some(0.0),
+        out_max: None,
+        dem_margin: None,
+        kind: AlgorithmKind::Dem,
+        params: HYDROLOGY_PARAMS,
+    },
+    AlgorithmDef {
+        id: AlgorithmId::D8Flow,
+        name: "d8_flow",
+        aliases: &["d8"],
+        title: "D8 Flow Direction",
+        pydantic_name: Some("D8Flow"),
+        description: "Calculate steepest-descent D8 flow direction code (ESRI powers of two or TauDEM 1..=8; 0 for pits/outlets).",
+        input_bands: Some(1),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: Some(0.0),
+        out_max: Some(128.0),
+        dem_margin: None,
+        kind: AlgorithmKind::Dem,
+        params: D8_FLOW_PARAMS,
+    },
+    AlgorithmDef {
+        id: AlgorithmId::DInf,
+        name: "d_inf",
+        aliases: &["dinf"],
+        title: "D-Infinity Flow Direction",
+        pydantic_name: Some("DInf"),
+        description: "Calculate Tarboton (1997) D-infinity continuous steepest-descent flow angle in [0, 2*pi) radians CCW from East.",
+        input_bands: Some(1),
+        out_bands: Some(1),
+        out_dtype: OutputDtype::Fixed(SampleType::Float32),
+        out_min: Some(0.0),
+        out_max: Some(std::f64::consts::TAU),
+        dem_margin: None,
+        kind: AlgorithmKind::Dem,
+        params: D_INF_PARAMS,
+    },
 ];
 
 /// Canonical list of advertised algorithm names, derived from [`ALGORITHMS`].
@@ -1226,6 +1367,10 @@ pub const SUPPORTED_ALGORITHMS: &[&str] = &[
     ALGORITHMS[26].name,
     ALGORITHMS[27].name,
     ALGORITHMS[28].name,
+    ALGORITHMS[29].name,
+    ALGORITHMS[30].name,
+    ALGORITHMS[31].name,
+    ALGORITHMS[32].name,
 ];
 
 /// Look up an algorithm definition by canonical name or alias (ASCII case-insensitive).
@@ -1327,5 +1472,21 @@ mod tests {
             curv["parameters"]["kind"]["enum"],
             json!(["mean", "profile", "planform", "tangential", "gaussian"])
         );
+
+        let twi = get_algorithm_json("twi").unwrap();
+        assert_eq!(twi["outputs"]["dtype"], "float32");
+        assert_eq!(twi["outputs"]["nbands"], 1);
+        assert_eq!(twi["parameters"]["halo"]["default"], 64);
+        assert_eq!(twi["parameters"]["halo"]["maximum"], 128);
+        assert_eq!(twi["parameters"]["method"]["default"], "d_inf");
+        assert_eq!(twi["parameters"]["method"]["enum"], json!(["d_inf", "mfd", "d8"]));
+        assert_eq!(twi["parameters"]["min_slope"]["default"], 1e-4);
+
+        let d8 = get_algorithm_json("d8_flow").unwrap();
+        assert_eq!(d8["outputs"]["dtype"], "float32");
+        assert_eq!(d8["parameters"]["convention"]["default"], "esri");
+        assert_eq!(d8["parameters"]["convention"]["enum"], json!(["esri", "tau_dem"]));
+        assert_eq!(get_algorithm_json("d_inf").unwrap()["outputs"]["dtype"], "float32");
+        assert_eq!(get_algorithm_json("spi").unwrap()["outputs"]["min"], json!([0.0]));
     }
 }

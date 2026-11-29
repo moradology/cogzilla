@@ -1274,6 +1274,89 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
             assert!(max_seam_err < 1e-3, "TPI(r=16) HTTP tile-boundary seam error: {max_seam_err}");
         }
 
+        // Local hydrology & flow-routing suite (#798): twi, spi, d8_flow, d_inf.
+        {
+            let twi_meta = get_json(&client, format!("{base}/algorithms/twi")).await;
+            assert_eq!(twi_meta["outputs"]["dtype"], "float32");
+            assert_eq!(twi_meta["parameters"]["halo"]["default"], 64);
+            assert_eq!(twi_meta["parameters"]["halo"]["maximum"], 128);
+            assert_eq!(
+                twi_meta["parameters"]["method"]["enum"],
+                serde_json::json!(["d_inf", "mfd", "d8"])
+            );
+
+            let bad_halo = client
+                .get(format!(
+                    "{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&algorithm=twi&algorithm_params=%7B%22halo%22%3A129%7D"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad_halo.status(), 400);
+
+            let bad_conv = client
+                .get(format!(
+                    "{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&algorithm=d8_flow&algorithm_params=%7B%22convention%22%3A%22bad%22%7D"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(bad_conv.status(), 400);
+
+            for (label, qs) in [
+                ("twi", "algorithm=twi&algorithm_params=%7B%22halo%22%3A32%7D"),
+                ("spi", "algorithm=spi&algorithm_params=%7B%22halo%22%3A32%2C%22method%22%3A%22mfd%22%7D"),
+                ("d8_flow", "algorithm=d8_flow&algorithm_params=%7B%22halo%22%3A32%2C%22convention%22%3A%22tau_dem%22%7D"),
+                ("d_inf", "algorithm=d_inf&algorithm_params=%7B%22halo%22%3A32%7D"),
+            ] {
+                let png_r = client
+                    .get(format!(
+                        "{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&{qs}&colormap_name=viridis"
+                    ))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(png_r.status(), 200, "{label} .png failed");
+                let png_b = png_r.bytes().await.unwrap();
+                assert_eq!(&png_b[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+                let npy_r = client
+                    .get(format!(
+                        "{base}/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={merc_url}&{qs}"
+                    ))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(npy_r.status(), 200, "{label} .npy failed");
+                let npy_b = npy_r.bytes().await.unwrap();
+                let hdr_end = npy_b.iter().position(|&b| b == b'\n').unwrap() + 1;
+                let hdr = std::str::from_utf8(&npy_b[10..hdr_end]).unwrap();
+                assert!(hdr.contains("'descr': '<f4'"), "expected <f4 NPY for {label}: {hdr}");
+            }
+
+            let tif_r = client
+                .get(format!(
+                    "{base}/cog/tiles/WebMercatorQuad/12/655/1583.tif?url={merc_url}&algorithm=twi&halo=32"
+                ))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(tif_r.status(), 200);
+            assert!(tif_r.bytes().await.unwrap().len() > 100);
+
+            let twi_st = get_json(&client, format!("{base}/cog/statistics?url={merc_url}&algorithm=twi&halo=32")).await;
+            let spi_st = get_json(&client, format!("{base}/cog/statistics?url={merc_url}&algorithm=spi&halo=32")).await;
+            assert!(twi_st["b1"]["min"].as_f64().unwrap().is_finite());
+            assert!(spi_st["b1"]["min"].as_f64().unwrap() >= 0.0);
+
+            let prev_r = client
+                .get(format!("{base}/cog/preview/128x128.npy?url={merc_url}&algorithm=twi&halo=16"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(prev_r.status(), 200);
+        }
+
         // Verify TiTiler-compatible JSON ?algorithm_params={"azimuth":180,"angle_altitude":30}
         {
             let r_default = client

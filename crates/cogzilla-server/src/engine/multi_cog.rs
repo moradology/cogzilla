@@ -7,14 +7,14 @@ use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{
     BandSource, OutputFormat, RgbStyle, SingleBandStyle, empty_tile_bytes, render_bandmath,
-    render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands, render_sar_rgb,
+    render_dem_algorithm_dxy, render_expr_vm, render_lupton_rgb, render_rgb_bands, render_sar_rgb,
     render_single_band, render_speckle_tile, render_terrain_tile,
 };
-use cogzilla_proj::{CoordPlan, tile_bounds_3857};
+use cogzilla_proj::{CoordPlan, CrsModel, tile_bounds_3857};
 
 use super::{
-    BandRequest, EngineError, TileEngine, TileRequest, format_float_tile, needs_source_unscale,
-    run_cpu_render, tile_fetch_range_for_plan,
+    BandRequest, EngineError, TileEngine, TileRequest, format_float_tile, ground_pixel_size_m,
+    needs_source_unscale, run_cpu_render, tile_fetch_range_for_plan,
 };
 
 fn affines_match(a: &cogzilla_raster::Affine2D, b: &cogzilla_raster::Affine2D) -> bool {
@@ -264,10 +264,12 @@ impl TileEngine {
             return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
         };
 
+        let (bx0, by0, bx1, by1) = tile_bounds_3857(req.tile);
+        let tile_pixel_size_m = (bx1 - bx0) / N as f64;
         let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(
             &plan,
             req.resample,
-            req.bands.halo_out_px(),
+            req.bands.halo_out_px_for_pixel_size(tile_pixel_size_m),
             ifd,
         );
         let grid_w = tx1 - tx0 + 1;
@@ -462,10 +464,13 @@ impl TileEngine {
                 math,
             } => {
                 let src = terrain_src(*band_1based)?;
-                let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
-                // The tile's pixel size in Web Mercator metres, as TiTiler's slope divides by the
-                // transform's pixel size.
-                let pixel_size_m = ((bx1 - bx0) / N as f64) as f32;
+                let resolved = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
+                let (dx_m, dy_m) = if resolved.needs_ground_meters() {
+                    ground_pixel_size_m(&CrsModel::Epsg3857, [bx0, by0, bx1, by1], N, N)
+                } else {
+                    let p = tile_pixel_size_m as f32;
+                    (p, p)
+                };
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -484,8 +489,8 @@ impl TileEngine {
                             ty0,
                             &plan,
                             &src,
-                            *algorithm,
-                            pixel_size_m,
+                            resolved,
+                            dx_m,
                             &style,
                         )
                         .await
@@ -495,7 +500,7 @@ impl TileEngine {
                     }
                 }
                 Ok(run_cpu_render(N, style.resample, || {
-                    render_dem_algorithm::<N>(&plan, &src, *algorithm, pixel_size_m, &style)
+                    render_dem_algorithm_dxy::<N>(&plan, &src, resolved, dx_m, dy_m, &style)
                 }).await)
             }
             BandRequest::Spectral {

@@ -2000,6 +2000,78 @@ fn build_band_request(
                     math: dem_math,
                 });
             }
+            AlgorithmId::Twi => {
+                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 20.0));
+                let colormap = if pq.colormap_explicit {
+                    pq.colormap
+                } else {
+                    ColormapName::from_str_opt("ylgnbu").unwrap_or(ColormapName::Viridis)
+                };
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::Twi {
+                        halo: pq.hydrology_halo.min(128),
+                        method: pq.flow_method,
+                        min_slope: pq.min_slope,
+                        z_factor: pq.z_factor,
+                    },
+                    rescale,
+                    colormap,
+                    math: dem_math,
+                });
+            }
+            AlgorithmId::Spi => {
+                let rescale = rescale_vals.first().copied().unwrap_or((0.0, 500.0));
+                let colormap = if pq.colormap_explicit {
+                    pq.colormap
+                } else {
+                    ColormapName::from_str_opt("inferno").unwrap_or(ColormapName::Viridis)
+                };
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::Spi {
+                        halo: pq.hydrology_halo.min(128),
+                        method: pq.flow_method,
+                        min_slope: pq.min_slope,
+                        z_factor: pq.z_factor,
+                    },
+                    rescale,
+                    colormap,
+                    math: dem_math,
+                });
+            }
+            AlgorithmId::D8Flow => {
+                let default_rescale = match pq.d8_convention {
+                    cogzilla_raster::D8Convention::Esri => (0.0, 128.0),
+                    cogzilla_raster::D8Convention::TauDem => (0.0, 8.0),
+                };
+                let rescale = rescale_vals.first().copied().unwrap_or(default_rescale);
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::D8Flow {
+                        halo: pq.hydrology_halo.min(128),
+                        convention: pq.d8_convention,
+                    },
+                    rescale,
+                    colormap: pq.colormap,
+                    math: dem_math,
+                });
+            }
+            AlgorithmId::DInf => {
+                let rescale = rescale_vals
+                    .first()
+                    .copied()
+                    .unwrap_or((0.0, std::f32::consts::TAU));
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::DInf {
+                        halo: pq.hydrology_halo.min(128),
+                    },
+                    rescale,
+                    colormap: pq.colormap,
+                    math: dem_math,
+                });
+            }
             AlgorithmId::Contours => {
                 return Ok(BandRequest::Terrain {
                     band_1based,

@@ -421,6 +421,10 @@ pub(crate) struct ParsedQuery {
     pub(super) tpi_radius: u8,
     pub(super) tpi_radius_m: Option<f32>,
     pub(super) dem_normalize: bool,
+    pub(super) hydrology_halo: u8,
+    pub(super) flow_method: cogzilla_raster::FlowMethod,
+    pub(super) d8_convention: cogzilla_raster::D8Convention,
+    pub(super) min_slope: f32,
     pub(crate) threshold: f32,
     pub(super) contour_increment: f32,
     pub(super) contour_thickness: u32,
@@ -789,6 +793,10 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
         tpi_radius: 1,
         tpi_radius_m: None,
         dem_normalize: false,
+        hydrology_halo: 64,
+        flow_method: cogzilla_raster::FlowMethod::DInf,
+        d8_convention: cogzilla_raster::D8Convention::Esri,
+        min_slope: 1e-4,
         threshold: 127.0,
         contour_increment: 35.0,
         contour_thickness: 1,
@@ -1053,6 +1061,22 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                         if let Some(norm) = algorithm_params::boolean(&obj, "normalize") {
                             pq.dem_normalize = norm;
                         }
+                        if let Some(h) = number("halo").filter(|h| h.fract() == 0.0 && (0.0..=128.0).contains(h)) {
+                            pq.hydrology_halo = h as u8;
+                        }
+                        if let Some(m) = algorithm_params::string(&obj, "method")
+                            && let Some(method) = cogzilla_raster::FlowMethod::from_str_opt(m)
+                        {
+                            pq.flow_method = method;
+                        }
+                        if let Some(c) = algorithm_params::string(&obj, "convention")
+                            && let Some(conv) = cogzilla_raster::D8Convention::from_str_opt(c)
+                        {
+                            pq.d8_convention = conv;
+                        }
+                        if let Some(ms) = number("min_slope").filter(|ms| ms.is_finite() && (1e-6..=0.1).contains(ms)) {
+                            pq.min_slope = ms as f32;
+                        }
                         pq.algorithm_params = Some(obj);
                     }
                     // Not a mapping: TiTiler fails with a 500 there, and a 400 says why here.
@@ -1131,6 +1155,39 @@ pub(super) fn parse_query(q: Option<&str>) -> ParsedQuery {
                 Some(b) => pq.dem_normalize = b,
                 None => bad("expected boolean"),
             },
+            "halo" => {
+                if let Ok(h) = v.parse::<i64>()
+                    && (0..=128).contains(&h)
+                {
+                    pq.hydrology_halo = h as u8;
+                } else {
+                    bad("expected an integer between 0 and 128");
+                }
+            }
+            "method" => {
+                let dec = percent_decode(v);
+                match cogzilla_raster::FlowMethod::from_str_opt(&dec) {
+                    Some(m) => pq.flow_method = m,
+                    None => bad("expected one of d_inf, mfd, d8"),
+                }
+            }
+            "convention" => {
+                let dec = percent_decode(v);
+                match cogzilla_raster::D8Convention::from_str_opt(&dec) {
+                    Some(c) => pq.d8_convention = c,
+                    None => bad("expected one of esri, tau_dem"),
+                }
+            }
+            "min_slope" => {
+                if let Ok(ms) = v.parse::<f32>()
+                    && ms.is_finite()
+                    && (1e-6..=0.1).contains(&ms)
+                {
+                    pq.min_slope = ms;
+                } else {
+                    bad("expected a finite number between 1e-6 and 0.1");
+                }
+            }
             "increment" => {
                 if let Ok(x) = percent_decode(v).trim().parse::<f64>()
                     && x.is_finite()

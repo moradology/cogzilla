@@ -2134,8 +2134,21 @@ async fn render_pmtiles_decoded(
             src = src.with_nodata_override(Some(nd));
         }
 
-        let (bx0, _, bx1, _) = tile_bounds_3857(TileCoord { z, x, y });
-        let pixel_size_m = ((bx1 - bx0) / (tile_size as f64)) as f32;
+        let (bx0, by0, bx1, by1) = tile_bounds_3857(TileCoord { z, x, y });
+        let pixel_size_m = if matches!(
+            &bands,
+            BandRequest::Dem { algorithm, .. } if algorithm.needs_ground_meters()
+        ) {
+            crate::engine::ground_pixel_size_m(
+                &cogzilla_proj::CrsModel::Epsg3857,
+                [bx0, by0, bx1, by1],
+                tile_size as usize,
+                tile_size as usize,
+            )
+            .0
+        } else {
+            ((bx1 - bx0) / (tile_size as f64)) as f32
+        };
         let bbox_3857 = super::web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, tile_size);
 
         let needs_post_rgba = color_formula.is_some()
@@ -2867,34 +2880,58 @@ fn render_pmtiles_general_terrain(
             colormap,
             ..
         } => {
-            let mut padded = vec![f32::NAN; (w + 2) * (h + 2)];
-            let pad_w = w + 2;
-            for py in 0..=(h + 1) {
-                for px in 0..=(w + 1) {
-                    padded[py * pad_w + px] = sample_at(px as isize - 1, py as isize - 1);
+            let resolved = algorithm.resolve_for_pixel_size(pixel_size_m as f64);
+            let halo = if resolved.is_hydrology() {
+                resolved.halo_pixels() as usize
+            } else if let cogzilla_raster::DemAlgorithm::Tpi { radius, .. } = resolved
+                && radius > 1
+            {
+                usize::from(radius)
+            } else {
+                1
+            };
+            let pad_w = w + 2 * halo;
+            let pad_h = h + 2 * halo;
+            let mut padded = vec![f32::NAN; pad_w * pad_h];
+            for py in 0..pad_h {
+                for px in 0..pad_w {
+                    padded[py * pad_w + px] =
+                        sample_at(px as isize - halo as isize, py as isize - halo as isize);
                 }
             }
-            let inv_d = 1.0 / pixel_size_m.max(1e-9);
-            for py in 0..h {
-                for px in 0..w {
-                    let c = (py + 1) * pad_w + (px + 1);
-                    let stencil = cogzilla_kernel::DemStencil3x3 {
-                        nw: padded[c - pad_w - 1],
-                        n: padded[c - pad_w],
-                        ne: padded[c - pad_w + 1],
-                        w: padded[c - 1],
-                        c: padded[c],
-                        e: padded[c + 1],
-                        sw: padded[c + pad_w - 1],
-                        s: padded[c + pad_w],
-                        se: padded[c + pad_w + 1],
-                    };
-                    out_plane[py * w + px] = eval_dem_stencil(
-                        stencil,
-                        inv_d,
-                        inv_d,
-                        *algorithm,
-                    );
+            if let Some(plane) = cogzilla_kernel::eval_windowed_dem(
+                &mut padded,
+                w,
+                h,
+                halo,
+                pixel_size_m,
+                pixel_size_m,
+                resolved,
+            ) {
+                out_plane = plane;
+            } else {
+                let inv_d = 1.0 / pixel_size_m.max(1e-9);
+                for py in 0..h {
+                    for px in 0..w {
+                        let c = (py + 1) * pad_w + (px + 1);
+                        let stencil = cogzilla_kernel::DemStencil3x3 {
+                            nw: padded[c - pad_w - 1],
+                            n: padded[c - pad_w],
+                            ne: padded[c - pad_w + 1],
+                            w: padded[c - 1],
+                            c: padded[c],
+                            e: padded[c + 1],
+                            sw: padded[c + pad_w - 1],
+                            s: padded[c + pad_w],
+                            se: padded[c + pad_w + 1],
+                        };
+                        out_plane[py * w + px] = eval_dem_stencil(
+                            stencil,
+                            inv_d,
+                            inv_d,
+                            resolved,
+                        );
+                    }
                 }
             }
             (*rescale, *colormap, None)

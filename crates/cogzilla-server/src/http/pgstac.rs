@@ -4667,6 +4667,27 @@ enum BandAlgorithm {
     Roughness,
     /// Multi-scale Topographic Position Index (`z_c - mean(neighbors)` over radius `1..=32`).
     Tpi { radius: usize },
+    /// Topographic Wetness Index (`ln(a / max(tan(beta), min_slope))`).
+    Twi {
+        halo: u8,
+        method: cogzilla_raster::FlowMethod,
+        min_slope: f32,
+        z: f64,
+    },
+    /// Stream Power Index (`a * tan(beta)`).
+    Spi {
+        halo: u8,
+        method: cogzilla_raster::FlowMethod,
+        min_slope: f32,
+        z: f64,
+    },
+    /// Discrete D8 steepest-descent flow direction code (`esri` or `tau_dem`).
+    D8Flow {
+        halo: u8,
+        convention: cogzilla_raster::D8Convention,
+    },
+    /// Tarboton (1997) D-infinity continuous steepest-descent flow angle in `[0, 2*pi)`.
+    DInf { halo: u8 },
     /// The first band rescaled from `minz..maxz` to 1..255 and coloured with `terrain`, black
     /// where `height % increment < thickness`.
     Contours { increment: f64, thickness: f64, minz: f64, maxz: f64 },
@@ -4756,6 +4777,40 @@ impl BandAlgorithm {
             AlgorithmId::Tpi => Self::Tpi {
                 radius: (number("radius", 1.0) as usize).clamp(1, 32),
             },
+            AlgorithmId::Twi => {
+                let method_str = super::algorithm_params::string(params, "method").unwrap_or("d_inf");
+                let method = cogzilla_raster::FlowMethod::from_str_opt(method_str)
+                    .ok_or_else(|| format!("unknown flow method '{method_str}'"))?;
+                Self::Twi {
+                    halo: (number("halo", 64.0).clamp(0.0, 128.0)) as u8,
+                    method,
+                    min_slope: number("min_slope", 1e-4).clamp(1e-6, 0.1) as f32,
+                    z: number("z_exaggeration", 1.0).max(1e-6),
+                }
+            }
+            AlgorithmId::Spi => {
+                let method_str = super::algorithm_params::string(params, "method").unwrap_or("d_inf");
+                let method = cogzilla_raster::FlowMethod::from_str_opt(method_str)
+                    .ok_or_else(|| format!("unknown flow method '{method_str}'"))?;
+                Self::Spi {
+                    halo: (number("halo", 64.0).clamp(0.0, 128.0)) as u8,
+                    method,
+                    min_slope: number("min_slope", 1e-4).clamp(1e-6, 0.1) as f32,
+                    z: number("z_exaggeration", 1.0).max(1e-6),
+                }
+            }
+            AlgorithmId::D8Flow => {
+                let conv_str = super::algorithm_params::string(params, "convention").unwrap_or("esri");
+                let convention = cogzilla_raster::D8Convention::from_str_opt(conv_str)
+                    .ok_or_else(|| format!("unknown d8_flow convention '{conv_str}'"))?;
+                Self::D8Flow {
+                    halo: (number("halo", 64.0).clamp(0.0, 128.0)) as u8,
+                    convention,
+                }
+            }
+            AlgorithmId::DInf => Self::DInf {
+                halo: (number("halo", 64.0).clamp(0.0, 128.0)) as u8,
+            },
             AlgorithmId::Contours => Self::Contours {
                 increment: number("increment", 35.0),
                 thickness: number("thickness", 1.0),
@@ -4823,6 +4878,10 @@ impl BandAlgorithm {
                 | Self::Tri
                 | Self::Roughness
                 | Self::Tpi { .. }
+                | Self::Twi { .. }
+                | Self::Spi { .. }
+                | Self::D8Flow { .. }
+                | Self::DInf { .. }
                 | Self::Speckle(_)
         )
     }
@@ -4837,7 +4896,23 @@ impl BandAlgorithm {
                 | Self::Tri
                 | Self::Roughness
                 | Self::Tpi { .. }
+                | Self::Twi { .. }
+                | Self::Spi { .. }
+                | Self::D8Flow { .. }
+                | Self::DInf { .. }
                 | Self::Speckle(_)
+        )
+    }
+
+    /// Whether physical ground-metre `(dx_m, dy_m)` scaling is required.
+    fn needs_ground_meters(&self) -> bool {
+        matches!(
+            self,
+            Self::Curvature { .. }
+                | Self::Twi { .. }
+                | Self::Spi { .. }
+                | Self::D8Flow { .. }
+                | Self::DInf { .. }
         )
     }
 
@@ -5179,6 +5254,83 @@ impl BandAlgorithm {
                     .map(|v| if v.is_nan() { f64::NAN } else { f64::from(v) })
                     .collect();
                 one(out_f64, "tpi")
+            }
+            Self::Twi { .. } | Self::Spi { .. } | Self::D8Flow { .. } | Self::DInf { .. } => {
+                let (dem_alg, halo, label) = match *self {
+                    Self::Twi {
+                        halo,
+                        method,
+                        min_slope,
+                        z,
+                    } => (
+                        cogzilla_raster::DemAlgorithm::Twi {
+                            halo,
+                            method,
+                            min_slope,
+                            z_factor: z as f32,
+                        },
+                        usize::from(halo).min(128),
+                        "twi",
+                    ),
+                    Self::Spi {
+                        halo,
+                        method,
+                        min_slope,
+                        z,
+                    } => (
+                        cogzilla_raster::DemAlgorithm::Spi {
+                            halo,
+                            method,
+                            min_slope,
+                            z_factor: z as f32,
+                        },
+                        usize::from(halo).min(128),
+                        "spi",
+                    ),
+                    Self::D8Flow { halo, convention } => (
+                        cogzilla_raster::DemAlgorithm::D8Flow { halo, convention },
+                        usize::from(halo).min(128),
+                        "d8_flow",
+                    ),
+                    Self::DInf { halo } => (
+                        cogzilla_raster::DemAlgorithm::DInf { halo },
+                        usize::from(halo).min(128),
+                        "d_inf",
+                    ),
+                    _ => unreachable!(),
+                };
+                if cogzilla_kernel::hydrology_working_bytes(width, height, halo)
+                    .is_none_or(|b| b > cogzilla_kernel::MAX_HYDROLOGY_BYTES)
+                {
+                    return Err(format!(
+                        "hydrology working memory for {width}x{height} with halo={halo} exceeds {} MiB budget",
+                        cogzilla_kernel::MAX_HYDROLOGY_BYTES / (1024 * 1024)
+                    ));
+                }
+                let rw = width + 2 * halo;
+                let rh = height + 2 * halo;
+                let mut padded = vec![f32::NAN; rw * rh];
+                for py in 0..height {
+                    for px in 0..width {
+                        padded[(py + halo) * rw + (px + halo)] = bands[0][py * width + px] as f32;
+                    }
+                }
+                let dx_m = pixel.0.abs().max(1e-6) as f32;
+                let dy_m = pixel.1.abs().max(1e-6) as f32;
+                let out_f32 = cogzilla_kernel::eval_hydrology_plane_in_place(
+                    &mut padded,
+                    width,
+                    height,
+                    halo,
+                    dx_m,
+                    dy_m,
+                    dem_alg,
+                );
+                let out_f64 = out_f32
+                    .into_iter()
+                    .map(|v| if v.is_nan() { f64::NAN } else { f64::from(v) })
+                    .collect();
+                one(out_f64, label)
             }
             Self::Contours { increment, thickness, minz, maxz } => {
                 if n != 1 {
@@ -5594,9 +5746,14 @@ async fn feature_statistics(
             // arithmetic) keeps the raster's type, which `grayscale` comes back to.
             let whole = whole && (program.is_none() || canvas.iter().flatten().all(|v| v.is_nan() || v.fract() == 0.0));
             let mut pixel = ((bounds[2] - bounds[0]) / width as f64, (bounds[3] - bounds[1]) / height as f64);
-            if matches!(algorithm, BandAlgorithm::Curvature { .. }) && !mercator {
-                let (mx, my) = cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bounds[1] + bounds[3]));
-                pixel = (pixel.0 * mx, pixel.1 * my);
+            if algorithm.needs_ground_meters() {
+                let crs = if mercator {
+                    CrsModel::Epsg3857
+                } else {
+                    CrsModel::Geographic
+                };
+                let (dx_m, dy_m) = crate::engine::ground_pixel_size_m(&crs, bounds, width, height);
+                pixel = (dx_m as f64, dy_m as f64);
             }
             // rio-tiler's feature image is masked outside the shape, and a gradient beside the
             // mask is masked too: the shape is burned on the grid before them. A `buffer` is

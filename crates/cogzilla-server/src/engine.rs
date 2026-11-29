@@ -7,7 +7,7 @@ use cogzilla_io::{CogStore, IoError, OpenedCog};
 use cogzilla_kernel::{
     BandSource, ColormapName, DemAlgorithm, ExprProgram, LuptonParams, OutputFormat,
     PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle, SpeckleAlgorithm, SpectralExpr,
-    empty_tile_bytes, render_bandmath, render_dem_algorithm, render_expr_vm, render_lupton_rgb,
+    empty_tile_bytes, render_bandmath, render_dem_algorithm_dxy, render_expr_vm, render_lupton_rgb,
     render_rgb_bands, render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
 };
 use cogzilla_proj::{
@@ -28,6 +28,36 @@ mod mosaic;
 mod multi_cog;
 
 pub(crate) use self::multi_cog::{cogs_share_base_grid, validate_multi_cog_grid};
+
+/// Physical ground-metre `(dx_m, dy_m)` for a `w × h` grid spanning `bounds` in `crs`.
+///
+/// - Geographic degrees (`crs.is_geographic()`): scaled via `Ellipsoid::WGS84.meters_per_degree(lat_mid)`.
+/// - Web Mercator (`crs.is_web_mercator()`): scaled by `cos(lat_mid)` via `mercator_to_lonlat_deg`.
+/// - Projected CRSes (UTM, LAEA, etc.): scaled by `crs.linear_unit_metres()`.
+pub(crate) fn ground_pixel_size_m(
+    crs: &CrsModel,
+    bounds: [f64; 4],
+    w: usize,
+    h: usize,
+) -> (f32, f32) {
+    let dx = ((bounds[2] - bounds[0]) / (w.max(1) as f64)).abs().max(1e-12);
+    let dy = ((bounds[3] - bounds[1]) / (h.max(1) as f64)).abs().max(1e-12);
+    if crs.is_geographic() {
+        let lat_mid = 0.5 * (bounds[1] + bounds[3]);
+        let (mx, my) = cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(lat_mid);
+        ((dx * mx).max(1e-6) as f32, (dy * my).max(1e-6) as f32)
+    } else if crs.is_web_mercator() {
+        let (_, lat_mid) = cogzilla_proj::mercator_to_lonlat_deg(
+            0.5 * (bounds[0] + bounds[2]),
+            0.5 * (bounds[1] + bounds[3]),
+        );
+        let cos_lat = lat_mid.to_radians().cos().abs().max(1e-6);
+        ((dx * cos_lat).max(1e-6) as f32, (dy * cos_lat).max(1e-6) as f32)
+    } else {
+        let unit = crs.linear_unit_metres();
+        ((dx * unit).max(1e-6) as f32, (dy * unit).max(1e-6) as f32)
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -1254,7 +1284,7 @@ impl TileEngine {
             return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
         };
 
-        let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
+        let (bx0, by0, bx1, by1) = tile_bounds_3857(req.tile);
         let tile_pixel_size_m = (bx1 - bx0) / N as f64;
         let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(
             &plan,
@@ -1496,8 +1526,13 @@ impl TileEngine {
                 if src.all_nodata {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
-                let pixel_size_m = tile_pixel_size_m as f32;
                 let resolved_algorithm = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
+                let (dx_m, dy_m) = if resolved_algorithm.needs_ground_meters() {
+                    ground_pixel_size_m(&CrsModel::Epsg3857, [bx0, by0, bx1, by1], N, N)
+                } else {
+                    let p = tile_pixel_size_m as f32;
+                    (p, p)
+                };
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -1514,7 +1549,7 @@ impl TileEngine {
                             &plan,
                             &src,
                             resolved_algorithm,
-                            pixel_size_m,
+                            dx_m,
                             &style,
                         )
                         .await
@@ -1523,7 +1558,14 @@ impl TileEngine {
                         return Ok(bytes);
                     }
                 Ok(run_cpu_render(N, style.resample, || {
-                    render_dem_algorithm::<N>(&plan, &src, resolved_algorithm, pixel_size_m, &style)
+                    render_dem_algorithm_dxy::<N>(
+                        &plan,
+                        &src,
+                        resolved_algorithm,
+                        dx_m,
+                        dy_m,
+                        &style,
+                    )
                 }).await)
             }
             BandRequest::Spectral {
@@ -2885,5 +2927,35 @@ mod tests {
         assert!(!transient.is_fatal());
         assert_eq!(tolerate_asset_failure::<u32>(Err(transient)).unwrap(), None);
         assert_eq!(tolerate_asset_failure(Ok(42u32)).unwrap(), Some(42));
+    }
+
+    #[test]
+    fn ground_pixel_size_m_scales_mercator_and_geographic() {
+        // Web Mercator at 60° N: cos(60°) = 0.5x Mercator step.
+        let (_, y60) = CrsModel::Epsg3857.from_lonlat_deg(0.0, 60.0);
+        let (dx3857, dy3857) = ground_pixel_size_m(
+            &CrsModel::Epsg3857,
+            [-5000.0, y60 - 5000.0, 5000.0, y60 + 5000.0],
+            100,
+            100,
+        );
+        assert!((dx3857 - 50.0).abs() < 0.2, "expected ~50 m, got {dx3857}");
+        assert!((dy3857 - 50.0).abs() < 0.2, "expected ~50 m, got {dy3857}");
+
+        // Geographic EPSG:4326 at 60° N: dx ≈ 0.5 * dy (anisotropic).
+        let (dx4326, dy4326) = ground_pixel_size_m(
+            &CrsModel::Geographic,
+            [0.0, 59.5, 1.0, 60.5],
+            1000,
+            1000,
+        );
+        assert!(dx4326 > 50.0 && dx4326 < 60.0, "dx4326={dx4326}");
+        assert!(dy4326 > 105.0 && dy4326 < 115.0, "dy4326={dy4326}");
+
+        // Projected UTM (EPSG:32610) stays in native metres.
+        let utm = CrsModel::from_epsg(32610).unwrap();
+        let (dx_utm, dy_utm) = ground_pixel_size_m(&utm, [500_000.0, 5_000_000.0, 503_000.0, 5_003_000.0], 100, 100);
+        assert!((dx_utm - 30.0).abs() < 1e-4);
+        assert!((dy_utm - 30.0).abs() < 1e-4);
     }
 }

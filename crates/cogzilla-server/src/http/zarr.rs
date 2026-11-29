@@ -11,7 +11,7 @@ use bytes::Bytes;
 use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, DemAlgorithm, DemStencil3x3, ExprProgram,
     OutputFormat, ResampleMode, SingleBandStyle, encode_npy_typed, encode_terrain_pixel,
-    eval_dem_stencil, eval_tpi_windowed, render_single_band, sample_general,
+    eval_dem_stencil, eval_windowed_dem, render_single_band, sample_general,
 };
 use cogzilla_io::{ByteBudget, EvictTarget};
 use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
@@ -1234,6 +1234,10 @@ struct ZarrQuery {
     tpi_radius: u8,
     tpi_radius_m: Option<f32>,
     dem_normalize: bool,
+    hydrology_halo: u8,
+    flow_method: cogzilla_raster::FlowMethod,
+    d8_convention: cogzilla_raster::D8Convention,
+    min_slope: f32,
     threshold: f32,
     contour_increment: f32,
     contour_thickness: u32,
@@ -1308,6 +1312,10 @@ impl ZarrQuery {
             tpi_radius: common.tpi_radius,
             tpi_radius_m: common.tpi_radius_m,
             dem_normalize: common.dem_normalize,
+            hydrology_halo: common.hydrology_halo,
+            flow_method: common.flow_method,
+            d8_convention: common.d8_convention,
+            min_slope: common.min_slope,
             threshold: common.threshold,
             contour_increment: common.contour_increment,
             contour_thickness: common.contour_thickness,
@@ -1500,6 +1508,48 @@ impl ZarrRenderSpec {
                         default_cmap: Some(
                             ColormapName::from_str_opt("rdbu_r").unwrap_or(ColormapName::Viridis),
                         ),
+                    },
+                    AlgorithmId::Twi => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Twi {
+                            halo: q.hydrology_halo.min(128),
+                            method: q.flow_method,
+                            min_slope: q.min_slope,
+                            z_factor: q.z_factor,
+                        },
+                        default_rescale: (0.0, 20.0),
+                        default_cmap: Some(
+                            ColormapName::from_str_opt("ylgnbu").unwrap_or(ColormapName::Viridis),
+                        ),
+                    },
+                    AlgorithmId::Spi => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Spi {
+                            halo: q.hydrology_halo.min(128),
+                            method: q.flow_method,
+                            min_slope: q.min_slope,
+                            z_factor: q.z_factor,
+                        },
+                        default_rescale: (0.0, 500.0),
+                        default_cmap: Some(
+                            ColormapName::from_str_opt("inferno").unwrap_or(ColormapName::Viridis),
+                        ),
+                    },
+                    AlgorithmId::D8Flow => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::D8Flow {
+                            halo: q.hydrology_halo.min(128),
+                            convention: q.d8_convention,
+                        },
+                        default_rescale: match q.d8_convention {
+                            cogzilla_raster::D8Convention::Esri => (0.0, 128.0),
+                            cogzilla_raster::D8Convention::TauDem => (0.0, 8.0),
+                        },
+                        default_cmap: None,
+                    },
+                    AlgorithmId::DInf => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::DInf {
+                            halo: q.hydrology_halo.min(128),
+                        },
+                        default_rescale: (0.0, std::f32::consts::TAU),
+                        default_cmap: None,
                     },
                     AlgorithmId::Terrarium => ZarrAlg::TerrainRgb(DemAlgorithm::Terrarium),
                     AlgorithmId::TerrainRgb => ZarrAlg::TerrainRgb(DemAlgorithm::TerrainRgb),
@@ -3134,7 +3184,22 @@ async fn render_zarr_rect_scalar_plane(
 
     let halo = match spec.alg {
         Some(ZarrAlg::DemStencil { alg, .. }) => {
-            alg.halo_pixels_for_pixel_size(step_x.abs().max(1e-9)).max(1) as usize
+            if alg.is_hydrology() {
+                let h = alg.halo_pixels() as usize;
+                if cogzilla_kernel::hydrology_working_bytes(out_w as usize, out_h as usize, h)
+                    .is_none_or(|b| b > cogzilla_kernel::MAX_HYDROLOGY_BYTES)
+                {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: format!(
+                            "hydrology working memory for {out_w}x{out_h} with halo={h} exceeds {} MiB budget",
+                            cogzilla_kernel::MAX_HYDROLOGY_BYTES / (1024 * 1024)
+                        ),
+                    });
+                }
+                h
+            } else {
+                alg.halo_pixels_for_pixel_size(step_x.abs().max(1e-9)).max(1) as usize
+            }
         }
         _ => 0,
     };
@@ -3621,47 +3686,30 @@ fn encode_zarr_plane_with_halo(
                 default_rescale,
                 default_cmap,
             }) => {
-                let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64)).abs().max(1e-12);
-                let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64)).abs().max(1e-12);
-                let alg = alg.resolve_for_pixel_size(0.5 * (dx + dy));
-                if let DemAlgorithm::Tpi {
-                    radius, normalize, ..
-                } = alg
-                    && radius > 1
+                let (dx_m, dy_m) = if alg.needs_ground_meters()
+                    && let Ok(dst_c) = CrsModel::from_epsg(dst_epsg)
                 {
-                    let r = usize::from(radius);
-                    let mut out = if halo == r {
-                        eval_tpi_windowed(base_plane, w, h, r)
-                    } else {
-                        let pad_w = w + 2 * r;
-                        let pad_h = h + 2 * r;
-                        let mut padded = vec![f32::NAN; pad_w * pad_h];
-                        for row in 0..h {
-                            for col in 0..w {
-                                padded[(row + r) * pad_w + (col + r)] =
-                                    base_plane[(row + halo) * rw + (col + halo)];
-                            }
-                        }
-                        eval_tpi_windowed(&padded, w, h, r)
-                    };
-                    if normalize {
-                        let inv_r = (1.0 / ((radius as f64) * (0.5 * (dx + dy)).max(1e-9))) as f32;
-                        for v in &mut out {
-                            *v *= inv_r;
-                        }
-                    }
-                    (Some(out), default_rescale, default_cmap)
+                    crate::engine::ground_pixel_size_m(&dst_c, dst_bounds, w, h)
                 } else {
-                    if matches!(alg, DemAlgorithm::Curvature { .. })
-                        && CrsModel::from_epsg(dst_epsg).is_ok_and(|c| c.is_geographic())
-                    {
-                        let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
-                            .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
-                        dx = (dx * mx).max(1e-9);
-                        dy = (dy * my).max(1e-9);
-                    }
-                    let inv_dx = (1.0 / dx) as f32;
-                    let inv_dy = (1.0 / dy) as f32;
+                    (
+                        ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64))
+                            .abs()
+                            .max(1e-12) as f32,
+                        ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64))
+                            .abs()
+                            .max(1e-12) as f32,
+                    )
+                };
+                let alg = alg.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
+                let out = if alg.is_hydrology()
+                    || matches!(alg, DemAlgorithm::Tpi { radius, .. } if radius > 1)
+                {
+                    let mut work = base_plane.to_vec();
+                    eval_windowed_dem(&mut work, w, h, halo, dx_m, dy_m, alg)
+                        .expect("windowed DEM dispatch")
+                } else {
+                    let inv_dx = 1.0 / dx_m.max(1e-9);
+                    let inv_dy = 1.0 / dy_m.max(1e-9);
                     let mut out = vec![f32::NAN; w * h];
                     let at = |r: usize, c: usize, ok: bool| -> f32 {
                         if ok { base_plane[r * rw + c] } else { f32::NAN }
@@ -3688,8 +3736,9 @@ fn encode_zarr_plane_with_halo(
                             out[row * w + col] = eval_dem_stencil(stencil, inv_dx, inv_dy, alg);
                         }
                     }
-                    (Some(out), default_rescale, default_cmap)
-                }
+                    out
+                };
+                (Some(out), default_rescale, default_cmap)
             }
             Some(ZarrAlg::Ceil) => (
                 Some(base_plane.iter().map(|&v| if v.is_finite() { v.ceil() } else { f32::NAN }).collect()),

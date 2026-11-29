@@ -1120,6 +1120,19 @@ async fn render_bbox_core(
     };
     let w = width.clamp(1, 4096) as usize;
     let h = height.clamp(1, 4096) as usize;
+    if let BandRequest::Dem { algorithm, .. } = bands
+        && algorithm.is_hydrology()
+    {
+        let halo = algorithm.halo_pixels() as usize;
+        if cogzilla_kernel::hydrology_working_bytes(w, h, halo)
+            .is_none_or(|bytes| bytes > cogzilla_kernel::MAX_HYDROLOGY_BYTES)
+        {
+            return Err(EngineError::BadRequest(format!(
+                "hydrology working memory for {w}x{h} with halo={halo} exceeds {} MiB budget",
+                cogzilla_kernel::MAX_HYDROLOGY_BYTES / (1024 * 1024)
+            )));
+        }
+    }
     let primary = &cogs[0];
     let crs = if native_preview && !primary.index.is_georeferenced {
         cogzilla_proj::CrsModel::Geographic
@@ -2211,7 +2224,8 @@ async fn render_bbox_core(
     } else {
         None
     };
-    let curvature_geo_scale: Option<(f64, f64)> = if native_preview {
+    let ground_dem_dxy: (f32, f32) = if native_preview {
+        let (rx, ry) = native_dem_dxy.unwrap();
         if crs.is_geographic() && primary.index.is_georeferenced {
             let full = primary.index.full_res();
             let wb = crs.wgs84_bounds(
@@ -2220,14 +2234,32 @@ async fn render_bbox_core(
                 full.width,
                 full.height,
             );
-            Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (wb[1] + wb[3])))
+            let (mx, my) =
+                cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (wb[1] + wb[3]));
+            (
+                (rx as f64 * mx).max(1e-6) as f32,
+                (ry as f64 * my).max(1e-6) as f32,
+            )
+        } else if crs.is_web_mercator() && primary.index.is_georeferenced {
+            let full = primary.index.full_res();
+            let (mx, my) = full
+                .pixel_to_crs
+                .forward(0.5 * full.width as f64, 0.5 * full.height as f64);
+            let (_, lat_mid) = cogzilla_proj::mercator_to_lonlat_deg(mx, my);
+            let cos_lat = lat_mid.to_radians().cos().abs().max(1e-6);
+            (
+                (rx as f64 * cos_lat).max(1e-6) as f32,
+                (ry as f64 * cos_lat).max(1e-6) as f32,
+            )
         } else {
-            None
+            let unit = crs.linear_unit_metres();
+            (
+                (rx as f64 * unit).max(1e-6) as f32,
+                (ry as f64 * unit).max(1e-6) as f32,
+            )
         }
-    } else if dst_crs.is_geographic() {
-        Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bbox[1] + bbox[3])))
     } else {
-        None
+        crate::engine::ground_pixel_size_m(dst_crs, bbox, w, h)
     };
     // Shrinking convolution requests stay on the CPU, which widens the kernel like GDAL (the
     // shaders keep the fixed taps).
@@ -2633,17 +2665,14 @@ async fn render_bbox_core(
             };
 
         // The DEM grid's pixel size in its own system's units (degrees on a grid in degrees),
-        // as TiTiler's slope divides by the transform's pixel size. For `Curvature`, geographic
-        // degrees are converted to local WGS84 ellipsoidal ground metres so curvature is in m^-1.
+        // as TiTiler's slope divides by the transform's pixel size. For `Curvature` and
+        // hydrology (`Twi`, `Spi`, `D8Flow`, `DInf`), ground-metre `(dx_m, dy_m)` is used.
         let dem_dxy = |alg: cogzilla_kernel::DemAlgorithm| -> (f32, f32) {
-            let (dx, dy) = native_dem_dxy
-                .unwrap_or(((dlx.abs()).max(1e-9) as f32, (dly.abs()).max(1e-9) as f32));
-            if matches!(alg, cogzilla_kernel::DemAlgorithm::Curvature { .. })
-                && let Some((mx, my)) = curvature_geo_scale
-            {
-                return ((dx as f64 * mx).max(1e-6) as f32, (dy as f64 * my).max(1e-6) as f32);
+            if alg.needs_ground_meters() {
+                return ground_dem_dxy;
             }
-            (dx, dy)
+            native_dem_dxy
+                .unwrap_or(((dlx.abs()).max(1e-9) as f32, (dly.abs()).max(1e-9) as f32))
         };
 
         // Real RawF32 / Npy output for single-band / expression / DEM / Terrain / RGB requests
@@ -2996,39 +3025,43 @@ async fn render_bbox_core(
                         }
                         out.put_slice(&g_plane);
                         out.put_slice(&b_plane);
-                    } else if let cogzilla_raster::DemAlgorithm::Tpi { radius, normalize, .. } =
-                        algorithm.resolve_for_pixel_size(dem_dxy(*algorithm).0 as f64)
-                        && radius > 1
-                    {
-                        let halo = usize::from(radius);
-                        let ring = sample_halo_ring(&src, &coord_map, halo);
-                        let (dx_m, dy_m) = dem_dxy(*algorithm);
-                        let inv_r = if normalize {
-                            1.0 / ((radius as f32) * (0.5 * (dx_m + dy_m)).max(1e-9))
-                        } else {
-                            1.0
-                        };
-                        for val in cogzilla_kernel::eval_tpi_windowed(&ring, w, h, halo) {
-                            out.put_slice(&(val * inv_r).to_le_bytes());
-                        }
                     } else {
-                        let ring = sample_halo_ring(&src, &coord_map, 1);
-                        let rw = w + 2;
                         let (dx_m, dy_m) = dem_dxy(*algorithm);
                         let resolved = algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
-                        let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
-                        for py in 0..h {
-                            let r0 = py * rw;
-                            let r1 = (py + 1) * rw;
-                            let r2 = (py + 2) * rw;
-                            for px in 0..w {
-                                let val = cogzilla_kernel::eval_dem_stencil(
-                                    cogzilla_kernel::DemStencil3x3::from_ring(&ring, r0, r1, r2, px + 1),
-                                    inv_dx,
-                                    inv_dy,
-                                    resolved,
-                                );
+                        let halo = if resolved.is_hydrology() {
+                            resolved.halo_pixels() as usize
+                        } else if let cogzilla_raster::DemAlgorithm::Tpi { radius, .. } = resolved
+                            && radius > 1
+                        {
+                            usize::from(radius)
+                        } else {
+                            1
+                        };
+                        let mut ring = sample_halo_ring(&src, &coord_map, halo);
+                        if let Some(plane) = cogzilla_kernel::eval_windowed_dem(
+                            &mut ring, w, h, halo, dx_m, dy_m, resolved,
+                        ) {
+                            for val in plane {
                                 out.put_slice(&val.to_le_bytes());
+                            }
+                        } else {
+                            let rw = w + 2 * halo;
+                            let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
+                            for py in 0..h {
+                                let r0 = py * rw;
+                                let r1 = (py + 1) * rw;
+                                let r2 = (py + 2) * rw;
+                                for px in 0..w {
+                                    let val = cogzilla_kernel::eval_dem_stencil(
+                                        cogzilla_kernel::DemStencil3x3::from_ring(
+                                            &ring, r0, r1, r2, px + 1,
+                                        ),
+                                        inv_dx,
+                                        inv_dy,
+                                        resolved,
+                                    );
+                                    out.put_slice(&val.to_le_bytes());
+                                }
                             }
                         }
                     }
@@ -3795,52 +3828,55 @@ async fn render_bbox_core(
                             rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
                         }
                     }
-                } else if let cogzilla_raster::DemAlgorithm::Tpi { radius, normalize, .. } =
-                    algorithm.resolve_for_pixel_size(dem_dxy(*algorithm).0 as f64)
-                    && radius > 1
-                {
-                    let halo = usize::from(radius);
-                    let ring = sample_halo_ring(&src, &coord_map, halo);
-                    let (dx_m, dy_m) = dem_dxy(*algorithm);
-                    let inv_r = if normalize {
-                        1.0 / ((radius as f32) * (0.5 * (dx_m + dy_m)).max(1e-9))
-                    } else {
-                        1.0
-                    };
-                    let plane = cogzilla_kernel::eval_tpi_windowed(&ring, w, h, halo);
-                    for (i, v) in plane.into_iter().enumerate() {
-                        if !v.is_nan() {
-                            let [r, g, b, a] = map_color(v * inv_r, rescale.0, inv, *colormap);
-                            rgba[i * 4] = r;
-                            rgba[i * 4 + 1] = g;
-                            rgba[i * 4 + 2] = b;
-                            rgba[i * 4 + 3] = a;
-                        }
-                    }
                 } else {
-                    let ring = sample_halo_ring(&src, &coord_map, 1);
-                    let rw = w + 2;
                     let (dx_m, dy_m) = dem_dxy(*algorithm);
                     let resolved = algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
-                    let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
-                    for py in 0..h {
-                        let r0 = py * rw;
-                        let r1 = (py + 1) * rw;
-                        let r2 = (py + 2) * rw;
-                        for px in 0..w {
-                            let v = cogzilla_kernel::eval_dem_stencil(
-                                cogzilla_kernel::DemStencil3x3::from_ring(&ring, r0, r1, r2, px + 1),
-                                inv_dx,
-                                inv_dy,
-                                resolved,
-                            );
+                    let halo = if resolved.is_hydrology() {
+                        resolved.halo_pixels() as usize
+                    } else if let cogzilla_raster::DemAlgorithm::Tpi { radius, .. } = resolved
+                        && radius > 1
+                    {
+                        usize::from(radius)
+                    } else {
+                        1
+                    };
+                    let mut ring = sample_halo_ring(&src, &coord_map, halo);
+                    if let Some(plane) = cogzilla_kernel::eval_windowed_dem(
+                        &mut ring, w, h, halo, dx_m, dy_m, resolved,
+                    ) {
+                        for (i, v) in plane.into_iter().enumerate() {
                             if !v.is_nan() {
-                                let i = py * w + px;
                                 let [r, g, b, a] = map_color(v, rescale.0, inv, *colormap);
                                 rgba[i * 4] = r;
                                 rgba[i * 4 + 1] = g;
                                 rgba[i * 4 + 2] = b;
                                 rgba[i * 4 + 3] = a;
+                            }
+                        }
+                    } else {
+                        let rw = w + 2 * halo;
+                        let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
+                        for py in 0..h {
+                            let r0 = py * rw;
+                            let r1 = (py + 1) * rw;
+                            let r2 = (py + 2) * rw;
+                            for px in 0..w {
+                                let v = cogzilla_kernel::eval_dem_stencil(
+                                    cogzilla_kernel::DemStencil3x3::from_ring(
+                                        &ring, r0, r1, r2, px + 1,
+                                    ),
+                                    inv_dx,
+                                    inv_dy,
+                                    resolved,
+                                );
+                                if !v.is_nan() {
+                                    let i = py * w + px;
+                                    let [r, g, b, a] = map_color(v, rescale.0, inv, *colormap);
+                                    rgba[i * 4] = r;
+                                    rgba[i * 4 + 1] = g;
+                                    rgba[i * 4 + 2] = b;
+                                    rgba[i * 4 + 3] = a;
+                                }
                             }
                         }
                     }

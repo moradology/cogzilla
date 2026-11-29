@@ -506,7 +506,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
     // AlgorithmFactory JSON responses (/algorithms and /algorithms/{id})
     let algs = list_algorithms_json("http://localhost:8080");
     let list = algs["algorithms"].as_array().unwrap();
-    assert_eq!(list.len(), 29);
+    assert_eq!(list.len(), 33);
     assert_eq!(list[0]["id"], "hillshade");
     assert_eq!(get_algorithm_json("multidirectional_hillshade").unwrap()["title"], "Multidirectional Hillshade");
     let sr = get_algorithm_json("shaded_relief").unwrap();
@@ -532,6 +532,23 @@ fn xyz_bounds_and_http_error_status_mapping() {
     let tpi = get_algorithm_json("tpi").unwrap();
     assert_eq!(tpi["parameters"]["radius"]["default"], 1);
     assert_eq!(tpi["parameters"]["radius"]["maximum"], 32);
+    let twi = get_algorithm_json("twi").unwrap();
+    assert_eq!(twi["outputs"]["dtype"], "float32");
+    assert_eq!(twi["parameters"]["halo"]["default"], 64);
+    let twi_pq = parse_query(Some("algorithm=twi&algorithm_params=%7B%22halo%22%3A32%2C%22method%22%3A%22mfd%22%2C%22min_slope%22%3A0.001%7D"));
+    let twi_req = build_band_request(&twi_pq, 1, cogzilla_raster::SampleType::Float32).unwrap();
+    assert!(wants_f32_geotiff(GEOTIFF_CONTENT_TYPE, &parse_query(Some("algorithm=twi")), None, &twi_req, cogzilla_raster::SampleType::Float32));
+    assert!(matches!(
+        twi_req,
+        BandRequest::Dem {
+            algorithm: cogzilla_raster::DemAlgorithm::Twi {
+                halo: 32,
+                method: cogzilla_raster::FlowMethod::Mfd,
+                ..
+            },
+            ..
+        }
+    ));
     assert_eq!(get_algorithm_json("pansharpen").unwrap()["title"], "Pansharpening");
     assert_eq!(
         list[0]["links"][0]["href"],

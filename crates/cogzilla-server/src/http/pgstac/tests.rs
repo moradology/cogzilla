@@ -1574,6 +1574,27 @@ fn algorithms_on_a_mosaic_s_bands() {
     let (tpi_vals, tpi_names) = BandAlgorithm::Tpi { radius: 1 }.apply(vec![spike], false, 3, (1.0, 1.0)).unwrap();
     assert_eq!(tpi_names, ["tpi"]);
     assert!((tpi_vals[0][4] - 14.375).abs() < 1e-5);
+    // Hydrology suite (`twi`, `spi`, `d8_flow`, `d_inf`): buffer()==0 safe on small grids.
+    let slope_e: Vec<f64> = (0..16).map(|i| 100.0 - (i % 4) as f64 * 10.0).collect();
+    let d8_esri = BandAlgorithm::parse("d8_flow", Some(r#"{"convention":"esri","halo":4}"#))
+        .unwrap()
+        .unwrap();
+    assert_eq!(d8_esri.buffer(), 0);
+    let (d8_vals, d8_names) = d8_esri.apply(vec![slope_e.clone()], false, 4, (10.0, 10.0)).unwrap();
+    assert_eq!(d8_names, ["d8_flow"]);
+    assert_eq!(d8_vals[0][5], 1.0); // East = 1 in ESRI
+    let d8_tau = BandAlgorithm::parse("d8_flow", Some(r#"{"convention":"tau_dem","halo":4}"#))
+        .unwrap()
+        .unwrap();
+    let (d8_tau_vals, _) = d8_tau.apply(vec![slope_e.clone()], false, 4, (10.0, 10.0)).unwrap();
+    assert_eq!(d8_tau_vals[0][5], 1.0); // East = 1 in TauDEM
+    let twi_alg = BandAlgorithm::parse("twi", Some(r#"{"halo":4,"method":"d_inf"}"#))
+        .unwrap()
+        .unwrap();
+    let (twi_vals, twi_names) = twi_alg.apply(vec![slope_e], false, 4, (10.0, 10.0)).unwrap();
+    assert_eq!(twi_names, ["twi"]);
+    assert!(twi_vals[0].iter().all(|v| v.is_finite()));
+    assert!(twi_vals[0][2] > twi_vals[0][0]);
     // numpy's gradient: one-sided on the edges, centred inside.
     let (down, across) = gradient(&[0.0, 1.0, 4.0, 2.0, 4.0, 8.0], 3, 2).unwrap();
     assert_eq!(down, [2.0, 3.0, 4.0, 2.0, 3.0, 4.0]);

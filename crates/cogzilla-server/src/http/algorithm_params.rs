@@ -328,5 +328,12 @@ mod tests {
         assert!(run("lee", r#"{"window":7,"looks":4.4,"to_db":true}"#).is_ok());
         assert!(run("lee", r#"{"window":6}"#).unwrap_err().contains("odd_int"));
         assert!(run("gamma_map", r#"{"to_db":"nope"}"#).unwrap_err().contains("bool_parsing"));
+        assert!(run("twi", r#"{"halo":64,"method":"d_inf","min_slope":1e-4}"#).is_ok());
+        assert!(run("twi", r#"{"halo":129}"#).unwrap_err().contains("less_than_equal"));
+        assert!(run("spi", r#"{"method":"bogus"}"#).unwrap_err().contains("literal_error"));
+        assert!(run("twi", r#"{"min_slope":0}"#).unwrap_err().contains("greater_than_equal"));
+        assert!(run("d8_flow", r#"{"convention":"tau_dem"}"#).is_ok());
+        assert!(run("d8_flow", r#"{"convention":"d8"}"#).unwrap_err().contains("literal_error"));
+        assert!(run("d_inf", r#"{"halo":32}"#).is_ok());
     }
 }
