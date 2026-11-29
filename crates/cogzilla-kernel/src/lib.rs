@@ -1,9 +1,11 @@
+pub mod avif_fast;
 pub mod bandmath;
 pub mod color_formula;
 pub mod colormap;
 pub mod colormap_catalog;
 pub mod expr_vm;
 pub mod jpeg_fast;
+pub mod jxl_fast;
 pub mod png_fast;
 pub mod render;
 pub mod source;
@@ -19,7 +21,8 @@ pub use render::{
     apply_speckle_post_planes, coord_plan_scale, exact_coord_scale, grid_coord_scale,
     separable_coord_scale, empty_tile_bytes, encode_npy_f32_header, encode_npy_header,
     encode_npy_typed, encode_npy_typed_f64, f32_npy_shape, is_valid_mask_sample, retype_f32_npy,
-    retype_f32_npy_with, retype_value_with_mask, encode_grey_rgba_tile, encode_rgba_tile,
+    retype_f32_npy_with, retype_value_with_mask, encode_grey_rgba_tile, encode_rgb_tile,
+    encode_rgba_tile,
     encode_terrain_pixel, encode_terrain_rgb, encode_terrarium_rgb, dem_gradient, eval_dem_stencil,
     eval_shaded_relief_pixel, eval_tpi_windowed, lupton_rgb_f32, lupton_rgb_u8, npy_descr,
     oklab_modulate_rgb, pansharpen_pixel, pansharpen_scanline, render_bandmath, render_bandmath1,

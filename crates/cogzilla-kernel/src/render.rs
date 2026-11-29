@@ -3,8 +3,12 @@ use std::cell::RefCell;
 use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_proj::{CoordPlan, GRID_DIM};
 
+use crate::avif_fast::{empty_transparent_avif, encode_avif_rgb, encode_avif_rgba};
 use crate::colormap::{ColormapLut, ColormapName};
-use crate::jpeg_fast::{empty_black_jpeg, encode_jpeg_rgba};
+use crate::jpeg_fast::{empty_black_jpeg, encode_jpeg_rgb, encode_jpeg_rgba};
+use crate::jxl_fast::{
+    empty_transparent_jxl, encode_jxl_grey_rgba, encode_jxl_rgb, encode_jxl_rgba,
+};
 use crate::png_fast::{
     empty_transparent_png, encode_filtered_png, filter_sub_ga_row,
     filter_sub_rgb_row, filter_sub_rgba_row, filter_sub_u8_row,
@@ -68,7 +72,7 @@ fn build_plte_nodata(lut: &ColormapLut) -> (&[u8; 768], u8) {
 }
 
 use crate::source::BandSource;
-use crate::webp_fast::{empty_transparent_webp, encode_webp_rgba};
+use crate::webp_fast::{empty_transparent_webp, encode_webp_rgb, encode_webp_rgba};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResampleMode {
@@ -96,6 +100,10 @@ pub enum OutputFormat {
     Webp { quality: Option<f32> },
     /// JPEG (lossy quality `1..=100`, default `85`).
     Jpeg { quality: u8 },
+    /// AVIF (`image/avif`, lossy quality `1..=100`, speed `1..=10`, straight alpha).
+    Avif { quality: u8, speed: u8 },
+    /// JPEG-XL (`image/jxl`, `lossless: true` or `quality: Option<f32>`).
+    Jxl { quality: Option<f32>, lossless: bool },
     RawF32,
     /// Raw CHW little-endian `f64` array (`8` bytes/sample), used for unstyled wide-dtype GeoTIFFs.
     RawF64,
@@ -1647,6 +1655,8 @@ pub fn empty_tile_bytes(tile_size: u32, format: OutputFormat, num_bands: usize) 
         OutputFormat::Png => empty_transparent_png(tile_size),
         OutputFormat::Webp { .. } => empty_transparent_webp(tile_size),
         OutputFormat::Jpeg { .. } => empty_black_jpeg(tile_size),
+        OutputFormat::Avif { .. } => empty_transparent_avif(tile_size),
+        OutputFormat::Jxl { .. } => empty_transparent_jxl(tile_size),
         OutputFormat::RawF64 => {
             let count = (tile_size as usize) * (tile_size as usize) * num_bands;
             let mut buf = BytesMut::with_capacity(count * 8);
@@ -1711,7 +1721,36 @@ fn rgb_to_rgba_bytes(rgb: &[u8]) -> Bytes {
     Bytes::from(out)
 }
 
-/// Encode an RGBA8 tile buffer into PNG (using opaque RGB when `all_opaque`), WebP, JPEG, or raw RGBA.
+/// Encode an opaque RGB8 tile buffer (`size * size * 3` bytes) into the requested [`OutputFormat`].
+pub fn encode_rgb_tile(rgb: &[u8], size: u32, format: OutputFormat) -> Bytes {
+    match format {
+        OutputFormat::Jpeg { quality } => encode_jpeg_rgb(size, size, rgb, quality),
+        OutputFormat::Webp { quality } => encode_webp_rgb(size, size, rgb, quality),
+        OutputFormat::Avif { quality, speed } => encode_avif_rgb(size, size, rgb, quality, speed),
+        OutputFormat::Jxl { quality, lossless } => {
+            encode_jxl_rgb(size, size, rgb, quality, lossless)
+        }
+        OutputFormat::Png => {
+            let n = size as usize;
+            let row_len = n * 3 + 1;
+            let mut filtered = vec![0u8; n * row_len];
+            for y in 0..n {
+                filter_sub_rgb_row(
+                    &rgb[y * n * 3..(y + 1) * n * 3],
+                    &mut filtered[y * row_len..(y + 1) * row_len],
+                );
+            }
+            encode_filtered_png(size, size, 2, &filtered)
+        }
+        OutputFormat::RawRgba
+        | OutputFormat::RawF32
+        | OutputFormat::RawF64
+        | OutputFormat::Npy
+        | OutputFormat::NpyF64 => rgb_to_rgba_bytes(rgb),
+    }
+}
+
+/// Encode an RGBA8 tile buffer into PNG (using opaque RGB when `all_opaque`), WebP, JPEG, AVIF, JXL, or raw RGBA.
 pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: OutputFormat) -> Bytes {
     let n = size as usize;
     match format {
@@ -1766,6 +1805,10 @@ pub fn encode_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: Output
         }
         OutputFormat::Webp { quality } => encode_webp_rgba(size, size, rgba, quality),
         OutputFormat::Jpeg { quality } => encode_jpeg_rgba(size, size, rgba, quality),
+        OutputFormat::Avif { quality, speed } => encode_avif_rgba(size, size, rgba, quality, speed),
+        OutputFormat::Jxl { quality, lossless } => {
+            encode_jxl_rgba(size, size, rgba, quality, lossless)
+        }
         OutputFormat::RawRgba | OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy | OutputFormat::NpyF64 => {
             Bytes::copy_from_slice(rgba)
         }
@@ -1806,6 +1849,9 @@ pub fn encode_grey_rgba_tile(rgba: &[u8], size: u32, all_opaque: bool, format: O
         OutputFormat::Jpeg { quality } => {
             let grey: Vec<u8> = rgba.chunks_exact(4).take(n * n).map(luma).collect();
             crate::jpeg_fast::encode_jpeg_gray(size, size, &grey, quality)
+        }
+        OutputFormat::Jxl { quality, lossless } => {
+            encode_jxl_grey_rgba(size, size, rgba, all_opaque, quality, lossless)
         }
         _ => encode_rgba_tile(rgba, size, all_opaque, format),
     }

@@ -6,20 +6,18 @@ use cogzilla_proj::CoordPlan;
 use crate::bandmath::{SpectralExpr, fast_db_from_power};
 use crate::colormap::{ColormapLut, nodata_index};
 use crate::expr_vm::ExprProgram;
-use crate::jpeg_fast::encode_jpeg_rgba;
 use crate::png_fast::{
     encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_rgba_row,
     filter_sub_u8_row,
 };
 use crate::source::BandSource;
-use crate::webp_fast::encode_webp_rgba;
 
 use super::{
     OutputFormat, ResampleMode, RgbStyle, SCRATCH, SingleBandStyle, SingleBlockRef, WidenedSampler,
-    build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes,
-    for_each_pixel_in_row, index_plan, plan_separable_conv_scale, plan_widened_scale, plane_at, rescale_u8,
-    safe_rescale_denom, sample_bilinear, sample_cubic, sample_general_unwidened, sample_nearest,
-    widened_plane,
+    build_plte_nodata, build_plte_opaque, coord_plan_scale, empty_tile_bytes, encode_rgba_tile,
+    for_each_pixel_in_row, index_plan, plan_separable_conv_scale, plan_widened_scale, plane_at,
+    rescale_u8, safe_rescale_denom, sample_bilinear, sample_cubic, sample_general_unwidened,
+    sample_nearest, widened_plane,
 };
 
 // ============================================================================
@@ -115,7 +113,11 @@ pub(super) fn render_eval_fn<const N: usize, F: Fn(f32, f32) -> f32>(
                 })
             }
         }
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Webp { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::RawRgba => {
             let lut: &ColormapLut = style.colormap.lut();
             SCRATCH.with(|cell| {
                 let mut guard = cell.borrow_mut();
@@ -139,16 +141,7 @@ pub(super) fn render_eval_fn<const N: usize, F: Fn(f32, f32) -> f32>(
                         buf[off..off + 4].copy_from_slice(&px_u32.to_ne_bytes());
                     });
                 }
-                match style.format {
-                    OutputFormat::Jpeg { quality } => {
-                        encode_jpeg_rgba(N as u32, N as u32, buf, quality)
-                    }
-                    OutputFormat::Webp { quality } => {
-                        encode_webp_rgba(N as u32, N as u32, buf, quality)
-                    }
-                    OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
-                    _ => unreachable!(),
-                }
+                encode_rgba_tile(buf, N as u32, false, style.format)
             })
         }
     }
@@ -377,7 +370,11 @@ pub fn render_sar_rgb<const N: usize>(
             }
             encode_filtered_png(N as u32, N as u32, 6, &sc.img_buf[..total])
         }),
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => SCRATCH.with(|cell| {
+        OutputFormat::Webp { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::RawRgba => SCRATCH.with(|cell| {
             let mut guard = cell.borrow_mut();
             let sc = &mut *guard;
             let total = N * N * 4;
@@ -403,16 +400,7 @@ pub fn render_sar_rgb<const N: usize>(
                     }
                 });
             }
-            match style.format {
-                OutputFormat::Jpeg { quality } => {
-                    encode_jpeg_rgba(N as u32, N as u32, buf, quality)
-                }
-                OutputFormat::Webp { quality } => {
-                    encode_webp_rgba(N as u32, N as u32, buf, quality)
-                }
-                OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
-                _ => unreachable!(),
-            }
+            encode_rgba_tile(buf, N as u32, false, style.format)
         }),
     }
 }
@@ -716,7 +704,11 @@ pub fn render_expr_vm<const N: usize>(
                 })
             }
         }
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Webp { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::RawRgba => {
             let lut: &ColormapLut = style.colormap.lut();
             SCRATCH.with(|cell| {
                 let mut guard = cell.borrow_mut();
@@ -742,16 +734,7 @@ pub fn render_expr_vm<const N: usize>(
                         buf[off..off + 4].copy_from_slice(&px_u32.to_ne_bytes());
                     }
                 }
-                match style.format {
-                    OutputFormat::Jpeg { quality } => {
-                        encode_jpeg_rgba(N as u32, N as u32, buf, quality)
-                    }
-                    OutputFormat::Webp { quality } => {
-                        encode_webp_rgba(N as u32, N as u32, buf, quality)
-                    }
-                    OutputFormat::RawRgba => Bytes::copy_from_slice(buf),
-                    _ => unreachable!(),
-                }
+                encode_rgba_tile(buf, N as u32, false, style.format)
             })
         }
     }

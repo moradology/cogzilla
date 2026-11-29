@@ -5,20 +5,18 @@ use bytes::{BufMut, Bytes, BytesMut};
 use cogzilla_proj::CoordPlan;
 
 use crate::colormap::{CustomColormap, nodata_index};
-use crate::jpeg_fast::encode_jpeg_rgb;
 use crate::png_fast::{
     encode_filtered_png, encode_indexed_png, filter_sub_ga_row, filter_sub_rgb_row,
     filter_sub_rgba_row, filter_sub_u8_row,
 };
 use crate::source::BandSource;
-use crate::webp_fast::encode_webp_rgb;
 
 use super::{
     OutputFormat, ResampleMode, SCRATCH, SingleBandStyle, WidenedSampler,
     bilinear_row_flat_dispatch, build_plte_nodata, build_plte_opaque, coord_plan_scale,
-    empty_tile_bytes, encode_rgba_tile, fast_floor_i32, fill_uv_row, for_each_pixel_in_row,
-    plan_widened_scale, rescale_u8, sample_bilinear, sample_cubic, sample_general_unwidened,
-    sample_kernel_widened, sample_nearest,
+    empty_tile_bytes, encode_rgb_tile, encode_rgba_tile, fast_floor_i32, fill_uv_row,
+    for_each_pixel_in_row, plan_widened_scale, rescale_u8, sample_bilinear, sample_cubic,
+    sample_general_unwidened, sample_kernel_widened, sample_nearest,
 };
 
 pub use cogzilla_raster::dem::{CurvatureKind, DemAlgorithm};
@@ -320,7 +318,12 @@ pub fn render_terrain_tile<const N: usize>(
             }
             Bytes::from(out)
         }
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } if clean => {
+        OutputFormat::Webp { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+            if clean =>
+        {
             SCRATCH.with(|cell| {
                 let mut guard = cell.borrow_mut();
                 let sc = &mut *guard;
@@ -339,18 +342,14 @@ pub fn render_terrain_tile<const N: usize>(
                         rgb[off + 2] = b;
                     });
                 }
-                match format {
-                    OutputFormat::Webp { quality } => {
-                        encode_webp_rgb(N as u32, N as u32, rgb, quality)
-                    }
-                    OutputFormat::Jpeg { quality } => {
-                        encode_jpeg_rgb(N as u32, N as u32, rgb, quality)
-                    }
-                    _ => unreachable!(),
-                }
+                encode_rgb_tile(rgb, N as u32, format)
             })
         }
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Webp { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::RawRgba => {
             SCRATCH.with(|cell| {
                 let mut guard = cell.borrow_mut();
                 let sc = &mut *guard;
@@ -1460,7 +1459,11 @@ where
                 encode_indexed_png(n as u32, n as u32, nodata_plte, trns, &img_buf[..total])
             }
         }
-        OutputFormat::Webp { .. } | OutputFormat::Jpeg { .. } | OutputFormat::RawRgba => {
+        OutputFormat::Webp { .. }
+        | OutputFormat::Jpeg { .. }
+        | OutputFormat::Avif { .. }
+        | OutputFormat::Jxl { .. }
+        | OutputFormat::RawRgba => {
             let total = n * n * 4;
             if img_buf.len() < total {
                 img_buf.resize(total, 0);

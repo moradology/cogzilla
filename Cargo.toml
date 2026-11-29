@@ -40,6 +40,7 @@ brotli = { version = "8", default-features = false, features = ["std"] }
 zstd-sys = "2"
 libwebp-sys = "0.11"
 mozjpeg = { version = "0.10", default-features = false, features = ["nasm_simd", "parallel"] }
+ravif = { version = "0.13", default-features = false }
 zune-jpeg = "0.4"
 lerc-core = "=0.5.2"
 lerc-reader = { version = "=0.5.2", default-features = false }

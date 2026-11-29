@@ -1,4 +1,5 @@
 pub mod jxl;
+pub mod jxl_encode;
 pub mod lzw;
 pub mod png;
 pub mod predictor;
