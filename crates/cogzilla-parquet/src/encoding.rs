@@ -122,16 +122,32 @@ impl DecodedColumn {
             return Err(ParquetError::Format("expected BYTE_ARRAY column for strings".into()));
         };
         let mut out = Vec::with_capacity(self.def_levels.len());
-        let mut vi = 0usize;
+        let mut iter = raw.into_iter();
         for d in self.def_levels {
             if d == self.max_def_level {
-                let b = raw
-                    .get(vi)
-                    .ok_or_else(|| ParquetError::Format("column value cursor overflow".into()))?;
-                let s = std::str::from_utf8(b)
+                let b = iter.next().ok_or_else(cursor_oob)?;
+                let s = String::from_utf8(b)
                     .map_err(|e| ParquetError::Format(format!("invalid UTF-8 value: {e}")))?;
-                out.push(Some(s.to_string()));
-                vi += 1;
+                out.push(Some(s));
+            } else {
+                out.push(None);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Consume a `BYTE_ARRAY` / `FIXED_LEN_BYTE_ARRAY` column chunk, moving each value buffer out
+    /// without cloning.
+    pub fn take_flat_bytes(self) -> Result<Vec<Option<Vec<u8>>>, ParquetError> {
+        let TypedValues::ByteArray(raw) = self.values else {
+            return Err(ParquetError::Format("expected BYTE_ARRAY column".into()));
+        };
+        let mut out = Vec::with_capacity(self.def_levels.len());
+        let mut iter = raw.into_iter();
+        for d in self.def_levels {
+            if d == self.max_def_level {
+                let b = iter.next().ok_or_else(cursor_oob)?;
+                out.push(Some(b));
             } else {
                 out.push(None);
             }
@@ -140,17 +156,19 @@ impl DecodedColumn {
     }
 
     pub fn into_flat_bytes(self) -> Result<Vec<Option<Vec<u8>>>, ParquetError> {
-        let TypedValues::ByteArray(raw) = self.values else {
-            return Err(ParquetError::Format("expected BYTE_ARRAY column".into()));
+        self.take_flat_bytes()
+    }
+
+    /// Consume a `BOOLEAN` column chunk into a flat row-aligned `Vec<Option<bool>>`.
+    pub fn into_flat_bool(self) -> Result<Vec<Option<bool>>, ParquetError> {
+        let TypedValues::Boolean(vals) = self.values else {
+            return Err(ParquetError::Format("expected BOOLEAN column".into()));
         };
         let mut out = Vec::with_capacity(self.def_levels.len());
         let mut vi = 0usize;
         for d in self.def_levels {
             if d == self.max_def_level {
-                let b = raw
-                    .get(vi)
-                    .ok_or_else(|| ParquetError::Format("column value cursor overflow".into()))?;
-                out.push(Some(b.clone()));
+                out.push(Some(*vals.get(vi).ok_or_else(cursor_oob)?));
                 vi += 1;
             } else {
                 out.push(None);

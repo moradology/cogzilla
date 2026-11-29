@@ -11,13 +11,19 @@
 
 pub mod compact;
 pub mod encoding;
+pub mod geoparquet;
 pub mod metadata;
 
 pub use encoding::{DecodedColumn, TypedValues, decode_column_chunk};
+pub use geoparquet::{
+    BboxCols, BboxCovering, GeoColumnMeta, GeoCrs, GeoParquetMeta, RowGroupBboxStat,
+    aggregate_rg_bounds, extract_rg_bbox_stat, find_bbox_cols, is_geoparquet_path,
+    parse_geo_metadata,
+};
 pub use metadata::{
     ColumnChunkMetaData, ColumnMetaData, ColumnStats, CompressionCodec, Encoding, FileMetaData,
-    FooterParse, LeafColumn, MAX_FOOTER_METADATA_BYTES, PARQUET_MAGIC, PhysicalType, Repetition,
-    RowGroupMetaData, SPECULATIVE_FOOTER_BYTES, SchemaElement, parse_file_metadata,
+    FooterParse, LeafColumn, LogicalType, MAX_FOOTER_METADATA_BYTES, PARQUET_MAGIC, PhysicalType,
+    Repetition, RowGroupMetaData, SPECULATIVE_FOOTER_BYTES, SchemaElement, parse_file_metadata,
     parse_footer_from_tail,
 };
 
