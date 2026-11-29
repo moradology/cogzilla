@@ -55,6 +55,8 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
+          build-args: |
+            GIT_SHA=${{ github.sha }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=main-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=main-${{ matrix.arch }}
