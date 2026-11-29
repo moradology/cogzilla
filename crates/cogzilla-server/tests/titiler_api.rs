@@ -1290,7 +1290,7 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
 
             for bad_qs in [
                 "algorithm=svf&algorithm_params=%7B%22radius%22%3A65%7D",
-                "algorithm=svf&algorithm_params=%7B%22directions%22%3A5%7D",
+                "algorithm=svf&algorithm_params=%7B%22directions%22%3A3%7D",
                 "algorithm=openness&algorithm_params=%7B%22kind%22%3A%22bogus%22%7D",
                 "algorithm=shadows&algorithm_params=%7B%22altitude%22%3A95%7D",
             ] {
