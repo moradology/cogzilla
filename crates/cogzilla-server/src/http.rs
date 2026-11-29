@@ -52,6 +52,7 @@ pub(crate) mod query;
 mod server;
 mod stac;
 mod statistics;
+mod terrain;
 mod wms;
 pub(crate) mod zarr;
 #[cfg(feature = "pgstac")]
@@ -179,6 +180,7 @@ pub(super) struct RequestCtx<'a> {
     pub(super) host: &'a str,
     pub(super) forwarded_prefix: &'a str,
     pub(super) if_none_match: Option<&'a str>,
+    pub(super) accept: Option<&'a str>,
 }
 
 pub use self::server::{serve, serve_listener, serve_listener_with_shutdown};
@@ -466,8 +468,11 @@ fn route_supports_pixel_selection(segs: &[&str]) -> bool {
         ["mosaicjson", "points"] => true,
         ["mosaicjson", "profile"] => true,
         ["mosaicjson", "viewer"] => true,
-        ["mosaicjson", _, "tilejson.json" | "map.html" | "WMTSCapabilities.xml"]
-        | ["mosaicjson", "tilejson.json" | "map.html" | "WMTSCapabilities.xml"] => true,
+        ["mosaicjson", _, "tilejson.json" | "map.html" | "WMTSCapabilities.xml" | "layer.json"]
+        | ["mosaicjson", "tilejson.json" | "map.html" | "WMTSCapabilities.xml" | "layer.json"]
+        | ["mosaic", _, "layer.json"]
+        | ["mosaic", "layer.json"]
+        | ["mosaic", _, _, "layer.json"] => true,
         _ => false,
     }
 }
@@ -479,7 +484,7 @@ fn route_applies_algorithm(segs: &[&str]) -> bool {
         return false;
     }
     let named = |route: &str| segs.get(1).is_some_and(|s| *s == route || s.strip_prefix(route).is_some_and(|ext| ext.starts_with('.')));
-    matches!(segs.last(), Some(&("tilejson.json" | "map.html" | "WMTSCapabilities.xml")))
+    matches!(segs.last(), Some(&("tilejson.json" | "map.html" | "WMTSCapabilities.xml" | "layer.json")))
         || (segs.get(1) == Some(&"tiles") && segs.len() > 3)
         || ["preview", "bbox", "feature", "statistics"].iter().any(|r| named(r))
 }
@@ -502,11 +507,12 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
     }
 
     // {family}/tiles/{tms}[/{z}/{x}/{y}], {family}/{tms}/tilejson.json, {family}/{tms}/map.html,
-    // {family}/{tms}/WMTSCapabilities.xml
+    // {family}/{tms}/WMTSCapabilities.xml, {family}/{tms}/layer.json
     if family != "tiles" && family != "colorMaps" {
         let last = segs.last().copied().unwrap_or("");
-        let tms = if matches!(last, "tilejson.json" | "map.html" | "WMTSCapabilities.xml")
+        let tms = if matches!(last, "tilejson.json" | "map.html" | "WMTSCapabilities.xml" | "layer.json")
             && segs.len() >= 3
+            && family != "mosaic"
         {
             Some(segs[segs.len() - 2])
         } else {
@@ -603,7 +609,7 @@ fn validate_query(segs: &[&str], pq: &ParsedQuery) -> Result<(), String> {
             return Err(format!("parameter '{k}' is not supported when explicit {{w}}x{{h}} dimensions are given"));
         }
     let last_seg = segs.last().copied().unwrap_or("");
-    if !matches!(last_seg, "tilejson.json" | "map.html" | "WMTSCapabilities.xml") && !is_tileset_meta {
+    if !matches!(last_seg, "tilejson.json" | "map.html" | "WMTSCapabilities.xml" | "layer.json") && !is_tileset_meta {
         if let Some(k) = has(&["minzoom", "maxzoom", "tile_format", "tile_scale"]) {
             return Err(format!(
                 "parameter '{k}' is only supported on tilejson.json, map.html, tiles, and WMTSCapabilities.xml routes"
@@ -5588,6 +5594,13 @@ enum PreferredEncoding {
 /// supporting `br`, `gzip`/`x-gzip`, `identity`, and `*`. Prefers `br` over `gzip` when both
 /// have equal explicit positive q-values, and falls back to `gzip` for bare `*`.
 fn negotiate_encoding<'a>(vals: impl IntoIterator<Item = &'a str>) -> PreferredEncoding {
+    negotiate_encoding_with_preference(vals, false)
+}
+
+fn negotiate_encoding_with_preference<'a>(
+    vals: impl IntoIterator<Item = &'a str>,
+    prefer_gzip: bool,
+) -> PreferredEncoding {
     let mut br_q: Option<f32> = None;
     let mut gzip_q: Option<f32> = None;
     let mut identity_q: Option<f32> = None;
@@ -5639,7 +5652,7 @@ fn negotiate_encoding<'a>(vals: impl IntoIterator<Item = &'a str>) -> PreferredE
     }
     if eff_br > eff_gzip {
         PreferredEncoding::Brotli
-    } else if eff_gzip > eff_br {
+    } else if eff_gzip > eff_br || (prefer_gzip && gzip_q.is_some()) {
         PreferredEncoding::Gzip
     } else if br_q.is_some() {
         PreferredEncoding::Brotli
@@ -5654,6 +5667,7 @@ fn is_compressible_content_type(ct: &str) -> bool {
         || media.eq_ignore_ascii_case("application/geo+json")
         || media.eq_ignore_ascii_case("application/xml")
         || media.eq_ignore_ascii_case("application/vnd.oai.openapi+json")
+        || media.eq_ignore_ascii_case(cogzilla_raster::QUANTIZED_MESH_CONTENT_TYPE)
         || media.eq_ignore_ascii_case("application/x-binary")
         || media.eq_ignore_ascii_case("application/octet-stream")
         || media.eq_ignore_ascii_case("image/tiff")
@@ -5769,6 +5783,13 @@ where
             .get_all(hyper::header::ACCEPT_ENCODING)
             .iter()
             .filter_map(|v| v.to_str().ok()),
+    );
+    let preferred_enc_gzip = negotiate_encoding_with_preference(
+        req.headers()
+            .get_all(hyper::header::ACCEPT_ENCODING)
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+        true,
     );
     engine.sync_tile_cache_epoch();
     let retry_head = if is_get_or_head {
@@ -5900,6 +5921,22 @@ where
             .insert(CACHE_CONTROL, cache_control_header().clone());
     }
 
+    let resp_ct_is_qm = resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case(cogzilla_raster::QUANTIZED_MESH_CONTENT_TYPE)
+        });
+    let eff_enc = if resp_ct_is_qm {
+        preferred_enc_gzip
+    } else {
+        preferred_enc
+    };
     let compressible = resp.status() == StatusCode::OK
         && resp
             .headers()
@@ -5916,7 +5953,7 @@ where
             resp.headers_mut()
                 .insert(hyper::header::VARY, HeaderValue::from_static("Accept-Encoding"));
         }
-        if preferred_enc != PreferredEncoding::None
+        if eff_enc != PreferredEncoding::None
             && !is_head
             && resp.body().is_full()
             && !resp.headers().contains_key(hyper::header::CONTENT_ENCODING)
@@ -5928,7 +5965,7 @@ where
                 .map(|c| c.to_bytes())
                 .unwrap_or_default();
             let compressed = if raw.len() >= 500 {
-                match preferred_enc {
+                match eff_enc {
                     PreferredEncoding::Brotli => {
                         cogzilla_codec::compress_brotli(&raw).ok().map(|b| (b, "br"))
                     }
@@ -6033,6 +6070,11 @@ where
     let if_none_match = req
         .headers()
         .get(IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let accept_hdr = req
+        .headers()
+        .get(hyper::header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
     let method = if is_head {
@@ -6274,6 +6316,7 @@ where
         host: &host,
         forwarded_prefix: &forwarded_prefix,
         if_none_match: if_none_match.as_deref(),
+        accept: accept_hdr.as_deref(),
     };
 
     // titiler-pgstac's item routes, /collections/{c}/items/{i}/..., are the /stac router over
@@ -6980,7 +7023,8 @@ fn to_http_response(
         Ok((bytes, content_type)) => {
             let is_binary_tile = content_type.starts_with("image/")
                 || content_type == "application/octet-stream"
-                || content_type == "application/x-binary";
+                || content_type == "application/x-binary"
+                || content_type == cogzilla_raster::QUANTIZED_MESH_CONTENT_TYPE;
             let etag = is_binary_tile.then(|| crate::tile_cache::compute_tile_etag(None, &bytes));
             binary_or_plain_response(engine, bytes, content_type, etag, if_none_match)
         }
@@ -7025,12 +7069,18 @@ fn binary_or_plain_response(
                         .insert(CACHE_CONTROL, cache_control_header().clone());
                     resp.headers_mut()
                         .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+                    if content_type == cogzilla_raster::QUANTIZED_MESH_CONTENT_TYPE {
+                        html::append_vary_accept(resp.headers_mut());
+                    }
                     return resp;
                 }
         let mut resp = plain_resp(StatusCode::OK, bytes, content_type);
         resp.headers_mut().insert(ETAG, etag_hv);
         resp.headers_mut()
             .insert(CACHE_CONTROL, cache_control_header().clone());
+        if content_type == cogzilla_raster::QUANTIZED_MESH_CONTENT_TYPE {
+            html::append_vary_accept(resp.headers_mut());
+        }
         resp
     } else {
         plain_resp(StatusCode::OK, bytes, content_type)

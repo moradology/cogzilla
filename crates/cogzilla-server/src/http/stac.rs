@@ -43,7 +43,7 @@ pub(super) fn stac_zarr_slot_opts(pq: &ParsedQuery, names: &[String]) -> Vec<Sta
         .collect()
 }
 
-async fn resolve_stac_poly(
+pub(super) async fn resolve_stac_poly(
     engine: &TileEngine,
     item: &StacItem,
     pq: &ParsedQuery,
@@ -262,6 +262,7 @@ where
         host,
         forwarded_prefix,
         if_none_match,
+        accept,
     } = ctx;
     let engine = Arc::clone(engine);
     let StacContext {
@@ -1005,6 +1006,30 @@ where
             Ok((Bytes::from(tj.to_string()), "application/json"))
         }
         .await,
+        (Method::GET, [tms, "layer.json"]) => {
+            terrain::handle_stac_layer_json(
+                &engine,
+                &pq,
+                host,
+                stac_prefix,
+                stac_source,
+                tms,
+                raw_query,
+            )
+            .await
+        }
+        (Method::GET, ["layer.json"]) => {
+            terrain::handle_stac_layer_json(
+                &engine,
+                &pq,
+                host,
+                stac_prefix,
+                stac_source,
+                "WorldCRS84Quad",
+                raw_query,
+            )
+            .await
+        }
         // titiler-pgstac has no viewer on an item.
         (Method::GET, ["viewer"]) if stac_prefix != "stac" => {
             Err(EngineError::NotFound("Not Found".into()))
@@ -1272,6 +1297,35 @@ where
                             tms,
                             TileCoord { z, x, y },
                             sc,
+                        )
+                    })
+                    .await;
+                return to_http_response_cached(&engine, cached, if_none_match);
+            }
+            if let (Some(z), Some(x), Some((y, _sc, ext))) = (
+                parse_u8_like(zs),
+                parse_u32_like(xs),
+                parse_y_scale_ext(ys),
+            ) && terrain::is_terrain_tile_request(ext, pq.format_param.as_deref())
+            {
+                let (params, _) = match terrain::terrain_tile_params(&pq, z, accept) {
+                    Ok(p) => p,
+                    Err(e) => return error_to_http_response(&e),
+                };
+                let t_key =
+                    terrain::terrain_cache_key(path, raw_query, params.include_oct_normals, None);
+                let cached = engine
+                    .tile_cache
+                    .get_or_render(t_key, || {
+                        terrain::handle_stac_terrain_tile(
+                            &engine,
+                            &pq,
+                            accept,
+                            stac_tile_source,
+                            tms,
+                            z,
+                            x,
+                            y,
                         )
                     })
                     .await;
@@ -2427,7 +2481,7 @@ where
         (_, ["feature", _]) | (_, ["points"]) | (_, ["profile"]) => {
             Err(EngineError::MethodNotAllowed("POST"))
         }
-        (_, ["info"] | ["info.geojson"] | ["bounds"] | ["assets"] | ["asset_statistics"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["viewer"] | ["renders"] | ["renders", _] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
+        (_, ["info"] | ["info.geojson"] | ["bounds"] | ["assets"] | ["asset_statistics"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["viewer"] | ["renders"] | ["renders", _] | ["tilejson.json"] | [_, "tilejson.json"] | ["layer.json"] | [_, "layer.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
             Err(EngineError::MethodNotAllowed("GET, HEAD"))
         }
 

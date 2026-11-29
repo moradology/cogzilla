@@ -267,6 +267,10 @@ fn add_family_routes(
         v.push(q_int("tilesize", "Tile pixel dimension"));
         v.push(q_num("buffer", "Tile buffer in pixels"));
         v.push(q_int("padding", "Source read padding in pixels"));
+        v.push(q_num("mesh_error", "Quantized-Mesh RTIN geometric error tolerance in metres for .terrain tiles (default zoom-adaptive)"));
+        v.push(q_num("nodata_height", "Replacement elevation in metres for partial nodata vertices in .terrain tiles (default 0.0)"));
+        v.push(q_str("scheme", false, "Tile Y coordinate scheme for .terrain tiles (xyz top-down default, or tms south-up)"));
+        v.push(q_str("extensions", false, "Optional .terrain mesh extensions (e.g. octvertexnormals; also negotiable via Accept header)"));
         v
     };
     let tile_path_base = || -> Vec<Value> {
@@ -333,6 +337,26 @@ fn add_family_routes(
         paths.insert(
             format!("{prefix}/tilejson.json"),
             json!({ "get": op(tag, &format!("{tag} TileJSON 3.0 (WebMercatorQuad)"), tj_query(), "application/json") }),
+        );
+    }
+    {
+        let layer_query = || -> Vec<Value> {
+            let mut v = tj_query();
+            v.push(q_str("scheme", false, "Cesium terrain tile Y scheme (tms south-up default, or xyz top-down)"));
+            v.push(q_num("mesh_error", "Default RTIN geometric error tolerance in metres forwarded to .terrain tile templates"));
+            v.push(q_num("nodata_height", "Replacement elevation in metres forwarded to .terrain tile templates"));
+            v.push(q_str("extensions", false, "Terrain mesh extensions forwarded to .terrain tile templates (octvertexnormals)"));
+            v
+        };
+        let mut p = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier (e.g. WorldCRS84Quad, WebMercatorQuad)")];
+        p.extend(layer_query());
+        paths.insert(
+            format!("{prefix}/{{tileMatrixSetId}}/layer.json"),
+            json!({ "get": op(tag, &format!("{tag} Cesium Quantized-Mesh 1.0 layer.json"), p, "application/json") }),
+        );
+        paths.insert(
+            format!("{prefix}/layer.json"),
+            json!({ "get": op(tag, &format!("{tag} Cesium Quantized-Mesh 1.0 layer.json (WorldCRS84Quad)"), layer_query(), "application/json") }),
         );
     }
     {
@@ -618,6 +642,10 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         let mut v = vec![url_p.clone(), enc_p.clone()];
         v.extend(common_band_render_params());
         v.push(q_int("tilesize", "Output tile pixel dimension"));
+        v.push(q_num("mesh_error", "Quantized-Mesh RTIN geometric error tolerance in metres for .terrain tiles"));
+        v.push(q_num("nodata_height", "Replacement elevation in metres for partial nodata vertices in .terrain tiles"));
+        v.push(q_str("scheme", false, "Tile Y coordinate scheme for .terrain tiles (xyz or tms)"));
+        v.push(q_str("extensions", false, "Optional .terrain mesh extensions (octvertexnormals)"));
         v
     };
     let tile_coords = |with_tms: bool| -> Vec<Value> {
@@ -688,6 +716,26 @@ fn add_pmtiles_routes(paths: &mut Map<String, Value>) {
         paths.insert(
             "/pmtiles/tilejson.json".into(),
             json!({ "get": op(tag, "PMTiles TileJSON 3.0 (WebMercatorQuad)", tj_query(), "application/json") }),
+        );
+    }
+    {
+        let layer_q = || -> Vec<Value> {
+            let mut v = tj_query();
+            v.push(q_str("scheme", false, "Cesium terrain tile Y scheme (tms south-up default, or xyz top-down)"));
+            v.push(q_num("mesh_error", "Default RTIN geometric error tolerance in metres forwarded to .terrain tile templates"));
+            v.push(q_num("nodata_height", "Replacement elevation in metres forwarded to .terrain tile templates"));
+            v.push(q_str("extensions", false, "Terrain mesh extensions forwarded to .terrain tile templates (octvertexnormals)"));
+            v
+        };
+        let mut p = vec![path_param("tileMatrixSetId", "string", "TileMatrixSet identifier (WebMercatorQuad)")];
+        p.extend(layer_q());
+        paths.insert(
+            "/pmtiles/{tileMatrixSetId}/layer.json".into(),
+            json!({ "get": op(tag, "PMTiles Cesium Quantized-Mesh 1.0 layer.json", p, "application/json") }),
+        );
+        paths.insert(
+            "/pmtiles/layer.json".into(),
+            json!({ "get": op(tag, "PMTiles Cesium Quantized-Mesh 1.0 layer.json (WebMercatorQuad)", layer_q(), "application/json") }),
         );
     }
     {
@@ -940,6 +988,27 @@ pub fn build_openapi_spec() -> Value {
             path_param("maxy", "number", "Maximum Y"),
             q_str("url", true, "MosaicJSON document URL"),
             q_str("coord_crs", false, "CRS of bbox coordinates"),
+        ], "application/json") }),
+    );
+    paths.insert(
+        "/mosaic/layer.json".into(),
+        json!({ "get": op("MosaicJSON", "Dynamic COG mosaic Cesium Quantized-Mesh 1.0 layer.json (WorldCRS84Quad)", vec![
+            q_str("url", true, "Repeatable COG asset URL(s)"),
+            q_str("scheme", false, "Cesium terrain tile Y scheme (tms or xyz)"),
+            q_num("mesh_error", "RTIN error tolerance in metres"),
+            q_num("nodata_height", "Replacement elevation in metres for partial nodata"),
+            q_str("extensions", false, "Terrain extensions (octvertexnormals)"),
+        ], "application/json") }),
+    );
+    paths.insert(
+        "/mosaic/{tileMatrixSetId}/layer.json".into(),
+        json!({ "get": op("MosaicJSON", "Dynamic COG mosaic Cesium Quantized-Mesh 1.0 layer.json", vec![
+            path_param("tileMatrixSetId", "string", "TileMatrixSet identifier"),
+            q_str("url", true, "Repeatable COG asset URL(s)"),
+            q_str("scheme", false, "Cesium terrain tile Y scheme (tms or xyz)"),
+            q_num("mesh_error", "RTIN error tolerance in metres"),
+            q_num("nodata_height", "Replacement elevation in metres for partial nodata"),
+            q_str("extensions", false, "Terrain extensions (octvertexnormals)"),
         ], "application/json") }),
     );
 

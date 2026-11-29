@@ -4,7 +4,7 @@
 
 **`/cog/*`** (TiTiler's `TilerFactory`)
 
-- Tiles: `GET /cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}[@{scale}x][.{png|pngraw|webp|jpg|tif|tiff|npy|f32}]`, across all 13 `morecantile` OGC TileMatrixSets (`WebMercatorQuad`, `WorldCRS84Quad`, `WGS1984Quad`, `WorldMercatorWGS84Quad`, `CanadianNAD83_LCC`, `EuropeanETRS89_LAEAQuad`, `NZTM2000Quad`, `UPSArcticWGS84Quad`, `UPSAntarcticWGS84Quad`, `UTM31WGS84Quad`, `GNOSISGlobalGrid`, `CDB1GlobalGrid`, `LINZAntarticaMapTilegrid`). `@1x` is 256 px and `@2x` is 512 px (`@1x`..`@4x` supported).
+- Tiles: `GET /cog/tiles/{tileMatrixSetId}/{z}/{x}/{y}[@{scale}x][.{png|pngraw|webp|jpg|tif|tiff|npy|f32|terrain}]`, across all 13 `morecantile` OGC TileMatrixSets (`WebMercatorQuad`, `WorldCRS84Quad`, `WGS1984Quad`, `WorldMercatorWGS84Quad`, `CanadianNAD83_LCC`, `EuropeanETRS89_LAEAQuad`, `NZTM2000Quad`, `UPSArcticWGS84Quad`, `UPSAntarcticWGS84Quad`, `UTM31WGS84Quad`, `GNOSISGlobalGrid`, `CDB1GlobalGrid`, `LINZAntarticaMapTilegrid`). `@1x` is 256 px and `@2x` is 512 px (`@1x`..`@4x` supported). `.terrain` serves Cesium Quantized-Mesh 1.0 adaptive Martini RTIN 3D terrain meshes (`Content-Type: application/vnd.quantized-mesh`, `Vary: Accept, Accept-Encoding`, optional HTTP `Content-Encoding: gzip`) with `?mesh_error=<meters>` (default zoom-adaptive `40_000 / 2^z` clamped to `>= 0.25 m`), `?nodata_height=<meters>` (default `0.0`), `?scheme=xyz|tms`, and optional `octvertexnormals` extension via `?extensions=octvertexnormals` or `Accept: application/vnd.quantized-mesh;extensions=octvertexnormals`.
 - Tile parameters: `rescale` (numeric `min,max`, or overview-backed percentile stretch `rescale=auto` = `p2,p98`, `rescale=p<lo>,p<hi>` in `0..=100` including inverted `p98,p2` across `/cog`, `/stac`, and `/zarr` with independent per-band `[p_lo_b, p_hi_b]` on RGB; `400` on multi-scene mosaics), `colormap_name`, `colormap` (JSON discrete or interval, plus automatic TIFF Tag 320 embedded palette support), `expression`, `algorithm` (all 19 TiTiler algorithms + `aspect`, `multidirectional_hillshade`, `shaded_relief`, `curvature`, `tri`, `roughness`, `tpi`, `lee`, `gamma_map`, and `lupton_rgb`, with `algorithm_params` JSON), `resampling` & `reproject` (all 15 GDAL methods), `nodata`, `unscale`, `return_mask`, `color_formula`, `buffer` (fractional float).
   - Built-in zero-buffer `SpectralExpr` presets (case-insensitive `expression=`/`expr=`):
     - 1-band: `db` (`10*log10(power)`, default `rescale=-25,0`)
@@ -12,20 +12,20 @@
     - 3-band: `evi` (`[NIR, RED, BLUE]`, `-0.2,0.8`)
     - 4-band: `bsi` (`((b1+b2)-(b3+b4))/((b1+b2)+(b3+b4))` over `[SWIR, RED, NIR, BLUE]`, `-1,1`)
   - Highlight-preserving Lupton RGB: `algorithm=lupton_rgb` (aliases `lupton`, `asinh_rgb`, `asinh`) with `algorithm_params={"q": 8.0, "stretch": 0.5, "minimum": 0.0}` (`minimum` accepts a scalar or `[r, g, b]` triple) stretches unclipped linear `f32` channels prior to `uint8` quantization and optional `color_formula` post-processing.
-- Metadata & OGC: `GET /conformance`, `/cog/info`, `/cog/info.geojson`, `/cog/bounds`, `/cog/validate`, `/cog/{tms}/tilejson.json`, `/cog/{tms}/WMTSCapabilities.xml`, `/cog/tiles`, `/cog/tiles/{tms}`, `/cog/{tms}/map.html`, `/cog/map`.
+- Metadata & OGC: `GET /conformance`, `/cog/info`, `/cog/info.geojson`, `/cog/bounds`, `/cog/validate`, `/cog/{tms}/tilejson.json`, `/cog/[{tms}/]layer.json` (Cesium Quantized-Mesh 1.0 discovery defaulting to `WorldCRS84Quad` / `EPSG:4326` and `scheme=tms`), `/cog/{tms}/WMTSCapabilities.xml`, `/cog/tiles`, `/cog/tiles/{tms}`, `/cog/{tms}/map.html`, `/cog/map`.
 - Point and statistics: `GET /cog/point/{lon},{lat}` (with `coord_crs`), `POST /cog/points` (Morton-ordered batch multi-point sampling up to `COGZILLA_MAX_BATCH_POINTS`, supporting `nearest`/`bilinear`/`cubic`, `coord_crs`, `bidx`, and `;`-separated `expression`), `POST /cog/profile` (WGS84 geodesic elevation/spectral transect along `LineString`/`MultiLineString` with `samples=`, `step_m=`, `mode=native`, automatic overview selection, default `bilinear`), `GET|POST /cog/statistics` (POST clips to a GeoJSON `Feature`, `FeatureCollection`, or geometry), `GET /cog/contours` (pure-Rust marching-squares GeoJSON `MultiLineString` isolines over optional `bbox=` or full bounds, plus `GET /cog/tiles/{tms}/{z}/{x}/{y}.geojson?algorithm=contours`).
 - Crops: `GET /cog/preview[/{w}x{h}][.{ext}]`, `GET /cog/bbox/{minx},{miny},{maxx},{maxy}[/{w}x{h}][.{ext}]`, `POST /cog/feature[/{w}x{h}][.{ext}]` (supports `?width=`, `?height=`, `?max_size=0` for full native resolution, `?coord_crs=`, `?dst_crs=`, `?crs=`).
 
 **`/stac/*`** (TiTiler's `MultiBaseTilerFactory` with `STACReader`)
 
-- `GET /stac/assets`, `/stac/bounds`, `/stac/info`, `/stac/info.geojson`, `/stac/asset_statistics`, `/stac/tiles`, `/stac/tiles/{tms}`, `/stac/tiles/{tms}/{z}/{x}/{y}[@{scale}x][.{ext}]`, `/stac/{tms}/tilejson.json`, `/stac/{tms}/WMTSCapabilities.xml`, `/stac/{tms}/map.html`, `/stac/map`, `/stac/contours`, `/stac/point/{lon},{lat}`, `/stac/preview[/{w}x{h}][.{ext}]`, `/stac/bbox/...`; `GET|POST /stac/statistics`; `POST /stac/points`; `POST /stac/profile`; `POST /stac/feature[/{w}x{h}][.{ext}]`.
+- `GET /stac/assets`, `/stac/bounds`, `/stac/info`, `/stac/info.geojson`, `/stac/asset_statistics`, `/stac/tiles`, `/stac/tiles/{tms}`, `/stac/tiles/{tms}/{z}/{x}/{y}[@{scale}x][.{ext}]` (including `.terrain` Quantized-Mesh 1.0), `/stac/{tms}/tilejson.json`, `/stac/[{tms}/]layer.json`, `/stac/{tms}/WMTSCapabilities.xml`, `/stac/{tms}/map.html`, `/stac/map`, `/stac/contours`, `/stac/point/{lon},{lat}`, `/stac/preview[/{w}x{h}][.{ext}]`, `/stac/bbox/...`; `GET|POST /stac/statistics`; `POST /stac/points`; `POST /stac/profile`; `POST /stac/feature[/{w}x{h}][.{ext}]`.
 - Supports per-asset `?asset_bidx=name|1,2,3`, mixed-resolution & mixed-CRS multi-asset compositing (e.g. Sentinel-2 10 m + 20 m bands), and `X-Assets` response headers.
 - The STAC item can be a local path, an HTTP(S) URL or an `s3://` URI. Its JSON is cached, and assets named with `?assets=red&assets=green&assets=blue` are opened concurrently.
 - Expressions can use band positions, `(b1-b2)/(b1+b2)`, or asset names, `(red-green)/(red+green)` or `{asset}_b{k}`.
 
 **`/mosaicjson/*`**, **`/algorithms`**, **`/colorMaps`**, and **`/tileMatrixSets`**
 
-- `GET /mosaicjson/{info,info.geojson,bounds,assets,statistics,point/{lon},{lat},bbox/{bbox}[/{w}x{h}][.{ext}],tiles/{tms}/{z}/{x}/{y}[@scale][.{ext}],{tms}/tilejson.json,{tms}/WMTSCapabilities.xml,{tms}/map.html}` and `POST /mosaicjson/{validate,statistics,points,profile,feature[/{w}x{h}][.{ext}]}`.
+- `GET /mosaicjson/{info,info.geojson,bounds,assets,statistics,point/{lon},{lat},bbox/{bbox}[/{w}x{h}][.{ext}],tiles/{tms}/{z}/{x}/{y}[@scale][.{ext}],{tms}/tilejson.json,[{tms}/]layer.json,{tms}/WMTSCapabilities.xml,{tms}/map.html}`, `GET /mosaic/[{tms}/]layer.json`, `GET /mosaic/{name}/[{tms}/]layer.json`, `GET /mosaic/tiles/[{tms}/]{z}/{x}/{y}[.{ext}]`, `GET /mosaic/{name}/tiles/[{tms}/]{z}/{x}/{y}[.{ext}]` (with `.terrain` Quantized-Mesh 1.0 support), and `POST /mosaicjson/{validate,statistics,points,profile,feature[/{w}x{h}][.{ext}]}`.
 - `GET /algorithms`, `GET /algorithms/{algorithmId}`: TiTiler `AlgorithmFactory` metadata for all 28 supported algorithms (`hillshade`, `multidirectional_hillshade`, `shaded_relief`, `slope`, `aspect`, `curvature`, `tri`, `roughness`, `tpi`, `contours`, `terrarium`, `terrainrgb`, `lee`, `gamma_map`, `lupton_rgb`, `normalizedIndex`, `cast`, `ceil`, `floor`, `min`, `max`, `median`, `mean`, `std`, `var`, `sum`, `grayscale`, `bitonal`).
 - `GET /colorMaps`, `GET /colorMaps/{colorMapId}`: all 211 lookup tables match `rio-tiler` bit-for-bit, and `?f=png` returns a 256×20 colorbar.
 - `GET /tileMatrixSets`, `GET /tileMatrixSets/{tileMatrixSetId}`: all 13 `morecantile` OGC TileMatrixSet 2.0 JSON definitions.
@@ -239,7 +239,7 @@ Native Zarr v2 and v3 serving (consolidated `.zmetadata` / inline `consolidated_
   - `GET /zarr/dataset/`, `GET /zarr/dataset/keys`, `GET /zarr/dataset/dict`, `GET /zarr/dataset/dimensions`, `GET /zarr/dataset/coordinates/{name}`
 - **Tiles, maps & point/bbox/preview:**
   - `GET /zarr/tiles`, `GET /zarr/tiles/{tileMatrixSetId}`, `GET /zarr/tiles/{tileMatrixSetId}/{z}/{x}/{y}[@scale][.{format}]` (all 13 TileMatrixSets + implicit `WebMercatorQuad`)
-  - `GET /zarr/{tileMatrixSetId}/tilejson.json`, `GET /zarr/{tileMatrixSetId}/map.html`, `GET /zarr/{tileMatrixSetId}/WMTSCapabilities.xml`
+  - `GET /zarr/{tileMatrixSetId}/tilejson.json`, `GET /zarr/[{tileMatrixSetId}/]layer.json` (Cesium Quantized-Mesh 1.0), `GET /zarr/{tileMatrixSetId}/map.html`, `GET /zarr/{tileMatrixSetId}/WMTSCapabilities.xml`
   - `GET /zarr/point/{lon},{lat}`, `POST /zarr/points`, `POST /zarr/profile`, `GET /zarr/preview[/{w}x{h}][.{format}]`, `GET /zarr/bbox/{minx},{miny},{maxx},{maxy}[/{w}x{h}][.{format}]`
 - **Statistics & features:**
   - `GET /zarr/statistics`, `POST /zarr/statistics` (exact analytical coverage-weighted & ellipsoidal area-weighted zonal stats), `GET /zarr/contours` (marching-squares GeoJSON isolines + `.geojson` tiles when `algorithm=contours`), `POST /zarr/feature[/{w}x{h}][.{format}]`
@@ -276,6 +276,7 @@ Cloud-native PMTiles v3 raster and terrain archive serving over local files, HTT
 - **Metadata & discovery:**
   - `GET /pmtiles/info`, `GET /pmtiles/info.geojson`, `GET /pmtiles/bounds`
   - `GET /pmtiles/tilejson.json`, `GET /pmtiles/{tileMatrixSetId}/tilejson.json`
+  - `GET /pmtiles/layer.json`, `GET /pmtiles/{tileMatrixSetId}/layer.json` (Cesium Quantized-Mesh 1.0, `EPSG:3857`)
   - `GET /pmtiles/WMTSCapabilities.xml`, `GET /pmtiles/{tileMatrixSetId}/WMTSCapabilities.xml`
   - `GET /pmtiles/map.html`, `GET /pmtiles/{tileMatrixSetId}/map.html`
 - **Tiles & point queries:**

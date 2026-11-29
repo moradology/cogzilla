@@ -20,6 +20,7 @@ where
         host,
         forwarded_prefix,
         if_none_match,
+        accept,
     } = ctx;
     let engine = Arc::clone(engine);
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
@@ -205,6 +206,26 @@ where
                             TileCoord { z, x, y },
                             sc,
                         )
+                    })
+                    .await;
+                return to_http_response_cached(&engine, cached, if_none_match);
+            }
+            if let (Some(z), Some(x), Some((y, _sc, ext))) = (
+                parse_u8_like(zs),
+                parse_u32_like(xs),
+                parse_y_scale_ext(ys),
+            ) && terrain::is_terrain_tile_request(ext, pq.format_param.as_deref())
+            {
+                let (params, _) = match terrain::terrain_tile_params(&pq, z, accept) {
+                    Ok(p) => p,
+                    Err(e) => return error_to_http_response(&e),
+                };
+                let t_key =
+                    terrain::terrain_cache_key(path, raw_query, params.include_oct_normals, None);
+                let cached = engine
+                    .tile_cache
+                    .get_or_render(t_key, || {
+                        terrain::handle_cog_terrain_tile(&engine, &pq, accept, tms, z, x, y)
                     })
                     .await;
                 return to_http_response_cached(&engine, cached, if_none_match);
@@ -446,6 +467,14 @@ where
             Ok((Bytes::from(json.to_string()), "application/json"))
         }
         .await,
+
+        // 8b. GET /cog/{tileMatrixSetId}/layer.json & /cog/layer.json (Cesium Quantized-Mesh 1.0)
+        (Method::GET, [tms, "layer.json"]) => {
+            terrain::handle_cog_layer_json(&engine, &pq, host, tms, raw_query).await
+        }
+        (Method::GET, ["layer.json"]) => {
+            terrain::handle_cog_layer_json(&engine, &pq, host, "WorldCRS84Quad", raw_query).await
+        }
 
         // 9. GET /cog/{tileMatrixSetId}/map.html & /cog/map.html
         (Method::GET, [_, "map.html"]) | (Method::GET, ["map.html"]) | (Method::GET, ["viewer"]) => {
@@ -1441,7 +1470,7 @@ where
         (_, ["feature", _]) | (_, ["points"]) | (_, ["profile"]) => {
             Err(EngineError::MethodNotAllowed("POST"))
         }
-        (_, ["info"] | ["info.geojson"] | ["bounds"] | ["validate"] | ["stac"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["wms"] | ["viewer"] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
+        (_, ["info"] | ["info.geojson"] | ["bounds"] | ["validate"] | ["stac"] | ["tiles"] | ["tiles", ..] | ["contours"] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["wms"] | ["viewer"] | ["tilejson.json"] | [_, "tilejson.json"] | ["layer.json"] | [_, "layer.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
             Err(EngineError::MethodNotAllowed("GET, HEAD"))
         }
 

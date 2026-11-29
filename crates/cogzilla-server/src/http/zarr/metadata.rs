@@ -532,6 +532,49 @@ pub(super) async fn handle_tilejson(
     Ok(json_ok(&body, "application/json"))
 }
 
+pub(super) async fn handle_layer_json(
+    io: &Arc<cogzilla_io::CogStore>,
+    q: &ZarrQuery,
+    tms_id: &str,
+    host: &str,
+    raw_query: &str,
+) -> Result<Response<Full<Bytes>>, ZarrError> {
+    if let Some(msg) = q.terrain_error.as_deref() {
+        return Err(ZarrError::InvalidSelection {
+            detail: msg.to_string(),
+        });
+    }
+    let tms = require_tms(tms_id)?;
+    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
+    let group = hierarchy.group(q.group.as_deref())?;
+    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
+    let h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
+    let wgs84 = wgs84_bounds_for_geo(&geo, w, h);
+    let (dmin, dmax) = zoom_range_for_zarr(tms, &geo, w, h);
+    let (minz, maxz) = super::super::resolve_zoom_range(dmin, dmax, q.minzoom, q.maxzoom);
+    let scheme = q
+        .terrain_scheme
+        .unwrap_or(crate::stats::quantized_mesh::TerrainScheme::Tms);
+    let filtered = crate::stats::quantized_mesh::filter_layer_json_query(raw_query, |k| {
+        super::super::query_key(k).into_owned()
+    });
+    let doc = crate::stats::quantized_mesh::build_layer_json(
+        host,
+        "zarr",
+        &sel_var.name,
+        tms,
+        wgs84,
+        minz,
+        maxz,
+        scheme,
+        0,
+        &filtered,
+    );
+    Ok(json_ok(&doc, "application/json"))
+}
+
 pub(super) fn handle_map_html(tms_id: &str, host: &str, raw_query: &str) -> Result<Response<Full<Bytes>>, ZarrError> {
     let tms = require_tms(tms_id)?;
     let qs = if raw_query.is_empty() {

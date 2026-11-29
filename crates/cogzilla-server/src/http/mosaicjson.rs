@@ -20,6 +20,7 @@ where
         host,
         forwarded_prefix,
         if_none_match,
+        accept,
     } = ctx;
     let engine = Arc::clone(engine);
     if pq.has_percentile_rescale() {
@@ -641,6 +642,28 @@ if method == Method::GET
             Ok((Bytes::from(tj.to_string()), "application/json"))
         }
         .await,
+        ["mosaicjson", tms, "layer.json"] => {
+            terrain::handle_mosaicjson_layer_json(
+                &engine,
+                &pq,
+                host,
+                mj_url.as_deref(),
+                tms,
+                raw_query,
+            )
+            .await
+        }
+        ["mosaicjson", "layer.json"] => {
+            terrain::handle_mosaicjson_layer_json(
+                &engine,
+                &pq,
+                host,
+                mj_url.as_deref(),
+                "WorldCRS84Quad",
+                raw_query,
+            )
+            .await
+        }
         ["mosaicjson", _, "map.html"] | ["mosaicjson", "map.html"] => {
             let tms = if segs.len() == 3 { segs[1] } else { "WebMercatorQuad" };
             let tj_url =
@@ -718,6 +741,36 @@ if method == Method::GET
         ["mosaicjson", "tiles", _, zs, xs, ys]
         | ["mosaicjson", "tiles", zs, xs, ys] => {
             let tms = if segs.len() == 6 { segs[2] } else { "WebMercatorQuad" };
+            if let (Some(z), Some(x), Some((y, _sc, ext))) = (
+                parse_u8_like(zs),
+                parse_u32_like(xs),
+                parse_y_scale_ext(ys),
+            ) && terrain::is_terrain_tile_request(ext, pq.format_param.as_deref())
+            {
+                let (params, _) = match terrain::terrain_tile_params(&pq, z, accept) {
+                    Ok(p) => p,
+                    Err(e) => return error_to_http_response(&e),
+                };
+                let t_key =
+                    terrain::terrain_cache_key(path, raw_query, params.include_oct_normals, None);
+                let mj_u = mj_url.as_deref();
+                let cached = engine
+                    .tile_cache
+                    .get_or_render(t_key, || {
+                        terrain::handle_mosaicjson_terrain_tile(
+                            &engine,
+                            &pq,
+                            accept,
+                            mj_u,
+                            tms,
+                            z,
+                            x,
+                            y,
+                        )
+                    })
+                    .await;
+                return to_http_response_cached(&engine, cached, if_none_match);
+            }
             let cache_key = format!("{path}?{raw_query}");
             if let (Some(u), Some(z), Some(x), Some((y, _, _))) = (
                 mj_url.as_deref(),
@@ -1004,6 +1057,53 @@ if method == Method::GET
     return resp;
 }
 
+if method == Method::GET && segs == ["mosaic", "layer.json"] {
+    let res = terrain::handle_dynamic_mosaic_layer_json(
+        &engine,
+        &pq,
+        host,
+        "WorldCRS84Quad",
+        raw_query,
+    )
+    .await;
+    return to_http_response(&engine, res, if_none_match);
+}
+
+if method == Method::GET && segs.len() == 3 && segs[0] == "mosaic" && segs[2] == "layer.json" {
+    let seg1 = segs[1];
+    let res = if crate::tms::lookup_tms(seg1).is_some() {
+        terrain::handle_dynamic_mosaic_layer_json(&engine, &pq, host, seg1, raw_query).await
+    } else if let Some(catalog) = engine.get_catalog(seg1) {
+        terrain::handle_catalog_mosaic_layer_json(
+            &pq,
+            host,
+            seg1,
+            &catalog,
+            "WorldCRS84Quad",
+            raw_query,
+        )
+        .await
+    } else {
+        Err(EngineError::NotFound(format!(
+            "mosaic catalog or TileMatrixSet '{seg1}'"
+        )))
+    };
+    return to_http_response(&engine, res, if_none_match);
+}
+
+if method == Method::GET && segs.len() == 4 && segs[0] == "mosaic" && segs[3] == "layer.json" {
+    let cat_name = segs[1];
+    let tms = segs[2];
+    let res = match engine.get_catalog(cat_name) {
+        None => Err(EngineError::NotFound(format!("mosaic catalog '{cat_name}'"))),
+        Some(catalog) => {
+            terrain::handle_catalog_mosaic_layer_json(&pq, host, cat_name, &catalog, tms, raw_query)
+                .await
+        }
+    };
+    return to_http_response(&engine, res, if_none_match);
+}
+
 // ------------------------------------------------------------------------
 // Dynamic early-exit COG mosaic:
 //   GET /mosaic/tiles/{tileMatrixSetId}/{z}/{x}/{y}[@scale][.{ext}]?url=a&url=b&...
@@ -1013,15 +1113,165 @@ if method == Method::GET
 //   GET /mosaic/{name}/tiles/{z}/{x}/{y}[@scale][.{ext}]
 // ------------------------------------------------------------------------
 if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(1) == Some(&"tiles") {
-    let coords = match segs {
-        ["mosaic", "tiles", "WebMercatorQuad", zs, xs, ys]
-        | ["mosaic", "tiles", zs, xs, ys] => (
-            parse_u8_like(zs),
-            parse_u32_like(xs),
-            parse_y_scale_ext(ys),
+    let (tms, coords) = match segs {
+        ["mosaic", "tiles", tms, zs, xs, ys] => (
+            *tms,
+            (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)),
         ),
-        _ => (None, None, None),
+        ["mosaic", "tiles", zs, xs, ys] => (
+            "WebMercatorQuad",
+            (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)),
+        ),
+        _ => ("WebMercatorQuad", (None, None, None)),
     };
+    if let (Some(z), Some(x), Some((y, _sc, ext))) = coords
+        && terrain::is_terrain_tile_request(ext, pq.format_param.as_deref())
+    {
+        let (params, _) = match terrain::terrain_tile_params(&pq, z, accept) {
+            Ok(p) => p,
+            Err(e) => return error_to_http_response(&e),
+        };
+        if pq.urls.len() == 1 && crate::geoparquet_catalog::is_geoparquet_path(&pq.urls[0]) {
+            let opts = geoparquet_opts_from_query(raw_query);
+            let catalog = match resolve_geoparquet_catalog(&engine, &pq.urls[0], opts).await {
+                Ok(c) => c as Arc<dyn SceneCatalog>,
+                Err(e) => return to_http_response(&engine, Err(e), if_none_match),
+            };
+            let t_key =
+                terrain::terrain_cache_key(path, raw_query, params.include_oct_normals, None);
+            let cached = engine
+                .tile_cache
+                .get_or_render(t_key, || {
+                    terrain::handle_catalog_mosaic_terrain_tile(
+                        &engine,
+                        &pq,
+                        accept,
+                        catalog,
+                        tms,
+                        z,
+                        x,
+                        y,
+                    )
+                })
+                .await;
+            return to_http_response_cached(&engine, cached, if_none_match);
+        }
+        let t_key = terrain::terrain_cache_key(path, raw_query, params.include_oct_normals, None);
+        let cached = engine
+            .tile_cache
+            .get_or_render(t_key, || {
+                terrain::handle_dynamic_mosaic_terrain_tile(&engine, &pq, accept, tms, z, x, y)
+            })
+            .await;
+        return to_http_response_cached(&engine, cached, if_none_match);
+    }
+    if tms != "WebMercatorQuad" {
+        if let (Some(z), Some(x), Some((y, sc, ext))) = coords {
+            if z > 30 {
+                return to_http_response(
+                    &engine,
+                    Err(EngineError::BadRequest(format!(
+                        "invalid zoom level z={z} (expected 0..=30)"
+                    ))),
+                    if_none_match,
+                );
+            }
+            let Some(tms_def) = crate::tms::lookup_tms(tms) else {
+                return to_http_response(
+                    &engine,
+                    Err(EngineError::NotFound(format!(
+                        "unknown TileMatrixSet '{tms}'"
+                    ))),
+                    if_none_match,
+                );
+            };
+            if pq.urls.is_empty() {
+                return to_http_response(
+                    &engine,
+                    Err(EngineError::BadRequest(
+                        "missing required ?url= parameter(s) for /mosaic/tiles".into(),
+                    )),
+                    if_none_match,
+                );
+            }
+            let query_ts = match sc {
+                Some(s) if (1..=4).contains(&s) => s * 256,
+                _ => pq.tile_size,
+            };
+            let Some(tb) = tms_def.tile_bounds(z, x, y, pq.buffer, query_ts) else {
+                return to_http_response(
+                    &engine,
+                    Err(EngineError::NotFound(format!(
+                        "tile coordinate ({z}/{x}/{y}) out of range for TileMatrixSet '{tms}'"
+                    ))),
+                    if_none_match,
+                );
+            };
+            let dst_crs = match tms_def.crs_model() {
+                Ok(c) => c,
+                Err(e) => return to_http_response(&engine, Err(e), if_none_match),
+            };
+            let cache_key = format!("{path}?{raw_query}");
+            let cached = engine
+                .tile_cache
+                .get_or_render(cache_key, || async {
+                    let first_cog = open_first_mosaic_cog(&engine, &pq.urls).await?;
+                    let db = first_cog.index.full_res().samples_per_pixel;
+                    let st = first_cog.index.full_res().sample_type;
+                    let auto_fmt = ext.is_none() && pq.format_param.is_none();
+                    let (mut treq, ct) = build_tile_request_for_tms(
+                        Some(&engine),
+                        TileCoord { z, x, y },
+                        sc,
+                        ext,
+                        &pq,
+                        db,
+                        st,
+                        tms,
+                        Some(&first_cog),
+                        true,
+                    )?;
+                    validate_mosaic_tile_params(&pq, treq.tile_size)?;
+                    let out_dim = (treq.tile_size as f32 + 2.0 * pq.buffer).round() as u32;
+                    if auto_fmt {
+                        treq.format = OutputFormat::RawRgba;
+                    }
+                    let (data, _used) = render_mosaic_bbox_composite(
+                        &engine,
+                        &pq.urls,
+                        tb,
+                        &dst_crs,
+                        out_dim,
+                        out_dim,
+                        None,
+                        &pq,
+                        treq.format,
+                        if auto_fmt { "application/octet-stream" } else { ct },
+                        tms_def.epsg,
+                    )
+                    .await?;
+                    if auto_fmt {
+                        return Ok(encode_auto_image(
+                            out_dim as usize,
+                            out_dim as usize,
+                            &data,
+                            pq.jpeg_quality,
+                            pq.return_mask,
+                        ));
+                    }
+                    Ok((data, ct))
+                })
+                .await;
+            return to_http_response_cached(&engine, cached, if_none_match);
+        }
+        return to_http_response(
+            &engine,
+            Err(EngineError::BadRequest(
+                "invalid /mosaic/tiles coordinate path".into(),
+            )),
+            if_none_match,
+        );
+    }
     if pq.urls.len() == 1
         && crate::geoparquet_catalog::is_geoparquet_path(&pq.urls[0])
         && let (Some(z), Some(x), Some((y, sc, ext))) = coords
@@ -1181,14 +1431,16 @@ if method == Method::GET && segs.len() == 3 && segs[0] == "mosaic" && segs[2] ==
 
 if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == Some(&"tiles") {
     let cat_name = segs[1];
-    let coords = match segs {
-        ["mosaic", _, "tiles", "WebMercatorQuad", zs, xs, ys]
-        | ["mosaic", _, "tiles", zs, xs, ys] => (
-            parse_u8_like(zs),
-            parse_u32_like(xs),
-            parse_y_scale_ext(ys),
+    let (tms, coords) = match segs {
+        ["mosaic", _, "tiles", tms, zs, xs, ys] => (
+            *tms,
+            (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)),
         ),
-        _ => (None, None, None),
+        ["mosaic", _, "tiles", zs, xs, ys] => (
+            "WebMercatorQuad",
+            (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)),
+        ),
+        _ => ("WebMercatorQuad", (None, None, None)),
     };
     return match (engine.get_catalog(cat_name), coords) {
         (None, _) => to_http_response(
@@ -1197,6 +1449,39 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == So
             if_none_match,
         ),
         (Some(catalog), (Some(z), Some(x), Some((y, sc, ext)))) => {
+            if terrain::is_terrain_tile_request(ext, pq.format_param.as_deref()) {
+                let (params, _) = match terrain::terrain_tile_params(&pq, z, accept) {
+                    Ok(p) => p,
+                    Err(e) => return error_to_http_response(&e),
+                };
+                let t_key =
+                    terrain::terrain_cache_key(path, raw_query, params.include_oct_normals, None);
+                let cached = engine
+                    .tile_cache
+                    .get_or_render(t_key, || {
+                        terrain::handle_catalog_mosaic_terrain_tile(
+                            &engine,
+                            &pq,
+                            accept,
+                            catalog,
+                            tms,
+                            z,
+                            x,
+                            y,
+                        )
+                    })
+                    .await;
+                return to_http_response_cached(&engine, cached, if_none_match);
+            }
+            if tms != "WebMercatorQuad" {
+                return to_http_response(
+                    &engine,
+                    Err(EngineError::NotFound(format!(
+                        "raster tiles on /mosaic/{{name}}/tiles currently require WebMercatorQuad (got '{tms}')"
+                    ))),
+                    if_none_match,
+                );
+            }
             render_scene_catalog_tile(
                 &engine,
                 catalog,
@@ -1227,7 +1512,16 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == So
     } else {
         "GET, HEAD"
     };
-    if segs.first() == Some(&"mosaicjson") {
+    if segs.first() == Some(&"mosaicjson")
+        || matches!(
+            segs,
+            ["mosaic", "layer.json"]
+                | ["mosaic", _, "layer.json"]
+                | ["mosaic", _, _, "layer.json"]
+                | ["mosaic", "tiles", ..]
+                | ["mosaic", _, "tiles", ..]
+        )
+    {
         method_not_allowed_resp(allow)
     } else {
         json_error_resp(StatusCode::NOT_FOUND, path)

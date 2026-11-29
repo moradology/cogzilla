@@ -1208,6 +1208,7 @@ where
         host,
         forwarded_prefix: _,
         if_none_match,
+        accept,
     } = ctx;
     if method != Method::GET {
         return super::method_not_allowed_resp("GET, HEAD");
@@ -1222,6 +1223,8 @@ where
         ["bounds"] => handle_bounds(&engine.store, url, &pq).await,
         ["tilejson.json"] => handle_tilejson(&engine.store, url, "WebMercatorQuad", host, raw_query, &pq).await,
         [tms, "tilejson.json"] => handle_tilejson(&engine.store, url, tms, host, raw_query, &pq).await,
+        ["layer.json"] => handle_layer_json(&engine.store, url, "WebMercatorQuad", host, raw_query, &pq).await,
+        [tms, "layer.json"] => handle_layer_json(&engine.store, url, tms, host, raw_query, &pq).await,
         ["WMTSCapabilities.xml"] => {
             handle_wmts(&engine.store, url, "WebMercatorQuad", host, raw_query, &pq).await
         }
@@ -1229,10 +1232,10 @@ where
         ["map.html"] => handle_map_html(&engine.store, url, "WebMercatorQuad", host, raw_query).await,
         [tms, "map.html"] => handle_map_html(&engine.store, url, tms, host, raw_query).await,
         ["tiles", zs, xs, ys] => {
-            handle_tile(engine, url, path, "WebMercatorQuad", zs, xs, ys, &pq, &pp, raw_query, if_none_match).await
+            handle_tile(engine, url, path, "WebMercatorQuad", zs, xs, ys, &pq, &pp, accept, raw_query, if_none_match).await
         }
         ["tiles", tms, zs, xs, ys] => {
-            handle_tile(engine, url, path, tms, zs, xs, ys, &pq, &pp, raw_query, if_none_match).await
+            handle_tile(engine, url, path, tms, zs, xs, ys, &pq, &pp, accept, raw_query, if_none_match).await
         }
         ["point", coords] => handle_point(&engine.store, url, &percent_decode(coords), &pq, &pp).await,
         _ => Err(PmTilesRouteError::NotFound(format!("unknown PMTiles route {path}"))),
@@ -1394,6 +1397,49 @@ async fn handle_tilejson(
     }
     apply_tilejson_overrides(&mut tj, pq, host, "pmtiles", tms_id, raw_query);
     Ok(json_ok(&tj, "application/json"))
+}
+
+async fn handle_layer_json(
+    io: &cogzilla_io::CogStore,
+    url: &str,
+    tms_id: &str,
+    host: &str,
+    raw_query: &str,
+    pq: &ParsedQuery,
+) -> Result<super::Resp, PmTilesRouteError> {
+    require_pmtiles_tms(tms_id)?;
+    super::terrain::validate_terrain_params(pq).map_err(PmTilesRouteError::from)?;
+    let tms_def = crate::tms::lookup_tms(tms_id).ok_or_else(|| {
+        PmTilesRouteError::NotFound(format!("unknown TileMatrixSet '{tms_id}'"))
+    })?;
+    let archive = open_with_retry_once(io, url).await?;
+    let meta = archive.metadata().await?;
+    let bounds = meta.bounds.unwrap_or_else(|| archive.header.wgs84_bounds());
+    let (minzoom, maxzoom) = super::resolve_zoom_range(
+        archive.header.min_zoom,
+        archive.header.max_zoom,
+        pq.minzoom,
+        pq.maxzoom,
+    );
+    let scheme = pq
+        .terrain_scheme
+        .unwrap_or(crate::stats::quantized_mesh::TerrainScheme::Tms);
+    let filtered = crate::stats::quantized_mesh::filter_layer_json_query(raw_query, |k| {
+        super::query_key(k).into_owned()
+    });
+    let doc = crate::stats::quantized_mesh::build_layer_json(
+        host,
+        "pmtiles",
+        meta.name.as_deref().unwrap_or(url),
+        tms_def,
+        bounds,
+        minzoom,
+        maxzoom,
+        scheme,
+        minzoom,
+        &filtered,
+    );
+    Ok(json_ok(&doc, "application/json"))
 }
 
 async fn handle_map_html(
@@ -1739,6 +1785,7 @@ async fn handle_tile(
     ys: &str,
     pq: &ParsedQuery,
     pp: &PmTilesParams,
+    accept: Option<&str>,
     raw_query: &str,
     if_none_match: Option<&str>,
 ) -> Result<super::Resp, PmTilesRouteError> {
@@ -1750,6 +1797,78 @@ async fn handle_tile(
             "invalid tile coordinate z={zs} x={xs} y={ys}"
         )));
     };
+    if super::terrain::is_terrain_tile_request(ext_opt, pq.format_param.as_deref()) {
+        let (mesh_params, scheme) =
+            super::terrain::terrain_tile_params(pq, z, accept).map_err(PmTilesRouteError::from)?;
+        let tms_def = crate::tms::lookup_tms(tms_id).ok_or_else(|| {
+            PmTilesRouteError::NotFound(format!("unknown TileMatrixSet '{tms_id}'"))
+        })?;
+        let y_ogc =
+            crate::stats::quantized_mesh::resolve_terrain_tile_y(tms_def, z, y, scheme).ok_or_else(
+                || {
+                    PmTilesRouteError::NotFound(format!(
+                        "tile {tms_id}/{z}/{x}/{y} out of range for scheme={}",
+                        scheme.as_str()
+                    ))
+                },
+            )?;
+        let archive = open_with_retry_once(&engine.store, url).await?;
+        if !archive.header.tile_within_bounds(z, x, y_ogc) {
+            return Err(PmTilesRouteError::NotFound(format!(
+                "tile {z}/{x}/{y} is outside PMTiles archive zoom range ({}..={}) or bounds",
+                archive.header.min_zoom, archive.header.max_zoom
+            )));
+        }
+        let _ = tile_type_image_hint(archive.header.tile_type)?;
+        let terrain_encoding = match pp.terrain_encoding {
+            Some(enc) => Some(enc),
+            None => archive.metadata().await?.terrain_encoding,
+        };
+        let Some(encoding) = terrain_encoding else {
+            return Err(PmTilesRouteError::BadRequest(
+                "terrain mesh (.terrain) requires terrain PMTiles encoding ('terrarium' or 'terrainrgb' in archive metadata or ?terrain_encoding=)".into(),
+            ));
+        };
+        let cache_key = super::terrain::terrain_cache_key(
+            path,
+            raw_query,
+            mesh_params.include_oct_normals,
+            Some(&archive.validator),
+        );
+        let rendered = engine
+            .tile_cache
+            .get_or_render(cache_key, || async {
+                render_pmtiles_terrain_mesh(
+                    &archive,
+                    z,
+                    x,
+                    y_ogc,
+                    pq,
+                    encoding,
+                    mesh_params,
+                )
+                .await
+                .map_err(to_engine_err)
+            })
+            .await;
+        return match rendered {
+            Ok(cached) => {
+                engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
+                let etag_hdr = crate::tile_cache::compute_tile_etag(
+                    Some(&archive.validator),
+                    &cached.bytes,
+                );
+                Ok(cached_resp_with_etag(
+                    cached.bytes,
+                    cached.content_type,
+                    etag_hdr,
+                    if_none_match,
+                ))
+            }
+            Err(EngineError::NoContent) => Err(PmTilesRouteError::NoContent),
+            Err(e) => Err(PmTilesRouteError::from(e)),
+        };
+    }
     if let Some(sc) = scale_opt
         && !(1..=4).contains(&sc)
     {
@@ -1988,22 +2107,191 @@ fn cached_resp_with_etag(
     if let Some(inm) = if_none_match
         && etag_matches(inm, etag_str)
     {
-        return Response::builder()
+        let mut resp = Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(ETAG, etag_hv)
             .header(CACHE_CONTROL, cc)
             .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
             .body(super::RespBody::empty())
             .unwrap();
+        if content_type == cogzilla_raster::QUANTIZED_MESH_CONTENT_TYPE {
+            append_vary_accept(resp.headers_mut());
+        }
+        return resp;
     }
-    Response::builder()
+    let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, HeaderValue::from_static(content_type))
         .header(ETAG, etag_hv)
         .header(CACHE_CONTROL, cc)
         .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
         .body(super::RespBody::Full(Full::new(bytes)))
-        .unwrap()
+        .unwrap();
+    if content_type == cogzilla_raster::QUANTIZED_MESH_CONTENT_TYPE {
+        append_vary_accept(resp.headers_mut());
+    }
+    resp
+}
+
+#[inline]
+fn sample_band_source_corner(
+    src: &cogzilla_kernel::BandSource<'_>,
+    u: f64,
+    v: f64,
+    nearest: bool,
+) -> f64 {
+    if nearest {
+        let px = (u + 0.5).floor() as i32;
+        let py = (v + 0.5).floor() as i32;
+        let val = src.sample_checked(px, py);
+        return if val.is_finite() { val as f64 } else { f64::NAN };
+    }
+    let x0 = u.floor() as i32;
+    let y0 = v.floor() as i32;
+    let fx = u - (x0 as f64);
+    let fy = v - (y0 as f64);
+    let samples = [
+        (src.sample_checked(x0, y0), (1.0 - fx) * (1.0 - fy)),
+        (src.sample_checked(x0 + 1, y0), fx * (1.0 - fy)),
+        (src.sample_checked(x0, y0 + 1), (1.0 - fx) * fy),
+        (src.sample_checked(x0 + 1, y0 + 1), fx * fy),
+    ];
+    let mut w_sum = 0.0f64;
+    let mut v_sum = 0.0f64;
+    for (val, w) in samples {
+        if val.is_finite() && w > 0.0 {
+            w_sum += w;
+            v_sum += w * (val as f64);
+        }
+    }
+    if w_sum > 0.0 {
+        v_sum / w_sum
+    } else {
+        f64::NAN
+    }
+}
+
+async fn render_pmtiles_terrain_mesh(
+    archive: &Arc<OpenedPmTiles>,
+    z: u8,
+    x: u32,
+    y_ogc: u32,
+    pq: &ParsedQuery,
+    encoding: TerrainEncoding,
+    mesh_params: cogzilla_raster::MeshTileParams,
+) -> Result<(Bytes, &'static str), PmTilesRouteError> {
+    let n_tiles = 1u32 << (z as u32);
+    let Some(center_band) = fetch_and_decode_elevation(archive, z, x, y_ogc, encoding).await? else {
+        PMTILES_METRICS.tile_holes.fetch_add(1, Ordering::Relaxed);
+        return Err(PmTilesRouteError::NoContent);
+    };
+    let tile_px = center_band.width.max(1);
+    if center_band.height != tile_px {
+        return Err(PmTilesRouteError::BadRequest(format!(
+            "PMTiles tile dimensions {}x{} are not square",
+            center_band.width, center_band.height
+        )));
+    }
+
+    let tx0 = x.saturating_sub(1);
+    let tx1 = (x + 1).min(n_tiles - 1);
+    let ty0 = y_ogc.saturating_sub(1);
+    let ty1 = (y_ogc + 1).min(n_tiles - 1);
+    let grid_w = tx1 - tx0 + 1;
+    let grid_h = ty1 - ty0 + 1;
+    let gx_center = x - tx0;
+    let gy_center = y_ogc - ty0;
+
+    let mut grid_bands: Vec<Option<Arc<DecodedBand>>> = vec![None; (grid_w * grid_h) as usize];
+    let mut futs = Vec::new();
+    for ny in ty0..=ty1 {
+        for nx in tx0..=tx1 {
+            let slot = ((ny - ty0) * grid_w + (nx - tx0)) as usize;
+            if nx == x && ny == y_ogc {
+                grid_bands[slot] = Some(Arc::clone(&center_band));
+            } else {
+                let arch = Arc::clone(archive);
+                futs.push(async move {
+                    let res = fetch_and_decode_elevation(&arch, z, nx, ny, encoding).await;
+                    (slot, res)
+                });
+            }
+        }
+    }
+    for (slot, res) in join_all(futs).await {
+        if let Some(b) = res?
+            && b.width == tile_px
+            && b.height == tile_px
+        {
+            grid_bands[slot] = Some(b);
+        }
+    }
+
+    let mut pq_scalar = pq.clone();
+    pq_scalar.algorithm = None;
+    let bands = build_band_request(&pq_scalar, 1, SampleType::Float32)?;
+    let transformed_bands: Option<Vec<Option<DecodedBand>>> = match &bands {
+        BandRequest::Dem { math: Some(prog), .. }
+        | BandRequest::Terrain { math: Some(prog), .. }
+        | BandRequest::CustomExpr { prog, .. } => Some(
+            grid_bands
+                .iter()
+                .map(|opt| opt.as_ref().map(|b| apply_expr_to_band(b, prog)))
+                .collect(),
+        ),
+        _ => None,
+    };
+    let block_refs: Vec<Option<&DecodedBand>> = if let Some(ref tb) = transformed_bands {
+        tb.iter().map(|opt| opt.as_ref()).collect()
+    } else {
+        grid_bands.iter().map(|opt| opt.as_deref()).collect()
+    };
+    let mut src = cogzilla_kernel::BandSource::new(
+        grid_w * tile_px,
+        grid_h * tile_px,
+        tile_px,
+        tile_px,
+        0,
+        0,
+        grid_w,
+        grid_h,
+        &block_refs,
+    );
+    if let Some(nd) = pq.nodata {
+        src = src.with_nodata_override(Some(nd));
+    }
+
+    let gs = cogzilla_raster::DEFAULT_MESH_GRID_SIZE;
+    let n_cells = (gs - 1) as f64;
+    let step = (tile_px as f64) / n_cells;
+    let ox_f = (gx_center * tile_px) as f64;
+    let oy_f = (gy_center * tile_px) as f64;
+    let nearest = pq.resample == ResampleMode::Nearest
+        && pq
+            .keys
+            .iter()
+            .any(|k| matches!(k.as_str(), "resample" | "resampling"));
+    let mut values = Vec::with_capacity(gs * gs);
+    for row in 0..gs {
+        let vy = oy_f + (row as f64) * step - 0.5;
+        for col in 0..gs {
+            let ux = ox_f + (col as f64) * step - 0.5;
+            values.push(sample_band_source_corner(&src, ux, vy, nearest));
+        }
+    }
+
+    let tb = tile_bounds_3857(TileCoord { z, x, y: y_ogc });
+    let Some(bytes) = crate::stats::quantized_mesh::build_quantized_mesh_257(
+        &values,
+        [tb.0, tb.1, tb.2, tb.3],
+        &cogzilla_proj::CrsModel::Epsg3857,
+        mesh_params,
+    )
+    .map_err(PmTilesRouteError::from)?
+    else {
+        return Err(PmTilesRouteError::NoContent);
+    };
+    Ok((Bytes::from(bytes), cogzilla_raster::QUANTIZED_MESH_CONTENT_TYPE))
 }
 
 #[allow(clippy::too_many_arguments)]

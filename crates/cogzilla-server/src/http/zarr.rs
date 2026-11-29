@@ -41,8 +41,8 @@ mod metadata;
 mod stats;
 use self::metadata::{
     handle_bounds, handle_dataset_coordinate, handle_dataset_dict, handle_dataset_dimensions,
-    handle_dataset_keys, handle_info, handle_map_html, handle_tilejson, handle_tileset,
-    handle_tileset_list, handle_validate, handle_wmts, require_tms,
+    handle_dataset_keys, handle_info, handle_layer_json, handle_map_html, handle_tilejson,
+    handle_tileset, handle_tileset_list, handle_validate, handle_wmts, require_tms,
 };
 use self::stats::{handle_post_feature, handle_post_points, handle_post_profile};
 
@@ -1245,6 +1245,13 @@ struct ZarrQuery {
     contour_increment_f64: Option<f64>,
     contour_minz_f64: Option<f64>,
     contour_maxz_f64: Option<f64>,
+    terrain_mesh_error: Option<f32>,
+    terrain_nodata_height: f64,
+    terrain_scheme: Option<crate::stats::quantized_mesh::TerrainScheme>,
+    terrain_oct_normals: bool,
+    terrain_error: Option<String>,
+    minzoom: Option<u8>,
+    maxzoom: Option<u8>,
     expression: Option<String>,
     color_formula: Option<String>,
     custom_colormap_json: Option<String>,
@@ -1319,6 +1326,13 @@ impl ZarrQuery {
             contour_increment_f64: common.contour_increment_f64,
             contour_minz_f64: common.contour_minz_f64,
             contour_maxz_f64: common.contour_maxz_f64,
+            terrain_mesh_error: common.terrain_mesh_error,
+            terrain_nodata_height: common.terrain_nodata_height,
+            terrain_scheme: common.terrain_scheme,
+            terrain_oct_normals: common.terrain_oct_normals,
+            terrain_error: common.terrain_error,
+            minzoom: common.minzoom,
+            maxzoom: common.maxzoom,
             expression: common.expr_raw,
             color_formula: common.color_formula,
             custom_colormap_json: common.custom_colormap_json,
@@ -1594,22 +1608,30 @@ fn binary_ok_with_etag_hdr(
     if let Some(inm) = if_none_match
         && super::etag_matches(inm, etag)
     {
-        return Response::builder()
+        let mut resp = Response::builder()
             .status(StatusCode::NOT_MODIFIED)
             .header(ETAG, etag_hdr)
             .header(CACHE_CONTROL, cc)
             .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
             .body(Full::new(Bytes::new()))
             .unwrap();
+        if content_type == cogzilla_raster::QUANTIZED_MESH_CONTENT_TYPE {
+            append_vary_accept(resp.headers_mut());
+        }
+        return resp;
     }
-    Response::builder()
+    let mut resp = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, HeaderValue::from_static(content_type))
         .header(ETAG, etag_hdr)
         .header(CACHE_CONTROL, cc)
         .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
         .body(Full::new(body))
-        .unwrap()
+        .unwrap();
+    if content_type == cogzilla_raster::QUANTIZED_MESH_CONTENT_TYPE {
+        append_vary_accept(resp.headers_mut());
+    }
+    resp
 }
 
 fn binary_ok_with_etag(
@@ -1674,12 +1696,14 @@ where
         host,
         forwarded_prefix: _,
         if_none_match,
+        accept: ctx_accept,
     } = ctx;
-    let accept_hdr = req
-        .headers()
-        .get(hyper::header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let accept_hdr = ctx_accept.map(str::to_string).or_else(|| {
+        req.headers()
+            .get(hyper::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    });
     let post_body = if method == Method::POST {
         match super::read_limited_body(req.into_body()).await {
             Ok(b) => Some(b),
@@ -1739,6 +1763,10 @@ where
             handle_tilejson(io, &q, "WebMercatorQuad", host, raw_query).await
         }
         (Method::GET, [tms, "tilejson.json"]) => handle_tilejson(io, &q, tms, host, raw_query).await,
+        (Method::GET, ["layer.json"]) => {
+            handle_layer_json(io, &q, "WorldCRS84Quad", host, raw_query).await
+        }
+        (Method::GET, [tms, "layer.json"]) => handle_layer_json(io, &q, tms, host, raw_query).await,
         (Method::GET, ["map.html"]) => handle_map_html("WebMercatorQuad", host, raw_query),
         (Method::GET, [tms, "map.html"]) => handle_map_html(tms, host, raw_query),
         (Method::GET, ["WMTSCapabilities.xml"]) => {
@@ -1746,12 +1774,13 @@ where
         }
         (Method::GET, [tms, "WMTSCapabilities.xml"]) => handle_wmts(io, &q, tms, host, raw_query).await,
         (Method::GET, ["tiles", tms, zs, xs, ys]) => {
-            handle_tile(engine, &q, path, tms, zs, xs, ys, raw_query, if_none_match).await
+            handle_tile(engine, &q, accept_hdr.as_deref(), path, tms, zs, xs, ys, raw_query, if_none_match).await
         }
         (Method::GET, ["tiles", zs, xs, ys]) => {
             handle_tile(
                 engine,
                 &q,
+                accept_hdr.as_deref(),
                 path,
                 "WebMercatorQuad",
                 zs,
@@ -2796,6 +2825,7 @@ fn multiscale_downsample_factor(
 async fn handle_tile(
     engine: &Arc<TileEngine>,
     q: &ZarrQuery,
+    accept: Option<&str>,
     path: &str,
     tms_id: &str,
     zs: &str,
@@ -2805,12 +2835,34 @@ async fn handle_tile(
     if_none_match: Option<&str>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let tms = require_tms(tms_id)?;
-    let (Some(z), Some(x), Some((y, scale_opt, ext_opt))) =
+    let (Some(z), Some(x), Some((y_req, scale_opt, ext_opt))) =
         (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys))
     else {
         return Err(ZarrError::InvalidSelection {
             detail: format!("invalid tile coordinate z={zs} x={xs} y={ys}"),
         });
+    };
+
+    let is_terrain = super::terrain::is_terrain_tile_request(ext_opt, q.format.as_deref());
+    let y = if is_terrain {
+        if let Some(msg) = q.terrain_error.as_deref() {
+            return Err(ZarrError::InvalidSelection {
+                detail: msg.to_string(),
+            });
+        }
+        let scheme = q
+            .terrain_scheme
+            .unwrap_or(crate::stats::quantized_mesh::TerrainScheme::Xyz);
+        crate::stats::quantized_mesh::resolve_terrain_tile_y(tms, z, y_req, scheme).ok_or_else(
+            || ZarrError::NotFound {
+                key: format!(
+                    "tile {z}/{x}/{y_req} is out of matrix bounds for {tms_id} (scheme={})",
+                    scheme.as_str()
+                ),
+            },
+        )?
+    } else {
+        y_req
     };
 
     let tile_size = q
@@ -2824,10 +2876,16 @@ async fn handle_tile(
     }
 
     let _spec = ZarrRenderSpec::from_query(q)?;
-    let out_dim = (tile_size as f32 + 2.0 * q.buffer).round() as u32;
-    let Some(tile_bounds) = tms.tile_bounds(z, x, y, q.buffer, tile_size) else {
+    let eff_buf = if is_terrain { 0.0 } else { q.buffer };
+    let eff_ts = if is_terrain {
+        crate::stats::quantized_mesh::DEFAULT_TERRAIN_CELLS
+    } else {
+        tile_size
+    };
+    let out_dim = (eff_ts as f32 + 2.0 * eff_buf).round() as u32;
+    let Some(tile_bounds) = tms.tile_bounds(z, x, y, eff_buf, eff_ts) else {
         return Err(ZarrError::NotFound {
-            key: format!("tile {z}/{x}/{y} is out of matrix bounds for {tms_id}"),
+            key: format!("tile {z}/{x}/{y_req} is out of matrix bounds for {tms_id}"),
         });
     };
     let dst_crs = tms.crs_model().map_err(|e| ZarrError::UnsupportedCrs {
@@ -2863,6 +2921,88 @@ async fn handle_tile(
     let group = hierarchy.group(effective_group.as_deref())?;
     let geo = resolve_geo(&store, &group, sel_var.meta).await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
+
+    if is_terrain {
+        let max_error = q
+            .terrain_mesh_error
+            .unwrap_or_else(|| crate::stats::quantized_mesh::default_mesh_error_for_zoom(z));
+        let include_oct_normals = q.terrain_oct_normals
+            || crate::stats::quantized_mesh::accept_requests_octvertexnormals(accept);
+        let mesh_params = cogzilla_raster::MeshTileParams {
+            max_error,
+            nodata_height: q.terrain_nodata_height,
+            include_oct_normals,
+        };
+        let (expanded_bbox, n_plus_1) = crate::stats::contours::expanded_corner_bbox(
+            tile_bounds,
+            crate::stats::quantized_mesh::DEFAULT_TERRAIN_CELLS,
+        );
+        let cache_key =
+            super::terrain::terrain_cache_key(path, raw_query, include_oct_normals, Some(&validator));
+        let mode = if q.resample_explicit {
+            q.resample_mode()
+        } else {
+            ResampleMode::Bilinear
+        };
+        let mut q_scalar = q.clone();
+        q_scalar.algorithm = None;
+        let rendered = engine
+            .tile_cache
+            .get_or_render(cache_key, || async {
+                let (plane, render_spec, _halo) = render_zarr_rect_scalar_plane(
+                    &store,
+                    &sel_var,
+                    &geo,
+                    &selection,
+                    &dst_crs,
+                    expanded_bbox,
+                    n_plus_1,
+                    n_plus_1,
+                    &q_scalar,
+                    Some(mode),
+                )
+                .await
+                .map_err(zarr_err_to_engine_err)?;
+                let vals: Vec<f64> = if let Some(prog) = render_spec.expr.as_ref() {
+                    plane
+                        .into_iter()
+                        .map(|v| {
+                            if v.is_finite() {
+                                prog.eval(&[v]) as f64
+                            } else {
+                                f64::NAN
+                            }
+                        })
+                        .collect()
+                } else {
+                    plane.into_iter().map(f64::from).collect()
+                };
+                let Some(bytes) = crate::stats::quantized_mesh::build_quantized_mesh_257(
+                    &vals,
+                    tile_bounds,
+                    &dst_crs,
+                    mesh_params,
+                )?
+                else {
+                    return Err(crate::engine::EngineError::NoContent);
+                };
+                Ok((Bytes::from(bytes), cogzilla_raster::QUANTIZED_MESH_CONTENT_TYPE))
+            })
+            .await;
+        engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
+        return match rendered {
+            Ok(mut cached) => {
+                if validator.starts_with("icechunk:") {
+                    cached.etag = Some(crate::tile_cache::compute_tile_etag(
+                        Some(&validator),
+                        &cached.bytes,
+                    ));
+                }
+                Ok(binary_ok_from_cached_tile(cached, if_none_match))
+            }
+            Err(e) => Ok(super::error_to_full_http_response(&e)),
+        };
+    }
 
     if ext_opt == Some("geojson") {
         if q.algorithm.as_deref() != Some("contours") {

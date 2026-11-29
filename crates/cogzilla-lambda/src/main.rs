@@ -59,6 +59,7 @@ fn is_binary_content_type(ct: &str) -> bool {
         || ct.starts_with("application/octet-stream")
         || ct.starts_with("application/x-binary")
         || ct.starts_with("application/x-npy")
+        || ct.starts_with("application/vnd.quantized-mesh")
 }
 
 /// Strip a leading `/{stage}` prefix added by API Gateway v1 (REST) or API Gateway v2 named stages
@@ -151,7 +152,7 @@ async fn lambda_handler(engine: Arc<TileEngine>, event: Request) -> Result<Respo
 
     let out_body = if rbytes.is_empty() {
         Body::Empty
-    } else if is_binary_content_type(ct) {
+    } else if is_binary_content_type(ct) || rparts.headers.contains_key("content-encoding") {
         Body::Binary(Vec::from(rbytes))
     } else {
         match String::from_utf8(Vec::from(rbytes)) {
@@ -288,5 +289,13 @@ mod tests {
         let (r4, p4) = strip_stage_prefix(&u3, Some("v1"));
         assert_eq!(r4.to_string(), "/v10/healthz");
         assert_eq!(p4, None);
+    }
+
+    #[test]
+    fn binary_content_type_includes_quantized_mesh() {
+        assert!(is_binary_content_type("application/vnd.quantized-mesh"));
+        assert!(is_binary_content_type(
+            "application/vnd.quantized-mesh;extensions=octvertexnormals"
+        ));
     }
 }
