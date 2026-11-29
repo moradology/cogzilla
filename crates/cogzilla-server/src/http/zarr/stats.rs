@@ -429,6 +429,38 @@ pub(super) async fn handle_post_profile(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) async fn compute_zarr_mask_stats_for_asset(
+    store: &ServerZarrStore,
+    store_prefix: &str,
+    var_name: &str,
+    meta: &ArrayMeta,
+    dims: &ArrangedDims,
+    geo: &ZarrGeo,
+    pinned: &[(usize, u64)],
+    mask: &PolygonMask,
+    area_weighted: bool,
+    unscale: bool,
+    nodata: Option<f32>,
+    opts: &crate::stats::StatsOptions,
+) -> Result<Value, ZarrError> {
+    let sel_var = SelectedVariable {
+        name: var_name.to_string(),
+        store_prefix: store_prefix.to_string(),
+        meta,
+        dims: dims.clone(),
+        valid_min: None,
+        valid_max: None,
+    };
+    let selection = ZarrBandSelection::Single(pinned.to_vec());
+    let mut q = ZarrQuery::from_parts(super::super::query::parse_query(None), Default::default());
+    q.area_weighted = area_weighted;
+    q.unscale = unscale;
+    q.nodata = nodata;
+    q.stats_opts = Ok(opts.clone());
+    compute_zarr_mask_stats(store, &sel_var, geo, &selection, mask, &q, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn compute_zarr_mask_stats(
     store: &ServerZarrStore,
     sel_var: &SelectedVariable<'_>,

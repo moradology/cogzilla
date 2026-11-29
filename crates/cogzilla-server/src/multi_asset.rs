@@ -6,8 +6,179 @@ use cogzilla_kernel::{
     ColorFormula, ColormapName, CustomColormap, OutputFormat, ResampleMode,
 };
 
-use crate::stats::{PolygonMask, encode_rgba_output, render_bbox_impl};
 use crate::engine::{BandRequest, EngineError, TileEngine};
+use crate::stac::StacRasterAsset;
+use crate::stats::{PolygonMask, encode_rgba_output, render_bbox_impl};
+
+/// Sample one slot (`Cog` or `Zarr`) into a `(w * h)` `f32` plane in `(eff_bbox, eff_crs)`.
+#[allow(clippy::too_many_arguments)]
+async fn sample_slot_plane(
+    engine: &TileEngine,
+    asset: &StacRasterAsset,
+    src_band: u16,
+    eff_bbox: [f64; 4],
+    eff_crs: &cogzilla_proj::CrsModel,
+    w: usize,
+    h: usize,
+    poly_mask: Option<&PolygonMask>,
+    resample: ResampleMode,
+    nodata_override: Option<f32>,
+    return_mask: bool,
+    sub_unscale: bool,
+) -> Result<Vec<f32>, EngineError> {
+    match asset {
+        StacRasterAsset::Cog(cog) => {
+            let single_cog = [cog.clone()];
+            let single_band = BandRequest::Single {
+                band_1based: src_band,
+                rescale: (0.0, 1.0),
+                colormap: ColormapName::Grayscale,
+            };
+            let raw = Box::pin(render_bbox_impl(
+                engine,
+                &single_cog,
+                eff_bbox,
+                eff_crs,
+                false,
+                w as u32,
+                h as u32,
+                poly_mask,
+                &single_band,
+                resample,
+                OutputFormat::RawF32,
+                nodata_override,
+                None,
+                None,
+                return_mask,
+                sub_unscale,
+            ))
+            .await?;
+            let mut vals = vec![f32::NAN; w * h];
+            for (i, chunk) in raw.chunks_exact(4).take(w * h).enumerate() {
+                vals[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            Ok(vals)
+        }
+        StacRasterAsset::Zarr(zarr) => {
+            crate::http::zarr::sample_zarr_plane(
+                zarr,
+                eff_bbox,
+                eff_crs,
+                w as u32,
+                h as u32,
+                poly_mask,
+                resample,
+                nodata_override,
+                sub_unscale,
+            )
+            .await
+        }
+    }
+}
+
+/// Sample footprint mask (`true` where pixel lands inside `asset` and optional `poly_mask`).
+#[allow(clippy::too_many_arguments)]
+async fn sample_slot_footprint(
+    engine: &TileEngine,
+    asset: &StacRasterAsset,
+    eff_bbox: [f64; 4],
+    eff_crs: &cogzilla_proj::CrsModel,
+    w: usize,
+    h: usize,
+    poly_mask: Option<&PolygonMask>,
+    mask_band: &BandRequest,
+) -> Result<Vec<bool>, EngineError> {
+    match asset {
+        StacRasterAsset::Cog(cog) => {
+            let single_cog = [cog.clone()];
+            let raw = Box::pin(render_bbox_impl(
+                engine,
+                &single_cog,
+                eff_bbox,
+                eff_crs,
+                false,
+                w as u32,
+                h as u32,
+                poly_mask,
+                mask_band,
+                ResampleMode::Nearest,
+                OutputFormat::RawF32,
+                None,
+                None,
+                None,
+                false,
+                false,
+            ))
+            .await?;
+            Ok(raw
+                .chunks_exact(4)
+                .take(w * h)
+                .map(|c| !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_nan())
+                .collect())
+        }
+        StacRasterAsset::Zarr(zarr) => Ok(crate::http::zarr::sample_zarr_footprint(
+            zarr,
+            eff_bbox,
+            eff_crs,
+            w as u32,
+            h as u32,
+            poly_mask,
+        )),
+    }
+}
+
+/// Combined slot footprint OR-mask across all bands referenced by `prog`.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_expr_footprint_mask(
+    engine: &TileEngine,
+    assets: &[StacRasterAsset],
+    prog: &cogzilla_kernel::ExprProgram,
+    eff_bbox: [f64; 4],
+    eff_crs: &cogzilla_proj::CrsModel,
+    w: usize,
+    h: usize,
+    poly_mask: Option<&PolygonMask>,
+    mask_band: &BandRequest,
+    cache: &mut Vec<(usize, Vec<bool>)>,
+) -> Result<Vec<bool>, EngineError> {
+    let slots: Vec<usize> = if prog.used_bands.is_empty() {
+        vec![0]
+    } else {
+        let mut s = Vec::new();
+        for &b in &prog.used_bands {
+            let idx = (b - 1) as usize;
+            if !s.contains(&idx) {
+                s.push(idx);
+            }
+        }
+        s
+    };
+    let mut combined = vec![false; w * h];
+    for slot in slots {
+        if let Some((_, cached)) = cache.iter().find(|(k, _)| *k == slot) {
+            for (dst, &v) in combined.iter_mut().zip(cached.iter()) {
+                *dst |= v;
+            }
+            continue;
+        }
+        let mask_vec = sample_slot_footprint(
+            engine,
+            &assets[slot],
+            eff_bbox,
+            eff_crs,
+            w,
+            h,
+            poly_mask,
+            mask_band,
+        )
+        .await?;
+        for (dst, &v) in combined.iter_mut().zip(mask_vec.iter()) {
+            *dst |= v;
+        }
+        cache.push((slot, mask_vec));
+    }
+    Ok(combined)
+}
 
 /// Fallback multi-COG / STAC renderer when assets have mixed resolutions, tile grids, overview
 /// counts, or CRSes (e.g. Sentinel-2 10m + 20m bands). Samples each needed asset independently
@@ -81,18 +252,71 @@ pub(crate) async fn render_mixed_grid_bbox(
     unscale: bool,
     asset_bands: Option<&[u16]>,
 ) -> Result<Bytes, EngineError> {
-    let max_b = cogs.len() as u16;
-    // DEM algorithms (hillshade, slope, aspect, contours) operate on a single band using a 3x3
-    // neighborhood; delegate directly to `render_bbox_impl` on that asset so Horn derivatives and
-    // native preview georeferencing work identically to single-COG renders.
-    if let BandRequest::Dem {
-        band_1based,
-        algorithm,
-        rescale,
-        colormap,
-        math,
-    } = bands
+    let assets: Vec<StacRasterAsset> = cogs.iter().cloned().map(StacRasterAsset::Cog).collect();
+    render_mixed_raster_bbox(
+        engine,
+        &assets,
+        bbox,
+        dst_crs,
+        native_preview,
+        w,
+        h,
+        poly_mask,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        asset_bands,
+    )
+    .await
+}
+
+/// Format-polymorphic multi-asset renderer supporting COG+COG, Zarr+Zarr, and mixed COG+Zarr
+/// compositing / band math / DEM evaluation (#715).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_mixed_raster_bbox(
+    engine: &TileEngine,
+    assets: &[StacRasterAsset],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    w: usize,
+    h: usize,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    asset_bands: Option<&[u16]>,
+) -> Result<Bytes, EngineError> {
+    let w = w.clamp(1, 4096);
+    let h = h.clamp(1, 4096);
+    if let Some(pm) = poly_mask {
+        pm.check_work_budget(w.saturating_mul(h))?;
+    }
+    let max_b = assets.len() as u16;
+    let all_cogs = assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
+    if all_cogs
+        && let BandRequest::Dem {
+            band_1based,
+            algorithm,
+            rescale,
+            colormap,
+            math,
+        } = bands
     {
+        let cogs: Vec<Arc<OpenedCog>> = assets
+            .iter()
+            .filter_map(|a| a.as_cog().cloned())
+            .collect();
         let slot_band = |slot: u16| asset_bands.and_then(|ab| ab.get((slot - 1) as usize).copied()).unwrap_or(1);
         let wanted: Vec<u16> = math.as_ref().map_or_else(|| vec![*band_1based], |prog| prog.used_bands.clone());
         for &b in &wanted {
@@ -100,8 +324,6 @@ pub(crate) async fn render_mixed_grid_bbox(
                 return Err(EngineError::BadRequest(format!("band {b} out of range (dataset has {max_b} assets)")));
             }
         }
-        // Band math over the slots is read from the rasters themselves: the bands of one
-        // asset, or the first bands of several.
         let (read_cogs, single_dem) = match math {
             None => (
                 vec![cogs[(*band_1based - 1) as usize].clone()],
@@ -132,8 +354,6 @@ pub(crate) async fn render_mixed_grid_bbox(
                             (at + 1) as u16
                         })
                         .collect();
-                    // Rasters on different grids would come back here from the mixed-grid
-                    // fallback; the expression is not resampled onto a common grid for these.
                     if !crate::engine::cogs_share_base_grid(&read) {
                         return Err(EngineError::BadRequest(
                             "a terrain algorithm over band math reads assets on one grid".into(),
@@ -180,25 +400,43 @@ pub(crate) async fn render_mixed_grid_bbox(
     }
 
     // When `native_preview` is requested on a mixed-grid multi-COG / STAC composite, sample all
-    // assets into the anchor COG's (`cogs[0]`, or `PAN` for pansharpen) native CRS and native
+    // assets into the anchor asset's (`assets[0]`, or `PAN` for pansharpen) native CRS and native
     // full-resolution bounds so output pixels match the native GeoTIFF georeferencing header.
-    let grid_cog = crate::http::target_grid_cog(cogs, bands);
+    let grid_idx = match bands {
+        BandRequest::Pansharpen {
+            bands_1based,
+            band_count,
+            ..
+        } if assets.len() > 1 => {
+            let last_idx = usize::from(*band_count).saturating_sub(1).min(4);
+            usize::from(bands_1based[last_idx].saturating_sub(1)).min(assets.len() - 1)
+        }
+        _ => 0,
+    };
     let native_crs_owned;
     let (eff_bbox, eff_crs) = if native_preview {
-        native_crs_owned = cogzilla_proj::CrsModel::from_geo_keys(&grid_cog.index.geo_keys)?;
-        let full = grid_cog.index.full_res();
-        let a = &full.pixel_to_crs;
-        let corners = [
-            a.forward(0.0, 0.0),
-            a.forward(full.width as f64, 0.0),
-            a.forward(0.0, full.height as f64),
-            a.forward(full.width as f64, full.height as f64),
-        ];
-        let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
-        let max_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
-        let min_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
-        let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
-        ([min_x, min_y, max_x, max_y], &native_crs_owned)
+        match &assets[grid_idx] {
+            StacRasterAsset::Cog(cog0) => {
+                native_crs_owned = cogzilla_proj::CrsModel::from_geo_keys(&cog0.index.geo_keys)?;
+                let full = cog0.index.full_res();
+                let a = &full.pixel_to_crs;
+                let corners = [
+                    a.forward(0.0, 0.0),
+                    a.forward(full.width as f64, 0.0),
+                    a.forward(0.0, full.height as f64),
+                    a.forward(full.width as f64, full.height as f64),
+                ];
+                let min_x = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+                let max_x = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+                let min_y = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+                let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+                ([min_x, min_y, max_x, max_y], &native_crs_owned)
+            }
+            StacRasterAsset::Zarr(z0) => {
+                native_crs_owned = z0.geo.crs.model.clone();
+                (z0.geo.bounds, &native_crs_owned)
+            }
+        }
     } else {
         (bbox, dst_crs)
     };
@@ -215,8 +453,8 @@ pub(crate) async fn render_mixed_grid_bbox(
         Ok(())
     };
     match bands {
-        // A terrain encoding over band math reads the bands of the band math.
-        BandRequest::Terrain { math: Some(prog), .. } => {
+        BandRequest::Terrain { math: Some(prog), .. }
+        | BandRequest::Dem { math: Some(prog), .. } => {
             for &b in &prog.used_bands {
                 push_b(b)?;
             }
@@ -284,9 +522,16 @@ pub(crate) async fn render_mixed_grid_bbox(
         rescale_max,
     } = bands
     {
+        if !assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
+            return Err(EngineError::BadRequest(
+                "pansharpen algorithm requires COG assets".into(),
+            ));
+        }
+        let cogs: Vec<Arc<cogzilla_io::OpenedCog>> =
+            assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
         return render_pansharpen_strips(
             engine,
-            cogs,
+            &cogs,
             asset_bands,
             eff_bbox,
             eff_crs,
@@ -309,8 +554,6 @@ pub(crate) async fn render_mixed_grid_bbox(
         .await;
     }
 
-    // Sample each needed COG independently into a w*h f32 plane in target CRS.
-    // Avoid double-unscaling when Single/Rgb already folded GDAL scale/offset into rescale bounds.
     let sub_unscale = unscale
         && (crate::engine::needs_source_unscale(bands, format)
             || custom_lut.is_some_and(CustomColormap::uses_direct_lookup));
@@ -336,15 +579,9 @@ pub(crate) async fn render_mixed_grid_bbox(
     let speckle_poly_keep = speckle_cfg
         .and_then(|_| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)));
     for &b1 in &needed {
-        let single_cog = [cogs[(b1 - 1) as usize].clone()];
         let src_band = asset_bands
             .and_then(|ab| ab.get((b1 - 1) as usize).copied())
             .unwrap_or(1);
-        let single_band = BandRequest::Single {
-            band_1based: src_band,
-            rescale: (0.0, 1.0),
-            colormap: ColormapName::Grayscale,
-        };
         let vals = if let Some((halo, filter_alg)) = speckle_cfg {
             let step_x = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
             let step_y = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
@@ -356,29 +593,21 @@ pub(crate) async fn render_mixed_grid_bbox(
             ];
             let pw = w + 2 * halo;
             let ph = h + 2 * halo;
-            let raw = Box::pin(render_bbox_impl(
+            let padded = sample_slot_plane(
                 engine,
-                &single_cog,
+                &assets[(b1 - 1) as usize],
+                src_band,
                 pad_bbox,
                 eff_crs,
-                false,
-                pw as u32,
-                ph as u32,
+                pw,
+                ph,
                 None,
-                &single_band,
                 resample,
-                OutputFormat::RawF32,
                 nodata_override,
-                None,
-                None,
                 return_mask,
                 sub_unscale,
-            ))
+            )
             .await?;
-            let mut padded = vec![f32::NAN; pw * ph];
-            for (i, chunk) in raw.chunks_exact(4).take(pw * ph).enumerate() {
-                padded[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            }
             let mut filtered = cogzilla_kernel::speckle_filter_plane(&padded, w, h, filter_alg);
             if let Some(ref keep) = speckle_poly_keep {
                 for (px, &ok) in filtered.iter_mut().zip(keep.iter()) {
@@ -389,38 +618,25 @@ pub(crate) async fn render_mixed_grid_bbox(
             }
             filtered
         } else {
-            let raw = Box::pin(render_bbox_impl(
+            sample_slot_plane(
                 engine,
-                &single_cog,
+                &assets[(b1 - 1) as usize],
+                src_band,
                 eff_bbox,
                 eff_crs,
-                false,
-                w as u32,
-                h as u32,
+                w,
+                h,
                 poly_mask,
-                &single_band,
                 resample,
-                OutputFormat::RawF32,
                 nodata_override,
-                None,
-                None,
                 return_mask,
                 sub_unscale,
-            ))
-            .await?;
-            let mut vals = vec![f32::NAN; w * h];
-            for (i, chunk) in raw.chunks_exact(4).take(w * h).enumerate() {
-                vals[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            }
-            vals
+            )
+            .await?
         };
         planes.push((b1, vals));
     }
 
-    // For constant or where() expressions in mixed-grid mode, build per-channel polygon +
-    // referenced-asset footprint validity masks (logical OR across the channel's referenced COGs,
-    // falling back to cogs[0] only when the channel references no bands) so non-primary assets
-    // are never clipped to cogs[0]'s footprint.
     let prog_needs_mask = |p: &cogzilla_kernel::ExprProgram| {
         p.used_bands.is_empty() || p.ops.contains(&cogzilla_kernel::expr_vm::Op::Where)
     };
@@ -436,104 +652,42 @@ pub(crate) async fn render_mixed_grid_bbox(
     let mut expr_multi_masks: Vec<Option<Vec<bool>>> = Vec::new();
     match bands {
         BandRequest::CustomExpr { prog, .. } if prog_needs_mask(prog) => {
-            let slots: Vec<usize> = if prog.used_bands.is_empty() {
-                vec![0]
-            } else {
-                let mut s = Vec::new();
-                for &b in &prog.used_bands {
-                    let idx = (b - 1) as usize;
-                    if !s.contains(&idx) {
-                        s.push(idx);
-                    }
-                }
-                s
-            };
-            let mut combined = vec![false; w * h];
-            for slot in slots {
-                let single_cog = [cogs[slot].clone()];
-                let raw = Box::pin(render_bbox_impl(
+            expr_valid_mask = Some(
+                resolve_expr_footprint_mask(
                     engine,
-                    &single_cog,
+                    assets,
+                    prog,
                     eff_bbox,
                     eff_crs,
-                    false,
-                    w as u32,
-                    h as u32,
+                    w,
+                    h,
                     poly_mask,
                     &mask_band,
-                    ResampleMode::Nearest,
-                    OutputFormat::RawF32,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                ))
-                .await?;
-                for (i, c) in raw.chunks_exact(4).take(w * h).enumerate() {
-                    if !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_nan() {
-                        combined[i] = true;
-                    }
-                }
-            }
-            expr_valid_mask = Some(combined);
+                    &mut single_cog_masks,
+                )
+                .await?,
+            );
         }
         BandRequest::CustomExprRgb { progs, .. } => {
             for c_idx in 0..3 {
                 if !prog_needs_mask(&progs[c_idx]) {
                     continue;
                 }
-                let slots: Vec<usize> = if progs[c_idx].used_bands.is_empty() {
-                    vec![0]
-                } else {
-                    let mut s = Vec::new();
-                    for &b in &progs[c_idx].used_bands {
-                        let idx = (b - 1) as usize;
-                        if !s.contains(&idx) {
-                            s.push(idx);
-                        }
-                    }
-                    s
-                };
-                let mut combined = vec![false; w * h];
-                for slot in slots {
-                    if let Some((_, cached)) = single_cog_masks.iter().find(|(k, _)| *k == slot) {
-                        for (dst, &v) in combined.iter_mut().zip(cached.iter()) {
-                            *dst |= v;
-                        }
-                        continue;
-                    }
-                    let single_cog = [cogs[slot].clone()];
-                    let raw = Box::pin(render_bbox_impl(
+                expr_rgb_masks[c_idx] = Some(
+                    resolve_expr_footprint_mask(
                         engine,
-                        &single_cog,
+                        assets,
+                        &progs[c_idx],
                         eff_bbox,
                         eff_crs,
-                        false,
-                        w as u32,
-                        h as u32,
+                        w,
+                        h,
                         poly_mask,
                         &mask_band,
-                        ResampleMode::Nearest,
-                        OutputFormat::RawF32,
-                        None,
-                        None,
-                        None,
-                        false,
-                        false,
-                    ))
-                    .await?;
-                    let mask_vec: Vec<bool> = raw
-                        .chunks_exact(4)
-                        .take(w * h)
-                        .map(|c| !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_nan())
-                        .collect();
-                    for (dst, &v) in combined.iter_mut().zip(mask_vec.iter()) {
-                        *dst |= v;
-                    }
-                    single_cog_masks.push((slot, mask_vec));
-                }
-                expr_rgb_masks[c_idx] = Some(combined);
+                        &mut single_cog_masks,
+                    )
+                    .await?,
+                );
             }
         }
         BandRequest::CustomExprMulti { progs } => {
@@ -542,57 +696,21 @@ pub(crate) async fn render_mixed_grid_bbox(
                 if !prog_needs_mask(prog) {
                     continue;
                 }
-                let slots: Vec<usize> = if prog.used_bands.is_empty() {
-                    vec![0]
-                } else {
-                    let mut s = Vec::new();
-                    for &b in &prog.used_bands {
-                        let idx = (b - 1) as usize;
-                        if !s.contains(&idx) {
-                            s.push(idx);
-                        }
-                    }
-                    s
-                };
-                let mut combined = vec![false; w * h];
-                for slot in slots {
-                    if let Some((_, cached)) = single_cog_masks.iter().find(|(k, _)| *k == slot) {
-                        for (dst, &v) in combined.iter_mut().zip(cached.iter()) {
-                            *dst |= v;
-                        }
-                        continue;
-                    }
-                    let single_cog = [cogs[slot].clone()];
-                    let raw = Box::pin(render_bbox_impl(
+                expr_multi_masks[p_idx] = Some(
+                    resolve_expr_footprint_mask(
                         engine,
-                        &single_cog,
+                        assets,
+                        prog,
                         eff_bbox,
                         eff_crs,
-                        false,
-                        w as u32,
-                        h as u32,
+                        w,
+                        h,
                         poly_mask,
                         &mask_band,
-                        ResampleMode::Nearest,
-                        OutputFormat::RawF32,
-                        None,
-                        None,
-                        None,
-                        false,
-                        false,
-                    ))
-                    .await?;
-                    let mask_vec: Vec<bool> = raw
-                        .chunks_exact(4)
-                        .take(w * h)
-                        .map(|c| !f32::from_le_bytes([c[0], c[1], c[2], c[3]]).is_nan())
-                        .collect();
-                    for (dst, &v) in combined.iter_mut().zip(mask_vec.iter()) {
-                        *dst |= v;
-                    }
-                    single_cog_masks.push((slot, mask_vec));
-                }
-                expr_multi_masks[p_idx] = Some(combined);
+                        &mut single_cog_masks,
+                    )
+                    .await?,
+                );
             }
         }
         _ => {}
@@ -604,6 +722,75 @@ pub(crate) async fn render_mixed_grid_bbox(
             .find(|(k, _)| *k == b1)
             .map(|(_, v)| v.as_slice())
             .unwrap()
+    };
+
+    // DEM algorithms evaluated directly over sampled plane(s) when Zarr assets participate.
+    let dem_derived: Option<Vec<f32>> = match bands {
+        BandRequest::Dem {
+            band_1based,
+            algorithm,
+            math,
+            ..
+        } => {
+            let base: Vec<f32> = match math {
+                Some(prog) => {
+                    let inputs: Vec<&[f32]> = prog.used_bands.iter().map(|&b| get_plane(b)).collect();
+                    let mut vals = vec![0.0f32; inputs.len()];
+                    (0..w * h)
+                        .map(|i| {
+                            for (v, p) in vals.iter_mut().zip(&inputs) {
+                                *v = p[i];
+                            }
+                            if vals.iter().any(|v| v.is_nan()) {
+                                f32::NAN
+                            } else {
+                                cogzilla_kernel::band_math_nan_to_num(prog.eval(&vals))
+                            }
+                        })
+                        .collect()
+                }
+                None => get_plane(*band_1based).to_vec(),
+            };
+            let dx = ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64))
+                .abs()
+                .max(1e-12);
+            let dy = ((eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64))
+                .abs()
+                .max(1e-12);
+            let inv_dx = (1.0 / dx) as f32;
+            let inv_dy = (1.0 / dy) as f32;
+            let mut out = vec![f32::NAN; w * h];
+            for row in 0..h {
+                for col in 0..w {
+                    let idx = row * w + col;
+                    let at = |r: isize, c: isize| -> f32 {
+                        if r >= 0 && (r as usize) < h && c >= 0 && (c as usize) < w {
+                            base[(r as usize) * w + (c as usize)]
+                        } else {
+                            f32::NAN
+                        }
+                    };
+                    let ri = row as isize;
+                    let ci = col as isize;
+                    let stencil = cogzilla_kernel::DemStencil3x3 {
+                        nw: at(ri - 1, ci - 1),
+                        n: at(ri - 1, ci),
+                        ne: at(ri - 1, ci + 1),
+                        w: at(ri, ci - 1),
+                        c: base[idx],
+                        e: at(ri, ci + 1),
+                        sw: at(ri + 1, ci - 1),
+                        s: at(ri + 1, ci),
+                        se: at(ri + 1, ci + 1),
+                    };
+                    out[idx] = cogzilla_kernel::eval_dem_stencil(
+                        stencil, inv_dx, inv_dy, *algorithm,
+                    );
+                }
+            }
+            Some(out)
+        }
+        _ => None,
     };
     // A terrain encoding over band math: the band math over the resampled bands, pixel by
     // pixel (missing where any band is), as rio-tiler reads an expression before an algorithm.
@@ -648,8 +835,15 @@ pub(crate) async fn render_mixed_grid_bbox(
     if matches!(format, OutputFormat::RawF32 | OutputFormat::Npy) {
         let mut out = BytesMut::with_capacity(npix * 4);
         let nb: usize = match bands {
-            BandRequest::Single { band_1based, .. } | BandRequest::Dem { band_1based, .. } => {
+            BandRequest::Single { band_1based, .. } => {
                 for &v in get_plane(*band_1based) {
+                    out.put_slice(&v.to_le_bytes());
+                }
+                1
+            }
+            BandRequest::Dem { band_1based, .. } => {
+                let p = dem_derived.as_deref().unwrap_or_else(|| get_plane(*band_1based));
+                for &v in p {
                     out.put_slice(&v.to_le_bytes());
                 }
                 1
@@ -885,15 +1079,24 @@ pub(crate) async fn render_mixed_grid_bbox(
             band_1based,
             rescale: (rescale_min, rescale_max),
             colormap,
+        } => {
+            let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*rescale_min, *rescale_max);
+            for (i, &v) in get_plane(*band_1based).iter().enumerate() {
+                if !v.is_nan() {
+                    let c = map_color(v, *rescale_min, inv, *colormap);
+                    rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
+                }
+            }
         }
-        | BandRequest::Dem {
+        BandRequest::Dem {
             band_1based,
             rescale: (rescale_min, rescale_max),
             colormap,
             ..
         } => {
+            let p = dem_derived.as_deref().unwrap_or_else(|| get_plane(*band_1based));
             let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*rescale_min, *rescale_max);
-            for (i, &v) in get_plane(*band_1based).iter().enumerate() {
+            for (i, &v) in p.iter().enumerate() {
                 if !v.is_nan() {
                     let c = map_color(v, *rescale_min, inv, *colormap);
                     rgba[i * 4..i * 4 + 4].copy_from_slice(&c);

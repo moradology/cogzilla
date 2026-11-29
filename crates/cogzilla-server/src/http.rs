@@ -188,7 +188,7 @@ use self::paint::Paint;
 use self::pixel_selection::{Fold, Selected, Selection};
 use crate::stac::{
     StacItem, StacSource, get_colormap_image, get_colormap_json, get_tms_json,
-    list_colormaps_json, list_tms_json, resolve_stac_assets,
+    list_colormaps_json, list_tms_json,
 };
 use crate::geotiff::{encode_geotiff_f32, encode_geotiff_rgba};
 use crate::multi_asset::render_multi_asset_bbox;
@@ -733,10 +733,66 @@ fn apply_info_bounds_crs(
 
 const GEOTIFF_CONTENT_TYPE: &str = "image/tiff; application=geotiff";
 
-/// Return the widest `SampleType` across one or more stacked COGs (matching numpy band stacking).
-fn widest_sample_type(cogs: &[Arc<cogzilla_io::OpenedCog>]) -> cogzilla_raster::SampleType {
-    cogs.iter()
-        .map(|c| c.index.full_res().sample_type)
+/// Format-agnostic interface shared by `Arc<OpenedCog>` and `StacRasterAsset` so STAC
+/// band stacking, scale/offset adjustment, and array typing work once across COGs & Zarr (#715).
+trait StacAssetLike: Clone {
+    fn asset_band_count(&self) -> u16;
+    fn asset_sample_type(&self) -> cogzilla_raster::SampleType;
+    fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32);
+    fn asset_nodata_f64(&self) -> Option<f64>;
+    fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog>;
+}
+
+impl StacAssetLike for Arc<cogzilla_io::OpenedCog> {
+    fn asset_band_count(&self) -> u16 {
+        data_band_count(self.index.full_res())
+    }
+    fn asset_sample_type(&self) -> cogzilla_raster::SampleType {
+        self.index.full_res().sample_type
+    }
+    fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32) {
+        (
+            self.index.scales.get(band_0based).copied().unwrap_or(1.0),
+            self.index.offsets.get(band_0based).copied().unwrap_or(0.0),
+        )
+    }
+    fn asset_nodata_f64(&self) -> Option<f64> {
+        self.index.nodata.map(f64::from)
+    }
+    fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog> {
+        Some(self)
+    }
+}
+
+impl StacAssetLike for crate::stac::StacRasterAsset {
+    fn asset_band_count(&self) -> u16 {
+        self.band_count()
+    }
+    fn asset_sample_type(&self) -> cogzilla_raster::SampleType {
+        self.sample_type()
+    }
+    fn asset_scale_offset(&self, band_0based: usize) -> (f32, f32) {
+        match self {
+            crate::stac::StacRasterAsset::Cog(cog) => cog.asset_scale_offset(band_0based),
+            crate::stac::StacRasterAsset::Zarr(z) => z.meta.scale_offset().unwrap_or((1.0, 0.0)),
+        }
+    }
+    fn asset_nodata_f64(&self) -> Option<f64> {
+        match self {
+            crate::stac::StacRasterAsset::Cog(cog) => cog.asset_nodata_f64(),
+            crate::stac::StacRasterAsset::Zarr(z) => z.meta.effective_nodata(),
+        }
+    }
+    fn asset_as_cog(&self) -> Option<&cogzilla_io::OpenedCog> {
+        self.as_cog().map(|c| c.as_ref())
+    }
+}
+
+/// Return the widest `SampleType` across one or more stacked COGs / Zarr assets (matching numpy band stacking).
+fn widest_sample_type<A: StacAssetLike>(assets: &[A]) -> cogzilla_raster::SampleType {
+    assets
+        .iter()
+        .map(StacAssetLike::asset_sample_type)
         .reduce(array_type::wider_type)
         .unwrap_or(cogzilla_raster::SampleType::Uint8)
 }
@@ -1082,6 +1138,7 @@ enum ArrayAsked {
         bool,
         Option<(Vec<Option<String>>, String)>,
         Option<f64>,
+        Box<ParsedQuery>,
     ),
     /// The picture's bytes, for a `.npy` asked with a rescale, a colour map or a colour
     /// formula: the request, which says how they are painted.
@@ -1128,6 +1185,7 @@ fn array_asked(pq: &ParsedQuery, last: Option<&&str>) -> Option<ArrayAsked> {
             pq.return_mask,
             pq.asset_math_stages.clone(),
             pq.nodata.map(f64::from),
+            Box::new(pq.clone()),
         ));
     }
     let npy = last.is_some_and(|last| last.ends_with(".npy")) || pq.format_param.as_deref() == Some("npy");
@@ -1241,21 +1299,21 @@ fn shown_array(pq: &ParsedQuery, first: Option<&cogzilla_io::OpenedCog>, data: &
 /// Apply `ArrayAsked` (typed `.npy`/`.tif` or painted `|u1` `.npy`) over already-opened `cogs`.
 /// Single shared entry point used by `/cog`, `/stac`, and `/mosaicjson` so all three route
 /// families produce identical dtypes, mask sentinels, and GeoTIFF nodata metadata.
-fn apply_array_asked(
+fn apply_array_asked<A: StacAssetLike>(
     asked: Option<ArrayAsked>,
-    cogs: &[Arc<cogzilla_io::OpenedCog>],
+    assets: &[A],
     expression_override: Option<&str>,
     data: Bytes,
 ) -> Bytes {
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
         return data;
     };
-    if cogs.is_empty() {
+    if assets.is_empty() {
         return data;
     }
     match asked {
-        ArrayAsked::Typed(rule, _, expression, mask, stages, query_nodata) => {
-            let reads: Vec<_> = cogs.iter().map(|cog| cog.index.full_res().sample_type).collect();
+        ArrayAsked::Typed(rule, _, expression, mask, stages, query_nodata, _) => {
+            let reads: Vec<_> = assets.iter().map(StacAssetLike::asset_sample_type).collect();
             let kind = match &stages {
                 Some((own, request)) if own.len() == reads.len() => {
                     rule.staged_kind(&reads, own, request)
@@ -1266,14 +1324,14 @@ fn apply_array_asked(
             let nodata_fill = if matches!(rule, array_type::ArrayRule::Data { .. })
                 && expression_override.or(expression.as_deref()).is_none()
             {
-                query_nodata.or_else(|| cogs[0].index.nodata.map(f64::from))
+                query_nodata.or_else(|| assets[0].asset_nodata_f64())
             } else {
                 None
             };
             array_in_its_type_rounded(data, kind, mask, nodata_fill, rounding)
         }
         ArrayAsked::Shown(pq) => {
-            shown_array(&pq, cogs.first().map(|cog| &**cog), &data).unwrap_or(data)
+            shown_array(&pq, assets.first().and_then(StacAssetLike::asset_as_cog), &data).unwrap_or(data)
         }
     }
 }
@@ -1344,19 +1402,34 @@ async fn stac_array_in_its_type(
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
         return data;
     };
-    let (assets, expression, nodata) = match &asked {
-        ArrayAsked::Typed(_, assets, expression, _, _, _) => (assets.clone(), expression.clone(), None),
-        ArrayAsked::Shown(pq) => (pq.assets.clone(), pq.expr_raw.clone(), pq.nodata),
+    let (pq_ref, expression, nodata) = match &asked {
+        ArrayAsked::Typed(_, _, expression, _, _, _, pq) => (pq.as_ref(), expression.clone(), None),
+        ArrayAsked::Shown(pq) => (pq.as_ref(), pq.expr_raw.clone(), pq.nodata),
     };
-    let Ok((names, cogs, expression)) =
-        resolve_stac_assets(engine, item, &assets, expression.as_deref(), nodata).await
+    let Ok(names) = crate::stac::select_stac_asset_names(item, &pq_ref.assets, expression.as_deref()) else {
+        return data;
+    };
+    let slot_opts = stac::stac_zarr_slot_opts(pq_ref, &names);
+    let Ok((names, resolved, expression)) = crate::stac::resolve_stac_assets_poly(
+        engine,
+        item,
+        &pq_ref.assets,
+        &slot_opts,
+        pq_ref.zarr_variable.as_deref(),
+        pq_ref.zarr_group.as_deref(),
+        &pq_ref.zarr_sel,
+        pq_ref.zarr_decode_times,
+        expression.as_deref(),
+        nodata,
+        true,
+    )
+    .await
     else {
         return data;
     };
+    let assets = resolved.into_raster_assets();
     let asked = match asked {
-        // The assets read are not the entries asked (`:all:`): each read asset's band math is
-        // found by its name and how many times it came before, as the stack finds it.
-        ArrayAsked::Typed(rule, entries, expr, mask, Some((own, request)), query_nodata) if entries != names => {
+        ArrayAsked::Typed(rule, entries, expr, mask, Some((own, request)), query_nodata, pq) if entries != names => {
             let of_name = |name: &String| -> Vec<&String> {
                 entries.iter().zip(&own).filter(|(n, _)| *n == name).filter_map(|(_, e)| e.as_ref()).collect()
             };
@@ -1368,19 +1441,23 @@ async fn stac_array_in_its_type(
                     exprs.get(nth).or(exprs.last()).map(|e| (*e).clone())
                 })
                 .collect();
-            ArrayAsked::Typed(rule, entries, expr, mask, Some((own, request)), query_nodata)
+            ArrayAsked::Typed(rule, entries, expr, mask, Some((own, request)), query_nodata, pq)
         }
         ArrayAsked::Shown(mut pq) if pq.has_percentile_rescale() => {
-            let expanded = expand_stac_asset_bidx(&mut pq, &names, cogs.clone(), expression.clone(), true);
-            if let Ok((exp_cogs, slot_bands)) = expanded {
-                let resolved = resolve_shown_array_asked(engine, ArrayAsked::Shown(pq), &exp_cogs, slot_bands.as_deref()).await;
-                return apply_array_asked(Some(resolved), &exp_cogs, expression.as_deref(), data);
+            if assets.iter().all(|a| matches!(a, crate::stac::StacRasterAsset::Cog(_))) {
+                let cogs: Vec<Arc<cogzilla_io::OpenedCog>> =
+                    assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
+                let expanded = expand_stac_asset_bidx(&mut pq, &names, cogs, expression.clone(), true);
+                if let Ok((exp_cogs, slot_bands)) = expanded {
+                    let resolved = resolve_shown_array_asked(engine, ArrayAsked::Shown(pq), &exp_cogs, slot_bands.as_deref()).await;
+                    return apply_array_asked(Some(resolved), &exp_cogs, expression.as_deref(), data);
+                }
             }
             ArrayAsked::Shown(pq)
         }
         asked => asked,
     };
-    apply_array_asked(Some(asked), &cogs, expression.as_deref(), data)
+    apply_array_asked(Some(asked), &assets, expression.as_deref(), data)
 }
 
 /// A `/mosaicjson` (or `/mosaic`) answer in the type TiTiler writes its array in, using the
@@ -1396,7 +1473,7 @@ async fn mosaic_array_in_its_type(
     let Some(asked) = asked.filter(|_| may_be_f32_array(&data)) else {
         return data;
     };
-    if let ArrayAsked::Typed(_, _, _, mask, _, _) = &asked {
+    if let ArrayAsked::Typed(_, _, _, mask, _, _, _) = &asked {
         match selection {
             s if s.is_dispersion() => {
                 return array_in_its_type(data, Some(cogzilla_raster::SampleType::Float32), *mask);
@@ -1526,7 +1603,7 @@ fn parse_ext_format(
 /// Supports both single multi-band COGs and multi-asset STAC/multi-COG composites.
 /// `slot_bands`: the band each of several `cogs` is read for, when not its first
 /// ([`expand_stac_asset_bidx`]), whose scale and offset are then that band's.
-fn apply_unscale_cogs(bands: &mut BandRequest, cogs: &[Arc<cogzilla_io::OpenedCog>], slot_bands: Option<&[u16]>) {
+fn apply_unscale_cogs<A: StacAssetLike>(bands: &mut BandRequest, cogs: &[A], slot_bands: Option<&[u16]>) {
     if cogs.is_empty() {
         return;
     }
@@ -1536,15 +1613,9 @@ fn apply_unscale_cogs(bands: &mut BandRequest, cogs: &[Arc<cogzilla_io::OpenedCo
             let slot = i.min(cogs.len() - 1);
             let c = &cogs[slot];
             let band = slot_bands.and_then(|s| s.get(slot)).map_or(0, |b| usize::from(b.saturating_sub(1)));
-            (
-                c.index.scales.get(band).copied().unwrap_or(1.0),
-                c.index.offsets.get(band).copied().unwrap_or(0.0),
-            )
+            c.asset_scale_offset(band)
         } else {
-            (
-                cogs[0].index.scales.get(i).copied().unwrap_or(1.0),
-                cogs[0].index.offsets.get(i).copied().unwrap_or(0.0),
-            )
+            cogs[0].asset_scale_offset(i)
         };
         if (sc - 1.0).abs() < 1e-9 && off.abs() < 1e-9 || sc.abs() < 1e-12 {
             (mn, mx)
@@ -2992,10 +3063,11 @@ pub(crate) fn array_type_range(kind: cogzilla_raster::SampleType) -> Option<(f64
     kind.storable_range()
 }
 
-/// The type that holds every band of `cogs` as read.
-fn reads_type(cogs: &[Arc<cogzilla_io::OpenedCog>]) -> cogzilla_raster::SampleType {
-    cogs.iter()
-        .map(|cog| cog.index.full_res().sample_type)
+/// The type that holds every band of `assets` as read.
+fn reads_type<A: StacAssetLike>(assets: &[A]) -> cogzilla_raster::SampleType {
+    assets
+        .iter()
+        .map(StacAssetLike::asset_sample_type)
         .reduce(array_type::wider_type)
         .unwrap_or(cogzilla_raster::SampleType::Float32)
 }
@@ -3904,19 +3976,19 @@ fn stac_entry_options(pq: &ParsedQuery, names: &[String]) -> Vec<(Option<String>
 ///
 /// Returns the rasters to read, one per band read when that is not one band per asset,
 /// with the band each is read for.
-fn expand_stac_asset_bidx(
+fn expand_stac_asset_bidx<A: StacAssetLike>(
     pq: &mut ParsedQuery,
     names: &[String],
-    cogs: Vec<Arc<cogzilla_io::OpenedCog>>,
+    cogs: Vec<A>,
     rewritten: Option<String>,
     read_names: bool,
-) -> Result<(Vec<Arc<cogzilla_io::OpenedCog>>, Option<Vec<u16>>), EngineError> {
+) -> Result<(Vec<A>, Option<Vec<u16>>), EngineError> {
     let original = std::mem::replace(&mut pq.expr_raw, rewritten);
     let named = read_names && original.as_deref().is_some_and(|expr| names_in_expression(expr, names));
     let options = stac_entry_options(pq, names);
     let mut picked: Vec<Vec<u16>> = Vec::with_capacity(names.len());
     for ((name, cog), (own, sel)) in names.iter().zip(&cogs).zip(&options) {
-        let nb = data_band_count(cog.index.full_res());
+        let nb = cog.asset_band_count();
         // An asset's band math is over all of its bands, and wins over its `bidx`.
         let bands: Vec<u16> = match (own, sel) {
             (Some(_), _) | (None, None) => (1..=nb).collect(),
@@ -3940,7 +4012,7 @@ fn expand_stac_asset_bidx(
     // The type of the folded band math's results, as numpy types them stage by stage: each
     // asset's own over its raster, stacked, then the request's (what an algorithm is given).
     if options.iter().any(|(own, _)| own.is_some()) {
-        let reads: Vec<cogzilla_raster::SampleType> = cogs.iter().map(|c| c.index.full_res().sample_type).collect();
+        let reads: Vec<cogzilla_raster::SampleType> = cogs.iter().map(StacAssetLike::asset_sample_type).collect();
         let own: Vec<Option<String>> = options.iter().map(|(own, _)| own.clone()).collect();
         let request = pq.expr_raw.clone().unwrap_or_default();
         pq.band_math_type = array_type::ArrayRule::Math { unscale: pq.unscale }.staged_kind(&reads, &own, &request);
@@ -4090,15 +4162,15 @@ fn expand_stac_asset_bidx(
 /// no band math when the request and its assets have none. `on_stac`: the `/stac` routes,
 /// where assets are named in band math.
 #[allow(clippy::type_complexity)]
-fn stac_stats_band_math(
+fn stac_stats_band_math<A: StacAssetLike>(
     pq: &ParsedQuery,
     names: &[String],
-    cogs: Vec<Arc<cogzilla_io::OpenedCog>>,
+    cogs: Vec<A>,
     rewritten_expr: Option<String>,
     on_stac: bool,
 ) -> Result<
     (
-        Vec<Arc<cogzilla_io::OpenedCog>>,
+        Vec<A>,
         Option<Vec<u16>>,
         Option<(Vec<(String, ExprProgram)>, Option<crate::stats::histogram::HistDtype>)>,
     ),
@@ -4108,7 +4180,7 @@ fn stac_stats_band_math(
     if rewritten_expr.is_none() && options.iter().all(|(own, _)| own.is_none()) {
         return Ok((cogs, None, None));
     }
-    let counts: Vec<u16> = cogs.iter().map(|c| data_band_count(c.index.full_res())).collect();
+    let counts: Vec<u16> = cogs.iter().map(StacAssetLike::asset_band_count).collect();
     let stack_names = item_stack_names(names, &counts, &options, pq.asset_as_band);
     // One band of each asset, as read: the stack is the assets in order, and the rewritten
     // expression reads it as it is.
@@ -4188,6 +4260,74 @@ fn stac_stats_band_math(
         .collect();
     let compiled = compile_stats_parts(stacked, described, Some(reads_type(&cogs)))?;
     Ok((cogs, slot_bands, Some(compiled)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_stac_raster_bbox_opt(
+    engine: &TileEngine,
+    assets: &[crate::stac::StacRasterAsset],
+    slot_bands: Option<&[u16]>,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    fmt: OutputFormat,
+    nodata: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    cf: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+) -> Result<Bytes, EngineError> {
+    if assets.iter().all(|a| matches!(a, crate::stac::StacRasterAsset::Cog(_))) {
+        let cogs: Vec<Arc<cogzilla_io::OpenedCog>> = assets
+            .iter()
+            .filter_map(|a| a.as_cog().cloned())
+            .collect();
+        return render_stac_bbox_opt(
+            engine,
+            &cogs,
+            slot_bands,
+            bbox,
+            dst_crs,
+            native_preview,
+            out_w,
+            out_h,
+            poly_mask,
+            bands,
+            resample,
+            fmt,
+            nodata,
+            custom_lut,
+            cf,
+            return_mask,
+            unscale,
+        )
+        .await;
+    }
+    crate::multi_asset::render_mixed_raster_bbox(
+        engine,
+        assets,
+        bbox,
+        dst_crs,
+        native_preview,
+        out_w as usize,
+        out_h as usize,
+        poly_mask,
+        bands,
+        resample,
+        fmt,
+        nodata,
+        custom_lut,
+        cf,
+        return_mask,
+        unscale,
+        slot_bands,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5035,6 +5175,26 @@ fn web_mercator_buffered_3857_bbox(z: u8, x: u32, y: u32, buffer: f32, tile_size
     let pad_x = (max_x - min_x) * (buffer as f64 / tile_size as f64);
     let pad_y = (max_y - min_y) * (buffer as f64 / tile_size as f64);
     [min_x - pad_x, min_y - pad_y, max_x + pad_x, max_y + pad_y]
+}
+
+fn resolve_custom_lut_opt(
+    pq: &ParsedQuery,
+    cog: Option<&cogzilla_io::OpenedCog>,
+    bands: &BandRequest,
+) -> Result<Option<CustomColormap>, EngineError> {
+    if let Some(cog) = cog {
+        return resolve_custom_lut(pq, cog, bands);
+    }
+    if let Some(ref j) = pq.custom_colormap_json {
+        return CustomColormap::from_json_str_with_type(
+            j,
+            !pq.rescale.is_empty(),
+            pq.colormap_type_linear,
+        )
+        .map(Some)
+        .map_err(EngineError::BadRequest);
+    }
+    Ok(None)
 }
 
 fn resolve_custom_lut(
