@@ -1151,7 +1151,11 @@ impl WorkerState {
                         DemAlgorithm::Aspect
                         | DemAlgorithm::Terrarium
                         | DemAlgorithm::TerrainRgb
-                        | DemAlgorithm::Contours { .. } => (0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
+                        | DemAlgorithm::Contours { .. }
+                        | DemAlgorithm::Twi { .. }
+                        | DemAlgorithm::Spi { .. }
+                        | DemAlgorithm::D8Flow { .. }
+                        | DemAlgorithm::DInf { .. } => (0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
                     };
                     let is_terrain_rgb = alg.is_terrain_rgb_encoding();
                     let is_shaded_relief = matches!(alg, DemAlgorithm::ShadedRelief { .. });
@@ -3108,6 +3112,35 @@ mod tests {
                 },
                 None,
             ),
+            (
+                "Twi",
+                DemAlgorithm::Twi {
+                    halo: 64,
+                    method: cogzilla_raster::FlowMethod::DInf,
+                    min_slope: 1e-4,
+                    z_factor: 1.0,
+                },
+                None,
+            ),
+            (
+                "Spi",
+                DemAlgorithm::Spi {
+                    halo: 64,
+                    method: cogzilla_raster::FlowMethod::DInf,
+                    min_slope: 1e-4,
+                    z_factor: 1.0,
+                },
+                None,
+            ),
+            (
+                "D8Flow",
+                DemAlgorithm::D8Flow {
+                    halo: 64,
+                    convention: cogzilla_raster::D8Convention::Esri,
+                },
+                None,
+            ),
+            ("DInf", DemAlgorithm::DInf { halo: 64 }, None),
         ];
         let mut rust_modes = std::collections::BTreeSet::new();
         for &(name, alg, expected) in rust_cases {

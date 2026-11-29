@@ -1092,6 +1092,89 @@ fn tpi_radius_16_adjacent_tiles_have_zero_boundary_seam() {
 }
 
 #[test]
+fn hydrology_adjacent_tiles_have_zero_boundary_seam() {
+    use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
+    use cogzilla_proj::CoordPlan;
+
+    let tw = 128u32;
+    let th = 128u32;
+    let mut slab = AlignedF32Slab::filled((tw * th) as usize, 0.0);
+    // Ridge-and-valley terrain with wavelength ~25 px (< halo=32) so local divides stay within halo.
+    for r in 0..th {
+        for c in 0..tw {
+            let x = c as f64;
+            let y = r as f64;
+            slab.as_mut_slice()[(r * tw + c) as usize] =
+                (1000.0 + 15.0 * (x * 0.25).sin() + 15.0 * (y * 0.25).cos() - 0.5 * y) as f32;
+        }
+    }
+    let band = DecodedBand {
+        width: tw,
+        height: th,
+        data: BandData::F32(slab),
+        stats: BlockStats {
+            all_nodata: false,
+            no_nodata: true,
+            min: 900.0,
+            max: 1100.0,
+        },
+    };
+    let blks = [Some(&band)];
+    let src = BandSource::new(tw, th, tw, th, 0, 0, 1, 1, &blks);
+    let make_plan = |u0: f32, v0: f32| -> CoordPlan<32> {
+        let mut u = [0.0f32; 32];
+        let mut v = [0.0f32; 32];
+        for i in 0..32 {
+            u[i] = u0 + (i as f32);
+            v[i] = v0 + (i as f32);
+        }
+        CoordPlan::Separable1D {
+            u: Box::new(u),
+            v: Box::new(v),
+            src_min_col: u0 as i32,
+            src_max_col: (u0 as i32) + 32,
+            src_min_row: v0 as i32,
+            src_max_row: (v0 as i32) + 32,
+            all_in_bounds: true,
+        }
+    };
+    let style = SingleBandStyle {
+        rescale_min: 0.0,
+        rescale_max: 20.0,
+        colormap: ColormapName::Grayscale,
+        resample: ResampleMode::Bilinear,
+        format: OutputFormat::RawF32,
+    };
+    let twi_alg = DemAlgorithm::Twi {
+        halo: 32,
+        method: crate::FlowMethod::DInf,
+        min_slope: 1e-4,
+        z_factor: 1.0,
+    };
+    let left_twi = render_dem_algorithm_dxy(&make_plan(32.0, 48.0), &src, twi_alg, 30.0, 30.0, &style);
+    let right_twi = render_dem_algorithm_dxy(&make_plan(64.0, 48.0), &src, twi_alg, 30.0, 30.0, &style);
+    let overlap_twi = render_dem_algorithm_dxy(&make_plan(48.0, 48.0), &src, twi_alg, 30.0, 30.0, &style);
+    let read_f32 = |buf: &[u8], r: usize, c: usize| -> f32 {
+        let off = (r * 32 + c) * 4;
+        f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    };
+    for py in 0..32 {
+        let l_edge = read_f32(&left_twi, py, 31);
+        let l_ref = read_f32(&overlap_twi, py, 15);
+        assert!(
+            (l_edge - l_ref).abs() < 1e-3,
+            "TWI(halo=32) left seam at py={py}: {l_edge} vs {l_ref}"
+        );
+        let r_edge = read_f32(&right_twi, py, 0);
+        let r_ref = read_f32(&overlap_twi, py, 16);
+        assert!(
+            (r_edge - r_ref).abs() < 1e-3,
+            "TWI(halo=32) right seam at py={py}: {r_edge} vs {r_ref}"
+        );
+    }
+}
+
+#[test]
 fn npy_v1_header_is_64_byte_aligned_and_valid() {
     let raw = Bytes::from_iter([1.0f32, 2.0, 3.0, 4.0].iter().flat_map(|v| v.to_le_bytes()));
     let npy = wrap_raw_f32_as_npy(raw.clone(), 1, 2, 2);

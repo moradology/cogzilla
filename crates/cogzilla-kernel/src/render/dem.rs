@@ -21,7 +21,7 @@ use super::{
     sample_kernel_widened, sample_nearest,
 };
 
-pub use cogzilla_raster::dem::{CurvatureKind, DemAlgorithm};
+pub use cogzilla_raster::dem::{CurvatureKind, D8Convention, DemAlgorithm, FlowMethod};
 
 /// Full 3x3 elevation stencil centred on `c` in row-major North-to-South, West-to-East order.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,7 +125,11 @@ pub fn encode_terrain_pixel(algorithm: DemAlgorithm, elev_m: f32) -> [u8; 3] {
         | DemAlgorithm::Curvature { .. }
         | DemAlgorithm::Tri { .. }
         | DemAlgorithm::Roughness { .. }
-        | DemAlgorithm::Tpi { .. } => [0, 0, 0],
+        | DemAlgorithm::Tpi { .. }
+        | DemAlgorithm::Twi { .. }
+        | DemAlgorithm::Spi { .. }
+        | DemAlgorithm::D8Flow { .. }
+        | DemAlgorithm::DInf { .. } => [0, 0, 0],
     }
 }
 
@@ -829,6 +833,10 @@ pub fn eval_dem_stencil(
             }
         }
         DemAlgorithm::Terrarium | DemAlgorithm::TerrainRgb => z_c,
+        DemAlgorithm::Twi { .. }
+        | DemAlgorithm::Spi { .. }
+        | DemAlgorithm::D8Flow { .. }
+        | DemAlgorithm::DInf { .. } => f32::NAN,
     }
 }
 
@@ -1371,7 +1379,8 @@ where
                 row_buf.resize(n, 0);
             }
             let mut has_nodata = false;
-            let is_opaque_dem = clean && !matches!(alg, DemAlgorithm::Aspect);
+            let is_opaque_dem =
+                clean && !matches!(alg, DemAlgorithm::Aspect | DemAlgorithm::DInf { .. });
             let is_gray = matches!(style.colormap, crate::colormap::ColormapName::Grayscale);
             if is_gray && !is_opaque_dem {
                 let ga_stride = 1 + n * 2;
@@ -1490,9 +1499,59 @@ where
     }
 }
 
+/// Evaluate a multi-pixel windowed DEM algorithm (`Tpi { radius > 1 }` or hydrology
+/// `Twi` / `Spi` / `D8Flow` / `DInf`) in-place over an `(h + 2*halo) × (w + 2*halo)` padded
+/// elevation plane `elev`, returning `Some(Vec<f32>)` of `w * h` interior values or `None`
+/// for 3x3 stencil / RGB encoding algorithms.
+pub fn eval_windowed_dem(
+    elev: &mut [f32],
+    w: usize,
+    h: usize,
+    halo: usize,
+    dx_m: f32,
+    dy_m: f32,
+    alg: DemAlgorithm,
+) -> Option<Vec<f32>> {
+    if alg.is_hydrology() {
+        return Some(crate::render::hydrology::eval_hydrology_plane_in_place(
+            elev, w, h, halo, dx_m, dy_m, alg,
+        ));
+    }
+    if let DemAlgorithm::Tpi {
+        radius, normalize, ..
+    } = alg
+        && radius > 1
+    {
+        let r = usize::from(radius);
+        let mut out = if halo == r {
+            eval_tpi_windowed(elev, w, h, r)
+        } else {
+            let rw = w + 2 * halo;
+            let pad_w = w + 2 * r;
+            let pad_h = h + 2 * r;
+            let mut padded = vec![f32::NAN; pad_w * pad_h];
+            for row in 0..h {
+                for col in 0..w {
+                    padded[(row + r) * pad_w + (col + r)] = elev[(row + halo) * rw + (col + halo)];
+                }
+            }
+            eval_tpi_windowed(&padded, w, h, r)
+        };
+        if normalize {
+            let inv_r = 1.0 / ((radius as f32) * (0.5 * (dx_m + dy_m)).max(1e-9));
+            for v in &mut out {
+                *v *= inv_r;
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
 /// Render an on-the-fly DEM derivative tile (`Hillshade`, `Slope`, `Aspect`, `Curvature`,
-/// `Tri`, `Roughness`, or multi-scale `Tpi`) over an `(N + 2*halo)` padded elevation buffer
-/// for seamless tile boundaries. `pixel_size` is the tile's pixel size in its CRS units.
+/// `Tri`, `Roughness`, multi-scale `Tpi`, or local hydrology `Twi` / `Spi` / `D8Flow` / `DInf`)
+/// over an `(N + 2*halo)` padded elevation buffer for seamless tile boundaries.
+/// `pixel_size` is the tile's pixel size in its CRS units.
 pub fn render_dem_algorithm<const N: usize>(
     plan: &CoordPlan<N>,
     src: &BandSource<'_>,
@@ -1500,11 +1559,28 @@ pub fn render_dem_algorithm<const N: usize>(
     pixel_size: f32,
     style: &SingleBandStyle,
 ) -> Bytes {
+    render_dem_algorithm_dxy(plan, src, alg, pixel_size, pixel_size, style)
+}
+
+/// Anisotropic `(dx_m, dy_m)` variant of [`render_dem_algorithm`] used when ground-metre
+/// cell spacings differ or are scaled for latitude (`Curvature`, `Twi`, `Spi`, `D8Flow`, `DInf`).
+pub fn render_dem_algorithm_dxy<const N: usize>(
+    plan: &CoordPlan<N>,
+    src: &BandSource<'_>,
+    alg: DemAlgorithm,
+    dx_m: f32,
+    dy_m: f32,
+    style: &SingleBandStyle,
+) -> Bytes {
     if src.all_nodata {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
-    let alg = alg.resolve_for_pixel_size(pixel_size as f64);
-    let halo = alg.halo_pixels().max(1) as usize;
+    let alg = alg.resolve_for_pixel_size(0.5 * (dx_m as f64 + dy_m as f64));
+    let halo = if alg.is_hydrology() {
+        alg.halo_pixels() as usize
+    } else {
+        alg.halo_pixels().max(1) as usize
+    };
     let pad = N + 2 * halo;
     SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -1626,18 +1702,7 @@ pub fn render_dem_algorithm<const N: usize>(
             return encode_indexed_png(N as u32, N as u32, plte, None, &sc.img_buf[..total]);
         }
 
-        if let DemAlgorithm::Tpi {
-            radius, normalize, ..
-        } = alg
-            && radius > 1
-        {
-            let mut plane = eval_tpi_windowed(&sc.dem_elev[..pad * pad], N, N, halo);
-            if normalize {
-                let inv_r = 1.0 / ((radius as f32) * pixel_size.max(1e-9));
-                for v in &mut plane {
-                    *v *= inv_r;
-                }
-            }
+        if let Some(plane) = eval_windowed_dem(&mut sc.dem_elev[..pad * pad], N, N, halo, dx_m, dy_m, alg) {
             encode_dem_plane(
                 N,
                 style,
@@ -1648,7 +1713,8 @@ pub fn render_dem_algorithm<const N: usize>(
                 |px, py| plane[py * N + px],
             )
         } else {
-            let inv_dx = 1.0 / pixel_size.max(1e-9);
+            let inv_dx = 1.0 / dx_m.max(1e-9);
+            let inv_dy = 1.0 / dy_m.max(1e-9);
             let elev_ro = &sc.dem_elev[..pad * pad];
             encode_dem_plane(
                 N,
@@ -1664,7 +1730,7 @@ pub fn render_dem_algorithm<const N: usize>(
                     eval_dem_stencil(
                         DemStencil3x3::from_ring(elev_ro, r0, r1, r2, px + 1),
                         inv_dx,
-                        inv_dx,
+                        inv_dy,
                         alg,
                     )
                 },

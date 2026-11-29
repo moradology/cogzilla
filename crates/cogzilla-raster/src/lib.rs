@@ -14,7 +14,7 @@ pub use contours::{
     ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, march_contours,
 };
 pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb};
-pub use dem::{CurvatureKind, DemAlgorithm};
+pub use dem::{CurvatureKind, D8Convention, DemAlgorithm, FlowMethod};
 pub use speckle::SpeckleAlgorithm;
 
 /// Pixel sample type shared by TIFF/COG, Zarr, kernel, codec, and server layers.
@@ -597,6 +597,30 @@ mod tests {
         assert!(DemAlgorithm::TerrainRgb.is_terrain_rgb_encoding());
         assert!(!DemAlgorithm::Aspect.is_terrain_rgb_encoding());
         assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.is_terrain_rgb_encoding());
+
+        assert_eq!(FlowMethod::from_str_opt("d_inf"), Some(FlowMethod::DInf));
+        assert_eq!(FlowMethod::from_str_opt("mfd"), Some(FlowMethod::Mfd));
+        assert_eq!(FlowMethod::from_str_opt("d8"), Some(FlowMethod::D8));
+        assert_eq!(FlowMethod::from_str_opt("bogus"), None);
+        assert_eq!(D8Convention::from_str_opt("esri"), Some(D8Convention::Esri));
+        assert_eq!(D8Convention::from_str_opt("tau_dem"), Some(D8Convention::TauDem));
+        assert_eq!(D8Convention::from_str_opt("bogus"), None);
+        let twi = DemAlgorithm::Twi { halo: 64, method: FlowMethod::DInf, min_slope: 1e-4, z_factor: 1.0 };
+        let spi = DemAlgorithm::Spi { halo: 96, method: FlowMethod::Mfd, min_slope: 1e-4, z_factor: 1.0 };
+        let d8 = DemAlgorithm::D8Flow { halo: 200, convention: D8Convention::Esri };
+        let dinf = DemAlgorithm::DInf { halo: 32 };
+        assert_eq!(twi.gpu_mode(), None);
+        assert_eq!(spi.gpu_mode(), None);
+        assert_eq!(d8.gpu_mode(), None);
+        assert_eq!(dinf.gpu_mode(), None);
+        assert_eq!(twi.halo_pixels(), 64);
+        assert_eq!(spi.halo_pixels(), 96);
+        assert_eq!(d8.halo_pixels(), 128);
+        assert_eq!(dinf.halo_pixels(), 32);
+        assert!(twi.is_hydrology());
+        assert!(twi.needs_ground_meters());
+        assert!(DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.needs_ground_meters());
+        assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.needs_ground_meters());
 
         for (i, sel) in GpuPixelSelection::ALL.into_iter().enumerate() {
             assert_eq!(sel.as_u32(), i as u32);

@@ -17,6 +17,7 @@ fn build_plte_opaque(lut: &ColormapLut) -> &[u8] {
 
 mod dem;
 mod expr;
+mod hydrology;
 mod npy;
 mod pansharpen;
 mod rgb;
@@ -25,10 +26,15 @@ mod speckle;
 mod widened;
 
 pub use self::dem::{
-    CurvatureKind, DemAlgorithm, DemStencil3x3, dem_gradient, encode_contours_rgb,
-    encode_terrain_pixel, encode_terrain_rgb, encode_terrarium_rgb, eval_dem_stencil,
-    eval_shaded_relief_pixel, eval_tpi_windowed, oklab_modulate_rgb, render_dem_algorithm,
-    render_terrain_tile, safe_rescale_denom,
+    CurvatureKind, D8Convention, DemAlgorithm, DemStencil3x3, FlowMethod, dem_gradient,
+    encode_contours_rgb, encode_terrain_pixel, encode_terrain_rgb, encode_terrarium_rgb,
+    eval_dem_stencil, eval_shaded_relief_pixel, eval_tpi_windowed, eval_windowed_dem,
+    oklab_modulate_rgb, render_dem_algorithm, render_dem_algorithm_dxy, render_terrain_tile,
+    safe_rescale_denom,
+};
+pub use self::hydrology::{
+    D8Step, DInfFacet, MAX_HYDROLOGY_BYTES, d_inf_facet, d8_steepest, eval_hydrology_plane,
+    eval_hydrology_plane_in_place, hydrology_working_bytes, priority_flood_epsilon,
 };
 pub use self::pansharpen::{
     PansharpenMethod, PansharpenParams, pansharpen_pixel, pansharpen_scanline,

@@ -59,6 +59,72 @@ impl CurvatureKind {
     }
 }
 
+/// Flow-partitioning method used for specific catchment area accumulation in `Twi` and `Spi`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlowMethod {
+    /// Tarboton (1997) D-infinity continuous triangular-facet flow partitioning.
+    #[default]
+    DInf,
+    /// Quinn et al. (1991) Multiple Flow Direction weighted by slope × contour width.
+    Mfd,
+    /// Single steepest-descent D8 neighbor flow routing.
+    D8,
+}
+
+impl FlowMethod {
+    /// Canonical lowercase name accepted by query parameters and `algorithm_params`.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DInf => "d_inf",
+            Self::Mfd => "mfd",
+            Self::D8 => "d8",
+        }
+    }
+
+    /// Parse a flow-routing method string (ASCII case-insensitive).
+    #[inline]
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "d_inf" | "dinf" => Some(Self::DInf),
+            "mfd" => Some(Self::Mfd),
+            "d8" => Some(Self::D8),
+            _ => None,
+        }
+    }
+}
+
+/// Flow-direction integer encoding convention for `D8Flow`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum D8Convention {
+    /// ESRI power-of-two clockwise from East (`E=1, SE=2, S=4, SW=8, W=16, NW=32, N=64, NE=128`; `0` = pit/outlet).
+    #[default]
+    Esri,
+    /// TauDEM `1..=8` counter-clockwise from East (`E=1, NE=2, N=3, NW=4, W=5, SW=6, S=7, SE=8`; `0` = pit/outlet).
+    TauDem,
+}
+
+impl D8Convention {
+    /// Canonical lowercase name accepted by query parameters and `algorithm_params`.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Esri => "esri",
+            Self::TauDem => "tau_dem",
+        }
+    }
+
+    /// Parse a D8 flow convention string (ASCII case-insensitive).
+    #[inline]
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "esri" => Some(Self::Esri),
+            "tau_dem" | "taudem" => Some(Self::TauDem),
+            _ => None,
+        }
+    }
+}
+
 /// On-the-fly DEM derivative algorithms and RGB elevation encodings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DemAlgorithm {
@@ -104,6 +170,29 @@ pub enum DemAlgorithm {
         radius_m: Option<f32>,
         normalize: bool,
     },
+    /// Topographic Wetness Index: `ln(a / max(tan_beta, min_slope))` over a Priority-Flood conditioned halo.
+    Twi {
+        halo: u8,
+        method: FlowMethod,
+        min_slope: f32,
+        z_factor: f32,
+    },
+    /// Stream Power Index: `a * tan_beta` over a Priority-Flood conditioned halo.
+    Spi {
+        halo: u8,
+        method: FlowMethod,
+        min_slope: f32,
+        z_factor: f32,
+    },
+    /// Discrete D8 steepest-descent flow direction code (`esri` powers of 2 or `tau_dem` `1..=8`, `0` = pit/outlet).
+    D8Flow {
+        halo: u8,
+        convention: D8Convention,
+    },
+    /// Tarboton (1997) D-infinity continuous steepest-descent flow angle in `[0, 2*pi)` CCW from East.
+    DInf {
+        halo: u8,
+    },
     /// Elevation contour lines at multiples of `increment` overlaid on `[minz, maxz]`.
     Contours {
         increment: f32,
@@ -138,7 +227,12 @@ impl DemAlgorithm {
                 radius_m: None,
                 ..
             } => Some(10),
-            Self::Tpi { .. } | Self::Contours { .. } => None,
+            Self::Tpi { .. }
+            | Self::Twi { .. }
+            | Self::Spi { .. }
+            | Self::D8Flow { .. }
+            | Self::DInf { .. }
+            | Self::Contours { .. } => None,
         }
     }
 
@@ -172,12 +266,22 @@ impl DemAlgorithm {
     }
 
     /// Output-pixel neighbourhood halo radius required around the destination grid (`0` for
-    /// point-wise RGB encodings, `1` for 3x3 stencils, `radius` for multi-scale TPI).
+    /// point-wise RGB encodings, `1` for 3x3 stencils, `radius` for multi-scale TPI, `halo` for hydrology).
     #[inline(always)]
     pub const fn halo_pixels(self) -> u32 {
         match self {
             Self::Terrarium | Self::TerrainRgb | Self::Contours { .. } => 0,
             Self::Tpi { radius, .. } => radius as u32,
+            Self::Twi { halo, .. }
+            | Self::Spi { halo, .. }
+            | Self::D8Flow { halo, .. }
+            | Self::DInf { halo } => {
+                if halo > 128 {
+                    128
+                } else {
+                    halo as u32
+                }
+            }
             Self::Hillshade { .. }
             | Self::MultidirectionalHillshade { .. }
             | Self::ShadedRelief { .. }
@@ -207,7 +311,11 @@ impl DemAlgorithm {
             | Self::Curvature { .. }
             | Self::Tri { .. }
             | Self::Roughness { .. }
-            | Self::Tpi { .. } => 1,
+            | Self::Tpi { .. }
+            | Self::Twi { .. }
+            | Self::Spi { .. }
+            | Self::D8Flow { .. }
+            | Self::DInf { .. } => 1,
         }
     }
 
@@ -234,5 +342,28 @@ impl DemAlgorithm {
     #[inline(always)]
     pub const fn is_terrain_rgb_encoding(self) -> bool {
         matches!(self, Self::Terrarium | Self::TerrainRgb)
+    }
+
+    /// True for local hydrology & flow-routing algorithms (`Twi`, `Spi`, `D8Flow`, `DInf`).
+    #[inline(always)]
+    pub const fn is_hydrology(self) -> bool {
+        matches!(
+            self,
+            Self::Twi { .. } | Self::Spi { .. } | Self::D8Flow { .. } | Self::DInf { .. }
+        )
+    }
+
+    /// True when the algorithm requires physical ground-metre `(dx_m, dy_m)` cell spacing
+    /// (`Curvature`, `Twi`, `Spi`, `D8Flow`, `DInf`).
+    #[inline(always)]
+    pub const fn needs_ground_meters(self) -> bool {
+        matches!(
+            self,
+            Self::Curvature { .. }
+                | Self::Twi { .. }
+                | Self::Spi { .. }
+                | Self::D8Flow { .. }
+                | Self::DInf { .. }
+        )
     }
 }
