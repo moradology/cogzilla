@@ -3,6 +3,7 @@ pub mod backend;
 pub mod budget;
 pub mod cache;
 pub mod cloud;
+pub mod cluster;
 pub mod coalescer;
 pub mod disk_cache;
 pub mod limiter;
@@ -25,6 +26,12 @@ pub use cloud::{
     AzureConfig, AzureTarget, GcsConfig, GcsTokenCache, fetch_azure_object_capped,
     fetch_azure_range, fetch_gcs_object_capped, fetch_gcs_range, parse_azure_uri, parse_gcs_uri,
     read_response_capped,
+};
+pub use cluster::{
+    ClusterConfig, DEFAULT_MAX_ENTRY_BYTES, DEFAULT_PEER_TIMEOUT_MS, PEER_CACHE_PATH,
+    PEER_HOP_HEADER, PEER_SIG_HEADER, PEER_TS_HEADER, PeerAuthError, PeerCluster,
+    PeerClusterStats, PeerClusterStatsSnapshot, PeerNode, RendezvousRouter, hrw_score,
+    parse_peer_cache_query,
 };
 pub use disk_cache::{DiskBlockCache, DiskCacheStats};
 pub use limiter::{AimdLimiter, AimdPermit};

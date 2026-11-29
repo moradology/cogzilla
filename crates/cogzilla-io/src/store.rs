@@ -563,6 +563,7 @@ pub struct CogStore {
     pub raw_cache: Arc<crate::cache::RawBlockCache>,
     pub disk_cache: Option<Arc<DiskBlockCache>>,
     pub content_index: Option<Arc<crate::cache::ContentRangeIndex>>,
+    pub peer_cluster: Option<Arc<crate::cluster::PeerCluster>>,
     range_coalescer: Arc<crate::coalescer::RemoteRangeCoalescer>,
     pub upstream_limiter: Arc<AimdLimiter>,
     /// Bounds concurrent heavy CPU offloads (`spawn_blocking` for >2 MiB blocks, large stats/bbox)
@@ -742,6 +743,7 @@ impl CogStore {
             raw_cache,
             disk_cache: None,
             content_index: None,
+            peer_cluster: None,
             range_coalescer: Arc::new(crate::coalescer::RemoteRangeCoalescer::from_env(
                 range_gap_threshold_bytes(),
                 MAX_COALESCED_SPAN,
@@ -800,6 +802,23 @@ impl CogStore {
             max_inline_bytes,
         )));
         self
+    }
+
+    /// Attach a cluster HRW peer block-cache mesh (`PeerCluster`), automatically enabling the
+    /// content-addressed L2 range index (`ContentRangeIndex`) if not already attached.
+    pub fn with_peer_cluster(mut self, cluster: Arc<crate::cluster::PeerCluster>) -> Self {
+        if self.content_index.is_none() {
+            let inline_cap = cluster.max_entry_bytes().saturating_mul(16).max(16 * 1024 * 1024);
+            self.content_index = Some(Arc::new(crate::cache::ContentRangeIndex::new(inline_cap)));
+        }
+        self.peer_cluster = Some(cluster);
+        self
+    }
+
+    /// Active peer block-cache cluster mesh, if configured.
+    #[inline]
+    pub fn peer_cluster(&self) -> Option<&Arc<crate::cluster::PeerCluster>> {
+        self.peer_cluster.as_ref()
     }
 
     /// Strictly non-blocking, cache-read-only lookup for inbound `/_internal/cache` peer requests.
@@ -2243,6 +2262,116 @@ impl CogStore {
                         }
                 }
 
+                // Tier-2.5 intra-cluster HRW peer block-cache lookup (after local RAM & disk miss,
+                // before origin range coalescer / S3 Range GETs). Populates L1 + L2 RAM only
+                // (`write_disk = false`) to avoid N-node NVMe write amplification.
+                if !owned.is_empty()
+                    && no_sidecar_mask
+                    && let Some(cluster) = &self.peer_cluster
+                    && let Some(vtag) = cog.peer_validator_tag()
+                {
+                    let uncompressed_no_predictor = ifd.compression
+                        == cogzilla_tiff::Compression::None
+                        && ifd.predictor == cogzilla_tiff::Predictor::None;
+                    let peer_keys: Vec<Option<crate::cache::ContentKey>> = owned
+                        .iter()
+                        .map(|&(_, _, offset, count)| {
+                            cluster
+                                .is_eligible_range(count, uncompressed_no_predictor)
+                                .then(|| {
+                                    crate::cache::ContentKey::new(&cog.uri, vtag, offset, count)
+                                })
+                        })
+                        .collect();
+                    let peer_hits = cluster.fetch_peer_ranges(&peer_keys).await;
+                    let byte_order = cog.index.byte_order;
+                    let nodata = cog.index.nodata_f64;
+                    let allow_inline_fallback =
+                        ifd.compression != cogzilla_tiff::Compression::None;
+                    let dc_uri = cog.disk_cache_uri();
+                    let prev_owned = std::mem::take(&mut owned);
+                    for ((item, key_opt), hit_opt) in
+                        prev_owned.into_iter().zip(peer_keys).zip(peer_hits)
+                    {
+                        let Some(compressed) = hit_opt else {
+                            owned.push(item);
+                            continue;
+                        };
+                        let (orig_slot, guard_opt, _offset, _count) = item;
+                        let rows = tile_indices
+                            .get(orig_slot)
+                            .and_then(|o| *o)
+                            .map(|tidx| ifd.block_height(tidx))
+                            .unwrap_or(ifd.tile_height);
+                        let decode_res: Result<DecodedTile, IoError> = if heavy_block {
+                            let _permit = self.heavy_cpu_sem.acquire().await.map_err(|e| {
+                                IoError::Fs(std::io::Error::other(format!(
+                                    "heavy CPU semaphore closed: {e}"
+                                )))
+                            })?;
+                            let m = clone_for_decode(ifd);
+                            let c_clone = compressed.clone();
+                            tokio::task::spawn_blocking(move || {
+                                decode_tile_rows_for_mode::<APPLY_MASK>(
+                                    &c_clone, &m, byte_order, nodata, rows,
+                                )
+                            })
+                            .await
+                            .map_err(|e| {
+                                IoError::Fs(std::io::Error::other(format!(
+                                    "heavy peer decode task failed: {e}"
+                                )))
+                            })?
+                            .map_err(IoError::from)
+                        } else {
+                            decode_tile_rows_for_mode::<APPLY_MASK>(
+                                &compressed,
+                                ifd,
+                                byte_order,
+                                nodata,
+                                rows,
+                            )
+                            .map_err(IoError::from)
+                        };
+                        match decode_res {
+                            Ok(decoded) => {
+                                if let Some(Some(tidx)) = tile_indices.get(orig_slot) {
+                                    let decoded_bytes: usize = decoded
+                                        .bands
+                                        .iter()
+                                        .map(|b| b.data.byte_len())
+                                        .sum();
+                                    stash_l2_and_index(
+                                        &self.raw_cache,
+                                        self.disk_cache.as_ref(),
+                                        self.content_index.as_deref(),
+                                        BlockKey {
+                                            dataset_id: cog.id,
+                                            ifd_idx: ifd_idx as u16,
+                                            tile_idx: *tidx,
+                                        },
+                                        dc_uri.as_deref(),
+                                        key_opt.as_ref(),
+                                        compressed,
+                                        decoded_bytes,
+                                        false,
+                                        allow_inline_fallback,
+                                    );
+                                }
+                                let arc = Arc::new(decoded);
+                                if let Some(guard) = guard_opt {
+                                    guard.complete(arc.clone());
+                                }
+                                results[orig_slot] = Some(arc);
+                            }
+                            Err(_) => {
+                                // Poison guard: never insert corrupt peer bytes; fall back to origin.
+                                owned.push((orig_slot, guard_opt, _offset, _count));
+                            }
+                        }
+                    }
+                }
+
                 if !owned.is_empty() && no_sidecar_mask && self.range_coalescer.is_enabled() {
                     let remote_val = cog.remote_validator().cloned();
                     let ranges: Vec<(u64, u32)> =
@@ -3163,6 +3292,24 @@ impl CogStore {
                 let key = DiskBlockCache::key_bytes(dcu, ifd_idx as u16, tile_idx);
                 dc.invalidate(key);
             }
+        if let (Some(cluster), Some(ck)) = (&self.peer_cluster, &peer_ck)
+            && cluster.is_eligible_range(byte_len, false)
+            && let Some(peer_bytes) = cluster.fetch_peer_range(ck).await
+            && peer_bytes.len() == want
+        {
+            let valid_passthrough_magic = (peer_bytes.len() >= 2
+                && peer_bytes[0] == 0xFF
+                && peer_bytes[1] == 0xD8)
+                || (peer_bytes.len() >= 12
+                    && &peer_bytes[0..4] == b"RIFF"
+                    && &peer_bytes[8..12] == b"WEBP");
+            if valid_passthrough_magic {
+                if let Some(ci) = &self.content_index {
+                    ci.put_bytes(ck, peer_bytes.clone());
+                }
+                return Ok(peer_bytes);
+            }
+        }
         let end = offset.checked_add(byte_len as u64).ok_or_else(|| {
             IoError::Tiff(TiffError::NeedMoreBytes {
                 required: u64::MAX,
@@ -3355,6 +3502,16 @@ impl CogStore {
         {
             return Ok(hit);
         }
+        if let (Some(cluster), Some(ck)) = (&self.peer_cluster, &peer_ck)
+            && cluster.is_eligible_range(ck.len, false)
+            && let Some(peer_bytes) = cluster.fetch_peer_range(ck).await
+            && peer_bytes.len() == ck.len as usize
+        {
+            if let Some(ci) = &self.content_index {
+                ci.put_bytes(ck, peer_bytes.clone());
+            }
+            return Ok(peer_bytes);
+        }
         let source = CogSource::open_remote_limited(
             uri,
             if is_cloud_scheme(uri) {
@@ -3438,6 +3595,16 @@ impl CogStore {
                 {
                     return Ok(vec![hit]);
                 }
+                if let (Some(cluster), Some(ck)) = (&self.peer_cluster, &peer_ck)
+                    && cluster.is_eligible_range(ck.len, false)
+                    && let Some(peer_bytes) = cluster.fetch_peer_range(ck).await
+                    && peer_bytes.len() == ck.len as usize
+                {
+                    if let Some(ci) = &self.content_index {
+                        ci.put_bytes(ck, peer_bytes.clone());
+                    }
+                    return Ok(vec![peer_bytes]);
+                }
                 let key = ahash::RandomState::with_seeds(
                     0x9e37_79b9_7f4a_7c15,
                     0xbf58_476d_1ce4_e5b9,
@@ -3490,6 +3657,36 @@ impl CogStore {
                 });
             } else {
                 oversized.push((slot, offset, len));
+            }
+        }
+
+        if remote
+            && !reqs.is_empty()
+            && let Some(cluster) = &self.peer_cluster
+        {
+            let peer_keys: Vec<Option<crate::cache::ContentKey>> = reqs
+                .iter()
+                .map(|r| {
+                    cluster
+                        .is_eligible_range(r.len, false)
+                        .then(|| crate::cache::ContentKey::new(uri, "", r.offset, r.len))
+                })
+                .collect();
+            let peer_hits = cluster.fetch_peer_ranges(&peer_keys).await;
+            let prev_reqs = std::mem::take(&mut reqs);
+            for ((req, key_opt), hit_opt) in
+                prev_reqs.into_iter().zip(peer_keys).zip(peer_hits)
+            {
+                if let Some(peer_bytes) = hit_opt
+                    && peer_bytes.len() == req.len as usize
+                {
+                    if let (Some(ci), Some(ck)) = (&self.content_index, &key_opt) {
+                        ci.put_bytes(ck, peer_bytes.clone());
+                    }
+                    out[req.slot] = peer_bytes;
+                } else {
+                    reqs.push(req);
+                }
             }
         }
 

@@ -322,6 +322,29 @@ pub fn allowlist_enabled() -> bool {
     configured().is_some()
 }
 
+/// Non-secret SHA-256 fingerprint of the active `COGZILLA_ALLOWED_URL_PREFIXES` and symlink
+/// resolution policy, mixed into peer HMAC keys so nodes with mismatched allowlists cannot
+/// cross-serve cached payloads.
+pub(crate) fn policy_fingerprint() -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    match configured() {
+        Some(prefixes) => {
+            h.update([1u8]);
+            h.update((prefixes.len() as u64).to_le_bytes());
+            for p in prefixes {
+                h.update((p.len() as u64).to_le_bytes());
+                h.update(p.as_bytes());
+            }
+        }
+        None => {
+            h.update([0u8]);
+        }
+    }
+    h.update([u8::from(resolve_symlinks_enabled())]);
+    h.finalize().into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
