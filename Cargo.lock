@@ -618,6 +618,7 @@ dependencies = [
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
+ "cogzilla-tms",
  "cogzilla-zarr",
  "dashmap",
  "futures-util",
@@ -642,6 +643,17 @@ name = "cogzilla-tiff"
 version = "0.14.0"
 dependencies = [
  "cogzilla-raster",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "cogzilla-tms"
+version = "0.14.0"
+dependencies = [
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

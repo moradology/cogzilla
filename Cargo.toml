@@ -5,6 +5,7 @@ members = [
     "crates/cogzilla-tiff",
     "crates/cogzilla-codec",
     "crates/cogzilla-proj",
+    "crates/cogzilla-tms",
     "crates/cogzilla-kernel",
     "crates/cogzilla-gpu",
     "crates/cogzilla-io",

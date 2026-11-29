@@ -1,5 +1,5 @@
 /// Ellipsoid parameters for closed-form geodetic projections.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ellipsoid {
     pub a: f64,
     pub f: f64,
@@ -80,7 +80,7 @@ fn wrap_dlon(dlon: f64) -> f64 {
 }
 
 /// Krüger 4th-order Transverse Mercator (exact to < 5 nm across UTM zones, matching PROJ).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TransverseMercator {
     pub lon0: f64,
     pub k0: f64,
@@ -225,7 +225,7 @@ impl TransverseMercator {
 }
 
 /// Ellipsoidal Albers Equal-Area Conic projection (e.g. EPSG:5070 CONUS Albers).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AlbersEqualArea {
     pub a: f64,
     pub e: f64,
@@ -345,7 +345,7 @@ impl AlbersEqualArea {
 }
 
 /// Ellipsoidal Lambert Conformal Conic (1SP and 2SP, e.g. EPSG:2154 Lambert-93).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LambertConformalConic {
     pub a: f64,
     pub e: f64,
@@ -486,7 +486,7 @@ impl LambertConformalConic {
 }
 
 /// Ellipsoidal Polar Stereographic (e.g. EPSG:3413 Arctic, EPSG:3031 Antarctic).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PolarStereographic {
     pub a: f64,
     pub e: f64,
@@ -623,7 +623,7 @@ fn lat_from_authalic_q(e: f64, e2: f64, q: f64, qp: f64) -> f64 {
 /// Lambert Azimuthal Equal-Area, ellipsoidal or spherical, in its oblique,
 /// equatorial and polar aspects (EPSG method 9820; e.g. EPSG:3035 for Europe,
 /// EASE-Grid 2.0 at the poles).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LambertAzimuthalEqualArea {
     pub a: f64,
     pub e: f64,
@@ -757,7 +757,7 @@ impl LambertAzimuthalEqualArea {
 
 /// Sinusoidal (Sanson-Flamsteed), ellipsoidal or spherical. MODIS and VIIRS
 /// land products use the spherical form.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sinusoidal {
     pub a: f64,
     pub e2: f64,
@@ -849,7 +849,7 @@ impl Sinusoidal {
 /// Used by NSIDC EASE-Grid 2.0 Global (`EPSG:6933`, WGS84, `lat_ts = 30°`) and legacy
 /// NSIDC EASE-Grid Global (`EPSG:3410`, sphere `R = 6,371,228 m`, `lat_ts = 30°`).
 /// Completely separable in `(lon, lat)`: `x = f(lon)`, `y = g(lat)`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CylindricalEqualArea {
     pub a: f64,
     pub e: f64,
@@ -926,7 +926,7 @@ impl CylindricalEqualArea {
 /// Equal Earth pseudocylindrical equal-area projection (Šavrič et al., 2018; EPSG method 1078).
 ///
 /// Covers `EPSG:8857` (Greenwich), `EPSG:8858` (Americas), and `EPSG:8859` (Asia-Pacific).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EqualEarth {
     pub a: f64,
     pub e: f64,
@@ -1061,7 +1061,7 @@ fn inverse_isometric_lat(psi: f64, e: f64) -> f64 {
 ///
 /// Covers `EPSG:32662` (Plate Carrée), `EPSG:32663`, `EPSG:4087` (World Equidistant Cylindrical),
 /// and user-defined Equirectangular CRSes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Equirectangular {
     pub a: f64,
     pub lon0: f64,
@@ -1121,7 +1121,7 @@ impl Equirectangular {
 /// Ellipsoidal / Spherical Mercator 1SP & 2SP projection (PROJ `+proj=merc`, GeoTIFF `CT_Mercator = 7`).
 ///
 /// Covers `EPSG:3395`, `EPSG:3832` (PDC Mercator), `EPSG:3994` (Mercator 41), and user-defined Mercator CRSes.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Mercator {
     pub e: f64,
     pub lon0: f64,
@@ -1197,7 +1197,7 @@ impl Mercator {
 /// Oblique Stereographic double projection (EPSG method 9809, PROJ `+proj=sterea`, GeoTIFF `CT_ObliqueStereographic = 16`).
 ///
 /// Covers Dutch RD New (`EPSG:28992`), New Brunswick (`EPSG:2036`), Romania Stereo 70 (`EPSG:31700`), etc.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ObliqueStereographic {
     pub e: f64,
     pub lon0: f64,
@@ -1309,7 +1309,7 @@ impl ObliqueStereographic {
 /// Swiss Oblique Cylindrical / Mercator projection (EPSG method 9815, PROJ `+proj=somerc`).
 ///
 /// Covers Swiss CH1903+ / LV95 (`EPSG:2056`) and CH1903 / LV03 (`EPSG:21781`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SwissObliqueMercator {
     pub e: f64,
     pub lon0: f64,
@@ -1414,7 +1414,7 @@ pub enum SweepAxis {
 }
 
 /// Geostationary Satellite View (`+proj=geos`, CF `geostationary`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Geostationary {
     pub a: f64,
     pub b: f64,
@@ -1536,7 +1536,7 @@ impl Geostationary {
 }
 
 /// Hotine Oblique Mercator (`+proj=omerc`, EPSG Variant A `no_uoff = true` & Variant B `no_uoff = false`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HotineObliqueMercator {
     pub e: f64,
     pub big_a: f64,
@@ -1691,7 +1691,7 @@ impl HotineObliqueMercator {
 /// CF Rotated Latitude/Longitude (`+proj=ob_tran +o_proj=longlat`, `rotated_latitude_longitude`).
 ///
 /// Projected coordinates `(x, y)` are `(rlon_deg, rlat_deg)` in degrees.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RotatedPole {
     pub grid_north_pole_lat: f64,
     pub grid_north_pole_lon: f64,
@@ -1762,7 +1762,7 @@ impl RotatedPole {
 }
 
 /// Krovak pseudo-oblique conformal conic (`EPSG:5514` East-North & `EPSG:5513` / `2065` / `5221`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Krovak {
     pub e: f64,
     pub lon0: f64,
@@ -1919,7 +1919,7 @@ impl Krovak {
 
 /// 7-parameter Position Vector Helmert datum shift between a local ellipsoid datum and WGS84
 /// (EPSG method 9606).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HelmertTransform {
     pub local_ellip: Ellipsoid,
     pub dx: f64,
