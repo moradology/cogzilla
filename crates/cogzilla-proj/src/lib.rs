@@ -16,11 +16,15 @@ pub use geodesic::{
 pub use plan::{CoordPlan, GRID_DIM};
 pub use epsg::{EpsgDef, lookup as lookup_epsg};
 pub use ellipsoid::{
-    AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular,
-    HelmertTransform, LambertAzimuthalEqualArea, LambertConformalConic, Mercator,
-    ObliqueStereographic, PolarStereographic, Sinusoidal, SwissObliqueMercator, TransverseMercator,
+    AlbersEqualArea, CylindricalEqualArea, Ellipsoid, EqualEarth, Equirectangular, Geostationary,
+    HelmertTransform, HotineObliqueMercator, Krovak, LambertAzimuthalEqualArea,
+    LambertConformalConic, Mercator, ObliqueStereographic, PolarStereographic, RotatedPole,
+    Sinusoidal, SweepAxis, SwissObliqueMercator, TransverseMercator,
 };
-pub use mercator::{ORIGIN_SHIFT, TileCoord, WEB_MERCATOR_R, mercator_to_lonlat_deg, tile_bounds_3857};
+pub use mercator::{
+    ORIGIN_SHIFT, TileCoord, WEB_MERCATOR_R, mercator_cos_lat, mercator_to_lonlat_deg,
+    mercator_to_lonlat_rad, tile_bounds_3857, tile_ground_dxy_3857,
+};
 
 /// Symmetric longitude normalisation for geographic (`EPSG:4326` / CRS84) coordinates.
 ///

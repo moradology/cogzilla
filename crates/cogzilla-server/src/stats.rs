@@ -30,9 +30,8 @@ pub mod point_batch;
 pub mod profile;
 mod polygon;
 
-use self::band_stats::gpu_band_stats_to_json;
+pub(crate) use self::band_stats::{compute_f64_band_stats, format_category_key, gpu_band_stats_to_json};
 pub use self::compute::{compute_statistics, compute_statistics_with_options};
-pub(crate) use self::band_stats::format_category_key;
 pub use self::band_stats::{
     BandHistogram, BandStats, StatCount, StatScalar, StatsOptions, compute_f32_band_stats,
     compute_f32_band_stats_with_engine,

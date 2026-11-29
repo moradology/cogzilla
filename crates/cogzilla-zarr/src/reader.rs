@@ -13,6 +13,8 @@ use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
 use cogzilla_kernel::BandSource;
 use futures_util::stream::{self, StreamExt};
 
+use crate::codecs::max_decoded_bytes_per_sample;
+use crate::scientific::f16_to_f32;
 use crate::sharding::{ShardIndexCache, ShardingConfig, read_sharded_inner_chunk};
 use crate::temporal::{TemporalOp, TemporalSlice, TileWelford, decode_sample_f64};
 use crate::{ArrangedDims, ArrayMeta, SampleType, ZarrError, ZarrStore, arrange_dims, decode_chunk_bytes};
@@ -209,7 +211,8 @@ impl ChunkWindow {
             .iter()
             .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
             .unwrap_or(usize::MAX);
-        let chunk_bytes = chunk_elems.saturating_mul(meta.dtype.bytes_per_sample());
+        let max_bps = max_decoded_bytes_per_sample(meta)?;
+        let chunk_bytes = chunk_elems.saturating_mul(max_bps);
         let window_bytes = count.saturating_mul(chunk_bytes);
         if window_bytes > caps.max_decoded_window_bytes {
             return Err(ZarrError::CapExceeded {
@@ -690,7 +693,8 @@ async fn read_chunk_coords_with_slices_and_caps(
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
         .unwrap_or(usize::MAX);
-    let chunk_bytes = chunk_elems.saturating_mul(meta.dtype.bytes_per_sample());
+    let max_bps = max_decoded_bytes_per_sample(meta)?;
+    let chunk_bytes = chunk_elems.saturating_mul(max_bps);
     let window_bytes = count.saturating_mul(chunk_bytes);
     if window_bytes > caps.max_decoded_window_bytes {
         return Err(ZarrError::CapExceeded {
@@ -1643,33 +1647,6 @@ pub(crate) fn compute_stats_f64(data: &[f64], stride: usize, vw: usize, vh: usiz
     }
 }
 
-/// Convert IEEE 754 binary16 bits to `f32`.
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = ((bits >> 10) & 0x1F) as u32;
-    let mant = (bits & 0x03FF) as u32;
-    let f_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            // Subnormal
-            let mut m = mant;
-            let mut e = 127 - 14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            sign | (e << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7F80_0000 | (mant << 13)
-    } else {
-        sign | ((exp + 112) << 23) | (mant << 13)
-    };
-    f32::from_bits(f_bits)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2122,5 +2099,161 @@ mod tests {
         let refs5 = wb5.block_refs();
         let src5 = wb5.as_band_source(&refs5);
         assert_eq!(src5.sample_checked(3, 2), 11123.0);
+    }
+
+    #[tokio::test]
+    async fn sharded_v3_fixedscaleoffset_and_holes_and_widening_zarr_caps() {
+        use base64::Engine;
+        // Python-generated 4x4 float64 sharded array (inner chunks 2x2) with numcodecs.fixedscaleoffset
+        let zjson = br#"{
+            "shape":[4,4],
+            "data_type":"float64",
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4,4]}},
+            "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
+            "fill_value":0.0,
+            "codecs":[{
+                "name":"sharding_indexed",
+                "configuration":{
+                    "chunk_shape":[2,2],
+                    "codecs":[
+                        {"name":"numcodecs.fixedscaleoffset","configuration":{"offset":100.0,"scale":4.0,"dtype":"float64","astype":"int16"}},
+                        {"name":"bytes","configuration":{"endian":"little"}},
+                        {"name":"zstd","configuration":{"level":3,"checksum":false}}
+                    ],
+                    "index_codecs":[{"name":"bytes","configuration":{"endian":"little"}},{"name":"crc32c"}],
+                    "index_location":"end"
+                }
+            }],
+            "zarr_format":3
+        }"#;
+        let meta = ArrayMeta::from_v3(zjson).unwrap();
+        let shard_bytes = base64::engine::general_purpose::STANDARD
+            .decode("KLUv/SAIQQAAAAABAAQABQAotS/9IAhBAAAIAAkADAANACi1L/0gCEEAAAIAAwAGAAcAKLUv/SAIQQAACgALAA4ADwAAAAAAAAAAABEAAAAAAAAAIgAAAAAAAAARAAAAAAAAABEAAAAAAAAAEQAAAAAAAAAzAAAAAAAAABEAAAAAAAAA55jZ7g==")
+            .unwrap();
+        let mut store = MemoryStore::new();
+        store.insert("sh/c/0/0", shard_bytes);
+
+        let wb = read_chunk_window(&store, "sh", &meta, 0, 0, 4, 4).await.unwrap();
+        let refs = wb.block_refs();
+        let src = wb.as_band_source(&refs);
+        for y in 0..4i32 {
+            for x in 0..4i32 {
+                let expected = (y * 4 + x) as f64 * 0.25 + 100.0;
+                assert_eq!(src.sample_checked(x, y) as f64, expected);
+            }
+        }
+
+        // Missing-chunk hole with finite logical fill_value (-3276.8) and FixedScaleOffset
+        let hole_zarray = br#"{
+            "zarr_format":2,
+            "shape":[4,4],
+            "chunks":[2,2],
+            "dtype":"<f8",
+            "fill_value":-3276.8,
+            "filters":[{"id":"fixedscaleoffset","scale":10.0,"offset":0.0,"dtype":"<f8","astype":"<i2"}],
+            "compressor":null
+        }"#;
+        let hole_meta = ArrayMeta::from_v2(hole_zarray, None).unwrap();
+        let mut hole_store = MemoryStore::new();
+        // Only write chunk 0.0 (with one sentinel -32768 -> -3276.8 nodata); 0.1/1.0/1.1 are holes.
+        let c00: Vec<u8> = [100i16, 200, 300, -32768]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        hole_store.insert("hole/0.0", c00);
+        let hole_wb = read_chunk_window(&hole_store, "hole", &hole_meta, 0, 0, 4, 4)
+            .await
+            .unwrap();
+        let b0 = hole_wb.blocks[0].as_ref().unwrap();
+        assert!(!b0.stats.all_nodata);
+        assert!(!b0.stats.no_nodata);
+        assert_eq!(b0.stats.min, 10.0);
+        assert_eq!(b0.stats.max, 30.0);
+        assert!(hole_wb.blocks[1].is_none());
+        assert!(hole_wb.blocks[2].is_none());
+        assert!(hole_wb.blocks[3].is_none());
+
+        // ZarrCaps must account for widening inner codec (f32 logical -> f64 wire inside sharding_indexed)
+        let wide_shard_json = br#"{
+            "shape":[8,8],
+            "data_type":"float32",
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[8,8]}},
+            "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
+            "fill_value":0.0,
+            "codecs":[{
+                "name":"sharding_indexed",
+                "configuration":{
+                    "chunk_shape":[4,4],
+                    "codecs":[
+                        {"name":"numcodecs.astype","configuration":{"encode_dtype":"float64","decode_dtype":"float32"}},
+                        {"name":"bytes","configuration":{"endian":"little"}}
+                    ],
+                    "index_codecs":[{"name":"bytes","configuration":{"endian":"little"}}],
+                    "index_location":"end"
+                }
+            }],
+            "zarr_format":3
+        }"#;
+        let wide_meta = ArrayMeta::from_v3(wide_shard_json).unwrap();
+        // 16 elems * 8 bytes (wire f64) = 128 bytes per inner chunk (vs 64 bytes at logical f32).
+        let cap_100 = ZarrCaps {
+            max_chunks_per_request: 16,
+            max_decoded_window_bytes: 100,
+        };
+        let empty_store = MemoryStore::new();
+        let err = read_chunk_window_for_band_with_caps(
+            &empty_store,
+            "w",
+            &wide_meta,
+            None,
+            0,
+            0,
+            1,
+            1,
+            1,
+            &cap_100,
+        )
+        .await
+        .err()
+        .expect("widening inner codec should exceed 100-byte ZarrCaps");
+        assert!(matches!(err, ZarrError::CapExceeded { computed: 128, cap: 100, .. }), "{err}");
+
+        // Sharded V3 inner chunks combining numcodecs.delta(i64 <- i32) + numcodecs.pcodec + zstd
+        let delta_pco_json = br#"{
+            "shape":[4,4],
+            "data_type":"int64",
+            "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4,4]}},
+            "chunk_key_encoding":{"name":"default","configuration":{"separator":"/"}},
+            "fill_value":0,
+            "codecs":[{
+                "name":"sharding_indexed",
+                "configuration":{
+                    "chunk_shape":[2,2],
+                    "codecs":[
+                        {"name":"numcodecs.delta","configuration":{"dtype":"int64","astype":"int32"}},
+                        {"name":"numcodecs.pcodec","configuration":{"level":4}},
+                        {"name":"zstd","configuration":{"level":0,"checksum":false}}
+                    ],
+                    "index_codecs":[{"name":"bytes","configuration":{"endian":"little"}},{"name":"crc32c"}],
+                    "index_location":"end"
+                }
+            }],
+            "zarr_format":3
+        }"#;
+        let dp_meta = ArrayMeta::from_v3(delta_pco_json).unwrap();
+        let dp_shard = base64::engine::general_purpose::STANDARD
+            .decode("KLUv/SAkIQEAcGNvIQMAAgEEAQMDAAAAMgAIILy+EABgNDwSAEBZcxcAIQAAKLUv/SAkIQEAcGNvIQMAAgEEAQMDAAAAMgAIILy+EABgNDwSAEA6aR0AIQAAKLUv/SAkIQEAcGNvIQMAAgEEAQMDAAAAMgAIILy+EABgNDwSAIDR8BgAIQAAKLUv/SAkIQEAcGNvIQMAAgEEAQMDAAAAMgAIILy+EABgNDwSAICy5h4AIQAAAAAAAAAAAAAtAAAAAAAAAFoAAAAAAAAALQAAAAAAAAAtAAAAAAAAAC0AAAAAAAAAhwAAAAAAAAAtAAAAAAAAANPKylQ=")
+            .unwrap();
+        let mut dp_store = MemoryStore::new();
+        dp_store.insert("dp/c/0/0", dp_shard);
+        let dp_wb = read_chunk_window(&dp_store, "dp", &dp_meta, 0, 0, 4, 4).await.unwrap();
+        let dp_refs = dp_wb.block_refs();
+        let dp_src = dp_wb.as_band_source(&dp_refs);
+        for y in 0..4i32 {
+            for x in 0..4i32 {
+                let expected = 1_000_000_000_i64 + ((y * 4 + x) as i64) * 100_000_000;
+                assert_eq!(dp_src.sample_f64_checked(x, y), expected as f64);
+            }
+        }
     }
 }

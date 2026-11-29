@@ -25,7 +25,7 @@ use crate::tile_cache::TileCache;
 pub const MOSAIC_SCENES_AHEAD: usize = 8;
 
 mod mosaic;
-mod multi_cog;
+pub(crate) mod multi_cog;
 
 pub(crate) use self::multi_cog::{cogs_share_base_grid, validate_multi_cog_grid};
 
@@ -164,11 +164,21 @@ impl BandRequest {
         }
     }
 
-    /// Extra destination pixels around each side needed for spatial neighbourhood stencils (`Dem` / `Speckle`).
-    pub const fn halo_out_px(&self) -> usize {
+    /// Extra destination pixels around each side needed for spatial neighbourhood stencils
+    /// (`Dem`, `Speckle`, or `CustomExpr*` with focal/gradient operators).
+    pub fn halo_out_px(&self) -> usize {
         match self {
-            Self::Dem { algorithm, .. } => algorithm.halo_pixels() as usize,
+            Self::Dem { algorithm, math, .. } | Self::Terrain { algorithm, math, .. } => {
+                algorithm.halo_pixels() as usize + math.as_ref().map_or(0, ExprProgram::halo_pixels)
+            }
             Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
+            Self::CustomExpr { prog, .. } => prog.halo_pixels(),
+            Self::CustomExprRgb { progs, .. } => {
+                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
+            }
+            Self::CustomExprMulti { progs } => {
+                progs.iter().map(ExprProgram::halo_pixels).max().unwrap_or(0)
+            }
             _ => 0,
         }
     }
@@ -177,9 +187,11 @@ impl BandRequest {
     /// (such as `Tpi { radius_m: Some(_) }`) against `pixel_size_m`.
     pub fn halo_out_px_for_pixel_size(&self, pixel_size_m: f64) -> usize {
         match self {
-            Self::Dem { algorithm, .. } => algorithm.halo_pixels_for_pixel_size(pixel_size_m) as usize,
-            Self::Speckle { algorithm, .. } => algorithm.halo_pixels(),
-            _ => 0,
+            Self::Dem { algorithm, math, .. } | Self::Terrain { algorithm, math, .. } => {
+                algorithm.halo_pixels_for_pixel_size(pixel_size_m) as usize
+                    + math.as_ref().map_or(0, ExprProgram::halo_pixels)
+            }
+            _ => self.halo_out_px(),
         }
     }
 }
@@ -616,6 +628,15 @@ impl TileEngine {
     #[inline]
     pub fn accelerated(&self) -> Option<&crate::gpu_backend::GpuBackend> {
         self.gpu.as_deref()
+    }
+
+    /// Force `PolicyOverride::Always` on this engine's GPU backend when exclusively owned.
+    pub fn force_gpu_always(&mut self) {
+        if let Some(gpu_arc) = self.gpu.as_mut()
+            && let Some(gpu) = Arc::get_mut(gpu_arc)
+        {
+            gpu.set_policy_always();
+        }
     }
 
     /// Build a `TileEngine` from `EngineBootConfig`, opening the optional tier-2
@@ -1621,6 +1642,19 @@ impl TileEngine {
                 if src.all_nodata {
                     self.stats.empty_short_circuits.fetch_add(1, Ordering::Relaxed);
                 }
+                let resolved_algorithm = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
+                let pixel_size_m = if resolved_algorithm.uses_ground_meters() {
+                    cogzilla_proj::tile_ground_dxy_3857(req.tile, N as u32).0 as f32
+                } else {
+                    tile_pixel_size_m as f32
+                };
+                let style = SingleBandStyle {
+                    rescale_min: rescale.0,
+                    rescale_max: rescale.1,
+                    colormap: *colormap,
+                    resample: req.resample,
+                    format: req.format,
+                };
                 if math.is_none()
                     && let Some(gpu) = self.gpu.as_ref()
                     && let Some(bytes) = gpu

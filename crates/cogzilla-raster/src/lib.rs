@@ -16,7 +16,7 @@ pub use contours::{
     ContourGrid, ContourLevel, DEFAULT_MAX_CONTOUR_VERTICES, march_contours,
 };
 pub use coverage::{Coverage, Polygon, Ring, SampleGrid, polygons_from_wkb};
-pub use dem::{CurvatureKind, DemAlgorithm};
+pub use dem::{CurvatureKind, DemAlgorithm, OpennessKind};
 pub use pansharpen::{PansharpenMethod, PansharpenParams};
 pub use speckle::SpeckleAlgorithm;
 pub use temporal::TemporalOp;
@@ -542,6 +542,10 @@ mod tests {
                 z_factor: 1.0,
                 blend_intensity: 0.6,
                 multidirectional: false,
+                cast_shadows: false,
+                ambient_svf: 0.0,
+                shadow_radius: 32,
+                penumbra_deg: 0.53,
             }
             .gpu_mode(),
             Some(6)
@@ -576,6 +580,9 @@ mod tests {
         assert_eq!(DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false }.halo_pixels(), 16);
         assert_eq!(DemAlgorithm::Terrarium.halo_pixels(), 0);
         assert_eq!(DemAlgorithm::Slope { z_factor: 1.0 }.output_channels(), 1);
+        assert!(DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.uses_ground_meters());
+        assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.uses_ground_meters());
+        assert!(!DemAlgorithm::Aspect.uses_ground_meters());
         assert_eq!(
             DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.output_channels(),
             1
@@ -587,10 +594,81 @@ mod tests {
                 z_factor: 1.0,
                 blend_intensity: 0.6,
                 multidirectional: false,
+                cast_shadows: false,
+                ambient_svf: 0.0,
+                shadow_radius: 32,
+                penumbra_deg: 0.53,
             }
             .output_channels(),
             3
         );
+        assert_eq!(
+            DemAlgorithm::ShadedRelief {
+                azimuth_deg: 315.0,
+                altitude_deg: 45.0,
+                z_factor: 1.0,
+                blend_intensity: 0.6,
+                multidirectional: false,
+                cast_shadows: false,
+                ambient_svf: 0.0,
+                shadow_radius: 32,
+                penumbra_deg: 0.53,
+            }
+            .halo_pixels(),
+            1
+        );
+        let sr_horizon = DemAlgorithm::ShadedRelief {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            z_factor: 1.0,
+            blend_intensity: 0.6,
+            multidirectional: false,
+            cast_shadows: true,
+            ambient_svf: 0.4,
+            shadow_radius: 48,
+            penumbra_deg: 0.53,
+        };
+        assert_eq!(sr_horizon.halo_pixels(), 48);
+        assert!(sr_horizon.uses_ground_meters());
+        assert!(sr_horizon.uses_horizon_lighting());
+        assert_eq!(
+            DemAlgorithm::Svf { radius: 32, directions: 8, z_factor: 1.0 }.gpu_mode(),
+            Some(11)
+        );
+        assert_eq!(
+            DemAlgorithm::Openness {
+                kind: OpennessKind::Negative,
+                radius: 24,
+                directions: 16,
+                z_factor: 1.0,
+            }
+            .gpu_mode(),
+            Some(12)
+        );
+        assert_eq!(
+            DemAlgorithm::Openness {
+                kind: OpennessKind::Negative,
+                radius: 24,
+                directions: 16,
+                z_factor: 1.0,
+            }
+            .gpu_submode(),
+            1
+        );
+        assert_eq!(
+            DemAlgorithm::Shadows {
+                azimuth_deg: 315.0,
+                altitude_deg: 25.0,
+                radius: 64,
+                z_factor: 1.0,
+                penumbra_deg: 0.53,
+            }
+            .halo_pixels(),
+            64
+        );
+        assert_eq!(OpennessKind::from_str_opt("positive"), Some(OpennessKind::Positive));
+        assert_eq!(OpennessKind::from_str_opt("negative"), Some(OpennessKind::Negative));
+        assert_eq!(OpennessKind::from_str_opt("bogus"), None);
         assert!(DemAlgorithm::Terrarium.is_colorized_rgba());
         assert!(!DemAlgorithm::Slope { z_factor: 1.0 }.is_colorized_rgba());
         assert_eq!(

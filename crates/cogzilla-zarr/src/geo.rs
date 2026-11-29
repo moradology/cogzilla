@@ -6,11 +6,11 @@
 //! - Half-cell-center affine derivation (handling ascending & descending Y by sign)
 //! - `0..360` longitude normalization to `-180..180` reusing `cogzilla_proj::normalize_geographic_lon`
 
-use cogzilla_proj::normalize_geographic_lon;
+use cogzilla_proj::{CrsModel, normalize_geographic_lon};
 use cogzilla_raster::Affine2D;
 use serde_json::Value;
 
-use crate::crs::{ZarrCrs, resolve_crs};
+use crate::crs::{ZarrCrs, resolve_crs_with_units};
 use crate::{
     ArrayMeta, GroupView, SampleType, ZarrError, ZarrStore, arrange_dims, decode_chunk_bytes,
     decode_string_chunk,
@@ -51,13 +51,27 @@ pub async fn resolve_geo(
     meta: &ArrayMeta,
 ) -> Result<ZarrGeo, ZarrError> {
     let dims = arrange_dims(meta)?;
-    let crs = resolve_crs(group, meta)?;
+    let xy_names = find_xy_coord_names(group, meta);
+    let (x_units, y_units) = match &xy_names {
+        Ok((y_name, x_name)) => (
+            group
+                .array(x_name)
+                .and_then(|a| a.attributes.get("units"))
+                .and_then(Value::as_str),
+            group
+                .array(y_name)
+                .and_then(|a| a.attributes.get("units"))
+                .and_then(Value::as_str),
+        ),
+        Err(_) => (None, None),
+    };
+    let crs = resolve_crs_with_units(group, meta, x_units, y_units)?;
 
     // Reject explicit curvilinear 2-D spatial `coordinates` before looking for 1-D axes,
     // while allowing 2-D+ non-spatial auxiliary coordinates (e.g. forecast `valid_time(init_time, lead_time)`).
     check_not_curvilinear(group, &dims, meta)?;
 
-    let (y_name, x_name) = find_xy_coord_names(group, meta)?;
+    let (y_name, x_name) = xy_names?;
     let y_meta = group.array(&y_name).ok_or_else(|| ZarrError::InvalidSelection {
         detail: format!("Y coordinate array {y_name:?} not found in group"),
     })?;
@@ -150,13 +164,19 @@ fn derive_regular_geo_with_dtypes(
     // - Global grids spanning across 180° keep their true `0..360` pixel-to-CRS affine so
     //   `cogzilla_proj::CoordPlan` wraps western-hemisphere longitudes without column shifting,
     //   while reporting WGS84 bounds via `CrsModel::wgs84_bounds`.
-    if crs.model.is_geographic() {
+    let is_rotated_pole = matches!(crs.model.unshifted(), CrsModel::RotatedPole(_));
+    if crs.model.is_geographic() || is_rotated_pole {
         let x_min = x_vals.first().copied().unwrap_or(0.0).min(x_vals.last().copied().unwrap_or(0.0));
         let x_max = x_vals.first().copied().unwrap_or(0.0).max(x_vals.last().copied().unwrap_or(0.0));
-        if x_min >= -1e-6 && x_max > 180.0 && x_max <= 360.0 + dx.abs() {
+        let max_limit = if x_min >= 180.0 - 1e-6 {
+            540.0 + dx.abs()
+        } else {
+            360.0 + dx.abs()
+        };
+        if x_min >= -1e-6 && x_max > 180.0 && x_max <= max_limit {
             lon_0_360 = true;
             if x_min >= 180.0 - 1e-6 {
-                // Entirely in [180..360]: shift origin by -360°, no column wrap needed.
+                // Entirely >= 180° (e.g. [190..210] or CORDEX rlon [331.75..398.25]): shift origin by -360°.
                 if let Some(norm_first) = normalize_geographic_lon(x_vals[0]) {
                     x_origin = norm_first - 0.5 * dx;
                 }
@@ -177,7 +197,7 @@ fn derive_regular_geo_with_dtypes(
         f: y_origin,
     };
 
-    let bounds = if lon_0_360 && lon_wrap_shift > 0 {
+    let bounds = if crs.model.is_geographic() && lon_0_360 && lon_wrap_shift > 0 {
         crs.model.wgs84_bounds(&affine, None, x_vals.len() as u32, y_vals.len() as u32)
     } else {
         let (x0, y0) = affine.forward(0.0, 0.0);
@@ -618,6 +638,20 @@ mod tests {
         assert!(gr.lon_0_360);
         assert_eq!(gr.lon_wrap_shift, 0);
         assert_eq!(gr.bounds, [-170.0, 19.0, -166.0, 21.0]);
+
+        // RotatedPole CORDEX/ICON-EU with rlon in [331.75..398.25] wraps cleanly to [-28.25..38.25]
+        let rot_crs = ZarrCrs {
+            model: CrsModel::RotatedPole(cogzilla_proj::RotatedPole::new(39.25, -162.0, 0.0)),
+            epsg: None,
+            description: "CF:rotated_latitude_longitude".into(),
+        };
+        let rlon: Vec<f64> = (0..134).map(|i| 331.75 + i as f64 * 0.5).collect();
+        let rlat: Vec<f64> = (0..21).map(|i| -5.0 + i as f64 * 0.5).collect();
+        let grot = derive_regular_geo(rot_crs, "rlon".into(), &rlon, "rlat".into(), &rlat).unwrap();
+        assert!(grot.lon_0_360);
+        assert_eq!(grot.lon_wrap_shift, 0);
+        assert!((grot.bounds[0] - (-28.5)).abs() < 1e-9);
+        assert!((grot.bounds[2] - 38.5).abs() < 1e-9);
     }
 
     #[test]

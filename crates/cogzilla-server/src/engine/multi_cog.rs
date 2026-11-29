@@ -17,7 +17,7 @@ use super::{
     run_cpu_render, tile_fetch_range_for_plan,
 };
 
-fn affines_match(a: &cogzilla_raster::Affine2D, b: &cogzilla_raster::Affine2D) -> bool {
+pub(crate) fn affines_match(a: &cogzilla_raster::Affine2D, b: &cogzilla_raster::Affine2D) -> bool {
     let close = |x: f64, y: f64| (x - y).abs() <= 1e-6 * (1.0 + x.abs().max(y.abs()));
     close(a.a, b.a)
         && close(a.b, b.b)
@@ -29,7 +29,7 @@ fn affines_match(a: &cogzilla_raster::Affine2D, b: &cogzilla_raster::Affine2D) -
 
 /// Check whether two `GeoKeys` describe the same CRS (falling back to full equality for
 /// user-defined GeoTIFF codes `32767`).
-fn geo_keys_match(a: &cogzilla_tiff::GeoKeys, b: &cogzilla_tiff::GeoKeys) -> bool {
+pub(crate) fn geo_keys_match(a: &cogzilla_tiff::GeoKeys, b: &cogzilla_tiff::GeoKeys) -> bool {
     if a.model_type != b.model_type
         || a.projected_cs_type != b.projected_cs_type
         || a.geographic_type != b.geographic_type
@@ -264,10 +264,12 @@ impl TileEngine {
             return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
         };
 
+        let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
+        let tile_pixel_size_m = (bx1 - bx0) / N as f64;
         let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(
             &plan,
             req.resample,
-            req.bands.halo_out_px(),
+            req.bands.halo_out_px_for_pixel_size(tile_pixel_size_m),
             ifd,
         );
         let grid_w = tx1 - tx0 + 1;
@@ -483,11 +485,12 @@ impl TileEngine {
                 colormap,
                 math,
             } => {
-                let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
-                // The tile's pixel size in Web Mercator metres, as TiTiler's slope divides by the
-                // transform's pixel size.
-                let pixel_size_m = ((bx1 - bx0) / N as f64) as f32;
-                let resolved_alg = algorithm.resolve_for_pixel_size((bx1 - bx0) / N as f64);
+                let resolved_algorithm = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
+                let pixel_size_m = if resolved_algorithm.uses_ground_meters() {
+                    cogzilla_proj::tile_ground_dxy_3857(req.tile, N as u32).0 as f32
+                } else {
+                    tile_pixel_size_m as f32
+                };
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -504,7 +507,7 @@ impl TileEngine {
                                 &plan,
                                 &srcs,
                                 prog,
-                                resolved_alg,
+                                resolved_algorithm,
                                 pixel_size_m,
                                 &style,
                             )
@@ -522,7 +525,7 @@ impl TileEngine {
                         tx0, ty0, grid_w, grid_h, &refs,
                     );
                     return Ok(run_cpu_render(N, style.resample, || {
-                        render_dem_algorithm::<N>(&plan, &src, resolved_alg, pixel_size_m, &style)
+                        render_dem_algorithm::<N>(&plan, &src, resolved_algorithm, pixel_size_m, &style)
                     }).await);
                 }
                 let src = make_src(*band_1based)?;
@@ -535,7 +538,7 @@ impl TileEngine {
                             ty0,
                             &plan,
                             &src,
-                            resolved_alg,
+                            resolved_algorithm,
                             pixel_size_m,
                             &style,
                         )
@@ -546,7 +549,7 @@ impl TileEngine {
                     }
                 }
                 Ok(run_cpu_render(N, style.resample, || {
-                    render_dem_algorithm::<N>(&plan, &src, resolved_alg, pixel_size_m, &style)
+                    render_dem_algorithm::<N>(&plan, &src, resolved_algorithm, pixel_size_m, &style)
                 }).await)
             }
             BandRequest::Spectral {

@@ -63,6 +63,10 @@ struct TerrainParams {
     _pad1: f32,
     _pad2: f32,
     _pad3: f32,
+    horizon_radius: u32,
+    horizon_dirs: u32,
+    penumbra_deg: f32,
+    ambient_svf: f32,
     formula_flags: u32,
     saturation: f32,
     _pad4: u32,
@@ -884,6 +888,10 @@ enum PipeKind {
     TrRgbF32,
     TrShadedRelief,
     TrShadedReliefF32,
+    TrHorizonRgba8,
+    TrHorizonIndexed,
+    TrHorizonF32,
+    TrShadedReliefHorizon,
     TpiHoriz,
     TpiVertRgba8,
     TpiVertIndexed,
@@ -973,6 +981,10 @@ struct WorkerState {
     tr_rgb_f32: wgpu::ComputePipeline,
     tr_shaded_relief: wgpu::ComputePipeline,
     tr_shaded_relief_f32: wgpu::ComputePipeline,
+    tr_horizon_rgba8: wgpu::ComputePipeline,
+    tr_horizon_indexed: wgpu::ComputePipeline,
+    tr_horizon_f32: wgpu::ComputePipeline,
+    tr_shaded_relief_horizon: wgpu::ComputePipeline,
     tpi_horiz: wgpu::ComputePipeline,
     tpi_vert_rgba8: wgpu::ComputePipeline,
     tpi_vert_indexed: wgpu::ComputePipeline,
@@ -1089,6 +1101,15 @@ impl WorkerState {
         let tr_rgb_f32 = mk_pipe("coal-tr-rgb-f32", &tr_pl, &tr_shader, "dem_terrain_rgb_f32");
         let tr_shaded_relief = mk_pipe("coal-tr-shaded-relief", &tr_pl, &tr_shader, "dem_shaded_relief_rgba8");
         let tr_shaded_relief_f32 = mk_pipe("coal-tr-shaded-relief-f32", &tr_pl, &tr_shader, "dem_shaded_relief_f32");
+        let tr_horizon_rgba8 = mk_pipe("coal-tr-horizon-rgba8", &tr_pl, &tr_shader, "dem_horizon_rgba8");
+        let tr_horizon_indexed = mk_pipe("coal-tr-horizon-idx", &tr_pl, &tr_shader, "dem_horizon_indexed_u8");
+        let tr_horizon_f32 = mk_pipe("coal-tr-horizon-f32", &tr_pl, &tr_shader, "dem_horizon_f32");
+        let tr_shaded_relief_horizon = mk_pipe(
+            "coal-tr-shaded-relief-horizon",
+            &tr_pl,
+            &tr_shader,
+            "dem_shaded_relief_horizon_rgba8",
+        );
         let tpi_horiz = mk_pipe("coal-tpi-horiz", &tr_pl, &tr_shader, "tpi_horiz_pass");
         let tpi_vert_rgba8 = mk_pipe("coal-tpi-vert-rgba8", &tr_pl, &tr_shader, "tpi_vert_rgba8");
         let tpi_vert_indexed = mk_pipe("coal-tpi-vert-idx", &tr_pl, &tr_shader, "tpi_vert_indexed_u8");
@@ -1238,6 +1259,10 @@ impl WorkerState {
             tr_rgb_f32,
             tr_shaded_relief,
             tr_shaded_relief_f32,
+            tr_horizon_rgba8,
+            tr_horizon_indexed,
+            tr_horizon_f32,
+            tr_shaded_relief_horizon,
             tpi_horiz,
             tpi_vert_rgba8,
             tpi_vert_indexed,
@@ -1544,7 +1569,19 @@ impl WorkerState {
                         )));
                         continue;
                     }
-                    let (sun_e, sun_n, sun_u, z_factor, pad1, pad2) = match alg {
+                    let (
+                        sun_e,
+                        sun_n,
+                        sun_u,
+                        z_factor,
+                        pad1,
+                        pad2,
+                        pad3,
+                        horizon_radius,
+                        horizon_dirs,
+                        penumbra_deg,
+                        ambient_svf,
+                    ) = match alg {
                         DemAlgorithm::Hillshade {
                             azimuth_deg,
                             altitude_deg,
@@ -1559,6 +1596,11 @@ impl WorkerState {
                                 z_factor,
                                 0.0,
                                 0.0,
+                                0.0,
+                                0,
+                                0,
+                                0.0,
+                                0.0,
                             )
                         }
                         DemAlgorithm::MultidirectionalHillshade {
@@ -1566,7 +1608,7 @@ impl WorkerState {
                             z_factor,
                         } => {
                             let alt = altitude_deg.to_radians();
-                            (alt.cos(), 0.0, alt.sin(), z_factor, 0.0, 0.0)
+                            (alt.cos(), 0.0, alt.sin(), z_factor, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0)
                         }
                         DemAlgorithm::ShadedRelief {
                             azimuth_deg,
@@ -1574,6 +1616,10 @@ impl WorkerState {
                             z_factor,
                             blend_intensity,
                             multidirectional,
+                            cast_shadows,
+                            ambient_svf,
+                            shadow_radius,
+                            penumbra_deg,
                         } => {
                             let alt = altitude_deg.to_radians();
                             let (se, sn) = if multidirectional {
@@ -1582,6 +1628,7 @@ impl WorkerState {
                                 let az = azimuth_deg.to_radians();
                                 (alt.cos() * az.sin(), alt.cos() * az.cos())
                             };
+                            let dirs = 8u32 | if cast_shadows { 0x100u32 } else { 0u32 };
                             (
                                 se,
                                 sn,
@@ -1589,15 +1636,22 @@ impl WorkerState {
                                 z_factor,
                                 blend_intensity.clamp(0.0, 1.0),
                                 if multidirectional { 1.0 } else { 0.0 },
+                                azimuth_deg.to_radians(),
+                                u32::from(shadow_radius.clamp(8, 64)),
+                                dirs,
+                                penumbra_deg.max(0.0),
+                                ambient_svf.clamp(0.0, 1.0),
                             )
                         }
-                        DemAlgorithm::Slope { z_factor } => (0.0, 0.0, 1.0, z_factor, 0.0, 0.0),
+                        DemAlgorithm::Slope { z_factor } => {
+                            (0.0, 0.0, 1.0, z_factor, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0)
+                        }
                         DemAlgorithm::Curvature { kind, z_factor } => {
-                            (0.0, 0.0, 1.0, z_factor, kind.gpu_submode() as f32, 0.0)
+                            (0.0, 0.0, 1.0, z_factor, kind.gpu_submode() as f32, 0.0, 0.0, 0, 0, 0.0, 0.0)
                         }
                         DemAlgorithm::Tri { normalize }
                         | DemAlgorithm::Roughness { normalize } => {
-                            (0.0, 0.0, 1.0, 1.0, if normalize { 1.0 } else { 0.0 }, 0.0)
+                            (0.0, 0.0, 1.0, 1.0, if normalize { 1.0 } else { 0.0 }, 0.0, 0.0, 0, 0, 0.0, 0.0)
                         }
                         DemAlgorithm::Tpi {
                             radius, normalize, ..
@@ -1608,18 +1662,81 @@ impl WorkerState {
                             1.0,
                             if normalize { 1.0 } else { 0.0 },
                             radius as f32,
+                            0.0,
+                            0,
+                            0,
+                            0.0,
+                            0.0,
                         ),
                         DemAlgorithm::Contours {
                             increment,
                             thickness,
                             ..
-                        } => (0.0, 0.0, 1.0, 1.0, increment, thickness as f32),
+                        } => (0.0, 0.0, 1.0, 1.0, increment, thickness as f32, 0.0, 0, 0, 0.0, 0.0),
+                        DemAlgorithm::Svf {
+                            radius,
+                            directions,
+                            z_factor,
+                        } => (
+                            0.0,
+                            0.0,
+                            1.0,
+                            z_factor,
+                            0.0,
+                            0.0,
+                            0.0,
+                            u32::from(radius.clamp(8, 64)),
+                            u32::from(directions.clamp(1, 32)),
+                            0.0,
+                            0.0,
+                        ),
+                        DemAlgorithm::Openness {
+                            kind,
+                            radius,
+                            directions,
+                            z_factor,
+                        } => (
+                            0.0,
+                            0.0,
+                            1.0,
+                            z_factor,
+                            kind.gpu_submode() as f32,
+                            0.0,
+                            0.0,
+                            u32::from(radius.clamp(8, 64)),
+                            u32::from(directions.clamp(1, 32)),
+                            0.0,
+                            0.0,
+                        ),
+                        DemAlgorithm::Shadows {
+                            azimuth_deg,
+                            altitude_deg,
+                            radius,
+                            z_factor,
+                            penumbra_deg,
+                        } => (
+                            0.0,
+                            0.0,
+                            1.0,
+                            z_factor,
+                            0.0,
+                            altitude_deg,
+                            azimuth_deg.to_radians(),
+                            u32::from(radius.clamp(8, 64)),
+                            1,
+                            penumbra_deg.max(0.0),
+                            0.0,
+                        ),
                         DemAlgorithm::Aspect
                         | DemAlgorithm::Terrarium
-                        | DemAlgorithm::TerrainRgb => (0.0, 0.0, 1.0, 1.0, 0.0, 0.0),
+                        | DemAlgorithm::TerrainRgb => {
+                            (0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0, 0, 0.0, 0.0)
+                        }
                     };
                     let is_pointwise = alg.is_pointwise_terrain();
                     let is_shaded_relief = matches!(alg, DemAlgorithm::ShadedRelief { .. });
+                    let is_horizon = alg.is_horizon();
+                    let is_shaded_horizon = alg.uses_horizon_lighting();
                     if (is_pointwise || is_shaded_relief)
                         && !matches!(output, CoalescedOutput::Rgba8 | CoalescedOutput::RawF32)
                     {
@@ -1794,7 +1911,11 @@ impl WorkerState {
                         inv_range_254,
                         _pad1: pad1,
                         _pad2: pad2,
-                        _pad3: tpi_inv_norm,
+                        _pad3: if tpi_window_r.is_some() { tpi_inv_norm } else { pad3 },
+                        horizon_radius,
+                        horizon_dirs,
+                        penumbra_deg,
+                        ambient_svf,
                         formula_flags,
                         saturation,
                         _pad4: 0,
@@ -1900,10 +2021,18 @@ impl WorkerState {
                             CoalescedOutput::RawF32 => PipeKind::TrRgbF32,
                             _ => PipeKind::TrRgb,
                         }
+                    } else if is_shaded_horizon {
+                        PipeKind::TrShadedReliefHorizon
                     } else if is_shaded_relief {
                         match eff_output {
                             CoalescedOutput::RawF32 => PipeKind::TrShadedReliefF32,
                             _ => PipeKind::TrShadedRelief,
+                        }
+                    } else if is_horizon {
+                        match eff_output {
+                            CoalescedOutput::Rgba8 => PipeKind::TrHorizonRgba8,
+                            CoalescedOutput::IndexedU8 => PipeKind::TrHorizonIndexed,
+                            CoalescedOutput::RawF32 => PipeKind::TrHorizonF32,
                         }
                     } else if tpi_window_r.is_some() {
                         match eff_output {
@@ -3315,6 +3444,10 @@ impl WorkerState {
                 PipeKind::TrRgbF32 => &self.tr_rgb_f32,
                 PipeKind::TrShadedRelief => &self.tr_shaded_relief,
                 PipeKind::TrShadedReliefF32 => &self.tr_shaded_relief_f32,
+                PipeKind::TrHorizonRgba8 => &self.tr_horizon_rgba8,
+                PipeKind::TrHorizonIndexed => &self.tr_horizon_indexed,
+                PipeKind::TrHorizonF32 => &self.tr_horizon_f32,
+                PipeKind::TrShadedReliefHorizon => &self.tr_shaded_relief_horizon,
                 PipeKind::TpiHoriz => &self.tpi_horiz,
                 PipeKind::TpiVertRgba8 => &self.tpi_vert_rgba8,
                 PipeKind::TpiVertIndexed => &self.tpi_vert_indexed,
@@ -4350,6 +4483,10 @@ mod tests {
                     z_factor: 1.0,
                     blend_intensity: 0.6,
                     multidirectional: false,
+                    cast_shadows: false,
+                    ambient_svf: 0.0,
+                    shadow_radius: 32,
+                    penumbra_deg: 0.53,
                 },
                 Some(6),
             ),
@@ -4364,7 +4501,29 @@ mod tests {
             ("Tri", DemAlgorithm::Tri { normalize: false }, Some(8)),
             ("Roughness", DemAlgorithm::Roughness { normalize: false }, Some(9)),
             ("TpiR1", DemAlgorithm::Tpi { radius: 1, radius_m: None, normalize: false }, Some(10)),
-            ("TpiR4", DemAlgorithm::Tpi { radius: 4, radius_m: None, normalize: false }, Some(12)),
+            ("TpiR4", DemAlgorithm::Tpi { radius: 4, radius_m: None, normalize: false }, Some(15)),
+            ("Svf", DemAlgorithm::Svf { radius: 32, directions: 8, z_factor: 1.0 }, Some(11)),
+            (
+                "Openness",
+                DemAlgorithm::Openness {
+                    kind: cogzilla_raster::OpennessKind::Positive,
+                    radius: 32,
+                    directions: 8,
+                    z_factor: 1.0,
+                },
+                Some(12),
+            ),
+            (
+                "Shadows",
+                DemAlgorithm::Shadows {
+                    azimuth_deg: 315.0,
+                    altitude_deg: 25.0,
+                    radius: 32,
+                    z_factor: 1.0,
+                    penumbra_deg: 0.53,
+                },
+                Some(13),
+            ),
             (
                 "Contours",
                 DemAlgorithm::Contours {
@@ -4373,7 +4532,7 @@ mod tests {
                     minz: 0.0,
                     maxz: 1000.0,
                 },
-                Some(11),
+                Some(14),
             ),
         ];
         let mut rust_modes = std::collections::BTreeSet::new();

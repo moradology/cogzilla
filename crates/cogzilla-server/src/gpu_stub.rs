@@ -55,9 +55,25 @@ pub struct GpuInstr {
     pub _pad: u32,
 }
 
+/// Stub re-export matching `cogzilla_gpu::SlabKey`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SlabKey;
+
 /// Stub re-export matching `cogzilla_gpu::MultiBandSlabKey`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MultiBandSlabKey;
+
+/// Stub matching `gpu_backend::ZarrGpuSourceKey`.
+#[derive(Clone, Debug)]
+pub struct ZarrGpuSourceKey<'a> {
+    pub store_url: &'a str,
+    pub store_validator: &'a str,
+    pub array_path: &'a str,
+    pub pinned_slices: &'a [(usize, u64)],
+    pub temporal_op: Option<cogzilla_zarr::TemporalOp>,
+    pub temporal_slices: &'a [cogzilla_zarr::TemporalSlice],
+    pub lon_wrap_shift: u32,
+}
 
 /// Stub matching `gpu_backend::BboxCoordSource`.
 #[derive(Clone, Copy)]
@@ -90,27 +106,16 @@ pub enum BboxCoordSource<'a> {
         grid_v: &'a [f32; 289],
         mask_bits: &'a [u32],
     },
-    Exact2DMasked {
-        dst_w: usize,
-        dst_h: usize,
-        u_map: &'a [f32],
-        v_map: &'a [f32],
-        mask_bits: &'a [u32],
-    },
 }
 
 /// Stub matching `gpu_backend::GpuBboxBands`.
 pub enum GpuBboxBands<'a> {
     Single {
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         src: &'a BandSource<'a>,
     },
     Dem {
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         src: &'a BandSource<'a>,
         algorithm: DemAlgorithm,
         dx_m: f32,
@@ -125,9 +130,7 @@ pub enum GpuBboxBands<'a> {
         dy_m: f32,
     },
     Terrain {
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         src: &'a BandSource<'a>,
         algorithm: DemAlgorithm,
     },
@@ -346,6 +349,9 @@ impl GpuBackend {
     }
 
     #[inline(always)]
+    pub fn set_policy_always(&mut self) {}
+
+    #[inline(always)]
     pub fn in_flight(&self) -> usize {
         0
     }
@@ -365,9 +371,37 @@ impl GpuBackend {
     }
 
     #[inline(always)]
+    pub fn cog_slab_key(
+        _cog_id: u64,
+        _ifd_idx: usize,
+        _band0: u16,
+        _src: &BandSource<'_>,
+    ) -> Option<SlabKey> {
+        None
+    }
+
+    #[inline(always)]
+    pub fn zarr_slab_key(
+        _zarr: &ZarrGpuSourceKey<'_>,
+        _band0: u16,
+        _src: &BandSource<'_>,
+    ) -> Option<SlabKey> {
+        None
+    }
+
+    #[inline(always)]
     pub fn multiband_key(
         _cog_id: u64,
         _ifd_idx: usize,
+        _bands_1based: &[u16],
+        _srcs: &[BandSource<'_>],
+    ) -> Option<MultiBandSlabKey> {
+        None
+    }
+
+    #[inline(always)]
+    pub fn zarr_multiband_key(
+        _zarr: &ZarrGpuSourceKey<'_>,
         _bands_1based: &[u16],
         _srcs: &[BandSource<'_>],
     ) -> Option<MultiBandSlabKey> {
@@ -464,6 +498,28 @@ impl GpuBackend {
         _hist_range: Option<(f64, f64)>,
         _percentiles: &[f64],
     ) -> Option<Vec<GpuWeightedBandStats>> {
+        None
+    }
+
+    #[inline(always)]
+    pub async fn try_render_single_band_with_key<const N: usize>(
+        &self,
+        _cache_key: Option<SlabKey>,
+        _plan: &CoordPlan<N>,
+        _src: &BandSource<'_>,
+        _style: &SingleBandStyle,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
+    pub async fn try_render_single_band_f32_with_key<const N: usize>(
+        &self,
+        _cache_key: Option<SlabKey>,
+        _plan: &CoordPlan<N>,
+        _src: &BandSource<'_>,
+        _resample: ResampleMode,
+    ) -> Option<Bytes> {
         None
     }
 

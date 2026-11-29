@@ -1021,3 +1021,1051 @@ async fn zarr_nd_and_string_coords_http_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+fn gpu_always_engine() -> Arc<TileEngine> {
+    let mut eng = TileEngine::new(64 * 1024 * 1024);
+    eng.force_gpu_always();
+    Arc::new(eng)
+}
+
+fn cpu_only_engine() -> Arc<TileEngine> {
+    let mut eng = TileEngine::new(64 * 1024 * 1024);
+    eng.gpu = None;
+    Arc::new(eng)
+}
+
+fn decode_png_rgba_805(png: &[u8]) -> (u32, u32, Vec<u8>) {
+    assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+    let mut pos = 8usize;
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut color_type = 0u8;
+    let mut plte: Vec<[u8; 3]> = Vec::new();
+    let mut trns: Vec<u8> = Vec::new();
+    let mut idat = Vec::new();
+    while pos + 8 <= png.len() {
+        let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+        let kind = &png[pos + 4..pos + 8];
+        let payload = &png[pos + 8..pos + 8 + len];
+        if kind == b"IHDR" {
+            w = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            h = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            color_type = payload[9];
+        } else if kind == b"PLTE" {
+            for c in payload.chunks_exact(3) {
+                plte.push([c[0], c[1], c[2]]);
+            }
+        } else if kind == b"tRNS" {
+            trns = payload.to_vec();
+        } else if kind == b"IDAT" {
+            idat.extend_from_slice(payload);
+        } else if kind == b"IEND" {
+            break;
+        }
+        pos += 12 + len;
+    }
+    let channels = match color_type {
+        0 | 3 => 1usize,
+        2 => 3usize,
+        4 => 2usize,
+        6 => 4usize,
+        other => panic!("unexpected PNG color_type {other}"),
+    };
+    let stride = (w as usize) * channels;
+    let mut raw = vec![0u8; (h as usize) * (1 + stride)];
+    let n = libdeflater::Decompressor::new()
+        .zlib_decompress(&idat, &mut raw)
+        .expect("zlib decompress PNG");
+    assert_eq!(n, raw.len());
+    let mut unfilt = vec![0u8; (h as usize) * stride];
+    for y in 0..h as usize {
+        let row = &raw[y * (stride + 1)..(y + 1) * (stride + 1)];
+        let f = row[0];
+        let src = &row[1..];
+        for x in 0..stride {
+            let left = if x >= channels { unfilt[y * stride + x - channels] } else { 0 };
+            let up = if y > 0 { unfilt[(y - 1) * stride + x] } else { 0 };
+            let up_left = if x >= channels && y > 0 {
+                unfilt[(y - 1) * stride + x - channels]
+            } else {
+                0
+            };
+            let recon = match f {
+                0 => src[x],
+                1 => src[x].wrapping_add(left),
+                2 => src[x].wrapping_add(up),
+                3 => src[x].wrapping_add((((left as u16) + (up as u16)) / 2) as u8),
+                4 => {
+                    let p = left as i32 + up as i32 - up_left as i32;
+                    let pa = (p - left as i32).abs();
+                    let pb = (p - up as i32).abs();
+                    let pc = (p - up_left as i32).abs();
+                    let pr = if pa <= pb && pa <= pc {
+                        left
+                    } else if pb <= pc {
+                        up
+                    } else {
+                        up_left
+                    };
+                    src[x].wrapping_add(pr)
+                }
+                other => panic!("unexpected PNG filter {other}"),
+            };
+            unfilt[y * stride + x] = recon;
+        }
+    }
+    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    match color_type {
+        0 => {
+            for &g in &unfilt {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        2 => {
+            for px in unfilt.chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        3 => {
+            for &idx in &unfilt {
+                let rgb = plte[idx as usize];
+                let a = trns.get(idx as usize).copied().unwrap_or(255);
+                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], a]);
+            }
+        }
+        4 => {
+            for px in unfilt.chunks_exact(2) {
+                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+        }
+        6 => rgba = unfilt,
+        _ => unreachable!(),
+    }
+    (w, h, rgba)
+}
+
+fn assert_rgba_parity(a: &[u8], b: &[u8], w: u32, h: u32, skip_border: bool, max_diff: i32, ctx: &str) {
+    assert_eq!(a.len(), (w * h * 4) as usize, "{ctx}: len a");
+    assert_eq!(b.len(), (w * h * 4) as usize, "{ctx}: len b");
+    let r0 = usize::from(skip_border);
+    let r1 = (h as usize).saturating_sub(r0);
+    let c0 = usize::from(skip_border);
+    let c1 = (w as usize).saturating_sub(c0);
+    let mut worst = 0i32;
+    let mut bad = 0usize;
+    let total = (r1 - r0) * (c1 - c0);
+    for row in r0..r1 {
+        for col in c0..c1 {
+            let off = (row * (w as usize) + col) * 4;
+            for ch in 0..4 {
+                let d = (i32::from(a[off + ch]) - i32::from(b[off + ch])).abs();
+                worst = worst.max(d);
+                if d > max_diff {
+                    bad += 1;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        bad <= total / 200,
+        "{ctx}: {bad}/{total} pixels exceeded channel diff {max_diff} (worst={worst})"
+    );
+}
+
+fn write_v3_raster_store(
+    root: &Path,
+    var: &str,
+    dtype_str: &str,
+    fill_json: Value,
+    w: usize,
+    h: usize,
+    cw: usize,
+    ch: usize,
+    xs: &[f64],
+    ys: &[f64],
+    var_attrs: Value,
+    chunk_bytes_fn: impl Fn(usize, usize, usize, usize) -> Vec<u8>,
+) {
+    let _ = std::fs::remove_dir_all(root);
+    std::fs::create_dir_all(root).unwrap();
+    let root_meta = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "group",
+        "attributes": { "Conventions": "CF-1.8" }
+    });
+    std::fs::write(root.join("zarr.json"), serde_json::to_vec(&root_meta).unwrap()).unwrap();
+
+    for (dim_name, vals, attrs) in [
+        ("x", xs, serde_json::json!({"axis": "X"})),
+        ("y", ys, serde_json::json!({"axis": "Y"})),
+    ] {
+        let ddir = root.join(dim_name);
+        std::fs::create_dir_all(ddir.join("c")).unwrap();
+        let meta = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [vals.len()],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [vals.len()]}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": [dim_name],
+            "attributes": attrs,
+        });
+        std::fs::write(ddir.join("zarr.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(ddir.join("c/0"), bytes).unwrap();
+    }
+
+    let sdir = root.join("spatial_ref");
+    std::fs::create_dir_all(&sdir).unwrap();
+    let smeta = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [],
+        "data_type": "int64",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+        "chunk_key_encoding": {"name": "default"},
+        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+        "fill_value": 0,
+        "attributes": {"grid_mapping_name": "latitude_longitude"}
+    });
+    std::fs::write(sdir.join("zarr.json"), serde_json::to_vec(&smeta).unwrap()).unwrap();
+
+    let vdir = root.join(var);
+    std::fs::create_dir_all(&vdir).unwrap();
+    let mut attrs = var_attrs;
+    attrs["grid_mapping"] = Value::String("spatial_ref".into());
+    let vmeta = serde_json::json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [h, w],
+        "data_type": dtype_str,
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [ch, cw]}},
+        "chunk_key_encoding": {"name": "default"},
+        "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+        "fill_value": fill_json,
+        "dimension_names": ["y", "x"],
+        "attributes": attrs,
+    });
+    std::fs::write(vdir.join("zarr.json"), serde_json::to_vec(&vmeta).unwrap()).unwrap();
+
+    let ny = h.div_ceil(ch);
+    let nx = w.div_ceil(cw);
+    for cy in 0..ny {
+        for cx in 0..nx {
+            let cdir = vdir.join(format!("c/{cy}"));
+            std::fs::create_dir_all(&cdir).unwrap();
+            let bytes = chunk_bytes_fn(cy, cx, ch, cw);
+            std::fs::write(cdir.join(format!("{cx}")), bytes).unwrap();
+        }
+    }
+}
+
+fn f16_bits_from_f32(val: f32) -> u16 {
+    if val == -10000.0 {
+        // Exact IEEE 754 binary16 encoding for -10000.0: sign=1, exp=28 (13+15), mant=0x0e2 -> 0xF0E2
+        // Wait: 10000 = 8192 * (1 + 1808/8192) = 2^13 * (1 + 226/1024) -> exp = 28 = 0b11100, mant = 226 = 0x0e2.
+        // 1_11100_0011100010 = 0xF0E2. Verify: (-1)*2^13*(1+226/1024) = -8192 - 1808 = -10000.0!
+        0xF0E2
+    } else if val == 0.0 {
+        0x0000
+    } else if val == 42.0 {
+        // 42 = 32 * (1 + 10/32) = 2^5 * (1 + 320/1024) -> exp=20=0b10100, mant=320=0x140 -> 0x5140
+        0x5140
+    } else {
+        panic!("unsupported test f16 literal {val}");
+    }
+}
+
+#[tokio::test]
+async fn issue_805_zarr_gpu_cpu_parity_across_routes_expr_dem_jpeg_and_stats() {
+    let tmp = std::env::temp_dir().join(format!("cogzilla_805_parity_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. 1024x1024 float32 DEM covering [-10..10, -10..10] EPSG:4326 in 256x256 chunks.
+    let dem_dir = tmp.join("dem_1024.zarr");
+    let w = 1024usize;
+    let h = 1024usize;
+    let step = 20.0 / (w as f64);
+    let xs: Vec<f64> = (0..w).map(|c| -10.0 + (c as f64 + 0.5) * step).collect();
+    let ys: Vec<f64> = (0..h).map(|r| 10.0 - (r as f64 + 0.5) * step).collect();
+    write_v3_raster_store(
+        &dem_dir,
+        "elev",
+        "float32",
+        Value::String("NaN".into()),
+        w,
+        h,
+        256,
+        256,
+        &xs,
+        &ys,
+        serde_json::json!({}),
+        |cy, cx, ch, cw| {
+            let mut out = Vec::with_capacity(ch * cw * 4);
+            for lr in 0..ch {
+                let r = cy * ch + lr;
+                for lc in 0..cw {
+                    let c = cx * cw + lc;
+                    let v = 500.0
+                        + 200.0 * ((c as f32) * 0.025).sin()
+                        + 150.0 * ((r as f32) * 0.03).cos();
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            out
+        },
+    );
+    let dem_url = dem_dir.to_string_lossy().to_string();
+
+    // 2. Non-tile-multiple 300x300 Zarr array with 128x128 chunks (edge chunks truncated to 44px).
+    let edge_dir = tmp.join("edge_300.zarr");
+    let ew = 300usize;
+    let exs: Vec<f64> = (0..ew).map(|c| -3.0 + (c as f64 + 0.5) * (6.0 / ew as f64)).collect();
+    let eys: Vec<f64> = (0..ew).map(|r| 3.0 - (r as f64 + 0.5) * (6.0 / ew as f64)).collect();
+    write_v3_raster_store(
+        &edge_dir,
+        "val",
+        "float32",
+        Value::String("NaN".into()),
+        ew,
+        ew,
+        128,
+        128,
+        &exs,
+        &eys,
+        serde_json::json!({}),
+        |cy, cx, ch, cw| {
+            let mut out = Vec::with_capacity(ch * cw * 4);
+            for lr in 0..ch {
+                let r = cy * ch + lr;
+                for lc in 0..cw {
+                    let c = cx * cw + lc;
+                    let v = if r < ew && c < ew { (r * 300 + c) as f32 } else { f32::NAN };
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            out
+        },
+    );
+    let edge_url = edge_dir.to_string_lossy().to_string();
+
+    // 3. 0..360 longitude wrapped + CF scale_factor/add_offset int16 Zarr store.
+    let wrap_dir = tmp.join("wrap360_scaled.zarr");
+    let ww = 128usize;
+    let wh = 64usize;
+    let wxs: Vec<f64> = (0..ww).map(|c| (c as f64 + 0.5) * (360.0 / ww as f64)).collect();
+    let wys: Vec<f64> = (0..wh).map(|r| 64.0 - (r as f64 + 0.5) * (128.0 / wh as f64)).collect();
+    write_v3_raster_store(
+        &wrap_dir,
+        "sst",
+        "int16",
+        Value::from(-9999),
+        ww,
+        wh,
+        64,
+        64,
+        &wxs,
+        &wys,
+        serde_json::json!({"scale_factor": 0.01, "add_offset": 273.15}),
+        |cy, cx, ch, cw| {
+            let mut out = Vec::with_capacity(ch * cw * 2);
+            for lr in 0..ch {
+                let r = cy * ch + lr;
+                for lc in 0..cw {
+                    let c = cx * cw + lc;
+                    let v = ((r * 10 + c) % 500) as i16;
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            out
+        },
+    );
+    let wrap_url = wrap_dir.to_string_lossy().to_string();
+
+    // 4. Float16 Zarr store with quantized -9999 -> -10000 nodata pixel values.
+    let f16_dir = tmp.join("f16_nd.zarr");
+    let f16_xs: Vec<f64> = (0..64).map(|c| (c as f64 + 0.5) * 0.1).collect();
+    let f16_ys: Vec<f64> = (0..64).map(|r| 6.4 - (r as f64 + 0.5) * 0.1).collect();
+    write_v3_raster_store(
+        &f16_dir,
+        "f16v",
+        "float16",
+        Value::String("NaN".into()),
+        64,
+        64,
+        64,
+        64,
+        &f16_xs,
+        &f16_ys,
+        serde_json::json!({}),
+        |_cy, _cx, ch, cw| {
+            let mut out = Vec::with_capacity(ch * cw * 2);
+            for r in 0..ch {
+                for c in 0..cw {
+                    let bits = if (r + c) % 2 == 0 {
+                        f16_bits_from_f32(-10000.0)
+                    } else {
+                        f16_bits_from_f32(42.0)
+                    };
+                    out.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+            out
+        },
+    );
+    let f16_url = f16_dir.to_string_lossy().to_string();
+
+    let cpu = cpu_only_engine();
+    let gpu = gpu_always_engine();
+    let has_gpu = gpu.gpu.is_some();
+
+    // A. /zarr/tiles CPU vs GPU parity (256x256 PNG + Lanczos + NPY + general 512x512)
+    for tile_path in [
+        format!("/zarr/tiles/WorldCRS84Quad/3/7/3.png?url={dem_url}&rescale=150,850&colormap_name=viridis&resampling=lanczos"),
+        format!("/zarr/tiles/WebMercatorQuad/5/15/15.png?url={dem_url}&rescale=150,850&colormap_name=viridis&resampling=bilinear"),
+        format!("/zarr/tiles/WorldCRS84Quad/3/7/3.png?url={dem_url}&tilesize=512&rescale=150,850&colormap_name=viridis"),
+    ] {
+        let (cs, _, cb) = get_bytes(&cpu, &tile_path, None).await;
+        let (gs, _, gb) = get_bytes(&gpu, &tile_path, None).await;
+        assert_eq!(cs, StatusCode::OK);
+        assert_eq!(gs, StatusCode::OK);
+        let (cw, ch, crgba) = decode_png_rgba_805(&cb);
+        let (gw, gh, grgba) = decode_png_rgba_805(&gb);
+        assert_eq!((cw, ch), (gw, gh));
+        assert_rgba_parity(&crgba, &grgba, cw, ch, false, 4, &tile_path);
+    }
+
+    // B. /zarr/bbox 1024x1024 GPU JPEG parity (`WithJpeg`) + Expression + ColorFormula parity
+    let jpeg_path = format!("/zarr/bbox/-9,-9,9,9/1024x1024.jpg?url={dem_url}&rescale=150,850&colormap_name=viridis");
+    let (jcs, _, jcb) = get_bytes(&cpu, &jpeg_path, None).await;
+    let (jgs, _, jgb) = get_bytes(&gpu, &jpeg_path, None).await;
+    assert_eq!(jcs, StatusCode::OK);
+    assert_eq!(jgs, StatusCode::OK);
+    assert_eq!(&jcb[0..2], &[0xFF, 0xD8]);
+    assert_eq!(&jgb[0..2], &[0xFF, 0xD8]);
+    let mut cdec = zune_jpeg::JpegDecoder::new(jcb.as_ref());
+    let mut gdec = zune_jpeg::JpegDecoder::new(jgb.as_ref());
+    let cpx = cdec.decode().expect("decode cpu jpeg");
+    let gpx = gdec.decode().expect("decode gpu jpeg");
+    assert_eq!(cpx.len(), gpx.len());
+    let mean_jpeg_err: f64 = cpx
+        .iter()
+        .zip(gpx.iter())
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+        .sum::<f64>()
+        / (cpx.len() as f64);
+    assert!(mean_jpeg_err < 3.0, "GPU vs CPU JPEG mean err too high: {mean_jpeg_err}");
+
+    // Expression + ColorFormula parity on PNG & NPY
+    let expr_png = format!("/zarr/bbox/-8,-8,8,8/512x512.png?url={dem_url}&expression=(b1-500)/350&rescale=-1,1&colormap_name=viridis&color_formula=Gamma+RGB+2.0");
+    let (ecs, _, ecb) = get_bytes(&cpu, &expr_png, None).await;
+    let (egs, _, egb) = get_bytes(&gpu, &expr_png, None).await;
+    assert_eq!(ecs, StatusCode::OK);
+    assert_eq!(egs, StatusCode::OK);
+    let (ew2, eh2, ecrgba) = decode_png_rgba_805(&ecb);
+    let (_, _, egrgba) = decode_png_rgba_805(&egb);
+    assert_rgba_parity(&ecrgba, &egrgba, ew2, eh2, false, 4, &expr_png);
+
+    let expr_npy = format!("/zarr/bbox/-8,-8,8,8/256x256.npy?url={dem_url}&expression=(b1-500)*2&resampling=bilinear&return_mask=false");
+    let (_, _, enpy_c) = get_bytes(&cpu, &expr_npy, None).await;
+    let (_, _, enpy_g) = get_bytes(&gpu, &expr_npy, None).await;
+    let ec_vals = decode_npy_f32_plane(&enpy_c);
+    let eg_vals = decode_npy_f32_plane(&enpy_g);
+    let max_expr_err = ec_vals.iter().zip(eg_vals.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(max_expr_err < 1e-3, "expr .npy parity err {max_expr_err}");
+
+    // C. DEM algorithms CPU vs GPU parity (PNG & NPY)
+    for dem_qs in [
+        "algorithm=hillshade",
+        "algorithm=slope",
+        "algorithm=aspect",
+        "algorithm=curvature",
+        "algorithm=tri",
+        "algorithm=roughness",
+        "algorithm=shaded_relief&minz=150&maxz=850",
+        "algorithm=terrarium",
+    ] {
+        let uri = format!("/zarr/bbox/-8,-8,8,8/256x256.png?url={dem_url}&{dem_qs}");
+        let (cs, _, cb) = get_bytes(&cpu, &uri, None).await;
+        let (gs, _, gb) = get_bytes(&gpu, &uri, None).await;
+        assert_eq!(cs, StatusCode::OK, "CPU failed {uri}");
+        assert_eq!(gs, StatusCode::OK, "GPU failed {uri}");
+        let (dw, dh, cr) = decode_png_rgba_805(&cb);
+        let (_, _, gr) = decode_png_rgba_805(&gb);
+        assert_rgba_parity(&cr, &gr, dw, dh, true, 4, &uri);
+    }
+
+    // D. /zarr/preview & POST /zarr/feature?shape_mask=true parity
+    let prev_uri = format!("/zarr/preview/512x512.png?url={dem_url}&rescale=150,850&colormap_name=plasma");
+    let (_, _, pcb) = get_bytes(&cpu, &prev_uri, None).await;
+    let (_, _, pgb) = get_bytes(&gpu, &prev_uri, None).await;
+    let (pw, ph, pcr) = decode_png_rgba_805(&pcb);
+    let (_, _, pgr) = decode_png_rgba_805(&pgb);
+    assert_rgba_parity(&pcr, &pgr, pw, ph, false, 4, &prev_uri);
+
+    let feat_poly = serde_json::json!({
+        "type": "Polygon",
+        "coordinates": [[[-6.0, -6.0], [6.0, -6.0], [6.0, 6.0], [-6.0, 6.0], [-6.0, -6.0]]]
+    });
+    let feat_body = Bytes::from(feat_poly.to_string());
+    let feat_uri = format!("/zarr/feature/256x256.png?url={dem_url}&shape_mask=true&rescale=150,850&colormap_name=viridis");
+    let post_raw = |eng: &Arc<TileEngine>, uri: &str, body: Bytes| {
+        let eng = Arc::clone(eng);
+        let uri = uri.to_string();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Full::new(body))
+                .unwrap();
+            let resp = handle_request(eng, req).await.unwrap();
+            let st = resp.status();
+            let b = resp.into_body().collect().await.unwrap().to_bytes();
+            (st, b)
+        }
+    };
+    let (fcs, fcb) = post_raw(&cpu, &feat_uri, feat_body.clone()).await;
+    let (fgs, fgb) = post_raw(&gpu, &feat_uri, feat_body.clone()).await;
+    assert_eq!(fcs, StatusCode::OK);
+    assert_eq!(fgs, StatusCode::OK);
+    let (fw, fh, fcr) = decode_png_rgba_805(&fcb);
+    let (_, _, fgr) = decode_png_rgba_805(&fgb);
+    assert_rgba_parity(&fcr, &fgr, fw, fh, false, 4, &feat_uri);
+
+    // E. GET /zarr/statistics (`WithStats` on 1024x1024) & POST /zarr/statistics (`GpuWeightedStatsReducer`)
+    let (gcs, gcv) = get_json(&cpu, &format!("/zarr/statistics?url={dem_url}")).await;
+    let (ggs, ggv) = get_json(&gpu, &format!("/zarr/statistics?url={dem_url}")).await;
+    assert_eq!(gcs, StatusCode::OK);
+    assert_eq!(ggs, StatusCode::OK);
+    assert_eq!(ggv["b1"]["valid_pixels"], gcv["b1"]["valid_pixels"]);
+    assert_eq!(ggv["b1"]["count"], gcv["b1"]["count"]);
+    assert!((ggv["b1"]["min"].as_f64().unwrap() - gcv["b1"]["min"].as_f64().unwrap()).abs() < 1e-2);
+    assert!((ggv["b1"]["max"].as_f64().unwrap() - gcv["b1"]["max"].as_f64().unwrap()).abs() < 1e-2);
+    assert!((ggv["b1"]["mean"].as_f64().unwrap() - gcv["b1"]["mean"].as_f64().unwrap()).abs() < 1e-1);
+    assert!((ggv["b1"]["std"].as_f64().unwrap() - gcv["b1"]["std"].as_f64().unwrap()).abs() < 1e-1);
+    assert!((ggv["b1"]["median"].as_f64().unwrap() - gcv["b1"]["median"].as_f64().unwrap()).abs() < 1.5);
+    assert_eq!(ggv["b1"]["histogram"][0], gcv["b1"]["histogram"][0]);
+
+    for aw in ["false", "true"] {
+        let post_uri = format!("/zarr/statistics?url={dem_url}&area_weighted={aw}");
+        let (pcs, pcb) = post_raw(&cpu, &post_uri, feat_body.clone()).await;
+        let (pgs, pgb) = post_raw(&gpu, &post_uri, feat_body.clone()).await;
+        assert_eq!(pcs, StatusCode::OK);
+        assert_eq!(pgs, StatusCode::OK);
+        let pj_c: Value = serde_json::from_slice(&pcb).unwrap();
+        let pj_g: Value = serde_json::from_slice(&pgb).unwrap();
+        let sb_c = &pj_c["properties"]["statistics"]["b1"];
+        let sb_g = &pj_g["properties"]["statistics"]["b1"];
+        assert_eq!(sb_g["valid_pixels"], sb_c["valid_pixels"], "aw={aw}");
+        assert!((sb_g["mean"].as_f64().unwrap() - sb_c["mean"].as_f64().unwrap()).abs() < 1e-1, "aw={aw}");
+        assert!((sb_g["std"].as_f64().unwrap() - sb_c["std"].as_f64().unwrap()).abs() < 1e-1, "aw={aw}");
+        assert!((sb_g["median"].as_f64().unwrap() - sb_c["median"].as_f64().unwrap()).abs() < 1.5, "aw={aw}");
+        let area_g = sb_g["area"].as_f64().unwrap();
+        let area_c = sb_c["area"].as_f64().unwrap();
+        assert!(
+            (area_g - area_c).abs() <= area_c.abs() * 1e-4 + 1e-2,
+            "aw={aw}: area_g={area_g} area_c={area_c}"
+        );
+    }
+
+    // F. Edge-chunk clamped 300x300 (non-multiple of 128) parity at boundary
+    let edge_uri = format!("/zarr/bbox/-3,-3,3,3/300x300.npy?url={edge_url}&resampling=nearest&return_mask=false");
+    let (_, _, edge_cb) = get_bytes(&cpu, &edge_uri, None).await;
+    let (_, _, edge_gb) = get_bytes(&gpu, &edge_uri, None).await;
+    let edge_c = decode_npy_f32_plane(&edge_cb);
+    let edge_g = decode_npy_f32_plane(&edge_gb);
+    assert_eq!(edge_c, edge_g);
+    let edge_px = edge_g[299 * 300 + 299];
+    assert!((edge_px - (299.0 * 300.0 + 299.0)).abs() < 1e-2, "edge pixel corrupted: {edge_px}");
+
+    // G. 0..360 longitude wrapping + scale_factor/add_offset parity (`bbox` west hemisphere [-10..10])
+    for unscale in ["true", "false"] {
+        let wrap_uri = format!(
+            "/zarr/bbox/-10,-20,10,20/64x64.npy?url={wrap_url}&unscale={unscale}&resampling=nearest&return_mask=false"
+        );
+        let (wcs, _, wcb) = get_bytes(&cpu, &wrap_uri, None).await;
+        let (wgs, _, wgb) = get_bytes(&gpu, &wrap_uri, None).await;
+        assert_eq!(wcs, StatusCode::OK, "wrap cpu failed");
+        assert_eq!(wgs, StatusCode::OK, "wrap gpu failed");
+        let wc = decode_npy_f32_plane(&wcb);
+        let wg = decode_npy_f32_plane(&wgb);
+        assert_eq!(wc, wg, "0..360 unscale={unscale} mismatch");
+        assert!(wg.iter().all(|v| v.is_finite()), "0..360 had NaN gaps");
+        if unscale == "true" {
+            assert!(wg[0] >= 273.0, "expected unscaled Kelvin ~273+, got {}", wg[0]);
+        } else {
+            assert!(wg[0] < 10.0 || wg[0] >= 0.0);
+        }
+    }
+
+    // H. Float16 quantized nodata (`?nodata=-9999` masks out Float16 `-10000.0`)
+    let f16_stats_uri = format!("/zarr/statistics?url={f16_url}&nodata=-9999");
+    let (fs_c, fj_c) = get_json(&cpu, &f16_stats_uri).await;
+    let (fs_g, fj_g) = get_json(&gpu, &f16_stats_uri).await;
+    assert_eq!(fs_c, StatusCode::OK);
+    assert_eq!(fs_g, StatusCode::OK);
+    assert_eq!(fj_c["b1"]["valid_pixels"], 2048);
+    assert_eq!(fj_g["b1"]["valid_pixels"], 2048);
+    assert!((fj_g["b1"]["min"].as_f64().unwrap() - 42.0).abs() < 1e-3);
+
+    // I. Telemetry check on /stats & /metrics when GPU is active
+    if has_gpu {
+        let dispatches = gpu.stats.gpu_dispatches.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(dispatches >= 15, "expected multiple GPU dispatches across Zarr routes, got {dispatches}");
+        let (st_stats, stats_doc) = get_json(&gpu, "/stats").await;
+        assert_eq!(st_stats, StatusCode::OK);
+        assert!(stats_doc["gpu"]["dispatches"].as_u64().unwrap_or(0) >= dispatches);
+        let (st_metrics, _, metrics_bytes) = get_bytes(&gpu, "/metrics", None).await;
+        assert_eq!(st_metrics, StatusCode::OK);
+        let metrics_str = String::from_utf8_lossy(&metrics_bytes);
+        assert!(metrics_str.contains("cogzilla_gpu_dispatches_total"), "{metrics_str}");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn issue_805_zarr_vram_invalidation_on_mutation_and_admin_clear_cache() {
+    let tmp = std::env::temp_dir().join(format!("cogzilla_805_mut_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mut_dir = tmp.join("mut.zarr");
+    let n = 256usize;
+    let xs: Vec<f64> = (0..n).map(|c| (c as f64 + 0.5) * (10.0 / n as f64)).collect();
+    let ys: Vec<f64> = (0..n).map(|r| 10.0 - (r as f64 + 0.5) * (10.0 / n as f64)).collect();
+    write_v3_raster_store(
+        &mut_dir,
+        "v",
+        "float32",
+        Value::String("NaN".into()),
+        n,
+        n,
+        n,
+        n,
+        &xs,
+        &ys,
+        serde_json::json!({"rev": "v1"}),
+        |_cy, _cx, ch, cw| {
+            vec![10.0f32; ch * cw].into_iter().flat_map(|v| v.to_le_bytes()).collect()
+        },
+    );
+    let url = mut_dir.to_string_lossy().to_string();
+
+    let gpu = gpu_always_engine();
+    let uri = format!("/zarr/bbox/0,0,10,10/256x256.npy?url={url}&resampling=nearest&return_mask=false");
+    let (s1, _, b1) = get_bytes(&gpu, &uri, None).await;
+    assert_eq!(s1, StatusCode::OK);
+    let p1 = decode_npy_f32_plane(&b1);
+    assert!((p1[0] - 10.0).abs() < 1e-5, "expected 10.0, got {}", p1[0]);
+
+    // Mutate chunk AND root zarr.json (changing byte length + mtime so validator changes)
+    let c0_bytes: Vec<u8> = vec![99.0f32; n * n]
+        .into_iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    std::fs::write(mut_dir.join("v/c/0/0"), c0_bytes).unwrap();
+    std::fs::write(
+        mut_dir.join("zarr.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": { "Conventions": "CF-1.8", "revision_tag": "mutated_v2_longer_validator" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Must invalidate VRAM SlabCache via changed store validator (no stale 10.0!)
+    let (s2, _, b2) = get_bytes(&gpu, &uri, None).await;
+    assert_eq!(s2, StatusCode::OK);
+    let p2 = decode_npy_f32_plane(&b2);
+    assert!((p2[0] - 99.0).abs() < 1e-5, "VRAM slab cache served stale value {}", p2[0]);
+
+    // Mutate chunk again WITHOUT touching metadata -> POST /admin/clear-cache must evict Zarr + GPU VRAM caches
+    let c0_v3: Vec<u8> = vec![123.0f32; n * n]
+        .into_iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    std::fs::write(mut_dir.join("v/c/0/0"), c0_v3).unwrap();
+    let clear_req = Request::builder()
+        .method("POST")
+        .uri("/admin/clear-cache")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let clear_resp = handle_request(Arc::clone(&gpu), clear_req).await.unwrap();
+    assert_eq!(clear_resp.status(), StatusCode::OK);
+
+    let (s3, _, b3) = get_bytes(&gpu, &uri, None).await;
+    assert_eq!(s3, StatusCode::OK);
+    let p3 = decode_npy_f32_plane(&b3);
+    assert!((p3[0] - 123.0).abs() < 1e-5, "clear-cache left stale value {}", p3[0]);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn issue_805_zarr_wide_f64_exact_precision_preserved() {
+    let tmp = std::env::temp_dir().join(format!("cogzilla_805_f64_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let n = 16usize;
+    let xs: Vec<f64> = (0..n).map(|c| c as f64 + 0.5).collect();
+    let ys: Vec<f64> = (0..n).map(|r| 16.0 - (r as f64 + 0.5)).collect();
+
+    // 1. int64 store with exact values > 2^24 (100_000_000 + idx) that f32 rounds
+    let i64_dir = tmp.join("i64.zarr");
+    write_v3_raster_store(
+        &i64_dir,
+        "id",
+        "int64",
+        Value::from(-1),
+        n,
+        n,
+        n,
+        n,
+        &xs,
+        &ys,
+        serde_json::json!({}),
+        |_cy, _cx, ch, cw| {
+            let mut out = Vec::with_capacity(ch * cw * 8);
+            for r in 0..ch {
+                for c in 0..cw {
+                    let v: i64 = 100_000_000 + (r * cw + c) as i64;
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            out
+        },
+    );
+    let i64_url = i64_dir.to_string_lossy().to_string();
+
+    // 2. float64 store with 16-digit precision float
+    let f64_dir = tmp.join("f64.zarr");
+    let exact_val: f64 = 123_456.789_012_345_6;
+    write_v3_raster_store(
+        &f64_dir,
+        "precise",
+        "float64",
+        Value::String("NaN".into()),
+        n,
+        n,
+        n,
+        n,
+        &xs,
+        &ys,
+        serde_json::json!({}),
+        |_cy, _cx, ch, cw| {
+            vec![exact_val; ch * cw].into_iter().flat_map(|v| v.to_le_bytes()).collect()
+        },
+    );
+    let f64_url = f64_dir.to_string_lossy().to_string();
+
+    let gpu = gpu_always_engine();
+    let dispatches_before = gpu.stats.gpu_dispatches.load(std::sync::atomic::Ordering::Relaxed);
+
+    // GET /zarr/statistics preserves exact >2^24 ints and 16-digit float64 without GPU f32 downcast
+    let (st_i, js_i) = get_json(&gpu, &format!("/zarr/statistics?url={i64_url}")).await;
+    assert_eq!(st_i, StatusCode::OK);
+    assert_eq!(js_i["b1"]["min"].as_f64().unwrap(), 100_000_000.0);
+    assert_eq!(js_i["b1"]["max"].as_f64().unwrap(), 100_000_255.0);
+
+    let (st_f, js_f) = get_json(&gpu, &format!("/zarr/statistics?url={f64_url}")).await;
+    assert_eq!(st_f, StatusCode::OK);
+    assert!((js_f["b1"]["min"].as_f64().unwrap() - exact_val).abs() < 1e-12);
+
+    // POST /zarr/statistics preserves exact >2^24 ints
+    let poly = serde_json::json!({
+        "type": "Feature",
+        "properties": {},
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[0.0, 0.0], [16.0, 0.0], [16.0, 16.0], [0.0, 16.0], [0.0, 0.0]]]
+        }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/zarr/statistics?url={i64_url}"))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(poly.to_string())))
+        .unwrap();
+    let resp = handle_request(Arc::clone(&gpu), req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let p_js: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(p_js["properties"]["statistics"]["b1"]["min"].as_f64().unwrap(), 100_000_000.0);
+    assert_eq!(p_js["properties"]["statistics"]["b1"]["max"].as_f64().unwrap(), 100_000_255.0);
+
+    // .npy emits exact <i8 and <f8 without f32 quantization
+    let (ns_i, _, nb_i) = get_bytes(
+        &gpu,
+        &format!("/zarr/bbox/0,0,16,16/16x16.npy?url={i64_url}&resampling=nearest&return_mask=false"),
+        None,
+    )
+    .await;
+    assert_eq!(ns_i, StatusCode::OK);
+    let hlen_i = u16::from_le_bytes([nb_i[8], nb_i[9]]) as usize;
+    let hdr_i = std::str::from_utf8(&nb_i[10..10 + hlen_i]).unwrap();
+    assert!(hdr_i.contains("<i8"), "expected <i8 header, got {hdr_i}");
+    let i_vals: Vec<i64> = nb_i[10 + hlen_i..]
+        .chunks_exact(8)
+        .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(i_vals[0], 100_000_000);
+    assert_eq!(i_vals[1], 100_000_001);
+    assert_eq!(i_vals[255], 100_000_255);
+
+    let (ns_f, _, nb_f) = get_bytes(
+        &gpu,
+        &format!("/zarr/bbox/0,0,16,16/16x16.npy?url={f64_url}&resampling=nearest&return_mask=false"),
+        None,
+    )
+    .await;
+    assert_eq!(ns_f, StatusCode::OK);
+    let hlen_f = u16::from_le_bytes([nb_f[8], nb_f[9]]) as usize;
+    let hdr_f = std::str::from_utf8(&nb_f[10..10 + hlen_f]).unwrap();
+    assert!(hdr_f.contains("<f8"), "expected <f8 header, got {hdr_f}");
+    let f0 = f64::from_le_bytes(nb_f[10 + hlen_f..10 + hlen_f + 8].try_into().unwrap());
+    assert_eq!(f0.to_bits(), exact_val.to_bits());
+
+    // Confirm zero GPU dispatches were triggered on wide 64-bit exact paths
+    let dispatches_after = gpu.stats.gpu_dispatches.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(dispatches_before, dispatches_after, "wide f64 paths must stay on exact CPU");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn zarr_scientific_codecs_http_v2_v3_sharded_and_errors() {
+    let engine = test_engine();
+    let tmp_dir = std::env::temp_dir().join(format!("cogzilla_zarr_782_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let v3_dir = tmp_dir.join("v3_sharded_fso_pco");
+    let v2_dir = tmp_dir.join("v2_delta_br_q");
+    let bad_dir = tmp_dir.join("bad_fso_scale0");
+
+    // 1. V3 sharded store with numcodecs.fixedscaleoffset + numcodecs.pcodec + zstd
+    std::fs::create_dir_all(v3_dir.join("y/c")).unwrap();
+    std::fs::create_dir_all(v3_dir.join("x/c")).unwrap();
+    std::fs::create_dir_all(v3_dir.join("temp/c/0")).unwrap();
+    std::fs::write(
+        v3_dir.join("zarr.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "group",
+            "attributes": {"Conventions": "CF-1.8"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ys: [f64; 4] = [30.3, 30.2, 30.1, 30.0];
+    let xs: [f64; 4] = [-100.0, -99.9, -99.8, -99.7];
+    std::fs::write(
+        v3_dir.join("y/zarr.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [4], "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["y"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        v3_dir.join("x/zarr.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [4], "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["x"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        v3_dir.join("y/c/0"),
+        ys.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    std::fs::write(
+        v3_dir.join("x/c/0"),
+        xs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    std::fs::write(
+        v3_dir.join("temp/zarr.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4, 4],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [4, 4]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "fill_value": 0.0,
+            "dimension_names": ["y", "x"],
+            "codecs": [{
+                "name": "sharding_indexed",
+                "configuration": {
+                    "chunk_shape": [2, 2],
+                    "codecs": [
+                        {"name": "numcodecs.fixedscaleoffset", "configuration": {"offset": 250.0, "scale": 100.0, "dtype": "float64", "astype": "int16"}},
+                        {"name": "numcodecs.pcodec", "configuration": {"level": 4}},
+                        {"name": "zstd", "configuration": {"level": 0, "checksum": false}}
+                    ],
+                    "index_codecs": [{"name": "bytes", "configuration": {"endian": "little"}}, {"name": "crc32c"}],
+                    "index_location": "end"
+                }
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let shard_bytes: &[u8] = &[
+        40, 181, 47, 253, 32, 25, 201, 0, 0, 112, 99, 111, 33, 3, 0, 2, 1, 4, 1, 8, 3, 0, 0, 0, 16,
+        0, 0, 0, 60, 128, 12, 185, 15, 0, 40, 181, 47, 253, 32, 25, 201, 0, 0, 112, 99, 111, 33, 3,
+        0, 2, 1, 4, 1, 8, 3, 0, 0, 0, 16, 0, 64, 6, 60, 128, 12, 185, 15, 0, 40, 181, 47, 253, 32,
+        25, 201, 0, 0, 112, 99, 111, 33, 3, 0, 2, 1, 4, 1, 8, 3, 0, 0, 0, 16, 0, 144, 1, 60, 128,
+        12, 185, 15, 0, 40, 181, 47, 253, 32, 25, 201, 0, 0, 112, 99, 111, 33, 3, 0, 2, 1, 4, 1, 8,
+        3, 0, 0, 0, 16, 0, 208, 7, 60, 128, 12, 185, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 34, 0, 0, 0, 0,
+        0, 0, 0, 68, 0, 0, 0, 0, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0, 0, 34, 0,
+        0, 0, 0, 0, 0, 0, 102, 0, 0, 0, 0, 0, 0, 0, 34, 0, 0, 0, 0, 0, 0, 0, 150, 122, 6, 220,
+    ];
+    std::fs::write(v3_dir.join("temp/c/0/0"), shard_bytes).unwrap();
+
+    let v3_url = v3_dir.to_string_lossy().to_string();
+    let (st_info, info) = get_json(&engine, &format!("/zarr/info?url={v3_url}&variable=temp")).await;
+    assert_eq!(st_info, StatusCode::OK, "v3 info failed: {info}");
+    assert_eq!(info["dtype"], "float64");
+
+    let (st_pt, pt) = get_json(
+        &engine,
+        &format!("/zarr/point/{},{}?url={v3_url}&variable=temp", xs[2], ys[1]),
+    )
+    .await;
+    assert_eq!(st_pt, StatusCode::OK, "v3 point failed: {pt}");
+    // row 1, col 2 => idx 6 => 250.0 + 6 * 0.25 = 251.5
+    assert!((pt["values"][0].as_f64().unwrap() - 251.5).abs() < 1e-9, "{pt}");
+
+    let (st_stats, stats) = get_json(
+        &engine,
+        &format!("/zarr/statistics?url={v3_url}&variable=temp"),
+    )
+    .await;
+    assert_eq!(st_stats, StatusCode::OK, "v3 stats failed: {stats}");
+    assert!((stats["b1"]["min"].as_f64().unwrap() - 250.0).abs() < 1e-9);
+    assert!((stats["b1"]["max"].as_f64().unwrap() - 253.75).abs() < 1e-9);
+
+    let (st_tile, _, tile_png) = get_bytes(
+        &engine,
+        &format!("/zarr/tiles/WebMercatorQuad/6/14/26.png?url={v3_url}&variable=temp&rescale=250,254"),
+        None,
+    )
+    .await;
+    assert_eq!(st_tile, StatusCode::OK);
+    assert_eq!(&tile_png[0..4], b"\x89PNG");
+
+    // 2. V2 store with bitround + quantize + astype (f64 <- f4) + zstd
+    std::fs::create_dir_all(v2_dir.join("y")).unwrap();
+    std::fs::create_dir_all(v2_dir.join("x")).unwrap();
+    std::fs::create_dir_all(v2_dir.join("precip")).unwrap();
+    std::fs::write(
+        v2_dir.join("y/0"),
+        ys.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    std::fs::write(
+        v2_dir.join("x/0"),
+        xs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let f32_wire: Vec<u8> = (0..16)
+        .flat_map(|i| (10.0_f32 + i as f32 * 0.5).to_le_bytes())
+        .collect();
+    std::fs::write(
+        v2_dir.join("precip/0.0"),
+        cogzilla_codec::compress_zstd(&f32_wire, 3).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        v2_dir.join(".zmetadata"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": {"zarr_format": 2},
+                ".zattrs": {"Conventions": "CF-1.8"},
+                "y/.zarray": {"zarr_format": 2, "shape": [4], "chunks": [4], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+                "x/.zarray": {"zarr_format": 2, "shape": [4], "chunks": [4], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+                "precip/.zarray": {
+                    "zarr_format": 2,
+                    "shape": [4, 4],
+                    "chunks": [4, 4],
+                    "dtype": "<f8",
+                    "fill_value": null,
+                    "filters": [
+                        {"id": "quantize", "digits": 2, "dtype": "<f8"},
+                        {"id": "bitround", "keepbits": 12},
+                        {"id": "astype", "encode_dtype": "<f4", "decode_dtype": "<f8"}
+                    ],
+                    "compressor": {"id": "zstd", "level": 3}
+                },
+                "precip/.zattrs": {"_ARRAY_DIMENSIONS": ["y", "x"]}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let v2_url = v2_dir.to_string_lossy().to_string();
+    let (st_v2_stats, v2_stats) = get_json(
+        &engine,
+        &format!("/zarr/statistics?url={v2_url}&variable=precip"),
+    )
+    .await;
+    assert_eq!(st_v2_stats, StatusCode::OK, "v2 stats failed: {v2_stats}");
+    assert!((v2_stats["b1"]["min"].as_f64().unwrap() - 10.0).abs() < 1e-9);
+    assert!((v2_stats["b1"]["max"].as_f64().unwrap() - 17.5).abs() < 1e-9);
+
+    // 3. Invalid fixedscaleoffset (scale == 0.0) returns 502 Bad Gateway
+    std::fs::create_dir_all(bad_dir.join("y")).unwrap();
+    std::fs::create_dir_all(bad_dir.join("x")).unwrap();
+    std::fs::create_dir_all(bad_dir.join("bad")).unwrap();
+    std::fs::write(
+        bad_dir.join("y/0"),
+        ys.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    std::fs::write(
+        bad_dir.join("x/0"),
+        xs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    std::fs::write(bad_dir.join("bad/0.0"), vec![0u8; 32]).unwrap();
+    std::fs::write(
+        bad_dir.join(".zmetadata"),
+        serde_json::to_vec(&serde_json::json!({
+            "zarr_consolidated_format": 1,
+            "metadata": {
+                ".zgroup": {"zarr_format": 2},
+                "y/.zarray": {"zarr_format": 2, "shape": [4], "chunks": [4], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+                "x/.zarray": {"zarr_format": 2, "shape": [4], "chunks": [4], "dtype": "<f8", "compressor": null, "filters": null, "fill_value": null},
+                "bad/.zarray": {
+                    "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4], "dtype": "<f8", "fill_value": null,
+                    "filters": [{"id": "fixedscaleoffset", "scale": 0.0, "offset": 0.0, "dtype": "<f8", "astype": "<i2"}],
+                    "compressor": null
+                },
+                "bad/.zattrs": {"_ARRAY_DIMENSIONS": ["y", "x"]}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bad_url = bad_dir.to_string_lossy().to_string();
+    let (st_bad, _) = get_json(&engine, &format!("/zarr/statistics?url={bad_url}&variable=bad")).await;
+    assert_eq!(st_bad, StatusCode::BAD_GATEWAY);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

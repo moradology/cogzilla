@@ -235,6 +235,440 @@ async fn asset_intersects_tile(
     }
 }
 
+fn wgs84_boxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+fn combine_epoch_bboxes(
+    per_epoch: &[[f64; 4]],
+    mode: crate::stac::EpochFootprintMode,
+) -> Result<[f64; 4], EngineError> {
+    let mut acc = match mode {
+        crate::stac::EpochFootprintMode::Intersection => [
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+        ],
+        crate::stac::EpochFootprintMode::Union => [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ],
+    };
+    for b in per_epoch {
+        match mode {
+            crate::stac::EpochFootprintMode::Intersection => {
+                acc[0] = acc[0].max(b[0]);
+                acc[1] = acc[1].max(b[1]);
+                acc[2] = acc[2].min(b[2]);
+                acc[3] = acc[3].min(b[3]);
+            }
+            crate::stac::EpochFootprintMode::Union => {
+                acc[0] = acc[0].min(b[0]);
+                acc[1] = acc[1].min(b[1]);
+                acc[2] = acc[2].max(b[2]);
+                acc[3] = acc[3].max(b[3]);
+            }
+        }
+    }
+    if !acc.iter().all(|v| v.is_finite()) || acc[0] >= acc[2] || acc[1] >= acc[3] {
+        return Err(EngineError::NotFound(
+            "multi-epoch STAC items have no spatial overlap".into(),
+        ));
+    }
+    Ok(acc)
+}
+
+async fn compute_epochs_wgs84_bounds(
+    engine: &TileEngine,
+    items: &[Arc<StacItem>],
+    pre_resolved: Option<(
+        &[StacRasterAsset],
+        &[usize],
+        &[usize],
+        crate::stac::EpochFootprintMode,
+    )>,
+    pq: &ParsedQuery,
+) -> Result<[f64; 4], EngineError> {
+    if items.len() <= 1 {
+        let item = items
+            .first()
+            .ok_or_else(|| EngineError::BadRequest("missing STAC item".into()))?;
+        if let Some(b) = item.bbox {
+            return Ok(b);
+        }
+        let union_bounds = |assets: &[StacRasterAsset]| -> Result<[f64; 4], EngineError> {
+            let mut acc = [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            for asset in assets {
+                let b = asset.wgs84_bounds(engine)?;
+                acc[0] = acc[0].min(b[0]);
+                acc[1] = acc[1].min(b[1]);
+                acc[2] = acc[2].max(b[2]);
+                acc[3] = acc[3].max(b[3]);
+            }
+            if !acc.iter().all(|v| v.is_finite()) {
+                return Err(EngineError::BadRequest("STAC item has no valid bounds".into()));
+            }
+            Ok(acc)
+        };
+        if let Some((a, _, _, _)) = pre_resolved {
+            return union_bounds(a);
+        }
+        let names: Vec<String> = if pq.assets.is_empty() && pq.expr_raw.is_none() {
+            item.assets.keys().take(16).cloned().collect()
+        } else {
+            select_stac_asset_names(item, &pq.assets, pq.expr_raw.as_deref())?
+        };
+        let slot_opts = stac_zarr_slot_opts(pq, &names);
+        let (_, resolved, _) = resolve_stac_assets_poly(
+            engine,
+            item,
+            &names,
+            &slot_opts,
+            pq.zarr_variable.as_deref(),
+            pq.zarr_group.as_deref(),
+            &pq.zarr_sel,
+            pq.zarr_decode_times,
+            None,
+            None,
+            false,
+        )
+        .await?;
+        let owned = resolved.as_polymorphic();
+        return union_bounds(&owned);
+    }
+
+    let (mode, referenced_epochs) = if let Some((_, _, refs, mode)) = pre_resolved {
+        (mode, refs.to_vec())
+    } else if !pq.assets.is_empty() || pq.expr_raw.is_some() {
+        let plan = crate::stac::plan_multi_epoch_stac(
+            items,
+            &pq.asset_entries,
+            &pq.asset_bidx_by_name,
+            pq.expr_raw.as_deref(),
+            &pq.bidx,
+        )?;
+        (plan.footprint_mode, plan.referenced_epochs)
+    } else {
+        (
+            crate::stac::EpochFootprintMode::Intersection,
+            (1..=items.len()).collect(),
+        )
+    };
+
+    let mut per_epoch = Vec::with_capacity(referenced_epochs.len());
+    for epoch in referenced_epochs {
+        let item = &items[epoch - 1];
+        if let Some(b) = item.bbox {
+            per_epoch.push(b);
+            continue;
+        }
+        let mut acc = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let mut found_any = false;
+        if let Some((assets, epochs, _, _)) = pre_resolved {
+            for (asset, &ep) in assets.iter().zip(epochs) {
+                if ep == epoch {
+                    let b = asset.wgs84_bounds(engine)?;
+                    acc[0] = acc[0].min(b[0]);
+                    acc[1] = acc[1].min(b[1]);
+                    acc[2] = acc[2].max(b[2]);
+                    acc[3] = acc[3].max(b[3]);
+                    found_any = true;
+                }
+            }
+        }
+        if !found_any {
+            let names: Vec<String> = item.assets.keys().take(16).cloned().collect();
+            let slot_opts = stac_zarr_slot_opts(pq, &names);
+            let (_, resolved, _) = resolve_stac_assets_poly(
+                engine,
+                item,
+                &names,
+                &slot_opts,
+                pq.zarr_variable.as_deref(),
+                pq.zarr_group.as_deref(),
+                &pq.zarr_sel,
+                pq.zarr_decode_times,
+                None,
+                None,
+                false,
+            )
+            .await?;
+            for asset in &resolved.as_polymorphic() {
+                let b = asset.wgs84_bounds(engine)?;
+                acc[0] = acc[0].min(b[0]);
+                acc[1] = acc[1].min(b[1]);
+                acc[2] = acc[2].max(b[2]);
+                acc[3] = acc[3].max(b[3]);
+                found_any = true;
+            }
+        }
+        if !found_any || !acc.iter().all(|v| v.is_finite()) {
+            return Err(EngineError::BadRequest(format!(
+                "STAC epoch t{epoch} has no valid bounds"
+            )));
+        }
+        per_epoch.push(acc);
+    }
+    combine_epoch_bboxes(&per_epoch, mode)
+}
+
+fn check_epochs_intersect_wgs84(
+    engine: &TileEngine,
+    items: &[Arc<StacItem>],
+    assets: &[StacRasterAsset],
+    slot_epochs: &[usize],
+    referenced_epochs: &[usize],
+    footprint_mode: crate::stac::EpochFootprintMode,
+    query_wgs: [f64; 4],
+) -> Result<(), EngineError> {
+    if items.len() <= 1 {
+        return Ok(());
+    }
+    let mut epoch_hit = vec![false; referenced_epochs.len()];
+    for (idx, asset) in assets.iter().enumerate() {
+        let ep = slot_epochs.get(idx).copied().unwrap_or(1);
+        let Some(pos) = referenced_epochs.iter().position(|&e| e == ep) else {
+            continue;
+        };
+        if epoch_hit[pos] {
+            continue;
+        }
+        if let Ok(b) = asset.wgs84_bounds(engine)
+            && wgs84_boxes_intersect(b, query_wgs)
+        {
+            epoch_hit[pos] = true;
+        }
+    }
+    let ok = match footprint_mode {
+        crate::stac::EpochFootprintMode::Intersection => {
+            !epoch_hit.is_empty() && epoch_hit.iter().all(|&h| h)
+        }
+        crate::stac::EpochFootprintMode::Union => epoch_hit.iter().any(|&h| h),
+    };
+    if !ok {
+        return Err(EngineError::NotFound(
+            "query bounds are outside multi-epoch STAC overlap".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn check_epochs_intersect_tile(
+    engine: &TileEngine,
+    assets: &[StacRasterAsset],
+    slot_epochs: &[usize],
+    referenced_epochs: &[usize],
+    footprint_mode: crate::stac::EpochFootprintMode,
+    tms: &str,
+    coord: TileCoord,
+    buffer: f32,
+    tile_size: u32,
+    dst_crs: &cogzilla_proj::CrsModel,
+    tile_bbox: [f64; 4],
+) -> Result<bool, EngineError> {
+    let mut epoch_hit = vec![false; referenced_epochs.len()];
+    let mut any_intersects = false;
+    for (idx, asset) in assets.iter().enumerate() {
+        if asset_intersects_tile(engine, asset, tms, coord, buffer, tile_size, dst_crs, tile_bbox)
+            .await?
+        {
+            any_intersects = true;
+            let ep = slot_epochs.get(idx).copied().unwrap_or(1);
+            if let Some(pos) = referenced_epochs.iter().position(|&e| e == ep) {
+                epoch_hit[pos] = true;
+            }
+            if footprint_mode == crate::stac::EpochFootprintMode::Union {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(match footprint_mode {
+        crate::stac::EpochFootprintMode::Intersection => {
+            !epoch_hit.is_empty() && epoch_hit.iter().all(|&h| h)
+        }
+        crate::stac::EpochFootprintMode::Union => any_intersects,
+    })
+}
+
+struct ResolvedStacRaw {
+    items: Vec<Arc<StacItem>>,
+    names: Vec<String>,
+    resolved: ResolvedAssets,
+    rewritten_expr: Option<String>,
+    plan: Option<crate::stac::MultiEpochPlan>,
+    slot_epochs: Vec<usize>,
+    referenced_epochs: Vec<usize>,
+    footprint_mode: crate::stac::EpochFootprintMode,
+}
+
+async fn resolve_stac_epochs_raw(
+    engine: &TileEngine,
+    stac_source: &StacSource,
+    pq: &ParsedQuery,
+    expr_raw: Option<&str>,
+    nodata: Option<f32>,
+    require_pinned: bool,
+) -> Result<ResolvedStacRaw, EngineError> {
+    let items = stac_source.load_epochs(engine).await?;
+    if items.len() == 1 {
+        let (names, resolved, rewritten_expr) =
+            resolve_stac_poly(engine, &items[0], pq, expr_raw, nodata, require_pinned).await?;
+        let slot_epochs = vec![1usize; names.len()];
+        return Ok(ResolvedStacRaw {
+            items,
+            names,
+            resolved,
+            rewritten_expr,
+            plan: None,
+            slot_epochs,
+            referenced_epochs: vec![1],
+            footprint_mode: crate::stac::EpochFootprintMode::Union,
+        });
+    }
+    let plan = crate::stac::plan_multi_epoch_stac(
+        &items,
+        &pq.asset_entries,
+        &pq.asset_bidx_by_name,
+        expr_raw,
+        &pq.bidx,
+    )?;
+    let resolved = crate::stac::open_multi_epoch_assets(
+        engine,
+        &items,
+        &plan,
+        pq.zarr_variable.as_deref(),
+        pq.zarr_group.as_deref(),
+        &pq.zarr_sel,
+        pq.zarr_decode_times,
+        nodata,
+        require_pinned,
+    )
+    .await?;
+    let slot_epochs: Vec<usize> = plan.selections.iter().map(|s| s.epoch_1based).collect();
+    let names = plan.qualified_names.clone();
+    let rewritten_expr = plan.rewritten_expr.clone();
+    let referenced_epochs = plan.referenced_epochs.clone();
+    let footprint_mode = plan.footprint_mode;
+    Ok(ResolvedStacRaw {
+        items,
+        names,
+        resolved,
+        rewritten_expr,
+        plan: Some(plan),
+        slot_epochs,
+        referenced_epochs,
+        footprint_mode,
+    })
+}
+
+struct ResolvedStacExpanded {
+    items: Vec<Arc<StacItem>>,
+    names: Vec<String>,
+    assets: Vec<StacRasterAsset>,
+    slot_bands: Option<Vec<u16>>,
+    slot_epochs: Vec<usize>,
+    referenced_epochs: Vec<usize>,
+    footprint_mode: crate::stac::EpochFootprintMode,
+    slot_descriptions: Option<Vec<String>>,
+    selection_opts: Vec<(Option<String>, Option<Vec<u16>>)>,
+    rewritten_expr: Option<String>,
+}
+
+async fn resolve_stac_epochs_for_render(
+    engine: &TileEngine,
+    stac_source: &StacSource,
+    pq: &mut ParsedQuery,
+    stac_prefix: &str,
+    require_pinned: bool,
+) -> Result<ResolvedStacExpanded, EngineError> {
+    let raw = resolve_stac_epochs_raw(
+        engine,
+        stac_source,
+        pq,
+        pq.expr_raw.as_deref(),
+        pq.nodata,
+        require_pinned,
+    )
+    .await?;
+    if raw.items.len() == 1 {
+        let rewritten_expr = if stac_prefix != "stac" {
+            pq.expr_raw.clone()
+        } else {
+            raw.rewritten_expr
+        };
+        let selection_opts = stac_entry_options(pq, &raw.names);
+        let (assets, slot_bands) = expand_stac_asset_bidx(
+            pq,
+            &raw.names,
+            raw.resolved.as_polymorphic(),
+            rewritten_expr.clone(),
+            stac_prefix == "stac",
+        )?;
+        let slot_epochs = vec![1usize; assets.len()];
+        return Ok(ResolvedStacExpanded {
+            items: raw.items,
+            names: raw.names,
+            assets,
+            slot_bands,
+            slot_epochs,
+            referenced_epochs: vec![1],
+            footprint_mode: crate::stac::EpochFootprintMode::Union,
+            slot_descriptions: None,
+            selection_opts,
+            rewritten_expr: pq.expr_raw.clone(),
+        });
+    }
+    let plan = raw.plan.expect("multi-epoch plan present");
+    let selection_opts: Vec<(Option<String>, Option<Vec<u16>>)> = plan
+        .selections
+        .iter()
+        .map(|s| (s.own_expr.clone(), s.explicit_bidx.clone()))
+        .collect();
+    let pre_assets = raw.resolved.as_polymorphic();
+    let slot_epochs =
+        crate::stac::multi_epoch_slot_epochs(&plan, &pre_assets, pq.asset_as_band);
+    let expr_orig = pq.expr_raw.take();
+    let (assets, slot_bands, rewritten_expr, slot_descriptions) =
+        crate::stac::finalize_multi_epoch_expr(
+            &raw.items,
+            &plan,
+            pre_assets,
+            expr_orig.as_deref(),
+            pq.asset_as_band,
+        )?;
+    pq.expr_raw = rewritten_expr.clone();
+    pq.asset_exprs.clear();
+    pq.asset_bidx.clear();
+    if rewritten_expr.is_some() || plan.selections.iter().any(|s| s.explicit_bidx.is_some()) {
+        pq.bidx.clear();
+    }
+    Ok(ResolvedStacExpanded {
+        items: raw.items,
+        names: raw.names,
+        assets,
+        slot_bands,
+        slot_epochs,
+        referenced_epochs: raw.referenced_epochs,
+        footprint_mode: raw.footprint_mode,
+        slot_descriptions: Some(slot_descriptions),
+        selection_opts,
+        rewritten_expr,
+    })
+}
+
 /// Extra context for `/stac/*` (and pgSTAC item routes forwarded through it).
 pub(super) struct StacContext<'a> {
     pub(super) prefix: &'a str,
@@ -271,20 +705,50 @@ where
         pgstac_item_extent,
     } = stac;
     let stac_x_assets = pq.assets.clone();
-    let stac_url_hdr = pq.urls.first().cloned();
-    // An item read from pgSTAC is held here; one named by `url` is in the cache by then.
+    let stac_urls_hdr = pq.urls.clone();
+    // An item read from pgSTAC is held here; items named by `url` are in the cache by then.
     let stac_item_hdr = pgstac_item.clone();
     let stac_req_assets = pq.assets.clone();
+    let stac_req_entries = pq.asset_entries.clone();
+    let stac_req_bidx_by_name = pq.asset_bidx_by_name.clone();
+    let stac_req_bidx = pq.bidx.clone();
     let stac_req_expr = pq.expr_raw.clone();
     let stac_array = array_asked(&pq, sub.last());
+    let stac_has_typed_retype = matches!(stac_array, Some(ArrayAsked::Typed(..)));
     let attach_resolved_stac_assets = |resp: &mut super::Resp| {
         if !resp.status().is_success() {
             return;
         }
-        let item = stac_item_hdr
-            .clone()
-            .or_else(|| stac_url_hdr.as_ref().and_then(|u| engine.stac_cache.get(u).map(|item| item.value().clone())));
-        if let Some(item) = item
+        if let Some(item) = stac_item_hdr.clone() {
+            if let Ok(names) = crate::stac::select_stac_asset_names(
+                &item,
+                &stac_req_assets,
+                stac_req_expr.as_deref(),
+            ) {
+                attach_x_assets(resp, &names);
+            }
+            return;
+        }
+        if stac_urls_hdr.len() > 1 {
+            let items: Vec<Arc<StacItem>> = stac_urls_hdr
+                .iter()
+                .filter_map(|u| engine.stac_cache.get(u).map(|it| it.value().clone()))
+                .collect();
+            if items.len() == stac_urls_hdr.len()
+                && let Ok(plan) = crate::stac::plan_multi_epoch_stac(
+                    &items,
+                    &stac_req_entries,
+                    &stac_req_bidx_by_name,
+                    stac_req_expr.as_deref(),
+                    &stac_req_bidx,
+                )
+            {
+                attach_x_assets(resp, &plan.qualified_names);
+            }
+            return;
+        }
+        if let Some(u) = stac_urls_hdr.first()
+            && let Some(item) = engine.stac_cache.get(u).map(|it| it.value().clone())
             && let Ok(names) = crate::stac::select_stac_asset_names(
                 &item,
                 &stac_req_assets,
@@ -297,7 +761,10 @@ where
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
     let stac_source = match pgstac_item.take() {
         Some(item) => StacSource::Item(item),
-        None => StacSource::Url(pq.urls.first().cloned()),
+        None => match StacSource::from_urls(pq.urls.clone()) {
+            Ok(src) => src,
+            Err(e) => return error_to_http_response(&e),
+        },
     };
     if (method == Method::POST && sub == ["statistics"])
         || (method == Method::GET && sub == ["statistics"] && pq.zones_url.is_some())
@@ -321,33 +788,27 @@ where
     let res: Result<(Bytes, &'static str), EngineError> = match (method.clone(), sub) {
         // GET /stac/assets?url=item.json
         (Method::GET, ["assets"]) => async {
-            let item = stac_source.load(&engine).await?;
-            let keys: Vec<&String> = item.assets.keys().collect();
+            let items = stac_source.load_epochs(&engine).await?;
+            let keys: Vec<String> = if items.len() <= 1 {
+                items[0].assets.keys().cloned().collect()
+            } else {
+                let mut out = Vec::new();
+                for (idx, item) in items.iter().enumerate() {
+                    let e = idx + 1;
+                    for k in item.assets.keys() {
+                        out.push(format!("t{e}:{k}"));
+                    }
+                }
+                out
+            };
             Ok((Bytes::from(serde_json::json!(keys).to_string()), "application/json"))
         }
         .await,
 
         // GET /stac/bounds?url=item.json
         (Method::GET, ["bounds"]) => async {
-            let item = stac_source.load(&engine).await?;
-            let bounds = if let Some(b) = item.bbox {
-                b
-            } else {
-                let (_, resolved, _) =
-                    resolve_stac_poly(&engine, &item, &pq, None, None, false).await?;
-                let mut acc = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-                for asset in &resolved.as_polymorphic() {
-                    let b = asset.wgs84_bounds(&engine)?;
-                    acc[0] = acc[0].min(b[0]);
-                    acc[1] = acc[1].min(b[1]);
-                    acc[2] = acc[2].max(b[2]);
-                    acc[3] = acc[3].max(b[3]);
-                }
-                if !acc.iter().all(|v| v.is_finite()) {
-                    return Err(EngineError::BadRequest("STAC item has no valid bounds".into()));
-                }
-                acc
-            };
+            let items = stac_source.load_epochs(&engine).await?;
+            let bounds = compute_epochs_wgs84_bounds(&engine, &items, None, &pq).await?;
             let bounds = if let Some((ref dst, _)) = pq.bounds_crs {
                 reproject_wgs84_bounds(bounds, dst)?
             } else {
@@ -360,11 +821,9 @@ where
 
         // GET /stac/info?url=item.json&assets=...
         (Method::GET, ["info"]) => async {
-            let item = stac_source.load(&engine).await?;
-            let (names, resolved, _) =
-                resolve_stac_poly(&engine, &item, &pq, None, None, false).await?;
+            let raw = resolve_stac_epochs_raw(&engine, &stac_source, &pq, None, None, false).await?;
             let mut map = serde_json::Map::new();
-            for (name, asset) in names.into_iter().zip(resolved.as_polymorphic()) {
+            for (name, asset) in raw.names.into_iter().zip(raw.resolved.as_polymorphic()) {
                 map.insert(name, asset_info_json(&engine, &asset, pq.bounds_crs.as_ref())?);
             }
             Ok((Bytes::from(serde_json::Value::Object(map).to_string()), "application/json"))
@@ -373,20 +832,38 @@ where
 
         // GET /stac/info.geojson?url=item.json&assets=...
         (Method::GET, ["info.geojson"]) => async {
-            let item = stac_source.load(&engine).await?;
-            let (names, resolved, _) =
-                resolve_stac_poly(&engine, &item, &pq, None, None, false).await?;
+            let raw = resolve_stac_epochs_raw(&engine, &stac_source, &pq, None, None, false).await?;
+            let assets = raw.resolved.as_polymorphic();
             let mut props = serde_json::Map::new();
-            for (name, asset) in names.into_iter().zip(resolved.as_polymorphic()) {
-                props.insert(name, asset_info_json(&engine, &asset, pq.bounds_crs.as_ref())?);
+            for (name, asset) in raw.names.iter().zip(&assets) {
+                props.insert(name.clone(), asset_info_json(&engine, asset, pq.bounds_crs.as_ref())?);
             }
-            let geom = item.geometry.clone().unwrap_or_else(|| {
-                let b = item.bbox.unwrap_or([-180.0, -90.0, 180.0, 90.0]);
+            let geom = if raw.items.len() == 1 {
+                raw.items[0].geometry.clone().unwrap_or_else(|| {
+                    let b = raw.items[0].bbox.unwrap_or([-180.0, -90.0, 180.0, 90.0]);
+                    serde_json::json!({
+                        "type": "Polygon",
+                        "coordinates": [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]], [b[0], b[1]]]]
+                    })
+                })
+            } else {
+                let b = compute_epochs_wgs84_bounds(
+                    &engine,
+                    &raw.items,
+                    Some((
+                        &assets,
+                        &raw.slot_epochs,
+                        &raw.referenced_epochs,
+                        raw.footprint_mode,
+                    )),
+                    &pq,
+                )
+                .await?;
                 serde_json::json!({
                     "type": "Polygon",
                     "coordinates": [[[b[0], b[1]], [b[2], b[1]], [b[2], b[3]], [b[0], b[3]], [b[0], b[1]]]]
                 })
-            });
+            };
             let feat = serde_json::json!({
                 "type": "Feature",
                 "geometry": geom,
@@ -398,13 +875,19 @@ where
 
         // GET /stac/asset_statistics (per-asset dict: {asset: {b1: ...}})
         (Method::GET, ["asset_statistics"]) => async {
-            let item = stac_source.load(&engine).await?;
-            let (names, resolved, _) =
-                resolve_stac_poly(&engine, &item, &pq, None, pq.nodata, true).await?;
-            let assets = resolved.as_polymorphic();
+            let raw = resolve_stac_epochs_raw(&engine, &stac_source, &pq, None, pq.nodata, true).await?;
+            let names = raw.names;
+            let assets = raw.resolved.as_polymorphic();
             let n = names.len();
             let stats_opts = build_stats_options(&pq, false)?;
-            let entry_opts = stac_entry_options(&pq, &names);
+            let entry_opts: Vec<(Option<String>, Option<Vec<u16>>)> = if let Some(ref plan) = raw.plan {
+                plan.selections
+                    .iter()
+                    .map(|s| (s.own_expr.clone(), s.explicit_bidx.clone()))
+                    .collect()
+            } else {
+                stac_entry_options(&pq, &names)
+            };
             let mut set = tokio::task::JoinSet::new();
             for (idx, asset) in assets.into_iter().enumerate() {
                 let eng = engine.clone();
@@ -414,6 +897,12 @@ where
                 let mut opts_c = stats_opts.clone();
                 if let Some(expr_str) = entry_opts[idx].0.as_deref() {
                     let prog = ExprProgram::compile(expr_str).map_err(EngineError::BadRequest)?;
+                    if prog.halo_pixels() > 0 {
+                        return Err(EngineError::BadRequest(format!(
+                            "spatial operator '{}' requires a 2D raster neighborhood and is not supported on statistics routes",
+                            prog.first_spatial_op_name().unwrap_or("focal")
+                        )));
+                    }
                     opts_c.expressions = Some(vec![(expr_str.to_string(), prog)]);
                 } else if let Some(sel) = entry_opts[idx].1.as_deref() {
                     opts_c.bidx = Some(sel.to_vec());
@@ -442,9 +931,10 @@ where
                 ordered[idx] = Some(st);
             }
             let mut map = serde_json::Map::new();
-            for (name, st) in names.into_iter().zip(ordered) {
+            for ((name, st), (_, sel_opt)) in names.into_iter().zip(ordered).zip(&entry_opts) {
                 if let Some(mut st) = st {
-                    if let Some(sel) = stac_asset_selected_bands(&pq, &name)
+                    let sel_bands = sel_opt.as_deref().or_else(|| stac_asset_selected_bands(&pq, &name));
+                    if let Some(sel) = sel_bands
                         && let Some(obj) = st.as_object() {
                             let mut filtered = serde_json::Map::new();
                             for &b in sel {
@@ -463,6 +953,263 @@ where
         .await,
         // GET /stac/statistics (merged band dict: {b1: ..., b2: ...})
         (Method::GET, ["statistics"]) => async {
+            if matches!(&stac_source, StacSource::Urls(urls) if urls.len() > 1) {
+                let mut pq_stac = pq.clone();
+                let dem_def = pq_stac.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
+                if let Some(def) = dem_def
+                    && def.is_visual_only()
+                {
+                    return Err(EngineError::BadRequest(format!(
+                        "algorithm '{}' produces visual colorized RGB and is not supported on /statistics",
+                        def.name
+                    )));
+                }
+                let is_spatial_alg = dem_def.is_some_and(|d| {
+                    matches!(
+                        d.kind,
+                        crate::algorithms::AlgorithmKind::Dem | crate::algorithms::AlgorithmKind::Windowed
+                    ) || matches!(
+                        d.id,
+                        crate::algorithms::AlgorithmId::LuptonRgb | crate::algorithms::AlgorithmId::Pansharpen
+                    )
+                });
+                if pq_stac.expr_raw.is_none() && pq_stac.algorithm.is_none() && pq_stac.asset_exprs.is_empty() {
+                    let raw = resolve_stac_epochs_raw(&engine, &stac_source, &pq_stac, None, pq_stac.nodata, true).await?;
+                    let names = raw.names;
+                    let assets = raw.resolved.as_polymorphic();
+                    let plan = raw.plan.expect("multi-epoch plan present");
+                    let entry_opts: Vec<(Option<String>, Option<Vec<u16>>)> = plan
+                        .selections
+                        .iter()
+                        .map(|s| (s.own_expr.clone(), s.explicit_bidx.clone()))
+                        .collect();
+                    let n = assets.len();
+                    let stats_opts = build_stats_options(&pq_stac, false)?;
+                    let mut set = tokio::task::JoinSet::new();
+                    for (idx, asset) in assets.into_iter().enumerate() {
+                        let eng = engine.clone();
+                        let max_size = pq_stac.max_size;
+                        let unscale = pq_stac.unscale;
+                        let nodata = pq_stac.nodata;
+                        let mut opts_c = stats_opts.clone();
+                        if let Some(sel) = entry_opts[idx].1.as_deref() {
+                            opts_c.bidx = Some(sel.to_vec());
+                        }
+                        set.spawn(async move {
+                            let (nb, st) = match asset {
+                                StacRasterAsset::Cog(cog) => {
+                                    let nb = cog.index.full_res().samples_per_pixel as usize;
+                                    let st = compute_statistics_with_options(
+                                        &eng, &cog, max_size, None, unscale, nodata, &opts_c,
+                                    )
+                                    .await?;
+                                    (nb, st)
+                                }
+                                StacRasterAsset::Zarr(zarr) => {
+                                    let st = crate::http::zarr::compute_zarr_asset_stats(
+                                        &eng, &zarr, max_size, unscale, nodata, &opts_c,
+                                    )
+                                    .await?;
+                                    (1usize, st)
+                                }
+                            };
+                            Ok::<_, EngineError>((idx, nb, st))
+                        });
+                    }
+                    let mut ordered: Vec<Option<(usize, serde_json::Value)>> = vec![None; n];
+                    while let Some(res) = set.join_next().await {
+                        let (idx, nb, st) = res.map_err(|e| EngineError::BadRequest(format!("join error: {e}")))??;
+                        ordered[idx] = Some((nb, st));
+                    }
+                    let mut map = serde_json::Map::new();
+                    let mut band_idx = 1usize;
+                    for ((name, slot), (_, sel)) in names.iter().zip(ordered).zip(&entry_opts) {
+                        let Some((nb, st)) = slot else { continue };
+                        if let Some(obj) = st.as_object() {
+                            let bands_iter: Vec<usize> = match sel.as_deref() {
+                                Some(sel) => sel.iter().map(|&b| b as usize).collect(),
+                                None if pq_stac.asset_as_band => vec![1],
+                                None if !pq_stac.bidx.is_empty() && pq_stac.asset_entries.len() > 1 => {
+                                    pq_stac.bidx.iter().map(|&b| b as usize).collect()
+                                }
+                                None => (1..=nb).collect(),
+                            };
+                            for i in bands_iter {
+                                if let Some(v) = obj.get(&format!("b{i}")) {
+                                    let mut band_val = v.clone();
+                                    if let Some(bobj) = band_val.as_object_mut() {
+                                        let desc = if pq_stac.asset_as_band {
+                                            name.clone()
+                                        } else {
+                                            format!("{name}_b{i}")
+                                        };
+                                        bobj.insert("description".into(), serde_json::json!(desc));
+                                    }
+                                    map.insert(format!("b{band_idx}"), band_val);
+                                    band_idx += 1;
+                                }
+                            }
+                        }
+                    }
+                    return Ok((Bytes::from(serde_json::Value::Object(map).to_string()), "application/json"));
+                }
+                let r = resolve_stac_epochs_for_render(
+                    &engine,
+                    &stac_source,
+                    &mut pq_stac,
+                    stac_prefix,
+                    true,
+                )
+                .await?;
+                let eval_wgs = compute_epochs_wgs84_bounds(
+                    &engine,
+                    &r.items,
+                    Some((
+                        &r.assets,
+                        &r.slot_epochs,
+                        &r.referenced_epochs,
+                        r.footprint_mode,
+                    )),
+                    &pq_stac,
+                )
+                .await?;
+                let (prim_crs, _, _, _, _, _, prim_epsg, _) = asset_crs_and_bounds(&engine, &r.assets[0])?;
+                let eval_crs = if let Some((ref dst_crs, _)) = pq_stac.dst_crs {
+                    dst_crs.clone()
+                } else if prim_epsg.is_some() && !matches!(prim_crs, cogzilla_proj::CrsModel::Geographic) {
+                    prim_crs
+                } else {
+                    cogzilla_proj::CrsModel::Geographic
+                };
+                let eval_bbox = reproject_wgs84_bounds(eval_wgs, &eval_crs)?;
+                let (def_w, def_h) = aspect_preserving_dims(eval_bbox, pq_stac.max_size);
+                let (out_w, out_h) = resolve_query_dims(def_w, def_h, pq_stac.width, pq_stac.height);
+                if is_spatial_alg {
+                    let db = if r.assets.len() > 1 {
+                        r.assets.len() as u16
+                    } else {
+                        r.assets[0].band_count()
+                    };
+                    let st = widest_sample_type(&r.assets);
+                    let mut bands = build_band_request(&pq_stac, db, st)?;
+                    if pq_stac.unscale {
+                        apply_unscale_cogs(&mut bands, &r.assets, r.slot_bands.as_deref());
+                    }
+                    let stats_opts = build_stats_options(&pq_stac, false)?;
+                    let raw = render_stac_raster_bbox_opt(
+                        &engine,
+                        &r.assets,
+                        r.slot_bands.as_deref(),
+                        eval_bbox,
+                        &eval_crs,
+                        false,
+                        out_w,
+                        out_h,
+                        None,
+                        &bands,
+                        pq_stac.resample,
+                        OutputFormat::RawF32,
+                        pq_stac.nodata,
+                        None,
+                        None,
+                        true,
+                        pq_stac.unscale,
+                    )
+                    .await?;
+                    let n_px = (out_w as usize) * (out_h as usize);
+                    let nb = if n_px > 0 && raw.len() >= n_px * 4 {
+                        (raw.len() / (n_px * 4)).clamp(1, 16)
+                    } else {
+                        1
+                    };
+                    let alg_name = pq_stac.algorithm.as_deref().unwrap_or("algorithm");
+                    let mut map = serde_json::Map::new();
+                    for b in 0..nb {
+                        let start = b * n_px * 4;
+                        let end = (start + n_px * 4).min(raw.len());
+                        let plane: Vec<f32> = raw[start..end]
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect();
+                        let desc = if nb == 1 {
+                            alg_name.to_string()
+                        } else {
+                            format!("{alg_name}_b{}", b + 1)
+                        };
+                        map.insert(
+                            format!("b{}", b + 1),
+                            compute_f32_band_stats_with_engine(&engine, &plane, &desc, &stats_opts),
+                        );
+                    }
+                    return Ok((Bytes::from(serde_json::Value::Object(map).to_string()), "application/json"));
+                }
+                let stack_names = r.slot_descriptions.as_deref().unwrap_or(&[]);
+                let (compiled, expr_hist) = if let Some(ref rw) = r.rewritten_expr {
+                    let parts: Vec<(String, String)> = expression_parts(rw)
+                        .map(|part| {
+                            let desc = substitute_band_tokens(part, |k| {
+                                stack_names.get(k.wrapping_sub(1)).cloned()
+                            });
+                            (desc, part.to_string())
+                        })
+                        .collect();
+                    compile_stats_parts(&pq_stac, parts, Some(reads_type(&r.assets)))?
+                } else {
+                    let db = if r.assets.len() > 1 {
+                        r.assets.len() as u16
+                    } else {
+                        r.assets[0].band_count()
+                    };
+                    let opts = build_stats_options_with_bands(&pq_stac, true, db, Some(reads_type(&r.assets)))?;
+                    (opts.expressions.unwrap_or_default(), opts.hist_dtype)
+                };
+                let mut stats_opts = build_stats_options(&pq_stac, false)?;
+                if expr_hist.is_some() {
+                    stats_opts.hist_dtype = expr_hist;
+                }
+                let mut map = serde_json::Map::new();
+                for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
+                    let mut bands = BandRequest::CustomExpr {
+                        prog,
+                        rescale: (0.0, 1.0),
+                        colormap: ColormapName::Grayscale,
+                    };
+                    if pq_stac.unscale {
+                        apply_unscale_cogs(&mut bands, &r.assets, r.slot_bands.as_deref());
+                    }
+                    let raw = render_stac_raster_bbox_opt(
+                        &engine,
+                        &r.assets,
+                        r.slot_bands.as_deref(),
+                        eval_bbox,
+                        &eval_crs,
+                        false,
+                        out_w,
+                        out_h,
+                        None,
+                        &bands,
+                        pq_stac.resample,
+                        OutputFormat::RawF32,
+                        pq_stac.nodata,
+                        None,
+                        None,
+                        true,
+                        pq_stac.unscale,
+                    )
+                    .await?;
+                    let n_px = (out_w as usize) * (out_h as usize);
+                    let pixels: Vec<f32> = raw
+                        .chunks_exact(4)
+                        .take(n_px)
+                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    map.insert(
+                        format!("b{}", idx + 1),
+                        compute_f32_band_stats_with_engine(&engine, &pixels, &desc, &stats_opts),
+                    );
+                }
+                return Ok((Bytes::from(serde_json::Value::Object(map).to_string()), "application/json"));
+            }
             let item = stac_source.load(&engine).await?;
             let (names, resolved, rewritten_expr) =
                 resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
@@ -694,6 +1441,12 @@ where
                 let mut opts_c = stats_opts.clone();
                 if let Some(expr_str) = entry_opts[idx].0.as_deref() {
                     let prog = ExprProgram::compile(expr_str).map_err(EngineError::BadRequest)?;
+                    if prog.halo_pixels() > 0 {
+                        return Err(EngineError::BadRequest(format!(
+                            "spatial operator '{}' requires a 2D raster neighborhood and is not supported on statistics routes",
+                            prog.first_spatial_op_name().unwrap_or("focal")
+                        )));
+                    }
                     opts_c.expressions = Some(vec![(expr_str.to_string(), prog)]);
                 } else if let Some(sel) = entry_opts[idx].1.as_deref() {
                     opts_c.bidx = Some(sel.to_vec());
@@ -932,8 +1685,17 @@ where
         .await,
         // GET /stac/tiles & /stac/tiles/{tms} (OGC TilesetList & Tileset, matching /cog/tiles*)
         (Method::GET, ["tiles"]) => async {
-            let bounds = crate::engine::tolerate_asset_failure(stac_source.load(&engine).await)?
-                .and_then(|item| item.bbox);
+            let bounds = match stac_source.load_epochs(&engine).await {
+                Ok(items) => {
+                    if items.len() <= 1 {
+                        items.first().and_then(|it| it.bbox)
+                    } else {
+                        compute_epochs_wgs84_bounds(&engine, &items, None, &pq).await.ok()
+                    }
+                }
+                Err(e) => crate::engine::tolerate_asset_failure::<Option<[f64; 4]>>(Err(e))?
+                    .flatten(),
+            };
             let body = build_ogc_tilesets_list(
                 host,
                 forwarded_prefix,
@@ -948,8 +1710,17 @@ where
         (Method::GET, ["tiles", tms]) => async {
             let tms_def = crate::tms::lookup_tms(tms)
                 .ok_or_else(|| EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
-            let bounds = crate::engine::tolerate_asset_failure(stac_source.load(&engine).await)?
-                .and_then(|item| item.bbox);
+            let bounds = match stac_source.load_epochs(&engine).await {
+                Ok(items) => {
+                    if items.len() <= 1 {
+                        items.first().and_then(|it| it.bbox)
+                    } else {
+                        compute_epochs_wgs84_bounds(&engine, &items, None, &pq).await.ok()
+                    }
+                }
+                Err(e) => crate::engine::tolerate_asset_failure::<Option<[f64; 4]>>(Err(e))?
+                    .flatten(),
+            };
             let body = build_ogc_tileset_json(
                 host,
                 forwarded_prefix,
@@ -968,10 +1739,17 @@ where
         // GET /stac/{tms}/tilejson.json, /stac/tilejson.json, /stac/{tms}/map.html, /stac/map.html
         (Method::GET, [_, "tilejson.json"]) | (Method::GET, ["tilejson.json"]) => async {
             let tms = if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" };
-            let item = stac_source.load(&engine).await?;
-            let (_, resolved, _) =
-                resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), None, false).await?;
-            let mut tj = match &resolved.as_polymorphic()[0] {
+            let raw = resolve_stac_epochs_raw(
+                &engine,
+                &stac_source,
+                &pq,
+                pq.expr_raw.as_deref(),
+                None,
+                false,
+            )
+            .await?;
+            let assets = raw.resolved.as_polymorphic();
+            let mut tj = match &assets[0] {
                 StacRasterAsset::Cog(cog) => build_tilejson(&engine, cog, host, tms, raw_query)?,
                 StacRasterAsset::Zarr(z) => {
                     let tms_def = crate::tms::lookup_tms(tms)
@@ -986,7 +1764,7 @@ where
                     let qs = if raw_query.is_empty() { String::new() } else { format!("?{raw_query}") };
                     serde_json::json!({
                         "tilejson": "3.0.0",
-                        "name": item.id,
+                        "name": raw.items[0].id,
                         "version": "1.0.0",
                         "scheme": "xyz",
                         "tiles": [format!("{origin}/{stac_prefix}/tiles/{tms}/{{z}}/{{x}}/{{y}}{qs}")],
@@ -997,10 +1775,40 @@ where
                     })
                 }
             };
+            if raw.items.len() > 1 {
+                let bounds = compute_epochs_wgs84_bounds(
+                    &engine,
+                    &raw.items,
+                    Some((
+                        &assets,
+                        &raw.slot_epochs,
+                        &raw.referenced_epochs,
+                        raw.footprint_mode,
+                    )),
+                    &pq,
+                )
+                .await?;
+                let minz = tj["minzoom"].as_u64().unwrap_or(0);
+                tj["bounds"] = serde_json::json!(bounds);
+                tj["center"] = serde_json::json!([
+                    0.5 * (bounds[0] + bounds[2]),
+                    0.5 * (bounds[1] + bounds[3]),
+                    minz
+                ]);
+            }
             apply_tilejson_overrides(&mut tj, &pq, host, stac_prefix, tms, raw_query);
-            tj["name"] = serde_json::json!(item.id);
-            if !item.renders.is_empty() {
-                tj["raster_layers"] = serde_json::json!(&item.renders);
+            let combined_name = if raw.items.len() == 1 {
+                raw.items[0].id.clone()
+            } else {
+                raw.items
+                    .iter()
+                    .map(|it| it.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join("+")
+            };
+            tj["name"] = serde_json::json!(combined_name);
+            if raw.items.len() == 1 && !raw.items[0].renders.is_empty() {
+                tj["raster_layers"] = serde_json::json!(&raw.items[0].renders);
             }
             Ok((Bytes::from(tj.to_string()), "application/json"))
         }
@@ -1018,7 +1826,12 @@ where
         (Method::GET, ["renders"]) => async {
             // The links name the item's address, which only an item given by `url` has.
             let u = match &stac_source {
-                StacSource::Url(Some(u)) => u.clone(),
+                StacSource::Urls(urls) if urls.len() == 1 => urls[0].clone(),
+                StacSource::Urls(urls) if urls.len() > 1 => {
+                    return Err(EngineError::BadRequest(
+                        "renders endpoint requires a single STAC ?url=".into(),
+                    ));
+                }
                 _ => return Err(EngineError::BadRequest("missing ?url=".into())),
             };
             let item = stac_source.load(&engine).await?;
@@ -1054,7 +1867,12 @@ where
         .await,
         (Method::GET, ["renders", render_id]) => async {
             let u = match &stac_source {
-                StacSource::Url(Some(u)) => u.clone(),
+                StacSource::Urls(urls) if urls.len() == 1 => urls[0].clone(),
+                StacSource::Urls(urls) if urls.len() > 1 => {
+                    return Err(EngineError::BadRequest(
+                        "renders endpoint requires a single STAC ?url=".into(),
+                    ));
+                }
                 _ => return Err(EngineError::BadRequest("missing ?url=".into())),
             };
             let item = stac_source.load(&engine).await?;
@@ -1070,13 +1888,18 @@ where
         .await,
         // GET /stac/map (OGC API - Maps)
         (Method::GET, ["map"]) => async {
-            let item = stac_source.load(&engine).await?;
-            let (names, resolved, rewritten_expr) =
-                resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
             let mut pq_stac = pq;
-            let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, true)?;
+            let r = resolve_stac_epochs_for_render(
+                &engine,
+                &stac_source,
+                &mut pq_stac,
+                stac_prefix,
+                true,
+            )
+            .await?;
+            let assets = r.assets;
+            let slot_bands = r.slot_bands;
             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
-            let (_, _, _, _, prim_wgs, _, _, _) = asset_crs_and_bounds(&engine, &assets[0])?;
             let (dst_crs, dst_epsg) = pq_stac
                 .dst_crs
                 .clone()
@@ -1085,16 +1908,36 @@ where
             let out_bbox = if let Some(raw_bbox) = pq_stac.bbox_param {
                 let raw_bbox =
                     resolve_input_bbox(raw_bbox, pq_stac.bbox_crs.as_ref().map(|(c, _)| c))?;
+                let wb = bbox_to_wgs84(raw_bbox, pq_stac.bbox_crs.as_ref().map(|(c, _)| c))?;
+                check_epochs_intersect_wgs84(
+                    &engine,
+                    &r.items,
+                    &assets,
+                    &r.slot_epochs,
+                    &r.referenced_epochs,
+                    r.footprint_mode,
+                    wb,
+                )?;
                 if pq_stac.bbox_crs.as_ref().map(|(_, e)| *e) == Some(dst_epsg)
                     || (pq_stac.bbox_crs.is_none() && dst_epsg == 4326)
                 {
                     normalize_render_bbox(raw_bbox, &dst_crs)?
                 } else {
-                    let wb = bbox_to_wgs84(raw_bbox, pq_stac.bbox_crs.as_ref().map(|(c, _)| c))?;
                     normalize_render_bbox(reproject_wgs84_bounds(wb, &dst_crs)?, &dst_crs)?
                 }
             } else {
-                let wb = item.bbox.unwrap_or(prim_wgs);
+                let wb = compute_epochs_wgs84_bounds(
+                    &engine,
+                    &r.items,
+                    Some((
+                        &assets,
+                        &r.slot_epochs,
+                        &r.referenced_epochs,
+                        r.footprint_mode,
+                    )),
+                    &pq_stac,
+                )
+                .await?;
                 normalize_render_bbox(reproject_wgs84_bounds(wb, &dst_crs)?, &dst_crs)?
             };
             let (def_w, def_h) = aspect_preserving_dims(out_bbox, pq_stac.max_size);
@@ -1125,7 +1968,17 @@ where
                 pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
             )
             .await?;
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, dst_epsg, pq_stac.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                dst_epsg,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(dst_epsg), false));
             Ok((data, ct))
         }
@@ -1138,14 +1991,39 @@ where
                 {
                     return Err(EngineError::NotFound(format!("unknown TileMatrixSet '{tms}'")));
                 }
-                let item = stac_source.load(&engine).await?;
-                let (_, resolved, _) =
-                    resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), None, false)
-                        .await?;
-                let assets = resolved.as_polymorphic();
-                let (crs, affine, width, height, wgs84, ov_factor, _, _) =
+                let raw = resolve_stac_epochs_raw(
+                    &engine,
+                    &stac_source,
+                    &pq,
+                    pq.expr_raw.as_deref(),
+                    None,
+                    false,
+                )
+                .await?;
+                let assets = raw.resolved.as_polymorphic();
+                let (crs, affine, width, height, _wgs84, ov_factor, _, _) =
                     asset_crs_and_bounds(&engine, &assets[0])?;
-                let bounds = item.bbox.unwrap_or(wgs84);
+                let bounds = compute_epochs_wgs84_bounds(
+                    &engine,
+                    &raw.items,
+                    Some((
+                        &assets,
+                        &raw.slot_epochs,
+                        &raw.referenced_epochs,
+                        raw.footprint_mode,
+                    )),
+                    &pq,
+                )
+                .await?;
+                let item_id = if raw.items.len() == 1 {
+                    raw.items[0].id.clone()
+                } else {
+                    raw.items
+                        .iter()
+                        .map(|it| it.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join("+")
+                };
                 let fmt = pq.tile_format.as_deref().unwrap_or("png");
                 let scale = pq.tile_scale.unwrap_or(1);
                 let tile_q = filter_tile_template_query(raw_query);
@@ -1161,7 +2039,7 @@ where
                         host,
                         "stac",
                         tms,
-                        &item.id,
+                        &item_id,
                         bounds,
                         minz,
                         maxz,
@@ -1191,7 +2069,7 @@ where
                         "stac",
                         &entries,
                         None,
-                        &item.id,
+                        &item_id,
                         bounds,
                         fmt,
                         scale,
@@ -1209,6 +2087,12 @@ where
         // and alias GET /stac/tiles/{z}/{x}/{y}[@scale][.{format}] (implicit WebMercatorQuad)
         (Method::GET, ["tiles", _, zs, xs, ys]) | (Method::GET, ["tiles", zs, xs, ys]) => {
             let tms = if sub.len() == 5 { sub[1] } else { "WebMercatorQuad" };
+            if matches!(&stac_source, StacSource::Urls(urls) if !urls.is_empty())
+                && let StacSource::Urls(urls) = &stac_source
+                && urls.iter().any(|u| !engine.stac_cache.contains_key(u))
+            {
+                let _ = stac_source.load_epochs(&engine).await;
+            }
             // An item read from the database can change under the same path: its tile
             // is of the assets it has now.
             let zarr_urls: Vec<String> = match &stac_source {
@@ -1218,18 +2102,17 @@ where
                     .filter(|a| a.format == crate::stac::AssetFormat::Zarr)
                     .map(|a| a.href.clone())
                     .collect(),
-                StacSource::Url(Some(u)) => engine
-                    .stac_cache
-                    .get(u)
-                    .map(|item| {
+                StacSource::Urls(urls) => urls
+                    .iter()
+                    .filter_map(|u| engine.stac_cache.get(u))
+                    .flat_map(|item| {
                         item.assets
                             .values()
                             .filter(|a| a.format == crate::stac::AssetFormat::Zarr)
                             .map(|a| a.href.clone())
-                            .collect()
+                            .collect::<Vec<_>>()
                     })
-                    .unwrap_or_default(),
-                StacSource::Url(None) => Vec::new(),
+                    .collect(),
             };
             let zarr_val = zarr::zarr_validators_hash(&engine.store, &zarr_urls).await;
             let cache_key = match (&stac_source, zarr_val) {
@@ -1245,15 +2128,20 @@ where
                 (StacSource::Item(_), Some(zv)) => format!("{path}?{raw_query}#{zv}"),
                 #[cfg(not(feature = "pgstac"))]
                 (StacSource::Item(_), None) => format!("{path}?{raw_query}"),
-                (StacSource::Url(_), Some(zv)) => format!("{path}?{raw_query}#{zv}"),
-                (StacSource::Url(_), None) => format!("{path}?{raw_query}"),
+                (StacSource::Urls(_), Some(zv)) => format!("{path}?{raw_query}#{zv}"),
+                (StacSource::Urls(_), None) => format!("{path}?{raw_query}"),
             };
-            if let StacSource::Url(Some(u)) = &stac_source
-                && let Some(item) = engine.stac_cache.get(u)
-            {
-                let asset_urls: Vec<String> = item.assets.values().map(|a| a.href.clone()).collect();
-                let _ = engine.store.ensure_uris_fresh(&asset_urls).await;
-                engine.sync_tile_cache_epoch();
+            if let StacSource::Urls(urls) = &stac_source {
+                let mut asset_urls: Vec<String> = Vec::new();
+                for u in urls {
+                    if let Some(item) = engine.stac_cache.get(u) {
+                        asset_urls.extend(item.assets.values().map(|a| a.href.clone()));
+                    }
+                }
+                if !asset_urls.is_empty() {
+                    let _ = engine.store.ensure_uris_fresh(&asset_urls).await;
+                    engine.sync_tile_cache_epoch();
+                }
             }
             let stac_tile_geo = TileGeoOpts::from_pq(&pq);
             let stac_tile_source = stac_source.clone();
@@ -1280,13 +2168,12 @@ where
             let cached = engine
                 .tile_cache
                 .get_or_render_with_etag(cache_key, || stac_tile_in_its_type(&engine, stac_array.clone(), stac_tile_source, async {
-                    let item = stac_source.load(&engine).await?;
-                    let (names, resolved, rewritten_expr) = resolve_stac_poly(
+                    let mut pq_stac = pq;
+                    let r = resolve_stac_epochs_for_render(
                         &engine,
-                        &item,
-                        &pq,
-                        pq.expr_raw.as_deref(),
-                        pq.nodata,
+                        &stac_source,
+                        &mut pq_stac,
+                        stac_prefix,
                         true,
                     )
                     .await?;
@@ -1297,10 +2184,14 @@ where
                     ) else {
                         return Err(EngineError::BadRequest("invalid z/x/y tile coord".into()));
                     };
-                    match resolved {
-                        ResolvedAssets::AllCog(cogs) => {
-                    let mut pq_stac = pq;
-                    let (cogs, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, cogs, rewritten_expr, true)?;
+                    let all_cog = r.assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_)));
+                    let slot_bands = r.slot_bands;
+                    let slot_epochs = r.slot_epochs;
+                    let referenced_epochs = r.referenced_epochs;
+                    let footprint_mode = r.footprint_mode;
+                    if all_cog {
+                        let cogs: Vec<Arc<cogzilla_io::OpenedCog>> =
+                            r.assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
                     let db = if cogs.len() > 1 {
                         cogs.len() as u16
                     } else {
@@ -1348,21 +2239,28 @@ where
                             true,
                         );
                     }
-                    let mut any_intersects = false;
-                    for c in &cogs {
-                        if tile_intersects_cog(
-                            &engine,
-                            c,
-                            tms,
-                            TileCoord { z, x, y },
-                            pq_stac.buffer,
-                            treq.tile_size,
-                        )? {
-                            any_intersects = true;
-                            break;
-                        }
-                    }
-                    if !any_intersects {
+                    let tms_def_tile = crate::tms::lookup_tms(tms);
+                    let tile_bbox_chk = tms_def_tile
+                        .and_then(|d| d.tile_bounds(z, x, y, pq_stac.buffer, treq.tile_size))
+                        .unwrap_or([0.0; 4]);
+                    let tile_crs_chk = tms_def_tile
+                        .and_then(|d| d.crs_model().ok())
+                        .unwrap_or(cogzilla_proj::CrsModel::Epsg3857);
+                    let intersects = check_epochs_intersect_tile(
+                        &engine,
+                        &r.assets,
+                        &slot_epochs,
+                        &referenced_epochs,
+                        footprint_mode,
+                        tms,
+                        TileCoord { z, x, y },
+                        pq_stac.buffer,
+                        treq.tile_size,
+                        &tile_crs_chk,
+                        tile_bbox_chk,
+                    )
+                    .await?;
+                    if !intersects {
                         let full = cogs[0].index.full_res();
                         let b = engine
                             .get_or_build_crs(&cogs[0])
@@ -1487,7 +2385,19 @@ where
                             let (w, h) = (out_dim as usize, out_dim as usize);
                             return Ok((encode_rgba_output(w, h, &data, OutputFormat::Png, false), "image/png", auto_etag));
                         }
-                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, out_dim, out_dim, bbox, epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+                        let (out_bytes, out_ct) = finalize_image_output(
+                            data,
+                            ct,
+                            treq.format,
+                            auto_fmt,
+                            out_dim,
+                            out_dim,
+                            bbox,
+                            epsg,
+                            pq_stac.jpeg_quality,
+                            pq_stac.return_mask,
+                            geotiff_stage_options(&pq_stac, treq.format, ct, stac_has_typed_retype),
+                        );
                         Ok((out_bytes, out_ct, auto_etag))
                     } else if item_auto_format {
                         #[cfg(feature = "pgstac")]
@@ -1527,19 +2437,39 @@ where
                             } else {
                                 encode_rgba_output(dim, dim, &raw, orig_format, pq_stac.return_mask)
                             };
-                            let data = wrap_geotiff_fmt(data, ct, orig_format, treq.tile_size, treq.tile_size, bbox, 3857, pq_stac.return_mask);
+                            let data = wrap_geotiff_fmt(
+                                data,
+                                ct,
+                                orig_format,
+                                treq.tile_size,
+                                treq.tile_size,
+                                bbox,
+                                3857,
+                                pq_stac.return_mask,
+                                pq_stac.geotiff_write_options(),
+                            );
                             Ok((data, ct, auto_etag))
                         }
                     } else {
                         let data = engine.render_multi_cog_tile(&cogs, &treq).await?;
                         let bbox = web_mercator_buffered_3857_bbox(z, x, y, 0.0, treq.tile_size);
-                        let (out_bytes, out_ct) = finalize_image_output(data, ct, treq.format, auto_fmt, treq.tile_size, treq.tile_size, bbox, 3857, pq_stac.jpeg_quality, pq_stac.return_mask);
+                        let (out_bytes, out_ct) = finalize_image_output(
+                            data,
+                            ct,
+                            treq.format,
+                            auto_fmt,
+                            treq.tile_size,
+                            treq.tile_size,
+                            bbox,
+                            3857,
+                            pq_stac.jpeg_quality,
+                            pq_stac.return_mask,
+                            geotiff_stage_options(&pq_stac, treq.format, ct, stac_has_typed_retype),
+                        );
                         Ok((out_bytes, out_ct, auto_etag))
                     }
-                        }
-                        ResolvedAssets::Mixed(assets) => {
-                            let mut pq_stac = pq;
-                            let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, assets, rewritten_expr, true)?;
+                        } else {
+                            let assets = r.assets;
                             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
                             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
                             let st = widest_sample_type(&assets);
@@ -1586,25 +2516,21 @@ where
                                     ))
                                 })?;
                             let dst_crs = tms_def.crs_model()?;
-                            let mut any_intersects = false;
-                            for asset in &assets {
-                                if asset_intersects_tile(
-                                    &engine,
-                                    asset,
-                                    tms,
-                                    TileCoord { z, x, y },
-                                    pq_stac.buffer,
-                                    treq.tile_size,
-                                    &dst_crs,
-                                    bbox,
-                                )
-                                .await?
-                                {
-                                    any_intersects = true;
-                                    break;
-                                }
-                            }
-                            if !any_intersects {
+                            let intersects = check_epochs_intersect_tile(
+                                &engine,
+                                &assets,
+                                &slot_epochs,
+                                &referenced_epochs,
+                                footprint_mode,
+                                tms,
+                                TileCoord { z, x, y },
+                                pq_stac.buffer,
+                                treq.tile_size,
+                                &dst_crs,
+                                bbox,
+                            )
+                            .await?;
+                            if !intersects {
                                 let b = assets[0]
                                     .wgs84_bounds(&engine)
                                     .unwrap_or([-180.0, -90.0, 180.0, 90.0]);
@@ -1661,10 +2587,10 @@ where
                                 tms_def.epsg,
                                 pq_stac.jpeg_quality,
                                 pq_stac.return_mask,
+                                geotiff_stage_options(&pq_stac, treq.format, ct, stac_has_typed_retype),
                             );
                             Ok((out_bytes, out_ct, None))
                         }
-                    }
                 }))
                 .await;
             #[cfg(feature = "pgstac")]
@@ -1713,13 +2639,124 @@ where
         }
         .await,
         (Method::GET, ["point", coord]) => async {
-            let item = stac_source.load(&engine).await?;
-            let (names, resolved, rewritten_expr) =
-                resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
             let Some((x, y)) = parse_point_coord(coord) else {
                 return Err(EngineError::BadRequest("expected /stac/point/{lon},{lat}".into()));
             };
             let (lon, lat) = coord_to_lonlat(x, y, pq.coord_crs.as_ref())?;
+            let raw = resolve_stac_epochs_raw(
+                &engine,
+                &stac_source,
+                &pq,
+                pq.expr_raw.as_deref(),
+                pq.nodata,
+                true,
+            )
+            .await?;
+            if raw.items.len() > 1 {
+                let plan = raw.plan.expect("multi-epoch plan present");
+                let assets = raw.resolved.as_polymorphic();
+                let band_counts: Vec<usize> = assets.iter().map(|a| a.band_count() as usize).collect();
+                let n = assets.len();
+                let mut set = tokio::task::JoinSet::new();
+                for (idx, asset) in assets.iter().cloned().enumerate() {
+                    let eng = engine.clone();
+                    let unscale = pq.unscale;
+                    let nodata = pq.nodata;
+                    set.spawn(async move {
+                        let res = match asset {
+                            StacRasterAsset::Cog(cog) => {
+                                query_point(&eng, &cog, lon, lat, unscale, nodata).await
+                            }
+                            StacRasterAsset::Zarr(zarr) => {
+                                crate::http::zarr::query_zarr_point_value(
+                                    &zarr, lon, lat, x, y, unscale, nodata,
+                                )
+                                .await
+                            }
+                        };
+                        (idx, res)
+                    });
+                }
+                let mut ordered: Vec<Option<serde_json::Value>> = vec![None; n];
+                let mut any_epoch_hit = false;
+                while let Some(res) = set.join_next().await {
+                    let (idx, pt_res) =
+                        res.map_err(|e| EngineError::BadRequest(format!("join error: {e}")))?;
+                    match pt_res {
+                        Ok(pt) => {
+                            ordered[idx] = Some(pt);
+                            any_epoch_hit = true;
+                        }
+                        Err(e @ EngineError::NotFound(_)) => {
+                            if plan.footprint_mode == crate::stac::EpochFootprintMode::Intersection {
+                                return Err(e);
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if !any_epoch_hit {
+                    return Err(EngineError::NotFound(
+                        "Point is outside all STAC epoch bounds".into(),
+                    ));
+                }
+                let (_exp_assets, _slot_bands, rewritten_expr, slot_descriptions) =
+                    crate::stac::finalize_multi_epoch_expr(
+                        &raw.items,
+                        &plan,
+                        assets,
+                        pq.expr_raw.as_deref(),
+                        pq.asset_as_band,
+                    )?;
+                let mut all_vals = Vec::with_capacity(slot_descriptions.len());
+                for (idx, (sel, pt_opt)) in plan.selections.iter().zip(ordered).enumerate() {
+                    let vs_opt = pt_opt
+                        .as_ref()
+                        .and_then(|p| p.get("values"))
+                        .and_then(|v| v.as_array());
+                    let nb = band_counts[idx].max(1);
+                    let picked: Vec<u16> = match &sel.explicit_bidx {
+                        Some(b) => b.clone(),
+                        None if pq.asset_as_band => vec![1],
+                        None => (1..=nb as u16).collect(),
+                    };
+                    for b in picked {
+                        let val = vs_opt
+                            .and_then(|vs| vs.get((b - 1) as usize))
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null);
+                        all_vals.push(val);
+                    }
+                }
+                let band_names: Vec<String> = (1..=all_vals.len()).map(|i| format!("b{i}")).collect();
+                let mut pt_json = serde_json::json!({
+                    "coordinates": [x, y],
+                    "values": all_vals,
+                    "band_names": band_names,
+                    "band_descriptions": slot_descriptions,
+                });
+                let point_bidx: &[u16] =
+                    if rewritten_expr.is_none() && pq.asset_entries.len() > 1 {
+                        &pq.bidx
+                    } else {
+                        &[]
+                    };
+                apply_point_filters(&mut pt_json, rewritten_expr.as_deref(), point_bidx)?;
+                if let Some(ref rw) = rewritten_expr {
+                    let described: Vec<serde_json::Value> = expression_parts(rw)
+                        .map(|part| {
+                            serde_json::json!(substitute_band_tokens(part, |k| {
+                                slot_descriptions.get(k.wrapping_sub(1)).cloned()
+                            }))
+                        })
+                        .collect();
+                    pt_json["band_descriptions"] = serde_json::Value::Array(described);
+                }
+                return Ok((Bytes::from(pt_json.to_string()), "application/json"));
+            }
+            let names = raw.names;
+            let resolved = raw.resolved;
+            let rewritten_expr = raw.rewritten_expr;
             let assets = resolved.as_polymorphic();
             let n = names.len();
             let mut set = tokio::task::JoinSet::new();
@@ -1798,6 +2835,12 @@ where
                         for expr in parts {
                             let prog =
                                 ExprProgram::compile(expr).map_err(EngineError::BadRequest)?;
+                            if prog.halo_pixels() > 0 {
+                                return Err(EngineError::BadRequest(format!(
+                                    "spatial operator '{}' requires a 2D neighborhood and cannot be evaluated on point queries",
+                                    prog.first_spatial_op_name().unwrap_or("focal")
+                                )));
+                            }
                             let mut slot_vals = Vec::with_capacity(prog.used_bands.len());
                             for &b in &prog.used_bands {
                                 if b == 0 || (b as usize) > vs.len() {
@@ -1948,12 +2991,18 @@ where
         (Method::GET, [p]) if *p == "preview" || p.starts_with("preview.") => async {
             let ext_opt = p.strip_prefix("preview.");
             let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
-            let item = stac_source.load(&engine).await?;
-            let (names, resolved, rewritten_expr) =
-                resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
             let mut pq_stac = pq;
-            let rewritten_expr = if stac_prefix != "stac" { pq_stac.expr_raw.clone() } else { rewritten_expr };
-            let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, stac_prefix == "stac")?;
+            let r = resolve_stac_epochs_for_render(
+                &engine,
+                &stac_source,
+                &mut pq_stac,
+                stac_prefix,
+                true,
+            )
+            .await?;
+            let multi_epoch = r.items.len() > 1;
+            let assets = r.assets;
+            let slot_bands = r.slot_bands;
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
             let (fmt, ct) = parse_ext_format(ext, pq_stac.webp_quality, pq_stac.jpeg_quality)?;
@@ -1961,8 +3010,24 @@ where
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
             let grid_asset = target_grid_asset(&assets, &bands);
             let first_cog = grid_asset.as_cog().map(|c| c.as_ref());
-            let (crs, _, full_w, full_h, bbox, _, nat_epsg, nat_bbox_opt) =
+            let (crs, _, full_w, full_h, prim_wgs, _, nat_epsg, nat_bbox_opt) =
                 asset_crs_and_bounds(&engine, grid_asset)?;
+            let bbox = if multi_epoch {
+                compute_epochs_wgs84_bounds(
+                    &engine,
+                    &r.items,
+                    Some((
+                        &assets,
+                        &r.slot_epochs,
+                        &r.referenced_epochs,
+                        r.footprint_mode,
+                    )),
+                    &pq_stac,
+                )
+                .await?
+            } else {
+                prim_wgs
+            };
             let nat_bbox = nat_bbox_opt.unwrap_or(bbox);
             let fmt = if auto_fmt {
                 OutputFormat::RawRgba
@@ -1982,6 +3047,11 @@ where
             }
             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &bands)?;
             let cf = pq_stac.parse_color_formula()?;
+            let all_same_cog_grid = assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) && {
+                let cogs: Vec<Arc<cogzilla_io::OpenedCog>> =
+                    assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
+                crate::engine::cogs_share_base_grid(&cogs)
+            };
             let (data, out_bbox, out_w, out_h, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = pq_stac.dst_crs {
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
                 let (out_w, out_h) = primary_query_dims(&engine, grid_asset, dst_crs, bbox, dst_bbox, pq_stac.max_size, pq_stac.width, pq_stac.height);
@@ -1993,6 +3063,23 @@ where
                 )
                 .await?;
                 (d, dst_bbox, out_w, out_h, dst_epsg)
+            } else if multi_epoch && (!all_same_cog_grid || r.footprint_mode == crate::stac::EpochFootprintMode::Union) {
+                let (eval_crs, eval_epsg) = if nat_epsg.is_some() && !matches!(crs, cogzilla_proj::CrsModel::Geographic) {
+                    (crs, nat_epsg.unwrap_or(4326))
+                } else {
+                    (cogzilla_proj::CrsModel::Geographic, 4326)
+                };
+                let eval_bbox = reproject_wgs84_bounds(bbox, &eval_crs)?;
+                let (def_w, def_h) = aspect_preserving_dims(eval_bbox, pq_stac.max_size);
+                let (out_w, out_h) = resolve_query_dims(def_w, def_h, pq_stac.width, pq_stac.height);
+                let rs = primary_resample(&engine, &pq_stac, grid_asset, eval_epsg);
+                let d = render_stac_raster_bbox_opt(
+                    &engine, &assets, slot_bands.as_deref(), eval_bbox, &eval_crs, false, out_w, out_h, None, &bands,
+                    rs, fmt, pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(),
+                    pq_stac.return_mask, pq_stac.unscale,
+                )
+                .await?;
+                (d, eval_bbox, out_w, out_h, eval_epsg)
             } else {
                 let scale = (pq_stac.max_size as f64) / (full_w.max(full_h) as f64);
                 let def_w = ((full_w as f64 * scale.min(1.0)).ceil() as u32).max(1);
@@ -2029,19 +3116,37 @@ where
                     (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
                 }
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+            let (data, ct) = finalize_image_output(
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq_stac.jpeg_quality,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
         .await,
         (Method::GET, ["preview", dims_ext]) => async {
             let (out_w, out_h, ext_opt) = parse_wxh_ext(dims_ext).map_err(EngineError::BadRequest)?;
-            let item = stac_source.load(&engine).await?;
-            let (names, resolved, rewritten_expr) =
-                resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
             let mut pq_stac = pq;
-            let rewritten_expr = if stac_prefix != "stac" { pq_stac.expr_raw.clone() } else { rewritten_expr };
-            let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, stac_prefix == "stac")?;
+            let r = resolve_stac_epochs_for_render(
+                &engine,
+                &stac_source,
+                &mut pq_stac,
+                stac_prefix,
+                true,
+            )
+            .await?;
+            let multi_epoch = r.items.len() > 1;
+            let assets = r.assets;
+            let slot_bands = r.slot_bands;
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
             let (fmt, ct) = parse_ext_format(ext, pq_stac.webp_quality, pq_stac.jpeg_quality)?;
@@ -2049,8 +3154,24 @@ where
             let mut bands = build_resolved_band_request_for_assets(&engine, &mut pq_stac, &assets, slot_bands.as_deref(), db, st, fmt, ct).await?;
             let grid_asset = target_grid_asset(&assets, &bands);
             let first_cog = grid_asset.as_cog().map(|c| c.as_ref());
-            let (crs, _, _, _, bbox, _, nat_epsg, nat_bbox_opt) =
+            let (crs, _, _, _, prim_wgs, _, nat_epsg, nat_bbox_opt) =
                 asset_crs_and_bounds(&engine, grid_asset)?;
+            let bbox = if multi_epoch {
+                compute_epochs_wgs84_bounds(
+                    &engine,
+                    &r.items,
+                    Some((
+                        &assets,
+                        &r.slot_epochs,
+                        &r.referenced_epochs,
+                        r.footprint_mode,
+                    )),
+                    &pq_stac,
+                )
+                .await?
+            } else {
+                prim_wgs
+            };
             let nat_bbox = nat_bbox_opt.unwrap_or(bbox);
             let fmt = render_output_format(
                 fmt,
@@ -2066,6 +3187,11 @@ where
             }
             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &bands)?;
             let cf = pq_stac.parse_color_formula()?;
+            let all_same_cog_grid = assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) && {
+                let cogs: Vec<Arc<cogzilla_io::OpenedCog>> =
+                    assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
+                crate::engine::cogs_share_base_grid(&cogs)
+            };
             let (data, out_bbox, out_epsg) = if let Some((ref dst_crs, dst_epsg)) = pq_stac.dst_crs {
                 let dst_bbox = reproject_wgs84_bounds(bbox, dst_crs)?;
                 let rs = primary_resample(&engine, &pq_stac, grid_asset, dst_epsg);
@@ -2076,6 +3202,21 @@ where
                 )
                 .await?;
                 (d, dst_bbox, dst_epsg)
+            } else if multi_epoch && (!all_same_cog_grid || r.footprint_mode == crate::stac::EpochFootprintMode::Union) {
+                let (eval_crs, eval_epsg) = if nat_epsg.is_some() && !matches!(crs, cogzilla_proj::CrsModel::Geographic) {
+                    (crs, nat_epsg.unwrap_or(4326))
+                } else {
+                    (cogzilla_proj::CrsModel::Geographic, 4326)
+                };
+                let eval_bbox = reproject_wgs84_bounds(bbox, &eval_crs)?;
+                let rs = primary_resample(&engine, &pq_stac, grid_asset, eval_epsg);
+                let d = render_stac_raster_bbox_opt(
+                    &engine, &assets, slot_bands.as_deref(), eval_bbox, &eval_crs, false, out_w, out_h, None, &bands,
+                    rs, fmt, pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(),
+                    pq_stac.return_mask, pq_stac.unscale,
+                )
+                .await?;
+                (d, eval_bbox, eval_epsg)
             } else {
                 let north_up_aligned = first_cog.is_none_or(|c| {
                     let f = c.index.full_res();
@@ -2108,7 +3249,17 @@ where
                     (d, nat_bbox, nat_epsg.unwrap_or(4326))
                 }
             };
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -2121,11 +3272,27 @@ where
             };
             let bbox = resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?;
             let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
-            let item = stac_source.load(&engine).await?;
-            let (names, resolved, rewritten_expr) =
-                resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
             let mut pq_stac = pq;
-            let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, true)?;
+            let r = resolve_stac_epochs_for_render(
+                &engine,
+                &stac_source,
+                &mut pq_stac,
+                stac_prefix,
+                true,
+            )
+            .await?;
+            let wgs_bbox_src = bbox_to_wgs84(bbox, pq_stac.coord_crs.as_ref())?;
+            check_epochs_intersect_wgs84(
+                &engine,
+                &r.items,
+                &r.assets,
+                &r.slot_epochs,
+                &r.referenced_epochs,
+                r.footprint_mode,
+                wgs_bbox_src,
+            )?;
+            let assets = r.assets;
+            let slot_bands = r.slot_bands;
             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
             let (fmt, ct) = parse_ext_format(
@@ -2153,7 +3320,6 @@ where
             }
             let custom_lut = resolve_custom_lut_opt(&pq_stac, first_cog, &bands)?;
             let cf = pq_stac.parse_color_formula()?;
-            let wgs_bbox_src = bbox_to_wgs84(bbox, pq_stac.coord_crs.as_ref())?;
             let bbox_max = effective_bbox_max_size(&pq_stac);
             let (data, out_bbox, out_w, out_h, epsg) = if let Some((dst_crs, dst_epsg)) = resolve_bbox_dst_crs(&pq_stac).filter(|(_, e)| *e != 4326 && *e != 3857) {
                 let dst_bbox = if pq_stac.coord_crs_epsg == Some(dst_epsg) {
@@ -2206,7 +3372,19 @@ where
                 .await?;
                 (d, wgs_bbox_src, out_w, out_h, 4326u16)
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+            let (data, ct) = finalize_image_output(
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                epsg,
+                pq_stac.jpeg_quality,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(epsg), false));
             Ok((data, ct))
         }
@@ -2217,11 +3395,27 @@ where
             };
             let bbox = resolve_input_bbox(raw_bbox, pq.coord_crs.as_ref())?;
             let (out_w, out_h, ext_opt) = parse_wxh_ext(dims_ext).map_err(EngineError::BadRequest)?;
-            let item = stac_source.load(&engine).await?;
-            let (names, resolved, rewritten_expr) =
-                resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
             let mut pq_stac = pq;
-            let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, true)?;
+            let r = resolve_stac_epochs_for_render(
+                &engine,
+                &stac_source,
+                &mut pq_stac,
+                stac_prefix,
+                true,
+            )
+            .await?;
+            let wgs_bbox_chk = bbox_to_wgs84(bbox, pq_stac.coord_crs.as_ref())?;
+            check_epochs_intersect_wgs84(
+                &engine,
+                &r.items,
+                &r.assets,
+                &r.slot_epochs,
+                &r.referenced_epochs,
+                r.footprint_mode,
+                wgs_bbox_chk,
+            )?;
+            let assets = r.assets;
+            let slot_bands = r.slot_bands;
             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
@@ -2246,8 +3440,7 @@ where
                 let dst_bbox = if pq_stac.coord_crs_epsg == Some(dst_epsg) {
                     bbox
                 } else {
-                    let wgs_bbox = bbox_to_wgs84(bbox, pq_stac.coord_crs.as_ref())?;
-                    reproject_wgs84_bounds(wgs_bbox, &dst_crs)?
+                    reproject_wgs84_bounds(wgs_bbox_chk, &dst_crs)?
                 };
                 let resample = primary_resample(&engine, &pq_stac, &assets[0], dst_epsg);
                 let d = render_stac_raster_bbox_opt(
@@ -2260,8 +3453,7 @@ where
                 let dst_bbox = if pq_stac.coord_crs_epsg == Some(dst_epsg) {
                     bbox
                 } else {
-                    let wgs_bbox = bbox_to_wgs84(bbox, pq_stac.coord_crs.as_ref())?;
-                    reproject_wgs84_bounds(wgs_bbox, dst_crs)?
+                    reproject_wgs84_bounds(wgs_bbox_chk, dst_crs)?
                 };
                 let resample = primary_resample(&engine, &pq_stac, &assets[0], dst_epsg);
                 let d = render_stac_raster_bbox_opt(
@@ -2279,16 +3471,25 @@ where
                 .await?;
                 (d, bbox, 3857u16)
             } else {
-                let wgs_bbox = bbox_to_wgs84(bbox, pq_stac.coord_crs.as_ref())?;
                 let resample = primary_resample(&engine, &pq_stac, &assets[0], 4326);
                 let d = render_stac_raster_bbox_opt(
-                    &engine, &assets, slot_bands.as_deref(), wgs_bbox, &cogzilla_proj::CrsModel::Geographic, false, out_w, out_h, None, &bands, resample, fmt,
+                    &engine, &assets, slot_bands.as_deref(), wgs_bbox_chk, &cogzilla_proj::CrsModel::Geographic, false, out_w, out_h, None, &bands, resample, fmt,
                     pq_stac.nodata, custom_lut.as_ref(), cf.as_ref(), pq_stac.return_mask, pq_stac.unscale,
                 )
                 .await?;
-                (d, wgs_bbox, 4326u16)
+                (d, wgs_bbox_chk, 4326u16)
             };
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, epsg, pq_stac.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                epsg,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(epsg), false));
             Ok((data, ct))
         }
@@ -2297,15 +3498,30 @@ where
         // POST /stac/feature/{w}x{h}[.{ext}] and POST /stac/feature[.{ext}]
         (Method::POST, ["feature", dims_ext]) => async {
             let (out_w, out_h, ext_opt) = parse_wxh_ext(dims_ext).map_err(EngineError::BadRequest)?;
-            let item = stac_source.load(&engine).await?;
             let body_bytes = read_limited_body(req.into_body()).await?;
             let geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
                 .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
             let (mask, bbox) = PolygonMask::from_geojson_in_crs(&geojson, pq.coord_crs.as_ref())?;
-            let (names, resolved, rewritten_expr) =
-                resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
             let mut pq_stac = pq;
-            let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, true)?;
+            let r = resolve_stac_epochs_for_render(
+                &engine,
+                &stac_source,
+                &mut pq_stac,
+                stac_prefix,
+                true,
+            )
+            .await?;
+            check_epochs_intersect_wgs84(
+                &engine,
+                &r.items,
+                &r.assets,
+                &r.slot_epochs,
+                &r.referenced_epochs,
+                r.footprint_mode,
+                bbox,
+            )?;
+            let assets = r.assets;
+            let slot_bands = r.slot_bands;
             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
@@ -2347,7 +3563,17 @@ where
                 .await?;
                 (d, bbox, 4326u16)
             };
-            let data = wrap_geotiff_fmt(data, ct, fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.return_mask);
+            let data = wrap_geotiff_fmt(
+                data,
+                ct,
+                fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -2358,15 +3584,30 @@ where
             let ext_opt = feat_ext.strip_prefix("feature.");
             let auto_fmt = ext_opt.is_none() && pq.format_param.is_none();
             let s = effective_bbox_max_size(&pq);
-            let item = stac_source.load(&engine).await?;
             let body_bytes = read_limited_body(req.into_body()).await?;
             let geojson: serde_json::Value = serde_json::from_slice(&body_bytes)
                 .map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
             let (mask, bbox) = PolygonMask::from_geojson_in_crs(&geojson, pq.coord_crs.as_ref())?;
-            let (names, resolved, rewritten_expr) =
-                resolve_stac_poly(&engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
             let mut pq_stac = pq;
-            let (assets, slot_bands) = expand_stac_asset_bidx(&mut pq_stac, &names, resolved.as_polymorphic(), rewritten_expr, true)?;
+            let r = resolve_stac_epochs_for_render(
+                &engine,
+                &stac_source,
+                &mut pq_stac,
+                stac_prefix,
+                true,
+            )
+            .await?;
+            check_epochs_intersect_wgs84(
+                &engine,
+                &r.items,
+                &r.assets,
+                &r.slot_epochs,
+                &r.referenced_epochs,
+                r.footprint_mode,
+                bbox,
+            )?;
+            let assets = r.assets;
+            let slot_bands = r.slot_bands;
             let first_cog = assets[0].as_cog().map(|c| c.as_ref());
             let db = if assets.len() > 1 { assets.len() as u16 } else { assets[0].band_count() };
             let ext = ext_opt.or(pq_stac.format_param.as_deref()).unwrap_or("png");
@@ -2414,7 +3655,19 @@ where
                 .await?;
                 (d, bbox, out_w, out_h, 4326u16)
             };
-            let (data, ct) = finalize_image_output(data, ct, fmt, auto_fmt, out_w, out_h, out_bbox, out_epsg, pq_stac.jpeg_quality, pq_stac.return_mask);
+            let (data, ct) = finalize_image_output(
+                data,
+                ct,
+                fmt,
+                auto_fmt,
+                out_w,
+                out_h,
+                out_bbox,
+                out_epsg,
+                pq_stac.jpeg_quality,
+                pq_stac.return_mask,
+                geotiff_stage_options(&pq_stac, fmt, ct, stac_has_typed_retype),
+            );
             geo_meta = Some((out_bbox, Some(out_epsg), false));
             Ok((data, ct))
         }
@@ -2437,10 +3690,10 @@ where
         Ok((data, ct)) if stac_array.is_some() && may_be_f32_array(&data) => {
             let source = match &stac_item_hdr {
                 Some(item) => StacSource::Item(item.clone()),
-                None => StacSource::Url(stac_url_hdr.clone()),
+                None => StacSource::Urls(stac_urls_hdr.clone()),
             };
-            match source.load(&engine).await {
-                Ok(item) => Ok((stac_array_in_its_type(&engine, stac_array, &item, data).await, ct)),
+            match source.load_epochs(&engine).await {
+                Ok(items) => Ok((stac_items_array_in_its_type(&engine, stac_array, &items, data).await, ct)),
                 Err(_) => Ok((data, ct)),
             }
         }
@@ -2522,101 +3775,258 @@ where
     };
     super::statistics::reject_zones_url_with_body(pq.zones_url.as_deref(), &body_bytes)?;
 
-    let item = stac_source.load(engine).await?;
-    let (names, resolved, rewritten_expr) =
-        resolve_stac_poly(engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
-    let (cogs_opt, assets) = match resolved {
-        ResolvedAssets::AllCog(cogs) => {
-            let wrapped: Vec<StacRasterAsset> =
-                cogs.iter().cloned().map(StacRasterAsset::Cog).collect();
-            (Some(cogs), wrapped)
-        }
-        ResolvedAssets::Mixed(assets) => (None, assets),
-    };
+    let multi_epoch = matches!(&stac_source, StacSource::Urls(urls) if urls.len() > 1);
+    let (pq, items_vec, names, assets, cogs_opt, post_slots, slot_epochs, referenced_epochs, footprint_mode, post_expr_progs, post_hist, is_dem_alg, dem_slots, entry_opts) =
+        if multi_epoch {
+            let dem_def = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
+            if let Some(def) = dem_def
+                && def.is_visual_only()
+            {
+                return Err(EngineError::BadRequest(format!(
+                    "algorithm '{}' produces visual colorized RGB and is not supported on /statistics",
+                    def.name
+                )));
+            }
+            let is_dem_alg = dem_def.is_some_and(|d| {
+                matches!(
+                    d.kind,
+                    crate::algorithms::AlgorithmKind::Dem | crate::algorithms::AlgorithmKind::Windowed
+                ) || d.id == crate::algorithms::AlgorithmId::LuptonRgb
+            });
+            let mut pq_stac = pq;
+            let raw_no_expr = pq_stac.expr_raw.is_none()
+                && pq_stac.algorithm.is_none()
+                && pq_stac.asset_exprs.is_empty();
+            if raw_no_expr {
+                let raw = resolve_stac_epochs_raw(
+                    engine,
+                    &stac_source,
+                    &pq_stac,
+                    None,
+                    pq_stac.nodata,
+                    true,
+                )
+                .await?;
+                let plan = raw.plan.expect("multi-epoch plan present");
+                let entry_opts: Vec<(Option<String>, Option<Vec<u16>>)> = plan
+                    .selections
+                    .iter()
+                    .map(|s| (s.own_expr.clone(), s.explicit_bidx.clone()))
+                    .collect();
+                let assets = raw.resolved.as_polymorphic();
+                let cogs_opt = if assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
+                    Some(assets.iter().filter_map(|a| a.as_cog().cloned()).collect())
+                } else {
+                    None
+                };
+                (
+                    pq_stac,
+                    raw.items,
+                    raw.names,
+                    assets,
+                    cogs_opt,
+                    None,
+                    raw.slot_epochs,
+                    raw.referenced_epochs,
+                    raw.footprint_mode,
+                    None,
+                    None,
+                    false,
+                    None,
+                    entry_opts,
+                )
+            } else {
+                let r = resolve_stac_epochs_for_render(
+                    engine,
+                    &stac_source,
+                    &mut pq_stac,
+                    stac_prefix,
+                    true,
+                )
+                .await?;
+                let stack_names = r.slot_descriptions.as_deref().unwrap_or(&[]);
+                let mut post_hist = None;
+                let post_expr_progs: Option<Vec<(String, ExprProgram)>> = if let Some(ref rw) = r.rewritten_expr {
+                    let parts: Vec<(String, String)> = expression_parts(rw)
+                        .map(|part| {
+                            let desc = substitute_band_tokens(part, |k| {
+                                stack_names.get(k.wrapping_sub(1)).cloned()
+                            });
+                            (desc, part.to_string())
+                        })
+                        .collect();
+                    let (compiled, hist) = compile_stats_parts(&pq_stac, parts, Some(reads_type(&r.assets)))?;
+                    post_hist = hist;
+                    Some(compiled)
+                } else if pq_stac.algorithm.is_some() && !is_dem_alg {
+                    let db = if r.assets.len() > 1 {
+                        r.assets.len() as u16
+                    } else {
+                        r.assets[0].band_count()
+                    };
+                    build_stats_options_with_bands(&pq_stac, true, db, Some(reads_type(&r.assets)))?
+                        .expressions
+                } else {
+                    None
+                };
+                let cogs_opt = if r.assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
+                    Some(r.assets.iter().filter_map(|a| a.as_cog().cloned()).collect())
+                } else {
+                    None
+                };
+                let (post_slots, dem_slots) = if is_dem_alg {
+                    (None, r.slot_bands)
+                } else {
+                    (r.slot_bands, None)
+                };
+                (
+                    pq_stac,
+                    r.items,
+                    r.names,
+                    r.assets,
+                    cogs_opt,
+                    post_slots,
+                    r.slot_epochs,
+                    r.referenced_epochs,
+                    r.footprint_mode,
+                    post_expr_progs,
+                    post_hist,
+                    is_dem_alg,
+                    dem_slots,
+                    r.selection_opts,
+                )
+            }
+        } else {
+            let item = stac_source.load(engine).await?;
+            let (names, resolved, rewritten_expr) =
+                resolve_stac_poly(engine, &item, &pq, pq.expr_raw.as_deref(), pq.nodata, true).await?;
+            let (cogs_opt, assets) = match resolved {
+                ResolvedAssets::AllCog(cogs) => {
+                    let wrapped: Vec<StacRasterAsset> =
+                        cogs.iter().cloned().map(StacRasterAsset::Cog).collect();
+                    (Some(cogs), wrapped)
+                }
+                ResolvedAssets::Mixed(assets) => (None, assets),
+            };
 
-    let dem_def = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
-    if let Some(def) = dem_def
-        && def.is_visual_only()
-    {
-        return Err(EngineError::BadRequest(format!(
-            "algorithm '{}' produces visual colorized RGB and is not supported on /statistics",
-            def.name
-        )));
-    }
-    let is_dem_alg = dem_def.is_some_and(|d| {
-        matches!(
-            d.kind,
-            crate::algorithms::AlgorithmKind::Dem | crate::algorithms::AlgorithmKind::Windowed
-        ) || d.id == crate::algorithms::AlgorithmId::LuptonRgb
-    });
-    let mut post_hist = None;
-    let (cogs_opt, assets, post_slots, math) = if is_dem_alg {
-        (cogs_opt, assets, None, None)
-    } else {
-        let (assets, slots, math) =
-            stac_stats_band_math(&pq, &names, assets, rewritten_expr.clone(), stac_prefix == "stac")?;
-        let cogs_opt = if assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
-            Some(assets.iter().filter_map(|a| a.as_cog().cloned()).collect())
-        } else {
-            None
+            let dem_def = pq.algorithm.as_deref().and_then(crate::algorithms::lookup_algorithm);
+            if let Some(def) = dem_def
+                && def.is_visual_only()
+            {
+                return Err(EngineError::BadRequest(format!(
+                    "algorithm '{}' produces visual colorized RGB and is not supported on /statistics",
+                    def.name
+                )));
+            }
+            let is_dem_alg = dem_def.is_some_and(|d| {
+                matches!(
+                    d.kind,
+                    crate::algorithms::AlgorithmKind::Dem | crate::algorithms::AlgorithmKind::Windowed
+                ) || d.id == crate::algorithms::AlgorithmId::LuptonRgb
+            });
+            let mut post_hist = None;
+            let (cogs_opt, assets, post_slots, math) = if is_dem_alg {
+                (cogs_opt, assets, None, None)
+            } else {
+                let (assets, slots, math) =
+                    stac_stats_band_math(&pq, &names, assets, rewritten_expr.clone(), stac_prefix == "stac")?;
+                let cogs_opt = if assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
+                    Some(assets.iter().filter_map(|a| a.as_cog().cloned()).collect())
+                } else {
+                    None
+                };
+                (cogs_opt, assets, slots, math)
+            };
+            let post_expr_progs: Option<Vec<(String, ExprProgram)>> = if let Some((compiled, hist)) = math {
+                post_hist = hist;
+                Some(compiled)
+            } else if rewritten_expr.is_some() && is_dem_alg {
+                let parts = expression_parts(rewritten_expr.as_deref().unwrap_or_default())
+                    .map(|p| (p.to_string(), p.to_string()))
+                    .collect();
+                let (compiled, hist) = compile_stats_parts(&pq, parts, Some(reads_type(&assets)))?;
+                post_hist = hist;
+                Some(compiled)
+            } else if pq.algorithm.is_some() && !is_dem_alg {
+                let db = if assets.len() > 1 {
+                    assets.len() as u16
+                } else {
+                    assets[0].band_count()
+                };
+                build_stats_options_with_bands(&pq, true, db, Some(reads_type(&assets)))?.expressions
+            } else {
+                None
+            };
+            let (cogs_opt, assets, pq, dem_slots) =
+                if is_dem_alg && (pq.expr_raw.is_some() || !pq.asset_exprs.is_empty()) {
+                    let mut pq_dem = pq.clone();
+                    let (assets, slots) = expand_stac_asset_bidx(
+                        &mut pq_dem,
+                        &names,
+                        assets,
+                        rewritten_expr.clone(),
+                        stac_prefix == "stac",
+                    )?;
+                    let cogs_opt = if assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
+                        Some(assets.iter().filter_map(|a| a.as_cog().cloned()).collect())
+                    } else {
+                        None
+                    };
+                    (cogs_opt, assets, pq_dem, slots)
+                } else {
+                    (cogs_opt, assets, pq, None)
+                };
+            let entry_opts = stac_entry_options(&pq, &names);
+            let slot_epochs = vec![1usize; assets.len()];
+            (
+                pq,
+                vec![item],
+                names,
+                assets,
+                cogs_opt,
+                post_slots,
+                slot_epochs,
+                vec![1usize],
+                crate::stac::EpochFootprintMode::Union,
+                post_expr_progs,
+                post_hist,
+                is_dem_alg,
+                dem_slots,
+                entry_opts,
+            )
         };
-        (cogs_opt, assets, slots, math)
-    };
-    let post_expr_progs: Option<Vec<(String, ExprProgram)>> = if let Some((compiled, hist)) = math {
-        post_hist = hist;
-        Some(compiled)
-    } else if rewritten_expr.is_some() && is_dem_alg {
-        let parts = expression_parts(rewritten_expr.as_deref().unwrap_or_default())
-            .map(|p| (p.to_string(), p.to_string()))
-            .collect();
-        let (compiled, hist) = compile_stats_parts(&pq, parts, Some(reads_type(&assets)))?;
-        post_hist = hist;
-        Some(compiled)
-    } else if pq.algorithm.is_some() && !is_dem_alg {
-        let db = if assets.len() > 1 {
-            assets.len() as u16
-        } else {
-            assets[0].band_count()
-        };
-        build_stats_options_with_bands(&pq, true, db, Some(reads_type(&assets)))?.expressions
-    } else {
-        None
-    };
     let mut stats_opts_post = build_stats_options(&pq, false)?;
     if post_hist.is_some() {
         stats_opts_post.hist_dtype = post_hist;
     }
-    let (cogs_opt, assets, pq, dem_slots) =
-        if is_dem_alg && (pq.expr_raw.is_some() || !pq.asset_exprs.is_empty()) {
-            let mut pq_dem = pq.clone();
-            let (assets, slots) = expand_stac_asset_bidx(
-                &mut pq_dem,
-                &names,
-                assets,
-                rewritten_expr.clone(),
-                stac_prefix == "stac",
-            )?;
-            let cogs_opt = if assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
-                Some(assets.iter().filter_map(|a| a.as_cog().cloned()).collect())
-            } else {
-                None
-            };
-            (cogs_opt, assets, pq_dem, slots)
-        } else {
-            (cogs_opt, assets, pq, None)
-        };
-    let ds_bounds = item.bbox.or_else(|| {
-        let mut acc = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-        for asset in &assets {
-            if let Ok((_, _, _, _, b, _, _, _)) = asset_crs_and_bounds(engine, asset) {
-                acc[0] = acc[0].min(b[0]);
-                acc[1] = acc[1].min(b[1]);
-                acc[2] = acc[2].max(b[2]);
-                acc[3] = acc[3].max(b[3]);
+    let ds_bounds = if items_vec.len() > 1 {
+        compute_epochs_wgs84_bounds(
+            engine,
+            &items_vec,
+            Some((
+                &assets,
+                &slot_epochs,
+                &referenced_epochs,
+                footprint_mode,
+            )),
+            &pq,
+        )
+        .await
+        .ok()
+    } else {
+        items_vec[0].bbox.or_else(|| {
+            let mut acc = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for asset in &assets {
+                if let Ok((_, _, _, _, b, _, _, _)) = asset_crs_and_bounds(engine, asset) {
+                    acc[0] = acc[0].min(b[0]);
+                    acc[1] = acc[1].min(b[1]);
+                    acc[2] = acc[2].max(b[2]);
+                    acc[3] = acc[3].max(b[3]);
+                }
             }
-        }
-        acc.iter().all(|v| v.is_finite()).then_some(acc)
-    });
+            acc.iter().all(|v| v.is_finite()).then_some(acc)
+        })
+    };
 
     let eng_stac = Arc::clone(engine);
     let pq_stac = pq.clone();
@@ -2640,6 +4050,7 @@ where
         let alg_c = pq_stac.algorithm.clone();
         let pq_clone = pq_stac.clone();
         let dem_slots_c = dem_slots.clone();
+        let entry_opts_c = entry_opts.clone();
         let n = names_c.len();
         async move {
             if is_dem_alg || expr_progs_c.is_some() {
@@ -2766,8 +4177,6 @@ where
                     }
                     return Ok::<_, EngineError>(serde_json::Value::Object(map));
                 }
-                let (def_w, def_h) = aspect_preserving_dims(poly_bbox, max_size);
-                let (out_w, out_h) = resolve_query_dims(def_w, def_h, width_opt, height_opt);
                 if width_opt.is_none()
                     && height_opt.is_none()
                     && let Some(ref cogs_c) = cogs_opt_c
@@ -2786,27 +4195,52 @@ where
                 {
                     return Ok::<_, EngineError>(exact);
                 }
-                let mut eff_bbox = poly_bbox;
-                if eff_bbox[2] <= eff_bbox[0] || eff_bbox[3] <= eff_bbox[1] {
-                    let (px_dx, px_dy) = if let Some(first) = assets_c.first()
-                        && let Ok((_, _, fw, fh, b, _, _, _)) = asset_crs_and_bounds(&eng, first)
-                    {
-                        (
-                            ((b[2] - b[0]).abs() / fw.max(1) as f64).max(1e-6),
-                            ((b[3] - b[1]).abs() / fh.max(1) as f64).max(1e-6),
-                        )
+                let eval_crs = if let Some((ref dst, _)) = pq_clone.dst_crs {
+                    dst.clone()
+                } else if let Some(ref cc) = pq_clone.coord_crs
+                    && !matches!(cc, cogzilla_proj::CrsModel::Geographic)
+                {
+                    cc.clone()
+                } else if let Some(first) = assets_c.first()
+                    && let Ok((c, _, _, _, _, _, epsg_opt, _)) = asset_crs_and_bounds(&eng, first)
+                    && epsg_opt.is_some()
+                    && !matches!(c, cogzilla_proj::CrsModel::Geographic)
+                {
+                    c
+                } else {
+                    cogzilla_proj::CrsModel::Geographic
+                };
+                let mut eval_bbox = if matches!(eval_crs, cogzilla_proj::CrsModel::Geographic) {
+                    poly_bbox
+                } else {
+                    reproject_wgs84_bounds(poly_bbox, &eval_crs)?
+                };
+                if eval_bbox[2] <= eval_bbox[0] || eval_bbox[3] <= eval_bbox[1] {
+                    let (px_dx, px_dy) = if matches!(eval_crs, cogzilla_proj::CrsModel::Geographic) {
+                        if let Some(first) = assets_c.first()
+                            && let Ok((_, _, fw, fh, b, _, _, _)) = asset_crs_and_bounds(&eng, first)
+                        {
+                            (
+                                ((b[2] - b[0]).abs() / fw.max(1) as f64).max(1e-6),
+                                ((b[3] - b[1]).abs() / fh.max(1) as f64).max(1e-6),
+                            )
+                        } else {
+                            (1e-5, 1e-5)
+                        }
                     } else {
-                        (1e-5, 1e-5)
+                        (10.0, 10.0)
                     };
-                    if eff_bbox[2] <= eff_bbox[0] {
-                        eff_bbox[0] -= 0.5 * px_dx;
-                        eff_bbox[2] += 0.5 * px_dx;
+                    if eval_bbox[2] <= eval_bbox[0] {
+                        eval_bbox[0] -= 0.5 * px_dx;
+                        eval_bbox[2] += 0.5 * px_dx;
                     }
-                    if eff_bbox[3] <= eff_bbox[1] {
-                        eff_bbox[1] -= 0.5 * px_dy;
-                        eff_bbox[3] += 0.5 * px_dy;
+                    if eval_bbox[3] <= eval_bbox[1] {
+                        eval_bbox[1] -= 0.5 * px_dy;
+                        eval_bbox[3] += 0.5 * px_dy;
                     }
                 }
+                let (def_w, def_h) = aspect_preserving_dims(eval_bbox, max_size);
+                let (out_w, out_h) = resolve_query_dims(def_w, def_h, width_opt, height_opt);
                 let mut rendered: Vec<(String, String, Vec<f32>)> =
                     Vec::with_capacity(compiled.len());
                 for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
@@ -2822,8 +4256,8 @@ where
                         &eng,
                         &assets_c,
                         slots_c.as_deref(),
-                        eff_bbox,
-                        &cogzilla_proj::CrsModel::Geographic,
+                        eval_bbox,
+                        &eval_crs,
                         false,
                         out_w,
                         out_h,
@@ -2848,16 +4282,17 @@ where
                     .iter()
                     .map(|(k, d, p)| (k.as_str(), d.as_str(), p.as_slice()))
                     .collect();
-                return Ok::<_, EngineError>(crate::zonal::compute_exact_grid_polygon_stats(
+                return Ok::<_, EngineError>(crate::zonal::compute_exact_grid_polygon_stats_in_crs(
                     &plane_refs,
-                    eff_bbox,
+                    eval_bbox,
+                    &eval_crs,
                     out_w as usize,
                     out_h as usize,
                     &mask,
                     &stats_opts,
                 ));
             }
-            let entry_opts = stac_entry_options(&pq_clone, &names_c);
+            let entry_opts = entry_opts_c;
             let mut set = tokio::task::JoinSet::new();
             for (idx, asset) in assets_c.into_iter().enumerate() {
                 let eng_c = Arc::clone(&eng);
@@ -2865,6 +4300,12 @@ where
                 let mut opts_c = stats_opts.clone();
                 if let Some(expr_str) = entry_opts[idx].0.as_deref() {
                     let prog = ExprProgram::compile(expr_str).map_err(EngineError::BadRequest)?;
+                    if prog.halo_pixels() > 0 {
+                        return Err(EngineError::BadRequest(format!(
+                            "spatial operator '{}' requires a 2D raster neighborhood and is not supported on statistics routes",
+                            prog.first_spatial_op_name().unwrap_or("focal")
+                        )));
+                    }
                     opts_c.expressions = Some(vec![(expr_str.to_string(), prog)]);
                 } else if let Some(sel) = entry_opts[idx].1.as_deref() {
                     opts_c.bidx = Some(sel.to_vec());
@@ -2886,6 +4327,7 @@ where
                         }
                         StacRasterAsset::Zarr(zarr) => {
                             zarr::compute_zarr_polygon_stats(
+                                &eng_c,
                                 &zarr,
                                 &mask_c,
                                 area_weighted,
@@ -2945,13 +4387,16 @@ where
 
     if let Some(zones_url) = pq.zones_url.as_deref() {
         let compute_shared = Arc::new(compute_stac_merged_stats);
-        return super::statistics::execute_fgb_zones_statistics(
+        return super::statistics::execute_zones_statistics(
             engine,
             zones_url,
             pq.id_field.as_deref(),
+            pq.columns.as_deref(),
             pq.return_geometry,
             pq.coord_crs.as_ref(),
             ds_bounds,
+            pq.bbox_param,
+            pq.bbox_crs.as_ref().map(|(c, _)| c),
             ndjson,
             move |mask, poly_bbox| {
                 let compute_c = Arc::clone(&compute_shared);
