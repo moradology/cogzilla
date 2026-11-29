@@ -686,6 +686,10 @@ fn shaded_relief_oklab_neutral_flat_3plane_npy_and_seamless() {
         z_factor: 1.5,
         blend_intensity: 0.6,
         multidirectional: true,
+        cast_shadows: false,
+        ambient_svf: 0.0,
+        shadow_radius: 32,
+        penumbra_deg: 0.53,
     };
     let style_png = SingleBandStyle {
         rescale_min: 0.0,
@@ -2193,6 +2197,279 @@ mod npy_typed_tests {
         assert!((f64_maj - 100.0).abs() < 1e-9, "f64 Bilinear majority expected 100.0, got {f64_maj}");
         let f64_min = sample_f64_general(&src, 3.75, 4.0, ResampleMode::Bilinear);
         assert!(f64_min.is_nan(), "f64 Bilinear minority expected NaN, got {f64_min}");
+    }
+
+    #[test]
+    fn horizon_svf_and_openness_match_analytical_cone_pit_and_trench() {
+        let halo = 16usize;
+        let w = 17usize;
+        let h = 17usize;
+        let pad = w + 2 * halo;
+        let dx_m = 30.0f32;
+        let dy_m = 30.0f32;
+        let cx = halo + w / 2;
+        let cy = halo + h / 2;
+        let center_idx = (h / 2) * w + (w / 2);
+
+        // 1. Flat plane: SVF = 1.0, Positive Openness = 90.0, Negative Openness = 90.0
+        let flat = vec![500.0f32; pad * pad];
+        let flat_svf = eval_horizon_plane(&flat, w, h, halo, dx_m, dy_m, DemAlgorithm::Svf { radius: 16, directions: 8, z_factor: 1.0 });
+        let flat_pos = eval_horizon_plane(&flat, w, h, halo, dx_m, dy_m, DemAlgorithm::Openness { kind: OpennessKind::Positive, radius: 16, directions: 8, z_factor: 1.0 });
+        let flat_neg = eval_horizon_plane(&flat, w, h, halo, dx_m, dy_m, DemAlgorithm::Openness { kind: OpennessKind::Negative, radius: 16, directions: 8, z_factor: 1.0 });
+        assert!((flat_svf[center_idx] - 1.0).abs() < 1e-5);
+        assert!((flat_pos[center_idx] - 90.0).abs() < 1e-4);
+        assert!((flat_neg[center_idx] - 90.0).abs() < 1e-4);
+
+        // 2. Conical pit centered at (cx, cy) with uniform slope angle gamma = 30 deg upward:
+        //    z(r) = r_m * tan(30 deg)
+        //    SVF(center) = 1 - sin(30 deg) = 0.5
+        //    Positive Openness(center) = 90 - 30 = 60 deg
+        //    Negative Openness(center) = 90 + 30 = 120 deg
+        let gamma_deg = 30.0f32;
+        let tan_g = gamma_deg.to_radians().tan();
+        let mut pit = vec![0.0f32; pad * pad];
+        for y in 0..pad {
+            for x in 0..pad {
+                let dx = (x as f32 - cx as f32) * dx_m;
+                let dy = (y as f32 - cy as f32) * dy_m;
+                pit[y * pad + x] = dx.hypot(dy) * tan_g;
+            }
+        }
+        let pit_svf = eval_horizon_plane(&pit, w, h, halo, dx_m, dy_m, DemAlgorithm::Svf { radius: 16, directions: 8, z_factor: 1.0 });
+        let pit_pos = eval_horizon_plane(&pit, w, h, halo, dx_m, dy_m, DemAlgorithm::Openness { kind: OpennessKind::Positive, radius: 16, directions: 8, z_factor: 1.0 });
+        let pit_neg = eval_horizon_plane(&pit, w, h, halo, dx_m, dy_m, DemAlgorithm::Openness { kind: OpennessKind::Negative, radius: 16, directions: 8, z_factor: 1.0 });
+        assert!(
+            (pit_svf[center_idx] - 0.5).abs() < 1e-3,
+            "conical pit SVF expected 0.5, got {}",
+            pit_svf[center_idx]
+        );
+        assert!(
+            (pit_pos[center_idx] - 60.0).abs() < 1e-2,
+            "conical pit positive openness expected 60.0, got {}",
+            pit_pos[center_idx]
+        );
+        assert!(
+            (pit_neg[center_idx] - 120.0).abs() < 1e-2,
+            "conical pit negative openness expected 120.0, got {}",
+            pit_neg[center_idx]
+        );
+
+        // 3. Conical peak (inverted pit) centered at (cx, cy) with slope 30 deg downward:
+        //    SVF(center) = 1.0, Positive Openness = 120.0, Negative Openness = 60.0
+        let peak: Vec<f32> = pit.iter().map(|&z| 1000.0 - z).collect();
+        let peak_svf = eval_horizon_plane(&peak, w, h, halo, dx_m, dy_m, DemAlgorithm::Svf { radius: 16, directions: 8, z_factor: 1.0 });
+        let peak_pos = eval_horizon_plane(&peak, w, h, halo, dx_m, dy_m, DemAlgorithm::Openness { kind: OpennessKind::Positive, radius: 16, directions: 8, z_factor: 1.0 });
+        let peak_neg = eval_horizon_plane(&peak, w, h, halo, dx_m, dy_m, DemAlgorithm::Openness { kind: OpennessKind::Negative, radius: 16, directions: 8, z_factor: 1.0 });
+        assert!((peak_svf[center_idx] - 1.0).abs() < 1e-5);
+        assert!((peak_pos[center_idx] - 120.0).abs() < 1e-2);
+        assert!((peak_neg[center_idx] - 60.0).abs() < 1e-2);
+
+        // 4. Anisotropic V-trench z(x, y) = |(x - cx) * dx_m| * tan(30 deg) with dx_m=15, dy_m=30
+        //    (e.g. EPSG:4326 at 60N) and directions=16 matches closed-form SVF to < 1e-4.
+        let mut trench = vec![0.0f32; pad * pad];
+        for y in 0..pad {
+            for x in 0..pad {
+                trench[y * pad + x] = ((x as f32 - cx as f32).abs() * 15.0) * tan_g;
+            }
+        }
+        let aniso_svf = eval_horizon_plane(&trench, w, h, halo, 15.0, 30.0, DemAlgorithm::Svf { radius: 16, directions: 16, z_factor: 1.0 });
+        let expected_trench_svf = 1.0
+            - (0..16)
+                .map(|d| {
+                    let az = (d as f32) * (std::f32::consts::TAU / 16.0);
+                    let t = az.sin().abs() * tan_g;
+                    t / (1.0 + t * t).sqrt()
+                })
+                .sum::<f32>()
+                / 16.0;
+        assert!(
+            (aniso_svf[center_idx] - expected_trench_svf).abs() < 1e-4,
+            "anisotropic V-trench SVF expected {expected_trench_svf}, got {}",
+            aniso_svf[center_idx]
+        );
+    }
+
+    #[test]
+    fn horizon_shadows_azimuth_anisotropy_penumbra_and_simd_parity() {
+        let halo = 16usize;
+        let w = 23usize;
+        let h = 23usize;
+        let pad = w + 2 * halo;
+        let dx_m = 15.0f32;
+        let dy_m = 30.0f32;
+        // East-west wall at column x_wall = halo + 17 (height 300 m, plain at 0 m).
+        // Distance from pixel px=12 to wall = 5 * 15m = 75 m -> horizon angle = atan(300/75) = 75.96 deg.
+        let mut wall = vec![0.0f32; pad * pad];
+        for y in 0..pad {
+            for x in (halo + 17)..pad {
+                wall[y * pad + x] = 300.0;
+            }
+        }
+        // Sun in East (90 deg) at 45 deg altitude: px=12 is shadowed (0.0), sun in West (270 deg): sunlit (1.0).
+        let sh_e = eval_horizon_plane(
+            &wall, w, h, halo, dx_m, dy_m,
+            DemAlgorithm::Shadows { azimuth_deg: 90.0, altitude_deg: 45.0, radius: 16, z_factor: 1.0, penumbra_deg: 0.0 },
+        );
+        let sh_w = eval_horizon_plane(
+            &wall, w, h, halo, dx_m, dy_m,
+            DemAlgorithm::Shadows { azimuth_deg: 270.0, altitude_deg: 45.0, radius: 16, z_factor: 1.0, penumbra_deg: 0.0 },
+        );
+        assert_eq!(sh_e[11 * w + 12], 0.0);
+        assert_eq!(sh_w[11 * w + 12], 1.0);
+
+        // Soft penumbra: wall at horizon = atan(100 / 150) = 33.69 deg; sun altitude = 33.69 deg -> lit = 0.5!
+        let mut soft_wall = vec![0.0f32; pad * pad];
+        for y in 0..pad {
+            soft_wall[y * pad + (halo + 17)] = 100.0;
+        }
+        // Pixel at px = 7: distance = 10 * 15m = 150 m -> tan(h) = 100/150
+        let alt_exact = (100.0f32 / 150.0).atan().to_degrees();
+        let sh_soft = eval_horizon_plane(
+            &soft_wall, w, h, halo, dx_m, dy_m,
+            DemAlgorithm::Shadows { azimuth_deg: 90.0, altitude_deg: alt_exact, radius: 16, z_factor: 1.0, penumbra_deg: 0.53 },
+        );
+        assert!(
+            (sh_soft[11 * w + 7] - 0.5).abs() < 1e-3,
+            "penumbra center expected 0.5, got {}",
+            sh_soft[11 * w + 7]
+        );
+
+        // SIMD (all_finite=true) vs scalar (all_finite=false) exact parity across all horizon ops
+        let mut terrain = vec![0.0f32; pad * pad];
+        for y in 0..pad {
+            for x in 0..pad {
+                terrain[y * pad + x] = ((x as f32) * 0.25).sin() * 120.0 + ((y as f32) * 0.31).cos() * 80.0;
+            }
+        }
+        for alg in [
+            DemAlgorithm::Svf { radius: 16, directions: 8, z_factor: 1.5 },
+            DemAlgorithm::Openness { kind: OpennessKind::Positive, radius: 16, directions: 8, z_factor: 1.5 },
+            DemAlgorithm::Openness { kind: OpennessKind::Negative, radius: 16, directions: 8, z_factor: 1.5 },
+            DemAlgorithm::Shadows { azimuth_deg: 315.0, altitude_deg: 25.0, radius: 16, z_factor: 1.5, penumbra_deg: 0.53 },
+        ] {
+            let simd = eval_horizon_plane_with_clean(&terrain, w, h, halo, dx_m, dy_m, alg, true);
+            let scalar = eval_horizon_plane_with_clean(&terrain, w, h, halo, dx_m, dy_m, alg, false);
+            for (i, (&a, &b)) in simd.iter().zip(&scalar).enumerate() {
+                assert!((a - b).abs() < 1e-4, "{alg:?} pixel {i}: simd={a} vs scalar={b}");
+            }
+        }
+    }
+
+    #[test]
+    fn horizon_coastline_nan_termination_and_small_8x8_safety() {
+        let halo = 32usize;
+        let w = 8usize;
+        let h = 8usize;
+        let pad = w + 2 * halo;
+        let mut coast = vec![f32::NAN; pad * pad];
+        // Fill 8x8 island interior at elevation 10 m, surrounded by NaN water
+        for py in 0..h {
+            for px in 0..w {
+                coast[(py + halo) * pad + (px + halo)] = 10.0;
+            }
+        }
+        let svf = eval_horizon_plane(&coast, w, h, halo, 30.0, 30.0, DemAlgorithm::Svf { radius: 32, directions: 8, z_factor: 1.0 });
+        let pos = eval_horizon_plane(&coast, w, h, halo, 30.0, 30.0, DemAlgorithm::Openness { kind: OpennessKind::Positive, radius: 32, directions: 8, z_factor: 1.0 });
+        let shd = eval_horizon_plane(&coast, w, h, halo, 30.0, 30.0, DemAlgorithm::Shadows { azimuth_deg: 315.0, altitude_deg: 25.0, radius: 32, z_factor: 1.0, penumbra_deg: 0.53 });
+        for i in 0..w * h {
+            assert!((svf[i] - 1.0).abs() < 1e-5, "flat coast SVF[{i}]={}", svf[i]);
+            assert!((pos[i] - 90.0).abs() < 1e-4, "flat coast openness[{i}]={}", pos[i]);
+            assert!((shd[i] - 1.0).abs() < 1e-5, "flat coast shadow[{i}]={}", shd[i]);
+        }
+    }
+
+    #[test]
+    fn horizon_radius_32_adjacent_tiles_have_zero_boundary_seam() {
+        const N: usize = 64;
+        let mut slab = cogzilla_codec::AlignedF32Slab::filled(256 * 256, 0.0);
+        let data = slab.as_mut_slice();
+        for y in 0..256 {
+            for x in 0..256 {
+                let fx = x as f32 * 0.1;
+                let fy = y as f32 * 0.1;
+                data[y * 256 + x] = 500.0 + 300.0 * fx.sin() * fy.cos() + 2.0 * x as f32;
+            }
+        }
+        let band = cogzilla_codec::DecodedBand {
+            data: cogzilla_codec::BandData::F32(slab),
+            width: 256,
+            height: 256,
+            stats: cogzilla_codec::BlockStats {
+                all_nodata: false,
+                no_nodata: true,
+                min: 0.0,
+                max: 1500.0,
+            },
+        };
+        let blocks = [Some(&band)];
+        let src = BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks);
+        let make_plan = |ox: f32, oy: f32| {
+            let mut u = [0.0f32; N];
+            let mut v = [0.0f32; N];
+            for i in 0..N {
+                u[i] = ox + i as f32;
+                v[i] = oy + i as f32;
+            }
+            CoordPlan::Separable1D {
+                u: Box::new(u),
+                v: Box::new(v),
+                src_min_col: 0,
+                src_max_col: 255,
+                src_min_row: 0,
+                src_max_row: 255,
+                all_in_bounds: true,
+            }
+        };
+        let left_plan = make_plan(64.0, 96.0);
+        let overlap_plan = make_plan(96.0, 96.0);
+        let right_plan = make_plan(128.0, 96.0);
+        let base_style = SingleBandStyle {
+            rescale_min: 0.0,
+            rescale_max: 1.0,
+            colormap: ColormapName::Grayscale,
+            resample: ResampleMode::Bilinear,
+            format: OutputFormat::RawF32,
+        };
+        for alg in [
+            DemAlgorithm::Svf { radius: 32, directions: 8, z_factor: 1.5 },
+            DemAlgorithm::Openness { kind: OpennessKind::Positive, radius: 32, directions: 8, z_factor: 1.5 },
+            DemAlgorithm::Shadows { azimuth_deg: 315.0, altitude_deg: 25.0, radius: 32, z_factor: 1.5, penumbra_deg: 0.53 },
+            DemAlgorithm::ShadedRelief {
+                azimuth_deg: 315.0,
+                altitude_deg: 30.0,
+                z_factor: 1.5,
+                blend_intensity: 0.6,
+                multidirectional: true,
+                cast_shadows: true,
+                ambient_svf: 0.4,
+                shadow_radius: 32,
+                penumbra_deg: 0.53,
+            },
+        ] {
+            let l_raw = render_dem_algorithm(&left_plan, &src, alg, 30.0, &base_style);
+            let o_raw = render_dem_algorithm(&overlap_plan, &src, alg, 30.0, &base_style);
+            let r_raw = render_dem_algorithm(&right_plan, &src, alg, 30.0, &base_style);
+            let ch = alg.output_channels();
+            for c in 0..ch {
+                let plane_off = c * N * N * 4;
+                for row in 0..N {
+                    for col in 0..(N / 2) {
+                        // Left right-half vs overlap left-half
+                        let i_l = plane_off + (row * N + (col + N / 2)) * 4;
+                        let i_ol = plane_off + (row * N + col) * 4;
+                        let vl = f32::from_le_bytes(l_raw[i_l..i_l + 4].try_into().unwrap());
+                        let vol = f32::from_le_bytes(o_raw[i_ol..i_ol + 4].try_into().unwrap());
+                        assert!((vl - vol).abs() < 1e-5, "{alg:?} left-overlap seam at ({col},{row}): {vl} vs {vol}");
+                        // Right left-half vs overlap right-half
+                        let i_r = plane_off + (row * N + col) * 4;
+                        let i_or = plane_off + (row * N + (col + N / 2)) * 4;
+                        let vr = f32::from_le_bytes(r_raw[i_r..i_r + 4].try_into().unwrap());
+                        let vor = f32::from_le_bytes(o_raw[i_or..i_or + 4].try_into().unwrap());
+                        assert!((vr - vor).abs() < 1e-5, "{alg:?} right-overlap seam at ({col},{row}): {vr} vs {vor}");
+                    }
+                }
+            }
+        }
     }
 }
 

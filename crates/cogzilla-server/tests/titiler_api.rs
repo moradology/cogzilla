@@ -1272,6 +1272,99 @@ async fn full_titiler_cog_api_surface_works_end_to_end() {
                 max_seam_err = max_seam_err.max(err_l).max(err_r);
             }
             assert!(max_seam_err < 1e-3, "TPI(r=16) HTTP tile-boundary seam error: {max_seam_err}");
+
+            // Horizon algorithms (#794): svf, openness, shadows & shaded_relief with cast_shadows/ambient_svf.
+            let svf_meta = get_json(&client, format!("{base}/algorithms/svf")).await;
+            assert_eq!(svf_meta["parameters"]["radius"]["default"], 32);
+            assert_eq!(svf_meta["parameters"]["radius"]["maximum"], 64);
+            assert_eq!(svf_meta["outputs"]["dtype"], "float32");
+
+            let open_meta = get_json(&client, format!("{base}/algorithms/openness")).await;
+            assert_eq!(open_meta["parameters"]["kind"]["default"], "positive");
+            assert_eq!(open_meta["outputs"]["dtype"], "float32");
+
+            let shd_meta = get_json(&client, format!("{base}/algorithms/shadows")).await;
+            assert_eq!(shd_meta["parameters"]["azimuth"]["default"], 315.0);
+            assert_eq!(shd_meta["parameters"]["altitude"]["default"], 25.0);
+            assert_eq!(shd_meta["outputs"]["dtype"], "float32");
+
+            for bad_qs in [
+                "algorithm=svf&algorithm_params=%7B%22radius%22%3A65%7D",
+                "algorithm=svf&algorithm_params=%7B%22directions%22%3A5%7D",
+                "algorithm=openness&algorithm_params=%7B%22kind%22%3A%22bogus%22%7D",
+                "algorithm=shadows&algorithm_params=%7B%22altitude%22%3A95%7D",
+            ] {
+                let r_bad = client
+                    .get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&{bad_qs}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r_bad.status(), 400, "expected 400 for {bad_qs}");
+            }
+
+            for (label, qs) in [
+                ("svf", "algorithm=svf&algorithm_params=%7B%22radius%22%3A16%2C%22directions%22%3A8%7D"),
+                ("open_pos", "algorithm=openness&algorithm_params=%7B%22kind%22%3A%22positive%22%2C%22radius%22%3A16%2C%22directions%22%3A8%7D"),
+                ("open_neg", "algorithm=openness&algorithm_params=%7B%22kind%22%3A%22negative%22%2C%22radius%22%3A16%2C%22directions%22%3A8%7D"),
+                ("shadows", "algorithm=shadows&algorithm_params=%7B%22azimuth%22%3A315%2C%22altitude%22%3A20%2C%22radius%22%3A16%7D"),
+            ] {
+                let png_r = client
+                    .get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&{qs}"))
+                    .send().await.unwrap();
+                assert_eq!(png_r.status(), 200, "{label} .png failed");
+                let png_b = png_r.bytes().await.unwrap();
+                assert_eq!(&png_b[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+
+                let npy_r = client
+                    .get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={merc_url}&{qs}"))
+                    .send().await.unwrap();
+                assert_eq!(npy_r.status(), 200, "{label} .npy failed");
+                let npy_b = npy_r.bytes().await.unwrap();
+                let hdr_end = npy_b.iter().position(|&b| b == b'\n').unwrap() + 1;
+                let hdr = std::str::from_utf8(&npy_b[10..hdr_end]).unwrap();
+                assert!(hdr.contains("'descr': '<f4'"), "expected <f4 NPY for {label}: {hdr}");
+
+                let tif_r = client
+                    .get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.tif?url={merc_url}&{qs}"))
+                    .send().await.unwrap();
+                assert_eq!(tif_r.status(), 200, "{label} .tif failed");
+                assert!(tif_r.bytes().await.unwrap().len() > 100);
+            }
+
+            let svf_st = get_json(&client, format!("{base}/cog/statistics?url={merc_url}&algorithm=svf&radius=16&directions=8")).await;
+            assert!(svf_st["b1"]["min"].as_f64().unwrap() >= 0.0 && svf_st["b1"]["max"].as_f64().unwrap() <= 1.0001);
+            let shd_st = get_json(&client, format!("{base}/cog/statistics?url={merc_url}&algorithm=shadows&azimuth=315&altitude=20&radius=16")).await;
+            assert!(shd_st["b1"]["min"].as_f64().unwrap() >= 0.0 && shd_st["b1"]["max"].as_f64().unwrap() <= 1.0001);
+
+            // Shaded relief with cast_shadows=true and ambient_svf=0.4 must differ from plain shaded_relief.
+            let sr_plain = client
+                .get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&algorithm=shaded_relief"))
+                .send().await.unwrap().bytes().await.unwrap();
+            let sr_lit = client
+                .get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.png?url={merc_url}&algorithm=shaded_relief&algorithm_params=%7B%22cast_shadows%22%3Atrue%2C%22ambient_svf%22%3A0.4%2C%22shadow_radius%22%3A16%7D"))
+                .send().await.unwrap();
+            assert_eq!(sr_lit.status(), 200);
+            let sr_lit_b = sr_lit.bytes().await.unwrap();
+            assert_eq!(&sr_lit_b[0..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+            assert_ne!(sr_plain, sr_lit_b, "cast_shadows/ambient_svf must alter shaded_relief output");
+
+            // Adjacent WebMercatorQuad tiles seam check for svf(r=16) against straddling EPSG:3857 bbox.
+            let svf_l = read_npy_f32(
+                &client.get(format!("{base}/cog/tiles/WebMercatorQuad/12/655/1583.npy?url={merc_url}&algorithm=svf&radius=16&directions=8")).send().await.unwrap().bytes().await.unwrap(),
+            );
+            let svf_r = read_npy_f32(
+                &client.get(format!("{base}/cog/tiles/WebMercatorQuad/12/656/1583.npy?url={merc_url}&algorithm=svf&radius=16&directions=8")).send().await.unwrap().bytes().await.unwrap(),
+            );
+            let svf_straddle = read_npy_f32(
+                &client.get(format!("{base}/cog/bbox/{},{},{},{}/256x256.npy?url={merc_url}&coord_crs=epsg:3857&dst_crs=epsg:3857&algorithm=svf&radius=16&directions=8", mid_x - half_w, ly0, mid_x + half_w, ly1)).send().await.unwrap().bytes().await.unwrap(),
+            );
+            let mut max_svf_seam = 0.0f32;
+            for py in 16..240 {
+                let err_l = (svf_l[py * 256 + 255] - svf_straddle[py * 256 + 127]).abs();
+                let err_r = (svf_r[py * 256] - svf_straddle[py * 256 + 128]).abs();
+                max_svf_seam = max_svf_seam.max(err_l).max(err_r);
+            }
+            assert!(max_svf_seam < 1e-3, "SVF(r=16) HTTP tile-boundary seam error: {max_svf_seam}");
         }
 
         // Verify TiTiler-compatible JSON ?algorithm_params={"azimuth":180,"angle_altitude":30}

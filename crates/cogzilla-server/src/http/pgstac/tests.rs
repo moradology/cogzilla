@@ -1519,6 +1519,10 @@ fn algorithms_on_a_mosaic_s_bands() {
             multidirectional: true,
             minz: 0.0,
             maxz: 100.0,
+            cast_shadows: false,
+            ambient_svf: 0.0,
+            shadow_radius: 32,
+            penumbra_deg: 0.53,
         }))
     );
     assert!(BandAlgorithm::parse("shaded_relief", Some(r#"{"blend_intensity":2.0}"#)).is_err());
@@ -1575,6 +1579,60 @@ fn algorithms_on_a_mosaic_s_bands() {
     let (tpi_vals, tpi_names) = BandAlgorithm::Tpi { radius: 1 }.apply(vec![spike], false, 3, (1.0, 1.0)).unwrap();
     assert_eq!(tpi_names, ["tpi"]);
     assert!((tpi_vals[0][4] - 14.375).abs() < 1e-5);
+    // `svf`, `openness`, `shadows` parsing, validation & apply (including small 8x8 tiles).
+    assert_eq!(
+        BandAlgorithm::parse("svf", Some(r#"{"radius":16,"directions":8,"z_exaggeration":1.5}"#)),
+        Ok(Some(BandAlgorithm::Svf { radius: 16, directions: 8, z: 1.5 }))
+    );
+    assert!(BandAlgorithm::parse("svf", Some(r#"{"radius":65}"#)).is_err());
+    assert!(BandAlgorithm::parse("svf", Some(r#"{"directions":3}"#)).is_err());
+    assert_eq!(
+        BandAlgorithm::parse("openness", Some(r#"{"kind":"negative","radius":12,"directions":8}"#)),
+        Ok(Some(BandAlgorithm::Openness {
+            kind: cogzilla_raster::OpennessKind::Negative,
+            radius: 12,
+            directions: 8,
+            z: 1.0,
+        }))
+    );
+    assert!(BandAlgorithm::parse("openness", Some(r#"{"kind":"bad"}"#)).unwrap_err().contains("literal_error"));
+    assert_eq!(
+        BandAlgorithm::parse("shadows", Some(r#"{"azimuth":180,"altitude":20,"radius":16,"penumbra_deg":0}"#)),
+        Ok(Some(BandAlgorithm::Shadows {
+            azimuth: 180.0,
+            altitude: 20.0,
+            radius: 16,
+            z: 1.0,
+            penumbra_deg: 0.0,
+        }))
+    );
+    let tile_8x8 = vec![100.0; 64];
+    let (svf_vals, svf_names) = BandAlgorithm::Svf { radius: 32, directions: 8, z: 1.0 }
+        .apply(vec![tile_8x8.clone()], false, 8, (10.0, 10.0))
+        .unwrap();
+    assert_eq!(svf_names, ["svf"]);
+    assert!(svf_vals[0].iter().all(|v| (v - 1.0).abs() < 1e-5));
+    let (open_vals, open_names) = BandAlgorithm::Openness {
+        kind: cogzilla_raster::OpennessKind::Positive,
+        radius: 16,
+        directions: 8,
+        z: 1.0,
+    }
+    .apply(vec![tile_8x8.clone()], false, 8, (10.0, 10.0))
+    .unwrap();
+    assert_eq!(open_names, ["openness"]);
+    assert!(open_vals[0].iter().all(|v| (v - 90.0).abs() < 1e-4));
+    let (shd_vals, shd_names) = BandAlgorithm::Shadows {
+        azimuth: 315.0,
+        altitude: 25.0,
+        radius: 16,
+        z: 1.0,
+        penumbra_deg: 0.53,
+    }
+    .apply(vec![tile_8x8], false, 8, (10.0, 10.0))
+    .unwrap();
+    assert_eq!(shd_names, ["shadows"]);
+    assert!(shd_vals[0].iter().all(|v| (v - 1.0).abs() < 1e-5));
     // numpy's gradient: one-sided on the edges, centred inside.
     let (down, across) = gradient(&[0.0, 1.0, 4.0, 2.0, 4.0, 8.0], 3, 2).unwrap();
     assert_eq!(down, [2.0, 3.0, 4.0, 2.0, 3.0, 4.0]);

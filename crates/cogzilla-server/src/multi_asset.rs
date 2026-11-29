@@ -576,6 +576,18 @@ pub(crate) async fn render_mixed_raster_bbox(
         }
         _ => None,
     };
+    let dem_halo = match bands {
+        BandRequest::Dem { algorithm, .. } => {
+            let step_x = ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64)).abs().max(1e-12);
+            Some((
+                algorithm.resolve_for_pixel_size(step_x),
+                algorithm.resolve_for_pixel_size(step_x).halo_pixels().max(1) as usize,
+            ))
+        }
+        _ => None,
+    };
+    let dem_poly_keep = dem_halo
+        .and_then(|_| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)));
     let expr_halo = match bands {
         BandRequest::CustomExpr { .. }
         | BandRequest::CustomExprRgb { .. }
@@ -629,6 +641,32 @@ pub(crate) async fn render_mixed_raster_bbox(
             } else {
                 padded
             }
+        } else if let Some((_, halo)) = dem_halo {
+            let step_x = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
+            let step_y = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
+            let pad_bbox = [
+                eff_bbox[0] - (halo as f64) * step_x,
+                eff_bbox[1] - (halo as f64) * step_y,
+                eff_bbox[2] + (halo as f64) * step_x,
+                eff_bbox[3] + (halo as f64) * step_y,
+            ];
+            let pw = w + 2 * halo;
+            let ph = h + 2 * halo;
+            sample_slot_plane(
+                engine,
+                &assets[(b1 - 1) as usize],
+                src_band,
+                pad_bbox,
+                eff_crs,
+                pw,
+                ph,
+                None,
+                resample,
+                nodata_override,
+                return_mask,
+                sub_unscale,
+            )
+            .await?
         } else {
             sample_slot_plane(
                 engine,
@@ -737,18 +775,22 @@ pub(crate) async fn render_mixed_raster_bbox(
     };
 
     // DEM algorithms evaluated directly over sampled plane(s) when Zarr assets participate.
-    let dem_derived: Option<Vec<f32>> = match bands {
+    let (dem_derived, dem_shaded_rgba): (Option<Vec<f32>>, Option<Vec<u8>>) = match bands {
         BandRequest::Dem {
             band_1based,
             algorithm,
+            rescale,
+            colormap,
             math,
-            ..
         } => {
+            let (resolved, halo) = dem_halo.unwrap_or((*algorithm, algorithm.halo_pixels().max(1) as usize));
+            let rw = w + 2 * halo;
+            let rh = h + 2 * halo;
             let base: Vec<f32> = match math {
                 Some(prog) => {
                     let inputs: Vec<&[f32]> = prog.used_bands.iter().map(|&b| get_plane(b)).collect();
                     let mut vals = vec![0.0f32; inputs.len()];
-                    (0..w * h)
+                    (0..rw * rh)
                         .map(|i| {
                             for (v, p) in vals.iter_mut().zip(&inputs) {
                                 *v = p[i];
@@ -763,46 +805,145 @@ pub(crate) async fn render_mixed_raster_bbox(
                 }
                 None => get_plane(*band_1based).to_vec(),
             };
-            let dx = ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64))
+            let mut dx = ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64))
                 .abs()
                 .max(1e-12);
-            let dy = ((eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64))
+            let mut dy = ((eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64))
                 .abs()
                 .max(1e-12);
-            let inv_dx = (1.0 / dx) as f32;
-            let inv_dy = (1.0 / dy) as f32;
-            let mut out = vec![f32::NAN; w * h];
-            for row in 0..h {
-                for col in 0..w {
-                    let idx = row * w + col;
-                    let at = |r: isize, c: isize| -> f32 {
-                        if r >= 0 && (r as usize) < h && c >= 0 && (c as usize) < w {
-                            base[(r as usize) * w + (c as usize)]
-                        } else {
-                            f32::NAN
-                        }
-                    };
-                    let ri = row as isize;
-                    let ci = col as isize;
-                    let stencil = cogzilla_kernel::DemStencil3x3 {
-                        nw: at(ri - 1, ci - 1),
-                        n: at(ri - 1, ci),
-                        ne: at(ri - 1, ci + 1),
-                        w: at(ri, ci - 1),
-                        c: base[idx],
-                        e: at(ri, ci + 1),
-                        sw: at(ri + 1, ci - 1),
-                        s: at(ri + 1, ci),
-                        se: at(ri + 1, ci + 1),
-                    };
-                    out[idx] = cogzilla_kernel::eval_dem_stencil(
-                        stencil, inv_dx, inv_dy, *algorithm,
-                    );
+            if resolved.uses_ground_meters() {
+                if eff_crs.is_geographic() {
+                    let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
+                        .meters_per_degree(0.5 * (eff_bbox[1] + eff_bbox[3]));
+                    dx = (dx * mx).max(1e-6);
+                    dy = (dy * my).max(1e-6);
+                } else if matches!(eff_crs, cogzilla_proj::CrsModel::Epsg3857) {
+                    let c = cogzilla_proj::mercator_cos_lat(0.5 * (eff_bbox[1] + eff_bbox[3]));
+                    dx = (dx * c).max(1e-6);
+                    dy = (dy * c).max(1e-6);
                 }
             }
-            Some(out)
+            if resolved.is_colorized_rgba() {
+                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
+                let lut_rgb = &colormap.lut().rgb;
+                let mut rgba_out = vec![0u8; w * h * 4];
+                if resolved.uses_horizon_lighting() {
+                    let all_fin = base.iter().all(|v| v.is_finite());
+                    let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
+                        &base,
+                        w,
+                        h,
+                        halo,
+                        dx as f32,
+                        dy as f32,
+                        rescale.0,
+                        inv,
+                        lut_rgb,
+                        custom_lut,
+                        resolved,
+                        all_fin,
+                    );
+                    for (idx, px) in h_rgba.into_iter().enumerate() {
+                        if dem_poly_keep.as_ref().is_some_and(|k| !k[idx]) {
+                            continue;
+                        }
+                        rgba_out[idx * 4..idx * 4 + 4].copy_from_slice(&px);
+                    }
+                } else {
+                    for row in 0..h {
+                        let r0 = (row + halo - 1) * rw;
+                        let r1 = (row + halo) * rw;
+                        let r2 = (row + halo + 1) * rw;
+                        for col in 0..w {
+                            let idx = row * w + col;
+                            if dem_poly_keep.as_ref().is_some_and(|k| !k[idx]) {
+                                continue;
+                            }
+                            let cx = col + halo;
+                            let px = cogzilla_kernel::eval_shaded_relief_pixel(
+                                base[r0 + cx],
+                                base[r1 + cx - 1],
+                                base[r1 + cx],
+                                base[r1 + cx + 1],
+                                base[r2 + cx],
+                                rescale.0,
+                                inv,
+                                lut_rgb,
+                                custom_lut,
+                                resolved,
+                            );
+                            rgba_out[idx * 4..idx * 4 + 4].copy_from_slice(&px);
+                        }
+                    }
+                }
+                (None, Some(rgba_out))
+            } else if resolved.is_horizon() {
+                let mut out = cogzilla_kernel::eval_horizon_plane(
+                    &base,
+                    w,
+                    h,
+                    halo,
+                    dx as f32,
+                    dy as f32,
+                    resolved,
+                );
+                if let Some(ref keep) = dem_poly_keep {
+                    for (px, &ok) in out.iter_mut().zip(keep.iter()) {
+                        if !ok {
+                            *px = f32::NAN;
+                        }
+                    }
+                }
+                (Some(out), None)
+            } else if let cogzilla_raster::DemAlgorithm::Tpi {
+                radius, normalize, ..
+            } = resolved
+                && radius > 1
+            {
+                let mut out = cogzilla_kernel::eval_tpi_windowed(&base, w, h, halo);
+                if normalize {
+                    let inv_r = (1.0 / ((radius as f64) * (0.5 * (dx + dy)).max(1e-9))) as f32;
+                    for v in &mut out {
+                        *v *= inv_r;
+                    }
+                }
+                if let Some(ref keep) = dem_poly_keep {
+                    for (px, &ok) in out.iter_mut().zip(keep.iter()) {
+                        if !ok {
+                            *px = f32::NAN;
+                        }
+                    }
+                }
+                (Some(out), None)
+            } else {
+                let inv_dx = (1.0 / dx) as f32;
+                let inv_dy = (1.0 / dy) as f32;
+                let mut out = vec![f32::NAN; w * h];
+                for row in 0..h {
+                    let r0 = (row + halo - 1) * rw;
+                    let r1 = (row + halo) * rw;
+                    let r2 = (row + halo + 1) * rw;
+                    for col in 0..w {
+                        let idx = row * w + col;
+                        if dem_poly_keep.as_ref().is_some_and(|k| !k[idx]) {
+                            continue;
+                        }
+                        let stencil = cogzilla_kernel::DemStencil3x3::from_ring(
+                            &base,
+                            r0,
+                            r1,
+                            r2,
+                            col + halo,
+                        );
+                        out[idx] = cogzilla_kernel::eval_dem_stencil(
+                            stencil, inv_dx, inv_dy, resolved,
+                        );
+                    }
+                }
+                (Some(out), None)
+            }
         }
-        _ => None,
+        _ => (None, None),
     };
     // A terrain encoding over band math: the band math over the resampled bands, pixel by
     // pixel (missing where any band is), as rio-tiler reads an expression before an algorithm.
@@ -928,11 +1069,30 @@ pub(crate) async fn render_mixed_raster_bbox(
                 1
             }
             BandRequest::Dem { band_1based, .. } => {
-                let p = dem_derived.as_deref().unwrap_or_else(|| get_plane(*band_1based));
-                for &v in p {
-                    out.put_slice(&v.to_le_bytes());
+                if let Some(ref srgba) = dem_shaded_rgba {
+                    let mut g_p = Vec::with_capacity(npix * 4);
+                    let mut b_p = Vec::with_capacity(npix * 4);
+                    for i in 0..npix {
+                        if srgba[i * 4 + 3] == 0 {
+                            out.put_slice(&f32::NAN.to_le_bytes());
+                            g_p.extend_from_slice(&f32::NAN.to_le_bytes());
+                            b_p.extend_from_slice(&f32::NAN.to_le_bytes());
+                        } else {
+                            out.put_slice(&f32::from(srgba[i * 4]).to_le_bytes());
+                            g_p.extend_from_slice(&f32::from(srgba[i * 4 + 1]).to_le_bytes());
+                            b_p.extend_from_slice(&f32::from(srgba[i * 4 + 2]).to_le_bytes());
+                        }
+                    }
+                    out.put_slice(&g_p);
+                    out.put_slice(&b_p);
+                    3
+                } else {
+                    let p = dem_derived.as_deref().unwrap_or_else(|| get_plane(*band_1based));
+                    for &v in p {
+                        out.put_slice(&v.to_le_bytes());
+                    }
+                    1
                 }
-                1
             }
             BandRequest::Terrain {
                 band_1based,
@@ -1202,12 +1362,16 @@ pub(crate) async fn render_mixed_raster_bbox(
             colormap,
             ..
         } => {
-            let p = dem_derived.as_deref().unwrap_or_else(|| get_plane(*band_1based));
-            let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*rescale_min, *rescale_max);
-            for (i, &v) in p.iter().enumerate() {
-                if !v.is_nan() {
-                    let c = map_color(v, *rescale_min, inv, *colormap);
-                    rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
+            if let Some(ref srgba) = dem_shaded_rgba {
+                rgba.copy_from_slice(srgba);
+            } else {
+                let p = dem_derived.as_deref().unwrap_or_else(|| get_plane(*band_1based));
+                let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(*rescale_min, *rescale_max);
+                for (i, &v) in p.iter().enumerate() {
+                    if !v.is_nan() {
+                        let c = map_color(v, *rescale_min, inv, *colormap);
+                        rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
+                    }
                 }
             }
         }

@@ -1227,6 +1227,7 @@ struct ZarrQuery {
     algorithm_error: Option<String>,
     algorithm_params_unread: Option<String>,
     azimuth: f32,
+    azimuth_param: Option<f32>,
     altitude: Option<f32>,
     z_factor: f32,
     blend_intensity: f32,
@@ -1234,9 +1235,15 @@ struct ZarrQuery {
     minz_opt: Option<f32>,
     maxz_opt: Option<f32>,
     curvature_kind: cogzilla_raster::CurvatureKind,
-    tpi_radius: u8,
+    openness_kind: cogzilla_raster::OpennessKind,
+    radius: Option<u8>,
     tpi_radius_m: Option<f32>,
     dem_normalize: bool,
+    directions: u8,
+    penumbra_deg: f32,
+    cast_shadows: bool,
+    ambient_svf: f32,
+    shadow_radius: u8,
     threshold: f32,
     contour_increment: f32,
     contour_thickness: u32,
@@ -1310,6 +1317,7 @@ impl ZarrQuery {
             algorithm_error: common.algorithm_error,
             algorithm_params_unread: common.algorithm_params_unread,
             azimuth: common.azimuth,
+            azimuth_param: common.azimuth_param,
             altitude: common.altitude,
             z_factor: common.z_factor,
             blend_intensity: common.blend_intensity,
@@ -1317,9 +1325,15 @@ impl ZarrQuery {
             minz_opt: common.minz_opt,
             maxz_opt: common.maxz_opt,
             curvature_kind: common.curvature_kind,
-            tpi_radius: common.tpi_radius,
+            openness_kind: common.openness_kind,
+            radius: common.radius,
             tpi_radius_m: common.tpi_radius_m,
             dem_normalize: common.dem_normalize,
+            directions: common.directions,
+            penumbra_deg: common.penumbra_deg,
+            cast_shadows: common.cast_shadows,
+            ambient_svf: common.ambient_svf,
+            shadow_radius: common.shadow_radius,
             threshold: common.threshold,
             contour_increment: common.contour_increment,
             contour_thickness: common.contour_thickness,
@@ -1467,6 +1481,10 @@ impl ZarrRenderSpec {
                             z_factor: q.z_factor,
                             blend_intensity: q.blend_intensity,
                             multidirectional: q.multidirectional,
+                            cast_shadows: q.cast_shadows,
+                            ambient_svf: q.ambient_svf,
+                            shadow_radius: q.shadow_radius,
+                            penumbra_deg: q.penumbra_deg,
                         },
                         default_rescale: (q.minz_opt.unwrap_or(0.0), q.maxz_opt.unwrap_or(4000.0)),
                     },
@@ -1506,7 +1524,7 @@ impl ZarrRenderSpec {
                     },
                     AlgorithmId::Tpi => ZarrAlg::DemStencil {
                         alg: DemAlgorithm::Tpi {
-                            radius: q.tpi_radius.clamp(1, 32),
+                            radius: q.radius.unwrap_or(1).clamp(1, 32),
                             radius_m: q.tpi_radius_m,
                             normalize: q.dem_normalize,
                         },
@@ -1514,6 +1532,36 @@ impl ZarrRenderSpec {
                         default_cmap: Some(
                             ColormapName::from_str_opt("rdbu_r").unwrap_or(ColormapName::Viridis),
                         ),
+                    },
+                    AlgorithmId::Svf => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Svf {
+                            radius: q.radius.unwrap_or(32).clamp(8, 64),
+                            directions: q.directions.clamp(4, 32),
+                            z_factor: q.z_factor,
+                        },
+                        default_rescale: (0.0, 1.0),
+                        default_cmap: None,
+                    },
+                    AlgorithmId::Openness => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Openness {
+                            kind: q.openness_kind,
+                            radius: q.radius.unwrap_or(32).clamp(8, 64),
+                            directions: q.directions.clamp(4, 32),
+                            z_factor: q.z_factor,
+                        },
+                        default_rescale: (45.0, 135.0),
+                        default_cmap: None,
+                    },
+                    AlgorithmId::Shadows => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Shadows {
+                            azimuth_deg: q.azimuth_param.unwrap_or(q.azimuth),
+                            altitude_deg: q.altitude.unwrap_or(25.0).clamp(0.0, 90.0),
+                            radius: q.radius.unwrap_or(32).clamp(8, 64),
+                            z_factor: q.z_factor,
+                            penumbra_deg: q.penumbra_deg,
+                        },
+                        default_rescale: (0.0, 1.0),
+                        default_cmap: None,
                     },
                     AlgorithmId::Terrarium => ZarrAlg::TerrainRgb(DemAlgorithm::Terrarium),
                     AlgorithmId::TerrainRgb => ZarrAlg::TerrainRgb(DemAlgorithm::TerrainRgb),
@@ -3170,7 +3218,7 @@ async fn render_zarr_rect_scalar_plane(
 
     let expr_halo = spec.expr.as_ref().map_or(0, ExprProgram::halo_pixels);
     let alg_halo = match spec.alg {
-        Some(ZarrAlg::DemStencil { alg, .. }) => {
+        Some(ZarrAlg::DemStencil { alg, .. }) | Some(ZarrAlg::ShadedRelief { alg, .. }) => {
             alg.halo_pixels_for_pixel_size(step_x.abs().max(1e-9)).max(1) as usize
         }
         _ => 0,
@@ -3738,27 +3786,68 @@ fn encode_zarr_plane_with_halo_typed(
         };
         let lut_rgb = &cmap.lut().rgb;
         let mut rgba = vec![0u8; w * h * 4];
-        for row in 0..h {
-            for col in 0..w {
-                let idx = row * w + col;
-                let zc = base_plane[idx];
-                let n = if row > 0 { base_plane[(row - 1) * w + col] } else { f32::NAN };
-                let s = if row + 1 < h { base_plane[(row + 1) * w + col] } else { f32::NAN };
-                let west = if col > 0 { base_plane[row * w + (col - 1)] } else { f32::NAN };
-                let east = if col + 1 < w { base_plane[row * w + (col + 1)] } else { f32::NAN };
-                let px = cogzilla_kernel::eval_shaded_relief_pixel(
-                    n,
-                    west,
-                    zc,
-                    east,
-                    s,
-                    rmin,
-                    inv_range,
-                    lut_rgb,
-                    spec.custom_cmap.as_ref(),
-                    alg,
-                );
+        if alg.uses_horizon_lighting() {
+            let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64)).abs().max(1e-12);
+            let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64)).abs().max(1e-12);
+            if let Ok(dst_model) = CrsModel::from_epsg(dst_epsg) {
+                if dst_model.is_geographic() {
+                    let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
+                        .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                    dx = (dx * mx).max(1e-6);
+                    dy = (dy * my).max(1e-6);
+                } else if matches!(dst_model, CrsModel::Epsg3857) {
+                    let c = cogzilla_proj::mercator_cos_lat(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                    dx = (dx * c).max(1e-6);
+                    dy = (dy * c).max(1e-6);
+                }
+            }
+            let all_fin = base_plane.iter().all(|v| v.is_finite());
+            let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
+                base_plane,
+                w,
+                h,
+                halo,
+                dx as f32,
+                dy as f32,
+                rmin,
+                inv_range,
+                lut_rgb,
+                spec.custom_cmap.as_ref(),
+                alg,
+                all_fin,
+            );
+            for (idx, px) in h_rgba.into_iter().enumerate() {
                 rgba[idx * 4..idx * 4 + 4].copy_from_slice(&px);
+            }
+        } else {
+            for row in 0..h {
+                let rg = row + halo;
+                let rm = rg.saturating_sub(1);
+                let rp = (rg + 1).min(rh.saturating_sub(1));
+                for col in 0..w {
+                    let cg = col + halo;
+                    let cm = cg.saturating_sub(1);
+                    let cp = (cg + 1).min(rw.saturating_sub(1));
+                    let idx = row * w + col;
+                    let zc = base_plane[rg * rw + cg];
+                    let n = if rg > 0 { base_plane[rm * rw + cg] } else { f32::NAN };
+                    let s = if rg + 1 < rh { base_plane[rp * rw + cg] } else { f32::NAN };
+                    let west = if cg > 0 { base_plane[rg * rw + cm] } else { f32::NAN };
+                    let east = if cg + 1 < rw { base_plane[rg * rw + cp] } else { f32::NAN };
+                    let px = cogzilla_kernel::eval_shaded_relief_pixel(
+                        n,
+                        west,
+                        zc,
+                        east,
+                        s,
+                        rmin,
+                        inv_range,
+                        lut_rgb,
+                        spec.custom_cmap.as_ref(),
+                        alg,
+                    );
+                    rgba[idx * 4..idx * 4 + 4].copy_from_slice(&px);
+                }
             }
         }
         if let Some(ref cf) = spec.color_formula {
@@ -3832,15 +3921,33 @@ fn encode_zarr_plane_with_halo_typed(
                     }
                     (Some(out), default_rescale, default_cmap)
                 } else {
-                    if matches!(alg, DemAlgorithm::Curvature { .. })
-                        && CrsModel::from_epsg(dst_epsg).is_ok_and(|c| c.is_geographic())
+                    if alg.uses_ground_meters()
+                        && let Ok(dst_model) = CrsModel::from_epsg(dst_epsg)
                     {
-                        let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
-                            .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
-                        dx = (dx * mx).max(1e-9);
-                        dy = (dy * my).max(1e-9);
+                        if dst_model.is_geographic() {
+                            let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
+                                .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                            dx = (dx * mx).max(1e-9);
+                            dy = (dy * my).max(1e-9);
+                        } else if matches!(dst_model, CrsModel::Epsg3857) {
+                            let c = cogzilla_proj::mercator_cos_lat(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                            dx = (dx * c).max(1e-9);
+                            dy = (dy * c).max(1e-9);
+                        }
                     }
-                    let inv_dx = (1.0 / dx) as f32;
+                    if alg.is_horizon() {
+                        let out = cogzilla_kernel::eval_horizon_plane(
+                            base_plane,
+                            w,
+                            h,
+                            halo,
+                            dx as f32,
+                            dy as f32,
+                            alg,
+                        );
+                        (Some(out), default_rescale, default_cmap)
+                    } else {
+                        let inv_dx = (1.0 / dx) as f32;
                     let inv_dy = (1.0 / dy) as f32;
                     let mut out = vec![f32::NAN; w * h];
                     let at = |r: usize, c: usize, ok: bool| -> f32 {
@@ -3869,6 +3976,7 @@ fn encode_zarr_plane_with_halo_typed(
                         }
                     }
                     (Some(out), default_rescale, default_cmap)
+                    }
                 }
             }
             Some(ZarrAlg::Ceil) => (

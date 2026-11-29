@@ -139,6 +139,10 @@ pub fn parse_dem_alg(opts: &RenderOptions) -> Option<DemAlgorithm> {
             z_factor: opts.z_factor.unwrap_or(1.5),
             blend_intensity: opts.blend_intensity.unwrap_or(0.6).clamp(0.0, 1.0),
             multidirectional: opts.multidirectional.unwrap_or(true),
+            cast_shadows: false,
+            ambient_svf: 0.0,
+            shadow_radius: 64,
+            penumbra_deg: 0.533,
         }),
         "slope" => Some(DemAlgorithm::Slope {
             z_factor: opts.z_factor.unwrap_or(1.0),

@@ -17,6 +17,7 @@ fn build_plte_opaque(lut: &ColormapLut) -> &[u8] {
 
 mod dem;
 mod expr;
+mod horizon;
 mod npy;
 mod pansharpen;
 mod rgb;
@@ -25,10 +26,14 @@ mod speckle;
 mod widened;
 
 pub use self::dem::{
-    CurvatureKind, DemAlgorithm, DemStencil3x3, dem_gradient, encode_contours_rgb,
+    CurvatureKind, DemAlgorithm, DemStencil3x3, OpennessKind, dem_gradient, encode_contours_rgb,
     encode_terrain_pixel, encode_terrain_rgb, encode_terrarium_rgb, eval_dem_stencil,
     eval_shaded_relief_pixel, eval_tpi_windowed, oklab_modulate_rgb, render_dem_algorithm,
     render_terrain_tile, safe_rescale_denom,
+};
+pub use self::horizon::{
+    eval_horizon_plane, eval_horizon_plane_with_clean, eval_shaded_relief_horizon_plane,
+    oklab_modulate_rgb_horizon,
 };
 pub use self::pansharpen::{
     PansharpenMethod, PansharpenParams, pansharpen_pixel, pansharpen_scanline,
