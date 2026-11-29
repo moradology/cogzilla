@@ -9198,6 +9198,312 @@ def run_wave30_zarr_codecs_multiurl_rpc_checks(
     return ran
 
 
+def run_wave110_live_xarray_mosaic_diff_checks(
+    client: httpx.Client,
+    cw_base: str,
+    tt_base: str,
+    gpu_base: str | None,
+    tmp_dir: Path,
+    only: str,
+    failures: list[dict],
+    gpu_diffs: list[dict],
+) -> int:
+    """Wave 110: Live differential checks against titiler-xarray (/zarr/*) and titiler-mosaic (/mosaicjson/*)."""
+    def wanted(lb: str) -> bool:
+        return not only or only.lower() in lb.lower()
+
+    w110_xarray_labels = [
+        "W110 DIFF titiler-xarray /zarr/info",
+        "W110 DIFF titiler-xarray /zarr/tiles WebMercatorQuad viridis .png",
+        "W110 DIFF titiler-xarray /zarr/tiles WebMercatorQuad .npy",
+        "W110 DIFF titiler-xarray /zarr/tiles WorldCRS84Quad .png",
+        "W110 DIFF titiler-xarray /zarr/tiles algorithm=hillshade .png",
+        "W110 DIFF titiler-xarray /zarr/bbox 64x64 .png",
+        "W110 DIFF titiler-xarray /zarr/bbox dst_crs=EPSG:3857 .tif",
+        "W110 DIFF titiler-xarray /zarr/point",
+        "W110 DIFF titiler-xarray POST /zarr/statistics Polygon",
+        "W110 DIFF titiler-xarray /zarr/WebMercatorQuad/tilejson.json",
+    ]
+    w110_mosaic_labels = [
+        "W110 DIFF titiler-mosaic /mosaicjson/info",
+        "W110 DIFF titiler-mosaic /mosaicjson/tiles pixel_selection=first .png",
+        "W110 DIFF titiler-mosaic /mosaicjson/tiles pixel_selection=highest .png",
+        "W110 DIFF titiler-mosaic /mosaicjson/tiles pixel_selection=lowest .png",
+        "W110 DIFF titiler-mosaic /mosaicjson/tiles pixel_selection=mean .png",
+        "W110 DIFF titiler-mosaic /mosaicjson/tiles pixel_selection=median .png",
+        "W110 DIFF titiler-mosaic /mosaicjson/tiles .npy",
+        "W110 DIFF titiler-mosaic /mosaicjson/tiles WorldCRS84Quad .png",
+        "W110 DIFF titiler-mosaic /mosaicjson/point",
+        "W110 DIFF titiler-mosaic /mosaicjson/bbox 64x64 .png",
+    ]
+    if not any(wanted(l) for l in w110_xarray_labels + w110_mosaic_labels):
+        return 0
+
+    ran = 0
+
+    def rec(label: str, ok: bool, detail: str, path: str, method: str = "GET"):
+        nonlocal ran
+        ran += 1
+        if not ok:
+            failures.append({"label": label, "method": method, "path": path, "kind": "wave110_diff", "detail": detail})
+        print(f"{'PASS' if ok else 'FAIL'} | {label:54s} | {detail}")
+
+    def check_gpu_img(label: str, path: str, cw_bytes: bytes):
+        if not gpu_base:
+            return
+        rg = client.get(gpu_base + path)
+        if rg.status_code != 200:
+            gpu_diffs.append({"label": label, "detail": f"GPU HTTP {rg.status_code}"})
+        else:
+            ok_g, det_g = compare_images(cw_bytes, rg.content)
+            if not ok_g:
+                gpu_diffs.append({"label": label, "detail": det_g})
+
+    w110_dir = tmp_dir / "w110_diff"
+    w110_dir.mkdir(exist_ok=True)
+
+    # --- Part A: Live differential checks against titiler-xarray (/zarr/*) ---
+    if any(wanted(l) for l in w110_xarray_labels):
+        try:
+            import rioxarray  # noqa: F401
+            import xarray as xr
+            import titiler.xarray  # noqa: F401
+            xarray_err = None
+        except ImportError as exc:
+            xarray_err = str(exc)
+        if xarray_err is not None:
+            for lb in w110_xarray_labels:
+                if wanted(lb):
+                    rec(lb, False, f"missing titiler-xarray dependency: {xarray_err}", "")
+        else:
+            lons = np.linspace(-122.5 + 0.5 / 128, -122.0 - 0.5 / 128, 64, dtype=np.float64)
+            lats = np.linspace(38.0 - 0.5 / 128, 37.5 + 0.5 / 128, 64, dtype=np.float64)
+            yy, xx = np.mgrid[0:64, 0:64]
+            data = (10.0 + xx.astype(np.float32) * 2.0 + yy.astype(np.float32) * 1.0)
+            ds = xr.Dataset(
+                {"temp": (("y", "x"), data, {"_FillValue": np.float32(-9999.0)})},
+                coords={"x": lons, "y": lats},
+            ).rio.write_crs("EPSG:4326")
+            zpath = w110_dir / "w110_xarray.zarr"
+            ds.to_zarr(zpath, zarr_format=2, consolidated=True)
+            qz = q(zpath)
+
+            lb = "W110 DIFF titiler-xarray /zarr/info"
+            if wanted(lb):
+                p = f"/zarr/info?url={qz}&variable=temp"
+                rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+                if rc.status_code == 200 and rt.status_code == 200:
+                    jc, jt = rc.json(), rt.json()
+                    berr = max(abs(a - b) for a, b in zip(jc["bounds"], jt["bounds"]))
+                    ok = jc["count"] == jt["count"] and berr < 1e-5
+                    rec(lb, ok, f"count={jc['count']}/{jt['count']} berr={berr:.2e}", p)
+                else:
+                    rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+            for lb, p in [
+                ("W110 DIFF titiler-xarray /zarr/tiles WebMercatorQuad viridis .png",
+                 f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={qz}&variable=temp&rescale=0,255&colormap_name=viridis"),
+                ("W110 DIFF titiler-xarray /zarr/tiles WorldCRS84Quad .png",
+                 f"/zarr/tiles/WorldCRS84Quad/8/82/74.png?url={qz}&variable=temp&rescale=0,255"),
+                ("W110 DIFF titiler-xarray /zarr/bbox 64x64 .png",
+                 f"/zarr/bbox/-122.4,37.6,-122.1,37.9/64x64.png?url={qz}&variable=temp&rescale=0,255"),
+            ]:
+                if wanted(lb):
+                    rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+                    if rc.status_code == 200 and rt.status_code == 200:
+                        ok, det = compare_images(rc.content, rt.content)
+                        rec(lb, ok, det, p)
+                        check_gpu_img(lb, p, rc.content)
+                    else:
+                        rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+            # BETTER: titiler-xarray HillShade crops 3px off each edge (returning 250x250 instead of 256x256);
+            # cogzilla returns a valid 256x256 tile whose interior matches titiler-xarray's hillshade.
+            lb = "W110 DIFF titiler-xarray /zarr/tiles algorithm=hillshade .png"
+            if wanted(lb):
+                p = f"/zarr/tiles/WebMercatorQuad/10/164/396.png?url={qz}&variable=temp&algorithm=hillshade"
+                rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+                if rc.status_code == 200 and rt.status_code == 200:
+                    ac = np.array(Image.open(io.BytesIO(rc.content)).convert("RGBA"))
+                    at = np.array(Image.open(io.BytesIO(rt.content)).convert("RGBA"))
+                    if ac.shape == (256, 256, 4) and at.shape == (250, 250, 4):
+                        vm = (ac[3:253, 3:253, 3] == 255) & (at[:, :, 3] == 255)
+                        imae = float(np.abs(ac[3:253, 3:253, :3][vm].astype(float) - at[:, :, :3][vm].astype(float)).mean()) if vm.any() else 999.0
+                        rec(lb, imae < 3.0 and int(vm.sum()) > 10000, f"BETTER cw={ac.shape} tt={at.shape} interior_MAE={imae:.2f}", p)
+                    else:
+                        ok, det = compare_images(rc.content, rt.content)
+                        rec(lb, ok, det, p)
+                    check_gpu_img(lb, p, rc.content)
+                else:
+                    rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+            lb = "W110 DIFF titiler-xarray /zarr/tiles WebMercatorQuad .npy"
+            if wanted(lb):
+                p = f"/zarr/tiles/WebMercatorQuad/10/164/396.npy?url={qz}&variable=temp"
+                rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+                if rc.status_code == 200 and rt.status_code == 200:
+                    ac, at = np.load(io.BytesIO(rc.content)), np.load(io.BytesIO(rt.content))
+                    if ac.shape != at.shape or ac.dtype != at.dtype:
+                        rec(lb, False, f"shape={ac.shape}/{at.shape} dtype={ac.dtype}/{at.dtype}", p)
+                    else:
+                        mc = ac[1] > np.finfo(ac.dtype).min
+                        mt = at[1] > 0
+                        meq = float((mc == mt).mean()) * 100.0
+                        both = mc & mt
+                        diff = float(np.abs(ac[0][both] - at[0][both]).max()) if both.any() else 999.0
+                        rec(lb, meq >= 99.9 and diff < 1e-4, f"mask_eq={meq:.2f}% max_diff={diff:.6f}", p)
+                else:
+                    rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+            lb = "W110 DIFF titiler-xarray /zarr/bbox dst_crs=EPSG:3857 .tif"
+            if wanted(lb):
+                p = f"/zarr/bbox/-122.4,37.6,-122.1,37.9/64x64.tif?url={qz}&variable=temp&dst_crs=EPSG:3857"
+                rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+                if rc.status_code == 200 and rt.status_code == 200:
+                    with rasterio.MemoryFile(rc.content) as mfc, mfc.open() as dsc, \
+                         rasterio.MemoryFile(rt.content) as mft, mft.open() as dst_:
+                        ac, at = dsc.read(1), dst_.read(1)
+                        berr = max(abs(a - b) for a, b in zip(dsc.bounds, dst_.bounds))
+                        perr = float(np.abs(ac - at).mean())
+                        ok = dsc.crs.to_epsg() == dst_.crs.to_epsg() == 3857 and berr < 1.0 and perr < 0.5
+                        rec(lb, ok, f"epsg={dsc.crs.to_epsg()} berr={berr:.2f}m mae={perr:.4f}", p)
+                else:
+                    rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+            lb = "W110 DIFF titiler-xarray /zarr/point"
+            if wanted(lb):
+                p = f"/zarr/point/-122.25,37.75?url={qz}&variable=temp"
+                rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+                if rc.status_code == 200 and rt.status_code == 200:
+                    jc, jt = rc.json(), rt.json()
+                    verr = abs(float(jc["values"][0]) - float(jt["values"][0]))
+                    rec(lb, verr < 1e-4, f"cw={jc['values'][0]} tt={jt['values'][0]} err={verr:.6f}", p)
+                else:
+                    rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+            lb = "W110 DIFF titiler-xarray POST /zarr/statistics Polygon"
+            if wanted(lb):
+                p = f"/zarr/statistics?url={qz}&variable=temp"
+                poly = {"type": "Feature", "properties": {}, "geometry": {"type": "Polygon", "coordinates": [[
+                    [-122.4, 37.6], [-122.1, 37.6], [-122.1, 37.9], [-122.4, 37.9], [-122.4, 37.6],
+                ]]}}
+                rc, rt = client.post(cw_base + p, json=poly), client.post(tt_base + p, json=poly)
+                if rc.status_code == 200 and rt.status_code == 200:
+                    sc = next(iter(rc.json()["properties"]["statistics"].values()))
+                    st = next(iter(rt.json()["properties"]["statistics"].values()))
+                    merr = abs(float(sc["mean"]) - float(st["mean"]))
+                    # cogzilla uses exact sub-pixel coverage (superset of titiler-xarray's center-only mask),
+                    # so mean agrees tightly while min/max span boundary-touched pixels.
+                    ok = merr < 0.5 and float(sc["min"]) <= float(st["min"]) + 1e-3 and float(sc["max"]) >= float(st["max"]) - 1e-3
+                    rec(lb, ok, f"mean={sc['mean']:.2f}/{st['mean']:.2f} min={sc['min']}/{st['min']} max={sc['max']}/{st['max']}", p, "POST")
+                else:
+                    rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p, "POST")
+
+            lb = "W110 DIFF titiler-xarray /zarr/WebMercatorQuad/tilejson.json"
+            if wanted(lb):
+                p = f"/zarr/WebMercatorQuad/tilejson.json?url={qz}&variable=temp"
+                rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+                if rc.status_code == 200 and rt.status_code == 200:
+                    jc, jt = rc.json(), rt.json()
+                    berr = max(abs(a - b) for a, b in zip(jc["bounds"], jt["bounds"]))
+                    ok = jc.get("tilejson") == jt.get("tilejson") and berr < 1e-4 and "/zarr/tiles/WebMercatorQuad/" in jc.get("tiles", [""])[0]
+                    rec(lb, ok, f"tilejson={jc.get('tilejson')} berr={berr:.2e}", p)
+                else:
+                    rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+    # --- Part B: Live differential checks against titiler-mosaic (/mosaicjson/*) ---
+    if any(wanted(l) for l in w110_mosaic_labels):
+        try:
+            from cogeo_mosaic.mosaic import MosaicJSON
+            import titiler.mosaic  # noqa: F401
+            mosaic_err = None
+        except ImportError as exc:
+            mosaic_err = str(exc)
+        if mosaic_err is not None:
+            for lb in w110_mosaic_labels:
+                if wanted(lb):
+                    rec(lb, False, f"missing titiler-mosaic dependency: {mosaic_err}", "")
+        else:
+            c1, c2, c3 = w110_dir / "m1.tif", w110_dir / "m2.tif", w110_dir / "m3.tif"
+            for cp, val, bnd in [
+                (c1, 80, (-122.5, 37.5, -122.15, 38.0)),
+                (c2, 160, (-122.35, 37.5, -122.0, 38.0)),
+                (c3, 240, (-122.4, 37.55, -122.1, 37.95)),
+            ]:
+                with rasterio.open(
+                    cp, "w", driver="GTiff", height=64, width=64, count=1, dtype="uint8",
+                    crs="EPSG:4326", transform=from_bounds(*bnd, 64, 64),
+                    tiled=True, blockxsize=64, blockysize=64,
+                ) as dst:
+                    dst.write(np.full((64, 64), val, dtype=np.uint8), 1)
+            mj = MosaicJSON.from_urls([str(c1), str(c2), str(c3)], minzoom=8, maxzoom=12)
+            mpath = w110_dir / "w110.mosaicjson"
+            mpath.write_text(mj.model_dump_json())
+            qm = q(mpath)
+
+            lb = "W110 DIFF titiler-mosaic /mosaicjson/info"
+            if wanted(lb):
+                p = f"/mosaicjson/info?url={qm}"
+                rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+                if rc.status_code == 200 and rt.status_code == 200:
+                    jc, jt = rc.json(), rt.json()
+                    berr = max(abs(a - b) for a, b in zip(jc["bounds"], jt["bounds"]))
+                    ok = berr < 1e-5 and jc.get("mosaic_minzoom") == jt.get("mosaic_minzoom") and jc.get("mosaic_maxzoom") == jt.get("mosaic_maxzoom")
+                    rec(lb, ok, f"z={jc.get('mosaic_minzoom')}..{jc.get('mosaic_maxzoom')} berr={berr:.2e}", p)
+                else:
+                    rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+            for lb, p in [
+                ("W110 DIFF titiler-mosaic /mosaicjson/tiles pixel_selection=first .png",
+                 f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.png?url={qm}&pixel_selection=first"),
+                ("W110 DIFF titiler-mosaic /mosaicjson/tiles pixel_selection=highest .png",
+                 f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.png?url={qm}&pixel_selection=highest"),
+                ("W110 DIFF titiler-mosaic /mosaicjson/tiles pixel_selection=lowest .png",
+                 f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.png?url={qm}&pixel_selection=lowest"),
+                ("W110 DIFF titiler-mosaic /mosaicjson/tiles pixel_selection=mean .png",
+                 f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.png?url={qm}&pixel_selection=mean"),
+                ("W110 DIFF titiler-mosaic /mosaicjson/tiles pixel_selection=median .png",
+                 f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.png?url={qm}&pixel_selection=median"),
+                ("W110 DIFF titiler-mosaic /mosaicjson/tiles WorldCRS84Quad .png",
+                 f"/mosaicjson/tiles/WorldCRS84Quad/8/82/74.png?url={qm}"),
+                ("W110 DIFF titiler-mosaic /mosaicjson/bbox 64x64 .png",
+                 f"/mosaicjson/bbox/-122.4,37.6,-122.1,37.9/64x64.png?url={qm}"),
+            ]:
+                if wanted(lb):
+                    rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+                    if rc.status_code == 200 and rt.status_code == 200:
+                        ok, det = compare_images(rc.content, rt.content)
+                        rec(lb, ok, det, p)
+                        check_gpu_img(lb, p, rc.content)
+                    else:
+                        rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+            lb = "W110 DIFF titiler-mosaic /mosaicjson/tiles .npy"
+            if wanted(lb):
+                p = f"/mosaicjson/tiles/WebMercatorQuad/10/164/396.npy?url={qm}"
+                rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+                if rc.status_code == 200 and rt.status_code == 200:
+                    ac, at = np.load(io.BytesIO(rc.content)), np.load(io.BytesIO(rt.content))
+                    ok = ac.shape == at.shape and ac.dtype == at.dtype and np.array_equal(ac, at)
+                    rec(lb, ok, f"shape={ac.shape} dtype={ac.dtype} exact={np.array_equal(ac, at)}", p)
+                else:
+                    rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+            lb = "W110 DIFF titiler-mosaic /mosaicjson/point"
+            if wanted(lb):
+                p = f"/mosaicjson/point/-122.25,37.75?url={qm}"
+                rc, rt = client.get(cw_base + p), client.get(tt_base + p)
+                if rc.status_code == 200 and rt.status_code == 200:
+                    jc, jt = rc.json(), rt.json()
+                    vc = sorted(a["values"][0] for a in jc["assets"])
+                    vt = sorted(a["values"][0] for a in jt["assets"])
+                    rec(lb, vc == vt and len(vc) == 3, f"cw={vc} tt={vt}", p)
+                else:
+                    rec(lb, False, f"HTTP cw={rc.status_code} tt={rt.status_code}", p)
+
+    return ran
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Adversarial differential oracle proving cogzilla is equal or intentionally better than TiTiler 2.4.1.")
     parser.add_argument("--cpu-only", action="store_true", help="Run cogzilla with COGZILLA_GPU_POLICY=never")
@@ -9213,20 +9519,48 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="cogzilla_adv_oracle_") as tmp:
         tmp_dir = Path(tmp)
+        # Ensure oracle_extra fixtures exist on clean CI runners (synthesized deterministically if absent).
+        EXTRA.mkdir(parents=True, exist_ok=True)
+        if not (EXTRA / "palette_u8.tif").exists():
+            yy_p, xx_p = np.mgrid[0:1024, 0:1024]
+            pal_data = ((xx_p + yy_p) % 256).astype(np.uint8)
+            with rasterio.open(
+                EXTRA / "palette_u8.tif", "w", driver="GTiff", height=1024, width=1024, count=1,
+                dtype="uint8", crs="EPSG:3857", transform=from_bounds(-13650000.0, 4500000.0, -13550000.0, 4600000.0, 1024, 1024),
+                tiled=True, blockxsize=256, blockysize=256, photometric="palette",
+            ) as dst:
+                dst.write(pal_data, 1)
+                dst.write_colormap(1, {i: (i, (255 - i), (i * 3) % 256, 255) for i in range(256)})
+        if not (EXTRA / "geo_0_360.tif").exists():
+            yy_g, xx_g = np.mgrid[0:512, 0:512]
+            g360_data = (10.0 + (xx_g + yy_g) * 0.25).astype(np.float32)
+            with rasterio.open(
+                EXTRA / "geo_0_360.tif", "w", driver="GTiff", height=512, width=512, count=1,
+                dtype="float32", crs="EPSG:4326", transform=from_bounds(237.0, 37.0, 238.0, 38.0, 512, 512),
+                tiled=True, blockxsize=256, blockysize=256,
+            ) as dst:
+                dst.write(g360_data, 1)
         s = build_synthetic_fixtures(tmp_dir / "synth")
         tt_app = tmp_dir / "_tt_app.py"
         tt_app.write_text(
             "from fastapi import FastAPI\n"
             "from rio_tiler.errors import PointOutsideBounds\n"
             "from rio_tiler.io import STACReader\n"
+            "from cogeo_mosaic.backends import MosaicBackend\n"
             "from titiler.core.errors import DEFAULT_STATUS_CODES, add_exception_handlers\n"
             "from titiler.core.factory import TilerFactory, MultiBaseTilerFactory, ColorMapFactory, TMSFactory, AlgorithmFactory\n"
+            "from titiler.mosaic.factory import MosaicTilerFactory\n"
+            "from titiler.xarray.factory import TilerFactory as XarrayTilerFactory\n"
             "app = FastAPI()\n"
             "add_exception_handlers(app, {**DEFAULT_STATUS_CODES, PointOutsideBounds: 404})\n"
             "cog = TilerFactory(router_prefix='/cog', add_ogc_maps=True)\n"
             "stac = MultiBaseTilerFactory(reader=STACReader, router_prefix='/stac', add_ogc_maps=True)\n"
+            "mf = MosaicTilerFactory(backend=MosaicBackend, router_prefix='/mosaicjson', add_part=True, add_viewer=True)\n"
+            "xf = XarrayTilerFactory(router_prefix='/zarr', add_part=True, add_preview=True, add_viewer=True)\n"
             "app.include_router(cog.router, prefix='/cog')\n"
             "app.include_router(stac.router, prefix='/stac')\n"
+            "app.include_router(mf.router, prefix='/mosaicjson')\n"
+            "app.include_router(xf.router, prefix='/zarr')\n"
             "app.include_router(ColorMapFactory().router)\n"
             "app.include_router(TMSFactory().router)\n"
             "app.include_router(AlgorithmFactory().router)\n"
@@ -11673,6 +12007,7 @@ def main() -> int:
                 w28_ran = run_wave28_wms_and_mosaic_checks(client, cw_base, gpu_base, tmp_dir, args.only, failures, gpu_diffs)
                 w29_ran = run_wave29_http_protocol_checks(client, cw_base, s, args.only, failures)
                 w30_ran = run_wave30_zarr_codecs_multiurl_rpc_checks(client, cw_base, gpu_base, tmp_dir, args.only, failures, gpu_diffs)
+                w110_ran = run_wave110_live_xarray_mosaic_diff_checks(client, cw_base, tt_base, gpu_base, tmp_dir, args.only, failures, gpu_diffs)
                 w18_extra = 0
                 lb_wmts = "W18 WMTS Capabilities XML WebMercatorQuad"
                 if not args.only or args.only.lower() in lb_wmts.lower():
@@ -11689,7 +12024,7 @@ def main() -> int:
                         failures.append({"label": lb_wmts, "method": "GET", "path": wmts_path, "kind": "w18_wmts", "detail": det_w})
                     print(f"{'PASS' if ok_w else 'FAIL'} | {lb_wmts:54s} | {det_w}")
 
-            total_checks = len(cases) + w7_ran + w8_ran + w14_ran + w15_ran + w17_ran + w26_ran + w28_ran + w29_ran + w30_ran + w18_extra
+            total_checks = len(cases) + w7_ran + w8_ran + w14_ran + w15_ran + w17_ran + w26_ran + w28_ran + w29_ran + w30_ran + w110_ran + w18_extra
 
             if gpu_diffs:
                 print("\nCPU-vs-GPU differences:")
