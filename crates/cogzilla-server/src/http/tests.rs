@@ -508,7 +508,7 @@ fn xyz_bounds_and_http_error_status_mapping() {
     // AlgorithmFactory JSON responses (/algorithms and /algorithms/{id})
     let algs = list_algorithms_json("http://localhost:8080");
     let list = algs["algorithms"].as_array().unwrap();
-    assert_eq!(list.len(), 23);
+    assert_eq!(list.len(), 24);
     assert_eq!(list[0]["id"], "hillshade");
     assert_eq!(get_algorithm_json("multidirectional_hillshade").unwrap()["title"], "Multidirectional Hillshade");
     let sr = get_algorithm_json("shaded_relief").unwrap();
@@ -518,7 +518,6 @@ fn xyz_bounds_and_http_error_status_mapping() {
     assert_eq!(sr["parameters"]["multidirectional"]["type"], "boolean");
     assert_eq!(sr["parameters"]["blend_intensity"]["default"], 0.6);
     assert_eq!(get_algorithm_json("contours").unwrap()["title"], "Contours");
-
     // Colorized DEM algorithms (`shaded_relief`) emit Typed(Uint8) `.npy` rather than re-rescaled Shown arrays.
     let sr_pq = parse_query(Some("algorithm=shaded_relief&rescale=0,4400&colormap_name=terrain"));
     assert!(matches!(array_asked(&sr_pq, Some(&"tile.npy")), Some(ArrayAsked::Typed(..))));
@@ -526,6 +525,10 @@ fn xyz_bounds_and_http_error_status_mapping() {
     assert_eq!(sr_rule.kind(&[cogzilla_raster::SampleType::Float32], None), Some(cogzilla_raster::SampleType::Uint8));
     let sr_req = build_band_request(&sr_pq, 1, cogzilla_raster::SampleType::Float32).unwrap();
     assert!(!wants_f32_geotiff(GEOTIFF_CONTENT_TYPE, &parse_query(Some("algorithm=shaded_relief")), None, &sr_req, cogzilla_raster::SampleType::Float32));
+    let curv = get_algorithm_json("curvature").unwrap();
+    assert_eq!(curv["title"], "Surface Curvature");
+    assert_eq!(curv["outputs"]["dtype"], "float32");
+    assert_eq!(curv["parameters"]["kind"]["default"], "mean");
     assert_eq!(
         list[0]["links"][0]["href"],
         "http://localhost:8080/algorithms/hillshade"

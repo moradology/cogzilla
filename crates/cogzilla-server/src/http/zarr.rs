@@ -9,9 +9,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use bytes::Bytes;
 use cogzilla_kernel::{
-    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, OutputFormat,
-    ResampleMode, SingleBandStyle, encode_npy_typed, encode_terrain_pixel, eval_dem_stencil,
-    render_single_band, sample_general,
+    ColorFormula, ColormapName, CustomColormap, DemAlgorithm, DemStencil3x3, ExprProgram,
+    OutputFormat, ResampleMode, SingleBandStyle, encode_npy_typed, encode_terrain_pixel,
+    eval_dem_stencil, render_single_band, sample_general,
 };
 use cogzilla_io::{ByteBudget, EvictTarget};
 use cogzilla_proj::{CoordPlan, CrsModel, TileCoord, normalize_geographic_lon};
@@ -1043,6 +1043,7 @@ struct ZarrQuery {
     multidirectional: bool,
     minz_opt: Option<f32>,
     maxz_opt: Option<f32>,
+    curvature_kind: cogzilla_raster::CurvatureKind,
     threshold: f32,
     contour_increment: f32,
     contour_thickness: u32,
@@ -1099,6 +1100,7 @@ impl ZarrQuery {
             multidirectional: common.multidirectional,
             minz_opt: common.minz_opt,
             maxz_opt: common.maxz_opt,
+            curvature_kind: common.curvature_kind,
             threshold: common.threshold,
             contour_increment: common.contour_increment,
             contour_thickness: common.contour_thickness,
@@ -1139,7 +1141,7 @@ impl ZarrQuery {
 }
 
 enum ZarrAlg {
-    DemStencil { alg: DemAlgorithm, default_rescale: (f32, f32), default_gray: bool },
+    DemStencil { alg: DemAlgorithm, default_rescale: (f32, f32), default_cmap: Option<ColormapName> },
     ShadedRelief { alg: DemAlgorithm, default_rescale: (f32, f32) },
     TerrainRgb(DemAlgorithm),
     Ceil,
@@ -1208,7 +1210,9 @@ impl ZarrRenderSpec {
                             z_factor: q.z_factor,
                         },
                         default_rescale: (0.0, 255.0),
-                        default_gray: true,
+                        default_cmap: Some(
+                            ColormapName::from_str_opt("gray").unwrap_or(ColormapName::Grayscale),
+                        ),
                     },
                     AlgorithmId::MultidirectionalHillshade => ZarrAlg::DemStencil {
                         alg: DemAlgorithm::MultidirectionalHillshade {
@@ -1216,7 +1220,9 @@ impl ZarrRenderSpec {
                             z_factor: q.z_factor,
                         },
                         default_rescale: (0.0, 255.0),
-                        default_gray: true,
+                        default_cmap: Some(
+                            ColormapName::from_str_opt("gray").unwrap_or(ColormapName::Grayscale),
+                        ),
                     },
                     AlgorithmId::ShadedRelief => ZarrAlg::ShadedRelief {
                         alg: DemAlgorithm::ShadedRelief {
@@ -1231,12 +1237,22 @@ impl ZarrRenderSpec {
                     AlgorithmId::Slope => ZarrAlg::DemStencil {
                         alg: DemAlgorithm::Slope { z_factor: q.z_factor },
                         default_rescale: (0.0, 90.0),
-                        default_gray: false,
+                        default_cmap: None,
                     },
                     AlgorithmId::Aspect => ZarrAlg::DemStencil {
                         alg: DemAlgorithm::Aspect,
                         default_rescale: (0.0, 360.0),
-                        default_gray: false,
+                        default_cmap: None,
+                    },
+                    AlgorithmId::Curvature => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Curvature {
+                            kind: q.curvature_kind,
+                            z_factor: q.z_factor,
+                        },
+                        default_rescale: (-0.05, 0.05),
+                        default_cmap: Some(
+                            ColormapName::from_str_opt("rdbu_r").unwrap_or(ColormapName::Viridis),
+                        ),
                     },
                     AlgorithmId::Terrarium => ZarrAlg::TerrainRgb(DemAlgorithm::Terrarium),
                     AlgorithmId::TerrainRgb => ZarrAlg::TerrainRgb(DemAlgorithm::TerrainRgb),
@@ -2574,41 +2590,66 @@ fn encode_zarr_plane(
             _ => encode_rgba_output(w, h, &rgba, fmt, q.return_mask),
         };
     }
-    let (derived_plane, default_rescale, default_gray): (Option<Vec<f32>>, (f32, f32), bool) =
+    let (derived_plane, default_rescale, default_cmap): (
+        Option<Vec<f32>>,
+        (f32, f32),
+        Option<ColormapName>,
+    ) =
         match spec.alg {
-            Some(ZarrAlg::Speckle(_)) => (None, speckle_rescale.unwrap_or((0.0, 0.5)), false),
+            Some(ZarrAlg::Speckle(_)) => (None, speckle_rescale.unwrap_or((0.0, 0.5)), None),
             Some(ZarrAlg::DemStencil {
                 alg,
                 default_rescale,
-                default_gray,
+                default_cmap,
             }) => {
-                let dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64)).abs().max(1e-12);
-                let dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64)).abs().max(1e-12);
+                let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64)).abs().max(1e-12);
+                let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64)).abs().max(1e-12);
+                if matches!(alg, DemAlgorithm::Curvature { .. })
+                    && CrsModel::from_epsg(dst_epsg).is_ok_and(|c| c.is_geographic())
+                {
+                    let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
+                        .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                    dx = (dx * mx).max(1e-9);
+                    dy = (dy * my).max(1e-9);
+                }
                 let inv_dx = (1.0 / dx) as f32;
                 let inv_dy = (1.0 / dy) as f32;
                 let mut out = vec![f32::NAN; base_plane.len()];
+                let at = |r: usize, c: usize, ok: bool| -> f32 {
+                    if ok { base_plane[r * w + c] } else { f32::NAN }
+                };
                 for row in 0..h {
+                    let rm = row.saturating_sub(1);
+                    let rp = (row + 1).min(h.saturating_sub(1));
                     for col in 0..w {
+                        let cm = col.saturating_sub(1);
+                        let cp = (col + 1).min(w.saturating_sub(1));
                         let idx = row * w + col;
-                        let zc = base_plane[idx];
-                        let n = if row > 0 { base_plane[(row - 1) * w + col] } else { f32::NAN };
-                        let s = if row + 1 < h { base_plane[(row + 1) * w + col] } else { f32::NAN };
-                        let west = if col > 0 { base_plane[row * w + (col - 1)] } else { f32::NAN };
-                        let east = if col + 1 < w { base_plane[row * w + (col + 1)] } else { f32::NAN };
-                        out[idx] = eval_dem_stencil(n, west, zc, east, s, inv_dx, inv_dy, alg);
+                        let stencil = DemStencil3x3::new(
+                            at(rm, cm, row > 0 && col > 0),
+                            at(rm, col, row > 0),
+                            at(rm, cp, row > 0 && col + 1 < w),
+                            at(row, cm, col > 0),
+                            base_plane[idx],
+                            at(row, cp, col + 1 < w),
+                            at(rp, cm, row + 1 < h && col > 0),
+                            at(rp, col, row + 1 < h),
+                            at(rp, cp, row + 1 < h && col + 1 < w),
+                        );
+                        out[idx] = eval_dem_stencil(stencil, inv_dx, inv_dy, alg);
                     }
                 }
-                (Some(out), default_rescale, default_gray)
+                (Some(out), default_rescale, default_cmap)
             }
             Some(ZarrAlg::Ceil) => (
                 Some(base_plane.iter().map(|&v| if v.is_finite() { v.ceil() } else { f32::NAN }).collect()),
                 (0.0, 255.0),
-                false,
+                None,
             ),
             Some(ZarrAlg::Floor) => (
                 Some(base_plane.iter().map(|&v| if v.is_finite() { v.floor() } else { f32::NAN }).collect()),
                 (0.0, 255.0),
-                false,
+                None,
             ),
             Some(ZarrAlg::Bitonal { threshold }) => (
                 Some(
@@ -2618,9 +2659,9 @@ fn encode_zarr_plane(
                         .collect(),
                 ),
                 (0.0, 255.0),
-                false,
+                None,
             ),
-            _ => (None, (0.0, 255.0), false),
+            _ => (None, (0.0, 255.0), None),
         };
     let final_plane: &[f32] = derived_plane.as_deref().unwrap_or(base_plane);
 
@@ -2699,8 +2740,8 @@ fn encode_zarr_plane(
                     }
                 }
             } else {
-                let cmap = if default_gray && !q.colormap_explicit {
-                    ColormapName::from_str_opt("gray").unwrap_or(ColormapName::Grayscale)
+                let cmap = if !q.colormap_explicit {
+                    default_cmap.unwrap_or_else(|| q.colormap())
                 } else {
                     q.colormap()
                 };
@@ -3485,6 +3526,32 @@ mod tests {
         let npy_sr_hdr = std::str::from_utf8(&npy_sr[10..npy_sr.iter().position(|&b| b == b'\n').unwrap() + 1]).unwrap();
         assert!(npy_sr_hdr.contains("'descr': '|u1'"), "shaded_relief NPY must be uint8, got {npy_sr_hdr}");
         assert!(npy_sr_hdr.contains("'shape': (4, 3, 3)"), "shaded_relief NPY must be (4, H, W), got {npy_sr_hdr}");
+
+        // 4b. Curvature on oblique z = 1e-3 * x * y evaluates z_xy != 0 (Gaussian = -1e-6) and
+        // scales EPSG:4326 geographic degree boxes into metres^-1.
+        let saddle: Vec<f32> = (0..9)
+            .map(|i| {
+                let x = ((i % 3) as f64 - 1.0) * 10.0;
+                let y = (1.0 - (i / 3) as f64) * 10.0;
+                (1e-3 * x * y) as f32
+            })
+            .collect();
+        let q_kg = parse_q("url=/tmp/a.zarr&algorithm=curvature&algorithm_params=%7B%22kind%22%3A%22gaussian%22%7D");
+        let spec_kg = ZarrRenderSpec::from_query(&q_kg).unwrap();
+        let npy_kg = encode_zarr_plane(&saddle, 3, 3, [0.0, 0.0, 30.0, 30.0], 3857, &q_kg, &spec_kg, OutputFormat::Npy);
+        let hdr_kg = npy_kg.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let center_k = f32::from_le_bytes(npy_kg[hdr_kg + 16..hdr_kg + 20].try_into().unwrap());
+        assert!((center_k + 1e-6).abs() < 1e-8, "zarr gaussian saddle expected -1e-6, got {center_k}");
+        // EPSG:4326 degree grid around equator -> metres conversion scales down deg^2 to physical m^-1.
+        let npy_geo = encode_zarr_plane(&saddle, 3, 3, [0.0, 0.0, 0.0003, 0.0003], 4326, &q_kg, &spec_kg, OutputFormat::Npy);
+        let hdr_g = npy_geo.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let center_kg = f32::from_le_bytes(npy_geo[hdr_g + 16..hdr_g + 20].try_into().unwrap());
+        assert!(center_kg.abs() > 0.0 && center_kg.abs() < 1e-4, "4326 Gaussian must stay in m^-2, got {center_kg}");
+        // Default PNG colormap for curvature uses diverging rdbu_r (different from viridis).
+        let q_cm = parse_q("url=/tmp/a.zarr&algorithm=curvature");
+        let spec_cm = ZarrRenderSpec::from_query(&q_cm).unwrap();
+        let png_cm = encode_zarr_plane(&saddle, 3, 3, [0.0, 0.0, 30.0, 30.0], 3857, &q_cm, &spec_cm, OutputFormat::Png);
+        assert_eq!(&png_cm[0..4], b"\x89PNG");
 
         // 5. Rescaled custom JSON colormap must scale [rmin, rmax] -> [0, 255] (inv_range = 255 / denom),
         // producing the exact same PNG as direct lookup on [0.0, 255.0].

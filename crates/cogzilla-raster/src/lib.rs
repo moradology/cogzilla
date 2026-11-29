@@ -8,7 +8,7 @@
 
 pub mod dem;
 pub mod speckle;
-pub use dem::DemAlgorithm;
+pub use dem::{CurvatureKind, DemAlgorithm};
 pub use speckle::SpeckleAlgorithm;
 
 /// Pixel sample type shared by TIFF/COG, Zarr, kernel, codec, and server layers.
@@ -536,7 +536,20 @@ mod tests {
             .gpu_mode(),
             Some(6)
         );
+        assert_eq!(
+            DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.gpu_mode(),
+            Some(7)
+        );
+        assert_eq!(CurvatureKind::Mean.gpu_submode(), 0);
+        assert_eq!(CurvatureKind::Profile.gpu_submode(), 1);
+        assert_eq!(CurvatureKind::Planform.gpu_submode(), 2);
+        assert_eq!(CurvatureKind::Tangential.gpu_submode(), 3);
+        assert_eq!(CurvatureKind::Gaussian.gpu_submode(), 4);
         assert_eq!(DemAlgorithm::Slope { z_factor: 1.0 }.output_channels(), 1);
+        assert_eq!(
+            DemAlgorithm::Curvature { kind: CurvatureKind::Mean, z_factor: 1.0 }.output_channels(),
+            1
+        );
         assert_eq!(
             DemAlgorithm::ShadedRelief {
                 azimuth_deg: 315.0,

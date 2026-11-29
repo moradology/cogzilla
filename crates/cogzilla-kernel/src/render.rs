@@ -24,9 +24,10 @@ mod speckle;
 mod widened;
 
 pub use self::dem::{
-    DemAlgorithm, dem_gradient, encode_contours_rgb, encode_terrain_pixel,
-    encode_terrain_rgb, encode_terrarium_rgb, eval_dem_stencil, eval_shaded_relief_pixel,
-    oklab_modulate_rgb, render_dem_algorithm, render_terrain_tile, safe_rescale_denom,
+    CurvatureKind, DemAlgorithm, DemStencil3x3, dem_gradient, encode_contours_rgb,
+    encode_terrain_pixel, encode_terrain_rgb, encode_terrarium_rgb, eval_dem_stencil,
+    eval_shaded_relief_pixel, oklab_modulate_rgb, render_dem_algorithm, render_terrain_tile,
+    safe_rescale_denom,
 };
 pub use self::speckle::{
     SpeckleAlgorithm, apply_speckle_post_planes, render_speckle_tile, speckle_filter_plane,

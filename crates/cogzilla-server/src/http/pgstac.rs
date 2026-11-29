@@ -4687,6 +4687,12 @@ enum BandAlgorithm {
     Slope { buffer: usize, z: f64 },
     /// Compass aspect in degrees `[0, 360)` of the first band, as float32 (NaN where flat).
     Aspect { buffer: usize, z: f64 },
+    /// Surface curvature (`mean`, `profile`, `planform`, `tangential`, `gaussian`) in `m^-1`.
+    Curvature {
+        kind: cogzilla_raster::CurvatureKind,
+        buffer: usize,
+        z: f64,
+    },
     /// The first band rescaled from `minz..maxz` to 1..255 and coloured with `terrain`, black
     /// where `height % increment < thickness`.
     Contours { increment: f64, thickness: f64, minz: f64, maxz: f64 },
@@ -4757,6 +4763,16 @@ impl BandAlgorithm {
                 buffer: number("buffer", 3.0) as usize,
                 z: number("z_exaggeration", 1.0),
             },
+            AlgorithmId::Curvature => {
+                let kind_str = super::algorithm_params::string(params, "kind").unwrap_or("mean");
+                let kind = cogzilla_raster::CurvatureKind::from_str_opt(kind_str)
+                    .ok_or_else(|| format!("unknown curvature kind '{kind_str}'"))?;
+                Self::Curvature {
+                    kind,
+                    buffer: number("buffer", 3.0) as usize,
+                    z: number("z_exaggeration", 1.0),
+                }
+            }
             AlgorithmId::Contours => Self::Contours {
                 increment: number("increment", 35.0),
                 thickness: number("thickness", 1.0),
@@ -4787,13 +4803,14 @@ impl BandAlgorithm {
             | Self::MultidirectionalHillshade { buffer, .. }
             | Self::ShadedRelief { buffer, .. }
             | Self::Slope { buffer, .. }
-            | Self::Aspect { buffer, .. } => *buffer,
+            | Self::Aspect { buffer, .. }
+            | Self::Curvature { buffer, .. } => *buffer,
             Self::Speckle(alg) => alg.halo_pixels(),
             _ => 0,
         }
     }
 
-    /// Whether a pixel's value comes from its neighbours too (`hillshade`, `slope`, `aspect`, `lee`, `gamma_map`, ...).
+    /// Whether a pixel's value comes from its neighbours too (`hillshade`, `slope`, `aspect`, `curvature`, `lee`, `gamma_map`, ...).
     fn looks_around(&self) -> bool {
         matches!(
             self,
@@ -4802,13 +4819,17 @@ impl BandAlgorithm {
                 | Self::ShadedRelief { .. }
                 | Self::Slope { .. }
                 | Self::Aspect { .. }
+                | Self::Curvature { .. }
                 | Self::Speckle(_)
         )
     }
 
     /// Whether the values are float32, as rio-tiler's statistics then count them.
     fn float32(&self) -> bool {
-        matches!(self, Self::Slope { .. } | Self::Aspect { .. } | Self::Speckle(_))
+        matches!(
+            self,
+            Self::Slope { .. } | Self::Aspect { .. } | Self::Curvature { .. } | Self::Speckle(_)
+        )
     }
 
     /// The bands after the algorithm, and their descriptions. `whole` says the bands hold
@@ -5044,6 +5065,51 @@ impl BandAlgorithm {
                     })
                     .collect();
                 one(crop(aspect, width, height, *buffer), "aspect")
+            }
+            Self::Curvature { kind, buffer, z } => {
+                let dx = pixel.0.abs().max(1e-9);
+                let dy = pixel.1.abs().max(1e-9);
+                let inv_dx = (1.0 / dx) as f32;
+                let inv_dy = (1.0 / dy) as f32;
+                let src = &bands[0];
+                let mut curv = vec![f64::NAN; len];
+                for r in 0..height {
+                    let rm = r.saturating_sub(1);
+                    let rp = (r + 1).min(height.saturating_sub(1));
+                    for c in 0..width {
+                        let cm = c.saturating_sub(1);
+                        let cp = (c + 1).min(width.saturating_sub(1));
+                        let at = |rr: usize, cc: usize, in_bounds: bool| -> f32 {
+                            if in_bounds {
+                                src[rr * width + cc] as f32
+                            } else {
+                                f32::NAN
+                            }
+                        };
+                        let stencil = cogzilla_kernel::DemStencil3x3::new(
+                            at(rm, cm, r > 0 && c > 0),
+                            at(rm, c, r > 0),
+                            at(rm, cp, r > 0 && c + 1 < width),
+                            at(r, cm, c > 0),
+                            src[r * width + c] as f32,
+                            at(r, cp, c + 1 < width),
+                            at(rp, cm, r + 1 < height && c > 0),
+                            at(rp, c, r + 1 < height),
+                            at(rp, cp, r + 1 < height && c + 1 < width),
+                        );
+                        let v = cogzilla_kernel::eval_dem_stencil(
+                            stencil,
+                            inv_dx,
+                            inv_dy,
+                            cogzilla_raster::DemAlgorithm::Curvature {
+                                kind: *kind,
+                                z_factor: *z as f32,
+                            },
+                        );
+                        curv[r * width + c] = if v.is_nan() { f64::NAN } else { f64::from(v) };
+                    }
+                }
+                one(crop(curv, width, height, *buffer), "curvature")
             }
             Self::Contours { increment, thickness, minz, maxz } => {
                 if n != 1 {
@@ -5399,7 +5465,11 @@ async fn feature_statistics(
             // Band math over whole numbers that leaves whole numbers (numexpr's integer
             // arithmetic) keeps the raster's type, which `grayscale` comes back to.
             let whole = whole && (program.is_none() || canvas.iter().flatten().all(|v| v.is_nan() || v.fract() == 0.0));
-            let pixel = ((bounds[2] - bounds[0]) / width as f64, (bounds[3] - bounds[1]) / height as f64);
+            let mut pixel = ((bounds[2] - bounds[0]) / width as f64, (bounds[3] - bounds[1]) / height as f64);
+            if matches!(algorithm, BandAlgorithm::Curvature { .. }) && !mercator {
+                let (mx, my) = cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bounds[1] + bounds[3]));
+                pixel = (pixel.0 * mx, pixel.1 * my);
+            }
             // rio-tiler's feature image is masked outside the shape, and a gradient beside the
             // mask is masked too: the shape is burned on the grid before them. A `buffer` is
             // there to give the pixels on the edge real neighbours (titiler-pgstac fails with

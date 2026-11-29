@@ -21,7 +21,90 @@ use super::{
     sample_kernel_widened, sample_nearest,
 };
 
-pub use cogzilla_raster::DemAlgorithm;
+pub use cogzilla_raster::dem::{CurvatureKind, DemAlgorithm};
+
+/// Full 3x3 elevation stencil centred on `c` in row-major North-to-South, West-to-East order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DemStencil3x3 {
+    pub nw: f32,
+    pub n: f32,
+    pub ne: f32,
+    pub w: f32,
+    pub c: f32,
+    pub e: f32,
+    pub sw: f32,
+    pub s: f32,
+    pub se: f32,
+}
+
+impl DemStencil3x3 {
+    /// Construct a stencil from all 9 entries in row-major `(nw..se)` order.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub const fn new(
+        nw: f32,
+        n: f32,
+        ne: f32,
+        w: f32,
+        c: f32,
+        e: f32,
+        sw: f32,
+        s: f32,
+        se: f32,
+    ) -> Self {
+        Self { nw, n, ne, w, c, e, sw, s, se }
+    }
+
+    /// Construct a 5-tap cross stencil (`nw = ne = sw = se = NAN`) for algorithms that
+    /// only read the cardinal neighbours (`Hillshade`, `Slope`, `Aspect`, `Contours`).
+    #[inline(always)]
+    pub const fn cross(n: f32, w: f32, c: f32, e: f32, s: f32) -> Self {
+        Self {
+            nw: f32::NAN,
+            n,
+            ne: f32::NAN,
+            w,
+            c,
+            e,
+            sw: f32::NAN,
+            s,
+            se: f32::NAN,
+        }
+    }
+
+    /// Read a 3x3 stencil centred at column `c` from three consecutive padded rows.
+    #[inline(always)]
+    pub fn from_rows(r0: &[f32], r1: &[f32], r2: &[f32], c: usize) -> Self {
+        Self {
+            nw: r0[c - 1],
+            n: r0[c],
+            ne: r0[c + 1],
+            w: r1[c - 1],
+            c: r1[c],
+            e: r1[c + 1],
+            sw: r2[c - 1],
+            s: r2[c],
+            se: r2[c + 1],
+        }
+    }
+
+    /// Read a 3x3 stencil centred at column `c` from a padded ring buffer using row byte-offsets
+    /// `r0`, `r1`, `r2` (`(py)*pad`, `(py+1)*pad`, `(py+2)*pad`).
+    #[inline(always)]
+    pub fn from_ring(ring: &[f32], r0: usize, r1: usize, r2: usize, c: usize) -> Self {
+        Self {
+            nw: ring[r0 + c - 1],
+            n: ring[r0 + c],
+            ne: ring[r0 + c + 1],
+            w: ring[r1 + c - 1],
+            c: ring[r1 + c],
+            e: ring[r1 + c + 1],
+            sw: ring[r2 + c - 1],
+            s: ring[r2 + c],
+            se: ring[r2 + c + 1],
+        }
+    }
+}
 
 #[inline(always)]
 pub fn encode_terrain_pixel(algorithm: DemAlgorithm, elev_m: f32) -> [u8; 3] {
@@ -38,9 +121,8 @@ pub fn encode_terrain_pixel(algorithm: DemAlgorithm, elev_m: f32) -> [u8; 3] {
         | DemAlgorithm::MultidirectionalHillshade { .. }
         | DemAlgorithm::ShadedRelief { .. }
         | DemAlgorithm::Slope { .. }
-        | DemAlgorithm::Aspect => {
-            [0, 0, 0]
-        }
+        | DemAlgorithm::Aspect
+        | DemAlgorithm::Curvature { .. } => [0, 0, 0],
     }
 }
 
@@ -526,22 +608,18 @@ pub fn eval_shaded_relief_pixel(
     [mr, mg, mb, a]
 }
 
-/// Evaluate a DEM algorithm at the pixel `z_c` from its four neighbours (North, West, East,
-/// South), with the inverse pixel sizes East-West (`inv_dx`) and North-South (`inv_dy`) in the
-/// grid's own units (TiTiler divides by the transform's pixel size). Hillshade, as TiTiler's,
-/// takes the gradient per pixel and does not use them.
+/// Evaluate a DEM algorithm at the pixel `c` of a 3x3 stencil, with inverse pixel sizes
+/// East-West (`inv_dx`) and North-South (`inv_dy`) in the grid's own units (or ground metres for
+/// [`DemAlgorithm::Curvature`]). Hillshade, as TiTiler's, takes the gradient per pixel and ignores
+/// them.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 pub fn eval_dem_stencil(
-    n: f32,
-    w: f32,
-    z_c: f32,
-    e: f32,
-    s: f32,
+    stencil: DemStencil3x3,
     inv_dx: f32,
     inv_dy: f32,
     alg: DemAlgorithm,
 ) -> f32 {
+    let DemStencil3x3 { nw, n, ne, w, c: z_c, e, sw, s, se } = stencil;
     if !z_c.is_finite() {
         return f32::NAN;
     }
@@ -590,6 +668,69 @@ pub fn eval_dem_stencil(
             // Downhill vector in (East, North) is (-dz_dx, +dz_dy)
             let bearing = (-dz_dx).atan2(dz_dy).to_degrees();
             bearing.rem_euclid(360.0)
+        }
+        DemAlgorithm::Curvature { kind, z_factor } => {
+            let zf = z_factor as f64;
+            let idx = inv_dx as f64;
+            let idy = inv_dy as f64;
+            // East (+x) and North (+y) slopes; `gy` is South-going.
+            let p = zf * (gx as f64) * idx;
+            let q = -zf * (gy as f64) * idy;
+            let z_c64 = z_c as f64;
+            let z_xx = if w.is_finite() && e.is_finite() {
+                zf * (((e as f64) - z_c64) + ((w as f64) - z_c64)) * idx * idx
+            } else {
+                0.0
+            };
+            let z_yy = if n.is_finite() && s.is_finite() {
+                zf * (((n as f64) - z_c64) + ((s as f64) - z_c64)) * idy * idy
+            } else {
+                0.0
+            };
+            let z_xy = if nw.is_finite() && ne.is_finite() && sw.is_finite() && se.is_finite() {
+                zf * 0.25 * (((ne as f64) - (nw as f64)) - ((se as f64) - (sw as f64))) * idx * idy
+            } else {
+                0.0
+            };
+            if !z_xx.is_finite()
+                || !z_yy.is_finite()
+                || !z_xy.is_finite()
+                || !p.is_finite()
+                || !q.is_finite()
+            {
+                return f32::NAN;
+            }
+            let s2 = p * p + q * q;
+            let w1 = 1.0 + s2;
+            let val = match kind {
+                CurvatureKind::Mean => {
+                    ((1.0 + q * q) * z_xx - 2.0 * p * q * z_xy + (1.0 + p * p) * z_yy)
+                        / (2.0 * w1 * w1.sqrt())
+                }
+                CurvatureKind::Profile => {
+                    if s2 < 1e-18 {
+                        0.0
+                    } else {
+                        (p * p * z_xx + 2.0 * p * q * z_xy + q * q * z_yy) / (s2 * w1 * w1.sqrt())
+                    }
+                }
+                CurvatureKind::Planform => {
+                    if s2 < 1e-18 {
+                        0.0
+                    } else {
+                        (q * q * z_xx - 2.0 * p * q * z_xy + p * p * z_yy) / (s2 * s2.sqrt())
+                    }
+                }
+                CurvatureKind::Tangential => {
+                    if s2 < 1e-18 {
+                        0.0
+                    } else {
+                        (q * q * z_xx - 2.0 * p * q * z_xy + p * p * z_yy) / (s2 * w1.sqrt())
+                    }
+                }
+                CurvatureKind::Gaussian => (z_xx * z_yy - z_xy * z_xy) / (w1 * w1),
+            };
+            val as f32
         }
         DemAlgorithm::Contours {
             increment,
@@ -724,11 +865,7 @@ pub(super) fn eval_hillshade_row_clean<const N: usize>(
     for px in start_px..N {
         let c = px + 1;
         let val = eval_dem_stencil(
-            row0[c],
-            row1[c - 1],
-            row1[c],
-            row1[c + 1],
-            row2[c],
+            DemStencil3x3::cross(row0[c], row1[c - 1], row1[c], row1[c + 1], row2[c]),
             1.0,
             1.0,
             DemAlgorithm::Hillshade { azimuth_deg, altitude_deg, z_factor },
@@ -1086,7 +1223,7 @@ pub fn render_dem_algorithm<const N: usize>(
                     let r2 = (py + 2) * pad;
                     for px in 0..N {
                         let c = px + 1;
-                        let val = eval_dem_stencil(elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c], inv_dx, inv_dx, alg);
+                        let val = eval_dem_stencil(DemStencil3x3::from_ring(elev, r0, r1, r2, c), inv_dx, inv_dx, alg);
                         out.put_slice(&val.to_le_bytes());
                     }
                 }
@@ -1157,7 +1294,7 @@ pub fn render_dem_algorithm<const N: usize>(
                         let r2 = (py + 2) * pad;
                         for px in 0..N {
                             let c = px + 1;
-                            let val = eval_dem_stencil(elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c], inv_dx, inv_dx, alg);
+                            let val = eval_dem_stencil(DemStencil3x3::from_ring(elev, r0, r1, r2, c), inv_dx, inv_dx, alg);
                             if val.is_nan() {
                                 row_ga[px * 2] = 0;
                                 row_ga[px * 2 + 1] = 0;
@@ -1178,7 +1315,7 @@ pub fn render_dem_algorithm<const N: usize>(
                     let row_idx = &mut sc.row_buf[..N];
                     for px in 0..N {
                         let c = px + 1;
-                        let val = eval_dem_stencil(elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c], inv_dx, inv_dx, alg);
+                        let val = eval_dem_stencil(DemStencil3x3::from_ring(elev, r0, r1, r2, c), inv_dx, inv_dx, alg);
                         if val.is_nan() {
                             has_nodata = true;
                             row_idx[px] = 0;
@@ -1214,7 +1351,7 @@ pub fn render_dem_algorithm<const N: usize>(
                             let r2 = (py + 2) * pad;
                             for px in 0..N {
                                 let c = px + 1;
-                                let val = eval_dem_stencil(elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c], inv_dx, inv_dx, alg);
+                                let val = eval_dem_stencil(DemStencil3x3::from_ring(elev, r0, r1, r2, c), inv_dx, inv_dx, alg);
                                 if val.is_nan() {
                                     row_ga[px * 2] = 0;
                                     row_ga[px * 2 + 1] = 0;
@@ -1234,7 +1371,7 @@ pub fn render_dem_algorithm<const N: usize>(
                             let row_idx = &mut sc.row_buf[..N];
                             for px in 0..N {
                                 let c = px + 1;
-                                let val = eval_dem_stencil(elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c], inv_dx, inv_dx, alg);
+                                let val = eval_dem_stencil(DemStencil3x3::from_ring(elev, r0, r1, r2, c), inv_dx, inv_dx, alg);
                                 row_idx[px] = if val.is_nan() {
                                     0
                                 } else {
@@ -1265,7 +1402,7 @@ pub fn render_dem_algorithm<const N: usize>(
                     let row_off = py * N * 4;
                     for px in 0..N {
                         let c = px + 1;
-                        let val = eval_dem_stencil(elev[r0 + c], elev[r1 + c - 1], elev[r1 + c], elev[r1 + c + 1], elev[r2 + c], inv_dx, inv_dx, alg);
+                        let val = eval_dem_stencil(DemStencil3x3::from_ring(elev, r0, r1, r2, c), inv_dx, inv_dx, alg);
                         let off = row_off + px * 4;
                         if val.is_nan() {
                             all_opaque = false;

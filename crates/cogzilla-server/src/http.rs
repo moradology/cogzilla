@@ -1664,6 +1664,24 @@ fn build_band_request(
                     math: dem_math,
                 });
             }
+            AlgorithmId::Curvature => {
+                let rescale = rescale_vals.first().copied().unwrap_or((-0.05, 0.05));
+                let colormap = if pq.colormap_explicit {
+                    pq.colormap
+                } else {
+                    ColormapName::from_str_opt("rdbu_r").unwrap_or(ColormapName::Viridis)
+                };
+                return Ok(BandRequest::Dem {
+                    band_1based,
+                    algorithm: DemAlgorithm::Curvature {
+                        kind: pq.curvature_kind,
+                        z_factor: pq.z_factor,
+                    },
+                    rescale,
+                    colormap,
+                    math: dem_math,
+                });
+            }
             AlgorithmId::Contours => {
                 return Ok(BandRequest::Terrain {
                     band_1based,

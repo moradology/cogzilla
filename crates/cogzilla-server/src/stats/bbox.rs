@@ -2198,6 +2198,24 @@ async fn render_bbox_core(
     } else {
         None
     };
+    let curvature_geo_scale: Option<(f64, f64)> = if native_preview {
+        if crs.is_geographic() && primary.index.is_georeferenced {
+            let full = primary.index.full_res();
+            let wb = crs.wgs84_bounds(
+                &full.pixel_to_crs,
+                full.gcp_poly.as_deref(),
+                full.width,
+                full.height,
+            );
+            Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (wb[1] + wb[3])))
+        } else {
+            None
+        }
+    } else if dst_crs.is_geographic() {
+        Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bbox[1] + bbox[3])))
+    } else {
+        None
+    };
     // Shrinking convolution requests stay on the CPU, which widens the kernel like GDAL (the
     // shaders keep the fixed taps).
     let gpu_ctx = engine.gpu.as_ref().filter(|_| !widen_kernel).map(|g| {
@@ -2593,9 +2611,17 @@ async fn render_bbox_core(
             };
 
         // The DEM grid's pixel size in its own system's units (degrees on a grid in degrees),
-        // as TiTiler's slope divides by the transform's pixel size.
-        let dem_dxy = || -> (f32, f32) {
-            native_dem_dxy.unwrap_or(((dlx.abs()).max(1e-9) as f32, (dly.abs()).max(1e-9) as f32))
+        // as TiTiler's slope divides by the transform's pixel size. For `Curvature`, geographic
+        // degrees are converted to local WGS84 ellipsoidal ground metres so curvature is in m^-1.
+        let dem_dxy = |alg: cogzilla_kernel::DemAlgorithm| -> (f32, f32) {
+            let (dx, dy) = native_dem_dxy
+                .unwrap_or(((dlx.abs()).max(1e-9) as f32, (dly.abs()).max(1e-9) as f32));
+            if matches!(alg, cogzilla_kernel::DemAlgorithm::Curvature { .. })
+                && let Some((mx, my)) = curvature_geo_scale
+            {
+                return ((dx as f64 * mx).max(1e-6) as f32, (dy as f64 * my).max(1e-6) as f32);
+            }
+            (dx, dy)
         };
 
         // Real RawF32 / Npy output for single-band / expression / DEM / Terrain / RGB requests
@@ -2693,7 +2719,7 @@ async fn render_bbox_core(
                         } => {
                             let refs = get_band_refs(*band_1based, 0);
                             let src = make_src!(&refs);
-                            let (dx_m, dy_m) = dem_dxy();
+                            let (dx_m, dy_m) = dem_dxy(*algorithm);
                             let (cid, b0) = single_band_key(*band_1based);
                             gpu.try_render_bbox(
                                 coords,
@@ -2779,7 +2805,7 @@ async fn render_bbox_core(
                     } => {
                         let refs = get_band_refs(*band_1based, 0);
                         let src = make_src!(&refs);
-                        let (dx_m, dy_m) = dem_dxy();
+                        let (dx_m, dy_m) = dem_dxy(*algorithm);
                         let (cid, b0) = single_band_key(*band_1based);
                         gpu.try_render_bbox(
                             coords,
@@ -2961,14 +2987,19 @@ async fn render_bbox_core(
                         out.put_slice(&g_plane);
                         out.put_slice(&b_plane);
                     } else {
-                        let (dx_m, dy_m) = dem_dxy();
+                        let (dx_m, dy_m) = dem_dxy(*algorithm);
                         let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
                         for py in 0..h {
                             let r0 = py * rw;
                             let r1 = (py + 1) * rw;
                             let r2 = (py + 2) * rw;
                             for px in 0..w {
-                                let val = cogzilla_kernel::eval_dem_stencil(ring[r0 + px + 1], ring[r1 + px], ring[r1 + px + 1], ring[r1 + px + 2], ring[r2 + px + 1], inv_dx, inv_dy, *algorithm);
+                                let val = cogzilla_kernel::eval_dem_stencil(
+                                    cogzilla_kernel::DemStencil3x3::from_ring(&ring, r0, r1, r2, px + 1),
+                                    inv_dx,
+                                    inv_dy,
+                                    *algorithm,
+                                );
                                 out.put_slice(&val.to_le_bytes());
                             }
                         }
@@ -3364,7 +3395,7 @@ async fn render_bbox_core(
                     .and_then(|rgb_lut| {
                         let refs = get_band_refs(*band_1based, 0);
                         let src = make_src!(&refs);
-                        let (dx_m, dy_m) = dem_dxy();
+                        let (dx_m, dy_m) = dem_dxy(*algorithm);
                         let style = cogzilla_kernel::SingleBandStyle {
                             rescale_min: rescale.0,
                             rescale_max: rescale.1,
@@ -3677,14 +3708,19 @@ async fn render_bbox_core(
                         }
                     }
                 } else {
-                    let (dx_m, dy_m) = dem_dxy();
+                    let (dx_m, dy_m) = dem_dxy(*algorithm);
                     let (inv_dx, inv_dy) = (1.0 / dx_m, 1.0 / dy_m);
                     for py in 0..h {
                         let r0 = py * rw;
                         let r1 = (py + 1) * rw;
                         let r2 = (py + 2) * rw;
                         for px in 0..w {
-                            let v = cogzilla_kernel::eval_dem_stencil(ring[r0 + px + 1], ring[r1 + px], ring[r1 + px + 1], ring[r1 + px + 2], ring[r2 + px + 1], inv_dx, inv_dy, *algorithm);
+                            let v = cogzilla_kernel::eval_dem_stencil(
+                                cogzilla_kernel::DemStencil3x3::from_ring(&ring, r0, r1, r2, px + 1),
+                                inv_dx,
+                                inv_dy,
+                                *algorithm,
+                            );
                             if !v.is_nan() {
                                 let i = py * w + px;
                                 let [r, g, b, a] = map_color(v, rescale.0, inv, *colormap);

@@ -100,18 +100,34 @@ pub(crate) fn check(name: &str, params: &serde_json::Map<String, Value>) -> Resu
     let mut errors = Vec::new();
     for ParamDef { name: key, kind, min: lo, max: hi, .. } in def.params {
         let Some(v) = params.get(*key) else { continue };
-        let refused = match lax(*kind, v) {
-            Err(refused) => Some(refused),
-            Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && n < *lo => {
-                Some((format!("Input should be greater than or equal to {}", bound(*lo)), "greater_than_equal"))
-            }
-            Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && n > *hi => {
-                Some((format!("Input should be less than or equal to {}", bound(*hi)), "less_than_equal"))
-            }
-            Ok(Some(n)) if matches!(kind, ParamKind::OddInt) && (n as i64) % 2 == 0 => {
-                Some(("Input should be an odd integer".into(), "odd_int"))
-            }
-            Ok(_) => None,
+        let refused = match *kind {
+            ParamKind::Enum(variants) => match v {
+                Value::String(s) if variants.contains(&s.as_str()) => None,
+                _ => {
+                    let list = match variants {
+                        [] => String::new(),
+                        [a] => format!("'{a}'"),
+                        [init @ .., last] => {
+                            let head = init.iter().map(|s| format!("'{s}'")).collect::<Vec<_>>().join(", ");
+                            format!("{head} or '{last}'")
+                        }
+                    };
+                    Some((format!("Input should be {list}"), "literal_error"))
+                }
+            },
+            _ => match lax(*kind, v) {
+                Err(refused) => Some(refused),
+                Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && n < *lo => {
+                    Some((format!("Input should be greater than or equal to {}", bound(*lo)), "greater_than_equal"))
+                }
+                Ok(Some(n)) if !matches!(kind, ParamKind::Bool) && n > *hi => {
+                    Some((format!("Input should be less than or equal to {}", bound(*hi)), "less_than_equal"))
+                }
+                Ok(Some(n)) if matches!(kind, ParamKind::OddInt) && (n as i64) % 2 == 0 => {
+                    Some(("Input should be an odd integer".into(), "odd_int"))
+                }
+                Ok(_) => None,
+            },
         };
         if let Some((msg, kind)) = refused {
             let (value, ty) = python(v);
@@ -133,6 +149,11 @@ pub(crate) fn number(params: &serde_json::Map<String, Value>, key: &str) -> Opti
 
 pub(crate) fn boolean(params: &serde_json::Map<String, Value>, key: &str) -> Option<bool> {
     parse_bool_value(params.get(key)?).ok()
+}
+
+/// A string parameter value when present as a JSON string.
+pub(crate) fn string<'a>(params: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    params.get(key)?.as_str()
 }
 
 #[cfg(test)]
@@ -168,6 +189,12 @@ mod tests {
         assert!(run("shaded_relief", r#"{"multidirectional":"maybe"}"#).unwrap_err().contains("bool_parsing"));
         assert!(run("shaded_relief", r#"{"multidirectional":[1]}"#).unwrap_err().contains("bool_type"));
         assert!(run("shaded_relief", r#"{"blend_intensity":1.5}"#).unwrap_err().contains("less_than_equal"));
+        assert!(run("curvature", r#"{"kind":"profile"}"#).is_ok());
+        assert_eq!(
+            run("curvature", r#"{"kind":"bogus"}"#).unwrap_err(),
+            "1 validation error for Curvature\nkind\n  Input should be 'mean', 'profile', 'planform', 'tangential' or 'gaussian' [type=literal_error, input_value='bogus', input_type=str]"
+        );
+        assert!(run("curvature", r#"{"kind":123}"#).unwrap_err().contains("[type=literal_error, input_value=123, input_type=int]"));
     }
 
     #[test]

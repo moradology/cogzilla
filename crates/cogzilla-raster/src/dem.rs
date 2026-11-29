@@ -4,6 +4,61 @@
 //! The `alg_mode` wire integers written into `terrain.wgsl` are derived directly from
 //! [`DemAlgorithm::gpu_mode`].
 
+/// Surface curvature measure evaluated from a 3x3 elevation stencil (`m^-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CurvatureKind {
+    /// Classical differential-geometry mean curvature `H = (kappa_p + kappa_t) / 2`.
+    #[default]
+    Mean,
+    /// Profile curvature along the line of steepest descent (`kappa_p`).
+    Profile,
+    /// Planform curvature of the contour line (`kappa_c`).
+    Planform,
+    /// Tangential normal curvature perpendicular to steepest descent (`kappa_t`).
+    Tangential,
+    /// Gaussian curvature `K = kappa_1 * kappa_2 = (z_xx * z_yy - z_xy^2) / (1 + p^2 + q^2)^2`.
+    Gaussian,
+}
+
+impl CurvatureKind {
+    /// Canonical lowercase name accepted by query parameters and `algorithm_params`.
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mean => "mean",
+            Self::Profile => "profile",
+            Self::Planform => "planform",
+            Self::Tangential => "tangential",
+            Self::Gaussian => "gaussian",
+        }
+    }
+
+    /// Parse a curvature kind string (case-sensitive canonical values).
+    #[inline]
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "mean" => Some(Self::Mean),
+            "profile" => Some(Self::Profile),
+            "planform" => Some(Self::Planform),
+            "tangential" => Some(Self::Tangential),
+            "gaussian" => Some(Self::Gaussian),
+            _ => None,
+        }
+    }
+
+    /// Sub-mode integer written into `TerrainParams._pad1` for `alg_mode == 7`.
+    #[inline(always)]
+    pub const fn gpu_submode(self) -> u32 {
+        match self {
+            Self::Mean => 0,
+            Self::Profile => 1,
+            Self::Planform => 2,
+            Self::Tangential => 3,
+            Self::Gaussian => 4,
+        }
+    }
+}
+
 /// On-the-fly DEM derivative algorithms and RGB elevation encodings.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DemAlgorithm {
@@ -30,6 +85,11 @@ pub enum DemAlgorithm {
     Slope { z_factor: f32 },
     /// Compass aspect in degrees `[0.0, 360.0)` clockwise from North (`0=N, 90=E, 180=S, 270=W`).
     Aspect,
+    /// Surface curvature (`mean`, `profile`, `planform`, `tangential`, `gaussian`) in `m^-1`.
+    Curvature {
+        kind: CurvatureKind,
+        z_factor: f32,
+    },
     /// Elevation contour lines at multiples of `increment` overlaid on `[minz, maxz]`.
     Contours {
         increment: f32,
@@ -56,6 +116,7 @@ impl DemAlgorithm {
             Self::TerrainRgb => Some(4),
             Self::MultidirectionalHillshade { .. } => Some(5),
             Self::ShadedRelief { .. } => Some(6),
+            Self::Curvature { .. } => Some(7),
             Self::Contours { .. } => None,
         }
     }
@@ -68,7 +129,8 @@ impl DemAlgorithm {
             Self::Hillshade { .. }
             | Self::MultidirectionalHillshade { .. }
             | Self::Slope { .. }
-            | Self::Aspect => 1,
+            | Self::Aspect
+            | Self::Curvature { .. } => 1,
         }
     }
 
@@ -79,6 +141,14 @@ impl DemAlgorithm {
         self.output_channels() == 3
     }
 
+    /// Optional GPU sub-mode written into `TerrainParams._pad1`.
+    #[inline(always)]
+    pub const fn gpu_submode(self) -> u32 {
+        match self {
+            Self::Curvature { kind, .. } => kind.gpu_submode(),
+            _ => 0,
+        }
+    }
     /// True for direct 24-bit RGB elevation encodings (`Terrarium`, `TerrainRgb`) that run
     /// through the `dem_terrain_rgb` entry point rather than the 3x3 stencil derivative path.
     #[inline(always)]
