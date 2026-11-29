@@ -1088,7 +1088,9 @@ async function tilejson(urls, params, kind) {
         : 'Could not open that source (' + r.status + '): ' + body);
     }
     const tj = await r.json();
-    const tpl = new URL(`${BASE_PATH}/mosaic/tiles/WebMercatorQuad/{z}/{x}/{y}.png?${query(urls, params)}`, location.href).href;
+    // Do NOT pass `{z}/{x}/{y}` through `new URL(...)`: WHATWG URL percent-encodes braces into
+    // `%7Bz%7D/%7Bx%7D/%7By%7D`, preventing MapLibre from substituting tile coordinates.
+    const tpl = `${location.origin}${BASE_PATH}/mosaic/tiles/WebMercatorQuad/{z}/{x}/{y}.png?${query(urls, params)}`;
     tj.tiles = [tpl];
     return tj;
   }
