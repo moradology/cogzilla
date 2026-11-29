@@ -952,7 +952,7 @@ where
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
             let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
             let grid_cog = target_grid_cog(&cogs, &bands);
             let full = grid_cog.index.full_res();
             let is_georef = grid_cog.index.is_georeferenced;
@@ -971,10 +971,6 @@ where
             } else {
                 (None, [0.0, 0.0, full.width as f64, full.height as f64])
             };
-            let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
-            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
-            let st = widest_sample_type(&cogs);
-            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
             let fmt = if auto_fmt {
                 OutputFormat::RawRgba
             } else {
@@ -1058,7 +1054,7 @@ where
             let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
             let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
             let st = widest_sample_type(&cogs);
-            let mut bands = build_band_request_for_output(&pq, db, st, fmt, ct)?;
+            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
             let grid_cog = target_grid_cog(&cogs, &bands);
             let full = grid_cog.index.full_res();
             let is_georef = grid_cog.index.is_georeferenced;
@@ -1077,11 +1073,6 @@ where
             } else {
                 (None, [0.0, 0.0, full.width as f64, full.height as f64])
             };
-            let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
-            let ext = ext_opt.or(pq.format_param.as_deref()).unwrap_or("png");
-            let (fmt, ct) = parse_ext_format(ext, pq.webp_quality, pq.jpeg_quality)?;
-            let st = widest_sample_type(&cogs);
-            let mut bands = build_resolved_band_request_for_output(&engine, &mut pq, &cogs, None, db, st, fmt, ct).await?;
             let fmt = render_output_format(fmt, ct, &pq, Some(&cogs[0]), &bands, st, cogs.len() == 1);
             if pq.unscale {
                 apply_unscale_cogs(&mut bands, &cogs, None);

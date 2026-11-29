@@ -143,6 +143,7 @@ impl BandRequest {
             Self::Rgb { .. }
             | Self::SarRgb { .. }
             | Self::LuptonRgb { .. }
+            | Self::Pansharpen { .. }
             | Self::Terrain { .. }
             | Self::CustomExprRgb { .. } => 3,
             Self::Dem { algorithm, .. } => algorithm.output_channels(),
