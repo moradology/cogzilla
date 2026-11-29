@@ -403,11 +403,11 @@ mod tests {
         ] {
             let ops = expr.to_ops().expect("single-output spectral expr has ops");
             let n = expr.required_bands();
-            let prog = ExprProgram {
-                ops: ops.to_vec(),
-                used_bands: (1..=n as u16).collect(),
-                max_depth: 8,
-            };
+            let prog = ExprProgram::from_pointwise_ops(
+                ops.to_vec(),
+                (1..=n as u16).collect(),
+                8,
+            );
             for &(a, b, c, d) in &samples {
                 let got = prog.eval(&[a, b, c, d][..n]);
                 let want = expr.eval_slice(&[a, b, c, d][..n]);

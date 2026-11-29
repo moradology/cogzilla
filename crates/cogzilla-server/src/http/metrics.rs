@@ -57,6 +57,8 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
     let pgstac_stats: Option<serde_json::Value> = None;
     let aimd = engine.aimd.snapshot();
     serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "git_sha": super::build_git_sha(),
         "tiles_served": engine.stats.tiles_served.load(Ordering::Relaxed),
         "empty_short_circuits": engine.stats.empty_short_circuits.load(Ordering::Relaxed),
         "passthrough_hits": engine.stats.passthrough_hits.load(Ordering::Relaxed),

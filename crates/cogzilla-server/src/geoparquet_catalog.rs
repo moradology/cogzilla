@@ -12,9 +12,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use cogzilla_io::CogStore;
+pub use cogzilla_parquet::is_geoparquet_path;
 use cogzilla_parquet::{
-    FileMetaData, FooterParse, PhysicalType, SPECULATIVE_FOOTER_BYTES, decode_column_chunk,
-    parse_file_metadata, parse_footer_from_tail,
+    BboxCols, FileMetaData, FooterParse, PhysicalType, RowGroupBboxStat, SPECULATIVE_FOOTER_BYTES,
+    aggregate_rg_bounds, decode_column_chunk, extract_rg_bbox_stat, find_bbox_cols,
+    parse_file_metadata, parse_footer_from_tail, parse_geo_metadata,
 };
 use cogzilla_proj::mercator_to_lonlat_deg;
 use cogzilla_raster::coverage::{Coverage, Polygon, SampleGrid, polygons_from_wkb};
@@ -68,22 +70,6 @@ enum AssetSchema {
     DirectHref(usize),
 }
 
-#[derive(Debug, Clone, Copy)]
-struct BboxCols {
-    xmin: usize,
-    ymin: usize,
-    xmax: usize,
-    ymax: usize,
-}
-
-#[derive(Debug, Clone)]
-struct RowGroupBboxStat {
-    xmin: f64,
-    ymin: f64,
-    xmax: f64,
-    ymax: f64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct QueryCacheKey {
     min_x_mm: i64,
@@ -93,6 +79,8 @@ struct QueryCacheKey {
     cols: u32,
     rows: u32,
     mercator: bool,
+    dt_start_ns: Option<i128>,
+    dt_end_ns: Option<i128>,
 }
 
 struct BoundedQueryCache {
@@ -179,7 +167,26 @@ impl GeoparquetCatalog {
             }
         };
 
-        let (bounds_from_geo, covering_bbox, geom_col_name) = parse_geo_metadata(&meta)?;
+        let geo_meta = parse_geo_metadata(&meta)
+            .map_err(|e| EngineError::BadRequest(e.to_string()))?;
+        let (bounds_from_geo, covering_bbox, geom_col_name) = match geo_meta {
+            Some(gm) => {
+                let primary = gm.primary_column.clone();
+                if let Some(col) = gm.columns.get(&primary) {
+                    if let Some(crs) = &col.crs
+                        && !crs.is_wgs84()
+                    {
+                        return Err(EngineError::BadRequest(format!(
+                            "GeoParquet column {primary:?} uses non-WGS84 CRS; reproject catalog to EPSG:4326 / OGC:CRS84"
+                        )));
+                    }
+                    (col.bbox, col.covering_bbox.clone(), primary)
+                } else {
+                    (None, None, primary)
+                }
+            }
+            None => (None, None, "geometry".to_string()),
+        };
         let bbox_cols = find_bbox_cols(&meta, covering_bbox.as_ref());
         let geometry_leaf = meta
             .leaf_by_path(&[geom_col_name.as_str()])
@@ -244,10 +251,25 @@ impl GeoparquetCatalog {
         wgs84_bbox: [f64; 4],
         grid: Option<SampleGrid>,
     ) -> Result<Vec<String>, EngineError> {
+        self.query_wgs84_filtered(wgs84_bbox, None, grid).await
+    }
+
+    pub async fn query_wgs84_filtered(
+        &self,
+        wgs84_bbox: [f64; 4],
+        range: Option<&crate::catalog::DatetimeRange>,
+        grid: Option<SampleGrid>,
+    ) -> Result<Vec<String>, EngineError> {
         let [west, south, east, north] = wgs84_bbox;
         if !(west < east && south < north && [west, south, east, north].iter().all(|v| v.is_finite()))
         {
             return Ok(Vec::new());
+        }
+        if range.is_some() && self.datetime_leaf.is_none() {
+            return Err(EngineError::BadRequest(
+                "GeoParquet catalog has no 'datetime' column for temporal window filtering"
+                    .into(),
+            ));
         }
 
         let grid_spec = grid.unwrap_or(SampleGrid {
@@ -263,6 +285,8 @@ impl GeoparquetCatalog {
             cols: grid_spec.cols,
             rows: grid_spec.rows,
             mercator: grid_spec.mercator_rows,
+            dt_start_ns: range.and_then(|r| r.start_ns),
+            dt_end_ns: range.and_then(|r| r.end_ns),
         };
         if let Some(hit) = self.query_cache.lock().unwrap().get(&cache_key) {
             return Ok(hit);
@@ -280,7 +304,9 @@ impl GeoparquetCatalog {
         let surviving = self.surviving_row_group_indices(wgs84_bbox);
         let mut collected: Vec<(Option<String>, String, Option<Vec<Polygon>>)> = Vec::new();
         let mut uris_fast: Vec<String> = Vec::new();
-        let use_early_exit = !self.opts.sort_by_datetime && cover.is_some();
+        let need_datetime = self.opts.sort_by_datetime || range.is_some();
+        let use_early_exit =
+            !self.opts.sort_by_datetime && (range.is_none() || grid.is_some()) && cover.is_some();
 
         for rg_idx in surviving {
             let rg = &self.meta.row_groups[rg_idx];
@@ -296,7 +322,7 @@ impl GeoparquetCatalog {
             if let Some(gl) = self.geometry_leaf {
                 leaf_indices.push(gl);
             }
-            if self.opts.sort_by_datetime
+            if need_datetime
                 && let Some(dl) = self.datetime_leaf
             {
                 leaf_indices.push(dl);
@@ -392,26 +418,54 @@ impl GeoparquetCatalog {
                 Some(dc) => dc.into_flat_bytes().map_err(parse_err)?,
                 None => vec![None; n_rows],
             };
-            let datetimes = if self.opts.sort_by_datetime {
-                match self.datetime_leaf.and_then(|li| col_map.remove(&li)) {
-                    Some(dc) => match dc.values {
-                        cogzilla_parquet::TypedValues::ByteArray(_) => {
-                            dc.into_flat_strings().map_err(parse_err)?
-                        }
-                        cogzilla_parquet::TypedValues::Int64(_)
-                        | cogzilla_parquet::TypedValues::Int32(_) => dc
-                            .into_flat_i64()
-                            .map_err(parse_err)?
-                            .into_iter()
-                            .map(|v| v.map(|n| format!("{n:020}")))
-                            .collect(),
-                        _ => vec![None; n_rows],
-                    },
-                    None => vec![None; n_rows],
-                }
-            } else {
-                vec![None; n_rows]
-            };
+            let (datetimes, dt_intervals): (Vec<Option<String>>, Vec<Option<(i128, i128)>>) =
+                if need_datetime {
+                    match self.datetime_leaf.and_then(|li| col_map.remove(&li)) {
+                        Some(dc) => match dc.values {
+                            cogzilla_parquet::TypedValues::ByteArray(_) => {
+                                let strs = dc.into_flat_strings().map_err(parse_err)?;
+                                let ivs = if range.is_some() {
+                                    strs.iter()
+                                        .map(|s| {
+                                            s.as_deref().and_then(|txt| {
+                                                crate::catalog::parse_iso_datetime_bounds_ns(txt)
+                                                    .ok()
+                                            })
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                (strs, ivs)
+                            }
+                            cogzilla_parquet::TypedValues::Int64(_)
+                            | cogzilla_parquet::TypedValues::Int32(_) => {
+                                let ints = dc.into_flat_i64().map_err(parse_err)?;
+                                let ivs = if range.is_some() {
+                                    ints.iter()
+                                        .map(|v| {
+                                            v.map(|n| {
+                                                let ns = crate::catalog::epoch_int_to_ns(n);
+                                                (ns, ns)
+                                            })
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                let strs = ints
+                                    .into_iter()
+                                    .map(|v| v.map(|n| format!("{n:020}")))
+                                    .collect();
+                                (strs, ivs)
+                            }
+                            _ => (vec![None; n_rows], Vec::new()),
+                        },
+                        None => (vec![None; n_rows], Vec::new()),
+                    }
+                } else {
+                    (vec![None; n_rows], Vec::new())
+                };
 
             let colls = if !self.opts.collections.is_empty() {
                 match self.collection_leaf.and_then(|li| col_map.remove(&li)) {
@@ -431,6 +485,15 @@ impl GeoparquetCatalog {
                         .get(row)
                         .and_then(|o| o.as_deref())
                         .is_some_and(|c| self.opts.collections.iter().any(|want| want == c))
+                {
+                    continue;
+                }
+                if let Some(dt_range) = range
+                    && !dt_intervals
+                        .get(row)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|iv| dt_range.intersects(iv))
                 {
                     continue;
                 }
@@ -598,6 +661,23 @@ impl SceneCatalog for GeoparquetCatalog {
         })
     }
 
+    fn query_bbox_3857_in_datetime_async<'a>(
+        &'a self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        range: &'a crate::catalog::DatetimeRange,
+        grid: Option<SampleGrid>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, EngineError>> + Send + 'a>> {
+        Box::pin(async move {
+            let (west, south) = mercator_to_lonlat_deg(min_x, min_y);
+            let (east, north) = mercator_to_lonlat_deg(max_x, max_y);
+            self.query_wgs84_filtered([west, south, east, north], Some(range), grid)
+                .await
+        })
+    }
+
     fn bounds_wgs84(&self) -> Option<[f64; 4]> {
         self.bounds_wgs84
     }
@@ -605,154 +685,6 @@ impl SceneCatalog for GeoparquetCatalog {
     fn len(&self) -> usize {
         self.meta.num_rows.max(0) as usize
     }
-}
-
-pub fn is_geoparquet_path(uri: &str) -> bool {
-    let base = uri.split(['?', '#']).next().unwrap_or(uri).trim();
-    let lower = base.to_ascii_lowercase();
-    lower.ends_with(".parquet") || lower.ends_with(".geoparquet") || lower.ends_with(".parq")
-}
-
-fn parse_geo_metadata(
-    meta: &FileMetaData,
-) -> Result<(Option<[f64; 4]>, Option<[Vec<String>; 4]>, String), EngineError> {
-    let Some(geo_raw) = meta.key_value_metadata.get("geo") else {
-        return Ok((None, None, "geometry".to_string()));
-    };
-    let val: Value = serde_json::from_str(geo_raw).map_err(|e| {
-        EngineError::BadRequest(format!("invalid GeoParquet 'geo' metadata JSON: {e}"))
-    })?;
-    let primary = val
-        .get("primary_column")
-        .and_then(Value::as_str)
-        .unwrap_or("geometry")
-        .to_string();
-
-    let Some(col) = val.get("columns").and_then(|c| c.get(&primary)) else {
-        return Ok((None, None, primary));
-    };
-
-    if let Some(crs) = col.get("crs")
-        && !crs.is_null()
-        && !is_wgs84_crs(crs)
-    {
-        return Err(EngineError::BadRequest(format!(
-            "GeoParquet column {primary:?} uses non-WGS84 CRS; reproject catalog to EPSG:4326 / OGC:CRS84"
-        )));
-    }
-
-    let bounds = col.get("bbox").and_then(Value::as_array).and_then(|arr| {
-        if arr.len() >= 4 {
-            Some([
-                arr[0].as_f64()?,
-                arr[1].as_f64()?,
-                arr[2].as_f64()?,
-                arr[3].as_f64()?,
-            ])
-        } else {
-            None
-        }
-    });
-
-    let covering = col
-        .get("covering")
-        .and_then(|c| c.get("bbox"))
-        .and_then(Value::as_object)
-        .and_then(|bb| {
-            let get_path = |k: &str| -> Option<Vec<String>> {
-                Some(
-                    bb.get(k)?
-                        .as_array()?
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect(),
-                )
-            };
-            Some([
-                get_path("xmin")?,
-                get_path("ymin")?,
-                get_path("xmax")?,
-                get_path("ymax")?,
-            ])
-        });
-
-    Ok((bounds, covering, primary))
-}
-
-fn is_wgs84_crs(crs: &Value) -> bool {
-    if let Some(s) = crs.as_str() {
-        let up = s.to_ascii_uppercase();
-        return up.contains("4326") || up.contains("CRS84") || up.contains("WGS 84");
-    }
-    if let Some(id) = crs.get("id") {
-        let auth = id.get("authority").and_then(Value::as_str).unwrap_or("");
-        let code_u64 = id.get("code").and_then(Value::as_u64);
-        let code_str = id.get("code").and_then(Value::as_str).unwrap_or("");
-        if (auth.eq_ignore_ascii_case("EPSG") && code_u64 == Some(4326))
-            || (auth.eq_ignore_ascii_case("OGC") && code_str.eq_ignore_ascii_case("CRS84"))
-        {
-            return true;
-        }
-    }
-    crs.get("name")
-        .and_then(Value::as_str)
-        .is_some_and(|n| {
-            let up = n.to_ascii_uppercase();
-            up.contains("WGS 84") || up.contains("CRS84")
-        })
-}
-
-fn find_bbox_cols(meta: &FileMetaData, covering: Option<&[Vec<String>; 4]>) -> Option<BboxCols> {
-    if let Some(paths) = covering {
-        let find_path = |p: &[String]| {
-            let refs: Vec<&str> = p.iter().map(String::as_str).collect();
-            meta.leaf_by_path(&refs).map(|l| l.leaf_index)
-        };
-        if let (Some(xmin), Some(ymin), Some(xmax), Some(ymax)) = (
-            find_path(&paths[0]),
-            find_path(&paths[1]),
-            find_path(&paths[2]),
-            find_path(&paths[3]),
-        ) {
-            return Some(BboxCols {
-                xmin,
-                ymin,
-                xmax,
-                ymax,
-            });
-        }
-    }
-
-    for prefix in ["bbox", "bounds"] {
-        if let (Some(xmin), Some(ymin), Some(xmax), Some(ymax)) = (
-            meta.leaf_by_path(&[prefix, "xmin"]),
-            meta.leaf_by_path(&[prefix, "ymin"]),
-            meta.leaf_by_path(&[prefix, "xmax"]),
-            meta.leaf_by_path(&[prefix, "ymax"]),
-        ) {
-            return Some(BboxCols {
-                xmin: xmin.leaf_index,
-                ymin: ymin.leaf_index,
-                xmax: xmax.leaf_index,
-                ymax: ymax.leaf_index,
-            });
-        }
-    }
-
-    if let (Some(xmin), Some(ymin), Some(xmax), Some(ymax)) = (
-        meta.leaf_by_path(&["xmin"]),
-        meta.leaf_by_path(&["ymin"]),
-        meta.leaf_by_path(&["xmax"]),
-        meta.leaf_by_path(&["ymax"]),
-    ) {
-        return Some(BboxCols {
-            xmin: xmin.leaf_index,
-            ymin: ymin.leaf_index,
-            xmax: xmax.leaf_index,
-            ymax: ymax.leaf_index,
-        });
-    }
-    None
 }
 
 fn detect_asset_schema(meta: &FileMetaData, wanted: &[String]) -> Result<AssetSchema, EngineError> {
@@ -824,53 +756,6 @@ fn detect_asset_schema(meta: &FileMetaData, wanted: &[String]) -> Result<AssetSc
         "GeoParquet schema has no recognizable 'assets' (MAP, STRUCT, JSON) or 'href'/'url' column"
             .into(),
     ))
-}
-
-fn stat_f64(raw: &[u8], ptype: PhysicalType) -> Option<f64> {
-    match ptype {
-        PhysicalType::Double if raw.len() == 8 => Some(f64::from_le_bytes(raw.try_into().ok()?)),
-        PhysicalType::Float if raw.len() == 4 => Some(f32::from_le_bytes(raw.try_into().ok()?) as f64),
-        _ => None,
-    }
-}
-
-fn extract_rg_bbox_stat(
-    rg: &cogzilla_parquet::RowGroupMetaData,
-    bbox_cols: Option<BboxCols>,
-    leaves: &[cogzilla_parquet::LeafColumn],
-) -> Option<RowGroupBboxStat> {
-    let bb = bbox_cols?;
-    let stat_for = |li: usize| -> Option<(f64, f64)> {
-        let cm = rg.columns.get(li)?.meta_data.as_ref()?;
-        let st = cm.statistics.as_ref()?;
-        let pt = leaves.get(li)?.physical_type;
-        let min_v = stat_f64(st.min_value.as_deref()?, pt)?;
-        let max_v = stat_f64(st.max_value.as_deref()?, pt)?;
-        Some((min_v, max_v))
-    };
-    let (xmin, _) = stat_for(bb.xmin)?;
-    let (ymin, _) = stat_for(bb.ymin)?;
-    let (_, xmax) = stat_for(bb.xmax)?;
-    let (_, ymax) = stat_for(bb.ymax)?;
-    Some(RowGroupBboxStat {
-        xmin,
-        ymin,
-        xmax,
-        ymax,
-    })
-}
-
-fn aggregate_rg_bounds(stats: &[Option<RowGroupBboxStat>]) -> Option<[f64; 4]> {
-    let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    let mut any = false;
-    for st in stats.iter().flatten() {
-        b[0] = b[0].min(st.xmin);
-        b[1] = b[1].min(st.ymin);
-        b[2] = b[2].max(st.xmax);
-        b[3] = b[3].max(st.ymax);
-        any = true;
-    }
-    any.then_some(b)
 }
 
 fn extract_row_hrefs(

@@ -134,10 +134,14 @@ pub(super) async fn render_non_mercator_tms_tile(
         let visual_array = pq.colormap_explicit || formula.is_some() || !pq.rescale.is_empty();
         let mut map_after: Option<MapAfterFormula> = None;
         let mut one_grey = false;
+        let mut raw_reads: Vec<SampleType> = Vec::new();
         for (n, scene) in scenes.iter().enumerate() {
             let mut cogs = Vec::with_capacity(scene.len());
             for href in scene {
                 cogs.push(engine.store.open_uri(href).await.map(|c| engine.store.with_nodata(&c, pq.nodata))?);
+            }
+            if n == 0 {
+                raw_reads = cogs.iter().map(|c| c.index.full_res().sample_type).collect();
             }
             let full = cogs[0].index.full_res();
             if query.asset_as_band && full.samples_per_pixel > 1 {
@@ -252,6 +256,13 @@ pub(super) async fn render_non_mercator_tms_tile(
         }
         let raw_output = (want_array && !visual_array) || (tiff && pq.algorithm.is_none());
         if let Some((fold, paint, count)) = selecting {
+            let raw_st = match query.selection {
+                Some(Selection::Count) => SampleType::Uint8,
+                Some(s) if s.is_dispersion() => SampleType::Float64,
+                _ => ArrayRule::of(&pq)
+                    .and_then(|r| r.kind(&raw_reads, pq.expr_raw.as_deref()))
+                    .unwrap_or(SampleType::Float32),
+            };
             if let Some(selected) = fold.finish() {
                 if raw_output {
                     let npy = npy_array(
@@ -259,12 +270,19 @@ pub(super) async fn render_non_mercator_tms_tile(
                         selected.bands,
                         dim,
                         dim,
-                        SampleType::Float32,
+                        raw_st,
                         pq.return_mask,
                         None,
                     );
                     let made = (npy, "application/x-binary");
-                    return Ok(as_geotiff(made, tiff, bbox, tms_def.epsg, pq.return_mask));
+                    return Ok(as_geotiff(
+                        made,
+                        tiff,
+                        bbox,
+                        tms_def.epsg,
+                        pq.return_mask,
+                        pq.geotiff_write_options(),
+                    ));
                 }
                 if let Some(paint) = paint {
                     canvas = paint.rgba(&selected, dim * dim);
@@ -272,10 +290,17 @@ pub(super) async fn render_non_mercator_tms_tile(
             } else if raw_output {
                 let empty = vec![f32::NAN; count.saturating_mul(dim).saturating_mul(dim)];
                 let made = (
-                    npy_array(&empty, count, dim, dim, SampleType::Float32, pq.return_mask, None),
+                    npy_array(&empty, count, dim, dim, raw_st, pq.return_mask, None),
                     "application/x-binary",
                 );
-                return Ok(as_geotiff(made, tiff, bbox, tms_def.epsg, pq.return_mask));
+                return Ok(as_geotiff(
+                    made,
+                    tiff,
+                    bbox,
+                    tms_def.epsg,
+                    pq.return_mask,
+                    pq.geotiff_write_options(),
+                ));
             }
         }
         match (&map_after, formula) {
@@ -308,17 +333,25 @@ pub(super) async fn render_non_mercator_tms_tile(
             grey,
         )?;
         if made.1 == crate::http::GEOTIFF_CONTENT_TYPE && made.0.len() == dim * dim * 4 {
-            let body = crate::geotiff::encode_geotiff_rgba(
+            let body = crate::geotiff::encode_geotiff_rgba_with_options(
                 grown,
                 grown,
                 &made.0,
                 bbox,
                 tms_def.epsg,
                 pq.return_mask,
+                pq.geotiff_write_options(),
             );
             return Ok((body, made.1));
         }
-        Ok(as_geotiff(made, tiff, bbox, tms_def.epsg, pq.return_mask))
+        Ok(as_geotiff(
+            made,
+            tiff,
+            bbox,
+            tms_def.epsg,
+            pq.return_mask,
+            pq.geotiff_write_options(),
+        ))
     }
     .await;
     match rendered {
@@ -810,7 +843,17 @@ pub(super) async fn tile(
                     let made = engine.render_mosaic_scenes_ahead(&scenes, &treq, MOSAIC_SCENES_AHEAD).await?;
                     // The renderer's bare pixels or values, written as the GeoTIFF asked for:
                     // floats when the tile is of numbers, not of a picture.
-                    let made = crate::http::wrap_geotiff_fmt(made, content_type, treq.format, dim as u32, dim as u32, lies, 3857, return_mask);
+                    let made = crate::http::wrap_geotiff_fmt(
+                        made,
+                        content_type,
+                        treq.format,
+                        dim as u32,
+                        dim as u32,
+                        lies,
+                        3857,
+                        return_mask,
+                        pq.geotiff_write_options(),
+                    );
                     return Ok((made, content_type));
                 }
                 treq.format = OutputFormat::RawRgba;
@@ -835,7 +878,7 @@ pub(super) async fn tile(
             encode_picture(rgba, dim, dim, formula, asked, jpeg_quality, return_mask, grey)
             }
             .await;
-            made.map(|made| as_geotiff(made, tiff, lies, 3857, return_mask))
+            made.map(|made| as_geotiff(made, tiff, lies, 3857, return_mask, pq.geotiff_write_options()))
         })
         .await;
     match rendered {

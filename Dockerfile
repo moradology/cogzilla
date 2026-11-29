@@ -18,6 +18,8 @@ RUN cargo build --release --locked -p cogzilla-server \
     && cp -a /usr/lib/*-linux-gnu/libvulkan.so.1* /out-lib/
 
 FROM gcr.io/distroless/cc-debian12:nonroot
+ARG GIT_SHA=""
+ENV COGZILLA_GIT_SHA="${GIT_SHA}"
 COPY --from=build /out-lib/ /usr/lib/
 COPY --from=build /src/target/release/cogzilla-server /usr/local/bin/cogzilla-server
 EXPOSE 8080

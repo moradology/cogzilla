@@ -653,6 +653,14 @@ impl Parser<'_> {
 
     /// A call of `ident` on `args`, by numexpr's functions.
     fn call(&mut self, ident: &str, mut args: Vec<Node>) -> Result<Node, String> {
+        if matches!(
+            ident,
+            "focal_max" | "focal_min" | "focal_mean" | "focal_std" | "dx" | "dy" | "grad"
+        ) {
+            return Err(format!(
+                "spatial operator '{ident}' requires a 2D neighborhood and cannot be evaluated on point or profile queries"
+            ));
+        }
         let arity = |n: usize| {
             if args.len() == n {
                 Ok(())
@@ -727,6 +735,9 @@ impl Parser<'_> {
             "real" => Some(|x| x),
             // One where the argument has a value; nowhere, as everything, where it has none.
             "ones_like" => Some(|x| if x.is_nan() { x } else { 1.0 }),
+            "isfinite" => Some(|x| if x.is_finite() { 1.0 } else { 0.0 }),
+            "isnan" => Some(|x| if x.is_nan() { 1.0 } else { 0.0 }),
+            "isinf" => Some(|x| if x.is_infinite() { 1.0 } else { 0.0 }),
             _ => None,
         };
         if let Some(function) = later {

@@ -9,15 +9,22 @@ cogzilla-raster = { path = "../cogzilla-raster" }
 cogzilla-tiff = { path = "../cogzilla-tiff" }
 crc32fast.workspace = true
 thiserror.workspace = true
-libdeflater.workspace = true
 brotli.workspace = true
-zstd-sys.workspace = true
-libwebp-sys.workspace = true
 zune-jpeg.workspace = true
 lerc-core.workspace = true
 lerc-reader.workspace = true
 jxl-oxide.workspace = true
 jxl-render.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libdeflater.workspace = true
+zstd-sys.workspace = true
+libwebp-sys.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+flate2.workspace = true
+ruzstd.workspace = true
+image-webp.workspace = true
 
 [lints]
 workspace = true

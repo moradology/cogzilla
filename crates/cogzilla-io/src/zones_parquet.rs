@@ -1,0 +1,1906 @@
+#![forbid(unsafe_code)]
+//! Pure-Rust, zero-`unsafe`, ranged GeoParquet (`.parquet` / `.geoparquet`) zone reader (#784).
+//!
+//! Opens GeoParquet v1.0 & v1.1 files via 1-RTT speculative suffix reads, prunes at file and
+//! RowGroup granularity via `"geo"` `bbox` and `covering.bbox` / `bbox.{xmin,ymin,xmax,ymax}`
+//! statistics, performs two-phase RowGroup column reads (`bbox` first, then `geometry` +
+//! projected attribute columns), decodes full ISO/EWKB into [`ZoneGeometry`], and streams in
+//! bounded 64-feature batches while enforcing `COGZILLA_MAX_ZONES_BYTES` and
+//! `COGZILLA_MAX_STATISTICS_FEATURES`.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+use bytes::Bytes;
+use cogzilla_parquet::{
+    BboxCols, DecodedColumn, FileMetaData, FooterParse, GeoCrs, GeoParquetMeta, LeafColumn,
+    LogicalType, PARQUET_MAGIC, PhysicalType, RowGroupBboxStat, SPECULATIVE_FOOTER_BYTES,
+    aggregate_rg_bounds, decode_column_chunk, extract_rg_bbox_stat, find_bbox_cols,
+    parse_file_metadata, parse_footer_from_tail, parse_geo_metadata,
+};
+
+use crate::backend::{CogSource, IoError, RemoteValidator, TileByteReq, coalesce_ranges};
+use crate::zones::{ZoneFeature, ZoneGeometry, ZoneReadMetrics, ZoneValue};
+
+const LEAF_BATCH_TARGET_FEATURES: usize = 64;
+const ROWGROUP_COALESCE_GAP: u64 = 64 * 1024;
+const ROWGROUP_COALESCE_MAX_SPAN: u64 = 16 * 1024 * 1024;
+const MAX_WKB_DEPTH: u8 = 8;
+
+#[inline]
+fn bboxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}
+
+// ============================================================================
+// Pure-Rust, bounds-checked ISO WKB / EWKB -> ZoneGeometry decoder
+// ============================================================================
+
+struct WkbReader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> WkbReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.at)
+    }
+
+    #[inline]
+    fn take(&mut self, n: usize) -> Result<&'a [u8], IoError> {
+        let end = self
+            .at
+            .checked_add(n)
+            .ok_or_else(|| IoError::InvalidZone("WKB offset overflow".into()))?;
+        let slice = self
+            .bytes
+            .get(self.at..end)
+            .ok_or_else(|| IoError::InvalidZone("truncated WKB geometry payload".into()))?;
+        self.at = end;
+        Ok(slice)
+    }
+
+    #[inline]
+    fn u32(&mut self, little: bool) -> Result<u32, IoError> {
+        let b: [u8; 4] = self.take(4)?.try_into().unwrap();
+        Ok(if little {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
+    }
+
+    #[inline]
+    fn f64(&mut self, little: bool) -> Result<f64, IoError> {
+        let b: [u8; 8] = self.take(8)?.try_into().unwrap();
+        Ok(if little {
+            f64::from_le_bytes(b)
+        } else {
+            f64::from_be_bytes(b)
+        })
+    }
+
+    fn read_point_xy(&mut self, little: bool, dims: usize) -> Result<[f64; 2], IoError> {
+        let x = self.f64(little)?;
+        let y = self.f64(little)?;
+        if dims > 2 {
+            self.take((dims - 2) * 8)?;
+        }
+        Ok([x, y])
+    }
+
+    fn decode_geometry(
+        &mut self,
+        depth: u8,
+        top_srid: &mut Option<u32>,
+    ) -> Result<ZoneGeometry, IoError> {
+        if depth > MAX_WKB_DEPTH {
+            return Err(IoError::InvalidZone(
+                "WKB geometry nesting depth exceeds limit".into(),
+            ));
+        }
+        let order = self.take(1)?[0];
+        let little = match order {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(IoError::InvalidZone(format!(
+                    "invalid WKB byte order tag {order}"
+                )));
+            }
+        };
+        let code = self.u32(little)?;
+        let has_z = (code & 0x8000_0000) != 0;
+        let has_m = (code & 0x4000_0000) != 0;
+        let has_srid = (code & 0x2000_0000) != 0;
+        let plain = code & 0x0FFF_FFFF;
+        let (kind, iso_dims) = match plain / 1000 {
+            0 => (plain, 0),
+            1 | 2 => (plain % 1000, 1),
+            3 => (plain % 1000, 2),
+            _ => {
+                return Err(IoError::InvalidZone(format!(
+                    "unsupported WKB geometry type code {code}"
+                )));
+            }
+        };
+        let dims = 2 + iso_dims + usize::from(has_z) + usize::from(has_m);
+        if has_srid {
+            let srid = self.u32(little)?;
+            if top_srid.is_none() && srid != 0 {
+                *top_srid = Some(srid);
+            }
+        }
+
+        match kind {
+            1 => {
+                let [x, y] = self.read_point_xy(little, dims)?;
+                if x.is_nan() && y.is_nan() {
+                    Ok(ZoneGeometry::Null)
+                } else {
+                    Ok(ZoneGeometry::Point([x, y]))
+                }
+            }
+            2 => {
+                let n = self.u32(little)? as usize;
+                let need = n
+                    .checked_mul(dims * 8)
+                    .ok_or_else(|| IoError::InvalidZone("WKB LineString length overflow".into()))?;
+                if need > self.remaining() {
+                    return Err(IoError::InvalidZone(
+                        "WKB LineString vertex count exceeds payload".into(),
+                    ));
+                }
+                if n == 0 {
+                    return Ok(ZoneGeometry::Null);
+                }
+                let mut pts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    pts.push(self.read_point_xy(little, dims)?);
+                }
+                Ok(ZoneGeometry::LineString(pts))
+            }
+            3 => {
+                let rings = self.u32(little)? as usize;
+                let min_ring_hdr = rings
+                    .checked_mul(4)
+                    .ok_or_else(|| IoError::InvalidZone("WKB Polygon ring count overflow".into()))?;
+                if min_ring_hdr > self.remaining() {
+                    return Err(IoError::InvalidZone(
+                        "WKB Polygon ring count exceeds payload".into(),
+                    ));
+                }
+                if rings == 0 {
+                    return Ok(ZoneGeometry::Null);
+                }
+                let mut poly = Vec::with_capacity(rings);
+                for _ in 0..rings {
+                    let n = self.u32(little)? as usize;
+                    let need = n
+                        .checked_mul(dims * 8)
+                        .ok_or_else(|| IoError::InvalidZone("WKB Polygon ring length overflow".into()))?;
+                    if need > self.remaining() {
+                        return Err(IoError::InvalidZone(
+                            "WKB Polygon ring vertex count exceeds payload".into(),
+                        ));
+                    }
+                    let mut ring = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        ring.push(self.read_point_xy(little, dims)?);
+                    }
+                    if !ring.is_empty() {
+                        poly.push(ring);
+                    }
+                }
+                if poly.is_empty() {
+                    Ok(ZoneGeometry::Null)
+                } else {
+                    Ok(ZoneGeometry::Polygon(poly))
+                }
+            }
+            4 => {
+                let n = self.u32(little)? as usize;
+                if n > self.remaining() / 5 {
+                    return Err(IoError::InvalidZone(
+                        "WKB MultiPoint child count exceeds payload".into(),
+                    ));
+                }
+                let mut pts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    match self.decode_geometry(depth + 1, top_srid)? {
+                        ZoneGeometry::Point(p) => pts.push(p),
+                        ZoneGeometry::Null => {}
+                        _ => {
+                            return Err(IoError::InvalidZone(
+                                "unexpected child geometry inside WKB MultiPoint".into(),
+                            ));
+                        }
+                    }
+                }
+                if pts.is_empty() {
+                    Ok(ZoneGeometry::Null)
+                } else {
+                    Ok(ZoneGeometry::MultiPoint(pts))
+                }
+            }
+            5 => {
+                let n = self.u32(little)? as usize;
+                if n > self.remaining() / 5 {
+                    return Err(IoError::InvalidZone(
+                        "WKB MultiLineString child count exceeds payload".into(),
+                    ));
+                }
+                let mut lines = Vec::with_capacity(n);
+                for _ in 0..n {
+                    match self.decode_geometry(depth + 1, top_srid)? {
+                        ZoneGeometry::LineString(l) => lines.push(l),
+                        ZoneGeometry::Null => {}
+                        _ => {
+                            return Err(IoError::InvalidZone(
+                                "unexpected child geometry inside WKB MultiLineString".into(),
+                            ));
+                        }
+                    }
+                }
+                if lines.is_empty() {
+                    Ok(ZoneGeometry::Null)
+                } else {
+                    Ok(ZoneGeometry::MultiLineString(lines))
+                }
+            }
+            6 => {
+                let n = self.u32(little)? as usize;
+                if n > self.remaining() / 5 {
+                    return Err(IoError::InvalidZone(
+                        "WKB MultiPolygon child count exceeds payload".into(),
+                    ));
+                }
+                let mut polys = Vec::with_capacity(n);
+                for _ in 0..n {
+                    match self.decode_geometry(depth + 1, top_srid)? {
+                        ZoneGeometry::Polygon(p) => polys.push(p),
+                        ZoneGeometry::Null => {}
+                        _ => {
+                            return Err(IoError::InvalidZone(
+                                "unexpected child geometry inside WKB MultiPolygon".into(),
+                            ));
+                        }
+                    }
+                }
+                if polys.is_empty() {
+                    Ok(ZoneGeometry::Null)
+                } else {
+                    Ok(ZoneGeometry::MultiPolygon(polys))
+                }
+            }
+            7 => {
+                let n = self.u32(little)? as usize;
+                if n > self.remaining() / 5 {
+                    return Err(IoError::InvalidZone(
+                        "WKB GeometryCollection child count exceeds payload".into(),
+                    ));
+                }
+                let mut geoms = Vec::with_capacity(n);
+                for _ in 0..n {
+                    match self.decode_geometry(depth + 1, top_srid)? {
+                        ZoneGeometry::Null => {}
+                        other => geoms.push(other),
+                    }
+                }
+                if geoms.is_empty() {
+                    Ok(ZoneGeometry::Null)
+                } else {
+                    Ok(ZoneGeometry::GeometryCollection(geoms))
+                }
+            }
+            other => Err(IoError::InvalidZone(format!(
+                "unsupported WKB geometry type {other}"
+            ))),
+        }
+    }
+}
+
+/// Decode an ISO WKB / EWKB byte slice into a 2D [`ZoneGeometry`] and optional EWKB SRID.
+pub fn wkb_to_zone_geometry(wkb: &[u8]) -> Result<(ZoneGeometry, Option<u32>), IoError> {
+    if wkb.is_empty() {
+        return Err(IoError::InvalidZone("empty WKB geometry buffer".into()));
+    }
+    let mut reader = WkbReader::new(wkb);
+    let mut top_srid = None;
+    let geom = reader.decode_geometry(0, &mut top_srid)?;
+    Ok((geom, top_srid))
+}
+
+// ============================================================================
+// GeoParquet zone source & streaming reader
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct ProjectedPropCol {
+    name: String,
+    leaf_index: usize,
+    strict_utf8: bool,
+    include_in_props: bool,
+}
+
+/// Ranged GeoParquet (`.parquet` / `.geoparquet`) zone source backed by [`CogSource`].
+pub struct GeoparquetZoneSource {
+    source: CogSource,
+    file_size: u64,
+    tail: Bytes,
+    tail_start: u64,
+    validator: Option<RemoteValidator>,
+    meta: FileMetaData,
+    geo_meta: Option<GeoParquetMeta>,
+    primary_col: String,
+    geometry_leaf: usize,
+    bbox_cols: Option<BboxCols>,
+    rg_stats: Vec<Option<RowGroupBboxStat>>,
+    file_bbox: Option<[f64; 4]>,
+    geo_crs: Option<GeoCrs>,
+    max_zones_bytes: u64,
+    metrics: ZoneReadMetrics,
+}
+
+impl GeoparquetZoneSource {
+    /// Open and validate a GeoParquet zone source via a 1-RTT speculative suffix read
+    /// (falling back to `fetch_size` + `fetch_range_with_meta` when suffix ranges are unavailable).
+    pub async fn open(
+        source: CogSource,
+        uri: &str,
+        max_zones_bytes: u64,
+    ) -> Result<Self, IoError> {
+        Self::open_with_budget(source, uri, max_zones_bytes, 0, 0, None).await
+    }
+
+    pub(crate) async fn open_with_budget(
+        source: CogSource,
+        uri: &str,
+        max_zones_bytes: u64,
+        prior_bytes: u64,
+        prior_reqs: usize,
+        prior_validator: Option<RemoteValidator>,
+    ) -> Result<Self, IoError> {
+        let cap = if max_zones_bytes > 0 {
+            max_zones_bytes
+        } else {
+            u64::MAX
+        };
+        let remaining_cap = cap.saturating_sub(prior_bytes);
+        if max_zones_bytes > 0 && remaining_cap < 12 {
+            return Err(IoError::InvalidZone(format!(
+                "COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes}) too small to read GeoParquet footer"
+            )));
+        }
+        let suffix_len = SPECULATIVE_FOOTER_BYTES.min(remaining_cap);
+        let mut bytes_read = prior_bytes;
+        let mut range_requests = prior_reqs;
+        let mut validator = prior_validator;
+
+        let (tail, file_size, tail_start) =
+            if let Some((tail, fsize)) = source.fetch_suffix_with_size(suffix_len).await? {
+                bytes_read = bytes_read.saturating_add(tail.len() as u64);
+                range_requests += 1;
+                if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
+                    return Err(IoError::InvalidZone(format!(
+                        "zone file read ({bytes_read} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
+                    )));
+                }
+                let tstart = fsize.saturating_sub(tail.len() as u64);
+                (tail, fsize, tstart)
+            } else {
+                let Some(fsize) = source.fetch_size().await? else {
+                    return Err(IoError::InvalidZone(format!(
+                        "GeoParquet zone source not found at {uri:?}"
+                    )));
+                };
+                if fsize < 12 {
+                    return Err(IoError::InvalidZone(format!(
+                        "GeoParquet file too small ({fsize} bytes)"
+                    )));
+                }
+                let tlen = SPECULATIVE_FOOTER_BYTES.min(fsize).min(remaining_cap);
+                let tstart = fsize - tlen;
+                let rr = source
+                    .fetch_range_with_meta(tstart, fsize, validator.as_ref())
+                    .await?;
+                if validator.is_none() && (rr.etag.is_some() || rr.last_modified.is_some()) {
+                    validator = Some(RemoteValidator {
+                        etag: rr.etag.clone(),
+                        last_modified: rr.last_modified.clone(),
+                    });
+                }
+                bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
+                range_requests += 1;
+                if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
+                    return Err(IoError::InvalidZone(format!(
+                        "zone file read ({bytes_read} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
+                    )));
+                }
+                (rr.bytes, fsize, tstart)
+            };
+
+        Self::finish_open(
+            source,
+            file_size,
+            tail,
+            tail_start,
+            validator,
+            max_zones_bytes,
+            bytes_read,
+            range_requests,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_from_full_prefix(
+        source: CogSource,
+        file_bytes: Bytes,
+        validator: Option<RemoteValidator>,
+        max_zones_bytes: u64,
+        bytes_read: u64,
+        range_requests: usize,
+    ) -> Result<Self, IoError> {
+        let file_size = file_bytes.len() as u64;
+        Self::finish_open(
+            source,
+            file_size,
+            file_bytes,
+            0,
+            validator,
+            max_zones_bytes,
+            bytes_read,
+            range_requests,
+        )
+        .await
+    }
+
+    async fn finish_open(
+        source: CogSource,
+        file_size: u64,
+        tail: Bytes,
+        tail_start: u64,
+        mut validator: Option<RemoteValidator>,
+        max_zones_bytes: u64,
+        mut bytes_read: u64,
+        mut range_requests: usize,
+    ) -> Result<Self, IoError> {
+        if tail.len() >= 4 && &tail[tail.len() - 4..] != PARQUET_MAGIC {
+            return Err(IoError::InvalidZone(
+                "GeoParquet zone file missing trailing PAR1 magic bytes".into(),
+            ));
+        }
+        let meta = match parse_footer_from_tail(&tail, file_size)
+            .map_err(|e| IoError::InvalidZone(format!("invalid GeoParquet footer: {e}")))?
+        {
+            FooterParse::Complete(m) => m,
+            FooterParse::NeedBytes { offset, length } => {
+                if max_zones_bytes > 0 && bytes_read.saturating_add(length) > max_zones_bytes {
+                    return Err(IoError::InvalidZone(format!(
+                        "GeoParquet footer ({} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)",
+                        bytes_read.saturating_add(length)
+                    )));
+                }
+                let rr = source
+                    .fetch_range_with_meta(offset, offset + length, validator.as_ref())
+                    .await?;
+                if validator.is_none() && (rr.etag.is_some() || rr.last_modified.is_some()) {
+                    validator = Some(RemoteValidator {
+                        etag: rr.etag.clone(),
+                        last_modified: rr.last_modified.clone(),
+                    });
+                }
+                bytes_read = bytes_read.saturating_add(rr.bytes.len() as u64);
+                range_requests += 1;
+                if max_zones_bytes > 0 && bytes_read > max_zones_bytes {
+                    return Err(IoError::InvalidZone(format!(
+                        "zone file read ({bytes_read} B) exceeds COGZILLA_MAX_ZONES_BYTES ({max_zones_bytes} B)"
+                    )));
+                }
+                parse_file_metadata(&rr.bytes)
+                    .map_err(|e| IoError::InvalidZone(format!("invalid GeoParquet metadata: {e}")))?
+            }
+        };
+
+        let geo_meta = parse_geo_metadata(&meta)
+            .map_err(|e| IoError::InvalidZone(e.to_string()))?;
+        let primary_col = geo_meta
+            .as_ref()
+            .map(|g| g.primary_column.clone())
+            .unwrap_or_else(|| "geometry".to_string());
+
+        let primary_meta = geo_meta.as_ref().and_then(|g| g.columns.get(&primary_col));
+        if let Some(pm) = primary_meta
+            && !pm.encoding.eq_ignore_ascii_case("WKB")
+        {
+            return Err(IoError::Unsupported(format!(
+                "GeoParquet native geometry encoding '{}' on column '{primary_col}' is not implemented (only WKB is supported)",
+                pm.encoding
+            )));
+        }
+
+        let geom_leaf = match meta.leaf_by_path(&[primary_col.as_str()]) {
+            Some(leaf) => {
+                if leaf.physical_type != PhysicalType::ByteArray {
+                    return Err(IoError::Unsupported(format!(
+                        "GeoParquet geometry column '{primary_col}' has non-WKB physical type {:?}",
+                        leaf.physical_type
+                    )));
+                }
+                if leaf.max_rep_level > 0 {
+                    return Err(IoError::Unsupported(format!(
+                        "GeoParquet geometry column '{primary_col}' uses repeated/GeoArrow nested encoding"
+                    )));
+                }
+                leaf.leaf_index
+            }
+            None => {
+                let has_nested_geom = meta
+                    .leaves
+                    .iter()
+                    .any(|l| l.path.first().map(String::as_str) == Some(primary_col.as_str()));
+                if has_nested_geom {
+                    return Err(IoError::Unsupported(format!(
+                        "GeoParquet native GeoArrow nested geometry column '{primary_col}' is not implemented (only WKB is supported)"
+                    )));
+                }
+                return Err(IoError::InvalidZone(format!(
+                    "GeoParquet geometry column '{primary_col}' not found in Parquet schema"
+                )));
+            }
+        };
+
+        let covering = primary_meta.and_then(|pm| pm.covering_bbox.as_ref());
+        let bbox_cols = find_bbox_cols(&meta, covering);
+        let rg_stats: Vec<Option<RowGroupBboxStat>> = meta
+            .row_groups
+            .iter()
+            .map(|rg| extract_rg_bbox_stat(rg, bbox_cols, &meta.leaves))
+            .collect();
+        let file_bbox = primary_meta
+            .and_then(|pm| pm.bbox)
+            .or_else(|| aggregate_rg_bounds(&rg_stats));
+        let geo_crs = primary_meta.and_then(|pm| pm.crs.clone());
+
+        Ok(Self {
+            source,
+            file_size,
+            tail,
+            tail_start,
+            validator,
+            meta,
+            geo_meta,
+            primary_col,
+            geometry_leaf: geom_leaf,
+            bbox_cols,
+            rg_stats,
+            file_bbox,
+            geo_crs,
+            max_zones_bytes,
+            metrics: ZoneReadMetrics {
+                bytes_read,
+                range_requests,
+            },
+        })
+    }
+
+    pub fn geo_metadata(&self) -> Option<&GeoParquetMeta> {
+        self.geo_meta.as_ref()
+    }
+
+    pub fn geo_crs(&self) -> Option<&GeoCrs> {
+        self.geo_crs.as_ref()
+    }
+
+    pub fn file_bbox(&self) -> Option<[f64; 4]> {
+        self.file_bbox
+    }
+
+    pub fn metadata(&self) -> &FileMetaData {
+        &self.meta
+    }
+
+    pub fn metrics(&self) -> ZoneReadMetrics {
+        self.metrics
+    }
+
+    /// Flat scalar property column names available in this Parquet file (excluding the primary
+    /// geometry column and nested `LIST`/`MAP`/`STRUCT` containers).
+    pub fn flat_property_columns(&self) -> Vec<&str> {
+        self.meta
+            .leaves
+            .iter()
+            .filter(|l| {
+                l.path.len() == 1
+                    && l.max_rep_level == 0
+                    && l.path[0] != self.primary_col
+            })
+            .map(|l| l.path[0].as_str())
+            .collect()
+    }
+
+    fn resolve_leaf_by_name(&self, name: &str) -> Option<&LeafColumn> {
+        self.meta.leaf_by_path(&[name]).or_else(|| {
+            self.meta
+                .leaves
+                .iter()
+                .find(|l| l.path.join(".") == name)
+        })
+    }
+
+    async fn read_range(&mut self, start: u64, end: u64) -> Result<Bytes, IoError> {
+        if start >= end {
+            return Ok(Bytes::new());
+        }
+        if start >= self.tail_start && end <= self.file_size {
+            let s = (start - self.tail_start) as usize;
+            let e = (end - self.tail_start) as usize;
+            if e <= self.tail.len() {
+                return Ok(self.tail.slice(s..e));
+            }
+        }
+        let need = end - start;
+        if self.max_zones_bytes > 0
+            && self.metrics.bytes_read.saturating_add(need) > self.max_zones_bytes
+        {
+            return Err(IoError::InvalidZone(format!(
+                "zone source read exceeds COGZILLA_MAX_ZONES_BYTES ({} B)",
+                self.max_zones_bytes
+            )));
+        }
+        let rr = self
+            .source
+            .fetch_range_with_meta(start, end, self.validator.as_ref())
+            .await?;
+        self.metrics.bytes_read = self.metrics.bytes_read.saturating_add(rr.bytes.len() as u64);
+        self.metrics.range_requests += 1;
+        if self.max_zones_bytes > 0 && self.metrics.bytes_read > self.max_zones_bytes {
+            return Err(IoError::InvalidZone(format!(
+                "zone source read ({} B) exceeds COGZILLA_MAX_ZONES_BYTES ({} B)",
+                self.metrics.bytes_read, self.max_zones_bytes
+            )));
+        }
+        Ok(rr.bytes)
+    }
+
+    /// Prepare a spatially pruned, column-projected streaming query over this GeoParquet source.
+    pub async fn prepare_query(
+        self,
+        query_bbox: Option<[f64; 4]>,
+        id_field: Option<&str>,
+        columns: Option<&[String]>,
+        max_features: usize,
+    ) -> Result<GeoparquetFeatureStream, IoError> {
+        let avail = self.flat_property_columns();
+
+        let id_col_leaf = if let Some(field) = id_field {
+            let Some(leaf) = self
+                .resolve_leaf_by_name(field)
+                .filter(|l| l.max_rep_level == 0 && l.path[0] != self.primary_col)
+            else {
+                return Err(IoError::InvalidZone(format!(
+                    "id_field '{field}' does not exist in GeoParquet columns {avail:?}"
+                )));
+            };
+            Some((field.to_string(), leaf.leaf_index))
+        } else {
+            None
+        };
+
+        let mut projected_props: Vec<ProjectedPropCol> = Vec::new();
+        let mut seen_leaves: Vec<usize> = Vec::new();
+        match columns {
+            None => {
+                for leaf in &self.meta.leaves {
+                    if leaf.path.len() == 1
+                        && leaf.max_rep_level == 0
+                        && leaf.path[0] != self.primary_col
+                    {
+                        projected_props.push(ProjectedPropCol {
+                            name: leaf.path[0].clone(),
+                            leaf_index: leaf.leaf_index,
+                            strict_utf8: false,
+                            include_in_props: true,
+                        });
+                        seen_leaves.push(leaf.leaf_index);
+                    }
+                }
+                if let Some((ref fname, li)) = id_col_leaf
+                    && !seen_leaves.contains(&li)
+                {
+                    projected_props.push(ProjectedPropCol {
+                        name: fname.clone(),
+                        leaf_index: li,
+                        strict_utf8: true,
+                        include_in_props: true,
+                    });
+                    seen_leaves.push(li);
+                }
+            }
+            Some(wanted) => {
+                for req in wanted {
+                    if req == &self.primary_col {
+                        continue;
+                    }
+                    let Some(leaf) = self.resolve_leaf_by_name(req) else {
+                        return Err(IoError::InvalidZone(format!(
+                            "column '{req}' does not exist in GeoParquet columns {avail:?}"
+                        )));
+                    };
+                    if !seen_leaves.contains(&leaf.leaf_index) {
+                        projected_props.push(ProjectedPropCol {
+                            name: req.clone(),
+                            leaf_index: leaf.leaf_index,
+                            strict_utf8: true,
+                            include_in_props: true,
+                        });
+                        seen_leaves.push(leaf.leaf_index);
+                    }
+                }
+                if let Some((ref fname, li)) = id_col_leaf
+                    && !seen_leaves.contains(&li)
+                {
+                    projected_props.push(ProjectedPropCol {
+                        name: fname.clone(),
+                        leaf_index: li,
+                        strict_utf8: true,
+                        include_in_props: false,
+                    });
+                    seen_leaves.push(li);
+                }
+            }
+        }
+
+        if let (Some(qb), Some(fb)) = (query_bbox, self.file_bbox)
+            && !bboxes_intersect(qb, fb)
+        {
+            return Ok(GeoparquetFeatureStream {
+                reader: self,
+                query_bbox,
+                id_field: id_field.map(str::to_string),
+                id_leaf_index: id_col_leaf.map(|(_, li)| li),
+                projected_props,
+                surviving_rgs: Vec::new(),
+                rg_cursor: 0,
+                buffered: VecDeque::new(),
+                max_features,
+                yielded: 0,
+            });
+        }
+
+        let mut surviving_rgs = Vec::new();
+        for (rg_idx, rg) in self.meta.row_groups.iter().enumerate() {
+            if rg.num_rows <= 0 {
+                continue;
+            }
+            if let (Some(qb), Some(Some(st))) = (query_bbox, self.rg_stats.get(rg_idx))
+                && !bboxes_intersect(qb, [st.xmin, st.ymin, st.xmax, st.ymax])
+            {
+                continue;
+            }
+            surviving_rgs.push(rg_idx);
+        }
+
+        Ok(GeoparquetFeatureStream {
+            reader: self,
+            query_bbox,
+            id_field: id_field.map(str::to_string),
+            id_leaf_index: id_col_leaf.map(|(_, li)| li),
+            projected_props,
+            surviving_rgs,
+            rg_cursor: 0,
+            buffered: VecDeque::new(),
+            max_features,
+            yielded: 0,
+        })
+    }
+}
+
+/// Async batch stream of matched GeoParquet features.
+pub struct GeoparquetFeatureStream {
+    reader: GeoparquetZoneSource,
+    query_bbox: Option<[f64; 4]>,
+    id_field: Option<String>,
+    id_leaf_index: Option<usize>,
+    projected_props: Vec<ProjectedPropCol>,
+    surviving_rgs: Vec<usize>,
+    rg_cursor: usize,
+    buffered: VecDeque<ZoneFeature>,
+    max_features: usize,
+    yielded: usize,
+}
+
+impl GeoparquetFeatureStream {
+    pub fn metrics(&self) -> ZoneReadMetrics {
+        self.reader.metrics()
+    }
+
+    pub fn geo_crs(&self) -> Option<&GeoCrs> {
+        self.reader.geo_crs()
+    }
+
+    pub fn matched_count_hint(&self) -> Option<usize> {
+        if self.surviving_rgs.is_empty() && self.buffered.is_empty() {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Fetch and decode the next batch (`<= 64` features) of matching GeoParquet features.
+    pub async fn next_batch(&mut self) -> Result<Option<Vec<ZoneFeature>>, IoError> {
+        while self.buffered.is_empty() && self.rg_cursor < self.surviving_rgs.len() {
+            let rg_idx = self.surviving_rgs[self.rg_cursor];
+            self.rg_cursor += 1;
+            self.load_row_group(rg_idx).await?;
+        }
+        if self.buffered.is_empty() {
+            return Ok(None);
+        }
+        let take_n = self.buffered.len().min(LEAF_BATCH_TARGET_FEATURES);
+        let mut out = Vec::with_capacity(take_n);
+        for _ in 0..take_n {
+            if let Some(feat) = self.buffered.pop_front() {
+                out.push(feat);
+            }
+        }
+        Ok(Some(out))
+    }
+
+    async fn read_and_decode_leaves(
+        &mut self,
+        rg_idx: usize,
+        leaf_indices: &[usize],
+    ) -> Result<HashMap<usize, DecodedColumn>, IoError> {
+        if leaf_indices.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut sorted = leaf_indices.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut reqs = Vec::with_capacity(sorted.len());
+        let mut valid_leaves = Vec::with_capacity(sorted.len());
+        {
+            let rg = &self.reader.meta.row_groups[rg_idx];
+            for li in sorted {
+                if let Some(cm) = rg.columns.get(li).and_then(|c| c.meta_data.as_ref()) {
+                    let (s, e) = cm
+                        .byte_range(self.reader.file_size)
+                        .map_err(|er| IoError::InvalidZone(er.to_string()))?;
+                    if e > s {
+                        let len = u32::try_from(e - s).map_err(|_| {
+                            IoError::InvalidZone("Parquet column chunk exceeds 4 GiB span".into())
+                        })?;
+                        reqs.push(TileByteReq {
+                            slot: li,
+                            offset: s,
+                            len,
+                        });
+                        valid_leaves.push(li);
+                    }
+                }
+            }
+        }
+        if reqs.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let spans = coalesce_ranges(reqs, ROWGROUP_COALESCE_GAP, ROWGROUP_COALESCE_MAX_SPAN);
+        let mut raw_chunks: HashMap<usize, Bytes> = HashMap::with_capacity(valid_leaves.len());
+        for span in spans {
+            let bytes = self.reader.read_range(span.start, span.end).await?;
+            for item in span.items {
+                let rel = (item.offset - span.start) as usize;
+                let end = rel + item.len as usize;
+                if end > bytes.len() {
+                    return Err(IoError::InvalidZone(
+                        "truncated GeoParquet column chunk bytes".into(),
+                    ));
+                }
+                raw_chunks.insert(item.slot, bytes.slice(rel..end));
+            }
+        }
+
+        let mut decoded = HashMap::with_capacity(valid_leaves.len());
+        let rg = &self.reader.meta.row_groups[rg_idx];
+        for li in valid_leaves {
+            if let Some(chunk_bytes) = raw_chunks.get(&li) {
+                let leaf = &self.reader.meta.leaves[li];
+                let cm = rg.columns[li].meta_data.as_ref().unwrap();
+                let dc = decode_column_chunk(leaf, cm, chunk_bytes)
+                    .map_err(|e| IoError::InvalidZone(format!("GeoParquet decode error: {e}")))?;
+                decoded.insert(li, dc);
+            }
+        }
+        Ok(decoded)
+    }
+
+    async fn load_row_group(&mut self, rg_idx: usize) -> Result<(), IoError> {
+        let n_rows = self.reader.meta.row_groups[rg_idx].num_rows.max(0) as usize;
+        if n_rows == 0 {
+            return Ok(());
+        }
+
+        // Phase 1: when query_bbox and bbox columns exist, read only the 4 scalar bbox columns
+        // first so RowGroups with 0 intersecting rows skip geometry + attributes completely.
+        let mut bbox_checked_rows: Option<Vec<Option<[f64; 4]>>> = None;
+        let surviving_rows: Option<Vec<usize>> = if let (Some(qb), Some(bb)) =
+            (self.query_bbox, self.reader.bbox_cols)
+        {
+            let mut cols = self
+                .read_and_decode_leaves(rg_idx, &[bb.xmin, bb.ymin, bb.xmax, bb.ymax])
+                .await?;
+            let decode_f64 = |li: usize, map: &mut HashMap<usize, DecodedColumn>| -> Result<Vec<Option<f64>>, IoError> {
+                match map.remove(&li) {
+                    Some(dc) => dc
+                        .into_flat_f64()
+                        .map_err(|e| IoError::InvalidZone(format!("GeoParquet bbox decode error: {e}"))),
+                    None => Ok(vec![None; n_rows]),
+                }
+            };
+            let xmins = decode_f64(bb.xmin, &mut cols)?;
+            let ymins = decode_f64(bb.ymin, &mut cols)?;
+            let xmaxs = decode_f64(bb.xmax, &mut cols)?;
+            let ymaxs = decode_f64(bb.ymax, &mut cols)?;
+
+            let mut keep = Vec::new();
+            let mut row_bboxes = Vec::with_capacity(n_rows);
+            for r in 0..n_rows {
+                let rb = match (
+                    xmins.get(r).copied().flatten(),
+                    ymins.get(r).copied().flatten(),
+                    xmaxs.get(r).copied().flatten(),
+                    ymaxs.get(r).copied().flatten(),
+                ) {
+                    (Some(x0), Some(y0), Some(x1), Some(y1))
+                        if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() =>
+                    {
+                        Some([x0, y0, x1, y1])
+                    }
+                    _ => None,
+                };
+                if let Some(b) = rb {
+                    if bboxes_intersect(qb, b) {
+                        keep.push(r);
+                    }
+                } else {
+                    // Missing/null row bbox: fall back to checking decoded geometry in Phase 2.
+                    keep.push(r);
+                }
+                row_bboxes.push(rb);
+            }
+            if keep.is_empty() {
+                return Ok(());
+            }
+            bbox_checked_rows = Some(row_bboxes);
+            Some(keep)
+        } else {
+            None
+        };
+
+        // Phase 2: fetch geometry + projected property leaves (only for surviving RowGroups).
+        let mut phase2_leaves = Vec::with_capacity(1 + self.projected_props.len());
+        phase2_leaves.push(self.reader.geometry_leaf);
+        for pc in &self.projected_props {
+            phase2_leaves.push(pc.leaf_index);
+        }
+        let mut col_map = self.read_and_decode_leaves(rg_idx, &phase2_leaves).await?;
+
+        let wkbs = match col_map.remove(&self.reader.geometry_leaf) {
+            Some(dc) => dc
+                .take_flat_bytes()
+                .map_err(|e| IoError::InvalidZone(format!("GeoParquet WKB column error: {e}")))?,
+            None => vec![None; n_rows],
+        };
+
+        let mut decoded_props: Vec<(&ProjectedPropCol, Vec<ZoneValue>)> =
+            Vec::with_capacity(self.projected_props.len());
+        for pc in &self.projected_props {
+            let leaf = &self.reader.meta.leaves[pc.leaf_index];
+            let vals = match col_map.remove(&pc.leaf_index) {
+                Some(dc) => decode_prop_values(leaf, dc, n_rows, pc.strict_utf8)?,
+                None => vec![ZoneValue::Null; n_rows],
+            };
+            decoded_props.push((pc, vals));
+        }
+
+        let row_iter: Box<dyn Iterator<Item = usize>> = match surviving_rows {
+            Some(rows) => Box::new(rows.into_iter()),
+            None => Box::new(0..n_rows),
+        };
+
+        for r in row_iter {
+            let (geometry, srid) = match wkbs.get(r).and_then(|o| o.as_deref()) {
+                Some(raw_wkb) => wkb_to_zone_geometry(raw_wkb)?,
+                None => (ZoneGeometry::Null, None),
+            };
+
+            if let Some(qb) = self.query_bbox {
+                let row_had_bbox = bbox_checked_rows
+                    .as_ref()
+                    .and_then(|v| v.get(r).copied().flatten())
+                    .is_some();
+                if !row_had_bbox {
+                    let keep = match geometry.bbox() {
+                        Some(gb) => bboxes_intersect(qb, gb),
+                        None => false,
+                    };
+                    if !keep {
+                        continue;
+                    }
+                }
+            }
+
+            self.yielded += 1;
+            if self.max_features > 0 && self.yielded > self.max_features {
+                return Err(IoError::InvalidZone(format!(
+                    "matching zones exceed COGZILLA_MAX_STATISTICS_FEATURES ({})",
+                    self.max_features
+                )));
+            }
+
+            let mut properties = BTreeMap::new();
+            let mut id_val: Option<ZoneValue> = None;
+            for (pc, vals) in &decoded_props {
+                let v = vals.get(r).cloned().unwrap_or(ZoneValue::Null);
+                if self.id_leaf_index == Some(pc.leaf_index)
+                    || (self.id_field.as_deref() == Some(pc.name.as_str()) && id_val.is_none())
+                {
+                    id_val = Some(v.clone());
+                }
+                if pc.include_in_props {
+                    properties.insert(pc.name.clone(), v);
+                }
+            }
+
+            self.buffered.push_back(ZoneFeature {
+                id: id_val,
+                properties,
+                geometry,
+                srid,
+            });
+        }
+
+        Ok(())
+    }
+}
+
+fn encode_json_str_array(items: &[Option<String>]) -> String {
+    let mut out = String::from("[");
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        match item {
+            None => out.push_str("null"),
+            Some(s) => {
+                out.push('"');
+                for ch in s.chars() {
+                    match ch {
+                        '"' => out.push_str("\\\""),
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\t' => out.push_str("\\t"),
+                        c if (c as u32) < 0x20 => {
+                            out.push_str(&format!("\\u{:04x}", c as u32));
+                        }
+                        c => out.push(c),
+                    }
+                }
+                out.push('"');
+            }
+        }
+    }
+    out.push(']');
+    out
+}
+
+fn format_uuid_bytes(b: &[u8]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
+}
+
+fn is_unsigned_int_leaf(leaf: &LeafColumn) -> bool {
+    if matches!(
+        leaf.logical_type,
+        Some(LogicalType::Integer {
+            is_signed: false,
+            ..
+        })
+    ) {
+        return true;
+    }
+    matches!(leaf.converted_type, Some(11..=14))
+}
+
+fn decode_prop_values(
+    leaf: &LeafColumn,
+    dc: DecodedColumn,
+    n_rows: usize,
+    strict_utf8: bool,
+) -> Result<Vec<ZoneValue>, IoError> {
+    let map_err = |e: cogzilla_parquet::ParquetError| {
+        IoError::InvalidZone(format!(
+            "GeoParquet column '{}' decode error: {e}",
+            leaf.path.join(".")
+        ))
+    };
+    if leaf.max_rep_level > 0 {
+        return match leaf.physical_type {
+            PhysicalType::ByteArray => {
+                let rows = dc.into_row_grouped_strings(n_rows).map_err(map_err)?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| ZoneValue::Json(encode_json_str_array(&row)))
+                    .collect())
+            }
+            _ => Ok(vec![ZoneValue::Null; n_rows]),
+        };
+    }
+
+    match leaf.physical_type {
+        PhysicalType::Boolean => {
+            let vals = dc.into_flat_bool().map_err(map_err)?;
+            Ok(vals
+                .into_iter()
+                .map(|o| o.map_or(ZoneValue::Null, ZoneValue::Bool))
+                .collect())
+        }
+        PhysicalType::Int32 => {
+            let unsigned = is_unsigned_int_leaf(leaf);
+            let vals = dc.into_flat_i64().map_err(map_err)?;
+            Ok(vals
+                .into_iter()
+                .map(|o| match o {
+                    Some(v) if unsigned => ZoneValue::UInt(u64::from((v as i32) as u32)),
+                    Some(v) => ZoneValue::Int(v),
+                    None => ZoneValue::Null,
+                })
+                .collect())
+        }
+        PhysicalType::Int64 => {
+            let unsigned = is_unsigned_int_leaf(leaf);
+            let vals = dc.into_flat_i64().map_err(map_err)?;
+            Ok(vals
+                .into_iter()
+                .map(|o| match o {
+                    Some(v) if unsigned => ZoneValue::UInt(v as u64),
+                    Some(v) => ZoneValue::Int(v),
+                    None => ZoneValue::Null,
+                })
+                .collect())
+        }
+        PhysicalType::Float | PhysicalType::Double => {
+            let vals = dc.into_flat_f64().map_err(map_err)?;
+            Ok(vals
+                .into_iter()
+                .map(|o| o.map_or(ZoneValue::Null, ZoneValue::Float))
+                .collect())
+        }
+        PhysicalType::ByteArray => {
+            let is_json =
+                leaf.converted_type == Some(19) || matches!(leaf.logical_type, Some(LogicalType::Json));
+            let is_str_typed = leaf.converted_type == Some(0)
+                || matches!(
+                    leaf.logical_type,
+                    Some(LogicalType::String | LogicalType::Enum)
+                );
+            let raw = dc.take_flat_bytes().map_err(map_err)?;
+            let mut out = Vec::with_capacity(raw.len());
+            for item in raw {
+                match item {
+                    None => out.push(ZoneValue::Null),
+                    Some(b) => {
+                        if is_json {
+                            let s = String::from_utf8(b).map_err(|e| {
+                                IoError::InvalidZone(format!("invalid UTF-8 JSON property: {e}"))
+                            })?;
+                            out.push(ZoneValue::Json(s));
+                        } else if is_str_typed || strict_utf8 {
+                            let s = String::from_utf8(b).map_err(|e| {
+                                IoError::InvalidZone(format!("invalid UTF-8 string property: {e}"))
+                            })?;
+                            out.push(ZoneValue::String(s));
+                        } else {
+                            match String::from_utf8(b) {
+                                Ok(s) => out.push(ZoneValue::String(s)),
+                                Err(_) => out.push(ZoneValue::Null),
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+        PhysicalType::FixedLenByteArray => {
+            let is_uuid = leaf.type_length == Some(16)
+                && (matches!(leaf.logical_type, Some(LogicalType::Uuid)) || strict_utf8);
+            let raw = dc.take_flat_bytes().map_err(map_err)?;
+            let mut out = Vec::with_capacity(raw.len());
+            for item in raw {
+                match item {
+                    None => out.push(ZoneValue::Null),
+                    Some(b) => {
+                        if is_uuid && b.len() == 16 {
+                            out.push(ZoneValue::String(format_uuid_bytes(&b)));
+                        } else {
+                            match String::from_utf8(b) {
+                                Ok(s) => out.push(ZoneValue::String(s)),
+                                Err(_) => out.push(ZoneValue::Null),
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        }
+        PhysicalType::Int96 => Err(IoError::Unsupported(format!(
+            "Parquet INT96 column '{}' is not supported",
+            leaf.path.join(".")
+        ))),
+    }
+}
+
+/// Minimal in-memory GeoParquet builder helper shared between unit and integration tests.
+pub mod test_parquet_builder {
+    use std::collections::BTreeMap;
+
+    use cogzilla_parquet::compact::{CompactType, CompactWriter};
+    use cogzilla_parquet::{
+        CompressionCodec, Encoding, PARQUET_MAGIC, PhysicalType, Repetition,
+    };
+
+    use crate::zones::{ZoneGeometry, ZoneValue};
+
+    /// Column definition for [`build_geoparquet`].
+    #[derive(Debug, Clone)]
+    pub enum TestColKind {
+        Int32 { signed: bool },
+        Int64 { signed: bool },
+        Double,
+        Bool,
+        String,
+        Json,
+        Uuid16,
+    }
+
+    pub fn encode_wkb(geom: &ZoneGeometry, little: bool, srid: Option<u32>) -> Vec<u8> {
+        encode_wkb_opts(geom, little, false, false, srid, false)
+    }
+
+    pub fn encode_wkb_opts(
+        geom: &ZoneGeometry,
+        little: bool,
+        has_z: bool,
+        has_m: bool,
+        srid: Option<u32>,
+        iso_z_m: bool,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| {
+            if little {
+                buf.extend_from_slice(&v.to_le_bytes());
+            } else {
+                buf.extend_from_slice(&v.to_be_bytes());
+            }
+        };
+        let push_f64 = |buf: &mut Vec<u8>, v: f64| {
+            if little {
+                buf.extend_from_slice(&v.to_le_bytes());
+            } else {
+                buf.extend_from_slice(&v.to_be_bytes());
+            }
+        };
+        let write_hdr = |buf: &mut Vec<u8>, base_kind: u32, with_srid: Option<u32>| {
+            buf.push(u8::from(little));
+            let mut code = base_kind;
+            if iso_z_m {
+                if has_z && has_m {
+                    code += 3000;
+                } else if has_z {
+                    code += 1000;
+                } else if has_m {
+                    code += 2000;
+                }
+            } else {
+                if has_z {
+                    code |= 0x8000_0000;
+                }
+                if has_m {
+                    code |= 0x4000_0000;
+                }
+            }
+            if with_srid.is_some() {
+                code |= 0x2000_0000;
+            }
+            push_u32(buf, code);
+            if let Some(s) = with_srid {
+                push_u32(buf, s);
+            }
+        };
+        let push_pt = |buf: &mut Vec<u8>, [x, y]: [f64; 2]| {
+            push_f64(buf, x);
+            push_f64(buf, y);
+            if has_z {
+                push_f64(buf, 12.5);
+            }
+            if has_m {
+                push_f64(buf, 99.0);
+            }
+        };
+
+        match geom {
+            ZoneGeometry::Null => {
+                write_hdr(&mut out, 1, srid);
+                push_pt(&mut out, [f64::NAN, f64::NAN]);
+            }
+            ZoneGeometry::Point(p) => {
+                write_hdr(&mut out, 1, srid);
+                push_pt(&mut out, *p);
+            }
+            ZoneGeometry::LineString(pts) => {
+                write_hdr(&mut out, 2, srid);
+                push_u32(&mut out, pts.len() as u32);
+                for &p in pts {
+                    push_pt(&mut out, p);
+                }
+            }
+            ZoneGeometry::Polygon(rings) => {
+                write_hdr(&mut out, 3, srid);
+                push_u32(&mut out, rings.len() as u32);
+                for ring in rings {
+                    push_u32(&mut out, ring.len() as u32);
+                    for &p in ring {
+                        push_pt(&mut out, p);
+                    }
+                }
+            }
+            ZoneGeometry::MultiPoint(pts) => {
+                write_hdr(&mut out, 4, srid);
+                push_u32(&mut out, pts.len() as u32);
+                for &p in pts {
+                    out.extend_from_slice(&encode_wkb_opts(
+                        &ZoneGeometry::Point(p),
+                        little,
+                        has_z,
+                        has_m,
+                        None,
+                        iso_z_m,
+                    ));
+                }
+            }
+            ZoneGeometry::MultiLineString(lines) => {
+                write_hdr(&mut out, 5, srid);
+                push_u32(&mut out, lines.len() as u32);
+                for l in lines {
+                    out.extend_from_slice(&encode_wkb_opts(
+                        &ZoneGeometry::LineString(l.clone()),
+                        little,
+                        has_z,
+                        has_m,
+                        None,
+                        iso_z_m,
+                    ));
+                }
+            }
+            ZoneGeometry::MultiPolygon(polys) => {
+                write_hdr(&mut out, 6, srid);
+                push_u32(&mut out, polys.len() as u32);
+                for p in polys {
+                    out.extend_from_slice(&encode_wkb_opts(
+                        &ZoneGeometry::Polygon(p.clone()),
+                        little,
+                        has_z,
+                        has_m,
+                        None,
+                        iso_z_m,
+                    ));
+                }
+            }
+            ZoneGeometry::GeometryCollection(parts) => {
+                write_hdr(&mut out, 7, srid);
+                push_u32(&mut out, parts.len() as u32);
+                for part in parts {
+                    out.extend_from_slice(&encode_wkb_opts(
+                        part,
+                        little,
+                        has_z,
+                        has_m,
+                        None,
+                        iso_z_m,
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    fn compress_payload(raw: &[u8], codec: CompressionCodec) -> Vec<u8> {
+        match codec {
+            CompressionCodec::Uncompressed => raw.to_vec(),
+            CompressionCodec::Snappy => cogzilla_parquet::compress_snappy_for_test(raw).unwrap(),
+            CompressionCodec::Zstd => cogzilla_codec::compress_zstd(raw, 3).unwrap(),
+            CompressionCodec::Gzip => cogzilla_codec::compress_gzip(raw).unwrap(),
+            CompressionCodec::Brotli => unimplemented!(),
+        }
+    }
+
+    fn write_data_page_v1(
+        raw_values: &[u8],
+        num_values: usize,
+        encoding: Encoding,
+        codec: CompressionCodec,
+    ) -> (Vec<u8>, usize, usize) {
+        let comp = compress_payload(raw_values, codec);
+        let mut hdr = CompactWriter::new();
+        let mut last = 0i16;
+        hdr.write_i32_field(&mut last, 1, 0); // DATA_PAGE
+        hdr.write_i32_field(&mut last, 2, raw_values.len() as i32);
+        hdr.write_i32_field(&mut last, 3, comp.len() as i32);
+        hdr.write_field_hdr(&mut last, 5, CompactType::Struct);
+        let mut dh = 0i16;
+        hdr.write_i32_field(&mut dh, 1, num_values as i32);
+        hdr.write_i32_field(&mut dh, 2, encoding as i32);
+        hdr.write_i32_field(&mut dh, 3, Encoding::Rle as i32);
+        hdr.write_i32_field(&mut dh, 4, Encoding::Rle as i32);
+        hdr.write_stop();
+        hdr.write_stop();
+        let mut out = hdr.buf;
+        out.extend_from_slice(&comp);
+        let clen = out.len();
+        (out, raw_values.len(), clen)
+    }
+
+    fn write_data_page_v2_uncompressed_rle_dict_bytes(
+        strings: &[&[u8]],
+        codec: CompressionCodec,
+    ) -> (Vec<u8>, usize, usize, usize, usize) {
+        // Build dictionary page (PLAIN) + DataPageV2 (RLE_DICTIONARY) for nullable/required BYTE_ARRAY
+        let mut dict_raw = Vec::new();
+        for s in strings {
+            dict_raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            dict_raw.extend_from_slice(s);
+        }
+        let dict_comp = compress_payload(&dict_raw, codec);
+        let mut dhdr = CompactWriter::new();
+        let mut l = 0i16;
+        dhdr.write_i32_field(&mut l, 1, 2); // DICTIONARY_PAGE
+        dhdr.write_i32_field(&mut l, 2, dict_raw.len() as i32);
+        dhdr.write_i32_field(&mut l, 3, dict_comp.len() as i32);
+        dhdr.write_field_hdr(&mut l, 7, CompactType::Struct);
+        let mut dl = 0i16;
+        dhdr.write_i32_field(&mut dl, 1, strings.len() as i32);
+        dhdr.write_i32_field(&mut dl, 2, Encoding::Plain as i32);
+        dhdr.write_stop();
+        dhdr.write_stop();
+        let mut out = dhdr.buf;
+        out.extend_from_slice(&dict_comp);
+        let dict_total_len = out.len();
+
+        // DataPageV2 values: RLE_DICTIONARY bit_width=8, bit-packed indices 0..n
+        let mut val_raw = Vec::new();
+        val_raw.push(8u8); // bit_width = 8
+        let mut i = 0usize;
+        while i < strings.len() {
+            let chunk = (strings.len() - i).min(8);
+            // bit-packed 1 group of 8 bytes
+            val_raw.push(0x03); // (1 << 1) | 1
+            for k in 0..8 {
+                let idx = if k < chunk { (i + k) as u8 } else { 0 };
+                val_raw.push(idx);
+            }
+            i += chunk;
+        }
+        let val_comp = compress_payload(&val_raw, codec);
+
+        let mut ph = CompactWriter::new();
+        let mut pl = 0i16;
+        ph.write_i32_field(&mut pl, 1, 3); // DATA_PAGE_V2
+        ph.write_i32_field(&mut pl, 2, val_raw.len() as i32);
+        ph.write_i32_field(&mut pl, 3, val_comp.len() as i32);
+        ph.write_field_hdr(&mut pl, 8, CompactType::Struct);
+        let mut v2 = 0i16;
+        ph.write_i32_field(&mut v2, 1, strings.len() as i32); // num_values
+        ph.write_i32_field(&mut v2, 2, 0); // num_nulls
+        ph.write_i32_field(&mut v2, 3, strings.len() as i32); // num_rows
+        ph.write_i32_field(&mut v2, 4, Encoding::RleDictionary as i32);
+        ph.write_i32_field(&mut v2, 5, 0); // def_levels_byte_len
+        ph.write_i32_field(&mut v2, 6, 0); // rep_levels_byte_len
+        ph.write_bool_field(&mut v2, 7, true); // is_compressed
+        ph.write_stop();
+        ph.write_stop();
+        out.extend_from_slice(&ph.buf);
+        out.extend_from_slice(&val_comp);
+        let total_uncomp = dict_raw.len() + val_raw.len();
+        let total_comp = out.len();
+        (out, dict_total_len, total_uncomp, total_comp, strings.len())
+    }
+
+    pub struct RowSpec {
+        pub wkb: Vec<u8>,
+        pub bbox: Option<[f64; 4]>,
+        pub props: BTreeMap<String, ZoneValue>,
+    }
+
+    pub struct GeoParquetBuildConfig<'a> {
+        pub geom_col: &'a str,
+        pub geo_json: Option<String>,
+        pub include_bbox_cols: bool,
+        pub codec: CompressionCodec,
+        pub use_dict_v2_for_geom: bool,
+        pub pad_between_row_groups: usize,
+    }
+
+    /// Build a valid GeoParquet file with multiple RowGroups and optional `bbox` struct columns,
+    /// returning `(file_bytes, row_group_byte_ranges)`.
+    pub fn build_geoparquet(
+        row_groups: &[Vec<RowSpec>],
+        prop_cols: &[(&str, TestColKind)],
+        cfg: &GeoParquetBuildConfig<'_>,
+    ) -> (Vec<u8>, Vec<(u64, u64)>) {
+        let mut file = Vec::from(*PARQUET_MAGIC);
+        let mut rg_metas: Vec<(Vec<(i64, i64, Option<i64>, i64, i64, Option<(Vec<u8>, Vec<u8>)>)>, i64)> =
+            Vec::new();
+        let mut rg_spans: Vec<(u64, u64)> = Vec::new();
+
+        for (rg_i, rows) in row_groups.iter().enumerate() {
+            if rg_i > 0 && cfg.pad_between_row_groups > 0 {
+                file.resize(file.len() + cfg.pad_between_row_groups, 0u8);
+            }
+            let rg_start = file.len() as u64;
+            let n = rows.len();
+            let mut col_chunks = Vec::new();
+
+            // 1) geometry column
+            if cfg.use_dict_v2_for_geom {
+                let refs: Vec<&[u8]> = rows.iter().map(|r| r.wkb.as_slice()).collect();
+                let dict_off = file.len() as i64;
+                let (bytes, dict_len, uncomp, comp, _) =
+                    write_data_page_v2_uncompressed_rle_dict_bytes(&refs, cfg.codec);
+                file.extend_from_slice(&bytes);
+                let data_off = dict_off + dict_len as i64;
+                col_chunks.push((data_off, comp as i64, Some(dict_off), uncomp as i64, n as i64, None));
+            } else {
+                let mut raw = Vec::new();
+                for r in rows {
+                    raw.extend_from_slice(&(r.wkb.len() as u32).to_le_bytes());
+                    raw.extend_from_slice(&r.wkb);
+                }
+                let off = file.len() as i64;
+                let (bytes, uncomp, comp) =
+                    write_data_page_v1(&raw, n, Encoding::Plain, cfg.codec);
+                file.extend_from_slice(&bytes);
+                col_chunks.push((off, comp as i64, None, uncomp as i64, n as i64, None));
+            }
+
+            // 2) optional bbox.{xmin, ymin, xmax, ymax}
+            if cfg.include_bbox_cols {
+                for axis in 0..4 {
+                    let mut raw = Vec::with_capacity(n * 8);
+                    let mut min_v = f64::INFINITY;
+                    let mut max_v = f64::NEG_INFINITY;
+                    for r in rows {
+                        let v = r.bbox.map_or(0.0, |b| b[axis]);
+                        min_v = min_v.min(v);
+                        max_v = max_v.max(v);
+                        raw.extend_from_slice(&v.to_le_bytes());
+                    }
+                    let off = file.len() as i64;
+                    let (bytes, uncomp, comp) =
+                        write_data_page_v1(&raw, n, Encoding::Plain, cfg.codec);
+                    file.extend_from_slice(&bytes);
+                    let stats = if n > 0 {
+                        Some((min_v.to_le_bytes().to_vec(), max_v.to_le_bytes().to_vec()))
+                    } else {
+                        None
+                    };
+                    col_chunks.push((off, comp as i64, None, uncomp as i64, n as i64, stats));
+                }
+            }
+
+            // 3) property columns
+            for (cname, kind) in prop_cols {
+                let mut raw = Vec::new();
+                match kind {
+                    TestColKind::Int32 { .. } => {
+                        for r in rows {
+                            let v = match r.props.get(*cname) {
+                                Some(ZoneValue::Int(i)) => *i as i32,
+                                Some(ZoneValue::UInt(u)) => *u as i32,
+                                _ => 0,
+                            };
+                            raw.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    TestColKind::Int64 { .. } => {
+                        for r in rows {
+                            let v = match r.props.get(*cname) {
+                                Some(ZoneValue::Int(i)) => *i,
+                                Some(ZoneValue::UInt(u)) => *u as i64,
+                                _ => 0,
+                            };
+                            raw.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    TestColKind::Double => {
+                        for r in rows {
+                            let v = match r.props.get(*cname) {
+                                Some(ZoneValue::Float(f)) => *f,
+                                _ => 0.0,
+                            };
+                            raw.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    TestColKind::Bool => {
+                        let need = n.div_ceil(8);
+                        raw.resize(need, 0u8);
+                        for (idx, r) in rows.iter().enumerate() {
+                            if matches!(r.props.get(*cname), Some(ZoneValue::Bool(true))) {
+                                raw[idx / 8] |= 1 << (idx % 8);
+                            }
+                        }
+                    }
+                    TestColKind::String | TestColKind::Json => {
+                        for r in rows {
+                            let s = match r.props.get(*cname) {
+                                Some(ZoneValue::String(s)) | Some(ZoneValue::Json(s)) => s.as_bytes(),
+                                _ => b"",
+                            };
+                            raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                            raw.extend_from_slice(s);
+                        }
+                    }
+                    TestColKind::Uuid16 => {
+                        for r in rows {
+                            if let Some(ZoneValue::String(s)) = r.props.get(*cname) {
+                                let hex_only: String = s.chars().filter(|c| *c != '-').collect();
+                                let mut bytes = [0u8; 16];
+                                for k in 0..16 {
+                                    bytes[k] = u8::from_str_radix(&hex_only[k * 2..k * 2 + 2], 16)
+                                        .unwrap_or(0);
+                                }
+                                raw.extend_from_slice(&bytes);
+                            } else {
+                                raw.extend_from_slice(&[0u8; 16]);
+                            }
+                        }
+                    }
+                }
+                let off = file.len() as i64;
+                let (bytes, uncomp, comp) =
+                    write_data_page_v1(&raw, n, Encoding::Plain, cfg.codec);
+                file.extend_from_slice(&bytes);
+                col_chunks.push((off, comp as i64, None, uncomp as i64, n as i64, None));
+            }
+
+            let rg_end = file.len() as u64;
+            rg_spans.push((rg_start, rg_end));
+            rg_metas.push((col_chunks, n as i64));
+        }
+
+        // Build FileMetaData
+        let mut fmd = CompactWriter::new();
+        let mut fl = 0i16;
+        fmd.write_i32_field(&mut fl, 1, 2); // version
+
+        let root_children = 1 + usize::from(cfg.include_bbox_cols) + prop_cols.len();
+        let total_schema_elems =
+            1 + 1 + if cfg.include_bbox_cols { 5 } else { 0 } + prop_cols.len();
+        fmd.write_field_hdr(&mut fl, 2, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, total_schema_elems);
+
+        // root
+        let mut sl = 0i16;
+        fmd.write_str_field(&mut sl, 4, "schema");
+        fmd.write_i32_field(&mut sl, 5, root_children as i32);
+        fmd.write_stop();
+
+        // geom leaf
+        let mut sl = 0i16;
+        fmd.write_i32_field(&mut sl, 1, PhysicalType::ByteArray as i32);
+        fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
+        fmd.write_str_field(&mut sl, 4, cfg.geom_col);
+        fmd.write_stop();
+
+        // bbox struct + 4 leaves
+        if cfg.include_bbox_cols {
+            let mut sl = 0i16;
+            fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
+            fmd.write_str_field(&mut sl, 4, "bbox");
+            fmd.write_i32_field(&mut sl, 5, 4);
+            fmd.write_stop();
+            for axis_name in ["xmin", "ymin", "xmax", "ymax"] {
+                let mut sl = 0i16;
+                fmd.write_i32_field(&mut sl, 1, PhysicalType::Double as i32);
+                fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
+                fmd.write_str_field(&mut sl, 4, axis_name);
+                fmd.write_stop();
+            }
+        }
+
+        // property leaves
+        for (cname, kind) in prop_cols {
+            let mut sl = 0i16;
+            match kind {
+                TestColKind::Int32 { signed } => {
+                    fmd.write_i32_field(&mut sl, 1, PhysicalType::Int32 as i32);
+                    fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
+                    fmd.write_str_field(&mut sl, 4, cname);
+                    if !signed {
+                        fmd.write_i32_field(&mut sl, 6, 13); // UINT_32
+                    }
+                    fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
+                    let mut ltl = 0i16;
+                    fmd.write_field_hdr(&mut ltl, 10, CompactType::Struct);
+                    let mut itl = 0i16;
+                    fmd.write_field_hdr(&mut itl, 1, CompactType::Byte);
+                    fmd.buf.push(32);
+                    fmd.write_bool_field(&mut itl, 2, *signed);
+                    fmd.write_stop();
+                    fmd.write_stop();
+                }
+                TestColKind::Int64 { signed } => {
+                    fmd.write_i32_field(&mut sl, 1, PhysicalType::Int64 as i32);
+                    fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
+                    fmd.write_str_field(&mut sl, 4, cname);
+                    if !signed {
+                        fmd.write_i32_field(&mut sl, 6, 14); // UINT_64
+                    }
+                    fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
+                    let mut ltl = 0i16;
+                    fmd.write_field_hdr(&mut ltl, 10, CompactType::Struct);
+                    let mut itl = 0i16;
+                    fmd.write_field_hdr(&mut itl, 1, CompactType::Byte);
+                    fmd.buf.push(64);
+                    fmd.write_bool_field(&mut itl, 2, *signed);
+                    fmd.write_stop();
+                    fmd.write_stop();
+                }
+                TestColKind::Double => {
+                    fmd.write_i32_field(&mut sl, 1, PhysicalType::Double as i32);
+                    fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
+                    fmd.write_str_field(&mut sl, 4, cname);
+                }
+                TestColKind::Bool => {
+                    fmd.write_i32_field(&mut sl, 1, PhysicalType::Boolean as i32);
+                    fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
+                    fmd.write_str_field(&mut sl, 4, cname);
+                }
+                TestColKind::String => {
+                    fmd.write_i32_field(&mut sl, 1, PhysicalType::ByteArray as i32);
+                    fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
+                    fmd.write_str_field(&mut sl, 4, cname);
+                    fmd.write_i32_field(&mut sl, 6, 0); // UTF8
+                }
+                TestColKind::Json => {
+                    fmd.write_i32_field(&mut sl, 1, PhysicalType::ByteArray as i32);
+                    fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
+                    fmd.write_str_field(&mut sl, 4, cname);
+                    fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
+                    let mut ltl = 0i16;
+                    fmd.write_field_hdr(&mut ltl, 12, CompactType::Struct);
+                    fmd.write_stop();
+                    fmd.write_stop();
+                }
+                TestColKind::Uuid16 => {
+                    fmd.write_i32_field(&mut sl, 1, PhysicalType::FixedLenByteArray as i32);
+                    fmd.write_i32_field(&mut sl, 2, 16);
+                    fmd.write_i32_field(&mut sl, 3, Repetition::Required as i32);
+                    fmd.write_str_field(&mut sl, 4, cname);
+                    fmd.write_field_hdr(&mut sl, 10, CompactType::Struct);
+                    let mut ltl = 0i16;
+                    fmd.write_field_hdr(&mut ltl, 14, CompactType::Struct);
+                    fmd.write_stop();
+                    fmd.write_stop();
+                }
+            }
+            fmd.write_stop();
+        }
+
+        let total_rows: i64 = rg_metas.iter().map(|(_, nr)| *nr).sum();
+        fmd.write_i64_field(&mut fl, 3, total_rows);
+
+        // Leaf metadata list for paths & types
+        let geom_path = [cfg.geom_col];
+        let mut leaf_paths: Vec<(&[&str], PhysicalType)> =
+            vec![(&geom_path, PhysicalType::ByteArray)];
+        if cfg.include_bbox_cols {
+            leaf_paths.push((&["bbox", "xmin"], PhysicalType::Double));
+            leaf_paths.push((&["bbox", "ymin"], PhysicalType::Double));
+            leaf_paths.push((&["bbox", "xmax"], PhysicalType::Double));
+            leaf_paths.push((&["bbox", "ymax"], PhysicalType::Double));
+        }
+        let owned_prop_paths: Vec<(String, PhysicalType)> = prop_cols
+            .iter()
+            .map(|(n, k)| {
+                let pt = match k {
+                    TestColKind::Int32 { .. } => PhysicalType::Int32,
+                    TestColKind::Int64 { .. } => PhysicalType::Int64,
+                    TestColKind::Double => PhysicalType::Double,
+                    TestColKind::Bool => PhysicalType::Boolean,
+                    TestColKind::String | TestColKind::Json => PhysicalType::ByteArray,
+                    TestColKind::Uuid16 => PhysicalType::FixedLenByteArray,
+                };
+                ((*n).to_string(), pt)
+            })
+            .collect();
+
+        fmd.write_field_hdr(&mut fl, 4, CompactType::List);
+        fmd.write_list_header(CompactType::Struct, rg_metas.len());
+        for (chunks, nrows) in &rg_metas {
+            let mut rl = 0i16;
+            fmd.write_field_hdr(&mut rl, 1, CompactType::List);
+            fmd.write_list_header(CompactType::Struct, chunks.len());
+            for (ci, (data_off, comp_sz, dict_off, uncomp_sz, nvals, stats)) in chunks.iter().enumerate() {
+                let (path_slice, ptype): (Vec<&str>, PhysicalType) = if ci < leaf_paths.len() {
+                    (leaf_paths[ci].0.to_vec(), leaf_paths[ci].1)
+                } else {
+                    let pi = ci - leaf_paths.len();
+                    (vec![owned_prop_paths[pi].0.as_str()], owned_prop_paths[pi].1)
+                };
+                let mut cc = 0i16;
+                fmd.write_i64_field(&mut cc, 2, dict_off.unwrap_or(*data_off));
+                fmd.write_field_hdr(&mut cc, 3, CompactType::Struct);
+                let mut cm = 0i16;
+                fmd.write_i32_field(&mut cm, 1, ptype as i32);
+                fmd.write_field_hdr(&mut cm, 2, CompactType::List);
+                fmd.write_list_header(CompactType::I32, 1);
+                let enc = if dict_off.is_some() {
+                    Encoding::RleDictionary
+                } else {
+                    Encoding::Plain
+                };
+                fmd.write_i32(enc as i32);
+                fmd.write_field_hdr(&mut cm, 3, CompactType::List);
+                fmd.write_list_header(CompactType::Binary, path_slice.len());
+                for seg in path_slice {
+                    fmd.write_binary(seg.as_bytes());
+                }
+                fmd.write_i32_field(&mut cm, 4, cfg.codec as i32);
+                fmd.write_i64_field(&mut cm, 5, *nvals);
+                fmd.write_i64_field(&mut cm, 6, *uncomp_sz);
+                fmd.write_i64_field(&mut cm, 7, *comp_sz);
+                fmd.write_i64_field(&mut cm, 9, *data_off);
+                if let Some(doff) = dict_off {
+                    fmd.write_i64_field(&mut cm, 11, *doff);
+                }
+                if let Some((min_b, max_b)) = stats {
+                    fmd.write_field_hdr(&mut cm, 12, CompactType::Struct);
+                    let mut st = 0i16;
+                    fmd.write_binary_field(&mut st, 5, max_b);
+                    fmd.write_binary_field(&mut st, 6, min_b);
+                    fmd.write_stop();
+                }
+                fmd.write_stop();
+                fmd.write_stop();
+            }
+            fmd.write_i64_field(&mut rl, 2, 64);
+            fmd.write_i64_field(&mut rl, 3, *nrows);
+            fmd.write_stop();
+        }
+
+        if let Some(ref geo) = cfg.geo_json {
+            fmd.write_field_hdr(&mut fl, 5, CompactType::List);
+            fmd.write_list_header(CompactType::Struct, 1);
+            let mut kl = 0i16;
+            fmd.write_str_field(&mut kl, 1, "geo");
+            fmd.write_str_field(&mut kl, 2, geo);
+            fmd.write_stop();
+        }
+        fmd.write_stop();
+
+        let meta_bytes = fmd.buf;
+        file.extend_from_slice(&meta_bytes);
+        file.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+        file.extend_from_slice(PARQUET_MAGIC);
+        (file, rg_spans)
+    }
+}

@@ -33,7 +33,10 @@ use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::engine::TileEngine;
-use crate::geotiff::encode_geotiff_f32;
+use crate::geotiff::{
+    GeoTiffWriteOptions, encode_geotiff_f32_with_options, encode_geotiff_rgba_with_options,
+    write_geotiff_typed_f32_chw_with_options,
+};
 use crate::stats::encode_rgba_output;
 use super::html::append_vary_accept;
 use super::{parse_u8_like, parse_u32_like, parse_y_scale_ext, percent_decode};
@@ -1225,6 +1228,7 @@ struct ZarrQuery {
     algorithm_error: Option<String>,
     algorithm_params_unread: Option<String>,
     azimuth: f32,
+    azimuth_param: Option<f32>,
     altitude: Option<f32>,
     z_factor: f32,
     blend_intensity: f32,
@@ -1232,9 +1236,15 @@ struct ZarrQuery {
     minz_opt: Option<f32>,
     maxz_opt: Option<f32>,
     curvature_kind: cogzilla_raster::CurvatureKind,
-    tpi_radius: u8,
+    openness_kind: cogzilla_raster::OpennessKind,
+    radius: Option<u8>,
     tpi_radius_m: Option<f32>,
     dem_normalize: bool,
+    directions: u8,
+    penumbra_deg: f32,
+    cast_shadows: bool,
+    ambient_svf: f32,
+    shadow_radius: u8,
     threshold: f32,
     contour_increment: f32,
     contour_thickness: u32,
@@ -1254,7 +1264,10 @@ struct ZarrQuery {
     buffer: f32,
     zones_url: Option<String>,
     id_field: Option<String>,
+    columns: Option<Vec<String>>,
     return_geometry: bool,
+    tiff_options: GeoTiffWriteOptions,
+    tiff_error: Option<String>,
 }
 
 impl ZarrQuery {
@@ -1262,6 +1275,12 @@ impl ZarrQuery {
         let has_key = |names: &[&str]| common.keys.iter().any(|k| names.contains(&k.as_str()));
         let stats_opts = super::build_stats_options(&common, false).map_err(|e| e.to_string());
         let area_weighted = common.area_weighted;
+        let tiff_options = common.geotiff_write_options();
+        let tiff_error = common
+            .errors
+            .iter()
+            .find(|e| e.starts_with("invalid tiff_"))
+            .cloned();
         Self {
             url: common.urls.last().cloned(),
             variable: zp.variable,
@@ -1299,6 +1318,7 @@ impl ZarrQuery {
             algorithm_error: common.algorithm_error,
             algorithm_params_unread: common.algorithm_params_unread,
             azimuth: common.azimuth,
+            azimuth_param: common.azimuth_param,
             altitude: common.altitude,
             z_factor: common.z_factor,
             blend_intensity: common.blend_intensity,
@@ -1306,9 +1326,15 @@ impl ZarrQuery {
             minz_opt: common.minz_opt,
             maxz_opt: common.maxz_opt,
             curvature_kind: common.curvature_kind,
-            tpi_radius: common.tpi_radius,
+            openness_kind: common.openness_kind,
+            radius: common.radius,
             tpi_radius_m: common.tpi_radius_m,
             dem_normalize: common.dem_normalize,
+            directions: common.directions,
+            penumbra_deg: common.penumbra_deg,
+            cast_shadows: common.cast_shadows,
+            ambient_svf: common.ambient_svf,
+            shadow_radius: common.shadow_radius,
             threshold: common.threshold,
             contour_increment: common.contour_increment,
             contour_thickness: common.contour_thickness,
@@ -1328,7 +1354,10 @@ impl ZarrQuery {
             buffer: common.buffer,
             zones_url: common.zones_url,
             id_field: common.id_field,
+            columns: common.columns,
             return_geometry: common.return_geometry,
+            tiff_options,
+            tiff_error,
         }
     }
 
@@ -1386,6 +1415,9 @@ impl ZarrRenderSpec {
         if let Some(ref msg) = q.algorithm_error {
             return Err(ZarrError::InvalidSelection { detail: msg.clone() });
         }
+        if let Some(ref msg) = q.tiff_error {
+            return Err(ZarrError::InvalidSelection { detail: msg.clone() });
+        }
         let expr = match q.expression.as_deref() {
             Some(s) => {
                 let prog = if let Some(preset) = cogzilla_kernel::SpectralExpr::from_str_opt(s) {
@@ -1398,11 +1430,7 @@ impl ZarrRenderSpec {
                     let ops = preset.to_ops().ok_or_else(|| ZarrError::InvalidSelection {
                         detail: format!("expression '{s}' is not single-output"),
                     })?;
-                    ExprProgram {
-                        ops: ops.to_vec(),
-                        used_bands: vec![1],
-                        max_depth: 8,
-                    }
+                    ExprProgram::from_pointwise_ops(ops.to_vec(), vec![1], 8)
                 } else {
                     ExprProgram::compile(s).map_err(|e| ZarrError::InvalidSelection {
                         detail: format!("invalid expression '{s}': {e}"),
@@ -1454,6 +1482,10 @@ impl ZarrRenderSpec {
                             z_factor: q.z_factor,
                             blend_intensity: q.blend_intensity,
                             multidirectional: q.multidirectional,
+                            cast_shadows: q.cast_shadows,
+                            ambient_svf: q.ambient_svf,
+                            shadow_radius: q.shadow_radius,
+                            penumbra_deg: q.penumbra_deg,
                         },
                         default_rescale: (q.minz_opt.unwrap_or(0.0), q.maxz_opt.unwrap_or(4000.0)),
                     },
@@ -1493,7 +1525,7 @@ impl ZarrRenderSpec {
                     },
                     AlgorithmId::Tpi => ZarrAlg::DemStencil {
                         alg: DemAlgorithm::Tpi {
-                            radius: q.tpi_radius.clamp(1, 32),
+                            radius: q.radius.unwrap_or(1).clamp(1, 32),
                             radius_m: q.tpi_radius_m,
                             normalize: q.dem_normalize,
                         },
@@ -1501,6 +1533,36 @@ impl ZarrRenderSpec {
                         default_cmap: Some(
                             ColormapName::from_str_opt("rdbu_r").unwrap_or(ColormapName::Viridis),
                         ),
+                    },
+                    AlgorithmId::Svf => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Svf {
+                            radius: q.radius.unwrap_or(32).clamp(8, 64),
+                            directions: q.directions.clamp(4, 32),
+                            z_factor: q.z_factor,
+                        },
+                        default_rescale: (0.0, 1.0),
+                        default_cmap: None,
+                    },
+                    AlgorithmId::Openness => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Openness {
+                            kind: q.openness_kind,
+                            radius: q.radius.unwrap_or(32).clamp(8, 64),
+                            directions: q.directions.clamp(4, 32),
+                            z_factor: q.z_factor,
+                        },
+                        default_rescale: (45.0, 135.0),
+                        default_cmap: None,
+                    },
+                    AlgorithmId::Shadows => ZarrAlg::DemStencil {
+                        alg: DemAlgorithm::Shadows {
+                            azimuth_deg: q.azimuth_param.unwrap_or(q.azimuth),
+                            altitude_deg: q.altitude.unwrap_or(25.0).clamp(0.0, 90.0),
+                            radius: q.radius.unwrap_or(32).clamp(8, 64),
+                            z_factor: q.z_factor,
+                            penumbra_deg: q.penumbra_deg,
+                        },
+                        default_rescale: (0.0, 1.0),
+                        default_cmap: None,
                     },
                     AlgorithmId::Terrarium => ZarrAlg::TerrainRgb(DemAlgorithm::Terrarium),
                     AlgorithmId::TerrainRgb => ZarrAlg::TerrainRgb(DemAlgorithm::TerrainRgb),
@@ -1542,6 +1604,17 @@ impl ZarrRenderSpec {
             }
             None => None,
         };
+        if let Some(ref prog) = expr
+            && prog.halo_pixels() > 0
+            && matches!(alg, Some(ZarrAlg::Speckle(_)))
+        {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "spatial operator '{}' cannot be combined with speckle filtering on Zarr",
+                    prog.first_spatial_op_name().unwrap_or("focal")
+                ),
+            });
+        }
         let custom_cmap = match q.custom_colormap_json.as_deref() {
             Some(j) => Some(
                 CustomColormap::from_json_str_with_type(
@@ -2676,6 +2749,7 @@ fn encode_zarr_f64_plane(
     dst_epsg: u16,
     out_dtype: SampleType,
     return_mask: bool,
+    tiff_options: crate::geotiff::GeoTiffWriteOptions,
     fmt: OutputFormat,
 ) -> Bytes {
     match fmt {
@@ -2688,7 +2762,7 @@ fn encode_zarr_f64_plane(
             None,
             return_mask,
         ),
-        OutputFormat::RawF32 => crate::geotiff::write_geotiff_typed_f64(
+        OutputFormat::RawF32 => crate::geotiff::write_geotiff_typed_f64_with_options(
             vals,
             1,
             out_w,
@@ -2697,6 +2771,7 @@ fn encode_zarr_f64_plane(
             dst_bounds,
             dst_epsg,
             return_mask,
+            tiff_options,
         ),
         _ => unreachable!("encode_zarr_f64_plane only supports Npy and RawF32 GeoTIFF"),
     }
@@ -3552,7 +3627,12 @@ async fn handle_tile(
             };
             let use_wide_f64 = zarr_wide_f64_dtype(sel_var.meta, q, &selection).is_some()
                 && matches!(fmt, OutputFormat::Npy | OutputFormat::RawF32);
-            let body = if !use_wide_f64 && tile_size == 256 && !q.needs_general_render() {
+            let styled_tif = fmt == OutputFormat::RawF32
+                && (q.rescale.is_some()
+                    || q.colormap_explicit
+                    || q.custom_colormap_json.is_some()
+                    || q.color_formula.is_some());
+            let body = if !use_wide_f64 && tile_size == 256 && !q.needs_general_render() && !styled_tif {
                 let plan = if tms_id == "WebMercatorQuad" {
                     CoordPlan::<256>::build(
                         &geo.crs.model,
@@ -3633,7 +3713,13 @@ async fn handle_tile(
                                 },
                             )
                         };
-                        encode_geotiff_f32(256, 256, &raw, tile_bounds, tms.epsg, q.return_mask)
+                        let kind = resolve_zarr_tif_dtype(
+                            sel_var.meta.dtype,
+                            q,
+                            None,
+                            matches!(selection, ZarrBandSelection::Temporal(_)),
+                        );
+                        encode_zarr_raw_tif(&raw, 256, 256, tile_bounds, tms.epsg, q, kind)
                     }
                     OutputFormat::Npy => {
                         let raw = if let Some(ref gpu) = engine.gpu
@@ -3733,17 +3819,19 @@ async fn render_zarr_rect_scalar_plane(
     q: &ZarrQuery,
     mode_override: Option<ResampleMode>,
 ) -> Result<(Vec<f32>, ZarrRenderSpec, usize), ZarrError> {
-    let spec = ZarrRenderSpec::from_query(q)?;
+    let mut spec = ZarrRenderSpec::from_query(q)?;
     let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
     let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
     let step_x = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
 
-    let halo = match spec.alg {
-        Some(ZarrAlg::DemStencil { alg, .. }) => {
+    let expr_halo = spec.expr.as_ref().map_or(0, ExprProgram::halo_pixels);
+    let alg_halo = match spec.alg {
+        Some(ZarrAlg::DemStencil { alg, .. }) | Some(ZarrAlg::ShadedRelief { alg, .. }) => {
             alg.halo_pixels_for_pixel_size(step_x.abs().max(1e-9)).max(1) as usize
         }
         _ => 0,
     };
+    let halo = expr_halo + alg_halo;
     let Some(built) = build_zarr_rect_coords(
         dst_crs,
         None,
@@ -3783,7 +3871,17 @@ async fn render_zarr_rect_scalar_plane(
     let mode = mode_override.unwrap_or_else(|| q.resample_mode());
     let plane = built.coords.sample_plane_cpu(&src, built.grid_w, built.grid_h, mode);
 
-    Ok((plane, spec, halo))
+    if expr_halo > 0
+        && let Some(prog) = spec.expr.take()
+    {
+        let eval_w = (out_w as usize) + 2 * alg_halo;
+        let eval_h = (out_h as usize) + 2 * alg_halo;
+        let mut eval_out = vec![f32::NAN; eval_w * eval_h];
+        prog.eval_plane_with_halo(&[&plane], built.grid_w, built.grid_h, &mut eval_out);
+        return Ok((eval_out, spec, alg_halo));
+    }
+
+    Ok((plane, spec, alg_halo))
 }
 
 fn make_zarr_slab_key(
@@ -3935,7 +4033,15 @@ fn try_render_zarr_gpu(
         }?;
         return Some(match fmt {
             OutputFormat::RawF32 => {
-                encode_geotiff_f32(out_w, out_h, &raw_opt, dst_bounds, dst_epsg, q.return_mask)
+                crate::geotiff::encode_geotiff_f32_with_options(
+                    out_w,
+                    out_h,
+                    &raw_opt,
+                    dst_bounds,
+                    dst_epsg,
+                    q.return_mask,
+                    q.tiff_options,
+                )
             }
             OutputFormat::Npy => {
                 let plane: Vec<f32> = raw_opt
@@ -4205,6 +4311,7 @@ async fn render_zarr_coords_to_bytes(
             dst_epsg,
             out_dtype,
             q.return_mask,
+            q.tiff_options,
             fmt,
         ));
     }
@@ -4267,8 +4374,18 @@ async fn render_zarr_coords_to_bytes(
                 halo_built.grid_h,
                 mode,
             );
-            return Ok(encode_zarr_plane_with_halo(
-                &plane, out_w, out_h, halo, dst_bounds, dst_epsg, q, &spec, fmt,
+            return Ok(encode_zarr_plane_with_halo_typed(
+                &plane,
+                out_w,
+                out_h,
+                halo,
+                dst_bounds,
+                dst_epsg,
+                q,
+                &spec,
+                fmt,
+                sel_var.meta.dtype,
+                matches!(selection, ZarrBandSelection::Temporal(_)),
             ));
         }
         let wb_h = read_zarr_window_for_query(
@@ -4292,16 +4409,35 @@ async fn render_zarr_coords_to_bytes(
             halo_built.grid_h,
             mode,
         );
-        return Ok(encode_zarr_plane_with_halo(
-            &plane, out_w, out_h, halo, dst_bounds, dst_epsg, q, &spec, fmt,
+        return Ok(encode_zarr_plane_with_halo_typed(
+            &plane,
+            out_w,
+            out_h,
+            halo,
+            dst_bounds,
+            dst_epsg,
+            q,
+            &spec,
+            fmt,
+            sel_var.meta.dtype,
+            matches!(selection, ZarrBandSelection::Temporal(_)),
         ));
     }
 
     let plane = built
         .coords
         .sample_plane_cpu(&src, built.grid_w, built.grid_h, mode);
-    Ok(encode_zarr_plane(
-        &plane, out_w, out_h, dst_bounds, dst_epsg, q, &spec, fmt,
+    Ok(encode_zarr_plane_typed(
+        &plane,
+        out_w,
+        out_h,
+        dst_bounds,
+        dst_epsg,
+        q,
+        &spec,
+        fmt,
+        sel_var.meta.dtype,
+        matches!(selection, ZarrBandSelection::Temporal(_)),
     ))
 }
 
@@ -4566,6 +4702,83 @@ fn encode_zarr_npy(plane: &[f32], out_w: u32, out_h: u32, return_mask: bool) -> 
     )
 }
 
+fn resolve_zarr_tif_dtype(
+    src_dtype: SampleType,
+    q: &ZarrQuery,
+    spec: Option<&ZarrRenderSpec>,
+    is_temporal: bool,
+) -> SampleType {
+    if q.unscale || is_temporal {
+        return SampleType::Float32;
+    }
+    if let Some(alg) = spec.and_then(|s| s.alg.as_ref()) {
+        return match alg {
+            ZarrAlg::Bitonal { .. } | ZarrAlg::Ceil | ZarrAlg::Floor => SampleType::Uint8,
+            _ => SampleType::Float32,
+        };
+    }
+    if let Some(ref expr) = q.expression {
+        let parts: Vec<String> = expr.split(';').map(str::to_string).collect();
+        return super::array_type::band_math_type(parts.iter(), src_dtype);
+    }
+    src_dtype
+}
+
+fn encode_zarr_raw_tif(
+    raw_f32_chw: &[u8],
+    out_w: u32,
+    out_h: u32,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    q: &ZarrQuery,
+    kind: SampleType,
+) -> Bytes {
+    if matches!(kind, SampleType::Float32) {
+        return encode_geotiff_f32_with_options(
+            out_w,
+            out_h,
+            raw_f32_chw,
+            dst_bounds,
+            dst_epsg,
+            q.return_mask,
+            q.tiff_options,
+        );
+    }
+    let resampled = q.resample_mode() != ResampleMode::Nearest;
+    let is_cast_like = matches!(q.algorithm.as_deref(), Some("ceil" | "floor" | "bitonal"));
+    let round_fn = if is_cast_like {
+        None
+    } else if !q.unscale && resampled && kind.storable_range().is_some() {
+        Some(super::array_type::round_into(kind))
+    } else {
+        None
+    };
+    let nodata_fill =
+        if kind.storable_range().is_some() && q.expression.is_none() && q.algorithm.is_none() {
+            q.nodata.map(f64::from)
+        } else {
+            None
+        };
+    write_geotiff_typed_f32_chw_with_options(
+        raw_f32_chw,
+        out_w,
+        out_h,
+        kind,
+        None,
+        dst_bounds,
+        dst_epsg,
+        q.return_mask,
+        nodata_fill,
+        |v| match round_fn {
+            Some(r) => super::array_type::astype(kind, r(v)),
+            None if is_cast_like => super::array_type::astype(kind, v),
+            None => v,
+        },
+        q.tiff_options,
+    )
+}
+
+#[cfg(test)]
 fn encode_zarr_plane(
     plane: &[f32],
     out_w: u32,
@@ -4576,11 +4789,51 @@ fn encode_zarr_plane(
     spec: &ZarrRenderSpec,
     fmt: OutputFormat,
 ) -> Bytes {
-    encode_zarr_plane_with_halo(plane, out_w, out_h, 0, dst_bounds, dst_epsg, q, spec, fmt)
+    encode_zarr_plane_with_halo_typed(
+        plane,
+        out_w,
+        out_h,
+        0,
+        dst_bounds,
+        dst_epsg,
+        q,
+        spec,
+        fmt,
+        SampleType::Float32,
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_zarr_plane_with_halo(
+fn encode_zarr_plane_typed(
+    plane: &[f32],
+    out_w: u32,
+    out_h: u32,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    q: &ZarrQuery,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+    src_dtype: SampleType,
+    is_temporal: bool,
+) -> Bytes {
+    encode_zarr_plane_with_halo_typed(
+        plane,
+        out_w,
+        out_h,
+        0,
+        dst_bounds,
+        dst_epsg,
+        q,
+        spec,
+        fmt,
+        src_dtype,
+        is_temporal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_zarr_plane_with_halo_typed(
     plane: &[f32],
     out_w: u32,
     out_h: u32,
@@ -4590,6 +4843,8 @@ fn encode_zarr_plane_with_halo(
     q: &ZarrQuery,
     spec: &ZarrRenderSpec,
     fmt: OutputFormat,
+    src_dtype: SampleType,
+    is_temporal: bool,
 ) -> Bytes {
     let w = out_w as usize;
     let h = out_h as usize;
@@ -4648,27 +4903,68 @@ fn encode_zarr_plane_with_halo(
         };
         let lut_rgb = &cmap.lut().rgb;
         let mut rgba = vec![0u8; w * h * 4];
-        for row in 0..h {
-            for col in 0..w {
-                let idx = row * w + col;
-                let zc = base_plane[idx];
-                let n = if row > 0 { base_plane[(row - 1) * w + col] } else { f32::NAN };
-                let s = if row + 1 < h { base_plane[(row + 1) * w + col] } else { f32::NAN };
-                let west = if col > 0 { base_plane[row * w + (col - 1)] } else { f32::NAN };
-                let east = if col + 1 < w { base_plane[row * w + (col + 1)] } else { f32::NAN };
-                let px = cogzilla_kernel::eval_shaded_relief_pixel(
-                    n,
-                    west,
-                    zc,
-                    east,
-                    s,
-                    rmin,
-                    inv_range,
-                    lut_rgb,
-                    spec.custom_cmap.as_ref(),
-                    alg,
-                );
+        if alg.uses_horizon_lighting() {
+            let mut dx = ((dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64)).abs().max(1e-12);
+            let mut dy = ((dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64)).abs().max(1e-12);
+            if let Ok(dst_model) = CrsModel::from_epsg(dst_epsg) {
+                if dst_model.is_geographic() {
+                    let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
+                        .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                    dx = (dx * mx).max(1e-6);
+                    dy = (dy * my).max(1e-6);
+                } else if matches!(dst_model, CrsModel::Epsg3857) {
+                    let c = cogzilla_proj::mercator_cos_lat(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                    dx = (dx * c).max(1e-6);
+                    dy = (dy * c).max(1e-6);
+                }
+            }
+            let all_fin = base_plane.iter().all(|v| v.is_finite());
+            let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
+                base_plane,
+                w,
+                h,
+                halo,
+                dx as f32,
+                dy as f32,
+                rmin,
+                inv_range,
+                lut_rgb,
+                spec.custom_cmap.as_ref(),
+                alg,
+                all_fin,
+            );
+            for (idx, px) in h_rgba.into_iter().enumerate() {
                 rgba[idx * 4..idx * 4 + 4].copy_from_slice(&px);
+            }
+        } else {
+            for row in 0..h {
+                let rg = row + halo;
+                let rm = rg.saturating_sub(1);
+                let rp = (rg + 1).min(rh.saturating_sub(1));
+                for col in 0..w {
+                    let cg = col + halo;
+                    let cm = cg.saturating_sub(1);
+                    let cp = (cg + 1).min(rw.saturating_sub(1));
+                    let idx = row * w + col;
+                    let zc = base_plane[rg * rw + cg];
+                    let n = if rg > 0 { base_plane[rm * rw + cg] } else { f32::NAN };
+                    let s = if rg + 1 < rh { base_plane[rp * rw + cg] } else { f32::NAN };
+                    let west = if cg > 0 { base_plane[rg * rw + cm] } else { f32::NAN };
+                    let east = if cg + 1 < rw { base_plane[rg * rw + cp] } else { f32::NAN };
+                    let px = cogzilla_kernel::eval_shaded_relief_pixel(
+                        n,
+                        west,
+                        zc,
+                        east,
+                        s,
+                        rmin,
+                        inv_range,
+                        lut_rgb,
+                        spec.custom_cmap.as_ref(),
+                        alg,
+                    );
+                    rgba[idx * 4..idx * 4 + 4].copy_from_slice(&px);
+                }
             }
         }
         if let Some(ref cf) = spec.color_formula {
@@ -4687,13 +4983,14 @@ fn encode_zarr_plane_with_halo(
                 }
                 encode_npy_typed(&planes, 3, h, w, SampleType::Uint8, None, q.return_mask)
             }
-            OutputFormat::RawF32 => crate::geotiff::encode_geotiff_rgba(
+            OutputFormat::RawF32 => encode_geotiff_rgba_with_options(
                 out_w,
                 out_h,
                 &rgba,
                 dst_bounds,
                 dst_epsg,
                 q.return_mask,
+                q.tiff_options,
             ),
             _ => encode_rgba_output(w, h, &rgba, fmt, q.return_mask),
         };
@@ -4741,15 +5038,33 @@ fn encode_zarr_plane_with_halo(
                     }
                     (Some(out), default_rescale, default_cmap)
                 } else {
-                    if matches!(alg, DemAlgorithm::Curvature { .. })
-                        && CrsModel::from_epsg(dst_epsg).is_ok_and(|c| c.is_geographic())
+                    if alg.uses_ground_meters()
+                        && let Ok(dst_model) = CrsModel::from_epsg(dst_epsg)
                     {
-                        let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
-                            .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
-                        dx = (dx * mx).max(1e-9);
-                        dy = (dy * my).max(1e-9);
+                        if dst_model.is_geographic() {
+                            let (mx, my) = cogzilla_proj::Ellipsoid::WGS84
+                                .meters_per_degree(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                            dx = (dx * mx).max(1e-9);
+                            dy = (dy * my).max(1e-9);
+                        } else if matches!(dst_model, CrsModel::Epsg3857) {
+                            let c = cogzilla_proj::mercator_cos_lat(0.5 * (dst_bounds[1] + dst_bounds[3]));
+                            dx = (dx * c).max(1e-9);
+                            dy = (dy * c).max(1e-9);
+                        }
                     }
-                    let inv_dx = (1.0 / dx) as f32;
+                    if alg.is_horizon() {
+                        let out = cogzilla_kernel::eval_horizon_plane(
+                            base_plane,
+                            w,
+                            h,
+                            halo,
+                            dx as f32,
+                            dy as f32,
+                            alg,
+                        );
+                        (Some(out), default_rescale, default_cmap)
+                    } else {
+                        let inv_dx = (1.0 / dx) as f32;
                     let inv_dy = (1.0 / dy) as f32;
                     let mut out = vec![f32::NAN; w * h];
                     let at = |r: usize, c: usize, ok: bool| -> f32 {
@@ -4778,6 +5093,7 @@ fn encode_zarr_plane_with_halo(
                         }
                     }
                     (Some(out), default_rescale, default_cmap)
+                    }
                 }
             }
             Some(ZarrAlg::Ceil) => (
@@ -4841,23 +5157,30 @@ fn encode_zarr_plane_with_halo(
                     q.return_mask,
                 )
             }
-            OutputFormat::RawF32 => crate::geotiff::encode_geotiff_rgba(
+            OutputFormat::RawF32 => encode_geotiff_rgba_with_options(
                 out_w,
                 out_h,
                 &rgba,
                 dst_bounds,
                 dst_epsg,
                 q.return_mask,
+                q.tiff_options,
             ),
             _ => encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, q.return_mask),
         };
     }
 
+    let styled_tif = fmt == OutputFormat::RawF32
+        && (q.rescale.is_some()
+            || q.colormap_explicit
+            || spec.custom_cmap.is_some()
+            || spec.color_formula.is_some());
     match fmt {
         OutputFormat::Npy => encode_zarr_npy(final_plane, out_w, out_h, q.return_mask),
-        OutputFormat::RawF32 => {
+        OutputFormat::RawF32 if !styled_tif => {
             let raw = f32_plane_to_le_bytes(final_plane);
-            encode_geotiff_f32(out_w, out_h, &raw, dst_bounds, dst_epsg, q.return_mask)
+            let kind = resolve_zarr_tif_dtype(src_dtype, q, Some(spec), is_temporal);
+            encode_zarr_raw_tif(&raw, out_w, out_h, dst_bounds, dst_epsg, q, kind)
         }
         _ => {
             let mut rgba = vec![0u8; final_plane.len() * 4];
@@ -4911,12 +5234,37 @@ fn encode_zarr_plane_with_halo(
                     }
                 }
             }
-            encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, q.return_mask)
+            if fmt == OutputFormat::RawF32 {
+                encode_geotiff_rgba_with_options(
+                    out_w,
+                    out_h,
+                    &rgba,
+                    dst_bounds,
+                    dst_epsg,
+                    q.return_mask,
+                    q.tiff_options,
+                )
+            } else {
+                encode_rgba_output(out_w as usize, out_h as usize, &rgba, fmt, q.return_mask)
+            }
         }
     }
 }
 
 async fn handle_point(io: &Arc<cogzilla_io::CogStore>, q: &ZarrQuery, coords: &str) -> Result<Response<Full<Bytes>>, ZarrError> {
+    if q.expression.is_some() {
+        let spec = ZarrRenderSpec::from_query(q)?;
+        if let Some(ref prog) = spec.expr
+            && prog.halo_pixels() > 0
+        {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!(
+                    "spatial operator '{}' requires a 2D neighborhood and cannot be evaluated on point queries",
+                    prog.first_spatial_op_name().unwrap_or("focal")
+                ),
+            });
+        }
+    }
     let Some((xs, ys)) = coords.split_once(',') else {
         return Err(ZarrError::InvalidSelection {
             detail: format!("expected /zarr/point/{{lon}},{{lat}}, got {coords:?}"),
@@ -5940,11 +6288,11 @@ mod tests {
             ),
             (
                 ZarrError::UnsupportedCrs {
-                    crs: "geostationary".into(),
+                    crs: "polyconic".into(),
                     detail: "not modelled".into(),
                 },
                 StatusCode::BAD_REQUEST,
-                "geostationary",
+                "polyconic",
             ),
             (
                 ZarrError::UnsupportedCodec {
@@ -6815,6 +7163,58 @@ mod tests {
         let pt_bytes = r_pt.into_body().collect().await.unwrap().to_bytes();
         let pt_json: Value = serde_json::from_slice(&pt_bytes).unwrap();
         assert_eq!(pt_json["values"][0], serde_json::json!(35.0));
+
+        // 4) Focal operators on /zarr/bbox & /zarr/tiles + 400 rejection on /zarr/{point,points,profile}
+        let r_zb = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/bbox/-1.0,-1.0,1.0,1.0/16x16.npy?url={manifest_url}&variable=temp&expression=focal_max(b1,2)&return_mask=false"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_zb.status(), StatusCode::OK);
+        let zb_bytes = r_zb.into_body().collect().await.unwrap().to_bytes();
+        let zb_hdr = usize::from(u16::from_le_bytes([zb_bytes[8], zb_bytes[9]]));
+        assert_eq!(zb_bytes.len() - (10 + zb_hdr), 16 * 16 * 4);
+
+        let r_zp_err = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .uri(format!("/zarr/point/1.0,1.0?url={manifest_url}&variable=temp&expression=focal_max(b1,2)"))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_zp_err.status(), StatusCode::BAD_REQUEST);
+
+        let r_zpts_err = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/zarr/points?url={manifest_url}&variable=temp&expression=focal_mean(b1,2)"))
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(r#"{"type":"Point","coordinates":[1.0,1.0]}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_zpts_err.status(), StatusCode::BAD_REQUEST);
+
+        let r_zprof_err = super::super::handle_request(
+            engine.clone(),
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/zarr/profile?url={manifest_url}&variable=temp&expression=grad(b1)"))
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(r#"{"type":"LineString","coordinates":[[0.0,0.0],[1.0,1.0]]}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_zprof_err.status(), StatusCode::BAD_REQUEST);
 
         assert_eq!(
             manifest_gets.load(Ordering::Relaxed),
@@ -7715,5 +8115,267 @@ mod tests {
         }
 
         srv.abort();
+    }
+
+    fn write_test_zarr_v3(
+        dir: &std::path::Path,
+        gm_attrs: Value,
+        x_vals: &[f64],
+        y_vals: &[f64],
+        x_units: Option<&str>,
+        y_units: Option<&str>,
+        data: &[f32],
+    ) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir.join("gm")).unwrap();
+        std::fs::create_dir_all(dir.join("x/c")).unwrap();
+        std::fs::create_dir_all(dir.join("y/c")).unwrap();
+        std::fs::create_dir_all(dir.join("band/c/0")).unwrap();
+
+        let root = serde_json::json!({"zarr_format": 3, "node_type": "group", "attributes": {}});
+        std::fs::write(dir.join("zarr.json"), serde_json::to_vec(&root).unwrap()).unwrap();
+
+        let gm_meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [],
+            "data_type": "int32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": 0,
+            "attributes": gm_attrs
+        });
+        std::fs::write(dir.join("gm/zarr.json"), serde_json::to_vec(&gm_meta).unwrap()).unwrap();
+
+        let mut x_attrs = serde_json::Map::new();
+        x_attrs.insert("axis".into(), serde_json::json!("X"));
+        if let Some(u) = x_units {
+            x_attrs.insert("units".into(), serde_json::json!(u));
+        }
+        let x_meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [x_vals.len()],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [x_vals.len()]}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": 0.0,
+            "dimension_names": ["x"],
+            "attributes": x_attrs
+        });
+        std::fs::write(dir.join("x/zarr.json"), serde_json::to_vec(&x_meta).unwrap()).unwrap();
+        let x_bytes: Vec<u8> = x_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join("x/c/0"), x_bytes).unwrap();
+
+        let mut y_attrs = serde_json::Map::new();
+        y_attrs.insert("axis".into(), serde_json::json!("Y"));
+        if let Some(u) = y_units {
+            y_attrs.insert("units".into(), serde_json::json!(u));
+        }
+        let y_meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [y_vals.len()],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [y_vals.len()]}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": 0.0,
+            "dimension_names": ["y"],
+            "attributes": y_attrs
+        });
+        std::fs::write(dir.join("y/zarr.json"), serde_json::to_vec(&y_meta).unwrap()).unwrap();
+        let y_bytes: Vec<u8> = y_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join("y/c/0"), y_bytes).unwrap();
+
+        let b_meta = serde_json::json!({
+            "zarr_format": 3, "node_type": "array", "shape": [y_vals.len(), x_vals.len()],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [y_vals.len(), x_vals.len()]}},
+            "chunk_key_encoding": {"name": "default"},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "fill_value": "NaN",
+            "dimension_names": ["y", "x"],
+            "attributes": {"grid_mapping": "gm"}
+        });
+        std::fs::write(dir.join("band/zarr.json"), serde_json::to_vec(&b_meta).unwrap()).unwrap();
+        let b_bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(dir.join("band/c/0/0"), b_bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn zarr_info_point_tiles_support_geos_rad_m_omerc_rotated_pole_and_krovak() {
+        use http_body_util::BodyExt;
+        let base_tmp = std::env::temp_dir().join(format!("cogzilla_792_zarr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        std::fs::create_dir_all(&base_tmp).unwrap();
+        let engine = Arc::new(TileEngine::new(32 * 1024 * 1024));
+
+        // 1. GOES-16 full-disk geostationary in radians (sweep="x")
+        let n = 64usize;
+        let span = 0.151_872 * 2.0;
+        let dx = span / (n as f64);
+        let x_rad: Vec<f64> = (0..n).map(|i| -0.151_872 + (i as f64 + 0.5) * dx).collect();
+        let y_rad: Vec<f64> = (0..n).map(|i| 0.151_872 - (i as f64 + 0.5) * dx).collect();
+        let d_geos: Vec<f32> = (0..(n * n)).map(|i| (i as f32) + 10.0).collect();
+        let dir_geos_rad = base_tmp.join("geos_rad.zarr");
+        write_test_zarr_v3(
+            &dir_geos_rad,
+            serde_json::json!({
+                "grid_mapping_name": "geostationary",
+                "perspective_point_height": 35_786_023.0,
+                "longitude_of_projection_origin": -75.0,
+                "sweep_angle_axis": "x",
+                "semi_major_axis": 6_378_137.0,
+                "inverse_flattening": 298.257_222_101
+            }),
+            &x_rad,
+            &y_rad,
+            Some("rad"),
+            Some("rad"),
+            &d_geos,
+        );
+        let u_rad = dir_geos_rad.display().to_string();
+        let r_info = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/info?url={u_rad}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_info.status(), StatusCode::OK);
+        let info: Value = serde_json::from_slice(&r_info.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let wb = info["wgs84_bounds"].as_array().unwrap();
+        assert!(wb[0].as_f64().unwrap() < -150.0 && wb[2].as_f64().unwrap() > 0.0, "wgs84_bounds={wb:?}");
+
+        let r_pt = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/-75.0,0.0?url={u_rad}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt.status(), StatusCode::OK);
+
+        // Horizon-straddling tile (z=4/8/7: lon 0..22.5E, lat 0..21.9N) renders cleanly with Earth+space mask
+        let r_tile = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/tiles/WebMercatorQuad/4/8/7.npy?url={u_rad}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_tile.status(), StatusCode::OK);
+        let npy = r_tile.into_body().collect().await.unwrap().to_bytes();
+        let hdr = npy.iter().position(|&b| b == b'\n').unwrap() + 1;
+        let payload = &npy[hdr..];
+        let vals: Vec<f32> = payload.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        // Shape is [2, 256, 256]: band 0 = data, band 1 = mask (f32::MAX valid, f32::MIN space)
+        let mask_plane = &vals[256 * 256..];
+        let n_valid = mask_plane.iter().filter(|&&m| m > 0.0).count();
+        assert!(n_valid > 0 && n_valid < 256 * 256, "expected Earth+space mix, got n_valid={n_valid}");
+
+        // 2. Geostationary in metres (sweep="y")
+        let x_m: Vec<f64> = x_rad.iter().map(|v| v * 35_785_831.0).collect();
+        let y_m: Vec<f64> = y_rad.iter().map(|v| v * 35_785_831.0).collect();
+        let dir_geos_m = base_tmp.join("geos_m.zarr");
+        write_test_zarr_v3(
+            &dir_geos_m,
+            serde_json::json!({
+                "grid_mapping_name": "geostationary",
+                "perspective_point_height": 35_785_831.0,
+                "longitude_of_projection_origin": 0.0,
+                "sweep_angle_axis": "y"
+            }),
+            &x_m,
+            &y_m,
+            Some("m"),
+            Some("m"),
+            &d_geos,
+        );
+        let u_m = dir_geos_m.display().to_string();
+        let r_pt_m = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/0.0,0.0?url={u_m}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt_m.status(), StatusCode::OK);
+
+        // 3. Rotated pole with 0..360 rlon [331.75..363.25] covering Central Europe (10E, 50N)
+        let rlon: Vec<f64> = (0..n).map(|i| 331.75 + i as f64 * 0.5).collect();
+        let rlat: Vec<f64> = (0..n).map(|i| 15.0 - i as f64 * 0.5).collect();
+        let dir_rot = base_tmp.join("rotated.zarr");
+        write_test_zarr_v3(
+            &dir_rot,
+            serde_json::json!({
+                "grid_mapping_name": "rotated_latitude_longitude",
+                "grid_north_pole_latitude": 39.25,
+                "grid_north_pole_longitude": -162.0,
+                "north_pole_grid_longitude": 0.0
+            }),
+            &rlon,
+            &rlat,
+            Some("degrees"),
+            Some("degrees"),
+            &d_geos,
+        );
+        let u_rot = dir_rot.display().to_string();
+        let r_pt_rot = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/10.0,50.0?url={u_rot}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt_rot.status(), StatusCode::OK);
+        let r_tile_rot = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/tiles/WebMercatorQuad/5/16/10.png?url={u_rot}&variable=band&rescale=0,5000")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_tile_rot.status(), StatusCode::OK);
+
+        // 4. Oblique Mercator (CF "oblique_mercator")
+        let crs_om = cogzilla_proj::CrsModel::from_epsg(26931).unwrap();
+        let (jx, jy) = crs_om.from_lonlat_deg(-134.42, 58.30);
+        let x_om: Vec<f64> = (0..n).map(|i| jx - 16_000.0 + (i as f64 + 0.5) * 500.0).collect();
+        let y_om: Vec<f64> = (0..n).map(|i| jy + 16_000.0 - (i as f64 + 0.5) * 500.0).collect();
+        let dir_om = base_tmp.join("omerc.zarr");
+        write_test_zarr_v3(
+            &dir_om,
+            serde_json::json!({
+                "grid_mapping_name": "oblique_mercator",
+                "latitude_of_projection_origin": 57.0,
+                "longitude_of_projection_origin": -133.666_666_666_667,
+                "azimuth_of_central_line": 323.130_102_361_111,
+                "rectified_grid_angle": 323.130_102_361_111,
+                "scale_factor_at_projection_origin": 0.9999,
+                "false_easting": 5_000_000.0,
+                "false_northing": -5_000_000.0,
+                "no_uoff": true,
+                "semi_major_axis": 6_378_137.0,
+                "inverse_flattening": 298.257_222_101
+            }),
+            &x_om,
+            &y_om,
+            Some("m"),
+            Some("m"),
+            &d_geos,
+        );
+        let u_om = dir_om.display().to_string();
+        let r_pt_om = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/-134.42,58.30?url={u_om}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt_om.status(), StatusCode::OK);
+
+        // 5. Krovak (CF "krovak" with EPSG:5514 WKT) over Prague (14.42E, 50.08N)
+        let crs_kr = cogzilla_proj::CrsModel::from_epsg(5514).unwrap();
+        let (kx, ky) = crs_kr.from_lonlat_deg(14.42, 50.08);
+        let x_kr: Vec<f64> = (0..n).map(|i| kx - 16_000.0 + (i as f64 + 0.5) * 500.0).collect();
+        let y_kr: Vec<f64> = (0..n).map(|i| ky + 16_000.0 - (i as f64 + 0.5) * 500.0).collect();
+        let dir_kr = base_tmp.join("krovak.zarr");
+        write_test_zarr_v3(
+            &dir_kr,
+            serde_json::json!({
+                "grid_mapping_name": "krovak",
+                "crs_wkt": "PROJCRS[\"S-JTSK / Krovak East North\",ID[\"EPSG\",5514]]"
+            }),
+            &x_kr,
+            &y_kr,
+            Some("m"),
+            Some("m"),
+            &d_geos,
+        );
+        let u_kr = dir_kr.display().to_string();
+        let r_pt_kr = super::super::handle_request(
+            engine.clone(),
+            Request::builder().uri(format!("/zarr/point/14.42,50.08?url={u_kr}&variable=band")).body(Full::new(Bytes::new())).unwrap(),
+        ).await.unwrap();
+        assert_eq!(r_pt_kr.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }

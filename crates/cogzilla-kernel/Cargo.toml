@@ -11,10 +11,15 @@ cogzilla-proj = { path = "../cogzilla-proj" }
 thiserror.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libdeflater.workspace = true
 libwebp-sys.workspace = true
 mozjpeg.workspace = true
-serde_json.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+flate2.workspace = true
 
 [dev-dependencies]
 sha2.workspace = true

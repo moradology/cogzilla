@@ -126,13 +126,16 @@ pub(super) async fn handle_statistics(
         let sel_c = Arc::clone(&selection);
         let q_owned = q.clone();
         let engine_c = Arc::clone(engine);
-        return super::super::statistics::execute_fgb_zones_statistics(
+        return super::super::statistics::execute_zones_statistics(
             engine,
             zones_url,
             q.id_field.as_deref(),
+            q.columns.as_deref(),
             q.return_geometry,
             coord_crs_model.as_ref(),
             Some(ds_bounds),
+            q.bbox_param,
+            q.bbox_crs.as_ref().map(|(c, _)| c),
             ndjson,
             move |mask, _| {
                 let engine_i = Arc::clone(&engine_c);
