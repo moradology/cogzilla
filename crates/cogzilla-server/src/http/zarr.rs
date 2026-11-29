@@ -43,7 +43,7 @@ use self::metadata::{
     handle_dataset_keys, handle_info, handle_map_html, handle_tilejson, handle_tileset,
     handle_tileset_list, handle_validate, handle_wmts, require_tms,
 };
-use self::stats::handle_post_feature;
+use self::stats::{handle_post_feature, handle_post_points};
 
 /// Global observability counters for `/zarr/*` exposed on `/metrics` (#386).
 struct ZarrMetrics {
@@ -1693,7 +1693,13 @@ where
             }
             Err(e) => Err(e),
         },
-        // POST feature route (#374)
+        // POST batch points (#733) & feature route (#374)
+        (Method::POST, ["points"]) => {
+            handle_post_points(io, &q, post_body.unwrap_or_default()).await
+        }
+        (_, ["points"]) => {
+            return super::method_not_allowed_resp("POST");
+        }
         (Method::POST, ["feature"]) => {
             handle_post_feature(engine, &q, None, None, post_body.unwrap_or_default()).await
         }

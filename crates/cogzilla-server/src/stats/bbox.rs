@@ -1,6 +1,7 @@
 //! Bbox and native-preview renderers (extracted from `stats.rs` for #419).
 
 use super::*;
+use cogzilla_tiff::PlanarConfig;
 use crate::multi_asset::render_mixed_grid_bbox;
 
 async fn fetch_blocks_for_mask_mode(

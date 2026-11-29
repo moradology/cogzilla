@@ -9,7 +9,6 @@ use cogzilla_kernel::{
     BandSource, ColorFormula, ColormapName, CustomColormap, OutputFormat, ResampleMode,
     fast_db_from_power,
 };
-use cogzilla_tiff::PlanarConfig;
 
 use crate::engine::{BandRequest, EngineError, TileEngine};
 pub mod auto_rescale;
@@ -26,6 +25,7 @@ pub use self::bbox::{
 pub(crate) use self::bbox::render_bbox_impl;
 mod compute;
 mod metadata;
+pub mod point_batch;
 mod polygon;
 
 use self::band_stats::gpu_band_stats_to_json;
@@ -47,7 +47,7 @@ pub use crate::algorithms::{
     SUPPORTED_ALGORITHMS, get_algorithm_json, is_supported_algorithm, list_algorithms_json,
 };
 
-/// TiTiler-compatible `/cog/point/{lon},{lat}` exact point query (fetches only 1 internal tile!).
+/// TiTiler-compatible `/cog/point/{lon},{lat}` exact point query (delegates to shared Morton-ordered [`point_batch`]).
 pub async fn query_point(
     engine: &TileEngine,
     cog: &OpenedCog,
@@ -56,115 +56,38 @@ pub async fn query_point(
     unscale: bool,
     nodata_override: Option<f32>,
 ) -> Result<serde_json::Value, EngineError> {
-    let crs = engine.get_or_build_crs(cog)?;
-    let ifd = cog.index.full_res();
     let Some(norm_lon) = cogzilla_proj::normalize_geographic_lon(lon) else {
         return Err(EngineError::NotFound(format!(
             "point ({lon}, {lat}) is outside dataset bounds"
         )));
     };
-    let q_lon = if let Some(lo) = crs.geographic_0_360_min_lon(&ifd.pixel_to_crs, ifd.width)
-        && norm_lon < lo
-    {
-        norm_lon + 360.0
-    } else if let Some(hi) = crs.geographic_neg_180_max_lon(&ifd.pixel_to_crs, ifd.width)
-        && norm_lon > hi
-    {
-        norm_lon - 360.0
-    } else {
-        norm_lon
-    };
-    let (sx, sy) = crs.from_lonlat_deg(q_lon, lat);
-    let (col_f, row_f) = ifd.crs_to_pixel_pt(sx, sy);
-    let col = col_f.floor() as i64;
-    let row = row_f.floor() as i64;
-
-    let count = ifd.samples_per_pixel as usize;
-    let alpha_idx = cogzilla_codec::alpha_channel_index(count, &ifd.extra_samples);
-    let data_bands: Vec<usize> = (0..count).filter(|&b| Some(b) != alpha_idx).collect();
-    let band_names: Vec<String> = data_bands.iter().map(|&b| format!("b{}", b + 1)).collect();
-
-    if !col_f.is_finite()
-        || !row_f.is_finite()
-        || col < 0
-        || row < 0
-        || col >= ifd.width as i64
-        || row >= ifd.height as i64
-    {
+    let sampled = point_batch::sample_cog_points_at_ifd(
+        engine,
+        cog,
+        0,
+        &[(norm_lon, lat)],
+        None,
+        ResampleMode::Nearest,
+        unscale,
+        nodata_override,
+        0,
+    )
+    .await?;
+    if sampled.blocks_fetched == 0 {
         return Err(EngineError::NotFound(format!(
             "point ({lon}, {lat}) is outside dataset bounds"
         )));
     }
-    let tx = (col as u32) / ifd.tile_width;
-    let ty = (row as u32) / ifd.tile_height;
-    let lx = (col as u32) % ifd.tile_width;
-    let ly = (row as u32) % ifd.tile_height;
-    let pidx = (ly as usize) * (ifd.tile_width as usize) + (lx as usize);
-
-    let maybe_unscale = |b: usize, v: f64| -> f64 {
-        if let Some(nd) = nodata_override
-            && !nd.is_nan() && v == nd as f64 {
-                return f64::NAN;
-            }
-        if unscale && !v.is_nan() {
-            let sc = cog.index.scales_f64.get(b).copied().unwrap_or(1.0);
-            let off = cog.index.offsets_f64.get(b).copied().unwrap_or(0.0);
-            v * sc + off
-        } else {
-            v
-        }
-    };
-
-    let mut values: Vec<serde_json::Value> = Vec::with_capacity(data_bands.len());
-    match ifd.planar_config {
-        PlanarConfig::Chunky => {
-            let idx = ifd.tile_index(tx, ty, 0) as u32;
-            let tiles = engine.store.get_blocks(cog, 0, &[Some(idx)]).await?;
-            for &b in &data_bands {
-                let v = maybe_unscale(
-                    b,
-                    tiles[0]
-                        .as_ref()
-                        .and_then(|t| t.bands.get(b))
-                        .map(|band| band.data.get_f64(pidx))
-                        .unwrap_or(f64::NAN),
-                );
-                values.push(if v.is_nan() {
-                    serde_json::Value::Null
-                } else {
-                    serde_json::json!(v)
-                });
-            }
-        }
-        PlanarConfig::Planar => {
-            let indices: Vec<Option<u32>> = data_bands
-                .iter()
-                .map(|&b| Some(ifd.tile_index(tx, ty, b as u16) as u32))
-                .collect();
-            let tiles = engine.store.get_blocks(cog, 0, &indices).await?;
-            for (slot, &b) in data_bands.iter().enumerate() {
-                let v = maybe_unscale(
-                    b,
-                    tiles[slot]
-                        .as_ref()
-                        .and_then(|t| t.bands.first())
-                        .map(|band| band.data.get_f64(pidx))
-                        .unwrap_or(f64::NAN),
-                );
-                values.push(if v.is_nan() {
-                    serde_json::Value::Null
-                } else {
-                    serde_json::json!(v)
-                });
-            }
-        }
-    }
-
+    let values = sampled
+        .values_as_json_rows()
+        .into_iter()
+        .next()
+        .unwrap_or_default();
     Ok(serde_json::json!({
         "coordinates": [lon, lat],
         "values": values,
-        "band_names": band_names,
-        "band_descriptions": band_names,
+        "band_names": sampled.band_names,
+        "band_descriptions": sampled.band_descriptions,
     }))
 }
 

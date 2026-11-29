@@ -12,6 +12,8 @@ pub const CACHE_CONTROL_MAX_AGE_ENV: &str = "COGZILLA_CACHE_CONTROL_MAX_AGE";
 pub const ZARR_CACHE_CONTROL_MAX_AGE_ENV: &str = "COGZILLA_CACHE_CONTROL_MAX_AGE_ZARR";
 pub const MAX_STATISTICS_FEATURES_ENV: &str = "COGZILLA_MAX_STATISTICS_FEATURES";
 pub const MAX_ZONES_BYTES_ENV: &str = "COGZILLA_MAX_ZONES_BYTES";
+pub const MAX_BATCH_POINTS_ENV: &str = "COGZILLA_MAX_BATCH_POINTS";
+pub const MAX_BATCH_BLOCKS_ENV: &str = "COGZILLA_MAX_BATCH_BLOCKS";
 pub const BODY_TIMEOUT_SECS_ENV: &str = "COGZILLA_BODY_TIMEOUT_SECS";
 pub const SHUTDOWN_TIMEOUT_SECS_ENV: &str = "COGZILLA_SHUTDOWN_TIMEOUT_SECS";
 pub const AIMD_ENV: &str = "COGZILLA_AIMD";
@@ -26,6 +28,10 @@ pub const DEFAULT_CACHE_CONTROL_MAX_AGE_SECS: u64 = 3600;
 pub const DEFAULT_MAX_STATISTICS_FEATURES: usize = 10_000;
 /// Default byte budget for reading remote/local cloud-native `zones_url=` FlatGeobuf files (`0` = unlimited).
 pub const DEFAULT_MAX_ZONES_BYTES: usize = 128 * 1024 * 1024;
+/// Default cap on coordinates per `POST /*/points` request (`0` = unlimited).
+pub const DEFAULT_MAX_BATCH_POINTS: usize = 100_000;
+/// Default cap on distinct raster blocks / chunks touched per batch analytics request (`0` = unlimited).
+pub const DEFAULT_MAX_BATCH_BLOCKS: usize = 512;
 /// Default timeout in seconds for reading a `POST` request body (`0` = unlimited).
 pub const DEFAULT_BODY_TIMEOUT_SECS: u64 = 30;
 /// Default graceful shutdown drain timeout in seconds on `SIGINT`/`SIGTERM`.
@@ -61,6 +67,8 @@ pub struct Config {
     pub zarr_cache_control_max_age_secs: u64,
     pub max_statistics_features: usize,
     pub max_zones_bytes: usize,
+    pub max_batch_points: usize,
+    pub max_batch_blocks: usize,
     pub body_timeout_secs: u64,
     pub shutdown_timeout_secs: u64,
     pub aimd_enabled: bool,
@@ -246,6 +254,18 @@ impl Config {
             DEFAULT_MAX_ZONES_BYTES,
             &mut warnings,
         );
+        let max_batch_points = parse_usize(
+            get,
+            MAX_BATCH_POINTS_ENV,
+            DEFAULT_MAX_BATCH_POINTS,
+            &mut warnings,
+        );
+        let max_batch_blocks = parse_usize(
+            get,
+            MAX_BATCH_BLOCKS_ENV,
+            DEFAULT_MAX_BATCH_BLOCKS,
+            &mut warnings,
+        );
         let body_timeout_secs = parse_u64(
             get,
             BODY_TIMEOUT_SECS_ENV,
@@ -300,6 +320,8 @@ impl Config {
             zarr_cache_control_max_age_secs,
             max_statistics_features,
             max_zones_bytes,
+            max_batch_points,
+            max_batch_blocks,
             body_timeout_secs,
             shutdown_timeout_secs,
             aimd_enabled,
@@ -342,6 +364,8 @@ impl Config {
             (ZARR_CACHE_CONTROL_MAX_AGE_ENV, self.zarr_cache_control_max_age_secs.to_string()),
             (MAX_STATISTICS_FEATURES_ENV, self.max_statistics_features.to_string()),
             (MAX_ZONES_BYTES_ENV, self.max_zones_bytes.to_string()),
+            (MAX_BATCH_POINTS_ENV, self.max_batch_points.to_string()),
+            (MAX_BATCH_BLOCKS_ENV, self.max_batch_blocks.to_string()),
             (BODY_TIMEOUT_SECS_ENV, self.body_timeout_secs.to_string()),
             (SHUTDOWN_TIMEOUT_SECS_ENV, self.shutdown_timeout_secs.to_string()),
             (AIMD_ENV, self.aimd_enabled.to_string()),
@@ -382,13 +406,15 @@ mod tests {
         assert_eq!(cfg.zarr_cache_control_header(), "public, max-age=3600");
         assert_eq!(cfg.max_statistics_features, DEFAULT_MAX_STATISTICS_FEATURES);
         assert_eq!(cfg.max_zones_bytes, DEFAULT_MAX_ZONES_BYTES);
+        assert_eq!(cfg.max_batch_points, DEFAULT_MAX_BATCH_POINTS);
+        assert_eq!(cfg.max_batch_blocks, DEFAULT_MAX_BATCH_BLOCKS);
         assert_eq!(cfg.body_timeout_secs, DEFAULT_BODY_TIMEOUT_SECS);
         assert_eq!(cfg.shutdown_timeout_secs, DEFAULT_SHUTDOWN_TIMEOUT_SECS);
         assert!(cfg.aimd_enabled);
         assert_eq!(cfg.aimd_target_ms, DEFAULT_AIMD_TARGET_MS);
         assert_eq!(cfg.aimd_min_limit, None);
         assert_eq!(cfg.aimd_max_limit, DEFAULT_AIMD_MAX_LIMIT);
-        assert_eq!(cfg.effective_entries().len(), 11);
+        assert_eq!(cfg.effective_entries().len(), 13);
     }
 
     #[test]

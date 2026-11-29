@@ -5,7 +5,7 @@
 //! chunks (when `fill_value` is present) to `None` so the kernel's sparse all-nodata fast path
 //! applies unchanged, and hands the result straight to [`cogzilla_kernel::BandSource::new`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
@@ -454,6 +454,64 @@ pub async fn read_strided_chunk_sample_for_band_with_caps(
         tile_w: probe.tile_w,
         blocks,
         scale_offset: meta.scale_offset(),
+    })
+}
+
+/// Decoded sparse chunks for a Zarr 2-D/3-D band keyed by `(tx, ty)` chunk indices.
+pub struct ZarrSparseChunks {
+    pub ifd_w: u32,
+    pub ifd_h: u32,
+    pub tile_w: u32,
+    pub tile_h: u32,
+    pub scale_offset: Option<(f32, f32)>,
+    pub chunks: HashMap<(u32, u32), Option<DecodedBand>>,
+}
+
+/// Read an explicit list of `(tx, ty)` chunks for a 2-D/3-D Zarr array, enforcing pre-fetch
+/// chunk and decoded-byte safety caps without materializing the covering bounding box rectangle.
+pub async fn read_sparse_chunks_for_band_with_caps(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    band_idx: Option<u64>,
+    chunks: &[(u32, u32)],
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+) -> Result<ZarrSparseChunks, ZarrError> {
+    let probe = ChunkWindow::from_pixel_bounds(meta, 0, 0, 1, 1)?;
+    let scale_offset = meta.scale_offset();
+    if chunks.is_empty() {
+        return Ok(ZarrSparseChunks {
+            ifd_w: probe.ifd_w,
+            ifd_h: probe.ifd_h,
+            tile_w: probe.tile_w,
+            tile_h: probe.tile_h,
+            scale_offset,
+            chunks: HashMap::new(),
+        });
+    }
+    let blocks = read_chunk_coords_for_band_with_caps(
+        store,
+        array_prefix,
+        meta,
+        band_idx,
+        probe.ifd_w,
+        probe.ifd_h,
+        probe.tile_w,
+        probe.tile_h,
+        chunks,
+        max_concurrency,
+        caps,
+    )
+    .await?;
+    let map = chunks.iter().copied().zip(blocks).collect();
+    Ok(ZarrSparseChunks {
+        ifd_w: probe.ifd_w,
+        ifd_h: probe.ifd_h,
+        tile_w: probe.tile_w,
+        tile_h: probe.tile_h,
+        scale_offset,
+        chunks: map,
     })
 }
 
