@@ -56,6 +56,20 @@ pub enum EngineError {
     Shared(Arc<EngineError>),
 }
 
+impl From<cogzilla_catalog::CatalogError> for EngineError {
+    fn from(err: cogzilla_catalog::CatalogError) -> Self {
+        match err {
+            cogzilla_catalog::CatalogError::Io(e) => Self::Io(e),
+            cogzilla_catalog::CatalogError::NotFound(msg) => Self::NotFound(msg),
+            cogzilla_catalog::CatalogError::BadRequest(msg)
+            | cogzilla_catalog::CatalogError::InvalidJson(msg)
+            | cogzilla_catalog::CatalogError::InvalidCql2(msg) => Self::BadRequest(msg),
+            cogzilla_catalog::CatalogError::Parquet(e) => Self::BadRequest(e.to_string()),
+            cogzilla_catalog::CatalogError::Codec(e) => Self::BadRequest(e.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum BandRequest {
     Single {
