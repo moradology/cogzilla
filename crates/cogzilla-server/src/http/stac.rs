@@ -297,7 +297,10 @@ where
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
     let stac_source = match pgstac_item.take() {
         Some(item) => StacSource::Item(item),
-        None => StacSource::Url(pq.urls.first().cloned()),
+        None => match StacSource::from_urls(pq.urls.clone()) {
+            Ok(src) => src,
+            Err(e) => return error_to_http_response(&e),
+        },
     };
     if (method == Method::POST && sub == ["statistics"])
         || (method == Method::GET && sub == ["statistics"] && pq.zones_url.is_some())
@@ -1018,7 +1021,12 @@ where
         (Method::GET, ["renders"]) => async {
             // The links name the item's address, which only an item given by `url` has.
             let u = match &stac_source {
-                StacSource::Url(Some(u)) => u.clone(),
+                StacSource::Urls(urls) if urls.len() == 1 => urls[0].clone(),
+                StacSource::Urls(urls) if urls.len() > 1 => {
+                    return Err(EngineError::BadRequest(
+                        "renders endpoint requires a single STAC ?url=".into(),
+                    ));
+                }
                 _ => return Err(EngineError::BadRequest("missing ?url=".into())),
             };
             let item = stac_source.load(&engine).await?;
@@ -1054,7 +1062,12 @@ where
         .await,
         (Method::GET, ["renders", render_id]) => async {
             let u = match &stac_source {
-                StacSource::Url(Some(u)) => u.clone(),
+                StacSource::Urls(urls) if urls.len() == 1 => urls[0].clone(),
+                StacSource::Urls(urls) if urls.len() > 1 => {
+                    return Err(EngineError::BadRequest(
+                        "renders endpoint requires a single STAC ?url=".into(),
+                    ));
+                }
                 _ => return Err(EngineError::BadRequest("missing ?url=".into())),
             };
             let item = stac_source.load(&engine).await?;
@@ -1218,18 +1231,17 @@ where
                     .filter(|a| a.format == crate::stac::AssetFormat::Zarr)
                     .map(|a| a.href.clone())
                     .collect(),
-                StacSource::Url(Some(u)) => engine
-                    .stac_cache
-                    .get(u)
-                    .map(|item| {
+                StacSource::Urls(urls) => urls
+                    .iter()
+                    .filter_map(|u| engine.stac_cache.get(u))
+                    .flat_map(|item| {
                         item.assets
                             .values()
                             .filter(|a| a.format == crate::stac::AssetFormat::Zarr)
                             .map(|a| a.href.clone())
-                            .collect()
+                            .collect::<Vec<_>>()
                     })
-                    .unwrap_or_default(),
-                StacSource::Url(None) => Vec::new(),
+                    .collect(),
             };
             let zarr_val = zarr::zarr_validators_hash(&engine.store, &zarr_urls).await;
             let cache_key = match (&stac_source, zarr_val) {
@@ -1245,15 +1257,20 @@ where
                 (StacSource::Item(_), Some(zv)) => format!("{path}?{raw_query}#{zv}"),
                 #[cfg(not(feature = "pgstac"))]
                 (StacSource::Item(_), None) => format!("{path}?{raw_query}"),
-                (StacSource::Url(_), Some(zv)) => format!("{path}?{raw_query}#{zv}"),
-                (StacSource::Url(_), None) => format!("{path}?{raw_query}"),
+                (StacSource::Urls(_), Some(zv)) => format!("{path}?{raw_query}#{zv}"),
+                (StacSource::Urls(_), None) => format!("{path}?{raw_query}"),
             };
-            if let StacSource::Url(Some(u)) = &stac_source
-                && let Some(item) = engine.stac_cache.get(u)
-            {
-                let asset_urls: Vec<String> = item.assets.values().map(|a| a.href.clone()).collect();
-                let _ = engine.store.ensure_uris_fresh(&asset_urls).await;
-                engine.sync_tile_cache_epoch();
+            if let StacSource::Urls(urls) = &stac_source {
+                let mut asset_urls: Vec<String> = Vec::new();
+                for u in urls {
+                    if let Some(item) = engine.stac_cache.get(u) {
+                        asset_urls.extend(item.assets.values().map(|a| a.href.clone()));
+                    }
+                }
+                if !asset_urls.is_empty() {
+                    let _ = engine.store.ensure_uris_fresh(&asset_urls).await;
+                    engine.sync_tile_cache_epoch();
+                }
             }
             let stac_tile_geo = TileGeoOpts::from_pq(&pq);
             let stac_tile_source = stac_source.clone();
@@ -2437,7 +2454,7 @@ where
         Ok((data, ct)) if stac_array.is_some() && may_be_f32_array(&data) => {
             let source = match &stac_item_hdr {
                 Some(item) => StacSource::Item(item.clone()),
-                None => StacSource::Url(stac_url_hdr.clone()),
+                None => StacSource::Urls(stac_url_hdr.iter().cloned().collect()),
             };
             match source.load(&engine).await {
                 Ok(item) => Ok((stac_array_in_its_type(&engine, stac_array, &item, data).await, ct)),
