@@ -90,6 +90,14 @@ impl Default for ZarrParams {
     }
 }
 
+/// PMTiles-specific query overrides (`terrain_encoding` / `encoding` and optional `z` zoom for `/point`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PmTilesParams {
+    pub(super) terrain_encoding: Option<cogzilla_pmtiles::TerrainEncoding>,
+    pub(super) encoding_error: Option<String>,
+    pub(super) z: Option<u8>,
+}
+
 /// Per-route-family query extension paired with [`RequestParams`].
 #[derive(Clone)]
 pub(super) enum FamilyParams {
@@ -98,6 +106,7 @@ pub(super) enum FamilyParams {
     MosaicJson,
     Searches,
     Zarr(Box<ZarrParams>),
+    PmTiles(PmTilesParams),
 }
 
 /// Unified request parameters: shared [`RequestParams`] + per-family extension.
@@ -146,7 +155,46 @@ pub(super) fn parse_family_request(family_segment: Option<&str>, raw_query: &str
         Some("mosaicjson" | "mosaic") => parse_mosaic_request(raw_query),
         Some("searches" | "collections") => parse_searches_request(raw_query),
         Some("zarr") => parse_zarr_request(raw_query),
+        Some("pmtiles") => parse_pmtiles_request(raw_query),
         _ => parse_cog_request(raw_query),
+    }
+}
+
+/// Parse a `/pmtiles/*` query string using [`parse_query`] for shared parameters and extracting
+/// PMTiles-specific `terrain_encoding` / `encoding` overrides and optional `z` for `/point`.
+pub(super) fn parse_pmtiles_request(raw_query: &str) -> FamilyRequestParams {
+    let common = parse_query((!raw_query.is_empty()).then_some(raw_query));
+    let mut pp = PmTilesParams::default();
+    for pair in raw_query.split('&').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = query_key(k);
+        match key.as_ref() {
+            "terrain_encoding" | "encoding" => {
+                let dec = percent_decode(v);
+                if let Some(enc) = cogzilla_pmtiles::parse_terrain_encoding_str(&dec) {
+                    pp.terrain_encoding = Some(enc);
+                    pp.encoding_error = None;
+                } else {
+                    pp.encoding_error = Some(format!(
+                        "unsupported {} '{dec}' (expected 'terrarium' or 'terrainrgb')",
+                        key.as_ref()
+                    ));
+                }
+            }
+            "z" => {
+                let dec = percent_decode(v);
+                if let Some(zv) = parse_u8_like(&dec) {
+                    pp.z = Some(zv);
+                } else {
+                    pp.encoding_error = Some(format!("invalid zoom parameter z='{dec}'"));
+                }
+            }
+            _ => {}
+        }
+    }
+    FamilyRequestParams {
+        common,
+        family: FamilyParams::PmTiles(pp),
     }
 }
 

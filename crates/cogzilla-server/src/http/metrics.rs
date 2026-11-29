@@ -83,6 +83,7 @@ pub(super) fn render_stats_json(engine: &TileEngine) -> String {
         "gpu": gpu_stats,
         "pgstac": pgstac_stats,
         "zarr": super::zarr::zarr_stats_json(),
+        "pmtiles": super::pmtiles::pmtiles_stats_json(),
     })
     .to_string()
 }
@@ -228,6 +229,7 @@ pub(super) fn render_prometheus_metrics(engine: &TileEngine) -> String {
         let _ = writeln!(out, "cogzilla_pgstac_cache_entries {}", s.total_cache_entries());
     }
     super::zarr::append_zarr_metrics(&mut out);
+    super::pmtiles::append_pmtiles_metrics(&mut out);
     out
 }
 
@@ -260,6 +262,9 @@ mod tests {
         assert!(stats["zarr"]["stores_opened"].is_u64());
         assert!(stats["zarr"]["hierarchy_cache_entries"].is_u64());
         assert!(stats["zarr"]["remote_chunk_cache_bytes"].is_u64());
+        assert!(stats["pmtiles"]["archives_opened"].is_u64());
+        assert!(stats["pmtiles"]["leaf_dir_cache_bytes"].is_u64());
+        assert!(stats["pmtiles"]["decoded_tile_cache_bytes"].is_u64());
 
         let text = render_prometheus_metrics(&engine);
         let mut helps = HashSet::new();
@@ -297,5 +302,7 @@ mod tests {
         assert!(samples.contains("cogzilla_aimd_limit"));
         assert!(samples.contains("cogzilla_zarr_hierarchy_cache_entries"));
         assert!(samples.contains("cogzilla_zarr_remote_chunk_cache_bytes"));
+        assert!(samples.contains("cogzilla_pmtiles_archives_opened_total"));
+        assert!(samples.contains("cogzilla_pmtiles_decoded_tile_cache_bytes"));
     }
 }

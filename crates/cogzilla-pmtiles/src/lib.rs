@@ -1,0 +1,167 @@
+#![forbid(unsafe_code)]
+
+//! Pure-Rust, IO-free PMTiles v3 parser, Hilbert curve mapper, directory decoder, and writer.
+
+pub mod directory;
+pub mod header;
+pub mod hilbert;
+pub mod metadata;
+pub mod writer;
+
+use thiserror::Error;
+
+pub use cogzilla_codec::TerrainEncoding;
+pub use directory::{
+    DirEntry, DirLookup, MAX_DECOMPRESSED_DIR_BYTES, MAX_DIR_ENTRIES, MAX_LEAF_DEPTH,
+    compress_pmtiles_bytes, decompress_pmtiles_bytes, encode_directory,
+    encode_uncompressed_directory, lookup_entry, parse_directory, parse_uncompressed_directory,
+};
+pub use header::{
+    Compression, PMTILES_HEADER_LEN, PmTilesHeader, SPECULATIVE_OPEN_BYTES, TileType,
+    xyz_wgs84_bounds,
+};
+pub use hilbert::{tile_id_to_zxy, zoom_base_tile_id, zxy_to_tile_id};
+pub use metadata::{
+    MAX_METADATA_BYTES, PmTilesMetadata, parse_terrain_encoding_str, terrain_encoding_name,
+};
+pub use writer::PmTilesBuilder;
+
+/// Errors produced when parsing, validating, or building a PMTiles v3 archive.
+#[derive(Debug, Error)]
+pub enum PmTilesError {
+    #[error("invalid PMTiles header: {0}")]
+    InvalidHeader(String),
+    #[error("unsupported PMTiles version {0} (expected v3)")]
+    UnsupportedVersion(u8),
+    #[error("unsupported PMTiles compression: {0:?}")]
+    UnsupportedCompression(Compression),
+    #[error("PMTiles decompression failed: {0}")]
+    Decompress(String),
+    #[error("invalid PMTiles directory: {0}")]
+    InvalidDirectory(String),
+    #[error("invalid PMTiles JSON metadata: {0}")]
+    InvalidMetadata(String),
+    #[error("invalid PMTiles tile coordinate: {0}")]
+    InvalidTileCoord(String),
+    #[error("PMTiles payload exceeds limit ({actual} > {limit})")]
+    SizeCapExceeded { limit: usize, actual: usize },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hilbert_curve_matches_pmtiles_v3_spec_vectors_and_roundtrips() {
+        assert_eq!(zxy_to_tile_id(0, 0, 0).unwrap(), 0);
+        assert_eq!(zxy_to_tile_id(1, 0, 0).unwrap(), 1);
+        assert_eq!(zxy_to_tile_id(1, 0, 1).unwrap(), 2);
+        assert_eq!(zxy_to_tile_id(1, 1, 1).unwrap(), 3);
+        assert_eq!(zxy_to_tile_id(1, 1, 0).unwrap(), 4);
+        assert_eq!(zxy_to_tile_id(2, 0, 0).unwrap(), 5);
+
+        for z in 0..=5u8 {
+            let n = 1u32 << z;
+            for x in 0..n {
+                for y in 0..n {
+                    let id = zxy_to_tile_id(z, x, y).unwrap();
+                    assert_eq!(tile_id_to_zxy(id).unwrap(), (z, x, y));
+                }
+            }
+        }
+        // High-zoom check (z=22)
+        let id22 = zxy_to_tile_id(22, 673_421, 1_482_110).unwrap();
+        assert_eq!(tile_id_to_zxy(id22).unwrap(), (22, 673_421, 1_482_110));
+    }
+
+    #[test]
+    fn builder_and_reader_roundtrip_across_compressions_runs_and_leaf_dirs() {
+        for comp in [Compression::None, Compression::Gzip, Compression::Brotli, Compression::Zstd] {
+            let mut b = PmTilesBuilder::new(TileType::Png)
+                .with_internal_compression(comp)
+                .with_tile_compression(comp)
+                .with_metadata(serde_json::json!({
+                    "name": "test-terrarium",
+                    "encoding": "terrarium"
+                }))
+                .with_max_root_bytes(32); // force leaf directories!
+
+            // Add 256 tiles at z=5 (with varied lengths so gzip/zstd/brotli dirs exceed 32 B)
+            let identical = vec![1, 2, 3, 4];
+            for x in 0..16u32 {
+                for y in 0..16u32 {
+                    let payload = if x < 4 {
+                        identical.clone()
+                    } else {
+                        let extra_len = ((x * 17 + y * 31) % 29) as usize;
+                        let mut v = vec![x as u8, y as u8, 99, 100];
+                        v.resize(4 + extra_len, (x ^ y) as u8);
+                        v
+                    };
+                    b.add_tile(5, x, y, payload).unwrap();
+                }
+            }
+            let archive = b.build().unwrap();
+            let hdr = PmTilesHeader::parse(&archive).unwrap();
+            assert_eq!(hdr.tile_type, TileType::Png);
+            assert_eq!(hdr.internal_compression, comp);
+            assert_eq!(hdr.tile_compression, comp);
+            assert_eq!(hdr.addressed_tiles_count, 256);
+            assert!(hdr.leaf_dirs_bytes > 0, "expected leaf dirs for {comp:?}");
+
+            let meta_slice = &archive[hdr.json_metadata_offset as usize
+                ..(hdr.json_metadata_offset + hdr.json_metadata_bytes) as usize];
+            let meta = PmTilesMetadata::from_compressed(meta_slice, hdr.internal_compression).unwrap();
+            assert_eq!(meta.terrain_encoding, Some(TerrainEncoding::Terrarium));
+
+            let root_slice = &archive[hdr.root_dir_offset as usize
+                ..(hdr.root_dir_offset + hdr.root_dir_bytes) as usize];
+            let root = parse_directory(root_slice, hdr.internal_compression).unwrap();
+
+            for x in 0..16u32 {
+                for y in 0..16u32 {
+                    let tid = zxy_to_tile_id(5, x, y).unwrap();
+                    let (off, len) = match lookup_entry(&root, tid) {
+                        DirLookup::Tile { offset, length } => (offset, length),
+                        DirLookup::Leaf { offset, length } => {
+                            let ls = (hdr.leaf_dirs_offset + offset) as usize;
+                            let leaf = parse_directory(&archive[ls..ls + length as usize], hdr.internal_compression).unwrap();
+                            match lookup_entry(&leaf, tid) {
+                                DirLookup::Tile { offset, length } => (offset, length),
+                                other => panic!("expected tile in leaf for {x},{y}, got {other:?}"),
+                            }
+                        }
+                        DirLookup::Missing => panic!("missing tile {x},{y}"),
+                    };
+                    let ts = (hdr.tile_data_offset + off) as usize;
+                    let dec = decompress_pmtiles_bytes(
+                        &archive[ts..ts + len as usize],
+                        hdr.tile_compression,
+                        1024 * 1024,
+                    )
+                    .unwrap();
+                    if x < 4 {
+                        assert_eq!(dec, identical);
+                    } else {
+                        let extra_len = ((x * 17 + y * 31) % 29) as usize;
+                        let mut expected = vec![x as u8, y as u8, 99, 100];
+                        expected.resize(4 + extra_len, (x ^ y) as u8);
+                        assert_eq!(dec, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_header_and_directory_caps_reject_safely() {
+        let mut bad_magic = [0u8; 127];
+        bad_magic[0..7].copy_from_slice(b"NotPMT!");
+        assert!(PmTilesHeader::parse(&bad_magic).is_err());
+
+        // Hostile directory declaring 10_000_000 entries in 10 bytes must reject without OOM.
+        let mut bad_dir = Vec::new();
+        crate::directory::write_varint(&mut bad_dir, 10_000_000);
+        assert!(parse_uncompressed_directory(&bad_dir).is_err());
+    }
+}
