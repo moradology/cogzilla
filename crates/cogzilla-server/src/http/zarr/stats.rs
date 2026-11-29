@@ -261,6 +261,55 @@ pub(super) async fn handle_statistics(
     ))
 }
 
+pub(super) async fn handle_post_points(
+    io: &Arc<cogzilla_io::CogStore>,
+    q: &ZarrQuery,
+    body: Bytes,
+) -> Result<Response<Full<Bytes>>, ZarrError> {
+    let (store, hierarchy, _validator) = open_store_and_hierarchy(io, q).await?;
+    let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
+    let group = hierarchy.group(q.group.as_deref())?;
+    let geo = resolve_geo(&store, &group, sel_var.meta).await?;
+    let band_idx = match resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await? {
+        ZarrBandSelection::Single(idx) => idx,
+        ZarrBandSelection::Temporal(_) => {
+            return Err(ZarrError::InvalidSelection {
+                detail: "temporal reducers are not supported on POST /zarr/points".into(),
+            });
+        }
+    };
+    let coord_crs_model = match q.coord_crs {
+        Some(code) => Some(CrsModel::from_epsg(code).map_err(|e| ZarrError::UnsupportedCrs {
+            crs: format!("EPSG:{code}"),
+            detail: e.to_string(),
+        })?),
+        None => None,
+    };
+    let doc = super::super::analytics::handle_zarr_points_from_parts(
+        &store,
+        &sel_var.store_prefix,
+        sel_var.meta,
+        sel_var.dims.x_axis,
+        sel_var.dims.y_axis,
+        &geo,
+        band_idx,
+        coord_crs_model.as_ref(),
+        q.resample,
+        q.unscale,
+        q.nodata,
+        q.expression.as_deref(),
+        &body,
+    )
+    .await
+    .map_err(|e| match e {
+        crate::engine::EngineError::NotFound(k) => ZarrError::NotFound { key: k },
+        other => ZarrError::InvalidSelection {
+            detail: other.to_string(),
+        },
+    })?;
+    Ok(super::json_ok(&doc, "application/json"))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn compute_zarr_mask_stats(
     store: &ServerZarrStore,

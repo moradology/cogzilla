@@ -17,6 +17,7 @@ use hyper::header::{
 use hyper::{Method, Request, Response, StatusCode};
 
 pub(crate) mod algorithm_math;
+mod analytics;
 mod cog;
 mod algorithm_params;
 #[cfg(feature = "pgstac")]
@@ -449,6 +450,7 @@ fn route_supports_pixel_selection(segs: &[&str]) -> bool {
         ["mosaicjson", s] if *s == "feature" || s.starts_with("feature.") => true,
         ["mosaicjson", "feature", ..] => true,
         ["mosaicjson", "statistics"] => true,
+        ["mosaicjson", "points"] => true,
         ["mosaicjson", "viewer"] => true,
         ["mosaicjson", _, "tilejson.json" | "map.html" | "WMTSCapabilities.xml"]
         | ["mosaicjson", "tilejson.json" | "map.html" | "WMTSCapabilities.xml"] => true,
@@ -3750,7 +3752,7 @@ fn substitute_band_tokens(expr: &str, mut to: impl FnMut(usize) -> Option<String
 }
 
 /// The parts of an expression, `;` apart.
-fn expression_parts(expr: &str) -> impl Iterator<Item = &str> {
+pub(super) fn expression_parts(expr: &str) -> impl Iterator<Item = &str> {
     expr.split(';').map(str::trim).filter(|p| !p.is_empty())
 }
 
@@ -3773,7 +3775,7 @@ fn compose_over_results(request: &str, results: &[String]) -> Result<String, Eng
 
 /// Whether `expr` names any of `names` (as `{asset}` or `{asset}_b{k}`), even where the name
 /// is spelled as its band would be (an asset named `b2`).
-fn names_in_expression(expr: &str, names: &[String]) -> bool {
+pub(super) fn names_in_expression(expr: &str, names: &[String]) -> bool {
     let found = std::cell::Cell::new(false);
     let _ = crate::stac::rewrite_stac_expr_to(expr, names, |asset, _, _| {
         found.set(true);
@@ -5008,7 +5010,7 @@ fn plain_resp(
     plain_full_resp(status, body, content_type).map(RespBody::Full)
 }
 
-async fn load_mosaicjson(
+pub(super) async fn load_mosaicjson(
     engine: &TileEngine,
     uri: &str,
 ) -> Result<Arc<MosaicJsonCatalog>, EngineError> {
@@ -5253,7 +5255,7 @@ async fn open_first_mosaic_cog(
 
 /// Open the `?url=` rasters; `nodata` (the request's `?nodata=`) replaces each file's own
 /// nodata, as GDAL's override does (see [`cogzilla_io::CogStore::with_nodata`]).
-async fn open_query_urls(
+pub(super) async fn open_query_urls(
     engine: &TileEngine,
     urls: &[String],
     nodata: Option<f32>,

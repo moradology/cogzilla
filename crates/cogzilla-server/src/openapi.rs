@@ -537,6 +537,23 @@ fn add_family_routes(
                 "post": post_op(tag, &format!("Polygon-clipped {tag} statistics (GeoJSON body or ?zones_url= FlatGeobuf; supports Accept: application/x-ndjson)"), post_sp, "#/components/schemas/GeoJSONFeature", "application/geo+json")
             }),
         );
+
+        let mut pts_p = extra_family();
+        pts_p.push(q_str("bidx", false, "Comma-separated 1-based band indices"));
+        pts_p.push(q_str("expression", false, "Band math expression(s) separated by ';'"));
+        pts_p.push(q_str("coord_crs", false, "CRS of incoming coordinates (default WGS84; legacy GeoJSON 'crs' also supported)"));
+        pts_p.push(q_str("resampling", false, "Point interpolation method: nearest (default), bilinear, or cubic"));
+        pts_p.push(q_bool("unscale", false, "Apply TIFF/Zarr scale & offset"));
+        pts_p.push(q_str("nodata", false, "Override nodata sentinel"));
+        if caps.mosaic {
+            pts_p.push(q_str("pixel_selection", false, "Mosaic pixel selection method (first, highest, lowest, mean, median, stdev, count, lastbandlow, lastbandhigh)"));
+        }
+        paths.insert(
+            format!("{prefix}/points"),
+            json!({
+                "post": post_op(tag, &format!("Morton-ordered batch multi-point sampling on {tag} (up to COGZILLA_MAX_BATCH_POINTS coordinates)"), pts_p, "#/components/schemas/GeoJSONFeature", "application/json")
+            }),
+        );
     }
 }
 

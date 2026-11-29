@@ -172,6 +172,11 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
             Ok((Bytes::from(clean.to_string()), "application/json"))
         }
         .await,
+        ["mosaicjson", "points"] => async {
+            let body_bytes = read_limited_body(req.into_body()).await?;
+            analytics::handle_mosaic_points(&engine, &pq, &body_bytes).await
+        }
+        .await,
         ["mosaicjson", feat_ext]
             if *feat_ext == "feature" || feat_ext.starts_with("feature.") =>
         async {
@@ -264,7 +269,13 @@ if method == Method::POST && segs.first() == Some(&"mosaicjson") {
     return resp;
 }
 
-if method == Method::GET && segs.first() == Some(&"mosaicjson") {
+if method == Method::GET
+    && segs.first() == Some(&"mosaicjson")
+    && !matches!(
+        segs,
+        ["mosaicjson", "validate" | "statistics" | "feature" | "points", ..]
+    )
+{
     let mj_url = pq.urls.first().cloned();
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
     let mut x_assets: Vec<String> = Vec::new();
@@ -1201,7 +1212,7 @@ if method == Method::GET && segs.first() == Some(&"mosaic") && segs.get(2) == So
         ),
     };
 }
-    let allow = if matches!(segs, ["mosaicjson", "validate" | "feature", ..]) {
+    let allow = if matches!(segs, ["mosaicjson", "validate" | "feature" | "points", ..]) {
         "POST"
     } else if matches!(segs, ["mosaicjson", "statistics"]) {
         "GET, POST, HEAD"

@@ -1065,6 +1065,11 @@ where
         }
 
         // GET /stac/point/{lon},{lat}
+        (Method::POST, ["points"]) => async {
+            let body_bytes = read_limited_body(req.into_body()).await?;
+            analytics::handle_stac_points(&engine, stac_source, stac_prefix, &pq, &body_bytes).await
+        }
+        .await,
         (Method::GET, ["point", coord]) => async {
             let item = stac_source.load(&engine).await?;
             let (names, cogs, rewritten_expr) =
@@ -1759,7 +1764,7 @@ where
         (_, [f]) if *f == "feature" || f.starts_with("feature.") => {
             Err(EngineError::MethodNotAllowed("POST"))
         }
-        (_, ["feature", _]) => Err(EngineError::MethodNotAllowed("POST")),
+        (_, ["feature", _]) | (_, ["points"]) => Err(EngineError::MethodNotAllowed("POST")),
         (_, ["info"] | ["info.geojson"] | ["bounds"] | ["assets"] | ["asset_statistics"] | ["tiles"] | ["tiles", ..] | ["point", _] | ["preview", ..] | ["bbox", ..] | ["map"] | ["viewer"] | ["renders"] | ["renders", _] | ["tilejson.json"] | [_, "tilejson.json"] | ["map.html"] | [_, "map.html"] | ["WMTSCapabilities.xml"] | [_, "WMTSCapabilities.xml"]) => {
             Err(EngineError::MethodNotAllowed("GET, HEAD"))
         }
