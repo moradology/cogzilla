@@ -678,6 +678,144 @@ async fn sample_stac_matrix(
     Ok(matrix)
 }
 
+/// Multi-epoch STAC matrix sampler for `POST /stac/points` and `POST /stac/profile`.
+#[allow(clippy::too_many_arguments)]
+async fn sample_multi_epoch_stac_matrix(
+    engine: &Arc<TileEngine>,
+    pq: &ParsedQuery,
+    items: &[Arc<crate::stac::StacItem>],
+    lonlat_pts: Arc<Vec<(f64, f64)>>,
+    resample: ResampleMode,
+    ds_m: Option<f64>,
+) -> Result<SampledPointMatrix, EngineError> {
+    let cfg = crate::config::Config::global();
+    let plan = crate::stac::plan_multi_epoch_stac(
+        items,
+        &pq.asset_entries,
+        &pq.asset_bidx_by_name,
+        pq.expr_raw.as_deref(),
+        &pq.bidx,
+    )?;
+    let resolved = crate::stac::open_multi_epoch_assets(
+        engine,
+        items,
+        &plan,
+        pq.zarr_variable.as_deref(),
+        pq.zarr_group.as_deref(),
+        &pq.zarr_sel,
+        pq.zarr_decode_times,
+        pq.nodata,
+        false,
+    )
+    .await?;
+    let cogs = match resolved {
+        crate::stac::ResolvedAssets::AllCog(cogs) => cogs,
+        crate::stac::ResolvedAssets::Mixed(_) => {
+            return Err(EngineError::BadRequest(
+                "this operation requires COG/GeoTIFF assets; found a Zarr asset".into(),
+            ));
+        }
+    };
+
+    let n_sels = cogs.len();
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, (cog, sel)) in cogs.iter().zip(&plan.selections).enumerate() {
+        let eng = Arc::clone(engine);
+        let cog_c = Arc::clone(cog);
+        let pts = Arc::clone(&lonlat_pts);
+        let unscale = pq.unscale;
+        let nodata = pq.nodata;
+        let max_blocks = cfg.max_batch_blocks;
+        let bidx_sel = sel.explicit_bidx.clone();
+        set.spawn(async move {
+            let ifd_idx = match ds_m {
+                Some(d) if d > 0.0 => {
+                    let crs = eng.get_or_build_crs(&cog_c)?;
+                    select_cog_profile_ifd(&cog_c, &crs, d)
+                }
+                _ => 0,
+            };
+            let mat = sample_cog_points_at_ifd(
+                &eng,
+                &cog_c,
+                ifd_idx,
+                &pts,
+                bidx_sel.as_deref(),
+                resample,
+                unscale,
+                nodata,
+                max_blocks,
+            )
+            .await?;
+            Ok::<_, EngineError>((idx, mat))
+        });
+    }
+    let mut ordered: Vec<Option<SampledPointMatrix>> = vec![None; n_sels];
+    while let Some(res) = set.join_next().await {
+        let (idx, mat) =
+            res.map_err(|e| EngineError::BadRequest(format!("STAC point worker failed: {e}")))??;
+        ordered[idx] = Some(mat);
+    }
+
+    let poly_assets: Vec<crate::stac::StacRasterAsset> = cogs
+        .into_iter()
+        .map(crate::stac::StacRasterAsset::Cog)
+        .collect();
+    let (_expanded, _slot_bands, rewritten_expr, slot_descriptions) =
+        crate::stac::finalize_multi_epoch_expr(
+            items,
+            &plan,
+            poly_assets,
+            pq.expr_raw.as_deref(),
+            pq.asset_as_band,
+        )?;
+
+    let n_pts = lonlat_pts.len();
+    let mut stack_rows: Vec<Vec<f64>> = vec![Vec::new(); n_pts];
+    let mut total_blocks = 0usize;
+    // Track per-point validity for each selection so Intersection vs Union mode accurately
+    // reports whether points fall within all referenced epochs (or at least one for `where()`).
+    let mut per_point_valid_epochs: Vec<Vec<usize>> = vec![Vec::new(); n_pts];
+
+    for (sel, mat_opt) in plan.selections.iter().zip(ordered) {
+        let mat = mat_opt.expect("selection matrix populated");
+        total_blocks += mat.blocks_fetched;
+        for (pt_i, row) in mat.rows.iter().enumerate() {
+            if row.iter().any(|v| v.is_finite())
+                && !per_point_valid_epochs[pt_i].contains(&sel.epoch_1based)
+            {
+                per_point_valid_epochs[pt_i].push(sel.epoch_1based);
+            }
+            stack_rows[pt_i].extend_from_slice(row);
+        }
+    }
+
+    let in_bounds_points = per_point_valid_epochs
+        .iter()
+        .filter(|valid| match plan.footprint_mode {
+            crate::stac::EpochFootprintMode::Intersection => {
+                plan.referenced_epochs.iter().all(|e| valid.contains(e))
+            }
+            crate::stac::EpochFootprintMode::Union => !valid.is_empty(),
+        })
+        .count();
+
+    let band_names: Vec<String> = (1..=slot_descriptions.len())
+        .map(|i| format!("b{i}"))
+        .collect();
+    let mut matrix = SampledPointMatrix {
+        band_names,
+        band_descriptions: slot_descriptions,
+        rows: stack_rows,
+        blocks_fetched: total_blocks,
+        in_bounds_points,
+    };
+    if let Some(ref expr_str) = rewritten_expr {
+        matrix = apply_batch_expression(matrix, Some(expr_str))?;
+    }
+    Ok(matrix)
+}
+
 /// `POST /stac/points`
 pub(super) async fn handle_stac_points(
     engine: &Arc<TileEngine>,
@@ -691,27 +829,32 @@ pub(super) async fn handle_stac_points(
     let eff_crs = pq.coord_crs.as_ref().or(body_crs.as_ref());
     let lonlat_pts = Arc::new(normalize_batch_coords(&raw_coords, eff_crs, cfg.max_batch_points)?);
 
-    let item = stac_source.load(engine).await?;
-    let (names, cogs, rewritten_expr) = crate::stac::resolve_stac_assets(
-        engine,
-        &item,
-        &pq.assets,
-        pq.expr_raw.as_deref(),
-        pq.nodata,
-    )
-    .await?;
-    let matrix = sample_stac_matrix(
-        engine,
-        stac_prefix,
-        pq,
-        names,
-        cogs,
-        rewritten_expr,
-        lonlat_pts,
-        pq.resample,
-        None,
-    )
-    .await?;
+    let items = stac_source.load_epochs(engine).await?;
+    let matrix = if items.len() > 1 {
+        sample_multi_epoch_stac_matrix(engine, pq, &items, lonlat_pts, pq.resample, None).await?
+    } else {
+        let item = items.into_iter().next().unwrap();
+        let (names, cogs, rewritten_expr) = crate::stac::resolve_stac_assets(
+            engine,
+            &item,
+            &pq.assets,
+            pq.expr_raw.as_deref(),
+            pq.nodata,
+        )
+        .await?;
+        sample_stac_matrix(
+            engine,
+            stac_prefix,
+            pq,
+            names,
+            cogs,
+            rewritten_expr,
+            lonlat_pts,
+            pq.resample,
+            None,
+        )
+        .await?
+    };
     let body = build_points_response_json(&raw_coords, &matrix);
     Ok((Bytes::from(body.to_string()), "application/json"))
 }
@@ -731,7 +874,75 @@ pub(super) async fn handle_stac_profile(
     let eff_crs = pq.coord_crs.as_ref().or(body_crs.as_ref());
     let norm_parts = normalize_profile_parts(&raw_parts, eff_crs)?;
 
-    let item = stac_source.load(engine).await?;
+    let items = stac_source.load_epochs(engine).await?;
+    if items.len() > 1 {
+        let (prof, ds_m) = match params.sampling {
+            ProfileSampling::NativeGrid => {
+                let plan = crate::stac::plan_multi_epoch_stac(
+                    &items,
+                    &pq.asset_entries,
+                    &pq.asset_bidx_by_name,
+                    pq.expr_raw.as_deref(),
+                    &pq.bidx,
+                )?;
+                let resolved = crate::stac::open_multi_epoch_assets(
+                    engine,
+                    &items,
+                    &plan,
+                    pq.zarr_variable.as_deref(),
+                    pq.zarr_group.as_deref(),
+                    &pq.zarr_sel,
+                    pq.zarr_decode_times,
+                    pq.nodata,
+                    false,
+                )
+                .await?;
+                let ref_cog = match &resolved {
+                    crate::stac::ResolvedAssets::AllCog(cogs) => cogs.first().cloned(),
+                    crate::stac::ResolvedAssets::Mixed(_) => None,
+                }
+                .ok_or_else(|| {
+                    EngineError::NotFound("no matching STAC COG assets resolved for profile".into())
+                })?;
+                let crs = engine.get_or_build_crs(&ref_cog)?;
+                let ifd0 = ref_cog.index.full_res();
+                let p = discretize_native_profile(
+                    &norm_parts,
+                    is_multi,
+                    &crs,
+                    &ifd0.pixel_to_crs,
+                    ifd0.width,
+                    ifd0.height,
+                    MAX_PROFILE_OUTPUT_SAMPLES,
+                )?;
+                (p, None)
+            }
+            sampling => {
+                let p = discretize_geodesic_profile(
+                    &norm_parts,
+                    is_multi,
+                    &sampling,
+                    MAX_PROFILE_OUTPUT_SAMPLES,
+                )?;
+                let step = p.avg_step_m();
+                (p, Some(step))
+            }
+        };
+        let pts = Arc::new(prof.lonlat_pts.clone());
+        let matrix = sample_multi_epoch_stac_matrix(
+            engine,
+            pq,
+            &items,
+            pts,
+            params.resample,
+            ds_m,
+        )
+        .await?;
+        let body = build_profile_response_json(&prof, &matrix)?;
+        return Ok((Bytes::from(body.to_string()), "application/json"));
+    }
+
+    let item = items.into_iter().next().unwrap();
     let (names, cogs, rewritten_expr) = crate::stac::resolve_stac_assets(
         engine,
         &item,

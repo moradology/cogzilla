@@ -1,8 +1,11 @@
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
-pub use cogzilla_gpu::{GpuBandStats, GpuInstr, GpuPixelSelection, GpuWeightedBandStats};
+pub use cogzilla_gpu::{
+    GpuBandStats, GpuInstr, GpuPixelSelection, GpuWeightedBandStats, MultiBandSlabKey, SlabKey,
+};
 
 // Compile-time seam contract: pin that `GpuInstr` keeps the exact 4-field 16-byte layout
 // mirrored by `gpu_stub::GpuInstr` (the other three re-exports are shared directly from
@@ -18,9 +21,10 @@ use cogzilla_gpu::{
     CoalescedJob, CoalescedOutput, DispatchPolicy, DispatchRequest, GpuCoalescer,
     GpuColorFormula, GpuColormapMode, GpuContext, GpuJpegEncoder,
     GpuMosaicCompositor, GpuMultiBandCache, GpuOp, GpuPixelOutput, GpuSlab,
-    GpuSlabCache, GpuStatsReducer, GpuTileBatcher, GpuWeightedStatsReducer,
-    MosaicCompositeResult as GpuMosaicResult, MosaicOutput, MosaicUpload, MultiBandSlabKey,
-    OwnedCoordPlan, PolicyOverride, SlabKey, TileCoordSlice, pack_rgb_lut,
+    GpuSlabCache, GpuSpecklePost, GpuStatsReducer, GpuTemporalGrid, GpuTemporalReducer,
+    GpuTileBatcher, GpuWeightedStatsReducer, MosaicCompositeResult as GpuMosaicResult,
+    MosaicOutput, MosaicUpload, OwnedCoordPlan, PolicyOverride,
+    TileCoordSlice, pack_rgb_lut,
 };
 use cogzilla_kernel::expr_vm::Op;
 use cogzilla_kernel::png_fast::{
@@ -28,8 +32,8 @@ use cogzilla_kernel::png_fast::{
 };
 use cogzilla_kernel::{
     BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram,
-    LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
-    encode_rgba_tile,
+    LuptonParams, OutputFormat, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle,
+    SpeckleAlgorithm, SpectralExpr, encode_rgba_tile,
 };
 use cogzilla_proj::CoordPlan;
 
@@ -158,6 +162,7 @@ pub struct GpuBackend {
     jpeg: Mutex<GpuJpegEncoder>,
     stats: Mutex<GpuStatsReducer>,
     weighted_stats: Mutex<GpuWeightedStatsReducer>,
+    temporal: Arc<Mutex<GpuTemporalReducer>>,
     in_flight: AtomicUsize,
 }
 
@@ -205,6 +210,19 @@ fn multiband_policy_op(mode: GpuColormapMode) -> GpuOp {
         GpuColormapMode::Lanczos3 => GpuOp::FusedColormapLanczos3,
         GpuColormapMode::Cubic => GpuOp::DemHornCubic,
         GpuColormapMode::Bilinear | GpuColormapMode::Nearest => GpuOp::FusedColormapBilinear,
+    }
+}
+
+fn dem_policy_op(alg: DemAlgorithm, mode: GpuColormapMode) -> GpuOp {
+    if matches!(alg, DemAlgorithm::Tpi { radius: 2..=32, .. }) {
+        GpuOp::TpiWindowed
+    } else if alg.is_horizon()
+        || alg.uses_horizon_lighting()
+        || matches!(mode, GpuColormapMode::Lanczos3)
+    {
+        GpuOp::DemHornLanczos3
+    } else {
+        GpuOp::DemHornCubic
     }
 }
 
@@ -297,6 +315,9 @@ fn encode_indexed_u8_png(idx_bytes: &[u8], width: u32, height: u32, rgb: &[[u8; 
 pub fn stitch_band_source_geom(src: &BandSource<'_>) -> Option<(u32, u32, u32, u32)> {
     let base_col = src.tx0.checked_mul(src.tile_w)?;
     let base_row = src.ty0.checked_mul(src.tile_h)?;
+    if ((base_col as f32) as u32) != base_col || ((base_row as f32) as u32) != base_row {
+        return None;
+    }
     let max_w = (src.ifd_w.max(0) as u32).saturating_sub(base_col);
     let max_h = (src.ifd_h.max(0) as u32).saturating_sub(base_row);
     let w = src.grid_w.saturating_mul(src.tile_w).min(max_w);
@@ -583,28 +604,49 @@ impl MosaicCompositeResult {
     }
 }
 
+/// Identity descriptor for a Zarr array slice + freshness validator + longitude-wrap state,
+/// used to derive collision-free GPU [`SlabKey`] / [`MultiBandSlabKey`] values.
+#[derive(Clone, Debug)]
+pub struct ZarrGpuSourceKey<'a> {
+    pub store_url: &'a str,
+    pub store_validator: &'a str,
+    pub array_path: &'a str,
+    pub pinned_slices: &'a [(usize, u64)],
+    pub temporal_op: Option<cogzilla_zarr::TemporalOp>,
+    pub temporal_slices: &'a [cogzilla_zarr::TemporalSlice],
+    pub lon_wrap_shift: u32,
+}
+
 /// Band shape + resolved source planes for [`GpuBackend::try_render_bbox`].
 pub enum GpuBboxBands<'a> {
     Single {
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         src: &'a BandSource<'a>,
     },
     Dem {
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         src: &'a BandSource<'a>,
         algorithm: DemAlgorithm,
         dx_m: f32,
         dy_m: f32,
     },
+    DemFromExpr {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+        prog: &'a ExprProgram,
+        algorithm: DemAlgorithm,
+        dx_m: f32,
+        dy_m: f32,
+    },
     Terrain {
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         src: &'a BandSource<'a>,
+        algorithm: DemAlgorithm,
+    },
+    TerrainFromExpr {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+        prog: &'a ExprProgram,
         algorithm: DemAlgorithm,
     },
     Spectral {
@@ -635,6 +677,20 @@ pub enum GpuBboxBands<'a> {
         cache_key: Option<MultiBandSlabKey>,
         srcs: &'a [BandSource<'a>],
     },
+    Speckle {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+        algorithm: SpeckleAlgorithm,
+        post: Option<SpectralExpr>,
+    },
+    Pansharpen {
+        ms_cache_key: Option<MultiBandSlabKey>,
+        ms_srcs: &'a [BandSource<'a>],
+        pan_cog_id: u64,
+        pan_ifd_idx: usize,
+        pan_band0: u16,
+        pan_src: &'a BandSource<'a>,
+    },
 }
 
 /// Desired output mode for [`GpuBackend::try_render_bbox`].
@@ -644,6 +700,18 @@ pub enum GpuBboxOutput<'a> {
         style: &'a SingleBandStyle,
         rgb_lut: &'a [[u8; 3]; 256],
         return_mask: bool,
+    },
+    /// Styled `ShadedRelief` output with pre-OKLab hypsometric LUT and post-OKLab `ColorFormula`.
+    StyledShadedRelief {
+        style: &'a SingleBandStyle,
+        rgb_lut: &'a [[u8; 3]; 256],
+        color_formula: Option<&'a ColorFormula>,
+        return_mask: bool,
+    },
+    /// Raw 3-plane `f32` `ShadedRelief` output for `.npy` / `.f32`.
+    ShadedReliefF32 {
+        style: &'a SingleBandStyle,
+        rgb_lut: &'a [[u8; 3]; 256],
     },
     /// Styled RGB / SAR-RGB / Expr-RGB output with optional color formula.
     StyledRgb {
@@ -658,6 +726,28 @@ pub enum GpuBboxOutput<'a> {
         format: OutputFormat,
         color_formula: Option<&'a ColorFormula>,
         return_mask: bool,
+    },
+    /// Raw 3-plane `f32` Lupton `asinh` RGB stretch for `.npy` / `.f32`.
+    LuptonF32 {
+        params: &'a LuptonParams,
+        resample: ResampleMode,
+    },
+    /// Styled dual-`CoordPlan` pansharpening (`Brovey`, `Ihs`, `Weighted`) with optional `ColorFormula`.
+    StyledPansharpen {
+        params: &'a PansharpenParams,
+        ms_resample: ResampleMode,
+        pan_resample: ResampleMode,
+        rescale_min: [f32; 3],
+        rescale_max: [f32; 3],
+        format: OutputFormat,
+        color_formula: Option<&'a ColorFormula>,
+        return_mask: bool,
+    },
+    /// Raw 3-plane `f32` dual-`CoordPlan` pansharpening for `.npy` / `.f32` / statistics.
+    PansharpenF32 {
+        params: &'a PansharpenParams,
+        ms_resample: ResampleMode,
+        pan_resample: ResampleMode,
     },
     /// Styled Terrain (Terrarium / TerrainRGB / Contours) output.
     StyledTerrain {
@@ -698,21 +788,107 @@ impl GpuBboxResult {
     }
 }
 
-fn source_slab_key(cog_id: u64, ifd_idx: usize, band0: u16, src: &BandSource<'_>) -> Option<SlabKey> {
-    if src.nodata_override.is_some()
-        || src.scale_offset.is_some()
-        || src.grid_w >= 256
-        || src.grid_h >= 256
-    {
-        return None;
+#[inline]
+fn zarr_hash_state() -> ahash::RandomState {
+    ahash::RandomState::with_seeds(
+        0x517c_c1b7_2722_0a95,
+        0x9e37_79b9_7f4a_7c15,
+        0xbf58_476d_1ce4_e5b9,
+        0x94d0_49bb_1331_11eb,
+    )
+}
+
+#[inline]
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        f32::NAN.to_bits()
+    } else if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
     }
-    Some(SlabKey {
-        dataset_id: cog_id,
-        ifd_idx: ifd_idx as u16,
-        band: band0,
-        tx: (src.tx0 << 8) | (src.grid_w & 0xff),
-        ty: (src.ty0 << 8) | (src.grid_h & 0xff),
-    })
+}
+
+#[inline]
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v.is_nan() {
+        f64::NAN.to_bits()
+    } else if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+fn hash_band_overrides(h: &mut impl std::hash::Hasher, src: &BandSource<'_>) {
+    if let Some(nd) = src.nodata_override {
+        h.write_u8(1);
+        h.write_u32(canonical_f32_bits(nd));
+    } else {
+        h.write_u8(0);
+    }
+    if let Some((sc, off)) = src.scale_offset {
+        h.write_u8(1);
+        h.write_u32(canonical_f32_bits(sc));
+        h.write_u32(canonical_f32_bits(off));
+    } else {
+        h.write_u8(0);
+    }
+}
+
+fn fold_cog_overrides(cog_id: u64, srcs: &[&BandSource<'_>]) -> u64 {
+    if srcs
+        .iter()
+        .all(|s| s.nodata_override.is_none() && s.scale_offset.is_none())
+    {
+        return cog_id;
+    }
+    let mut h = zarr_hash_state().build_hasher();
+    h.write_u64(0x434F_475F_4F56_5231);
+    h.write_u64(cog_id);
+    h.write_usize(srcs.len());
+    for s in srcs {
+        hash_band_overrides(&mut h, s);
+    }
+    h.finish()
+}
+
+fn zarr_dataset_id(zarr: &ZarrGpuSourceKey<'_>, srcs: &[&BandSource<'_>]) -> u64 {
+    let mut h = zarr_hash_state().build_hasher();
+    h.write_u64(0x5A41_5252_5F4B_4559);
+    h.write_usize(zarr.store_url.len());
+    h.write(zarr.store_url.as_bytes());
+    h.write_usize(zarr.store_validator.len());
+    h.write(zarr.store_validator.as_bytes());
+    h.write_usize(zarr.array_path.len());
+    h.write(zarr.array_path.as_bytes());
+    h.write_u32(zarr.lon_wrap_shift);
+    h.write_usize(zarr.pinned_slices.len());
+    for &(axis, idx) in zarr.pinned_slices {
+        h.write_usize(axis);
+        h.write_u64(idx);
+    }
+    if let Some(op) = zarr.temporal_op {
+        h.write_u8(1);
+        h.write(op.as_str().as_bytes());
+    } else {
+        h.write_u8(0);
+    }
+    h.write_usize(zarr.temporal_slices.len());
+    for sl in zarr.temporal_slices {
+        h.write_usize(sl.slice_idx);
+        h.write_u64(canonical_f64_bits(sl.t_val));
+        h.write_u8(u8::from(sl.is_last));
+    }
+    h.write_usize(srcs.len());
+    for s in srcs {
+        hash_band_overrides(&mut h, s);
+    }
+    h.finish()
+}
+
+fn source_slab_key(cog_id: u64, ifd_idx: usize, band0: u16, src: &BandSource<'_>) -> Option<SlabKey> {
+    GpuBackend::cog_slab_key(cog_id, ifd_idx, band0, src)
 }
 
 impl GpuBackend {
@@ -759,6 +935,7 @@ impl GpuBackend {
         let jpeg = Mutex::new(GpuJpegEncoder::new(&ctx));
         let stats = Mutex::new(GpuStatsReducer::new(&ctx));
         let weighted_stats = Mutex::new(GpuWeightedStatsReducer::new(&ctx));
+        let temporal = Arc::new(Mutex::new(GpuTemporalReducer::new(&ctx)));
         Some(Arc::new(Self {
             ctx,
             policy,
@@ -770,12 +947,65 @@ impl GpuBackend {
             jpeg,
             stats,
             weighted_stats,
+            temporal,
             in_flight: AtomicUsize::new(0),
         }))
     }
 
+    /// Force GPU dispatch regardless of heuristic crossover thresholds (useful for parity tests).
+    pub fn set_policy_always(&mut self) {
+        self.policy.override_mode = PolicyOverride::Always;
+    }
+
+    /// Build a cache key for a single-COG `GpuSlab` (folding any `scale_offset` / `nodata_override`
+    /// into `dataset_id` and preserving full 32-bit `tx0`/`ty0`/`grid_w`/`grid_h`).
+    pub fn cog_slab_key(
+        cog_id: u64,
+        ifd_idx: usize,
+        band0: u16,
+        src: &BandSource<'_>,
+    ) -> Option<SlabKey> {
+        if src.grid_w == 0 || src.grid_h == 0 || ifd_idx > u16::MAX as usize {
+            return None;
+        }
+        Some(SlabKey {
+            domain: SlabKey::DOMAIN_COG,
+            dataset_id: fold_cog_overrides(cog_id, &[src]),
+            ifd_idx: ifd_idx as u16,
+            band: band0,
+            tx: src.tx0,
+            ty: src.ty0,
+            grid_w: src.grid_w,
+            grid_h: src.grid_h,
+        })
+    }
+
+    /// Build a collision-free cache key for a Zarr `GpuSlab` keyed on store URL, validator,
+    /// array path, slice selection, `lon_wrap_shift`, `scale_offset`, `nodata_override`, and
+    /// full 32-bit chunk window.
+    pub fn zarr_slab_key(
+        zarr: &ZarrGpuSourceKey<'_>,
+        band0: u16,
+        src: &BandSource<'_>,
+    ) -> Option<SlabKey> {
+        if src.grid_w == 0 || src.grid_h == 0 {
+            return None;
+        }
+        Some(SlabKey {
+            domain: SlabKey::DOMAIN_ZARR,
+            dataset_id: zarr_dataset_id(zarr, &[src]),
+            ifd_idx: 0,
+            band: band0,
+            tx: src.tx0,
+            ty: src.ty0,
+            grid_w: src.grid_w,
+            grid_h: src.grid_h,
+        })
+    }
+
     /// Resolve `(Arc<GpuSlab>, base_col, base_row)` for either a single-block flat `f32` source
-    /// (zero-copy upload) or a stitched multi-block / `U8` / `U16` neighborhood.
+    /// (zero-copy upload with edge-chunk `(valid_w, valid_h)` clamping) or a stitched multi-block
+    /// / `U8` / `U16` neighborhood.
     fn resolve_source_slab(
         &self,
         key: Option<SlabKey>,
@@ -783,11 +1013,17 @@ impl GpuBackend {
         src: &BandSource<'_>,
     ) -> Option<(Arc<GpuSlab>, u32, u32)> {
         if let Some((slice, base_col, base_row, stride)) = src.single_block_flat() {
+            let blk = src.blocks.first().and_then(|b| *b)?;
+            let max_w = (src.ifd_w.max(0) as u32).saturating_sub(base_col);
+            let max_h = (src.ifd_h.max(0) as u32).saturating_sub(base_row);
+            let width = blk.width.min(stride as u32).min(max_w);
+            let height = blk.height.min((slice.len() / stride) as u32).min(max_h);
+            if width == 0 || height == 0 {
+                return None;
+            }
             let slab = match warm {
                 Some(s) => s,
                 None => {
-                    let height = (slice.len() / stride) as u32;
-                    let width = stride as u32;
                     if let Some(k) = key {
                         self.slab_cache
                             .get_or_upload(k, slice, width, height, stride as u32, &self.ctx.device)
@@ -803,12 +1039,10 @@ impl GpuBackend {
             return Some((slab, base_col, base_row));
         }
 
-        let base_col = src.tx0.checked_mul(src.tile_w)?;
-        let base_row = src.ty0.checked_mul(src.tile_h)?;
-        if let Some(s) = warm {
-            return Some((s, base_col, base_row));
-        }
         let (bc, br, w, h) = stitch_band_source_geom(src)?;
+        if let Some(s) = warm {
+            return Some((s, bc, br));
+        }
         let slab = Arc::new(
             GpuSlab::from_mapped_fill(&self.ctx.device, w, h, w, |dst| {
                 stitch_band_source_into_parallel(src, w, h, dst);
@@ -999,9 +1233,7 @@ impl GpuBackend {
     #[allow(clippy::too_many_arguments)]
     fn prepare_bbox_single_band(
         &self,
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         style: &SingleBandStyle,
@@ -1020,7 +1252,7 @@ impl GpuBackend {
             GpuPixelOutput::Rgba8 => dst_w * dst_h * 4,
         };
         let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
-            source_slab_key(cog_id, ifd_idx, band0, src),
+            cache_key,
             src,
             gpu_mode.to_policy_op(),
             dst_w * dst_h,
@@ -1349,12 +1581,7 @@ impl GpuBackend {
     ) -> Option<GpuBboxResult> {
         match (bands, out) {
             (
-                GpuBboxBands::Single {
-                    cog_id,
-                    ifd_idx,
-                    band0,
-                    src,
-                },
+                GpuBboxBands::Single { cache_key, src },
                 GpuBboxOutput::StyledLut {
                     style,
                     rgb_lut,
@@ -1362,9 +1589,7 @@ impl GpuBackend {
                 },
             ) => self
                 .try_render_bbox_single_band_with_lut(
-                    *cog_id,
-                    *ifd_idx,
-                    *band0,
+                    *cache_key,
                     coords,
                     src,
                     style,
@@ -1372,24 +1597,11 @@ impl GpuBackend {
                     *return_mask,
                 )
                 .map(GpuBboxResult::Bytes),
-            (
-                GpuBboxBands::Single {
-                    cog_id,
-                    ifd_idx,
-                    band0,
-                    src,
-                },
-                GpuBboxOutput::F32 { resample },
-            ) => self
-                .try_render_bbox_single_band_f32(*cog_id, *ifd_idx, *band0, coords, src, *resample)
+            (GpuBboxBands::Single { cache_key, src }, GpuBboxOutput::F32 { resample }) => self
+                .try_render_bbox_single_band_f32(*cache_key, coords, src, *resample)
                 .map(GpuBboxResult::Bytes),
             (
-                GpuBboxBands::Single {
-                    cog_id,
-                    ifd_idx,
-                    band0,
-                    src,
-                },
+                GpuBboxBands::Single { cache_key, src },
                 GpuBboxOutput::Stats {
                     resample,
                     num_bins,
@@ -1398,9 +1610,7 @@ impl GpuBackend {
                 },
             ) => self
                 .try_render_bbox_single_band_stats(
-                    *cog_id,
-                    *ifd_idx,
-                    *band0,
+                    *cache_key,
                     coords,
                     src,
                     *resample,
@@ -1411,9 +1621,7 @@ impl GpuBackend {
                 .map(GpuBboxResult::Stats),
             (
                 GpuBboxBands::Dem {
-                    cog_id,
-                    ifd_idx,
-                    band0,
+                    cache_key,
                     src,
                     algorithm,
                     dx_m,
@@ -1426,9 +1634,7 @@ impl GpuBackend {
                 },
             ) => self
                 .try_render_bbox_dem_with_lut(
-                    *cog_id,
-                    *ifd_idx,
-                    *band0,
+                    *cache_key,
                     coords,
                     src,
                     *algorithm,
@@ -1441,9 +1647,56 @@ impl GpuBackend {
                 .map(GpuBboxResult::Bytes),
             (
                 GpuBboxBands::Dem {
-                    cog_id,
-                    ifd_idx,
-                    band0,
+                    cache_key,
+                    src,
+                    algorithm,
+                    dx_m,
+                    dy_m,
+                },
+                GpuBboxOutput::StyledShadedRelief {
+                    style,
+                    rgb_lut,
+                    color_formula,
+                    return_mask,
+                },
+            ) => self
+                .try_render_bbox_dem_shaded_relief(
+                    *cache_key,
+                    coords,
+                    src,
+                    *algorithm,
+                    *dx_m,
+                    *dy_m,
+                    style,
+                    rgb_lut,
+                    *color_formula,
+                    *return_mask,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::Dem {
+                    cache_key,
+                    src,
+                    algorithm,
+                    dx_m,
+                    dy_m,
+                },
+                GpuBboxOutput::ShadedReliefF32 { style, rgb_lut },
+            ) => self
+                .try_render_bbox_dem_shaded_relief_f32(
+                    *cache_key,
+                    coords,
+                    src,
+                    *algorithm,
+                    *dx_m,
+                    *dy_m,
+                    style,
+                    rgb_lut,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::Dem {
+                    cache_key,
                     src,
                     algorithm,
                     dx_m,
@@ -1452,14 +1705,12 @@ impl GpuBackend {
                 GpuBboxOutput::F32 { resample },
             ) => self
                 .try_render_bbox_dem_f32(
-                    *cog_id, *ifd_idx, *band0, coords, src, *algorithm, *dx_m, *dy_m, *resample,
+                    *cache_key, coords, src, *algorithm, *dx_m, *dy_m, *resample,
                 )
                 .map(GpuBboxResult::Bytes),
             (
                 GpuBboxBands::Dem {
-                    cog_id,
-                    ifd_idx,
-                    band0,
+                    cache_key,
                     src,
                     algorithm,
                     dx_m,
@@ -1473,9 +1724,7 @@ impl GpuBackend {
                 },
             ) => self
                 .try_render_bbox_dem_stats(
-                    *cog_id,
-                    *ifd_idx,
-                    *band0,
+                    *cache_key,
                     coords,
                     src,
                     *algorithm,
@@ -1488,10 +1737,135 @@ impl GpuBackend {
                 )
                 .map(GpuBboxResult::Stats),
             (
+                GpuBboxBands::DemFromExpr {
+                    cache_key,
+                    srcs,
+                    prog,
+                    algorithm,
+                    dx_m,
+                    dy_m,
+                },
+                GpuBboxOutput::StyledLut {
+                    style,
+                    rgb_lut,
+                    return_mask,
+                },
+            ) => self
+                .try_render_bbox_dem_from_expr_with_lut(
+                    *cache_key,
+                    coords,
+                    srcs,
+                    prog,
+                    *algorithm,
+                    *dx_m,
+                    *dy_m,
+                    style,
+                    rgb_lut,
+                    None,
+                    *return_mask,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::DemFromExpr {
+                    cache_key,
+                    srcs,
+                    prog,
+                    algorithm,
+                    dx_m,
+                    dy_m,
+                },
+                GpuBboxOutput::StyledShadedRelief {
+                    style,
+                    rgb_lut,
+                    color_formula,
+                    return_mask,
+                },
+            ) => self
+                .try_render_bbox_dem_from_expr_with_lut(
+                    *cache_key,
+                    coords,
+                    srcs,
+                    prog,
+                    *algorithm,
+                    *dx_m,
+                    *dy_m,
+                    style,
+                    rgb_lut,
+                    *color_formula,
+                    *return_mask,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::DemFromExpr {
+                    cache_key,
+                    srcs,
+                    prog,
+                    algorithm,
+                    dx_m,
+                    dy_m,
+                },
+                GpuBboxOutput::ShadedReliefF32 { style, rgb_lut },
+            ) => self
+                .try_render_bbox_dem_from_expr_shaded_relief_f32(
+                    *cache_key,
+                    coords,
+                    srcs,
+                    prog,
+                    *algorithm,
+                    *dx_m,
+                    *dy_m,
+                    style,
+                    rgb_lut,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::DemFromExpr {
+                    cache_key,
+                    srcs,
+                    prog,
+                    algorithm,
+                    dx_m,
+                    dy_m,
+                },
+                GpuBboxOutput::F32 { resample },
+            ) => self
+                .try_render_bbox_dem_from_expr_f32(
+                    *cache_key, coords, srcs, prog, *algorithm, *dx_m, *dy_m, *resample,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::DemFromExpr {
+                    cache_key,
+                    srcs,
+                    prog,
+                    algorithm,
+                    dx_m,
+                    dy_m,
+                },
+                GpuBboxOutput::Stats {
+                    resample,
+                    num_bins,
+                    hist_range,
+                    percentiles,
+                },
+            ) => self
+                .try_render_bbox_dem_from_expr_stats(
+                    *cache_key,
+                    coords,
+                    srcs,
+                    prog,
+                    *algorithm,
+                    *dx_m,
+                    *dy_m,
+                    *resample,
+                    *num_bins,
+                    *hist_range,
+                    percentiles,
+                )
+                .map(GpuBboxResult::Stats),
+            (
                 GpuBboxBands::Terrain {
-                    cog_id,
-                    ifd_idx,
-                    band0,
+                    cache_key,
                     src,
                     algorithm,
                 },
@@ -1502,15 +1876,62 @@ impl GpuBackend {
                 },
             ) => self
                 .try_render_bbox_terrain(
-                    *cog_id,
-                    *ifd_idx,
-                    *band0,
+                    *cache_key,
                     coords,
                     src,
                     *algorithm,
                     *resample,
                     *format,
                     *return_mask,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::Terrain {
+                    cache_key,
+                    src,
+                    algorithm,
+                },
+                GpuBboxOutput::F32 { resample },
+            ) => self
+                .try_render_bbox_terrain_f32(
+                    *cache_key, coords, src, *algorithm, *resample,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::TerrainFromExpr {
+                    cache_key,
+                    srcs,
+                    prog,
+                    algorithm,
+                },
+                GpuBboxOutput::StyledTerrain {
+                    resample,
+                    format,
+                    return_mask,
+                },
+            ) => self
+                .try_render_bbox_terrain_from_expr(
+                    *cache_key,
+                    coords,
+                    srcs,
+                    prog,
+                    *algorithm,
+                    *resample,
+                    *format,
+                    *return_mask,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::TerrainFromExpr {
+                    cache_key,
+                    srcs,
+                    prog,
+                    algorithm,
+                },
+                GpuBboxOutput::F32 { resample },
+            ) => self
+                .try_render_bbox_terrain_from_expr_f32(
+                    *cache_key, coords, srcs, prog, *algorithm, *resample,
                 )
                 .map(GpuBboxResult::Bytes),
             (
@@ -1657,6 +2078,12 @@ impl GpuBackend {
                 )
                 .map(GpuBboxResult::Bytes),
             (
+                GpuBboxBands::Rgb { cache_key, srcs },
+                GpuBboxOutput::LuptonF32 { params, resample },
+            ) => self
+                .try_render_bbox_lupton_rgb_f32(*cache_key, coords, srcs, params, *resample)
+                .map(GpuBboxResult::Bytes),
+            (
                 GpuBboxBands::SarRgb { cache_key, srcs },
                 GpuBboxOutput::StyledRgb {
                     style,
@@ -1721,6 +2148,164 @@ impl GpuBackend {
             ) => self
                 .try_render_bbox_multiband_f32(*cache_key, coords, srcs, *resample)
                 .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::Speckle {
+                    cache_key,
+                    srcs,
+                    algorithm,
+                    post,
+                },
+                GpuBboxOutput::StyledLut {
+                    style,
+                    rgb_lut,
+                    return_mask,
+                },
+            ) => self
+                .try_render_bbox_speckle_with_lut(
+                    *cache_key,
+                    coords,
+                    srcs,
+                    *algorithm,
+                    *post,
+                    style,
+                    rgb_lut,
+                    *return_mask,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::Speckle {
+                    cache_key,
+                    srcs,
+                    algorithm,
+                    post,
+                },
+                GpuBboxOutput::StyledRgb {
+                    style,
+                    color_formula,
+                    return_mask,
+                },
+            ) => self
+                .try_render_bbox_speckle_rgb(
+                    *cache_key,
+                    coords,
+                    srcs,
+                    *algorithm,
+                    *post,
+                    style,
+                    *color_formula,
+                    *return_mask,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::Speckle {
+                    cache_key,
+                    srcs,
+                    algorithm,
+                    post,
+                },
+                GpuBboxOutput::F32 { resample },
+            ) => self
+                .try_render_bbox_speckle_f32(*cache_key, coords, srcs, *algorithm, *post, *resample)
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::Speckle {
+                    cache_key,
+                    srcs,
+                    algorithm,
+                    post,
+                },
+                GpuBboxOutput::Stats {
+                    resample,
+                    num_bins,
+                    hist_range,
+                    percentiles,
+                },
+            ) => self
+                .try_render_bbox_speckle_stats(
+                    *cache_key,
+                    coords,
+                    srcs,
+                    *algorithm,
+                    *post,
+                    *resample,
+                    *num_bins,
+                    *hist_range,
+                    percentiles,
+                )
+                .map(GpuBboxResult::Stats),
+            (
+                GpuBboxBands::Pansharpen {
+                    ms_cache_key,
+                    ms_srcs,
+                    pan_cog_id,
+                    pan_ifd_idx,
+                    pan_band0,
+                    pan_src,
+                },
+                GpuBboxOutput::StyledPansharpen {
+                    params,
+                    ms_resample,
+                    pan_resample,
+                    rescale_min,
+                    rescale_max,
+                    format,
+                    color_formula,
+                    return_mask,
+                },
+            ) => self
+                .try_render_pansharpen_dual(
+                    *ms_cache_key,
+                    coords,
+                    ms_srcs,
+                    *pan_cog_id,
+                    *pan_ifd_idx,
+                    *pan_band0,
+                    coords,
+                    pan_src,
+                    params,
+                    *ms_resample,
+                    *pan_resample,
+                    *rescale_min,
+                    *rescale_max,
+                    *format,
+                    *color_formula,
+                    *return_mask,
+                )
+                .map(GpuBboxResult::Bytes),
+            (
+                GpuBboxBands::Pansharpen {
+                    ms_cache_key,
+                    ms_srcs,
+                    pan_cog_id,
+                    pan_ifd_idx,
+                    pan_band0,
+                    pan_src,
+                },
+                GpuBboxOutput::PansharpenF32 {
+                    params,
+                    ms_resample,
+                    pan_resample,
+                },
+            ) => self
+                .try_render_pansharpen_dual(
+                    *ms_cache_key,
+                    coords,
+                    ms_srcs,
+                    *pan_cog_id,
+                    *pan_ifd_idx,
+                    *pan_band0,
+                    coords,
+                    pan_src,
+                    params,
+                    *ms_resample,
+                    *pan_resample,
+                    [0.0; 3],
+                    [1.0; 3],
+                    OutputFormat::RawF32,
+                    None,
+                    false,
+                )
+                .map(GpuBboxResult::Bytes),
             // Unfilled combinations fall back cleanly to the CPU path.
             _ => None,
         }
@@ -1731,9 +2316,7 @@ impl GpuBackend {
     #[allow(clippy::too_many_arguments)]
     fn try_render_bbox_single_band_with_lut(
         &self,
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         style: &SingleBandStyle,
@@ -1742,7 +2325,7 @@ impl GpuBackend {
     ) -> Option<Bytes> {
         let (active, _guard) = self.enter_in_flight();
         let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_single_band(
-            cog_id, ifd_idx, band0, coords, src, style, rgb_lut, return_mask, active,
+            cache_key, coords, src, style, rgb_lut, return_mask, active,
         )?;
         self.submit_styled(job, out_kind, dst_w, dst_h, style, rgb_lut, return_mask)
     }
@@ -1758,6 +2341,7 @@ impl GpuBackend {
         pixel_size_y_m: f32,
         style: &SingleBandStyle,
         rgb_lut: &[[u8; 3]; 256],
+        color_formula: Option<&ColorFormula>,
         return_mask: bool,
         active: usize,
     ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
@@ -1766,19 +2350,22 @@ impl GpuBackend {
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
-        if alg.is_terrain_rgb_encoding() {
+        let gpu_alg = alg.resolve_for_pixel_size(0.5 * (pixel_size_x_m as f64 + pixel_size_y_m as f64));
+        if gpu_alg.is_pointwise_terrain() {
             return None;
         }
-        let gpu_alg = alg.gpu_mode().map(|_| alg)?;
-        let out_kind = styled_pixel_output(style.format, return_mask, alg.is_colorized_rgba())?;
+        gpu_alg.gpu_mode()?;
+        let out_kind = styled_pixel_output(style.format, return_mask, gpu_alg.is_colorized_rgba())?;
+        let gpu_formula = if gpu_alg.is_colorized_rgba() && color_formula.is_some() {
+            Some(Self::translate_color_formula(color_formula)?)
+        } else {
+            None
+        };
         let readback_bytes = match out_kind {
             GpuPixelOutput::IndexedU8 => dst_w * dst_h,
             GpuPixelOutput::Rgba8 => dst_w * dst_h * 4,
         };
-        let op = match gpu_mode {
-            GpuColormapMode::Lanczos3 => GpuOp::DemHornLanczos3,
-            _ => GpuOp::DemHornCubic,
-        };
+        let op = dem_policy_op(gpu_alg, gpu_mode);
         let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
             cache_key,
             src,
@@ -1801,6 +2388,77 @@ impl GpuBackend {
                 rescale_min: style.rescale_min,
                 rescale_max: style.rescale_max,
                 lut_u32,
+                formula: gpu_formula,
+                output: out_kind.into(),
+            },
+            out_kind,
+            dst_w,
+            dst_h,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_bbox_dem_from_expr(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        prog: &ExprProgram,
+        alg: DemAlgorithm,
+        pixel_size_x_m: f32,
+        pixel_size_y_m: f32,
+        style: &SingleBandStyle,
+        rgb_lut: &[[u8; 3]; 256],
+        color_formula: Option<&ColorFormula>,
+        return_mask: bool,
+        active: usize,
+    ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
+        let gpu_mode = map_resample_on(style.resample, &coords)?;
+        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        if dst_w == 0 || dst_h == 0 || srcs.is_empty() || srcs.len() > 8 {
+            return None;
+        }
+        let gpu_alg = alg.resolve_for_pixel_size(0.5 * (pixel_size_x_m as f64 + pixel_size_y_m as f64));
+        if gpu_alg.is_pointwise_terrain() {
+            return None;
+        }
+        gpu_alg.gpu_mode()?;
+        let instrs = Self::compile_expr_to_gpu(prog)?;
+        let out_kind = styled_pixel_output(style.format, return_mask, gpu_alg.is_colorized_rgba())?;
+        let gpu_formula = if gpu_alg.is_colorized_rgba() && color_formula.is_some() {
+            Some(Self::translate_color_formula(color_formula)?)
+        } else {
+            None
+        };
+        let readback_bytes = match out_kind {
+            GpuPixelOutput::IndexedU8 => dst_w * dst_h,
+            GpuPixelOutput::Rgba8 => dst_w * dst_h * 4,
+        };
+        let op = dem_policy_op(gpu_alg, gpu_mode);
+        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
+            cache_key,
+            srcs,
+            op,
+            dst_w * dst_h,
+            coord_upload_bytes,
+            readback_bytes,
+            active,
+        )?;
+        let lut_u32 = pack_rgb_lut(rgb_lut);
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        Some((
+            CoalescedJob::TerrainFromExpr {
+                slab,
+                plan,
+                mode: gpu_mode,
+                instrs,
+                alg: gpu_alg,
+                pixel_size_x_m,
+                pixel_size_y_m,
+                rescale_min: style.rescale_min,
+                rescale_max: style.rescale_max,
+                lut_u32,
+                formula: gpu_formula,
                 output: out_kind.into(),
             },
             out_kind,
@@ -1814,9 +2472,7 @@ impl GpuBackend {
     #[allow(clippy::too_many_arguments)]
     fn try_render_bbox_dem_with_lut(
         &self,
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         alg: DemAlgorithm,
@@ -1828,7 +2484,7 @@ impl GpuBackend {
     ) -> Option<Bytes> {
         let (active, _guard) = self.enter_in_flight();
         let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_dem(
-            source_slab_key(cog_id, ifd_idx, band0, src),
+            cache_key,
             coords,
             src,
             alg,
@@ -1836,11 +2492,558 @@ impl GpuBackend {
             pixel_size_y_m,
             style,
             rgb_lut,
+            None,
             return_mask,
             active,
         )?;
         self.submit_styled(job, out_kind, dst_w, dst_h, style, rgb_lut, return_mask)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_dem_shaded_relief(
+        &self,
+        cache_key: Option<SlabKey>,
+        coords: BboxCoordSource<'_>,
+        src: &BandSource<'_>,
+        alg: DemAlgorithm,
+        pixel_size_x_m: f32,
+        pixel_size_y_m: f32,
+        style: &SingleBandStyle,
+        rgb_lut: &[[u8; 3]; 256],
+        color_formula: Option<&ColorFormula>,
+        return_mask: bool,
+    ) -> Option<Bytes> {
+        let (active, _guard) = self.enter_in_flight();
+        let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_dem(
+            cache_key,
+            coords,
+            src,
+            alg,
+            pixel_size_x_m,
+            pixel_size_y_m,
+            style,
+            rgb_lut,
+            color_formula,
+            return_mask,
+            active,
+        )?;
+        self.submit_styled(job, out_kind, dst_w, dst_h, style, rgb_lut, return_mask)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_dem_from_expr_with_lut(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        prog: &ExprProgram,
+        alg: DemAlgorithm,
+        pixel_size_x_m: f32,
+        pixel_size_y_m: f32,
+        style: &SingleBandStyle,
+        rgb_lut: &[[u8; 3]; 256],
+        color_formula: Option<&ColorFormula>,
+        return_mask: bool,
+    ) -> Option<Bytes> {
+        let (active, _guard) = self.enter_in_flight();
+        let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_dem_from_expr(
+            cache_key,
+            coords,
+            srcs,
+            prog,
+            alg,
+            pixel_size_x_m,
+            pixel_size_y_m,
+            style,
+            rgb_lut,
+            color_formula,
+            return_mask,
+            active,
+        )?;
+        self.submit_styled(job, out_kind, dst_w, dst_h, style, rgb_lut, return_mask)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_dem_shaded_relief_f32(
+        &self,
+        cache_key: Option<SlabKey>,
+        coords: BboxCoordSource<'_>,
+        src: &BandSource<'_>,
+        alg: DemAlgorithm,
+        pixel_size_x_m: f32,
+        pixel_size_y_m: f32,
+        style: &SingleBandStyle,
+        rgb_lut: &[[u8; 3]; 256],
+    ) -> Option<Bytes> {
+        if !matches!(alg, DemAlgorithm::ShadedRelief { .. }) {
+            return None;
+        }
+        let gpu_mode = map_resample_on(style.resample, &coords)?;
+        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        if dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        let op = match gpu_mode {
+            GpuColormapMode::Lanczos3 => GpuOp::DemHornLanczos3,
+            _ => GpuOp::DemHornCubic,
+        };
+        let (active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
+            cache_key,
+            src,
+            op,
+            dst_w * dst_h,
+            coord_upload_bytes,
+            dst_w * dst_h * 12,
+            active,
+        )?;
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let raw = self
+            .coalescer
+            .submit(CoalescedJob::Terrain {
+                slab,
+                plan,
+                mode: gpu_mode,
+                alg,
+                pixel_size_x_m,
+                pixel_size_y_m,
+                rescale_min: style.rescale_min,
+                rescale_max: style.rescale_max,
+                lut_u32: pack_rgb_lut(rgb_lut),
+                formula: None,
+                output: CoalescedOutput::RawF32,
+            })
+            .ok()?;
+        Some(Bytes::from(raw))
+    }
+
+    fn translate_speckle_post(post: Option<SpectralExpr>) -> Option<GpuSpecklePost> {
+        match post {
+            None => Some(GpuSpecklePost::None),
+            Some(SpectralExpr::SarRgb) => Some(GpuSpecklePost::SarRgb),
+            Some(expr) => Some(GpuSpecklePost::Expr(Self::compile_spectral_to_gpu(expr)?)),
+        }
+    }
+
+    fn speckle_out_channels(num_bands: usize, post: Option<SpectralExpr>) -> usize {
+        if matches!(post, Some(SpectralExpr::SarRgb)) || (post.is_none() && num_bands >= 3) {
+            3
+        } else if post.is_none() {
+            num_bands
+        } else {
+            1
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_bbox_speckle_lut(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        algorithm: SpeckleAlgorithm,
+        post: Option<SpectralExpr>,
+        style: &SingleBandStyle,
+        rgb_lut: &[[u8; 3]; 256],
+        return_mask: bool,
+        active: usize,
+    ) -> Option<(CoalescedJob, GpuPixelOutput, usize, usize)> {
+        let gpu_mode = map_resample_on(style.resample, &coords)?;
+        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        if dst_w == 0
+            || dst_h == 0
+            || srcs.is_empty()
+            || srcs.len() > 8
+            || Self::speckle_out_channels(srcs.len(), post) != 1
+        {
+            return None;
+        }
+        let gpu_post = Self::translate_speckle_post(post)?;
+        let out_kind = styled_pixel_output(style.format, return_mask, false)?;
+        let readback_bytes = match out_kind {
+            GpuPixelOutput::IndexedU8 => dst_w * dst_h,
+            GpuPixelOutput::Rgba8 => dst_w * dst_h * 4,
+        };
+        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
+            cache_key,
+            srcs,
+            GpuOp::SpeckleWindowed,
+            dst_w * dst_h * srcs.len(),
+            coord_upload_bytes,
+            readback_bytes,
+            active,
+        )?;
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        Some((
+            CoalescedJob::Speckle {
+                slab,
+                plan,
+                mode: gpu_mode,
+                alg: algorithm,
+                post: gpu_post,
+                rescale_min: [style.rescale_min; 3],
+                rescale_max: [style.rescale_max; 3],
+                lut_u32: pack_rgb_lut(rgb_lut),
+                formula: GpuColorFormula {
+                    rgb_lut: None,
+                    saturation: None,
+                },
+                output: out_kind.into(),
+            },
+            out_kind,
+            dst_w,
+            dst_h,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_bbox_speckle_rgb(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        algorithm: SpeckleAlgorithm,
+        post: Option<SpectralExpr>,
+        style: &RgbStyle,
+        color_formula: Option<&ColorFormula>,
+        active: usize,
+    ) -> Option<(CoalescedJob, usize, usize)> {
+        let gpu_mode = map_resample_on(style.resample, &coords)?;
+        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        let out_ch = Self::speckle_out_channels(srcs.len(), post);
+        if dst_w == 0
+            || dst_h == 0
+            || srcs.is_empty()
+            || srcs.len() > 8
+            || out_ch != 3
+            || !is_rgba_format(style.format)
+        {
+            return None;
+        }
+        let gpu_post = Self::translate_speckle_post(post)?;
+        let gpu_formula = Self::translate_color_formula(color_formula)?;
+        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
+            cache_key,
+            srcs,
+            GpuOp::SpeckleWindowed,
+            dst_w * dst_h * srcs.len(),
+            coord_upload_bytes,
+            dst_w * dst_h * 4,
+            active,
+        )?;
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        Some((
+            CoalescedJob::Speckle {
+                slab,
+                plan,
+                mode: gpu_mode,
+                alg: algorithm,
+                post: gpu_post,
+                rescale_min: style.rescale_min,
+                rescale_max: style.rescale_max,
+                lut_u32: [0u32; 256],
+                formula: gpu_formula,
+                output: CoalescedOutput::Rgba8,
+            },
+            dst_w,
+            dst_h,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_bbox_speckle_f32(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        algorithm: SpeckleAlgorithm,
+        post: Option<SpectralExpr>,
+        resample: ResampleMode,
+        active: usize,
+    ) -> Option<(CoalescedJob, usize, usize)> {
+        let gpu_mode = map_resample_on(resample, &coords)?;
+        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        if dst_w == 0 || dst_h == 0 || srcs.is_empty() || srcs.len() > 8 {
+            return None;
+        }
+        let gpu_post = Self::translate_speckle_post(post)?;
+        let out_ch = Self::speckle_out_channels(srcs.len(), post);
+        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
+            cache_key,
+            srcs,
+            GpuOp::SpeckleWindowed,
+            dst_w * dst_h * srcs.len(),
+            coord_upload_bytes,
+            dst_w * dst_h * out_ch * 4,
+            active,
+        )?;
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        Some((
+            CoalescedJob::Speckle {
+                slab,
+                plan,
+                mode: gpu_mode,
+                alg: algorithm,
+                post: gpu_post,
+                rescale_min: [0.0; 3],
+                rescale_max: [1.0; 3],
+                lut_u32: [0u32; 256],
+                formula: GpuColorFormula {
+                    rgb_lut: None,
+                    saturation: None,
+                },
+                output: CoalescedOutput::RawF32,
+            },
+            dst_w,
+            dst_h,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_speckle_with_lut(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        algorithm: SpeckleAlgorithm,
+        post: Option<SpectralExpr>,
+        style: &SingleBandStyle,
+        rgb_lut: &[[u8; 3]; 256],
+        return_mask: bool,
+    ) -> Option<Bytes> {
+        let (active, _guard) = self.enter_in_flight();
+        let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_speckle_lut(
+            cache_key, coords, srcs, algorithm, post, style, rgb_lut, return_mask, active,
+        )?;
+        self.submit_styled(job, out_kind, dst_w, dst_h, style, rgb_lut, return_mask)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_speckle_rgb(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        algorithm: SpeckleAlgorithm,
+        post: Option<SpectralExpr>,
+        style: &RgbStyle,
+        color_formula: Option<&ColorFormula>,
+        return_mask: bool,
+    ) -> Option<Bytes> {
+        let (active, _guard) = self.enter_in_flight();
+        let (job, dst_w, dst_h) = self.prepare_bbox_speckle_rgb(
+            cache_key,
+            coords,
+            srcs,
+            algorithm,
+            post,
+            style,
+            color_formula,
+            active,
+        )?;
+        self.submit_rgba(job, dst_w, dst_h, style.format, return_mask)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_speckle_f32(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        algorithm: SpeckleAlgorithm,
+        post: Option<SpectralExpr>,
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        let (active, _guard) = self.enter_in_flight();
+        let (job, _dst_w, _dst_h) = self.prepare_bbox_speckle_f32(
+            cache_key, coords, srcs, algorithm, post, resample, active,
+        )?;
+        let raw = self.coalescer.submit(job).ok()?;
+        Some(Bytes::from(raw))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_speckle_stats(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        algorithm: SpeckleAlgorithm,
+        post: Option<SpectralExpr>,
+        resample: ResampleMode,
+        num_bins: usize,
+        hist_range: Option<(f64, f64)>,
+        percentiles: &[f64],
+    ) -> Option<GpuBandStats> {
+        let gpu_mode = map_resample_on(resample, &coords)?;
+        let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
+        if dst_w == 0
+            || dst_h == 0
+            || srcs.is_empty()
+            || srcs.len() > 8
+            || Self::speckle_out_channels(srcs.len(), post) != 1
+            || dst_w.saturating_mul(dst_h) < self.fused_stats_min_pixels()
+        {
+            return None;
+        }
+        let gpu_post = Self::translate_speckle_post(post)?;
+        let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
+        let (_active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.resolve_multiband_slab(cache_key, warm_slab, srcs)?;
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        self.submit_fused_stats(
+            CoalescedJob::Speckle {
+                slab,
+                plan,
+                mode: gpu_mode,
+                alg: algorithm,
+                post: gpu_post,
+                rescale_min: [0.0; 3],
+                rescale_max: [1.0; 3],
+                lut_u32: [0u32; 256],
+                formula: GpuColorFormula {
+                    rgb_lut: None,
+                    saturation: None,
+                },
+                output: CoalescedOutput::RawF32,
+            },
+            dst_w * dst_h,
+            num_bins,
+            hist_range,
+            percentiles,
+        )
+    }
+
+    /// Attempt GPU-accelerated SAR speckle tile rendering (non-blocking async coalesced).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_render_speckle<const N: usize>(
+        &self,
+        cog_id: u64,
+        ifd_idx: usize,
+        bands_1based: &[u16],
+        plan: &CoordPlan<N>,
+        srcs: &[BandSource<'_>],
+        algorithm: SpeckleAlgorithm,
+        post: Option<SpectralExpr>,
+        single_style: &SingleBandStyle,
+        rgb_style: Option<&RgbStyle>,
+    ) -> Option<Bytes> {
+        if srcs.is_empty() || srcs.len() > 8 || srcs.iter().all(|s| s.all_nodata) {
+            return None;
+        }
+        let cache_key = if cog_id != 0 {
+            Self::multiband_key(cog_id, ifd_idx, bands_1based, srcs)
+        } else {
+            None
+        };
+        let coords = BboxCoordSource::from_coord_plan(plan);
+        let out_ch = Self::speckle_out_channels(srcs.len(), post);
+        let (active, _guard) = self.enter_in_flight();
+
+        if single_style.format == OutputFormat::RawF32 {
+            let (job, _, _) = self.prepare_bbox_speckle_f32(
+                cache_key,
+                coords,
+                srcs,
+                algorithm,
+                post,
+                single_style.resample,
+                active,
+            )?;
+            return self.submit_coalesced_async(job).await.map(Bytes::from);
+        }
+        if out_ch == 1 {
+            let rgb_lut = &single_style.colormap.lut().rgb;
+            let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_speckle_lut(
+                cache_key,
+                coords,
+                srcs,
+                algorithm,
+                post,
+                single_style,
+                rgb_lut,
+                true,
+                active,
+            )?;
+            return self
+                .submit_styled_async(job, out_kind, dst_w, dst_h, single_style, rgb_lut, true)
+                .await;
+        }
+        if out_ch == 3 {
+            let fallback = RgbStyle {
+                rescale_min: [single_style.rescale_min; 3],
+                rescale_max: [single_style.rescale_max; 3],
+                resample: single_style.resample,
+                format: single_style.format,
+            };
+            let style = rgb_style.unwrap_or(&fallback);
+            let (job, dst_w, dst_h) = self.prepare_bbox_speckle_rgb(
+                cache_key, coords, srcs, algorithm, post, style, None, active,
+            )?;
+            return self
+                .submit_rgba_async(job, dst_w, dst_h, style.format, true)
+                .await;
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_dem_from_expr_shaded_relief_f32(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        prog: &ExprProgram,
+        alg: DemAlgorithm,
+        pixel_size_x_m: f32,
+        pixel_size_y_m: f32,
+        style: &SingleBandStyle,
+        rgb_lut: &[[u8; 3]; 256],
+    ) -> Option<Bytes> {
+        if !matches!(alg, DemAlgorithm::ShadedRelief { .. }) || srcs.is_empty() || srcs.len() > 8 {
+            return None;
+        }
+        let instrs = Self::compile_expr_to_gpu(prog)?;
+        let gpu_mode = map_resample_on(style.resample, &coords)?;
+        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        if dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        let op = match gpu_mode {
+            GpuColormapMode::Lanczos3 => GpuOp::DemHornLanczos3,
+            _ => GpuOp::DemHornCubic,
+        };
+        let (active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
+            cache_key,
+            srcs,
+            op,
+            dst_w * dst_h,
+            coord_upload_bytes,
+            dst_w * dst_h * 12,
+            active,
+        )?;
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let raw = self
+            .coalescer
+            .submit(CoalescedJob::TerrainFromExpr {
+                slab,
+                plan,
+                mode: gpu_mode,
+                instrs,
+                alg,
+                pixel_size_x_m,
+                pixel_size_y_m,
+                rescale_min: style.rescale_min,
+                rescale_max: style.rescale_max,
+                lut_u32: pack_rgb_lut(rgb_lut),
+                formula: None,
+                output: CoalescedOutput::RawF32,
+            })
+            .ok()?;
+        Some(Bytes::from(raw))
+    }
+
 
     #[allow(clippy::too_many_arguments)]
     fn prepare_bbox_terrain(
@@ -1854,12 +3057,7 @@ impl GpuBackend {
         active: usize,
     ) -> Option<(CoalescedJob, usize, usize)> {
         let gpu_mode = map_resample_on(resample, &coords)?;
-        let gpu_alg = if algorithm.is_terrain_rgb_encoding() {
-            algorithm
-        } else {
-            return None;
-        };
-        if !is_rgba_format(format) {
+        if !algorithm.is_pointwise_terrain() || !is_rgba_format(format) {
             return None;
         }
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
@@ -1880,17 +3078,23 @@ impl GpuBackend {
             active,
         )?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let lut_u32 = if algorithm.is_contours() {
+            pack_rgb_lut(&ColormapName::Terrain.lut().rgb)
+        } else {
+            [0u32; 256]
+        };
         Some((
             CoalescedJob::Terrain {
                 slab,
                 plan,
                 mode: gpu_mode,
-                alg: gpu_alg,
+                alg: algorithm,
                 pixel_size_x_m: 30.0,
                 pixel_size_y_m: 30.0,
                 rescale_min: 0.0,
                 rescale_max: 255.0,
-                lut_u32: [0u32; 256],
+                lut_u32,
+                formula: None,
                 output: CoalescedOutput::Rgba8,
             },
             dst_w,
@@ -1898,14 +3102,72 @@ impl GpuBackend {
         ))
     }
 
-    /// Attempt GPU-accelerated Terrarium / TerrainRGB rendering for `/cog/preview` & `/cog/bbox`
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_bbox_terrain_from_expr(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        prog: &ExprProgram,
+        algorithm: DemAlgorithm,
+        resample: ResampleMode,
+        format: OutputFormat,
+        active: usize,
+    ) -> Option<(CoalescedJob, usize, usize)> {
+        let gpu_mode = map_resample_on(resample, &coords)?;
+        if !algorithm.is_pointwise_terrain() || !is_rgba_format(format) || srcs.is_empty() || srcs.len() > 8 {
+            return None;
+        }
+        let instrs = Self::compile_expr_to_gpu(prog)?;
+        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        if dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        let op = match gpu_mode {
+            GpuColormapMode::Lanczos3 => GpuOp::ResampleLanczos3,
+            _ => GpuOp::DemTerrainRgbCubic,
+        };
+        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
+            cache_key,
+            srcs,
+            op,
+            dst_w * dst_h,
+            coord_upload_bytes,
+            dst_w * dst_h * 4,
+            active,
+        )?;
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let lut_u32 = if algorithm.is_contours() {
+            pack_rgb_lut(&ColormapName::Terrain.lut().rgb)
+        } else {
+            [0u32; 256]
+        };
+        Some((
+            CoalescedJob::TerrainFromExpr {
+                slab,
+                plan,
+                mode: gpu_mode,
+                instrs,
+                alg: algorithm,
+                pixel_size_x_m: 30.0,
+                pixel_size_y_m: 30.0,
+                rescale_min: 0.0,
+                rescale_max: 255.0,
+                lut_u32,
+                formula: None,
+                output: CoalescedOutput::Rgba8,
+            },
+            dst_w,
+            dst_h,
+        ))
+    }
+
+    /// Attempt GPU-accelerated Terrarium / TerrainRGB / Contours rendering for `/cog/preview` & `/cog/bbox`
     /// (sync, for `spawn_blocking` callers).
     #[allow(clippy::too_many_arguments)]
     fn try_render_bbox_terrain(
         &self,
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         algorithm: DemAlgorithm,
@@ -1915,7 +3177,7 @@ impl GpuBackend {
     ) -> Option<Bytes> {
         let (active, _guard) = self.enter_in_flight();
         let (job, dst_w, dst_h) = self.prepare_bbox_terrain(
-            source_slab_key(cog_id, ifd_idx, band0, src),
+            cache_key,
             coords,
             src,
             algorithm,
@@ -1924,6 +3186,172 @@ impl GpuBackend {
             active,
         )?;
         self.submit_rgba(job, dst_w, dst_h, format, return_mask)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_terrain_from_expr(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        prog: &ExprProgram,
+        algorithm: DemAlgorithm,
+        resample: ResampleMode,
+        format: OutputFormat,
+        return_mask: bool,
+    ) -> Option<Bytes> {
+        let (active, _guard) = self.enter_in_flight();
+        let (job, dst_w, dst_h) = self.prepare_bbox_terrain_from_expr(
+            cache_key, coords, srcs, prog, algorithm, resample, format, active,
+        )?;
+        self.submit_rgba(job, dst_w, dst_h, format, return_mask)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_terrain_f32(
+        &self,
+        cache_key: Option<SlabKey>,
+        coords: BboxCoordSource<'_>,
+        src: &BandSource<'_>,
+        algorithm: DemAlgorithm,
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        let gpu_mode = map_resample_on(resample, &coords)?;
+        if !algorithm.is_pointwise_terrain() {
+            return None;
+        }
+        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        if dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        let op = match gpu_mode {
+            GpuColormapMode::Lanczos3 => GpuOp::ResampleLanczos3,
+            _ => GpuOp::DemTerrainRgbCubic,
+        };
+        let (active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
+            cache_key,
+            src,
+            op,
+            dst_w * dst_h,
+            coord_upload_bytes,
+            dst_w * dst_h * 12,
+            active,
+        )?;
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let lut_u32 = if algorithm.is_contours() {
+            pack_rgb_lut(&ColormapName::Terrain.lut().rgb)
+        } else {
+            [0u32; 256]
+        };
+        let raw = self
+            .coalescer
+            .submit(CoalescedJob::Terrain {
+                slab,
+                plan,
+                mode: gpu_mode,
+                alg: algorithm,
+                pixel_size_x_m: 30.0,
+                pixel_size_y_m: 30.0,
+                rescale_min: 0.0,
+                rescale_max: 255.0,
+                lut_u32,
+                formula: None,
+                output: CoalescedOutput::RawF32,
+            })
+            .ok()?;
+        Some(Bytes::from(raw))
+    }
+
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_terrain_from_expr_f32(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        prog: &ExprProgram,
+        algorithm: DemAlgorithm,
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        let gpu_mode = map_resample_on(resample, &coords)?;
+        if !algorithm.is_pointwise_terrain() || srcs.is_empty() || srcs.len() > 8 {
+            return None;
+        }
+        let instrs = Self::compile_expr_to_gpu(prog)?;
+        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        if dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        let op = match gpu_mode {
+            GpuColormapMode::Lanczos3 => GpuOp::ResampleLanczos3,
+            _ => GpuOp::DemTerrainRgbCubic,
+        };
+        let (active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
+            cache_key,
+            srcs,
+            op,
+            dst_w * dst_h,
+            coord_upload_bytes,
+            dst_w * dst_h * 12,
+            active,
+        )?;
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let lut_u32 = if algorithm.is_contours() {
+            pack_rgb_lut(&ColormapName::Terrain.lut().rgb)
+        } else {
+            [0u32; 256]
+        };
+        let raw = self
+            .coalescer
+            .submit(CoalescedJob::TerrainFromExpr {
+                slab,
+                plan,
+                mode: gpu_mode,
+                instrs,
+                alg: algorithm,
+                pixel_size_x_m: 30.0,
+                pixel_size_y_m: 30.0,
+                rescale_min: 0.0,
+                rescale_max: 255.0,
+                lut_u32,
+                formula: None,
+                output: CoalescedOutput::RawF32,
+            })
+            .ok()?;
+        Some(Bytes::from(raw))
+    }
+
+
+    /// Attempt GPU-accelerated single-band tile rendering with an explicit [`SlabKey`].
+    pub async fn try_render_single_band_with_key<const N: usize>(
+        &self,
+        cache_key: Option<SlabKey>,
+        plan: &CoordPlan<N>,
+        src: &BandSource<'_>,
+        style: &SingleBandStyle,
+    ) -> Option<Bytes> {
+        let coords = BboxCoordSource::from_coord_plan(plan);
+        let (active, _guard) = self.enter_in_flight();
+        let rgb_lut = &style.colormap.lut().rgb;
+        let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_single_band(
+            cache_key, coords, src, style, rgb_lut, true, active,
+        )?;
+        self.submit_styled_async(job, out_kind, dst_w, dst_h, style, rgb_lut, true)
+            .await
+    }
+
+    /// Attempt GPU-accelerated raw float32 tile rendering with an explicit [`SlabKey`].
+    pub async fn try_render_single_band_f32_with_key<const N: usize>(
+        &self,
+        cache_key: Option<SlabKey>,
+        plan: &CoordPlan<N>,
+        src: &BandSource<'_>,
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        let coords = BboxCoordSource::from_coord_plan(plan);
+        self.try_render_bbox_single_band_f32(cache_key, coords, src, resample)
     }
 
     /// Attempt GPU-accelerated single-band tile rendering (non-blocking async coalesced).
@@ -1939,13 +3367,8 @@ impl GpuBackend {
         src: &BandSource<'_>,
         style: &SingleBandStyle,
     ) -> Option<Bytes> {
-        let coords = BboxCoordSource::from_coord_plan(plan);
-        let (active, _guard) = self.enter_in_flight();
-        let rgb_lut = &style.colormap.lut().rgb;
-        let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_single_band(
-            cog_id, ifd_idx, band0, coords, src, style, rgb_lut, true, active,
-        )?;
-        self.submit_styled_async(job, out_kind, dst_w, dst_h, style, rgb_lut, true)
+        let cache_key = Self::cog_slab_key(cog_id, ifd_idx, band0, src);
+        self.try_render_single_band_with_key(cache_key, plan, src, style)
             .await
     }
 
@@ -1978,6 +3401,7 @@ impl GpuBackend {
             pixel_size_m,
             style,
             rgb_lut,
+            None,
             true,
             active,
         )?;
@@ -1985,7 +3409,40 @@ impl GpuBackend {
             .await
     }
 
-    /// Attempt GPU-accelerated `Terrarium` / `TerrainRgb` tile rendering (non-blocking async coalesced).
+    /// Attempt GPU-accelerated VRAM-only `ExprVM -> DEM` tile rendering (non-blocking async coalesced).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_render_dem_from_expr<const N: usize>(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        plan: &CoordPlan<N>,
+        srcs: &[BandSource<'_>],
+        prog: &ExprProgram,
+        alg: DemAlgorithm,
+        pixel_size_m: f32,
+        style: &SingleBandStyle,
+    ) -> Option<Bytes> {
+        let coords = BboxCoordSource::from_coord_plan(plan);
+        let (active, _guard) = self.enter_in_flight();
+        let rgb_lut = &style.colormap.lut().rgb;
+        let (job, out_kind, dst_w, dst_h) = self.prepare_bbox_dem_from_expr(
+            cache_key,
+            coords,
+            srcs,
+            prog,
+            alg,
+            pixel_size_m,
+            pixel_size_m,
+            style,
+            rgb_lut,
+            None,
+            true,
+            active,
+        )?;
+        self.submit_styled_async(job, out_kind, dst_w, dst_h, style, rgb_lut, true)
+            .await
+    }
+
+    /// Attempt GPU-accelerated `Terrarium` / `TerrainRgb` / `Contours` tile rendering (non-blocking async coalesced).
     /// Pass `source_id = None` for derived planes (e.g. band-math outputs) that have no
     /// `(cog_id, ifd_idx, band0)` slab-cache identity.
     #[allow(clippy::too_many_arguments)]
@@ -2006,6 +3463,26 @@ impl GpuBackend {
             source_id.and_then(|(cog_id, ifd_idx, band0)| source_slab_key(cog_id, ifd_idx, band0, src));
         let (job, dst_w, dst_h) = self.prepare_bbox_terrain(
             cache_key, coords, src, algorithm, resample, format, active,
+        )?;
+        self.submit_rgba_async(job, dst_w, dst_h, format, true).await
+    }
+
+    /// Attempt GPU-accelerated VRAM-only `ExprVM -> Terrain` tile rendering (non-blocking async coalesced).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_render_terrain_from_expr<const N: usize>(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        plan: &CoordPlan<N>,
+        srcs: &[BandSource<'_>],
+        prog: &ExprProgram,
+        algorithm: DemAlgorithm,
+        resample: ResampleMode,
+        format: OutputFormat,
+    ) -> Option<Bytes> {
+        let coords = BboxCoordSource::from_coord_plan(plan);
+        let (active, _guard) = self.enter_in_flight();
+        let (job, dst_w, dst_h) = self.prepare_bbox_terrain_from_expr(
+            cache_key, coords, srcs, prog, algorithm, resample, format, active,
         )?;
         self.submit_rgba_async(job, dst_w, dst_h, format, true).await
     }
@@ -2074,7 +3551,13 @@ impl GpuBackend {
                 | Op::Shr
                 | Op::Bit => GpuInstr::op(opcode),
                 Op::In(n) => GpuInstr::op_u32(opcode, n as u32),
-                Op::Median(_) | Op::Std(_) | Op::Var(_) => return None,
+                Op::IsFinite
+                | Op::IsNan
+                | Op::IsInf
+                | Op::Median(_)
+                | Op::Std(_)
+                | Op::Var(_)
+                | Op::LoadStage(_) => return None,
             };
             out.push(ins);
         }
@@ -2083,24 +3566,32 @@ impl GpuBackend {
 
     /// Translate a compiled `cogzilla-kernel::ExprProgram` into GPU WGSL VM bytecode.
     pub fn compile_expr_to_gpu(prog: &ExprProgram) -> Option<Vec<GpuInstr>> {
-        if prog.used_bands.len() > 8 {
+        if prog.used_bands.len() > 8 || prog.halo_pixels() > 0 {
             return None;
         }
         Self::compile_ops_to_gpu(&prog.ops)
     }
 
     /// Build a cache key for a single-COG multi-band `GpuMultiBandSlab` when all band sources
-    /// share identical tile-grid geometry and have no per-request nodata/scale overrides.
+    /// share identical tile-grid geometry (folding any per-band `scale_offset` / `nodata_override`
+    /// into `dataset_id` and preserving full 32-bit `tx0`/`ty0`/`grid_w`/`grid_h`).
     pub fn multiband_key(
         cog_id: u64,
         ifd_idx: usize,
         bands_1based: &[u16],
         srcs: &[BandSource<'_>],
     ) -> Option<MultiBandSlabKey> {
-        if srcs.is_empty() || srcs.len() > 8 || bands_1based.len() != srcs.len() {
+        if srcs.is_empty()
+            || srcs.len() > 8
+            || bands_1based.len() != srcs.len()
+            || ifd_idx > u16::MAX as usize
+        {
             return None;
         }
         let s0 = &srcs[0];
+        if s0.grid_w == 0 || s0.grid_h == 0 {
+            return None;
+        }
         for s in srcs {
             if s.tx0 != s0.tx0
                 || s.ty0 != s0.ty0
@@ -2108,10 +3599,6 @@ impl GpuBackend {
                 || s.grid_h != s0.grid_h
                 || s.tile_w != s0.tile_w
                 || s.tile_h != s0.tile_h
-                || s.nodata_override.is_some()
-                || s.scale_offset.is_some()
-                || s.grid_w >= 256
-                || s.grid_h >= 256
             {
                 return None;
             }
@@ -2120,13 +3607,59 @@ impl GpuBackend {
         for (i, &b) in bands_1based.iter().enumerate() {
             bands[i] = b;
         }
+        let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
         Some(MultiBandSlabKey {
-            dataset_id: cog_id,
+            domain: SlabKey::DOMAIN_COG,
+            dataset_id: fold_cog_overrides(cog_id, &src_refs),
             ifd_idx: ifd_idx as u16,
             num_bands: srcs.len() as u8,
             bands,
-            tx: (s0.tx0 << 8) | (s0.grid_w & 0xff),
-            ty: (s0.ty0 << 8) | (s0.grid_h & 0xff),
+            tx: s0.tx0,
+            ty: s0.ty0,
+            grid_w: s0.grid_w,
+            grid_h: s0.grid_h,
+        })
+    }
+
+    /// Build a collision-free cache key for a Zarr multi-band `GpuMultiBandSlab`.
+    pub fn zarr_multiband_key(
+        zarr: &ZarrGpuSourceKey<'_>,
+        bands_1based: &[u16],
+        srcs: &[BandSource<'_>],
+    ) -> Option<MultiBandSlabKey> {
+        if srcs.is_empty() || srcs.len() > 8 || bands_1based.len() != srcs.len() {
+            return None;
+        }
+        let s0 = &srcs[0];
+        if s0.grid_w == 0 || s0.grid_h == 0 {
+            return None;
+        }
+        for s in srcs {
+            if s.tx0 != s0.tx0
+                || s.ty0 != s0.ty0
+                || s.grid_w != s0.grid_w
+                || s.grid_h != s0.grid_h
+                || s.tile_w != s0.tile_w
+                || s.tile_h != s0.tile_h
+            {
+                return None;
+            }
+        }
+        let mut bands = [0u16; 8];
+        for (i, &b) in bands_1based.iter().enumerate() {
+            bands[i] = b;
+        }
+        let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
+        Some(MultiBandSlabKey {
+            domain: SlabKey::DOMAIN_ZARR,
+            dataset_id: zarr_dataset_id(zarr, &src_refs),
+            ifd_idx: 0,
+            num_bands: srcs.len() as u8,
+            bands,
+            tx: s0.tx0,
+            ty: s0.ty0,
+            grid_w: s0.grid_w,
+            grid_h: s0.grid_h,
         })
     }
 
@@ -2164,8 +3697,7 @@ impl GpuBackend {
         srcs: &[BandSource<'_>],
     ) -> Option<(Arc<cogzilla_gpu::GpuMultiBandSlab>, u32, u32)> {
         if let Some(slab) = warm_slab {
-            let bc = srcs[0].tx0.checked_mul(srcs[0].tile_w)?;
-            let br = srcs[0].ty0.checked_mul(srcs[0].tile_h)?;
+            let (bc, br, _, _) = stitch_band_source_geom(&srcs[0])?;
             return Some((slab, bc, br));
         }
         let (base_col, base_row, w, h) = stitch_band_source_geom(&srcs[0])?;
@@ -2467,10 +3999,248 @@ impl GpuBackend {
                 ],
                 formula: gpu_formula,
                 lupton: lupton_pair,
+                output: CoalescedOutput::Rgba8,
             },
             dst_w,
             dst_h,
         ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_lupton_rgb_f32(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>; 3],
+        params: &LuptonParams,
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        let gpu_mode = map_resample_on(resample, &coords)?;
+        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        if dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        let (active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
+            cache_key,
+            srcs,
+            multiband_policy_op(gpu_mode),
+            dst_w * dst_h,
+            coord_upload_bytes,
+            dst_w * dst_h * 12,
+            active,
+        )?;
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let raw = self
+            .coalescer
+            .submit(CoalescedJob::Rgb {
+                slab,
+                plan,
+                mode: gpu_mode,
+                rescale_min: params.minimum,
+                rescale_max: [0.0; 3],
+                nodata_fill: [
+                    srcs[0].nodata_fill(),
+                    srcs[1].nodata_fill(),
+                    srcs[2].nodata_fill(),
+                ],
+                formula: GpuColorFormula {
+                    rgb_lut: None,
+                    saturation: None,
+                },
+                lupton: Some([params.q, params.stretch]),
+                output: CoalescedOutput::RawF32,
+            })
+            .ok()?;
+        Some(Bytes::from(raw))
+    }
+
+    /// Dual-`CoordPlan` GPU pansharpening across `(ms_coords, ms_srcs)` (`3..=4` bands) and
+    /// independent `(pan_coords, pan_src)` (`1` PAN band), supporting visual (`Rgba8`/`Jpeg`) and
+    /// 3-plane planar `RawF32` / `.npy` outputs in a single `CommandEncoder`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_render_pansharpen_dual(
+        &self,
+        ms_cache_key: Option<MultiBandSlabKey>,
+        ms_coords: BboxCoordSource<'_>,
+        ms_srcs: &[BandSource<'_>],
+        pan_cog_id: u64,
+        pan_ifd_idx: usize,
+        pan_band0: u16,
+        pan_coords: BboxCoordSource<'_>,
+        pan_src: &BandSource<'_>,
+        params: &PansharpenParams,
+        ms_resample: ResampleMode,
+        pan_resample: ResampleMode,
+        rescale_min: [f32; 3],
+        rescale_max: [f32; 3],
+        format: OutputFormat,
+        color_formula: Option<&ColorFormula>,
+        return_mask: bool,
+    ) -> Option<Bytes> {
+        let expected_ms = if params.has_nir { 4 } else { 3 };
+        if ms_srcs.len() != expected_ms {
+            return None;
+        }
+        let ms_mode = map_resample_on(ms_resample, &ms_coords)?;
+        let pan_mode = map_resample_on(pan_resample, &pan_coords)?;
+        let (dst_w, dst_h, ms_coord_bytes) = ms_coords.dims_and_upload_bytes()?;
+        let (pan_w, pan_h, pan_coord_bytes) = pan_coords.dims_and_upload_bytes()?;
+        if dst_w == 0 || dst_h == 0 || dst_w != pan_w || dst_h != pan_h {
+            return None;
+        }
+        let is_float = matches!(format, OutputFormat::RawF32 | OutputFormat::Npy);
+        if !is_float && !is_rgba_format(format) {
+            return None;
+        }
+        let gpu_formula = if is_float {
+            GpuColorFormula {
+                rgb_lut: None,
+                saturation: None,
+            }
+        } else {
+            Self::translate_color_formula(color_formula)?
+        };
+
+        let (active, _guard) = self.enter_in_flight();
+        let warm_ms = ms_cache_key.and_then(|k| self.multi_slab_cache.get(&k));
+        let pan_key = source_slab_key(pan_cog_id, pan_ifd_idx, pan_band0, pan_src);
+        let warm_pan = pan_key.and_then(|k| self.slab_cache.get(&k));
+        let ms_upload: usize = if warm_ms.is_some() {
+            0
+        } else {
+            ms_srcs
+                .iter()
+                .map(|s| Self::estimate_upload_bytes(&None, s))
+                .sum()
+        };
+        let pan_upload = Self::estimate_upload_bytes(&warm_pan, pan_src);
+        let readback_bytes = if is_float {
+            dst_w * dst_h * 12
+        } else if self.fused_jpeg_quality(dst_w, dst_h, format).is_some() {
+            dst_w.div_ceil(16) * dst_h.div_ceil(16) * 192 * 4
+        } else {
+            dst_w * dst_h * 4
+        };
+        let decision = self.policy.decide(&DispatchRequest {
+            op: GpuOp::Pansharpen,
+            dst_pixels: dst_w * dst_h,
+            upload_bytes: ms_upload + pan_upload + ms_coord_bytes + pan_coord_bytes,
+            readback_bytes,
+            batch_size: active.min(32),
+            in_flight: (active - 1) / 32,
+        });
+        if !decision.use_gpu {
+            return None;
+        }
+
+        let (ms_slab, ms_bc, ms_br) = self.resolve_multiband_slab(ms_cache_key, warm_ms, ms_srcs)?;
+        let (pan_slab, pan_bc, pan_br) = self.resolve_source_slab(pan_key, warm_pan, pan_src)?;
+        let ms_plan = to_owned_plan(ms_coords, ms_bc as f32, ms_br as f32);
+        let pan_plan = to_owned_plan(pan_coords, pan_bc as f32, pan_br as f32);
+        let job = CoalescedJob::Pansharpen {
+            ms_slab,
+            ms_plan: Box::new(ms_plan),
+            ms_mode,
+            pan_slab,
+            pan_plan: Box::new(pan_plan),
+            pan_mode,
+            params: *params,
+            rescale_min,
+            rescale_max,
+            formula: gpu_formula,
+            output: if is_float {
+                CoalescedOutput::RawF32
+            } else {
+                CoalescedOutput::Rgba8
+            },
+        };
+        if is_float {
+            let raw = self.coalescer.submit(job).ok()?;
+            Some(Bytes::from(raw))
+        } else {
+            self.submit_rgba(job, dst_w, dst_h, format, return_mask)
+        }
+    }
+
+
+    /// Evaluate Lupton `asinh` RGB stretch on already-sampled 3-band `f32` planes (used by
+    /// `multi_asset` mixed-grid composites for both visual and `.npy`/`.f32` outputs).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_eval_lupton_rgb_planes(
+        &self,
+        planes: [&[f32]; 3],
+        w: usize,
+        h: usize,
+        params: &LuptonParams,
+        format: OutputFormat,
+        color_formula: Option<&ColorFormula>,
+        return_mask: bool,
+    ) -> Option<Bytes> {
+        let is_float = matches!(format, OutputFormat::RawF32 | OutputFormat::Npy);
+        if w == 0 || h == 0 || (!is_float && !is_rgba_format(format)) {
+            return None;
+        }
+        let npix = w.checked_mul(h)?;
+        if planes.iter().any(|p| p.len() < npix) {
+            return None;
+        }
+        let gpu_formula = if is_float {
+            GpuColorFormula {
+                rgb_lut: None,
+                saturation: None,
+            }
+        } else {
+            Self::translate_color_formula(color_formula)?
+        };
+        let (active, _guard) = self.enter_in_flight();
+        let readback_bytes = if is_float { npix * 12 } else { npix * 4 };
+        let decision = self.policy.decide(&DispatchRequest {
+            op: GpuOp::FusedColormapBilinear,
+            dst_pixels: npix,
+            upload_bytes: npix * 12 + (w + h) * 4,
+            readback_bytes,
+            batch_size: active.min(32),
+            in_flight: (active - 1) / 32,
+        });
+        if !decision.use_gpu {
+            return None;
+        }
+        let slab = Arc::new(
+            cogzilla_gpu::GpuMultiBandSlab::upload_bands(
+                &self.ctx.device,
+                &planes,
+                w as u32,
+                h as u32,
+                w as u32,
+            )
+            .ok()?,
+        );
+        let plan = OwnedCoordPlan::Separable1D {
+            u: (0..w).map(|x| x as f32).collect(),
+            v: (0..h).map(|y| y as f32).collect(),
+        };
+        let job = CoalescedJob::Rgb {
+            slab,
+            plan,
+            mode: GpuColormapMode::Nearest,
+            rescale_min: params.minimum,
+            rescale_max: [0.0; 3],
+            nodata_fill: [0.0; 3],
+            formula: gpu_formula,
+            lupton: Some([params.q, params.stretch]),
+            output: if is_float {
+                CoalescedOutput::RawF32
+            } else {
+                CoalescedOutput::Rgba8
+            },
+        };
+        if is_float {
+            let raw = self.coalescer.submit(job).ok()?;
+            Some(Bytes::from(raw))
+        } else {
+            self.submit_rgba(job, w, h, format, return_mask)
+        }
     }
 
     /// Attempt GPU-accelerated 3-band RGB rendering (with optional fused `ColorFormula`:
@@ -2869,9 +4639,7 @@ impl GpuBackend {
     #[allow(clippy::too_many_arguments)]
     fn try_render_bbox_single_band_f32(
         &self,
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         resample: ResampleMode,
@@ -2883,7 +4651,7 @@ impl GpuBackend {
         }
         let (active, _guard) = self.enter_in_flight();
         let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
-            source_slab_key(cog_id, ifd_idx, band0, src),
+            cache_key,
             src,
             gpu_mode.to_policy_op(),
             dst_w * dst_h,
@@ -2907,14 +4675,13 @@ impl GpuBackend {
         Some(Bytes::from(raw))
     }
 
+
     /// 1-pass fused GPU single-band resampling + band statistics/histogram/percentiles
     /// (`CoalescedJob::WithStats` — zero `f32` readback, zero re-upload, 12 KB readback).
     #[allow(clippy::too_many_arguments)]
     fn try_render_bbox_single_band_stats(
         &self,
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         resample: ResampleMode,
@@ -2927,10 +4694,9 @@ impl GpuBackend {
         if dst_w == 0 || dst_h == 0 || dst_w.saturating_mul(dst_h) < self.fused_stats_min_pixels() {
             return None;
         }
-        let key = source_slab_key(cog_id, ifd_idx, band0, src);
-        let warm_slab = key.and_then(|k| self.slab_cache.get(&k));
+        let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
         let (_active, _guard) = self.enter_in_flight();
-        let (slab, base_col, base_row) = self.resolve_source_slab(key, warm_slab, src)?;
+        let (slab, base_col, base_row) = self.resolve_source_slab(cache_key, warm_slab, src)?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         self.submit_fused_stats(
             CoalescedJob::Colormap {
@@ -3052,9 +4818,7 @@ impl GpuBackend {
     #[allow(clippy::too_many_arguments)]
     fn try_render_bbox_dem_stats(
         &self,
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         alg: DemAlgorithm,
@@ -3066,18 +4830,18 @@ impl GpuBackend {
         percentiles: &[f64],
     ) -> Option<GpuBandStats> {
         let gpu_mode = map_resample_on(resample, &coords)?;
-        if alg.is_terrain_rgb_encoding() || alg.output_channels() != 1 {
+        let gpu_alg = alg.resolve_for_pixel_size(0.5 * (pixel_size_x_m as f64 + pixel_size_y_m as f64));
+        if gpu_alg.is_pointwise_terrain() || gpu_alg.output_channels() != 1 {
             return None;
         }
-        let gpu_alg = alg.gpu_mode().map(|_| alg)?;
+        gpu_alg.gpu_mode()?;
         let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 || dst_w.saturating_mul(dst_h) < self.fused_stats_min_pixels() {
             return None;
         }
-        let key = source_slab_key(cog_id, ifd_idx, band0, src);
-        let warm_slab = key.and_then(|k| self.slab_cache.get(&k));
+        let warm_slab = cache_key.and_then(|k| self.slab_cache.get(&k));
         let (_active, _guard) = self.enter_in_flight();
-        let (slab, base_col, base_row) = self.resolve_source_slab(key, warm_slab, src)?;
+        let (slab, base_col, base_row) = self.resolve_source_slab(cache_key, warm_slab, src)?;
         let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
         self.submit_fused_stats(
             CoalescedJob::Terrain {
@@ -3090,6 +4854,63 @@ impl GpuBackend {
                 rescale_min: 0.0,
                 rescale_max: 255.0,
                 lut_u32: [0u32; 256],
+                formula: None,
+                output: CoalescedOutput::RawF32,
+            },
+            dst_w * dst_h,
+            num_bins,
+            hist_range,
+            percentiles,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_dem_from_expr_stats(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        prog: &ExprProgram,
+        alg: DemAlgorithm,
+        pixel_size_x_m: f32,
+        pixel_size_y_m: f32,
+        resample: ResampleMode,
+        num_bins: usize,
+        hist_range: Option<(f64, f64)>,
+        percentiles: &[f64],
+    ) -> Option<GpuBandStats> {
+        let gpu_mode = map_resample_on(resample, &coords)?;
+        let gpu_alg = alg.resolve_for_pixel_size(0.5 * (pixel_size_x_m as f64 + pixel_size_y_m as f64));
+        if gpu_alg.is_pointwise_terrain()
+            || gpu_alg.output_channels() != 1
+            || srcs.is_empty()
+            || srcs.len() > 8
+        {
+            return None;
+        }
+        gpu_alg.gpu_mode()?;
+        let instrs = Self::compile_expr_to_gpu(prog)?;
+        let (dst_w, dst_h, _) = coords.dims_and_upload_bytes()?;
+        if dst_w == 0 || dst_h == 0 || dst_w.saturating_mul(dst_h) < self.fused_stats_min_pixels() {
+            return None;
+        }
+        let warm_slab = cache_key.and_then(|k| self.multi_slab_cache.get(&k));
+        let (_active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.resolve_multiband_slab(cache_key, warm_slab, srcs)?;
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        self.submit_fused_stats(
+            CoalescedJob::TerrainFromExpr {
+                slab,
+                plan,
+                mode: gpu_mode,
+                instrs,
+                alg: gpu_alg,
+                pixel_size_x_m,
+                pixel_size_y_m,
+                rescale_min: 0.0,
+                rescale_max: 255.0,
+                lut_u32: [0u32; 256],
+                formula: None,
                 output: CoalescedOutput::RawF32,
             },
             dst_w * dst_h,
@@ -3104,9 +4925,7 @@ impl GpuBackend {
     #[allow(clippy::too_many_arguments)]
     fn try_render_bbox_dem_f32(
         &self,
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         coords: BboxCoordSource<'_>,
         src: &BandSource<'_>,
         alg: DemAlgorithm,
@@ -3115,21 +4934,19 @@ impl GpuBackend {
         resample: ResampleMode,
     ) -> Option<Bytes> {
         let gpu_mode = map_resample_on(resample, &coords)?;
-        if alg.is_terrain_rgb_encoding() || alg.output_channels() != 1 {
+        let gpu_alg = alg.resolve_for_pixel_size(0.5 * (pixel_size_x_m as f64 + pixel_size_y_m as f64));
+        if gpu_alg.is_pointwise_terrain() || gpu_alg.output_channels() != 1 {
             return None;
         }
-        let gpu_alg = alg.gpu_mode().map(|_| alg)?;
+        gpu_alg.gpu_mode()?;
         let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
-        let op = match gpu_mode {
-            GpuColormapMode::Lanczos3 => GpuOp::DemHornLanczos3,
-            _ => GpuOp::DemHornCubic,
-        };
+        let op = dem_policy_op(gpu_alg, gpu_mode);
         let (active, _guard) = self.enter_in_flight();
         let (slab, base_col, base_row) = self.gate_and_resolve_single_band(
-            source_slab_key(cog_id, ifd_idx, band0, src),
+            cache_key,
             src,
             op,
             dst_w * dst_h,
@@ -3150,11 +4967,73 @@ impl GpuBackend {
                 rescale_min: 0.0,
                 rescale_max: 255.0,
                 lut_u32: [0u32; 256],
+                formula: None,
                 output: CoalescedOutput::RawF32,
             })
             .ok()?;
         Some(Bytes::from(raw))
     }
+
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_render_bbox_dem_from_expr_f32(
+        &self,
+        cache_key: Option<MultiBandSlabKey>,
+        coords: BboxCoordSource<'_>,
+        srcs: &[BandSource<'_>],
+        prog: &ExprProgram,
+        alg: DemAlgorithm,
+        pixel_size_x_m: f32,
+        pixel_size_y_m: f32,
+        resample: ResampleMode,
+    ) -> Option<Bytes> {
+        let gpu_mode = map_resample_on(resample, &coords)?;
+        let gpu_alg = alg.resolve_for_pixel_size(0.5 * (pixel_size_x_m as f64 + pixel_size_y_m as f64));
+        if gpu_alg.is_pointwise_terrain()
+            || gpu_alg.output_channels() != 1
+            || srcs.is_empty()
+            || srcs.len() > 8
+        {
+            return None;
+        }
+        gpu_alg.gpu_mode()?;
+        let instrs = Self::compile_expr_to_gpu(prog)?;
+        let (dst_w, dst_h, coord_upload_bytes) = coords.dims_and_upload_bytes()?;
+        if dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        let op = dem_policy_op(gpu_alg, gpu_mode);
+        let (active, _guard) = self.enter_in_flight();
+        let (slab, base_col, base_row) = self.gate_and_resolve_multiband(
+            cache_key,
+            srcs,
+            op,
+            dst_w * dst_h,
+            coord_upload_bytes,
+            dst_w * dst_h * 4,
+            active,
+        )?;
+        let plan = to_owned_plan(coords, base_col as f32, base_row as f32);
+        let raw = self
+            .coalescer
+            .submit(CoalescedJob::TerrainFromExpr {
+                slab,
+                plan,
+                mode: gpu_mode,
+                instrs,
+                alg: gpu_alg,
+                pixel_size_x_m,
+                pixel_size_y_m,
+                rescale_min: 0.0,
+                rescale_max: 255.0,
+                lut_u32: [0u32; 256],
+                formula: None,
+                output: CoalescedOutput::RawF32,
+            })
+            .ok()?;
+        Some(Bytes::from(raw))
+    }
+
 
     /// Attempt GPU-accelerated raw `f32` multi-band `ExprProgram` evaluation for `.npy`, `.tif`,
     /// `.f32`, and mosaic routes (reusing `multi_slab_cache`).
@@ -3211,6 +5090,7 @@ impl GpuBackend {
             .ok()?;
         Some(Bytes::from(raw))
     }
+
 
     /// Attempt 3D micro-batched GPU single-band rendering of `K >= 2` separable tiles sharing the
     /// same source slab in ONE GPU dispatch and ONE readback, amortizing the dispatch floor
@@ -3525,6 +5405,7 @@ impl GpuBackend {
         Some(Bytes::from(raw))
     }
 
+
     /// Attempt GPU-accelerated planar `(3, dst_h, dst_w)` Float32 evaluation for 3-expression
     /// `CustomExprRgb` `.npy` / Float32 `.tif` / `.f32` exports.
     #[allow(clippy::too_many_arguments)]
@@ -3565,6 +5446,152 @@ impl GpuBackend {
             })
             .ok()?;
         Some(Bytes::from(raw))
+    }
+
+    /// Return this backend as a [`cogzilla_zarr::TemporalCubeGpu`] hook for streaming Zarr
+    /// 3D temporal reductions.
+    #[inline(always)]
+    pub fn temporal_cube_gpu(&self) -> Option<&dyn cogzilla_zarr::TemporalCubeGpu> {
+        Some(self)
+    }
+
+    /// 1-submit GPU Welford temporal cube reduction (`TemporalOp::{Mean,Std,Min,Max,TrendSlope,Anomaly,Zscore}`).
+    pub fn try_reduce_temporal_cube(
+        &self,
+        op: cogzilla_zarr::TemporalOp,
+        slices: &[&[f32]],
+        t_vals: &[f32],
+        is_last: &[bool],
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<f32>> {
+        let npix = (width as usize).checked_mul(height as usize)?;
+        let total_samples = npix.checked_mul(slices.len())?;
+        if npix == 0 || slices.is_empty() {
+            return None;
+        }
+        let req = DispatchRequest {
+            op: GpuOp::TemporalWelford,
+            dst_pixels: total_samples,
+            upload_bytes: total_samples * 4,
+            readback_bytes: npix * 4,
+            batch_size: 1,
+            in_flight: self.in_flight(),
+        };
+        if !self.policy.decide(&req).use_gpu {
+            return None;
+        }
+        let (_active, _guard) = self.enter_in_flight();
+        let mut reducer = self.temporal.lock().ok()?;
+        reducer
+            .reduce_cube(op, slices, t_vals, is_last, width, height)
+            .ok()
+    }
+}
+
+struct ServerTemporalGpuSession {
+    reducer: Arc<Mutex<GpuTemporalReducer>>,
+    grid: GpuTemporalGrid,
+}
+
+impl cogzilla_zarr::TemporalGpuSession for ServerTemporalGpuSession {
+    fn push_slot_batch(
+        &mut self,
+        state_base: u32,
+        state_row_stride: u32,
+        vw: u32,
+        vh: u32,
+        slices_f32: &[f32],
+        t_vals: &[f32],
+        is_last: &[bool],
+        merge: bool,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .reducer
+            .lock()
+            .map_err(|_| "temporal GPU mutex poisoned".to_string())?;
+        guard
+            .push_grid_batch(
+                &self.grid,
+                state_base,
+                state_row_stride,
+                vw,
+                vh,
+                slices_f32,
+                t_vals,
+                is_last,
+                merge,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn finish_grid(
+        self: Box<Self>,
+        op: cogzilla_zarr::TemporalOp,
+        tw: u32,
+    ) -> Result<Vec<f32>, String> {
+        let mut guard = self
+            .reducer
+            .lock()
+            .map_err(|_| "temporal GPU mutex poisoned".to_string())?;
+        guard
+            .finish_grid_buf(&self.grid, op, tw)
+            .map_err(|e| e.to_string())
+    }
+}
+
+impl cogzilla_zarr::TemporalCubeGpu for GpuBackend {
+    fn should_use_gpu(
+        &self,
+        _op: cogzilla_zarr::TemporalOp,
+        num_slices: usize,
+        slot_count: usize,
+        tw: usize,
+        th: usize,
+    ) -> bool {
+        let Some(slot_plane) = tw.checked_mul(th) else {
+            return false;
+        };
+        let Some(total_pixels) = slot_count.checked_mul(slot_plane) else {
+            return false;
+        };
+        let Some(total_samples) = total_pixels.checked_mul(num_slices) else {
+            return false;
+        };
+        if total_samples == 0 {
+            return false;
+        }
+        let Ok(guard) = self.temporal.lock() else {
+            return false;
+        };
+        if total_pixels > guard.max_grid_state_elems() {
+            return false;
+        }
+        drop(guard);
+        let req = DispatchRequest {
+            op: GpuOp::TemporalWelford,
+            dst_pixels: total_samples,
+            upload_bytes: total_samples.saturating_mul(4),
+            readback_bytes: total_pixels.saturating_mul(4),
+            batch_size: 1,
+            in_flight: self.in_flight(),
+        };
+        self.policy.decide(&req).use_gpu
+    }
+
+    fn start_session(
+        &self,
+        total_state_elems: usize,
+    ) -> Result<Box<dyn cogzilla_zarr::TemporalGpuSession>, String> {
+        let guard = self
+            .temporal
+            .lock()
+            .map_err(|_| "temporal GPU mutex poisoned".to_string())?;
+        let grid = guard.create_grid(total_state_elems).map_err(|e| e.to_string())?;
+        Ok(Box::new(ServerTemporalGpuSession {
+            reducer: Arc::clone(&self.temporal),
+            grid,
+        }))
     }
 }
 
@@ -3632,9 +5659,7 @@ mod tests {
 
         // Verify GPU RawRgba crop output against CPU sample_cubic on a 1024x1024 crop
         if let Some(rgba) = gpu.try_render_bbox_single_band_with_lut(
-            99,
-            0,
-            0,
+            GpuBackend::cog_slab_key(99, 0, 0, &src),
             BboxCoordSource::Separable {
                 u: &u_coords,
                 v: &v_coords,
@@ -3688,10 +5713,17 @@ mod tests {
             );
         }
 
-        // Unsupported multi-band reductions must cleanly return None for CPU fallback
-        for expr in ["median(b1, b2, b3)", "std(b1, b2, b3)", "var(b1, b2, b3)"] {
+        // Unsupported multi-band reductions and staged focal/gradient ops must cleanly return None for CPU fallback
+        for expr in [
+            "median(b1, b2, b3)",
+            "std(b1, b2, b3)",
+            "var(b1, b2, b3)",
+            "focal_max(b1, 2)",
+            "where(focal_max(in(b2, 3, 8, 9), 4), nan, b1)",
+            "grad(b1)",
+        ] {
             let p = ExprProgram::compile(expr).unwrap();
-            assert!(GpuBackend::compile_expr_to_gpu(&p).is_none());
+            assert!(GpuBackend::compile_expr_to_gpu(&p).is_none(), "expected None for {expr}");
         }
     }
 
@@ -3965,9 +5997,7 @@ mod tests {
             format: OutputFormat::RawRgba,
         };
         if let Some(rgba) = gpu.try_render_bbox_single_band_with_lut(
-            777,
-            0,
-            0,
+            GpuBackend::cog_slab_key(777, 0, 0, &src),
             BboxCoordSource::Exact2D {
                 dst_w,
                 dst_h,
@@ -4348,9 +6378,12 @@ mod tests {
         };
 
         // 1. Single-band RawF32 Lanczos
-        if let Some(raw) =
-            gpu.try_render_bbox_single_band_f32(500, 0, 0, coords, &s0, ResampleMode::Lanczos)
-        {
+        if let Some(raw) = gpu.try_render_bbox_single_band_f32(
+            GpuBackend::cog_slab_key(500, 0, 0, &s0),
+            coords,
+            &s0,
+            ResampleMode::Lanczos,
+        ) {
             assert_eq!(raw.len(), n * n * 4);
             let mut max_err = 0.0f32;
             for py in (4..n - 4).step_by(23) {
@@ -4453,9 +6486,7 @@ mod tests {
         ];
         for &(alg, dx, dy, tol) in dem_cases {
             if let Some(raw) = gpu.try_render_bbox_dem_f32(
-                500,
-                0,
-                0,
+                GpuBackend::cog_slab_key(500, 0, 0, &s0),
                 BboxCoordSource::Separable {
                     u: &u_coords,
                     v: &v_coords,
@@ -4512,21 +6543,24 @@ mod tests {
                 assert!(max_err <= tol, "DEM {alg:?} CPU/GPU max err {max_err} > {tol}");
             }
         }
-        // Multi-scale TPI (radius > 1) must decline GPU dispatch cleanly so DispatchPolicy routes to O(W) CPU.
-        assert!(
-            gpu.try_render_bbox_dem_f32(
-                500,
-                0,
-                0,
+        // Multi-scale TPI (radius = 2..=32) now executes via 2-pass separable shared-memory WGSL on GPU.
+        let gpu_forced = GpuBackend::try_init_always(64 * 1024 * 1024).unwrap();
+        let tpi16_gpu = gpu_forced
+            .try_render_bbox_dem_f32(
+                GpuBackend::cog_slab_key(500, 0, 0, &s0),
                 coords,
                 &s0,
-                DemAlgorithm::Tpi { radius: 16, radius_m: None, normalize: false },
+                DemAlgorithm::Tpi {
+                    radius: 16,
+                    radius_m: None,
+                    normalize: false,
+                },
                 30.0,
                 30.0,
                 ResampleMode::Bilinear,
             )
-            .is_none()
-        );
+            .expect("TPI r=16 must run on GPU");
+        assert_eq!(tpi16_gpu.len(), n * n * 4);
 
         // 3. Expr NDVI RawF32 Lanczos
         let ndvi = ExprProgram::compile("(b1-b2)/(b1+b2)").unwrap();
@@ -4832,9 +6866,7 @@ mod tests {
             for idx in [0usize, 5, 10, 15] {
                 let single = gpu
                     .try_render_bbox_single_band_with_lut(
-                        4242,
-                        0,
-                        0,
+                        GpuBackend::cog_slab_key(4242, 0, 0, &src),
                         BboxCoordSource::Separable {
                             u: &u_vecs[idx],
                             v: &v_vecs[idx],
@@ -5016,9 +7048,7 @@ mod tests {
             format: OutputFormat::RawRgba,
         };
         if let Some(rgba) = gpu.try_render_bbox_single_band_with_lut(
-            9090,
-            0,
-            0,
+            GpuBackend::cog_slab_key(9090, 0, 0, &src),
             BboxCoordSource::Separable {
                 u: &u_coords,
                 v: &v_coords,
@@ -5336,9 +7366,7 @@ mod tests {
 
         // 1. Verify bit-exact ResampleMode::Nearest via try_render_bbox_single_band_f32
         if let Some(raw) = gpu.try_render_bbox_single_band_f32(
-            777,
-            0,
-            0,
+            GpuBackend::cog_slab_key(777, 0, 0, &s0),
             BboxCoordSource::Separable {
                 u: &u_coords,
                 v: &v_coords,
@@ -5366,9 +7394,7 @@ mod tests {
 
         // 2. Verify 1-pass fused try_render_bbox_single_band_stats (Nearest)
         if let Some(st) = gpu.try_render_bbox_single_band_stats(
-            777,
-            0,
-            0,
+            GpuBackend::cog_slab_key(777, 0, 0, &s0),
             BboxCoordSource::Separable {
                 u: &u_coords,
                 v: &v_coords,
@@ -5427,21 +7453,51 @@ mod tests {
     }
 
     #[test]
-    fn source_slab_key_bypasses_cache_on_unscale_nodata_or_huge_grid() {
+    fn slab_key_folds_overrides_and_supports_large_grids() {
         let blocks: Vec<Option<&cogzilla_codec::DecodedBand>> = vec![None];
         let base = BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks);
-        assert!(source_slab_key(42, 0, 0, &base).is_some());
+        let k_base = source_slab_key(42, 0, 0, &base).expect("base key");
 
         let with_nd =
             BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks).with_nodata_override(Some(0.0));
-        assert!(source_slab_key(42, 0, 0, &with_nd).is_none());
+        let k_nd = source_slab_key(42, 0, 0, &with_nd).expect("nodata key");
+        assert_ne!(k_base, k_nd);
 
         let with_unscale =
             BandSource::new(256, 256, 256, 256, 0, 0, 1, 1, &blocks).with_scale_offset(0.001, 10.0);
-        assert!(source_slab_key(42, 0, 0, &with_unscale).is_none());
+        let k_unscale = source_slab_key(42, 0, 0, &with_unscale).expect("unscale key");
+        assert_ne!(k_base, k_unscale);
+        assert_ne!(k_nd, k_unscale);
 
         let huge_grid = BandSource::new(256, 2048, 256, 8, 0, 0, 1, 256, &blocks);
-        assert!(source_slab_key(42, 0, 0, &huge_grid).is_none());
+        let k_huge = source_slab_key(42, 0, 0, &huge_grid).expect("grid >= 256 supported");
+        assert_eq!(k_huge.grid_h, 256);
+
+        let z0 = ZarrGpuSourceKey {
+            store_url: "file:///tmp/a.zarr",
+            store_validator: "fs:file:100:1",
+            array_path: "temp",
+            pinned_slices: &[(0, 0)],
+            temporal_op: None,
+            temporal_slices: &[],
+            lon_wrap_shift: 0,
+        };
+        let z1 = ZarrGpuSourceKey {
+            store_validator: "fs:file:100:2",
+            ..z0.clone()
+        };
+        let z2 = ZarrGpuSourceKey {
+            lon_wrap_shift: 180,
+            ..z0.clone()
+        };
+        let kz0 = GpuBackend::zarr_slab_key(&z0, 0, &base).unwrap();
+        let kz1 = GpuBackend::zarr_slab_key(&z1, 0, &base).unwrap();
+        let kz2 = GpuBackend::zarr_slab_key(&z2, 0, &base).unwrap();
+        let kz0_unscaled = GpuBackend::zarr_slab_key(&z0, 0, &with_unscale).unwrap();
+        assert_ne!(kz0, kz1);
+        assert_ne!(kz0, kz2);
+        assert_ne!(kz0, kz0_unscaled);
+        assert_ne!(kz0, k_base);
     }
 
     #[test]
@@ -5649,6 +7705,10 @@ mod tests {
                 z_factor: 1.5,
                 blend_intensity: 0.6,
                 multidirectional: multi,
+                cast_shadows: false,
+                ambient_svf: 0.0,
+                shadow_radius: 32,
+                penumbra_deg: 0.53,
             };
             let gpu_rgba = gpu
                 .try_render_dem::<N>(Some((77, 0, 0)), 0, 0, &plan, &src, alg, 30.0, &style)
@@ -5676,6 +7736,1269 @@ mod tests {
             assert_eq!(mask_mismatches, 0);
             assert!(max_diff <= 1, "ShadedRelief CPU/GPU max_diff={max_diff} > 1");
             assert!(psnr > 55.0, "ShadedRelief PSNR={psnr:.2} <= 55 dB");
+        }
+    }
+
+    #[tokio::test]
+    async fn commit1_contours_shaded_relief_f32_cf_lupton_f32_and_terrain_from_expr_parity() {
+        let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+            return;
+        };
+        const N: usize = 256;
+        let mut s0_slab = cogzilla_codec::AlignedF32Slab::new_uninit(N * N);
+        let mut s1_slab = cogzilla_codec::AlignedF32Slab::new_uninit(N * N);
+        for y in 0..N {
+            for x in 0..N {
+                let idx = y * N + x;
+                let xf = x as f32;
+                let yf = y as f32;
+                s0_slab.as_mut_slice()[idx] = 200.0 + 900.0 * (xf * 0.03).sin().abs() + yf * 2.5;
+                s1_slab.as_mut_slice()[idx] = 100.0 + 400.0 * (yf * 0.04).cos().abs() + xf * 1.2;
+            }
+        }
+        let mk_decoded = |slab: cogzilla_codec::AlignedF32Slab| DecodedBand {
+            width: N as u32,
+            height: N as u32,
+            data: BandData::F32(slab),
+            stats: BlockStats {
+                all_nodata: false,
+                no_nodata: true,
+                min: 100.0,
+                max: 2000.0,
+            },
+        };
+        let b0 = mk_decoded(s0_slab);
+        let b1 = mk_decoded(s1_slab);
+        let g0 = [Some(&b0)];
+        let g1 = [Some(&b1)];
+        let src0 = BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &g0);
+        let mut u = Box::new([0.0f32; N]);
+        let mut v = Box::new([0.0f32; N]);
+        for i in 0..N {
+            // Keep coordinates inside [1.0, N - 2.0] so CPU NEON bilinear fast path stays in interior range
+            let c = 1.0 + (i as f32) * ((N as f32 - 3.0) / (N as f32 - 1.0));
+            u[i] = c;
+            v[i] = c;
+        }
+        let u_vec = u.to_vec();
+        let v_vec = v.to_vec();
+        let coords = BboxCoordSource::Separable {
+            u: &u_vec,
+            v: &v_vec,
+        };
+        let plan = CoordPlan::<N>::Separable1D {
+            u,
+            v,
+            src_min_col: 0,
+            src_max_col: (N - 1) as i32,
+            src_min_row: 0,
+            src_max_row: (N - 1) as i32,
+            all_in_bounds: true,
+        };
+
+        // 1. Contours (RGBA8 + RawF32)
+        let contours = DemAlgorithm::Contours {
+            increment: 100.0,
+            thickness: 2,
+            minz: 200.0,
+            maxz: 1800.0,
+        };
+        assert_eq!(contours.gpu_mode(), Some(14));
+        let gpu_contours = gpu
+            .try_render_terrain::<N>(
+                Some((81, 0, 0)),
+                0,
+                0,
+                &plan,
+                &src0,
+                contours,
+                ResampleMode::Nearest,
+                OutputFormat::RawRgba,
+            )
+            .await
+            .expect("GPU must execute Contours");
+        let cpu_contours = cogzilla_kernel::render_terrain_tile::<N>(
+            &plan,
+            &src0,
+            contours,
+            ResampleMode::Nearest,
+            OutputFormat::RawRgba,
+        );
+        let mut contour_mismatches = 0usize;
+        for (gp, cp) in gpu_contours.chunks_exact(4).zip(cpu_contours.chunks_exact(4)) {
+            if gp != cp {
+                contour_mismatches += 1;
+            }
+        }
+        assert_eq!(contour_mismatches, 0, "Contours RGBA8 mismatch count {contour_mismatches}");
+
+        let gpu_contours_f32 = gpu
+            .try_render_bbox_terrain_f32(None, coords, &src0, contours, ResampleMode::Nearest)
+            .expect("GPU must execute Contours RawF32");
+        assert_eq!(gpu_contours_f32.len(), 3 * N * N * 4);
+
+        // 2. ShadedRelief RawF32 + ColorFormula
+        let sr = DemAlgorithm::ShadedRelief {
+            azimuth_deg: 315.0,
+            altitude_deg: 45.0,
+            z_factor: 1.5,
+            blend_intensity: 0.6,
+            multidirectional: false,
+            cast_shadows: false,
+            ambient_svf: 0.0,
+            shadow_radius: 64,
+            penumbra_deg: 0.533,
+        };
+        let terrain_cmap = ColormapName::from_str_opt("terrain").unwrap();
+        let terrain_lut = terrain_cmap.lut().rgb;
+        let sr_style = SingleBandStyle {
+            rescale_min: 200.0,
+            rescale_max: 1800.0,
+            colormap: terrain_cmap,
+            resample: ResampleMode::Bilinear,
+            format: OutputFormat::RawRgba,
+        };
+        let sr_f32 = gpu
+            .try_render_bbox_dem_shaded_relief_f32(
+                None,
+                coords,
+                &src0,
+                sr,
+                30.0,
+                30.0,
+                &sr_style,
+                &terrain_lut,
+            )
+            .expect("GPU must execute ShadedRelief RawF32");
+        assert_eq!(sr_f32.len(), 3 * N * N * 4);
+        let cf = ColorFormula::parse("Gamma RGB 1.3, Saturation 1.2").unwrap();
+        let sr_cf_rgba = gpu
+            .try_render_bbox_dem_shaded_relief(
+                None,
+                coords,
+                &src0,
+                sr,
+                30.0,
+                30.0,
+                &sr_style,
+                &terrain_lut,
+                Some(&cf),
+                true,
+            )
+            .expect("GPU must execute ShadedRelief + ColorFormula");
+        assert_eq!(sr_cf_rgba.len(), N * N * 4);
+        let mut sr_cpu_rgba = cogzilla_kernel::render_dem_algorithm::<N>(&plan, &src0, sr, 30.0, &sr_style).to_vec();
+        cf.apply_buffer_in_place(&mut sr_cpu_rgba, 4);
+        let (mut max_cf_diff, mut worst_info) = (0u8, (0usize, [0u8; 4], [0u8; 4]));
+        let mut cf_mse = 0.0f64;
+        for i in (0..sr_cf_rgba.len().min(sr_cpu_rgba.len())).step_by(4) {
+            for c in 0..4 {
+                let d = sr_cf_rgba[i + c].abs_diff(sr_cpu_rgba[i + c]);
+                if d > max_cf_diff {
+                    max_cf_diff = d;
+                    worst_info = (
+                        i / 4,
+                        [sr_cf_rgba[i], sr_cf_rgba[i + 1], sr_cf_rgba[i + 2], sr_cf_rgba[i + 3]],
+                        [sr_cpu_rgba[i], sr_cpu_rgba[i + 1], sr_cpu_rgba[i + 2], sr_cpu_rgba[i + 3]],
+                    );
+                }
+                let df = f64::from(sr_cf_rgba[i + c]) - f64::from(sr_cpu_rgba[i + c]);
+                cf_mse += df * df;
+            }
+        }
+        cf_mse /= sr_cf_rgba.len().max(1) as f64;
+        let cf_psnr = if cf_mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / cf_mse).log10() };
+        assert!(
+            max_cf_diff <= 4 && cf_psnr > 50.0,
+            "ShadedRelief + ColorFormula max diff {max_cf_diff}, psnr={cf_psnr:.2}, worst={worst_info:?}"
+        );
+
+        let sr_cpu_f32 = cogzilla_kernel::render_dem_algorithm::<N>(
+            &plan,
+            &src0,
+            sr,
+            30.0,
+            &SingleBandStyle {
+                format: OutputFormat::RawF32,
+                ..sr_style
+            },
+        );
+        assert_eq!(sr_f32.len(), sr_cpu_f32.len());
+        let mut max_sr_f32_diff = 0.0f32;
+        for (gc, cc) in sr_f32.chunks_exact(4).zip(sr_cpu_f32.chunks_exact(4)) {
+            let gv = f32::from_le_bytes([gc[0], gc[1], gc[2], gc[3]]);
+            let cv = f32::from_le_bytes([cc[0], cc[1], cc[2], cc[3]]);
+            max_sr_f32_diff = max_sr_f32_diff.max((gv - cv).abs());
+        }
+        assert!(max_sr_f32_diff <= 2.0, "ShadedRelief RawF32 max diff {max_sr_f32_diff} > 2.0");
+
+        // 3. LuptonRgb RawF32 + try_eval_lupton_rgb_planes
+        let lup_params = LuptonParams {
+            q: 8.0,
+            stretch: 600.0,
+            minimum: [100.0, 100.0, 50.0],
+        };
+        let mk_src0 = || BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &g0);
+        let mk_src1 = || BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &g1);
+        let rgb_srcs = [mk_src0(), mk_src1(), mk_src0()];
+        let gpu_lup_f32 = gpu
+            .try_render_bbox_lupton_rgb_f32(
+                None,
+                coords,
+                &rgb_srcs,
+                &lup_params,
+                ResampleMode::Nearest,
+            )
+            .expect("GPU must execute LuptonRgb RawF32");
+        let cpu_lup_f32 = cogzilla_kernel::render_lupton_rgb::<N>(
+            &plan,
+            &rgb_srcs,
+            &lup_params,
+            ResampleMode::Nearest,
+            OutputFormat::RawF32,
+        );
+        assert_eq!(gpu_lup_f32.len(), cpu_lup_f32.len());
+        let mut max_lup_err = 0.0f32;
+        for (gc, cc) in gpu_lup_f32.chunks_exact(4).zip(cpu_lup_f32.chunks_exact(4)) {
+            let gv = f32::from_le_bytes([gc[0], gc[1], gc[2], gc[3]]);
+            let cv = f32::from_le_bytes([cc[0], cc[1], cc[2], cc[3]]);
+            max_lup_err = max_lup_err.max((gv - cv).abs());
+        }
+        assert!(max_lup_err <= 1.0, "LuptonRgb RawF32 max err {max_lup_err} > 1.0");
+
+        // 4. DemFromExpr & TerrainFromExpr VRAM chaining
+        let prog = ExprProgram::compile("b1 - b2").unwrap();
+        let expr_srcs = [mk_src0(), mk_src1()];
+        let gpu_dem_expr = gpu
+            .try_render_dem_from_expr::<N>(
+                None,
+                &plan,
+                &expr_srcs,
+                &prog,
+                DemAlgorithm::Slope { z_factor: 1.0 },
+                30.0,
+                &SingleBandStyle {
+                    rescale_min: 0.0,
+                    rescale_max: 90.0,
+                    colormap: ColormapName::Grayscale,
+                    resample: ResampleMode::Bilinear,
+                    format: OutputFormat::RawRgba,
+                },
+            )
+            .await
+            .expect("GPU must execute DemFromExpr");
+        let cpu_math_blocks = cogzilla_kernel::band_math_blocks(&prog, &[(&g0[..], None, None), (&g1[..], None, None)]);
+        let cpu_math_refs: Vec<Option<&DecodedBand>> = cpu_math_blocks.iter().map(Option::as_ref).collect();
+        let cpu_math_src = BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &cpu_math_refs);
+        let cpu_dem_expr = cogzilla_kernel::render_dem_algorithm::<N>(
+            &plan,
+            &cpu_math_src,
+            DemAlgorithm::Slope { z_factor: 1.0 },
+            30.0,
+            &SingleBandStyle {
+                rescale_min: 0.0,
+                rescale_max: 90.0,
+                colormap: ColormapName::Grayscale,
+                resample: ResampleMode::Bilinear,
+                format: OutputFormat::RawRgba,
+            },
+        );
+        let max_dem_expr_diff = gpu_dem_expr
+            .iter()
+            .zip(cpu_dem_expr.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_dem_expr_diff <= 1, "DemFromExpr max diff {max_dem_expr_diff} > 1");
+
+        let gpu_terr_expr = gpu
+            .try_render_terrain_from_expr::<N>(
+                None,
+                &plan,
+                &expr_srcs,
+                &prog,
+                DemAlgorithm::Terrarium,
+                ResampleMode::Bilinear,
+                OutputFormat::RawRgba,
+            )
+            .await
+            .expect("GPU must execute TerrainFromExpr");
+        let cpu_terr_expr = cogzilla_kernel::render_terrain_tile::<N>(
+            &plan,
+            &cpu_math_src,
+            DemAlgorithm::Terrarium,
+            ResampleMode::Bilinear,
+            OutputFormat::RawRgba,
+        );
+        let mut max_terr_m_diff = 0.0f64;
+        for (gc, cc) in gpu_terr_expr.chunks_exact(4).zip(cpu_terr_expr.chunks_exact(4)) {
+            assert_eq!(gc[3], cc[3]);
+            let gm = (gc[0] as f64) * 256.0 + (gc[1] as f64) + (gc[2] as f64) / 256.0 - 32768.0;
+            let cm = (cc[0] as f64) * 256.0 + (cc[1] as f64) + (cc[2] as f64) / 256.0 - 32768.0;
+            max_terr_m_diff = max_terr_m_diff.max((gm - cm).abs());
+        }
+        assert!(max_terr_m_diff <= 0.02, "TerrainFromExpr decoded m diff {max_terr_m_diff} > 0.02");
+    }
+
+    #[tokio::test]
+    async fn commit2_tpi_windowed_and_speckle_parity() {
+        let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+            return;
+        };
+        const N: usize = 128;
+        let mut dem_slab = cogzilla_codec::AlignedF32Slab::new_uninit(N * N);
+        let mut sar_vv_slab = cogzilla_codec::AlignedF32Slab::new_uninit(N * N);
+        let mut sar_vh_slab = cogzilla_codec::AlignedF32Slab::new_uninit(N * N);
+        for y in 0..N {
+            for x in 0..N {
+                let idx = y * N + x;
+                let xf = x as f32;
+                let yf = y as f32;
+                // DEM with ~4000 m alpine elevation offset + local ridges
+                dem_slab.as_mut_slice()[idx] =
+                    4000.0 + 45.0 * (xf * 0.11).sin() * (yf * 0.09).cos() + 0.8 * xf - 0.5 * yf;
+                // High-mean low-CV SAR backscatter (mu = 1e4, sigma ~ 1.0) to stress variance cancellation
+                let hash = (((x * 73856093) ^ (y * 19349663)) & 1023) as f32 / 1023.0 - 0.5;
+                let edge_jump = if x > N / 2 { 2500.0 } else { 0.0 };
+                sar_vv_slab.as_mut_slice()[idx] = 10000.0 + edge_jump + 2.0 * hash;
+                sar_vh_slab.as_mut_slice()[idx] = 2500.0 + 0.4 * edge_jump + 1.5 * hash;
+            }
+        }
+        let mk_band = |slab: cogzilla_codec::AlignedF32Slab, min: f32, max: f32| DecodedBand {
+            width: N as u32,
+            height: N as u32,
+            data: BandData::F32(slab),
+            stats: BlockStats {
+                all_nodata: false,
+                no_nodata: true,
+                min,
+                max,
+            },
+        };
+        let b_dem = mk_band(dem_slab, 3800.0, 4200.0);
+        let b_vv = mk_band(sar_vv_slab, 9990.0, 13000.0);
+        let b_vh = mk_band(sar_vh_slab, 2490.0, 4000.0);
+        let g_dem = [Some(&b_dem)];
+        let g_vv = [Some(&b_vv)];
+        let g_vh = [Some(&b_vh)];
+        let src_dem = BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &g_dem);
+        let src_vv = BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &g_vv);
+        let src_vh = BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &g_vh);
+
+        let mut u = Box::new([0.0f32; N]);
+        let mut v = Box::new([0.0f32; N]);
+        for i in 0..N {
+            let c = 1.0 + (i as f32) * ((N as f32 - 3.0) / (N as f32 - 1.0));
+            u[i] = c;
+            v[i] = c;
+        }
+        let u_vec = u.to_vec();
+        let v_vec = v.to_vec();
+        let coords = BboxCoordSource::Separable {
+            u: &u_vec,
+            v: &v_vec,
+        };
+        let plan = CoordPlan::<N>::Separable1D {
+            u,
+            v,
+            src_min_col: 0,
+            src_max_col: (N - 1) as i32,
+            src_min_row: 0,
+            src_max_row: (N - 1) as i32,
+            all_in_bounds: true,
+        };
+
+        // 1. Multi-scale TPI(r=4, 16, 32) RawF32 + Rgba8 + radius_m resolution parity
+        for (radius, radius_m, normalize) in [
+            (4, None, false),
+            (16, None, true),
+            (32, None, false),
+            (1, Some(480.0), true),
+        ] {
+            let alg = DemAlgorithm::Tpi {
+                radius,
+                radius_m,
+                normalize,
+            };
+            let style_f32 = SingleBandStyle {
+                rescale_min: -40.0,
+                rescale_max: 40.0,
+                colormap: ColormapName::Grayscale,
+                resample: ResampleMode::Bilinear,
+                format: OutputFormat::RawF32,
+            };
+            let gpu_tpi = gpu
+                .try_render_bbox_dem_f32(
+                    None,
+                    coords,
+                    &src_dem,
+                    alg,
+                    30.0,
+                    30.0,
+                    ResampleMode::Bilinear,
+                )
+                .expect("TPI r=2..32 must execute on GPU");
+            let cpu_tpi =
+                cogzilla_kernel::render_dem_algorithm::<N>(&plan, &src_dem, alg, 30.0, &style_f32);
+            assert_eq!(gpu_tpi.len(), cpu_tpi.len());
+            let mut max_err = 0.0f32;
+            for (gc, cc) in gpu_tpi.chunks_exact(4).zip(cpu_tpi.chunks_exact(4)) {
+                let gv = f32::from_le_bytes([gc[0], gc[1], gc[2], gc[3]]);
+                let cv = f32::from_le_bytes([cc[0], cc[1], cc[2], cc[3]]);
+                assert_eq!(gv.is_finite(), cv.is_finite());
+                if gv.is_finite() {
+                    max_err = max_err.max((gv - cv).abs());
+                }
+            }
+            assert!(max_err <= 2e-3, "TPI {alg:?} RawF32 max err {max_err} > 2e-3");
+
+            let gpu_rgba = gpu
+                .try_render_dem::<N>(
+                    Some((902, 0, 0)),
+                    0,
+                    0,
+                    &plan,
+                    &src_dem,
+                    alg,
+                    30.0,
+                    &SingleBandStyle {
+                        format: OutputFormat::RawRgba,
+                        ..style_f32
+                    },
+                )
+                .await
+                .expect("TPI RGBA8 on GPU");
+            let cpu_rgba = cogzilla_kernel::render_dem_algorithm::<N>(
+                &plan,
+                &src_dem,
+                alg,
+                30.0,
+                &SingleBandStyle {
+                    format: OutputFormat::RawRgba,
+                    ..style_f32
+                },
+            );
+            let max_px_diff = gpu_rgba
+                .iter()
+                .zip(cpu_rgba.iter())
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(max_px_diff <= 1, "TPI {alg:?} RGBA8 max diff {max_px_diff} > 1");
+        }
+
+        // 2. Lee & GammaMap Speckle RawF32 on mu=1e4, sigma=1.0 stress data (checks zero variance cancellation!)
+        for alg in [
+            SpeckleAlgorithm::Lee {
+                window: 5,
+                looks: 1.0,
+                to_db: false,
+            },
+            SpeckleAlgorithm::Lee {
+                window: 15,
+                looks: 2.0,
+                to_db: true,
+            },
+            SpeckleAlgorithm::GammaMap {
+                window: 7,
+                looks: 1.0,
+                to_db: false,
+            },
+            SpeckleAlgorithm::GammaMap {
+                window: 15,
+                looks: 4.0,
+                to_db: true,
+            },
+        ] {
+            let srcs1 = [BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &g_vv)];
+            let style1 = SingleBandStyle {
+                rescale_min: 0.0,
+                rescale_max: 15000.0,
+                colormap: ColormapName::Grayscale,
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::RawF32,
+            };
+            let gpu_sp = gpu
+                .try_render_speckle::<N>(
+                    910,
+                    0,
+                    &[1],
+                    &plan,
+                    &srcs1,
+                    alg,
+                    None,
+                    &style1,
+                    None,
+                )
+                .await
+                .expect("GPU must run 1-band Speckle RawF32");
+            let cpu_sp = cogzilla_kernel::render_speckle_tile::<N>(
+                &plan,
+                &[&src_vv],
+                alg,
+                None,
+                &style1,
+                None,
+            );
+            assert_eq!(gpu_sp.len(), cpu_sp.len());
+            let mut max_rel_err = 0.0f64;
+            for (gc, cc) in gpu_sp.chunks_exact(4).zip(cpu_sp.chunks_exact(4)) {
+                let gv = f32::from_le_bytes([gc[0], gc[1], gc[2], gc[3]]) as f64;
+                let cv = f32::from_le_bytes([cc[0], cc[1], cc[2], cc[3]]) as f64;
+                assert_eq!(gv.is_finite(), cv.is_finite());
+                if gv.is_finite() {
+                    let rel = (gv - cv).abs() / cv.abs().max(1.0);
+                    max_rel_err = max_rel_err.max(rel);
+                }
+            }
+            let tol = if alg.to_db() { 5e-4 } else { 1e-4 };
+            assert!(
+                max_rel_err <= tol,
+                "Speckle {alg:?} RawF32 max rel err {max_rel_err} > {tol}"
+            );
+        }
+
+        // 3. Multi-band Speckle -> SarRgb (RGBA8 + ColorFormula + RawF32) and NormalizedDiff post-op
+        let sar_srcs = [
+            BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &g_vv),
+            BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &g_vh),
+        ];
+        let lee = SpeckleAlgorithm::Lee {
+            window: 7,
+            looks: 1.0,
+            to_db: false,
+        };
+        let sar_style = RgbStyle {
+            rescale_min: [30.0, 25.0, 0.0],
+            rescale_max: [45.0, 40.0, 10.0],
+            resample: ResampleMode::Nearest,
+            format: OutputFormat::RawRgba,
+        };
+        let gpu_sar_rgba = gpu
+            .try_render_bbox_speckle_rgb(
+                None,
+                coords,
+                &sar_srcs,
+                lee,
+                Some(SpectralExpr::SarRgb),
+                &sar_style,
+                None,
+                true,
+            )
+            .expect("GPU must run Speckle + SarRgb RGBA8");
+        let cpu_sar_rgba = cogzilla_kernel::render_speckle_tile::<N>(
+            &plan,
+            &[&src_vv, &src_vh],
+            lee,
+            Some(SpectralExpr::SarRgb),
+            &SingleBandStyle {
+                rescale_min: 30.0,
+                rescale_max: 45.0,
+                colormap: ColormapName::Grayscale,
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::RawRgba,
+            },
+            Some(&sar_style),
+        );
+        let max_sar_diff = gpu_sar_rgba
+            .iter()
+            .zip(cpu_sar_rgba.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_sar_diff <= 1, "Speckle+SarRgb RGBA8 max diff {max_sar_diff} > 1");
+
+        let gpu_nd_f32 = gpu
+            .try_render_bbox_speckle_f32(
+                None,
+                coords,
+                &sar_srcs,
+                lee,
+                Some(SpectralExpr::NormalizedDiff),
+                ResampleMode::Nearest,
+            )
+            .expect("GPU must run Speckle + NormalizedDiff RawF32");
+        let cpu_nd_f32 = cogzilla_kernel::render_speckle_tile::<N>(
+            &plan,
+            &[&src_vv, &src_vh],
+            lee,
+            Some(SpectralExpr::NormalizedDiff),
+            &SingleBandStyle {
+                rescale_min: -1.0,
+                rescale_max: 1.0,
+                colormap: ColormapName::Grayscale,
+                resample: ResampleMode::Nearest,
+                format: OutputFormat::RawF32,
+            },
+            None,
+        );
+        let mut max_nd_err = 0.0f32;
+        for (gc, cc) in gpu_nd_f32.chunks_exact(4).zip(cpu_nd_f32.chunks_exact(4)) {
+            let gv = f32::from_le_bytes([gc[0], gc[1], gc[2], gc[3]]);
+            let cv = f32::from_le_bytes([cc[0], cc[1], cc[2], cc[3]]);
+            if gv.is_finite() && cv.is_finite() {
+                max_nd_err = max_nd_err.max((gv - cv).abs());
+            }
+        }
+        assert!(max_nd_err <= 1e-4, "Speckle+NormalizedDiff max err {max_nd_err} > 1e-4");
+    }
+
+    #[test]
+    fn commit3_pansharpen_dual_coord_parity() {
+        let Some(gpu) = GpuBackend::try_init_always(64 * 1024 * 1024) else {
+            return;
+        };
+        const MS_N: usize = 64;
+        const PAN_N: usize = 128;
+        let mk_plane = |n: usize, fill: &dyn Fn(usize, usize) -> f32| -> DecodedBand {
+            let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(n * n);
+            for y in 0..n {
+                for x in 0..n {
+                    slab.as_mut_slice()[y * n + x] = fill(x, y);
+                }
+            }
+            DecodedBand {
+                width: n as u32,
+                height: n as u32,
+                data: BandData::F32(slab),
+                stats: BlockStats {
+                    all_nodata: false,
+                    no_nodata: false,
+                    min: 0.0,
+                    max: 25000.0,
+                },
+            }
+        };
+        let b_r = mk_plane(MS_N, &|x, y| 3500.0 + 120.0 * (x as f32) + 80.0 * (y as f32));
+        let b_g = mk_plane(MS_N, &|x, y| 3000.0 + 90.0 * (x as f32) + 110.0 * (y as f32));
+        let b_b = mk_plane(MS_N, &|x, y| 2400.0 + 70.0 * (x as f32) + 60.0 * (y as f32));
+        let b_nir = mk_plane(MS_N, &|x, y| {
+            if x == 20 && y == 20 {
+                f32::NAN
+            } else {
+                5200.0 + 140.0 * (x as f32) - 40.0 * (y as f32)
+            }
+        });
+        let b_pan = mk_plane(PAN_N, &|x, y| {
+            if x == 70 && y == 70 {
+                f32::NAN
+            } else {
+                3000.0 + 55.0 * (x as f32) + 45.0 * (y as f32) + 300.0 * ((x as f32) * 0.4).sin()
+            }
+        });
+
+        let g_r = [Some(&b_r)];
+        let g_g = [Some(&b_g)];
+        let g_b = [Some(&b_b)];
+        let g_nir = [Some(&b_nir)];
+        let g_pan = [Some(&b_pan)];
+        let ms_srcs4 = [
+            BandSource::new(MS_N as u32, MS_N as u32, MS_N as u32, MS_N as u32, 0, 0, 1, 1, &g_r),
+            BandSource::new(MS_N as u32, MS_N as u32, MS_N as u32, MS_N as u32, 0, 0, 1, 1, &g_g),
+            BandSource::new(MS_N as u32, MS_N as u32, MS_N as u32, MS_N as u32, 0, 0, 1, 1, &g_b),
+            BandSource::new(MS_N as u32, MS_N as u32, MS_N as u32, MS_N as u32, 0, 0, 1, 1, &g_nir),
+        ];
+        let pan_src =
+            BandSource::new(PAN_N as u32, PAN_N as u32, PAN_N as u32, PAN_N as u32, 0, 0, 1, 1, &g_pan);
+
+        let dst_w = 128usize;
+        let dst_h = 128usize;
+        let ms_u: Vec<f32> = (0..dst_w)
+            .map(|i| 1.5 + (i as f32) * ((MS_N as f32 - 3.5) / (dst_w as f32 - 1.0)))
+            .collect();
+        let ms_v: Vec<f32> = ms_u.clone();
+        let pan_u: Vec<f32> = (0..dst_w)
+            .map(|i| 1.0 + (i as f32) * ((PAN_N as f32 - 3.0) / (dst_w as f32 - 1.0)))
+            .collect();
+        let pan_v: Vec<f32> = pan_u.clone();
+        let ms_coords = BboxCoordSource::Separable { u: &ms_u, v: &ms_v };
+        let pan_coords = BboxCoordSource::Separable { u: &pan_u, v: &pan_v };
+
+        let bilinear_sample = |src: &BandSource<'_>, u: f32, v: f32| -> f32 {
+            let x0 = u.floor() as i32;
+            let y0 = v.floor() as i32;
+            let fx = u - (x0 as f32);
+            let fy = v - (y0 as f32);
+            let v00 = src.sample_checked(x0, y0);
+            let v10 = src.sample_checked(x0 + 1, y0);
+            let v01 = src.sample_checked(x0, y0 + 1);
+            let v11 = src.sample_checked(x0 + 1, y0 + 1);
+            if v00.is_nan() || v10.is_nan() || v01.is_nan() || v11.is_nan() {
+                let w_lim = src.ifd_w;
+                let h_lim = src.ifd_h;
+                let mut sum = 0.0f32;
+                let mut wsum = 0.0f32;
+                let mut wtot = 0.0f32;
+                for (rx, ry, val, wt) in [
+                    (x0, y0, v00, (1.0 - fx) * (1.0 - fy)),
+                    (x0 + 1, y0, v10, fx * (1.0 - fy)),
+                    (x0, y0 + 1, v01, (1.0 - fx) * fy),
+                    (x0 + 1, y0 + 1, v11, fx * fy),
+                ] {
+                    if rx >= 0 && rx < w_lim && ry >= 0 && ry < h_lim {
+                        wtot += wt;
+                        if !val.is_nan() {
+                            sum += val * wt;
+                            wsum += wt;
+                        }
+                    }
+                }
+                if wsum >= 0.5 * wtot && wsum > 1e-6 { sum / wsum } else { f32::NAN }
+            } else {
+                (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy)
+                    + (v01 * (1.0 - fx) + v11 * fx) * fy
+            }
+        };
+
+        let cases = [
+            (
+                cogzilla_kernel::PansharpenParams::from_weights(
+                    cogzilla_kernel::PansharpenMethod::Brovey,
+                    None,
+                    false,
+                )
+                .unwrap(),
+                ResampleMode::Bilinear,
+                ResampleMode::Bilinear,
+            ),
+            (
+                cogzilla_kernel::PansharpenParams::from_weights(
+                    cogzilla_kernel::PansharpenMethod::Ihs,
+                    None,
+                    false,
+                )
+                .unwrap(),
+                ResampleMode::Cubic,
+                ResampleMode::Bilinear,
+            ),
+            (
+                cogzilla_kernel::PansharpenParams::from_weights(
+                    cogzilla_kernel::PansharpenMethod::Weighted,
+                    Some(&[0.4, 0.4, 0.4, -0.2]),
+                    true,
+                )
+                .unwrap(),
+                ResampleMode::Cubic,
+                ResampleMode::Bilinear,
+            ),
+        ];
+
+        for (params, ms_resamp, pan_resamp) in cases {
+            let ms_slice = if params.has_nir { &ms_srcs4[..4] } else { &ms_srcs4[..3] };
+            let gpu_f32 = gpu
+                .try_render_pansharpen_dual(
+                    None,
+                    ms_coords,
+                    ms_slice,
+                    701,
+                    0,
+                    0,
+                    pan_coords,
+                    &pan_src,
+                    &params,
+                    ms_resamp,
+                    pan_resamp,
+                    [0.0; 3],
+                    [20000.0; 3],
+                    OutputFormat::RawF32,
+                    None,
+                    true,
+                )
+                .expect("GPU must run dual-CoordPlan Pansharpen RawF32");
+            let npix = dst_w * dst_h;
+            assert_eq!(gpu_f32.len(), npix * 12);
+            let mut max_rel = 0.0f32;
+            let mut cpu_nan_count = 0usize;
+            for py in 0..dst_h {
+                for px in 0..dst_w {
+                    let i = py * dst_w + px;
+                    let (mu, mv) = (ms_u[px], ms_v[py]);
+                    let (pu, pv) = (pan_u[px], pan_v[py]);
+                    let sample_ms = |s: &BandSource<'_>| -> f32 {
+                        if ms_resamp == ResampleMode::Cubic {
+                            sample_cubic(s, mu, mv)
+                        } else {
+                            bilinear_sample(s, mu, mv)
+                        }
+                    };
+                    let r = sample_ms(&ms_srcs4[0]);
+                    let g = sample_ms(&ms_srcs4[1]);
+                    let b = sample_ms(&ms_srcs4[2]);
+                    let nir = params.has_nir.then(|| sample_ms(&ms_srcs4[3]));
+                    let pan = bilinear_sample(&pan_src, pu, pv);
+                    let [cr, cg, cb] = cogzilla_kernel::pansharpen_pixel(r, g, b, nir, pan, &params);
+                    for (plane_idx, cv) in [cr, cg, cb].into_iter().enumerate() {
+                        let off = (plane_idx * npix + i) * 4;
+                        let gv = f32::from_le_bytes(gpu_f32[off..off + 4].try_into().unwrap());
+                        assert_eq!(gv.is_finite(), cv.is_finite());
+                        if !cv.is_finite() {
+                            if plane_idx == 0 {
+                                cpu_nan_count += 1;
+                            }
+                        } else {
+                            let rel = (gv - cv).abs() / cv.abs().max(1.0);
+                            max_rel = max_rel.max(rel);
+                        }
+                    }
+                }
+            }
+            assert!(cpu_nan_count > 0, "expected conjunctive NaN mask hits");
+            assert!(max_rel <= 1e-4, "Pansharpen {params:?} f32 max rel err {max_rel} > 1e-4");
+
+            // Also verify styled RGBA8 + ColorFormula parity (<= 1 ULP).
+            let cf = ColorFormula::parse("gamma RGB 1.15 saturation 1.25").unwrap();
+            let rmin = [1000.0f32; 3];
+            let rmax = [20000.0f32; 3];
+            let gpu_rgba = gpu
+                .try_render_pansharpen_dual(
+                    None,
+                    ms_coords,
+                    ms_slice,
+                    701,
+                    0,
+                    0,
+                    pan_coords,
+                    &pan_src,
+                    &params,
+                    ms_resamp,
+                    pan_resamp,
+                    rmin,
+                    rmax,
+                    OutputFormat::RawRgba,
+                    Some(&cf),
+                    true,
+                )
+                .expect("GPU must run dual-CoordPlan Pansharpen RawRgba");
+            let inv = [
+                255.0 / (rmax[0] - rmin[0]),
+                255.0 / (rmax[1] - rmin[1]),
+                255.0 / (rmax[2] - rmin[2]),
+            ];
+            let mut max_rgba_diff = 0u8;
+            for py in 0..dst_h {
+                for px in 0..dst_w {
+                    let i = py * dst_w + px;
+                    let (mu, mv) = (ms_u[px], ms_v[py]);
+                    let (pu, pv) = (pan_u[px], pan_v[py]);
+                    let sample_ms = |s: &BandSource<'_>| -> f32 {
+                        if ms_resamp == ResampleMode::Cubic {
+                            sample_cubic(s, mu, mv)
+                        } else {
+                            bilinear_sample(s, mu, mv)
+                        }
+                    };
+                    let [cr, cg, cb] = cogzilla_kernel::pansharpen_pixel(
+                        sample_ms(&ms_srcs4[0]),
+                        sample_ms(&ms_srcs4[1]),
+                        sample_ms(&ms_srcs4[2]),
+                        params.has_nir.then(|| sample_ms(&ms_srcs4[3])),
+                        bilinear_sample(&pan_src, pu, pv),
+                        &params,
+                    );
+                    let expected = if cr.is_nan() || cg.is_nan() || cb.is_nan() {
+                        [0, 0, 0, 0]
+                    } else {
+                        let ru = ((cr - rmin[0]) * inv[0]).clamp(0.0, 255.0) as u8;
+                        let gu = ((cg - rmin[1]) * inv[1]).clamp(0.0, 255.0) as u8;
+                        let bu = ((cb - rmin[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                        let (rf, gf, bf) = cf.apply_rgb(ru, gu, bu);
+                        [rf, gf, bf, 255]
+                    };
+                    let got = &gpu_rgba[i * 4..i * 4 + 4];
+                    assert_eq!(got[3], expected[3]);
+                    for c in 0..3 {
+                        max_rgba_diff = max_rgba_diff.max(got[c].abs_diff(expected[c]));
+                    }
+                }
+            }
+            assert!(
+                max_rgba_diff <= 1,
+                "Pansharpen {params:?} RGBA8+ColorFormula max diff {max_rgba_diff} > 1"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
+        let Some(gpu) = GpuBackend::try_init_always(16 * 1024 * 1024) else {
+            return;
+        };
+        let t_len = 32usize;
+        let h = 20usize;
+        let w = 20usize;
+        let ch_t = 8usize;
+        let ch_y = 12usize;
+        let ch_x = 12usize;
+
+        let mut store = cogzilla_zarr::MemoryStore::new();
+        for tz in 0..(t_len / ch_t) {
+            for ty in 0..h.div_ceil(ch_y) {
+                for tx in 0..w.div_ceil(ch_x) {
+                    // Leave chunk (ty=1, tx=1) completely unwritten in tz=1 to test sparse gaps,
+                    // and populate full chunk grid otherwise with ~300 K values & winter NaNs.
+                    if tz == 1 && ty == 1 && tx == 1 {
+                        continue;
+                    }
+                    let mut buf = vec![f32::NAN; ch_t * ch_y * ch_x];
+                    for lz in 0..ch_t {
+                        let t_idx = tz * ch_t + lz;
+                        // Descending physical timestamps: newest at tz=0, lz=0
+                        let t = ((t_len - 1 - t_idx) as f32) / 12.0;
+                        for r in 0..ch_y {
+                            let gy = ty * ch_y + r;
+                            if gy >= h {
+                                continue;
+                            }
+                            for c in 0..ch_x {
+                                let gx = tx * ch_x + c;
+                                if gx >= w {
+                                    continue;
+                                }
+                                let off = (lz * ch_y + r) * ch_x + c;
+                                // Mix 300 K trend + gap at t_idx == 13 + NaN last step at gx == 0
+                                if t_idx == 13 || (gx == 0 && t_idx == 0) {
+                                    buf[off] = f32::NAN;
+                                } else {
+                                    buf[off] = 300.0 + 0.35 * t + 0.2 * ((gx + gy) as f32).sin();
+                                }
+                            }
+                        }
+                    }
+                    let bytes: Vec<u8> = buf.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    store.insert(format!("temp/c/{tz}/{ty}/{tx}"), bytes);
+                }
+            }
+        }
+
+        let meta = cogzilla_zarr::ArrayMeta {
+            version: cogzilla_zarr::ZarrVersion::V3,
+            shape: vec![t_len as u64, h as u64, w as u64],
+            chunk_shape: vec![ch_t as u64, ch_y as u64, ch_x as u64],
+            dtype: cogzilla_raster::SampleType::Float32,
+            string_dtype: None,
+            endianness: cogzilla_zarr::Endianness::Little,
+            fill_value: Some(f64::NAN),
+            codecs: vec![],
+            chunk_key: cogzilla_zarr::ChunkKeyEncoding::Default { separator: '/' },
+            dimension_names: Some(vec![Some("time".into()), Some("y".into()), Some("x".into())]),
+            attributes: Default::default(),
+            order_f: false,
+        };
+        let dims = cogzilla_zarr::arrange_dims(&meta).unwrap();
+        let raw_coords: Vec<(usize, f64)> =
+            (0..t_len).map(|i| (i, (t_len - 1 - i) as f64)).collect();
+        let slices = cogzilla_zarr::normalize_temporal_slices(
+            &raw_coords,
+            cogzilla_zarr::TrendUnit::Step,
+            None,
+        )
+        .unwrap();
+        let caps = cogzilla_zarr::ZarrCaps::default();
+        let gpu_hook = gpu.temporal_cube_gpu().expect("temporal_cube_gpu");
+
+        for op in [
+            cogzilla_zarr::TemporalOp::Mean,
+            cogzilla_zarr::TemporalOp::Std,
+            cogzilla_zarr::TemporalOp::Min,
+            cogzilla_zarr::TemporalOp::Max,
+            cogzilla_zarr::TemporalOp::TrendSlope,
+            cogzilla_zarr::TemporalOp::Anomaly,
+            cogzilla_zarr::TemporalOp::Zscore,
+        ] {
+            let cpu_wb = cogzilla_zarr::read_temporal_window_with_caps(
+                &store,
+                "temp",
+                &meta,
+                &dims,
+                op,
+                &slices,
+                0,
+                0,
+                w as u32,
+                h as u32,
+                4,
+                &caps,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            let gpu_wb = cogzilla_zarr::read_temporal_window_with_caps_and_gpu(
+                &store,
+                "temp",
+                &meta,
+                &dims,
+                op,
+                &slices,
+                0,
+                0,
+                w as u32,
+                h as u32,
+                4,
+                &caps,
+                None,
+                false,
+                Some(gpu_hook),
+            )
+            .await
+            .unwrap();
+
+            let cpu_refs = cpu_wb.block_refs();
+            let gpu_refs = gpu_wb.block_refs();
+            let cpu_src = cpu_wb.as_band_source(&cpu_refs);
+            let gpu_src = gpu_wb.as_band_source(&gpu_refs);
+
+            let mut max_rel = 0.0f64;
+            for r in 0..h as i32 {
+                for c in 0..w as i32 {
+                    let cv = f64::from(cpu_src.sample_checked(c, r));
+                    let gv = f64::from(gpu_src.sample_checked(c, r));
+                    assert_eq!(
+                        gv.is_finite(),
+                        cv.is_finite(),
+                        "Zarr streaming {op:?} at ({c},{r}): finite mismatch (gpu={gv}, cpu={cv})"
+                    );
+                    if cv.is_finite() {
+                        max_rel = max_rel.max((gv - cv).abs() / cv.abs().max(1.0));
+                    }
+                }
+            }
+            assert!(
+                max_rel <= 1e-5,
+                "Zarr streaming {op:?} max rel err {max_rel} > 1e-5"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn horizon_dem_cpu_gpu_parity() {
+        let Some(gpu) = GpuBackend::try_init(64 * 1024 * 1024) else {
+            eprintln!("skipping GPU horizon test (no adapter)");
+            return;
+        };
+        const N: usize = 256;
+        let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(N * N);
+        for y in 0..N {
+            for x in 0..N {
+                if (24..36).contains(&x) && (24..36).contains(&y) {
+                    slab.as_mut_slice()[y * N + x] = f32::NAN;
+                    continue;
+                }
+                let cx = x as f32 - 128.0;
+                let cy = y as f32 - 128.0;
+                let ridge = 1800.0 * (-(cx * cx + cy * cy) / 2400.0).exp();
+                let secondary = 900.0 * (-((x as f32 - 180.0).powi(2) + (y as f32 - 84.0).powi(2)) / 960.0).exp();
+                slab.as_mut_slice()[y * N + x] = 400.0 + ridge + secondary;
+            }
+        }
+        let band = cogzilla_codec::DecodedBand {
+            width: N as u32,
+            height: N as u32,
+            data: cogzilla_codec::BandData::F32(slab),
+            stats: cogzilla_codec::BlockStats {
+                all_nodata: false,
+                no_nodata: false,
+                min: 400.0,
+                max: 2400.0,
+            },
+        };
+        let blocks = [Some(&band)];
+        let src = BandSource::new(N as u32, N as u32, N as u32, N as u32, 0, 0, 1, 1, &blocks);
+        let mut u = Box::new([0.0f32; N]);
+        let mut v = Box::new([0.0f32; N]);
+        for i in 0..N {
+            u[i] = i as f32;
+            v[i] = i as f32;
+        }
+        let plan = CoordPlan::<N>::Separable1D {
+            u,
+            v,
+            src_min_col: 0,
+            src_max_col: (N - 1) as i32,
+            src_min_row: 0,
+            src_max_row: (N - 1) as i32,
+            all_in_bounds: true,
+        };
+
+        let horizon_algs = [
+            DemAlgorithm::Svf { radius: 24, directions: 8, z_factor: 1.5 },
+            DemAlgorithm::Openness {
+                kind: cogzilla_raster::OpennessKind::Positive,
+                radius: 24,
+                directions: 8,
+                z_factor: 1.0,
+            },
+            DemAlgorithm::Openness {
+                kind: cogzilla_raster::OpennessKind::Negative,
+                radius: 24,
+                directions: 16,
+                z_factor: 1.0,
+            },
+            DemAlgorithm::Shadows {
+                azimuth_deg: 315.0,
+                altitude_deg: 20.0,
+                radius: 24,
+                z_factor: 1.0,
+                penumbra_deg: 0.0,
+            },
+            DemAlgorithm::Shadows {
+                azimuth_deg: 135.0,
+                altitude_deg: 25.0,
+                radius: 24,
+                z_factor: 1.2,
+                penumbra_deg: 0.53,
+            },
+        ];
+
+        // 1. RawF32 bbox path vs CPU `eval_horizon_plane` (anisotropic dx != dy + nodata parity)
+        let u_vec: Vec<f32> = (0..N).map(|i| i as f32).collect();
+        let v_vec: Vec<f32> = (0..N).map(|i| i as f32).collect();
+        let coords = BboxCoordSource::Separable { u: &u_vec, v: &v_vec };
+        let dx_m = 20.0f32;
+        let dy_m = 35.0f32;
+        let halo = 24usize;
+        let pad_w = N + 2 * halo;
+        let mut padded_elev = vec![f32::NAN; pad_w * pad_w];
+        for py in 0..N {
+            for px in 0..N {
+                padded_elev[(py + halo) * pad_w + (px + halo)] = cogzilla_kernel::sample_general_scaled(
+                    &src,
+                    u_vec[px],
+                    v_vec[py],
+                    1.0,
+                    1.0,
+                    ResampleMode::Bilinear,
+                );
+            }
+        }
+        for &alg in &horizon_algs {
+            let raw = gpu
+                .try_render_bbox_dem_f32(None, coords, &src, alg, dx_m, dy_m, ResampleMode::Bilinear)
+                .expect("GPU must execute horizon RawF32");
+            assert_eq!(raw.len(), N * N * 4);
+            let cpu_out = cogzilla_kernel::eval_horizon_plane(
+                &padded_elev,
+                N,
+                N,
+                halo,
+                dx_m,
+                dy_m,
+                alg,
+            );
+            let mut max_err = 0.0f32;
+            let mut max_err_clean = 0.0f32;
+            let mut mse = 0.0f64;
+            let mut valid_cnt = 0usize;
+            let mut mask_mismatches = 0usize;
+            for py in 0..N {
+                for px in 0..N {
+                    let idx = py * N + px;
+                    let gv = f32::from_le_bytes([raw[idx * 4], raw[idx * 4 + 1], raw[idx * 4 + 2], raw[idx * 4 + 3]]);
+                    let cv = cpu_out[idx];
+                    if gv.is_nan() != cv.is_nan() {
+                        mask_mismatches += 1;
+                    } else if !cv.is_nan() {
+                        let d = (gv - cv).abs();
+                        max_err = max_err.max(d);
+                        let df = f64::from(gv) - f64::from(cv);
+                        mse += df * df;
+                        valid_cnt += 1;
+                        if (halo..(N - halo)).contains(&px)
+                            && (halo..(N - halo)).contains(&py)
+                            && !(px < 64 && py < 64)
+                        {
+                            max_err_clean = max_err_clean.max(d);
+                        }
+                    }
+                }
+            }
+            let rmse = (mse / valid_cnt.max(1) as f64).sqrt();
+            let scale = if matches!(alg, DemAlgorithm::Openness { .. }) { 180.0 } else { 1.0 };
+            let clean_tol = if matches!(alg, DemAlgorithm::Shadows { penumbra_deg, .. } if penumbra_deg > 1e-4) {
+                2e-3
+            } else {
+                1e-4 * scale
+            };
+            eprintln!(
+                "RawF32 {alg:?}: max_err={max_err:.6}, clean_quadrant_max_err={max_err_clean:.6}, rmse={rmse:.6}"
+            );
+            assert_eq!(mask_mismatches, 0, "{alg:?}: nodata mask mismatches={mask_mismatches}");
+            assert!(
+                max_err_clean < clean_tol,
+                "{alg:?}: clean interior CPU/GPU max_err={max_err_clean} >= {clean_tol}"
+            );
+            assert!(
+                rmse < 1e-3 * f64::from(scale),
+                "{alg:?}: RawF32 CPU/GPU rmse={rmse} >= {}",
+                1e-3 * f64::from(scale)
+            );
+        }
+
+        // 2. Styled RGBA tile path (`try_render_dem::<N>`) including `shaded_relief` with horizon lighting.
+        let style_gray = SingleBandStyle {
+            rescale_min: 0.0,
+            rescale_max: 1.0,
+            colormap: ColormapName::Grayscale,
+            resample: ResampleMode::Bilinear,
+            format: OutputFormat::RawRgba,
+        };
+        let style_terrain = SingleBandStyle {
+            rescale_min: 0.0,
+            rescale_max: 3000.0,
+            colormap: ColormapName::from_str_opt("terrain").unwrap(),
+            resample: ResampleMode::Lanczos,
+            format: OutputFormat::RawRgba,
+        };
+        let mut rgba_cases: Vec<(DemAlgorithm, &SingleBandStyle)> = horizon_algs
+            .iter()
+            .copied()
+            .filter(|a| !matches!(a, DemAlgorithm::Openness { .. }))
+            .map(|a| (a, &style_gray))
+            .collect();
+        for multi in [false, true] {
+            rgba_cases.push((
+                DemAlgorithm::ShadedRelief {
+                    azimuth_deg: 315.0,
+                    altitude_deg: 30.0,
+                    z_factor: 1.5,
+                    blend_intensity: 0.6,
+                    multidirectional: multi,
+                    cast_shadows: true,
+                    ambient_svf: 0.4,
+                    shadow_radius: 24,
+                    penumbra_deg: 0.53,
+                },
+                &style_terrain,
+            ));
+        }
+
+        for (alg, style) in rgba_cases {
+            let gpu_rgba = gpu
+                .try_render_dem::<N>(Some((89, 0, 0)), 0, 0, &plan, &src, alg, 30.0, style)
+                .await
+                .expect("GPU must execute horizon RGBA");
+            let cpu_rgba = cogzilla_kernel::render_dem_algorithm::<N>(&plan, &src, alg, 30.0, style);
+            assert_eq!(gpu_rgba.len(), cpu_rgba.len());
+            let mut max_diff = 0u8;
+            let mut mse = 0.0f64;
+            let mut mask_mismatches = 0usize;
+            for i in (0..gpu_rgba.len()).step_by(4) {
+                if (gpu_rgba[i + 3] > 0) != (cpu_rgba[i + 3] > 0) {
+                    mask_mismatches += 1;
+                }
+                for c in 0..4 {
+                    let d = gpu_rgba[i + c].abs_diff(cpu_rgba[i + c]);
+                    max_diff = max_diff.max(d);
+                    let df = f64::from(gpu_rgba[i + c]) - f64::from(cpu_rgba[i + c]);
+                    mse += df * df;
+                }
+            }
+            mse /= gpu_rgba.len() as f64;
+            let psnr = if mse == 0.0 { 99.0 } else { 10.0 * (255.0f64 * 255.0 / mse).log10() };
+            eprintln!("Horizon {alg:?} GPU vs CPU: max_diff={max_diff}, PSNR={psnr:.2} dB");
+            assert_eq!(mask_mismatches, 0, "{alg:?}: RGBA alpha mask mismatch={mask_mismatches}");
+            assert!(max_diff <= 2, "{alg:?}: RGBA max_diff={max_diff} > 2");
+            assert!(psnr > 55.0, "{alg:?}: RGBA PSNR={psnr:.2} <= 55 dB");
         }
     }
 }

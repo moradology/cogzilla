@@ -13,7 +13,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cogzilla_kernel::{
     BandSource, ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram,
-    LuptonParams, OutputFormat, ResampleMode, RgbStyle, SingleBandStyle, SpectralExpr,
+    LuptonParams, OutputFormat, PansharpenParams, ResampleMode, RgbStyle, SingleBandStyle,
+    SpeckleAlgorithm, SpectralExpr,
 };
 use cogzilla_proj::CoordPlan;
 
@@ -54,9 +55,25 @@ pub struct GpuInstr {
     pub _pad: u32,
 }
 
+/// Stub re-export matching `cogzilla_gpu::SlabKey`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SlabKey;
+
 /// Stub re-export matching `cogzilla_gpu::MultiBandSlabKey`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MultiBandSlabKey;
+
+/// Stub matching `gpu_backend::ZarrGpuSourceKey`.
+#[derive(Clone, Debug)]
+pub struct ZarrGpuSourceKey<'a> {
+    pub store_url: &'a str,
+    pub store_validator: &'a str,
+    pub array_path: &'a str,
+    pub pinned_slices: &'a [(usize, u64)],
+    pub temporal_op: Option<cogzilla_zarr::TemporalOp>,
+    pub temporal_slices: &'a [cogzilla_zarr::TemporalSlice],
+    pub lon_wrap_shift: u32,
+}
 
 /// Stub matching `gpu_backend::BboxCoordSource`.
 #[derive(Clone, Copy)]
@@ -89,37 +106,38 @@ pub enum BboxCoordSource<'a> {
         grid_v: &'a [f32; 289],
         mask_bits: &'a [u32],
     },
-    Exact2DMasked {
-        dst_w: usize,
-        dst_h: usize,
-        u_map: &'a [f32],
-        v_map: &'a [f32],
-        mask_bits: &'a [u32],
-    },
 }
 
 /// Stub matching `gpu_backend::GpuBboxBands`.
 pub enum GpuBboxBands<'a> {
     Single {
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         src: &'a BandSource<'a>,
     },
     Dem {
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         src: &'a BandSource<'a>,
         algorithm: DemAlgorithm,
         dx_m: f32,
         dy_m: f32,
     },
+    DemFromExpr {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+        prog: &'a ExprProgram,
+        algorithm: DemAlgorithm,
+        dx_m: f32,
+        dy_m: f32,
+    },
     Terrain {
-        cog_id: u64,
-        ifd_idx: usize,
-        band0: u16,
+        cache_key: Option<SlabKey>,
         src: &'a BandSource<'a>,
+        algorithm: DemAlgorithm,
+    },
+    TerrainFromExpr {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+        prog: &'a ExprProgram,
         algorithm: DemAlgorithm,
     },
     Spectral {
@@ -150,6 +168,20 @@ pub enum GpuBboxBands<'a> {
         cache_key: Option<MultiBandSlabKey>,
         srcs: &'a [BandSource<'a>],
     },
+    Speckle {
+        cache_key: Option<MultiBandSlabKey>,
+        srcs: &'a [BandSource<'a>],
+        algorithm: SpeckleAlgorithm,
+        post: Option<SpectralExpr>,
+    },
+    Pansharpen {
+        ms_cache_key: Option<MultiBandSlabKey>,
+        ms_srcs: &'a [BandSource<'a>],
+        pan_cog_id: u64,
+        pan_ifd_idx: usize,
+        pan_band0: u16,
+        pan_src: &'a BandSource<'a>,
+    },
 }
 
 /// Stub matching `gpu_backend::GpuBboxOutput`.
@@ -158,6 +190,16 @@ pub enum GpuBboxOutput<'a> {
         style: &'a SingleBandStyle,
         rgb_lut: &'a [[u8; 3]; 256],
         return_mask: bool,
+    },
+    StyledShadedRelief {
+        style: &'a SingleBandStyle,
+        rgb_lut: &'a [[u8; 3]; 256],
+        color_formula: Option<&'a ColorFormula>,
+        return_mask: bool,
+    },
+    ShadedReliefF32 {
+        style: &'a SingleBandStyle,
+        rgb_lut: &'a [[u8; 3]; 256],
     },
     StyledRgb {
         style: &'a RgbStyle,
@@ -170,6 +212,25 @@ pub enum GpuBboxOutput<'a> {
         format: OutputFormat,
         color_formula: Option<&'a ColorFormula>,
         return_mask: bool,
+    },
+    LuptonF32 {
+        params: &'a LuptonParams,
+        resample: ResampleMode,
+    },
+    StyledPansharpen {
+        params: &'a PansharpenParams,
+        ms_resample: ResampleMode,
+        pan_resample: ResampleMode,
+        rescale_min: [f32; 3],
+        rescale_max: [f32; 3],
+        format: OutputFormat,
+        color_formula: Option<&'a ColorFormula>,
+        return_mask: bool,
+    },
+    PansharpenF32 {
+        params: &'a PansharpenParams,
+        ms_resample: ResampleMode,
+        pan_resample: ResampleMode,
     },
     StyledTerrain {
         resample: ResampleMode,
@@ -288,6 +349,9 @@ impl GpuBackend {
     }
 
     #[inline(always)]
+    pub fn set_policy_always(&mut self) {}
+
+    #[inline(always)]
     pub fn in_flight(&self) -> usize {
         0
     }
@@ -307,9 +371,37 @@ impl GpuBackend {
     }
 
     #[inline(always)]
+    pub fn cog_slab_key(
+        _cog_id: u64,
+        _ifd_idx: usize,
+        _band0: u16,
+        _src: &BandSource<'_>,
+    ) -> Option<SlabKey> {
+        None
+    }
+
+    #[inline(always)]
+    pub fn zarr_slab_key(
+        _zarr: &ZarrGpuSourceKey<'_>,
+        _band0: u16,
+        _src: &BandSource<'_>,
+    ) -> Option<SlabKey> {
+        None
+    }
+
+    #[inline(always)]
     pub fn multiband_key(
         _cog_id: u64,
         _ifd_idx: usize,
+        _bands_1based: &[u16],
+        _srcs: &[BandSource<'_>],
+    ) -> Option<MultiBandSlabKey> {
+        None
+    }
+
+    #[inline(always)]
+    pub fn zarr_multiband_key(
+        _zarr: &ZarrGpuSourceKey<'_>,
         _bands_1based: &[u16],
         _srcs: &[BandSource<'_>],
     ) -> Option<MultiBandSlabKey> {
@@ -410,6 +502,28 @@ impl GpuBackend {
     }
 
     #[inline(always)]
+    pub async fn try_render_single_band_with_key<const N: usize>(
+        &self,
+        _cache_key: Option<SlabKey>,
+        _plan: &CoordPlan<N>,
+        _src: &BandSource<'_>,
+        _style: &SingleBandStyle,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
+    pub async fn try_render_single_band_f32_with_key<const N: usize>(
+        &self,
+        _cache_key: Option<SlabKey>,
+        _plan: &CoordPlan<N>,
+        _src: &BandSource<'_>,
+        _resample: ResampleMode,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
     pub async fn try_render_single_band<const N: usize>(
         &self,
         _cog_id: u64,
@@ -440,6 +554,21 @@ impl GpuBackend {
     }
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_render_dem_from_expr<const N: usize>(
+        &self,
+        _cache_key: Option<MultiBandSlabKey>,
+        _plan: &CoordPlan<N>,
+        _srcs: &[BandSource<'_>],
+        _prog: &ExprProgram,
+        _alg: DemAlgorithm,
+        _pixel_size_m: f32,
+        _style: &SingleBandStyle,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
     pub async fn try_render_terrain<const N: usize>(
         &self,
         _source_id: Option<(u64, usize, u16)>,
@@ -450,6 +579,36 @@ impl GpuBackend {
         _algorithm: DemAlgorithm,
         _resample: ResampleMode,
         _format: OutputFormat,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_render_terrain_from_expr<const N: usize>(
+        &self,
+        _cache_key: Option<MultiBandSlabKey>,
+        _plan: &CoordPlan<N>,
+        _srcs: &[BandSource<'_>],
+        _prog: &ExprProgram,
+        _algorithm: DemAlgorithm,
+        _resample: ResampleMode,
+        _format: OutputFormat,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_eval_lupton_rgb_planes(
+        &self,
+        _planes: [&[f32]; 3],
+        _w: usize,
+        _h: usize,
+        _params: &LuptonParams,
+        _format: OutputFormat,
+        _color_formula: Option<&ColorFormula>,
+        _return_mask: bool,
     ) -> Option<Bytes> {
         None
     }
@@ -519,6 +678,65 @@ impl GpuBackend {
         _srcs: &[BandSource<'_>; 2],
         _style: &RgbStyle,
     ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_render_pansharpen_dual(
+        &self,
+        _ms_cache_key: Option<MultiBandSlabKey>,
+        _ms_coords: BboxCoordSource<'_>,
+        _ms_srcs: &[BandSource<'_>],
+        _pan_cog_id: u64,
+        _pan_ifd_idx: usize,
+        _pan_band0: u16,
+        _pan_coords: BboxCoordSource<'_>,
+        _pan_src: &BandSource<'_>,
+        _params: &PansharpenParams,
+        _ms_resample: ResampleMode,
+        _pan_resample: ResampleMode,
+        _rescale_min: [f32; 3],
+        _rescale_max: [f32; 3],
+        _format: OutputFormat,
+        _color_formula: Option<&ColorFormula>,
+        _return_mask: bool,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_render_speckle<const N: usize>(
+        &self,
+        _cog_id: u64,
+        _ifd_idx: usize,
+        _bands_1based: &[u16],
+        _plan: &CoordPlan<N>,
+        _srcs: &[BandSource<'_>],
+        _algorithm: SpeckleAlgorithm,
+        _post: Option<SpectralExpr>,
+        _single_style: &SingleBandStyle,
+        _rgb_style: Option<&RgbStyle>,
+    ) -> Option<Bytes> {
+        None
+    }
+
+    #[inline(always)]
+    pub fn temporal_cube_gpu(&self) -> Option<&dyn cogzilla_zarr::TemporalCubeGpu> {
+        None
+    }
+
+    #[inline(always)]
+    pub fn try_reduce_temporal_cube(
+        &self,
+        _op: cogzilla_zarr::TemporalOp,
+        _slices: &[&[f32]],
+        _t_vals: &[f32],
+        _is_last: &[bool],
+        _width: u32,
+        _height: u32,
+    ) -> Option<Vec<f32>> {
         None
     }
 }

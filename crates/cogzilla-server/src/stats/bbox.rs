@@ -514,7 +514,7 @@ enum BboxRenderOutput {
 /// broadcasting to 2D (`2 × w × h` floats = 128 MB) avoids 128 MB CPU allocations, 16.7M-pixel
 /// broadcast loops, and 128 MB PCIe `Exact2D` uploads on `/cog/preview`, `/cog/bbox`, `/cog/crop`,
 /// `WorldCRS84Quad`, and `WebMercatorQuad` renders — on both GPU and CPU-only deployments.
-enum BboxCoordMap {
+pub(crate) enum BboxCoordMap {
     Separable { u_cols: Vec<f32>, v_rows: Vec<f32> },
     Grid2D { grid_u: [f32; 289], grid_v: [f32; 289] },
     SeparableMasked { u_cols: Vec<f32>, v_rows: Vec<f32>, mask_bits: Vec<u32> },
@@ -692,7 +692,7 @@ impl BboxCoordMap {
         }
     }
 
-    fn as_gpu_source(&self, w: usize, h: usize) -> crate::gpu_backend::BboxCoordSource<'_> {
+    pub(crate) fn as_gpu_source(&self, w: usize, h: usize) -> crate::gpu_backend::BboxCoordSource<'_> {
         match self {
             Self::Separable { u_cols, v_rows } => {
                 crate::gpu_backend::BboxCoordSource::Separable {
@@ -947,6 +947,111 @@ pub(crate) async fn render_bbox_impl(
     }
 }
 
+struct BboxGridGeom {
+    coord_map: BboxCoordMap,
+    footprint_sx: f32,
+    footprint_sy: f32,
+    widen_kernel: bool,
+    tx0: u32,
+    tx1: u32,
+    ty0: u32,
+    ty1: u32,
+    grid_w: u32,
+    grid_h: u32,
+}
+
+fn select_ifd_for_bbox(
+    engine: &TileEngine,
+    primary: &OpenedCog,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    w: usize,
+    h: usize,
+) -> Result<(cogzilla_proj::CrsModel, usize, f64, f64, f64, f64), EngineError> {
+    let crs = if native_preview && !primary.index.is_georeferenced {
+        cogzilla_proj::CrsModel::Geographic
+    } else {
+        engine.get_or_build_crs(primary)?
+    };
+
+    let cx = 0.5 * (bbox[0] + bbox[2]);
+    let cy = 0.5 * (bbox[1] + bbox[3]);
+    let dlx = (bbox[2] - bbox[0]) / (w as f64);
+    let dly = (bbox[3] - bbox[1]) / (h as f64);
+
+    let (ifd_idx, target_rx, target_ry) = if native_preview {
+        let full = primary.index.full_res();
+        let rx0 = full.pixel_to_crs.a.hypot(full.pixel_to_crs.d);
+        let ry0 = full.pixel_to_crs.b.hypot(full.pixel_to_crs.e);
+        let target_rx = rx0 * (full.width as f64) / (w as f64);
+        let target_ry = ry0 * (full.height as f64) / (h as f64);
+        (primary.index.select_ifd(target_rx, target_ry), target_rx, target_ry)
+    } else {
+        let to_src_crs = |x: f64, y: f64| -> (f64, f64) {
+            match dst_crs {
+                cogzilla_proj::CrsModel::Epsg3857 => crs.from_3857(x, y),
+                cogzilla_proj::CrsModel::Geographic => {
+                    let lon = if x > 180.0 { x - 360.0 } else { x };
+                    crs.from_lonlat_deg(lon, y)
+                }
+                other => {
+                    let (lon, lat) = other.to_lonlat_deg(x, y);
+                    if lon.is_finite() && lat.is_finite() {
+                        crs.from_lonlat_deg(lon, lat)
+                    } else {
+                        (f64::NAN, f64::NAN)
+                    }
+                }
+            }
+        };
+
+        // Estimate target CRS resolution to pick optimal overview IFD.
+        // Probe bbox center first; if out of CRS domain (e.g. WorldCRS84Quad z=0/1 on a UTM COG >75°
+        // from center), fall back to the raster's own center clamped into bbox, then 4 quadrant probes.
+        let probe_res = |px: f64, py: f64| -> (f64, f64) {
+            let (s0x, s0y) = to_src_crs(px, py);
+            let (s1x, s1y) = to_src_crs(px + dlx, py);
+            let (s2x, s2y) = to_src_crs(px, py + dly);
+            let rx = ((s1x - s0x).powi(2) + (s1y - s0y).powi(2)).sqrt();
+            let ry = ((s2x - s0x).powi(2) + (s2y - s0y).powi(2)).sqrt();
+            (rx, ry)
+        };
+        let (mut target_rx, mut target_ry) = probe_res(cx, cy);
+        if !target_rx.is_finite() || !target_ry.is_finite() {
+            let full = primary.index.full_res();
+            let rb = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
+            let (mut rcx_raw, rcy_raw) =
+                dst_crs.from_lonlat_deg(0.5 * (rb[0] + rb[2]), 0.5 * (rb[1] + rb[3]));
+            if dst_crs.is_geographic()
+                && rcx_raw < bbox[0]
+                && rcx_raw + 360.0 <= bbox[2]
+            {
+                rcx_raw += 360.0;
+            }
+            let rcx = rcx_raw.clamp(bbox[0], bbox[2]);
+            let rcy = rcy_raw.clamp(bbox[1], bbox[3]);
+            let probes = [
+                (rcx, rcy),
+                (bbox[0] + 0.25 * (bbox[2] - bbox[0]), bbox[1] + 0.25 * (bbox[3] - bbox[1])),
+                (bbox[0] + 0.75 * (bbox[2] - bbox[0]), bbox[1] + 0.25 * (bbox[3] - bbox[1])),
+                (bbox[0] + 0.25 * (bbox[2] - bbox[0]), bbox[1] + 0.75 * (bbox[3] - bbox[1])),
+                (bbox[0] + 0.75 * (bbox[2] - bbox[0]), bbox[1] + 0.75 * (bbox[3] - bbox[1])),
+            ];
+            for (px, py) in probes {
+                let (rx, ry) = probe_res(px, py);
+                if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
+                    target_rx = rx;
+                    target_ry = ry;
+                    break;
+                }
+            }
+        }
+        (primary.index.select_ifd(target_rx, target_ry), target_rx, target_ry)
+    };
+    Ok((crs, ifd_idx, dlx, dly, target_rx, target_ry))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn render_bbox_core(
     engine: &TileEngine,
@@ -1121,86 +1226,8 @@ async fn render_bbox_core(
     let w = width.clamp(1, 4096) as usize;
     let h = height.clamp(1, 4096) as usize;
     let primary = &cogs[0];
-    let crs = if native_preview && !primary.index.is_georeferenced {
-        cogzilla_proj::CrsModel::Geographic
-    } else {
-        engine.get_or_build_crs(primary)?
-    };
-
-    let cx = 0.5 * (bbox[0] + bbox[2]);
-    let cy = 0.5 * (bbox[1] + bbox[3]);
-    let dlx = (bbox[2] - bbox[0]) / (w as f64);
-    let dly = (bbox[3] - bbox[1]) / (h as f64);
-
-    let (ifd_idx, target_rx, target_ry) = if native_preview {
-        let full = primary.index.full_res();
-        let rx0 = full.pixel_to_crs.a.hypot(full.pixel_to_crs.d);
-        let ry0 = full.pixel_to_crs.b.hypot(full.pixel_to_crs.e);
-        let target_rx = rx0 * (full.width as f64) / (w as f64);
-        let target_ry = ry0 * (full.height as f64) / (h as f64);
-        (primary.index.select_ifd(target_rx, target_ry), target_rx, target_ry)
-    } else {
-        let to_src_crs = |x: f64, y: f64| -> (f64, f64) {
-            match dst_crs {
-                cogzilla_proj::CrsModel::Epsg3857 => crs.from_3857(x, y),
-                cogzilla_proj::CrsModel::Geographic => {
-                    let lon = if x > 180.0 { x - 360.0 } else { x };
-                    crs.from_lonlat_deg(lon, y)
-                }
-                other => {
-                    let (lon, lat) = other.to_lonlat_deg(x, y);
-                    if lon.is_finite() && lat.is_finite() {
-                        crs.from_lonlat_deg(lon, lat)
-                    } else {
-                        (f64::NAN, f64::NAN)
-                    }
-                }
-            }
-        };
-
-        // Estimate target CRS resolution to pick optimal overview IFD.
-        // Probe bbox center first; if out of CRS domain (e.g. WorldCRS84Quad z=0/1 on a UTM COG >75°
-        // from center), fall back to the raster's own center clamped into bbox, then 4 quadrant probes.
-        let probe_res = |px: f64, py: f64| -> (f64, f64) {
-            let (s0x, s0y) = to_src_crs(px, py);
-            let (s1x, s1y) = to_src_crs(px + dlx, py);
-            let (s2x, s2y) = to_src_crs(px, py + dly);
-            let rx = ((s1x - s0x).powi(2) + (s1y - s0y).powi(2)).sqrt();
-            let ry = ((s2x - s0x).powi(2) + (s2y - s0y).powi(2)).sqrt();
-            (rx, ry)
-        };
-        let (mut target_rx, mut target_ry) = probe_res(cx, cy);
-        if !target_rx.is_finite() || !target_ry.is_finite() {
-            let full = primary.index.full_res();
-            let rb = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
-            let (mut rcx_raw, rcy_raw) =
-                dst_crs.from_lonlat_deg(0.5 * (rb[0] + rb[2]), 0.5 * (rb[1] + rb[3]));
-            if dst_crs.is_geographic()
-                && rcx_raw < bbox[0]
-                && rcx_raw + 360.0 <= bbox[2]
-            {
-                rcx_raw += 360.0;
-            }
-            let rcx = rcx_raw.clamp(bbox[0], bbox[2]);
-            let rcy = rcy_raw.clamp(bbox[1], bbox[3]);
-            let probes = [
-                (rcx, rcy),
-                (bbox[0] + 0.25 * (bbox[2] - bbox[0]), bbox[1] + 0.25 * (bbox[3] - bbox[1])),
-                (bbox[0] + 0.75 * (bbox[2] - bbox[0]), bbox[1] + 0.25 * (bbox[3] - bbox[1])),
-                (bbox[0] + 0.25 * (bbox[2] - bbox[0]), bbox[1] + 0.75 * (bbox[3] - bbox[1])),
-                (bbox[0] + 0.75 * (bbox[2] - bbox[0]), bbox[1] + 0.75 * (bbox[3] - bbox[1])),
-            ];
-            for (px, py) in probes {
-                let (rx, ry) = probe_res(px, py);
-                if rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0 {
-                    target_rx = rx;
-                    target_ry = ry;
-                    break;
-                }
-            }
-        }
-        (primary.index.select_ifd(target_rx, target_ry), target_rx, target_ry)
-    };
+    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
+        select_ifd_for_bbox(engine, primary, bbox, dst_crs, native_preview, w, h)?;
     if let Some(pm) = poly_mask {
         pm.check_work_budget(w.saturating_mul(h))?;
     }
@@ -1227,6 +1254,71 @@ async fn render_bbox_core(
         .await
         .map(BboxRenderOutput::Bytes);
     }
+    let geom = build_bbox_grid_geom(
+        engine,
+        primary,
+        &crs,
+        ifd_idx,
+        bbox,
+        dst_crs,
+        native_preview,
+        w,
+        h,
+        dlx,
+        dly,
+        target_rx,
+        target_ry,
+        poly_mask,
+        resample,
+        bands.halo_out_px(),
+    )
+    .await?;
+    render_bbox_with_geom(
+        engine,
+        cogs,
+        bbox,
+        dst_crs,
+        native_preview,
+        w,
+        h,
+        poly_mask,
+        bands,
+        resample,
+        format,
+        nodata_override,
+        custom_lut,
+        color_formula,
+        return_mask,
+        unscale,
+        fused_stats,
+        crs,
+        ifd_idx,
+        dlx,
+        dly,
+        geom,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_bbox_grid_geom(
+    engine: &TileEngine,
+    primary: &OpenedCog,
+    crs: &cogzilla_proj::CrsModel,
+    ifd_idx: usize,
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    w: usize,
+    h: usize,
+    dlx: f64,
+    dly: f64,
+    target_rx: f64,
+    target_ry: f64,
+    poly_mask: Option<&PolygonMask>,
+    resample: ResampleMode,
+    halo_out_px: usize,
+) -> Result<BboxGridGeom, EngineError> {
     let ifd = &primary.index.ifds[ifd_idx];
 
     // Precompute source pixel coordinates `(u, v)`.
@@ -1359,7 +1451,38 @@ async fn render_bbox_core(
             // Try 17x17 coarse Grid2D fast path (2.3 KB vs 128 MB Exact2D!) for curved
             // projections (UTM, Albers, LCC, Polar Stereo) when all 289 control knots are finite
             // and 4 interior midpoint probes verify bilinear error < 0.05 source pixels.
-            let grid2d_fast = if ifd.gcp_poly.is_none() {
+            let geos_near_limb = match crs.unshifted() {
+                cogzilla_proj::CrsModel::Geostationary(p) => {
+                    let limb_cos = (p.a / p.big_h) + 0.08;
+                    let sample_near_limb = |x: f64, y: f64| -> bool {
+                        let (lon_deg, lat_deg) = match dst_crs {
+                            cogzilla_proj::CrsModel::Epsg3857 => {
+                                cogzilla_proj::mercator_to_lonlat_deg(x, y)
+                            }
+                            cogzilla_proj::CrsModel::Geographic => (x, y),
+                            other => other.to_lonlat_deg(x, y),
+                        };
+                        if !lon_deg.is_finite() || !lat_deg.is_finite() {
+                            return true;
+                        }
+                        let cos_psi =
+                            lat_deg.to_radians().cos() * (lon_deg.to_radians() - p.lon0).cos();
+                        cos_psi < limb_cos
+                    };
+                    let cx = 0.5 * (bbox[0] + bbox[2]);
+                    let cy = 0.5 * (bbox[1] + bbox[3]);
+                    sample_near_limb(bbox[0], bbox[1])
+                        || sample_near_limb(bbox[2], bbox[1])
+                        || sample_near_limb(bbox[0], bbox[3])
+                        || sample_near_limb(bbox[2], bbox[3])
+                        || sample_near_limb(cx, cy)
+                }
+                _ => false,
+            };
+            let grid2d_fast = if ifd.gcp_poly.is_none()
+                && !geos_near_limb
+                && !matches!(dst_crs.unshifted(), cogzilla_proj::CrsModel::Geostationary(_))
+            {
                 let wrap_lo = crs.geographic_0_360_min_lon(&ifd.pixel_to_crs, ifd.width);
                 let crs_to_pixel = ifd.crs_to_pixel;
                 let ifd_w_f = ifd.width as f32;
@@ -1880,7 +2003,7 @@ async fn render_bbox_core(
     // overlaps still overlap the dataset and should render an empty (all-nodata) 200 image.
     let empty_but_overlapping = if !min_u.is_finite() {
         let full = primary.index.full_res();
-        if !crate::http::tile_box_intersects_cog(&crs, full, dst_crs, bbox) {
+        if !crate::http::tile_box_intersects_cog(crs, full, dst_crs, bbox) {
             let rb = crs.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height);
             return Err(EngineError::NotFound(format!(
                 "request is outside dataset bounds [{:.6}, {:.6}, {:.6}, {:.6}]",
@@ -1926,7 +2049,6 @@ async fn render_bbox_core(
     );
     let max_c = (ifd.width as i32 - 1).max(0);
     let max_r = (ifd.height as i32 - 1).max(0);
-    let halo_out_px = bands.halo_out_px();
     // GDAL-style widened kernel when the request shrinks the overview (bilinear/cubic/
     // cubicspline/lanczos): the support grows to `radius * scale` source pixels.
     let widen_kernel = resample != ResampleMode::Nearest
@@ -1993,6 +2115,308 @@ async fn render_bbox_core(
     let ty0 = (r0 / ifd.tile_height).min(ty1);
     let grid_w = tx1 - tx0 + 1;
     let grid_h = ty1 - ty0 + 1;
+    Ok(BboxGridGeom {
+        coord_map,
+        footprint_sx,
+        footprint_sy,
+        widen_kernel,
+        tx0,
+        tx1,
+        ty0,
+        ty1,
+        grid_w,
+        grid_h,
+    })
+}
+
+pub(crate) struct ResolvedCogGrid {
+    pub(crate) primary_id: u64,
+    pub(crate) gpu_ifd_idx: usize,
+    pub(crate) ifd_width: u32,
+    pub(crate) ifd_height: u32,
+    pub(crate) ifd_tile_width: u32,
+    pub(crate) ifd_tile_height: u32,
+    pub(crate) tx0: u32,
+    pub(crate) ty0: u32,
+    pub(crate) grid_w: u32,
+    pub(crate) grid_h: u32,
+    pub(crate) coord_map: BboxCoordMap,
+    pub(crate) widen_kernel: bool,
+    pub(crate) cog_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
+    pub(crate) band_scale_offsets: Vec<(f32, f32)>,
+    pub(crate) is_single_planar: bool,
+    pub(crate) planar_bands: Vec<u16>,
+    pub(crate) single_cog: bool,
+    pub(crate) src_bands_1based: Vec<u16>,
+}
+
+impl ResolvedCogGrid {
+    pub(crate) fn band_source_refs(
+        &self,
+        slot: usize,
+        nodata_override: Option<f32>,
+        apply_unscale: bool,
+    ) -> (Vec<Option<&cogzilla_codec::DecodedBand>>, f32, f32) {
+        let b1 = self.src_bands_1based[slot];
+        let b0 = b1.saturating_sub(1) as usize;
+        let so = if !apply_unscale {
+            (1.0, 0.0)
+        } else {
+            let so_idx = if self.single_cog { b0 } else { slot };
+            self.band_scale_offsets
+                .get(so_idx)
+                .copied()
+                .unwrap_or((1.0, 0.0))
+        };
+        let grid_len = (self.grid_w * self.grid_h) as usize;
+        let refs = if !self.single_cog {
+            let extract_idx = if self.cog_tiles[slot]
+                .iter()
+                .flatten()
+                .any(|t| t.bands.len() <= b0)
+            {
+                0
+            } else {
+                b0
+            };
+            self.cog_tiles[slot]
+                .iter()
+                .map(|o| o.as_ref().and_then(|t| t.bands.get(extract_idx)))
+                .collect()
+        } else if self.is_single_planar {
+            let b0_u16 = b1.saturating_sub(1);
+            if let Some(pos) = self.planar_bands.iter().position(|&b| b == b0_u16) {
+                let start = pos * grid_len;
+                let end = (start + grid_len).min(self.cog_tiles[0].len());
+                self.cog_tiles[0][start..end]
+                    .iter()
+                    .map(|o| o.as_ref().and_then(|t| t.bands.first()))
+                    .collect()
+            } else {
+                vec![None; grid_len]
+            }
+        } else {
+            self.cog_tiles[0]
+                .iter()
+                .map(|o| o.as_ref().and_then(|t| t.bands.get(b0)))
+                .collect()
+        };
+        let _ = nodata_override;
+        (refs, so.0, so.1)
+    }
+}
+
+/// Resolve coordinate grid + overview IFD + tile blocks for 1 COG (multi-band) or N aligned COGs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_cog_grid_for_bbox(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    src_bands_1based: &[u16],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    w: usize,
+    h: usize,
+    poly_mask: Option<&PolygonMask>,
+    resample: ResampleMode,
+    return_mask: bool,
+) -> Result<Option<ResolvedCogGrid>, EngineError> {
+    if cogs.is_empty() {
+        return Ok(None);
+    }
+    let primary = &cogs[0];
+    let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
+        select_ifd_for_bbox(engine, primary, bbox, dst_crs, false, w, h)?;
+    if cogs.len() > 1 && crate::engine::validate_multi_cog_grid(cogs, ifd_idx).is_err() {
+        return Ok(None);
+    }
+    let geom = build_bbox_grid_geom(
+        engine,
+        primary,
+        &crs,
+        ifd_idx,
+        bbox,
+        dst_crs,
+        false,
+        w,
+        h,
+        dlx,
+        dly,
+        target_rx,
+        target_ry,
+        poly_mask,
+        resample,
+        0,
+    )
+    .await?;
+    let ifd = &primary.index.ifds[ifd_idx];
+    let grid_len = (geom.grid_w * geom.grid_h) as usize;
+    let is_single_planar =
+        cogs.len() == 1 && ifd.planar_config == cogzilla_tiff::PlanarConfig::Planar;
+    let mut planar_bands: Vec<u16> = Vec::new();
+    let cog_tiles = if cogs.len() == 1 {
+        let max_bands = ifd.samples_per_pixel;
+        for &b1 in src_bands_1based {
+            let b0 = b1.saturating_sub(1);
+            if b1 == 0 || b0 >= max_bands {
+                return Err(EngineError::BadRequest(format!(
+                    "band {b1} out of range (dataset has {max_bands} bands)"
+                )));
+            }
+            if is_single_planar && !planar_bands.contains(&b0) {
+                planar_bands.push(b0);
+            }
+        }
+        let mut indices = if is_single_planar {
+            Vec::with_capacity(grid_len * planar_bands.len().max(1))
+        } else {
+            Vec::with_capacity(grid_len)
+        };
+        if is_single_planar {
+            for &band in &planar_bands {
+                for ty in geom.ty0..=geom.ty1 {
+                    for tx in geom.tx0..=geom.tx1 {
+                        indices.push(Some(ifd.tile_index(tx, ty, band) as u32));
+                    }
+                }
+            }
+        } else {
+            for ty in geom.ty0..=geom.ty1 {
+                for tx in geom.tx0..=geom.tx1 {
+                    indices.push(Some(ifd.tile_index(tx, ty, 0) as u32));
+                }
+            }
+        }
+        vec![fetch_blocks_for_mask_mode(&engine.store, &cogs[0], ifd_idx, &indices, return_mask).await?]
+    } else {
+        let mut js = tokio::task::JoinSet::new();
+        for (slot, c) in cogs.iter().enumerate() {
+            let b1 = src_bands_1based[slot];
+            let c_ifd = &c.index.ifds[ifd_idx];
+            let b0 = b1.saturating_sub(1);
+            if b1 == 0 || b0 >= c_ifd.samples_per_pixel {
+                return Err(EngineError::BadRequest(format!(
+                    "band {b1} out of range (dataset has {} bands)",
+                    c_ifd.samples_per_pixel
+                )));
+            }
+            let plane = if c_ifd.planar_config == PlanarConfig::Planar {
+                b0
+            } else {
+                0
+            };
+            let mut indices = Vec::with_capacity(grid_len);
+            for ty in geom.ty0..=geom.ty1 {
+                for tx in geom.tx0..=geom.tx1 {
+                    indices.push(Some(c_ifd.tile_index(tx, ty, plane) as u32));
+                }
+            }
+            let store = engine.store.clone();
+            let cog = c.clone();
+            js.spawn(async move {
+                let blocks = fetch_blocks_for_mask_mode(&store, &cog, ifd_idx, &indices, return_mask).await?;
+                Ok::<_, cogzilla_io::IoError>((slot, blocks))
+            });
+        }
+        let mut out: Vec<Option<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>> =
+            vec![None; cogs.len()];
+        while let Some(res) = js.join_next().await {
+            let (slot, blocks) = res.map_err(|e| {
+                EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other(format!(
+                    "multi-cog bbox fetch task failed: {e}"
+                ))))
+            })??;
+            out[slot] = Some(blocks);
+        }
+        out.into_iter().map(|o| o.unwrap()).collect()
+    };
+    let gpu_ifd_idx = if !return_mask && cogzilla_io::ifd_has_alpha_or_mask(ifd) {
+        ifd_idx | 0x8000
+    } else {
+        ifd_idx
+    };
+    let band_scale_offsets: Vec<(f32, f32)> = if cogs.len() > 1 {
+        cogs.iter()
+            .enumerate()
+            .map(|(slot, c)| {
+                let idx = src_bands_1based[slot].saturating_sub(1) as usize;
+                (
+                    c.index.scales.get(idx).copied().unwrap_or(1.0),
+                    c.index.offsets.get(idx).copied().unwrap_or(0.0),
+                )
+            })
+            .collect()
+    } else {
+        let n = primary.index.scales.len().max(primary.index.offsets.len());
+        (0..n)
+            .map(|i| {
+                (
+                    primary.index.scales.get(i).copied().unwrap_or(1.0),
+                    primary.index.offsets.get(i).copied().unwrap_or(0.0),
+                )
+            })
+            .collect()
+    };
+    Ok(Some(ResolvedCogGrid {
+        primary_id: primary.id,
+        gpu_ifd_idx,
+        ifd_width: ifd.width,
+        ifd_height: ifd.height,
+        ifd_tile_width: ifd.tile_width,
+        ifd_tile_height: ifd.tile_height,
+        tx0: geom.tx0,
+        ty0: geom.ty0,
+        grid_w: geom.grid_w,
+        grid_h: geom.grid_h,
+        coord_map: geom.coord_map,
+        widen_kernel: geom.widen_kernel,
+        cog_tiles,
+        band_scale_offsets,
+        is_single_planar,
+        planar_bands,
+        single_cog: cogs.len() == 1,
+        src_bands_1based: src_bands_1based.to_vec(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_bbox_with_geom(
+    engine: &TileEngine,
+    cogs: &[Arc<OpenedCog>],
+    bbox: [f64; 4],
+    dst_crs: &cogzilla_proj::CrsModel,
+    native_preview: bool,
+    w: usize,
+    h: usize,
+    _poly_mask: Option<&PolygonMask>,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    format: OutputFormat,
+    nodata_override: Option<f32>,
+    custom_lut: Option<&CustomColormap>,
+    color_formula: Option<&ColorFormula>,
+    return_mask: bool,
+    unscale: bool,
+    fused_stats: Option<(&StatsOptions, &str)>,
+    crs: cogzilla_proj::CrsModel,
+    ifd_idx: usize,
+    dlx: f64,
+    dly: f64,
+    geom: BboxGridGeom,
+) -> Result<BboxRenderOutput, EngineError> {
+    let BboxGridGeom {
+        coord_map,
+        footprint_sx,
+        footprint_sy,
+        widen_kernel,
+        tx0,
+        tx1,
+        ty0,
+        ty1,
+        grid_w,
+        grid_h,
+    } = geom;
+    let primary = &cogs[0];
+    let ifd = &primary.index.ifds[ifd_idx];
 
     let grid_len = (grid_w * grid_h) as usize;
     let is_single_planar =
@@ -2211,8 +2635,10 @@ async fn render_bbox_core(
     } else {
         None
     };
-    let curvature_geo_scale: Option<(f64, f64)> = if native_preview {
-        if crs.is_geographic() && primary.index.is_georeferenced {
+    let ground_meters_scale: Option<(f64, f64)> = if native_preview {
+        if (crs.is_geographic() || matches!(crs, cogzilla_proj::CrsModel::Epsg3857))
+            && primary.index.is_georeferenced
+        {
             let full = primary.index.full_res();
             let wb = crs.wgs84_bounds(
                 &full.pixel_to_crs,
@@ -2220,12 +2646,21 @@ async fn render_bbox_core(
                 full.width,
                 full.height,
             );
-            Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (wb[1] + wb[3])))
+            let mid_lat = 0.5 * (wb[1] + wb[3]);
+            if crs.is_geographic() {
+                Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(mid_lat))
+            } else {
+                let c = mid_lat.to_radians().cos().max(1e-6);
+                Some((c, c))
+            }
         } else {
             None
         }
     } else if dst_crs.is_geographic() {
         Some(cogzilla_proj::Ellipsoid::WGS84.meters_per_degree(0.5 * (bbox[1] + bbox[3])))
+    } else if matches!(dst_crs, cogzilla_proj::CrsModel::Epsg3857) {
+        let c = cogzilla_proj::mercator_cos_lat(0.5 * (bbox[1] + bbox[3]));
+        Some((c, c))
     } else {
         None
     };
@@ -2486,24 +2921,38 @@ async fn render_bbox_core(
                 }
             });
 
-        // A terrain algorithm over band math reads it block by block as one band (on the CPU):
-        // each band with the request's nodata and its own scale and offset first.
-        let dem_math_blocks = match bands {
+        // A terrain algorithm over band math reads it block by block as one band (lazily on CPU
+        // fallback only; when GPU is active, `DemFromExpr` / `TerrainFromExpr` evaluates it in VRAM).
+        let dem_math_cell: std::cell::OnceCell<Vec<Option<cogzilla_codec::DecodedBand>>> =
+            std::cell::OnceCell::new();
+        let dem_math_prog: Option<&cogzilla_kernel::ExprProgram> = match bands {
             BandRequest::Dem { math: Some(prog), .. } | BandRequest::Terrain { math: Some(prog), .. } => {
-                let reads: Vec<_> = prog.used_bands.iter().map(|&b| get_band_refs(b, 0)).collect();
-                let inputs: Vec<_> = reads
-                    .iter()
-                    .map(|(refs, (sc, off))| (&refs[..], nodata_override, (*sc != 1.0 || *off != 0.0).then_some((*sc, *off))))
-                    .collect();
-                Some(cogzilla_kernel::band_math_blocks(prog, &inputs))
+                Some(prog)
             }
             _ => None,
         };
-        let dem_math_refs: Option<Vec<Option<&cogzilla_codec::DecodedBand>>> =
-            dem_math_blocks.as_ref().map(|blocks| blocks.iter().map(Option::as_ref).collect());
+        let get_dem_math_refs = || -> Option<Vec<Option<&cogzilla_codec::DecodedBand>>> {
+            let prog = dem_math_prog?;
+            let blocks = dem_math_cell.get_or_init(|| {
+                let reads: Vec<_> = prog.used_bands.iter().map(|&b| get_band_refs(b, 0)).collect();
+                let inputs: Vec<_> = reads
+                    .iter()
+                    .map(|(refs, (sc, off))| {
+                        (
+                            &refs[..],
+                            nodata_override,
+                            (*sc != 1.0 || *off != 0.0).then_some((*sc, *off)),
+                        )
+                    })
+                    .collect();
+                cogzilla_kernel::band_math_blocks(prog, &inputs)
+            });
+            Some(blocks.iter().map(Option::as_ref).collect())
+        };
         macro_rules! dem_src {
-            ($refs:expr) => {{
-                match &dem_math_refs {
+            ($refs:expr, $storage:ident) => {{
+                $storage = get_dem_math_refs();
+                match &$storage {
                     Some(blocks) => BandSource::new(
                         ifd_width,
                         ifd_height,
@@ -2598,6 +3047,30 @@ async fn render_bbox_core(
             }
             ring
         };
+        let eval_expr_halo_plane = |prog: &cogzilla_kernel::ExprProgram| -> Vec<f32> {
+            let halo = prog.halo_pixels();
+            let rw = w + 2 * halo;
+            let rh = h + 2 * halo;
+            let ref_vecs: Vec<_> = prog
+                .used_bands
+                .iter()
+                .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                .collect();
+            let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+            let rings: Vec<Vec<f32>> = srcs
+                .iter()
+                .map(|s| sample_halo_ring(s, &coord_map, halo))
+                .collect();
+            let plane_refs: Vec<&[f32]> = rings.iter().map(Vec::as_slice).collect();
+            let mut out_plane = vec![f32::NAN; w * h];
+            prog.eval_plane_with_halo(&plane_refs, rw, rh, &mut out_plane);
+            coord_map.for_each_uv(w, h, |i, u, _| {
+                if u.is_nan() {
+                    out_plane[i] = f32::NAN;
+                }
+            });
+            out_plane
+        };
         let eval_speckle_planes =
             |bands_1based: &[u16],
              algorithm: cogzilla_kernel::SpeckleAlgorithm,
@@ -2633,13 +3106,14 @@ async fn render_bbox_core(
             };
 
         // The DEM grid's pixel size in its own system's units (degrees on a grid in degrees),
-        // as TiTiler's slope divides by the transform's pixel size. For `Curvature`, geographic
-        // degrees are converted to local WGS84 ellipsoidal ground metres so curvature is in m^-1.
+        // as TiTiler's slope divides by the transform's pixel size. For physical-metre algorithms
+        // (`uses_ground_meters()`), geographic degrees convert to WGS84 ellipsoidal metres and
+        // `EPSG:3857` Web Mercator metres scale by `cos(lat)`.
         let dem_dxy = |alg: cogzilla_kernel::DemAlgorithm| -> (f32, f32) {
             let (dx, dy) = native_dem_dxy
                 .unwrap_or(((dlx.abs()).max(1e-9) as f32, (dly.abs()).max(1e-9) as f32));
-            if matches!(alg, cogzilla_kernel::DemAlgorithm::Curvature { .. })
-                && let Some((mx, my)) = curvature_geo_scale
+            if alg.uses_ground_meters()
+                && let Some((mx, my)) = ground_meters_scale
             {
                 return ((dx as f64 * mx).max(1e-6) as f32, (dy as f64 * my).max(1e-6) as f32);
             }
@@ -2706,9 +3180,9 @@ async fn render_bbox_core(
                             gpu.try_render_bbox(
                                 coords,
                                 &GpuBboxBands::Single {
-                                    cog_id: cid,
-                                    ifd_idx,
-                                    band0: b0,
+                                    cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(
+                                        cid, ifd_idx, b0, &src,
+                                    ),
                                     src: &src,
                                 },
                                 &stats_out,
@@ -2736,31 +3210,84 @@ async fn render_bbox_core(
                         BandRequest::Dem {
                             band_1based,
                             algorithm,
-                            math: None,
+                            math,
                             ..
                         } => {
-                            let refs = get_band_refs(*band_1based, 0);
-                            let src = make_src!(&refs);
                             let (dx_m, dy_m) = dem_dxy(*algorithm);
-                            let (cid, b0) = single_band_key(*band_1based);
+                            let resolved_alg =
+                                algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
+                            match math {
+                                None => {
+                                    let refs = get_band_refs(*band_1based, 0);
+                                    let src = make_src!(&refs);
+                                    let (cid, b0) = single_band_key(*band_1based);
+                                    gpu.try_render_bbox(
+                                        coords,
+                                        &GpuBboxBands::Dem {
+                                            cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(cid, ifd_idx, b0, &src),
+                                            src: &src,
+                                            algorithm: resolved_alg,
+                                            dx_m,
+                                            dy_m,
+                                        },
+                                        &stats_out,
+                                    )
+                                    .and_then(GpuBboxResult::into_stats)
+                                }
+                                Some(prog) => {
+                                    let ref_vecs: Vec<_> = prog
+                                        .used_bands
+                                        .iter()
+                                        .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                        .collect();
+                                    let srcs: Vec<_> =
+                                        ref_vecs.iter().map(|r| make_src!(r)).collect();
+                                    gpu.try_render_bbox(
+                                        coords,
+                                        &GpuBboxBands::DemFromExpr {
+                                            cache_key: mb_key(&prog.used_bands, &srcs),
+                                            srcs: &srcs,
+                                            prog,
+                                            algorithm: resolved_alg,
+                                            dx_m,
+                                            dy_m,
+                                        },
+                                        &stats_out,
+                                    )
+                                    .and_then(GpuBboxResult::into_stats)
+                                }
+                            }
+                        }
+                        BandRequest::Spectral {
+                            expr, bands_1based, ..
+                        } => dispatch_spectral_stats(*expr, &bands_1based[..expr.required_bands()]),
+                        BandRequest::Speckle {
+                            bands_1based,
+                            algorithm,
+                            post,
+                            ..
+                        } if bands_1based.len() <= 8
+                            && (!matches!(post, Some(cogzilla_kernel::SpectralExpr::SarRgb))
+                                && (post.is_some() || bands_1based.len() == 1)) =>
+                        {
+                            let ref_vecs: Vec<_> = bands_1based
+                                .iter()
+                                .enumerate()
+                                .map(|(slot, &b)| get_band_refs(b, slot))
+                                .collect();
+                            let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
                             gpu.try_render_bbox(
                                 coords,
-                                &GpuBboxBands::Dem {
-                                    cog_id: cid,
-                                    ifd_idx,
-                                    band0: b0,
-                                    src: &src,
+                                &GpuBboxBands::Speckle {
+                                    cache_key: mb_key(bands_1based, &srcs),
+                                    srcs: &srcs,
                                     algorithm: *algorithm,
-                                    dx_m,
-                                    dy_m,
+                                    post: *post,
                                 },
                                 &stats_out,
                             )
                             .and_then(GpuBboxResult::into_stats)
                         }
-                        BandRequest::Spectral {
-                            expr, bands_1based, ..
-                        } => dispatch_spectral_stats(*expr, &bands_1based[..expr.required_bands()]),
                         _ => None,
                     };
                     if let Some(gs) = gpu_stats {
@@ -2804,9 +3331,9 @@ async fn render_bbox_core(
                         gpu.try_render_bbox(
                             coords,
                             &crate::gpu_backend::GpuBboxBands::Single {
-                                cog_id: cid,
-                                ifd_idx,
-                                band0: b0,
+                                cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(
+                                    cid, ifd_idx, b0, &src,
+                                ),
                                 src: &src,
                             },
                             &f32_out,
@@ -2816,28 +3343,157 @@ async fn render_bbox_core(
                     BandRequest::Dem {
                         band_1based,
                         algorithm,
-                        math: None,
-                        ..
+                        rescale,
+                        colormap,
+                        math,
                     } => {
-                        let refs = get_band_refs(*band_1based, 0);
-                        let src = make_src!(&refs);
                         let (dx_m, dy_m) = dem_dxy(*algorithm);
-                        let (cid, b0) = single_band_key(*band_1based);
-                        gpu.try_render_bbox(
-                            coords,
-                            &crate::gpu_backend::GpuBboxBands::Dem {
-                                cog_id: cid,
-                                ifd_idx,
-                                band0: b0,
-                                src: &src,
-                                algorithm: *algorithm,
-                                dx_m,
-                                dy_m,
-                            },
-                            &f32_out,
-                        )
-                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                        let resolved_alg =
+                            algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
+                        if resolved_alg.is_colorized_rgba() {
+                            crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
+                                *colormap,
+                                custom_lut,
+                                None,
+                            )
+                            .and_then(|rgb_lut| {
+                                let style = cogzilla_kernel::SingleBandStyle {
+                                    rescale_min: rescale.0,
+                                    rescale_max: rescale.1,
+                                    colormap: *colormap,
+                                    resample,
+                                    format,
+                                };
+                                let sr_out = crate::gpu_backend::GpuBboxOutput::ShadedReliefF32 {
+                                    style: &style,
+                                    rgb_lut: &rgb_lut,
+                                };
+                                match math {
+                                    None => {
+                                        let refs = get_band_refs(*band_1based, 0);
+                                        let src = make_src!(&refs);
+                                        let (cid, b0) = single_band_key(*band_1based);
+                                        gpu.try_render_bbox(
+                                            coords,
+                                            &crate::gpu_backend::GpuBboxBands::Dem {
+                                                cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(cid, ifd_idx, b0, &src),
+                                                src: &src,
+                                                algorithm: resolved_alg,
+                                                dx_m,
+                                                dy_m,
+                                            },
+                                            &sr_out,
+                                        )
+                                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                                    }
+                                    Some(prog) => {
+                                        let ref_vecs: Vec<_> = prog
+                                            .used_bands
+                                            .iter()
+                                            .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                            .collect();
+                                        let srcs: Vec<_> =
+                                            ref_vecs.iter().map(|r| make_src!(r)).collect();
+                                        gpu.try_render_bbox(
+                                            coords,
+                                            &crate::gpu_backend::GpuBboxBands::DemFromExpr {
+                                                cache_key: mb_key(&prog.used_bands, &srcs),
+                                                srcs: &srcs,
+                                                prog,
+                                                algorithm: resolved_alg,
+                                                dx_m,
+                                                dy_m,
+                                            },
+                                            &sr_out,
+                                        )
+                                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                                    }
+                                }
+                            })
+                        } else {
+                            match math {
+                                None => {
+                                    let refs = get_band_refs(*band_1based, 0);
+                                    let src = make_src!(&refs);
+                                    let (cid, b0) = single_band_key(*band_1based);
+                                    gpu.try_render_bbox(
+                                        coords,
+                                        &crate::gpu_backend::GpuBboxBands::Dem {
+                                            cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(cid, ifd_idx, b0, &src),
+                                            src: &src,
+                                            algorithm: resolved_alg,
+                                            dx_m,
+                                            dy_m,
+                                        },
+                                        &f32_out,
+                                    )
+                                    .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                                }
+                                Some(prog) => {
+                                    let ref_vecs: Vec<_> = prog
+                                        .used_bands
+                                        .iter()
+                                        .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                        .collect();
+                                    let srcs: Vec<_> =
+                                        ref_vecs.iter().map(|r| make_src!(r)).collect();
+                                    gpu.try_render_bbox(
+                                        coords,
+                                        &crate::gpu_backend::GpuBboxBands::DemFromExpr {
+                                            cache_key: mb_key(&prog.used_bands, &srcs),
+                                            srcs: &srcs,
+                                            prog,
+                                            algorithm: resolved_alg,
+                                            dx_m,
+                                            dy_m,
+                                        },
+                                        &f32_out,
+                                    )
+                                    .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                                }
+                            }
+                        }
                     }
+                    BandRequest::Terrain {
+                        band_1based,
+                        algorithm,
+                        math,
+                    } if custom_lut.is_none() && color_formula.is_none() => match math {
+                        None => {
+                            let refs = get_band_refs(*band_1based, 0);
+                            let src = make_src!(&refs);
+                            let (cid, b0) = single_band_key(*band_1based);
+                            gpu.try_render_bbox(
+                                coords,
+                                &crate::gpu_backend::GpuBboxBands::Terrain {
+                                    cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(cid, ifd_idx, b0, &src),
+                                    src: &src,
+                                    algorithm: *algorithm,
+                                },
+                                &f32_out,
+                            )
+                            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                        }
+                        Some(prog) => {
+                            let ref_vecs: Vec<_> = prog
+                                .used_bands
+                                .iter()
+                                .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                .collect();
+                            let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                            gpu.try_render_bbox(
+                                coords,
+                                &crate::gpu_backend::GpuBboxBands::TerrainFromExpr {
+                                    cache_key: mb_key(&prog.used_bands, &srcs),
+                                    srcs: &srcs,
+                                    prog,
+                                    algorithm: *algorithm,
+                                },
+                                &f32_out,
+                            )
+                            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                        }
+                    },
                     BandRequest::CustomExpr { prog, .. } => {
                         let ref_vecs: Vec<_> = prog
                             .used_bands
@@ -2871,6 +3527,24 @@ async fn render_bbox_core(
                                 srcs: &srcs,
                             },
                             &f32_out,
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                    }
+                    BandRequest::LuptonRgb {
+                        bands_1based,
+                        params,
+                    } if custom_lut.is_none() => {
+                        let r0 = get_band_refs(bands_1based[0], 0);
+                        let r1 = get_band_refs(bands_1based[1], 1);
+                        let r2 = get_band_refs(bands_1based[2], 2);
+                        let srcs = [make_src!(&r0), make_src!(&r1), make_src!(&r2)];
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::Rgb {
+                                cache_key: mb_key(bands_1based, &srcs),
+                                srcs: &srcs,
+                            },
+                            &crate::gpu_backend::GpuBboxOutput::LuptonF32 { params, resample },
                         )
                         .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
                     }
@@ -2925,6 +3599,66 @@ async fn render_bbox_core(
                             .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
                         }
                     }
+                    BandRequest::Speckle {
+                        bands_1based,
+                        algorithm,
+                        post,
+                        ..
+                    } if !bands_1based.is_empty() && bands_1based.len() <= 8 => {
+                        let ref_vecs: Vec<_> = bands_1based
+                            .iter()
+                            .enumerate()
+                            .map(|(slot, &b)| get_band_refs(b, slot))
+                            .collect();
+                        let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::Speckle {
+                                cache_key: mb_key(bands_1based, &srcs),
+                                srcs: &srcs,
+                                algorithm: *algorithm,
+                                post: *post,
+                            },
+                            &f32_out,
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                    }
+                    BandRequest::Pansharpen {
+                        bands_1based,
+                        band_count,
+                        params,
+                        ms_resample,
+                        ..
+                    } => {
+                        let count = usize::from(*band_count);
+                        let ms_count = count.saturating_sub(1);
+                        let ms_refs: Vec<_> = bands_1based[..ms_count]
+                            .iter()
+                            .enumerate()
+                            .map(|(slot, &b)| get_band_refs(b, slot))
+                            .collect();
+                        let ms_srcs: Vec<_> = ms_refs.iter().map(|r| make_src!(r)).collect();
+                        let pan_refs = get_band_refs(bands_1based[count - 1], count - 1);
+                        let pan_src = make_src!(&pan_refs);
+                        let (pan_cid, pan_b0) = single_band_key(bands_1based[count - 1]);
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::Pansharpen {
+                                ms_cache_key: mb_key(&bands_1based[..ms_count], &ms_srcs),
+                                ms_srcs: &ms_srcs,
+                                pan_cog_id: pan_cid,
+                                pan_ifd_idx: gpu_ifd_idx,
+                                pan_band0: pan_b0,
+                                pan_src: &pan_src,
+                            },
+                            &crate::gpu_backend::GpuBboxOutput::PansharpenF32 {
+                                params,
+                                ms_resample: *ms_resample,
+                                pan_resample: resample,
+                            },
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                    }
                     _ => None,
                 };
                 if let Some(raw) = gpu_raw {
@@ -2958,31 +3692,58 @@ async fn render_bbox_core(
                     ..
                 } => {
                     let refs = get_band_refs(*band_1based, 0);
-                    let src = dem_src!(&refs);
+                    let dem_refs_storage;
+                    let src = dem_src!(&refs, dem_refs_storage);
                     if algorithm.is_colorized_rgba() {
-                        let ring = sample_halo_ring(&src, &coord_map, 1);
-                        let rw = w + 2;
+                        let halo = algorithm.halo_pixels().max(1) as usize;
+                        let ring = sample_halo_ring(&src, &coord_map, halo);
+                        let rw = w + 2 * halo;
                         let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
                         let lut_rgb = &colormap.lut().rgb;
+                        let horizon_rgba = if algorithm.uses_horizon_lighting() {
+                            let (dx_m, dy_m) = dem_dxy(*algorithm);
+                            let all_fin = ring.iter().all(|v| v.is_finite());
+                            Some(cogzilla_kernel::eval_shaded_relief_horizon_plane(
+                                &ring,
+                                w,
+                                h,
+                                halo,
+                                dx_m,
+                                dy_m,
+                                rescale.0,
+                                inv,
+                                lut_rgb,
+                                custom_lut,
+                                *algorithm,
+                                all_fin,
+                            ))
+                        } else {
+                            None
+                        };
                         let mut g_plane = Vec::with_capacity(w * h * 4);
                         let mut b_plane = Vec::with_capacity(w * h * 4);
                         for py in 0..h {
-                            let r0 = py * rw;
-                            let r1 = (py + 1) * rw;
-                            let r2 = (py + 2) * rw;
+                            let r0 = (py + halo - 1) * rw;
+                            let r1 = (py + halo) * rw;
+                            let r2 = (py + halo + 1) * rw;
                             for px in 0..w {
-                                let [r, g, b, a] = cogzilla_kernel::eval_shaded_relief_pixel(
-                                    ring[r0 + px + 1],
-                                    ring[r1 + px],
-                                    ring[r1 + px + 1],
-                                    ring[r1 + px + 2],
-                                    ring[r2 + px + 1],
-                                    rescale.0,
-                                    inv,
-                                    lut_rgb,
-                                    custom_lut,
-                                    *algorithm,
-                                );
+                                let [r, g, b, a] = if let Some(ref h_rgba) = horizon_rgba {
+                                    h_rgba[py * w + px]
+                                } else {
+                                    let c = px + halo;
+                                    cogzilla_kernel::eval_shaded_relief_pixel(
+                                        ring[r0 + c],
+                                        ring[r1 + c - 1],
+                                        ring[r1 + c],
+                                        ring[r1 + c + 1],
+                                        ring[r2 + c],
+                                        rescale.0,
+                                        inv,
+                                        lut_rgb,
+                                        custom_lut,
+                                        *algorithm,
+                                    )
+                                };
                                 if a == 0 {
                                     out.put_slice(&f32::NAN.to_le_bytes());
                                     g_plane.extend_from_slice(&f32::NAN.to_le_bytes());
@@ -2996,6 +3757,15 @@ async fn render_bbox_core(
                         }
                         out.put_slice(&g_plane);
                         out.put_slice(&b_plane);
+                    } else if algorithm.is_horizon() {
+                        let halo = algorithm.halo_pixels().max(1) as usize;
+                        let ring = sample_halo_ring(&src, &coord_map, halo);
+                        let (dx_m, dy_m) = dem_dxy(*algorithm);
+                        for val in cogzilla_kernel::eval_horizon_plane(
+                            &ring, w, h, halo, dx_m, dy_m, *algorithm,
+                        ) {
+                            out.put_slice(&val.to_le_bytes());
+                        }
                     } else if let cogzilla_raster::DemAlgorithm::Tpi { radius, normalize, .. } =
                         algorithm.resolve_for_pixel_size(dem_dxy(*algorithm).0 as f64)
                         && radius > 1
@@ -3052,7 +3822,8 @@ async fn render_bbox_core(
                     ..
                 } => {
                     let refs = get_band_refs(*band_1based, 0);
-                    let src = dem_src!(&refs);
+                    let dem_refs_storage;
+                    let src = dem_src!(&refs, dem_refs_storage);
                     let mut g_plane = Vec::with_capacity(w * h * 4);
                     let mut b_plane = Vec::with_capacity(w * h * 4);
                     coord_map.for_each_uv(w, h, |_, u, v| {
@@ -3072,27 +3843,12 @@ async fn render_bbox_core(
                     out.put_slice(&b_plane);
                 }
                 BandRequest::CustomExpr { prog, .. } => {
-                    let ref_vecs: Vec<_> = prog
-                        .used_bands
-                        .iter()
-                        .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
-                        .collect();
-                    let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
-                    let mut vals = [0.0f32; 16];
-                    let nb = srcs.len().min(16);
-                    coord_map.for_each_uv(w, h, |_, u, v| {
-                        if u.is_nan() {
-                            out.put_slice(&f32::NAN.to_le_bytes());
-                            return;
+                    if prog.halo_pixels() > 0 {
+                        let plane = eval_expr_halo_plane(prog);
+                        for v in plane {
+                            out.put_slice(&v.to_le_bytes());
                         }
-                        for k in 0..nb {
-                            vals[k] = sample(&srcs[k], u, v);
-                        }
-                        out.put_slice(&prog.eval(&vals[..nb]).to_le_bytes());
-                    });
-                }
-                BandRequest::CustomExprRgb { progs, .. } => {
-                    for prog in progs {
+                    } else {
                         let ref_vecs: Vec<_> = prog
                             .used_bands
                             .iter()
@@ -3111,6 +3867,35 @@ async fn render_bbox_core(
                             }
                             out.put_slice(&prog.eval(&vals[..nb]).to_le_bytes());
                         });
+                    }
+                }
+                BandRequest::CustomExprRgb { progs, .. } => {
+                    for prog in progs {
+                        if prog.halo_pixels() > 0 {
+                            let plane = eval_expr_halo_plane(prog);
+                            for v in plane {
+                                out.put_slice(&v.to_le_bytes());
+                            }
+                        } else {
+                            let ref_vecs: Vec<_> = prog
+                                .used_bands
+                                .iter()
+                                .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                .collect();
+                            let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                            let mut vals = [0.0f32; 16];
+                            let nb = srcs.len().min(16);
+                            coord_map.for_each_uv(w, h, |_, u, v| {
+                                if u.is_nan() {
+                                    out.put_slice(&f32::NAN.to_le_bytes());
+                                    return;
+                                }
+                                for k in 0..nb {
+                                    vals[k] = sample(&srcs[k], u, v);
+                                }
+                                out.put_slice(&prog.eval(&vals[..nb]).to_le_bytes());
+                            });
+                        }
                     }
                 }
                 BandRequest::Spectral {
@@ -3213,24 +3998,31 @@ async fn render_bbox_core(
                 BandRequest::CustomExprMulti { progs } => {
                     out.reserve(w * h * 4 * progs.len().saturating_sub(1));
                     for prog in progs {
-                        let ref_vecs: Vec<_> = prog
-                            .used_bands
-                            .iter()
-                            .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
-                            .collect();
-                        let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
-                        let mut vals = [0.0f32; 16];
-                        let nb = srcs.len().min(16);
-                        coord_map.for_each_uv(w, h, |_, u, v| {
-                            if u.is_nan() {
-                                out.put_slice(&f32::NAN.to_le_bytes());
-                                return;
+                        if prog.halo_pixels() > 0 {
+                            let plane = eval_expr_halo_plane(prog);
+                            for v in plane {
+                                out.put_slice(&v.to_le_bytes());
                             }
-                            for k in 0..nb {
-                                vals[k] = sample(&srcs[k], u, v);
-                            }
-                            out.put_slice(&prog.eval(&vals[..nb]).to_le_bytes());
-                        });
+                        } else {
+                            let ref_vecs: Vec<_> = prog
+                                .used_bands
+                                .iter()
+                                .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                .collect();
+                            let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                            let mut vals = [0.0f32; 16];
+                            let nb = srcs.len().min(16);
+                            coord_map.for_each_uv(w, h, |_, u, v| {
+                                if u.is_nan() {
+                                    out.put_slice(&f32::NAN.to_le_bytes());
+                                    return;
+                                }
+                                for k in 0..nb {
+                                    vals[k] = sample(&srcs[k], u, v);
+                                }
+                                out.put_slice(&prog.eval(&vals[..nb]).to_le_bytes());
+                            });
+                        }
                     }
                 }
                 BandRequest::MultiBand { bands_1based } => {
@@ -3439,9 +4231,9 @@ async fn render_bbox_core(
                     gpu.try_render_bbox(
                         coords,
                         &crate::gpu_backend::GpuBboxBands::Single {
-                            cog_id: cid,
-                            ifd_idx,
-                            band0: b0,
+                            cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(
+                                cid, ifd_idx, b0, &src,
+                            ),
                             src: &src,
                         },
                         &crate::gpu_backend::GpuBboxOutput::StyledLut {
@@ -3457,21 +4249,22 @@ async fn render_bbox_core(
                     algorithm,
                     rescale,
                     colormap,
-                    math: None,
-                } => if algorithm.is_colorized_rgba()
-                    && (custom_lut.is_some() || color_formula.is_some())
-                {
-                    None
-                } else {
+                    math,
+                } => {
+                    let (dx_m, dy_m) = dem_dxy(*algorithm);
+                    let resolved_alg =
+                        algorithm.resolve_for_pixel_size(0.5 * (dx_m + dy_m) as f64);
+                    let lut_cf = if resolved_alg.is_colorized_rgba() {
+                        None
+                    } else {
+                        color_formula
+                    };
                     crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
                         *colormap,
                         custom_lut,
-                        color_formula,
+                        lut_cf,
                     )
                     .and_then(|rgb_lut| {
-                        let refs = get_band_refs(*band_1based, 0);
-                        let src = make_src!(&refs);
-                        let (dx_m, dy_m) = dem_dxy(*algorithm);
                         let style = cogzilla_kernel::SingleBandStyle {
                             rescale_min: rescale.0,
                             rescale_max: rescale.1,
@@ -3479,52 +4272,110 @@ async fn render_bbox_core(
                             resample,
                             format,
                         };
-                        let (cid, b0) = single_band_key(*band_1based);
-                        gpu.try_render_bbox(
-                            coords,
-                            &crate::gpu_backend::GpuBboxBands::Dem {
-                                cog_id: cid,
-                                ifd_idx,
-                                band0: b0,
-                                src: &src,
-                                algorithm: *algorithm,
-                                dx_m,
-                                dy_m,
-                            },
-                            &crate::gpu_backend::GpuBboxOutput::StyledLut {
+                        let out_spec = if resolved_alg.is_colorized_rgba() {
+                            crate::gpu_backend::GpuBboxOutput::StyledShadedRelief {
+                                style: &style,
+                                rgb_lut: &rgb_lut,
+                                color_formula,
+                                return_mask,
+                            }
+                        } else {
+                            crate::gpu_backend::GpuBboxOutput::StyledLut {
                                 style: &style,
                                 rgb_lut: &rgb_lut,
                                 return_mask,
-                            },
-                        )
-                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                            }
+                        };
+                        match math {
+                            None => {
+                                let refs = get_band_refs(*band_1based, 0);
+                                let src = make_src!(&refs);
+                                let (cid, b0) = single_band_key(*band_1based);
+                                gpu.try_render_bbox(
+                                    coords,
+                                    &crate::gpu_backend::GpuBboxBands::Dem {
+                                        cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(cid, ifd_idx, b0, &src),
+                                        src: &src,
+                                        algorithm: resolved_alg,
+                                        dx_m,
+                                        dy_m,
+                                    },
+                                    &out_spec,
+                                )
+                                .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                            }
+                            Some(prog) => {
+                                let ref_vecs: Vec<_> = prog
+                                    .used_bands
+                                    .iter()
+                                    .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                    .collect();
+                                let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                                gpu.try_render_bbox(
+                                    coords,
+                                    &crate::gpu_backend::GpuBboxBands::DemFromExpr {
+                                        cache_key: mb_key(&prog.used_bands, &srcs),
+                                        srcs: &srcs,
+                                        prog,
+                                        algorithm: resolved_alg,
+                                        dx_m,
+                                        dy_m,
+                                    },
+                                    &out_spec,
+                                )
+                                .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                            }
+                        }
                     })
                 }
                 BandRequest::Terrain {
                     band_1based,
                     algorithm,
-                    math: None,
-                } if custom_lut.is_none() && color_formula.is_none() => {
-                    let refs = get_band_refs(*band_1based, 0);
-                    let src = make_src!(&refs);
-                    let (cid, b0) = single_band_key(*band_1based);
-                    gpu.try_render_bbox(
-                        coords,
-                        &crate::gpu_backend::GpuBboxBands::Terrain {
-                            cog_id: cid,
-                            ifd_idx,
-                            band0: b0,
-                            src: &src,
-                            algorithm: *algorithm,
-                        },
-                        &crate::gpu_backend::GpuBboxOutput::StyledTerrain {
-                            resample,
-                            format,
-                            return_mask,
-                        },
-                    )
-                    .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
-                }
+                    math,
+                } if custom_lut.is_none() && color_formula.is_none() => match math {
+                    None => {
+                        let refs = get_band_refs(*band_1based, 0);
+                        let src = make_src!(&refs);
+                        let (cid, b0) = single_band_key(*band_1based);
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::Terrain {
+                                cache_key: crate::gpu_backend::GpuBackend::cog_slab_key(cid, ifd_idx, b0, &src),
+                                src: &src,
+                                algorithm: *algorithm,
+                            },
+                            &crate::gpu_backend::GpuBboxOutput::StyledTerrain {
+                                resample,
+                                format,
+                                return_mask,
+                            },
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                    }
+                    Some(prog) => {
+                        let ref_vecs: Vec<_> = prog
+                            .used_bands
+                            .iter()
+                            .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                            .collect();
+                        let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::TerrainFromExpr {
+                                cache_key: mb_key(&prog.used_bands, &srcs),
+                                srcs: &srcs,
+                                prog,
+                                algorithm: *algorithm,
+                            },
+                            &crate::gpu_backend::GpuBboxOutput::StyledTerrain {
+                                resample,
+                                format,
+                                return_mask,
+                            },
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                    }
+                },
                 BandRequest::CustomExpr {
                     prog,
                     rescale,
@@ -3699,6 +4550,128 @@ async fn render_bbox_core(
                     *rescale,
                     *colormap,
                 ),
+                BandRequest::Speckle {
+                    bands_1based,
+                    algorithm,
+                    post,
+                    rescale_min,
+                    rescale_max,
+                    colormap,
+                } if !bands_1based.is_empty() && bands_1based.len() <= 8 => {
+                    let out_3 = matches!(post, Some(cogzilla_kernel::SpectralExpr::SarRgb))
+                        || (post.is_none() && bands_1based.len() >= 3);
+                    let out_1 = post.is_some() && !out_3 || (post.is_none() && bands_1based.len() == 1);
+                    if out_1 {
+                        let style = cogzilla_kernel::SingleBandStyle {
+                            rescale_min: rescale_min[0],
+                            rescale_max: rescale_max[0],
+                            colormap: *colormap,
+                            resample,
+                            format,
+                        };
+                        if let Some(lut) = crate::gpu_backend::GpuBackend::resolve_styled_rgb_lut(
+                            *colormap,
+                            custom_lut,
+                            color_formula,
+                        ) {
+                            let ref_vecs: Vec<_> = bands_1based
+                                .iter()
+                                .enumerate()
+                                .map(|(slot, &b)| get_band_refs(b, slot))
+                                .collect();
+                            let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                            gpu.try_render_bbox(
+                                coords,
+                                &crate::gpu_backend::GpuBboxBands::Speckle {
+                                    cache_key: mb_key(bands_1based, &srcs),
+                                    srcs: &srcs,
+                                    algorithm: *algorithm,
+                                    post: *post,
+                                },
+                                &crate::gpu_backend::GpuBboxOutput::StyledLut {
+                                    style: &style,
+                                    rgb_lut: &lut,
+                                    return_mask,
+                                },
+                            )
+                            .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                        } else {
+                            None
+                        }
+                    } else if out_3 && custom_lut.is_none() {
+                        let style = cogzilla_kernel::RgbStyle {
+                            rescale_min: *rescale_min,
+                            rescale_max: *rescale_max,
+                            resample,
+                            format,
+                        };
+                        let ref_vecs: Vec<_> = bands_1based
+                            .iter()
+                            .enumerate()
+                            .map(|(slot, &b)| get_band_refs(b, slot))
+                            .collect();
+                        let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                        gpu.try_render_bbox(
+                            coords,
+                            &crate::gpu_backend::GpuBboxBands::Speckle {
+                                cache_key: mb_key(bands_1based, &srcs),
+                                srcs: &srcs,
+                                algorithm: *algorithm,
+                                post: *post,
+                            },
+                            &crate::gpu_backend::GpuBboxOutput::StyledRgb {
+                                style: &style,
+                                color_formula,
+                                return_mask,
+                            },
+                        )
+                        .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                    } else {
+                        None
+                    }
+                }
+                BandRequest::Pansharpen {
+                    bands_1based,
+                    band_count,
+                    params,
+                    ms_resample,
+                    rescale_min,
+                    rescale_max,
+                } if custom_lut.is_none() => {
+                    let count = usize::from(*band_count);
+                    let ms_count = count.saturating_sub(1);
+                    let ms_refs: Vec<_> = bands_1based[..ms_count]
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, &b)| get_band_refs(b, slot))
+                        .collect();
+                    let ms_srcs: Vec<_> = ms_refs.iter().map(|r| make_src!(r)).collect();
+                    let pan_refs = get_band_refs(bands_1based[count - 1], count - 1);
+                    let pan_src = make_src!(&pan_refs);
+                    let (pan_cid, pan_b0) = single_band_key(bands_1based[count - 1]);
+                    gpu.try_render_bbox(
+                        coords,
+                        &crate::gpu_backend::GpuBboxBands::Pansharpen {
+                            ms_cache_key: mb_key(&bands_1based[..ms_count], &ms_srcs),
+                            ms_srcs: &ms_srcs,
+                            pan_cog_id: pan_cid,
+                            pan_ifd_idx: gpu_ifd_idx,
+                            pan_band0: pan_b0,
+                            pan_src: &pan_src,
+                        },
+                        &crate::gpu_backend::GpuBboxOutput::StyledPansharpen {
+                            params,
+                            ms_resample: *ms_resample,
+                            pan_resample: resample,
+                            rescale_min: *rescale_min,
+                            rescale_max: *rescale_max,
+                            format,
+                            color_formula,
+                            return_mask,
+                        },
+                    )
+                    .and_then(crate::gpu_backend::GpuBboxResult::into_bytes)
+                }
                 _ => None,
             };
             if let Some(bytes) = gpu_out {
@@ -3748,7 +4721,8 @@ async fn render_bbox_core(
                 ..
             } => {
                 let refs = get_band_refs(*band_1based, 0);
-                let src = dem_src!(&refs);
+                let dem_refs_storage;
+                let src = dem_src!(&refs, dem_refs_storage);
                 coord_map.for_each_uv(w, h, |i, u, v| {
                     let val = sample(&src, u, v);
                     if !val.is_nan() {
@@ -3768,31 +4742,72 @@ async fn render_bbox_core(
                 ..
             } => {
                 let refs = get_band_refs(*band_1based, 0);
-                let src = dem_src!(&refs);
+                let dem_refs_storage;
+                let src = dem_src!(&refs, dem_refs_storage);
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
                 if algorithm.is_colorized_rgba() {
-                    let ring = sample_halo_ring(&src, &coord_map, 1);
-                    let rw = w + 2;
+                    let halo = algorithm.halo_pixels().max(1) as usize;
+                    let ring = sample_halo_ring(&src, &coord_map, halo);
+                    let rw = w + 2 * halo;
                     let lut_rgb = &colormap.lut().rgb;
-                    for py in 0..h {
-                        let r0 = py * rw;
-                        let r1 = (py + 1) * rw;
-                        let r2 = (py + 2) * rw;
-                        for px in 0..w {
-                            let c = cogzilla_kernel::eval_shaded_relief_pixel(
-                                ring[r0 + px + 1],
-                                ring[r1 + px],
-                                ring[r1 + px + 1],
-                                ring[r1 + px + 2],
-                                ring[r2 + px + 1],
-                                rescale.0,
-                                inv,
-                                lut_rgb,
-                                custom_lut,
-                                *algorithm,
-                            );
-                            let i = py * w + px;
-                            rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
+                    if algorithm.uses_horizon_lighting() {
+                        let (dx_m, dy_m) = dem_dxy(*algorithm);
+                        let all_fin = ring.iter().all(|v| v.is_finite());
+                        let h_rgba = cogzilla_kernel::eval_shaded_relief_horizon_plane(
+                            &ring,
+                            w,
+                            h,
+                            halo,
+                            dx_m,
+                            dy_m,
+                            rescale.0,
+                            inv,
+                            lut_rgb,
+                            custom_lut,
+                            *algorithm,
+                            all_fin,
+                        );
+                        for (i, c) in h_rgba.iter().enumerate() {
+                            rgba[i * 4..i * 4 + 4].copy_from_slice(c);
+                        }
+                    } else {
+                        for py in 0..h {
+                            let r0 = (py + halo - 1) * rw;
+                            let r1 = (py + halo) * rw;
+                            let r2 = (py + halo + 1) * rw;
+                            for px in 0..w {
+                                let cx = px + halo;
+                                let c = cogzilla_kernel::eval_shaded_relief_pixel(
+                                    ring[r0 + cx],
+                                    ring[r1 + cx - 1],
+                                    ring[r1 + cx],
+                                    ring[r1 + cx + 1],
+                                    ring[r2 + cx],
+                                    rescale.0,
+                                    inv,
+                                    lut_rgb,
+                                    custom_lut,
+                                    *algorithm,
+                                );
+                                let i = py * w + px;
+                                rgba[i * 4..i * 4 + 4].copy_from_slice(&c);
+                            }
+                        }
+                    }
+                } else if algorithm.is_horizon() {
+                    let halo = algorithm.halo_pixels().max(1) as usize;
+                    let ring = sample_halo_ring(&src, &coord_map, halo);
+                    let (dx_m, dy_m) = dem_dxy(*algorithm);
+                    let plane = cogzilla_kernel::eval_horizon_plane(
+                        &ring, w, h, halo, dx_m, dy_m, *algorithm,
+                    );
+                    for (i, v) in plane.into_iter().enumerate() {
+                        if !v.is_nan() {
+                            let [r, g, b, a] = map_color(v, rescale.0, inv, *colormap);
+                            rgba[i * 4] = r;
+                            rgba[i * 4 + 1] = g;
+                            rgba[i * 4 + 2] = b;
+                            rgba[i * 4 + 3] = a;
                         }
                     }
                 } else if let cogzilla_raster::DemAlgorithm::Tpi { radius, normalize, .. } =
@@ -3925,66 +4940,119 @@ async fn render_bbox_core(
                 rescale,
                 colormap,
             } => {
-                let ref_vecs: Vec<_> = prog
-                    .used_bands
-                    .iter()
-                    .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
-                    .collect();
-                let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
                 let inv = 255.0 / cogzilla_kernel::safe_rescale_denom(rescale.0, rescale.1);
-                let mut vals = [0.0f32; 16];
-                let nb = srcs.len().min(16);
-                coord_map.for_each_uv(w, h, |i, u, v| {
-                    if u.is_nan() {
-                        return;
+                if prog.halo_pixels() > 0 {
+                    let plane = eval_expr_halo_plane(prog);
+                    for (i, &val) in plane.iter().enumerate() {
+                        if !val.is_nan() {
+                            let [r, g, b, a] = map_color(val, rescale.0, inv, *colormap);
+                            rgba[i * 4] = r;
+                            rgba[i * 4 + 1] = g;
+                            rgba[i * 4 + 2] = b;
+                            rgba[i * 4 + 3] = a;
+                        }
                     }
-                    for k in 0..nb {
-                        vals[k] = sample(&srcs[k], u, v);
-                    }
-                    let val = prog.eval(&vals[..nb]);
-                    if !val.is_nan() {
-                        let [r, g, b, a] = map_color(val, rescale.0, inv, *colormap);
-                        rgba[i * 4] = r;
-                        rgba[i * 4 + 1] = g;
-                        rgba[i * 4 + 2] = b;
-                        rgba[i * 4 + 3] = a;
-                    }
-                });
+                } else {
+                    let ref_vecs: Vec<_> = prog
+                        .used_bands
+                        .iter()
+                        .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                        .collect();
+                    let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                    let mut vals = [0.0f32; 16];
+                    let nb = srcs.len().min(16);
+                    coord_map.for_each_uv(w, h, |i, u, v| {
+                        if u.is_nan() {
+                            return;
+                        }
+                        for k in 0..nb {
+                            vals[k] = sample(&srcs[k], u, v);
+                        }
+                        let val = prog.eval(&vals[..nb]);
+                        if !val.is_nan() {
+                            let [r, g, b, a] = map_color(val, rescale.0, inv, *colormap);
+                            rgba[i * 4] = r;
+                            rgba[i * 4 + 1] = g;
+                            rgba[i * 4 + 2] = b;
+                            rgba[i * 4 + 3] = a;
+                        }
+                    });
+                }
             }
             BandRequest::CustomExprRgb {
                 progs,
                 rescale_min,
                 rescale_max,
             } => {
-                let all_refs: Vec<Vec<_>> = progs
-                    .iter()
-                    .map(|prog| {
-                        prog.used_bands
-                            .iter()
-                            .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
-                            .collect()
-                    })
-                    .collect();
-                let all_srcs: Vec<Vec<_>> = all_refs
-                    .iter()
-                    .map(|rvec| rvec.iter().map(|r| make_src!(r)).collect())
-                    .collect();
                 let inv = [
                     255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[0], rescale_max[0]),
                     255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[1], rescale_max[1]),
                     255.0 / cogzilla_kernel::safe_rescale_denom(rescale_min[2], rescale_max[2]),
                 ];
-                paint_rgb_band_math(
-                    progs,
-                    &all_srcs,
-                    &sample,
-                    &coord_map,
-                    w,
-                    h,
-                    *rescale_min,
-                    inv,
-                    &mut rgba,
-                );
+                if progs.iter().any(|p| p.halo_pixels() > 0) {
+                    let ch_planes: [Vec<f32>; 3] = std::array::from_fn(|c| {
+                        if progs[c].halo_pixels() > 0 {
+                            eval_expr_halo_plane(&progs[c])
+                        } else {
+                            let ref_vecs: Vec<_> = progs[c]
+                                .used_bands
+                                .iter()
+                                .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                .collect();
+                            let srcs: Vec<_> = ref_vecs.iter().map(|r| make_src!(r)).collect();
+                            let mut plane = vec![f32::NAN; w * h];
+                            let mut vals = [0.0f32; 16];
+                            let nb = srcs.len().min(16);
+                            coord_map.for_each_uv(w, h, |i, u, v| {
+                                if u.is_nan() {
+                                    return;
+                                }
+                                for k in 0..nb {
+                                    vals[k] = sample(&srcs[k], u, v);
+                                }
+                                plane[i] = progs[c].eval(&vals[..nb]);
+                            });
+                            plane
+                        }
+                    });
+                    for i in 0..(w * h) {
+                        let r = ch_planes[0][i];
+                        let g = ch_planes[1][i];
+                        let b = ch_planes[2][i];
+                        if r.is_nan() || g.is_nan() || b.is_nan() {
+                            continue;
+                        }
+                        rgba[i * 4] = ((r - rescale_min[0]) * inv[0]).clamp(0.0, 255.0) as u8;
+                        rgba[i * 4 + 1] = ((g - rescale_min[1]) * inv[1]).clamp(0.0, 255.0) as u8;
+                        rgba[i * 4 + 2] = ((b - rescale_min[2]) * inv[2]).clamp(0.0, 255.0) as u8;
+                        rgba[i * 4 + 3] = 255;
+                    }
+                } else {
+                    let all_refs: Vec<Vec<_>> = progs
+                        .iter()
+                        .map(|prog| {
+                            prog.used_bands
+                                .iter()
+                                .map(|&b| get_band_refs(b, b.saturating_sub(1) as usize))
+                                .collect()
+                        })
+                        .collect();
+                    let all_srcs: Vec<Vec<_>> = all_refs
+                        .iter()
+                        .map(|rvec| rvec.iter().map(|r| make_src!(r)).collect())
+                        .collect();
+                    paint_rgb_band_math(
+                        progs,
+                        &all_srcs,
+                        &sample,
+                        &coord_map,
+                        w,
+                        h,
+                        *rescale_min,
+                        inv,
+                        &mut rgba,
+                    );
+                }
             }
             BandRequest::Spectral {
                 expr,

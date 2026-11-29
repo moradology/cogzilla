@@ -481,7 +481,8 @@ pub fn render_bandmath<const N: usize>(
 }
 
 /// Evaluate an arbitrary compiled TiTiler `?expression=` bytecode program across any number of
-/// bands using the scanline-vectorized [`ExprProgram::eval_row`] engine.
+/// bands using the scanline-vectorized [`ExprProgram::eval_row`] engine (for point-wise
+/// expressions) or staged 2D halo plane evaluation (when `prog.halo_pixels() > 0`).
 pub fn render_expr_vm<const N: usize>(
     plan: &CoordPlan<N>,
     srcs: &[BandSource<'_>],
@@ -490,14 +491,18 @@ pub fn render_expr_vm<const N: usize>(
     ifd_dims: (u32, u32),
 ) -> Bytes {
     if !srcs.is_empty()
-        && !prog.ops.contains(&crate::expr_vm::Op::Where)
+        && !prog.contains_where()
         && srcs.iter().any(|s| s.all_nodata)
     {
         return empty_tile_bytes(N as u32, style.format, 1);
     }
     let nb = srcs.len().min(16);
     let mask_oob =
-        !plan.all_in_bounds() && (nb == 0 || prog.ops.contains(&crate::expr_vm::Op::Where));
+        !plan.all_in_bounds() && (nb == 0 || prog.contains_where());
+    let halo = prog.halo_pixels();
+    if halo > 0 {
+        return render_expr_vm_halo::<N>(plan, &srcs[..nb], prog, style, ifd_dims, halo, mask_oob);
+    }
     let (c0, c1, r0, r1) = plan.src_pixel_bounds();
     let all_clean =
         plan.all_in_bounds() && srcs[..nb].iter().all(|s| s.is_clean_inbounds(c0, c1, r0, r1));
@@ -755,5 +760,67 @@ pub fn render_expr_vm<const N: usize>(
             })
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_expr_vm_halo<const N: usize>(
+    plan: &CoordPlan<N>,
+    srcs: &[BandSource<'_>],
+    prog: &ExprProgram,
+    style: &SingleBandStyle,
+    ifd_dims: (u32, u32),
+    halo: usize,
+    mask_oob: bool,
+) -> Bytes {
+    let nb = srcs.len();
+    let pad = N + 2 * halo;
+    let plane_len = pad * pad;
+    let out_len = N * N;
+
+    let (mut halo_planes, mut out_plane) = SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        (
+            std::mem::take(&mut guard.expr_halo_planes),
+            std::mem::take(&mut guard.expr_out_plane),
+        )
+    });
+
+    if halo_planes.len() < nb * plane_len {
+        halo_planes.resize(nb * plane_len, 0.0);
+    }
+    if out_plane.len() < out_len {
+        out_plane.resize(out_len, 0.0);
+    }
+
+    for (b, src) in srcs.iter().enumerate() {
+        let dst = &mut halo_planes[b * plane_len..(b + 1) * plane_len];
+        super::dem::sample_halo_plane_into::<N>(plan, src, style.resample, halo, dst);
+    }
+
+    let plane_refs: Vec<&[f32]> = (0..nb)
+        .map(|b| &halo_planes[b * plane_len..(b + 1) * plane_len])
+        .collect();
+    prog.eval_plane_with_halo(&plane_refs, pad, pad, &mut out_plane[..out_len]);
+
+    if mask_oob {
+        for py in 0..N {
+            let row_off = py * N;
+            for_each_pixel_in_row(plan, py, |px, u, v| {
+                if !BandSource::dims_contain_sample(ifd_dims.0 as i32, ifd_dims.1 as i32, u, v) {
+                    out_plane[row_off + px] = f32::NAN;
+                }
+            });
+        }
+    }
+
+    let bytes = render_plane_single::<N>(&out_plane[..out_len], style);
+
+    SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard.expr_halo_planes = halo_planes;
+        guard.expr_out_plane = out_plane;
+    });
+
+    bytes
 }
 

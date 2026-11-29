@@ -6,9 +6,9 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{
-    BandSource, OutputFormat, RgbStyle, SingleBandStyle, empty_tile_bytes, render_bandmath,
-    render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands, render_sar_rgb,
-    render_single_band, render_speckle_tile, render_terrain_tile,
+    BandSource, ExprProgram, OutputFormat, RgbStyle, SingleBandStyle, empty_tile_bytes,
+    render_bandmath, render_dem_algorithm, render_expr_vm, render_lupton_rgb, render_rgb_bands,
+    render_sar_rgb, render_single_band, render_speckle_tile, render_terrain_tile,
 };
 use cogzilla_proj::{CoordPlan, tile_bounds_3857};
 
@@ -17,7 +17,7 @@ use super::{
     run_cpu_render, tile_fetch_range_for_plan,
 };
 
-fn affines_match(a: &cogzilla_raster::Affine2D, b: &cogzilla_raster::Affine2D) -> bool {
+pub(crate) fn affines_match(a: &cogzilla_raster::Affine2D, b: &cogzilla_raster::Affine2D) -> bool {
     let close = |x: f64, y: f64| (x - y).abs() <= 1e-6 * (1.0 + x.abs().max(y.abs()));
     close(a.a, b.a)
         && close(a.b, b.b)
@@ -29,7 +29,7 @@ fn affines_match(a: &cogzilla_raster::Affine2D, b: &cogzilla_raster::Affine2D) -
 
 /// Check whether two `GeoKeys` describe the same CRS (falling back to full equality for
 /// user-defined GeoTIFF codes `32767`).
-fn geo_keys_match(a: &cogzilla_tiff::GeoKeys, b: &cogzilla_tiff::GeoKeys) -> bool {
+pub(crate) fn geo_keys_match(a: &cogzilla_tiff::GeoKeys, b: &cogzilla_tiff::GeoKeys) -> bool {
     if a.model_type != b.model_type
         || a.projected_cs_type != b.projected_cs_type
         || a.geographic_type != b.geographic_type
@@ -264,10 +264,12 @@ impl TileEngine {
             return Ok(empty_tile_bytes(N as u32, req.format, req.bands.output_bands()));
         };
 
+        let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
+        let tile_pixel_size_m = (bx1 - bx0) / N as f64;
         let (tx0, tx1, ty0, ty1) = tile_fetch_range_for_plan(
             &plan,
             req.resample,
-            req.bands.halo_out_px(),
+            req.bands.halo_out_px_for_pixel_size(tile_pixel_size_m),
             ifd,
         );
         let grid_w = tx1 - tx0 + 1;
@@ -360,40 +362,34 @@ impl TileEngine {
             h | (1u64 << 63)
         };
 
-        // Band math over the assets (`bN` the Nth), block by block, read as one band.
-        // A terrain algorithm over band math reads it over the assets (`bN` the Nth), block
-        // by block, as one band.
-        let math_blocks = match &req.bands {
-            BandRequest::Dem { math: Some(prog), .. } | BandRequest::Terrain { math: Some(prog), .. } => {
-                let mut inputs = Vec::with_capacity(prog.used_bands.len());
-                for &b in &prog.used_bands {
-                    let idx = b.saturating_sub(1) as usize;
-                    if b == 0 || idx >= all_refs.len() {
-                        return Err(EngineError::BadRequest(format!(
-                            "band b{b} out of range (only {} assets were provided)",
-                            all_refs.len()
-                        )));
-                    }
-                    let scale_offset = req.unscale.then(|| {
-                        (
-                            cogs[idx].index.scales.first().copied().unwrap_or(1.0),
-                            cogs[idx].index.offsets.first().copied().unwrap_or(0.0),
-                        )
-                    });
-                    inputs.push((&all_refs[idx][..], None, scale_offset));
+        // Validate math bands up front, and defer CPU `band_math_blocks` unless GPU declines.
+        if let BandRequest::Dem { math: Some(prog), .. } | BandRequest::Terrain { math: Some(prog), .. } = &req.bands {
+            for &b in &prog.used_bands {
+                let idx = b.saturating_sub(1) as usize;
+                if b == 0 || idx >= all_refs.len() {
+                    return Err(EngineError::BadRequest(format!(
+                        "band b{b} out of range (only {} assets were provided)",
+                        all_refs.len()
+                    )));
                 }
-                // Every pixel of every block read: kept off the async I/O workers.
-                Some(super::block_in_place_if_multithread(true, || cogzilla_kernel::band_math_blocks(prog, &inputs)))
             }
-            _ => None,
+        }
+        let eval_math_blocks = |prog: &ExprProgram| -> Vec<Option<cogzilla_codec::DecodedBand>> {
+            let mut inputs = Vec::with_capacity(prog.used_bands.len());
+            for &b in &prog.used_bands {
+                let idx = b.saturating_sub(1) as usize;
+                let scale_offset = req.unscale.then(|| {
+                    (
+                        cogs[idx].index.scales.first().copied().unwrap_or(1.0),
+                        cogs[idx].index.offsets.first().copied().unwrap_or(0.0),
+                    )
+                });
+                inputs.push((&all_refs[idx][..], None, scale_offset));
+            }
+            super::block_in_place_if_multithread(true, || cogzilla_kernel::band_math_blocks(prog, &inputs))
         };
-        let math_refs: Option<Vec<Option<&cogzilla_codec::DecodedBand>>> =
-            math_blocks.as_ref().map(|blocks| blocks.iter().map(Option::as_ref).collect());
-        let terrain_src = |b_1based: u16| -> Result<BandSource<'_>, EngineError> {
-            match &math_refs {
-                Some(refs) => Ok(BandSource::new(ifd.width, ifd.height, ifd.tile_width, ifd.tile_height, tx0, ty0, grid_w, grid_h, refs)),
-                None => make_src(b_1based),
-            }
+        let math_srcs = |prog: &ExprProgram| -> Result<Vec<BandSource<'_>>, EngineError> {
+            prog.used_bands.iter().map(|&b| make_src(b)).collect()
         };
         match &req.bands {
             BandRequest::Single {
@@ -428,11 +424,39 @@ impl TileEngine {
                 algorithm,
                 math,
             } => {
-                let src = terrain_src(*band_1based)?;
+                if let Some(prog) = math {
+                    if let Some(gpu) = self.gpu.as_ref() {
+                        let srcs = math_srcs(prog)?;
+                        if let Some(bytes) = gpu
+                            .try_render_terrain_from_expr::<N>(
+                                None,
+                                &plan,
+                                &srcs,
+                                prog,
+                                *algorithm,
+                                req.resample,
+                                req.format,
+                            )
+                            .await
+                        {
+                            self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            return Ok(bytes);
+                        }
+                    }
+                    let blocks = eval_math_blocks(prog);
+                    let refs: Vec<Option<&cogzilla_codec::DecodedBand>> =
+                        blocks.iter().map(Option::as_ref).collect();
+                    let src = BandSource::new(
+                        ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
+                        tx0, ty0, grid_w, grid_h, &refs,
+                    );
+                    return Ok(run_cpu_render(N, req.resample, || {
+                        render_terrain_tile::<N>(&plan, &src, *algorithm, req.resample, req.format)
+                    }).await);
+                }
+                let src = make_src(*band_1based)?;
                 if let Some(gpu) = self.gpu.as_ref() {
-                    let source_id = math
-                        .is_none()
-                        .then(|| (cogs[band_1based.saturating_sub(1) as usize].id, ifd_idx, 0));
+                    let source_id = Some((cogs[band_1based.saturating_sub(1) as usize].id, ifd_idx, 0));
                     if let Some(bytes) = gpu
                         .try_render_terrain::<N>(
                             source_id,
@@ -461,11 +485,12 @@ impl TileEngine {
                 colormap,
                 math,
             } => {
-                let src = terrain_src(*band_1based)?;
-                let (bx0, _, bx1, _) = tile_bounds_3857(req.tile);
-                // The tile's pixel size in Web Mercator metres, as TiTiler's slope divides by the
-                // transform's pixel size.
-                let pixel_size_m = ((bx1 - bx0) / N as f64) as f32;
+                let resolved_algorithm = algorithm.resolve_for_pixel_size(tile_pixel_size_m);
+                let pixel_size_m = if resolved_algorithm.uses_ground_meters() {
+                    cogzilla_proj::tile_ground_dxy_3857(req.tile, N as u32).0 as f32
+                } else {
+                    tile_pixel_size_m as f32
+                };
                 let style = SingleBandStyle {
                     rescale_min: rescale.0,
                     rescale_max: rescale.1,
@@ -473,10 +498,39 @@ impl TileEngine {
                     resample: req.resample,
                     format: req.format,
                 };
+                if let Some(prog) = math {
+                    if let Some(gpu) = self.gpu.as_ref() {
+                        let srcs = math_srcs(prog)?;
+                        if let Some(bytes) = gpu
+                            .try_render_dem_from_expr::<N>(
+                                None,
+                                &plan,
+                                &srcs,
+                                prog,
+                                resolved_algorithm,
+                                pixel_size_m,
+                                &style,
+                            )
+                            .await
+                        {
+                            self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                            return Ok(bytes);
+                        }
+                    }
+                    let blocks = eval_math_blocks(prog);
+                    let refs: Vec<Option<&cogzilla_codec::DecodedBand>> =
+                        blocks.iter().map(Option::as_ref).collect();
+                    let src = BandSource::new(
+                        ifd.width, ifd.height, ifd.tile_width, ifd.tile_height,
+                        tx0, ty0, grid_w, grid_h, &refs,
+                    );
+                    return Ok(run_cpu_render(N, style.resample, || {
+                        render_dem_algorithm::<N>(&plan, &src, resolved_algorithm, pixel_size_m, &style)
+                    }).await);
+                }
+                let src = make_src(*band_1based)?;
                 if let Some(gpu) = self.gpu.as_ref() {
-                    let source_id = math
-                        .is_none()
-                        .then(|| (cogs[band_1based.saturating_sub(1) as usize].id, ifd_idx, 0));
+                    let source_id = Some((cogs[band_1based.saturating_sub(1) as usize].id, ifd_idx, 0));
                     if let Some(bytes) = gpu
                         .try_render_dem::<N>(
                             source_id,
@@ -484,7 +538,7 @@ impl TileEngine {
                             ty0,
                             &plan,
                             &src,
-                            *algorithm,
+                            resolved_algorithm,
                             pixel_size_m,
                             &style,
                         )
@@ -495,7 +549,7 @@ impl TileEngine {
                     }
                 }
                 Ok(run_cpu_render(N, style.resample, || {
-                    render_dem_algorithm::<N>(&plan, &src, *algorithm, pixel_size_m, &style)
+                    render_dem_algorithm::<N>(&plan, &src, resolved_algorithm, pixel_size_m, &style)
                 }).await)
             }
             BandRequest::Spectral {
@@ -692,6 +746,24 @@ impl TileEngine {
                     resample: req.resample,
                     format: req.format,
                 };
+                if let Some(ref gpu) = self.gpu
+                    && let Some(bytes) = gpu
+                        .try_render_speckle::<N>(
+                            0,
+                            0,
+                            bands_1based,
+                            &plan,
+                            &srcs,
+                            *algorithm,
+                            *post,
+                            &single_style,
+                            Some(&rgb_style),
+                        )
+                        .await
+                {
+                    self.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
+                    return Ok(bytes);
+                }
                 Ok(run_cpu_render(N, cogzilla_kernel::ResampleMode::Cubic, || {
                     render_speckle_tile::<N>(
                         &plan,

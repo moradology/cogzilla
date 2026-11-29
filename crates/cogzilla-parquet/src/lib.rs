@@ -11,9 +11,15 @@
 
 pub mod compact;
 pub mod encoding;
+pub mod geoparquet;
 pub mod metadata;
 
 pub use encoding::{DecodedColumn, TypedValues, decode_column_chunk};
+pub use geoparquet::{
+    BboxCols, BboxCovering, GeoColumnMeta, GeoCrs, GeoParquetMeta, RowGroupBboxStat,
+    aggregate_rg_bounds, extract_rg_bbox_stat, find_bbox_cols, is_geoparquet_path,
+    parse_geo_metadata,
+};
 pub use metadata::{
     ColumnChunkMetaData, ColumnMetaData, ColumnOrder, ColumnStats, CompressionCodec, Encoding,
     FileMetaData, FooterParse, LeafColumn, LogicalType, MAX_FOOTER_METADATA_BYTES, PARQUET_MAGIC,
@@ -31,6 +37,13 @@ pub enum ParquetError {
     Codec(String),
     #[error("unsupported Parquet feature: {0}")]
     Unsupported(String),
+}
+
+#[doc(hidden)]
+pub fn compress_snappy_for_test(raw: &[u8]) -> Result<Vec<u8>, ParquetError> {
+    snap::raw::Encoder::new()
+        .compress_vec(raw)
+        .map_err(|e| ParquetError::Codec(format!("snappy compress error: {e}")))
 }
 
 #[cfg(test)]

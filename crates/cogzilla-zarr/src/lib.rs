@@ -41,6 +41,7 @@ pub mod kerchunk;
 pub mod kerchunk_parquet;
 pub mod multiscales;
 pub mod reader;
+mod scientific;
 pub mod sel;
 pub mod select;
 pub mod sharding;
@@ -60,19 +61,22 @@ pub use virtual_store::{
     ChunkLocation, VirtualChunkResolver, VirtualZarrStore, fetch_chunk_payloads,
     is_local_or_non_remote_uri,
 };
-pub use crs::{ZarrCrs, resolve_crs};
+pub use crs::{ZarrCrs, resolve_crs, resolve_crs_with_units};
 pub use geo::{CoordValues, ZarrGeo, read_coord_1d, read_coord_1d_values, resolve_geo};
 pub use hierarchy::{FsStore, GroupMeta, GroupView, MemoryStore, OpenMode, ZarrHierarchy, ZarrNode, ZarrStore};
 pub use kerchunk::{KerchunkStore, MAX_KERCHUNK_MANIFEST_BYTES, is_kerchunk_json_path};
 pub use kerchunk_parquet::{ParquetRefStore, is_kerchunk_parquet_store};
 pub use multiscales::{MultiscaleLevel, MultiscalePyramid};
 pub use reader::{
-    ChunkWindow, DEFAULT_MAX_CHUNKS_PER_REQUEST, DEFAULT_MAX_DECODED_WINDOW_BYTES, ZarrCaps,
-    ZarrSampledBlocks, ZarrSparseChunks, ZarrWindowBlocks, read_chunk_window,
-    read_chunk_window_for_band, read_chunk_window_for_band_with_caps,
-    read_chunk_window_with_slices, read_chunk_window_with_slices_and_caps,
-    read_sparse_chunks_for_band_with_caps, read_strided_chunk_sample_for_band_with_caps,
-    read_temporal_window_with_caps,
+    ChunkWindow, DEFAULT_MAX_CHUNKS_PER_REQUEST, DEFAULT_MAX_DECODED_WINDOW_BYTES,
+    DEFAULT_MAX_TIMESERIES_CHUNKS, TemporalChunkPlan, TemporalCubeGpu, TemporalGpuSession,
+    TemporalSlabSlice, TimeseriesTzSlab, ZarrCaps, ZarrSampledBlocks, ZarrSparseChunks,
+    ZarrWindowBlocks, read_chunk_window, read_chunk_window_for_band,
+    read_chunk_window_for_band_with_caps, read_chunk_window_with_slices,
+    read_chunk_window_with_slices_and_caps, read_sparse_chunks_for_band_with_caps,
+    read_strided_chunk_sample_for_band_with_caps, read_temporal_window_nd_with_caps, read_temporal_window_nd_with_caps_and_gpu,
+    read_temporal_window_with_caps, read_temporal_window_with_caps_and_gpu,
+    read_timeseries_tz_slab, stream_timeseries_chunks,
 };
 pub use sel::{
     CfCalendar, CfTimeUnits, SelDimSpec, SelMethod, parse_sel_params, resolve_sel_indices,
@@ -84,7 +88,8 @@ pub use select::{
 };
 pub use sharding::{IndexLocation, ShardIndex, ShardIndexCache, ShardingConfig};
 pub use temporal::{
-    TemporalOp, TemporalSlice, TrendUnit, normalize_temporal_slices, resolve_trend_unit,
+    MAX_THEIL_SEN_SLICES, TemporalOp, TemporalParams, TemporalSlice, TrendUnit,
+    harmonic_angular_freq, normalize_temporal_slices, parse_temporal_op, resolve_trend_unit,
 };
 
 /// Anything that can go wrong reading Zarr metadata, navigating a store, or decoding chunks.
@@ -226,24 +231,45 @@ pub fn parse_v2_dtype(s: &str) -> Result<(SampleType, Endianness), ZarrError> {
         Some('>') => (Endianness::Big, chars.as_str()),
         // `|` means "not applicable" (single-byte types); anything else is an implicit
         // native-order spelling, and every store we care about is little-endian.
-        Some('|') => (Endianness::Little, chars.as_str()),
+        Some('|') | Some('=') => (Endianness::Little, chars.as_str()),
         _ => (Endianness::Little, s),
     };
-    let dt = match rest {
-        "b1" => SampleType::Bool,
-        "i1" => SampleType::Int8,
-        "i2" => SampleType::Int16,
-        "i4" => SampleType::Int32,
-        "i8" => SampleType::Int64,
-        "u1" => SampleType::Uint8,
-        "u2" => SampleType::Uint16,
-        "u4" => SampleType::Uint32,
-        "u8" => SampleType::Uint64,
-        "f2" => SampleType::Float16,
-        "f4" => SampleType::Float32,
-        "f8" => SampleType::Float64,
-        other => return Err(ZarrError::UnsupportedSampleType(other.to_string())),
+    let dt = parse_v2_dtype_code(rest)?;
+    Ok((dt, endian))
+}
+
+fn parse_v2_dtype_code(rest: &str) -> Result<SampleType, ZarrError> {
+    match rest {
+        "b1" => Ok(SampleType::Bool),
+        "i1" => Ok(SampleType::Int8),
+        "i2" => Ok(SampleType::Int16),
+        "i4" => Ok(SampleType::Int32),
+        "i8" => Ok(SampleType::Int64),
+        "u1" => Ok(SampleType::Uint8),
+        "u2" => Ok(SampleType::Uint16),
+        "u4" => Ok(SampleType::Uint32),
+        "u8" => Ok(SampleType::Uint64),
+        "f2" => Ok(SampleType::Float16),
+        "f4" => Ok(SampleType::Float32),
+        "f8" => Ok(SampleType::Float64),
+        other => Err(ZarrError::UnsupportedSampleType(other.to_string())),
+    }
+}
+
+/// Parse either a Zarr v3 dtype name (`"float64"`, `"int16"`) or a NumPy/Zarr v2 typestr
+/// (`"<f8"`, `">i2"`, `"|u1"`, `"f4"`), returning the [`SampleType`] and any explicit byte order.
+pub fn parse_codec_dtype(s: &str) -> Result<(SampleType, Option<Endianness>), ZarrError> {
+    if let Some(dt) = SampleType::from_numpy_name(s) {
+        return Ok((dt, None));
+    }
+    let mut chars = s.chars();
+    let (endian, rest) = match chars.next() {
+        Some('<') => (Some(Endianness::Little), chars.as_str()),
+        Some('>') => (Some(Endianness::Big), chars.as_str()),
+        Some('|') | Some('=') => (None, chars.as_str()),
+        _ => (None, s),
     };
+    let dt = parse_v2_dtype_code(rest)?;
     Ok((dt, endian))
 }
 

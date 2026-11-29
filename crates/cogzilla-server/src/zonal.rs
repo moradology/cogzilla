@@ -71,12 +71,12 @@ pub fn wgs84_geographic_cell_area_m2(lon0_deg: f64, lon1_deg: f64, lat0_deg: f64
 }
 
 /// Minimum per-pixel weight to accumulate into weighted sums (`count`, `sum`, `area`, `mean`).
-const COV_EPS: f64 = 1e-12;
+pub(crate) const COV_EPS: f64 = 1e-12;
 
 /// Minimum per-pixel weight for pixel-set statistics (`valid_pixels`, `masked_pixels`,
 /// `valid_percent`, `min`, `max`, `unique`, `majority`, `minority`, categorical keys) so
 /// `1e-9..1e-8 px²` CRS round-trip residue on aligned boundaries never admits neighbor pixels.
-const PIXEL_SET_EPS: f64 = 1e-6;
+pub(crate) const PIXEL_SET_EPS: f64 = 1e-6;
 
 /// Ordered finite `f64` wrapper for exact categorical keying (normalizing `-0.0` to `+0.0`).
 #[derive(Debug, Clone, Copy)]
@@ -1037,7 +1037,7 @@ fn ring_area_px(ring: &[(f64, f64)]) -> f64 {
 
 /// Total unclipped area (in squared native IFD pixels) of a polygon / MultiPolygon in IFD pixel
 /// coordinates, including any portion extending outside the raster extent.
-fn polygon_total_area_px(polys_px: &[Vec<Vec<(f64, f64)>>]) -> f64 {
+pub(crate) fn polygon_total_area_px(polys_px: &[Vec<Vec<(f64, f64)>>]) -> f64 {
     let mut total = 0.0_f64;
     for poly in polys_px {
         if let Some(outer) = poly.first() {
@@ -1125,9 +1125,148 @@ fn radix_sort_u32_f64_f64(data: &mut [(u32, f64, f64)]) {
     radix_sort_by_u32(data, |&(k, _, _)| k);
 }
 
+#[inline(always)]
+fn f64_to_sortable_u64(v: f64) -> u64 {
+    let bits = if v == 0.0 { 0u64 } else { v.to_bits() };
+    let mask = ((bits as i64) >> 63) as u64 | 0x8000_0000_0000_0000;
+    bits ^ mask
+}
+
+#[inline(always)]
+fn sortable_u64_to_f64(k: u64) -> f64 {
+    let mask = (((k ^ 0x8000_0000_0000_0000) as i64) >> 63) as u64 | 0x8000_0000_0000_0000;
+    f64::from_bits(k ^ mask)
+}
+
+trait ZonalSample: Copy {
+    type SortKey: Copy + Eq;
+    fn to_f64(self) -> f64;
+    fn to_sort_key(self) -> Self::SortKey;
+    fn sort_key_to_f64(k: Self::SortKey) -> f64;
+    fn sort_keys(keys: &mut [Self::SortKey]);
+    fn sort_cov_vals(items: &mut [(Self::SortKey, f64)]);
+    fn sort_weighted_vals(items: &mut [(Self::SortKey, f64, f64)]);
+}
+
+impl ZonalSample for f32 {
+    type SortKey = u32;
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self as f64
+    }
+    #[inline(always)]
+    fn to_sort_key(self) -> u32 {
+        f32_to_sortable_u32(self)
+    }
+    #[inline(always)]
+    fn sort_key_to_f64(k: u32) -> f64 {
+        sortable_u32_to_f32(k) as f64
+    }
+    #[inline]
+    fn sort_keys(keys: &mut [u32]) {
+        radix_sort_u32(keys);
+    }
+    #[inline]
+    fn sort_cov_vals(items: &mut [(u32, f64)]) {
+        radix_sort_u32_f64(items);
+    }
+    #[inline]
+    fn sort_weighted_vals(items: &mut [(u32, f64, f64)]) {
+        radix_sort_u32_f64_f64(items);
+    }
+}
+
+impl ZonalSample for f64 {
+    type SortKey = u64;
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self
+    }
+    #[inline(always)]
+    fn to_sort_key(self) -> u64 {
+        f64_to_sortable_u64(self)
+    }
+    #[inline(always)]
+    fn sort_key_to_f64(k: u64) -> f64 {
+        sortable_u64_to_f64(k)
+    }
+    #[inline]
+    fn sort_keys(keys: &mut [u64]) {
+        keys.sort_unstable();
+    }
+    #[inline]
+    fn sort_cov_vals(items: &mut [(u64, f64)]) {
+        items.sort_unstable_by_key(|&(k, _)| k);
+    }
+    #[inline]
+    fn sort_weighted_vals(items: &mut [(u64, f64, f64)]) {
+        items.sort_unstable_by_key(|&(k, _, _)| k);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn compute_weighted_band_stats_with_geom(
     pixels: &[f32],
+    cov: &[f64],
+    win_w: usize,
+    win_h: usize,
+    area_model: &PixelAreaModel,
+    area_weighted: bool,
+    geom_kind: ZonalGeomKind,
+    line_len_m: Option<&[f64]>,
+    total_geom_area_px: Option<f64>,
+    description: &str,
+    opts: &StatsOptions,
+) -> serde_json::Value {
+    compute_weighted_band_stats_inner(
+        pixels,
+        cov,
+        win_w,
+        win_h,
+        area_model,
+        area_weighted,
+        geom_kind,
+        line_len_m,
+        total_geom_area_px,
+        description,
+        opts,
+    )
+}
+
+/// Exact 64-bit `f64` variant of [`compute_weighted_band_stats_with_geom`] preserving full
+/// precision for `Int32`/`Uint32`/`Int64`/`Uint64`/`Float64` rasters.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_weighted_f64_band_stats_with_geom(
+    pixels: &[f64],
+    cov: &[f64],
+    win_w: usize,
+    win_h: usize,
+    area_model: &PixelAreaModel,
+    area_weighted: bool,
+    geom_kind: ZonalGeomKind,
+    line_len_m: Option<&[f64]>,
+    total_geom_area_px: Option<f64>,
+    description: &str,
+    opts: &StatsOptions,
+) -> serde_json::Value {
+    compute_weighted_band_stats_inner(
+        pixels,
+        cov,
+        win_w,
+        win_h,
+        area_model,
+        area_weighted,
+        geom_kind,
+        line_len_m,
+        total_geom_area_px,
+        description,
+        opts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_weighted_band_stats_inner<T: ZonalSample>(
+    pixels: &[T],
     cov: &[f64],
     win_w: usize,
     win_h: usize,
@@ -1166,13 +1305,13 @@ pub fn compute_weighted_band_stats_with_geom(
     // Compact value storage sized to the exact number of covered pixels (`cov > COV_EPS`),
     // avoiding huge transient over-allocation on sparse lines/points spanning large windows.
     let est_cap = cov.iter().filter(|&&c| c > COV_EPS).count();
-    let mut unit_keys: Vec<u32> = if w_eq_c {
+    let mut unit_keys: Vec<T::SortKey> = if w_eq_c {
         Vec::with_capacity(est_cap)
     } else {
         Vec::new()
     };
-    let mut cov_vals: Vec<(u32, f64)> = Vec::new();
-    let mut weighted_vals: Vec<(u32, f64, f64)> = if !w_eq_c {
+    let mut cov_vals: Vec<(T::SortKey, f64)> = Vec::new();
+    let mut weighted_vals: Vec<(T::SortKey, f64, f64)> = if !w_eq_c {
         Vec::with_capacity(est_cap)
     } else {
         Vec::new()
@@ -1193,16 +1332,16 @@ pub fn compute_weighted_band_stats_with_geom(
                 continue;
             }
             let in_pixel_set = c > PIXEL_SET_EPS;
-            let v = pixels[i];
-            if !v.is_finite() {
+            let vs = pixels[i];
+            let vf = vs.to_f64();
+            if !vf.is_finite() {
                 masked_pixels_all += 1;
                 if in_pixel_set {
                     masked_pixels += 1;
                 }
                 continue;
             }
-            let vf = v as f64;
-            let key_u32 = f32_to_sortable_u32(v);
+            let key_k = vs.to_sort_key();
             if geom_kind == ZonalGeomKind::Polygon && const_poly_area.is_none() {
                 let dy = i / win_w;
                 let dx = i - dy * win_w;
@@ -1230,7 +1369,7 @@ pub fn compute_weighted_band_stats_with_geom(
             }
             if all_unit {
                 if c == 1.0 {
-                    unit_keys.push(key_u32);
+                    unit_keys.push(key_k);
                 } else {
                     all_unit = false;
                     cov_vals.reserve(est_cap.max(unit_keys.len() + 1));
@@ -1239,10 +1378,10 @@ pub fn compute_weighted_band_stats_with_geom(
                     }
                     unit_keys.clear();
                     unit_keys.shrink_to_fit();
-                    cov_vals.push((key_u32, c));
+                    cov_vals.push((key_k, c));
                 }
             } else {
-                cov_vals.push((key_u32, c));
+                cov_vals.push((key_k, c));
             }
             if is_categorical {
                 let cell_area_m2 = if let Some(a_px) = const_poly_area {
@@ -1281,15 +1420,15 @@ pub fn compute_weighted_band_stats_with_geom(
                     continue;
                 }
                 let in_pixel_set = c > PIXEL_SET_EPS;
-                let v = pixels[i];
-                if !v.is_finite() {
+                let vs = pixels[i];
+                let vf = vs.to_f64();
+                if !vf.is_finite() {
                     masked_pixels_all += 1;
                     if in_pixel_set {
                         masked_pixels += 1;
                     }
                     continue;
                 }
-                let vf = v as f64;
                 let mut cell_area_m2 = 0.0_f64;
                 let w = match geom_kind {
                     ZonalGeomKind::Polygon => {
@@ -1325,7 +1464,7 @@ pub fn compute_weighted_band_stats_with_geom(
                         max_v = vf;
                     }
                 }
-                weighted_vals.push((f32_to_sortable_u32(v), w, c));
+                weighted_vals.push((vs.to_sort_key(), w, c));
                 if is_categorical {
                     let key = OrderedF64::new(vf);
                     if in_pixel_set {
@@ -1381,21 +1520,21 @@ pub fn compute_weighted_band_stats_with_geom(
     let var_acc = if all_unit {
         let mut acc = 0.0_f64;
         for &k in &unit_keys {
-            let d = sortable_u32_to_f32(k) as f64 - mean;
+            let d = T::sort_key_to_f64(k) - mean;
             acc += d * d;
         }
         acc
     } else if w_eq_c {
         let mut acc = 0.0_f64;
         for &(k, c) in &cov_vals {
-            let d = sortable_u32_to_f32(k) as f64 - mean;
+            let d = T::sort_key_to_f64(k) - mean;
             acc += c * d * d;
         }
         acc
     } else {
         let mut acc = 0.0_f64;
         for &(k, w, _) in &weighted_vals {
-            let d = sortable_u32_to_f32(k) as f64 - mean;
+            let d = T::sort_key_to_f64(k) - mean;
             acc += w * d * d;
         }
         acc
@@ -1405,13 +1544,13 @@ pub fn compute_weighted_band_stats_with_geom(
     let (valid_percent, masked_pixels_out) =
         weighted_valid_percent_and_masked(count_cov, valid_pixels, masked_pixels, total_geom_area_px);
 
-    // Radix-sort once for weighted quantiles, unique count, majority/minority, and histogram.
+    // Sort once for weighted quantiles, unique count, majority/minority, and histogram.
     if all_unit {
-        radix_sort_u32(&mut unit_keys);
+        T::sort_keys(&mut unit_keys);
     } else if w_eq_c {
-        radix_sort_u32_f64(&mut cov_vals);
+        T::sort_cov_vals(&mut cov_vals);
     } else {
-        radix_sort_u32_f64_f64(&mut weighted_vals);
+        T::sort_weighted_vals(&mut weighted_vals);
     }
 
     // Weighted quantile helper (linear interpolation on weighted midpoint CDF).
@@ -1420,19 +1559,19 @@ pub fn compute_weighted_band_stats_with_geom(
         if all_unit {
             let n = unit_keys.len();
             if n == 1 {
-                return sortable_u32_to_f32(unit_keys[0]) as f64;
+                return T::sort_key_to_f64(unit_keys[0]);
             }
             let pos = q * (n as f64) - 0.5;
             if pos <= 0.0 {
-                return sortable_u32_to_f32(unit_keys[0]) as f64;
+                return T::sort_key_to_f64(unit_keys[0]);
             }
             if pos >= (n - 1) as f64 {
-                return sortable_u32_to_f32(unit_keys[n - 1]) as f64;
+                return T::sort_key_to_f64(unit_keys[n - 1]);
             }
             let lo = pos.floor() as usize;
             let frac = pos - (lo as f64);
-            let v0 = sortable_u32_to_f32(unit_keys[lo]) as f64;
-            let v1 = sortable_u32_to_f32(unit_keys[lo + 1]) as f64;
+            let v0 = T::sort_key_to_f64(unit_keys[lo]);
+            let v1 = T::sort_key_to_f64(unit_keys[lo + 1]);
             return v0 + frac * (v1 - v0);
         }
         let target = q * w_total;
@@ -1440,11 +1579,11 @@ pub fn compute_weighted_band_stats_with_geom(
         let mut prev_mid = 0.0_f64;
         if w_eq_c {
             if cov_vals.len() == 1 {
-                return sortable_u32_to_f32(cov_vals[0].0) as f64;
+                return T::sort_key_to_f64(cov_vals[0].0);
             }
-            let mut prev_v = sortable_u32_to_f32(cov_vals[0].0) as f64;
+            let mut prev_v = T::sort_key_to_f64(cov_vals[0].0);
             for (idx, &(k, w)) in cov_vals.iter().enumerate() {
-                let v = sortable_u32_to_f32(k) as f64;
+                let v = T::sort_key_to_f64(k);
                 let mid = cum + 0.5 * w;
                 if idx == 0 {
                     if target <= mid {
@@ -1459,14 +1598,14 @@ pub fn compute_weighted_band_stats_with_geom(
                 prev_mid = mid;
                 prev_v = v;
             }
-            sortable_u32_to_f32(cov_vals.last().unwrap().0) as f64
+            T::sort_key_to_f64(cov_vals.last().unwrap().0)
         } else {
             if weighted_vals.len() == 1 {
-                return sortable_u32_to_f32(weighted_vals[0].0) as f64;
+                return T::sort_key_to_f64(weighted_vals[0].0);
             }
-            let mut prev_v = sortable_u32_to_f32(weighted_vals[0].0) as f64;
+            let mut prev_v = T::sort_key_to_f64(weighted_vals[0].0);
             for (idx, &(k, w, _)) in weighted_vals.iter().enumerate() {
-                let v = sortable_u32_to_f32(k) as f64;
+                let v = T::sort_key_to_f64(k);
                 let mid = cum + 0.5 * w;
                 if idx == 0 {
                     if target <= mid {
@@ -1481,7 +1620,7 @@ pub fn compute_weighted_band_stats_with_geom(
                 prev_mid = mid;
                 prev_v = v;
             }
-            sortable_u32_to_f32(weighted_vals.last().unwrap().0) as f64
+            T::sort_key_to_f64(weighted_vals.last().unwrap().0)
         }
     };
 
@@ -1504,7 +1643,7 @@ pub fn compute_weighted_band_stats_with_geom(
                 idx += 1;
             }
             let gc = (idx - start) as f64;
-            let v = sortable_u32_to_f32(k) as f64;
+            let v = T::sort_key_to_f64(k);
             unique_count += 1;
             if gc > maj_w {
                 maj_w = gc;
@@ -1532,7 +1671,7 @@ pub fn compute_weighted_band_stats_with_geom(
             if !any_in_set {
                 continue;
             }
-            let v = sortable_u32_to_f32(k) as f64;
+            let v = T::sort_key_to_f64(k);
             unique_count += 1;
             if gc > maj_w {
                 maj_w = gc;
@@ -1560,7 +1699,7 @@ pub fn compute_weighted_band_stats_with_geom(
             if !any_in_set {
                 continue;
             }
-            let v = sortable_u32_to_f32(k) as f64;
+            let v = T::sort_key_to_f64(k);
             unique_count += 1;
             if gc > maj_w {
                 maj_w = gc;
@@ -1619,15 +1758,15 @@ pub fn compute_weighted_band_stats_with_geom(
         // bins (the values are sorted, so each bin is a run of them).
         let dtype = opts.hist_dtype.unwrap_or_else(|| {
             if all_unit {
-                HistDtype::infer(unit_keys.iter().map(|&k| sortable_u32_to_f32(k)))
+                HistDtype::infer(unit_keys.iter().map(|&k| T::sort_key_to_f64(k) as f32))
             } else if w_eq_c {
-                HistDtype::infer(cov_vals.iter().map(|&(k, _)| sortable_u32_to_f32(k)))
+                HistDtype::infer(cov_vals.iter().map(|&(k, _)| T::sort_key_to_f64(k) as f32))
             } else {
-                HistDtype::infer(weighted_vals.iter().map(|&(k, _, _)| sortable_u32_to_f32(k)))
+                HistDtype::infer(weighted_vals.iter().map(|&(k, _, _)| T::sort_key_to_f64(k) as f32))
             }
         });
         let edges = opts.histogram_bin_edges(Some((min_v, max_v)), dtype);
-        let value = |k: u32| sortable_u32_to_f32(k) as f64;
+        let value = |k: T::SortKey| T::sort_key_to_f64(k);
         let hist_w: Vec<f64> = if all_unit {
             sorted_bin_ranges(&unit_keys, &edges, |&k| value(k))
                 .into_iter()
@@ -1714,6 +1853,187 @@ fn weighted_valid_percent_and_masked(
             0.0
         };
         (vp, masked_pixels as f64)
+    }
+}
+
+/// Lightweight single-pass `f64` streaming zonal statistics accumulator (#797).
+///
+/// Computes exact weighted `min`, `max`, `mean`, `std`, `sum`, `count`, `area`, `valid_pixels`,
+/// `masked_pixels`, and `valid_percent` over pre-computed `(cov, area_model)` weights for one
+/// timestep without per-slice heap allocations or geometry re-rasterization.
+#[derive(Debug, Clone)]
+pub(crate) struct StreamingZonalAcc {
+    valid_pixels: usize,
+    masked_pixels: usize,
+    valid_pixels_all: usize,
+    masked_pixels_all: usize,
+    count_cov: f64,
+    sum_cov: f64,
+    area_valid_m2: f64,
+    w_total: f64,
+    w_mean: f64,
+    w_m2: f64,
+    min_v: f64,
+    max_v: f64,
+    min_v_all: f64,
+    max_v_all: f64,
+}
+
+impl StreamingZonalAcc {
+    pub(crate) fn new() -> Self {
+        Self {
+            valid_pixels: 0,
+            masked_pixels: 0,
+            valid_pixels_all: 0,
+            masked_pixels_all: 0,
+            count_cov: 0.0,
+            sum_cov: 0.0,
+            area_valid_m2: 0.0,
+            w_total: 0.0,
+            w_mean: 0.0,
+            w_m2: 0.0,
+            min_v: f64::INFINITY,
+            max_v: f64::NEG_INFINITY,
+            min_v_all: f64::INFINITY,
+            max_v_all: f64::NEG_INFINITY,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.valid_pixels = 0;
+        self.masked_pixels = 0;
+        self.valid_pixels_all = 0;
+        self.masked_pixels_all = 0;
+        self.count_cov = 0.0;
+        self.sum_cov = 0.0;
+        self.area_valid_m2 = 0.0;
+        self.w_total = 0.0;
+        self.w_mean = 0.0;
+        self.w_m2 = 0.0;
+        self.min_v = f64::INFINITY;
+        self.max_v = f64::NEG_INFINITY;
+        self.min_v_all = f64::INFINITY;
+        self.max_v_all = f64::NEG_INFINITY;
+    }
+
+    #[inline(always)]
+    pub(crate) fn push_masked(&mut self, all_count: usize, in_set_count: usize) {
+        self.masked_pixels_all += all_count;
+        self.masked_pixels += in_set_count;
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(
+        &mut self,
+        v: f64,
+        cov: f64,
+        weight: f64,
+        area_m2: f64,
+        in_pixel_set: bool,
+    ) {
+        if !v.is_finite() {
+            self.masked_pixels_all += 1;
+            if in_pixel_set {
+                self.masked_pixels += 1;
+            }
+            return;
+        }
+        self.valid_pixels_all += 1;
+        self.count_cov += cov;
+        self.sum_cov += cov * v;
+        self.area_valid_m2 += area_m2;
+        if v < self.min_v_all {
+            self.min_v_all = v;
+        }
+        if v > self.max_v_all {
+            self.max_v_all = v;
+        }
+        if in_pixel_set {
+            self.valid_pixels += 1;
+            if v < self.min_v {
+                self.min_v = v;
+            }
+            if v > self.max_v {
+                self.max_v = v;
+            }
+        }
+        if weight > 0.0 {
+            let new_w = self.w_total + weight;
+            let delta = v - self.w_mean;
+            self.w_mean += (weight / new_w) * delta;
+            self.w_m2 += weight * delta * (v - self.w_mean);
+            self.w_total = new_w;
+        }
+    }
+
+    pub(crate) fn finalize_json(
+        &self,
+        geom_kind: ZonalGeomKind,
+        total_geom_area_px: Option<f64>,
+        description: &str,
+    ) -> serde_json::Value {
+        let mut valid_pixels = self.valid_pixels;
+        let mut masked_pixels = self.masked_pixels;
+        let mut min_v = self.min_v;
+        let mut max_v = self.max_v;
+        if valid_pixels == 0 {
+            valid_pixels = self.valid_pixels_all;
+            masked_pixels = self.masked_pixels_all;
+            min_v = self.min_v_all;
+            max_v = self.max_v_all;
+        }
+        let mut obj = serde_json::Map::new();
+        if valid_pixels == 0 || self.w_total <= 0.0 {
+            let masked_out = total_geom_area_px
+                .filter(|&a| a > COV_EPS)
+                .unwrap_or(masked_pixels as f64);
+            obj.insert("min".into(), serde_json::Value::Null);
+            obj.insert("max".into(), serde_json::Value::Null);
+            obj.insert("mean".into(), serde_json::Value::Null);
+            obj.insert("count".into(), serde_json::json!(0));
+            obj.insert("sum".into(), serde_json::json!(0.0));
+            obj.insert("std".into(), serde_json::Value::Null);
+            obj.insert("valid_percent".into(), serde_json::json!(0.0));
+            obj.insert("masked_pixels".into(), serde_json::json!(masked_out));
+            obj.insert("valid_pixels".into(), serde_json::json!(0));
+            obj.insert(
+                "area".into(),
+                match geom_kind {
+                    ZonalGeomKind::Polygon => serde_json::json!(0.0),
+                    ZonalGeomKind::Line | ZonalGeomKind::Point => serde_json::Value::Null,
+                },
+            );
+        } else {
+            let std = (self.w_m2 / self.w_total).max(0.0).sqrt();
+            let (valid_percent, masked_pixels_out) = weighted_valid_percent_and_masked(
+                self.count_cov,
+                valid_pixels,
+                masked_pixels,
+                total_geom_area_px,
+            );
+            let count_out = snap_near_int(self.count_cov);
+            obj.insert("min".into(), serde_json::json!(min_v));
+            obj.insert("max".into(), serde_json::json!(max_v));
+            obj.insert("mean".into(), serde_json::json!(self.w_mean));
+            obj.insert("count".into(), serde_json::json!(count_out));
+            obj.insert("sum".into(), serde_json::json!(self.sum_cov));
+            obj.insert("std".into(), serde_json::json!(std));
+            obj.insert("valid_percent".into(), serde_json::json!(valid_percent));
+            obj.insert("masked_pixels".into(), serde_json::json!(masked_pixels_out));
+            obj.insert("valid_pixels".into(), serde_json::json!(valid_pixels as f64));
+            obj.insert(
+                "area".into(),
+                match geom_kind {
+                    ZonalGeomKind::Polygon => serde_json::json!(self.area_valid_m2),
+                    ZonalGeomKind::Line | ZonalGeomKind::Point => serde_json::Value::Null,
+                },
+            );
+        }
+        if !description.is_empty() {
+            obj.insert("description".into(), serde_json::json!(description));
+        }
+        serde_json::Value::Object(obj)
     }
 }
 
@@ -1842,7 +2162,7 @@ fn weighted_gpu_stats_to_json(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_gpu_weighted_polygon_bands(
+pub(crate) fn try_gpu_weighted_polygon_bands(
     gpu: &crate::gpu_backend::GpuBackend,
     bands: &[(&str, &[f32])],
     cov: &[f64],
@@ -1915,7 +2235,7 @@ fn try_gpu_weighted_polygon_exprs(
         || band_bufs.len() > 8
         || exprs
             .iter()
-            .any(|(_, prog)| prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where))
+            .any(|(_, prog)| prog.contains_where())
     {
         return None;
     }
@@ -2657,7 +2977,7 @@ pub async fn compute_native_exact_polygon_stats(
                             .map(|(_, buf)| buf.as_slice())
                     })
                     .collect();
-                let allow_nan = prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where);
+                let allow_nan = prog.contains_where();
                 let eval_chunk = |start: usize, dst: &mut [f32]| {
                     let mut b_vals = vec![0.0_f32; slot_bufs.len()];
                     for (j, out_v) in dst.iter_mut().enumerate() {
@@ -3214,7 +3534,7 @@ async fn exact_multi_cog_expr_stats<const SLOTS: bool>(
                         .map(|(_, buf)| buf.as_slice())
                 })
                 .collect();
-            let allow_nan = prog.ops.contains(&cogzilla_kernel::expr_vm::Op::Where);
+            let allow_nan = prog.contains_where();
             let eval_chunk = |start: usize, dst: &mut [f32]| {
                 let mut b_vals = vec![0.0_f32; slot_bufs.len()];
                 for (j, out_v) in dst.iter_mut().enumerate() {
@@ -3335,6 +3655,28 @@ pub fn compute_exact_grid_polygon_stats(
     pm: &PolygonMask,
     opts: &StatsOptions,
 ) -> serde_json::Value {
+    compute_exact_grid_polygon_stats_in_crs(
+        planes,
+        wgs_bbox,
+        &CrsModel::Geographic,
+        win_w,
+        win_h,
+        pm,
+        opts,
+    )
+}
+
+/// [`compute_exact_grid_polygon_stats`] in an arbitrary evaluation CRS (`grid_crs` and `grid_bbox`),
+/// preserving metric pixels for cross-UTM / shifted-origin STAC statistics without degree distortion.
+pub fn compute_exact_grid_polygon_stats_in_crs(
+    planes: &[(&str, &str, &[f32])],
+    grid_bbox: [f64; 4],
+    grid_crs: &CrsModel,
+    win_w: usize,
+    win_h: usize,
+    pm: &PolygonMask,
+    opts: &StatsOptions,
+) -> serde_json::Value {
     let geom_kind = if !pm.polygons.is_empty() {
         ZonalGeomKind::Polygon
     } else if !pm.lines.is_empty() {
@@ -3342,7 +3684,7 @@ pub fn compute_exact_grid_polygon_stats(
     } else {
         ZonalGeomKind::Point
     };
-    let [w, s, e, n] = wgs_bbox;
+    let [w, s, e, n] = grid_bbox;
     let dx = (e - w) / win_w.max(1) as f64;
     let dy = (n - s) / win_h.max(1) as f64;
     let p2c = cogzilla_raster::Affine2D {
@@ -3360,8 +3702,12 @@ pub fn compute_exact_grid_polygon_stats(
         }
         return serde_json::Value::Object(out);
     };
+    let is_geo = matches!(grid_crs, CrsModel::Geographic);
     let total_verts = pm.vertex_count();
     let grid_shifts = |ring: &[(f64, f64)]| -> Vec<f64> {
+        if !is_geo {
+            return vec![0.0];
+        }
         let (mut rmin, mut rmax) = (f64::INFINITY, f64::NEG_INFINITY);
         for &(lon, _) in ring {
             if lon.is_finite() {
@@ -3396,7 +3742,7 @@ pub fn compute_exact_grid_polygon_stats(
             for ring in poly {
                 rings_px.push(densify_ring_lonlat_to_pixel(
                     ring,
-                    &CrsModel::Geographic,
+                    grid_crs,
                     &c2p,
                     None,
                     true,
@@ -3416,7 +3762,7 @@ pub fn compute_exact_grid_polygon_stats(
         for shift in grid_shifts(line) {
             lines_px.push(densify_ring_lonlat_to_pixel(
                 line,
-                &CrsModel::Geographic,
+                grid_crs,
                 &c2p,
                 None,
                 true,
@@ -3428,21 +3774,26 @@ pub fn compute_exact_grid_polygon_stats(
     }
     let mut pts_px: Vec<(f64, f64)> = Vec::with_capacity(pm.points.len());
     for &(lo, la) in &pm.points {
-        let adj_lo = if lo < w && lo + 360.0 <= e {
-            lo + 360.0
-        } else if lo > e && lo - 360.0 >= w {
-            lo - 360.0
+        if is_geo {
+            let adj_lo = if lo < w && lo + 360.0 <= e {
+                lo + 360.0
+            } else if lo > e && lo - 360.0 >= w {
+                lo - 360.0
+            } else {
+                lo
+            };
+            pts_px.push(c2p.forward(adj_lo, la));
         } else {
-            lo
-        };
-        pts_px.push(c2p.forward(adj_lo, la));
+            let (cx, cy) = grid_crs.from_lonlat_deg(lo, la);
+            pts_px.push(c2p.forward(cx, cy));
+        }
     }
 
     let cov = rasterize_exact_coverage(&polys_px, &lines_px, &pts_px, 0, 0, win_w, win_h);
     let line_len_m = if geom_kind == ZonalGeomKind::Line {
         Some(rasterize_line_geodesic_lengths_m(
             &lines_px,
-            &CrsModel::Geographic,
+            grid_crs,
             &p2c,
             0,
             0,
@@ -3453,7 +3804,7 @@ pub fn compute_exact_grid_polygon_stats(
         None
     };
     let area_model = if geom_kind == ZonalGeomKind::Polygon {
-        PixelAreaModel::build(&CrsModel::Geographic, &p2c, 0, 0, win_w, win_h)
+        PixelAreaModel::build(grid_crs, &p2c, 0, 0, win_w, win_h)
     } else {
         PixelAreaModel::Constant(1.0)
     };

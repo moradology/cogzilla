@@ -257,6 +257,132 @@ fn flatten_grouped_hrefs(grouped: &[Vec<String>]) -> Vec<String> {
     out
 }
 
+fn is_temporal_mosaic_route(method: &Method, segs: &[&str]) -> bool {
+    let sub: &[&str] = match segs {
+        ["mosaicjson", rest @ ..] => rest,
+        ["mosaic", "tiles", ..] => &segs[1..],
+        ["mosaic", cat_name, rest @ ..] if *cat_name != "register" && *cat_name != "tiles" => rest,
+        _ => return false,
+    };
+    match (method, sub) {
+        (&Method::GET, ["point", _] | ["bbox", _] | ["bbox", _, _] | ["statistics"]) => true,
+        (&Method::POST, ["points"] | ["profile"] | ["statistics"]) => true,
+        (&Method::POST, [s]) if *s == "feature" || s.starts_with("feature.") => true,
+        (&Method::POST, ["feature", _]) => true,
+        (&Method::GET, ["tiles", _, zs, xs, ys] | ["tiles", zs, xs, ys])
+            if parse_u8_like(zs).is_some()
+                && parse_u32_like(xs).is_some()
+                && parse_y_scale_ext(ys).is_some() =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_temporal_mosaic<B>(
+    engine: Arc<TileEngine>,
+    method: Method,
+    segs: &[&str],
+    pq: ParsedQuery,
+    req: Request<B>,
+    path: &str,
+    raw_query: &str,
+    if_none_match: Option<&str>,
+) -> Resp
+where
+    B: hyper::body::Body,
+    B::Error: std::fmt::Display,
+{
+    if let Err(e) = super::mosaic_bitemporal::parse_window_specs(&pq) {
+        return to_http_response(&engine, Err(e), if_none_match);
+    }
+    let (cat_res, sub): (Result<Arc<dyn SceneCatalog>, EngineError>, &[&str]) = match segs {
+        ["mosaicjson", rest @ ..] => {
+            let cat = match pq.urls.first().cloned() {
+                Some(u) => {
+                    super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(
+                        &engine, &u, raw_query,
+                    )
+                    .await
+                }
+                None => Err(EngineError::BadRequest("missing ?url=".into())),
+            };
+            (cat, rest)
+        }
+        ["mosaic", "tiles", ..] => {
+            let cat = if pq.urls.len() == 1 {
+                super::mosaic_bitemporal::resolve_mosaic_catalog_for_url(
+                    &engine, &pq.urls[0], raw_query,
+                )
+                .await
+            } else {
+                Err(EngineError::BadRequest(
+                    "temporal mosaic differencing requires a single ?url= catalog".into(),
+                ))
+            };
+            (cat, &segs[1..])
+        }
+        ["mosaic", cat_name, rest @ ..] => {
+            let cat = engine.get_catalog(cat_name).ok_or_else(|| {
+                EngineError::NotFound(format!("unknown mosaic catalog '{cat_name}'"))
+            });
+            (cat, rest)
+        }
+        _ => unreachable!(),
+    };
+    let catalog = match cat_res {
+        Ok(c) => c,
+        Err(e) => return to_http_response(&engine, Err(e), if_none_match),
+    };
+    let tile_parsed = if method == Method::GET {
+        match sub {
+            ["tiles", tms, zs, xs, ys] => Some((*tms, zs, xs, ys)),
+            ["tiles", zs, xs, ys] => Some(("WebMercatorQuad", zs, xs, ys)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some((tms, zs, xs, ys)) = tile_parsed {
+        let (Some(z), Some(x), Some((y, sc, ext))) = (
+            parse_u8_like(zs),
+            parse_u32_like(xs),
+            parse_y_scale_ext(ys),
+        ) else {
+            return to_http_response(
+                &engine,
+                Err(EngineError::BadRequest("invalid mosaic tile coord".into())),
+                if_none_match,
+            );
+        };
+        return super::mosaic_bitemporal::render_temporal_mosaic_tile(
+            &engine,
+            catalog,
+            tms,
+            (z, x, y, sc, ext),
+            &pq,
+            path,
+            raw_query,
+            if_none_match,
+        )
+        .await;
+    }
+    super::mosaic_bitemporal::handle_catalog_subroute(
+        engine,
+        catalog,
+        method,
+        sub,
+        pq,
+        req,
+        path,
+        raw_query,
+        if_none_match,
+    )
+    .await
+}
+
 pub(super) async fn handle<B>(
     ctx: RequestCtx<'_>,
     method: Method,
@@ -282,6 +408,20 @@ where
             "rescale=auto / percentile rescale is not supported on multi-scene /mosaicjson or /mosaic routes; supply numeric min,max"
                 .into(),
         ));
+    }
+
+    if pq.has_temporal_windows() && is_temporal_mosaic_route(&method, segs) {
+        return Box::pin(handle_temporal_mosaic(
+            engine,
+            method,
+            segs,
+            pq,
+            req,
+            path,
+            raw_query,
+            if_none_match,
+        ))
+        .await;
     }
 
     // ------------------------------------------------------------------------
@@ -526,6 +666,7 @@ where
                         buf_bbox,
                         3857,
                         pq.return_mask,
+                        pq.geotiff_write_options(),
                     );
                     let b = mosaic_array_in_its_type(
                         &engine,
@@ -1668,6 +1809,7 @@ async fn render_mosaic_endpoint_tile(
                 3857,
                 pq.jpeg_quality,
                 pq.return_mask,
+                pq.geotiff_write_options(),
             );
             let data = mosaic_array_in_its_type(
                 engine,
@@ -1751,7 +1893,17 @@ fn empty_mosaic_tile_response(
     } else {
         cogzilla_kernel::empty_tile_bytes(out_dim, fmt, nb)
     };
-    let b = wrap_geotiff_fmt(b, ct, fmt, out_dim, out_dim, bbox, epsg, pq.return_mask);
+    let b = wrap_geotiff_fmt(
+        b,
+        ct,
+        fmt,
+        out_dim,
+        out_dim,
+        bbox,
+        epsg,
+        pq.return_mask,
+        pq.geotiff_write_options(),
+    );
     (b, ct)
 }
 
@@ -1857,13 +2009,16 @@ where
     };
 
     if let Some(zones_url) = pq.zones_url.as_deref() {
-        return super::statistics::execute_fgb_zones_statistics(
+        return super::statistics::execute_zones_statistics(
             engine,
             zones_url,
             pq.id_field.as_deref(),
+            pq.columns.as_deref(),
             pq.return_geometry,
             pq.coord_crs.as_ref(),
             mosaic.bounds_wgs84(),
+            pq.bbox_param,
+            pq.bbox_crs.as_ref().map(|(c, _)| c),
             ndjson,
             move |mask, bbox| compute_for_mask(mask, bbox),
         )
@@ -1982,7 +2137,27 @@ fn geoparquet_opts_from_json(spec: &serde_json::Value) -> crate::geoparquet_cata
     opts
 }
 
-async fn resolve_geoparquet_catalog(
+pub(super) fn geoparquet_opts_from_query(
+    raw_query: &str,
+) -> crate::geoparquet_catalog::GeoparquetOptions {
+    let pq = super::query::parse_query(Some(raw_query));
+    let mut opts = crate::geoparquet_catalog::GeoparquetOptions::default();
+    if !pq.assets.is_empty() {
+        opts.assets = pq.assets;
+    }
+    if !pq.collections.is_empty() {
+        opts.collections = pq.collections;
+    }
+    if let Some(n) = pq.scan_limit {
+        opts.scan_limit = n;
+    }
+    if let Some(b) = pq.sort_by_datetime {
+        opts.sort_by_datetime = b;
+    }
+    opts
+}
+
+pub(super) async fn resolve_geoparquet_catalog(
     engine: &TileEngine,
     url: &str,
     opts: crate::geoparquet_catalog::GeoparquetOptions,

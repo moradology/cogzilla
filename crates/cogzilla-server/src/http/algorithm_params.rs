@@ -102,6 +102,7 @@ pub(crate) fn check(name: &str, params: &serde_json::Map<String, Value>) -> Resu
         let v = params.get(*key).or_else(|| match *key {
             "q" => params.get("Q"),
             "minimum" => params.get("min"),
+            "altitude" => params.get("angle_altitude"),
             _ => None,
         });
         let Some(v) = v else { continue };
@@ -328,5 +329,15 @@ mod tests {
         assert!(run("lee", r#"{"window":7,"looks":4.4,"to_db":true}"#).is_ok());
         assert!(run("lee", r#"{"window":6}"#).unwrap_err().contains("odd_int"));
         assert!(run("gamma_map", r#"{"to_db":"nope"}"#).unwrap_err().contains("bool_parsing"));
+        assert!(run("svf", r#"{"radius":32,"directions":8}"#).is_ok());
+        assert!(run("svf", r#"{"radius":64}"#).is_ok());
+        assert!(run("svf", r#"{"radius":4}"#).unwrap_err().contains("greater_than_equal"));
+        assert!(run("svf", r#"{"radius":65}"#).unwrap_err().contains("less_than_equal"));
+        assert!(run("openness", r#"{"kind":"negative","radius":32,"directions":16}"#).is_ok());
+        assert!(run("openness", r#"{"kind":"bogus"}"#).unwrap_err().contains("literal_error"));
+        assert!(run("shadows", r#"{"azimuth":315,"altitude":25,"radius":32,"penumbra_deg":0.53}"#).is_ok());
+        assert!(run("shadows", r#"{"penumbra_deg":12}"#).unwrap_err().contains("less_than_equal"));
+        assert!(run("shaded_relief", r#"{"cast_shadows":true,"ambient_svf":0.4,"shadow_radius":32,"penumbra_deg":0.53}"#).is_ok());
+        assert!(run("shaded_relief", r#"{"ambient_svf":1.5}"#).unwrap_err().contains("less_than_equal"));
     }
 }

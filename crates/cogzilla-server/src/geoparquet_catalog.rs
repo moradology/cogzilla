@@ -1082,6 +1082,55 @@ impl SceneCatalog for GeoparquetCatalog {
         })
     }
 
+    fn query_bbox_3857_in_datetime_async<'a>(
+        &'a self,
+        min_x: f64,
+        min_y: f64,
+        max_x: f64,
+        max_y: f64,
+        range: &'a crate::catalog::DatetimeRange,
+        grid: Option<SampleGrid>,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, EngineError>> + Send + 'a>> {
+        Box::pin(async move {
+            let fmt_ns = |ns: i128| -> String {
+                let secs = ns.div_euclid(1_000_000_000) as i64;
+                let days = secs.div_euclid(86_400);
+                let rem = secs.rem_euclid(86_400);
+                let hh = rem / 3600;
+                let mm = (rem % 3600) / 60;
+                let ss = rem % 60;
+                let z = days + 719_468;
+                let era = z.div_euclid(146_097);
+                let doe = (z - era * 146_097) as u64;
+                let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+                let y = (yoe as i64) + era * 400;
+                let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+                let mp = (5 * doy + 2) / 153;
+                let d = doy - (153 * mp + 2) / 5 + 1;
+                let m = if mp < 10 { mp + 3 } else { mp - 9 };
+                let y = if m <= 2 { y + 1 } else { y };
+                format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+            };
+            let dt_str = match (range.start_ns, range.end_ns) {
+                (Some(s), Some(e)) => format!("{}/{}", fmt_ns(s), fmt_ns(e)),
+                (Some(s), None) => format!("{}/..", fmt_ns(s)),
+                (None, Some(e)) => format!("../{}", fmt_ns(e)),
+                (None, None) => "../..".into(),
+            };
+            let q = CatalogQuery {
+                bbox_3857: [min_x, min_y, max_x, max_y],
+                grid,
+                datetime: Some(dt_str),
+                ..CatalogQuery::default()
+            };
+            let scenes = self.query_scenes_3857_async(&q).await?;
+            Ok(scenes
+                .into_iter()
+                .filter_map(|s| s.resolve_hrefs(&[], true)?.into_iter().next())
+                .collect())
+        })
+    }
+
     fn bounds_wgs84(&self) -> Option<[f64; 4]> {
         self.bounds_wgs84
     }
