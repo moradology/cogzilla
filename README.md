@@ -10,8 +10,12 @@
 
 **A COG, STAC, MosaicJSON & Zarr tile server that speaks TiTiler's API, without GDAL.** Written in Rust. Point your map client at a new base URL and keep everything else.
 
-| Against TiTiler 2.4 (CPU-only, encoded-tile cache off, 3× medians) | `cogzilla` | TiTiler 2.4 | |
+| Against TiTiler 2.4 / `titiler.xarray` (CPU-only, encoded-tile cache off) | `cogzilla` | TiTiler (`10w`) | |
 | :--- | ---: | ---: | ---: |
+| **Cold 4×4 COG viewport** (16 tiles, 25 ms S3 RTT, 4 fixtures) | **80–86 ms** (`7–35` reqs) | 261–318 ms (`42–108` reqs) | **3.1–3.7× faster, 3–6× fewer reqs** |
+| **Cold 4×4 COG viewport** *(opt-in `COALESCE_MS=1`)* | **78–87 ms** (`2–17` reqs) | 261–318 ms (`42–108` reqs) | **3.0–3.9× faster, 6–32× fewer reqs** |
+| **Interactive COG pan** (8 edge tiles, 25 ms RTT, 4 fixtures) | **8–78 ms** (`0–6` reqs) | 88–242 ms (`13–34` reqs) | **up to 30× faster, 2.5–9.3× less egress** |
+| **Cold 4×4 Remote Zarr v2** viewport / pan (25 ms RTT, vs `titiler.xarray`) | **31 reqs / 80 ms pan** | 160 reqs / 193 ms pan | **5.2× fewer reqs, 2.4× faster pan** |
 | CPU per 1,000 tiles, cold miss (real S3 COGs, Apple M5) | **13.2 CPU-s** | 56.0 CPU-s | **4.3× less** |
 | CPU per 1,000 tiles, cached blocks (real S3 COGs, Apple M5) | **1.7 CPU-s** | 55.3 CPU-s | **32× less** |
 | Warm `256²` Mercator PNG over HTTP (Apple M5 `10C`, `c=32`) | **15,630 req/s** | 877 req/s | **18×** |
@@ -21,7 +25,7 @@
 | GeoJSON polygon statistics / 3-asset STAC point (M5, 1 core, warm) | **12.6 / 0.25 ms** | 54.6 / 15.2 ms | **4.3× / 60×** |
 | Memory at idle (M5, 1 process vs 10 TiTiler workers) | **10.9 MiB** | 1,233 MiB | **113× less** |
 
-Plan with the 4.3×: uncached tiles are what an origin behind a CDN mostly serves. The larger multiples need the block cache to hold your working set, and the warm rows are local files with no network. Full tables, hardware specs, and caveats are in [docs/benchmarks.md](docs/benchmarks.md) and [docs/gpu-benchmarks.md](docs/gpu-benchmarks.md).
+The wins are **not** just on already-cached data. On cold remote blobstore reads (`25 ms` S3/GCS RTT), `cogzilla` cuts viewport latency **3–4×**, origin HTTP requests **3–32×**, and cloud egress **2.5–9.3×** through single-process shared singleflight, `32 KiB` range-gap coalescing with L2 gap-block stashing, exponential IFD prefetch, 1-RTT Zarr v3 suffix reads (`Range: bytes=-N`), and opt-in cross-request range coalescing (`COGZILLA_RANGE_COALESCE_MS=1`). For CPU capacity planning behind a CDN on uncached misses, budget with the **4.3×** CPU row; the larger **18–53×** throughput multiples need the block cache to hold your working set. Full tables, hardware specs, and caveats are in [docs/benchmarks.md](docs/benchmarks.md) and [docs/gpu-benchmarks.md](docs/gpu-benchmarks.md).
 
 <p align="center">
   <img src="assets/bench-concurrency-overload.png" alt="cogzilla vs TiTiler 2.4 throughput and latency scaling on 256x256 RGB Bilinear PNG and 512x512 RGB Lanczos3 JPEG across Apple M5 and Threadripper 3960X" width="100%" />
