@@ -389,19 +389,6 @@ async fn read_catalog_scenes<S: ByteStore>(
             continue;
         }
 
-        let decode_leaf = |leaf_idx: usize| -> Result<cogzilla_parquet::DecodedColumn, MlError> {
-            let leaf = &meta.leaves[leaf_idx];
-            let cm = rg.columns[leaf_idx]
-                .meta_data
-                .as_ref()
-                .ok_or_else(|| MlError::InvalidArgument("missing column metadata".into()))?;
-            let (s, e) = cm.byte_range(total_size)?;
-            // Synchronous helper not possible for async store; handled below.
-            let _ = (leaf, s, e);
-            unreachable!()
-        };
-        let _ = decode_leaf;
-
         let xmins = read_f64_col(store, uri, total_size, &meta.leaves[bbox_cols.xmin], rg).await?;
         let ymins = read_f64_col(store, uri, total_size, &meta.leaves[bbox_cols.ymin], rg).await?;
         let xmaxs = read_f64_col(store, uri, total_size, &meta.leaves[bbox_cols.xmax], rg).await?;

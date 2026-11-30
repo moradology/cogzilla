@@ -596,38 +596,9 @@ pub fn expanded_corner_bbox(tile_bounds: [f64; 4], n_cells: u32) -> ([f64; 4], u
     )
 }
 
-/// Sample a single-band scalar `f64` grid from COG/STAC datasets via `render_crs_bbox` (or lossless
-/// `render_exact_f64_array` for unstyled wide-dtype single-COG inputs).
-#[allow(clippy::too_many_arguments)]
-pub async fn sample_cog_scalar_grid<S: CogBlockStore>(
-    engine: &TilerContext<S>,
-    cogs: &[Arc<OpenedCog>],
-    render_bbox: [f64; 4],
-    grid_crs: &CrsModel,
-    width: u32,
-    height: u32,
-    bands: &BandRequest,
-    resample: ResampleMode,
-    nodata_override: Option<f32>,
-    unscale: bool,
-) -> Result<Vec<f64>, TilerError> {
-    sample_cog_scalar_grid_with_ortho(
-        engine,
-        cogs,
-        render_bbox,
-        grid_crs,
-        width,
-        height,
-        bands,
-        resample,
-        nodata_override,
-        unscale,
-        &crate::ortho::OrthoOptions::default(),
-    )
-    .await
-}
-
-/// [`sample_cog_scalar_grid`] with explicit RPC00B height / DEM orthorectification options.
+/// Sample a single-band scalar `f64` grid from COG/STAC datasets via `render_crs_bbox_with_ortho`
+/// (or lossless `render_exact_f64_array_with_ortho` for unstyled wide-dtype single-COG inputs),
+/// with explicit RPC00B height / DEM orthorectification options.
 #[allow(clippy::too_many_arguments)]
 pub async fn sample_cog_scalar_grid_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,

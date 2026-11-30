@@ -31,26 +31,6 @@ use self::resampled::{compute_resampled_statistics, polygon_window_dims};
 /// window rather than the whole raster so small polygons sample at full native resolution).
 /// When the coarsest IFD still exceeds `max_size` (e.g. an overview-less GeoTIFF), stride-decimates
 /// by `step = ceil(win_max_dim / max_size)` so memory and I/O stay bounded to `<= max_size^2` samples.
-pub async fn compute_statistics<S: CogBlockStore>(
-    engine: &TilerContext<S>,
-    cog: &Arc<OpenedCog>,
-    max_size: u32,
-    poly_mask: Option<&PolygonMask>,
-    unscale: bool,
-    nodata_override: Option<f32>,
-) -> Result<serde_json::Value, TilerError> {
-    compute_statistics_with_options(
-        engine,
-        cog,
-        max_size,
-        poly_mask,
-        unscale,
-        nodata_override,
-        &StatsOptions::default(),
-    )
-    .await
-}
-
 pub async fn compute_statistics_with_options<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &Arc<OpenedCog>,

@@ -12,7 +12,7 @@ mod sampler;
 
 pub use self::coord_map::BboxCoordMap;
 pub use self::core::select_ifd_for_bbox;
-pub use self::exact_f64::{render_exact_f64_array, render_exact_f64_array_with_ortho};
+pub use self::exact_f64::render_exact_f64_array_with_ortho;
 pub use self::resolved_grid::{ResolvedCogGrid, resolve_cog_grid_for_bbox};
 
 use std::sync::Arc;

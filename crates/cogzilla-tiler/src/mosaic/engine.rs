@@ -4,13 +4,12 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use cogzilla_catalog::{CatalogError, SceneCatalog};
+use cogzilla_catalog::CatalogError;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode, empty_tile_bytes, encode_rgba_tile};
-use cogzilla_proj::{CrsModel, tile_bounds_3857};
+use cogzilla_proj::CrsModel;
 use futures_util::future::try_join_all;
 use futures_util::stream::{FuturesOrdered, StreamExt};
 
@@ -191,36 +190,6 @@ fn fold_scene_unscale(cog: &OpenedCog, base: &TileRequest) -> TileRequest {
 }
 
 impl<S: CogBlockStore> TilerContext<S> {
-    /// Render a dynamic front-to-back mosaic across `urls` with early-exit pixel coverage.
-    pub async fn render_mosaic_tile(
-        &self,
-        urls: &[String],
-        req: &TileRequest,
-    ) -> Result<Bytes, TilerError> {
-        Ok(self.render_mosaic_tile_with_report(urls, req).await?.0)
-    }
-
-    /// Render a dynamic front-to-back mosaic across `urls`, returning `(tile_bytes, failed_assets)`.
-    pub async fn render_mosaic_tile_with_report(
-        &self,
-        urls: &[String],
-        req: &TileRequest,
-    ) -> Result<(Bytes, Vec<String>), TilerError> {
-        if urls.is_empty() {
-            return Err(TilerError::BadRequest(
-                "mosaic requires at least one ?url= parameter".into(),
-            ));
-        }
-        const MAX_MOSAIC_SCENES_PER_TILE: usize = 64;
-        let scenes: Vec<Vec<String>> = urls
-            .iter()
-            .take(MAX_MOSAIC_SCENES_PER_TILE)
-            .map(|u| vec![u.clone()])
-            .collect();
-        let (bytes, failed, _) = self.render_mosaic_impl(&scenes, req, 1, true).await?;
-        Ok((bytes, failed))
-    }
-
     /// Render a dynamic front-to-back mosaic across pre-grouped multi-asset scenes.
     pub async fn render_mosaic_scenes_with_report(
         &self,
@@ -717,36 +686,5 @@ impl<S: CogBlockStore> TilerContext<S> {
             encode_rgba_tile(&canvas, req.tile_size, opaque, req.format)
         };
         Ok((bytes, failed_assets, RenderPath::FusedCpu))
-    }
-
-    /// Query a pluggable [`SceneCatalog`] for the requested tile's EPSG:3857 bounding box
-    /// and render an early-exit mosaic across the intersecting scenes.
-    pub async fn render_catalog_mosaic_tile(
-        &self,
-        catalog: &dyn SceneCatalog,
-        req: &TileRequest,
-    ) -> Result<Bytes, TilerError> {
-        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(req.tile);
-        let grid =
-            cogzilla_raster::coverage::SampleGrid::for_image(req.tile_size, req.tile_size, true);
-        let urls = catalog
-            .query_bbox_3857_async(min_x, min_y, max_x, max_y, grid)
-            .await
-            .map_err(catalog_err_to_tiler)?;
-        if urls.is_empty() {
-            self.stats
-                .empty_short_circuits
-                .fetch_add(1, Ordering::Relaxed);
-            let f32_bands = value_bands(&req.bands);
-            if matches!(
-                req.format,
-                OutputFormat::Npy | OutputFormat::RawF64 | OutputFormat::NpyF64
-            ) {
-                let raw = empty_tile_bytes(req.tile_size, OutputFormat::RawF32, f32_bands);
-                return Ok(format_float_tile(raw, f32_bands, req.tile_size, req.format));
-            }
-            return Ok(empty_tile_bytes(req.tile_size, req.format, f32_bands));
-        }
-        self.render_mosaic_tile(&urls, req).await
     }
 }

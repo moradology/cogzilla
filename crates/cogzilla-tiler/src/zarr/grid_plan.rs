@@ -6,35 +6,9 @@ use cogzilla_zarr::{ZarrGeo, ZarrGrid};
 use cogzilla_zonal::PolygonMask;
 
 use super::grid::{
-    ZarrRectCoords, build_zarr_rect_coords, fill_adaptive_uv_grid, is_separable_crs_pair,
-    map_separable_x_val, map_separable_y_val, straddles_src_branch_cut,
+    fill_adaptive_uv_grid, is_separable_crs_pair, map_separable_x_val, map_separable_y_val,
+    straddles_src_branch_cut,
 };
-
-fn clamp_uv_src_bounds(
-    min_u: f32,
-    max_u: f32,
-    min_v: f32,
-    max_v: f32,
-    ifd_w: u32,
-    ifd_h: u32,
-) -> Option<(i32, i32, i32, i32, bool)> {
-    let src_min_col = (min_u.floor() as i32).max(0);
-    let src_max_col = (max_u.floor() as i32)
-        .saturating_add(1)
-        .min(ifd_w as i32 - 1);
-    let src_min_row = (min_v.floor() as i32).max(0);
-    let src_max_row = (max_v.floor() as i32)
-        .saturating_add(1)
-        .min(ifd_h as i32 - 1);
-    if src_min_col > src_max_col || src_min_row > src_max_row {
-        return None;
-    }
-    let all_in_bounds = min_u >= 0.0
-        && min_v >= 0.0
-        && (max_u.floor() as i32).saturating_add(1) < ifd_w as i32
-        && (max_v.floor() as i32).saturating_add(1) < ifd_h as i32;
-    Some((src_min_col, src_max_col, src_min_row, src_max_row, all_in_bounds))
-}
 
 /// Build an exact `CoordPlan<N>` from TMS bounds `[minx, miny, maxx, maxy]` in `dst_crs` into
 /// the Zarr array's pixel grid (`geo`).
@@ -551,84 +525,6 @@ pub fn sample_zarr_footprint_grid(
 /// Return WGS84 `[west, south, east, north]` bounds for `geo`.
 pub fn wgs84_bounds_for_geo(geo: &ZarrGeo, _width: u32, _height: u32) -> [f64; 4] {
     geo.wgs84_bounds()
-}
-
-pub fn build_general_tile_plan<const N: usize>(
-    dst_crs: &CrsModel,
-    dst_epsg: u16,
-    dst_bounds: [f64; 4],
-    geo: &ZarrGeo,
-    ifd_w: u32,
-    ifd_h: u32,
-) -> Option<CoordPlan<N>> {
-    let built = build_zarr_rect_coords(
-        dst_crs,
-        Some(dst_epsg),
-        dst_bounds,
-        geo,
-        ifd_w,
-        ifd_h,
-        N as u32,
-        N as u32,
-        0,
-        None,
-        false,
-    )
-    .ok()??;
-    let (fw, fh) = (ifd_w as f32, ifd_h as f32);
-    let (mut min_u, mut max_u, mut min_v, mut max_v) =
-        (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
-    match built.coords {
-        ZarrRectCoords::Separable { u_cols, v_rows } => {
-            for &uu in &u_cols {
-                if uu.is_finite() && uu >= -1.0 && uu <= fw {
-                    min_u = min_u.min(uu);
-                    max_u = max_u.max(uu);
-                }
-            }
-            for &vv in &v_rows {
-                if vv.is_finite() && vv >= -1.0 && vv <= fh {
-                    min_v = min_v.min(vv);
-                    max_v = max_v.max(vv);
-                }
-            }
-            let u: Box<[f32; N]> = u_cols.into_boxed_slice().try_into().ok()?;
-            let v: Box<[f32; N]> = v_rows.into_boxed_slice().try_into().ok()?;
-            let (src_min_col, src_max_col, src_min_row, src_max_row, _) =
-                clamp_uv_src_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
-            Some(CoordPlan::Separable1D {
-                u,
-                v,
-                src_min_col,
-                src_max_col,
-                src_min_row,
-                src_max_row,
-                all_in_bounds: false,
-            })
-        }
-        ZarrRectCoords::Exact2D { u_map, v_map } => {
-            for (&uu, &vv) in u_map.iter().zip(v_map.iter()) {
-                if uu.is_finite() && vv.is_finite() && uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                    min_u = min_u.min(uu);
-                    max_u = max_u.max(uu);
-                    min_v = min_v.min(vv);
-                    max_v = max_v.max(vv);
-                }
-            }
-            let (src_min_col, src_max_col, src_min_row, src_max_row, _) =
-                clamp_uv_src_bounds(min_u, max_u, min_v, max_v, ifd_w, ifd_h)?;
-            Some(CoordPlan::Exact2D {
-                u: u_map.into_boxed_slice(),
-                v: v_map.into_boxed_slice(),
-                src_min_col,
-                src_max_col,
-                src_min_row,
-                src_max_row,
-                all_in_bounds: false,
-            })
-        }
-        ZarrRectCoords::SeparableMasked { .. } => None,
-    }
 }
 
 /// Compute the ground-resolution downsampling ratio (`tile_res_in_src_units / base_res`)

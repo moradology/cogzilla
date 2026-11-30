@@ -290,57 +290,6 @@ impl RpcModel {
         }
     }
 
-    /// Evaluate forward projection and analytic 2×2 Jacobian `d(samp, line) / d(lon, lat)`
-    /// at `(lon_deg, lat_deg, height_m)`.
-    pub fn forward_with_jacobian(
-        &self,
-        lon_deg: f64,
-        lat_deg: f64,
-        height_m: f64,
-    ) -> Option<(f64, f64, f64, f64, f64, f64)> {
-        if !lon_deg.is_finite() || !lat_deg.is_finite() || !height_m.is_finite() {
-            return None;
-        }
-        let lon = self.unwrap_lon(lon_deg);
-        let l = (lon - self.coeffs.long_off) / self.coeffs.long_scale;
-        let p = (lat_deg - self.coeffs.lat_off) / self.coeffs.lat_scale;
-        let h = (height_m - self.coeffs.height_off) / self.coeffs.height_scale;
-        let (t, dt_dl, dt_dp) = eval_rpc00b_with_derivs(l, p, h);
-
-        let sn = dot20(&self.coeffs.samp_num_coeff, &t);
-        let sd = dot20(&self.coeffs.samp_den_coeff, &t);
-        let ln = dot20(&self.coeffs.line_num_coeff, &t);
-        let ld = dot20(&self.coeffs.line_den_coeff, &t);
-        if !sd.is_finite() || !ld.is_finite() || sd.abs() < 1e-12 || ld.abs() < 1e-12 {
-            return None;
-        }
-
-        let dsn_dl = dot20(&self.coeffs.samp_num_coeff, &dt_dl);
-        let dsd_dl = dot20(&self.coeffs.samp_den_coeff, &dt_dl);
-        let dsn_dp = dot20(&self.coeffs.samp_num_coeff, &dt_dp);
-        let dsd_dp = dot20(&self.coeffs.samp_den_coeff, &dt_dp);
-
-        let dln_dl = dot20(&self.coeffs.line_num_coeff, &dt_dl);
-        let dld_dl = dot20(&self.coeffs.line_den_coeff, &dt_dl);
-        let dln_dp = dot20(&self.coeffs.line_num_coeff, &dt_dp);
-        let dld_dp = dot20(&self.coeffs.line_den_coeff, &dt_dp);
-
-        let cn = sn / sd;
-        let rn = ln / ld;
-        let dcn_dl = (dsn_dl * sd - sn * dsd_dl) / (sd * sd);
-        let dcn_dp = (dsn_dp * sd - sn * dsd_dp) / (sd * sd);
-        let drn_dl = (dln_dl * ld - ln * dld_dl) / (ld * ld);
-        let drn_dp = (dln_dp * ld - ln * dld_dp) / (ld * ld);
-
-        let samp = cn * self.coeffs.samp_scale + self.coeffs.samp_off;
-        let line = rn * self.coeffs.line_scale + self.coeffs.line_off;
-        let ds_dlon = dcn_dl * (self.coeffs.samp_scale / self.coeffs.long_scale);
-        let ds_dlat = dcn_dp * (self.coeffs.samp_scale / self.coeffs.lat_scale);
-        let dl_dlon = drn_dl * (self.coeffs.line_scale / self.coeffs.long_scale);
-        let dl_dlat = drn_dp * (self.coeffs.line_scale / self.coeffs.lat_scale);
-        Some((samp, line, ds_dlon, ds_dlat, dl_dlon, dl_dlat))
-    }
-
     /// Inverse RPC00B projection via analytic-Jacobian damped Gauss-Newton:
     /// `(samp, line, height_m) -> (lon_deg, lat_deg)` in WGS84.
     pub fn inverse_pixel_h(&self, samp: f64, line: f64, height_m: f64) -> (f64, f64) {

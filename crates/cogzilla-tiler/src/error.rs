@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use cogzilla_io::IoError;
 use cogzilla_proj::ProjError;
 use cogzilla_tms::TmsError;
@@ -30,8 +28,6 @@ pub enum TilerError {
     NoContent,
     #[error("method not allowed")]
     MethodNotAllowed(&'static str),
-    #[error("{0}")]
-    Shared(Arc<TilerError>),
 }
 
 impl From<cogzilla_zonal::ZonalError> for TilerError {
@@ -50,11 +46,7 @@ impl TilerError {
     /// True when this error must never be swallowed by a per-asset fallback
     /// (e.g. an allowlist / SSRF refusal).
     pub fn is_fatal(&self) -> bool {
-        match self {
-            Self::Io(io) => io.is_fatal(),
-            Self::Shared(inner) => inner.is_fatal(),
-            _ => false,
-        }
+        matches!(self, Self::Io(io) if io.is_fatal())
     }
 }
 

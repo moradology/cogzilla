@@ -12,23 +12,6 @@ use cogzilla_tiler::mosaic::catalog_ops::{
 
 use super::*;
 
-// Retain references to untouched `http/mod.rs` re-exports used by sibling modules.
-#[allow(dead_code)]
-fn _retain_http_reexports() {
-    let _ = (
-        super::load_catalog_json_str, super::query_point, super::mercator_to_lonlat_deg,
-        super::render_crs_bbox::<cogzilla_io::CogStore>,
-        super::render_native_preview_stats::<cogzilla_io::CogStore>,
-        super::compute_statistics_with_options::<cogzilla_io::CogStore>,
-        super::render_multi_asset_bbox_with_ortho::<cogzilla_io::CogStore>, super::wgs84_bboxes_intersect,
-        std::any::type_name::<super::Fold>,
-    );
-    fn _fold_gpu(f: &super::Fold, t: &cogzilla_tiler::TilerContext<cogzilla_io::CogStore>) {
-        let _ = f.try_gpu_composite(t, 1, 1);
-    }
-    let _ = _fold_gpu;
-}
-
 pub(super) fn filter_params_from_pq(pq: &ParsedQuery) -> CatalogFilterParams {
     CatalogFilterParams {
         assets: pq.assets.clone(), datetime: pq.datetime.clone(), collections: pq.collections.clone(),

@@ -32,47 +32,6 @@ pub(super) async fn fetch_blocks_for_mask_mode<S: CogBlockStore>(
 /// `/cog/bbox`, `/cog/feature`, `/cog/tiles`), bypassing `f32` quantization while leaving the
 /// hot 8-bit/f32 render path untouched.
 #[allow(clippy::too_many_arguments)]
-pub async fn render_exact_f64_array<S: CogBlockStore>(
-    engine: &TilerContext<S>,
-    cog: &OpenedCog,
-    bbox: [f64; 4],
-    dst_crs: &cogzilla_proj::CrsModel,
-    native_preview: bool,
-    width: u32,
-    height: u32,
-    poly_mask: Option<&PolygonMask>,
-    bands_1based: &[u16],
-    resample: ResampleMode,
-    nodata_override: Option<f32>,
-    unscale: bool,
-    out_kind: cogzilla_raster::SampleType,
-    return_mask: bool,
-    as_raw_f64: bool,
-    allow_empty: bool,
-) -> Result<Bytes, TilerError> {
-    render_exact_f64_array_with_ortho(
-        engine,
-        cog,
-        bbox,
-        dst_crs,
-        native_preview,
-        width,
-        height,
-        poly_mask,
-        bands_1based,
-        resample,
-        nodata_override,
-        unscale,
-        out_kind,
-        return_mask,
-        as_raw_f64,
-        allow_empty,
-        &crate::ortho::OrthoOptions::default(),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
 pub async fn render_exact_f64_array_with_ortho<S: CogBlockStore>(
     engine: &TilerContext<S>,
     cog: &OpenedCog,

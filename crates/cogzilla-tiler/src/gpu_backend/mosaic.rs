@@ -359,39 +359,6 @@ impl GpuBackend {
     pub fn temporal_cube_gpu(&self) -> Option<&dyn cogzilla_zarr::TemporalCubeGpu> {
         Some(self)
     }
-
-    /// 1-submit GPU Welford temporal cube reduction (`TemporalOp::{Mean,Std,Min,Max,TrendSlope,Anomaly,Zscore}`).
-    pub fn try_reduce_temporal_cube(
-        &self,
-        op: cogzilla_zarr::TemporalOp,
-        slices: &[&[f32]],
-        t_vals: &[f32],
-        is_last: &[bool],
-        width: u32,
-        height: u32,
-    ) -> Option<Vec<f32>> {
-        let npix = (width as usize).checked_mul(height as usize)?;
-        let total_samples = npix.checked_mul(slices.len())?;
-        if npix == 0 || slices.is_empty() {
-            return None;
-        }
-        let req = DispatchRequest {
-            op: GpuOp::TemporalWelford,
-            dst_pixels: total_samples,
-            upload_bytes: total_samples * 4,
-            readback_bytes: npix * 4,
-            batch_size: 1,
-            in_flight: self.in_flight(),
-        };
-        if !self.policy.decide(&req).use_gpu {
-            return None;
-        }
-        let (_active, _guard) = self.enter_in_flight();
-        let mut reducer = self.temporal.lock().ok()?;
-        reducer
-            .reduce_cube(op, slices, t_vals, is_last, width, height)
-            .ok()
-    }
 }
 
 struct ServerTemporalGpuSession {

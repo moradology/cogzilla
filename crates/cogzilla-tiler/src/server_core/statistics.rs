@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_io::zones::{ZoneCrsInfo, ZoneFeatureStream};
+use cogzilla_io::zones::ZoneFeatureStream;
 use cogzilla_proj::CrsModel;
 use cogzilla_zonal::polygon::PolygonMask;
 use futures_util::stream::{self, Stream};
@@ -11,7 +11,6 @@ use futures_util::stream::{self, Stream};
 use crate::error::TilerError;
 use crate::zonal_ext::{
     ZoneStreamOptions, intersect_wgs84_bounds, open_zone_stream, process_zone_batch,
-    resolve_zone_crs_and_bbox as tiler_resolve_zone_crs_and_bbox,
 };
 
 /// Return `true` when the client requested Newline-Delimited JSON via `Accept` header
@@ -134,15 +133,6 @@ pub fn intersect_dataset_and_query_bbox(
         None => None,
     };
     Ok(intersect_wgs84_bounds(dataset_wgs84_bounds, query_wgs))
-}
-
-pub fn resolve_zone_crs_and_bbox(
-    explicit_coord_crs: Option<&CrsModel>,
-    zone_crs: Option<&ZoneCrsInfo>,
-    wgs84_bounds: Option<[f64; 4]>,
-    zone_file_bbox: Option<[f64; 4]>,
-) -> Result<(Option<CrsModel>, Option<[f64; 4]>), TilerError> {
-    tiler_resolve_zone_crs_and_bbox(explicit_coord_crs, zone_crs, wgs84_bounds, zone_file_bbox)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

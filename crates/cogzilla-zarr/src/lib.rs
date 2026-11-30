@@ -80,7 +80,7 @@ pub use reader::{
     read_chunk_window_for_band, read_chunk_window_for_band_with_caps,
     read_chunk_window_with_slices, read_chunk_window_with_slices_and_caps,
     read_sparse_chunks_for_band_with_caps, read_strided_chunk_sample_for_band_with_caps,
-    read_temporal_window_nd_with_caps, read_temporal_window_nd_with_caps_and_gpu,
+    read_temporal_window_nd_with_caps_and_gpu,
     read_temporal_window_with_caps, read_temporal_window_with_caps_and_gpu,
     read_timeseries_tz_slab, stream_timeseries_chunks,
 };

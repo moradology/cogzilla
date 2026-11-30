@@ -56,7 +56,6 @@ use crate::stac::{StacItem, stac_item_from_json};
 use crate::stats::{PolygonMask, build_map_html, encode_rgba_output_colour};
 
 mod bitemporal;
-pub mod catalog_adapter;
 mod collections;
 mod items;
 mod part;
@@ -66,8 +65,6 @@ mod search;
 mod stats;
 mod tile;
 mod validation;
-
-pub use catalog_adapter::PgStacCatalog;
 
 use self::{collections::*, part::*, point::*, routes::*, search::*, stats::*, validation::*};
 #[cfg(test)]
@@ -112,16 +109,10 @@ async fn pixel_items(
     ctx: &Ctx<'_>, pg: &PgStac, geometry: &Value, hash: &str, limits: SearchLimits,
     names: &[String], grid: Option<SampleGrid>, lookup: Lookup,
 ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
-    let catalog = match ctx.only {
-        Some(only) => PgStacCatalog::from_items(Arc::clone(only)),
-        None => match ctx.engine.pgstac() {
-            Some(pg_arc) => PgStacCatalog::new(Arc::clone(pg_arc), hash, limits, lookup)
-                .with_geometry_wgs84(geometry.clone())
-                .with_assets_hint(names.to_vec()),
-            None => return pg.items_for_pixels(geometry, hash, limits, names, grid, lookup).await,
-        },
-    };
-    catalog.query_items_pg([0.0; 4], names, grid).await
+    if let Some(only) = ctx.only {
+        return Ok(Arc::clone(only));
+    }
+    pg.items_for_pixels(geometry, hash, limits, names, grid, lookup).await
 }
 
 fn json_resp(status: StatusCode, body: &Value) -> Resp {

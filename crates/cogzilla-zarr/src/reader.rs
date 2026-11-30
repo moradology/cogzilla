@@ -1460,52 +1460,6 @@ pub async fn read_temporal_window_with_caps_and_gpu(
     .await
 }
 
-/// Stream-reduce any 3-D or `?sel=`-pinned N-D Zarr temporal window in `O(W * H)` pixel memory
-/// (or bounded `O(T * W * H)` for `theil_sen`, $T \le 256$), fetching and decoding each unique
-/// `(tz, ty, tx)` chunk at most once after validating `params` and `caps` up front (#729, #797).
-#[allow(clippy::too_many_arguments)]
-pub async fn read_temporal_window_nd_with_caps(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
-    meta: &ArrayMeta,
-    dims: &ArrangedDims,
-    time_axis: usize,
-    pinned: &[(usize, u64)],
-    op: TemporalOp,
-    params: &TemporalParams,
-    slices: &[TemporalSlice],
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-    max_concurrency: usize,
-    caps: &ZarrCaps,
-    nodata_override: Option<f64>,
-    unscale: bool,
-) -> Result<ZarrWindowBlocks, ZarrError> {
-    read_temporal_window_nd_with_caps_and_gpu(
-        store,
-        array_prefix,
-        meta,
-        dims,
-        time_axis,
-        pinned,
-        op,
-        params,
-        slices,
-        x0,
-        y0,
-        x1,
-        y1,
-        max_concurrency,
-        caps,
-        nodata_override,
-        unscale,
-        None,
-    )
-    .await
-}
-
 /// Stream-reduce any 3-D or `?sel=`-pinned N-D Zarr temporal window, optionally offloading
 /// non-`f64` Welford ops to GPU when `gpu` approves (#729, #797, #806).
 #[allow(clippy::too_many_arguments)]
@@ -2925,7 +2879,7 @@ mod tests {
             assert_eq!(v1, (t as f64) * 1000.0 + 200.0 + 56.0);
         }
 
-        // 3. read_temporal_window_nd_with_caps on 4-D array with TheilSen > 256 cap returns Err before fetch.
+        // 3. read_temporal_window_nd_with_caps_and_gpu on 4-D array with TheilSen > 256 cap returns Err before fetch.
         let over_slices: Vec<TemporalSlice> = (0..257)
             .map(|i| TemporalSlice {
                 slice_idx: i % 6,
@@ -2934,7 +2888,7 @@ mod tests {
             })
             .collect();
         let fresh_store = MemoryStore::new();
-        let err = read_temporal_window_nd_with_caps(
+        let err = read_temporal_window_nd_with_caps_and_gpu(
             &fresh_store,
             "var",
             &meta_arc,
@@ -2952,6 +2906,7 @@ mod tests {
             &ZarrCaps::default(),
             None,
             false,
+            None,
         )
         .await
         .err()
