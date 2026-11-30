@@ -1,17 +1,31 @@
-use super::*;
+//! Opened PMTiles archive cache, leaf directory LRU, decoded tile LRU, and freshness validation.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use cogzilla_codec::{DecodedBand, DecodedTile};
+use cogzilla_io::{ByteBudget, CogSource, EvictTarget, IoError, RemoteValidator};
+use cogzilla_pmtiles::{DirEntry, MAX_METADATA_BYTES, PmTilesHeader, PmTilesMetadata};
+use dashmap::DashMap;
+
+use super::{MAX_DECODED_TILE_CACHE_BYTES, MAX_LEAF_DIR_CACHE_BYTES, map_pmtiles_err};
+use crate::error::TilerError;
 
 #[cfg(unix)]
-pub(super) fn file_inode(meta: &std::fs::Metadata) -> u64 {
+pub(crate) fn file_inode(meta: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
     meta.ino()
 }
 
 #[cfg(not(unix))]
-pub(super) fn file_inode(_meta: &std::fs::Metadata) -> u64 {
+pub(crate) fn file_inode(_meta: &std::fs::Metadata) -> u64 {
     0
 }
 
-pub(super) enum PmTilesFreshness {
+pub enum PmTilesFreshness {
     Local {
         path: PathBuf,
         len: u64,
@@ -27,20 +41,20 @@ pub(super) enum PmTilesFreshness {
     Cloud,
 }
 
-pub(super) struct OpenedPmTiles {
-    pub(super) url: String,
-    pub(super) source: CogSource,
-    pub(super) header: PmTilesHeader,
-    pub(super) root_dir: Vec<DirEntry>,
-    pub(super) metadata: tokio::sync::OnceCell<Arc<PmTilesMetadata>>,
-    pub(super) validator: String,
-    pub(super) remote_validator: Option<RemoteValidator>,
-    pub(super) freshness: PmTilesFreshness,
-    pub(super) last_used: AtomicU64,
+pub struct OpenedPmTiles {
+    pub url: String,
+    pub source: CogSource,
+    pub header: PmTilesHeader,
+    pub root_dir: Vec<DirEntry>,
+    pub metadata: tokio::sync::OnceCell<Arc<PmTilesMetadata>>,
+    pub validator: String,
+    pub remote_validator: Option<RemoteValidator>,
+    pub freshness: PmTilesFreshness,
+    pub last_used: AtomicU64,
 }
 
 impl OpenedPmTiles {
-    pub(super) async fn fetch_range(&self, start: u64, end: u64) -> Result<Bytes, IoError> {
+    pub async fn fetch_range(&self, start: u64, end: u64) -> Result<Bytes, IoError> {
         Ok(self
             .source
             .fetch_range_with_meta(start, end, self.remote_validator.as_ref())
@@ -48,7 +62,7 @@ impl OpenedPmTiles {
             .bytes)
     }
 
-    pub(super) async fn metadata(&self) -> Result<Arc<PmTilesMetadata>, PmTilesRouteError> {
+    pub async fn metadata(&self) -> Result<Arc<PmTilesMetadata>, TilerError> {
         let meta = self
             .metadata
             .get_or_try_init(|| async {
@@ -57,7 +71,7 @@ impl OpenedPmTiles {
                     return Ok(Arc::new(PmTilesMetadata::default()));
                 }
                 if len > MAX_METADATA_BYTES as u64 {
-                    return Err(PmTilesRouteError::BadRequest(format!(
+                    return Err(TilerError::BadRequest(format!(
                         "PMTiles metadata size {} exceeds {MAX_METADATA_BYTES} byte limit",
                         len
                     )));
@@ -66,7 +80,7 @@ impl OpenedPmTiles {
                 let end = start.saturating_add(len);
                 let raw = self.fetch_range(start, end).await?;
                 if (raw.len() as u64) < len {
-                    return Err(PmTilesRouteError::BadGateway(format!(
+                    return Err(TilerError::BadGateway(format!(
                         "PMTiles metadata truncated: expected {len} bytes, got {}",
                         raw.len()
                     )));
@@ -74,7 +88,8 @@ impl OpenedPmTiles {
                 let parsed = PmTilesMetadata::from_compressed(
                     &raw[..len as usize],
                     self.header.internal_compression,
-                )?;
+                )
+                .map_err(map_pmtiles_err)?;
                 Ok(Arc::new(parsed))
             })
             .await?;
@@ -82,14 +97,20 @@ impl OpenedPmTiles {
     }
 }
 
-pub(super) struct PmTilesArchiveCache {
-    pub(super) map: DashMap<String, Arc<OpenedPmTiles>, ahash::RandomState>,
-    pub(super) inflight: DashMap<String, Arc<tokio::sync::Mutex<()>>, ahash::RandomState>,
-    pub(super) budget: ByteBudget,
+pub struct PmTilesArchiveCache {
+    pub map: DashMap<String, Arc<OpenedPmTiles>, ahash::RandomState>,
+    inflight: DashMap<String, Arc<tokio::sync::Mutex<()>>, ahash::RandomState>,
+    pub(crate) budget: ByteBudget,
+}
+
+impl Default for PmTilesArchiveCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PmTilesArchiveCache {
-    pub(super) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             map: DashMap::with_hasher(ahash::RandomState::new()),
             inflight: DashMap::with_hasher(ahash::RandomState::new()),
@@ -97,32 +118,41 @@ impl PmTilesArchiveCache {
         }
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.map.len()
     }
 
-    pub(super) fn clear(&self) {
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    pub fn clear(&self) {
         self.map.clear();
         self.inflight.clear();
     }
 
-    pub(super) fn acquire_lock(&self, url: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn acquire_lock(&self, url: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.inflight
             .entry(url.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
 
-    pub(super) fn release_lock(&self, url: &str, lock: &Arc<tokio::sync::Mutex<()>>) {
+    pub(crate) fn release_lock(&self, url: &str, lock: &Arc<tokio::sync::Mutex<()>>) {
         self.inflight
             .remove_if(url, |_, v| Arc::ptr_eq(v, lock) && Arc::strong_count(v) <= 2);
     }
 
-    pub(super) fn touch(&self, entry: &OpenedPmTiles) {
+    pub(crate) fn touch(&self, entry: &OpenedPmTiles) {
         entry.last_used.store(self.budget.touch(), Ordering::Relaxed);
     }
 
-    pub(super) fn insert_and_evict(&self, key: String, entry: Arc<OpenedPmTiles>, max_entries: usize) {
+    pub(crate) fn insert_and_evict(
+        &self,
+        key: String,
+        entry: Arc<OpenedPmTiles>,
+        max_entries: usize,
+    ) {
         self.map.insert(key, entry);
         let limit = max_entries.max(1) as u64;
         if (self.map.len() as u64) > limit {
@@ -147,7 +177,9 @@ impl EvictTarget for PmTilesArchiveCache {
 
     fn remove_if_cold(&self, key: &Self::Key, expected_stamp: u64) -> Option<u64> {
         self.map
-            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
+            .remove_if(key, |_, v| {
+                v.last_used.load(Ordering::Relaxed) == expected_stamp
+            })
             .map(|_| 1)
     }
 
@@ -156,25 +188,25 @@ impl EvictTarget for PmTilesArchiveCache {
     }
 }
 
-pub(super) fn pmtiles_archive_cache() -> &'static PmTilesArchiveCache {
+pub fn pmtiles_archive_cache() -> &'static PmTilesArchiveCache {
     static CACHE: OnceLock<PmTilesArchiveCache> = OnceLock::new();
     CACHE.get_or_init(PmTilesArchiveCache::new)
 }
 
-pub(super) struct LeafDirEntry {
-    pub(super) entries: Arc<Vec<DirEntry>>,
-    pub(super) bytes: usize,
-    pub(super) last_used: AtomicU64,
+struct LeafDirEntry {
+    entries: Arc<Vec<DirEntry>>,
+    bytes: usize,
+    last_used: AtomicU64,
 }
 
-pub(super) struct PmTilesLeafDirCache {
-    pub(super) map: DashMap<Arc<str>, LeafDirEntry, ahash::RandomState>,
-    pub(super) inflight: DashMap<Arc<str>, Arc<tokio::sync::Mutex<()>>, ahash::RandomState>,
-    pub(super) budget: ByteBudget,
+pub struct PmTilesLeafDirCache {
+    map: DashMap<Arc<str>, LeafDirEntry, ahash::RandomState>,
+    inflight: DashMap<Arc<str>, Arc<tokio::sync::Mutex<()>>, ahash::RandomState>,
+    budget: ByteBudget,
 }
 
 impl PmTilesLeafDirCache {
-    pub(super) fn new(max_bytes: u64) -> Self {
+    pub fn new(max_bytes: u64) -> Self {
         Self {
             map: DashMap::with_hasher(ahash::RandomState::new()),
             inflight: DashMap::with_hasher(ahash::RandomState::new()),
@@ -182,17 +214,17 @@ impl PmTilesLeafDirCache {
         }
     }
 
-    pub(super) fn current_bytes(&self) -> u64 {
+    pub fn current_bytes(&self) -> u64 {
         self.budget.current_bytes_acquire()
     }
 
-    pub(super) fn get(&self, key: &str) -> Option<Arc<Vec<DirEntry>>> {
+    pub fn get(&self, key: &str) -> Option<Arc<Vec<DirEntry>>> {
         let entry = self.map.get(key)?;
         self.budget.touch_hit(&entry.last_used);
         Some(Arc::clone(&entry.entries))
     }
 
-    pub(super) fn put(&self, key: Arc<str>, entries: Arc<Vec<DirEntry>>) {
+    pub fn put(&self, key: Arc<str>, entries: Arc<Vec<DirEntry>>) {
         let bytes = entries.len() * std::mem::size_of::<DirEntry>() + key.len() + 64;
         if (bytes as u64) > self.budget.max_bytes() {
             return;
@@ -214,14 +246,14 @@ impl PmTilesLeafDirCache {
         }
     }
 
-    pub(super) async fn get_or_fetch<F, Fut>(
+    pub async fn get_or_fetch<F, Fut>(
         &self,
         key: &str,
         fetch: F,
-    ) -> Result<Arc<Vec<DirEntry>>, PmTilesRouteError>
+    ) -> Result<Arc<Vec<DirEntry>>, TilerError>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<Arc<Vec<DirEntry>>, PmTilesRouteError>>,
+        Fut: std::future::Future<Output = Result<Arc<Vec<DirEntry>>, TilerError>>,
     {
         if let Some(hit) = self.get(key) {
             return Ok(hit);
@@ -249,7 +281,7 @@ impl PmTilesLeafDirCache {
         res
     }
 
-    pub(super) fn clear(&self) {
+    pub fn clear(&self) {
         let mut removed = 0u64;
         self.map.retain(|_, entry| {
             removed = removed.saturating_add(entry.bytes as u64);
@@ -274,7 +306,9 @@ impl EvictTarget for PmTilesLeafDirCache {
 
     fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
         self.map
-            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
+            .remove_if(key, |_, v| {
+                v.last_used.load(Ordering::Relaxed) == expected_stamp
+            })
             .map(|(_, v)| v.bytes as u64)
     }
 
@@ -283,19 +317,19 @@ impl EvictTarget for PmTilesLeafDirCache {
     }
 }
 
-pub(super) fn pmtiles_leaf_dir_cache() -> &'static PmTilesLeafDirCache {
+pub fn pmtiles_leaf_dir_cache() -> &'static PmTilesLeafDirCache {
     static CACHE: OnceLock<PmTilesLeafDirCache> = OnceLock::new();
     CACHE.get_or_init(|| PmTilesLeafDirCache::new(MAX_LEAF_DIR_CACHE_BYTES))
 }
 
 #[derive(Clone)]
-pub(super) enum CachedDecodedTile {
+pub enum CachedDecodedTile {
     Elevation(Arc<DecodedBand>),
     Raster(Arc<DecodedTile>),
 }
 
 impl CachedDecodedTile {
-    pub(super) fn byte_len(&self) -> usize {
+    pub fn byte_len(&self) -> usize {
         match self {
             Self::Elevation(b) => b.data.byte_len(),
             Self::Raster(t) => t.bands.iter().map(|b| b.data.byte_len()).sum(),
@@ -303,20 +337,20 @@ impl CachedDecodedTile {
     }
 }
 
-pub(super) struct DecodedTileEntry {
-    pub(super) tile: Option<CachedDecodedTile>,
-    pub(super) bytes: usize,
-    pub(super) last_used: AtomicU64,
+struct DecodedTileEntry {
+    tile: Option<CachedDecodedTile>,
+    bytes: usize,
+    last_used: AtomicU64,
 }
 
-pub(super) struct PmTilesDecodedTileCache {
-    pub(super) map: DashMap<Arc<str>, DecodedTileEntry, ahash::RandomState>,
-    pub(super) inflight: DashMap<Arc<str>, Arc<tokio::sync::Mutex<()>>, ahash::RandomState>,
-    pub(super) budget: ByteBudget,
+pub struct PmTilesDecodedTileCache {
+    map: DashMap<Arc<str>, DecodedTileEntry, ahash::RandomState>,
+    inflight: DashMap<Arc<str>, Arc<tokio::sync::Mutex<()>>, ahash::RandomState>,
+    budget: ByteBudget,
 }
 
 impl PmTilesDecodedTileCache {
-    pub(super) fn new(max_bytes: u64) -> Self {
+    pub fn new(max_bytes: u64) -> Self {
         Self {
             map: DashMap::with_hasher(ahash::RandomState::new()),
             inflight: DashMap::with_hasher(ahash::RandomState::new()),
@@ -324,17 +358,17 @@ impl PmTilesDecodedTileCache {
         }
     }
 
-    pub(super) fn current_bytes(&self) -> u64 {
+    pub fn current_bytes(&self) -> u64 {
         self.budget.current_bytes_acquire()
     }
 
-    pub(super) fn get(&self, key: &str) -> Option<Option<CachedDecodedTile>> {
+    pub fn get(&self, key: &str) -> Option<Option<CachedDecodedTile>> {
         let entry = self.map.get(key)?;
         self.budget.touch_hit(&entry.last_used);
         Some(entry.tile.clone())
     }
 
-    pub(super) fn put(&self, key: Arc<str>, tile: Option<CachedDecodedTile>) {
+    pub fn put(&self, key: Arc<str>, tile: Option<CachedDecodedTile>) {
         let bytes = tile.as_ref().map_or(0, CachedDecodedTile::byte_len) + key.len() + 64;
         if (bytes as u64) > self.budget.max_bytes() {
             return;
@@ -356,14 +390,14 @@ impl PmTilesDecodedTileCache {
         }
     }
 
-    pub(super) async fn get_or_decode<F, Fut>(
+    pub async fn get_or_decode<F, Fut>(
         &self,
         key: &str,
         decode: F,
-    ) -> Result<Option<CachedDecodedTile>, PmTilesRouteError>
+    ) -> Result<Option<CachedDecodedTile>, TilerError>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<Option<CachedDecodedTile>, PmTilesRouteError>>,
+        Fut: std::future::Future<Output = Result<Option<CachedDecodedTile>, TilerError>>,
     {
         if let Some(hit) = self.get(key) {
             return Ok(hit);
@@ -391,7 +425,7 @@ impl PmTilesDecodedTileCache {
         res
     }
 
-    pub(super) fn clear(&self) {
+    pub fn clear(&self) {
         let mut removed = 0u64;
         self.map.retain(|_, entry| {
             removed = removed.saturating_add(entry.bytes as u64);
@@ -416,7 +450,9 @@ impl EvictTarget for PmTilesDecodedTileCache {
 
     fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
         self.map
-            .remove_if(key, |_, v| v.last_used.load(Ordering::Relaxed) == expected_stamp)
+            .remove_if(key, |_, v| {
+                v.last_used.load(Ordering::Relaxed) == expected_stamp
+            })
             .map(|(_, v)| v.bytes as u64)
     }
 
@@ -425,48 +461,22 @@ impl EvictTarget for PmTilesDecodedTileCache {
     }
 }
 
-pub(super) fn pmtiles_decoded_tile_cache() -> &'static PmTilesDecodedTileCache {
+pub fn pmtiles_decoded_tile_cache() -> &'static PmTilesDecodedTileCache {
     static CACHE: OnceLock<PmTilesDecodedTileCache> = OnceLock::new();
     CACHE.get_or_init(|| PmTilesDecodedTileCache::new(MAX_DECODED_TILE_CACHE_BYTES))
 }
 
-/// Flush all cached PMTiles archives, leaf directories, and decoded tiles (`POST /admin/clear-cache`).
-pub(crate) fn clear_pmtiles_cache() {
+/// Flush all cached PMTiles archives, leaf directories, and decoded tiles.
+pub fn clear_pmtiles_cache() {
     pmtiles_archive_cache().clear();
     pmtiles_leaf_dir_cache().clear();
     pmtiles_decoded_tile_cache().clear();
 }
 
-// ============================================================================
-// Archive Open, Revalidation, Directory Lookup & Payload Fetch
-// ============================================================================
-
-pub(super) fn ensure_supported_archive_header(header: &PmTilesHeader) -> Result<(), PmTilesRouteError> {
-    if matches!(header.tile_type, TileType::Unknown | TileType::Other(_)) {
-        return Err(PmTilesRouteError::NotImplemented(format!(
-            "unsupported PMTiles tile_type {:?}",
-            header.tile_type
-        )));
-    }
-    if matches!(header.internal_compression, Compression::Unknown | Compression::Other(_)) {
-        return Err(PmTilesRouteError::NotImplemented(format!(
-            "unsupported PMTiles internal_compression {:?}",
-            header.internal_compression
-        )));
-    }
-    if matches!(header.tile_compression, Compression::Unknown | Compression::Other(_)) {
-        return Err(PmTilesRouteError::NotImplemented(format!(
-            "unsupported PMTiles tile_compression {:?}",
-            header.tile_compression
-        )));
-    }
-    Ok(())
-}
-
-pub(super) async fn is_cached_archive_fresh(
+pub async fn is_cached_archive_fresh(
     io: &cogzilla_io::CogStore,
     entry: &OpenedPmTiles,
-) -> Result<bool, PmTilesRouteError> {
+) -> Result<bool, TilerError> {
     match &entry.freshness {
         PmTilesFreshness::Local {
             path,
@@ -478,9 +488,9 @@ pub(super) async fn is_cached_archive_fresh(
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     pmtiles_archive_cache().map.remove(&entry.url);
-                    return Err(PmTilesRouteError::NotFound(entry.url.clone()));
+                    return Err(TilerError::NotFound(entry.url.clone()));
                 }
-                Err(e) => return Err(PmTilesRouteError::Io(IoError::Fs(e))),
+                Err(e) => return Err(TilerError::Io(IoError::Fs(e))),
             };
             let unchanged = meta.len() == *len
                 && meta.modified().ok() == *mtime
@@ -527,11 +537,10 @@ pub(super) async fn is_cached_archive_fresh(
                 }
                 Err(e) => {
                     pmtiles_archive_cache().map.remove(&entry.url);
-                    Err(PmTilesRouteError::Io(e))
+                    Err(TilerError::Io(e))
                 }
             }
         }
         PmTilesFreshness::Cloud => Ok(true),
     }
 }
-

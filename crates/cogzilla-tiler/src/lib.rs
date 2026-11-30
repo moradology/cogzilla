@@ -31,6 +31,7 @@ pub mod mosaic;
 pub mod multi_cog;
 pub mod ortho;
 pub mod plan;
+pub mod pmtiles;
 pub mod point_batch;
 pub mod profile;
 pub mod reader;
