@@ -339,7 +339,8 @@ impl<S: CogBlockStore> std::fmt::Debug for TilerContext<S> {
 }
 
 /// Run a synchronous CPU-heavy closure via `tokio::task::block_in_place` when `should_offload` is
-/// true and we are on a multi-threaded Tokio runtime. Runs inline on `wasm32` or `!native-io`.
+/// true and we are on a multi-threaded Tokio worker thread. Falls back to inline execution inside
+/// a `tokio::task::LocalSet`, non-worker threads, `wasm32`, or `!native-io`.
 #[inline]
 pub fn block_in_place_if_multithread<R>(should_offload: bool, f: impl FnOnce() -> R) -> R {
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
@@ -348,7 +349,27 @@ pub fn block_in_place_if_multithread<R>(should_offload: bool, f: impl FnOnce() -
             && tokio::runtime::Handle::try_current()
                 .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
         {
-            return tokio::task::block_in_place(f);
+            let mut f = Some(f);
+            let mut out = None;
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let val = tokio::task::block_in_place(|| {
+                    let func = f.take().expect("closure taken once");
+                    func()
+                });
+                out = Some(val);
+            }));
+            match res {
+                Ok(()) => return out.expect("block_in_place completed normally"),
+                Err(payload) => {
+                    if let Some(func) = f.take() {
+                        // `tokio::task::block_in_place` panicked before invoking `f`
+                        // (for example inside a `LocalSet` or `Handle::enter` on a non-worker
+                        // thread). Fall back to running `f` inline.
+                        return func();
+                    }
+                    std::panic::resume_unwind(payload);
+                }
+            }
         }
     }
     #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
@@ -485,5 +506,39 @@ pub fn tile_fetch_range_for_plan<const N: usize>(
         (d_tx0, d_tx1, d_ty0, d_ty1)
     } else {
         plan.src_tile_range(ifd.tile_width, ifd.tile_height, ifd.tiles_across, ifd.tiles_down)
+    }
+}
+
+#[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
+mod runtime_tests {
+    use super::*;
+    use cogzilla_io::MemoryByteStore;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_heavy_cpu_inside_local_set_does_not_panic() {
+        let ctx = TilerContext::new(MemoryByteStore::new(), 1024 * 1024);
+        let local = tokio::task::LocalSet::new();
+        let out = local
+            .run_until(async {
+                let direct = ctx.run_heavy_cpu(|| 42u32).await;
+                let spawned = tokio::task::spawn_local(async move {
+                    ctx.run_heavy_cpu(|| 100u32).await
+                })
+                .await
+                .expect("spawn_local task must not panic");
+                direct + spawned
+            })
+            .await;
+        assert_eq!(out, 142);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn block_in_place_propagates_closure_panic() {
+        let res = std::panic::catch_unwind(|| {
+            block_in_place_if_multithread(true, || -> u32 {
+                panic!("inner closure panic");
+            })
+        });
+        assert!(res.is_err(), "panic inside closure must still propagate");
     }
 }

@@ -1,3 +1,19 @@
+//! `cogzilla-io`: async range-read storage backends (HTTP, S3, GCS, Azure, local),
+//! request coalescing, adaptive concurrency limiting, and multi-tier byte/disk caching.
+//!
+//! ## Runtime
+//!
+//! With the default `native-io` feature enabled, async storage backends (`CogStore`, HTTP/S3/GCS/Azure
+//! clients, retry backoff, and `DiskBlockCache::get`) require an active Tokio runtime with the
+//! `rt-multi-thread`, `time`, and `io` drivers enabled (e.g. `#[tokio::main]` or
+//! `tokio::runtime::Builder::new_multi_thread().enable_all()`).
+//!
+//! For `wasm32` targets, disable default features (`default-features = false`) so native Tokio,
+//! filesystem, and reqwest dependencies are excluded in favor of [`ByteStore`] and `FetchByteStore`.
+//!
+//! When using `DiskBlockCache`, call `DiskBlockCache::flush()` during graceful shutdown to drain
+//! all queued background `DiskBlockCache::put_async` writes to disk before process exit.
+
 pub mod allowlist;
 pub mod backend;
 pub mod budget;
