@@ -1,36 +1,34 @@
 //! Integration tests for `/zarr/*` HTTP metadata routes (#372), error status table (#388),
 //! and pre-fetch safety caps (#386).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_server::engine::TileEngine;
 use cogzilla_server::http::handle_request;
+use common::{
+    decode_npy_f32 as decode_npy_f32_plane, decode_png_rgba as decode_png_rgba_805, get_hdrs,
+    get_json, post_json as post_json_body, test_engine, write_zarr_v3_array_raw,
+    write_zarr_v3_group, zarr_fixtures_dir,
+};
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, StatusCode};
 use serde_json::{Value, json};
 
-fn zarr_fixtures_dir() -> Option<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benches/fixtures/zarr");
-    dir.is_dir().then_some(dir)
-}
-
-fn test_engine() -> Arc<TileEngine> {
-    Arc::new(TileEngine::new(64 * 1024 * 1024))
-}
-
-async fn get_json(engine: &Arc<TileEngine>, uri: &str) -> (StatusCode, Value) {
-    let req = Request::builder()
-        .method("GET")
-        .uri(uri)
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let resp = handle_request(Arc::clone(engine), req).await.unwrap();
-    let status = resp.status();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    (status, val)
+async fn get_bytes(
+    engine: &Arc<TileEngine>,
+    uri: &str,
+    if_none_match: Option<&str>,
+) -> (StatusCode, Option<String>, Bytes) {
+    let hdrs: &[(&str, &str)] = match if_none_match {
+        Some(inm) => &[("If-None-Match", inm)],
+        None => &[],
+    };
+    let r = get_hdrs(engine, uri, hdrs).await;
+    (r.status, r.etag().map(str::to_string), r.body)
 }
 
 #[tokio::test]
@@ -124,27 +122,6 @@ async fn zarr_metadata_routes_answer_for_v2_v3_sharded_and_3d_time() {
     // 10. Non-existent store returns 404
     let (st, _) = get_json(&engine, "/zarr/info?url=/nonexistent/store.zarr").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
-}
-
-async fn get_bytes(
-    engine: &Arc<TileEngine>,
-    uri: &str,
-    if_none_match: Option<&str>,
-) -> (StatusCode, Option<String>, Bytes) {
-    let mut b = Request::builder().method("GET").uri(uri);
-    if let Some(inm) = if_none_match {
-        b = b.header("If-None-Match", inm);
-    }
-    let req = b.body(Full::new(Bytes::new())).unwrap();
-    let resp = handle_request(Arc::clone(engine), req).await.unwrap();
-    let status = resp.status();
-    let etag = resp
-        .headers()
-        .get("etag")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    (status, etag, body)
 }
 
 #[tokio::test]
@@ -531,107 +508,43 @@ fn copy_dir_all(src: &Path, dst: &Path) {
     }
 }
 
-fn write_temporal_zarr_v3_store(
-    root: &Path,
-    n_steps: usize,
-    chunk_t: usize,
-    write_data_chunks: bool,
-) {
-    let w = 16usize;
-    let h = 16usize;
-    std::fs::create_dir_all(root).unwrap();
-    let root_meta = serde_json::json!({
-        "zarr_format": 3,
-        "node_type": "group",
-        "attributes": { "Conventions": "CF-1.8" }
-    });
-    std::fs::write(root.join("zarr.json"), root_meta.to_string()).unwrap();
-
-    let write_1d = |name: &str, vals: &[f64], attrs: serde_json::Value| {
-        let dir = root.join(name);
-        std::fs::create_dir_all(dir.join("c")).unwrap();
-        let meta = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [vals.len()],
-            "data_type": "float64",
-            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [vals.len()] } },
-            "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-            "fill_value": "NaN",
-            "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-            "attributes": attrs
-        });
-        std::fs::write(dir.join("zarr.json"), meta.to_string()).unwrap();
-        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        std::fs::write(dir.join("c/0"), bytes).unwrap();
-    };
-
-    // Regular EPSG:4326 grid covering [0..16, 0..16] (centers 0.5..15.5, y descending N->S).
+fn write_temporal_zarr_v3_store(root: &Path, n_steps: usize, chunk_t: usize, write_data_chunks: bool) {
+    let (w, h) = (16usize, 16usize);
+    write_zarr_v3_group(root, json!({ "Conventions": "CF-1.8" }));
     let xs: Vec<f64> = (0..w).map(|c| c as f64 + 0.5).collect();
     let ys: Vec<f64> = (0..h).map(|r| (h - 1 - r) as f64 + 0.5).collect();
     let times: Vec<f64> = (0..n_steps).map(|m| (m as f64) * 30.0).collect();
 
-    write_1d(
-        "x",
-        &xs,
-        serde_json::json!({ "standard_name": "longitude", "units": "degrees_east" }),
-    );
-    write_1d(
-        "y",
-        &ys,
-        serde_json::json!({ "standard_name": "latitude", "units": "degrees_north" }),
-    );
-    write_1d(
-        "time",
-        &times,
-        serde_json::json!({
-            "standard_name": "time",
-            "units": "days since 2020-01-01",
-            "calendar": "360_day"
-        }),
-    );
+    write_v3_array_f64(root, "x", &[w], &["x"], json!({ "standard_name": "longitude", "units": "degrees_east" }), &xs);
+    write_v3_array_f64(root, "y", &[h], &["y"], json!({ "standard_name": "latitude", "units": "degrees_north" }), &ys);
+    write_v3_array_f64(root, "time", &[n_steps], &["time"], json!({ "standard_name": "time", "units": "days since 2020-01-01", "calendar": "360_day" }), &times);
 
     let tas_dir = root.join("tas");
     std::fs::create_dir_all(&tas_dir).unwrap();
-    let tas_meta = serde_json::json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [n_steps, h, w],
-        "data_type": "float64",
+    let tas_meta = json!({
+        "zarr_format": 3, "node_type": "array", "shape": [n_steps, h, w], "data_type": "float64",
         "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [chunk_t, h, w] } },
         "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": if write_data_chunks { serde_json::json!("NaN") } else { serde_json::Value::Null },
+        "fill_value": if write_data_chunks { json!("NaN") } else { Value::Null },
         "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-        "dimension_names": ["time", "y", "x"],
-        "attributes": { "units": "degC" }
+        "dimension_names": ["time", "y", "x"], "attributes": { "units": "degC" }
     });
     std::fs::write(tas_dir.join("zarr.json"), tas_meta.to_string()).unwrap();
-
     if !write_data_chunks {
         return;
     }
 
-    let n_tz = n_steps.div_ceil(chunk_t);
-    for tz in 0..n_tz {
+    for tz in 0..n_steps.div_ceil(chunk_t) {
         let mut chunk = Vec::with_capacity(chunk_t * h * w);
         for lz in 0..chunk_t {
             let m = tz * chunk_t + lz;
             let t_yr = (m as f64) / 12.0;
             for _r in 0..h {
                 for c in 0..w {
-                    if m >= n_steps {
-                        chunk.push(f64::NAN);
-                        continue;
-                    }
-                    // Pixel columns 0..4: pure linear +0.25/yr with winter NaN gaps (months 0,1,11).
-                    // Pixel columns 4..8: linear +0.25/yr + seasonal harmonic 1.0*sin(2pi*m/12).
-                    // Pixel columns 8..16: pure linear 10.0 + 0.25 * t_yr (easy point/zscore check).
-                    let val = if c < 4 {
-                        if matches!(m % 12, 0 | 1 | 11) {
-                            f64::NAN
-                        } else {
-                            10.0 + 0.25 * t_yr
-                        }
+                    let val = if m >= n_steps {
+                        f64::NAN
+                    } else if c < 4 {
+                        if matches!(m % 12, 0 | 1 | 11) { f64::NAN } else { 10.0 + 0.25 * t_yr }
                     } else if c < 8 {
                         10.0 + 0.25 * t_yr + (2.0 * std::f64::consts::PI * (m as f64) / 12.0).sin()
                     } else {
@@ -646,17 +559,6 @@ fn write_temporal_zarr_v3_store(
         let bytes: Vec<u8> = chunk.iter().flat_map(|v| v.to_le_bytes()).collect();
         std::fs::write(c_dir.join("0"), bytes).unwrap();
     }
-}
-
-fn decode_npy_f32_plane(bytes: &[u8]) -> Vec<f32> {
-    assert_eq!(&bytes[..6], b"\x93NUMPY");
-    let hlen = u16::from_le_bytes([bytes[8], bytes[9]]) as usize;
-    let header = std::str::from_utf8(&bytes[10..10 + hlen]).unwrap();
-    assert!(header.contains("<f4"), "expected float32 .npy, got {header}");
-    bytes[10 + hlen..]
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
 }
 
 /// Issue #729: single-pass Welford temporal `trend_slope`, `anomaly`, `zscore`, `mean`, `std`,
@@ -1032,116 +934,6 @@ fn cpu_only_engine() -> Arc<TileEngine> {
     Arc::new(eng)
 }
 
-fn decode_png_rgba_805(png: &[u8]) -> (u32, u32, Vec<u8>) {
-    assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
-    let mut pos = 8usize;
-    let mut w = 0u32;
-    let mut h = 0u32;
-    let mut color_type = 0u8;
-    let mut plte: Vec<[u8; 3]> = Vec::new();
-    let mut trns: Vec<u8> = Vec::new();
-    let mut idat = Vec::new();
-    while pos + 8 <= png.len() {
-        let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
-        let kind = &png[pos + 4..pos + 8];
-        let payload = &png[pos + 8..pos + 8 + len];
-        if kind == b"IHDR" {
-            w = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-            h = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
-            color_type = payload[9];
-        } else if kind == b"PLTE" {
-            for c in payload.chunks_exact(3) {
-                plte.push([c[0], c[1], c[2]]);
-            }
-        } else if kind == b"tRNS" {
-            trns = payload.to_vec();
-        } else if kind == b"IDAT" {
-            idat.extend_from_slice(payload);
-        } else if kind == b"IEND" {
-            break;
-        }
-        pos += 12 + len;
-    }
-    let channels = match color_type {
-        0 | 3 => 1usize,
-        2 => 3usize,
-        4 => 2usize,
-        6 => 4usize,
-        other => panic!("unexpected PNG color_type {other}"),
-    };
-    let stride = (w as usize) * channels;
-    let mut raw = vec![0u8; (h as usize) * (1 + stride)];
-    let n = libdeflater::Decompressor::new()
-        .zlib_decompress(&idat, &mut raw)
-        .expect("zlib decompress PNG");
-    assert_eq!(n, raw.len());
-    let mut unfilt = vec![0u8; (h as usize) * stride];
-    for y in 0..h as usize {
-        let row = &raw[y * (stride + 1)..(y + 1) * (stride + 1)];
-        let f = row[0];
-        let src = &row[1..];
-        for x in 0..stride {
-            let left = if x >= channels { unfilt[y * stride + x - channels] } else { 0 };
-            let up = if y > 0 { unfilt[(y - 1) * stride + x] } else { 0 };
-            let up_left = if x >= channels && y > 0 {
-                unfilt[(y - 1) * stride + x - channels]
-            } else {
-                0
-            };
-            let recon = match f {
-                0 => src[x],
-                1 => src[x].wrapping_add(left),
-                2 => src[x].wrapping_add(up),
-                3 => src[x].wrapping_add((((left as u16) + (up as u16)) / 2) as u8),
-                4 => {
-                    let p = left as i32 + up as i32 - up_left as i32;
-                    let pa = (p - left as i32).abs();
-                    let pb = (p - up as i32).abs();
-                    let pc = (p - up_left as i32).abs();
-                    let pr = if pa <= pb && pa <= pc {
-                        left
-                    } else if pb <= pc {
-                        up
-                    } else {
-                        up_left
-                    };
-                    src[x].wrapping_add(pr)
-                }
-                other => panic!("unexpected PNG filter {other}"),
-            };
-            unfilt[y * stride + x] = recon;
-        }
-    }
-    let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
-    match color_type {
-        0 => {
-            for &g in &unfilt {
-                rgba.extend_from_slice(&[g, g, g, 255]);
-            }
-        }
-        2 => {
-            for px in unfilt.chunks_exact(3) {
-                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-        }
-        3 => {
-            for &idx in &unfilt {
-                let rgb = plte[idx as usize];
-                let a = trns.get(idx as usize).copied().unwrap_or(255);
-                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], a]);
-            }
-        }
-        4 => {
-            for px in unfilt.chunks_exact(2) {
-                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
-            }
-        }
-        6 => rgba = unfilt,
-        _ => unreachable!(),
-    }
-    (w, h, rgba)
-}
-
 fn assert_rgba_parity(a: &[u8], b: &[u8], w: u32, h: u32, skip_border: bool, max_diff: i32, ctx: &str) {
     assert_eq!(a.len(), (w * h * 4) as usize, "{ctx}: len a");
     assert_eq!(b.len(), (w * h * 4) as usize, "{ctx}: len b");
@@ -1171,6 +963,7 @@ fn assert_rgba_parity(a: &[u8], b: &[u8], w: u32, h: u32, skip_border: bool, max
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_v3_raster_store(
     root: &Path,
     var: &str,
@@ -1186,77 +979,37 @@ fn write_v3_raster_store(
     chunk_bytes_fn: impl Fn(usize, usize, usize, usize) -> Vec<u8>,
 ) {
     let _ = std::fs::remove_dir_all(root);
-    std::fs::create_dir_all(root).unwrap();
-    let root_meta = serde_json::json!({
-        "zarr_format": 3,
-        "node_type": "group",
-        "attributes": { "Conventions": "CF-1.8" }
-    });
-    std::fs::write(root.join("zarr.json"), serde_json::to_vec(&root_meta).unwrap()).unwrap();
-
-    for (dim_name, vals, attrs) in [
-        ("x", xs, serde_json::json!({"axis": "X"})),
-        ("y", ys, serde_json::json!({"axis": "Y"})),
-    ] {
-        let ddir = root.join(dim_name);
-        std::fs::create_dir_all(ddir.join("c")).unwrap();
-        let meta = serde_json::json!({
-            "zarr_format": 3,
-            "node_type": "array",
-            "shape": [vals.len()],
-            "data_type": "float64",
-            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [vals.len()]}},
-            "chunk_key_encoding": {"name": "default"},
-            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-            "dimension_names": [dim_name],
-            "attributes": attrs,
-        });
-        std::fs::write(ddir.join("zarr.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
-        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        std::fs::write(ddir.join("c/0"), bytes).unwrap();
-    }
+    write_zarr_v3_group(root, json!({ "Conventions": "CF-1.8" }));
+    write_v3_array_f64(root, "x", &[xs.len()], &["x"], json!({"axis": "X"}), xs);
+    write_v3_array_f64(root, "y", &[ys.len()], &["y"], json!({"axis": "Y"}), ys);
 
     let sdir = root.join("spatial_ref");
     std::fs::create_dir_all(&sdir).unwrap();
-    let smeta = serde_json::json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [],
-        "data_type": "int64",
+    std::fs::write(sdir.join("zarr.json"), json!({
+        "zarr_format": 3, "node_type": "array", "shape": [], "data_type": "int64",
         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
         "chunk_key_encoding": {"name": "default"},
         "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-        "fill_value": 0,
-        "attributes": {"grid_mapping_name": "latitude_longitude"}
-    });
-    std::fs::write(sdir.join("zarr.json"), serde_json::to_vec(&smeta).unwrap()).unwrap();
+        "fill_value": 0, "attributes": {"grid_mapping_name": "latitude_longitude"}
+    }).to_string()).unwrap();
 
     let vdir = root.join(var);
     std::fs::create_dir_all(&vdir).unwrap();
     let mut attrs = var_attrs;
     attrs["grid_mapping"] = Value::String("spatial_ref".into());
-    let vmeta = serde_json::json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": [h, w],
-        "data_type": dtype_str,
+    std::fs::write(vdir.join("zarr.json"), json!({
+        "zarr_format": 3, "node_type": "array", "shape": [h, w], "data_type": dtype_str,
         "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [ch, cw]}},
         "chunk_key_encoding": {"name": "default"},
         "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
-        "fill_value": fill_json,
-        "dimension_names": ["y", "x"],
-        "attributes": attrs,
-    });
-    std::fs::write(vdir.join("zarr.json"), serde_json::to_vec(&vmeta).unwrap()).unwrap();
+        "fill_value": fill_json, "dimension_names": ["y", "x"], "attributes": attrs,
+    }).to_string()).unwrap();
 
-    let ny = h.div_ceil(ch);
-    let nx = w.div_ceil(cw);
-    for cy in 0..ny {
-        for cx in 0..nx {
+    for cy in 0..h.div_ceil(ch) {
+        for cx in 0..w.div_ceil(cw) {
             let cdir = vdir.join(format!("c/{cy}"));
             std::fs::create_dir_all(&cdir).unwrap();
-            let bytes = chunk_bytes_fn(cy, cx, ch, cw);
-            std::fs::write(cdir.join(format!("{cx}")), bytes).unwrap();
+            std::fs::write(cdir.join(format!("{cx}")), chunk_bytes_fn(cy, cx, ch, cw)).unwrap();
         }
     }
 }
@@ -2694,72 +2447,14 @@ async fn issue_797_zarr_harmonics_theil_sen_and_thresholds() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-async fn post_json_body(
-    engine: &Arc<TileEngine>,
-    uri: &str,
-    payload: &Value,
-) -> (StatusCode, Value) {
-    let req = Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(payload.to_string())))
-        .unwrap();
-    let resp = handle_request(Arc::clone(engine), req).await.unwrap();
-    let status = resp.status();
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    let val = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    (status, val)
+fn write_v3_array_f64(dir: &Path, name: &str, shape: &[usize], dims: &[&str], attrs: Value, vals: &[f64]) {
+    let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    write_zarr_v3_array_raw(dir, name, shape, "float64", dims, json!("NaN"), Some(attrs), &raw);
 }
 
-fn write_v3_array_f64(dir: &std::path::Path, name: &str, shape: &[usize], dims: &[&str], attrs: Value, vals: &[f64]) {
-    let var_dir = dir.join(name);
-    let zeros: Vec<String> = vec!["0".to_string(); shape.len()];
-    let cpath = var_dir.join(format!("c/{}", zeros.join("/")));
-    std::fs::create_dir_all(cpath.parent().unwrap()).unwrap();
-    let meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": shape,
-        "data_type": "float64",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": shape } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": "NaN",
-        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-        "dimension_names": dims,
-        "attributes": attrs,
-    });
-    std::fs::write(var_dir.join("zarr.json"), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
-    let mut raw = Vec::with_capacity(vals.len() * 8);
-    for &v in vals {
-        raw.extend_from_slice(&v.to_le_bytes());
-    }
-    std::fs::write(cpath, raw).unwrap();
-}
-
-fn write_v3_array_f32(dir: &std::path::Path, name: &str, shape: &[usize], dims: &[&str], attrs: Value, vals: &[f32]) {
-    let var_dir = dir.join(name);
-    let zeros: Vec<String> = vec!["0".to_string(); shape.len()];
-    let cpath = var_dir.join(format!("c/{}", zeros.join("/")));
-    std::fs::create_dir_all(cpath.parent().unwrap()).unwrap();
-    let meta = json!({
-        "zarr_format": 3,
-        "node_type": "array",
-        "shape": shape,
-        "data_type": "float32",
-        "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": shape } },
-        "chunk_key_encoding": { "name": "default", "configuration": { "separator": "/" } },
-        "fill_value": "NaN",
-        "codecs": [{ "name": "bytes", "configuration": { "endian": "little" } }],
-        "dimension_names": dims,
-        "attributes": attrs,
-    });
-    std::fs::write(var_dir.join("zarr.json"), serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
-    let mut raw = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        raw.extend_from_slice(&v.to_le_bytes());
-    }
-    std::fs::write(cpath, raw).unwrap();
+fn write_v3_array_f32(dir: &Path, name: &str, shape: &[usize], dims: &[&str], attrs: Value, vals: &[f32]) {
+    let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    write_zarr_v3_array_raw(dir, name, shape, "float32", dims, json!("NaN"), Some(attrs), &raw);
 }
 
 #[tokio::test]

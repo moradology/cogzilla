@@ -13,12 +13,14 @@
 //! `cogzilla-test-items`, with one item whose assets do not exist) and a few rows in
 //! `pgstac.searches`. The lean lookup's test makes and removes a collection of its own.
 
+mod common;
+
 use std::sync::Arc;
 
 use cogzilla_pgstac::{LeanMode, PgStac, PgStacConfig};
-use cogzilla_server::{TileEngine, serve_listener};
+use cogzilla_server::TileEngine;
+use common::spawn_http_server as start;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
 
 async fn body_json(resp: reqwest::Response) -> Value {
     serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap()
@@ -47,15 +49,6 @@ async fn writer(url: &str) -> tokio_postgres::Client {
     tokio::spawn(conn);
     db.execute("SELECT pg_advisory_lock(7203117)", &[]).await.unwrap();
     db
-}
-
-async fn start(engine: Arc<TileEngine>) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = serve_listener(engine, listener).await;
-    });
-    format!("http://{addr}")
 }
 
 #[tokio::test]

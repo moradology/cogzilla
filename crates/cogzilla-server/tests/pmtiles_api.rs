@@ -1,10 +1,13 @@
 //! Integration tests for `/pmtiles/*` cloud-native Raster & Terrain PMTiles v3 routes (#718).
 
+mod common;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
+use common::{get_json, send};
 use cogzilla_codec::{
     AlignedF32Slab, BandData, BlockStats, DecodedBand, ImageFormatHint, TerrainEncoding,
     decode_image, decode_terrain_tile,
@@ -20,10 +23,8 @@ use cogzilla_pmtiles::{Compression, PmTilesBuilder, TileType};
 use cogzilla_proj::{CoordPlan, TileCoord, tile_bounds_3857};
 use cogzilla_raster::DemAlgorithm;
 use cogzilla_server::engine::TileEngine;
-use cogzilla_server::http::handle_request;
-use http_body_util::{BodyExt, Full};
-use hyper::{Request, Response, StatusCode};
-use serde_json::{Value, json};
+use hyper::{Response, StatusCode};
+use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::RwLock;
@@ -261,15 +262,12 @@ async fn send_req_hdrs(
     uri: &str,
     headers: &[(&str, &str)],
 ) -> Response<Bytes> {
-    let mut b = Request::builder().method(method).uri(uri);
-    for &(k, v) in headers {
+    let r = send(engine, method, uri, headers, None).await;
+    let mut b = Response::builder().status(r.status);
+    for (k, v) in &r.headers {
         b = b.header(k, v);
     }
-    let req = b.body(Full::new(Bytes::new())).unwrap();
-    let resp = handle_request(Arc::clone(engine), req).await.unwrap();
-    let (parts, body) = resp.into_parts();
-    let bytes = body.collect().await.unwrap().to_bytes();
-    Response::from_parts(parts, bytes)
+    b.body(r.body).unwrap()
 }
 
 async fn send_req(
@@ -284,41 +282,25 @@ async fn send_req(
     }
 }
 
-async fn get_json(engine: &Arc<TileEngine>, uri: &str) -> (StatusCode, Value) {
-    let resp = send_req(engine, "GET", uri, None).await;
-    let status = resp.status();
-    let val = serde_json::from_slice(resp.body()).unwrap_or(Value::Null);
-    (status, val)
+fn make_png<const C: usize>(w: u32, h: u32, color_type: u8, f: impl Fn(u32, u32) -> [u8; C]) -> Vec<u8> {
+    let stride = 1 + (w as usize) * C;
+    let mut raw = vec![0u8; (h as usize) * stride];
+    for y in 0..h {
+        let row = &mut raw[(y as usize) * stride..((y + 1) as usize) * stride];
+        for x in 0..w {
+            let off = 1 + (x as usize) * C;
+            row[off..off + C].copy_from_slice(&f(x, y));
+        }
+    }
+    encode_filtered_png(w, h, color_type, &raw).to_vec()
 }
 
 fn make_png_rgb<F: Fn(u32, u32) -> [u8; 3]>(w: u32, h: u32, f: F) -> Vec<u8> {
-    let stride = 1 + (w as usize) * 3;
-    let mut raw = vec![0u8; (h as usize) * stride];
-    for y in 0..h {
-        let row = &mut raw[(y as usize) * stride..((y + 1) as usize) * stride];
-        row[0] = 0;
-        for x in 0..w {
-            let rgb = f(x, y);
-            let off = 1 + (x as usize) * 3;
-            row[off..off + 3].copy_from_slice(&rgb);
-        }
-    }
-    encode_filtered_png(w, h, 2, &raw).to_vec()
+    make_png(w, h, 2, f)
 }
 
 fn make_png_rgba<F: Fn(u32, u32) -> [u8; 4]>(w: u32, h: u32, f: F) -> Vec<u8> {
-    let stride = 1 + (w as usize) * 4;
-    let mut raw = vec![0u8; (h as usize) * stride];
-    for y in 0..h {
-        let row = &mut raw[(y as usize) * stride..((y + 1) as usize) * stride];
-        row[0] = 0;
-        for x in 0..w {
-            let rgba = f(x, y);
-            let off = 1 + (x as usize) * 4;
-            row[off..off + 4].copy_from_slice(&rgba);
-        }
-    }
-    encode_filtered_png(w, h, 6, &raw).to_vec()
+    make_png(w, h, 6, f)
 }
 
 fn to_rgba(img: &cogzilla_codec::DecodedImage) -> Vec<u8> {
