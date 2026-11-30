@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value};
 
 use crate::ZarrError;
+use crate::codec_primitives::MAX_DECODED_CHUNK_BYTES;
 use crate::hierarchy::{BoxFuture, ZarrHierarchy, ZarrNode, ZarrStore};
 use crate::{ArrayMeta, GroupMeta};
 use crate::virtual_store::{ChunkLocation, VirtualChunkResolver, is_local_or_non_remote_uri};
@@ -1181,6 +1182,13 @@ impl ZarrStore for IcechunkStore {
                 if let (Some(cid), Some(off_s), Some(len_s)) = (parts.next(), parts.next(), parts.next())
                     && let (Ok(off), Ok(len)) = (off_s.parse::<u64>(), len_s.parse::<u64>())
                 {
+                    if len > MAX_DECODED_CHUNK_BYTES as u64 {
+                        return Err(ZarrError::ChunkTooLarge {
+                            chunk_key: key.to_string(),
+                            bytes: usize::try_from(len).unwrap_or(usize::MAX),
+                            cap: MAX_DECODED_CHUNK_BYTES,
+                        });
+                    }
                     let end = off.checked_add(len).ok_or_else(|| ZarrError::Codec {
                         codec: "icechunk".into(),
                         chunk_key: key.to_string(),
@@ -1209,6 +1217,13 @@ impl ZarrStore for IcechunkStore {
                     offset,
                     length,
                 } => {
+                    if length > MAX_DECODED_CHUNK_BYTES as u64 {
+                        return Err(ZarrError::ChunkTooLarge {
+                            chunk_key: key.to_string(),
+                            bytes: usize::try_from(length).unwrap_or(usize::MAX),
+                            cap: MAX_DECODED_CHUNK_BYTES,
+                        });
+                    }
                     let end = offset.checked_add(length).ok_or_else(|| ZarrError::Codec {
                         codec: "icechunk".into(),
                         chunk_key: key.to_string(),
@@ -1222,6 +1237,20 @@ impl ZarrStore for IcechunkStore {
                     length,
                 } => {
                     self.authorize_external_uri(&location)?;
+                    if length > MAX_DECODED_CHUNK_BYTES as u64 {
+                        return Err(ZarrError::ChunkTooLarge {
+                            chunk_key: key.to_string(),
+                            bytes: usize::try_from(length).unwrap_or(usize::MAX),
+                            cap: MAX_DECODED_CHUNK_BYTES,
+                        });
+                    }
+                    if offset.checked_add(length).is_none() {
+                        return Err(ZarrError::Codec {
+                            codec: "icechunk".into(),
+                            chunk_key: key.to_string(),
+                            detail: "virtual chunk range overflow".into(),
+                        });
+                    }
                     let mut res = self
                         .backing
                         .get_external_ranges(&location, &[(offset, length)])
@@ -1254,8 +1283,26 @@ impl ZarrStore for IcechunkStore {
                 } => {
                     let s = start.min(length);
                     let e = end.clamp(s, length);
+                    let req_len = e - s;
+                    if req_len > MAX_DECODED_CHUNK_BYTES as u64 {
+                        return Err(ZarrError::ChunkTooLarge {
+                            chunk_key: key.to_string(),
+                            bytes: usize::try_from(req_len).unwrap_or(usize::MAX),
+                            cap: MAX_DECODED_CHUNK_BYTES,
+                        });
+                    }
+                    let abs_start = offset.checked_add(s).ok_or_else(|| ZarrError::Codec {
+                        codec: "icechunk".into(),
+                        chunk_key: key.to_string(),
+                        detail: "native chunk range overflow".into(),
+                    })?;
+                    let abs_end = offset.checked_add(e).ok_or_else(|| ZarrError::Codec {
+                        codec: "icechunk".into(),
+                        chunk_key: key.to_string(),
+                        detail: "native chunk range overflow".into(),
+                    })?;
                     self.backing
-                        .get_range(&format!("chunks/{chunk_id}"), offset + s, offset + e)
+                        .get_range(&format!("chunks/{chunk_id}"), abs_start, abs_end)
                         .await
                 }
                 DecodedChunkRef::Virtual {
@@ -1266,9 +1313,29 @@ impl ZarrStore for IcechunkStore {
                     self.authorize_external_uri(&location)?;
                     let s = start.min(length);
                     let e = end.clamp(s, length);
+                    let req_len = e - s;
+                    if req_len > MAX_DECODED_CHUNK_BYTES as u64 {
+                        return Err(ZarrError::ChunkTooLarge {
+                            chunk_key: key.to_string(),
+                            bytes: usize::try_from(req_len).unwrap_or(usize::MAX),
+                            cap: MAX_DECODED_CHUNK_BYTES,
+                        });
+                    }
+                    let abs_start = offset.checked_add(s).ok_or_else(|| ZarrError::Codec {
+                        codec: "icechunk".into(),
+                        chunk_key: key.to_string(),
+                        detail: "virtual chunk range overflow".into(),
+                    })?;
+                    if abs_start.checked_add(req_len).is_none() {
+                        return Err(ZarrError::Codec {
+                            codec: "icechunk".into(),
+                            chunk_key: key.to_string(),
+                            detail: "virtual chunk range overflow".into(),
+                        });
+                    }
                     let mut res = self
                         .backing
-                        .get_external_ranges(&location, &[(offset + s, e - s)])
+                        .get_external_ranges(&location, &[(abs_start, req_len)])
                         .await?;
                     Ok(res.pop().flatten())
                 }
@@ -1295,6 +1362,22 @@ impl ZarrStore for IcechunkStore {
     ) -> BoxFuture<'a, Result<Vec<Option<Vec<u8>>>, ZarrError>> {
         Box::pin(async move {
             self.authorize_external_uri(uri)?;
+            for &(offset, len) in ranges {
+                if len > MAX_DECODED_CHUNK_BYTES as u64 {
+                    return Err(ZarrError::ChunkTooLarge {
+                        chunk_key: uri.to_string(),
+                        bytes: usize::try_from(len).unwrap_or(usize::MAX),
+                        cap: MAX_DECODED_CHUNK_BYTES,
+                    });
+                }
+                if offset.checked_add(len).is_none() {
+                    return Err(ZarrError::Codec {
+                        codec: "icechunk".into(),
+                        chunk_key: uri.to_string(),
+                        detail: "external chunk range overflow".into(),
+                    });
+                }
+            }
             self.backing.get_external_ranges(uri, ranges).await
         })
     }
@@ -1840,5 +1923,100 @@ pub mod tests {
         assert!(!vcc_prefix_matches("s3://bucket", "s3://bucket/%2e%2e/other/a.tif"));
         assert!(!vcc_prefix_matches("s3://bucket", "s3://bucket/%252e%252e/other/a.tif"));
         assert!(!vcc_prefix_matches("s3://bucket", "s3://bucket/..\\other\\a.tif"));
+    }
+
+    #[tokio::test]
+    async fn icechunk_rejects_oversized_native_and_virtual_chunk_lengths() {
+        let node_temp: [u8; 8] = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
+        let man_id: [u8; 12] = [0x21; 12];
+        let snap_id: [u8; 12] = [0x31; 12];
+        let native_cid: [u8; 12] = [0x41; 12];
+        let snap_id_str = encode_crockford(&snap_id);
+        let man_id_str = encode_crockford(&man_id);
+        let native_cid_str = encode_crockford(&native_cid);
+        let huge_len = (MAX_DECODED_CHUNK_BYTES as u64) + 1;
+
+        let arr_meta = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [4, 4],
+            "data_type": "float32",
+            "chunk_grid": { "name": "regular", "configuration": { "chunk_shape": [2, 2] } },
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+            "dimension_names": ["lat", "lon"],
+            "fill_value": "NaN"
+        });
+        let arr_meta_bytes = serde_json::to_vec(&arr_meta).unwrap();
+
+        let mut mem = MemoryStore::new();
+        mem.insert(
+            "config.yaml",
+            b"virtual_chunk_containers:\n  - url_prefix: https://allowed.example/\n".to_vec(),
+        );
+        mem.insert(
+            format!("snapshots/{snap_id_str}"),
+            build_test_snapshot(
+                snap_id,
+                br#"{"attributes":{}}"#,
+                &[TestArraySpec {
+                    node_id: node_temp,
+                    path: "/temp".into(),
+                    zarr_json: arr_meta_bytes,
+                    shape: vec![(4, 2), (4, 2)],
+                    dim_names: vec!["lat".into(), "lon".into()],
+                    manifests: vec![(man_id, vec![(0, 2), (0, 2)])],
+                }],
+            ),
+        );
+        mem.insert(
+            format!("manifests/{man_id_str}"),
+            build_test_manifest(
+                man_id,
+                node_temp,
+                &[
+                    TestChunk::Native(vec![0, 0], native_cid, 0, huge_len),
+                    TestChunk::Virtual(
+                        vec![0, 1],
+                        "https://allowed.example/blob.bin".into(),
+                        0,
+                        huge_len,
+                    ),
+                ],
+            ),
+        );
+        mem.insert(
+            "refs/branch.main/00000001.json",
+            format!(r#"{{"snapshot":"{snap_id_str}"}}"#).into_bytes(),
+        );
+
+        let backing = Arc::new(mem);
+        let store = IcechunkStore::open(
+            Arc::clone(&backing) as Arc<dyn ZarrStore>,
+            &IcechunkRef::Default,
+        )
+        .await
+        .unwrap();
+
+        // Native get + get_range + synthetic __icechunk_native__ key must reject oversized length.
+        let err = store.get("temp/c/0/0").await.unwrap_err();
+        assert!(matches!(err, ZarrError::ChunkTooLarge { .. }), "{err:?}");
+        let err = store.get_range("temp/c/0/0", 0, huge_len).await.unwrap_err();
+        assert!(matches!(err, ZarrError::ChunkTooLarge { .. }), "{err:?}");
+        let err = store
+            .get(&format!("__icechunk_native__/{native_cid_str}/0/{huge_len}"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ZarrError::ChunkTooLarge { .. }), "{err:?}");
+
+        // Virtual get + get_range + get_external_ranges must reject oversized length.
+        let err = store.get("temp/c/0/1").await.unwrap_err();
+        assert!(matches!(err, ZarrError::ChunkTooLarge { .. }), "{err:?}");
+        let err = store.get_range("temp/c/0/1", 0, huge_len).await.unwrap_err();
+        assert!(matches!(err, ZarrError::ChunkTooLarge { .. }), "{err:?}");
+        let err = store
+            .get_external_ranges("https://allowed.example/blob.bin", &[(0, huge_len)])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ZarrError::ChunkTooLarge { .. }), "{err:?}");
     }
 }

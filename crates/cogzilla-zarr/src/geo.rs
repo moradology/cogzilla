@@ -545,8 +545,10 @@ pub async fn resolve_geo_with_caps(
     })?;
 
     if y_meta.rank() == 1 && x_meta.rank() == 1 {
-        let y_vals = read_coord_1d(store, &group.child_prefix(&y_name), y_meta).await?;
-        let x_vals = read_coord_1d(store, &group.child_prefix(&x_name), x_meta).await?;
+        let y_vals =
+            read_coord_1d_with_caps(store, &group.child_prefix(&y_name), y_meta, caps).await?;
+        let x_vals =
+            read_coord_1d_with_caps(store, &group.child_prefix(&x_name), x_meta, caps).await?;
 
         if y_vals.len() != h {
             return Err(ZarrError::IrregularGrid {
@@ -868,28 +870,89 @@ fn check_regular_axis_with_dtype(
 
 pub use crate::sel::CoordValues;
 
-/// Read all chunks of a 1-D Zarr coordinate array (numeric or string).
+/// Read all chunks of a 1-D Zarr coordinate array (numeric or string) using default caps.
 pub async fn read_coord_1d_values(
     store: &dyn ZarrStore,
     array_prefix: &str,
     meta: &ArrayMeta,
+) -> Result<CoordValues, ZarrError> {
+    read_coord_1d_values_with_caps(store, array_prefix, meta, &ZarrCaps::default()).await
+}
+
+/// Read all chunks of a 1-D Zarr coordinate array (numeric or string), enforcing `caps`
+/// (`max_chunks_per_request` and `max_curvilinear_coord_bytes`) before allocating or fetching.
+pub async fn read_coord_1d_values_with_caps(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    caps: &ZarrCaps,
 ) -> Result<CoordValues, ZarrError> {
     if meta.rank() != 1 {
         return Err(ZarrError::InvalidSelection {
             detail: format!("expected 1D coordinate array, got rank {}", meta.rank()),
         });
     }
-    let len = meta.shape[0] as usize;
-    let c = meta.chunk_shape[0] as usize;
-    if c == 0 {
+    let len_u64 = meta.shape[0];
+    let chunk_u64 = meta.chunk_shape[0];
+    if chunk_u64 == 0 {
         return Err(ZarrError::InvalidSelection {
             detail: "1D coordinate array has chunk_shape 0".into(),
         });
     }
-    let n_chunks = len.div_ceil(c);
+    let n_chunks_u64 = len_u64.div_ceil(chunk_u64);
+    if n_chunks_u64 > caps.max_chunks_per_request as u64 {
+        return Err(ZarrError::CapExceeded {
+            kind: "1D coordinate chunks",
+            computed: usize::try_from(n_chunks_u64).unwrap_or(usize::MAX),
+            cap: caps.max_chunks_per_request,
+        });
+    }
+    let bytes_per_elem = if let Some(ref sd) = meta.string_dtype {
+        match sd {
+            crate::StringDtype::FixedBytes(n) => (*n).max(std::mem::size_of::<String>()),
+            crate::StringDtype::FixedUtf32 { len, .. } => {
+                len.saturating_mul(4).max(std::mem::size_of::<String>())
+            }
+            crate::StringDtype::VlenUtf8 => std::mem::size_of::<String>(),
+        }
+    } else {
+        meta.dtype
+            .bytes_per_sample()
+            .max(std::mem::size_of::<f64>())
+    };
+    let len = usize::try_from(len_u64).map_err(|_| ZarrError::CapExceeded {
+        kind: "1D coordinate bytes",
+        computed: usize::MAX,
+        cap: caps.max_curvilinear_coord_bytes,
+    })?;
+    let est_bytes = len
+        .checked_mul(bytes_per_elem)
+        .ok_or(ZarrError::CapExceeded {
+            kind: "1D coordinate bytes",
+            computed: usize::MAX,
+            cap: caps.max_curvilinear_coord_bytes,
+        })?;
+    if est_bytes > caps.max_curvilinear_coord_bytes {
+        return Err(ZarrError::CapExceeded {
+            kind: "1D coordinate bytes",
+            computed: est_bytes,
+            cap: caps.max_curvilinear_coord_bytes,
+        });
+    }
+    let n_chunks = usize::try_from(n_chunks_u64).map_err(|_| ZarrError::CapExceeded {
+        kind: "1D coordinate chunks",
+        computed: usize::MAX,
+        cap: caps.max_chunks_per_request,
+    })?;
+    let c = usize::try_from(chunk_u64).unwrap_or(usize::MAX);
     let prefix = array_prefix.trim_matches('/');
     if meta.is_string() {
-        let mut out = Vec::with_capacity(len);
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|_| ZarrError::CapExceeded {
+            kind: "1D coordinate bytes",
+            computed: est_bytes,
+            cap: caps.max_curvilinear_coord_bytes,
+        })?;
         for ci in 0..n_chunks {
             let rel = meta.chunk_key(&[ci as u64]);
             let full_key = if prefix.is_empty() {
@@ -897,7 +960,7 @@ pub async fn read_coord_1d_values(
             } else {
                 format!("{prefix}/{rel}")
             };
-            let valid_elems = (len - ci * c).min(c);
+            let valid_elems = len.saturating_sub(ci.saturating_mul(c)).min(c);
             let Some(raw) = store.get(&full_key).await? else {
                 return Err(ZarrError::MissingChunk {
                     chunk_key: full_key,
@@ -909,7 +972,13 @@ pub async fn read_coord_1d_values(
         return Ok(CoordValues::String(out));
     }
 
-    let mut keys = Vec::with_capacity(n_chunks);
+    let mut keys = Vec::new();
+    keys.try_reserve_exact(n_chunks)
+        .map_err(|_| ZarrError::CapExceeded {
+            kind: "1D coordinate chunks",
+            computed: n_chunks,
+            cap: caps.max_chunks_per_request,
+        })?;
     for ci in 0..n_chunks {
         let rel = meta.chunk_key(&[ci as u64]);
         let full_key = if prefix.is_empty() {
@@ -927,9 +996,14 @@ pub async fn read_coord_1d_values(
     )
     .await?;
 
-    let mut out = Vec::with_capacity(len);
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| ZarrError::CapExceeded {
+        kind: "1D coordinate bytes",
+        computed: est_bytes,
+        cap: caps.max_curvilinear_coord_bytes,
+    })?;
     for (ci, (full_key, raw_opt)) in keys.into_iter().zip(payloads).enumerate() {
-        let valid_elems = (len - ci * c).min(c);
+        let valid_elems = len.saturating_sub(ci.saturating_mul(c)).min(c);
         let Some(raw) = raw_opt else {
             if let Some(fv) = meta.fill_value {
                 out.extend(std::iter::repeat_n(fv, valid_elems));
@@ -945,13 +1019,23 @@ pub async fn read_coord_1d_values(
     Ok(CoordValues::Numeric(out))
 }
 
-/// Read all chunks of a numeric 1-D Zarr coordinate array into `Vec<f64>`.
+/// Read all chunks of a numeric 1-D Zarr coordinate array into `Vec<f64>` using default caps.
 pub async fn read_coord_1d(
     store: &dyn ZarrStore,
     array_prefix: &str,
     meta: &ArrayMeta,
 ) -> Result<Vec<f64>, ZarrError> {
-    match read_coord_1d_values(store, array_prefix, meta).await? {
+    read_coord_1d_with_caps(store, array_prefix, meta, &ZarrCaps::default()).await
+}
+
+/// Read all chunks of a numeric 1-D Zarr coordinate array into `Vec<f64>`, enforcing `caps`.
+pub async fn read_coord_1d_with_caps(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    caps: &ZarrCaps,
+) -> Result<Vec<f64>, ZarrError> {
+    match read_coord_1d_values_with_caps(store, array_prefix, meta, caps).await? {
         CoordValues::Numeric(v) => Ok(v),
         CoordValues::String(_) => Err(ZarrError::UnsupportedSampleType(meta.dtype_label())),
     }
@@ -1704,5 +1788,70 @@ mod tests {
         let (ic, ir) = geo.crs_to_pixel(11.1, 40.8).unwrap();
         let (rlon, rlat) = geo.pixel_to_crs(ic, ir);
         assert!((rlon - 11.1).abs() < 1e-6 && (rlat - 40.8).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn coord_1d_rejects_hostile_shape_and_chunk_count_before_allocating() {
+        let store = crate::MemoryStore::new();
+
+        // 1. Huge 1-D numeric shape in a single chunk -> hits byte cap before allocating.
+        let hostile_bytes_json = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [1_000_000_000_000u64],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1_000_000_000_000u64]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
+        });
+        let meta_bytes = ArrayMeta::from_v3_value(&hostile_bytes_json).unwrap();
+        let err = read_coord_1d_values(&store, "x", &meta_bytes)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ZarrError::CapExceeded { kind: "1D coordinate bytes", .. }),
+            "expected CapExceeded for huge 1D coordinate shape, got {err:?}"
+        );
+        assert_eq!(store.get_count(), 0);
+
+        // 2. Small byte size but too many chunks -> hits max_chunks_per_request before allocating keys.
+        let hostile_chunks_json = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [10_000u64],
+            "data_type": "float64",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1u64]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}]
+        });
+        let meta_chunks = ArrayMeta::from_v3_value(&hostile_chunks_json).unwrap();
+        let err = read_coord_1d_values(&store, "x", &meta_chunks)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ZarrError::CapExceeded { kind: "1D coordinate chunks", .. }),
+            "expected CapExceeded for huge 1D chunk count, got {err:?}"
+        );
+        assert_eq!(store.get_count(), 0);
+
+        // 3. Huge 1-D string shape -> hits byte cap before allocating Vec<String>.
+        let hostile_str_json = serde_json::json!({
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [1_000_000_000_000u64],
+            "data_type": "string",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1_000_000_000_000u64]}},
+            "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+            "codecs": [{"name": "vlen-utf8"}]
+        });
+        let meta_str = ArrayMeta::from_v3_value(&hostile_str_json).unwrap();
+        let err = read_coord_1d_values(&store, "labels", &meta_str)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ZarrError::CapExceeded { kind: "1D coordinate bytes", .. }),
+            "expected CapExceeded for huge 1D string shape, got {err:?}"
+        );
+        assert_eq!(store.get_count(), 0);
     }
 }
