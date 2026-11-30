@@ -422,6 +422,8 @@ pub fn burn_zones(
                         props.insert(attr_name.clone(), ZoneValue::Int(i));
                     } else if let Some(s) = row.attr_str {
                         props.insert(attr_name.clone(), ZoneValue::String(s));
+                    } else {
+                        props.insert(attr_name.clone(), ZoneValue::Null);
                     }
                 }
                 feats.push(ZoneFeature {
