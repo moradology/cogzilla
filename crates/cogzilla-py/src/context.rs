@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 use cogzilla_io::{CogStore, DiskBlockCache};
 use cogzilla_tiler::TilerContext;
 use parking_lot::Mutex;
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use crate::store::PyByteStore;
@@ -108,7 +108,8 @@ impl ContextInner {
         let cache_bytes = cache_mb.max(1).saturating_mul(1024 * 1024);
         let disk_cache_bytes = disk_cache_mb.saturating_mul(1024 * 1024);
         let runtime = Arc::new(ForkSafeRuntime::new()?);
-        let (cog_store, tiler) = Self::build_tiler(cache_bytes, disk_cache_dir.as_deref(), disk_cache_bytes)?;
+        let (cog_store, tiler) =
+            Self::build_tiler(cache_bytes, disk_cache_dir.as_deref(), disk_cache_bytes, gpu)?;
         let pid = std::process::id();
         Ok(Self {
             cache_bytes,
@@ -124,7 +125,15 @@ impl ContextInner {
         cache_bytes: usize,
         disk_cache_dir: Option<&std::path::Path>,
         disk_cache_bytes: u64,
+        gpu: bool,
     ) -> Result<(Arc<CogStore>, Arc<TilerContext<PyByteStore>>), String> {
+        #[cfg(not(feature = "gpu"))]
+        if gpu {
+            return Err(
+                "gpu=True requires cogzilla-py to be built with the 'gpu' Cargo feature"
+                    .to_string(),
+            );
+        }
         let mut cog_store = CogStore::new(cache_bytes);
         if let Some(dir) = disk_cache_dir
             && disk_cache_bytes > 0
@@ -135,7 +144,18 @@ impl ContextInner {
         }
         let cog_store = Arc::new(cog_store);
         let py_store = PyByteStore::native(Arc::clone(&cog_store));
-        let tiler = Arc::new(TilerContext::new(py_store, cache_bytes));
+        let mut tiler = TilerContext::new(py_store, cache_bytes);
+        if !gpu {
+            tiler.gpu = None;
+        }
+        #[cfg(feature = "gpu")]
+        if gpu && tiler.gpu.is_none() {
+            return Err(
+                "gpu=True requested, but no compatible GPU adapter could be initialized"
+                    .to_string(),
+            );
+        }
+        let tiler = Arc::new(tiler);
         Ok((cog_store, tiler))
     }
 
@@ -149,6 +169,7 @@ impl ContextInner {
                 self.cache_bytes,
                 self.disk_cache_dir.as_deref(),
                 self.disk_cache_bytes,
+                self.gpu,
             )?;
             let old = std::mem::replace(&mut *guard, (pid, Arc::clone(&cog_store), Arc::clone(&tiler)));
             // Avoid dropping pre-fork reqwest/tokio pools in a forked child.
@@ -225,6 +246,12 @@ impl PyContext {
         disk_cache_mb: u64,
         gpu: bool,
     ) -> PyResult<Self> {
+        #[cfg(not(feature = "gpu"))]
+        if gpu {
+            return Err(PyValueError::new_err(
+                "gpu=True requires cogzilla-py to be built with the 'gpu' Cargo feature",
+            ));
+        }
         let dir = disk_cache_dir.map(PathBuf::from);
         let inner =
             ContextInner::new(cache_mb, dir, disk_cache_mb, gpu).map_err(PyRuntimeError::new_err)?;
@@ -274,5 +301,30 @@ mod tests {
         let val = rt.block_on(async { 99u32 }).expect("rebuild after fork");
         assert_eq!(val, 99);
         assert_eq!(rt.owner_pid(), std::process::id());
+    }
+
+    #[test]
+    fn context_gpu_false_disables_tiler_gpu() {
+        let ctx = ContextInner::new(16, None, 0, false).expect("cpu context");
+        assert!(!ctx.gpu);
+        let tiler = ctx.tiler().expect("tiler");
+        assert!(tiler.gpu.is_none());
+    }
+
+    #[cfg(not(feature = "gpu"))]
+    #[test]
+    fn context_gpu_true_without_feature_is_rejected() {
+        let err = ContextInner::new(16, None, 0, true)
+            .err()
+            .expect("gpu=true must fail without gpu feature");
+        assert!(err.contains("gpu"), "unexpected error: {err}");
+
+        Python::initialize();
+        Python::attach(|py| {
+            let py_err = PyContext::new(16, None, 0, true)
+                .err()
+                .expect("PyContext(gpu=True) must raise ValueError without gpu feature");
+            assert!(py_err.is_instance_of::<PyValueError>(py));
+        });
     }
 }

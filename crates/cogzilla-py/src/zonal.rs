@@ -1,4 +1,4 @@
-//! Zero-copy vector label burning (`burn_zones`), zonal statistics (`zonal_stats`),
+//! Vector label burning (`burn_zones`), zonal statistics (`zonal_stats`),
 //! and Arrow C Stream [`PyTable`] (zero `unsafe`).
 
 use std::collections::{BTreeMap, HashMap};
@@ -12,7 +12,8 @@ use cogzilla_tiler::{
     compute_dataset_polygon_stats, compute_dataset_zone_stats, open_zone_stream,
 };
 use cogzilla_zonal::{
-    BurnMerge, BurnMode, PolygonMask, StatsOptions, extract_geojson_crs,
+    BurnMerge, BurnMode, PolygonMask, StatsOptions, compute_f32_band_stats, extract_geojson_crs,
+    zone_value_to_json,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -74,6 +75,9 @@ pub fn py_to_json(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<serde_json
 
 /// Tabular output from `zonal_stats` and `Catalog.search` implementing the Arrow PyCapsule
 /// Interface (`__arrow_c_stream__`) and `.to_dicts()`.
+///
+/// Materializes typed Arrow column buffers from JSON row records and retains both so
+/// `__arrow_c_stream__` and `.to_dicts()` can be called repeatedly.
 #[pyclass(name = "Table")]
 #[derive(Clone)]
 pub struct PyTable {
@@ -177,8 +181,8 @@ impl PyTable {
 
 #[pymethods]
 impl PyTable {
-    /// Arrow PyCapsule Interface: returns `PyCapsule("arrow_array_stream")` for zero-copy
-    /// ingestion into `pyarrow.table(tbl)`, `polars.from_arrow(tbl)`, etc.
+    /// Arrow PyCapsule Interface: returns `PyCapsule("arrow_array_stream")` exporting the
+    /// materialized Arrow column buffers for `pyarrow.table(tbl)`, `polars.from_arrow(tbl)`, etc.
     #[pyo3(signature = (requested_schema=None))]
     fn __arrow_c_stream__(
         &self,
@@ -370,8 +374,8 @@ fn geojson_value_to_zone_features(
     Ok((out, crs))
 }
 
-/// Burn vector zones onto a `GeoBox` grid, returning a zero-copy NumPy array
-/// (`(H, W)` `int32`/`uint32` or `(K, H, W)` `float32`).
+/// Burn vector zones onto a `GeoBox` grid, returning a read-only NumPy array backed by the
+/// Rust `BurnedLabels` buffer (`(H, W)` `int32`/`uint32` or `(K, H, W)` `float32`).
 #[pyfunction]
 #[pyo3(signature = (
     geobox,
@@ -608,6 +612,75 @@ fn build_stats_options(stats: Option<&[String]>) -> StatsOptions {
     opts
 }
 
+async fn compute_dataset_polygon_stats_mode<R: DatasetReader>(
+    reader: &R,
+    pm: &PolygonMask,
+    bbox_wgs84: [f64; 4],
+    max_size: u32,
+    read_opts: &ReadOpts,
+    stats_opts: &StatsOptions,
+    exact: bool,
+) -> Result<serde_json::Value, cogzilla_tiler::TilerError> {
+    if exact {
+        return compute_dataset_polygon_stats(
+            reader,
+            pm,
+            bbox_wgs84,
+            max_size,
+            read_opts,
+            stats_opts,
+        )
+        .await;
+    }
+    // Non-exact mode: evaluate pixel-center binary containment (`PolygonMask::contains`)
+    // and compute unweighted band statistics on the resulting grid.
+    let dim = max_size.clamp(16, 4096);
+    let dx = (bbox_wgs84[2] - bbox_wgs84[0]).abs().max(1e-9);
+    let dy = (bbox_wgs84[3] - bbox_wgs84[1]).abs().max(1e-9);
+    let (w, h) = if dx >= dy {
+        (dim, ((dim as f64 * (dy / dx)).round() as u32).clamp(1, dim))
+    } else {
+        (((dim as f64 * (dx / dy)).round() as u32).clamp(1, dim), dim)
+    };
+    let geobox = cogzilla_tms::GeoBox::from_bbox(bbox_wgs84, CrsModel::Geographic, w, h)?;
+    let buf = reader.read(&geobox, read_opts).await?;
+    let n = buf.pixels();
+    let alpha = buf.mask.to_alpha_vec(n);
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let mut center_inside = vec![false; n];
+    for r in 0..h_us {
+        let lat = bbox_wgs84[3] - (r as f64 + 0.5) * dy / (h as f64);
+        for c in 0..w_us {
+            let lon = bbox_wgs84[0] + (c as f64 + 0.5) * dx / (w as f64);
+            if pm.contains(lon, lat) {
+                center_inside[r * w_us + c] = true;
+            }
+        }
+    }
+    let mut out = serde_json::Map::new();
+    for b in 0..buf.bands() {
+        let mut p = buf
+            .band_to_f32(b)
+            .ok_or_else(|| cogzilla_tiler::TilerError::BadRequest(format!("missing band {b}")))?;
+        for (i, v) in p.iter_mut().enumerate() {
+            if alpha[i] == 0 || !center_inside[i] {
+                *v = f32::NAN;
+            }
+        }
+        let key = format!("b{}", b + 1);
+        let name = buf
+            .band_meta
+            .get(b)
+            .map(|m| m.name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| key.clone());
+        out.insert(key, compute_f32_band_stats(&p, &name, stats_opts));
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_zonal_on_reader<R: DatasetReader + 'static>(
     store: crate::store::PyByteStore,
     reader: Arc<R>,
@@ -616,6 +689,7 @@ async fn run_zonal_on_reader<R: DatasetReader + 'static>(
     stats_opts: StatsOptions,
     max_size: u32,
     id_field: Option<String>,
+    exact: bool,
 ) -> Result<Vec<ZoneStatsRecord>, cogzilla_tiler::TilerError> {
     match zones_input {
         ZonesInput::Url(url) => {
@@ -624,16 +698,59 @@ async fn run_zonal_on_reader<R: DatasetReader + 'static>(
                 return_geometry: false,
                 ..ZoneStreamOptions::default()
             };
-            compute_dataset_zone_stats(
-                store,
-                reader,
-                &url,
-                max_size,
-                read_opts,
-                stats_opts,
-                &stream_opts,
-            )
-            .await
+            if exact {
+                compute_dataset_zone_stats(
+                    store,
+                    reader,
+                    &url,
+                    max_size,
+                    read_opts,
+                    stats_opts,
+                    &stream_opts,
+                )
+                .await
+            } else {
+                let (mut stream, resolved_crs) = open_zone_stream(store, &url, &stream_opts).await?;
+                let mut records = Vec::new();
+                let mut row_idx = 0u64;
+                while let Some(batch) = stream.next_batch().await? {
+                    for feat in batch {
+                        let mut props = serde_json::Map::new();
+                        for (k, v) in feat.properties {
+                            props.insert(k, zone_value_to_json(&v));
+                        }
+                        let id = stream_opts
+                            .id_field
+                            .as_ref()
+                            .and_then(|k| props.get(k).cloned())
+                            .or_else(|| feat.id.as_ref().map(zone_value_to_json))
+                            .unwrap_or_else(|| serde_json::Value::from(row_idx));
+                        row_idx += 1;
+                        let (pm, bbox) = PolygonMask::from_zone_geometry_in_crs(
+                            &feat.geometry,
+                            resolved_crs.as_ref(),
+                        )
+                        .map_err(|e| cogzilla_tiler::TilerError::BadRequest(e.to_string()))?;
+                        let stats_json = compute_dataset_polygon_stats_mode(
+                            reader.as_ref(),
+                            &pm,
+                            bbox,
+                            max_size,
+                            &read_opts,
+                            &stats_opts,
+                            false,
+                        )
+                        .await?;
+                        records.push(ZoneStatsRecord {
+                            id,
+                            properties: props,
+                            geometry: None,
+                            statistics: stats_json,
+                        });
+                    }
+                }
+                Ok(records)
+            }
         }
         ZonesInput::GeoJson(val) => {
             let crs = extract_geojson_crs(&val)
@@ -688,13 +805,14 @@ async fn run_zonal_on_reader<R: DatasetReader + 'static>(
                     PolygonMask::from_geojson(feat_val)
                 }
                 .map_err(|e| cogzilla_tiler::TilerError::BadRequest(e.to_string()))?;
-                let stats_json = compute_dataset_polygon_stats(
+                let stats_json = compute_dataset_polygon_stats_mode(
                     reader.as_ref(),
                     &pm,
                     bbox,
                     max_size,
                     &read_opts,
                     &stats_opts,
+                    exact,
                 )
                 .await?;
                 records.push(ZoneStatsRecord {
@@ -714,9 +832,12 @@ enum ZonesInput {
     GeoJson(serde_json::Value),
 }
 
-/// Compute exact zonal statistics over vector zones against any Cogzilla reader (`CogReader`,
+/// Compute zonal statistics over vector zones against any Cogzilla reader (`CogReader`,
 /// `ZarrReader`, `StacReader`, or `MosaicReader`), returning a [`Table`] implementing
 /// `__arrow_c_stream__` and `.to_dicts()`.
+///
+/// When `exact=True` (default), uses analytical sub-pixel fractional coverage weighting;
+/// when `exact=False`, uses unweighted pixel-center binary containment.
 #[pyfunction]
 #[pyo3(signature = (
     ds,
@@ -729,7 +850,8 @@ enum ZonesInput {
     nodata=None,
     max_size=1024,
     id_field=None,
-    ctx=None
+    ctx=None,
+    resample="nearest"
 ))]
 #[allow(clippy::too_many_arguments)]
 pub fn zonal_stats(
@@ -745,9 +867,9 @@ pub fn zonal_stats(
     max_size: u32,
     id_field: Option<String>,
     ctx: Option<&PyContext>,
+    resample: &str,
 ) -> PyResult<PyTable> {
-    let _ = exact;
-    let read_opts = build_read_opts(bands, expression, "nearest", unscale, nodata, None)?;
+    let read_opts = build_read_opts(bands, expression, resample, unscale, nodata, None)?;
     let stats_opts = build_stats_options(stats.as_deref());
 
     let zones_input = if let Ok(s) = zones.extract::<String>() {
@@ -779,7 +901,16 @@ pub fn zonal_stats(
     let reader = Arc::new(reader_ref.reader.clone());
     let records = context.run_gil_free(
         py,
-        run_zonal_on_reader(store, reader, zones_input, read_opts, stats_opts, max_size, id_field),
+        run_zonal_on_reader(
+            store,
+            reader,
+            zones_input,
+            read_opts,
+            stats_opts,
+            max_size,
+            id_field,
+            exact,
+        ),
         tiler_err,
     )?;
 
@@ -796,4 +927,152 @@ pub fn zonal_stats(
         })
         .collect();
     Ok(PyTable::from_json_rows(ordered_rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use pyo3::types::{PyBytes, PyString};
+
+    use super::*;
+    use crate::readers::open_cog;
+
+    /// Build a valid uncompressed single-band uint8 EPSG:4326 GeoTIFF covering `[0, 0, w, h]`.
+    fn make_geotiff(width: u32, height: u32, fill: u8) -> Vec<u8> {
+        let pixel_data = vec![fill; (width * height) as usize];
+        let ifd_offset: u32 = 8;
+        let scale_offset: u32 = 176;
+        let tie_offset: u32 = 200;
+        let geokey_offset: u32 = 248;
+        let strip_offset: u32 = 272;
+
+        let entries: [(u16, u16, u32, u32); 13] = [
+            (256, 4, 1, width),
+            (257, 4, 1, height),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (273, 4, 1, strip_offset),
+            (277, 3, 1, 1),
+            (278, 4, 1, height),
+            (279, 4, 1, pixel_data.len() as u32),
+            (339, 3, 1, 1),
+            (33550, 12, 3, scale_offset),
+            (33922, 12, 6, tie_offset),
+            (34735, 3, 8, geokey_offset),
+        ];
+
+        let mut buf = Vec::with_capacity(strip_offset as usize + pixel_data.len());
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&ifd_offset.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, typ, count, val) in entries {
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&typ.to_le_bytes());
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.resize(scale_offset as usize, 0);
+        for v in [1.0f64, 1.0, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [0.0f64, 0.0, 0.0, 0.0, height as f64, 0.0] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1u16, 1, 0, 1, 2048, 0, 1, 4326] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.resize(strip_offset as usize, 0);
+        buf.extend_from_slice(&pixel_data);
+        buf
+    }
+
+    #[test]
+    fn zonal_stats_honours_exact_and_resample() {
+        Python::initialize();
+        let raw_tif = make_geotiff(16, 16, 50);
+        // Right triangle covering half of [0, 0, 16, 16]: exact area = 128.0 px on 16x16 grid,
+        // while pixel-center containment excludes the 16 diagonal boundary pixels (or includes a
+        // strictly integer count different from the fractional triangle area when slightly skewed).
+        let geojson = r#"{
+            "type": "Feature",
+            "id": "tri",
+            "properties": {},
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[0.0, 0.0], [16.0, 0.0], [16.0, 15.6], [0.0, 0.0]]]
+            }
+        }"#;
+
+        Python::attach(|py| {
+            let bytes = PyBytes::new(py, &raw_tif);
+            let ds = open_cog(py, bytes.as_any(), None).unwrap();
+            let zones = PyString::new(py, geojson);
+
+            let exact_tbl = zonal_stats(
+                py,
+                ds.bind(py).as_any(),
+                zones.as_any(),
+                Some(vec!["count".to_string(), "mean".to_string()]),
+                true,
+                None,
+                None,
+                false,
+                None,
+                16,
+                None,
+                None,
+                "nearest",
+            )
+            .unwrap();
+            let approx_tbl = zonal_stats(
+                py,
+                ds.bind(py).as_any(),
+                zones.as_any(),
+                Some(vec!["count".to_string(), "mean".to_string()]),
+                false,
+                None,
+                None,
+                false,
+                None,
+                16,
+                None,
+                None,
+                "bilinear",
+            )
+            .unwrap();
+
+            let exact_count = exact_tbl.rows[0]["count"].as_f64().unwrap();
+            let approx_count = approx_tbl.rows[0]["count"].as_f64().unwrap();
+            // Exact coverage on a skewed triangle has fractional area; pixel-center count is an integer.
+            assert!(
+                (exact_count - approx_count).abs() > 0.1,
+                "expected exact ({exact_count}) and non-exact ({approx_count}) counts to differ"
+            );
+            assert!(
+                (approx_count - approx_count.round()).abs() < 1e-9,
+                "non-exact pixel-center count should be an integer, got {approx_count}"
+            );
+
+            // Invalid resample mode must raise ValueError rather than being silently ignored.
+            let bad_resample = zonal_stats(
+                py,
+                ds.bind(py).as_any(),
+                zones.as_any(),
+                None,
+                true,
+                None,
+                None,
+                false,
+                None,
+                16,
+                None,
+                None,
+                "not_a_resample_mode",
+            );
+            assert!(bad_resample.is_err());
+            assert!(bad_resample.err().unwrap().is_instance_of::<PyValueError>(py));
+        });
+    }
 }

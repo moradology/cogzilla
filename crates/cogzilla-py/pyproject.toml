@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "cogzilla"
 version = "0.14.0"
-description = "Zero-copy, GIL-free Python bindings for the Cogzilla geospatial raster and vector engine"
+description = "GIL-free Python bindings for the Cogzilla geospatial raster and vector engine"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 dependencies = [

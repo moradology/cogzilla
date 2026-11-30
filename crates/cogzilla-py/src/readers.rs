@@ -272,7 +272,10 @@ async fn read_pairs_async(
 pub enum AnyReader {
     Cog(Arc<CogReader<PyByteStore>>),
     Zarr(Arc<ZarrReader<PyByteStore>>),
-    Stac(Arc<StacReader<PyByteStore>>),
+    Stac {
+        reader: Arc<StacReader<PyByteStore>>,
+        default_nodata: Option<f64>,
+    },
     Mosaic(Arc<MosaicReader<PyByteStore, dyn SceneCatalog>>),
 }
 
@@ -281,7 +284,7 @@ impl DatasetReader for AnyReader {
         match self {
             Self::Cog(r) => r.info(),
             Self::Zarr(r) => r.info(),
-            Self::Stac(r) => r.info(),
+            Self::Stac { reader, .. } => reader.info(),
             Self::Mosaic(r) => r.info(),
         }
     }
@@ -293,12 +296,20 @@ impl DatasetReader for AnyReader {
     ) -> impl Future<Output = Result<RasterBuffer, TilerError>> + MaybeSend {
         let this = self.clone();
         let gbox = geobox.clone();
-        let opts = opts.clone();
+        let mut opts = opts.clone();
         async move {
             match this {
                 Self::Cog(r) => r.read(&gbox, &opts).await,
                 Self::Zarr(r) => r.read(&gbox, &opts).await,
-                Self::Stac(r) => r.read(&gbox, &opts).await,
+                Self::Stac {
+                    reader,
+                    default_nodata,
+                } => {
+                    if opts.nodata_override.is_none() {
+                        opts.nodata_override = default_nodata;
+                    }
+                    reader.read(&gbox, &opts).await
+                }
                 Self::Mosaic(r) => r.read(&gbox, &opts).await,
             }
         }
@@ -311,12 +322,20 @@ impl DatasetReader for AnyReader {
     ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
         let this = self.clone();
         let gbox = geobox.clone();
-        let plan = plan.clone();
+        let mut plan = plan.clone();
         async move {
             match this {
                 Self::Cog(r) => r.render(&gbox, &plan).await,
                 Self::Zarr(r) => r.render(&gbox, &plan).await,
-                Self::Stac(r) => r.render(&gbox, &plan).await,
+                Self::Stac {
+                    reader,
+                    default_nodata,
+                } => {
+                    if plan.nodata_override.is_none() {
+                        plan.nodata_override = default_nodata.map(|v| v as f32);
+                    }
+                    reader.render(&gbox, &plan).await
+                }
                 Self::Mosaic(r) => r.render(&gbox, &plan).await,
             }
         }
@@ -329,12 +348,20 @@ impl DatasetReader for AnyReader {
         opts: &PointOpts,
     ) -> impl Future<Output = Result<PointResult, TilerError>> + MaybeSend {
         let this = self.clone();
-        let opts = opts.clone();
+        let mut opts = opts.clone();
         async move {
             match this {
                 Self::Cog(r) => r.point(lon, lat, &opts).await,
                 Self::Zarr(r) => r.point(lon, lat, &opts).await,
-                Self::Stac(r) => r.point(lon, lat, &opts).await,
+                Self::Stac {
+                    reader,
+                    default_nodata,
+                } => {
+                    if opts.nodata_override.is_none() {
+                        opts.nodata_override = default_nodata.map(|v| v as f32);
+                    }
+                    reader.point(lon, lat, &opts).await
+                }
                 Self::Mosaic(r) => r.point(lon, lat, &opts).await,
             }
         }
@@ -345,12 +372,20 @@ impl DatasetReader for AnyReader {
         opts: &DatasetStatsOpts,
     ) -> impl Future<Output = Result<DatasetStatistics, TilerError>> + MaybeSend {
         let this = self.clone();
-        let opts = opts.clone();
+        let mut opts = opts.clone();
         async move {
             match this {
                 Self::Cog(r) => r.statistics(&opts).await,
                 Self::Zarr(r) => r.statistics(&opts).await,
-                Self::Stac(r) => r.statistics(&opts).await,
+                Self::Stac {
+                    reader,
+                    default_nodata,
+                } => {
+                    if opts.nodata_override.is_none() {
+                        opts.nodata_override = default_nodata.map(|v| v as f32);
+                    }
+                    reader.statistics(&opts).await
+                }
                 Self::Mosaic(r) => r.statistics(&opts).await,
             }
         }
@@ -702,8 +737,8 @@ pub struct PyStacReader;
 #[pymethods]
 impl PyStacReader {
     fn __repr__(slf: PyRef<'_, Self>) -> String {
-        if let AnyReader::Stac(r) = &slf.as_super().reader {
-            format!("StacReader(assets={:?})", r.asset_names)
+        if let AnyReader::Stac { reader, .. } = &slf.as_super().reader {
+            format!("StacReader(assets={:?})", reader.asset_names)
         } else {
             "StacReader()".to_string()
         }
@@ -759,9 +794,12 @@ impl PyCatalog {
             sort_by_datetime: None,
         };
         let cat = Arc::clone(&self.inner);
-        let scenes = self
+        let mut scenes = self
             .ctx
             .run_gil_free(py, async move { cat.query_scenes_3857_async(&q).await }, catalog_err)?;
+        if let Some(lim) = limit {
+            scenes.truncate(lim);
+        }
         let rows: Vec<serde_json::Map<String, serde_json::Value>> = scenes
             .into_iter()
             .map(|sc| {
@@ -881,8 +919,9 @@ impl PyMosaicReader {
 // Top-level open_* and read_batch functions
 // ---------------------------------------------------------------------------
 
-/// Open a Cloud Optimized GeoTIFF from a URL, local path, or zero-copy Python buffer
-/// (`bytes`, `bytearray`, `memoryview`).
+/// Open a Cloud Optimized GeoTIFF from a URL, local path, or Python buffer
+/// (`bytes` and full-span `memoryview(bytes)` are wrapped zero-copy; `bytearray` and sliced
+/// buffers are copied into owned `Bytes`).
 #[pyfunction]
 #[pyo3(signature = (url_or_bytes, ctx=None))]
 pub fn open_cog(
@@ -899,12 +938,18 @@ pub fn open_cog(
             tiler_err,
         )?
     } else {
-        // Zero-copy Python buffer -> MemoryByteStore via PyBuffer<u8> + Bytes::from_owner,
-        // honouring `ctx`'s configured block-cache capacity.
+        // Python buffer -> MemoryByteStore (zero-copy for `bytes` and full-span `memoryview(bytes)`,
+        // copied for `bytearray` and sliced buffers), honouring `ctx`'s cache capacity and GPU setting.
         let bytes = py_buffer_to_bytes(url_or_bytes)?;
         let mem_uri = "memory://cogzilla_py_buffer.tif";
         let py_store = PyByteStore::from_memory_bytes(mem_uri, bytes);
-        let mem_tiler = Arc::new(TilerContext::new(py_store, context.cache_bytes));
+        let mut mem_tiler = TilerContext::new(py_store, context.cache_bytes);
+        mem_tiler.gpu = if context.gpu {
+            context.tiler().map_err(PyValueError::new_err)?.gpu.clone()
+        } else {
+            None
+        };
+        let mem_tiler = Arc::new(mem_tiler);
         context.run_gil_free(
             py,
             async move { CogReader::open(mem_tiler, mem_uri).await },
@@ -1008,7 +1053,10 @@ pub fn open_stac(
         py,
         PyClassInitializer::from(PyDatasetReader {
             ctx: context,
-            reader: AnyReader::Stac(Arc::new(reader)),
+            reader: AnyReader::Stac {
+                reader: Arc::new(reader),
+                default_nodata: nodata.map(f64::from),
+            },
         })
         .add_subclass(PyStacReader),
     )
@@ -1433,6 +1481,40 @@ mod tests {
             assert_eq!(batch_pairs.len(), 2);
             assert_eq!(batch_pairs[0].buf.width(), 8);
             assert_eq!(batch_pairs[1].buf.height(), 8);
+
+            // 6. open_stac(..., nodata=77.0) applies as default nodata on point() / read().
+            let stac_nd = open_stac(
+                py,
+                stac_item.as_any(),
+                Some(vec!["data".to_string()]),
+                None,
+                Some(77.0),
+                None,
+            )
+            .unwrap();
+            let nd_pt = stac_nd
+                .bind(py)
+                .call_method1("point", (8.0f64, 8.0f64))
+                .unwrap();
+            let nd_vals: Vec<Option<f64>> = nd_pt.get_item("values").unwrap().extract().unwrap();
+            assert_eq!(nd_vals, vec![None]);
+
+            // 7. Catalog.search(limit=...) truncates results even on JSON scene catalogs.
+            let multi_cat_path = tmp.join("multi_catalog.json");
+            let multi_cat_json = serde_json::json!([
+                { "id": "s1", "href": tif_path.to_string_lossy(), "bbox": [0.0, 0.0, 16.0, 16.0] },
+                { "id": "s2", "href": tif_path.to_string_lossy(), "bbox": [0.0, 0.0, 16.0, 16.0] },
+                { "id": "s3", "href": tif_path.to_string_lossy(), "bbox": [0.0, 0.0, 16.0, 16.0] }
+            ]);
+            std::fs::write(&multi_cat_path, multi_cat_json.to_string()).unwrap();
+            let multi_cat =
+                open_catalog(py, multi_cat_path.to_string_lossy().into_owned(), None).unwrap();
+            let full_tbl = multi_cat.search(py, None, None, None, None, None, None).unwrap();
+            assert_eq!(full_tbl.rows.len(), 3);
+            let lim_tbl = multi_cat
+                .search(py, None, None, None, None, None, Some(1))
+                .unwrap();
+            assert_eq!(lim_tbl.rows.len(), 1);
         });
 
         let _ = std::fs::remove_dir_all(&tmp);

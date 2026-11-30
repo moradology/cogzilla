@@ -1,4 +1,4 @@
-"""Zero-copy, GIL-free Python bindings for Cogzilla."""
+"""GIL-free Python bindings for Cogzilla."""
 
 from cogzilla._cogzilla import (
     TMS,

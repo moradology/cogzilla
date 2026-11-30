@@ -1,5 +1,5 @@
 //! Concrete [`PyByteStore`] enum wrapping either the tuned native [`CogStore`] or an in-memory
-//! [`MemoryByteStore`] (backed by zero-copy `Bytes` / Python buffer protocol) so non-generic
+//! [`MemoryByteStore`] (backed by `bytes::Bytes`) so non-generic
 //! PyO3 `#[pyclass]` structs can wrap `TilerContext<PyByteStore>` without dynamic dispatch.
 //!
 //! Zero `unsafe` code.
@@ -20,8 +20,8 @@ use cogzilla_tiler::{CogBlockStore, ZarrByteStore};
 ///
 /// `Native` forwards every `ByteStore` and `CogBlockStore` call directly to `CogStore`'s tuned
 /// native sync-mmap, range coalescer, tier-2 disk cache, and singleflight LRU implementation.
-/// `Memory` serves in-memory `Bytes` (including zero-copy Python `bytes`/`bytearray`/`memoryview`
-/// buffers wrapped via `Bytes::from_owner`) with zero copies.
+/// `Memory` serves in-memory `Bytes` (zero-copy for immutable Python `bytes` and full-span
+/// `memoryview(bytes)` via `Bytes::from_owner`; `bytearray` and sliced buffers are copied).
 #[derive(Clone)]
 pub enum PyByteStore {
     Native(Arc<CogStore>),

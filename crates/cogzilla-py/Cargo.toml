@@ -3,7 +3,7 @@ name = "cogzilla-py"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zero-copy Python bindings for Cogzilla (PyO3 ABI3 py39+, GIL-free async, NumPy, DLPack, Arrow C Stream)"
+description = "Python bindings for Cogzilla (PyO3 ABI3 py39+, GIL-free async, NumPy, DLPack, Arrow C Stream)"
 
 [lib]
 name = "_cogzilla"
