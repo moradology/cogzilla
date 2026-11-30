@@ -8,6 +8,7 @@ mod render;
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use cogzilla_kernel::{ColormapName, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
@@ -30,6 +31,120 @@ pub use self::render::{
     render_multi_asset_bbox, render_multi_asset_bbox_with_ortho,
 };
 
+pub(crate) fn le_bytes_to_f32_vec(raw: &[u8], expected: usize) -> Vec<f32> {
+    let mut vals = vec![f32::NAN; expected];
+    for (dst, chunk) in vals.iter_mut().zip(raw.chunks_exact(4)) {
+        *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    vals
+}
+
+pub(crate) fn f32_planes_to_raster_buffer(
+    geobox: GeoBox,
+    planes: Vec<Vec<f32>>,
+    band_meta: Vec<BandMeta>,
+) -> RasterBuffer {
+    let n = (geobox.width as usize) * (geobox.height as usize);
+    let mut alpha = vec![255u8; n];
+    let mut all_valid = true;
+    for (i, a) in alpha.iter_mut().enumerate() {
+        if planes.iter().any(|p| !p.get(i).copied().unwrap_or(f32::NAN).is_finite()) {
+            *a = 0;
+            all_valid = false;
+        }
+    }
+    let refs: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
+    let data = RasterPlanes::from_f32_planes(&refs);
+    RasterBuffer {
+        geobox,
+        storage: RasterStorage::ContiguousChw {
+            bands: planes.len(),
+            data,
+        },
+        mask: if all_valid {
+            RasterMask::AllValid
+        } else {
+            RasterMask::AlphaU8(alpha)
+        },
+        band_meta,
+    }
+}
+
+#[inline]
+pub(super) fn slot_band_at(asset_bands: Option<&[u16]>, b1: u16) -> u16 {
+    asset_bands
+        .and_then(|ab| ab.get((b1 - 1) as usize).copied())
+        .unwrap_or(1)
+}
+
+#[inline]
+pub(super) fn pad_bbox_for_halo(
+    bbox: [f64; 4],
+    w: usize,
+    h: usize,
+    halo: usize,
+) -> ([f64; 4], usize, usize) {
+    let step_x = (bbox[2] - bbox[0]) / (w.max(1) as f64);
+    let step_y = (bbox[3] - bbox[1]) / (h.max(1) as f64);
+    let pad = [
+        bbox[0] - (halo as f64) * step_x,
+        bbox[1] - (halo as f64) * step_y,
+        bbox[2] + (halo as f64) * step_x,
+        bbox[3] + (halo as f64) * step_y,
+    ];
+    (pad, w + 2 * halo, h + 2 * halo)
+}
+
+#[inline]
+pub(super) fn apply_bool_mask_nan(plane: &mut [f32], keep: &[bool]) {
+    for (px, &ok) in plane.iter_mut().zip(keep.iter()) {
+        if !ok {
+            *px = f32::NAN;
+        }
+    }
+}
+
+#[inline]
+pub(super) fn crop_2d_f32(
+    src: &[f32],
+    src_w: usize,
+    margin: usize,
+    dst_w: usize,
+    dst_h: usize,
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(dst_w * dst_h);
+    for r in 0..dst_h {
+        let off = (r + margin) * src_w + margin;
+        out.extend_from_slice(&src[off..off + dst_w]);
+    }
+    out
+}
+
+#[inline]
+pub(super) fn inv3(rmin: [f32; 3], rmax: [f32; 3]) -> [f32; 3] {
+    [
+        255.0 / cogzilla_kernel::safe_rescale_denom(rmin[0], rmax[0]),
+        255.0 / cogzilla_kernel::safe_rescale_denom(rmin[1], rmax[1]),
+        255.0 / cogzilla_kernel::safe_rescale_denom(rmin[2], rmax[2]),
+    ]
+}
+
+#[inline]
+pub(super) fn wrap_raw_or_npy(
+    raw: Bytes,
+    nb: usize,
+    w: usize,
+    h: usize,
+    format: OutputFormat,
+    return_mask: bool,
+) -> Bytes {
+    if format == OutputFormat::Npy {
+        cogzilla_kernel::wrap_raw_f32_as_npy_with_mask(raw, nb, h as u32, w as u32, return_mask)
+    } else {
+        raw
+    }
+}
+
 /// Sample one slot (`Cog` or `Zarr`) into a `(w * h)` `f32` plane in `(eff_bbox, eff_crs)`.
 #[allow(clippy::too_many_arguments)]
 pub async fn sample_slot_plane<S: CogBlockStore>(
@@ -49,21 +164,8 @@ pub async fn sample_slot_plane<S: CogBlockStore>(
     native_preview: bool,
 ) -> Result<Vec<f32>, TilerError> {
     sample_slot_plane_mode(
-        ctx,
-        asset,
-        src_band,
-        eff_bbox,
-        eff_crs,
-        w,
-        h,
-        poly_mask,
-        resample,
-        nodata_override,
-        return_mask,
-        sub_unscale,
-        ortho,
-        native_preview,
-        None,
+        ctx, asset, src_band, eff_bbox, eff_crs, w, h, poly_mask, resample, nodata_override,
+        return_mask, sub_unscale, ortho, native_preview, None,
     )
     .await
 }
@@ -103,30 +205,12 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore>(
                 },
             };
             let raw = Box::pin(render_bbox_impl_with_ortho(
-                ctx,
-                &single_cog,
-                eff_bbox,
-                eff_crs,
-                native_preview,
-                w as u32,
-                h as u32,
-                poly_mask,
-                &single_band,
-                resample,
-                OutputFormat::RawF32,
-                nodata_override,
-                None,
-                None,
-                return_mask,
-                sub_unscale,
-                ortho,
+                ctx, &single_cog, eff_bbox, eff_crs, native_preview, w as u32, h as u32, poly_mask,
+                &single_band, resample, OutputFormat::RawF32, nodata_override, None, None,
+                return_mask, sub_unscale, ortho,
             ))
             .await?;
-            let mut vals = vec![f32::NAN; w * h];
-            for (i, chunk) in raw.chunks_exact(4).take(w * h).enumerate() {
-                vals[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            }
-            Ok(vals)
+            Ok(le_bytes_to_f32_vec(&raw, w * h))
         }
         StacRasterAsset::Zarr(zarr) => {
             let geobox = GeoBox::from_bbox(eff_bbox, eff_crs.clone(), w as u32, h as u32)?;
@@ -154,12 +238,7 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore>(
                 }
             }
             if let Some(pm) = poly_mask {
-                let keep = pm.rasterize_all_touched(w, h, eff_bbox, eff_crs);
-                for (v, &ok) in vals.iter_mut().zip(keep.iter()) {
-                    if !ok {
-                        *v = f32::NAN;
-                    }
-                }
+                apply_bool_mask_nan(&mut vals, &pm.rasterize_all_touched(w, h, eff_bbox, eff_crs));
             }
             Ok(vals)
         }
@@ -167,9 +246,6 @@ pub async fn sample_slot_plane_mode<S: CogBlockStore>(
 }
 
 /// Sample footprint mask (`true` where pixel lands inside `asset` and optional `poly_mask`).
-///
-/// Uses `CustomExpr("1")` for COGs so pixels inside the raster footprint return `true` even on
-/// nodata pixels, and delegates to [`ZarrAssetHandle::footprint`] (with `read` fallback) for Zarr.
 #[allow(clippy::too_many_arguments)]
 pub async fn sample_slot_footprint<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -181,9 +257,8 @@ pub async fn sample_slot_footprint<S: CogBlockStore>(
     poly_mask: Option<&PolygonMask>,
     ortho: &OrthoOptions,
 ) -> Result<Vec<bool>, TilerError> {
-    let one_prog = ExprProgram::compile("1").map_err(TilerError::BadRequest)?;
     let mask_band = BandRequest::CustomExpr {
-        prog: one_prog,
+        prog: ExprProgram::compile("1").map_err(TilerError::BadRequest)?,
         rescale: (0.0, 1.0),
         colormap: ColormapName::Grayscale,
     };
@@ -209,23 +284,9 @@ pub(crate) async fn sample_slot_footprint_with_mask_band<S: CogBlockStore>(
         StacRasterAsset::Cog(cog) => {
             let single_cog = [Arc::clone(cog)];
             let raw = Box::pin(render_bbox_impl_with_ortho(
-                ctx,
-                &single_cog,
-                eff_bbox,
-                eff_crs,
-                false,
-                w as u32,
-                h as u32,
-                poly_mask,
-                mask_band,
-                ResampleMode::Nearest,
-                OutputFormat::RawF32,
-                None,
-                None,
-                None,
-                false,
-                false,
-                ortho,
+                ctx, &single_cog, eff_bbox, eff_crs, false, w as u32, h as u32, poly_mask,
+                mask_band, ResampleMode::Nearest, OutputFormat::RawF32, None, None, None, false,
+                false, ortho,
             ))
             .await?;
             Ok(raw
@@ -242,14 +303,17 @@ pub(crate) async fn sample_slot_footprint_with_mask_band<S: CogBlockStore>(
             let read_opts = ReadOpts {
                 bands: BandSelection::Indices(vec![1]),
                 resample: ResampleMode::Nearest,
-                unscale: false,
-                nodata_override: None,
                 return_mask: true,
                 ortho: ortho.clone(),
+                ..Default::default()
             };
             let buf = zarr.read(&geobox, &read_opts).await?;
-            let n = w * h;
-            let mut mask: Vec<bool> = buf.mask.to_alpha_vec(n).into_iter().map(|a| a != 0).collect();
+            let mut mask: Vec<bool> = buf
+                .mask
+                .to_alpha_vec(w * h)
+                .into_iter()
+                .map(|a| a != 0)
+                .collect();
             if let Some(pm) = poly_mask {
                 let keep = pm.rasterize_all_touched(w, h, eff_bbox, eff_crs);
                 for (m, &ok) in mask.iter_mut().zip(keep.iter()) {
@@ -290,28 +354,18 @@ pub async fn resolve_expr_footprint_mask_with_mode<S: CogBlockStore>(
         }
         s
     };
-    let mut combined = match mode {
-        EpochFootprintMode::Union => vec![false; w * h],
-        EpochFootprintMode::Intersection => vec![true; w * h],
-    };
+    let mut combined = vec![mode == EpochFootprintMode::Intersection; w * h];
     for slot in slots {
-        let cached_idx = if let Some(pos) = cache.iter().position(|(k, _)| *k == slot) {
-            pos
-        } else {
-            let mask_vec = sample_slot_footprint_with_mask_band(
-                ctx,
-                &assets[slot],
-                eff_bbox,
-                eff_crs,
-                w,
-                h,
-                poly_mask,
-                mask_band,
-                ortho,
-            )
-            .await?;
-            cache.push((slot, mask_vec));
-            cache.len() - 1
+        let cached_idx = match cache.iter().position(|(k, _)| *k == slot) {
+            Some(pos) => pos,
+            None => {
+                let mask_vec = sample_slot_footprint_with_mask_band(
+                    ctx, &assets[slot], eff_bbox, eff_crs, w, h, poly_mask, mask_band, ortho,
+                )
+                .await?;
+                cache.push((slot, mask_vec));
+                cache.len() - 1
+            }
         };
         let mask_vec = &cache[cached_idx].1;
         match mode {
@@ -346,18 +400,8 @@ pub async fn resolve_expr_footprint_mask<S: CogBlockStore>(
     cache: &mut Vec<(usize, Vec<bool>)>,
 ) -> Result<Vec<bool>, TilerError> {
     resolve_expr_footprint_mask_with_mode(
-        ctx,
-        assets,
-        prog,
-        eff_bbox,
-        eff_crs,
-        w,
-        h,
-        poly_mask,
-        mask_band,
-        ortho,
-        EpochFootprintMode::Union,
-        cache,
+        ctx, assets, prog, eff_bbox, eff_crs, w, h, poly_mask, mask_band, ortho,
+        EpochFootprintMode::Union, cache,
     )
     .await
 }
@@ -403,6 +447,27 @@ pub fn eval_expr_on_planes(
     Ok(out)
 }
 
+fn push_checked_slots(
+    out: &mut Vec<usize>,
+    bands: &[u16],
+    max_assets: usize,
+    dedup: bool,
+    err_prefix: &str,
+) -> Result<(), TilerError> {
+    for &b1 in bands {
+        if b1 == 0 || (b1 as usize) > max_assets {
+            return Err(TilerError::BadRequest(format!(
+                "{err_prefix} b{b1} out of range for {max_assets} asset(s)"
+            )));
+        }
+        let idx = (b1 - 1) as usize;
+        if !dedup || !out.contains(&idx) {
+            out.push(idx);
+        }
+    }
+    Ok(())
+}
+
 /// Read co-registered `(C, H, W)` [`RasterBuffer`] from arbitrary mixed-resolution / mixed-format
 /// [`StacRasterAsset`]s aligned to `geobox`.
 pub async fn read_mixed_raster_geobox<S: CogBlockStore>(
@@ -422,143 +487,54 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore>(
     } else {
         geobox.clone()
     };
-    let w = work_geobox.width as usize;
-    let h = work_geobox.height as usize;
+    let (w, h) = (work_geobox.width as usize, work_geobox.height as usize);
     let n = w * h;
     let work_bbox = work_geobox.bounds();
     let nodata_f32 = opts.nodata_override.map(|v| v as f32);
 
-    let slot_band_for = |slot_0based: usize| -> u16 {
-        slot_bands
-            .and_then(|sb| sb.get(slot_0based).copied())
-            .unwrap_or(1)
-    };
-
-    let (needed_slots, progs): (Vec<usize>, Option<Vec<ExprProgram>>) = match &opts.bands {
-        BandSelection::All => ((0..assets.len()).collect(), None),
-        BandSelection::Indices(indices) => {
-            let mut s = Vec::with_capacity(indices.len());
-            for &b1 in indices {
-                if b1 == 0 || (b1 as usize) > assets.len() {
-                    return Err(TilerError::BadRequest(format!(
-                        "band index b{b1} out of range for {} asset(s)",
-                        assets.len()
-                    )));
-                }
-                s.push((b1 - 1) as usize);
-            }
-            (s, None)
+    let mut needed_slots = Vec::new();
+    let progs: Option<Vec<ExprProgram>> = match &opts.bands {
+        BandSelection::All => {
+            needed_slots.extend(0..assets.len());
+            None
         }
-        BandSelection::Expr(prog) => {
-            let mut s = Vec::new();
-            for &b1 in &prog.used_bands {
-                if b1 == 0 || (b1 as usize) > assets.len() {
-                    return Err(TilerError::BadRequest(format!(
-                        "expression band b{b1} out of range for {} asset(s)",
-                        assets.len()
-                    )));
-                }
-                let idx = (b1 - 1) as usize;
-                if !s.contains(&idx) {
-                    s.push(idx);
-                }
-            }
-            (s, Some(vec![prog.clone()]))
-        }
-        BandSelection::ExprMulti(exprs) => {
-            let mut s = Vec::new();
-            for prog in exprs {
-                for &b1 in &prog.used_bands {
-                    if b1 == 0 || (b1 as usize) > assets.len() {
-                        return Err(TilerError::BadRequest(format!(
-                            "expression band b{b1} out of range for {} asset(s)",
-                            assets.len()
-                        )));
-                    }
-                    let idx = (b1 - 1) as usize;
-                    if !s.contains(&idx) {
-                        s.push(idx);
-                    }
-                }
-            }
-            (s, Some(exprs.clone()))
+        BandSelection::Indices(indices) | BandSelection::Speckle { bands_1based: indices, .. } => {
+            push_checked_slots(&mut needed_slots, indices, assets.len(), false, "band index")?;
+            None
         }
         BandSelection::Complex { band_1based, .. } => {
-            if *band_1based == 0 || (*band_1based as usize) > assets.len() {
-                return Err(TilerError::BadRequest(format!(
-                    "band index b{band_1based} out of range for {} asset(s)",
-                    assets.len()
-                )));
-            }
-            (vec![(*band_1based - 1) as usize], None)
+            push_checked_slots(&mut needed_slots, &[*band_1based], assets.len(), false, "band index")?;
+            None
         }
         BandSelection::ComplexCoherence { bands_1based, .. } => {
-            let mut s = Vec::with_capacity(2);
-            for &b1 in bands_1based {
-                if b1 == 0 || (b1 as usize) > assets.len() {
-                    return Err(TilerError::BadRequest(format!(
-                        "band index b{b1} out of range for {} asset(s)",
-                        assets.len()
-                    )));
-                }
-                s.push((b1 - 1) as usize);
-            }
-            (s, None)
+            push_checked_slots(&mut needed_slots, bands_1based, assets.len(), false, "band index")?;
+            None
         }
-        BandSelection::Speckle { bands_1based, .. } => {
-            let mut s = Vec::with_capacity(bands_1based.len());
-            for &b1 in bands_1based {
-                if b1 == 0 || (b1 as usize) > assets.len() {
-                    return Err(TilerError::BadRequest(format!(
-                        "band index b{b1} out of range for {} asset(s)",
-                        assets.len()
-                    )));
-                }
-                s.push((b1 - 1) as usize);
-            }
-            (s, None)
-        }
-        BandSelection::Pansharpen {
-            bands_1based,
-            band_count,
-            ..
-        } => {
+        BandSelection::Pansharpen { bands_1based, band_count, .. } => {
             let cnt = (*band_count as usize).min(5);
-            let mut s = Vec::with_capacity(cnt);
-            for &b1 in &bands_1based[..cnt] {
-                if b1 == 0 || (b1 as usize) > assets.len() {
-                    return Err(TilerError::BadRequest(format!(
-                        "band index b{b1} out of range for {} asset(s)",
-                        assets.len()
-                    )));
-                }
-                s.push((b1 - 1) as usize);
+            push_checked_slots(&mut needed_slots, &bands_1based[..cnt], assets.len(), false, "band index")?;
+            None
+        }
+        BandSelection::Expr(prog) => {
+            push_checked_slots(&mut needed_slots, &prog.used_bands, assets.len(), true, "expression band")?;
+            Some(vec![prog.clone()])
+        }
+        BandSelection::ExprMulti(exprs) => {
+            for prog in exprs {
+                push_checked_slots(&mut needed_slots, &prog.used_bands, assets.len(), true, "expression band")?;
             }
-            (s, None)
+            Some(exprs.clone())
         }
     };
 
-    // Sample all needed slots concurrently via `try_join_all`.
     let work_crs = &work_geobox.crs;
     let sample_futs = needed_slots.iter().map(|&slot| {
         let asset = &assets[slot];
-        let src_b = slot_band_for(slot);
+        let src_b = slot_bands.and_then(|sb| sb.get(slot).copied()).unwrap_or(1);
         async move {
             let plane = sample_slot_plane(
-                ctx,
-                asset,
-                src_b,
-                work_bbox,
-                work_crs,
-                w,
-                h,
-                None,
-                opts.resample,
-                nodata_f32,
-                opts.return_mask,
-                opts.unscale,
-                &opts.ortho,
-                false,
+                ctx, asset, src_b, work_bbox, work_crs, w, h, None, opts.resample, nodata_f32,
+                opts.return_mask, opts.unscale, &opts.ortho, false,
             )
             .await?;
             Ok::<_, TilerError>((slot, plane))
@@ -566,6 +542,7 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore>(
     });
     let sampled = try_join_all(sample_futs).await?;
 
+    let (dst_w, dst_h) = (geobox.width as usize, geobox.height as usize);
     let (out_planes, band_meta): (Vec<Vec<f32>>, Vec<BandMeta>) = if let Some(exprs) = progs {
         let mut full_slots: Vec<Vec<f32>> = vec![Vec::new(); assets.len()];
         for (slot, plane) in sampled {
@@ -580,24 +557,16 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore>(
                     .iter()
                     .map(|&b1| full_slots[(b1 - 1) as usize].as_slice())
                     .collect();
-                let dst_w = geobox.width as usize;
-                let dst_h = geobox.height as usize;
                 let mut cropped = vec![f32::NAN; dst_w * dst_h];
                 block_in_place_if_multithread(n >= 65_536, || {
                     prog.eval_plane_with_halo(&input_slices, w, h, &mut cropped);
                 });
-                let mut padded = vec![f32::NAN; n];
-                for r in 0..dst_h {
-                    let src_off = r * dst_w;
-                    let dst_off = (r + halo) * w + halo;
-                    padded[dst_off..dst_off + dst_w]
-                        .copy_from_slice(&cropped[src_off..src_off + dst_w]);
-                }
-                padded
+                cropped
             } else {
-                block_in_place_if_multithread(n >= 65_536, || {
+                let p = block_in_place_if_multithread(n >= 65_536, || {
                     eval_expr_on_planes(prog, &full_slots, n)
-                })?
+                })?;
+                if halo > 0 { crop_2d_f32(&p, w, halo, dst_w, dst_h) } else { p }
             };
             out_p.push(plane);
             metas.push(BandMeta {
@@ -611,13 +580,16 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore>(
         let mut out_p = Vec::with_capacity(sampled.len());
         let mut metas = Vec::with_capacity(sampled.len());
         for (slot, plane) in sampled {
-            out_p.push(plane);
-            let name = slot_names
-                .get(slot)
-                .cloned()
-                .unwrap_or_else(|| format!("b{}", slot + 1));
+            out_p.push(if halo > 0 {
+                crop_2d_f32(&plane, w, halo, dst_w, dst_h)
+            } else {
+                plane
+            });
             metas.push(BandMeta {
-                name,
+                name: slot_names
+                    .get(slot)
+                    .cloned()
+                    .unwrap_or_else(|| format!("b{}", slot + 1)),
                 source_sample_type: assets[slot].sample_type(),
                 ..Default::default()
             });
@@ -625,136 +597,55 @@ pub async fn read_mixed_raster_geobox<S: CogBlockStore>(
         (out_p, metas)
     };
 
-    // Crop halo back to target `geobox` dimensions if needed.
-    let dst_w = geobox.width as usize;
-    let dst_h = geobox.height as usize;
-    let dst_n = dst_w * dst_h;
-    let cropped_planes: Vec<Vec<f32>> = if halo > 0 {
-        out_planes
-            .into_iter()
-            .map(|p| {
-                let mut c = vec![f32::NAN; dst_n];
-                for r in 0..dst_h {
-                    let src_off = (r + halo) * w + halo;
-                    let dst_off = r * dst_w;
-                    c[dst_off..dst_off + dst_w].copy_from_slice(&p[src_off..src_off + dst_w]);
-                }
-                c
-            })
-            .collect()
-    } else {
-        out_planes
-    };
-
-    // Build validity mask: valid where all output bands are finite.
-    let mut alpha = vec![255u8; dst_n];
-    let mut all_valid = true;
-    for (i, a) in alpha.iter_mut().enumerate() {
-        if cropped_planes.iter().any(|p| !p[i].is_finite()) {
-            *a = 0;
-            all_valid = false;
-        }
-    }
-    let mask = if all_valid {
-        RasterMask::AllValid
-    } else {
-        RasterMask::AlphaU8(alpha)
-    };
-
-    let refs: Vec<&[f32]> = cropped_planes.iter().map(Vec::as_slice).collect();
-    let data = RasterPlanes::from_f32_planes(&refs);
-    Ok(RasterBuffer {
-        geobox: geobox.clone(),
-        storage: RasterStorage::ContiguousChw {
-            bands: cropped_planes.len(),
-            data,
-        },
-        mask,
-        band_meta,
-    })
+    Ok(f32_planes_to_raster_buffer(geobox.clone(), out_planes, band_meta))
 }
 
 pub(super) fn collect_needed_bands(bands: &BandRequest, max_b: u16) -> Result<Vec<u16>, TilerError> {
     let mut needed: Vec<u16> = Vec::new();
-    let mut push_b = |b: u16| -> Result<(), TilerError> {
-        if b == 0 || b > max_b {
-            return Err(TilerError::BadRequest(format!(
-                "band {b} out of range (dataset has {max_b} assets)"
-            )));
-        }
-        if !needed.contains(&b) {
-            needed.push(b);
+    let mut push_slice = |slice: &[u16]| -> Result<(), TilerError> {
+        for &b in slice {
+            if b == 0 || b > max_b {
+                return Err(TilerError::BadRequest(format!(
+                    "band {b} out of range (dataset has {max_b} assets)"
+                )));
+            }
+            if !needed.contains(&b) {
+                needed.push(b);
+            }
         }
         Ok(())
     };
     match bands {
-        BandRequest::Terrain {
-            math: Some(prog), ..
-        }
-        | BandRequest::Dem {
-            math: Some(prog), ..
-        } => {
-            for &b in &prog.used_bands {
-                push_b(b)?;
-            }
-        }
+        BandRequest::Terrain { math: Some(prog), .. }
+        | BandRequest::Dem { math: Some(prog), .. }
+        | BandRequest::CustomExpr { prog, .. } => push_slice(&prog.used_bands)?,
         BandRequest::Single { band_1based, .. }
         | BandRequest::Complex { band_1based, .. }
         | BandRequest::Terrain { band_1based, .. }
-        | BandRequest::Dem { band_1based, .. } => push_b(*band_1based)?,
-        BandRequest::ComplexCoherence { bands_1based, .. } => {
-            push_b(bands_1based[0])?;
-            push_b(bands_1based[1])?;
+        | BandRequest::Dem { band_1based, .. } => push_slice(&[*band_1based])?,
+        BandRequest::ComplexCoherence { bands_1based, .. }
+        | BandRequest::SarRgb { bands_1based, .. } => push_slice(bands_1based)?,
+        BandRequest::Spectral { expr, bands_1based, .. } => {
+            push_slice(&bands_1based[..expr.required_bands()])?;
         }
-        BandRequest::Spectral {
-            expr, bands_1based, ..
-        } => {
-            for &b in &bands_1based[..expr.required_bands()] {
-                push_b(b)?;
-            }
-        }
-        BandRequest::SarRgb { bands_1based, .. } => {
-            push_b(bands_1based[0])?;
-            push_b(bands_1based[1])?;
-        }
-        BandRequest::Rgb { bands_1based, .. }
-        | BandRequest::LuptonRgb { bands_1based, .. } => {
-            push_b(bands_1based[0])?;
-            push_b(bands_1based[1])?;
-            push_b(bands_1based[2])?;
-        }
-        BandRequest::CustomExpr { prog, .. } => {
-            for &b in &prog.used_bands {
-                push_b(b)?;
-            }
+        BandRequest::Rgb { bands_1based, .. } | BandRequest::LuptonRgb { bands_1based, .. } => {
+            push_slice(bands_1based)?;
         }
         BandRequest::CustomExprRgb { progs, .. } => {
             for p in progs {
-                for &b in &p.used_bands {
-                    push_b(b)?;
-                }
+                push_slice(&p.used_bands)?;
             }
         }
         BandRequest::CustomExprMulti { progs } => {
             for p in progs {
-                for &b in &p.used_bands {
-                    push_b(b)?;
-                }
+                push_slice(&p.used_bands)?;
             }
         }
         BandRequest::MultiBand { bands_1based } | BandRequest::Speckle { bands_1based, .. } => {
-            for &b in bands_1based {
-                push_b(b)?;
-            }
+            push_slice(bands_1based)?;
         }
-        BandRequest::Pansharpen {
-            bands_1based,
-            band_count,
-            ..
-        } => {
-            for &b in &bands_1based[..usize::from(*band_count)] {
-                push_b(b)?;
-            }
+        BandRequest::Pansharpen { bands_1based, band_count, .. } => {
+            push_slice(&bands_1based[..usize::from(*band_count)])?;
         }
     }
     Ok(needed)

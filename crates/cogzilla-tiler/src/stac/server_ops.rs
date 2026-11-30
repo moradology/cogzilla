@@ -21,7 +21,7 @@ use crate::helpers::tile_box_intersects_cog;
 use crate::ortho::{OrthoOptions, resolve_cog_rpc, tile_box_intersects_rpc};
 use crate::point_batch::sample_cog_points_at_ifd_with_ortho;
 use crate::stac::item::EpochFootprintMode;
-use crate::stac::multi_asset::render_mixed_raster_bbox_with_ortho;
+use crate::stac::multi_asset::{le_bytes_to_f32_vec, render_mixed_raster_bbox_with_ortho};
 use crate::stac::native_assets::NativeStacAsset;
 use crate::stac::server_helpers::{
     aspect_preserving_dims, empty_alg_stats_map, empty_expr_stats_map, raw_f32_planes_to_stats_map,
@@ -35,6 +35,43 @@ use crate::zarr::{
     zarr_asset_covers_bbox,
 };
 use crate::zonal_ext::native::compute_native_exact_multi_cog_expr_stats;
+
+pub(crate) fn is_single_band_fast_stats(bands: &BandRequest) -> bool {
+    bands.output_bands() == 1
+        && matches!(
+            bands,
+            BandRequest::Single { .. }
+                | BandRequest::Dem { .. }
+                | BandRequest::CustomExpr { .. }
+                | BandRequest::Spectral { .. }
+                | BandRequest::Speckle { .. }
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_expr_f32_plane(
+    ctx: &TilerContext<CogStore>,
+    tiler_assets: &[crate::stac::StacRasterAsset],
+    bbox: [f64; 4],
+    eval_crs: &CrsModel,
+    native_preview: bool,
+    out_w: u32,
+    out_h: u32,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    nodata: Option<f32>,
+    unscale: bool,
+    slot_bands: Option<&[u16]>,
+    ortho: &OrthoOptions,
+) -> Result<Vec<f32>, TilerError> {
+    let raw = render_mixed_raster_bbox_with_ortho(
+        ctx, tiler_assets, bbox, eval_crs, native_preview, out_w as usize, out_h as usize, None,
+        bands, resample, OutputFormat::RawF32, nodata, None, None, true, unscale, slot_bands,
+        ortho,
+    )
+    .await?;
+    Ok(le_bytes_to_f32_vec(&raw, (out_w as usize) * (out_h as usize)))
+}
 
 /// Query a single WGS84 point against a COG, returning `{coordinates, values, band_names, band_descriptions}`.
 pub async fn query_cog_point_json(
@@ -52,15 +89,7 @@ pub async fn query_cog_point_json(
         )));
     };
     let sampled = sample_cog_points_at_ifd_with_ortho(
-        ctx,
-        cog,
-        0,
-        &[(norm_lon, lat)],
-        None,
-        ResampleMode::Nearest,
-        unscale,
-        nodata_override,
-        0,
+        ctx, cog, 0, &[(norm_lon, lat)], None, ResampleMode::Nearest, unscale, nodata_override, 0,
         ortho,
     )
     .await?;
@@ -103,13 +132,7 @@ pub async fn fanout_stac_point_queries(
                 NativeStacAsset::Zarr(zarr) => {
                     query_zarr_point_value(&zarr, lon, lat, x, y, unscale, nodata)
                         .await
-                        .map(|pt| {
-                            json!({
-                                "coordinates": pt.coordinates,
-                                "values": pt.values,
-                                "band_names": pt.band_names,
-                            })
-                        })
+                        .map(|pt| json!({ "coordinates": pt.coordinates, "values": pt.values, "band_names": pt.band_names }))
                 }
             };
             (idx, res)
@@ -132,9 +155,7 @@ pub async fn fanout_stac_point_queries(
         }
     }
     if tolerate_not_found.is_some() && !any_hit {
-        return Err(TilerError::NotFound(
-            "Point is outside all STAC epoch bounds".into(),
-        ));
+        return Err(TilerError::NotFound("Point is outside all STAC epoch bounds".into()));
     }
     Ok(ordered)
 }
@@ -179,25 +200,12 @@ pub async fn fanout_per_asset_stats_native(
                     let nb = cog.index.full_res().samples_per_pixel as usize;
                     let st = if let Some(ref o) = ortho_i {
                         compute_statistics_with_options_and_ortho(
-                            &ctx_c,
-                            &cog,
-                            max_size,
-                            mask_c.as_deref(),
-                            unscale,
-                            nodata,
-                            &opts_c,
-                            o,
+                            &ctx_c, &cog, max_size, mask_c.as_deref(), unscale, nodata, &opts_c, o,
                         )
                         .await?
                     } else {
                         compute_statistics_with_options(
-                            &ctx_c,
-                            &cog,
-                            max_size,
-                            mask_c.as_deref(),
-                            unscale,
-                            nodata,
-                            &opts_c,
+                            &ctx_c, &cog, max_size, mask_c.as_deref(), unscale, nodata, &opts_c,
                         )
                         .await?
                     };
@@ -206,25 +214,14 @@ pub async fn fanout_per_asset_stats_native(
                 NativeStacAsset::Zarr(zarr) => {
                     let st = if let Some(ref m) = mask_c {
                         compute_zarr_polygon_stats(
-                            ctx_c.gpu.as_deref(),
-                            Some(&ctx_c.stats),
-                            &zarr,
-                            m,
-                            area_weighted,
-                            unscale,
-                            nodata,
-                            &opts_c,
+                            ctx_c.gpu.as_deref(), Some(&ctx_c.stats), &zarr, m, area_weighted,
+                            unscale, nodata, &opts_c,
                         )
                         .await?
                     } else {
                         compute_zarr_asset_stats_json(
-                            ctx_c.gpu.as_deref(),
-                            Some(&ctx_c.stats),
-                            &zarr,
-                            max_size,
-                            unscale,
-                            nodata,
-                            &opts_c,
+                            ctx_c.gpu.as_deref(), Some(&ctx_c.stats), &zarr, max_size, unscale,
+                            nodata, &opts_c,
                         )
                         .await?
                     };
@@ -247,10 +244,10 @@ pub async fn fanout_per_asset_stats_native(
 pub fn asset_intersects_tile_native(
     ctx: &TilerContext<CogStore>,
     asset: &NativeStacAsset,
-    tms: &str,
-    coord: TileCoord,
-    buffer: f32,
-    tile_size: u32,
+    _tms: &str,
+    _coord: TileCoord,
+    _buffer: f32,
+    _tile_size: u32,
     dst_crs: &CrsModel,
     tile_bbox: [f64; 4],
     ortho: &OrthoOptions,
@@ -260,15 +257,9 @@ pub fn asset_intersects_tile_native(
             let full = cog.index.full_res();
             if let Some(resolved) = resolve_cog_rpc(cog, ortho)? {
                 return Ok(tile_box_intersects_rpc(
-                    &resolved.model,
-                    full.width,
-                    full.height,
-                    resolved.base_height,
-                    dst_crs,
-                    tile_bbox,
+                    &resolved.model, full.width, full.height, resolved.base_height, dst_crs, tile_bbox,
                 ));
             }
-            let _ = (tms, coord, buffer, tile_size);
             let crs = ctx.get_or_build_crs(cog)?;
             Ok(tile_box_intersects_cog(&crs, full, dst_crs, tile_bbox))
         }
@@ -336,7 +327,6 @@ pub async fn eval_compiled_expr_stats_native(
     let cogs_fast: Option<Vec<Arc<OpenedCog>>> = (native_preview && all_cog && slot_bands.is_none())
         .then(|| assets.iter().filter_map(|a| a.as_cog().cloned()).collect());
     let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
-    let n_px = (out_w as usize) * (out_h as usize);
     let mut map = Map::new();
     for (idx, (desc, prog)) in compiled.into_iter().enumerate() {
         let mut bands = BandRequest::CustomExpr {
@@ -353,32 +343,11 @@ pub async fn eval_compiled_expr_stats_native(
             )
             .await?
         } else {
-            let raw = render_mixed_raster_bbox_with_ortho(
-                ctx,
-                &tiler_assets,
-                bbox,
-                eval_crs,
-                native_preview,
-                out_w as usize,
-                out_h as usize,
-                None,
-                &bands,
-                resample,
-                OutputFormat::RawF32,
-                nodata,
-                None,
-                None,
-                true,
-                unscale,
-                slot_bands,
-                &OrthoOptions::default(),
+            let pixels = render_expr_f32_plane(
+                ctx, &tiler_assets, bbox, eval_crs, native_preview, out_w, out_h, &bands,
+                resample, nodata, unscale, slot_bands, &OrthoOptions::default(),
             )
             .await?;
-            let pixels: Vec<f32> = raw
-                .chunks_exact(4)
-                .take(n_px)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
             compute_f32_band_stats_with_context(ctx, &pixels, &desc, stats_opts)
         };
         map.insert(format!("b{}", idx + 1), stat);
@@ -413,62 +382,24 @@ pub async fn eval_post_dem_polygon_stats_native(
     let (out_w, out_h) = resolve_query_dims(def_w, def_h, width, height);
     if let Some(cogs) = cogs_opt
         && dem_slots.is_none()
-        && bands.output_bands() == 1
-        && matches!(
-            bands,
-            BandRequest::Single { .. }
-                | BandRequest::Dem { .. }
-                | BandRequest::CustomExpr { .. }
-                | BandRequest::Spectral { .. }
-                | BandRequest::Speckle { .. }
-        )
+        && is_single_band_fast_stats(bands)
     {
         let stat = render_wgs84_bbox_stats_with_ortho(
-            ctx,
-            cogs,
-            poly_bbox,
-            out_w,
-            out_h,
-            Some(mask),
-            bands,
-            resample,
-            nodata,
-            unscale,
-            alg_name,
-            stats_opts,
-            ortho,
+            ctx, cogs, poly_bbox, out_w, out_h, Some(mask), bands, resample, nodata, unscale,
+            alg_name, stats_opts, ortho,
         )
         .await?;
         return Ok(json!({ "b1": stat }));
     }
     let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
     let raw = render_mixed_raster_bbox_with_ortho(
-        ctx,
-        &tiler_assets,
-        poly_bbox,
-        &CrsModel::Geographic,
-        false,
-        out_w as usize,
-        out_h as usize,
-        Some(mask),
-        bands,
-        resample,
-        OutputFormat::RawF32,
-        nodata,
-        None,
-        None,
-        true,
-        unscale,
-        dem_slots,
-        ortho,
+        ctx, &tiler_assets, poly_bbox, &CrsModel::Geographic, false, out_w as usize,
+        out_h as usize, Some(mask), bands, resample, OutputFormat::RawF32, nodata, None, None,
+        true, unscale, dem_slots, ortho,
     )
     .await?;
     Ok(raw_f32_planes_to_stats_map(
-        ctx,
-        &raw,
-        (out_w as usize) * (out_h as usize),
-        alg_name,
-        stats_opts,
+        ctx, &raw, (out_w as usize) * (out_h as usize), alg_name, stats_opts,
     ))
 }
 
@@ -503,15 +434,7 @@ pub async fn eval_post_expr_polygon_stats_native(
         && let Some(cogs) = cogs_opt
         && cogs.iter().all(|c| c.index.has_geo_transform)
         && let Some(exact) = compute_native_exact_multi_cog_expr_stats(
-            ctx,
-            cogs,
-            slots,
-            mask,
-            max_size,
-            unscale,
-            nodata,
-            &compiled,
-            stats_opts,
+            ctx, cogs, slots, mask, max_size, unscale, nodata, &compiled, stats_opts,
         )
         .await?
     {
@@ -574,31 +497,11 @@ pub async fn eval_post_expr_polygon_stats_native(
         if unscale {
             apply_unscale(&mut bands);
         }
-        let raw = render_mixed_raster_bbox_with_ortho(
-            ctx,
-            &tiler_assets,
-            eval_bbox,
-            &eval_crs,
-            false,
-            out_w as usize,
-            out_h as usize,
-            None,
-            &bands,
-            resample,
-            OutputFormat::RawF32,
-            nodata,
-            None,
-            None,
-            true,
-            unscale,
-            slots,
-            ortho,
+        let pixels = render_expr_f32_plane(
+            ctx, &tiler_assets, eval_bbox, &eval_crs, false, out_w, out_h, &bands, resample,
+            nodata, unscale, slots, ortho,
         )
         .await?;
-        let pixels: Vec<f32> = raw
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
         rendered.push((format!("b{}", idx + 1), desc, pixels));
     }
     let plane_refs: Vec<(&str, &str, &[f32])> = rendered
@@ -606,13 +509,7 @@ pub async fn eval_post_expr_polygon_stats_native(
         .map(|(k, d, p)| (k.as_str(), d.as_str(), p.as_slice()))
         .collect();
     Ok(compute_exact_grid_polygon_stats_in_crs(
-        &plane_refs,
-        eval_bbox,
-        &eval_crs,
-        out_w as usize,
-        out_h as usize,
-        mask,
-        stats_opts,
+        &plane_refs, eval_bbox, &eval_crs, out_w as usize, out_h as usize, mask, stats_opts,
     ))
 }
 
@@ -675,11 +572,7 @@ where
         (mode, refs.to_vec())
     } else if !requested_assets.is_empty() || expr_raw.is_some() {
         let plan = crate::stac::plan_multi_epoch_stac(
-            items,
-            asset_specs,
-            asset_bidx_by_name,
-            expr_raw,
-            top_bidx,
+            items, asset_specs, asset_bidx_by_name, expr_raw, top_bidx,
         )?;
         (plan.footprint_mode, plan.referenced_epochs)
     } else {

@@ -10,9 +10,12 @@ use dashmap::DashMap;
 use crate::cog::TilerContext;
 use crate::error::{TilerError, asset_fetch_error};
 use crate::ortho::{OrthoOptions, cog_tms_zoom_range_with_ortho, cog_wgs84_bounds_with_ortho};
+use crate::stac::assets::selection_slot_count;
 use crate::stac::item::{
-    MAX_STAC_JSON_BYTES, StacAssetMeta, StacItem, StacZarrSlotOpts, stac_item_from_json,
+    AssetFormat, MAX_STAC_JSON_BYTES, StacAssetMeta, StacItem, StacZarrSlotOpts,
+    stac_item_from_json,
 };
+use crate::stac::multi_asset::f32_planes_to_raster_buffer;
 use crate::zarr::{
     OpenedZarrAsset, ZarrByteStore, compute_zarr_asset_stats_typed, query_zarr_point_value,
     sample_zarr_footprint, sample_zarr_plane, zarr_zoom_range,
@@ -109,15 +112,7 @@ impl NativeStacAsset {
             Self::Zarr(z) => {
                 let w = z.meta.shape[z.dims.x_axis] as u32;
                 let h = z.meta.shape[z.dims.y_axis] as u32;
-                Ok((
-                    z.geo.crs.model.clone(),
-                    w,
-                    h,
-                    z.wgs84_bounds,
-                    1.0,
-                    z.geo.crs.epsg,
-                    Some(z.geo.bounds),
-                ))
+                Ok((z.geo.crs.model.clone(), w, h, z.wgs84_bounds, 1.0, z.geo.crs.epsg, Some(z.geo.bounds)))
             }
         }
     }
@@ -194,44 +189,17 @@ impl<S: ZarrByteStore + 'static> OpenedZarrHandle<S> {
         let opts = opts.clone();
         Box::pin(async move {
             let plane = sample_zarr_plane(
-                &z,
-                geobox.bounds(),
-                &geobox.crs,
-                geobox.width,
-                geobox.height,
-                None,
-                opts.resample,
-                opts.nodata_override.map(|v| v as f32),
-                opts.unscale,
-                native_preview,
+                &z, geobox.bounds(), &geobox.crs, geobox.width, geobox.height, None,
+                opts.resample, opts.nodata_override.map(|v| v as f32), opts.unscale, native_preview,
             )
             .await?;
-            let mut alpha = vec![255u8; plane.len()];
-            let mut all_valid = true;
-            for (a, &v) in alpha.iter_mut().zip(plane.iter()) {
-                if !v.is_finite() {
-                    *a = 0;
-                    all_valid = false;
-                }
-            }
-            Ok(crate::RasterBuffer {
-                geobox,
-                storage: crate::RasterStorage::ContiguousChw {
-                    bands: 1,
-                    data: crate::RasterPlanes::from_f32_planes(&[plane.as_slice()]),
-                },
-                mask: if all_valid {
-                    crate::RasterMask::AllValid
-                } else {
-                    crate::RasterMask::AlphaU8(alpha)
-                },
-                band_meta: vec![crate::BandMeta {
-                    name: z.variable.clone(),
-                    source_sample_type: z.dtype,
-                    nodata: z.meta.fill_value,
-                    ..Default::default()
-                }],
-            })
+            let meta = vec![crate::BandMeta {
+                name: z.variable.clone(),
+                source_sample_type: z.dtype,
+                nodata: z.meta.fill_value,
+                ..Default::default()
+            }];
+            Ok(f32_planes_to_raster_buffer(geobox, vec![plane], meta))
         })
     }
 }
@@ -279,8 +247,7 @@ impl<S: ZarrByteStore + 'static> ZarrAssetHandle for OpenedZarrHandle<S> {
         opts: &'a crate::PointOpts,
     ) -> BoxZarrFuture<'a, Result<crate::PointResult, TilerError>> {
         let z = Arc::clone(&self.0);
-        let unscale = opts.unscale;
-        let nodata = opts.nodata_override;
+        let (unscale, nodata) = (opts.unscale, opts.nodata_override);
         Box::pin(async move { query_zarr_point_value(&z, lon, lat, lon, lat, unscale, nodata).await })
     }
 
@@ -391,6 +358,70 @@ pub fn resolve_stac_zarr_open_params(
     (var_hint, grp_hint, sel, slot_opt.bidx_0based, effective_cube_hint)
 }
 
+struct NativeOpenSlot {
+    meta: StacAssetMeta,
+    slot_opt: StacZarrSlotOpts,
+    cube_hint: Option<Vec<String>>,
+    item_rpc: Option<cogzilla_tiff::RpcCoeffs>,
+    sidecar: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_native_slots_with_zarr<F, Fut>(
+    store: &Arc<cogzilla_io::CogStore>,
+    slots: Vec<NativeOpenSlot>,
+    top_variable: Option<&str>,
+    top_group: Option<&str>,
+    top_sel: &[String],
+    decode_times: bool,
+    nodata: Option<f32>,
+    require_pinned: bool,
+    open_zarr: F,
+) -> Result<NativeResolvedAssets, TilerError>
+where
+    F: Fn(
+            Arc<cogzilla_io::CogStore>,
+            String,
+            Option<String>,
+            Option<String>,
+            Vec<String>,
+            Option<u64>,
+            bool,
+            Option<Vec<String>>,
+            bool,
+        ) -> Fut
+        + Clone,
+    Fut: std::future::Future<Output = Result<Arc<NativeOpenedZarrAsset>, TilerError>>,
+{
+    let futs = slots.into_iter().map(|slot| {
+        let store_c = Arc::clone(store);
+        let top_var = top_variable.map(str::to_string);
+        let top_grp = top_group.map(str::to_string);
+        let top_s = top_sel.to_vec();
+        let open_z = open_zarr.clone();
+        Box::pin(async move {
+            match slot.meta.format {
+                AssetFormat::Cog => open_stac_cog_asset(
+                    &store_c, &slot.meta, slot.item_rpc, slot.sidecar.as_deref(), nodata,
+                )
+                .await
+                .map(NativeStacAsset::Cog),
+                AssetFormat::Zarr => {
+                    let (v, g, s, bidx, ch) = resolve_stac_zarr_open_params(
+                        &slot.meta, slot.slot_opt, top_var, top_grp, top_s, slot.cube_hint,
+                    );
+                    open_z(store_c, slot.meta.href, v, g, s, bidx, decode_times, ch, require_pinned)
+                        .await
+                        .map(NativeStacAsset::Zarr)
+                }
+            }
+        })
+    });
+    Ok(NativeResolvedAssets::from_vec(
+        Box::pin(futures_util::future::try_join_all(futs)).await?,
+    ))
+}
+
 /// Open and resolve STAC assets for a single item using `open_zarr` for Zarr assets.
 #[allow(clippy::too_many_arguments)]
 pub async fn resolve_stac_assets_with_zarr<F, Fut>(
@@ -424,7 +455,7 @@ where
 {
     let names = crate::stac::item::select_stac_asset_names(item, requested_assets, expr_raw)?;
     let cube_hint = (!item.cube_data_variables.is_empty()).then(|| item.cube_data_variables.clone());
-    let mut futs = Vec::with_capacity(names.len());
+    let mut slots = Vec::with_capacity(names.len());
     for (idx, name) in names.iter().enumerate() {
         let meta = item
             .assets
@@ -436,37 +467,20 @@ where
                 ))
             })?
             .clone();
-        let store_c = Arc::clone(store);
-        let slot_opt = slot_zarr_opts.get(idx).cloned().unwrap_or_default();
-        let top_var = top_variable.map(str::to_string);
-        let top_grp = top_group.map(str::to_string);
-        let top_s = top_sel.to_vec();
-        let cube_h = cube_hint.clone();
-        let item_rpc = item.item_rpc.clone();
-        let sidecar = item.rpc_sidecar_href.clone();
-        let open_z = open_zarr.clone();
-        futs.push(Box::pin(async move {
-            match meta.format {
-                crate::stac::item::AssetFormat::Cog => {
-                    open_stac_cog_asset(&store_c, &meta, item_rpc, sidecar.as_deref(), nodata)
-                        .await
-                        .map(NativeStacAsset::Cog)
-                }
-                crate::stac::item::AssetFormat::Zarr => {
-                    let (v, g, s, bidx, ch) =
-                        resolve_stac_zarr_open_params(&meta, slot_opt, top_var, top_grp, top_s, cube_h);
-                    open_z(store_c, meta.href, v, g, s, bidx, decode_times, ch, require_pinned)
-                        .await
-                        .map(NativeStacAsset::Zarr)
-                }
-            }
-        }));
+        slots.push(NativeOpenSlot {
+            meta,
+            slot_opt: slot_zarr_opts.get(idx).cloned().unwrap_or_default(),
+            cube_hint: cube_hint.clone(),
+            item_rpc: item.item_rpc.clone(),
+            sidecar: item.rpc_sidecar_href.clone(),
+        });
     }
-    let resolved =
-        NativeResolvedAssets::from_vec(Box::pin(futures_util::future::try_join_all(futs)).await?);
-    let rewritten_expr = expr_raw
-        .map(|e| crate::stac::item::rewrite_stac_expr(e, &names))
-        .transpose()?;
+    let resolved = open_native_slots_with_zarr(
+        store, slots, top_variable, top_group, top_sel, decode_times, nodata, require_pinned,
+        open_zarr,
+    )
+    .await?;
+    let rewritten_expr = expr_raw.map(|e| crate::stac::item::rewrite_stac_expr(e, &names)).transpose()?;
     Ok((names, resolved, rewritten_expr))
 }
 
@@ -499,7 +513,7 @@ where
         + Clone,
     Fut: std::future::Future<Output = Result<Arc<NativeOpenedZarrAsset>, TilerError>>,
 {
-    let mut futs = Vec::with_capacity(plan.selections.len());
+    let mut slots = Vec::with_capacity(plan.selections.len());
     for sel in &plan.selections {
         let item = &items[sel.epoch_1based - 1];
         let meta = item
@@ -512,33 +526,19 @@ where
                 ))
             })?
             .clone();
-        let cube_hint = (!item.cube_data_variables.is_empty()).then(|| item.cube_data_variables.clone());
-        let store_c = Arc::clone(store);
-        let slot_opt = sel.zarr_opts.clone();
-        let top_var = top_variable.map(str::to_string);
-        let top_grp = top_group.map(str::to_string);
-        let top_s = top_sel.to_vec();
-        let open_z = open_zarr.clone();
-        futs.push(Box::pin(async move {
-            match meta.format {
-                crate::stac::item::AssetFormat::Cog => {
-                    open_stac_cog_asset(&store_c, &meta, None, None, nodata)
-                        .await
-                        .map(NativeStacAsset::Cog)
-                }
-                crate::stac::item::AssetFormat::Zarr => {
-                    let (v, g, s, bidx, ch) =
-                        resolve_stac_zarr_open_params(&meta, slot_opt, top_var, top_grp, top_s, cube_hint);
-                    open_z(store_c, meta.href, v, g, s, bidx, decode_times, ch, require_pinned)
-                        .await
-                        .map(NativeStacAsset::Zarr)
-                }
-            }
-        }));
+        slots.push(NativeOpenSlot {
+            meta,
+            slot_opt: sel.zarr_opts.clone(),
+            cube_hint: (!item.cube_data_variables.is_empty()).then(|| item.cube_data_variables.clone()),
+            item_rpc: None,
+            sidecar: None,
+        });
     }
-    Ok(NativeResolvedAssets::from_vec(
-        Box::pin(futures_util::future::try_join_all(futs)).await?,
-    ))
+    open_native_slots_with_zarr(
+        store, slots, top_variable, top_group, top_sel, decode_times, nodata, require_pinned,
+        open_zarr,
+    )
+    .await
 }
 
 /// Finalize a multi-epoch expression and expand [`NativeStacAsset`] slots when band expansion applies.
@@ -554,22 +554,14 @@ pub fn finalize_multi_epoch_expr_native(
     }
     let tiler_assets: Vec<_> = assets.iter().map(NativeStacAsset::to_tiler_asset).collect();
     let (_, slot_bands, rw, descs) = crate::stac::finalize_multi_epoch_expr(
-        items,
-        plan,
-        tiler_assets,
-        expr_raw,
-        asset_as_band,
+        items, plan, tiler_assets, expr_raw, asset_as_band,
     )?;
     if slot_bands.is_none() {
         return Ok((assets, None, rw, descs));
     }
     let mut expanded = Vec::with_capacity(descs.len());
     for (sel, asset) in plan.selections.iter().zip(assets) {
-        let count = match &sel.explicit_bidx {
-            Some(b) => b.len(),
-            None if asset_as_band => 1,
-            None => asset.band_count().max(1) as usize,
-        };
+        let count = selection_slot_count(sel, asset.band_count(), asset_as_band);
         expanded.extend(std::iter::repeat_n(asset, count));
     }
     Ok((expanded, slot_bands, rw, descs))

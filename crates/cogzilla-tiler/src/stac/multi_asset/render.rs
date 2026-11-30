@@ -17,12 +17,14 @@ use crate::cog::{BandRequest, TilerContext, needs_source_unscale};
 use crate::error::TilerError;
 use crate::ortho::OrthoOptions;
 use crate::stac::assets::StacRasterAsset;
+use crate::stac::server_render::target_grid_asset_index;
 
 use super::dem::{eval_dem_planes, try_render_all_cog_dem};
 use super::encode::{EvaluatedPlanes, encode_raw_or_npy, encode_visual_rgba};
 use super::pansharpen::render_pansharpen_strips;
 use super::{
-    collect_needed_bands, resolve_expr_footprint_mask, sample_slot_plane, sample_slot_plane_mode,
+    apply_bool_mask_nan, collect_needed_bands, crop_2d_f32, pad_bbox_for_halo,
+    resolve_expr_footprint_mask, sample_slot_plane, sample_slot_plane_mode, slot_band_at,
 };
 
 /// Render a multi-asset request where each slot in `cogs` selects a specific 1-based band
@@ -47,30 +49,9 @@ pub async fn render_multi_asset_bbox<S: CogBlockStore>(
     return_mask: bool,
     unscale: bool,
 ) -> Result<Bytes, TilerError> {
-    let w = (width as usize).clamp(1, 4096);
-    let h = (height as usize).clamp(1, 4096);
-    if let Some(pm) = poly_mask {
-        pm.check_work_budget(w.saturating_mul(h))
-            .map_err(|e| TilerError::PayloadTooLarge(e.to_string()))?;
-    }
-    render_mixed_grid_bbox_with_ortho(
-        ctx,
-        cogs,
-        bbox,
-        dst_crs,
-        native_preview,
-        w,
-        h,
-        poly_mask,
-        bands,
-        resample,
-        format,
-        nodata_override,
-        custom_lut,
-        color_formula,
-        return_mask,
-        unscale,
-        Some(asset_bands),
+    render_multi_asset_bbox_with_ortho(
+        ctx, cogs, asset_bands, bbox, dst_crs, native_preview, width, height, poly_mask, bands,
+        resample, format, nodata_override, custom_lut, color_formula, return_mask, unscale,
         &OrthoOptions::default(),
     )
     .await
@@ -97,31 +78,10 @@ pub async fn render_multi_asset_bbox_with_ortho<S: CogBlockStore>(
     unscale: bool,
     ortho: &OrthoOptions,
 ) -> Result<Bytes, TilerError> {
-    let w = (width as usize).clamp(1, 4096);
-    let h = (height as usize).clamp(1, 4096);
-    if let Some(pm) = poly_mask {
-        pm.check_work_budget(w.saturating_mul(h))
-            .map_err(|e| TilerError::PayloadTooLarge(e.to_string()))?;
-    }
     render_mixed_grid_bbox_with_ortho(
-        ctx,
-        cogs,
-        bbox,
-        dst_crs,
-        native_preview,
-        w,
-        h,
-        poly_mask,
-        bands,
-        resample,
-        format,
-        nodata_override,
-        custom_lut,
-        color_formula,
-        return_mask,
-        unscale,
-        Some(asset_bands),
-        ortho,
+        ctx, cogs, bbox, dst_crs, native_preview, width as usize, height as usize, poly_mask, bands,
+        resample, format, nodata_override, custom_lut, color_formula, return_mask, unscale,
+        Some(asset_bands), ortho,
     )
     .await
 }
@@ -149,24 +109,8 @@ pub async fn render_mixed_grid_bbox_with_ortho<S: CogBlockStore>(
 ) -> Result<Bytes, TilerError> {
     let assets: Vec<StacRasterAsset> = cogs.iter().cloned().map(StacRasterAsset::Cog).collect();
     render_mixed_raster_bbox_with_ortho(
-        ctx,
-        &assets,
-        bbox,
-        dst_crs,
-        native_preview,
-        w,
-        h,
-        poly_mask,
-        bands,
-        resample,
-        format,
-        nodata_override,
-        custom_lut,
-        color_formula,
-        return_mask,
-        unscale,
-        asset_bands,
-        ortho,
+        ctx, &assets, bbox, dst_crs, native_preview, w, h, poly_mask, bands, resample, format,
+        nodata_override, custom_lut, color_formula, return_mask, unscale, asset_bands, ortho,
     )
     .await
 }
@@ -203,44 +147,15 @@ pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore>(
     }
 
     if let Some(bytes) = try_render_all_cog_dem(
-        ctx,
-        assets,
-        bbox,
-        dst_crs,
-        native_preview,
-        w,
-        h,
-        poly_mask,
-        bands,
-        resample,
-        format,
-        nodata_override,
-        custom_lut,
-        color_formula,
-        return_mask,
-        unscale,
-        asset_bands,
-        ortho,
+        ctx, assets, bbox, dst_crs, native_preview, w, h, poly_mask, bands, resample, format,
+        nodata_override, custom_lut, color_formula, return_mask, unscale, asset_bands, ortho,
     )
     .await?
     {
         return Ok(bytes);
     }
 
-    // When `native_preview` is requested on a mixed-grid multi-COG / STAC composite, sample all
-    // assets into the anchor asset's (`assets[0]`, or `PAN` for pansharpen) native CRS and native
-    // full-resolution bounds so output pixels match the native GeoTIFF georeferencing header.
-    let grid_idx = match bands {
-        BandRequest::Pansharpen {
-            bands_1based,
-            band_count,
-            ..
-        } if assets.len() > 1 => {
-            let last_idx = usize::from(*band_count).saturating_sub(1).min(4);
-            usize::from(bands_1based[last_idx].saturating_sub(1)).min(assets.len() - 1)
-        }
-        _ => 0,
-    };
+    let grid_idx = target_grid_asset_index(assets.len(), bands);
     let native_crs_owned;
     let (eff_bbox, eff_crs) = if native_preview && !assets.is_empty() {
         match &assets[grid_idx] {
@@ -260,14 +175,13 @@ pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore>(
                 let max_y = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
                 ([min_x, min_y, max_x, max_y], &native_crs_owned)
             }
-            StacRasterAsset::Zarr(z0) => {
-                if let Some((zb, zcrs)) = z0.native_grid() {
+            StacRasterAsset::Zarr(z0) => match z0.native_grid() {
+                Some((zb, zcrs)) => {
                     native_crs_owned = zcrs;
                     (zb, &native_crs_owned)
-                } else {
-                    (bbox, dst_crs)
                 }
-            }
+                None => (bbox, dst_crs),
+            },
         }
     } else {
         (bbox, dst_crs)
@@ -276,41 +190,17 @@ pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore>(
     let needed = collect_needed_bands(bands, assets.len() as u16)?;
 
     if let BandRequest::Pansharpen {
-        bands_1based,
-        band_count,
-        params,
-        ms_resample,
-        rescale_min,
-        rescale_max,
+        bands_1based, band_count, params, ms_resample, rescale_min, rescale_max,
     } = bands
     {
         if !assets.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
-            return Err(TilerError::BadRequest(
-                "pansharpen algorithm requires COG assets".into(),
-            ));
+            return Err(TilerError::BadRequest("pansharpen algorithm requires COG assets".into()));
         }
         let cogs: Vec<Arc<OpenedCog>> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
         return render_pansharpen_strips(
-            ctx,
-            &cogs,
-            asset_bands,
-            eff_bbox,
-            eff_crs,
-            w,
-            h,
-            poly_mask,
-            bands_1based,
-            *band_count,
-            params,
-            *ms_resample,
-            resample,
-            *rescale_min,
-            *rescale_max,
-            format,
-            nodata_override,
-            color_formula,
-            return_mask,
-            unscale,
+            ctx, &cogs, asset_bands, eff_bbox, eff_crs, w, h, poly_mask, bands_1based, *band_count,
+            params, *ms_resample, resample, *rescale_min, *rescale_max, format, nodata_override,
+            color_formula, return_mask, unscale,
         )
         .await;
     }
@@ -324,9 +214,7 @@ pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore>(
         _ => None,
     };
     let speckle_cfg = match bands {
-        BandRequest::Speckle {
-            algorithm, post, ..
-        } => {
+        BandRequest::Speckle { algorithm, post, .. } => {
             let filter_alg = if post.is_some() && algorithm.to_db() {
                 algorithm.with_to_db(false)
             } else {
@@ -338,16 +226,12 @@ pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore>(
     };
     let dem_halo = match bands {
         BandRequest::Dem { algorithm, .. } => {
-            let step_x = ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64))
-                .abs()
-                .max(1e-12);
+            let step_x = ((eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64)).abs().max(1e-12);
             let resolved = algorithm.resolve_for_pixel_size(step_x);
             Some((resolved, resolved.halo_pixels().max(1) as usize))
         }
         _ => None,
     };
-    let dem_poly_keep = dem_halo
-        .and_then(|_| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)));
     let expr_halo = match bands {
         BandRequest::CustomExpr { .. }
         | BandRequest::CustomExprRgb { .. }
@@ -355,181 +239,62 @@ pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore>(
         _ => 0,
     };
     let spatial_halo = speckle_cfg.map_or(expr_halo, |(h, _)| h);
-    let halo_poly_keep = (spatial_halo > 0)
+    let any_halo = spatial_halo.max(dem_halo.map_or(0, |(_, h)| h));
+    let halo_poly_keep = (any_halo > 0)
         .then(|| poly_mask.map(|pm| pm.rasterize_all_touched(w, h, eff_bbox, eff_crs)))
         .flatten();
 
-    if let BandRequest::ComplexCoherence {
-        bands_1based,
-        window,
-        ..
-    } = bands
-    {
+    if let BandRequest::ComplexCoherence { bands_1based, window, .. } = bands {
         let halo = usize::from(*window) / 2;
-        let step_x = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
-        let step_y = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
-        let pad_bbox = [
-            eff_bbox[0] - (halo as f64) * step_x,
-            eff_bbox[1] - (halo as f64) * step_y,
-            eff_bbox[2] + (halo as f64) * step_x,
-            eff_bbox[3] + (halo as f64) * step_y,
-        ];
-        let pw = w + 2 * halo;
-        let ph = h + 2 * halo;
+        let (pad_bbox, pw, ph) = pad_bbox_for_halo(eff_bbox, w, h, halo);
         let mut comp_pairs = Vec::with_capacity(2);
         for &b1 in bands_1based {
-            let src_band = asset_bands
-                .and_then(|ab| ab.get((b1 - 1) as usize).copied())
-                .unwrap_or(1);
+            let src_band = slot_band_at(asset_bands, b1);
             let asset = &assets[(b1 - 1) as usize];
             let re = sample_slot_plane_mode(
-                ctx,
-                asset,
-                src_band,
-                pad_bbox,
-                eff_crs,
-                pw,
-                ph,
-                None,
-                resample,
-                nodata_override,
-                return_mask,
-                sub_unscale,
-                ortho,
-                false,
-                Some(cogzilla_raster::ComplexMode::Real),
+                ctx, asset, src_band, pad_bbox, eff_crs, pw, ph, None, resample, nodata_override,
+                return_mask, sub_unscale, ortho, false, Some(cogzilla_raster::ComplexMode::Real),
             )
             .await?;
             let im = sample_slot_plane_mode(
-                ctx,
-                asset,
-                src_band,
-                pad_bbox,
-                eff_crs,
-                pw,
-                ph,
-                None,
-                resample,
-                nodata_override,
-                return_mask,
-                sub_unscale,
-                ortho,
-                false,
-                Some(cogzilla_raster::ComplexMode::Imag),
+                ctx, asset, src_band, pad_bbox, eff_crs, pw, ph, None, resample, nodata_override,
+                return_mask, sub_unscale, ortho, false, Some(cogzilla_raster::ComplexMode::Imag),
             )
             .await?;
             comp_pairs.push((re, im));
         }
         let mut coh = cogzilla_kernel::eval_coherence_plane(
-            &comp_pairs[0].0,
-            &comp_pairs[0].1,
-            &comp_pairs[1].0,
-            &comp_pairs[1].1,
-            w,
-            h,
-            halo,
+            &comp_pairs[0].0, &comp_pairs[0].1, &comp_pairs[1].0, &comp_pairs[1].1, w, h, halo,
         );
         if let Some(pm) = poly_mask {
-            let keep = pm.rasterize_all_touched(w, h, eff_bbox, eff_crs);
-            for (px, &ok) in coh.iter_mut().zip(keep.iter()) {
-                if !ok {
-                    *px = f32::NAN;
-                }
-            }
+            apply_bool_mask_nan(&mut coh, &pm.rasterize_all_touched(w, h, eff_bbox, eff_crs));
         }
         planes.push((0, coh));
     } else {
         for &b1 in &needed {
-            let src_band = asset_bands
-                .and_then(|ab| ab.get((b1 - 1) as usize).copied())
-                .unwrap_or(1);
-            let vals = if spatial_halo > 0 {
-                let step_x = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
-                let step_y = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
-                let pad_bbox = [
-                    eff_bbox[0] - (spatial_halo as f64) * step_x,
-                    eff_bbox[1] - (spatial_halo as f64) * step_y,
-                    eff_bbox[2] + (spatial_halo as f64) * step_x,
-                    eff_bbox[3] + (spatial_halo as f64) * step_y,
-                ];
-                let pw = w + 2 * spatial_halo;
-                let ph = h + 2 * spatial_halo;
+            let src_band = slot_band_at(asset_bands, b1);
+            let vals = if any_halo > 0 {
+                let (pad_bbox, pw, ph) = pad_bbox_for_halo(eff_bbox, w, h, any_halo);
                 let padded = sample_slot_plane(
-                    ctx,
-                    &assets[(b1 - 1) as usize],
-                    src_band,
-                    pad_bbox,
-                    eff_crs,
-                    pw,
-                    ph,
-                    None,
-                    resample,
-                    nodata_override,
-                    return_mask,
-                    sub_unscale,
-                    ortho,
-                    false,
+                    ctx, &assets[(b1 - 1) as usize], src_band, pad_bbox, eff_crs, pw, ph, None,
+                    resample, nodata_override, return_mask, sub_unscale, ortho, false,
                 )
                 .await?;
                 if let Some((_, filter_alg)) = speckle_cfg {
                     let mut filtered =
                         cogzilla_kernel::speckle_filter_plane(&padded, w, h, filter_alg);
                     if let Some(ref keep) = halo_poly_keep {
-                        for (px, &ok) in filtered.iter_mut().zip(keep.iter()) {
-                            if !ok {
-                                *px = f32::NAN;
-                            }
-                        }
+                        apply_bool_mask_nan(&mut filtered, keep);
                     }
                     filtered
                 } else {
                     padded
                 }
-            } else if let Some((_, halo)) = dem_halo {
-                let step_x = (eff_bbox[2] - eff_bbox[0]) / (w.max(1) as f64);
-                let step_y = (eff_bbox[3] - eff_bbox[1]) / (h.max(1) as f64);
-                let pad_bbox = [
-                    eff_bbox[0] - (halo as f64) * step_x,
-                    eff_bbox[1] - (halo as f64) * step_y,
-                    eff_bbox[2] + (halo as f64) * step_x,
-                    eff_bbox[3] + (halo as f64) * step_y,
-                ];
-                let pw = w + 2 * halo;
-                let ph = h + 2 * halo;
-                sample_slot_plane(
-                    ctx,
-                    &assets[(b1 - 1) as usize],
-                    src_band,
-                    pad_bbox,
-                    eff_crs,
-                    pw,
-                    ph,
-                    None,
-                    resample,
-                    nodata_override,
-                    return_mask,
-                    sub_unscale,
-                    ortho,
-                    false,
-                )
-                .await?
             } else {
                 sample_slot_plane_mode(
-                    ctx,
-                    &assets[(b1 - 1) as usize],
-                    src_band,
-                    eff_bbox,
-                    eff_crs,
-                    w,
-                    h,
-                    poly_mask,
-                    resample,
-                    nodata_override,
-                    return_mask,
-                    sub_unscale,
-                    ortho,
-                    native_preview && assets.len() == 1,
-                    slot_complex_mode,
+                    ctx, &assets[(b1 - 1) as usize], src_band, eff_bbox, eff_crs, w, h, poly_mask,
+                    resample, nodata_override, return_mask, sub_unscale, ortho,
+                    native_preview && assets.len() == 1, slot_complex_mode,
                 )
                 .await?
             };
@@ -537,111 +302,61 @@ pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore>(
         }
     }
 
-    let prog_needs_mask =
-        |p: &ExprProgram| p.used_bands.is_empty() || p.contains_where();
+    let prog_needs_mask = |p: &ExprProgram| p.used_bands.is_empty() || p.contains_where();
     let mut single_cog_masks: Vec<(usize, Vec<bool>)> = Vec::new();
-    let one_prog = ExprProgram::compile("1").map_err(TilerError::BadRequest)?;
     let mask_band = BandRequest::CustomExpr {
-        prog: one_prog,
+        prog: ExprProgram::compile("1").map_err(TilerError::BadRequest)?,
         rescale: (0.0, 1.0),
         colormap: ColormapName::Grayscale,
     };
     let mut expr_valid_mask: Option<Vec<bool>> = None;
     let mut expr_rgb_masks: [Option<Vec<bool>>; 3] = [None, None, None];
     let mut expr_multi_masks: Vec<Option<Vec<bool>>> = Vec::new();
-    match bands {
-        BandRequest::CustomExpr { prog, .. } if prog_needs_mask(prog) => {
-            expr_valid_mask = Some(
-                resolve_expr_footprint_mask(
-                    ctx,
-                    assets,
-                    prog,
-                    eff_bbox,
-                    eff_crs,
-                    w,
-                    h,
-                    poly_mask,
-                    &mask_band,
-                    ortho,
-                    &mut single_cog_masks,
-                )
-                .await?,
-            );
-        }
-        BandRequest::CustomExprRgb { progs, .. } => {
-            for c_idx in 0..3 {
-                if !prog_needs_mask(&progs[c_idx]) {
-                    continue;
-                }
-                expr_rgb_masks[c_idx] = Some(
+    let expr_progs: &[ExprProgram] = match bands {
+        BandRequest::CustomExpr { prog, .. } => std::slice::from_ref(prog),
+        BandRequest::CustomExprRgb { progs, .. } => progs.as_slice(),
+        BandRequest::CustomExprMulti { progs } => progs.as_slice(),
+        _ => &[],
+    };
+    if !expr_progs.is_empty() {
+        let mut resolved = Vec::with_capacity(expr_progs.len());
+        for prog in expr_progs {
+            if prog_needs_mask(prog) {
+                resolved.push(Some(
                     resolve_expr_footprint_mask(
-                        ctx,
-                        assets,
-                        &progs[c_idx],
-                        eff_bbox,
-                        eff_crs,
-                        w,
-                        h,
-                        poly_mask,
-                        &mask_band,
-                        ortho,
+                        ctx, assets, prog, eff_bbox, eff_crs, w, h, poly_mask, &mask_band, ortho,
                         &mut single_cog_masks,
                     )
                     .await?,
-                );
+                ));
+            } else {
+                resolved.push(None);
             }
         }
-        BandRequest::CustomExprMulti { progs } => {
-            expr_multi_masks.resize_with(progs.len(), || None);
-            for (p_idx, prog) in progs.iter().enumerate() {
-                if !prog_needs_mask(prog) {
-                    continue;
+        match bands {
+            BandRequest::CustomExpr { .. } => expr_valid_mask = resolved.into_iter().next().flatten(),
+            BandRequest::CustomExprRgb { .. } => {
+                for (dst, src) in expr_rgb_masks.iter_mut().zip(resolved) {
+                    *dst = src;
                 }
-                expr_multi_masks[p_idx] = Some(
-                    resolve_expr_footprint_mask(
-                        ctx,
-                        assets,
-                        prog,
-                        eff_bbox,
-                        eff_crs,
-                        w,
-                        h,
-                        poly_mask,
-                        &mask_band,
-                        ortho,
-                        &mut single_cog_masks,
-                    )
-                    .await?,
-                );
             }
+            BandRequest::CustomExprMulti { .. } => expr_multi_masks = resolved,
+            _ => {}
         }
-        _ => {}
     }
 
     let get_plane = |b1: u16| -> &[f32] {
-        planes
-            .iter()
-            .find(|(k, _)| *k == b1)
-            .map(|(_, v)| v.as_slice())
-            .unwrap()
+        planes.iter().find(|(k, _)| *k == b1).map(|(_, v)| v.as_slice()).unwrap()
     };
 
     let (dem_derived, dem_shaded_rgba) = eval_dem_planes(
-        bands,
-        &get_plane,
-        dem_halo,
-        dem_poly_keep.as_deref(),
-        eff_bbox,
-        eff_crs,
-        w,
-        h,
-        custom_lut,
+        bands, &get_plane, dem_halo,
+        dem_halo.and(halo_poly_keep.as_deref()),
+        eff_bbox, eff_crs, w, h, custom_lut,
     );
 
     let terrain_math: Option<Vec<f32>> = match bands {
-        BandRequest::Terrain {
-            math: Some(prog), ..
-        } => {
+        BandRequest::Terrain { math: Some(prog), .. } => {
             let inputs: Vec<&[f32]> = prog.used_bands.iter().map(|&b| get_plane(b)).collect();
             let mut vals = vec![0.0f32; inputs.len()];
             Some(
@@ -651,9 +366,10 @@ pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore>(
                             *v = plane[i];
                         }
                         if vals.iter().any(|v| v.is_nan()) {
-                            return f32::NAN;
+                            f32::NAN
+                        } else {
+                            cogzilla_kernel::band_math_nan_to_num(prog.eval(&vals))
                         }
-                        cogzilla_kernel::band_math_nan_to_num(prog.eval(&vals))
                     })
                     .collect(),
             )
@@ -662,15 +378,9 @@ pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore>(
     };
 
     let speckle_outputs: Option<Vec<Vec<f32>>> = match bands {
-        BandRequest::Speckle {
-            bands_1based,
-            post,
-            ..
-        } => {
-            let input_planes: Vec<Vec<f32>> = bands_1based
-                .iter()
-                .map(|&b1| get_plane(b1).to_vec())
-                .collect();
+        BandRequest::Speckle { bands_1based, post, .. } => {
+            let input_planes: Vec<Vec<f32>> =
+                bands_1based.iter().map(|&b1| get_plane(b1).to_vec()).collect();
             Some(match post {
                 Some(expr) => cogzilla_kernel::apply_speckle_post_planes(&input_planes, *expr, false),
                 None => input_planes,
@@ -680,77 +390,48 @@ pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore>(
         _ => None,
     };
 
-    let eval_expr_halo_plane =
-        |prog: &ExprProgram, valid_mask: Option<&[bool]>| -> Vec<f32> {
-            let hp = prog.halo_pixels();
-            let fw = w + 2 * hp;
-            let fh = h + 2 * hp;
-            let pw = w + 2 * expr_halo;
-            let mut out_plane = vec![f32::NAN; w * h];
-            if hp == expr_halo {
-                let p_refs: Vec<&[f32]> = prog.used_bands.iter().map(|&b| get_plane(b)).collect();
-                prog.eval_plane_with_halo(&p_refs, fw, fh, &mut out_plane);
-            } else {
-                let margin = expr_halo - hp;
-                let cropped: Vec<Vec<f32>> = prog
-                    .used_bands
-                    .iter()
-                    .map(|&b| {
-                        let src = get_plane(b);
-                        let mut buf = Vec::with_capacity(fw * fh);
-                        for y in 0..fh {
-                            let off = (y + margin) * pw + margin;
-                            buf.extend_from_slice(&src[off..off + fw]);
+    let custom_expr_halo_outs: Option<Vec<Vec<f32>>> = if expr_halo > 0 && !expr_progs.is_empty() {
+        let pw = w + 2 * expr_halo;
+        Some(
+            expr_progs
+                .iter()
+                .enumerate()
+                .map(|(i, prog)| {
+                    let hp = prog.halo_pixels();
+                    let (fw, fh) = (w + 2 * hp, h + 2 * hp);
+                    let mut out_plane = vec![f32::NAN; w * h];
+                    if hp == expr_halo {
+                        let p_refs: Vec<&[f32]> =
+                            prog.used_bands.iter().map(|&b| get_plane(b)).collect();
+                        prog.eval_plane_with_halo(&p_refs, fw, fh, &mut out_plane);
+                    } else {
+                        let margin = expr_halo - hp;
+                        let cropped: Vec<Vec<f32>> = prog
+                            .used_bands
+                            .iter()
+                            .map(|&b| crop_2d_f32(get_plane(b), pw, margin, fw, fh))
+                            .collect();
+                        let p_refs: Vec<&[f32]> = cropped.iter().map(Vec::as_slice).collect();
+                        prog.eval_plane_with_halo(&p_refs, fw, fh, &mut out_plane);
+                    }
+                    let valid_mask = match bands {
+                        BandRequest::CustomExpr { .. } => expr_valid_mask.as_deref(),
+                        BandRequest::CustomExprRgb { .. } => expr_rgb_masks[i].as_deref(),
+                        BandRequest::CustomExprMulti { .. } => {
+                            expr_multi_masks.get(i).and_then(|m| m.as_deref())
                         }
-                        buf
-                    })
-                    .collect();
-                let p_refs: Vec<&[f32]> = cropped.iter().map(Vec::as_slice).collect();
-                prog.eval_plane_with_halo(&p_refs, fw, fh, &mut out_plane);
-            }
-            if let Some(m) = valid_mask {
-                for (px, &ok) in out_plane.iter_mut().zip(m.iter()) {
-                    if !ok {
-                        *px = f32::NAN;
+                        _ => None,
+                    };
+                    if let Some(m) = valid_mask {
+                        apply_bool_mask_nan(&mut out_plane, m);
                     }
-                }
-            }
-            if let Some(ref keep) = halo_poly_keep {
-                for (px, &ok) in out_plane.iter_mut().zip(keep.iter()) {
-                    if !ok {
-                        *px = f32::NAN;
+                    if let Some(ref keep) = halo_poly_keep {
+                        apply_bool_mask_nan(&mut out_plane, keep);
                     }
-                }
-            }
-            out_plane
-        };
-
-    let custom_expr_halo_outs: Option<Vec<Vec<f32>>> = if expr_halo > 0 {
-        match bands {
-            BandRequest::CustomExpr { prog, .. } => {
-                Some(vec![eval_expr_halo_plane(prog, expr_valid_mask.as_deref())])
-            }
-            BandRequest::CustomExprRgb { progs, .. } => Some(
-                progs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| eval_expr_halo_plane(p, expr_rgb_masks[i].as_deref()))
-                    .collect(),
-            ),
-            BandRequest::CustomExprMulti { progs } => Some(
-                progs
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        eval_expr_halo_plane(
-                            p,
-                            expr_multi_masks.get(i).and_then(|m| m.as_deref()),
-                        )
-                    })
-                    .collect(),
-            ),
-            _ => None,
-        }
+                    out_plane
+                })
+                .collect(),
+        )
     } else {
         None
     };
@@ -772,14 +453,6 @@ pub async fn render_mixed_raster_bbox_with_ortho<S: CogBlockStore>(
     }
 
     encode_visual_rgba(
-        ctx,
-        bands,
-        &ev,
-        w,
-        h,
-        format,
-        custom_lut,
-        color_formula,
-        return_mask,
+        ctx, bands, &ev, w, h, format, custom_lut, color_formula, return_mask,
     )
 }

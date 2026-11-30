@@ -17,6 +17,8 @@ use crate::multi_cog::cogs_share_base_grid;
 use crate::ortho::OrthoOptions;
 use crate::stac::assets::StacRasterAsset;
 
+use super::{apply_bool_mask_nan, slot_band_at};
+
 /// When all assets are COGs and `bands` is `BandRequest::Dem`, delegate directly to
 /// [`render_bbox_impl_with_ortho`] after validating and remapping band indices.
 #[allow(clippy::too_many_arguments)]
@@ -57,11 +59,7 @@ pub(super) async fn try_render_all_cog_dem<S: CogBlockStore>(
 
     let max_b = assets.len() as u16;
     let cogs: Vec<Arc<OpenedCog>> = assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
-    let slot_band = |slot: u16| {
-        asset_bands
-            .and_then(|ab| ab.get((slot - 1) as usize).copied())
-            .unwrap_or(1)
-    };
+    let slot_band = |slot: u16| slot_band_at(asset_bands, slot);
     let wanted: Vec<u16> = math
         .as_ref()
         .map_or_else(|| vec![*band_1based], |prog| prog.used_bands.clone());
@@ -279,20 +277,10 @@ pub(super) fn eval_dem_planes<'a>(
         (None, Some(rgba_out))
     } else if resolved.is_horizon() {
         let mut out = cogzilla_kernel::eval_horizon_plane(
-            &base,
-            w,
-            h,
-            halo,
-            dx as f32,
-            dy as f32,
-            resolved,
+            &base, w, h, halo, dx as f32, dy as f32, resolved,
         );
         if let Some(keep) = dem_poly_keep {
-            for (px, &ok) in out.iter_mut().zip(keep.iter()) {
-                if !ok {
-                    *px = f32::NAN;
-                }
-            }
+            apply_bool_mask_nan(&mut out, keep);
         }
         (Some(out), None)
     } else if let DemAlgorithm::Tpi {
@@ -308,11 +296,7 @@ pub(super) fn eval_dem_planes<'a>(
             }
         }
         if let Some(keep) = dem_poly_keep {
-            for (px, &ok) in out.iter_mut().zip(keep.iter()) {
-                if !ok {
-                    *px = f32::NAN;
-                }
-            }
+            apply_bool_mask_nan(&mut out, keep);
         }
         (Some(out), None)
     } else {
