@@ -2,6 +2,8 @@
 //! burned onto the pixel grid by GDAL's all-touched rule, a coverage fraction per pixel
 //! from the same polygon burned on a finer grid, and coverage-weighted statistics.
 
+use cogzilla_zonal::band_stats::{BandHistogram, BandStats, StatCount, StatScalar};
+use cogzilla_zonal::histogram::{AscendingBins, HistDtype, bin_edges};
 use serde_json::{Value, json};
 
 /// A ring in pixel coordinates: `x` to the right, `y` down, one unit per pixel.
@@ -50,23 +52,6 @@ pub fn shape_cover_counts(
         return Err(too_much());
     }
     let s = scale as f64;
-    let mut burned = shape.points.len() as u64;
-    let rings = polygons.iter().flatten().map(|ring| (ring, true));
-    for (ring, closed) in rings.chain(shape.lines.iter().map(|line| (line, false))) {
-        let closing =
-            ring.first().zip(ring.last()).filter(|(a, b)| closed && a != b).map(|(a, b)| [*b, *a]);
-        for pair in ring.windows(2).map(|p| [p[0], p[1]]).chain(closing) {
-            let across =
-                (pair[0].0 * s).clamp(0.0, fw as f64) - (pair[1].0 * s).clamp(0.0, fw as f64);
-            let down =
-                (pair[0].1 * s).clamp(0.0, fh as f64) - (pair[1].1 * s).clamp(0.0, fh as f64);
-            let cells = across.abs() + 2.0 * down.abs() + 2.0;
-            burned = burned.saturating_add(if cells.is_finite() { cells as u64 } else { 0 });
-        }
-    }
-    if burned > MAX_EDGE_CELLS {
-        return Err(too_much());
-    }
     let fine: Vec<Vec<Ring>> = polygons
         .iter()
         .map(|rings| {
@@ -83,22 +68,29 @@ pub fn shape_cover_counts(
                 .collect()
         })
         .collect();
+    let fine_lines: Vec<Ring> = shape
+        .lines
+        .iter()
+        .map(|line| line.iter().map(|&(x, y)| (x * s, y * s)).collect())
+        .collect();
 
-    let mut edge_cells: Vec<(u32, u32)> = Vec::new();
-    for ring in fine.iter().flatten() {
+    let mut burned = shape.points.len() as u64;
+    for ring in fine.iter().flatten().chain(&fine_lines) {
         for pair in ring.windows(2) {
-            burn_line(pair[0], pair[1], fw as i64, fh as i64, &mut edge_cells);
+            let across = pair[0].0.clamp(0.0, fw as f64) - pair[1].0.clamp(0.0, fw as f64);
+            let down = pair[0].1.clamp(0.0, fh as f64) - pair[1].1.clamp(0.0, fh as f64);
+            let cells = across.abs() + 2.0 * down.abs() + 2.0;
+            burned = burned.saturating_add(if cells.is_finite() { cells as u64 } else { 0 });
         }
     }
-    for line in &shape.lines {
-        for pair in line.windows(2) {
-            burn_line(
-                (pair[0].0 * s, pair[0].1 * s),
-                (pair[1].0 * s, pair[1].1 * s),
-                fw as i64,
-                fh as i64,
-                &mut edge_cells,
-            );
+    if burned > MAX_EDGE_CELLS {
+        return Err(too_much());
+    }
+
+    let mut edge_cells: Vec<(u32, u32)> = Vec::new();
+    for ring in fine.iter().flatten().chain(&fine_lines) {
+        for pair in ring.windows(2) {
+            burn_line(pair[0], pair[1], fw as i64, fh as i64, &mut edge_cells);
         }
     }
     for &(x, y) in &shape.points {
@@ -296,69 +288,6 @@ impl Default for StatsOptions {
     }
 }
 
-fn histogram(sorted: &[f64], bins: &Bins, range: Option<(f64, f64)>) -> (Vec<u64>, Vec<f64>) {
-    let edges: Vec<f64> = match bins {
-        Bins::Edges(edges) => edges.clone(),
-        Bins::Count(n) => {
-            let data_min_max = sorted.first().zip(sorted.last()).map(|(&a, &b)| (a, b));
-            cogzilla_zonal::histogram::bin_edges(
-                *n,
-                None,
-                range,
-                data_min_max,
-                cogzilla_zonal::histogram::HistDtype::Float64,
-            )
-        }
-    };
-    let n = edges.len().saturating_sub(1);
-    let mut counts = vec![0u64; n];
-    if n == 0 {
-        return (counts, edges);
-    }
-    let mut binner = cogzilla_zonal::histogram::AscendingBins::new(&edges);
-    for &v in sorted {
-        if let Some(bin) = binner.bin_of(v) {
-            counts[bin] += 1;
-        }
-    }
-    (counts, edges)
-}
-
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
-}
-
-const MAX_COUNTED_RANGE: f64 = (1 << 20) as f64;
-
-fn sort_by_value(pairs: &mut Vec<(f64, f32)>) {
-    let (mut lo, mut hi, mut whole) = (f64::INFINITY, f64::NEG_INFINITY, true);
-    for &(v, _) in pairs.iter() {
-        lo = lo.min(v);
-        hi = hi.max(v);
-        whole &= v.fract() == 0.0 && v.to_bits() != (-0.0f64).to_bits();
-    }
-    let range = hi - lo;
-    if !whole || pairs.len() < 1024 || range >= MAX_COUNTED_RANGE || range.is_nan() {
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        return;
-    }
-    let slot = |v: f64| (v - lo) as usize;
-    let mut starts = vec![0usize; slot(hi) + 2];
-    for &(v, _) in pairs.iter() {
-        starts[slot(v) + 1] += 1;
-    }
-    for i in 1..starts.len() {
-        starts[i] += starts[i - 1];
-    }
-    let mut sorted = vec![(0.0, 0.0); pairs.len()];
-    for &pair in pairs.iter() {
-        let at = &mut starts[slot(pair.0)];
-        sorted[*at] = pair;
-        *at += 1;
-    }
-    *pairs = sorted;
-}
-
 pub fn band_statistics(
     values: &[f64],
     coverage: &[f32],
@@ -369,21 +298,20 @@ pub fn band_statistics(
         .iter()
         .zip(coverage)
         .filter(|(v, _)| v.is_finite())
-        .map(|(v, w)| (*v, *w))
+        .map(|(&v, &w)| (v, w))
         .collect();
-    sort_by_value(&mut pairs);
-    let sorted: Vec<f64> = pairs.iter().map(|p| p.0).collect();
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let valid = pairs.len();
-    let covered = coverage.iter().filter(|c| **c != 0.0).count();
+    let covered = coverage.iter().filter(|&&c| c != 0.0).count();
     let valid_percent = if covered == 0 {
         0.0
     } else {
-        round2((valid as f64 / covered as f64).min(1.0) * 100.0)
+        ((valid as f64 / covered as f64).min(1.0) * 100.0 * 100.0).round() / 100.0
     };
 
     let mut keys: Vec<f64> = Vec::new();
     let mut key_counts: Vec<u64> = Vec::new();
-    for &v in &sorted {
+    for &(v, _) in &pairs {
         if keys.last() == Some(&v) {
             *key_counts.last_mut().unwrap_or(&mut 0) += 1;
         } else {
@@ -392,52 +320,68 @@ pub fn band_statistics(
         }
     }
 
-    let integral = sorted.iter().all(|v| v.fract() == 0.0);
-    let number = |v: f64| {
-        if integral && v.fract() == 0.0 && v.abs() < 9.0e15 {
-            json!(v as i64)
-        } else {
-            json!(v)
-        }
-    };
     let histogram = if opts.categorical {
-        let wanted =
-            if opts.categories.is_empty() { keys.clone() } else { opts.categories.clone() };
+        let integral = pairs.iter().all(|(v, _)| v.fract() == 0.0);
+        let wanted = if opts.categories.is_empty() { &keys } else { &opts.categories };
         let counts: Vec<u64> = wanted
             .iter()
             .map(|c| keys.binary_search_by(|k| k.total_cmp(c)).map_or(0, |i| key_counts[i]))
             .collect();
-        json!([counts, wanted.iter().map(|c| number(*c)).collect::<Vec<_>>()])
+        let labels: Vec<Value> = wanted
+            .iter()
+            .map(|&v| {
+                if integral && v.fract() == 0.0 && v.abs() < 9.0e15 {
+                    json!(v as i64)
+                } else {
+                    json!(v)
+                }
+            })
+            .collect();
+        BandHistogram::Categorical(json!([counts, labels]))
     } else {
-        let (counts, edges) = histogram(&sorted, &opts.bins, opts.range);
-        json!([counts, edges])
+        let edges = match &opts.bins {
+            Bins::Edges(e) => e.clone(),
+            Bins::Count(n) => {
+                let min_max = pairs.first().zip(pairs.last()).map(|(a, b)| (a.0, b.0));
+                bin_edges(*n, None, opts.range, min_max, HistDtype::Float64)
+            }
+        };
+        let mut counts = vec![0u64; edges.len().saturating_sub(1)];
+        if !counts.is_empty() {
+            let mut binner = AscendingBins::new(&edges);
+            for &(v, _) in &pairs {
+                if let Some(bin) = binner.bin_of(v) {
+                    counts[bin] += 1;
+                }
+            }
+        }
+        BandHistogram::NumericInt(counts, edges)
     };
 
-    let mut out = serde_json::Map::new();
-    let mut put = |key: &str, value: Value| {
-        out.insert(key.to_string(), value);
+    let mut stats = BandStats {
+        min: None,
+        max: None,
+        mean: None,
+        count: StatCount::Float(0.0),
+        sum: 0.0,
+        std: None,
+        median: None,
+        majority: None,
+        minority: None,
+        unique: StatCount::Float(0.0),
+        valid_percent,
+        masked_pixels: StatCount::Float((values.len() - valid) as f64),
+        valid_pixels: StatCount::Float(valid as f64),
+        percentiles: opts.percentiles.iter().map(|&p| (p as f64, None)).collect(),
+        histogram,
+        categories: None,
+        category_areas: None,
+        area: None,
+        length: None,
+        description: Some(description.to_string()),
     };
-    let percentile_names: Vec<String> =
-        opts.percentiles.iter().map(|p| format!("percentile_{p}")).collect();
     if valid == 0 {
-        for key in ["min", "max", "mean"] {
-            put(key, Value::Null);
-        }
-        put("count", json!(0.0));
-        put("sum", json!(0.0));
-        for key in ["std", "median", "majority", "minority"] {
-            put(key, Value::Null);
-        }
-        put("unique", json!(0.0));
-        put("histogram", histogram);
-        put("valid_percent", json!(valid_percent));
-        put("masked_pixels", json!(values.len() as f64));
-        put("valid_pixels", json!(0.0));
-        put("description", json!(description));
-        for name in &percentile_names {
-            put(name, Value::Null);
-        }
-        return Value::Object(out);
+        return stats.to_json();
     }
 
     let count: f64 = pairs.iter().map(|p| f64::from(p.1)).sum();
@@ -456,63 +400,34 @@ pub fn band_statistics(
     let quantile = |q: f64| -> f64 {
         let target = q * total;
         let at = running.partition_point(|c| f64::from(*c) < target).min(valid - 1);
-        sorted[at]
+        pairs[at].0
     };
 
     let most = key_counts.iter().copied().max().unwrap_or(0);
     let least = key_counts.iter().copied().min().unwrap_or(0);
     let first_with = |n: u64| keys[key_counts.iter().position(|c| *c == n).unwrap_or(0)];
 
-    put("min", json!(sorted[0]));
-    put("max", json!(sorted[valid - 1]));
-    put("mean", json!(mean));
-    put("count", json!(count));
-    put("sum", json!(sum));
-    put("std", json!(variance.sqrt()));
-    put("median", json!(quantile(0.5)));
-    put("majority", json!(first_with(most)));
-    put("minority", json!(first_with(least)));
-    put("unique", json!(keys.len() as f64));
-    put("histogram", histogram);
-    put("valid_percent", json!(valid_percent));
-    put("masked_pixels", json!((values.len() - valid) as f64));
-    put("valid_pixels", json!(valid as f64));
-    put("description", json!(description));
-    for (name, p) in percentile_names.iter().zip(&opts.percentiles) {
-        put(name, json!(quantile(*p as f64 / 100.0)));
-    }
-    Value::Object(out)
+    stats.min = Some(StatScalar::F64(pairs[0].0));
+    stats.max = Some(StatScalar::F64(pairs[valid - 1].0));
+    stats.mean = Some(mean);
+    stats.count = StatCount::Float(count);
+    stats.sum = sum;
+    stats.std = Some(variance.sqrt());
+    stats.median = Some(StatScalar::F64(quantile(0.5)));
+    stats.majority = Some(StatScalar::F64(first_with(most)));
+    stats.minority = Some(StatScalar::F64(first_with(least)));
+    stats.unique = StatCount::Float(keys.len() as f64);
+    stats.percentiles = opts
+        .percentiles
+        .iter()
+        .map(|&p| (p as f64, Some(StatScalar::F64(quantile(p as f64 / 100.0)))))
+        .collect();
+    stats.to_json()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn values_are_counted_into_the_order_a_stable_sort_gives() {
-        let mut state = 7u64;
-        let mut next = || {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-            state >> 33
-        };
-        for (spread, offset) in [(256u64, 0.0), (65_536, -32_768.0), (3, 1e6)] {
-            let pairs: Vec<(f64, f32)> =
-                (0..5000).map(|i| ((next() % spread) as f64 + offset, i as f32)).collect();
-            let (mut counted, mut compared) = (pairs.clone(), pairs);
-            sort_by_value(&mut counted);
-            compared.sort_by(|a, b| a.0.total_cmp(&b.0));
-            assert_eq!(counted, compared, "a spread of {spread}");
-        }
-        for odd in [0.5, -0.0, 1e12] {
-            let mut pairs: Vec<(f64, f32)> =
-                (0..2000).map(|i| (f64::from(i % 7), i as f32)).collect();
-            pairs.push((odd, 9.0));
-            let mut compared = pairs.clone();
-            sort_by_value(&mut pairs);
-            compared.sort_by(|a, b| a.0.total_cmp(&b.0));
-            assert_eq!(pairs, compared, "{odd}");
-        }
-    }
 
     fn grid(counts: &[u32], width: usize) -> Vec<String> {
         counts

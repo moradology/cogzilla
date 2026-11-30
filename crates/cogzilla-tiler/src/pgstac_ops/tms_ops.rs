@@ -17,6 +17,23 @@ use crate::zonal_grid::{Bins, GridShape, StatsOptions, band_statistics, shape_co
 
 use super::warp_math::AssetSpec;
 
+fn clamp_wgs84_bbox(b: [f64; 4]) -> [f64; 4] {
+    [
+        b[0].clamp(-180.0, 180.0),
+        b[1].clamp(-90.0, 90.0),
+        b[2].clamp(-180.0, 180.0),
+        b[3].clamp(-90.0, 90.0),
+    ]
+}
+
+fn is_invalid_bbox(b: [f64; 4]) -> bool {
+    b.iter().any(|c| !c.is_finite()) || b[0] >= b[2] || b[1] >= b[3]
+}
+
+fn is_plain_asset(a: &AssetSpec) -> bool {
+    a.expression.is_none() && a.indexes.as_ref().is_none_or(|i| i == &[1])
+}
+
 /// Closed WGS84 GeoJSON Polygon for `[west, south, east, north]`.
 fn wgs84_bbox_polygon(b: [f64; 4]) -> Value {
     json!({
@@ -47,12 +64,7 @@ pub fn tms_tile_polygon_wgs84(
 ) -> Option<Value> {
     let [min_x, min_y, max_x, max_y] = tms_def.tile_bounds_for_matrix(matrix, x, y, 0.0, 256)?;
     if tms_def.epsg == 4326 {
-        return Some(wgs84_bbox_polygon([
-            min_x.clamp(-180.0, 180.0),
-            min_y.clamp(-90.0, 90.0),
-            max_x.clamp(-180.0, 180.0),
-            max_y.clamp(-90.0, 90.0),
-        ]));
+        return Some(wgs84_bbox_polygon(clamp_wgs84_bbox([min_x, min_y, max_x, max_y])));
     }
     let dst_crs = tms_def.crs_model().ok()?;
     let (mut w, mut s, mut e, mut n) =
@@ -93,12 +105,7 @@ pub fn tms_tile_polygon_wgs84(
     if !w.is_finite() || !s.is_finite() || !e.is_finite() || !n.is_finite() {
         return None;
     }
-    Some(wgs84_bbox_polygon([
-        w.clamp(-180.0, 180.0),
-        s.clamp(-90.0, 90.0),
-        e.clamp(-180.0, 180.0),
-        n.clamp(-90.0, 90.0),
-    ]))
+    Some(wgs84_bbox_polygon(clamp_wgs84_bbox([w, s, e, n])))
 }
 
 /// Compute `tileMatrixSetLimits` JSON entries for a non-WebMercator TMS.
@@ -139,18 +146,12 @@ pub fn tms_tilejson_extent(
     mut bounds: [f64; 4],
     bbox_to_wgs84: impl FnOnce([f64; 4], &CrsModel) -> Option<[f64; 4]>,
 ) -> (i64, i64, [f64; 4]) {
-    let tms_min = tms_def
+    let (tms_min, tms_max) = tms_def
         .matrices
         .iter()
         .filter_map(|m| m.id.parse::<i64>().ok())
-        .min()
-        .unwrap_or(0);
-    let tms_max = tms_def
-        .matrices
-        .iter()
-        .filter_map(|m| m.id.parse::<i64>().ok())
-        .max()
-        .unwrap_or(24);
+        .fold((i64::MAX, i64::MIN), |(lo, hi), z| (lo.min(z), hi.max(z)));
+    let (tms_min, tms_max) = if tms_min <= tms_max { (tms_min, tms_max) } else { (0, 24) };
     let minzoom = minzoom.clamp(tms_min, tms_max);
     let maxzoom = maxzoom.clamp(minzoom, tms_max);
     if !has_meta_bounds {
@@ -164,12 +165,7 @@ pub fn tms_tilejson_extent(
             let x1 = x0 + m0.cell_size * (m0.tile_width as f64) * (m0.matrix_width as f64);
             let y0 = y1 - m0.cell_size * (m0.tile_height as f64) * (m0.matrix_height as f64);
             if let Some(wgs) = bbox_to_wgs84([x0, y0, x1, y1], &crs) {
-                bounds = [
-                    wgs[0].clamp(-180.0, 180.0),
-                    wgs[1].clamp(-90.0, 90.0),
-                    wgs[2].clamp(-180.0, 180.0),
-                    wgs[3].clamp(-90.0, 90.0),
-                ];
+                bounds = clamp_wgs84_bbox(wgs);
             }
         }
     }
@@ -271,27 +267,27 @@ pub fn float32_bins(opts: &StatsOptions, band: &[f64]) -> StatsOptions {
     if count == 0 {
         return out;
     }
-    let edges: Vec<f64> = match opts.range {
-        Some((lo, hi)) => (0..=count)
-            .map(|i| f64::from((lo + (hi - lo) * i as f64 / count as f64) as f32))
-            .collect(),
-        None => {
-            let (lo, hi) = band
-                .iter()
-                .filter(|v| v.is_finite())
-                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
-                    (lo.min(v as f32), hi.max(v as f32))
-                });
-            if lo >= hi || lo.is_nan() || hi.is_nan() {
-                return out;
-            }
-            let step = (hi - lo) / count as f32;
-            (0..=count)
-                .map(|i| f64::from(if i == count { hi } else { i as f32 * step + lo }))
-                .collect()
+    let data_min_max = if opts.range.is_none() {
+        let (lo, hi) = band
+            .iter()
+            .filter(|v| v.is_finite())
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &v| {
+                (lo.min(v as f32), hi.max(v as f32))
+            });
+        if lo >= hi || !lo.is_finite() || !hi.is_finite() {
+            return out;
         }
+        Some((f64::from(lo), f64::from(hi)))
+    } else {
+        None
     };
-    out.bins = Bins::Edges(edges);
+    out.bins = Bins::Edges(cogzilla_zonal::histogram::bin_edges(
+        count,
+        None,
+        opts.range,
+        data_min_max,
+        cogzilla_zonal::HistDtype::Float32,
+    ));
     out
 }
 
@@ -308,15 +304,20 @@ pub fn compute_band_statistics_from_planes(
     single: bool,
 ) -> Result<Value, String> {
     let inside = shape_cover_counts(rings, width, height, 1)?;
-    let cells = (cover_scale * cover_scale) as f32;
-    let coverage: Vec<f32> = shape_cover_counts(rings, width, height, cover_scale)?
-        .iter()
-        .map(|c| *c as f32 / cells)
-        .collect();
+    let scale = cover_scale.max(1);
+    let coverage: Vec<f32> = if scale == 1 {
+        inside.iter().map(|&c| if c > 0 { 1.0 } else { 0.0 }).collect()
+    } else {
+        let cells = (scale * scale) as f32;
+        shape_cover_counts(rings, width, height, scale)?
+            .into_iter()
+            .map(|c| c as f32 / cells)
+            .collect()
+    };
     let mut out = serde_json::Map::new();
     for (n, (band, description)) in canvas.iter_mut().zip(descriptions).enumerate() {
-        for (v, hit) in band.iter_mut().zip(&inside) {
-            if *hit == 0 {
+        for (v, &hit) in band.iter_mut().zip(&inside) {
+            if hit == 0 {
                 *v = f64::NAN;
             }
         }
@@ -337,7 +338,6 @@ pub fn wants_planes_mosaic(
     assets: &[AssetSpec],
     max_assets_per_scene: usize,
 ) -> bool {
-    let plain = |a: &AssetSpec| a.expression.is_none() && a.indexes.as_ref().is_none_or(|i| i == &[1]);
     selection.is_some_and(Selection::by_last_band)
         || expr_raw.is_some_and(|e| e.contains(';'))
         || match assets {
@@ -348,7 +348,7 @@ pub fn wants_planes_mosaic(
             },
             several => {
                 several.len() > max_assets_per_scene
-                    || !several.iter().all(plain)
+                    || !several.iter().all(is_plain_asset)
                     || (several.len() == 2 && expr_raw.is_none())
             }
         }
@@ -397,9 +397,7 @@ pub fn validate_renderer_assets(
             }
         }
         several => {
-            let plain =
-                |a: &AssetSpec| a.expression.is_none() && a.indexes.as_ref().is_none_or(|i| i == &[1]);
-            if !several.iter().all(plain) {
+            if !several.iter().all(is_plain_asset) {
                 return Err(unsupported("options other than `bidx=1` when several assets are given"));
             }
             Ok((None, None))
@@ -538,7 +536,7 @@ pub fn resolve_part_bboxes(
             _ => reproj_wgs84(in_degrees, drawn_crs)?,
         }
     };
-    if out_bbox.iter().any(|c| !c.is_finite()) || out_bbox[0] >= out_bbox[2] || out_bbox[1] >= out_bbox[3] {
+    if is_invalid_bbox(out_bbox) {
         if has_mask && out_bbox.iter().all(|c| c.is_finite()) && (out_bbox[0] == out_bbox[2] || out_bbox[1] == out_bbox[3]) {
             return Ok(None);
         }
@@ -569,7 +567,7 @@ pub fn resolve_item_bbox_placed(
         let wgs_bbox = to_wgs84(bbox, &given_crs)?;
         if drawn_epsg == 4326 { wgs_bbox } else { reproj_wgs84(wgs_bbox, &drawn_crs)? }
     };
-    if bounds.iter().any(|c| !c.is_finite()) || bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
+    if is_invalid_bbox(bounds) {
         return None;
     }
     Some((bounds, drawn_epsg))
