@@ -60,7 +60,14 @@ pub trait ZarrByteStore: ByteStore {
         false
     }
 
-    /// Fetch multiple `(offset, length)` ranges from `uri` in caller order.
+    /// Fetch multiple `(offset, len)` byte ranges from `uri` in caller order.
+    ///
+    /// Note: unlike [`Self::zarr_fetch_range`] (which takes half-open `[start, end)` bounds),
+    /// each tuple here is `(offset, len)`. The default `ByteStore`-backed implementation
+    /// delegates to [`ByteStore::get_ranges`], which uses 32-bit [`TileByteReq::len`] and
+    /// therefore rejects any range with `len > u32::MAX` (returning [`IoError::ResponseTooLarge`])
+    /// or `offset + len` overflowing `u64` (returning [`IoError::InvalidUri`]) instead of
+    /// silently truncating.
     fn zarr_fetch_ranges(
         &self,
         uri: &str,
@@ -68,16 +75,30 @@ pub trait ZarrByteStore: ByteStore {
     ) -> impl Future<Output = Result<Vec<Bytes>, IoError>> + MaybeSend {
         let store = self.clone();
         let uri_owned = uri.to_string();
-        let reqs: Vec<TileByteReq> = ranges
+        let reqs_res: Result<Vec<TileByteReq>, IoError> = ranges
             .iter()
             .enumerate()
-            .map(|(slot, &(offset, len))| TileByteReq {
-                slot,
-                offset,
-                len: u32::try_from(len).unwrap_or(u32::MAX),
+            .map(|(slot, &(offset, len))| {
+                if offset.checked_add(len).is_none() {
+                    return Err(IoError::InvalidUri(format!(
+                        "byte range {offset}+{len} overflows u64 for {uri_owned}"
+                    )));
+                }
+                let len32 = u32::try_from(len).map_err(|_| IoError::ResponseTooLarge {
+                    limit: usize::try_from(u32::MAX).unwrap_or(usize::MAX),
+                    actual: Some(len),
+                })?;
+                Ok(TileByteReq {
+                    slot,
+                    offset,
+                    len: len32,
+                })
             })
             .collect();
-        async move { store.get_ranges(&uri_owned, &reqs, 16).await }
+        async move {
+            let reqs = reqs_res?;
+            store.get_ranges(&uri_owned, &reqs, 16).await
+        }
     }
 
     /// Fetch the last `suffix_bytes` of `uri` together with `total_size` in 1 RTT if supported.
@@ -106,7 +127,11 @@ pub trait ZarrByteStore: ByteStore {
         async move { store.get_size(&uri_owned).await }
     }
 
-    /// Fetch `[start..end)` from `uri`.
+    /// Fetch half-open byte range `[start, end)` from `uri`.
+    ///
+    /// Note: single-range `zarr_fetch_range` uses `[start, end)` (matching `ZarrStore::get_range`
+    /// and `CogStore::fetch_uri_range`), whereas batched [`Self::zarr_fetch_ranges`] uses
+    /// `(offset, len)` (matching `ZarrStore::get_ranges_for_key` and `CogStore::fetch_uri_ranges`).
     fn zarr_fetch_range(
         &self,
         uri: &str,
@@ -879,3 +904,89 @@ pub use super::store_open::{
     open_icechunk_store, open_store_and_hierarchy_url, open_store_and_hierarchy_with_ref,
     zarr_validators_hash,
 };
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn zarr_fetch_ranges_rejects_range_exceeding_u32_max() {
+        let store = MemoryByteStore::new();
+        let data: Vec<u8> = (0u8..16).collect();
+        store.insert("mem://bucket/shard.bin", data);
+
+        let oversized_len = u64::from(u32::MAX) + 1;
+        let err = store
+            .zarr_fetch_ranges("mem://bucket/shard.bin", &[(0, oversized_len)])
+            .await
+            .expect_err("range > u32::MAX must return an error instead of truncating");
+
+        match err {
+            IoError::ResponseTooLarge { limit, actual } => {
+                assert_eq!(limit, usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+                assert_eq!(actual, Some(oversized_len));
+            }
+            other => panic!("expected IoError::ResponseTooLarge, got {other:?}"),
+        }
+        assert_eq!(
+            store.requests(),
+            0,
+            "oversized range must be rejected before issuing any ByteStore request"
+        );
+    }
+
+    #[tokio::test]
+    async fn zarr_fetch_ranges_rejects_u64_offset_len_overflow() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://bucket/shard.bin", vec![0u8; 8]);
+
+        let err = store
+            .zarr_fetch_ranges("mem://bucket/shard.bin", &[(u64::MAX - 4, 10)])
+            .await
+            .expect_err("offset + len overflow must return an error");
+
+        assert!(
+            matches!(err, IoError::InvalidUri(_)),
+            "expected IoError::InvalidUri, got {err:?}"
+        );
+        assert_eq!(store.requests(), 0);
+    }
+
+    #[tokio::test]
+    async fn adapter_get_ranges_for_key_rejects_range_exceeding_u32_max() {
+        let store = MemoryByteStore::new();
+        let data: Vec<u8> = (0u8..16).collect();
+        store.insert("mem://bucket/shard.bin", data);
+
+        let caches = Arc::new(ZarrCaches::default());
+        let adapter =
+            ByteStoreZarrAdapter::from_url("mem://bucket", store.clone(), caches).unwrap();
+
+        let oversized_len = u64::from(u32::MAX) + 1;
+        let err = adapter
+            .get_ranges_for_key("shard.bin", &[(0, oversized_len)])
+            .await
+            .expect_err("ZarrStore::get_ranges_for_key must reject ranges > u32::MAX");
+
+        match err {
+            ZarrError::CapExceeded {
+                kind,
+                computed,
+                cap,
+            } => {
+                assert_eq!(kind, "remote_response_bytes");
+                assert_eq!(cap, usize::try_from(u32::MAX).unwrap_or(usize::MAX));
+                assert!(computed > cap);
+            }
+            other => panic!("expected ZarrError::CapExceeded, got {other:?}"),
+        }
+        assert_eq!(store.requests(), 0);
+
+        // Sanity check: valid range still succeeds.
+        let ok = adapter
+            .get_ranges_for_key("shard.bin", &[(2, 4)])
+            .await
+            .unwrap();
+        assert_eq!(ok, vec![Some(vec![2, 3, 4, 5])]);
+    }
+}

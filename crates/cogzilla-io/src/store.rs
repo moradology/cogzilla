@@ -3749,10 +3749,13 @@ impl CogStore {
         Ok(bytes::Bytes::from(bytes))
     }
 
-    /// Fetch an exclusive byte range `[start, end)` from any URI supported by `cogzilla-io`
-    /// (`s3://`, `gs://`, `az://`, `abfs://`, `abfss://`, `http://`, `https://`, `/vsi*`,
-    /// `file://`, or local path), reusing the shared client pool, cloud credential chain,
+    /// Fetch an exclusive half-open byte range `[start, end)` from any URI supported by
+    /// `cogzilla-io` (`s3://`, `gs://`, `az://`, `abfs://`, `abfss://`, `http://`, `https://`,
+    /// `/vsi*`, `file://`, or local path), reusing the shared client pool, cloud credential chain,
     /// allowlist, AIMD concurrency limiter, and `IoMetrics`.
+    ///
+    /// Note: takes half-open `[start, end)` bounds (matching `CogSource::fetch_range`), unlike
+    /// [`Self::fetch_uri_ranges`] and [`ByteStore::get_range`], which take `(offset, len)`.
     pub async fn fetch_uri_range(
         &self,
         uri: &str,
@@ -3795,9 +3798,14 @@ impl CogStore {
         source.fetch_range(start, end).await
     }
 
-    /// Fetch multiple `(offset, length)` byte ranges from `uri` in caller order, coalescing
+    /// Fetch multiple `(offset, len)` byte ranges from `uri` in caller order, coalescing
     /// nearby ranges into fewer upstream `Range` GETs via [`crate::backend::coalesce_ranges`]
     /// even when cross-request `COGZILLA_RANGE_COALESCE_MS` is disabled (`0`).
+    ///
+    /// Note: each element of `ranges` is `(offset, len)` (byte offset + byte length, matching
+    /// [`ByteStore::get_range`]), NOT half-open `[start, end)` like [`Self::fetch_uri_range`].
+    /// Ranges with `len > u32::MAX` are fetched directly via `CogSource::fetch_range` without
+    /// truncating to `u32`.
     pub async fn fetch_uri_ranges(
         &self,
         uri: &str,
@@ -3823,11 +3831,11 @@ impl CogStore {
         )?;
 
         if ranges.len() == 1 && self.range_coalescer.is_enabled() {
-            let (start, len) = ranges[0];
+            let (offset, len) = ranges[0];
             if len == 0 {
                 return Ok(vec![bytes::Bytes::new()]);
             }
-            if len <= u32::MAX as u64 && start.checked_add(len).is_some() {
+            if len <= u32::MAX as u64 && offset.checked_add(len).is_some() {
                 let key = ahash::RandomState::with_seeds(
                     0x9e37_79b9_7f4a_7c15,
                     0xbf58_476d_1ce4_e5b9,
@@ -3838,7 +3846,7 @@ impl CogStore {
                     | (1u64 << 63);
                 let mut results = self
                     .range_coalescer
-                    .fetch_ranges(key, source, None, &[(start, len as u32)], None)
+                    .fetch_ranges(key, source, None, &[(offset, len as u32)], None)
                     .await;
                 let res = results
                     .pop()

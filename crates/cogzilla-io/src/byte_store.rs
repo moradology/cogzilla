@@ -44,6 +44,12 @@ impl<T> MaybeSync for T {}
 /// Uses RPITIT (`impl Future`) and conditional [`MaybeSend`]/[`MaybeSync`] bounds so native
 /// callers monomorphize statically without `Box<dyn Future>` allocations while single-threaded
 /// `wasm32` implementations (`JsFuture`, `Rc<RefCell<_>>`) compile cleanly.
+///
+/// # Range convention
+/// All `ByteStore` range methods (`get_range`, `get_range_validated`, and `get_ranges` via
+/// [`TileByteReq`]) consistently use `(offset, len)` (byte offset + byte length), in contrast to
+/// lower-level half-open `[start, end)` methods such as `CogSource::fetch_range` and
+/// `CogStore::fetch_uri_range`.
 pub trait ByteStore: Clone + MaybeSync + MaybeSend + 'static {
     /// Fetch exact byte slice `[offset .. offset + len)` from `uri`.
     fn get_range(

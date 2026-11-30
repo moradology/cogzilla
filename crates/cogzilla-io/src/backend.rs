@@ -203,7 +203,12 @@ pub fn redact_http_url(url: &str) -> String {
     no_query.to_string()
 }
 
-/// A requested tile byte range `(slot_idx, file_offset, byte_len)`.
+/// A requested tile byte range `(slot_idx, file_offset, byte_len)` using `(offset, len)`
+/// semantics.
+///
+/// `len` is `u32` because this struct is designed for TIFF tile/strip byte counts (`<= 4 GiB`).
+/// Generic callers with `u64` lengths must validate `u32::try_from(len)` (returning an error or
+/// issuing a direct `u64` range fetch) rather than clamping to `u32::MAX`.
 #[derive(Debug, Clone, Copy)]
 pub struct TileByteReq {
     pub slot: usize,
