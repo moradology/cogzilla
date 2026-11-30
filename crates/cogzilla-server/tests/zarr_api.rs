@@ -4,24 +4,19 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use cogzilla_server::engine::TileEngine;
 use common::{
-    TempDir, decode_npy_f32, decode_png_rgba, get, get_hdrs, get_json, get_ok_json, post_json,
-    post_json_raw, send, test_engine, write_zarr_v3_array_raw, write_zarr_v3_group,
-    zarr_fixtures_dir,
+    MockHttpRangeServer, TempDir, decode_npy_f32, decode_png_rgba, get, get_hdrs, get_json,
+    get_ok_json, post_json, post_json_raw, send, test_engine, write_zarr_v3_array_raw,
+    write_zarr_v3_group, zarr_fixtures_dir,
 };
-use http_body_util::Full;
-use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
-use hyper_util::server::conn::auto::Builder as ConnBuilder;
+use hyper::StatusCode;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
 
 fn f64_le(vals: &[f64]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -255,40 +250,6 @@ fn write_v3_raster_store(
             std::fs::write(cdir.join(cx.to_string()), chunk_bytes_fn(cy, cx, ch, cw)).unwrap();
         }
     }
-}
-
-async fn spawn_counting_zarr_http_server(root: PathBuf, chunk_gets: Arc<AtomicUsize>) -> std::net::SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let (root, chunk_gets) = (root.clone(), Arc::clone(&chunk_gets));
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
-                    let (root, chunk_gets) = (root.clone(), Arc::clone(&chunk_gets));
-                    async move {
-                        let trimmed = req.uri().path().trim_start_matches('/');
-                        let rel = match trimmed.split_once('/') {
-                            Some((_, rest)) if trimmed.starts_with("run_") => rest,
-                            _ => trimmed,
-                        };
-                        if rel.starts_with("tas/c/") {
-                            chunk_gets.fetch_add(1, Ordering::Relaxed);
-                        }
-                        let resp = match std::fs::read(root.join(rel)) {
-                            Ok(bytes) => Response::builder().status(StatusCode::OK).body(Full::new(Bytes::from(bytes))).unwrap(),
-                            Err(_) => Response::builder().status(StatusCode::NOT_FOUND).body(Full::new(Bytes::new())).unwrap(),
-                        };
-                        Ok::<_, std::convert::Infallible>(resp)
-                    }
-                });
-                let _ = ConnBuilder::new(hyper_util::rt::TokioExecutor::new())
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            });
-        }
-    });
-    addr
 }
 
 #[tokio::test]
@@ -988,15 +949,15 @@ async fn issue_797_zarr_timeseries_chunk_amortized_parity_and_ndjson() {
         10.0 + 0.05 * (t as f64) + 0.3 * (gx as f64) + 0.2 * (gy as f64)
             + 2.0 * (2.0 * std::f64::consts::PI * (t as f64) / 360.0).sin()
     });
-    let chunk_gets = Arc::new(AtomicUsize::new(0));
-    let addr = spawn_counting_zarr_http_server(cube_dir.clone(), Arc::clone(&chunk_gets)).await;
+    let srv = MockHttpRangeServer::start_dir(cube_dir.clone(), true).await;
+    let base = &srv.base_url;
     let engine = test_engine();
     let local_url = cube_dir.to_string_lossy().to_string();
 
     // 1. GET /zarr/timeseries/2.5,12.5 (JSON) -> 360 timesteps across 3 time chunks -> 3 GETs.
-    chunk_gets.store(0, Ordering::SeqCst);
-    let pt_ts = get_ok_json(&engine, &format!("/zarr/timeseries/2.5,12.5?url=http://{addr}/run_1&variable=tas")).await;
-    assert_eq!(chunk_gets.load(Ordering::SeqCst), 3);
+    srv.stats.reset();
+    let pt_ts = get_ok_json(&engine, &format!("/zarr/timeseries/2.5,12.5?url={base}/run_1&variable=tas")).await;
+    assert_eq!(srv.stats.count_path_contains("/tas/c/"), 3);
     let series = pt_ts["series"].as_array().unwrap();
     assert_eq!(series.len(), 360);
     for (idx, iso) in [(0usize, "2020-01-01T00:00:00"), (125, "2020-05-06T00:00:00"), (359, "2020-12-30T00:00:00")] {
@@ -1006,11 +967,11 @@ async fn issue_797_zarr_timeseries_chunk_amortized_parity_and_ndjson() {
     }
 
     // 2. GET /zarr/timeseries?f=ndjson -> 360 lines, 3 GETs.
-    chunk_gets.store(0, Ordering::SeqCst);
-    let nd_r = get(&engine, &format!("/zarr/timeseries/2.5,12.5?url=http://{addr}/run_2&variable=tas&f=ndjson")).await;
+    srv.stats.reset();
+    let nd_r = get(&engine, &format!("/zarr/timeseries/2.5,12.5?url={base}/run_2&variable=tas&f=ndjson")).await;
     assert_eq!(nd_r.status, StatusCode::OK);
     assert!(nd_r.content_type().is_some_and(|s| s.contains("ndjson")));
-    assert_eq!(chunk_gets.load(Ordering::SeqCst), 3);
+    assert_eq!(srv.stats.count_path_contains("/tas/c/"), 3);
     let lines: Vec<Value> = std::str::from_utf8(&nd_r.body).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.len(), 360);
     assert!((lines[0]["value"].as_f64().unwrap() - series[0]["value"].as_f64().unwrap()).abs() < 1e-12);
@@ -1018,9 +979,9 @@ async fn issue_797_zarr_timeseries_chunk_amortized_parity_and_ndjson() {
 
     // 3. POST /zarr/timeseries Polygon -> 3 GETs, matches POST /zarr/statistics.
     let poly = json!({"type": "Feature", "properties": {"id": "basin-1"}, "geometry": {"type": "Polygon", "coordinates": [[[1.2, 9.2], [6.8, 9.2], [6.8, 14.8], [1.2, 14.8], [1.2, 9.2]]]}});
-    chunk_gets.store(0, Ordering::SeqCst);
-    let ts_body = post_ok_json(&engine, &format!("/zarr/timeseries?url=http://{addr}/run_3&variable=tas"), &poly).await;
-    assert_eq!(chunk_gets.load(Ordering::SeqCst), 3);
+    srv.stats.reset();
+    let ts_body = post_ok_json(&engine, &format!("/zarr/timeseries?url={base}/run_3&variable=tas"), &poly).await;
+    assert_eq!(srv.stats.count_path_contains("/tas/c/"), 3);
     let zone_series = ts_body["properties"]["timeseries"].as_array().unwrap();
     assert_eq!(zone_series.len(), 360);
     for (idx, iso) in [(0usize, "2020-01-01T00:00:00"), (180, "2020-07-01T00:00:00"), (359, "2020-12-30T00:00:00")] {
@@ -1034,17 +995,17 @@ async fn issue_797_zarr_timeseries_chunk_amortized_parity_and_ndjson() {
     }
 
     // 4. POST /zarr/timeseries with Accept: application/x-ndjson and range -> 1 chunk GET.
-    chunk_gets.store(0, Ordering::SeqCst);
+    srv.stats.reset();
     let nd_post = send(
         &engine, "POST",
-        &format!("/zarr/timeseries?url=http://{addr}/run_4&variable=tas&sel=time=2020-01-01..2020-04-30"),
+        &format!("/zarr/timeseries?url={base}/run_4&variable=tas&sel=time=2020-01-01..2020-04-30"),
         &[("content-type", "application/json"), ("accept", "application/x-ndjson")],
         Some(Bytes::from(poly.to_string())),
     ).await;
     assert_eq!(nd_post.status, StatusCode::OK);
     assert!(nd_post.content_type().is_some_and(|s| s.contains("ndjson")));
     assert_eq!(std::str::from_utf8(&nd_post.body).unwrap().lines().count(), 120);
-    assert_eq!(chunk_gets.load(Ordering::SeqCst), 1);
+    assert_eq!(srv.stats.count_path_contains("/tas/c/"), 1);
 
     // 5. POST /zarr/timeseries MultiPoint with resampling=bilinear matches POST /zarr/points.
     let pts_body = json!({"type": "MultiPoint", "coordinates": [[2.25, 12.75], [12.3, 3.4]]});

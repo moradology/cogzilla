@@ -10,6 +10,7 @@ description = "STAC and mosaic spatial catalog indexing, STAC-GeoParquet queryin
 
 [features]
 default = ["native-io"]
+test-fixtures = []
 native-io = [
     "cogzilla-io/native-io",
     "dep:ahash",

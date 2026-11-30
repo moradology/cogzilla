@@ -3,36 +3,15 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
 
 use common::{
     TempDir, decode_npy_f32, get, get_ok_json, post_json, post_json_raw, test_engine,
-    write_stripped_f32_geotiff,
+    write_f32_projected_geotiff as write_f32_projected_cog,
 };
 
 use cogzilla_proj::CrsModel;
 use hyper::StatusCode;
 use serde_json::json;
-
-#[allow(clippy::too_many_arguments)]
-fn write_f32_projected_cog(
-    path: &Path,
-    width: u32,
-    height: u32,
-    epsg: u16,
-    origin_x: f64,
-    origin_y: f64,
-    pixel_size: f64,
-    pixels: &[f32],
-) {
-    let bbox = [
-        origin_x,
-        origin_y - pixel_size * f64::from(height),
-        origin_x + pixel_size * f64::from(width),
-        origin_y,
-    ];
-    write_stripped_f32_geotiff(path, width, height, bbox, epsg, pixels);
-}
 
 fn lonlat_to_utm(epsg: u16, lon: f64, lat: f64) -> (f64, f64) {
     CrsModel::from_epsg(epsg).unwrap().from_lonlat_deg(lon, lat)

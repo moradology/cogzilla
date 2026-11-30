@@ -2,11 +2,9 @@
 
 mod common;
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
-use bytes::Bytes;
 use cogzilla_codec::{
     AlignedF32Slab, BandData, BlockStats, DecodedBand, ImageFormatHint, TerrainEncoding,
     decode_image, decode_terrain_tile,
@@ -22,146 +20,18 @@ use cogzilla_pmtiles::{Compression, PmTilesBuilder, TileType};
 use cogzilla_proj::{CoordPlan, TileCoord, tile_bounds_3857};
 use cogzilla_raster::DemAlgorithm;
 use cogzilla_server::engine::TileEngine;
-use common::{get, get_hdrs, get_ok_json, send};
-use http_body_util::Full;
-use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
-use hyper_util::server::conn::auto::Builder as ConnBuilder;
+use common::{MockHttpRangeServer, get, get_hdrs, get_ok_json, send};
+use hyper::StatusCode;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
-use tokio::sync::RwLock;
 
 /// Serializes `POST /admin/clear-cache` against parallel tests measuring HTTP request counts.
 static CACHE_GUARD: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
-#[derive(Clone)]
-struct MockFile {
-    data: Vec<u8>,
-    etag: String,
+trait PmTilesMockExt {
+    async fn put_tiles(&self, path: &str, ty: TileType, meta: Option<Value>, tiles: &[(u8, u32, u32, Vec<u8>)], etag: &str) -> String;
 }
 
-#[derive(Default)]
-struct MockRangeStats {
-    get_requests: AtomicU64,
-    head_requests: AtomicU64,
-    bytes_sent: AtomicU64,
-    requests: tokio::sync::Mutex<Vec<(String, String, Option<(u64, u64)>)>>,
-}
-
-impl MockRangeStats {
-    async fn reset(&self) {
-        self.get_requests.store(0, Ordering::SeqCst);
-        self.head_requests.store(0, Ordering::SeqCst);
-        self.bytes_sent.store(0, Ordering::SeqCst);
-        self.requests.lock().await.clear();
-    }
-}
-
-struct MockHttpRangeServer {
-    base_url: String,
-    files: Arc<RwLock<HashMap<String, MockFile>>>,
-    stats: Arc<MockRangeStats>,
-}
-
-impl MockHttpRangeServer {
-    async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let files: Arc<RwLock<HashMap<String, MockFile>>> = Arc::new(RwLock::new(HashMap::new()));
-        let stats = Arc::new(MockRangeStats::default());
-        let (f_c, s_c) = (Arc::clone(&files), Arc::clone(&stats));
-
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let (files, stats) = (Arc::clone(&f_c), Arc::clone(&s_c));
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
-                        let (files, stats) = (Arc::clone(&files), Arc::clone(&stats));
-                        async move {
-                            let method = req.method().as_str().to_string();
-                            let path = req.uri().path().to_string();
-                            let hdr = |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
-                            let (range_h, if_range_h, inm_h) = (hdr("range"), hdr("if-range"), hdr("if-none-match"));
-                            if req.method() == Method::HEAD {
-                                stats.head_requests.fetch_add(1, Ordering::SeqCst);
-                            } else {
-                                stats.get_requests.fetch_add(1, Ordering::SeqCst);
-                            }
-                            let Some(entry) = files.read().await.get(&path).cloned() else {
-                                stats.requests.lock().await.push((method, path, None));
-                                return Ok::<_, std::convert::Infallible>(
-                                    Response::builder().status(StatusCode::NOT_FOUND).body(Full::new(Bytes::new())).unwrap(),
-                                );
-                            };
-                            let total = entry.data.len() as u64;
-                            if req.method() == Method::GET && inm_h.as_deref().is_some_and(|v| v.trim() == entry.etag) {
-                                stats.requests.lock().await.push((method, path, None));
-                                return Ok(Response::builder().status(StatusCode::NOT_MODIFIED).header("etag", &entry.etag).body(Full::new(Bytes::new())).unwrap());
-                            }
-                            if req.method() == Method::HEAD {
-                                stats.requests.lock().await.push((method, path, None));
-                                return Ok(Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-length", total.to_string())
-                                    .header("accept-ranges", "bytes")
-                                    .header("etag", &entry.etag)
-                                    .body(Full::new(Bytes::new()))
-                                    .unwrap());
-                            }
-                            let parsed_range = range_h.as_deref().and_then(|r| {
-                                let (a, b) = r.strip_prefix("bytes=")?.split_once('-')?;
-                                let s = a.parse::<u64>().ok()?;
-                                let e = if b.is_empty() { total.saturating_sub(1) } else { b.parse::<u64>().ok()?.min(total.saturating_sub(1)) };
-                                (s <= e && s < total).then_some((s, e))
-                            });
-                            let mismatch = if_range_h.as_deref().is_some_and(|ir| ir.trim() != entry.etag);
-                            if let Some((s, e)) = parsed_range && !mismatch {
-                                stats.requests.lock().await.push((method, path, Some((s, e))));
-                                let slice = Bytes::copy_from_slice(&entry.data[s as usize..=e as usize]);
-                                stats.bytes_sent.fetch_add(slice.len() as u64, Ordering::SeqCst);
-                                return Ok(Response::builder()
-                                    .status(StatusCode::PARTIAL_CONTENT)
-                                    .header("content-range", format!("bytes {s}-{e}/{total}"))
-                                    .header("content-length", slice.len().to_string())
-                                    .header("accept-ranges", "bytes")
-                                    .header("etag", &entry.etag)
-                                    .body(Full::new(slice))
-                                    .unwrap());
-                            }
-                            stats.requests.lock().await.push((method, path, None));
-                            if range_h.is_some() && !mismatch && total > 0 {
-                                return Ok(Response::builder()
-                                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                                    .header("content-range", format!("bytes */{total}"))
-                                    .header("etag", &entry.etag)
-                                    .body(Full::new(Bytes::new()))
-                                    .unwrap());
-                            }
-                            stats.bytes_sent.fetch_add(total, Ordering::SeqCst);
-                            Ok(Response::builder()
-                                .status(StatusCode::OK)
-                                .header("content-length", total.to_string())
-                                .header("accept-ranges", "bytes")
-                                .header("etag", &entry.etag)
-                                .body(Full::new(Bytes::from(entry.data)))
-                                .unwrap())
-                        }
-                    });
-                    let _ = ConnBuilder::new(hyper_util::rt::TokioExecutor::new())
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
-                });
-            }
-        });
-        Self { base_url: format!("http://{addr}"), files, stats }
-    }
-
-    async fn put(&self, path: &str, data: Vec<u8>, etag: &str) -> String {
-        self.files.write().await.insert(path.into(), MockFile { data, etag: etag.into() });
-        format!("{}{path}", self.base_url)
-    }
-
+impl PmTilesMockExt for MockHttpRangeServer {
     async fn put_tiles(&self, path: &str, ty: TileType, meta: Option<Value>, tiles: &[(u8, u32, u32, Vec<u8>)], etag: &str) -> String {
         let mut b = PmTilesBuilder::new(ty);
         if let Some(m) = meta {
@@ -271,14 +141,14 @@ async fn pmtiles_speculative_open_zero_decode_passthrough_and_reencode() {
     let webp_url = srv.put_tiles("/small_webp.pmtiles", TileType::Webp, None, &[(2, 1, 1, webp_tile.clone())], "\"v1-webp\"").await;
 
     // 1. Cold open `/pmtiles/info` issues strictly 1 HTTP GET (speculative 0..16383).
-    srv.stats.reset().await;
+    srv.stats.reset();
     let info = get_ok_json(&engine, &format!("/pmtiles/info?url={png_url}")).await;
     assert_eq!((&info["tile_type"], &info["minzoom"], &info["maxzoom"], &info["metadata"]["name"]),
         (&json!("png"), &json!(2), &json!(2), &json!("small-png-demo")));
     assert_eq!((srv.stats.get_requests.load(Ordering::SeqCst), srv.stats.head_requests.load(Ordering::SeqCst)), (1, 0));
 
     // 2. Warm zero-decode pass-through PNG takes strictly 1 GET and returns exact bytes.
-    srv.stats.reset().await;
+    srv.stats.reset();
     let r1 = get(&engine, &format!("/pmtiles/tiles/2/1/1.png?url={png_url}")).await;
     assert_eq!((r1.status, r1.content_type()), (StatusCode::OK, Some("image/png")));
     let etag1 = r1.etag().unwrap().to_string();
@@ -287,7 +157,7 @@ async fn pmtiles_speculative_open_zero_decode_passthrough_and_reencode() {
     assert_eq!(srv.stats.get_requests.load(Ordering::SeqCst), 1);
 
     // 3. ETag If-None-Match -> 304 Not Modified with empty body & zero upstream reads.
-    srv.stats.reset().await;
+    srv.stats.reset();
     let r_304 = get_hdrs(&engine, &format!("/pmtiles/tiles/2/1/1.png?url={png_url}"), &[("If-None-Match", &etag1)]).await;
     assert_eq!(r_304.status, StatusCode::NOT_MODIFIED);
     assert!(r_304.body.is_empty());
@@ -356,16 +226,16 @@ async fn pmtiles_leaf_directories_and_all_compressions() {
         }
         let url = srv.put(&format!("/leaf_{name}.pmtiles"), builder.build().unwrap(), &format!("\"v1-{name}\"")).await;
 
-        srv.stats.reset().await;
+        srv.stats.reset();
         let _ = get_ok_json(&engine, &format!("/pmtiles/info?url={url}")).await;
         assert!(srv.stats.get_requests.load(Ordering::SeqCst) <= 2, "cold open on {name} leaf archive exceeded 2 GETs");
 
-        srv.stats.reset().await;
+        srv.stats.reset();
         let r1 = get(&engine, &format!("/pmtiles/tiles/5/14/4.png?url={url}")).await;
         assert_eq!((r1.status, r1.body.as_ref()), (StatusCode::OK, expected_a.as_slice()));
         assert!(srv.stats.get_requests.load(Ordering::SeqCst) <= 2, "cold leaf tile GET exceeded 2 for {name}");
 
-        srv.stats.reset().await;
+        srv.stats.reset();
         let r2 = get(&engine, &format!("/pmtiles/tiles/5/15/4.png?url={url}")).await;
         assert_eq!((r2.status, r2.body.as_ref()), (StatusCode::OK, expected_b.as_slice()));
         assert_eq!(srv.stats.get_requests.load(Ordering::SeqCst), 1, "warm leaf dir lookup for {name} must take 1 GET");
@@ -628,7 +498,7 @@ async fn pmtiles_admin_clear_cache_evicts_all_pmtiles_caches() {
     let png = make_png_rgb(32, 32, |_, _| [77, 88, 99]);
     let url = srv.put_tiles("/clear_me.pmtiles", TileType::Png, None, &[(2, 1, 1, png.clone())], "\"c1\"").await;
     assert_eq!(get(&engine, &format!("/pmtiles/tiles/2/1/1.png?url={url}")).await.status, StatusCode::OK);
-    srv.stats.reset().await;
+    srv.stats.reset();
     assert_eq!(send(&engine, "POST", "/admin/clear-cache", &[], None).await.status, StatusCode::OK);
 
     let r2 = get(&engine, &format!("/pmtiles/tiles/2/1/1.png?url={url}")).await;
@@ -683,11 +553,11 @@ async fn pmtiles_ttl_zero_revalidation_invalidates_changed_remote_archive() {
     let r1 = get(&engine, &format!("/pmtiles/tiles/2/1/1.png?url={url}")).await;
     assert_eq!((r1.status, r1.body.as_ref()), (StatusCode::OK, v1.as_slice()));
 
-    srv.stats.reset().await;
+    srv.stats.reset();
     let v2 = make_png_rgb(32, 32, |_, _| [200, 210, 220]);
     srv.put_tiles("/ttl.pmtiles", TileType::Png, None, &[(2, 1, 1, v2.clone())], "\"t2\"").await;
     let r2 = get(&engine, &format!("/pmtiles/tiles/2/1/1.png?url={url}")).await;
     assert_eq!((r2.status, r2.body.as_ref()), (StatusCode::OK, v2.as_slice()));
-    let reqs = srv.stats.requests.lock().await;
+    let reqs = srv.stats.request_log.lock().unwrap();
     assert!(reqs.iter().any(|(m, _, r)| m == "GET" && *r == Some((0, 0))), "TTL=0 must send Range: bytes=0-0 GET, got {reqs:?}");
 }
