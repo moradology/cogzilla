@@ -1,8 +1,8 @@
 //! Unit tests for `/zarr/*` HTTP status table, caches, query parsing, and render specs.
 
 use super::metadata::require_tms;
-use super::query::{ZarrQuery, zarr_render_spec_from_query};
-use super::render::{encode_zarr_plane, reproject_bbox_between_crs};
+use super::query::{ZarrQuery, parse_output_format, zarr_render_spec_from_query};
+use super::render::{encode_zarr_plane, reproject_bbox_between_crs, resolve_zarr_tile_size};
 use super::*;
 use cogzilla_kernel::OutputFormat;
 use cogzilla_proj::CrsModel;
@@ -391,4 +391,194 @@ async fn zarr_error_to_response_redacts_signed_urls_and_credentials() {
             "HTTP JSON detail should preserve clean URL {expected_clean:?}: {detail:?}"
         );
     }
+}
+
+#[test]
+fn zarr_output_format_quality_tile_size_resample_and_sel_parity() {
+    // 1. .f32 / .bin / .raw map to RawF32 + application/octet-stream (not PNG).
+    let q_plain = parse_zarr_q("url=/tmp/a.zarr");
+    for ext in ["f32", "bin", "raw"] {
+        assert_eq!(
+            parse_output_format(Some(ext), &q_plain).unwrap(),
+            (OutputFormat::RawF32, "application/octet-stream"),
+            "ext={ext}"
+        );
+    }
+    assert_eq!(
+        parse_output_format(Some("tif"), &q_plain).unwrap(),
+        (OutputFormat::RawF32, "image/tiff; application=geotiff")
+    );
+
+    // 2. Unknown extension (.gif) returns 400 InvalidSelection instead of falling back to PNG.
+    let gif_err = parse_output_format(Some("gif"), &q_plain).unwrap_err();
+    assert_eq!(zarr_error_status(&gif_err), StatusCode::BAD_REQUEST);
+    let q_gif_fmt = parse_zarr_q("url=/tmp/a.zarr&format=gif");
+    let gif_fmt_err = parse_output_format(None, &q_gif_fmt).unwrap_err();
+    assert_eq!(zarr_error_status(&gif_fmt_err), StatusCode::BAD_REQUEST);
+
+    // 3. .webp?quality=40 and .jpg?quality=50 honor requested quality; invalid quality returns 400.
+    let q_webp40 = parse_zarr_q("url=/tmp/a.zarr&quality=40");
+    assert_eq!(
+        parse_output_format(Some("webp"), &q_webp40).unwrap(),
+        (OutputFormat::Webp { quality: Some(40.0) }, "image/webp")
+    );
+    let q_jpg50 = parse_zarr_q("url=/tmp/a.zarr&quality=50");
+    assert_eq!(
+        parse_output_format(Some("jpg"), &q_jpg50).unwrap(),
+        (OutputFormat::Jpeg { quality: 50 }, "image/jpeg")
+    );
+    let q_bad_qual = parse_zarr_q("url=/tmp/a.zarr&quality=bogus");
+    let qual_err = parse_output_format(Some("webp"), &q_bad_qual).unwrap_err();
+    assert_eq!(zarr_error_status(&qual_err), StatusCode::BAD_REQUEST);
+
+    // 4. @Nx outside 1..=4 returns 400; @2x takes precedence over tilesize= and scales TMS base_tile_size.
+    let err_8x = resolve_zarr_tile_size(&q_plain, "WebMercatorQuad", 256, Some(8)).unwrap_err();
+    assert_eq!(zarr_error_status(&err_8x), StatusCode::BAD_REQUEST);
+    let err_0x = resolve_zarr_tile_size(&q_plain, "WebMercatorQuad", 256, Some(0)).unwrap_err();
+    assert_eq!(zarr_error_status(&err_0x), StatusCode::BAD_REQUEST);
+    let q_ts128 = parse_zarr_q("url=/tmp/a.zarr&tilesize=128");
+    assert_eq!(resolve_zarr_tile_size(&q_ts128, "WebMercatorQuad", 256, Some(2)).unwrap(), 512);
+    assert_eq!(resolve_zarr_tile_size(&q_ts128, "WebMercatorQuad", 256, None).unwrap(), 128);
+    assert_eq!(resolve_zarr_tile_size(&q_plain, "Custom512", 512, Some(2)).unwrap(), 1024);
+
+    // 5. Unknown resampling= / resample= returns 400 instead of silently falling back to Nearest.
+    for qs in [
+        "url=/tmp/a.zarr&resampling=bogus",
+        "url=/tmp/a.zarr&resample=bogus",
+        "url=/tmp/a.zarr&reproject=bogus",
+    ] {
+        let err = zarr_render_spec_from_query(&parse_zarr_q(qs)).unwrap_err();
+        assert_eq!(zarr_error_status(&err), StatusCode::BAD_REQUEST, "{qs}");
+    }
+
+    // 6. sel=a=1,b=2 comma-splitting parity with STAC without breaking ranges or multi-value lists.
+    assert_eq!(parse_zarr_q("url=/tmp/a.zarr&sel=a=1,b=2").zp.sel, vec!["a=1", "b=2"]);
+    assert_eq!(
+        parse_zarr_q("url=/tmp/a.zarr&sel=time=2024-01-01..2024-01-05").zp.sel,
+        vec!["time=2024-01-01..2024-01-05"]
+    );
+    assert_eq!(parse_zarr_q("url=/tmp/a.zarr&sel=band=1,2").zp.sel, vec!["band=1,2"]);
+}
+
+#[tokio::test]
+async fn zarr_http_routes_f32_gif_scale_and_resampling_parity() {
+    let dir = std::env::temp_dir().join(format!(
+        "cogzilla_zarr_parity_931_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("x")).unwrap();
+    std::fs::create_dir_all(dir.join("y")).unwrap();
+    std::fs::create_dir_all(dir.join("temp")).unwrap();
+    let zmeta = serde_json::json!({
+        "zarr_consolidated_format": 1,
+        "metadata": {
+            ".zgroup": { "zarr_format": 2 },
+            ".zattrs": {},
+            "x/.zarray": {
+                "zarr_format": 2, "shape": [4], "chunks": [4],
+                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+            },
+            "x/.zattrs": { "_ARRAY_DIMENSIONS": ["x"], "standard_name": "longitude" },
+            "y/.zarray": {
+                "zarr_format": 2, "shape": [4], "chunks": [4],
+                "dtype": "<f8", "compressor": null, "fill_value": null, "order": "C", "filters": null
+            },
+            "y/.zattrs": { "_ARRAY_DIMENSIONS": ["y"], "standard_name": "latitude" },
+            "temp/.zarray": {
+                "zarr_format": 2, "shape": [4, 4], "chunks": [4, 4],
+                "dtype": "<f4", "compressor": null, "fill_value": "NaN", "order": "C", "filters": null
+            },
+            "temp/.zattrs": { "_ARRAY_DIMENSIONS": ["y", "x"] }
+        }
+    });
+    std::fs::write(dir.join(".zmetadata"), zmeta.to_string()).unwrap();
+    let f64_bytes = |xs: &[f64]| -> Vec<u8> {
+        xs.iter().flat_map(|v| v.to_le_bytes()).collect()
+    };
+    let f32_bytes = |xs: &[f32]| -> Vec<u8> {
+        xs.iter().flat_map(|v| v.to_le_bytes()).collect()
+    };
+    std::fs::write(dir.join("x/0"), f64_bytes(&[0.5, 1.5, 2.5, 3.5])).unwrap();
+    std::fs::write(dir.join("y/0"), f64_bytes(&[3.5, 2.5, 1.5, 0.5])).unwrap();
+    let grid: Vec<f32> = (0..16).map(|i| 10.0 + (i as f32) * 5.0).collect();
+    std::fs::write(dir.join("temp/0.0"), f32_bytes(&grid)).unwrap();
+
+    let url = dir.to_string_lossy().to_string();
+    let engine = Arc::new(crate::TileEngine::new(8 * 1024 * 1024));
+
+    // .f32 on preview returns raw little-endian float32 bytes (not PNG).
+    let (st, hdrs, body) = zarr_get(&engine, &format!("/zarr/preview/4x4.f32?url={url}")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(hdrs.get(hyper::header::CONTENT_TYPE).unwrap(), "application/octet-stream");
+    assert_eq!(body.len(), 4 * 4 * 4);
+    assert!(!body.starts_with(b"\x89PNG"));
+    let got: Vec<f32> = body
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    assert!((got[0] - 10.0).abs() < 1e-3 && (got[15] - 85.0).abs() < 1e-3);
+
+    // .f32 on tile returns raw float32 bytes (256*256*4) with application/octet-stream.
+    let (st_t, hdrs_t, body_t) =
+        zarr_get(&engine, &format!("/zarr/tiles/WebMercatorQuad/0/0/0.f32?url={url}")).await;
+    assert_eq!(st_t, StatusCode::OK);
+    assert_eq!(hdrs_t.get(hyper::header::CONTENT_TYPE).unwrap(), "application/octet-stream");
+    assert_eq!(body_t.len(), 256 * 256 * 4);
+
+    // .gif returns 400 on both tiles and preview.
+    let (st_gif_t, _, _) =
+        zarr_get(&engine, &format!("/zarr/tiles/WebMercatorQuad/0/0/0.gif?url={url}")).await;
+    assert_eq!(st_gif_t, StatusCode::BAD_REQUEST);
+    let (st_gif_p, _, _) = zarr_get(&engine, &format!("/zarr/preview.gif?url={url}")).await;
+    assert_eq!(st_gif_p, StatusCode::BAD_REQUEST);
+
+    // @8x returns 400.
+    let (st_8x, _, _) =
+        zarr_get(&engine, &format!("/zarr/tiles/WebMercatorQuad/0/0/0@8x.png?url={url}")).await;
+    assert_eq!(st_8x, StatusCode::BAD_REQUEST);
+
+    // Unknown resampling=bogus returns 400.
+    let (st_rs, _, _) = zarr_get(
+        &engine,
+        &format!("/zarr/tiles/WebMercatorQuad/0/0/0.png?url={url}&resampling=bogus"),
+    )
+    .await;
+    assert_eq!(st_rs, StatusCode::BAD_REQUEST);
+
+    // .webp?quality=40 and .jpg?quality=50 succeed and differ from higher quality.
+    let (st_w40, hdrs_w40, body_w40) = zarr_get(
+        &engine,
+        &format!("/zarr/preview/32x32.webp?url={url}&rescale=0,100&quality=40"),
+    )
+    .await;
+    assert_eq!(st_w40, StatusCode::OK);
+    assert_eq!(hdrs_w40.get(hyper::header::CONTENT_TYPE).unwrap(), "image/webp");
+    let (st_w100, _, body_w100) = zarr_get(
+        &engine,
+        &format!("/zarr/preview/32x32.webp?url={url}&rescale=0,100&quality=100"),
+    )
+    .await;
+    assert_eq!(st_w100, StatusCode::OK);
+    assert_ne!(body_w40, body_w100);
+
+    let (st_j50, hdrs_j50, body_j50) = zarr_get(
+        &engine,
+        &format!("/zarr/preview/32x32.jpg?url={url}&rescale=0,100&quality=50"),
+    )
+    .await;
+    assert_eq!(st_j50, StatusCode::OK);
+    assert_eq!(hdrs_j50.get(hyper::header::CONTENT_TYPE).unwrap(), "image/jpeg");
+    let (st_j95, _, body_j95) = zarr_get(
+        &engine,
+        &format!("/zarr/preview/32x32.jpg?url={url}&rescale=0,100&quality=95"),
+    )
+    .await;
+    assert_eq!(st_j95, StatusCode::OK);
+    assert_ne!(body_j50, body_j95);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

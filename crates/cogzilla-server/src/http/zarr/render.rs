@@ -212,6 +212,141 @@ fn try_build_zarr_render_plan(
     })
 }
 
+#[inline]
+fn is_raw_f32_output(fmt: OutputFormat, content_type: &str) -> bool {
+    fmt == OutputFormat::RawF32 && content_type == "application/octet-stream"
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_zarr_raw_f32(
+    reader: &ServerZarrReader,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&crate::stats::PolygonMask>,
+    q: &ZarrQuery,
+    spec: &ZarrRenderSpec,
+) -> Result<Bytes, ZarrError> {
+    if let Some(ZarrAlg::Vector(name)) = spec.alg {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "algorithm '{name}' is only supported on vector outputs (.mvt, .pbf, .geojson, or /contours)"
+            ),
+        });
+    }
+    let opts = q.to_render_opts();
+    let (mut plane, rem_spec, halo) = reader
+        .render_scalar_plane(dst_crs, dst_bounds, out_w, out_h, &opts, spec.clone(), None)
+        .await?;
+    let w = out_w as usize;
+    let h = out_h as usize;
+    let rw = w + 2 * halo;
+    if let Some(mask) = poly_mask {
+        let dx = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
+        let dy = (dst_bounds[3] - dst_bounds[1]) / (out_h.max(1) as f64);
+        for row in 0..h {
+            let y = dst_bounds[3] - (row as f64 + 0.5) * dy;
+            for col in 0..w {
+                let x = dst_bounds[0] + (col as f64 + 0.5) * dx;
+                let (lon, lat) = dst_crs.to_lonlat_deg(x, y);
+                if !mask.contains(lon, lat) {
+                    plane[(row + halo) * rw + (col + halo)] = f32::NAN;
+                }
+            }
+        }
+    }
+    if rem_spec.alg.is_none() {
+        let final_plane: Vec<f32> = if let Some(prog) = rem_spec.expr.as_ref() {
+            plane
+                .iter()
+                .map(|&v| if v.is_finite() { prog.eval(&[v]) } else { f32::NAN })
+                .collect()
+        } else {
+            plane
+        };
+        return Ok(Bytes::from(cogzilla_tiler::zarr::f32_plane_to_le_bytes(
+            &final_plane,
+        )));
+    }
+    let mut npy_opts = opts;
+    npy_opts.return_mask = false;
+    let npy = cogzilla_tiler::zarr::encode_zarr_plane_with_halo_typed(
+        &plane,
+        out_w,
+        out_h,
+        halo,
+        dst_bounds,
+        dst_epsg,
+        &npy_opts,
+        &rem_spec,
+        OutputFormat::Npy,
+        reader.asset.dtype,
+        reader.selection.is_temporal(),
+    );
+    let data_start = npy.iter().position(|&b| b == b'\n').map_or(0, |p| p + 1);
+    let hdr = std::str::from_utf8(&npy[..data_start]).unwrap_or("");
+    if hdr.contains("'|u1'") {
+        let floats: Vec<f32> = npy[data_start..].iter().map(|&b| f32::from(b)).collect();
+        Ok(Bytes::from(cogzilla_tiler::zarr::f32_plane_to_le_bytes(
+            &floats,
+        )))
+    } else {
+        Ok(npy.slice(data_start..))
+    }
+}
+
+pub(super) fn resolve_zarr_tile_size(
+    q: &ZarrQuery,
+    tms_id: &str,
+    base_tile_size: u32,
+    scale_opt: Option<u32>,
+) -> Result<u32, ZarrError> {
+    if let Some(err) = q.common.errors.iter().find(|e| {
+        e.starts_with("invalid tile_size=")
+            || e.starts_with("invalid tilesize=")
+            || e.starts_with("invalid size=")
+            || e.starts_with("invalid scale=")
+    }) {
+        return Err(ZarrError::InvalidSelection {
+            detail: err.clone(),
+        });
+    }
+    let max_ts = crate::config::Config::global().max_tilesize;
+    let tile_size = match scale_opt {
+        Some(sc) if (1..=4).contains(&sc) => {
+            let sz = sc.saturating_mul(base_tile_size);
+            if sz > max_ts {
+                return Err(ZarrError::InvalidSelection {
+                    detail: format!(
+                        "scaled tile size {sz} exceeds maximum ({max_ts}) for {tms_id}"
+                    ),
+                });
+            }
+            sz
+        }
+        Some(other) => {
+            return Err(ZarrError::InvalidSelection {
+                detail: format!("invalid tile scale @{other}x (expected 1..=4)"),
+            });
+        }
+        None => {
+            if q.common.has_explicit_tile_size() {
+                q.zp.tilesize.unwrap_or(q.common.tile_size)
+            } else {
+                base_tile_size
+            }
+        }
+    };
+    if tile_size == 0 || tile_size > max_ts {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("tilesize {tile_size} out of allowed range 1..={max_ts}"),
+        });
+    }
+    Ok(tile_size)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn render_zarr_via_reader(
     reader: &ServerZarrReader,
@@ -226,6 +361,12 @@ pub(super) async fn render_zarr_via_reader(
     content_type: &'static str,
 ) -> Result<Bytes, ZarrError> {
     let spec = zarr_render_spec_from_query(q)?;
+    if is_raw_f32_output(fmt, content_type) {
+        return render_zarr_raw_f32(
+            reader, dst_crs, dst_bounds, dst_epsg, out_w, out_h, poly_mask, q, &spec,
+        )
+        .await;
+    }
     let out = if poly_mask.is_none()
         && let Some(plan) = try_build_zarr_render_plan(reader, q, &spec, fmt, dst_epsg)
     {
@@ -294,16 +435,32 @@ pub(super) async fn handle_tile(
         });
     };
 
-    let tile_size = q.zp.tilesize.unwrap_or_else(|| 256 * scale_opt.unwrap_or(1).clamp(1, 4));
-    let max_ts = crate::config::Config::global().max_tilesize;
-    if tile_size == 0 || tile_size > max_ts {
-        return Err(ZarrError::InvalidSelection {
-            detail: format!("tilesize {tile_size} out of allowed range 1..={max_ts}"),
+    let Some(matrix) = tms.matrix(z) else {
+        return Err(ZarrError::NotFound {
+            key: format!("tile {z}/{x}/{y} is out of matrix bounds for {tms_id}"),
         });
-    }
+    };
+
+    let tile_size = resolve_zarr_tile_size(q, tms_id, matrix.tile_width, scale_opt)?;
 
     let _spec = zarr_render_spec_from_query(q)?;
+    let vector_fmt = ext_opt.and_then(cogzilla_tiler::vector::VectorTileFormat::from_ext);
+    let raster_fmt = if vector_fmt.is_none() {
+        Some(parse_output_format(ext_opt, q)?)
+    } else {
+        None
+    };
+
     let out_dim = (tile_size as f32 + 2.0 * q.common.buffer).round() as u32;
+    let max_buffered = crate::config::Config::global().max_tilesize.max(4096);
+    if out_dim == 0 || out_dim > max_buffered {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!(
+                "buffered tile size {out_dim} (tile_size={tile_size}, buffer={}) exceeds maximum ({max_buffered}) for {tms_id}",
+                q.common.buffer
+            ),
+        });
+    }
     let Some(tile_bounds) = tms.tile_bounds(z, x, y, q.common.buffer, tile_size) else {
         return Err(ZarrError::NotFound {
             key: format!("tile {z}/{x}/{y} is out of matrix bounds for {tms_id}"),
@@ -318,7 +475,7 @@ pub(super) async fn handle_tile(
     let validator = reader.asset.validator.clone();
     let cache_key = format!("{path}?{raw_query}#{validator}");
 
-    if let Some(vfmt) = ext_opt.and_then(cogzilla_tiler::vector::VectorTileFormat::from_ext) {
+    if let Some(vfmt) = vector_fmt {
         let spec = zarr_contour_spec(q)?;
         let mode = cogzilla_tiler::vector::VectorExtractMode::from_tile_algorithm(
             q.common.algorithm.as_deref(),
@@ -367,13 +524,31 @@ pub(super) async fn handle_tile(
         });
     }
 
-    let (fmt, content_type) = parse_output_format(ext_opt, q.common.format_param.as_deref());
+    let (fmt, content_type) = match raster_fmt {
+        Some(pair) => pair,
+        None => parse_output_format(ext_opt, q)?,
+    };
     let rendered = engine
         .tile_cache
         .get_or_render_with_etag(cache_key, || async {
             let (q_res, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
             let opts = q_res.to_render_opts();
             let spec = zarr_render_spec_from_query(&q_res)?;
+            if is_raw_f32_output(fmt, content_type) {
+                let bytes = render_zarr_raw_f32(
+                    &reader,
+                    &dst_crs,
+                    tile_bounds,
+                    tms.epsg,
+                    out_dim,
+                    out_dim,
+                    None,
+                    &q_res,
+                    &spec,
+                )
+                .await?;
+                return Ok((bytes, content_type, auto_etag));
+            }
             let out = if tile_size != 256
                 && let Some(plan) =
                     try_build_zarr_render_plan(&reader, &q_res, &spec, fmt, tms.epsg)
@@ -575,6 +750,7 @@ async fn handle_rect_common(
     dims: Option<(u32, u32)>,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let _spec = zarr_render_spec_from_query(q)?;
+    let (fmt, content_type) = parse_output_format(ext, q)?;
     let reader = open_zarr_reader(&engine.store, Some(engine), q, true, false).await?;
     let (q_res, auto_etag) = resolve_zarr_auto_rescale(engine, &reader, q).await?;
     let (dst_crs, dst_epsg, dst_bounds, (out_w, out_h)) = match target {
@@ -595,7 +771,6 @@ async fn handle_rect_common(
             )
         }
     };
-    let (fmt, content_type) = parse_output_format(ext, q_res.common.format_param.as_deref());
     let etag_key = match auto_etag {
         Some(tag) => {
             format!("{etag_prefix}:{out_w}x{out_h}?{raw_query}#{}|{tag}", reader.asset.validator)

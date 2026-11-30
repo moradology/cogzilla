@@ -125,6 +125,12 @@ where
     let is_head = method == Method::HEAD;
     let dm = if is_head { Method::GET } else { method };
     let q = ZarrQuery::from_parts(pq, zp);
+    if let Err(err) = q.validate_resample() {
+        return finish_head(
+            zarr_error_to_response(&err).map(super::super::RespBody::Full),
+            is_head,
+        );
+    }
 
     if (dm == Method::GET || dm == Method::POST) && sub == ["statistics"] {
         let r = handle_statistics(engine, &dm, &q, accept_hdr.as_deref(), post_body.unwrap_or_default()).await;

@@ -28,14 +28,52 @@ pub(super) struct ZarrQuery {
     pub(super) stats_opts: Result<crate::stats::StatsOptions, String>,
 }
 
+/// Split comma-separated `dim1=val1,dim2=val2` selector strings when every comma-separated
+/// component contains `=` while preserving single-dim selectors (matching STAC `push_sel_spec`).
+fn expand_sel_specs(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(raw.len());
+    for spec in raw {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains(',') && trimmed.split(',').all(|part| part.contains('=')) {
+            out.extend(
+                trimmed
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string),
+            );
+        } else {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 impl ZarrQuery {
-    pub(super) fn from_parts(common: RequestParams, zp: ZarrParams) -> Self {
+    pub(super) fn from_parts(common: RequestParams, mut zp: ZarrParams) -> Self {
+        zp.sel = expand_sel_specs(zp.sel);
         let stats_opts = crate::http::ogc::build_stats_options(&common, false).map_err(|e| e.to_string());
         let rescale = common.rescale.last().copied();
         let coord_crs = zp.coord_crs_raw_epsg;
         let dst_crs = zp.dst_crs_raw_epsg.or_else(|| common.dst_crs.as_ref().map(|(_, epsg)| *epsg));
         let (shape_mask, area_weighted) = (common.shape_mask, common.area_weighted);
         Self { common, zp, rescale, coord_crs, dst_crs, shape_mask, area_weighted, stats_opts }
+    }
+
+    pub(super) fn validate_resample(&self) -> Result<(), ZarrError> {
+        if let Some(err) = self.common.errors.iter().find(|e| {
+            e.starts_with("invalid resample=")
+                || e.starts_with("invalid resampling=")
+                || e.starts_with("invalid reproject=")
+        }) {
+            return Err(ZarrError::InvalidSelection {
+                detail: err.clone(),
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn url(&self) -> Option<&str> {
@@ -104,6 +142,7 @@ impl ZarrQuery {
 }
 
 pub(super) fn zarr_render_spec_from_query(q: &ZarrQuery) -> Result<ZarrRenderSpec, ZarrError> {
+    q.validate_resample()?;
     let c = &q.common;
     let tiff_error = c.errors.iter().find(|e| e.starts_with("invalid tiff_")).map(String::as_str);
     build_zarr_render_spec(ZarrRenderSpecParams {
@@ -153,13 +192,34 @@ pub(super) fn zarr_contour_spec(
 
 pub(super) fn parse_output_format(
     ext: Option<&str>,
-    q_fmt: Option<&str>,
-) -> (OutputFormat, &'static str) {
-    match ext.or(q_fmt).unwrap_or("png").to_ascii_lowercase().as_str() {
-        "tif" | "tiff" => (OutputFormat::RawF32, "image/tiff; application=geotiff"),
-        "f32" | "bin" | "raw" => (OutputFormat::Png, "image/png"),
-        other => crate::http::parsing::parse_ext_format(other, Some(80.0), 85)
-            .unwrap_or((OutputFormat::Png, "image/png")),
+    q: &ZarrQuery,
+) -> Result<(OutputFormat, &'static str), ZarrError> {
+    if let Some(err) = q
+        .common
+        .errors
+        .iter()
+        .find(|e| e.starts_with("invalid quality="))
+    {
+        return Err(ZarrError::InvalidSelection {
+            detail: err.clone(),
+        });
+    }
+    let raw_ext = ext
+        .or(q.common.format_param.as_deref())
+        .unwrap_or("png")
+        .trim()
+        .to_ascii_lowercase();
+    match raw_ext.as_str() {
+        "tif" | "tiff" => Ok((OutputFormat::RawF32, "image/tiff; application=geotiff")),
+        "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
+        other => crate::http::parsing::parse_ext_format(
+            other,
+            q.common.webp_quality,
+            q.common.jpeg_quality,
+        )
+        .map_err(|e| ZarrError::InvalidSelection {
+            detail: e.to_string(),
+        }),
     }
 }
 
