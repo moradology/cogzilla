@@ -519,3 +519,74 @@ pub fn encode_temporal_raw_f32_or_npy(
         raw
     }
 }
+
+/// Resolved TMS geometry and per-window scene URLs for a temporal mosaic tile request.
+pub struct TemporalTilePlan {
+    pub buf_bbox: [f64; 4],
+    pub dst_crs: CrsModel,
+    pub dst_epsg: u16,
+    pub out_dim: u32,
+    pub window_urls: Vec<Vec<String>>,
+    pub all_urls: Vec<String>,
+}
+
+/// Resolve TMS bounds, CRS, output size, and intersecting per-window URLs for a temporal tile.
+#[allow(clippy::too_many_arguments)]
+pub async fn prepare_temporal_tile_plan(
+    catalog: &dyn SceneCatalog,
+    windows: &[TemporalWindow],
+    tms: &str,
+    z: u8,
+    x: u32,
+    y: u32,
+    sc: Option<u32>,
+    tile_size: u32,
+    buffer: f32,
+) -> Result<TemporalTilePlan, TilerError> {
+    if z > 30 {
+        return Err(TilerError::BadRequest(format!(
+            "invalid zoom level z={z} (expected 0..=30)"
+        )));
+    }
+    let tms_def = cogzilla_tms::lookup_tms(tms)
+        .ok_or_else(|| TilerError::NotFound(format!("unknown TileMatrixSet '{tms}'")))?;
+    let query_ts = match sc {
+        Some(s) if (1..=4).contains(&s) => s * 256,
+        _ => tile_size,
+    };
+    let buf_bbox = tms_def
+        .tile_bounds(z, x, y, buffer, query_ts)
+        .ok_or_else(|| {
+            TilerError::NotFound(format!("tile coordinate ({tms}/{z}/{x}/{y}) out of range"))
+        })?;
+    let dst_crs = tms_def.crs_model()?;
+    let out_dim = (query_ts as f32 + 2.0 * buffer).round() as u32;
+    let bbox_3857 = if tms_def.epsg == 3857 {
+        buf_bbox
+    } else {
+        wgs84_bbox_to_3857(crate::geo::bbox_to_wgs84(buf_bbox, Some(&dst_crs))?)
+    };
+    let grid = SampleGrid::for_image(out_dim, out_dim, tms_def.epsg == 3857);
+    let window_urls = query_catalog_windows(catalog, windows, bbox_3857, grid).await?;
+    let all_urls = window_urls.iter().flatten().cloned().collect();
+    Ok(TemporalTilePlan {
+        buf_bbox,
+        dst_crs,
+        dst_epsg: tms_def.epsg,
+        out_dim,
+        window_urls,
+        all_urls,
+    })
+}
+
+/// Build fallback `t{k}:{url}` asset labels when a cached temporal tile hit did not populate
+/// per-render `used_assets`.
+pub fn format_window_asset_labels(window_urls: &[Vec<String>]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, ulist) in window_urls.iter().enumerate() {
+        for u in ulist {
+            out.push(format!("t{}:{u}", i + 1));
+        }
+    }
+    out
+}

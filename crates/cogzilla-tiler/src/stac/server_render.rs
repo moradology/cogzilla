@@ -115,3 +115,117 @@ pub fn attach_feature_statistics(mut geojson: Value, stats: Value) -> Value {
         })
     }
 }
+
+/// Select the primary grid asset index for pansharpen or default asset 0.
+pub fn target_grid_asset_index(asset_count: usize, bands: &BandRequest) -> usize {
+    if let BandRequest::Pansharpen {
+        bands_1based,
+        band_count,
+        ..
+    } = bands
+        && asset_count > 1
+    {
+        let last_idx = usize::from(*band_count).saturating_sub(1).min(4);
+        return usize::from(bands_1based[last_idx].saturating_sub(1)).min(asset_count - 1);
+    }
+    0
+}
+
+/// Resolve the evaluation CRS, bbox, and dimensions for multi-epoch GET statistics.
+pub fn select_multi_epoch_stats_grid(
+    eval_wgs: [f64; 4],
+    dst_crs: Option<&CrsModel>,
+    prim_crs: CrsModel,
+    prim_epsg: Option<u16>,
+    max_size: u32,
+    req_w: Option<u32>,
+    req_h: Option<u32>,
+) -> Result<(CrsModel, [f64; 4], u32, u32), TilerError> {
+    let eval_crs = if let Some(dst) = dst_crs {
+        dst.clone()
+    } else if prim_epsg.is_some() && !matches!(prim_crs, CrsModel::Geographic) {
+        prim_crs
+    } else {
+        CrsModel::Geographic
+    };
+    let eval_bbox = reproject_wgs84_bounds(eval_wgs, &eval_crs)?;
+    let (def_w, def_h) = crate::stac::server_helpers::aspect_preserving_dims(eval_bbox, max_size);
+    let (out_w, out_h) = crate::stac::server_helpers::resolve_query_dims(def_w, def_h, req_w, req_h);
+    Ok((eval_crs, eval_bbox, out_w, out_h))
+}
+
+/// Compute aspect-preserving scaled preview dimensions from native `(full_w, full_h)`.
+pub fn preview_scaled_dims(
+    full_w: u32,
+    full_h: u32,
+    max_size: u32,
+    req_w: Option<u32>,
+    req_h: Option<u32>,
+) -> (u32, u32) {
+    let scale = (max_size as f64) / (full_w.max(full_h) as f64);
+    crate::stac::server_helpers::resolve_query_dims(
+        ((full_w as f64 * scale.min(1.0)).ceil() as u32).max(1),
+        ((full_h as f64 * scale.min(1.0)).ceil() as u32).max(1),
+        req_w,
+        req_h,
+    )
+}
+
+/// Build the `/stac/renders` collection JSON payload with self link.
+pub fn build_renders_collection_json(
+    host: &str,
+    forwarded_prefix: &str,
+    encoded_url: &str,
+    renders_map: serde_json::Map<String, Value>,
+) -> Value {
+    let suffix = if !forwarded_prefix.is_empty() && !host.ends_with(forwarded_prefix) {
+        forwarded_prefix
+    } else {
+        ""
+    };
+    let origin = if host.starts_with("http://") || host.starts_with("https://") {
+        format!("{host}{suffix}")
+    } else {
+        format!("http://{host}{suffix}")
+    };
+    json!({
+        "renders": Value::Object(renders_map),
+        "links": [{
+            "rel": "self",
+            "type": "application/json",
+            "href": format!("{origin}/stac/renders?url={encoded_url}"),
+        }],
+    })
+}
+
+/// Return the HTTP `Allow` header value for a known `/stac/*` sub-route invoked with an
+/// unsupported method, or `None` if the sub-route is unknown (`404 Not Found`).
+pub fn stac_allowed_methods(sub: &[&str]) -> Option<&'static str> {
+    match sub {
+        ["statistics"] => Some("GET, POST, HEAD"),
+        [f] if *f == "feature" || f.starts_with("feature.") => Some("POST"),
+        ["feature", _] | ["points"] | ["profile"] => Some("POST"),
+        ["info"]
+        | ["info.geojson"]
+        | ["bounds"]
+        | ["assets"]
+        | ["asset_statistics"]
+        | ["tiles"]
+        | ["tiles", ..]
+        | ["contours"]
+        | ["point", _]
+        | ["preview", ..]
+        | ["bbox", ..]
+        | ["map"]
+        | ["viewer"]
+        | ["renders"]
+        | ["renders", _]
+        | ["tilejson.json"]
+        | [_, "tilejson.json"]
+        | ["map.html"]
+        | [_, "map.html"]
+        | ["WMTSCapabilities.xml"]
+        | [_, "WMTSCapabilities.xml"] => Some("GET, HEAD"),
+        _ => None,
+    }
+}
