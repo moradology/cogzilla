@@ -389,6 +389,7 @@ pub fn compress_zstd_into(src: &[u8], level: i32, out: &mut Vec<u8>) -> Result<(
                 return Err(CodecError::ZstdHeader("failed to allocate ZSTD_CCtx"));
             }
             let res = run(ctx);
+            // SAFETY: `ctx` was allocated by `ZSTD_createCCtx` above, checked non-null, and is not used after freeing.
             unsafe {
                 zstd_sys::ZSTD_freeCCtx(ctx);
             }
@@ -559,6 +560,7 @@ impl ThreadCodecState {
     fn new() -> Self {
         #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
         let zstd_dctx = {
+            // SAFETY: Allocates a fresh `ZSTD_DCtx` (returns null on OOM, checked immediately below).
             let ctx = unsafe { zstd_sys::ZSTD_createDCtx() };
             assert!(!ctx.is_null(), "failed to allocate ZSTD_DCtx");
             ctx
@@ -583,11 +585,13 @@ impl ThreadCodecState {
 impl Drop for ThreadCodecState {
     fn drop(&mut self) {
         if !self.zstd_dctx.is_null() {
+            // SAFETY: `self.zstd_dctx` was allocated by `ZSTD_createDCtx`, is non-null, and is freed once on drop.
             unsafe {
                 zstd_sys::ZSTD_freeDCtx(self.zstd_dctx);
             }
         }
         if !self.zstd_cctx.is_null() {
+            // SAFETY: `self.zstd_cctx` was allocated by `ZSTD_createCCtx`, is non-null, and is freed once on drop.
             unsafe {
                 zstd_sys::ZSTD_freeCCtx(self.zstd_cctx);
             }
@@ -1216,6 +1220,7 @@ fn decode_webp_into_buf(
     }
     let mut webp_w: std::ffi::c_int = 0;
     let mut webp_h: std::ffi::c_int = 0;
+    // SAFETY: `compressed` is valid for `compressed.len()` readable bytes; `webp_w` and `webp_h` are valid writable out-pointers.
     let info_ok = unsafe {
         libwebp_sys::WebPGetInfo(
             compressed.as_ptr(),
@@ -1237,6 +1242,7 @@ fn decode_webp_into_buf(
     }
     let expected_bytes = raw_slice.len();
     let stride = (tile_w as i32) * (bands_in_tile as i32);
+    // SAFETY: `compressed` is valid for `compressed.len()` readable bytes and `raw_slice` has `expected_bytes` writable bytes.
     let ptr = unsafe {
         if bands_in_tile == 4 {
             libwebp_sys::WebPDecodeRGBAInto(
@@ -1317,7 +1323,9 @@ fn decode_webp_into_buf(
 /// Decode a standalone WebP tile payload into [`DecodedImage`] (`3` RGB or `4` RGBA).
 #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
 pub fn decode_webp_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
+    // SAFETY: `WebPBitstreamFeatures` is a C POD struct where all-zeroes is a valid initial state.
     let mut features: libwebp_sys::WebPBitstreamFeatures = unsafe { std::mem::zeroed() };
+    // SAFETY: `src` is valid for `src.len()` readable bytes and `features` is a valid writable struct pointer.
     let st = unsafe {
         libwebp_sys::WebPGetFeatures(src.as_ptr(), src.len(), &mut features)
     };
@@ -1713,6 +1721,8 @@ fn decode_tile_rows_exact_impl(
             Compression::Zstd => {
                 #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
                 let code = {
+                    // SAFETY: `st.zstd_dctx` is non-null, `raw_slice` has `expected_bytes` writable bytes,
+                    // and `compressed` has `compressed.len()` readable bytes.
                     let c = unsafe {
                         zstd_sys::ZSTD_decompressDCtx(
                             st.zstd_dctx,
@@ -1722,6 +1732,7 @@ fn decode_tile_rows_exact_impl(
                             compressed.len(),
                         )
                     };
+                    // SAFETY: `ZSTD_isError` inspects the return code only.
                     if unsafe { zstd_sys::ZSTD_isError(c) } != 0 {
                         return Err(CodecError::Zstd(c));
                     }
@@ -1850,6 +1861,7 @@ fn decode_tile_rows_exact_impl(
                         let max_cap = expected_bytes.saturating_mul(2).clamp(65_536, MAX_DECODED_TILE_BYTES);
                         #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
                         let out = {
+                            // SAFETY: `compressed` is valid for `compressed.len()` readable bytes.
                             let content_sz = unsafe {
                                 zstd_sys::ZSTD_getFrameContentSize(
                                     compressed.as_ptr() as *const std::ffi::c_void,
@@ -1881,6 +1893,8 @@ fn decode_tile_rows_exact_impl(
                             };
                             loop {
                                 let mut buf = vec![0u8; cap];
+                                // SAFETY: `st.zstd_dctx` is non-null, `buf` has `buf.len()` writable bytes,
+                                // and `compressed` has `compressed.len()` readable bytes.
                                 let code = unsafe {
                                     zstd_sys::ZSTD_decompressDCtx(
                                         st.zstd_dctx,
@@ -1890,10 +1904,12 @@ fn decode_tile_rows_exact_impl(
                                         compressed.len(),
                                     )
                                 };
+                                // SAFETY: `ZSTD_isError` inspects the return code only.
                                 if unsafe { zstd_sys::ZSTD_isError(code) } == 0 {
                                     buf.truncate(code);
                                     break buf;
                                 }
+                                // SAFETY: `ZSTD_getErrorCode` inspects the return code only.
                                 let err_code = unsafe { zstd_sys::ZSTD_getErrorCode(code) };
                                 if err_code == zstd_sys::ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall
                                     && cap < max_cap
@@ -2707,6 +2723,8 @@ pub fn decode_mask_tile_rows(
             Compression::Zstd => {
                 #[cfg(all(feature = "c-codecs", not(target_arch = "wasm32")))]
                 {
+                    // SAFETY: `st.zstd_dctx` is non-null, `dst` has `dst.len()` writable bytes,
+                    // and `compressed` has `compressed.len()` readable bytes.
                     let code = unsafe {
                         zstd_sys::ZSTD_decompressDCtx(
                             st.zstd_dctx,
@@ -2716,6 +2734,7 @@ pub fn decode_mask_tile_rows(
                             compressed.len(),
                         )
                     };
+                    // SAFETY: `ZSTD_isError` inspects the return code only.
                     if unsafe { zstd_sys::ZSTD_isError(code) } != 0 {
                         return Err(CodecError::Zstd(code));
                     }
