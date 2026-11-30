@@ -456,8 +456,12 @@ pub async fn resolve_zarr_rescale(
 }
 
 pub mod cog;
+pub mod resolve;
 pub use self::cog::{
     AutoChannel, band_scale_offset, cog_validator_tag, eval_channel_from_band_vals,
     resolve_stack_slot, sample_at_cog_px, sample_channel_from_preloaded,
     sample_single_cog_band_values,
+};
+pub use self::resolve::{
+    AutoChannelQuery, RescaleInput, build_auto_channels, resolve_cog_rescale_core,
 };

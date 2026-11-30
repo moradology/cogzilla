@@ -504,9 +504,6 @@ pub(super) async fn stac_tile_in_its_type(
     }
 }
 
-/// GeoTIFF options for [`wrap_geotiff_fmt`]: skip intermediate compression/tiling when a
-/// downstream [`ArrayAsked::Typed`] retype pass will rewrite the final GeoTIFF cleanly in
-/// a single compression pass.
 #[inline]
 pub(super) fn geotiff_stage_options(
     pq: &ParsedQuery,
@@ -514,52 +511,15 @@ pub(super) fn geotiff_stage_options(
     ct: &str,
     will_retype: bool,
 ) -> GeoTiffWriteOptions {
-    if will_retype
-        && ct == GEOTIFF_CONTENT_TYPE
-        && matches!(
-            fmt,
-            OutputFormat::RawF32 | OutputFormat::RawF64 | OutputFormat::Npy
-        )
-    {
-        GeoTiffWriteOptions::default()
-    } else {
-        pq.geotiff_write_options()
-    }
+    cogzilla_tiler::server_core::ogc::geotiff_stage_options(
+        pq.geotiff_write_options(),
+        fmt,
+        ct,
+        will_retype,
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn finalize_image_output(
-    data: Bytes,
-    ct: &'static str,
-    fmt: OutputFormat,
-    auto_fmt: bool,
-    out_w: u32,
-    out_h: u32,
-    bbox: [f64; 4],
-    epsg: u16,
-    jpeg_quality: u8,
-    return_mask: bool,
-    tiff_options: GeoTiffWriteOptions,
-) -> (Bytes, &'static str) {
-    if auto_fmt {
-        encode_auto_image(out_w as usize, out_h as usize, &data, jpeg_quality, return_mask)
-    } else {
-        (
-            wrap_geotiff_fmt(
-                data,
-                ct,
-                fmt,
-                out_w,
-                out_h,
-                bbox,
-                epsg,
-                return_mask,
-                tiff_options,
-            ),
-            ct,
-        )
-    }
-}
+pub(super) use cogzilla_tiler::server_core::ogc::finalize_image_output;
 
 pub(super) fn attach_x_assets<B>(resp: &mut Response<B>, assets: &[String]) {
     if assets.is_empty() || !resp.status().is_success() {
@@ -594,21 +554,7 @@ pub(super) fn parse_ext_format(
     webp_quality: Option<f32>,
     jpeg_quality: u8,
 ) -> Result<(OutputFormat, &'static str), EngineError> {
-    match ext {
-        "png" | "pngraw" | "" => Ok((OutputFormat::Png, "image/png")),
-        "tif" | "tiff" => Ok((OutputFormat::RawRgba, GEOTIFF_CONTENT_TYPE)),
-        "webp" => Ok((
-            OutputFormat::Webp {
-                quality: webp_quality,
-            },
-            "image/webp",
-        )),
-        "jpg" | "jpeg" => Ok((OutputFormat::Jpeg { quality: jpeg_quality }, "image/jpeg")),
-        "f32" | "bin" | "raw" => Ok((OutputFormat::RawF32, "application/octet-stream")),
-        "npy" => Ok((OutputFormat::Npy, "application/x-binary")),
-        other => Err(EngineError::BadRequest(format!(
-            "unsupported format '.{other}' (use .png, .webp, .jpg, or .f32)"
-        ))),
-    }
+    cogzilla_tiler::server_core::parsing::parse_ext_format(ext, webp_quality, jpeg_quality)
+        .map_err(Into::into)
 }
 
