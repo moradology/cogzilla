@@ -360,6 +360,17 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
         ortho: &crate::ortho::OrthoOptions,
     ) -> Result<Bytes, TilerError> {
+        Ok(self.render_tile_with_ortho_and_path(cog, req, ortho).await?.0)
+    }
+
+    /// Render a single XYZ tile and report the exact [`crate::plan::RenderPath`] executed.
+    pub(crate) async fn render_tile_with_ortho_and_path(
+        &self,
+        cog: &OpenedCog,
+        req: &TileRequest,
+        ortho: &crate::ortho::OrthoOptions,
+    ) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
+        use crate::plan::RenderPath;
         self.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64)
             && !req.unscale
@@ -375,7 +386,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             if let Some(b1) = bands_1based {
                 let kind = cog.index.full_res().sample_type;
                 let (minx, miny, maxx, maxy) = cogzilla_proj::tile_bounds_3857(req.tile);
-                return Box::pin(crate::bbox::render_exact_f64_array_with_ortho(
+                let bytes = Box::pin(crate::bbox::render_exact_f64_array_with_ortho(
                     self,
                     cog,
                     [minx, miny, maxx, maxy],
@@ -394,7 +405,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     true,
                     ortho,
                 ))
-                .await;
+                .await?;
+                return Ok((bytes, RenderPath::FusedCpu));
             }
         }
         let has_alpha_channel = {
@@ -405,7 +417,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         if req.format == OutputFormat::Npy {
             let mut raw_req = req.clone();
             raw_req.format = OutputFormat::RawF32;
-            let raw = match raw_req.tile_size {
+            let (raw, path) = match raw_req.tile_size {
                 256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, &raw_req, ortho)).await?,
                 512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, &raw_req, ortho)).await?,
                 other => {
@@ -424,13 +436,16 @@ impl<S: CogBlockStore> TilerContext<S> {
                 None
             };
             let nb = req.bands.output_bands();
-            return Ok(cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
-                raw,
-                nb,
-                req.tile_size,
-                req.tile_size,
-                continuous_alpha.as_deref(),
-                true,
+            return Ok((
+                cogzilla_kernel::wrap_raw_f32_as_npy_with_alpha_mask(
+                    raw,
+                    nb,
+                    req.tile_size,
+                    req.tile_size,
+                    continuous_alpha.as_deref(),
+                    true,
+                ),
+                path,
             ));
         }
         if has_alpha_channel
@@ -451,7 +466,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             if let Some(alpha) = continuous_alpha {
                 let mut rgba_req = req.clone();
                 rgba_req.format = OutputFormat::RawRgba;
-                let raw = match rgba_req.tile_size {
+                let (raw, path) = match rgba_req.tile_size {
                     256 => Box::pin(self.render_tile_sized_with_ortho::<256>(cog, &rgba_req, ortho)).await?,
                     512 => Box::pin(self.render_tile_sized_with_ortho::<512>(cog, &rgba_req, ortho)).await?,
                     _ => unreachable!(),
@@ -459,12 +474,15 @@ impl<S: CogBlockStore> TilerContext<S> {
                 let mut rgba = raw.to_vec();
                 cogzilla_kernel::apply_continuous_alpha_to_rgba(&mut rgba, &alpha);
                 let dim = req.tile_size as usize;
-                return Ok(crate::encode::encode_rgba_output(
-                    dim,
-                    dim,
-                    &rgba,
-                    req.format,
-                    true,
+                return Ok((
+                    crate::encode::encode_rgba_output(
+                        dim,
+                        dim,
+                        &rgba,
+                        req.format,
+                        true,
+                    ),
+                    path,
                 ));
             }
         }

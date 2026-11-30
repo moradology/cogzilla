@@ -16,7 +16,7 @@ use crate::encode::{encode_npy_f32_planes, encode_rgba_output, raster_content_ty
 use crate::error::TilerError;
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
+    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
 };
 
 /// Zero-vtable async dataset reader trait implemented by all 7 live readers:
@@ -40,48 +40,14 @@ pub trait DatasetReader: MaybeSend + MaybeSync {
 
     /// Render an encoded raster or vector tile directly from `geobox` and `plan`.
     ///
-    /// Default implementation delegates to [`Self::read`] + encode; `CogReader`, `ZarrReader`,
-    /// and `MosaicReader` override this with zero-decode passthrough and fused single-pass
-    /// SIMD/GPU warp-resample-style-encode fast paths.
+    /// Every [`DatasetReader`] MUST implement this explicitly to select its fastest applicable
+    /// execution path ([`RenderPath::Passthrough`], [`RenderPath::Gpu`], [`RenderPath::FusedCpu`],
+    /// or [`render_via_read`] -> [`RenderPath::Generic`] only when no faster path exists).
     fn render(
         &self,
         geobox: &GeoBox,
         plan: &RenderPlan,
-    ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend {
-        let target_geobox = if plan.buffer_px > 0 {
-            geobox.pad_pixels(plan.buffer_px).unwrap_or_else(|_| geobox.clone())
-        } else {
-            geobox.clone()
-        };
-        let plan_cloned = plan.clone();
-        async move {
-            let bands = match &plan_cloned.style {
-                RenderStyle::SingleBand { band_1based, .. } => {
-                    BandSelection::Indices(vec![*band_1based])
-                }
-                RenderStyle::Rgb { bands_1based, .. } => {
-                    BandSelection::Indices(bands_1based.to_vec())
-                }
-                RenderStyle::MultiBand { bands_1based } => {
-                    BandSelection::Indices(bands_1based.clone())
-                }
-                RenderStyle::ExprVm { prog, .. } => BandSelection::Expr(prog.clone()),
-                RenderStyle::ExprRgb { progs, .. } => BandSelection::ExprMulti(progs.to_vec()),
-                RenderStyle::ExprMulti { progs } => BandSelection::ExprMulti(progs.clone()),
-                _ => BandSelection::All,
-            };
-            let read_opts = ReadOpts {
-                bands,
-                resample: plan_cloned.resample,
-                unscale: plan_cloned.unscale,
-                nodata_override: plan_cloned.nodata_override.map(f64::from),
-                return_mask: plan_cloned.return_mask,
-                ortho: plan_cloned.ortho.clone(),
-            };
-            let buf = self.read(&target_geobox, &read_opts).await?;
-            encode_raster_buffer(&buf, &plan_cloned)
-        }
-    }
+    ) -> impl Future<Output = Result<EncodedOutput, TilerError>> + MaybeSend;
 
     /// Sample exact dataset values at WGS84 `(lon, lat)`.
     fn point(
@@ -136,7 +102,45 @@ impl<R: DatasetReader> DatasetReader for Arc<R> {
     }
 }
 
+/// Generic fallback helper executing [`DatasetReader::read`] followed by [`encode_raster_buffer`],
+/// returning [`EncodedOutput`] with [`RenderPath::Generic`].
+///
+/// Readers should only delegate here when no passthrough, GPU, or fused CPU render path applies.
+pub async fn render_via_read<R: DatasetReader + ?Sized>(
+    reader: &R,
+    geobox: &GeoBox,
+    plan: &RenderPlan,
+) -> Result<EncodedOutput, TilerError> {
+    let target_geobox = if plan.buffer_px > 0 {
+        geobox
+            .pad_pixels(plan.buffer_px)
+            .unwrap_or_else(|_| geobox.clone())
+    } else {
+        geobox.clone()
+    };
+    let bands = match &plan.style {
+        RenderStyle::SingleBand { band_1based, .. } => BandSelection::Indices(vec![*band_1based]),
+        RenderStyle::Rgb { bands_1based, .. } => BandSelection::Indices(bands_1based.to_vec()),
+        RenderStyle::MultiBand { bands_1based } => BandSelection::Indices(bands_1based.clone()),
+        RenderStyle::ExprVm { prog, .. } => BandSelection::Expr(prog.clone()),
+        RenderStyle::ExprRgb { progs, .. } => BandSelection::ExprMulti(progs.to_vec()),
+        RenderStyle::ExprMulti { progs } => BandSelection::ExprMulti(progs.clone()),
+        _ => BandSelection::All,
+    };
+    let read_opts = ReadOpts {
+        bands,
+        resample: plan.resample,
+        unscale: plan.unscale,
+        nodata_override: plan.nodata_override.map(f64::from),
+        return_mask: plan.return_mask,
+        ortho: plan.ortho.clone(),
+    };
+    let buf = reader.read(&target_geobox, &read_opts).await?;
+    encode_raster_buffer(&buf, plan)
+}
+
 /// Generic fallback encoder turning a [`RasterBuffer`] into [`EncodedOutput`] according to `plan`.
+/// Always reports [`RenderPath::Generic`].
 pub fn encode_raster_buffer(
     buf: &RasterBuffer,
     plan: &RenderPlan,
@@ -185,11 +189,13 @@ pub fn encode_raster_buffer(
             Ok(EncodedOutput {
                 bytes,
                 content_type: "image/tiff; application=geotiff",
+                path: RenderPath::Generic,
             })
         }
         TilerOutputFormat::Raster(OutputFormat::Npy) => Ok(EncodedOutput {
             bytes: encode_npy_f32_planes(&plane_refs, w, h),
             content_type: raster_content_type(OutputFormat::Npy),
+            path: RenderPath::Generic,
         }),
         TilerOutputFormat::Raster(OutputFormat::RawF32) => {
             let mut out = Vec::with_capacity(c * n * 4);
@@ -201,6 +207,7 @@ pub fn encode_raster_buffer(
             Ok(EncodedOutput {
                 bytes: bytes::Bytes::from(out),
                 content_type: raster_content_type(OutputFormat::RawF32),
+                path: RenderPath::Generic,
             })
         }
         TilerOutputFormat::Auto | TilerOutputFormat::Raster(_) => {
@@ -273,6 +280,7 @@ pub fn encode_raster_buffer(
             Ok(EncodedOutput {
                 bytes: encode_rgba_output(w, h, &rgba, fmt, plan.return_mask),
                 content_type: raster_content_type(fmt),
+                path: RenderPath::Generic,
             })
         }
         TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => Err(TilerError::NotImplemented(

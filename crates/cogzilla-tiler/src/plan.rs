@@ -301,11 +301,25 @@ impl RenderPlan {
     }
 }
 
-/// Encoded raster or vector tile payload with its canonical MIME content type.
+/// Execution path actually taken by [`crate::reader::DatasetReader::render`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RenderPath {
+    /// Zero-decode JPEG/WebP passthrough directly from source tile bytes.
+    Passthrough,
+    /// Fused SIMD/CPU tile or bbox render without intermediate generic f32-slab read-then-encode.
+    FusedCpu,
+    /// Hardware GPU compute render path.
+    Gpu,
+    /// Generic fallback (`DatasetReader::read` to f32 planes followed by `encode_raster_buffer`).
+    Generic,
+}
+
+/// Encoded raster or vector tile payload with its canonical MIME content type and execution path.
 #[derive(Debug, Clone)]
 pub struct EncodedOutput {
     pub bytes: Bytes,
     pub content_type: &'static str,
+    pub path: RenderPath,
 }
 
 /// Options for [`crate::reader::DatasetReader::point`].

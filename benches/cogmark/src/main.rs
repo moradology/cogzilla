@@ -11,6 +11,10 @@ use cogzilla_kernel::{ColormapName, OutputFormat, ResampleMode, SpectralExpr};
 use cogzilla_proj::TileCoord;
 use cogzilla_server::{BandRequest, TileEngine, TileRequest, serve_listener};
 use cogzilla_tiff::parse_cog;
+use cogzilla_tiler::{
+    CogReader, DatasetReader, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
+};
+use cogzilla_tms::{GeoBox, lookup_tms};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, HeaderValue};
@@ -79,6 +83,107 @@ async fn bench_tile_sync(
     }
     let (med, p99) = summarize_us(samples);
     (med, p99, last_len)
+}
+
+fn tile_request_to_render_plan(req: &TileRequest) -> RenderPlan {
+    let style = match &req.bands {
+        BandRequest::Single {
+            band_1based,
+            rescale,
+            colormap,
+        } => RenderStyle::SingleBand {
+            band_1based: *band_1based,
+            rescale: *rescale,
+            colormap: *colormap,
+        },
+        BandRequest::Rgb {
+            bands_1based,
+            rescale_min,
+            rescale_max,
+        } => RenderStyle::Rgb {
+            bands_1based: *bands_1based,
+            rescale_min: *rescale_min,
+            rescale_max: *rescale_max,
+        },
+        BandRequest::Spectral {
+            expr,
+            bands_1based,
+            rescale,
+            colormap,
+        } => RenderStyle::Spectral {
+            expr: *expr,
+            bands_1based: *bands_1based,
+            rescale: *rescale,
+            colormap: *colormap,
+        },
+        other => panic!("unsupported BandRequest for cogmark reader-route bench: {other:?}"),
+    };
+    let mut plan = RenderPlan::new(style, TilerOutputFormat::Raster(req.format));
+    plan.resample = req.resample;
+    plan.unscale = req.unscale;
+    plan
+}
+
+/// Benchmark `CogReader::render` on the exact same fixture/tile/style as `bench_tile_sync`,
+/// asserting both non-`Generic` execution path (or exact `Passthrough`) and byte-for-byte
+/// parity with `TileEngine::render_tile`.
+async fn bench_reader_route(
+    engine: &Arc<TileEngine>,
+    cog: &Arc<cogzilla_io::OpenedCog>,
+    req: &TileRequest,
+    iters: usize,
+    clear_cache_each: bool,
+    expect_passthrough: bool,
+) -> (f64, f64, usize, RenderPath) {
+    let reader = CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog));
+    let tms = lookup_tms("WebMercatorQuad").unwrap();
+    let geobox = GeoBox::from_tms_tile(tms, req.tile.z, req.tile.x, req.tile.y, Some(req.tile_size))
+        .unwrap();
+    let plan = tile_request_to_render_plan(req);
+
+    // Verification pass: assert fast path + 100% byte-identity with direct `render_tile`.
+    let direct_bytes = engine.render_tile(cog, req).await.unwrap();
+    let first = reader.render(&geobox, &plan).await.unwrap();
+    assert_ne!(
+        first.path,
+        RenderPath::Generic,
+        "CogReader::render fell back to RenderPath::Generic"
+    );
+    if expect_passthrough {
+        assert_eq!(
+            first.path,
+            RenderPath::Passthrough,
+            "expected RenderPath::Passthrough for aligned JPEG/WebP tile"
+        );
+    }
+    assert_eq!(
+        first.bytes, direct_bytes,
+        "CogReader::render output diverged from TileEngine::render_tile"
+    );
+    let path = first.path;
+
+    // Warmup
+    let mut last_len = first.bytes.len();
+    for _ in 0..5 {
+        if clear_cache_each {
+            engine.store.cache.clear();
+        }
+        let out = reader.render(&geobox, &plan).await.unwrap();
+        last_len = out.bytes.len();
+    }
+    let mut samples = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        if clear_cache_each {
+            engine.store.cache.clear();
+        }
+        let t0 = Instant::now();
+        let out = reader.render(&geobox, &plan).await.unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1e6;
+        last_len = out.bytes.len();
+        samples.push(us);
+    }
+    let (med, p99) = summarize_us(samples);
+    (med, p99, last_len, path)
 }
 
 /// Mock HTTP Range server with injected per-request RTT for BM-08.
@@ -1067,7 +1172,194 @@ async fn main() {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // BM-12: Reader-Route (`CogReader::render` vs `TileEngine::render_tile`, #871)
+    // ------------------------------------------------------------------------
+    {
+        let reader_cases: Vec<(&str, &Arc<cogzilla_io::OpenedCog>, TileRequest)> = vec![
+            (
+                "NativeMercator-PNG",
+                &cog_merc,
+                TileRequest {
+                    tile: merc_tile,
+                    tile_size: 256,
+                    bands: BandRequest::Single {
+                        band_1based: 1,
+                        rescale: (0.0, 1000.0),
+                        colormap: ColormapName::Viridis,
+                    },
+                    resample: ResampleMode::Bilinear,
+                    format: OutputFormat::Png,
+                    unscale: false,
+                },
+            ),
+            (
+                "Reproj4326-PNG",
+                &cog_4326,
+                TileRequest {
+                    tile: TileCoord { z: 12, x: 657, y: 1583 },
+                    tile_size: 256,
+                    bands: BandRequest::Single {
+                        band_1based: 1,
+                        rescale: (0.0, 1000.0),
+                        colormap: ColormapName::Viridis,
+                    },
+                    resample: ResampleMode::Bilinear,
+                    format: OutputFormat::Png,
+                    unscale: false,
+                },
+            ),
+            (
+                "SatUTM10N-RGB-PNG",
+                &cog_sat,
+                TileRequest {
+                    tile: TileCoord { z: 12, x: 652, y: 1583 },
+                    tile_size: 256,
+                    bands: BandRequest::Rgb {
+                        bands_1based: [1, 2, 3],
+                        rescale_min: [0.0; 3],
+                        rescale_max: [0.35; 3],
+                    },
+                    resample: ResampleMode::Bilinear,
+                    format: OutputFormat::Png,
+                    unscale: false,
+                },
+            ),
+        ];
+        for (label, cog, req) in reader_cases {
+            let (med_cold, p99_cold, sz, path) =
+                bench_reader_route(&engine, cog, &req, 60, true, false).await;
+            let (med_warm, p99_warm, _, _) =
+                bench_reader_route(&engine, cog, &req, 200, false, false).await;
+            println!(
+                "BM-12 ReaderRoute [{label:18}] ({path:?}): cold={med_cold:7.1} us  warm={med_warm:6.1} us  (size={sz} B)"
+            );
+            results.push(BenchResult {
+                id: format!("BM-12-{label}-cold"),
+                name: format!("ReaderRoute {label} (cold)"),
+                median_us: med_cold,
+                p99_us: p99_cold,
+                throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_cold),
+                extra: serde_json::json!({"bytes": sz, "path": format!("{path:?}")}),
+            });
+            results.push(BenchResult {
+                id: format!("BM-12-{label}-warm"),
+                name: format!("ReaderRoute {label} (warm)"),
+                median_us: med_warm,
+                p99_us: p99_warm,
+                throughput_note: format!("{:.0} tiles/s/core", 1e6 / med_warm),
+                extra: serde_json::json!({"bytes": sz, "path": format!("{path:?}")}),
+            });
+        }
+    }
+
     let out_json = args.results_dir.join("cogzilla_results.json");
     std::fs::write(&out_json, serde_json::to_string_pretty(&results).unwrap()).unwrap();
     println!("Saved results to {}", out_json.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_io::{MemoryByteStore, OpenedCog};
+    use cogzilla_proj::tile_bounds_3857;
+    use cogzilla_raster::{Affine2D, SampleType};
+    use cogzilla_tiff::{
+        ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig, Predictor,
+    };
+    use cogzilla_tiler::TilerContext;
+
+    #[tokio::test]
+    async fn reader_route_passthrough_is_byte_identical_and_non_generic() {
+        let tile = TileCoord { z: 12, x: 655, y: 1583 };
+        let payload = b"\xFF\xD8\xFF\xE0\x00\x10JFIF_COGMARK_PASSTHROUGH\xFF\xD9";
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let tile_px = 256u32;
+        let res_x = (max_x - min_x) / f64::from(tile_px);
+        let res_y = (max_y - min_y) / f64::from(tile_px);
+        let pixel_to_crs = Affine2D {
+            a: res_x,
+            b: 0.0,
+            c: min_x,
+            d: 0.0,
+            e: -res_y,
+            f: max_y,
+        };
+        let crs_to_pixel = pixel_to_crs.invert().unwrap();
+        let ifd = IfdMeta {
+            width: tile_px,
+            height: tile_px,
+            tile_width: tile_px,
+            tile_height: tile_px,
+            tiles_across: 1,
+            tiles_down: 1,
+            samples_per_pixel: 3,
+            sample_type: SampleType::Uint8,
+            compression: Compression::Jpeg,
+            predictor: Predictor::None,
+            planar_config: PlanarConfig::Chunky,
+            photometric: 6,
+            is_stripped: false,
+            extra_samples: Vec::new(),
+            pixel_to_crs,
+            crs_to_pixel,
+            gcp_poly: None,
+            tile_offsets: vec![0].into_boxed_slice(),
+            tile_byte_counts: vec![payload.len() as u32].into_boxed_slice(),
+            jpeg_tables: None,
+            mask_ifd: None,
+        };
+        let index = CogIndex {
+            byte_order: ByteOrder::Little,
+            is_bigtiff: false,
+            is_georeferenced: true,
+            has_geo_transform: true,
+            has_rpc: false,
+            rpc: None,
+            main_ifd_offset: 8,
+            ifd_offsets: vec![8],
+            gcp_residual_px: None,
+            geo_keys: GeoKeys {
+                model_type: Some(1),
+                projected_cs_type: Some(3857),
+                ..GeoKeys::default()
+            },
+            nodata: None,
+            nodata_f64: None,
+            scales: vec![1.0; 3],
+            offsets: vec![0.0; 3],
+            scales_f64: vec![1.0; 3],
+            offsets_f64: vec![0.0; 3],
+            band_metadata: vec![Vec::new(); 3],
+            band_descriptions: vec![String::new(); 3],
+            color_map: None,
+            ifds: vec![ifd].into(),
+        };
+        let store = MemoryByteStore::new();
+        store.insert("mem://cogmark_pass.tif", payload.to_vec());
+        let cog = Arc::new(OpenedCog::from_index(12345, "mem://cogmark_pass.tif", index));
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let reader = CogReader::from_opened(Arc::clone(&ctx), Arc::clone(&cog));
+
+        let req = TileRequest {
+            tile,
+            tile_size: 256,
+            bands: BandRequest::Rgb {
+                bands_1based: [1, 2, 3],
+                rescale_min: [0.0; 3],
+                rescale_max: [255.0; 3],
+            },
+            resample: ResampleMode::Bilinear,
+            format: OutputFormat::Jpeg { quality: 85 },
+            unscale: false,
+        };
+        let tms = lookup_tms("WebMercatorQuad").unwrap();
+        let geobox = GeoBox::from_tms_tile(tms, tile.z, tile.x, tile.y, Some(256)).unwrap();
+        let plan = tile_request_to_render_plan(&req);
+
+        let direct = ctx.render_tile(&cog, &req).await.unwrap();
+        let out = reader.render(&geobox, &plan).await.unwrap();
+        assert_eq!(out.path, RenderPath::Passthrough);
+        assert_eq!(out.bytes, direct);
+    }
 }

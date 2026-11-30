@@ -217,7 +217,8 @@ impl<S: CogBlockStore> TilerContext<S> {
             .take(MAX_MOSAIC_SCENES_PER_TILE)
             .map(|u| vec![u.clone()])
             .collect();
-        self.render_mosaic_impl(&scenes, req, 1, true).await
+        let (bytes, failed, _) = self.render_mosaic_impl(&scenes, req, 1, true).await?;
+        Ok((bytes, failed))
     }
 
     /// Render a dynamic front-to-back mosaic across pre-grouped multi-asset scenes.
@@ -233,7 +234,8 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
         const MAX_MOSAIC_SCENES_PER_TILE: usize = 64;
         let scenes = &scenes[..scenes.len().min(MAX_MOSAIC_SCENES_PER_TILE)];
-        self.render_mosaic_impl(scenes, req, 1, true).await
+        let (bytes, failed, _) = self.render_mosaic_impl(scenes, req, 1, true).await?;
+        Ok((bytes, failed))
     }
 
     async fn open_scene(&self, scene: &[String]) -> Result<Vec<Arc<OpenedCog>>, TilerError> {
@@ -379,6 +381,17 @@ impl<S: CogBlockStore> TilerContext<S> {
         Ok(self.render_mosaic_impl(scenes, req, 1, true).await?.0)
     }
 
+    /// Render a front-to-back mosaic across `scenes` and return the exact [`crate::plan::RenderPath`] executed.
+    pub(crate) async fn render_mosaic_scenes_with_path(
+        &self,
+        scenes: &[Vec<String>],
+        req: &TileRequest,
+        skip_unopened: bool,
+    ) -> Result<(Bytes, crate::plan::RenderPath), TilerError> {
+        let (bytes, _, path) = self.render_mosaic_impl(scenes, req, 1, skip_unopened).await?;
+        Ok((bytes, path))
+    }
+
     /// Render a front-to-back mosaic across `scenes`, reading up to `ahead` scenes at once from the start.
     pub async fn render_mosaic_scenes_ahead(
         &self,
@@ -395,7 +408,8 @@ impl<S: CogBlockStore> TilerContext<S> {
         req: &TileRequest,
         ahead: usize,
         skip_unopened: bool,
-    ) -> Result<(Bytes, Vec<String>), TilerError> {
+    ) -> Result<(Bytes, Vec<String>, crate::plan::RenderPath), TilerError> {
+        use crate::plan::RenderPath;
         if scenes.is_empty() || scenes.iter().any(|s| s.is_empty()) {
             return Err(TilerError::BadRequest(
                 "mosaic requires at least one asset per scene".into(),
@@ -412,8 +426,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                 other => other,
             })?;
             let scene_req = fold_scene_unscale(&cog, req);
-            let bytes = self.render_tile(&cog, &scene_req).await?;
-            return Ok((bytes, Vec::new()));
+            let (bytes, path) = self
+                .render_tile_with_ortho_and_path(
+                    &cog,
+                    &scene_req,
+                    &crate::ortho::OrthoOptions::default(),
+                )
+                .await?;
+            return Ok((bytes, Vec::new(), path));
         }
 
         // Exact f64 mosaic path (`RawF64` / `NpyF64`).
@@ -503,13 +523,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                         true,
                     ),
                     failed_assets,
+                    RenderPath::FusedCpu,
                 ));
             }
             let mut out = bytes::BytesMut::with_capacity(f32_bands * total_pixels * 8);
             for v in canvas {
                 out.extend_from_slice(&v.to_le_bytes());
             }
-            return Ok((out.freeze(), failed_assets));
+            return Ok((out.freeze(), failed_assets, RenderPath::FusedCpu));
         }
 
         // RawF32 / Npy mosaic path.
@@ -601,6 +622,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 return Ok((
                     format_float_tile(raw, f32_bands, req.tile_size, req.format),
                     failed_assets,
+                    RenderPath::FusedCpu,
                 ));
             }
             let mut out = bytes::BytesMut::with_capacity(f32_bands * total_pixels * 4);
@@ -611,6 +633,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             return Ok((
                 format_float_tile(raw, f32_bands, req.tile_size, req.format),
                 failed_assets,
+                RenderPath::FusedCpu,
             ));
         }
 
@@ -680,6 +703,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             return Ok((
                 empty_tile_bytes(req.tile_size, req.format, f32_bands),
                 failed_assets,
+                RenderPath::FusedCpu,
             ));
         }
         let opaque = filled == total_pixels;
@@ -692,7 +716,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         } else {
             encode_rgba_tile(&canvas, req.tile_size, opaque, req.format)
         };
-        Ok((bytes, failed_assets))
+        Ok((bytes, failed_assets, RenderPath::FusedCpu))
     }
 
     /// Query a pluggable [`SceneCatalog`] for the requested tile's EPSG:3857 bounding box

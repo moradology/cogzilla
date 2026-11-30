@@ -10,7 +10,10 @@ cogzilla-codec = { path = "../../crates/cogzilla-codec" }
 cogzilla-proj = { path = "../../crates/cogzilla-proj" }
 cogzilla-kernel = { path = "../../crates/cogzilla-kernel" }
 cogzilla-io = { path = "../../crates/cogzilla-io" }
+cogzilla-raster = { path = "../../crates/cogzilla-raster" }
 cogzilla-server = { path = "../../crates/cogzilla-server" }
+cogzilla-tiler = { path = "../../crates/cogzilla-tiler" }
+cogzilla-tms = { path = "../../crates/cogzilla-tms" }
 bytes.workspace = true
 tokio.workspace = true
 reqwest.workspace = true

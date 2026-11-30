@@ -224,7 +224,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                     ortho,
                 )
                 .await
-                .map(BboxRenderOutput::Bytes);
+                .map(|b| BboxRenderOutput::Bytes(b, crate::plan::RenderPath::FusedCpu));
             }
             let w_us = width.clamp(1, 4096) as usize;
             let h_us = height.clamp(1, 4096) as usize;
@@ -275,7 +275,10 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                 for v in vals {
                     out.put_slice(&v.to_le_bytes());
                 }
-                return Ok(BboxRenderOutput::Bytes(out.freeze()));
+                return Ok(BboxRenderOutput::Bytes(
+                    out.freeze(),
+                    crate::plan::RenderPath::FusedCpu,
+                ));
             }
             return Ok(BboxRenderOutput::Bytes(
                 cogzilla_kernel::encode_npy_typed_f64(
@@ -287,6 +290,7 @@ pub(super) async fn render_bbox_core_with_ortho<S: CogBlockStore>(
                     None,
                     return_mask,
                 ),
+                crate::plan::RenderPath::FusedCpu,
             ));
         }
     }

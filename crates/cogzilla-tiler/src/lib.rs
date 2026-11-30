@@ -151,10 +151,10 @@ pub use crate::multi_cog::{MultiCogReader, cogs_share_base_grid, validate_multi_
 pub use crate::ortho::{OrthoOptions, PrefetchedDem, ResolvedCogRpc};
 pub use crate::plan::{
     BandSelection, ContourExtractSpec, DatasetInfo, DatasetStatistics, DatasetStatsOpts,
-    EncodedOutput, MAX_CONTOUR_LEVELS, PointOpts, PointResult, ReadOpts, RenderPlan, RenderStyle,
-    TilerOutputFormat, VectorExtractMode,
+    EncodedOutput, MAX_CONTOUR_LEVELS, PointOpts, PointResult, ReadOpts, RenderPath, RenderPlan,
+    RenderStyle, TilerOutputFormat, VectorExtractMode,
 };
-pub use crate::reader::{DatasetReader, encode_raster_buffer};
+pub use crate::reader::{DatasetReader, encode_raster_buffer, render_via_read};
 pub use crate::stac::assets::StacRasterAsset;
 pub use crate::stac::multi_asset::render_mixed_raster_bbox_with_ortho;
 pub use crate::stac::{

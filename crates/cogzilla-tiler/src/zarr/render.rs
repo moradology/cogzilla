@@ -456,6 +456,36 @@ pub async fn render_zarr_coords_to_bytes<Z: ZarrStore>(
     spec: &ZarrRenderSpec,
     fmt: OutputFormat,
 ) -> Result<Bytes, ZarrError> {
+    Ok(render_zarr_coords_to_bytes_with_path(
+        gpu, stats, caches, store_url, validator, store, sel_var, geo, selection, dst_crs,
+        dst_bounds, dst_epsg, out_w, out_h, poly_mask, opts, spec, fmt,
+    )
+    .await?
+    .0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_zarr_coords_to_bytes_with_path<Z: ZarrStore>(
+    gpu: Option<&GpuBackend>,
+    stats: Option<&EngineStats>,
+    caches: &ZarrCaches,
+    store_url: &str,
+    validator: &str,
+    store: &Z,
+    sel_var: &SelectedVariable<'_>,
+    geo: &ZarrGeo,
+    selection: &ZarrBandSelection,
+    dst_crs: &CrsModel,
+    dst_bounds: [f64; 4],
+    dst_epsg: u16,
+    out_w: u32,
+    out_h: u32,
+    poly_mask: Option<&PolygonMask>,
+    opts: &ZarrRenderOpts,
+    spec: &ZarrRenderSpec,
+    fmt: OutputFormat,
+) -> Result<(Bytes, crate::plan::RenderPath), ZarrError> {
+    use crate::plan::RenderPath;
     if let Some(ZarrAlg::Vector(name)) = spec.alg {
         return Err(ZarrError::InvalidSelection {
             detail: format!(
@@ -523,16 +553,19 @@ pub async fn render_zarr_coords_to_bytes<Z: ZarrStore>(
             built
                 .coords
                 .sample_plane_cpu_f64(&src, built.grid_w, built.grid_h, opts.resample);
-        return Ok(encode_zarr_f64_plane(
-            &vals,
-            out_w,
-            out_h,
-            dst_bounds,
-            dst_epsg,
-            out_dtype,
-            opts.return_mask,
-            opts.tiff_options,
-            fmt,
+        return Ok((
+            encode_zarr_f64_plane(
+                &vals,
+                out_w,
+                out_h,
+                dst_bounds,
+                dst_epsg,
+                out_dtype,
+                opts.return_mask,
+                opts.tiff_options,
+                fmt,
+            ),
+            RenderPath::FusedCpu,
         ));
     }
 
@@ -557,7 +590,7 @@ pub async fn render_zarr_coords_to_bytes<Z: ZarrStore>(
         if let Some(st) = stats {
             st.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
         }
-        return Ok(gpu_bytes);
+        return Ok((gpu_bytes, RenderPath::Gpu));
     }
 
     let step_x = (dst_bounds[2] - dst_bounds[0]) / (out_w.max(1) as f64);
@@ -633,11 +666,32 @@ pub async fn render_zarr_coords_to_bytes<Z: ZarrStore>(
                 effective_cm,
             )
         };
-        return Ok(encode_zarr_plane_with_halo_typed(
+        return Ok((
+            encode_zarr_plane_with_halo_typed(
+                &plane,
+                out_w,
+                out_h,
+                halo,
+                dst_bounds,
+                dst_epsg,
+                opts,
+                spec,
+                fmt,
+                sel_var.meta.dtype,
+                selection.is_temporal(),
+            ),
+            RenderPath::FusedCpu,
+        ));
+    }
+
+    let plane = built
+        .coords
+        .sample_plane_cpu(&src, built.grid_w, built.grid_h, mode, effective_cm);
+    Ok((
+        encode_zarr_plane_typed(
             &plane,
             out_w,
             out_h,
-            halo,
             dst_bounds,
             dst_epsg,
             opts,
@@ -645,22 +699,7 @@ pub async fn render_zarr_coords_to_bytes<Z: ZarrStore>(
             fmt,
             sel_var.meta.dtype,
             selection.is_temporal(),
-        ));
-    }
-
-    let plane = built
-        .coords
-        .sample_plane_cpu(&src, built.grid_w, built.grid_h, mode, effective_cm);
-    Ok(encode_zarr_plane_typed(
-        &plane,
-        out_w,
-        out_h,
-        dst_bounds,
-        dst_epsg,
-        opts,
-        spec,
-        fmt,
-        sel_var.meta.dtype,
-        selection.is_temporal(),
+        ),
+        RenderPath::FusedCpu,
     ))
 }

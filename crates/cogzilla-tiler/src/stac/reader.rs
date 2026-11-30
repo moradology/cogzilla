@@ -10,14 +10,15 @@ use futures_util::future::try_join_all;
 
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer};
-use crate::cog::{BandRequest, TilerContext};
+use crate::cog::TilerContext;
 use crate::cog_reader::CogReader;
 use crate::error::TilerError;
+use crate::multi_cog::MultiCogReader;
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
-    PointResult, ReadOpts, RenderPlan, RenderStyle, TilerOutputFormat,
+    PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
 };
-use crate::reader::{DatasetReader, encode_raster_buffer};
+use crate::reader::{DatasetReader, render_via_read};
 use crate::stac::assets::{
     ResolvedAssets, StacRasterAsset, finalize_multi_epoch_expr, multi_epoch_slot_epochs,
     open_multi_epoch_assets, open_stac_assets,
@@ -248,6 +249,30 @@ impl<S: CogBlockStore> DatasetReader for StacReader<S> {
         let geobox = geobox.clone();
         let plan = plan.clone();
         async move {
+            let poly = assets.as_polymorphic();
+
+            // 1. Direct single-asset or all-COG delegation when no per-slot band remapping is needed:
+            // preserves zero-decode JPEG/WebP passthrough, GPU compute, and fused SIMD/CPU paths.
+            if slot_bands.is_none() {
+                if let [StacRasterAsset::Cog(cog)] = poly.as_slice() {
+                    return CogReader::from_opened(ctx, Arc::clone(cog))
+                        .render(&geobox, &plan)
+                        .await;
+                }
+                if let [StacRasterAsset::Zarr(z)] = poly.as_slice() {
+                    return z.render(&geobox, &plan).await;
+                }
+                if poly.len() > 1 && poly.iter().all(|a| matches!(a, StacRasterAsset::Cog(_))) {
+                    let cogs = poly
+                        .iter()
+                        .filter_map(|a| a.as_cog().cloned())
+                        .collect();
+                    return MultiCogReader::new(ctx, cogs)
+                        .render(&geobox, &plan)
+                        .await;
+                }
+            }
+
             let target_geobox = if plan.buffer_px > 0 {
                 geobox.pad_pixels(plan.buffer_px).unwrap_or_else(|_| geobox.clone())
             } else {
@@ -270,7 +295,6 @@ impl<S: CogBlockStore> DatasetReader for StacReader<S> {
                     return_mask: true,
                     ortho: plan.ortho.clone(),
                 };
-                let poly = assets.as_polymorphic();
                 let buf = read_mixed_raster_geobox(
                     &ctx, &poly, slot_bands.as_deref(), &asset_names, &target_geobox, &read_opts,
                 )
@@ -304,30 +328,66 @@ impl<S: CogBlockStore> DatasetReader for StacReader<S> {
                 return match plan.format {
                     TilerOutputFormat::Mvt => {
                         let bytes = crate::vector::extract_vector_mvt(&grid, geobox.bounds(), vmode, &cspec, mvt_buffer)?;
-                        Ok(EncodedOutput { bytes: bytes::Bytes::from(bytes), content_type: TilerOutputFormat::Mvt.content_type() })
+                        Ok(EncodedOutput {
+                            bytes: bytes::Bytes::from(bytes),
+                            content_type: TilerOutputFormat::Mvt.content_type(),
+                            path: RenderPath::FusedCpu,
+                        })
                     }
                     _ => {
                         let bytes = crate::vector::extract_vector_geojson(&grid, &target_geobox.crs, &CrsModel::Geographic, vmode, &cspec)?;
-                        Ok(EncodedOutput { bytes: bytes::Bytes::from(bytes), content_type: TilerOutputFormat::GeoJson.content_type() })
+                        Ok(EncodedOutput {
+                            bytes: bytes::Bytes::from(bytes),
+                            content_type: TilerOutputFormat::GeoJson.content_type(),
+                            path: RenderPath::FusedCpu,
+                        })
                     }
                 };
             }
 
-            if let TilerOutputFormat::Raster(out_fmt) = plan.format
-                && let RenderStyle::LuptonRgb { bands_1based, params } = plan.style
+            // 2. Fused polymorphic multi-asset renderer for mixed COG+Zarr or per-slot band remapping.
+            let raster_fmt = match plan.format {
+                TilerOutputFormat::Raster(out_fmt) => Some(out_fmt),
+                TilerOutputFormat::Auto => Some(cogzilla_kernel::OutputFormat::Png),
+                TilerOutputFormat::GeoTiff(_) => None,
+                TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {
+                    return Err(TilerError::BadRequest(
+                        "vector output format requires RenderStyle::Vector".into(),
+                    ));
+                }
+            };
+            if let Some(out_fmt) = raster_fmt
+                && let Ok(band_req) = crate::cog_reader::render_style_to_band_request(&plan.style)
             {
-                let poly = assets.as_polymorphic();
                 let bytes = render_mixed_raster_bbox_with_ortho(
-                    &ctx, &poly, target_geobox.bounds(), &target_geobox.crs, false,
-                    target_geobox.width as usize, target_geobox.height as usize, None,
-                    &BandRequest::LuptonRgb { bands_1based, params }, plan.resample, out_fmt,
-                    plan.nodata_override, plan.custom_colormap.as_ref(), plan.color_formula.as_ref(),
-                    plan.return_mask, plan.unscale, slot_bands.as_deref(), &plan.ortho,
+                    &ctx,
+                    &poly,
+                    target_geobox.bounds(),
+                    &target_geobox.crs,
+                    false,
+                    target_geobox.width as usize,
+                    target_geobox.height as usize,
+                    None,
+                    &band_req,
+                    plan.resample,
+                    out_fmt,
+                    plan.nodata_override,
+                    plan.custom_colormap.as_ref(),
+                    plan.color_formula.as_ref(),
+                    plan.return_mask,
+                    plan.unscale,
+                    slot_bands.as_deref(),
+                    &plan.ortho,
                 )
                 .await?;
-                return Ok(EncodedOutput { bytes, content_type: crate::encode::raster_content_type(out_fmt) });
+                return Ok(EncodedOutput {
+                    bytes,
+                    content_type: crate::encode::raster_content_type(out_fmt),
+                    path: RenderPath::FusedCpu,
+                });
             }
 
+            // 3. Fallback (e.g. GeoTIFF output over mixed COG+Zarr assets) via read + encode.
             let bands = match &plan.style {
                 RenderStyle::SingleBand { band_1based, .. } => BandSelection::Indices(vec![*band_1based]),
                 RenderStyle::Rgb { bands_1based, .. } => BandSelection::Indices(bands_1based.to_vec()),
@@ -345,12 +405,11 @@ impl<S: CogBlockStore> DatasetReader for StacReader<S> {
                 return_mask: plan.return_mask,
                 ortho: plan.ortho.clone(),
             };
-            let poly = assets.as_polymorphic();
             let buf = read_mixed_raster_geobox(
                 &ctx, &poly, slot_bands.as_deref(), &asset_names, &target_geobox, &read_opts,
             )
             .await?;
-            encode_raster_buffer(&buf, &plan)
+            crate::reader::encode_raster_buffer(&buf, &plan)
         }
     }
 
@@ -489,6 +548,20 @@ impl<S: CogBlockStore> DatasetReader for StacMultiEpochReader<S> {
             apply_rewritten_expr_selection(rewritten_expr.as_deref(), &mut opts.bands)?;
             read_mixed_raster_geobox(&ctx, &assets, slot_bands.as_deref(), &slot_descriptions, &geobox, &opts).await
         }
+    }
+
+    fn render(
+        &self,
+        geobox: &GeoBox,
+        plan: &RenderPlan,
+    ) -> impl std::future::Future<Output = Result<EncodedOutput, TilerError>> + cogzilla_io::MaybeSend
+    {
+        // Multi-epoch (`2..=4` STAC items) change-detection readers rewrite `t1_`..`t4_`
+        // expressions across heterogeneous epoch assets with Intersection/Union footprint masking,
+        // so rendering delegates through `read` -> `encode_raster_buffer` (`RenderPath::Generic`).
+        let geobox = geobox.clone();
+        let plan = plan.clone();
+        async move { render_via_read(self, &geobox, &plan).await }
     }
 
     fn point(
