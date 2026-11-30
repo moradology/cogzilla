@@ -21,9 +21,7 @@ use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStor
 use crate::cog::{BandRequest, TileRequest, TilerContext};
 use crate::encode::raster_content_type;
 use crate::error::TilerError;
-use crate::ortho::{
-    OrthoOptions, cog_web_mercator_zoom_range_with_ortho, cog_wgs84_bounds_with_ortho,
-};
+use crate::ortho::{OrthoOptions, cog_web_mercator_zoom_range_with_ortho};
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
     PointResult, ReadOpts, RenderPath, RenderPlan, RenderStyle, TilerOutputFormat,
@@ -60,7 +58,11 @@ impl<S: CogBlockStore> CogReader<S> {
     /// Compute [`DatasetInfo`] honouring explicit RPC00B / DEM orthorectification options (#823).
     pub fn info_with_ortho(&self, ortho: &OrthoOptions) -> Result<DatasetInfo, TilerError> {
         let full = self.cog.index.full_res();
-        let bounds_wgs84 = cog_wgs84_bounds_with_ortho(&self.ctx, &self.cog, ortho)?;
+        let bounds_wgs84 = if let Some(resolved) = crate::ortho::resolve_cog_rpc(&self.cog, ortho)? {
+            resolved.model.wgs84_bounds(full.width, full.height, resolved.base_height)
+        } else {
+            self.ctx.cached_wgs84_bounds(&self.cog)?
+        };
         let (minzoom, maxzoom) =
             cog_web_mercator_zoom_range_with_ortho(&self.ctx, &self.cog, ortho)?;
         Ok(DatasetInfo {

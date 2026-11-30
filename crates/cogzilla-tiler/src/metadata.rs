@@ -151,13 +151,15 @@ pub fn build_cog_info_with_ortho<S: CogBlockStore>(
             "overviews": overviews,
         })
     } else {
-        let crs = engine.get_or_build_crs(cog)?;
-        let bounds = crs.wgs84_bounds(
-            &full.pixel_to_crs,
-            full.gcp_poly.as_deref(),
-            full.width,
-            full.height,
-        );
+        let crs = engine.get_or_build_crs_arc(cog)?;
+        let bounds = cog.cached_wgs84_bounds(|| {
+            crs.wgs84_bounds(
+                &full.pixel_to_crs,
+                full.gcp_poly.as_deref(),
+                full.width,
+                full.height,
+            )
+        });
         let coarsest = cog.index.ifds.last().unwrap();
         let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
             .max(full.height as f64 / coarsest.height.max(1) as f64);
@@ -244,7 +246,7 @@ pub fn build_cog_info_geojson_with_ortho<S: CogBlockStore>(
     cog: &OpenedCog,
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, TilerError> {
-    let _ = engine.get_or_build_crs(cog)?;
+    let _ = engine.get_or_build_crs_arc(cog)?;
     let info = build_cog_info_with_ortho(engine, cog, ortho)?;
     let b = info["wgs84_bounds"]
         .as_array()
@@ -290,7 +292,7 @@ pub fn build_cog_validate<S: CogBlockStore>(
     let mut warnings: Vec<String> = Vec::new();
 
     let crs_opt = if cog.index.is_georeferenced {
-        match engine.get_or_build_crs(cog) {
+        match engine.get_or_build_crs_arc(cog) {
             Ok(c) => Some(c),
             Err(e) => {
                 warnings.push(format!("Unsupported CRS metadata: {e}"));
@@ -468,7 +470,16 @@ pub fn build_cog_validate<S: CogBlockStore>(
             model.wgs84_bounds(full.width, full.height, model.default_height())
         } else if is_user_defined_projected {
             cogzilla_proj::CrsModel::from_geo_keys(gk)
-                .map(|c| c.wgs84_bounds(&full.pixel_to_crs, full.gcp_poly.as_deref(), full.width, full.height))
+                .map(|c| {
+                    cog.cached_wgs84_bounds(|| {
+                        c.wgs84_bounds(
+                            &full.pixel_to_crs,
+                            full.gcp_poly.as_deref(),
+                            full.width,
+                            full.height,
+                        )
+                    })
+                })
                 .unwrap_or([
                     x00.min(x10).min(x01).min(x11),
                     y00.min(y10).min(y01).min(y11),
@@ -831,9 +842,13 @@ pub fn build_tilejson_with_ortho<S: CogBlockStore>(
     raw_query: &str,
     ortho: &crate::ortho::OrthoOptions,
 ) -> Result<serde_json::Value, TilerError> {
-    let _ = engine.get_or_build_crs(cog)?;
+    let _ = engine.get_or_build_crs_arc(cog)?;
     let full = cog.index.full_res();
-    let bounds = crate::ortho::cog_wgs84_bounds_with_ortho(engine, cog, ortho)?;
+    let bounds = if let Some(resolved) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
+        resolved.model.wgs84_bounds(full.width, full.height, resolved.base_height)
+    } else {
+        engine.cached_wgs84_bounds(cog)?
+    };
     let (minzoom, maxzoom) = crate::ortho::cog_tms_zoom_range_with_ortho(engine, cog, tms, ortho)?;
     let center = serde_json::json!([
         0.5 * (bounds[0] + bounds[2]),

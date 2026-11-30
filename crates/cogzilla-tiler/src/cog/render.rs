@@ -40,7 +40,7 @@ impl<S: CogBlockStore> TilerContext<S> {
             };
             (ifd_idx, plan)
         } else {
-            let crs = self.get_or_build_crs(cog)?;
+            let crs = self.get_or_build_crs_arc(cog)?;
             let (target_rx, target_ry) = crs.target_resolution_for_tile(req.tile, N as u32);
             let ifd_idx = cog.index.select_ifd(target_rx, target_ry);
             let ifd = &cog.index.ifds[ifd_idx];

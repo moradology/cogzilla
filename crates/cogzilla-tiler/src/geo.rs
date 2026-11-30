@@ -471,13 +471,15 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
             tb,
         ));
     }
-    let crs = tiler.get_or_build_crs(cog)?;
-    let [cw, cs, ce, cn] = crs.wgs84_bounds(
-        &full.pixel_to_crs,
-        full.gcp_poly.as_deref(),
-        full.width,
-        full.height,
-    );
+    let crs = tiler.get_or_build_crs_arc(cog)?;
+    let [cw, cs, ce, cn] = cog.cached_wgs84_bounds(|| {
+        crs.wgs84_bounds(
+            &full.pixel_to_crs,
+            full.gcp_poly.as_deref(),
+            full.width,
+            full.height,
+        )
+    });
     if let Some(tms_def) = cogzilla_tms::lookup_tms(tms) {
         let Some(tb) = tms_def.tile_bounds(tile.z, tile.x, tile.y, buffer, tile_size) else {
             return Ok(false);
@@ -496,7 +498,7 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
                         && full.pixel_to_crs.is_axis_aligned()
                         && (crs.is_web_mercator()
                             || crs.is_geographic()
-                            || matches!(crs, CrsModel::CylindricalEqualArea(_)))
+                            || matches!(*crs, CrsModel::CylindricalEqualArea(_)))
                     {
                         return Ok(true);
                     }
@@ -509,7 +511,7 @@ pub fn tile_intersects_cog_with_ortho<S: CogBlockStore>(
                         && full.pixel_to_crs.is_axis_aligned()
                         && (crs.is_web_mercator()
                             || crs.is_geographic()
-                            || matches!(crs, CrsModel::CylindricalEqualArea(_)))
+                            || matches!(*crs, CrsModel::CylindricalEqualArea(_)))
                     {
                         return Ok(true);
                     }
@@ -692,5 +694,110 @@ pub fn native_bbox_dims_in_crs(
             w_f.round().clamp(1.0, 4096.0) as u32,
             h_f.round().clamp(1.0, 4096.0) as u32,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use cogzilla_io::{MemoryByteStore, OpenedCog};
+    use cogzilla_raster::{Affine2D, SampleType};
+    use cogzilla_tiff::{
+        ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig, Predictor,
+    };
+
+    use super::*;
+
+    fn synthetic_utm_cog(id: u64) -> OpenedCog {
+        let pixel_to_crs = Affine2D {
+            a: 10.0,
+            b: 0.0,
+            c: 500_000.0,
+            d: 0.0,
+            e: -10.0,
+            f: 4_500_000.0,
+        };
+        let crs_to_pixel = pixel_to_crs.invert().unwrap();
+        let ifd = IfdMeta {
+            width: 256,
+            height: 256,
+            tile_width: 256,
+            tile_height: 256,
+            tiles_across: 1,
+            tiles_down: 1,
+            sample_type: SampleType::Uint8,
+            samples_per_pixel: 3,
+            planar_config: PlanarConfig::Chunky,
+            compression: Compression::None,
+            predictor: Predictor::None,
+            photometric: 2,
+            extra_samples: Vec::new(),
+            jpeg_tables: None,
+            mask_ifd: None,
+            is_stripped: false,
+            pixel_to_crs,
+            crs_to_pixel,
+            gcp_poly: None,
+            tile_offsets: vec![0u64].into_boxed_slice(),
+            tile_byte_counts: vec![256 * 256 * 3].into_boxed_slice(),
+        };
+        let index = CogIndex {
+            byte_order: ByteOrder::Little,
+            is_bigtiff: false,
+            is_georeferenced: true,
+            has_geo_transform: true,
+            has_rpc: false,
+            rpc: None,
+            main_ifd_offset: 8,
+            ifd_offsets: vec![8],
+            gcp_residual_px: None,
+            nodata: None,
+            nodata_f64: None,
+            scales: vec![1.0; 3],
+            offsets: vec![0.0; 3],
+            scales_f64: vec![1.0; 3],
+            offsets_f64: vec![0.0; 3],
+            band_metadata: Vec::new(),
+            band_descriptions: Vec::new(),
+            color_map: None,
+            geo_keys: GeoKeys {
+                model_type: Some(1),
+                projected_cs_type: Some(32618),
+                ..GeoKeys::default()
+            },
+            ifds: vec![ifd].into(),
+        };
+        OpenedCog::from_index(id, "mem://utm.tif", index)
+    }
+
+    #[test]
+    fn cached_wgs84_bounds_computes_once_and_crs_arc_is_shared() {
+        let cog = synthetic_utm_cog(42);
+        let calls = AtomicUsize::new(0);
+        let b1 = cog.cached_wgs84_bounds(|| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            [-75.0, 40.0, -74.9, 40.1]
+        });
+        let b2 = cog.cached_wgs84_bounds(|| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            [0.0, 0.0, 0.0, 0.0]
+        });
+        assert_eq!(b1, [-75.0, 40.0, -74.9, 40.1]);
+        assert_eq!(b2, b1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let cog2 = synthetic_utm_cog(43);
+        let tiler = TilerContext::new(MemoryByteStore::new(), 1024 * 1024);
+        let crs1 = tiler.get_or_build_crs_arc(&cog2).unwrap();
+        let crs2 = tiler.get_or_build_crs_arc(&cog2).unwrap();
+        assert!(Arc::ptr_eq(&crs1, &crs2));
+
+        let full = cog2.index.full_res();
+        let expected = crs1.wgs84_bounds(&full.pixel_to_crs, None, full.width, full.height);
+        assert_eq!(tiler.cached_wgs84_bounds(&cog2).unwrap(), expected);
+        // Second call returns the exact cached bounds from OpenedCog's OnceLock.
+        assert_eq!(tiler.cached_wgs84_bounds(&cog2).unwrap(), expected);
     }
 }

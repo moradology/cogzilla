@@ -305,7 +305,8 @@ impl<S: CogBlockStore> TilerContext<S> {
         }
     }
 
-    pub fn get_or_build_crs(&self, cog: &OpenedCog) -> Result<CrsModel, TilerError> {
+    /// Build or fetch a shared `Arc<CrsModel>` for `cog` without deep-cloning `CrsModel` on hit (#955).
+    pub fn get_or_build_crs_arc(&self, cog: &OpenedCog) -> Result<Arc<CrsModel>, TilerError> {
         if !cog.index.is_georeferenced {
             let msg = if cog.index.has_rpc {
                 "dataset has no supported georeferencing (invalid or singular RPC coefficients and missing GeoTransform/GCPs); geographic operations require a valid georeferenced raster"
@@ -317,16 +318,35 @@ impl<S: CogBlockStore> TilerContext<S> {
         if let Some(c) = self.crs_cache.get_cloned(&cog.id) {
             return Ok(c);
         }
-        let crs = if !cog.index.has_geo_transform && cog.index.rpc.is_some() {
+        let crs = Arc::new(if !cog.index.has_geo_transform && cog.index.rpc.is_some() {
             CrsModel::Geographic
         } else {
             CrsModel::from_geo_keys(&cog.index.geo_keys)?
-        };
+        });
         if self.crs_cache.len() >= 8192 {
             self.crs_cache.clear();
         }
-        self.crs_cache.insert(cog.id, crs.clone());
+        self.crs_cache.insert(cog.id, Arc::clone(&crs));
         Ok(crs)
+    }
+
+    pub fn get_or_build_crs(&self, cog: &OpenedCog) -> Result<CrsModel, TilerError> {
+        Ok((*self.get_or_build_crs_arc(cog)?).clone())
+    }
+
+    /// Compute and cache non-RPC WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounds on `cog` (#955).
+    #[inline]
+    pub fn cached_wgs84_bounds(&self, cog: &OpenedCog) -> Result<[f64; 4], TilerError> {
+        let crs = self.get_or_build_crs_arc(cog)?;
+        let full = cog.index.full_res();
+        Ok(cog.cached_wgs84_bounds(|| {
+            crs.wgs84_bounds(
+                &full.pixel_to_crs,
+                full.gcp_poly.as_deref(),
+                full.width,
+                full.height,
+            )
+        }))
     }
 
     /// Render a single XYZ tile for an already-opened COG with optional RPC/DEM orthorectification.
@@ -476,8 +496,8 @@ impl<S: CogBlockStore> TilerContext<S> {
         cog: &OpenedCog,
         tile: cogzilla_proj::TileCoord,
         ortho: &crate::ortho::OrthoOptions,
-    ) -> Result<Option<(CrsModel, usize, CoordPlan<N>)>, TilerError> {
-        let crs = self.get_or_build_crs(cog)?;
+    ) -> Result<Option<(Arc<CrsModel>, usize, CoordPlan<N>)>, TilerError> {
+        let crs = self.get_or_build_crs_arc(cog)?;
         if let Some(resolved_rpc) = crate::ortho::resolve_cog_rpc(cog, ortho)? {
             let (target_rx, target_ry) = CrsModel::Geographic.target_resolution_for_tile(tile, N as u32);
             let ifd_idx =
@@ -633,7 +653,7 @@ impl<S: CogBlockStore> TilerContext<S> {
         if reqs.len() >= 2
             && cog.index.has_geo_transform
             && let Some(ref gpu) = self.gpu
-            && let Ok(crs) = self.get_or_build_crs(cog)
+            && let Ok(crs) = self.get_or_build_crs_arc(cog)
         {
             #[derive(Hash, PartialEq, Eq)]
             struct BatchKey {
