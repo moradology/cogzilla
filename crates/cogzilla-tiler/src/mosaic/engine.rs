@@ -51,8 +51,146 @@ enum SceneFailure {
     Unread(TilerError),
 }
 
-fn refused(e: &TilerError) -> bool {
-    e.is_fatal()
+/// Whether a per-scene open or read error should be skipped (recording the scene as failed
+/// and continuing to the next scene) rather than aborting the entire mosaic request.
+///
+/// Fatal security/policy errors (`err.is_fatal()`) and client/request-level errors
+/// (`BadRequest`, `PayloadTooLarge`, `NotImplemented`, `MethodNotAllowed`, `Tms`, `NoContent`)
+/// always abort immediately so a bad request returns 400/413/501 consistently across every
+/// mosaic tile, bbox, and pixel-selection path.
+pub(crate) fn is_skippable_scene_error(err: &TilerError) -> bool {
+    if err.is_fatal() {
+        return false;
+    }
+    match err {
+        TilerError::Io(_)
+        | TilerError::BadGateway(_)
+        | TilerError::RequestTimeout(_)
+        | TilerError::NotFound(_)
+        | TilerError::Proj(_)
+        | TilerError::Zarr(_) => true,
+        TilerError::Shared(inner) => is_skippable_scene_error(inner),
+        TilerError::BadRequest(_)
+        | TilerError::PayloadTooLarge(_)
+        | TilerError::NotImplemented(_)
+        | TilerError::MethodNotAllowed(_)
+        | TilerError::Tms(_)
+        | TilerError::NoContent => false,
+    }
+}
+
+/// Float sample trait for unified `Selection::First` compositing across `f32` and `f64`.
+pub(crate) trait FloatPixel: Copy {
+    const BYTES: usize;
+    fn read_le(src: &[u8], elem_idx: usize) -> Self;
+    fn is_nan(self) -> bool;
+}
+
+impl FloatPixel for f32 {
+    const BYTES: usize = 4;
+
+    #[inline(always)]
+    fn read_le(src: &[u8], elem_idx: usize) -> Self {
+        let off = elem_idx * 4;
+        f32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]])
+    }
+
+    #[inline(always)]
+    fn is_nan(self) -> bool {
+        f32::is_nan(self)
+    }
+}
+
+impl FloatPixel for f64 {
+    const BYTES: usize = 8;
+
+    #[inline(always)]
+    fn read_le(src: &[u8], elem_idx: usize) -> Self {
+        let off = elem_idx * 8;
+        f64::from_le_bytes([
+            src[off],
+            src[off + 1],
+            src[off + 2],
+            src[off + 3],
+            src[off + 4],
+            src[off + 5],
+            src[off + 6],
+            src[off + 7],
+        ])
+    }
+
+    #[inline(always)]
+    fn is_nan(self) -> bool {
+        f64::is_nan(self)
+    }
+}
+
+/// Composite one CHW float scene (`f32` or `f64`) onto `canvas` using `Selection::First`
+/// semantics: a pixel is claimed by the first scene where **all** bands at that pixel are
+/// non-NaN, tracked via `filled_mask` so `filled` can never double-count or exit early.
+pub(crate) fn composite_float_first<Src: FloatPixel, Dst: From<Src>>(
+    canvas: &mut [Dst],
+    filled_mask: &mut [bool],
+    src: &[u8],
+    bands: usize,
+    total_pixels: usize,
+    filled: &mut usize,
+) {
+    if src.len() != bands * total_pixels * Src::BYTES {
+        return;
+    }
+    for i in 0..total_pixels {
+        if filled_mask[i] {
+            continue;
+        }
+        let mut all_valid = true;
+        for b in 0..bands {
+            if Src::read_le(src, b * total_pixels + i).is_nan() {
+                all_valid = false;
+                break;
+            }
+        }
+        if all_valid {
+            for b in 0..bands {
+                canvas[b * total_pixels + i] = Dst::from(Src::read_le(src, b * total_pixels + i));
+            }
+            filled_mask[i] = true;
+            *filled += 1;
+        }
+    }
+}
+
+/// Composite one RGBA scene onto `canvas` using `Selection::First` semantics: the first
+/// scene with `alpha > 0` claims the pixel (incrementing `filled`), while `opaque` counts
+/// fully opaque (`alpha == 255`) pixels.
+pub(crate) fn composite_rgba_first(
+    canvas: &mut [u8],
+    src: &[u8],
+    filled: &mut usize,
+    opaque: &mut usize,
+) {
+    let total_pixels = canvas.len() / 4;
+    if src.len() != total_pixels * 4 {
+        return;
+    }
+    for i in 0..total_pixels {
+        let off = i * 4;
+        let a = src[off + 3];
+        if canvas[off + 3] == 0 && a > 0 {
+            canvas[off..off + 4].copy_from_slice(&src[off..off + 4]);
+            *filled += 1;
+            if a == 255 {
+                *opaque += 1;
+            }
+        }
+    }
+}
+
+struct SceneFoldOutcome {
+    filled: usize,
+    opened_any: bool,
+    last_err: Option<TilerError>,
+    failed_assets: Vec<String>,
 }
 
 impl SceneFailure {
@@ -406,6 +544,65 @@ impl<S: CogBlockStore> TilerContext<S> {
         Ok(self.render_mosaic_impl(scenes, dispatch, ahead, false).await?.0)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn fold_mosaic_scenes(
+        &self,
+        scenes: &[Vec<String>],
+        scene_req: TileDispatch<'_>,
+        unscale: bool,
+        ahead: usize,
+        skip_unopened: bool,
+        total_pixels: usize,
+        mut on_scene: impl FnMut(&Bytes, &mut usize),
+    ) -> Result<SceneFoldOutcome, TilerError> {
+        let mut filled = 0usize;
+        let mut opened_any = false;
+        let mut last_err: Option<TilerError> = None;
+        let mut failed_assets: Vec<String> = Vec::new();
+        let mut scene_i = 0usize;
+        let mut reading = self.mosaic_scenes_in_order(scenes, scene_req, unscale, ahead);
+
+        while filled < total_pixels {
+            let scene_urls = &scenes[scene_i.min(scenes.len() - 1)];
+            scene_i += 1;
+            let Some(src) = reading.next().await else {
+                break;
+            };
+            let src = match src {
+                Ok(src) => {
+                    opened_any = true;
+                    src
+                }
+                Err(SceneFailure::Unread(TilerError::NotFound(_))) => {
+                    opened_any = true;
+                    continue;
+                }
+                Err(failure) if skip_unopened => {
+                    let err = failure.into_error();
+                    if is_skippable_scene_error(&err) {
+                        failed_assets
+                            .extend(scene_urls.iter().map(|u| cogzilla_io::redact_http_url(u)));
+                        last_err = Some(match err {
+                            TilerError::Io(io) => asset_fetch_error(&scene_urls[0], io),
+                            other => other,
+                        });
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(failure) => return Err(failure.into_error()),
+            };
+            on_scene(&src, &mut filled);
+        }
+
+        Ok(SceneFoldOutcome {
+            filled,
+            opened_any,
+            last_err,
+            failed_assets,
+        })
+    }
+
     async fn render_mosaic_impl(
         &self,
         scenes: &[Vec<String>],
@@ -447,73 +644,46 @@ impl<S: CogBlockStore> TilerContext<S> {
         // Exact f64 mosaic path (`RawF64` / `NpyF64`).
         if matches!(req.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
             let mut canvas = vec![f64::NAN; f32_bands * total_pixels];
-            let mut filled = 0usize;
+            let mut filled_mask = vec![false; total_pixels];
             let scene_req = TileDispatch {
                 format: OutputFormat::RawF64,
                 ..req
             };
-
-            let mut opened_any = false;
-            let mut last_open_err: Option<TilerError> = None;
-            let mut failed_assets: Vec<String> = Vec::new();
-            let mut scene_i = 0usize;
-            let mut reading = self.mosaic_scenes_in_order(scenes, scene_req, false, ahead);
-            while filled < total_pixels {
-                let scene_urls = &scenes[scene_i.min(scenes.len() - 1)];
-                scene_i += 1;
-                let Some(src) = reading.next().await else {
-                    break;
-                };
-                let src = match src {
-                    Ok(src) => {
-                        opened_any = true;
-                        src
-                    }
-                    Err(SceneFailure::Unopened(e)) if skip_unopened && !refused(&e) => {
-                        failed_assets
-                            .extend(scene_urls.iter().map(|u| cogzilla_io::redact_http_url(u)));
-                        last_open_err = Some(e);
-                        continue;
-                    }
-                    Err(SceneFailure::Unread(TilerError::Io(e)))
-                        if skip_unopened && !e.is_fatal() =>
-                    {
-                        failed_assets
-                            .extend(scene_urls.iter().map(|u| cogzilla_io::redact_http_url(u)));
-                        last_open_err = Some(asset_fetch_error(&scene_urls[0], e));
-                        continue;
-                    }
-                    Err(failure) => return Err(failure.into_error()),
-                };
-                if src.len() != f32_bands * total_pixels * 8 {
-                    continue;
-                }
-                let src_chunks = src.as_chunks::<8>().0;
-                for i in 0..total_pixels {
-                    if !canvas[i].is_nan() {
-                        continue;
-                    }
-                    let mut any_valid = false;
-                    for b in 0..f32_bands {
-                        let v = f64::from_le_bytes(src_chunks[b * total_pixels + i]);
-                        if !v.is_nan() {
-                            any_valid = true;
-                            break;
+            let outcome = self
+                .fold_mosaic_scenes(
+                    scenes,
+                    scene_req,
+                    false,
+                    ahead,
+                    skip_unopened,
+                    total_pixels,
+                    |src, filled| {
+                        if src.len() == f32_bands * total_pixels * 8 {
+                            composite_float_first::<f64, f64>(
+                                &mut canvas,
+                                &mut filled_mask,
+                                src,
+                                f32_bands,
+                                total_pixels,
+                                filled,
+                            );
+                        } else {
+                            composite_float_first::<f32, f64>(
+                                &mut canvas,
+                                &mut filled_mask,
+                                src,
+                                f32_bands,
+                                total_pixels,
+                                filled,
+                            );
                         }
-                    }
-                    if any_valid {
-                        for b in 0..f32_bands {
-                            canvas[b * total_pixels + i] =
-                                f64::from_le_bytes(src_chunks[b * total_pixels + i]);
-                        }
-                        filled += 1;
-                    }
-                }
-            }
+                    },
+                )
+                .await?;
 
-            if filled == 0
-                && !opened_any
-                && let Some(err) = last_open_err
+            if outcome.filled == 0
+                && !outcome.opened_any
+                && let Some(err) = outcome.last_err
             {
                 return Err(err);
             }
@@ -529,7 +699,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                         None,
                         true,
                     ),
-                    failed_assets,
+                    outcome.failed_assets,
                     RenderPath::FusedCpu,
                 ));
             }
@@ -537,100 +707,53 @@ impl<S: CogBlockStore> TilerContext<S> {
             for v in canvas {
                 out.extend_from_slice(&v.to_le_bytes());
             }
-            return Ok((out.freeze(), failed_assets, RenderPath::FusedCpu));
+            return Ok((out.freeze(), outcome.failed_assets, RenderPath::FusedCpu));
         }
 
         // RawF32 / Npy mosaic path.
         if matches!(req.format, OutputFormat::RawF32 | OutputFormat::Npy) {
             let mut canvas = vec![f32::NAN; f32_bands * total_pixels];
-            let mut filled = 0usize;
+            let mut filled_mask = vec![false; total_pixels];
             let scene_req = TileDispatch {
                 format: OutputFormat::RawF32,
                 ..req
             };
             let empty_f32_sentinel =
                 empty_tile_bytes(req.tile_size, OutputFormat::RawF32, f32_bands);
-
-            let mut opened_any = false;
-            let mut last_open_err: Option<TilerError> = None;
-            let mut failed_assets: Vec<String> = Vec::new();
-            let mut scene_i = 0usize;
-            let mut reading = self.mosaic_scenes_in_order(scenes, scene_req, false, ahead);
-            while filled < total_pixels {
-                let scene_urls = &scenes[scene_i.min(scenes.len() - 1)];
-                scene_i += 1;
-                let Some(src) = reading.next().await else {
-                    break;
-                };
-                let src = match src {
-                    Ok(src) => {
-                        opened_any = true;
-                        src
-                    }
-                    Err(SceneFailure::Unopened(e)) if skip_unopened && !refused(&e) => {
-                        failed_assets
-                            .extend(scene_urls.iter().map(|u| cogzilla_io::redact_http_url(u)));
-                        last_open_err = Some(e);
-                        continue;
-                    }
-                    Err(SceneFailure::Unread(TilerError::Io(e)))
-                        if skip_unopened && !e.is_fatal() =>
-                    {
-                        failed_assets
-                            .extend(scene_urls.iter().map(|u| cogzilla_io::redact_http_url(u)));
-                        last_open_err = Some(asset_fetch_error(&scene_urls[0], e));
-                        continue;
-                    }
-                    Err(failure) => return Err(failure.into_error()),
-                };
-                if src.len() != f32_bands * total_pixels * 4
-                    || src.as_ptr() == empty_f32_sentinel.as_ptr()
-                {
-                    continue;
-                }
-                for i in 0..total_pixels {
-                    if !canvas[i].is_nan() {
-                        continue;
-                    }
-                    let mut all_valid = true;
-                    for b in 0..f32_bands {
-                        let byte_off = (b * total_pixels + i) * 4;
-                        let v = f32::from_le_bytes([
-                            src[byte_off],
-                            src[byte_off + 1],
-                            src[byte_off + 2],
-                            src[byte_off + 3],
-                        ]);
-                        if v.is_nan() {
-                            all_valid = false;
-                            break;
+            let outcome = self
+                .fold_mosaic_scenes(
+                    scenes,
+                    scene_req,
+                    false,
+                    ahead,
+                    skip_unopened,
+                    total_pixels,
+                    |src, filled| {
+                        if src.as_ptr() == empty_f32_sentinel.as_ptr() {
+                            return;
                         }
-                    }
-                    if all_valid {
-                        for b in 0..f32_bands {
-                            let byte_off = (b * total_pixels + i) * 4;
-                            canvas[b * total_pixels + i] = f32::from_le_bytes([
-                                src[byte_off],
-                                src[byte_off + 1],
-                                src[byte_off + 2],
-                                src[byte_off + 3],
-                            ]);
-                        }
-                        filled += 1;
-                    }
-                }
-            }
+                        composite_float_first::<f32, f32>(
+                            &mut canvas,
+                            &mut filled_mask,
+                            src,
+                            f32_bands,
+                            total_pixels,
+                            filled,
+                        );
+                    },
+                )
+                .await?;
 
-            if filled == 0 {
-                if !opened_any
-                    && let Some(err) = last_open_err
+            if outcome.filled == 0 {
+                if !outcome.opened_any
+                    && let Some(err) = outcome.last_err
                 {
                     return Err(err);
                 }
                 let raw = empty_tile_bytes(req.tile_size, OutputFormat::RawF32, f32_bands);
                 return Ok((
                     format_float_tile(raw, f32_bands, req.tile_size, req.format),
-                    failed_assets,
+                    outcome.failed_assets,
                     RenderPath::FusedCpu,
                 ));
             }
@@ -641,14 +764,14 @@ impl<S: CogBlockStore> TilerContext<S> {
             let raw = out.freeze();
             return Ok((
                 format_float_tile(raw, f32_bands, req.tile_size, req.format),
-                failed_assets,
+                outcome.failed_assets,
                 RenderPath::FusedCpu,
             ));
         }
 
         // Standard RGBA compositing path.
         let mut canvas = vec![0u8; total_pixels * 4];
-        let mut filled = 0usize;
+        let mut opaque_pixels = 0usize;
 
         let base_scene_req = TileDispatch {
             format: OutputFormat::RawRgba,
@@ -656,68 +779,36 @@ impl<S: CogBlockStore> TilerContext<S> {
         };
         let empty_rgba_sentinel = empty_tile_bytes(req.tile_size, OutputFormat::RawRgba, 1);
 
-        let mut opened_any = false;
-        let mut last_open_err: Option<TilerError> = None;
-        let mut failed_assets: Vec<String> = Vec::new();
-        let mut scene_i = 0usize;
-        let mut reading = self.mosaic_scenes_in_order(scenes, base_scene_req, req.unscale, ahead);
-        while filled < total_pixels {
-            let scene_urls = &scenes[scene_i.min(scenes.len() - 1)];
-            scene_i += 1;
-            let Some(src) = reading.next().await else {
-                break;
-            };
-            let src = match src {
-                Ok(src) => {
-                    opened_any = true;
-                    src
-                }
-                Err(SceneFailure::Unopened(e)) if skip_unopened && !refused(&e) => {
-                    failed_assets
-                        .extend(scene_urls.iter().map(|u| cogzilla_io::redact_http_url(u)));
-                    last_open_err = Some(e);
-                    continue;
-                }
-                Err(SceneFailure::Unread(TilerError::Io(e)))
-                    if skip_unopened && !e.is_fatal() =>
-                {
-                    failed_assets
-                        .extend(scene_urls.iter().map(|u| cogzilla_io::redact_http_url(u)));
-                    last_open_err = Some(asset_fetch_error(&scene_urls[0], e));
-                    continue;
-                }
-                Err(failure) => return Err(failure.into_error()),
-            };
-            if src.len() != total_pixels * 4 || src.as_ptr() == empty_rgba_sentinel.as_ptr() {
-                continue;
-            }
-            for i in 0..total_pixels {
-                let off = i * 4;
-                if canvas[off + 3] == 0 && src[off + 3] > 0 {
-                    canvas[off] = src[off];
-                    canvas[off + 1] = src[off + 1];
-                    canvas[off + 2] = src[off + 2];
-                    canvas[off + 3] = src[off + 3];
-                    if src[off + 3] == 255 {
-                        filled += 1;
+        let outcome = self
+            .fold_mosaic_scenes(
+                scenes,
+                base_scene_req,
+                req.unscale,
+                ahead,
+                skip_unopened,
+                total_pixels,
+                |src, filled| {
+                    if src.as_ptr() == empty_rgba_sentinel.as_ptr() {
+                        return;
                     }
-                }
-            }
-        }
+                    composite_rgba_first(&mut canvas, src, filled, &mut opaque_pixels);
+                },
+            )
+            .await?;
 
-        if filled == 0 && canvas.chunks_exact(4).all(|p| p[3] == 0) {
-            if !opened_any
-                && let Some(err) = last_open_err
+        if outcome.filled == 0 {
+            if !outcome.opened_any
+                && let Some(err) = outcome.last_err
             {
                 return Err(err);
             }
             return Ok((
                 empty_tile_bytes(req.tile_size, req.format, f32_bands),
-                failed_assets,
+                outcome.failed_assets,
                 RenderPath::FusedCpu,
             ));
         }
-        let opaque = filled == total_pixels;
+        let opaque = opaque_pixels == total_pixels;
         let bytes = if req.style.draws_one_grey_band()
             && canvas
                 .chunks_exact(4)
@@ -727,6 +818,260 @@ impl<S: CogBlockStore> TilerContext<S> {
         } else {
             encode_rgba_tile(&canvas, req.tile_size, opaque, req.format)
         };
-        Ok((bytes, failed_assets, RenderPath::FusedCpu))
+        Ok((bytes, outcome.failed_assets, RenderPath::FusedCpu))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_io::{IoError, MemoryByteStore};
+    use cogzilla_kernel::geotiff::{
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions,
+        write_geotiff, write_geotiff_typed_f32_chw_with_options,
+    };
+    use cogzilla_proj::{TileCoord, tile_bounds_3857};
+    use cogzilla_raster::SampleType;
+
+    fn make_3band_f64_3857_cog(
+        tile: TileCoord,
+        dim: u32,
+        pixel_fn: impl Fn(u32, u32) -> [f64; 3],
+    ) -> Vec<u8> {
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let spec = GeoTiffSpec {
+            width: dim,
+            height: dim,
+            bands: 3,
+            sample: GeoTiffSample::F64,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Planar,
+            photometric: GeoTiffPhotometric::Rgb,
+            extra_samples: &[],
+            nodata: None,
+            bbox: [min_x, min_y, max_x, max_y],
+            epsg: 3857,
+        };
+        write_geotiff(&spec, |buf| {
+            for b in 0..3 {
+                for y in 0..dim {
+                    for x in 0..dim {
+                        let v = pixel_fn(x, y)[b];
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        })
+        .to_vec()
+    }
+
+    fn make_3band_3857_cog(
+        tile: TileCoord,
+        dim: u32,
+        pixel_fn: impl Fn(u32, u32) -> [f32; 3],
+    ) -> Vec<u8> {
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tile);
+        let n_px = (dim * dim) as usize;
+        let mut raw = vec![0u8; 3 * n_px * 4];
+        for y in 0..dim {
+            for x in 0..dim {
+                let idx = (y * dim + x) as usize;
+                let vals = pixel_fn(x, y);
+                for (b, v) in vals.into_iter().enumerate() {
+                    let off = (b * n_px + idx) * 4;
+                    raw[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        write_geotiff_typed_f32_chw_with_options(
+            &raw,
+            dim,
+            dim,
+            SampleType::Float32,
+            None,
+            [min_x, min_y, max_x, max_y],
+            3857,
+            false,
+            None,
+            |v| v,
+            GeoTiffWriteOptions::default(),
+        )
+        .to_vec()
+    }
+
+    fn parse_npy_header_len(npy: &[u8]) -> usize {
+        assert!(npy.len() >= 10 && &npy[..6] == b"\x93NUMPY");
+        let hlen = u16::from_le_bytes([npy[8], npy[9]]) as usize;
+        10 + hlen
+    }
+
+    fn decode_npy_f32_planes(npy: &[u8]) -> Vec<f32> {
+        let start = parse_npy_header_len(npy);
+        npy[start..]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn decode_npy_f64_planes(npy: &[u8]) -> Vec<f64> {
+        let start = parse_npy_header_len(npy);
+        npy[start..]
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn mosaic_f64_matches_f32_with_partial_band_coverage_and_no_early_exit() {
+        let tile = TileCoord { z: 0, x: 0, y: 0 };
+        let dim = 256u32;
+        let n_px = (dim * dim) as usize;
+
+        // Scene 1 (Float64): left half has band 0 = NaN, bands 1..2 = valid; right half all NaN.
+        // Previously RawF64/NpyF64 used `any_valid` + `!canvas[i].is_nan()`, causing it to
+        // write (NaN, 10, 20) and increment `filled`, then re-enter on Scene 2 and double-count
+        // `filled`, hitting `filled >= total_pixels` and exiting BEFORE reading Scene 3!
+        let scene1 = make_3band_f64_3857_cog(tile, dim, |x, _y| {
+            if x < dim / 2 {
+                [f64::NAN, 10.0, 20.0]
+            } else {
+                [f64::NAN, f64::NAN, f64::NAN]
+            }
+        });
+        // Scene 2 (Float64): left half all valid (100, 200, 300); right half all NaN.
+        let scene2 = make_3band_f64_3857_cog(tile, dim, |x, _y| {
+            if x < dim / 2 {
+                [100.0, 200.0, 300.0]
+            } else {
+                [f64::NAN, f64::NAN, f64::NAN]
+            }
+        });
+        // Scene 3 (Float32): right half (x >= dim/2, y < dim-2) all valid (40, 50, 60);
+        // bottom-right all NaN. Also exercises heterogeneous f32-into-f64 compositing!
+        let scene3 = make_3band_3857_cog(tile, dim, |x, y| {
+            if x >= dim / 2 && y < dim - 2 {
+                [40.0, 50.0, 60.0]
+            } else {
+                [f32::NAN, f32::NAN, f32::NAN]
+            }
+        });
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://s1.tif", scene1);
+        store.insert("mem://s2.tif", scene2);
+        store.insert("mem://s3.tif", scene3);
+        let ctx = TilerContext::new(store, 16 * 1024 * 1024);
+
+        let scenes = vec![
+            vec!["mem://s1.tif".to_string()],
+            vec!["mem://s2.tif".to_string()],
+            vec!["mem://s3.tif".to_string()],
+        ];
+        let base_req = TileRequest {
+            tile,
+            tile_size: dim,
+            bands: BandRequest::Rgb {
+                bands_1based: [1, 2, 3],
+                rescale_min: [0.0; 3],
+                rescale_max: [255.0; 3],
+            },
+            resample: ResampleMode::Nearest,
+            format: OutputFormat::Npy,
+            unscale: false,
+        };
+        let mut req_f64 = base_req.clone();
+        req_f64.format = OutputFormat::NpyF64;
+
+        let npy_f32 = ctx.render_mosaic_scenes(&scenes, &base_req).await.unwrap();
+        let npy_f64 = ctx.render_mosaic_scenes(&scenes, &req_f64).await.unwrap();
+
+        let vals_f32 = decode_npy_f32_planes(&npy_f32);
+        let vals_f64 = decode_npy_f64_planes(&npy_f64);
+        // 3 data bands + 1 validity mask band.
+        assert_eq!(vals_f32.len(), 4 * n_px);
+        assert_eq!(vals_f64.len(), 4 * n_px);
+
+        // Data bands (0..3*n_px): exact value parity (including NaN positions).
+        for idx in 0..(3 * n_px) {
+            let a = vals_f32[idx] as f64;
+            let b = vals_f64[idx];
+            if a.is_nan() {
+                assert!(b.is_nan(), "data mismatch at elem {idx}: f32=NaN, f64={b}");
+            } else {
+                assert_eq!(a, b, "data mismatch at elem {idx}: f32={a}, f64={b}");
+            }
+        }
+        // Mask band (3*n_px..4*n_px): identical per-pixel validity (f32 uses 255.0, typed f64 uses f64::MAX).
+        for i in 0..n_px {
+            let m32 = vals_f32[3 * n_px + i] > 0.0;
+            let m64 = vals_f64[3 * n_px + i] > 0.0;
+            assert_eq!(m32, m64, "mask mismatch at pixel {i}: f32={m32}, f64={m64}");
+        }
+
+        // Verify left half came from scene 2 (100, 200, 300), right-top came from scene 3
+        // (40, 50, 60) proving scene 3 was NOT skipped by early exit, and bottom-right is masked.
+        let left_px = 0usize;
+        assert_eq!(vals_f64[left_px], 100.0);
+        assert_eq!(vals_f64[n_px + left_px], 200.0);
+        assert_eq!(vals_f64[2 * n_px + left_px], 300.0);
+        assert!(vals_f64[3 * n_px + left_px] > 0.0);
+        assert_eq!(vals_f32[3 * n_px + left_px], 255.0);
+
+        let right_top_px = (dim / 2) as usize;
+        assert_eq!(vals_f64[right_top_px], 40.0);
+        assert_eq!(vals_f64[n_px + right_top_px], 50.0);
+        assert_eq!(vals_f64[2 * n_px + right_top_px], 60.0);
+        assert!(vals_f64[3 * n_px + right_top_px] > 0.0);
+        assert_eq!(vals_f32[3 * n_px + right_top_px], 255.0);
+
+        let right_bot_px = ((dim - 1) * dim + dim - 1) as usize;
+        assert!(vals_f64[right_bot_px].is_nan());
+        assert!(vals_f64[3 * n_px + right_bot_px] <= 0.0);
+        assert_eq!(vals_f32[3 * n_px + right_bot_px], 0.0);
+    }
+
+    #[test]
+    fn composite_rgba_first_tracks_partial_alpha_filled_and_opaque_separately() {
+        let mut canvas = vec![0u8; 2 * 4];
+        let mut filled = 0usize;
+        let mut opaque = 0usize;
+
+        // Pixel 0: semi-transparent (alpha = 128), Pixel 1: opaque (alpha = 255).
+        let scene1 = [10, 20, 30, 128, 40, 50, 60, 255];
+        composite_rgba_first(&mut canvas, &scene1, &mut filled, &mut opaque);
+        assert_eq!(filled, 2);
+        assert_eq!(opaque, 1);
+
+        // Second scene must not overwrite already-claimed partial-alpha pixel 0.
+        let scene2 = [99, 99, 99, 255, 88, 88, 88, 255];
+        composite_rgba_first(&mut canvas, &scene2, &mut filled, &mut opaque);
+        assert_eq!(filled, 2);
+        assert_eq!(opaque, 1);
+        assert_eq!(&canvas[..4], &[10, 20, 30, 128]);
+        assert_eq!(&canvas[4..8], &[40, 50, 60, 255]);
+    }
+
+    #[test]
+    fn skippable_scene_error_policy_classifies_variants_consistently() {
+        // Skippable per-scene errors:
+        assert!(is_skippable_scene_error(&TilerError::Io(IoError::from(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing")
+        ))));
+        assert!(is_skippable_scene_error(&TilerError::BadGateway("upstream 502".into())));
+        assert!(is_skippable_scene_error(&TilerError::RequestTimeout("timed out".into())));
+        assert!(is_skippable_scene_error(&TilerError::NotFound("no overlap".into())));
+        assert!(is_skippable_scene_error(&TilerError::Shared(Arc::new(
+            TilerError::BadGateway("shared 502".into())
+        ))));
+
+        // Non-skippable fatal or client/request errors:
+        assert!(!is_skippable_scene_error(&TilerError::Io(IoError::Forbidden("ssrf".into()))));
+        assert!(!is_skippable_scene_error(&TilerError::Shared(Arc::new(
+            TilerError::Io(IoError::Forbidden("ssrf".into()))
+        ))));
+        assert!(!is_skippable_scene_error(&TilerError::BadRequest("band out of range".into())));
+        assert!(!is_skippable_scene_error(&TilerError::PayloadTooLarge("budget".into())));
+        assert!(!is_skippable_scene_error(&TilerError::NotImplemented("unsupported".into())));
+        assert!(!is_skippable_scene_error(&TilerError::MethodNotAllowed("POST")));
     }
 }

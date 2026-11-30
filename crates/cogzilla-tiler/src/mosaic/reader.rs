@@ -15,7 +15,9 @@ use crate::buffer::{BandMeta, RasterBuffer, RasterMask, RasterPlanes, RasterStor
 use crate::cog::{TileDispatch, TilerContext, block_in_place_if_multithread};
 use crate::cog_reader::CogReader;
 use crate::error::TilerError;
-use crate::mosaic::engine::{MOSAIC_SCENES_AHEAD, catalog_err_to_tiler};
+use crate::mosaic::engine::{
+    MOSAIC_SCENES_AHEAD, catalog_err_to_tiler, is_skippable_scene_error,
+};
 use crate::mosaic::gpu::FoldGpuExt;
 use crate::plan::{
     BandSelection, DatasetInfo, DatasetStatistics, DatasetStatsOpts, EncodedOutput, PointOpts,
@@ -323,7 +325,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
                     let res = Self::read_scene_planes(&ctx, hrefs, geobox, &opts).await;
                     match res {
                         Ok(v) => Ok(Some(v)),
-                        Err(e) if self.query.tolerate_asset_failure && !e.is_fatal() => Ok(None),
+                        Err(e) if self.query.tolerate_asset_failure && is_skippable_scene_error(&e) => Ok(None),
                         Err(e) => Err(e),
                     }
                 }
