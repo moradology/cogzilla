@@ -32,25 +32,15 @@ pub struct ZoneStatsRecord {
 impl ZoneStatsRecord {
     /// Convert this record into a GeoJSON `Feature` with `properties.statistics`.
     pub fn into_geojson_feature(mut self, return_geometry: bool) -> serde_json::Value {
-        self.properties
-            .insert("statistics".into(), self.statistics);
+        self.properties.insert("statistics".into(), self.statistics);
         let mut obj = serde_json::Map::new();
         obj.insert("type".into(), serde_json::Value::String("Feature".into()));
         if !self.id.is_null() {
             obj.insert("id".into(), self.id);
         }
-        obj.insert(
-            "geometry".into(),
-            if return_geometry {
-                self.geometry.unwrap_or(serde_json::Value::Null)
-            } else {
-                serde_json::Value::Null
-            },
-        );
-        obj.insert(
-            "properties".into(),
-            serde_json::Value::Object(self.properties),
-        );
+        let geom = if return_geometry { self.geometry.unwrap_or(serde_json::Value::Null) } else { serde_json::Value::Null };
+        obj.insert("geometry".into(), geom);
+        obj.insert("properties".into(), serde_json::Value::Object(self.properties));
         serde_json::Value::Object(obj)
     }
 
@@ -61,15 +51,9 @@ impl ZoneStatsRecord {
             line.insert("id".into(), self.id.clone());
         }
         if return_geometry {
-            line.insert(
-                "geometry".into(),
-                self.geometry.clone().unwrap_or(serde_json::Value::Null),
-            );
+            line.insert("geometry".into(), self.geometry.clone().unwrap_or(serde_json::Value::Null));
         }
-        line.insert(
-            "properties".into(),
-            serde_json::Value::Object(self.properties.clone()),
-        );
+        line.insert("properties".into(), serde_json::Value::Object(self.properties.clone()));
         line.insert("statistics".into(), self.statistics.clone());
         if let Ok(s) = serde_json::to_string(&serde_json::Value::Object(line)) {
             out.push_str(&s);
@@ -109,22 +93,8 @@ impl Default for ZoneStreamOptions {
 /// Parse an EPSG / OGC CRS string (`EPSG:3857`, `OGC:CRS84`, `http://www.opengis.net/def/crs/EPSG/0/4326`, etc.).
 pub fn parse_crs_identifier(raw: &str) -> Result<CrsModel, TilerError> {
     let s = raw.trim();
-    if s.eq_ignore_ascii_case("OGC:CRS84")
-        || s.eq_ignore_ascii_case("CRS84")
-        || s.eq_ignore_ascii_case("http://www.opengis.net/def/crs/OGC/1.3/CRS84")
-        || s.eq_ignore_ascii_case("urn:ogc:def:crs:OGC:1.3:CRS84")
-    {
-        return Ok(CrsModel::Geographic);
-    }
-    if let Some(code_str) = s
-        .strip_prefix("EPSG:")
-        .or_else(|| s.strip_prefix("epsg:"))
-        .or_else(|| s.rsplit('/').next().filter(|_| s.contains("EPSG")))
-        .or_else(|| s.rsplit(':').next().filter(|_| s.to_ascii_uppercase().contains("EPSG")))
-        && let Ok(code) = code_str.trim().parse::<u16>()
-    {
-        return CrsModel::from_epsg(code)
-            .map_err(|e| TilerError::BadRequest(format!("unsupported CRS '{s}': {e}")));
+    if let Ok((model, _)) = cogzilla_zonal::parse_coord_crs_with_epsg(s) {
+        return Ok(model);
     }
     if let Ok(code) = s.parse::<u16>() {
         return CrsModel::from_epsg(code)
@@ -133,6 +103,12 @@ pub fn parse_crs_identifier(raw: &str) -> Result<CrsModel, TilerError> {
     Err(TilerError::BadRequest(format!(
         "unsupported CRS identifier '{s}'"
     )))
+}
+
+fn non_wgs84_epsg(code: u16, label: &str) -> Result<Option<CrsModel>, TilerError> {
+    let model = CrsModel::from_epsg(code)
+        .map_err(|e| TilerError::BadRequest(format!("unsupported {label} EPSG:{code}: {e}")))?;
+    Ok((!model.is_wgs84_degrees()).then_some(model))
 }
 
 /// Intersect two optional WGS84 `[min_lon, min_lat, max_lon, max_lat]` bounding boxes.
@@ -208,10 +184,7 @@ pub fn resolve_zone_crs_and_bbox(
                 (wb[3] + 1e-6).min(90.0),
             ]),
             Some(crs) => {
-                let mut xmin = f64::INFINITY;
-                let mut ymin = f64::INFINITY;
-                let mut xmax = f64::NEG_INFINITY;
-                let mut ymax = f64::NEG_INFINITY;
+                let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
                 for iy in 0..=4 {
                     let la = wb[1] + (wb[3] - wb[1]) * (iy as f64) / 4.0;
                     for ix in 0..=4 {
@@ -220,18 +193,14 @@ pub fn resolve_zone_crs_and_bbox(
                         if !x.is_finite() || !y.is_finite() {
                             return None;
                         }
-                        xmin = xmin.min(x);
-                        ymin = ymin.min(y);
-                        xmax = xmax.max(x);
-                        ymax = ymax.max(y);
+                        b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
                     }
                 }
-                if !xmin.is_finite() || !ymin.is_finite() || xmax <= xmin || ymax <= ymin {
+                if !b[0].is_finite() || !b[1].is_finite() || b[2] <= b[0] || b[3] <= b[1] {
                     None
                 } else {
-                    let padx = (xmax - xmin) * 0.01;
-                    let pady = (ymax - ymin) * 0.01;
-                    Some([xmin - padx, ymin - pady, xmax + padx, ymax + pady])
+                    let (padx, pady) = ((b[2] - b[0]) * 0.01, (b[3] - b[1]) * 0.01);
+                    Some([b[0] - padx, b[1] - pady, b[2] + padx, b[3] + pady])
                 }
             }
         }
@@ -246,21 +215,18 @@ fn resolve_geoparquet_crs(
     if geo_crs.is_wgs84() {
         return Ok(None);
     }
-    if let Some(auth) = geo_crs.authority.as_deref()
-        && auth.eq_ignore_ascii_case("EPSG")
+    if geo_crs
+        .authority
+        .as_deref()
+        .is_some_and(|a| a.eq_ignore_ascii_case("EPSG"))
     {
-        if let Some(code_i64) = geo_crs.code
-            && let Ok(code) = u16::try_from(code_i64)
-        {
-            let model = CrsModel::from_epsg(code).map_err(|e| {
-                TilerError::BadRequest(format!("unsupported GeoParquet CRS EPSG:{code}: {e}"))
-            })?;
-            return Ok((!model.is_wgs84_degrees()).then_some(model));
-        }
-        return Err(TilerError::BadRequest(format!(
-            "unsupported GeoParquet CRS {:?}:{:?} (pass ?coord_crs=EPSG:<code>)",
-            geo_crs.authority, geo_crs.code
-        )));
+        return match geo_crs.code.and_then(|c| u16::try_from(c).ok()) {
+            Some(code) => non_wgs84_epsg(code, "GeoParquet CRS"),
+            None => Err(TilerError::BadRequest(format!(
+                "unsupported GeoParquet CRS {:?}:{:?} (pass ?coord_crs=EPSG:<code>)",
+                geo_crs.authority, geo_crs.code
+            ))),
+        };
     }
     if let Some(s) = geo_crs.raw.as_str()
         && let Ok(model) = parse_crs_identifier(s)
@@ -292,16 +258,13 @@ fn resolve_fgb_meta_crs(meta: &ZoneCrsMeta) -> Result<Option<CrsModel>, TilerErr
         return Ok(None);
     }
     if meta.code > 0 {
-        if let Ok(code) = u16::try_from(meta.code) {
-            let model = CrsModel::from_epsg(code).map_err(|e| {
-                TilerError::BadRequest(format!("unsupported FlatGeobuf CRS EPSG:{code}: {e}"))
-            })?;
-            return Ok((!model.is_wgs84_degrees()).then_some(model));
-        }
-        return Err(TilerError::BadRequest(format!(
-            "unsupported FlatGeobuf CRS code {} (pass ?coord_crs=EPSG:<code>)",
-            meta.code
-        )));
+        return match u16::try_from(meta.code) {
+            Ok(code) => non_wgs84_epsg(code, "FlatGeobuf CRS"),
+            Err(_) => Err(TilerError::BadRequest(format!(
+                "unsupported FlatGeobuf CRS code {} (pass ?coord_crs=EPSG:<code>)",
+                meta.code
+            ))),
+        };
     }
     if let Some(cs) = meta
         .code_string
@@ -313,18 +276,13 @@ fn resolve_fgb_meta_crs(meta: &ZoneCrsMeta) -> Result<Option<CrsModel>, TilerErr
         return Ok((!model.is_wgs84_degrees()).then_some(model));
     }
     if let Some(wkt) = meta.wkt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(code) = extract_epsg_from_wkt(wkt) {
-            let model = CrsModel::from_epsg(code).map_err(|e| {
-                TilerError::BadRequest(format!(
-                    "unsupported FlatGeobuf WKT CRS EPSG:{code}: {e}"
-                ))
-            })?;
-            return Ok((!model.is_wgs84_degrees()).then_some(model));
-        }
-        return Err(TilerError::BadRequest(
-            "FlatGeobuf contains WKT CRS without a recognized EPSG code; pass ?coord_crs=EPSG:<code>"
-                .into(),
-        ));
+        return match extract_epsg_from_wkt(wkt) {
+            Some(code) => non_wgs84_epsg(code, "FlatGeobuf WKT CRS"),
+            None => Err(TilerError::BadRequest(
+                "FlatGeobuf contains WKT CRS without a recognized EPSG code; pass ?coord_crs=EPSG:<code>"
+                    .into(),
+            )),
+        };
     }
     Ok(None)
 }
@@ -369,19 +327,12 @@ where
             effective_crs
         } else if let Some(srid) = zf.srid.filter(|&s| s > 0 && s != 4326) {
             if let std::collections::hash_map::Entry::Vacant(e) = srid_cache.entry(srid) {
-                let resolved = if let Ok(code) = u16::try_from(srid) {
-                    let model = CrsModel::from_epsg(code).map_err(|err| {
-                        TilerError::BadRequest(format!(
-                            "unsupported zone EWKB SRID EPSG:{code}: {err}"
-                        ))
-                    })?;
-                    (!model.is_wgs84_degrees()).then_some(model)
-                } else {
-                    return Err(TilerError::BadRequest(format!(
+                let code = u16::try_from(srid).map_err(|_| {
+                    TilerError::BadRequest(format!(
                         "unsupported zone EWKB SRID {srid} (pass ?coord_crs=EPSG:<code>)"
-                    )));
-                };
-                e.insert(resolved);
+                    ))
+                })?;
+                e.insert(non_wgs84_epsg(code, "zone EWKB SRID")?);
             }
             srid_cache.get(&srid).and_then(|o| o.as_ref())
         } else {
@@ -413,7 +364,7 @@ where
 
     let mut stats_slots: Vec<Option<(serde_json::Value, Vec<String>)>> = vec![None; n];
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    if n > 1 && max_workers > 1 {
+    let ran_parallel = if n > 1 && max_workers > 1 {
         let tasks: Arc<Vec<(Arc<PolygonMask>, [f64; 4])>> = Arc::new(
             prepped
                 .iter()
@@ -448,18 +399,18 @@ where
                 stats_slots[i] = Some(res);
             }
         }
+        true
     } else {
-        for (idx, (mask, bbox, _, _, _)) in prepped.iter().enumerate() {
-            let res = compute(mask.clone(), *bbox).await?;
-            stats_slots[idx] = Some(res);
-        }
-    }
+        false
+    };
     #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-    {
+    let ran_parallel = {
         let _ = max_workers;
+        false
+    };
+    if !ran_parallel {
         for (idx, (mask, bbox, _, _, _)) in prepped.iter().enumerate() {
-            let res = compute(mask.clone(), *bbox).await?;
-            stats_slots[idx] = Some(res);
+            stats_slots[idx] = Some(compute(mask.clone(), *bbox).await?);
         }
     }
 
@@ -568,9 +519,8 @@ pub async fn compute_dataset_polygon_stats<R: DatasetReader>(
     let buf = reader.read(&geobox, read_opts).await?;
     let n = buf.pixels();
     let alpha = buf.mask.to_alpha_vec(n);
-    let mut planes = Vec::with_capacity(buf.bands());
-    let mut keys = Vec::with_capacity(buf.bands());
-    let mut names = Vec::with_capacity(buf.bands());
+    let (mut planes, mut keys, mut names) =
+        (Vec::with_capacity(buf.bands()), Vec::with_capacity(buf.bands()), Vec::with_capacity(buf.bands()));
     for b in 0..buf.bands() {
         let mut p = buf
             .band_to_f32(b)
@@ -580,14 +530,10 @@ pub async fn compute_dataset_polygon_stats<R: DatasetReader>(
                 *v = f32::NAN;
             }
         }
+        let key = format!("b{}", b + 1);
+        let name = buf.band_meta.get(b).map(|m| m.name.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| key.clone());
         planes.push(p);
-        keys.push(format!("b{}", b + 1));
-        let name = buf
-            .band_meta
-            .get(b)
-            .map(|m| m.name.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| format!("b{}", b + 1));
+        keys.push(key);
         names.push(name);
     }
     let band_slices: Vec<(&str, &str, &[f32])> = planes
@@ -595,14 +541,7 @@ pub async fn compute_dataset_polygon_stats<R: DatasetReader>(
         .enumerate()
         .map(|(i, p)| (keys[i].as_str(), names[i].as_str(), p.as_slice()))
         .collect();
-    Ok(compute_exact_grid_polygon_stats(
-        &band_slices,
-        bbox_wgs84,
-        w as usize,
-        h as usize,
-        pm,
-        stats_opts,
-    ))
+    Ok(compute_exact_grid_polygon_stats(&band_slices, bbox_wgs84, w as usize, h as usize, pm, stats_opts))
 }
 
 /// Stream zonal statistics from a cloud-native `zones_url` (`FlatGeobuf` / `GeoParquet`) against
@@ -616,22 +555,12 @@ pub async fn compute_dataset_zone_stats<S: ByteStore, R: DatasetReader + 'static
     stats_opts: StatsOptions,
     stream_opts: &ZoneStreamOptions,
 ) -> Result<Vec<ZoneStatsRecord>, TilerError> {
-    let read_opts = Arc::new(read_opts);
-    let stats_opts = Arc::new(stats_opts);
+    let (read_opts, stats_opts) = (Arc::new(read_opts), Arc::new(stats_opts));
     let (records, _) = collect_zone_stats(store, zones_url, stream_opts, move |pm, bbox| {
-        let reader = Arc::clone(&reader);
-        let read_opts = Arc::clone(&read_opts);
-        let stats_opts = Arc::clone(&stats_opts);
+        let (reader, read_opts, stats_opts) =
+            (Arc::clone(&reader), Arc::clone(&read_opts), Arc::clone(&stats_opts));
         async move {
-            let stats = compute_dataset_polygon_stats(
-                reader.as_ref(),
-                &pm,
-                bbox,
-                max_size,
-                &read_opts,
-                &stats_opts,
-            )
-            .await?;
+            let stats = compute_dataset_polygon_stats(reader.as_ref(), &pm, bbox, max_size, &read_opts, &stats_opts).await?;
             Ok((stats, Vec::new()))
         }
     })
