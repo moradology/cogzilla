@@ -12,8 +12,10 @@
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod gcp;
+mod gdal_meta;
 pub mod parser;
 pub mod rpc;
+pub mod tags;
 pub mod types;
 
 pub use cogzilla_raster::{Affine2D, SampleType};
