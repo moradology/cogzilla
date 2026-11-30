@@ -1,33 +1,48 @@
-use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use cogzilla_kernel::{
-    ColorFormula, CustomColormap, ExprProgram, OutputFormat, ResampleMode,
-};
-#[cfg(test)]
-use cogzilla_kernel::{ColormapName, DemAlgorithm};
-use cogzilla_proj::mercator::lonlat_deg_to_mercator;
-use cogzilla_proj::{TileCoord, tile_bounds_3857};
-use http_body_util::{BodyExt, Full};
-use hyper::header::{
-    ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderName, HeaderValue,
-    IF_NONE_MATCH,
-};
-use hyper::{Method, Request, Response, StatusCode};
+use http_body_util::Full;
+use hyper::Response;
 
-mod analytics;
-mod cog;
-mod contours;
-pub mod dataset;
+use crate::engine::TileEngine;
+
 mod algorithm_params;
-#[cfg(feature = "pgstac")]
-mod pgstac;
+mod analytics;
+mod array_resolve;
 pub(crate) mod array_type;
 #[cfg(test)]
 mod asset_query_pins;
+mod band_request;
+mod cog;
+mod contours;
+pub mod dataset;
+mod dispatch;
+mod format;
+pub(crate) mod geo;
+mod html;
 mod metrics;
+mod mosaic_bitemporal;
+mod mosaic_composite;
+mod mosaic_render;
+mod mosaicjson;
+mod ogc;
+mod paint;
+mod parsing;
+#[cfg(feature = "pgstac")]
+mod pgstac;
+mod pmtiles;
+pub(crate) mod query;
+mod request_helpers;
+mod responses;
+mod router;
+mod server;
+mod stac;
+mod stac_helpers;
+mod statistics;
+mod wms;
+pub(crate) mod zarr;
+#[cfg(test)]
+mod tests;
 
 /// Short 7-character git commit SHA baked into container builds (`COGZILLA_GIT_SHA`), when set.
 fn build_git_sha() -> Option<String> {
@@ -39,26 +54,6 @@ fn build_git_sha() -> Option<String> {
         None
     }
 }
-mod mosaic_bitemporal;
-mod mosaicjson;
-mod paint;
-mod pmtiles;
-mod html;
-pub(crate) mod geo;
-pub(crate) mod query;
-mod server;
-mod stac;
-mod statistics;
-mod wms;
-pub(crate) mod zarr;
-#[cfg(feature = "pgstac")]
-use cogzilla_tiler::zonal_grid as zonal;
-
-use query::{ParsedQuery, parse_bool_encoded as parse_bool_param};
-#[cfg(any(feature = "pgstac", test))]
-use query::RescaleSpec;
-#[cfg(test)]
-use query::parse_query;
 
 /// Streaming response body wrapper holding an optional AIMD admission permit until completion.
 pub struct StreamBody {
@@ -188,74 +183,8 @@ pub(super) struct RequestCtx<'a> {
 }
 
 pub use self::server::{serve, serve_listener, serve_listener_with_shutdown};
-pub(crate) use self::geo::parse_coord_crs_with_epsg;
-use self::geo::{
-    bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat,
-    dataset_native_crs_and_bounds_with_ortho, normalize_render_bbox, reproject_wgs84_bounds,
-    tile_intersects_cog_with_ortho,
-};
-#[cfg(test)]
-use self::geo::{cog_standard_epsg, native_bbox_dims_in_crs, wgs84_bboxes_intersect};
-use self::wms::handle_cog_wms;
-#[cfg(test)]
-use self::wms::{build_wms_capabilities, parse_wms_format};
-
-use cogzilla_catalog::catalog::{MosaicJsonCatalog, SceneCatalog};
-use cogzilla_tiler::server_core::ogc::ResolvedTileRequest;
-use cogzilla_tiler::{RenderPlan, RenderStyle, TilerOutputFormat};
-use crate::engine::{BandRequest, EngineError, TileEngine};
-use self::paint::Paint;
-#[cfg(test)]
-use cogzilla_kernel::pixel_selection::Fold;
-use cogzilla_kernel::pixel_selection::{Selected, Selection};
-use crate::stac::{
-    StacItem, StacSource, get_colormap_image, get_colormap_json, get_tms_json,
-    list_colormaps_json, list_tms_json,
-};
-use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
-use cogzilla_tiler::bbox::render_wgs84_bbox_stats_with_ortho;
-use cogzilla_tiler::metadata::{
-    build_cog_info_geojson_with_ortho, build_cog_info_with_ortho, build_cog_validate,
-    build_tilejson_with_ortho,
-};
-use cogzilla_tiler::statistics::compute_statistics_with_options_and_ortho;
-use crate::stats::{
-    PolygonMask, StatsOptions, build_map_html, build_wmts_capabilities,
-    build_wmts_capabilities_multi, compute_f32_band_stats, encode_auto_image, encode_rgba_output,
-    get_algorithm_json, list_algorithms_json,
-};
-
-
-mod parsing;
-mod format;
-mod array_resolve;
-mod band_request;
-mod ogc;
-mod mosaic_render;
-mod stac_helpers;
-mod mosaic_composite;
-mod request_helpers;
-mod router;
-mod dispatch;
-mod responses;
-use self::parsing::*;
-use self::format::*;
-use self::array_resolve::*;
-use self::band_request::*;
-use self::ogc::*;
-use self::mosaic_render::*;
-use self::stac_helpers::*;
-use self::mosaic_composite::*;
-use self::request_helpers::*;
-use self::dispatch::*;
 pub use self::router::{handle_bytes_request, handle_request};
-#[cfg(test)]
-use self::router::*;
-pub(crate) use self::responses::HttpErrorClass;
-use self::responses::*;
-pub(crate) use self::parsing::query_key;
-pub(crate) use self::format::target_grid_cog;
 pub(crate) use self::band_request::to_auto_channel_query;
-
-#[cfg(test)]
-mod tests;
+pub(crate) use self::geo::parse_coord_crs_with_epsg;
+pub(crate) use self::parsing::query_key;
+pub(crate) use self::responses::HttpErrorClass;

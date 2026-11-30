@@ -1,5 +1,27 @@
-use super::*;
 
+use cogzilla_pmtiles::terrain_encoding_name;
+use bytes::Bytes;
+use cogzilla_io::IoError;
+use cogzilla_kernel::{CustomColormap, OutputFormat, ResampleMode};
+use cogzilla_pmtiles::TileType;
+use cogzilla_tiler::TilerError;
+use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesRenderParams, ext_matches_tile_type, fetch_passthrough_tile_with_retry, open_pmtiles, pmtiles_archive_cache, render_pmtiles_decoded, sample_pmtiles_point_elevation, tile_type_image_hint};
+use crate::engine::{EngineError, TileEngine};
+use crate::http::format::{GEOTIFF_CONTENT_TYPE, geotiff_render_format};
+use crate::http::geo::reproject_wgs84_bounds;
+use crate::http::ogc::apply_point_filters;
+use crate::http::parsing::{apply_tilejson_overrides, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_y_scale_ext, percent_decode};
+use crate::http::pmtiles::{finalize_pmtiles_output, pmtiles_error_to_response};
+use crate::http::query::{ParsedQuery, PmTilesParams};
+use crate::http::request_helpers::plain_resp;
+use crate::http::responses::{attach_tile_geo_headers, cache_control_header, etag_matches};
+use crate::stats::{build_map_html, build_wmts_capabilities};
+use http_body_util::Full;
+use hyper::{Method, Response, StatusCode};
+use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_TYPE, ETAG, HeaderValue};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 pub(in crate::http) async fn handle<B>(
     ctx: super::super::RequestCtx<'_>,
     method: Method,
@@ -13,7 +35,7 @@ where
 {
     let super::super::RequestCtx { engine, path, raw_query, host, if_none_match, .. } = ctx;
     if method != Method::GET {
-        return super::super::method_not_allowed_resp("GET, HEAD");
+        return crate::http::ogc::method_not_allowed_resp("GET, HEAD");
     }
     if let Some(ref err_msg) = pp.encoding_error {
         return pmtiles_error_to_response(&TilerError::BadRequest(err_msg.clone()));
@@ -44,11 +66,7 @@ where
     }
 }
 
-fn json_ok(val: &Value, content_type: &'static str) -> super::super::Resp {
-    let mut resp = plain_resp(StatusCode::OK, Bytes::from(serde_json::to_vec(val).unwrap_or_default()), content_type);
-    append_vary_accept(resp.headers_mut());
-    resp
-}
+use crate::http::responses::json_ok;
 
 fn require_pmtiles_tms(tms_id: &str) -> Result<(), TilerError> {
     if cogzilla_tms::lookup_tms(tms_id).is_none() {
@@ -216,7 +234,7 @@ async fn handle_wmts(
         .or(pq.format_param.as_deref())
         .unwrap_or_else(|| archive.header.tile_type.default_ext().unwrap_or("png"));
     let tile_scale = pq.tile_scale.unwrap_or(1).clamp(1, 4);
-    let tile_query = super::super::filter_tile_template_query(raw_query);
+    let tile_query = crate::http::parsing::filter_tile_template_query(raw_query);
     let xml = build_wmts_capabilities(
         host, "pmtiles", tms_id, meta.name.as_deref().unwrap_or(url), bounds,
         minzoom, maxzoom, tile_format, tile_scale, &tile_query, raw_query, pq.use_epsg,
@@ -453,9 +471,9 @@ async fn handle_tile(
             let out = render_pmtiles_decoded(
                 engine.gpu.as_deref(), &engine.stats, &arch, params,
                 |data_bands, sample_type| {
-                    let style = crate::http::build_render_style(pq, data_bands, sample_type)?;
+                    let style = crate::http::band_request::build_render_style(pq, data_bands, sample_type)?;
                     let eff_fmt = geotiff_render_format(base_fmt, content_type, pq, None, &style, sample_type, false);
-                    let bands = crate::http::build_band_request_from_style(&style)?;
+                    let bands = crate::http::band_request::build_band_request_from_style(&style)?;
                     Ok((bands, eff_fmt))
                 },
             )

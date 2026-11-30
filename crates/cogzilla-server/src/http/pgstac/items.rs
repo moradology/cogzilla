@@ -1,4 +1,25 @@
-use super::*;
+use bytes::Bytes;
+use cogzilla_kernel::point_expr::Program;
+use cogzilla_pgstac::SearchRecord;
+use cogzilla_pgstac::item_meta::{ProjGrid, edge_points, item_proj_grid, item_render_json, item_renders, item_route_needs_assets, readable_assets, urlencode_doseq};
+use cogzilla_pgstac::query_params::error_parameter;
+use cogzilla_proj::{CrsModel, TileCoord, tile_bounds_3857};
+use cogzilla_proj::mercator::lonlat_deg_to_mercator;
+use cogzilla_tiler::pgstac_ops::{MAX_BANDS_PER_ITEM, MAX_PART_SIDE, grid_extent_wgs84_mercator, point_expression, resolve_item_bbox_placed};
+use crate::engine::EngineError;
+use crate::http::Resp;
+use crate::http::parsing::{parse_y_scale_ext, percent_decode};
+use crate::http::pgstac::{Ctx, db_error, detail, engine_error, json_resp, param_error, placed, placed_as, source_identity};
+use crate::http::pgstac::collections::{WmtsSource, tileset, tilesets, wmts};
+use crate::http::pgstac::point::point_asset_math;
+use crate::http::pgstac::routes::{item_path_error, mosaic_route};
+use crate::http::pgstac::validation::{check_tms, parse_zxy, point_query_error, query_pairs, tile_bounds_error, tileset_format_error};
+use crate::http::query::ParsedQuery;
+use crate::stac::{StacItem, stac_item_from_json};
+use hyper::{Method, StatusCode};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use cogzilla_pgstac::item_meta::CHECKED_PARAMS as CHECKED;
 use cogzilla_pgstac::item_meta::{
     check_item_asset_options, filter_item_search_query, fixup_item_json_doc, item_mosaic_item,
     item_renders_list_doc, item_self_href, parse_preview_zero_dims, parse_respelled_headers,
@@ -11,7 +32,7 @@ pub(in crate::http) fn item_asset_options(rest: &[&str], raw_query: &str) -> Res
     check_item_asset_options(rest, &query_pairs(raw_query)).map_err(param_error)
 }
 
-pub(super) fn item_route_reads(method: &Method, rest: &[&str], name: &str) -> bool {
+fn item_route_reads(method: &Method, rest: &[&str], name: &str) -> bool {
     cogzilla_pgstac::item_meta::item_route_reads(*method == Method::POST, rest, name)
 }
 
@@ -42,7 +63,7 @@ pub(super) fn grid_extent(crs: &CrsModel, grid: ProjGrid) -> ItemExtent {
     ItemExtent { wgs84, mercator, minzoom, maxzoom }
 }
 
-pub(super) async fn item_extent(ctx: &Ctx<'_>, doc: &Value, item: &StacItem, readable: &[String], pq: &ParsedQuery) -> Result<ItemExtent, Resp> {
+async fn item_extent(ctx: &Ctx<'_>, doc: &Value, item: &StacItem, readable: &[String], pq: &ParsedQuery) -> Result<ItemExtent, Resp> {
     let Some(grid) = item_proj_grid(doc, readable) else {
         let b = item.bbox.unwrap_or([-180.0, -90.0, 180.0, 90.0]);
         let ((x0, y0), (x1, y1)) = (lonlat_deg_to_mercator(b[0], b[1]), lonlat_deg_to_mercator(b[2], b[3]));
@@ -61,7 +82,7 @@ pub(super) async fn item_extent(ctx: &Ctx<'_>, doc: &Value, item: &StacItem, rea
     Ok(grid_extent(&crs, grid))
 }
 
-pub(super) fn respelled(resp: Resp) -> Resp {
+fn respelled(resp: Resp) -> Resp {
     let read = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let (Some(bbox), Some(crs)) = (read("content-bbox"), read("content-crs")) else { return resp };
     match parse_respelled_headers(&bbox, &crs) {
@@ -74,11 +95,11 @@ pub(in crate::http) fn item_placed(resp: Resp, sub: &[&str], raw_query: &str) ->
     if resp.status() != StatusCode::OK { return resp; }
     let asked = |key: &str| {
         raw_query.split('&').rev().filter_map(|p| p.split_once('='))
-            .find(|(k, _)| crate::http::query_key(k) == key).map(|(_, v)| crate::http::percent_decode(v))
+            .find(|(k, _)| crate::http::query_key(k) == key).map(|(_, v)| crate::http::parsing::percent_decode(v))
     };
     match sub {
         ["tiles", "WebMercatorQuad", z, x, y] => {
-            let (Ok(z), Ok(x), Some((y, _, _))) = (z.parse::<u8>(), x.parse::<u32>(), crate::http::parse_y_scale_ext(y)) else { return resp };
+            let (Ok(z), Ok(x), Some((y, _, _))) = (z.parse::<u8>(), x.parse::<u32>(), crate::http::parsing::parse_y_scale_ext(y)) else { return resp };
             if z > 30 || u64::from(x.max(y)) >= 1u64 << z { return resp; }
             if asked("buffer").is_some_and(|b| b.parse::<f64>() != Ok(0.0)) { return respelled(resp); }
             let (w, s, e, n) = tile_bounds_3857(TileCoord { z, x, y });
@@ -86,13 +107,13 @@ pub(in crate::http) fn item_placed(resp: Resp, sub: &[&str], raw_query: &str) ->
         }
         ["tiles", ..] => respelled(resp),
         ["bbox", seg] | ["bbox", seg, _] => {
-            let Some((bbox, _)) = crate::http::parse_bbox4(seg) else { return resp };
+            let Some((bbox, _)) = crate::http::parsing::parse_bbox4(seg) else { return resp };
             let (coord_raw, dst_raw) = (asked("coord_crs"), asked("dst_crs"));
             let Some((bounds, drawn_epsg)) = resolve_item_bbox_placed(
                 bbox, coord_raw.as_deref(), dst_raw.as_deref(),
                 |s| crate::http::parse_coord_crs_with_epsg(s).ok(),
-                |b, c| crate::http::bbox_to_wgs84(b, Some(c)).ok(),
-                |b, c| crate::http::reproject_wgs84_bounds(b, c).ok(),
+                |b, c| crate::http::geo::bbox_to_wgs84(b, Some(c)).ok(),
+                |b, c| crate::http::geo::reproject_wgs84_bounds(b, c).ok(),
             ) else { return resp };
             placed_as(resp, bounds, drawn_epsg, dst_raw.as_deref().or(coord_raw.as_deref()))
         }
@@ -220,7 +241,7 @@ pub(in crate::http) async fn item_route(
     }
     if (get && item_picture_by_asset(rest, &pairs)) || (*method == Method::POST && rest == ["statistics"]) {
         if let ["tiles", _, zs, xs, ys] = rest
-            && let (Ok(z), Ok(x), Some((y, _, _))) = (zs.parse::<u32>(), xs.parse::<u64>(), crate::http::parse_y_scale_ext(ys))
+            && let (Ok(z), Ok(x), Some((y, _, _))) = (zs.parse::<u32>(), xs.parse::<u64>(), crate::http::parsing::parse_y_scale_ext(ys))
             && (z > 30 || x >= (1u64 << z) || u64::from(y) >= (1u64 << z))
         {
             return Done(detail(StatusCode::NOT_FOUND, format!("Tile(x={x}, y={y}, z={z}) is outside bounds")));
@@ -247,7 +268,7 @@ pub(super) fn without_search_options(raw_query: &str) -> String {
 pub(super) fn item_picture_by_asset(rest: &[&str], pairs: &[(String, String)]) -> bool {
     cogzilla_pgstac::item_meta::is_item_picture_by_asset(
         rest, pairs,
-        |seg| matches!(crate::http::parse_bbox4(seg), Some((_, Some(_)))),
-        |dims| matches!(crate::http::parse_wxh_ext(dims), Ok((_, _, Some(_)))),
+        |seg| matches!(crate::http::parsing::parse_bbox4(seg), Some((_, Some(_)))),
+        |dims| matches!(crate::http::parsing::parse_wxh_ext(dims), Ok((_, _, Some(_)))),
     )
 }

@@ -1,5 +1,15 @@
+use bytes::Bytes;
+use cogzilla_kernel::{CustomColormap, OutputFormat};
+use cogzilla_kernel::geotiff::GeoTiffWriteOptions;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::format::{StacAssetLike, data_band_count, may_be_f32_array, widest_sample_type};
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::{open_query_urls, resolve_custom_lut};
+use crate::http::stac_helpers::{expand_stac_asset_bidx, stac_entry_options};
+use crate::stac::StacSource;
+use hyper::Response;
+use std::sync::Arc;
 use cogzilla_tiler::server_core::array_resolve as tiler_ar;
-use super::*;
 pub(super) type ArrayAsked = tiler_ar::ArrayAsked<ParsedQuery>;
 pub(super) use cogzilla_tiler::server_core::ogc::finalize_image_output;
 pub(super) fn array_asked(pq: &ParsedQuery, last: Option<&&str>) -> Option<ArrayAsked> {
@@ -43,7 +53,7 @@ pub(super) async fn stac_items_array_in_its_type(engine: &TileEngine, asked: Opt
     let (pq_ref, expr, nodata) = asked.expr_and_nodata(|pq| pq.expr_raw.clone(), |pq| pq.nodata);
     let (asked, assets, rw, sb, names_opt) = if items.len() == 1 {
         let Ok(names) = crate::stac::select_stac_asset_names(&items[0], &pq_ref.assets, expr.as_deref()) else { return data; };
-        let Ok((names, res, rw)) = crate::stac::resolve_stac_assets_poly(engine, &items[0], &pq_ref.assets, &stac::stac_zarr_slot_opts(pq_ref, &names), pq_ref.zarr_variable.as_deref(), pq_ref.zarr_group.as_deref(), &pq_ref.zarr_sel, pq_ref.zarr_decode_times, expr.as_deref(), nodata, true).await else { return data; };
+        let Ok((names, res, rw)) = crate::stac::resolve_stac_assets_poly(engine, &items[0], &pq_ref.assets, &super::stac_helpers::stac_zarr_slot_opts(pq_ref, &names), pq_ref.zarr_variable.as_deref(), pq_ref.zarr_group.as_deref(), &pq_ref.zarr_sel, pq_ref.zarr_decode_times, expr.as_deref(), nodata, true).await else { return data; };
         (asked.remap_staged_if_needed(&names), res.into_raster_assets(), rw, None, Some(names))
     } else {
         let Ok(plan) = crate::stac::plan_multi_epoch_stac(items, &pq_ref.asset_entries, &pq_ref.asset_bidx_by_name, expr.as_deref(), &pq_ref.bidx) else { return data; };

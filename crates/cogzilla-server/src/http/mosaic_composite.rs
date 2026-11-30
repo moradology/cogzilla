@@ -1,8 +1,18 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::mosaic::composite_ops`].
 
+use bytes::Bytes;
+use cogzilla_kernel::OutputFormat;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::array_resolve::{ArrayAsked, array_asked, geotiff_stage_options};
+use crate::http::band_request::{apply_unscale_cogs, resolve_bbox_query_dims_with_ortho, resolve_resample};
+use crate::http::format::{geotiff_render_format, wrap_geotiff_fmt};
+use crate::http::mosaic_render::{paint_selected, prepare_mosaic_pq};
+use crate::http::ogc::build_style_for_output;
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::resolve_custom_lut;
+use crate::stats::PolygonMask;
 use cogzilla_tiler::mosaic::composite_ops::{self, MosaicBboxCompositeOpts, MosaicStatsOpts};
 
-use super::*;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn render_mosaic_scenes_bbox_composite(

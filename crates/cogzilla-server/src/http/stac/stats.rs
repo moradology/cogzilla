@@ -1,5 +1,19 @@
 //! Thin `/stac/asset_statistics` and `GET /stac/statistics` handlers delegating to [`cogzilla_tiler::stac`].
 
+use crate::http::stac::helpers::{compute_epochs_wgs84_bounds, resolve_stac_epochs_for_render, resolve_stac_epochs_raw, resolve_stac_poly, target_grid_asset};
+use crate::stac::ResolvedAssets;
+#[cfg(feature = "pgstac")]
+use crate::http::pgstac;
+use bytes::Bytes;
+use cogzilla_kernel::OutputFormat;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::band_request::{apply_unscale_cogs, build_render_style};
+use crate::http::format::widest_sample_type;
+use crate::http::ogc::{build_stats_options, build_stats_options_with_bands, compile_stats_parts, reads_type};
+use crate::http::query::ParsedQuery;
+use crate::http::stac_helpers::{expand_stac_asset_bidx, stac_asset_selected_bands, stac_entry_options, stac_stats_band_math};
+use crate::stac::StacSource;
+use std::sync::Arc;
 use cogzilla_tiler::stac::route_ops::{assemble_asset_statistics_map, describe_multi_epoch_expr_parts};
 use cogzilla_tiler::stac::server_helpers::{
     check_stats_algorithm, merge_per_asset_stats, raw_f32_planes_to_stats_map,
@@ -10,7 +24,6 @@ use cogzilla_tiler::stac::tile_helpers::{
     eval_single_epoch_spatial_alg_stats_native, render_stac_raster_bbox_opt_with_ortho,
 };
 
-use super::*;
 
 pub(super) async fn handle_asset_statistics(
     engine: &Arc<TileEngine>, stac_source: &StacSource, pq: &ParsedQuery,

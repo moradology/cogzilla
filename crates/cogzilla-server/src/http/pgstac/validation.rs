@@ -1,4 +1,14 @@
-use super::*;
+use cogzilla_kernel::{ColormapName, ResampleMode};
+use cogzilla_kernel::pixel_selection::Selection;
+use cogzilla_pgstac::{Lookup, SampleGrid, SearchLimits};
+use cogzilla_pgstac::query_params::{own_error, parse_point_coords, query_value};
+use cogzilla_proj::TileCoord;
+use cogzilla_tiler::pgstac_ops::{AssetSpec, PartSize, coords_in_degrees, parse_pixel_selection_with_quality, parse_tms_tile_addr, planes_read_all_exprs, validate_renderer_assets, wants_planes_mosaic};
+use crate::http::Resp;
+use crate::http::parsing::percent_decode;
+use crate::http::pgstac::{MAX_ASSETS_PER_ITEM, MAX_ASSETS_PER_SCENE, detail, invalid_param, param_error};
+use crate::http::query::{ParsedQuery, RescaleSpec};
+use hyper::StatusCode;
 use cogzilla_pgstac::mosaic_meta::validate_mosaic_query_raw;
 use cogzilla_pgstac::query_params::{
     check_expression_names, classify_parse_error, parse_zxy_raw, validate_format_ext,
@@ -31,7 +41,7 @@ pub(super) fn render_query_error(pairs: &[(String, String)]) -> Option<Resp> {
         |k, v| resample_method(k, v).is_some(),
         |v| Selection::parse(v).is_some(),
         |v| cogzilla_kernel::ColorFormula::parse(v).is_ok(),
-        |v| crate::http::get_algorithm_json(v).is_ok(),
+        |v| crate::stats::get_algorithm_json(v).is_ok(),
         |v| ColormapName::from_str_opt(v).is_some(),
     ).map(param_error)
 }
@@ -171,7 +181,7 @@ pub(super) fn parse_tms_addr(tms_def: &'static cogzilla_tms::TmsDef, zs: &str, x
 }
 
 pub(super) fn point_coords(seg: &str) -> Result<(f64, f64), Resp> {
-    parse_point_coords(&crate::http::percent_decode(seg)).map_err(param_error)
+    parse_point_coords(&crate::http::parsing::percent_decode(seg)).map_err(param_error)
 }
 
 pub(super) fn path_size<'a>(dims: &'a str, pairs: &[(String, String)]) -> Result<(PartSize, Option<&'a str>), Resp> {

@@ -23,7 +23,7 @@ use super::query::{
     ZarrQuery, open_zarr_reader, parse_output_format, zarr_render_spec_from_query,
 };
 use super::render::{render_zarr_via_reader, resolve_zarr_auto_rescale};
-use super::routes::json_ok;
+use crate::http::responses::json_ok;
 use super::{ServerZarrReader, server_zarr_caches};
 
 fn parse_coord_crs_opt(code: Option<u16>) -> Result<Option<CrsModel>, ZarrError> {
@@ -80,7 +80,7 @@ pub(super) async fn handle_statistics(
         let body = reader
             .whole_statistics_json(q.common.unscale, q.common.nodata, opts)
             .await?;
-        return Ok(super::super::plain_resp(StatusCode::OK, Bytes::from(body.to_string()), "application/json"));
+        return Ok(crate::http::request_helpers::plain_resp(StatusCode::OK, Bytes::from(body.to_string()), "application/json"));
     }
 
     let coord_crs_model = parse_coord_crs_opt(q.coord_crs)?;
@@ -110,7 +110,7 @@ pub(super) async fn handle_statistics(
             reader: Arc::clone(&reader),
             q: q.clone(),
         };
-        super::super::run_feature_collection_stats(
+        crate::http::request_helpers::run_feature_collection_stats(
             &mut geojson,
             coord_crs_model.as_ref(),
             move |mask, _| {
@@ -156,7 +156,7 @@ pub(super) async fn handle_post_points(
         q.common.expr_raw.as_deref(), &body,
     )
     .await?;
-    Ok(json_ok(&doc, "application/json").map(super::super::RespBody::Full))
+    Ok(json_ok(&doc, "application/json"))
 }
 
 pub(super) async fn handle_post_profile(
@@ -197,7 +197,7 @@ pub(super) async fn handle_post_profile(
         q.common.expr_raw.as_deref(),
     )
     .await?;
-    Ok(json_ok(&doc, "application/json").map(super::super::RespBody::Full))
+    Ok(json_ok(&doc, "application/json"))
 }
 
 pub(super) async fn handle_post_feature(
@@ -229,6 +229,6 @@ pub(super) async fn handle_post_feature(
         .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
         .body(Full::new(encoded))
         .unwrap();
-    super::super::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
+    crate::http::responses::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
     Ok(resp)
 }

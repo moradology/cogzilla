@@ -1,11 +1,29 @@
 //! Thin tile rendering handler (`/stac/tiles/{tms}/{z}/{x}/{y}`) backed by
 //! [`StacReader`](cogzilla_tiler::StacReader) (`DatasetReader`) with TileCache & ETag.
 
+use crate::http::stac::helpers::{render_stac_with_plan, resolve_stac_epochs_for_render};
+use crate::stac::StacRasterAsset;
+use cogzilla_proj::TileCoord;
+use crate::http::{contours, zarr};
+#[cfg(feature = "pgstac")]
+use crate::http::pgstac;
+use cogzilla_kernel::OutputFormat;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::Resp;
+use crate::http::array_resolve::{ArrayAsked, finalize_image_output, geotiff_stage_options, stac_tile_in_its_type};
+use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
+use crate::http::format::{geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type};
+use crate::http::ogc::{build_resolved_tile_request_for_tms, build_tile_request_for_tms};
+use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::resolve_custom_lut_opt;
+use crate::http::responses::{TileGeoOpts, attach_tile_geo_headers_opts, to_http_response_cached};
+use crate::stac::StacSource;
+use std::sync::Arc;
 use cogzilla_tiler::stac::route_ops::{check_stac_tile_bounds_native, collect_cached_stac_urls};
 use cogzilla_tiler::{RenderPlan, TilerOutputFormat};
 use cogzilla_tms::GeoBox;
 
-use super::*;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_tile(

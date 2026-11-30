@@ -5,7 +5,7 @@ use cogzilla_kernel::ResampleMode;
 #[cfg(any(feature = "pgstac", test))]
 pub(super) use cogzilla_tiler::array_type::ArrayRule;
 
-use super::ParsedQuery;
+use crate::http::query::ParsedQuery;
 
 /// Whether a request turns values into a picture's bytes: a rescale, a colour map, a colour
 /// formula. TiTiler's array of such a request is those bytes.

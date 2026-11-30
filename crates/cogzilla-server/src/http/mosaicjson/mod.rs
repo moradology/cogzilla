@@ -1,26 +1,30 @@
 //! Thin `/mosaicjson/*` and `/mosaic/*` HTTP router delegating catalog/scene operations to
 //! [`cogzilla_tiler::mosaic::catalog_ops`].
 
+use crate::http::analytics;
+use cogzilla_catalog::catalog::SceneCatalog;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::{RequestCtx, Resp};
+use crate::http::ogc::method_not_allowed_resp;
+use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::{load_mosaicjson, read_limited_body};
+use crate::http::responses::{error_to_http_response, json_error_resp, to_http_response};
+use hyper::{Method, Request, StatusCode};
+use std::sync::Arc;
 mod routes;
 mod tiles;
 
 use cogzilla_catalog::catalog::CatalogScene;
 use cogzilla_tiler::mosaic::catalog_ops::{
-    CatalogFilterParams, ResolvedMosaic, flatten_grouped_hrefs, query_scenes_3857 as tiler_query_3857,
+    ResolvedMosaic, query_scenes_3857 as tiler_query_3857,
     query_scenes_wgs84 as tiler_query_wgs84, resolve_geoparquet_catalog_cached,
 };
 
-use super::*;
+use super::mosaic_render::filter_params_from_pq;
+use super::responses::attach_geo_and_assets;
 
-pub(super) fn filter_params_from_pq(pq: &ParsedQuery) -> CatalogFilterParams {
-    CatalogFilterParams {
-        assets: pq.assets.clone(), datetime: pq.datetime.clone(), collections: pq.collections.clone(),
-        filter: pq.filter.clone(), filter_lang: pq.filter_lang.clone(),
-        scan_limit: pq.scan_limit, sort_by_datetime: pq.sort_by_datetime,
-    }
-}
-
-pub(super) fn mosaic_query_from_pq(pq: &ParsedQuery) -> cogzilla_tiler::MosaicQuery {
+fn mosaic_query_from_pq(pq: &ParsedQuery) -> cogzilla_tiler::MosaicQuery {
     cogzilla_tiler::MosaicQuery {
         cql2_filter: pq.filter.clone(),
         cql2_filter_lang: pq.filter_lang.clone(),
@@ -35,7 +39,7 @@ pub(super) fn mosaic_query_from_pq(pq: &ParsedQuery) -> cogzilla_tiler::MosaicQu
     }
 }
 
-pub(super) fn mosaic_reader(
+fn mosaic_reader(
     engine: &TileEngine,
     mosaic: &ResolvedMosaic,
     pq: &ParsedQuery,
@@ -49,20 +53,11 @@ pub(super) fn mosaic_reader(
     .with_zoom_range(mosaic.minzoom(), mosaic.maxzoom())
 }
 
-pub(super) fn catalog_query_from_pq(pq: &ParsedQuery, bbox_3857: [f64; 4], grid: Option<cogzilla_raster::coverage::SampleGrid>) -> cogzilla_catalog::catalog::CatalogQuery {
-    filter_params_from_pq(pq).to_catalog_query(bbox_3857, grid)
-}
-
 #[derive(Clone)]
 enum MosaicEndpoint {
     MosaicJson { url: Option<String> },
     NamedCatalog { name: String },
     StatelessGeoParquet { url: String },
-}
-
-pub(super) fn attach_geo_and_assets(resp: &mut Resp, geo_meta: Option<([f64; 4], Option<u16>, bool)>, x_assets: &[String]) {
-    if let Some((bbox, epsg, is_crs84)) = geo_meta { attach_geo_headers(resp, bbox, epsg, is_crs84); }
-    attach_x_assets(resp, x_assets);
 }
 
 impl MosaicEndpoint {
@@ -95,29 +90,6 @@ async fn query_scenes_wgs84(mosaic: &ResolvedMosaic, wgs_bbox: [f64; 4], pq: &Pa
 
 async fn query_scenes_3857(mosaic: &ResolvedMosaic, bbox_3857: [f64; 4], pq: &ParsedQuery, grid: Option<cogzilla_raster::coverage::SampleGrid>) -> Result<(Vec<CatalogScene>, Vec<Vec<String>>), EngineError> {
     tiler_query_3857(mosaic, bbox_3857, &filter_params_from_pq(pq), grid).await
-}
-
-pub(super) async fn dispatch_geojson_stats<F, Fut>(
-    body_bytes: &[u8], coord_crs: Option<&cogzilla_proj::CrsModel>, return_geometry: bool, ndjson: bool,
-    attach_assets: bool, compute_for_mask: Arc<F>,
-) -> Result<Resp, EngineError>
-where
-    F: Fn(Arc<PolygonMask>, [f64; 4]) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<(serde_json::Value, Vec<String>), EngineError>> + Send + 'static,
-{
-    let mut geojson: serde_json::Value = serde_json::from_slice(body_bytes).map_err(|e| EngineError::BadRequest(format!("invalid GeoJSON: {e}")))?;
-    let fc_crs = match coord_crs { Some(c) => Some(c.clone()), None => crate::stats::extract_geojson_crs(&geojson)? };
-    if geojson.get("type").and_then(|v| v.as_str()) == Some("FeatureCollection") {
-        let cfm = Arc::clone(&compute_for_mask);
-        let used_batches = run_feature_collection_stats(&mut geojson, fc_crs.as_ref(), move |mask, bbox| cfm(mask, bbox)).await?;
-        let x_assets = attach_assets.then(|| flatten_grouped_hrefs(&used_batches));
-        Ok(super::statistics::format_statistics_response(geojson, return_geometry, ndjson, x_assets.as_deref()))
-    } else {
-        let (mask, bbox) = parse_feature_mask_or_null(&geojson, fc_crs.as_ref())?;
-        let (stats, used) = compute_for_mask(Arc::new(mask), bbox).await?;
-        let feat = cogzilla_tiler::stac::server_render::attach_feature_statistics(geojson, stats);
-        Ok(super::statistics::format_statistics_response(feat, return_geometry, ndjson, attach_assets.then_some(used.as_slice())))
-    }
 }
 
 fn is_temporal_mosaic_route(method: &Method, segs: &[&str]) -> bool {
@@ -238,15 +210,6 @@ fn method_not_allowed_for_sub(sub: &[&str]) -> Resp {
     method_not_allowed_resp(if matches!(sub, ["validate" | "feature" | "points" | "profile", ..]) { "POST" } else if matches!(sub, ["statistics"]) { "GET, POST, HEAD" } else { "GET, HEAD" })
 }
 
-pub(super) fn geoparquet_opts_from_query(raw_query: &str) -> cogzilla_catalog::geoparquet::GeoparquetOptions {
-    let (pq, mut opts) = (super::query::parse_query(Some(raw_query)), cogzilla_catalog::geoparquet::GeoparquetOptions::default());
-    if !pq.assets.is_empty() { opts.assets = pq.assets; }
-    if !pq.collections.is_empty() { opts.collections = pq.collections; }
-    if let Some(n) = pq.scan_limit { opts.scan_limit = n; }
-    if let Some(b) = pq.sort_by_datetime { opts.sort_by_datetime = b; }
-    opts
-}
-
-pub(super) async fn resolve_geoparquet_catalog(engine: &TileEngine, url: &str, opts: cogzilla_catalog::geoparquet::GeoparquetOptions) -> Result<Arc<cogzilla_catalog::geoparquet::GeoparquetCatalog>, EngineError> {
+async fn resolve_geoparquet_catalog(engine: &TileEngine, url: &str, opts: cogzilla_catalog::geoparquet::GeoparquetOptions) -> Result<Arc<cogzilla_catalog::geoparquet::GeoparquetCatalog>, EngineError> {
     resolve_geoparquet_catalog_cached(&engine.geoparquet_cache, &engine.store, url, opts).await
 }

@@ -5,12 +5,13 @@ use bytes::Bytes;
 use crate::engine::{EngineError, TileEngine};
 use cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho;
 
-use super::{
-    ParsedQuery, apply_unscale_cogs, data_band_count, geotiff_render_format, open_query_urls,
-    parse_bbox4, parse_bool_param, parse_coord_crs_with_epsg, percent_decode,
-    query_key, resolve_custom_lut, resolve_input_bbox, resolve_resample, widest_sample_type,
-    wrap_geotiff_fmt,
-};
+use super::{parse_coord_crs_with_epsg, query_key};
+use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
+use crate::http::format::{data_band_count, geotiff_render_format, widest_sample_type, wrap_geotiff_fmt};
+use crate::http::parsing::{parse_bbox4, percent_decode, resolve_input_bbox};
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::{open_query_urls, resolve_custom_lut};
+use crate::http::query::parse_bool_encoded as parse_bool_param;
 
 pub(super) use cogzilla_tiler::server_core::wms::{build_wms_capabilities, parse_wms_format};
 
@@ -134,7 +135,7 @@ pub(super) async fn handle_cog_wms(
             let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(full) };
             let st = widest_sample_type(&cogs);
             let mut pq_wms = pq.clone();
-            let mut bands = super::build_resolved_style_for_output(
+            let mut bands = crate::http::ogc::build_resolved_style_for_output(
                 engine, &mut pq_wms, &cogs, None, db, st, fmt, ct,
             )
             .await?;

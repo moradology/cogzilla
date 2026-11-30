@@ -25,16 +25,17 @@ use hyper::Response;
 
 use crate::engine::TileEngine;
 
-use super::super::{parse_u8_like, parse_u32_like, parse_y_scale_ext};
+use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
 use super::metadata::require_tms;
 use super::query::{
     ZarrQuery, open_zarr_reader, open_zarr_reader_for_tile, parse_output_format,
     zarr_contour_spec, zarr_render_spec_from_query,
 };
-use super::routes::{binary_ok_from_cached_tile, binary_ok_with_etag, json_ok};
+use crate::http::responses::json_full_ok as json_ok;
+use super::routes::{binary_ok_from_cached_tile, binary_ok_with_etag};
 use super::ServerZarrReader;
 
-pub(super) fn tiler_err_to_zarr_err(err: TilerError) -> ZarrError {
+fn tiler_err_to_zarr_err(err: TilerError) -> ZarrError {
     match err {
         TilerError::Zarr(z) => z,
         TilerError::NotFound(key) => ZarrError::NotFound { key },
@@ -362,7 +363,7 @@ pub(super) async fn handle_tile(
         engine.stats.tiles_served.fetch_add(1, Ordering::Relaxed);
         return Ok(match rendered {
             Ok(cached) => binary_ok_from_cached_tile(cached, if_none_match),
-            Err(e) => super::super::error_to_full_http_response(&e),
+            Err(e) => crate::http::responses::error_to_full_http_response(&e),
         });
     }
 
@@ -413,10 +414,10 @@ pub(super) async fn handle_tile(
                 cached.etag = Some(crate::tile_cache::compute_tile_etag(Some(&validator), &cached.bytes));
             }
             let mut resp = binary_ok_from_cached_tile(cached, if_none_match);
-            super::super::attach_geo_headers(&mut resp, tile_bounds, Some(tms.epsg), tms_id == "WorldCRS84Quad");
+            crate::http::responses::attach_geo_headers(&mut resp, tile_bounds, Some(tms.epsg), tms_id == "WorldCRS84Quad");
             Ok(resp)
         }
-        Err(e) => Ok(super::super::error_to_full_http_response(&e)),
+        Err(e) => Ok(crate::http::responses::error_to_full_http_response(&e)),
     }
 }
 
@@ -515,7 +516,7 @@ pub(super) async fn handle_get_contours(
 
     let etag_key = format!("zarr:contours:{out_w}x{out_h}?{raw_query}#{}", reader.asset.validator);
     let mut resp = binary_ok_with_etag(out.bytes, vfmt.content_type(), &etag_key, if_none_match);
-    super::super::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
+    crate::http::responses::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
     Ok(resp)
 }
 
@@ -606,7 +607,7 @@ async fn handle_rect_common(
     )
     .await?;
     let mut resp = binary_ok_with_etag(body, content_type, &etag_key, if_none_match);
-    super::super::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
+    crate::http::responses::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
     Ok(resp)
 }
 

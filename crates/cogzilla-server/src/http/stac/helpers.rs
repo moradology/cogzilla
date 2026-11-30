@@ -1,5 +1,18 @@
 //! Thin `/stac/*` asset-resolution, bounds, and multi-epoch planning glue over [`cogzilla_tiler::stac`].
 
+use crate::stac::{EpochFootprintMode, ResolvedAssets, StacRasterAsset, select_stac_asset_names};
+use bytes::Bytes;
+use cogzilla_kernel::{OutputFormat, ResampleMode};
+use cogzilla_tiler::RenderStyle;
+use cogzilla_tiler::metadata::build_cog_info_with_ortho;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::band_request::{aspect_preserving_dims, resolve_bbox_query_dims_with_ortho, resolve_resample};
+use crate::http::ogc::{build_resolved_style_for_output, build_style_for_output};
+use crate::http::parsing::{apply_info_bounds_crs, resolve_query_dims};
+use crate::http::query::ParsedQuery;
+use crate::http::stac_helpers::{expand_stac_asset_bidx, stac_entry_options, stac_zarr_slot_opts};
+use crate::stac::{StacItem, StacSource};
+use std::sync::Arc;
 use cogzilla_tiler::stac::route_ops::{ResolvedStacExpanded, ResolvedStacRaw};
 use cogzilla_tiler::stac::server_helpers::check_epoch_bounds_overlap;
 use cogzilla_tiler::stac::server_ops::compute_epochs_wgs84_bounds_native;
@@ -7,10 +20,9 @@ use cogzilla_tiler::stac::server_render::target_grid_asset_index;
 use cogzilla_tiler::{CogReader, DatasetReader, RenderPath, RenderPlan, StacReader};
 use cogzilla_tms::GeoBox;
 
-use super::*;
 use crate::stac::resolve_stac_assets_poly;
 
-pub(super) type NativeStacReader = StacReader<cogzilla_io::CogStore, Arc<cogzilla_io::CogStore>>;
+type NativeStacReader = StacReader<cogzilla_io::CogStore, Arc<cogzilla_io::CogStore>>;
 
 pub(super) fn stac_reader_from_assets(
     engine: &TileEngine,

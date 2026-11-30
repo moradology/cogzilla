@@ -1,5 +1,21 @@
 //! Thin HTTP adapter over [`cogzilla_tiler::server_core::ogc`].
 
+use crate::http::array_type;
+use bytes::Bytes;
+use cogzilla_kernel::{ExprProgram, OutputFormat};
+use cogzilla_proj::TileCoord;
+use cogzilla_tiler::RenderStyle;
+use cogzilla_tiler::server_core::ogc::ResolvedTileRequest;
+use crate::engine::{EngineError, TileEngine};
+use crate::http::Resp;
+use crate::http::band_request::{build_render_style, to_band_query};
+use crate::http::parsing::parse_ext_format;
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::plain_resp;
+use crate::stats::StatsOptions;
+use hyper::StatusCode;
+use hyper::header::HeaderValue;
+use std::sync::Arc;
 use cogzilla_tiler::server_core::format::data_band_count;
 use cogzilla_tiler::server_core::ogc as core_ogc;
 
@@ -10,7 +26,6 @@ pub(super) use core_ogc::{
     percent_encode_component, reads_type, strip_null_object_fields, utc_now_rfc3339,
 };
 
-use super::*;
 
 /// A 405 response with an optional `Allow` header, shared across all route families.
 pub(super) fn method_not_allowed_opt(allow: Option<&str>) -> Resp {
@@ -38,7 +53,7 @@ pub(super) fn effective_bbox_max_size(pq: &ParsedQuery) -> u32 {
     }
 }
 
-pub(super) fn maybe_upgrade_multiband_default(
+fn maybe_upgrade_multiband_default(
     style: RenderStyle,
     fmt: OutputFormat,
     ct: &str,
@@ -60,7 +75,7 @@ pub(super) fn maybe_upgrade_multiband_default(
     )
 }
 
-pub(super) fn keep_algorithm_bands(
+fn keep_algorithm_bands(
     style: RenderStyle,
     fmt: OutputFormat,
     ct: &str,

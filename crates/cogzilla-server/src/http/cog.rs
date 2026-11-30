@@ -2,6 +2,30 @@
 //! (`DatasetReader`) for tile, bbox, preview, map, point, and bounds queries, delegating
 //! COG analytics, STAC-item assembly, and DEM stats to `cogzilla-tiler`.
 
+use cogzilla_proj::TileCoord;
+use crate::http::{analytics, contours};
+use bytes::Bytes;
+use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
+use cogzilla_tiler::bbox::render_wgs84_bbox_stats_with_ortho;
+use cogzilla_tiler::metadata::{build_cog_info_geojson_with_ortho, build_cog_info_with_ortho, build_cog_validate, build_tilejson_with_ortho};
+use cogzilla_tiler::statistics::compute_statistics_with_options_and_ortho;
+use crate::engine::{BandRequest, EngineError, TileEngine};
+use crate::http::{RequestCtx, Resp};
+use crate::http::array_resolve::{ArrayAsked, array_asked, cog_array_in_its_type, cog_tile_in_its_type, finalize_image_output, geotiff_stage_options};
+use crate::http::band_request::{apply_unscale_cogs, aspect_preserving_dims, build_band_request_from_style, build_render_style, resolve_bbox_query_dims_with_ortho, resolve_resample};
+use crate::http::format::{GEOTIFF_CONTENT_TYPE, data_band_count, geotiff_render_format, render_output_format, target_grid_cog, wants_u16_png, widest_sample_type, wrap_geotiff_fmt};
+use crate::http::geo::{bbox_to_wgs84, cog_native_epsg_and_bounds, coord_to_lonlat, dataset_native_crs_and_bounds_with_ortho, reproject_wgs84_bounds, tile_intersects_cog_with_ortho};
+use crate::http::ogc::{apply_point_filters, build_ogc_tileset_json, build_ogc_tilesets_list, build_resolved_style_for_output, build_resolved_tile_request_for_tms, build_stats_options, build_stats_options_with_bands, effective_bbox_max_size, reads_type, utc_now_rfc3339};
+use crate::http::parsing::{apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_wxh_ext, parse_y_scale_ext, percent_decode, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::{open_query_urls, parse_feature_mask_or_null, plain_resp, read_limited_body, resolve_custom_lut, run_feature_collection_stats};
+use crate::http::responses::{attach_geo_headers, attach_tile_geo_headers, error_to_http_response, to_http_response, to_http_response_cached};
+use crate::http::stac_helpers::resolve_bbox_dst_crs;
+use crate::http::wms::handle_cog_wms;
+use crate::stats::{PolygonMask, build_map_html, build_wmts_capabilities, build_wmts_capabilities_multi, compute_f32_band_stats};
+use hyper::{Method, Request, StatusCode};
+use std::sync::Arc;
+use crate::http::query::parse_bool_encoded as parse_bool_param;
 use cogzilla_tiler::analytics::{
     CogStacItemOpts, build_cog_stac_item, compute_cog_whole_dem_stats,
     resolve_cog_map_crs_and_bboxes,
@@ -13,7 +37,6 @@ use cogzilla_tiler::{
 };
 use cogzilla_tms::GeoBox;
 
-use super::*;
 
 fn cog_reader(engine: &TileEngine, cog: &Arc<cogzilla_io::OpenedCog>) -> CogReader<cogzilla_io::CogStore> {
     CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog))

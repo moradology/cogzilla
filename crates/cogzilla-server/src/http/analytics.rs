@@ -24,8 +24,12 @@ use cogzilla_zarr::{ArrayMeta, ZarrGeo, ZarrStore};
 
 use crate::engine::{EngineError, TileEngine};
 
-use super::mosaicjson::catalog_query_from_pq;
-use super::{ParsedQuery, open_query_urls, prepare_mosaic_pq, stac_entry_options};
+use super::mosaic_render::catalog_query_from_pq;
+use super::responses::json_payload_ok as json_ok;
+use crate::http::mosaic_render::prepare_mosaic_pq;
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::open_query_urls;
+use crate::http::stac_helpers::stac_entry_options;
 
 pub(super) use cogzilla_tiler::analytics::{
     apply_batch_expression, build_points_response_json, build_profile_response_json,
@@ -33,11 +37,6 @@ pub(super) use cogzilla_tiler::analytics::{
 
 pub(super) fn parse_points_body(body_bytes: &[u8]) -> Result<(Vec<[f64; 2]>, Option<CrsModel>), EngineError> {
     tiler_analytics::parse_points_body(body_bytes, crate::config::Config::global().max_batch_points)
-}
-
-#[inline]
-fn json_ok(body: serde_json::Value) -> Result<(Bytes, &'static str), EngineError> {
-    Ok((Bytes::from(body.to_string()), "application/json"))
 }
 
 fn parse_normalized_points(pq: &ParsedQuery, body_bytes: &[u8]) -> Result<(Vec<[f64; 2]>, Vec<(f64, f64)>), EngineError> {

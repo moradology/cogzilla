@@ -1,3 +1,6 @@
+    use cogzilla_kernel::pixel_selection::Selection;
+
+    use super::types::{parse_histogram_range_spec, parse_nodata_value};
     use super::*;
 
     fn zarr_params(qs: &str) -> ZarrParams {

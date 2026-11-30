@@ -1,5 +1,26 @@
-use super::*;
 
+use cogzilla_kernel::{OutputFormat, ResampleMode};
+use cogzilla_kernel::pixel_selection::Selected;
+use cogzilla_pgstac::{MosaicItem, PgStac};
+use cogzilla_pgstac::query_params::query_value;
+use cogzilla_proj::{TileCoord, tile_bounds_3857};
+use cogzilla_raster::SampleType;
+use cogzilla_tiler::RenderStyle;
+use cogzilla_tiler::pgstac_ops::{CrsMosaicParams, MosaicColormap, PartSize, PlanesTile, WebMercatorTileCallbacks, WebMercatorTileParams, render_web_mercator_mosaic_tile};
+use crate::engine::BandRequest;
+use crate::http::Resp;
+use crate::http::array_type::ArrayRule;
+use crate::http::ogc::build_tile_request;
+use crate::http::paint::Paint;
+use crate::http::parsing::parse_ext_format;
+use crate::http::pgstac::{Ctx, MAX_SCENES_PER_TILE, db_error, detail, engine_error, no_content, pixel_items, placed, placed_as, resolve_planes_kind, source_identity};
+use crate::http::pgstac::part::{part_image_of, run_crs_mosaic};
+use crate::http::pgstac::search::{asset_hrefs, tile_polygon, tms_tile_polygon};
+use crate::http::pgstac::validation::{TmsTileAddr, check_mosaic_query, expression_names, normalized_index_as_band_math, planes_read_all, renderer_assets, tile_grid, wants_planes};
+use crate::http::query::ParsedQuery;
+use crate::http::responses::to_http_response_cached;
+use hyper::StatusCode;
+use std::sync::Arc;
 fn collect_scenes(items: &[MosaicItem], names: &[String]) -> Result<Vec<Vec<String>>, Resp> {
     items
         .iter()
@@ -57,7 +78,7 @@ pub(super) async fn render_non_mercator_tms_tile(
             return_mask: pq.return_mask, geotiff_opts: pq.geotiff_write_options(), tiff_raw_values: true,
         };
         let made = run_crs_mosaic(ctx.engine, &params, &pq, query.selection, pq.expr_raw.as_deref()).await.map_err(|e| engine_error(&e))?;
-        Ok(placed(crate::http::to_http_response(ctx.engine, Ok(made), ctx.if_none_match), bbox, tms_def.epsg))
+        Ok(placed(crate::http::responses::to_http_response(ctx.engine, Ok(made), ctx.if_none_match), bbox, tms_def.epsg))
     }.await;
     match res { Ok(r) | Err(r) => r }
 }
@@ -80,7 +101,7 @@ pub(super) async fn tile(
             if (buffer * 2.0).fract() != 0.0 { return Err(detail(StatusCode::BAD_REQUEST, "`buffer` must be a multiple of `0.5`")); }
             let side = scale.map_or(pq.tile_size, |s| s * 256);
             let grown = (side as f32 + 2.0 * buffer).round() as u32;
-            let bbox = crate::http::web_mercator_buffered_3857_bbox(tile.z, tile.x, tile.y, buffer, side);
+            let bbox = crate::http::request_helpers::web_mercator_buffered_3857_bbox(tile.z, tile.x, tile.y, buffer, side);
             pq.coord_crs_3857 = true;
             const OF_A_BOX: [&str; 6] = ["buffer", "coord_crs", "dst_crs", "width", "height", "max_size"];
             let filtered: Vec<_> = pairs.iter().filter(|(k, _)| !OF_A_BOX.contains(&k.as_str())).cloned().collect();
@@ -133,13 +154,13 @@ pub(super) async fn tile(
                 first_numeric_rescale: || pq_ref.first_numeric_rescale(),
                 build_tile_request: |default_bands, st, first: &Arc<cogzilla_io::OpenedCog>| {
                     let (treq, ct) = build_tile_request(Some(engine), tile, scale, Some(explicit.as_str()), pq_ref, default_bands, st, false, Some(first))?;
-                    let bands = crate::http::build_band_request_from_style(&treq.style)?;
+                    let bands = crate::http::band_request::build_band_request_from_style(&treq.style)?;
                     Ok((crate::engine::TileRequest { tile: treq.tile, tile_size: treq.tile_size, bands, resample: treq.resample, format: treq.format, unscale: treq.unscale }, ct))
                 },
-                has_embedded_palette: |first: &cogzilla_io::OpenedCog, bands: &BandRequest| crate::http::has_embedded_palette(pq_ref, first, &RenderStyle::from(bands)),
-                reads_whole_numbers: |bands: &BandRequest, st| crate::http::reads_whole_numbers(pq_ref.unscale, &RenderStyle::from(bands), st),
+                has_embedded_palette: |first: &cogzilla_io::OpenedCog, bands: &BandRequest| crate::http::request_helpers::has_embedded_palette(pq_ref, first, &RenderStyle::from(bands)),
+                reads_whole_numbers: |bands: &BandRequest, st| crate::http::parsing::reads_whole_numbers(pq_ref.unscale, &RenderStyle::from(bands), st),
                 paint_selected: |bands: &BandRequest, sel: &Selected, pixels| Paint::of(&RenderStyle::from(bands)).map(|p| p.rgba(sel, pixels)),
-                wrap_geotiff: |made, ct, fmt, d, lies| crate::http::wrap_geotiff_fmt(made, ct, fmt, d, d, lies, 3857, pq.return_mask, pq.geotiff_write_options()),
+                wrap_geotiff: |made, ct, fmt, d, lies| crate::http::format::wrap_geotiff_fmt(made, ct, fmt, d, d, lies, 3857, pq.return_mask, pq.geotiff_write_options()),
                 resolve_array_kind: |reads: &[SampleType], is_band_math| {
                     let rule = if is_band_math { ArrayRule::Math { unscale: pq_ref.unscale } } else { ArrayRule::Data { unscale: pq_ref.unscale, resampled: false } };
                     rule.kind(reads, is_band_math.then_some(pq_ref.expr_raw.as_deref()).flatten())

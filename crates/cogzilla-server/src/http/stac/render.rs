@@ -1,12 +1,31 @@
 //! Thin raster rendering handlers (`/map`, `/preview`, `/bbox`, `/feature`) for `/stac/*`,
 //! backed by [`StacReader`](cogzilla_tiler::StacReader) (`DatasetReader`).
 
+use crate::http::stac::helpers::{build_resolved_style_for_assets, check_epochs_intersect_wgs84, compute_epochs_wgs84_bounds, primary_query_dims_with_ortho, primary_resample, render_stac_with_plan, resolve_stac_epochs_for_render, target_grid_asset};
+use crate::stac::StacRasterAsset;
+use cogzilla_tiler::RenderPlan;
+use bytes::Bytes;
+use cogzilla_kernel::{ColorFormula, OutputFormat, ResampleMode};
+use cogzilla_tiler::{RenderStyle, TilerOutputFormat};
+use crate::engine::{EngineError, TileEngine};
+use crate::http::array_resolve::{finalize_image_output, geotiff_stage_options};
+use crate::http::band_request::{apply_unscale_cogs, aspect_preserving_dims};
+use crate::http::format::{render_output_format, widest_sample_type};
+use crate::http::geo::{bbox_to_wgs84, normalize_render_bbox, reproject_wgs84_bounds};
+use crate::http::ogc::effective_bbox_max_size;
+use crate::http::parsing::{parse_bbox4, parse_ext_format, resolve_input_bbox, resolve_query_dims};
+use crate::http::query::ParsedQuery;
+use crate::http::request_helpers::{read_limited_body, resolve_custom_lut_opt};
+use crate::http::stac_helpers::{parse_dims_and_ext, resolve_bbox_dst_crs};
+use crate::stac::{StacItem, StacSource};
+use crate::stats::PolygonMask;
+use hyper::Request;
+use std::sync::Arc;
 use cogzilla_tiler::stac::route_ops::choose_stac_preview_plan;
 use cogzilla_tiler::stac::server_render::select_bbox_target;
 use cogzilla_tiler::stac::tile_helpers::render_stac_raster_bbox_opt_with_ortho;
 use cogzilla_tms::GeoBox;
 
-use super::*;
 
 struct PreparedStacStyle {
     style: RenderStyle,
