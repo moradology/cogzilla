@@ -2,7 +2,11 @@
 name = "cogzilla-lambda"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "AWS Lambda (API Gateway and ALB) serverless runtime adapter for cogzilla-server"
 
 [[bin]]
 name = "cogzilla-lambda"

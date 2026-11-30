@@ -2,7 +2,11 @@
 name = "cogzilla-pgstac"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Lightweight async PostgreSQL client for querying pgSTAC spatial catalogs"
 
 [dependencies]
 base64.workspace = true

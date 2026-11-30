@@ -2,7 +2,11 @@
 name = "cogzilla-zonal"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Exact analytical scanline zonal statistics, band statistics, histograms, and GeoBox vector rasterization"
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }

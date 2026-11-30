@@ -2,7 +2,11 @@
 name = "cogzilla-catalog"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "STAC and mosaic spatial catalog indexing, STAC-GeoParquet querying, and OGC CQL2 filtering"
 
 [features]
 default = ["native-io"]

@@ -2,7 +2,11 @@
 name = "cogzilla-codec"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Raster tile decompression and image encoding codecs (Deflate, LZW, Zstd, JPEG, WebP, JXL, LERC, PNG, predictors)"
 
 [features]
 default = ["c-codecs"]

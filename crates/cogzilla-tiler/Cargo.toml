@@ -2,7 +2,11 @@
 name = "cogzilla-tiler"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Core dataset reading, tile rendering, orthorectification, vector extraction, and zonal statistics engine for cogzilla"
 
 [features]
 default = ["native", "gpu"]

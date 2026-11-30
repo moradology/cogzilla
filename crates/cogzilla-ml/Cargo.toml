@@ -2,7 +2,11 @@
 name = "cogzilla-ml"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Standalone zero-unsafe Rust GeoAI CLI for raster chip extraction and tensor export"
 
 [[bin]]
 name = "cogzilla-ml"

@@ -2,7 +2,11 @@
 name = "cogzilla-tms"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Zero-unsafe OGC Tile Matrix Set (TMS), GeoBox, and UTM grid math for cogzilla"
 
 [dependencies]
 cogzilla-raster = { path = "../cogzilla-raster" }

@@ -2,7 +2,11 @@
 name = "cogzilla-io"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Async range-read storage backends (HTTP, S3, GCS, Azure, local), request coalescing, and byte/disk caching"
 
 [features]
 default = ["native-io"]
