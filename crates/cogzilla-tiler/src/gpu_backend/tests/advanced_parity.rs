@@ -708,8 +708,8 @@ async fn commit4_zarr_temporal_streaming_gpu_vs_cpu_parity() {
 
         let cpu_refs = cpu_wb.block_refs();
         let gpu_refs = gpu_wb.block_refs();
-        let cpu_src = cpu_wb.as_band_source(&cpu_refs);
-        let gpu_src = gpu_wb.as_band_source(&gpu_refs);
+        let cpu_src = crate::zarr::window_blocks_as_band_source(&cpu_wb, &cpu_refs);
+        let gpu_src = crate::zarr::window_blocks_as_band_source(&gpu_wb, &gpu_refs);
 
         let mut max_rel = 0.0f64;
         for r in 0..h as i32 {

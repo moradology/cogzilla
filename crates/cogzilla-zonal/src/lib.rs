@@ -39,11 +39,11 @@ pub use self::burn::{
 };
 pub use self::coverage::{
     COV_EPS, PIXEL_SET_EPS, PixelAreaModel, ProjectedMaskWindow, ZonalGeomKind,
-    densify_ring_lonlat_to_pixel, densify_ring_lonlat_to_pixel_for_zarr, densify_ring_lonlat_with,
-    geo_point_lon_shift, geo_ring_lon_shifts, geom_kind_for_mask, insert_empty_geom_fields,
+    densify_ring_lonlat_to_pixel, densify_ring_lonlat_with, geo_point_lon_shift,
+    geo_ring_lon_shifts, geom_kind_for_mask, insert_empty_geom_fields, lonlat_to_dataset_crs,
     polygon_total_area_px, project_mask_to_ifd, rasterize_exact_coverage,
     rasterize_line_geodesic_lengths_m, ring_area_px, ring_lon_shifts, snap_near_int,
-    wgs84_authalic_q, wgs84_geographic_cell_area_m2, zarr_ring_lon_shifts,
+    wgs84_authalic_q, wgs84_geographic_cell_area_m2, wgs84_radii_and_cos,
 };
 pub use self::crs::parse_coord_crs_with_epsg;
 pub use self::error::ZonalError;

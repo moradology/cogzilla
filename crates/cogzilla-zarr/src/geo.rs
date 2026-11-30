@@ -1100,12 +1100,10 @@ async fn read_coord_2d_with_dims(
         &coord_caps,
     )
     .await?;
-    let refs = wb.block_refs();
-    let src = wb.as_band_source(&refs);
     let mut out = Vec::with_capacity((w as usize) * (h as usize));
-    for r in 0..h as i32 {
-        for c in 0..w as i32 {
-            out.push(src.sample_f64_checked(c, r));
+    for r in 0..h {
+        for c in 0..w {
+            out.push(wb.sample_f64_checked(c, r));
         }
     }
     Ok(out)

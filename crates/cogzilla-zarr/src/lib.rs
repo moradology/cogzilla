@@ -8,7 +8,7 @@
 //!
 //! cogzilla's render core is format-agnostic: everything downstream of decoded blocks —
 //! resampling, statistics, colour maps, expressions, terrain — consumes
-//! [`cogzilla_kernel::BandSource`]. A Zarr array maps directly onto that seam: an N-D array
+//! `cogzilla_kernel::BandSource`. A Zarr array maps directly onto that seam: an N-D array
 //! (`rank >= 2`) cut into regular or sharded chunks, where an unwritten chunk with a fill value
 //! is represented as `None` and handled by the kernel's sparse all-nodata fast path.
 //!
@@ -35,7 +35,7 @@
 //! - **N-D selection, window reads & temporal reductions** ([`select_variable`], [`arrange_dims`],
 //!   [`parse_sel_params`], [`ChunkWindowRequest`], [`TemporalWindowRequest`], [`TemporalOp`]):
 //!   slices arbitrary `rank >= 2` arrays with `?sel=` pinning, reads spatial chunk windows into
-//!   [`ZarrWindowBlocks`] for [`cogzilla_kernel::BandSource`], and streams single-pass temporal
+//!   [`ZarrWindowBlocks`] for `cogzilla_kernel::BandSource`, and streams single-pass temporal
 //!   reductions (with optional [`TemporalCubeGpu`] offload), all guarded by pre-fetch
 //!   [`ZarrCaps`] and [`MAX_DECODED_CHUNK_BYTES`] safety caps.
 

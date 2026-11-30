@@ -31,7 +31,6 @@ pub mod layout;
 pub mod lzw;
 pub mod png;
 pub mod predictor;
-pub mod slab;
 pub mod varint;
 
 use std::cell::RefCell;
@@ -39,12 +38,13 @@ use std::cell::RefCell;
 use cogzilla_raster::SampleType;
 use thiserror::Error;
 
+pub use cogzilla_raster::slab;
+pub use cogzilla_raster::slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
 pub use layout::{
     BlockLayout, ByteOrder, Compression, MaskBlockLayout, PlanarConfig, Predictor,
 };
 pub use png::{decode_png_image, decode_png_rgba};
 pub use predictor::{f16_to_f32, f32_to_f16_bits, quantize_f16_nodata};
-pub use slab::{AlignedF32Slab, BandData, BlockStats, DecodedBand, DecodedTile};
 pub use varint::{
     VarintError, decode_varint_u32, decode_varint_u64, encode_varint_u32, encode_varint_u64,
 };

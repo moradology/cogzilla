@@ -637,7 +637,6 @@ version = "0.14.0"
 dependencies = [
  "bytes",
  "cogzilla-catalog",
- "cogzilla-codec",
  "cogzilla-io",
  "cogzilla-kernel",
  "cogzilla-proj",
@@ -793,13 +792,11 @@ dependencies = [
 name = "cogzilla-zonal"
 version = "0.14.0"
 dependencies = [
- "cogzilla-codec",
  "cogzilla-io",
  "cogzilla-kernel",
  "cogzilla-proj",
  "cogzilla-raster",
  "cogzilla-tiff",
- "cogzilla-zarr",
  "serde_json",
  "thiserror 2.0.21",
 ]

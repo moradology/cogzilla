@@ -1,16 +1,15 @@
-//! Zarr chunk window reader (#365) and [`BandSource`] bridge (#367).
+//! Zarr chunk window reader (#365).
 //!
 //! Fetches covering chunks concurrently through [`ZarrStore`], decodes them into
-//! [`cogzilla_codec::DecodedBand`] with exact edge dimensions and [`BlockStats`], maps unwritten
-//! chunks (when `fill_value` is present) to `None` so the kernel's sparse all-nodata fast path
-//! applies unchanged, and hands the result straight to [`cogzilla_kernel::BandSource::new`].
+//! [`cogzilla_codec::DecodedBand`] with exact edge dimensions and [`BlockStats`], and maps
+//! unwritten chunks (when `fill_value` is present) to `None` so downstream kernel consumers can
+//! construct a `BandSource` with sparse all-nodata fast paths.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
 use cogzilla_codec::{AlignedF32Slab, BandData, BlockStats, DecodedBand};
-use cogzilla_kernel::BandSource;
 use futures_util::stream::{self, StreamExt};
 
 use crate::codecs::max_decoded_bytes_per_sample;
@@ -315,7 +314,7 @@ impl ChunkWindow {
     }
 }
 
-/// Decoded chunk blocks for a window, ready to borrow as a [`BandSource`] with zero copies.
+/// Decoded chunk blocks for a window, ready to borrow into a kernel `BandSource` with zero copies.
 #[derive(Debug)]
 pub struct ZarrWindowBlocks {
     pub window: ChunkWindow,
@@ -324,17 +323,55 @@ pub struct ZarrWindowBlocks {
 }
 
 impl ZarrWindowBlocks {
-    /// Borrow the decoded chunks as a [`BandSource`] for `cogzilla-kernel`.
+    /// Borrow the decoded chunks as a slice of optional [`DecodedBand`] references.
     ///
-    /// Pass a temporary `Vec<Option<&DecodedBand>>` slice buffer (`refs`) owned by the caller so
-    /// the returned [`BandSource`] borrows from `self` and `refs` without extra indirection.
+    /// Pass the returned temporary `Vec<Option<&DecodedBand>>` to a kernel `BandSource`
+    /// constructor so it borrows from `self` without extra indirection.
     pub fn block_refs(&self) -> Vec<Option<&DecodedBand>> {
         self.blocks.iter().map(|b| b.as_ref()).collect()
     }
 
-    /// Construct a [`BandSource`] pointing at the same kernel seam the COG reader uses.
-    pub fn as_band_source<'a>(&self, block_refs: &'a [Option<&'a DecodedBand>]) -> BandSource<'a> {
-        let mut src = BandSource::new(
+    /// Sample a single pixel `(col, row)` as `f64` (applying `scale_offset` if present),
+    /// returning `f64::NAN` for out-of-bounds or missing/nodata pixels.
+    pub fn sample_f64_checked(&self, col: u32, row: u32) -> f64 {
+        if col >= self.window.ifd_w
+            || row >= self.window.ifd_h
+            || self.window.tile_w == 0
+            || self.window.tile_h == 0
+        {
+            return f64::NAN;
+        }
+        let tx = col / self.window.tile_w;
+        let lx = col % self.window.tile_w;
+        let ty = row / self.window.tile_h;
+        let ly = row % self.window.tile_h;
+        let gx = tx.wrapping_sub(self.window.tx0);
+        let gy = ty.wrapping_sub(self.window.ty0);
+        if gx >= self.window.grid_w || gy >= self.window.grid_h {
+            return f64::NAN;
+        }
+        let bidx = (gy as usize) * (self.window.grid_w as usize) + (gx as usize);
+        let v = match self.blocks.get(bidx).and_then(|b| b.as_ref()) {
+            Some(blk) if ly < blk.height && lx < blk.width => {
+                let pidx = (ly as usize) * (self.window.tile_w as usize) + (lx as usize);
+                blk.data.get_f64(pidx)
+            }
+            _ => f64::NAN,
+        };
+        if let Some((sc, off)) = self.scale_offset
+            && !v.is_nan()
+        {
+            return v * (sc as f64) + (off as f64);
+        }
+        v
+    }
+
+    #[cfg(test)]
+    fn as_band_source<'a>(
+        &self,
+        block_refs: &'a [Option<&'a DecodedBand>],
+    ) -> cogzilla_kernel::BandSource<'a> {
+        let mut src = cogzilla_kernel::BandSource::new(
             self.window.ifd_w,
             self.window.ifd_h,
             self.window.tile_w,

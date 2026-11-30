@@ -116,7 +116,7 @@ impl PyRasterArray {
                 PyValueError::new_err("array must be C-contiguous (use np.ascontiguousarray)")
             })?;
             let bands = dims[0];
-            let mut slab = cogzilla_codec::AlignedF32Slab::new_uninit(slice.len());
+            let mut slab = cogzilla_raster::AlignedF32Slab::new_uninit(slice.len());
             slab.as_mut_slice().copy_from_slice(slice);
             return Ok(Self::from_buffer(RasterBuffer {
                 geobox: gbox,

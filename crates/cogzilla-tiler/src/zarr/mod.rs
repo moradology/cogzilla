@@ -49,6 +49,7 @@ pub use self::grid_plan::{
     build_zarr_tile_plan, multiscale_downsample_factor, sample_zarr_footprint_grid,
     wgs84_bounds_for_geo, zarr_geo_covers_bbox, zoom_range_for_zarr_geo,
 };
+pub use self::render_encode::window_blocks_as_band_source;
 pub use self::render::{
     ResolvedTemporalAxis, TemporalPlan, ZarrAlg, ZarrBandSelection, ZarrRenderOpts, ZarrRenderSpec,
     configure_band_source, coord_range_hint, effective_zarr_nodata, encode_zarr_f64_plane,
