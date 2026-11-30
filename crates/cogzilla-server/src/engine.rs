@@ -12,7 +12,7 @@ use dashmap::DashMap;
 
 pub use cogzilla_tiler::cog::{
     BandRequest, EngineStats, TileRequest, block_in_place_if_multithread, draws_one_grey_band,
-    format_float_tile, needs_source_unscale, resample_fetch_margin, run_cpu_render,
+    format_float_tile, needs_source_unscale, resample_fetch_margin,
 };
 pub use cogzilla_tiler::{asset_fetch_error, tolerate_asset_failure};
 

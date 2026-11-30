@@ -20,7 +20,7 @@ use super::general::{
 };
 use super::io::{fetch_and_decode_elevation, fetch_and_decode_raster};
 use super::{
-    PMTILES_METRICS, apply_expr_to_band, pmtiles_needs_dem_halo, pmtiles_needs_expr_halo,
+    PmTilesState, apply_expr_to_band, pmtiles_needs_dem_halo, pmtiles_needs_expr_halo,
     resolve_pmtiles_tile_size, web_mercator_buffered_3857_bbox,
 };
 use crate::cog::{BandRequest, EngineStats};
@@ -156,9 +156,12 @@ pub struct PmTilesRenderedTile {
     pub bbox_3857: [f64; 4],
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn render_pmtiles_decoded<F>(
+    pmtiles: &PmTilesState,
     gpu: Option<&GpuBackend>,
     stats: &EngineStats,
+    cpu_render_sem: &tokio::sync::Semaphore,
     archive: &Arc<OpenedPmTiles>,
     params: &PmTilesRenderParams<'_>,
     resolve_plan: F,
@@ -189,9 +192,10 @@ where
                 "missing terrain encoding for PMTiles terrain decode".into(),
             ));
         };
-        let Some(center_band) = fetch_and_decode_elevation(archive, z, x, y, encoding).await?
+        let Some(center_band) =
+            fetch_and_decode_elevation(pmtiles, archive, z, x, y, encoding).await?
         else {
-            PMTILES_METRICS.tile_holes.fetch_add(1, Ordering::Relaxed);
+            pmtiles.metrics.tile_holes.fetch_add(1, Ordering::Relaxed);
             return Err(TilerError::NoContent);
         };
         let (center_w, center_h) = (center_band.width, center_band.height);
@@ -215,7 +219,9 @@ where
             params,
             |nx, ny| {
                 let arch = Arc::clone(archive);
-                async move { fetch_and_decode_elevation(&arch, z, nx, ny, encoding).await }
+                async move {
+                    fetch_and_decode_elevation(pmtiles, &arch, z, nx, ny, encoding).await
+                }
             },
             |b, px| b.width == px && b.height == px,
         )
@@ -281,6 +287,7 @@ where
                 dispatch_terrain_n::<256>(
                     gpu,
                     stats,
+                    cpu_render_sem,
                     &src,
                     &bands,
                     tile_px,
@@ -299,6 +306,7 @@ where
                 dispatch_terrain_n::<512>(
                     gpu,
                     stats,
+                    cpu_render_sem,
                     &src,
                     &bands,
                     tile_px,
@@ -342,9 +350,9 @@ where
 
     // Plain RGB / RGBA / Grayscale raster PMTiles decode path
     let Some(center_tile) =
-        fetch_and_decode_raster(archive, z, x, y, params.return_mask).await?
+        fetch_and_decode_raster(pmtiles, archive, z, x, y, params.return_mask).await?
     else {
-        PMTILES_METRICS.tile_holes.fetch_add(1, Ordering::Relaxed);
+        pmtiles.metrics.tile_holes.fetch_add(1, Ordering::Relaxed);
         return Err(TilerError::NoContent);
     };
     let n_channels = center_tile.bands.len();
@@ -375,7 +383,7 @@ where
         |nx, ny| {
             let arch = Arc::clone(archive);
             let rm = params.return_mask;
-            async move { fetch_and_decode_raster(&arch, z, nx, ny, rm).await }
+            async move { fetch_and_decode_raster(pmtiles, &arch, z, nx, ny, rm).await }
         },
         |t, px| t.bands.len() == n_channels && t.bands[0].width == px && t.bands[0].height == px,
     )
@@ -428,6 +436,7 @@ where
         };
         let rendered = if out_dim == 256 {
             dispatch_raster_n::<256>(
+                cpu_render_sem,
                 &grid_tiles,
                 n_channels,
                 &bands,
@@ -445,6 +454,7 @@ where
             .await?
         } else {
             dispatch_raster_n::<512>(
+                cpu_render_sem,
                 &grid_tiles,
                 n_channels,
                 &bands,

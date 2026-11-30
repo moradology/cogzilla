@@ -12,7 +12,7 @@ use cogzilla_kernel::{
 };
 
 use super::build_pmtiles_coord_plan;
-use crate::cog::{BandRequest, EngineStats, run_cpu_render};
+use crate::cog::{BandRequest, EngineStats, run_cpu_render_with_semaphore};
 use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
@@ -21,6 +21,7 @@ use crate::gpu::GpuBackend;
 pub async fn dispatch_terrain_n<const N: usize>(
     gpu: Option<&GpuBackend>,
     stats: &EngineStats,
+    cpu_render_sem: &tokio::sync::Semaphore,
     src: &cogzilla_kernel::BandSource<'_>,
     bands: &BandRequest,
     tile_px: u32,
@@ -57,7 +58,7 @@ pub async fn dispatch_terrain_n<const N: usize>(
                 stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                 return Ok(bytes);
             }
-            Ok(run_cpu_render(N, resample, || {
+            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
                 render_dem_algorithm::<N>(&plan, src, *algorithm, pixel_size_m, &style)
             })
             .await)
@@ -71,7 +72,7 @@ pub async fn dispatch_terrain_n<const N: usize>(
                 stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
                 return Ok(bytes);
             }
-            Ok(run_cpu_render(N, resample, || {
+            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
                 render_terrain_tile::<N>(&plan, src, *algorithm, resample, format)
             })
             .await)
@@ -86,7 +87,7 @@ pub async fn dispatch_terrain_n<const N: usize>(
                 resample,
                 format,
             };
-            Ok(run_cpu_render(N, resample, || render_single_band::<N>(&plan, src, &style)).await)
+            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || render_single_band::<N>(&plan, src, &style)).await)
         }
         BandRequest::CustomExpr {
             prog,
@@ -108,7 +109,7 @@ pub async fn dispatch_terrain_n<const N: usize>(
                 format,
             };
             let ifd_dims = (grid_w * tile_px, grid_h * tile_px);
-            Ok(run_cpu_render(N, resample, || {
+            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
                 render_expr_vm::<N>(&plan, std::slice::from_ref(src), prog, &style, ifd_dims)
             })
             .await)
@@ -121,6 +122,7 @@ pub async fn dispatch_terrain_n<const N: usize>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn dispatch_raster_n<const N: usize>(
+    cpu_render_sem: &tokio::sync::Semaphore,
     grid_tiles: &[Option<Arc<DecodedTile>>],
     n_channels: usize,
     bands: &BandRequest,
@@ -189,7 +191,7 @@ pub async fn dispatch_raster_n<const N: usize>(
                 resample,
                 format,
             };
-            Ok(run_cpu_render(N, resample, || render_single_band::<N>(&plan, &src, &style)).await)
+            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || render_single_band::<N>(&plan, &src, &style)).await)
         }
         BandRequest::Rgb {
             bands_1based,
@@ -206,7 +208,7 @@ pub async fn dispatch_raster_n<const N: usize>(
                 resample,
                 format,
             };
-            Ok(run_cpu_render(N, resample, || render_rgb_bands::<N>(&plan, &srcs, &style)).await)
+            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || render_rgb_bands::<N>(&plan, &srcs, &style)).await)
         }
         BandRequest::Spectral {
             expr,
@@ -225,7 +227,7 @@ pub async fn dispatch_raster_n<const N: usize>(
                 1 => {
                     let refs = make_src(bands_1based[0].saturating_sub(1) as usize)?;
                     let src = band_src!(&refs);
-                    Ok(run_cpu_render(N, resample, || {
+                    Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
                         render_bandmath1::<N>(&plan, &src, *expr, &style)
                     })
                     .await)
@@ -234,7 +236,7 @@ pub async fn dispatch_raster_n<const N: usize>(
                     let a_refs = make_src(bands_1based[0].saturating_sub(1) as usize)?;
                     let b_refs = make_src(bands_1based[1].saturating_sub(1) as usize)?;
                     let srcs = [band_src!(&a_refs), band_src!(&b_refs)];
-                    Ok(run_cpu_render(N, resample, || {
+                    Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
                         render_bandmath2::<N>(&plan, &srcs, *expr, &style)
                     })
                     .await)
@@ -244,7 +246,7 @@ pub async fn dispatch_raster_n<const N: usize>(
                     let b_refs = make_src(bands_1based[1].saturating_sub(1) as usize)?;
                     let c_refs = make_src(bands_1based[2].saturating_sub(1) as usize)?;
                     let srcs = [band_src!(&a_refs), band_src!(&b_refs), band_src!(&c_refs)];
-                    Ok(run_cpu_render(N, resample, || {
+                    Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
                         render_bandmath3::<N>(&plan, &srcs, *expr, &style)
                     })
                     .await)
@@ -265,7 +267,7 @@ pub async fn dispatch_raster_n<const N: usize>(
                 resample,
                 format,
             };
-            Ok(run_cpu_render(N, resample, || render_sar_rgb::<N>(&plan, &srcs, &style)).await)
+            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || render_sar_rgb::<N>(&plan, &srcs, &style)).await)
         }
         BandRequest::CustomExpr {
             prog,
@@ -285,7 +287,7 @@ pub async fn dispatch_raster_n<const N: usize>(
                 format,
             };
             let ifd_dims = (grid_w * tile_px, grid_h * tile_px);
-            Ok(run_cpu_render(N, resample, || {
+            Ok(run_cpu_render_with_semaphore(cpu_render_sem, N, resample, || {
                 render_expr_vm::<N>(&plan, &srcs, prog, &style, ifd_dims)
             })
             .await)

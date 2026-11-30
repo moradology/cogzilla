@@ -19,7 +19,7 @@ use crate::error::TilerError;
 use crate::plan::{RenderPath, RenderStyle};
 
 use super::context::band_scale_offset;
-use super::{TileDispatch, TilerContext, run_cpu_render, tile_fetch_range_for_plan};
+use super::{TileDispatch, TilerContext, tile_fetch_range_for_plan};
 
 /// Resolve a DEM algorithm and its effective pixel size in metres for `tile` at size `tile_size`.
 ///
@@ -407,7 +407,7 @@ impl<S: CogBlockStore> TilerContext<S> {
 
         let bytes = match elev.mode {
             ElevationMode::Terrain { algorithm } => {
-                run_cpu_render(N, req.resample, || {
+                self.run_cpu_render(N, req.resample, || {
                     render_terrain_tile::<N>(plan, &src, algorithm, req.resample, req.format)
                 })
                 .await
@@ -417,7 +417,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 pixel_size_m,
                 style,
             } => {
-                run_cpu_render(N, style.resample, || {
+                self.run_cpu_render(N, style.resample, || {
                     render_dem_algorithm::<N>(plan, &src, algorithm, pixel_size_m, &style)
                 })
                 .await
@@ -534,7 +534,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     return Ok((bytes, RenderPath::Gpu));
                 }
                 Ok((
-                    run_cpu_render(N, style.resample, || {
+                    self.run_cpu_render(N, style.resample, || {
                         render_single_band::<N>(&plan, &src, &style)
                     })
                     .await,
@@ -646,7 +646,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     return Ok((bytes, RenderPath::Gpu));
                 }
                 Ok((
-                    run_cpu_render(N, style.resample, || {
+                    self.run_cpu_render(N, style.resample, || {
                         render_bandmath::<N>(&plan, &srcs, *expr, &style)
                     })
                     .await,
@@ -684,7 +684,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     return Ok((bytes, RenderPath::Gpu));
                 }
                 Ok((
-                    run_cpu_render(N, req.resample, || {
+                    self.run_cpu_render(N, req.resample, || {
                         render_lupton_rgb::<N>(&plan, &srcs, params, req.resample, req.format)
                     })
                     .await,
@@ -726,7 +726,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     return Ok((bytes, RenderPath::Gpu));
                 }
                 Ok((
-                    run_cpu_render(N, style.resample, || {
+                    self.run_cpu_render(N, style.resample, || {
                         render_sar_rgb::<N>(&plan, &srcs, &style)
                     })
                     .await,
@@ -766,7 +766,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     return Ok((bytes, RenderPath::Gpu));
                 }
                 Ok((
-                    run_cpu_render(N, style.resample, || {
+                    self.run_cpu_render(N, style.resample, || {
                         render_rgb_bands::<N>(&plan, &srcs, &style)
                     })
                     .await,
@@ -821,7 +821,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                     return Ok((bytes, RenderPath::Gpu));
                 }
                 Ok((
-                    run_cpu_render(N, style.resample, || {
+                    self.run_cpu_render(N, style.resample, || {
                         render_expr_vm::<N>(&plan, &srcs, prog, &style, (ifd.width, ifd.height))
                     })
                     .await,
@@ -883,7 +883,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 }
                 let src_refs: Vec<&BandSource<'_>> = srcs.iter().collect();
                 Ok((
-                    run_cpu_render(N, ResampleMode::Cubic, || {
+                    self.run_cpu_render(N, ResampleMode::Cubic, || {
                         render_speckle_tile::<N>(
                             &plan,
                             &src_refs,
@@ -917,7 +917,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 };
                 let mode = *mode;
                 Ok((
-                    run_cpu_render(N, req.resample, || {
+                    self.run_cpu_render(N, req.resample, || {
                         render_complex_tile::<N>(&plan, &src, &style, mode)
                     })
                     .await,
@@ -945,7 +945,7 @@ impl<S: CogBlockStore> TilerContext<S> {
                 };
                 let window = *window;
                 Ok((
-                    run_cpu_render(N, ResampleMode::Cubic, || {
+                    self.run_cpu_render(N, ResampleMode::Cubic, || {
                         render_complex_coherence_tile::<N>(&plan, &src0, &src1, window, &style)
                     })
                     .await,

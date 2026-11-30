@@ -16,6 +16,118 @@ use crate::error::IoError;
 pub const ALLOWED_URL_PREFIXES_ENV: &str = "COGZILLA_ALLOWED_URL_PREFIXES";
 pub const ALLOWLIST_RESOLVE_SYMLINKS_ENV: &str = "COGZILLA_ALLOWLIST_RESOLVE_SYMLINKS";
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+fn parse_prefixes(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Configurable URL/path allowlist policy for [`crate::CogStore`] and embedders.
+///
+/// Unlike the process-wide `OnceLock` fallback used by the legacy free functions
+/// (`check_uri_allowed` / `allowlist_enabled`), each `UrlAllowlist` instance is
+/// self-contained so multiple `CogStore` instances or tests in the same process can
+/// enforce independent policies without mutating environment variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UrlAllowlist {
+    /// Allowed URI prefixes. When empty, no prefix restriction is enforced.
+    pub allowed_prefixes: Vec<String>,
+    /// When `true`, canonicalize local filesystem paths (via `std::fs::canonicalize`)
+    /// so symlinks inside an allowed directory pointing outside it are refused.
+    pub resolve_symlinks: bool,
+}
+
+impl UrlAllowlist {
+    /// Create a new allowlist with explicit `allowed_prefixes` and `resolve_symlinks` policy.
+    pub fn new(allowed_prefixes: Vec<String>, resolve_symlinks: bool) -> Self {
+        Self {
+            allowed_prefixes: allowed_prefixes
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            resolve_symlinks,
+        }
+    }
+
+    /// Create an allowlist with no prefix restrictions (allows all URIs).
+    pub fn allow_all() -> Self {
+        Self::default()
+    }
+
+    /// Enable or disable symlink canonicalization for local filesystem paths.
+    pub fn with_resolve_symlinks(mut self, resolve_symlinks: bool) -> Self {
+        self.resolve_symlinks = resolve_symlinks;
+        self
+    }
+
+    /// Read `COGZILLA_ALLOWED_URL_PREFIXES` and `COGZILLA_ALLOWLIST_RESOLVE_SYMLINKS`
+    /// directly from the current process environment (without caching in a `OnceLock`).
+    pub fn from_env() -> Self {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            let allowed_prefixes = std::env::var(ALLOWED_URL_PREFIXES_ENV)
+                .ok()
+                .map(|raw| parse_prefixes(&raw))
+                .unwrap_or_default();
+            let resolve_symlinks = crate::env_parse::env_truthy(ALLOWLIST_RESOLVE_SYMLINKS_ENV);
+            Self {
+                allowed_prefixes,
+                resolve_symlinks,
+            }
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        {
+            Self::default()
+        }
+    }
+
+    /// Whether any prefix restriction is configured on this allowlist.
+    pub fn is_enabled(&self) -> bool {
+        !self.allowed_prefixes.is_empty()
+    }
+
+    /// Reject `uri` with [`IoError::Forbidden`] when this allowlist is enabled and `uri`
+    /// falls outside `self.allowed_prefixes`.
+    pub fn check_url(&self, uri: &str) -> Result<(), IoError> {
+        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+        {
+            if !self.allowed_prefixes.is_empty()
+                && !native::matches_any_prefix_with_opts(
+                    &self.allowed_prefixes,
+                    uri,
+                    self.resolve_symlinks,
+                )
+            {
+                return Err(IoError::Forbidden(crate::error::redact_http_url(uri)));
+            }
+        }
+        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
+        let _ = uri;
+        Ok(())
+    }
+
+    /// Enforce that a child/asset URI referenced from `parent_uri` does not cross from a remote
+    /// document into a local filesystem path, and satisfies this allowlist when enabled.
+    pub fn check_child_uri_allowed(
+        &self,
+        parent_uri: &str,
+        child_uri: &str,
+        context: &str,
+    ) -> Result<(), IoError> {
+        if is_remote_uri(parent_uri) && is_local_or_non_remote_uri(child_uri) {
+            return Err(IoError::Forbidden(format!(
+                "remote {context} forbidden from referencing local href {}",
+                crate::error::redact_http_url(child_uri)
+            )));
+        }
+        self.check_url(child_uri)
+    }
+}
+
 /// Normalize `file:///path` and `file://localhost/path` to `/path` (rejecting non-local hosts
 /// like `file://evil/share`). Returns `Ok(Some(path))` if `uri` is a local `file://` URI,
 /// `Ok(None)` if `uri` does not start with `file://`, or `Err(())` for a non-localhost `file://` host.
@@ -92,9 +204,9 @@ pub fn allowlist_enabled() -> bool {
 mod native {
     use super::*;
 
-fn resolve_symlinks_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| crate::env_parse::env_truthy(ALLOWLIST_RESOLVE_SYMLINKS_ENV))
+fn global_allowlist() -> &'static UrlAllowlist {
+    static GLOBAL: OnceLock<UrlAllowlist> = OnceLock::new();
+    GLOBAL.get_or_init(UrlAllowlist::from_env)
 }
 
 fn is_vsi_uri(uri: &str) -> bool {
@@ -106,25 +218,6 @@ fn is_vsi_uri(uri: &str) -> bool {
 
 fn is_local_candidate(uri: &str) -> bool {
     !uri.contains("://") && !is_vsi_uri(uri)
-}
-
-fn parse_prefixes(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-/// `None` when the variable is unset or empty (no restriction).
-fn configured() -> Option<&'static [String]> {
-    static PREFIXES: OnceLock<Option<Vec<String>>> = OnceLock::new();
-    PREFIXES
-        .get_or_init(|| {
-            let list = parse_prefixes(&std::env::var(ALLOWED_URL_PREFIXES_ENV).ok()?);
-            (!list.is_empty()).then_some(list)
-        })
-        .as_deref()
 }
 
 fn decode_percent_once(s: &str) -> String {
@@ -359,17 +452,12 @@ pub fn matches_any_prefix_with_opts(
 /// Reject `uri` with [`IoError::Forbidden`] when an allowlist is configured
 /// and the location is outside it.
 pub fn check_uri_allowed(uri: &str) -> Result<(), IoError> {
-    match configured() {
-        Some(prefixes) if !matches_any_prefix_with_opts(prefixes, uri, resolve_symlinks_enabled()) => {
-            Err(IoError::Forbidden(crate::error::redact_http_url(uri)))
-        }
-        _ => Ok(()),
-    }
+    global_allowlist().check_url(uri)
 }
 
 /// Whether an allowlist is in force.
 pub fn allowlist_enabled() -> bool {
-    configured().is_some()
+    global_allowlist().is_enabled()
 }
 
 #[cfg(test)]
@@ -621,6 +709,55 @@ mod tests {
         assert!(!matches_any_prefix(
             &vsicurl_prefixes,
             "https://evil.example/public/a.tif"
+        ));
+    }
+
+    #[test]
+    fn distinct_url_allowlist_instances_enforce_independent_policies_without_env() {
+        let policy_a = UrlAllowlist::new(
+            vec!["https://tenant-a.example/data/".to_string()],
+            false,
+        );
+        let policy_b = UrlAllowlist::new(
+            vec!["s3://tenant-b-bucket/public/".to_string()],
+            true,
+        );
+        let open_policy = UrlAllowlist::allow_all();
+
+        assert!(policy_a.is_enabled());
+        assert!(policy_b.is_enabled());
+        assert!(!open_policy.is_enabled());
+
+        // Policy A allows tenant-a HTTPS and rejects tenant-b S3.
+        assert!(policy_a.check_url("https://tenant-a.example/data/dem.tif").is_ok());
+        assert!(matches!(
+            policy_a.check_url("s3://tenant-b-bucket/public/dem.tif"),
+            Err(IoError::Forbidden(_))
+        ));
+
+        // Policy B allows tenant-b S3 and rejects tenant-a HTTPS.
+        assert!(policy_b.check_url("s3://tenant-b-bucket/public/dem.tif").is_ok());
+        assert!(matches!(
+            policy_b.check_url("https://tenant-a.example/data/dem.tif"),
+            Err(IoError::Forbidden(_))
+        ));
+
+        // Open policy allows both.
+        assert!(open_policy.check_url("https://tenant-a.example/data/dem.tif").is_ok());
+        assert!(open_policy.check_url("s3://tenant-b-bucket/public/dem.tif").is_ok());
+
+        // Two CogStore instances with independent UrlAllowlists enforce their own policies.
+        let store_a = crate::CogStore::new(1024 * 1024).with_allowlist(policy_a);
+        let store_b = crate::CogStore::new(1024 * 1024).with_allowlist(policy_b);
+
+        assert!(store_a.open_source("https://tenant-a.example/data/dem.tif").is_ok());
+        assert!(matches!(
+            store_a.open_source("s3://tenant-b-bucket/public/dem.tif"),
+            Err(IoError::Forbidden(_))
+        ));
+        assert!(matches!(
+            store_b.open_source("https://tenant-a.example/data/dem.tif"),
+            Err(IoError::Forbidden(_))
         ));
     }
 }

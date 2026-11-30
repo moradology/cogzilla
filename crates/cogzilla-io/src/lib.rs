@@ -90,7 +90,7 @@ pub mod zones_parquet;
 pub use bytes::Bytes;
 
 pub use allowlist::{
-    ALLOWED_URL_PREFIXES_ENV, ALLOWLIST_RESOLVE_SYMLINKS_ENV, allowlist_enabled,
+    ALLOWED_URL_PREFIXES_ENV, ALLOWLIST_RESOLVE_SYMLINKS_ENV, UrlAllowlist, allowlist_enabled,
     check_child_uri_allowed, check_uri_allowed, is_local_or_non_remote_uri, is_remote_uri,
     strip_file_uri_prefix,
 };
