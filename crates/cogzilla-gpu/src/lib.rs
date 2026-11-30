@@ -1,3 +1,17 @@
+//! `wgpu`-based GPU compute acceleration for Cogzilla raster rendering and analytics.
+//!
+//! Provides a hardware-accelerated Metal / Vulkan / DX12 compute backend covering:
+//! - **Tile rendering & resampling** ([`coalesce`], [`batch`], [`resample`], [`colormap`]):
+//!   heterogeneous command-buffer micro-batching (`GpuCoalescer`) and 3D homogeneous tile
+//!   batching (`GpuTileBatcher`) across single-band colormaps, RGB/SAR/pansharpening,
+//!   band-math expressions ([`expr`]), DEM terrain derivatives, and SAR speckle filtering.
+//! - **Compositing & reductions** ([`mosaic`], [`stats`], [`weighted_stats`], [`temporal`]):
+//!   multi-scene mosaic compositing, 3-stage histogram/percentile statistics, polygon-weighted
+//!   zonal statistics, and temporal stack reductions.
+//! - **VRAM residency & dispatch policy** ([`context`], [`cache`], [`policy`], [`jpeg`]):
+//!   shared `wgpu` device/queue management, LRU GPU slab caches, CPU/GPU dispatch heuristics,
+//!   and fused VRAM-to-DCT JPEG encoding.
+
 #![forbid(unsafe_code)]
 #![warn(missing_debug_implementations)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
