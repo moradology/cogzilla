@@ -283,15 +283,20 @@ fn decode_pem_pkcs8_der(pem: &str) -> Option<Vec<u8>> {
 pub fn sign_gcs_jwt_rs256(sa: &GcsServiceAccount, now_secs: u64) -> Option<String> {
     let der = decode_pem_pkcs8_der(&sa.private_key_pem)?;
     let key_pair = ring::signature::RsaKeyPair::from_pkcs8(&der).ok()?;
-    let header_json = match &sa.private_key_id {
-        Some(kid) => format!(r#"{{"alg":"RS256","typ":"JWT","kid":"{kid}"}}"#),
-        None => r#"{"alg":"RS256","typ":"JWT"}"#.to_string(),
+    let header = match &sa.private_key_id {
+        Some(kid) => serde_json::json!({"alg": "RS256", "typ": "JWT", "kid": kid}),
+        None => serde_json::json!({"alg": "RS256", "typ": "JWT"}),
     };
+    let header_json = serde_json::to_string(&header).ok()?;
     let exp = now_secs + 3600;
-    let claims_json = format!(
-        r#"{{"iss":"{}","scope":"https://www.googleapis.com/auth/devstorage.read_only","aud":"{}","iat":{},"exp":{}}}"#,
-        sa.client_email, sa.token_uri, now_secs, exp
-    );
+    let claims = serde_json::json!({
+        "iss": sa.client_email,
+        "scope": "https://www.googleapis.com/auth/devstorage.read_only",
+        "aud": sa.token_uri,
+        "iat": now_secs,
+        "exp": exp,
+    });
+    let claims_json = serde_json::to_string(&claims).ok()?;
     let signing_input = format!(
         "{}.{}",
         URL_SAFE_NO_PAD.encode(header_json.as_bytes()),
@@ -1646,61 +1651,24 @@ fn format_rfc1123_now() -> String {
         .replace("+0000", "GMT")
 }
 
+/// Top-level keys only. Accepts string values only. Ignores a leading BOM. Invalid JSON returns `None`.
 fn extract_json_str(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let after = after.strip_prefix('"')?;
-    let mut out = String::new();
-    let mut chars = after.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next()? {
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                other => out.push(other),
-            }
-        } else if c == '"' {
-            return Some(out);
-        } else {
-            out.push(c);
-        }
-    }
-    None
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
+    let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    value.as_object()?.get(key)?.as_str().map(str::to_owned)
 }
 
+/// Top-level keys only. Accepts unsigned integers or all-digit strings. Ignores a leading BOM. Invalid JSON returns `None`.
 fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let (quoted, after) = match after.strip_prefix('"') {
-        Some(s) => (true, s),
-        None => (false, after),
-    };
-    let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits_len == 0 {
-        return None;
-    }
-    let tail = &after[digits_len..];
-    if quoted {
-        // Reject date strings like "2026-11-27T02:00:00Z" or "11/27/2026 ..."
-        if !tail.starts_with('"') {
-            return None;
+    let json = json.strip_prefix('\u{feff}').unwrap_or(json);
+    let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    match value.as_object()?.get(key)? {
+        serde_json::Value::Number(number) => number.as_u64(),
+        serde_json::Value::String(digits) if digits.bytes().all(|byte| byte.is_ascii_digit()) => {
+            digits.parse().ok()
         }
-    } else if let Some(next) = tail.bytes().next()
-        && !matches!(next, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
-    {
-        return None;
+        _ => None,
     }
-    after[..digits_len].parse().ok()
 }
 
 #[cfg(test)]
@@ -2234,5 +2202,226 @@ mod tests {
         }
 
         srv.await.unwrap();
+    }
+
+    mod json_fields {
+        use super::{extract_json_str, extract_json_u64};
+
+        fn check_str(key: &str, input: &str, expected: Option<&str>) {
+            let actual = extract_json_str(input, key);
+            assert_eq!(actual.as_deref(), expected);
+        }
+
+        fn check_u64(key: &str, input: &str, expected: Option<u64>) {
+            let actual = extract_json_u64(input, key);
+            assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn key_inside_earlier_string() {
+            check_str(
+                "access_token",
+                r#"{"note":"the \"access_token\" is below","access_token":"T1"}"#,
+                Some("T1"),
+            );
+        }
+
+        #[test]
+        fn nested_key_only() {
+            check_str(
+                "access_token",
+                r#"{"error":{"access_token":"NESTED"}}"#,
+                None,
+            );
+        }
+
+        #[test]
+        fn nested_before_top_level() {
+            check_str(
+                "access_token",
+                r#"{"meta":{"access_token":"NESTED"},"access_token":"TOP"}"#,
+                Some("TOP"),
+            );
+        }
+
+        #[test]
+        fn escaped_quote_and_backslash() {
+            check_str(
+                "private_key",
+                r#"{"private_key":"a\"b\\c"}"#,
+                Some("a\"b\\c"),
+            );
+        }
+
+        #[test]
+        fn client_email() {
+            check_str(
+                "client_email",
+                r#"{"client_email":"svc@example.com"}"#,
+                Some("svc@example.com"),
+            );
+        }
+
+        #[test]
+        fn emoji() {
+            check_str("k", r#"{"k":"😀"}"#, Some("😀"));
+        }
+
+        #[test]
+        fn pem_newline_escapes() {
+            check_str(
+                "private_key",
+                r#"{"private_key":"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"}"#,
+                Some("-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"),
+            );
+        }
+
+        #[test]
+        fn string_value_is_number() {
+            check_str(
+                "access_token",
+                r#"{"access_token":123}"#,
+                None,
+            );
+        }
+
+        #[test]
+        fn string_value_is_null() {
+            check_str(
+                "access_token",
+                r#"{"access_token":null}"#,
+                None,
+            );
+        }
+
+        #[test]
+        fn html_error_page() {
+            check_str(
+                "access_token",
+                r#"<html><body>"access_token":"X"</body></html>"#,
+                None,
+            );
+        }
+
+        #[test]
+        fn bom_is_ignored() {
+            check_str(
+                "access_token",
+                "\u{feff}{\"access_token\":\"T\"}",
+                Some("T"),
+            );
+        }
+
+        #[test]
+        fn bom_before_number() {
+            assert_eq!(
+                extract_json_u64("\u{feff}{\"expires_in\":7}", "expires_in"),
+                Some(7)
+            );
+        }
+
+        #[test]
+        fn trailing_comma() {
+            check_str(
+                "access_token",
+                r#"{"access_token":"T",}"#,
+                None,
+            );
+        }
+
+        #[test]
+        fn duplicate_key() {
+            check_str(
+                "access_token",
+                r#"{"access_token":"A","access_token":"B"}"#,
+                Some("B"),
+            );
+        }
+
+        #[test]
+        fn whitespace_around_colon() {
+            check_str(
+                "access_token",
+                "{\"access_token\" \t\n :\n\t \"T\"}",
+                Some("T"),
+            );
+        }
+
+        #[test]
+        fn empty_string() {
+            check_str(
+                "access_token",
+                r#"{"access_token":""}"#,
+                Some(""),
+            );
+        }
+
+        #[test]
+        fn unsigned_integer() {
+            check_u64(
+                "expires_in",
+                r#"{"expires_in":3599}"#,
+                Some(3599),
+            );
+        }
+
+        #[test]
+        fn quoted_integer() {
+            check_u64(
+                "expires_in",
+                r#"{"expires_in":"3599"}"#,
+                Some(3599),
+            );
+        }
+
+        #[test]
+        fn float() {
+            check_u64("expires_in", r#"{"expires_in":3599.0}"#, None);
+        }
+
+        #[test]
+        fn negative_integer() {
+            check_u64(
+                "expires_in",
+                r#"{"expires_in":-1}"#,
+                None,
+            );
+        }
+
+        #[test]
+        fn iso8601_date() {
+            check_u64(
+                "expires_on",
+                r#"{"expires_on":"2026-11-27T02:00:00Z"}"#,
+                None,
+            );
+        }
+
+        #[test]
+        fn overflow_u64() {
+            check_u64(
+                "expires_in",
+                r#"{"expires_in":18446744073709551616}"#,
+                None,
+            );
+        }
+
+        #[test]
+        fn nested_integer_before_top_level() {
+            check_u64(
+                "expires_in",
+                r#"{"nested":{"expires_in":5},"expires_in":7}"#,
+                Some(7),
+            );
+        }
+
+        #[test]
+        fn leading_space_in_numeric_string() {
+            check_u64(
+                "expires_in",
+                r#"{"expires_in":" 3599"}"#,
+                None,
+            );
+        }
     }
 }
