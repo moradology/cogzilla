@@ -11,9 +11,9 @@ use cogzilla_codec::{
 };
 use cogzilla_io::{CogSource, IoError, RemoteValidator};
 use cogzilla_pmtiles::{
-    Compression, DirEntry, DirLookup, MAX_DECOMPRESSED_DIR_BYTES, MAX_LEAF_DEPTH, PmTilesHeader,
-    PmTilesMetadata, SPECULATIVE_OPEN_BYTES, TileType, lookup_entry, parse_directory,
-    terrain_encoding_name, zxy_to_tile_id,
+    Compression, DirEntry, MAX_DECOMPRESSED_DIR_BYTES, MAX_LEAF_DEPTH, PmTilesHeader,
+    PmTilesMetadata, SPECULATIVE_OPEN_BYTES, TileLookupStep, TileType, lookup_tile_step,
+    parse_directory, zxy_to_tile_id,
 };
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 
@@ -261,47 +261,30 @@ pub async fn lookup_tile_byte_range(
             Some(ref arc) => arc.as_slice(),
             None => &archive.root_dir,
         };
-        match lookup_entry(entries, tid) {
-            DirLookup::Tile { offset, length } => {
-                let abs_off = archive
-                    .header
-                    .tile_data_offset
-                    .checked_add(offset)
-                    .ok_or_else(|| {
-                        TilerError::BadRequest("PMTiles tile offset overflow".into())
-                    })?;
+        match lookup_tile_step(&archive.header, entries, tid).map_err(map_pmtiles_err)? {
+            TileLookupStep::Tile { start, end } => {
+                let length = end - start;
                 if length > MAX_PMTILES_TILE_BYTES as u64 {
                     return Err(TilerError::BadRequest(format!(
                         "PMTiles tile length {length} exceeds {MAX_PMTILES_TILE_BYTES} byte limit"
                     )));
                 }
-                return Ok(Some((abs_off, length)));
+                return Ok(Some((start, length)));
             }
-            DirLookup::Missing => return Ok(None),
-            DirLookup::Leaf { offset, length } => {
+            TileLookupStep::Missing => return Ok(None),
+            TileLookupStep::Leaf { start, end } => {
+                let length = end - start;
                 if length > MAX_DECOMPRESSED_DIR_BYTES as u64 {
                     return Err(TilerError::BadRequest(format!(
                         "PMTiles leaf directory length {length} exceeds limit"
                     )));
                 }
                 let cache_key = format!(
-                    "s{}:{}#{}@{offset}:{length}",
+                    "s{}:{}#{}@{start}:{length}",
                     archive.store_id, archive.url, archive.validator
                 );
                 let leaf = pmtiles_leaf_dir_cache()
                     .get_or_fetch(&cache_key, || async {
-                        let start = archive
-                            .header
-                            .leaf_dirs_offset
-                            .checked_add(offset)
-                            .ok_or_else(|| {
-                                TilerError::BadRequest(
-                                    "PMTiles leaf directory offset overflow".into(),
-                                )
-                            })?;
-                        let end = start.checked_add(length).ok_or_else(|| {
-                            TilerError::BadRequest("PMTiles leaf directory end overflow".into())
-                        })?;
                         let raw = archive.fetch_range(start, end).await?;
                         if (raw.len() as u64) < length {
                             return Err(TilerError::BadGateway(format!(
@@ -429,7 +412,7 @@ pub async fn fetch_and_decode_elevation(
         return Ok(None);
     }
     let hint = tile_type_image_hint(archive.header.tile_type)?;
-    let enc_lbl = terrain_encoding_name(encoding);
+    let enc_lbl = encoding.as_str();
     let cache_key = format!(
         "s{}:elev:{enc_lbl}:{}#{}:{z}/{x}/{y}",
         archive.store_id, archive.url, archive.validator

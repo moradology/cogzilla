@@ -140,7 +140,7 @@ pub(super) fn parse_pmtiles_request(raw_query: &str) -> FamilyRequestParams {
         match key.as_ref() {
             "terrain_encoding" | "encoding" => {
                 let dec = percent_decode(v);
-                if let Some(enc) = cogzilla_pmtiles::parse_terrain_encoding_str(&dec) {
+                if let Some(enc) = cogzilla_pmtiles::TerrainEncoding::parse(&dec) {
                     pp.terrain_encoding = Some(enc);
                     pp.encoding_error = None;
                 } else {

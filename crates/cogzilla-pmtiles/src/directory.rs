@@ -264,6 +264,49 @@ pub fn lookup_entry(entries: &[DirEntry], tile_id: u64) -> DirLookup {
     }
 }
 
+/// Validate and resolve a tile-relative `(offset, length)` against `header`, returning
+/// the absolute `(start, end)` archive byte range.
+fn resolve_tile_span(
+    header: &PmTilesHeader,
+    offset: u64,
+    length: u64,
+) -> Result<(u64, u64), PmTilesError> {
+    let rel_end = offset.checked_add(length).ok_or_else(|| {
+        PmTilesError::InvalidDirectory("tile entry offset + length overflow".into())
+    })?;
+    if header.tile_data_bytes > 0 && rel_end > header.tile_data_bytes {
+        return Err(PmTilesError::InvalidDirectory(format!(
+            "tile entry range {offset}..{rel_end} exceeds tile_data_bytes ({})",
+            header.tile_data_bytes
+        )));
+    }
+    let start = header.tile_data_offset.checked_add(offset).ok_or_else(|| {
+        PmTilesError::InvalidDirectory("tile_data_offset + entry.offset overflow".into())
+    })?;
+    let end = start.checked_add(length).ok_or_else(|| {
+        PmTilesError::InvalidDirectory("tile byte range end overflow".into())
+    })?;
+    Ok((start, end))
+}
+
+/// Resolve a tile [`DirEntry`] against `header` into an overflow-checked `(abs_offset, length)`
+/// pair ready for range reads.
+///
+/// Rejects leaf directory pointers (`run_length == 0`), `u64` offset/end overflows, and
+/// (when `header.tile_data_bytes > 0`) entries extending past `tile_data_bytes`.
+pub fn resolve_tile(
+    header: &PmTilesHeader,
+    entry: &DirEntry,
+) -> Result<(u64, u64), PmTilesError> {
+    if entry.run_length == 0 {
+        return Err(PmTilesError::InvalidDirectory(
+            "cannot resolve leaf directory entry as a tile".into(),
+        ));
+    }
+    let (start, _end) = resolve_tile_span(header, entry.offset, entry.length)?;
+    Ok((start, entry.length))
+}
+
 /// Resolve a relative [`DirLookup`] result against `header` into an absolute archive byte range
 /// (`tile_data_offset + offset` for tiles vs `leaf_dirs_offset + offset` for leaf directories).
 ///
@@ -279,21 +322,7 @@ pub fn resolve_dir_lookup(
             if length == 0 {
                 return Ok(TileLookupStep::Missing);
             }
-            let rel_end = offset.checked_add(length).ok_or_else(|| {
-                PmTilesError::InvalidDirectory("tile entry offset + length overflow".into())
-            })?;
-            if header.tile_data_bytes > 0 && rel_end > header.tile_data_bytes {
-                return Err(PmTilesError::InvalidDirectory(format!(
-                    "tile entry range {offset}..{rel_end} exceeds tile_data_bytes ({})",
-                    header.tile_data_bytes
-                )));
-            }
-            let start = header.tile_data_offset.checked_add(offset).ok_or_else(|| {
-                PmTilesError::InvalidDirectory("tile_data_offset + entry.offset overflow".into())
-            })?;
-            let end = start.checked_add(length).ok_or_else(|| {
-                PmTilesError::InvalidDirectory("tile byte range end overflow".into())
-            })?;
+            let (start, end) = resolve_tile_span(header, offset, length)?;
             Ok(TileLookupStep::Tile { start, end })
         }
         DirLookup::Leaf { offset, length } => {

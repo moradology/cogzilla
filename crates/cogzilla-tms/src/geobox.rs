@@ -1,7 +1,7 @@
 use cogzilla_proj::{CrsModel, Ellipsoid, TransverseMercator, normalize_geographic_lon};
 use cogzilla_raster::Affine2D;
 
-use crate::{TmsDef, TmsError, auto_utm_epsg};
+use crate::{TmsDef, TmsError, auto_utm_epsg, tile_origin_span};
 
 /// Default maximum pixel dimension per axis allowed by [`GeoBox::from_bbox_resolution`].
 ///
@@ -167,14 +167,13 @@ impl GeoBox {
             x,
             y,
         })?;
-        if (x as u64) >= m.matrix_width || (y as u64) >= m.matrix_height {
-            return Err(TmsError::InvalidTileCoord {
+        let (min_x, max_y, span_x, span_y) =
+            tile_origin_span(m, x, y).ok_or_else(|| TmsError::InvalidTileCoord {
                 tms: tms.id.to_string(),
                 z,
                 x,
                 y,
-            });
-        }
+            })?;
         let out_w = tile_size.unwrap_or(m.tile_width);
         let out_h = tile_size.unwrap_or(m.tile_height);
         if out_w == 0 || out_h == 0 {
@@ -183,10 +182,6 @@ impl GeoBox {
             ));
         }
         let crs = tms.crs_model()?;
-        let span_x = m.cell_size * (m.tile_width as f64);
-        let span_y = m.cell_size * (m.tile_height as f64);
-        let min_x = m.origin_x + (x as f64) * span_x;
-        let max_y = m.origin_y - (y as f64) * span_y;
         let affine = Affine2D {
             a: span_x / (out_w as f64),
             b: 0.0,
