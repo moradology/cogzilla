@@ -15,7 +15,7 @@ use std::sync::Arc;
 use cogzilla_catalog::CatalogError;
 use cogzilla_catalog::catalog::{CatalogQuery, CatalogScene, SceneCatalog};
 use cogzilla_catalog::pixel_selection::Selection;
-use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, SearchLimits};
+use cogzilla_pgstac::{Lookup, MosaicItem, PgStac, PgStacError, SearchLimits};
 use cogzilla_proj::mercator_to_lonlat_deg;
 use cogzilla_raster::coverage::SampleGrid;
 use serde_json::{Value, json};
@@ -33,7 +33,6 @@ pub struct PgStacCatalog {
     nodata_present: bool,
 }
 
-#[allow(dead_code)]
 impl PgStacCatalog {
     /// Construct a catalog adapter bound to a registered pgSTAC `search_hash`.
     pub fn new(
@@ -114,14 +113,14 @@ impl PgStacCatalog {
         self.pixel_selection == Selection::First && !self.nodata_present
     }
 
-    /// Resolve matching [`MosaicItem`]s directly (honouring `only`, `geometry_wgs84`,
-    /// `effective_limits`, and `allows_coverage_grid`).
-    pub async fn query_items(
+    /// Resolve matching [`MosaicItem`]s directly, preserving the underlying [`PgStacError`]
+    /// so HTTP callers can map pgSTAC errors (`404`/`408`/`503`) without losing fidelity.
+    pub async fn query_items_pg(
         &self,
         bbox_3857: [f64; 4],
         assets: &[String],
         grid: Option<SampleGrid>,
-    ) -> Result<Arc<Vec<MosaicItem>>, CatalogError> {
+    ) -> Result<Arc<Vec<MosaicItem>>, PgStacError> {
         if let Some(ref only) = self.only {
             return Ok(Arc::clone(only));
         }
@@ -151,7 +150,19 @@ impl PgStacCatalog {
             self.lookup,
         )
         .await
-        .map_err(|e| CatalogError::Io(cogzilla_io::IoError::Transport(e.to_string())))
+    }
+
+    /// Resolve matching [`MosaicItem`]s directly (honouring `only`, `geometry_wgs84`,
+    /// `effective_limits`, and `allows_coverage_grid`).
+    pub async fn query_items(
+        &self,
+        bbox_3857: [f64; 4],
+        assets: &[String],
+        grid: Option<SampleGrid>,
+    ) -> Result<Arc<Vec<MosaicItem>>, CatalogError> {
+        self.query_items_pg(bbox_3857, assets, grid)
+            .await
+            .map_err(|e| CatalogError::Io(cogzilla_io::IoError::Transport(e.to_string())))
     }
 }
 

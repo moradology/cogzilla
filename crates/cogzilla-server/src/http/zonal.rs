@@ -307,21 +307,14 @@ fn histogram(sorted: &[f64], bins: &Bins, range: Option<(f64, f64)>) -> (Vec<u64
     let edges: Vec<f64> = match bins {
         Bins::Edges(edges) => edges.clone(),
         Bins::Count(n) => {
-            let n = (*n).max(1);
-            let (mut first, mut last) = match (range, sorted.first(), sorted.last()) {
-                (Some(r), _, _) => r,
-                (None, Some(a), Some(b)) => (*a, *b),
-                _ => (0.0, 1.0),
-            };
-            if first == last {
-                first -= 0.5;
-                last += 0.5;
-            }
-            // numpy.linspace: a multiple of the step from the start, and the end exactly.
-            let step = (last - first) / n as f64;
-            let mut edges: Vec<f64> = (0..=n).map(|i| i as f64 * step + first).collect();
-            edges[n] = last;
-            edges
+            let data_min_max = sorted.first().zip(sorted.last()).map(|(&a, &b)| (a, b));
+            cogzilla_zonal::histogram::bin_edges(
+                *n,
+                None,
+                range,
+                data_min_max,
+                cogzilla_zonal::histogram::HistDtype::Float64,
+            )
         }
     };
     let n = edges.len().saturating_sub(1);
@@ -329,14 +322,11 @@ fn histogram(sorted: &[f64], bins: &Bins, range: Option<(f64, f64)>) -> (Vec<u64
     if n == 0 {
         return (counts, edges);
     }
-    let (first, last) = (edges[0], edges[n]);
+    let mut binner = cogzilla_zonal::histogram::AscendingBins::new(&edges);
     for &v in sorted {
-        if v < first || v > last {
-            continue;
+        if let Some(bin) = binner.bin_of(v) {
+            counts[bin] += 1;
         }
-        // The bin whose edges hold the value; the last bin includes its upper edge.
-        let bin = edges[1..n].partition_point(|e| *e <= v);
-        counts[bin] += 1;
     }
     (counts, edges)
 }
