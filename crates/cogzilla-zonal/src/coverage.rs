@@ -1519,109 +1519,9 @@ impl PolygonMask {
             let y0 = (bbox[3] - ay) / dly;
             let x1 = (bx - bbox[0]) / dlx;
             let y1 = (bbox[3] - by) / dly;
-            if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-                return;
-            }
-            let dx = x1 - x0;
-            let dy = y1 - y0;
-            let mut t0 = 0.0f64;
-            let mut t1 = 1.0f64;
-            for (p, q) in [
-                (-dx, x0),
-                (dx, w as f64 - x0),
-                (-dy, y0),
-                (dy, h as f64 - y0),
-            ] {
-                if p.abs() < 1e-15 {
-                    if q < 0.0 {
-                        return;
-                    }
-                } else {
-                    let r = q / p;
-                    if p < 0.0 {
-                        if r > t1 {
-                            return;
-                        }
-                        if r > t0 {
-                            t0 = r;
-                        }
-                    } else {
-                        if r < t0 {
-                            return;
-                        }
-                        if r < t1 {
-                            t1 = r;
-                        }
-                    }
-                }
-            }
-            let sx = (x0 + t0 * dx).clamp(0.0, w as f64);
-            let sy = (y0 + t0 * dy).clamp(0.0, h as f64);
-            let ex = (x0 + t1 * dx).clamp(0.0, w as f64);
-            let ey = (y0 + t1 * dy).clamp(0.0, h as f64);
-            let mut ix = (sx.floor() as isize).clamp(0, w as isize - 1);
-            let mut iy = (sy.floor() as isize).clamp(0, h as isize - 1);
-            let end_x = (ex.floor() as isize).clamp(0, w as isize - 1);
-            let end_y = (ey.floor() as isize).clamp(0, h as isize - 1);
-            mask[iy as usize * w + ix as usize] = true;
-            let sdx = ex - sx;
-            let sdy = ey - sy;
-            let step_x: isize = match end_x.cmp(&ix) {
-                std::cmp::Ordering::Greater => 1,
-                std::cmp::Ordering::Less => -1,
-                std::cmp::Ordering::Equal => 0,
-            };
-            let step_y: isize = match end_y.cmp(&iy) {
-                std::cmp::Ordering::Greater => 1,
-                std::cmp::Ordering::Less => -1,
-                std::cmp::Ordering::Equal => 0,
-            };
-            let mut t_max_x = if step_x > 0 {
-                ((ix + 1) as f64 - sx) / sdx
-            } else if step_x < 0 {
-                (ix as f64 - sx) / sdx
-            } else {
-                f64::INFINITY
-            };
-            let mut t_max_y = if step_y > 0 {
-                ((iy + 1) as f64 - sy) / sdy
-            } else if step_y < 0 {
-                (iy as f64 - sy) / sdy
-            } else {
-                f64::INFINITY
-            };
-            let t_delta_x = if step_x != 0 {
-                (1.0 / sdx).abs()
-            } else {
-                f64::INFINITY
-            };
-            let t_delta_y = if step_y != 0 {
-                (1.0 / sdy).abs()
-            } else {
-                f64::INFINITY
-            };
-            let max_steps = (w + h) * 2 + 4;
-            for _ in 0..max_steps {
-                if ix == end_x && iy == end_y {
-                    break;
-                }
-                if t_max_x < t_max_y {
-                    ix += step_x;
-                    t_max_x += t_delta_x;
-                } else if t_max_y < t_max_x {
-                    iy += step_y;
-                    t_max_y += t_delta_y;
-                } else {
-                    ix += step_x;
-                    iy += step_y;
-                    t_max_x += t_delta_x;
-                    t_max_y += t_delta_y;
-                }
-                if ix < 0 || ix >= w as isize || iy < 0 || iy >= h as isize {
-                    break;
-                }
-                mask[iy as usize * w + ix as usize] = true;
-            }
+            traverse_segment_dda(x0, y0, x1, y1, w, h, &mut |col, row| {
+                mask[row * w + col] = true;
+            });
         };
         for line in &self.lines {
             for seg in line.windows(2) {
@@ -1699,6 +1599,119 @@ impl PolygonMask {
             pack_chunk(0, &mut words)
         };
         (words, covered)
+    }
+}
+
+/// Liang-Barsky clip + Amanatides-Woo DDA supercover grid traversal over `[0..width, 0..height)`.
+pub(crate) fn traverse_segment_dda(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    width: usize,
+    height: usize,
+    emit: &mut impl FnMut(usize, usize),
+) {
+    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+        return;
+    }
+    let wf = width as f64;
+    let hf = height as f64;
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    for (p, q) in [(-dx, x0), (dx, wf - x0), (-dy, y0), (dy, hf - y0)] {
+        if p.abs() < 1e-15 {
+            if q < 0.0 {
+                return;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    let sx = (x0 + t0 * dx).clamp(0.0, wf);
+    let sy = (y0 + t0 * dy).clamp(0.0, hf);
+    let ex = (x0 + t1 * dx).clamp(0.0, wf);
+    let ey = (y0 + t1 * dy).clamp(0.0, hf);
+    let mut ix = (sx.floor() as isize).clamp(0, width as isize - 1);
+    let mut iy = (sy.floor() as isize).clamp(0, height as isize - 1);
+    let end_x = (ex.floor() as isize).clamp(0, width as isize - 1);
+    let end_y = (ey.floor() as isize).clamp(0, height as isize - 1);
+    emit(ix as usize, iy as usize);
+
+    let sdx = ex - sx;
+    let sdy = ey - sy;
+    let step_x: isize = match end_x.cmp(&ix) {
+        std::cmp::Ordering::Greater => 1,
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+    };
+    let step_y: isize = match end_y.cmp(&iy) {
+        std::cmp::Ordering::Greater => 1,
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+    };
+    let mut t_max_x = if step_x > 0 {
+        ((ix + 1) as f64 - sx) / sdx
+    } else if step_x < 0 {
+        (ix as f64 - sx) / sdx
+    } else {
+        f64::INFINITY
+    };
+    let mut t_max_y = if step_y > 0 {
+        ((iy + 1) as f64 - sy) / sdy
+    } else if step_y < 0 {
+        (iy as f64 - sy) / sdy
+    } else {
+        f64::INFINITY
+    };
+    let t_delta_x = if step_x != 0 {
+        (1.0 / sdx).abs()
+    } else {
+        f64::INFINITY
+    };
+    let t_delta_y = if step_y != 0 {
+        (1.0 / sdy).abs()
+    } else {
+        f64::INFINITY
+    };
+    let max_steps = (width + height) * 2 + 4;
+    for _ in 0..max_steps {
+        if ix == end_x && iy == end_y {
+            break;
+        }
+        if t_max_x < t_max_y {
+            ix += step_x;
+            t_max_x += t_delta_x;
+        } else if t_max_y < t_max_x {
+            iy += step_y;
+            t_max_y += t_delta_y;
+        } else {
+            ix += step_x;
+            iy += step_y;
+            t_max_x += t_delta_x;
+            t_max_y += t_delta_y;
+        }
+        if ix < 0 || ix >= width as isize || iy < 0 || iy >= height as isize {
+            break;
+        }
+        emit(ix as usize, iy as usize);
     }
 }
 

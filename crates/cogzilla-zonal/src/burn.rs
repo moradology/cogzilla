@@ -12,6 +12,7 @@ use cogzilla_raster::Affine2D;
 use crate::ZonalError;
 use crate::coverage::{
     COV_EPS, densify_ring_lonlat_to_pixel, rasterize_exact_coverage, ring_area_px,
+    traverse_segment_dda,
 };
 
 /// Default memory cap (512 MiB) for burned label tensors.
@@ -561,7 +562,7 @@ impl<'a> BurnContext<'a> {
                 let h = self.height;
                 let mut emit = |col: usize, row: usize| {
                     let idx = row * w + col;
-                    write_i32(data, occupied.as_mut(), idx, val, merge);
+                    write_discrete(data, occupied.as_mut(), idx, val, merge);
                 };
                 rasterize_discrete(&projected, c0, r0, win_w, win_h, w, h, all_touched, &mut emit);
             }
@@ -581,7 +582,7 @@ impl<'a> BurnContext<'a> {
                 let h = self.height;
                 let mut emit = |col: usize, row: usize| {
                     let idx = row * w + col;
-                    write_u32(data, occupied.as_mut(), idx, instance_id, merge);
+                    write_discrete(data, occupied.as_mut(), idx, instance_id, merge);
                 };
                 rasterize_discrete(&projected, c0, r0, win_w, win_h, w, h, all_touched, &mut emit);
             }
@@ -908,52 +909,11 @@ impl ProjectedFeature {
 }
 
 #[inline]
-fn write_i32(
-    data: &mut [i32],
+fn write_discrete<T: Copy + Ord>(
+    data: &mut [T],
     occupied: Option<&mut OccupiedBits>,
     idx: usize,
-    val: i32,
-    merge: BurnMerge,
-) {
-    match merge {
-        BurnMerge::Last => data[idx] = val,
-        BurnMerge::First => {
-            if let Some(occ) = occupied
-                && !occ.get(idx)
-            {
-                occ.set(idx);
-                data[idx] = val;
-            }
-        }
-        BurnMerge::MaxClassId => {
-            if let Some(occ) = occupied {
-                if !occ.get(idx) {
-                    occ.set(idx);
-                    data[idx] = val;
-                } else if val > data[idx] {
-                    data[idx] = val;
-                }
-            }
-        }
-        BurnMerge::MinClassId => {
-            if let Some(occ) = occupied {
-                if !occ.get(idx) {
-                    occ.set(idx);
-                    data[idx] = val;
-                } else if val < data[idx] {
-                    data[idx] = val;
-                }
-            }
-        }
-    }
-}
-
-#[inline]
-fn write_u32(
-    data: &mut [u32],
-    occupied: Option<&mut OccupiedBits>,
-    idx: usize,
-    val: u32,
+    val: T,
     merge: BurnMerge,
 ) {
     match merge {
@@ -1022,7 +982,7 @@ fn rasterize_discrete(
                     for i in 0..n {
                         let (x0, y0) = ring[i];
                         let (x1, y1) = ring[(i + 1) % n];
-                        burn_segment_dda(x0, y0, x1, y1, width, height, emit);
+                        traverse_segment_dda(x0, y0, x1, y1, width, height, emit);
                     }
                 }
             }
@@ -1082,7 +1042,7 @@ fn rasterize_discrete(
 
     for line in &projected.lines_px {
         for seg in line.windows(2) {
-            burn_segment_dda(seg[0].0, seg[0].1, seg[1].0, seg[1].1, width, height, emit);
+            traverse_segment_dda(seg[0].0, seg[0].1, seg[1].0, seg[1].1, width, height, emit);
         }
     }
 
@@ -1092,119 +1052,6 @@ fn rasterize_discrete(
         if col >= 0 && col < width as isize && row >= 0 && row < height as isize {
             emit(col as usize, row as usize);
         }
-    }
-}
-
-/// Liang-Barsky clip + Amanatides-Woo DDA grid traversal over `[0..width, 0..height)`.
-fn burn_segment_dda(
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-    width: usize,
-    height: usize,
-    emit: &mut impl FnMut(usize, usize),
-) {
-    if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-        return;
-    }
-    let wf = width as f64;
-    let hf = height as f64;
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let mut t0 = 0.0_f64;
-    let mut t1 = 1.0_f64;
-    for (p, q) in [(-dx, x0), (dx, wf - x0), (-dy, y0), (dy, hf - y0)] {
-        if p.abs() < 1e-15 {
-            if q < 0.0 {
-                return;
-            }
-        } else {
-            let r = q / p;
-            if p < 0.0 {
-                if r > t1 {
-                    return;
-                }
-                if r > t0 {
-                    t0 = r;
-                }
-            } else {
-                if r < t0 {
-                    return;
-                }
-                if r < t1 {
-                    t1 = r;
-                }
-            }
-        }
-    }
-    let sx = (x0 + t0 * dx).clamp(0.0, wf);
-    let sy = (y0 + t0 * dy).clamp(0.0, hf);
-    let ex = (x0 + t1 * dx).clamp(0.0, wf);
-    let ey = (y0 + t1 * dy).clamp(0.0, hf);
-    let mut ix = (sx.floor() as isize).clamp(0, width as isize - 1);
-    let mut iy = (sy.floor() as isize).clamp(0, height as isize - 1);
-    let end_x = (ex.floor() as isize).clamp(0, width as isize - 1);
-    let end_y = (ey.floor() as isize).clamp(0, height as isize - 1);
-    emit(ix as usize, iy as usize);
-
-    let sdx = ex - sx;
-    let sdy = ey - sy;
-    let step_x: isize = match end_x.cmp(&ix) {
-        std::cmp::Ordering::Greater => 1,
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-    };
-    let step_y: isize = match end_y.cmp(&iy) {
-        std::cmp::Ordering::Greater => 1,
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-    };
-    let mut t_max_x = if step_x > 0 {
-        ((ix + 1) as f64 - sx) / sdx
-    } else if step_x < 0 {
-        (ix as f64 - sx) / sdx
-    } else {
-        f64::INFINITY
-    };
-    let mut t_max_y = if step_y > 0 {
-        ((iy + 1) as f64 - sy) / sdy
-    } else if step_y < 0 {
-        (iy as f64 - sy) / sdy
-    } else {
-        f64::INFINITY
-    };
-    let t_delta_x = if step_x != 0 {
-        (1.0 / sdx).abs()
-    } else {
-        f64::INFINITY
-    };
-    let t_delta_y = if step_y != 0 {
-        (1.0 / sdy).abs()
-    } else {
-        f64::INFINITY
-    };
-    let max_steps = (width + height) * 2 + 4;
-    for _ in 0..max_steps {
-        if ix == end_x && iy == end_y {
-            break;
-        }
-        if t_max_x < t_max_y {
-            ix += step_x;
-            t_max_x += t_delta_x;
-        } else if t_max_y < t_max_x {
-            iy += step_y;
-            t_max_y += t_delta_y;
-        } else {
-            ix += step_x;
-            iy += step_y;
-            t_max_x += t_delta_x;
-            t_max_y += t_delta_y;
-        }
-        if ix < 0 || ix >= width as isize || iy < 0 || iy >= height as isize {
-            break;
-        }
-        emit(ix as usize, iy as usize);
     }
 }
 

@@ -745,33 +745,25 @@ pub(crate) fn sparse_tile_for_cog(
     Some(tile)
 }
 
-/// Open a COG from any [`ByteStore`] (native or `wasm32`) via a speculative 128 KiB header read
-/// and incremental sparse range fetches (`parse_cog_sparse`).
-pub async fn open_cog_with_store<S: ByteStore>(
-    store: &S,
-    uri: &str,
-    id: u64,
-) -> Result<OpenedCog, IoError> {
+/// Incrementally parse a COG header from an initial chunk at offset 0, fetching additional
+/// growing-window byte ranges via `fetch_more(start, end)` until `parse_cog_sparse` succeeds.
+async fn parse_cog_with_growing_header<F, Fut>(
+    first_chunk: Vec<u8>,
+    mut fetch_more: F,
+) -> Result<CogIndex, IoError>
+where
+    F: FnMut(u64, u64) -> Fut,
+    Fut: std::future::Future<Output = Result<bytes::Bytes, IoError>>,
+{
     const MIN_SEEK_WINDOW: u64 = 32 * 1024;
 
-    let first_resp = store.get_range(uri, 0, INITIAL_HEADER_FETCH_BYTES).await?;
-    let validator = if first_resp.etag.is_some() || first_resp.last_modified.is_some() {
-        Some(crate::backend::RemoteValidator {
-            etag: first_resp.etag,
-            last_modified: first_resp.last_modified,
-        })
-    } else {
-        None
-    };
-
-    let first_chunk = first_resp.bytes.to_vec();
     let mut total_fetched = first_chunk.len() as u64;
     let mut chunks: Vec<(u64, Vec<u8>)> = vec![(0, first_chunk)];
     let mut header_fetches = 0u32;
 
-    let index = loop {
+    loop {
         match parse_cog_sparse(&chunks) {
-            Ok(idx) => break idx,
+            Ok(idx) => return Ok(idx),
             Err(TiffError::NeedRange { offset, end }) => {
                 let needed_len = end.saturating_sub(offset);
                 if needed_len > MAX_HEADER_DISCOVERY_BYTES {
@@ -785,10 +777,14 @@ pub async fn open_cog_with_store<S: ByteStore>(
                         "TIFF header required too many incremental range fetches",
                     )));
                 }
+                // If `offset` falls inside or right at the end of an existing chunk,
+                // extend that chunk from its end so we don't re-fetch the overlapping prefix.
                 let extend_idx = chunks.iter().position(|(base, data)| {
                     let cend = base.saturating_add(data.len() as u64);
                     *base <= offset && offset <= cend && end > cend
                 });
+                // Exponentially double the extension window (64 -> 128 -> 256 -> 512 -> 1024 KiB)
+                // so large-IFD COGs open in 1-2 sequential RTTs instead of 6-10.
                 let seek_window =
                     (MIN_SEEK_WINDOW << header_fetches.min(5)).min(1024 * 1024);
                 let (fetch_start, fetch_end) = if let Some(idx) = extend_idx {
@@ -807,10 +803,7 @@ pub async fn open_cog_with_store<S: ByteStore>(
                         "TIFF header/IFD exceeds 32 MiB limit",
                     )));
                 }
-                let more = store
-                    .get_range_validated(uri, fetch_start, fetch_len, validator.as_ref())
-                    .await?
-                    .bytes;
+                let more = fetch_more(fetch_start, fetch_end).await?;
                 if more.is_empty() || fetch_start.saturating_add(more.len() as u64) < end {
                     return Err(IoError::Tiff(TiffError::NeedMoreBytes {
                         required: end,
@@ -826,7 +819,42 @@ pub async fn open_cog_with_store<S: ByteStore>(
             }
             Err(e) => return Err(IoError::Tiff(e)),
         }
+    }
+}
+
+/// Open a COG from any [`ByteStore`] (native or `wasm32`) via a speculative 128 KiB header read
+/// and incremental sparse range fetches (`parse_cog_sparse`).
+pub async fn open_cog_with_store<S: ByteStore>(
+    store: &S,
+    uri: &str,
+    id: u64,
+) -> Result<OpenedCog, IoError> {
+    let first_resp = store.get_range(uri, 0, INITIAL_HEADER_FETCH_BYTES).await?;
+    let validator = if first_resp.etag.is_some() || first_resp.last_modified.is_some() {
+        Some(crate::backend::RemoteValidator {
+            etag: first_resp.etag,
+            last_modified: first_resp.last_modified,
+        })
+    } else {
+        None
     };
+
+    let validator_ref = validator.as_ref();
+    let index = parse_cog_with_growing_header(
+        first_resp.bytes.to_vec(),
+        |fetch_start, fetch_end| async move {
+            Ok(store
+                .get_range_validated(
+                    uri,
+                    fetch_start,
+                    fetch_end.saturating_sub(fetch_start),
+                    validator_ref,
+                )
+                .await?
+                .bytes)
+        },
+    )
+    .await?;
 
     Ok(OpenedCog::from_index(id, uri, index).with_validator(validator))
 }
@@ -2062,7 +2090,6 @@ impl CogStore {
                         // array lies further in the file (e.g. non-COG GeoTIFFs with trailing IFDs),
                         // jump directly to its offset with a bounded range request instead of
                         // downloading the intervening pixel data.
-                        const MIN_SEEK_WINDOW: u64 = 32 * 1024;
                         let first_resp = source
                             .fetch_range_with_meta(0, INITIAL_HEADER_FETCH_BYTES, None)
                             .await?;
@@ -2070,84 +2097,22 @@ impl CogStore {
                             etag: first_resp.etag,
                             last_modified: first_resp.last_modified,
                         };
-                        let first_chunk = first_resp.bytes.to_vec();
-                        let mut total_fetched = first_chunk.len() as u64;
-                        let mut chunks: Vec<(u64, Vec<u8>)> = vec![(0, first_chunk)];
-                        let mut header_fetches = 0u32;
-                        let idx = loop {
-                            match parse_cog_sparse(&chunks) {
-                                Ok(idx) => break idx,
-                                Err(TiffError::NeedRange { offset, end }) => {
-                                    let needed_len = end.saturating_sub(offset);
-                                    if needed_len > MAX_HEADER_DISCOVERY_BYTES {
-                                        return Err(IoError::Tiff(TiffError::Corrupt(
-                                            "TIFF header/IFD exceeds 32 MiB limit",
-                                        )));
-                                    }
-                                    header_fetches += 1;
-                                    if header_fetches > MAX_HEADER_DISCOVERY_ITERS {
-                                        return Err(IoError::Tiff(TiffError::Corrupt(
-                                            "TIFF header required too many incremental range fetches",
-                                        )));
-                                    }
-                                    // If `offset` falls inside or right at the end of an existing
-                                    // chunk, extend that chunk from its end so we don't re-fetch
-                                    // the overlapping prefix.
-                                    let extend_idx = chunks.iter().position(|(base, data)| {
-                                        let cend = base.saturating_add(data.len() as u64);
-                                        *base <= offset && offset <= cend && end > cend
-                                    });
-                                    // Exponentially double the extension window (64 -> 128 -> 256 -> 512 -> 1024 KiB)
-                                    // so large-IFD COGs (e.g. 32k-50k px rasters with 250-500 KiB offset tables)
-                                    // open in 1-2 sequential RTTs instead of 6-10.
-                                    let seek_window =
-                                        (MIN_SEEK_WINDOW << header_fetches.min(5)).min(1024 * 1024);
-                                    let (fetch_start, fetch_end) = if let Some(idx) = extend_idx {
-                                        let cend = chunks[idx]
-                                            .0
-                                            .saturating_add(chunks[idx].1.len() as u64);
-                                        let want_end = end.max(cend.saturating_add(seek_window));
-                                        (cend, want_end)
-                                    } else {
-                                        let want_end = end.max(offset.saturating_add(seek_window));
-                                        (offset, want_end)
-                                    };
-                                    let fetch_len = fetch_end.saturating_sub(fetch_start);
-                                    if total_fetched.saturating_add(fetch_len)
-                                        > MAX_HEADER_DISCOVERY_BYTES
-                                    {
-                                        return Err(IoError::Tiff(TiffError::Corrupt(
-                                            "TIFF header/IFD exceeds 32 MiB limit",
-                                        )));
-                                    }
-                                    let more = source
-                                        .fetch_range_with_meta(
-                                            fetch_start,
-                                            fetch_end,
-                                            Some(&validator),
-                                        )
-                                        .await?
-                                        .bytes;
-                                    if more.is_empty()
-                                        || fetch_start.saturating_add(more.len() as u64) < end
-                                    {
-                                        return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                                            required: end,
-                                            available: fetch_start
-                                                .saturating_add(more.len() as u64),
-                                        }));
-                                    }
-                                    total_fetched =
-                                        total_fetched.saturating_add(more.len() as u64);
-                                    if let Some(idx) = extend_idx {
-                                        chunks[idx].1.extend_from_slice(&more);
-                                    } else {
-                                        chunks.push((fetch_start, more.to_vec()));
-                                    }
-                                }
-                                Err(e) => return Err(IoError::Tiff(e)),
-                            }
-                        };
+                        let source_ref = &source;
+                        let validator_ref = &validator;
+                        let idx = parse_cog_with_growing_header(
+                            first_resp.bytes.to_vec(),
+                            |fetch_start, fetch_end| async move {
+                                Ok(source_ref
+                                    .fetch_range_with_meta(
+                                        fetch_start,
+                                        fetch_end,
+                                        Some(validator_ref),
+                                    )
+                                    .await?
+                                    .bytes)
+                            },
+                        )
+                        .await?;
                         let fresh = if matches!(source, CogSource::RemoteHttp { .. }) {
                             SourceFreshness::Remote {
                                 validator,

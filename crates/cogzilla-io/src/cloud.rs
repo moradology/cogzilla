@@ -339,20 +339,75 @@ pub async fn exchange_gcs_service_account_token(
     Some((tok, ttl))
 }
 
-enum CachedGcsToken {
+/// Short per-store backoff after a failed cloud metadata/credential lookup so transient timeouts
+/// recover quickly without hammering metadata endpoints in a tight burst loop.
+const CREDENTIAL_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(5);
+
+enum CachedToken {
     Token(String, Instant),
-    /// Negative-cache failed metadata/SA probes so non-GCE hosts don't serialize
-    /// every public `gs://` range request behind a 2-second timeout.
+    /// Negative-cache failed metadata/SA probes so non-cloud hosts don't serialize
+    /// every public range request behind a metadata timeout.
     Unavailable(Instant),
+}
+
+#[derive(Default)]
+struct SingleflightTokenCache {
+    cached: Mutex<Option<CachedToken>>,
+    refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl SingleflightTokenCache {
+    fn check_cached(&self) -> Option<Option<String>> {
+        let lock = self.cached.lock();
+        match lock.as_ref() {
+            Some(CachedToken::Token(tok, exp))
+                if Instant::now() + Duration::from_secs(60) < *exp =>
+            {
+                Some(Some(tok.clone()))
+            }
+            Some(CachedToken::Unavailable(retry_after)) if Instant::now() < *retry_after => {
+                Some(None)
+            }
+            _ => None,
+        }
+    }
+
+    async fn get_or_refresh<F, Fut>(&self, provider_label: &str, fetch: F) -> Option<String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<(String, u64)>>,
+    {
+        if let Some(hit) = self.check_cached() {
+            return hit;
+        }
+        let _refresh_guard = self.refresh_lock.lock().await;
+        if let Some(hit) = self.check_cached() {
+            return hit;
+        }
+        match fetch().await {
+            Some((tok, ttl)) => {
+                let exp = Instant::now() + Duration::from_secs(ttl);
+                *self.cached.lock() = Some(CachedToken::Token(tok.clone(), exp));
+                Some(tok)
+            }
+            None => {
+                eprintln!(
+                    "cogzilla-io: warning: {provider_label} token lookup failed; backing off for {}s",
+                    CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
+                );
+                *self.cached.lock() = Some(CachedToken::Unavailable(
+                    Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
+                ));
+                None
+            }
+        }
+    }
 }
 
 /// Cached GCS OAuth2 bearer token (service-account JSON exchange or GCE/GKE/Cloud Run metadata)
 /// with singleflighted refresh.
 #[derive(Default)]
-pub struct GcsTokenCache {
-    cached: Mutex<Option<CachedGcsToken>>,
-    refresh_lock: tokio::sync::Mutex<()>,
-}
+pub struct GcsTokenCache(SingleflightTokenCache);
 
 impl std::fmt::Debug for GcsTokenCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -370,104 +425,48 @@ impl GcsTokenCache {
                 return Some(t.to_string());
             }
         }
-        {
-            let lock = self.cached.lock();
-            match lock.as_ref() {
-                Some(CachedGcsToken::Token(tok, exp))
-                    if Instant::now() + Duration::from_secs(60) < *exp =>
+        self.0
+            .get_or_refresh("GCS bearer", || async {
+                // 1. GOOGLE_APPLICATION_CREDENTIALS service-account JSON key exchange
+                if let Ok(path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
+                    && !path.trim().is_empty()
+                    && let Ok(raw) = std::fs::read_to_string(path.trim())
+                    && let Some(sa) = parse_gcs_service_account_json(&raw)
+                    && let Some(res) = exchange_gcs_service_account_token(client, &sa).await
                 {
-                    return Some(tok.clone());
+                    return Some(res);
                 }
-                Some(CachedGcsToken::Unavailable(retry_after)) if Instant::now() < *retry_after => {
-                    return None;
-                }
-                _ => {}
-            }
-        }
-        let _refresh_guard = self.refresh_lock.lock().await;
-        {
-            let lock = self.cached.lock();
-            match lock.as_ref() {
-                Some(CachedGcsToken::Token(tok, exp))
-                    if Instant::now() + Duration::from_secs(60) < *exp =>
+
+                // 2. GCE / GKE / Cloud Run metadata server
+                if !std::env::var("GCE_METADATA_DISABLED")
+                    .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+                    .unwrap_or(false)
                 {
-                    return Some(tok.clone());
+                    let resp = client
+                        .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
+                        .header("Metadata-Flavor", "Google")
+                        .timeout(Duration::from_secs(2))
+                        .send()
+                        .await
+                        .ok()?;
+                    if !resp.status().is_success() {
+                        return None;
+                    }
+                    let text = resp.text().await.ok()?;
+                    let tok = extract_json_str(&text, "access_token")?;
+                    let ttl = extract_json_u64(&text, "expires_in").unwrap_or(300);
+                    return Some((tok, ttl));
                 }
-                Some(CachedGcsToken::Unavailable(retry_after)) if Instant::now() < *retry_after => {
-                    return None;
-                }
-                _ => {}
-            }
-        }
-
-        // 1. GOOGLE_APPLICATION_CREDENTIALS service-account JSON key exchange
-        if let Ok(path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
-            && !path.trim().is_empty()
-            && let Ok(raw) = std::fs::read_to_string(path.trim())
-            && let Some(sa) = parse_gcs_service_account_json(&raw)
-            && let Some((tok, ttl)) = exchange_gcs_service_account_token(client, &sa).await
-        {
-            let exp = Instant::now() + Duration::from_secs(ttl);
-            *self.cached.lock() = Some(CachedGcsToken::Token(tok.clone(), exp));
-            return Some(tok);
-        }
-
-        // 2. GCE / GKE / Cloud Run metadata server
-        if !std::env::var("GCE_METADATA_DISABLED")
-            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-            .unwrap_or(false)
-        {
-            let fetched = async {
-                let resp = client
-                    .get("http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
-                    .header("Metadata-Flavor", "Google")
-                    .timeout(Duration::from_secs(2))
-                    .send()
-                    .await
-                    .ok()?;
-                if !resp.status().is_success() {
-                    return None;
-                }
-                let text = resp.text().await.ok()?;
-                let tok = extract_json_str(&text, "access_token")?;
-                let ttl = extract_json_u64(&text, "expires_in").unwrap_or(300);
-                Some((tok, ttl))
-            }
-            .await;
-            if let Some((tok, ttl)) = fetched {
-                let exp = Instant::now() + Duration::from_secs(ttl);
-                *self.cached.lock() = Some(CachedGcsToken::Token(tok.clone(), exp));
-                return Some(tok);
-            }
-        }
-
-        eprintln!(
-            "cogzilla-io: warning: GCS bearer token lookup failed; backing off for {}s",
-            CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
-        );
-        *self.cached.lock() = Some(CachedGcsToken::Unavailable(
-            Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
-        ));
-        None
+                None
+            })
+            .await
     }
-}
-
-/// Short per-store backoff after a failed cloud metadata/credential lookup so transient timeouts
-/// recover quickly without hammering metadata endpoints in a tight burst loop.
-const CREDENTIAL_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(5);
-
-enum CachedAzureToken {
-    Token(String, Instant),
-    Unavailable(Instant),
 }
 
 /// Cached Azure Managed Identity (IMDS / MSI_ENDPOINT / IDENTITY_ENDPOINT) OAuth2 token
 /// for `https://storage.azure.com/` with singleflighted refresh.
 #[derive(Default)]
-pub struct AzureTokenCache {
-    cached: Mutex<Option<CachedAzureToken>>,
-    refresh_lock: tokio::sync::Mutex<()>,
-}
+pub struct AzureTokenCache(SingleflightTokenCache);
 
 impl std::fmt::Debug for AzureTokenCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -549,101 +548,53 @@ impl AzureTokenCache {
         {
             return None;
         }
-        {
-            let lock = self.cached.lock();
-            match lock.as_ref() {
-                Some(CachedAzureToken::Token(tok, exp))
-                    if Instant::now() + Duration::from_secs(60) < *exp =>
+        self.0
+            .get_or_refresh("Azure Managed Identity", || async {
+                let client_id = std::env::var("AZURE_CLIENT_ID").ok();
+                if let (Ok(ep), Ok(hdr)) = (
+                    std::env::var("IDENTITY_ENDPOINT"),
+                    std::env::var("IDENTITY_HEADER"),
+                ) && !ep.trim().is_empty()
+                    && !hdr.trim().is_empty()
                 {
-                    return Some(tok.clone());
-                }
-                Some(CachedAzureToken::Unavailable(retry_after))
-                    if Instant::now() < *retry_after =>
+                    fetch_azure_token_with_params(
+                        client,
+                        ep.trim(),
+                        "2019-08-01",
+                        "client_id",
+                        Some(("X-IDENTITY-HEADER", hdr.trim())),
+                        client_id.as_deref(),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                } else if let (Ok(ep), Ok(sec)) = (
+                    std::env::var("MSI_ENDPOINT"),
+                    std::env::var("MSI_SECRET"),
+                ) && !ep.trim().is_empty()
+                    && !sec.trim().is_empty()
                 {
-                    return None;
+                    fetch_azure_token_with_params(
+                        client,
+                        ep.trim(),
+                        "2017-09-01",
+                        "clientid",
+                        Some(("Secret", sec.trim())),
+                        client_id.as_deref(),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                } else {
+                    let imds_ep = std::env::var("AZURE_IMDS_ENDPOINT")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            "http://169.254.169.254/metadata/identity/oauth2/token".to_string()
+                        });
+                    fetch_azure_imds_token_from(client, &imds_ep, None, client_id.as_deref()).await
                 }
-                _ => {}
-            }
-        }
-        let _refresh_guard = self.refresh_lock.lock().await;
-        {
-            let lock = self.cached.lock();
-            match lock.as_ref() {
-                Some(CachedAzureToken::Token(tok, exp))
-                    if Instant::now() + Duration::from_secs(60) < *exp =>
-                {
-                    return Some(tok.clone());
-                }
-                Some(CachedAzureToken::Unavailable(retry_after))
-                    if Instant::now() < *retry_after =>
-                {
-                    return None;
-                }
-                _ => {}
-            }
-        }
-
-        let client_id = std::env::var("AZURE_CLIENT_ID").ok();
-        let fetched = if let (Ok(ep), Ok(hdr)) = (
-            std::env::var("IDENTITY_ENDPOINT"),
-            std::env::var("IDENTITY_HEADER"),
-        ) && !ep.trim().is_empty()
-            && !hdr.trim().is_empty()
-        {
-            fetch_azure_token_with_params(
-                client,
-                ep.trim(),
-                "2019-08-01",
-                "client_id",
-                Some(("X-IDENTITY-HEADER", hdr.trim())),
-                client_id.as_deref(),
-                Duration::from_secs(5),
-            )
+            })
             .await
-        } else if let (Ok(ep), Ok(sec)) = (
-            std::env::var("MSI_ENDPOINT"),
-            std::env::var("MSI_SECRET"),
-        ) && !ep.trim().is_empty()
-            && !sec.trim().is_empty()
-        {
-            fetch_azure_token_with_params(
-                client,
-                ep.trim(),
-                "2017-09-01",
-                "clientid",
-                Some(("Secret", sec.trim())),
-                client_id.as_deref(),
-                Duration::from_secs(5),
-            )
-            .await
-        } else {
-            let imds_ep = std::env::var("AZURE_IMDS_ENDPOINT")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    "http://169.254.169.254/metadata/identity/oauth2/token".to_string()
-                });
-            fetch_azure_imds_token_from(client, &imds_ep, None, client_id.as_deref()).await
-        };
-
-        match fetched {
-            Some((tok, ttl)) => {
-                let exp = Instant::now() + Duration::from_secs(ttl);
-                *self.cached.lock() = Some(CachedAzureToken::Token(tok.clone(), exp));
-                Some(tok)
-            }
-            None => {
-                eprintln!(
-                    "cogzilla-io: warning: Azure Managed Identity token lookup failed; backing off for {}s",
-                    CREDENTIAL_UNAVAILABLE_BACKOFF.as_secs()
-                );
-                *self.cached.lock() = Some(CachedAzureToken::Unavailable(
-                    Instant::now() + CREDENTIAL_UNAVAILABLE_BACKOFF,
-                ));
-                None
-            }
-        }
     }
 }
 
@@ -809,6 +760,83 @@ impl AzureConfig {
     }
 }
 
+/// Shared suffix-range fetch + tail-truncation helper used by both GCS and Azure.
+async fn fetch_suffix_with_size<F, Fut>(
+    suffix_bytes: u64,
+    fetch: F,
+) -> Result<(Bytes, Option<u64>), IoError>
+where
+    F: FnOnce(String, Option<usize>) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::error::RangeResponse, IoError>>,
+{
+    let range_hdr = format!("bytes=-{suffix_bytes}");
+    let max_bytes = Some(usize::try_from(suffix_bytes).unwrap_or(usize::MAX));
+    let resp = fetch(range_hdr, max_bytes).await?;
+    let bytes = if resp.bytes.len() as u64 > suffix_bytes {
+        resp.bytes
+            .slice((resp.bytes.len() - suffix_bytes as usize)..)
+    } else {
+        resp.bytes
+    };
+    Ok((bytes, resp.total_size))
+}
+
+fn map_size_probe(
+    res: Result<crate::error::RangeResponse, IoError>,
+) -> Result<Option<u64>, IoError> {
+    match res {
+        Ok(resp) => Ok(resp.total_size),
+        Err(IoError::HttpStatus { status: 404, .. }) => Ok(None),
+        Err(IoError::HttpStatus { status: 416, .. }) => Ok(Some(0)),
+        Err(e) => Err(e),
+    }
+}
+
+fn normalize_gcs_hmac_endpoint(endpoint: &str, canonical_uri: &str) -> (String, String) {
+    let (scheme, after_scheme) = endpoint
+        .split_once("://")
+        .unwrap_or(("https", endpoint));
+    let (raw_host, ep_path) = match after_scheme.find('/') {
+        Some(i) => (&after_scheme[..i], after_scheme[i..].trim_end_matches('/')),
+        None => (after_scheme, ""),
+    };
+    let host_lower = raw_host.to_ascii_lowercase();
+    let norm_host = if (scheme.eq_ignore_ascii_case("https") && host_lower.ends_with(":443"))
+        || (scheme.eq_ignore_ascii_case("http") && host_lower.ends_with(":80"))
+    {
+        host_lower
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(&host_lower)
+            .to_string()
+    } else {
+        host_lower
+    };
+    (norm_host, format!("{ep_path}{canonical_uri}"))
+}
+
+async fn resolve_gcs_auth<'a>(
+    client: &reqwest::Client,
+    cfg: &'a GcsConfig,
+    token_cache: &GcsTokenCache,
+) -> (Option<String>, Option<(&'a str, &'a str)>) {
+    let hmac_pair = (!cfg.no_sign)
+        .then(|| {
+            cfg.hmac_access_key
+                .as_deref()
+                .zip(cfg.hmac_secret_key.as_deref())
+        })
+        .flatten();
+    let bearer = if cfg.no_sign || hmac_pair.is_some() {
+        None
+    } else if let Some(t) = &cfg.bearer_token {
+        Some(t.clone())
+    } else {
+        token_cache.get_bearer(client).await
+    };
+    (bearer, hmac_pair)
+}
+
 /// Fetch a byte range `[start, end)` from Google Cloud Storage with AIMD concurrency control and retry.
 pub async fn list_gcs_prefix(
     client: &reqwest::Client,
@@ -824,18 +852,7 @@ pub async fn list_gcs_prefix(
     let canonical_uri = format!("/{bucket}");
     let query = format!("max-keys={capped}&prefix={}", encode_query_value(prefix));
     let url = format!("{}{canonical_uri}?{query}", cfg.endpoint);
-    let hmac_pair = (!cfg.no_sign)
-        .then(|| cfg.hmac_access_key.as_deref().zip(cfg.hmac_secret_key.as_deref()))
-        .flatten();
-    let bearer = if cfg.no_sign {
-        None
-    } else if let Some(t) = &cfg.bearer_token {
-        Some(t.clone())
-    } else if hmac_pair.is_some() {
-        None
-    } else {
-        token_cache.get_bearer(client).await
-    };
+    let (bearer, hmac_pair) = resolve_gcs_auth(client, cfg, token_cache).await;
     let redacted = crate::error::redact_http_url(&url);
     let body = crate::retry::execute_get_bytes_with_retry(
         || {
@@ -843,29 +860,14 @@ pub async fn list_gcs_prefix(
             if let Some(tok) = &bearer {
                 req = req.header("Authorization", format!("Bearer {tok}"));
             } else if let Some((ak, sk)) = hmac_pair {
-                let (scheme, after_scheme) = cfg
-                    .endpoint
-                    .split_once("://")
-                    .unwrap_or(("https", cfg.endpoint.as_str()));
-                let (raw_host, ep_path) = match after_scheme.find('/') {
-                    Some(i) => (&after_scheme[..i], after_scheme[i..].trim_end_matches('/')),
-                    None => (after_scheme, ""),
-                };
-                let host_lower = raw_host.to_ascii_lowercase();
-                let norm_host = if (scheme.eq_ignore_ascii_case("https") && host_lower.ends_with(":443"))
-                    || (scheme.eq_ignore_ascii_case("http") && host_lower.ends_with(":80"))
-                {
-                    host_lower.rsplit_once(':').map(|(h, _)| h).unwrap_or(&host_lower)
-                } else {
-                    host_lower.as_str()
-                };
-                let full_canonical = format!("{ep_path}{canonical_uri}");
+                let (norm_host, full_canonical) =
+                    normalize_gcs_hmac_endpoint(&cfg.endpoint, &canonical_uri);
                 for (k, v) in crate::s3::sign_s3_get_with_query(
                     ak,
                     sk,
                     None,
                     "auto",
-                    norm_host,
+                    &norm_host,
                     &full_canonical,
                     &query,
                     None,
@@ -1031,27 +1033,22 @@ pub async fn fetch_gcs_suffix_with_size(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<(Bytes, Option<u64>), IoError> {
-    let range_hdr = format!("bytes=-{suffix_bytes}");
-    let resp = fetch_gcs_inner_with_header(
-        client,
-        bucket,
-        key,
-        cfg,
-        token_cache,
-        None,
-        Some(&range_hdr),
-        Some(usize::try_from(suffix_bytes).unwrap_or(usize::MAX)),
-        metrics,
-        limiter,
-    )
-    .await?;
-    let bytes = if resp.bytes.len() as u64 > suffix_bytes {
-        resp.bytes
-            .slice((resp.bytes.len() - suffix_bytes as usize)..)
-    } else {
-        resp.bytes
-    };
-    Ok((bytes, resp.total_size))
+    fetch_suffix_with_size(suffix_bytes, |range_hdr, max_bytes| async move {
+        fetch_gcs_inner_with_header(
+            client,
+            bucket,
+            key,
+            cfg,
+            token_cache,
+            None,
+            Some(&range_hdr),
+            max_bytes,
+            metrics,
+            limiter,
+        )
+        .await
+    })
+    .await
 }
 
 /// Fetch `[0, 1)` from Google Cloud Storage to obtain the total object size from `Content-Range`.
@@ -1064,25 +1061,21 @@ pub async fn fetch_gcs_size(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Option<u64>, IoError> {
-    match fetch_gcs_inner_with_header(
-        client,
-        bucket,
-        key,
-        cfg,
-        token_cache,
-        Some((0, 1)),
-        None,
-        Some(1),
-        metrics,
-        limiter,
+    map_size_probe(
+        fetch_gcs_inner_with_header(
+            client,
+            bucket,
+            key,
+            cfg,
+            token_cache,
+            Some((0, 1)),
+            None,
+            Some(1),
+            metrics,
+            limiter,
+        )
+        .await,
     )
-    .await
-    {
-        Ok(resp) => Ok(resp.total_size),
-        Err(IoError::HttpStatus { status: 404, .. }) => Ok(None),
-        Err(IoError::HttpStatus { status: 416, .. }) => Ok(Some(0)),
-        Err(e) => Err(e),
-    }
 }
 
 /// Fetch a full object from Google Cloud Storage with AIMD concurrency control, retry, and a hard byte cap.
@@ -1147,18 +1140,7 @@ async fn fetch_gcs_inner_with_header(
     let range_hdr = range_hdr_override
         .map(str::to_string)
         .or_else(|| range.map(|(start, end)| format!("bytes={start}-{}", end.saturating_sub(1))));
-    let hmac_pair = (!cfg.no_sign)
-        .then(|| cfg.hmac_access_key.as_deref().zip(cfg.hmac_secret_key.as_deref()))
-        .flatten();
-    let bearer = if cfg.no_sign {
-        None
-    } else if let Some(t) = &cfg.bearer_token {
-        Some(t.clone())
-    } else if hmac_pair.is_some() {
-        None
-    } else {
-        token_cache.get_bearer(client).await
-    };
+    let (bearer, hmac_pair) = resolve_gcs_auth(client, cfg, token_cache).await;
 
     let redacted_url = crate::error::redact_http_url(&url);
     crate::retry::execute_get_with_retry(
@@ -1170,33 +1152,14 @@ async fn fetch_gcs_inner_with_header(
             if let Some(tok) = &bearer {
                 req = req.header("Authorization", format!("Bearer {tok}"));
             } else if let Some((ak, sk)) = hmac_pair {
-                let (scheme, after_scheme) = cfg
-                    .endpoint
-                    .split_once("://")
-                    .unwrap_or(("https", cfg.endpoint.as_str()));
-                let (raw_host, ep_path) = match after_scheme.find('/') {
-                    Some(i) => (&after_scheme[..i], after_scheme[i..].trim_end_matches('/')),
-                    None => (after_scheme, ""),
-                };
-                let host_lower = raw_host.to_ascii_lowercase();
-                let norm_host = if (scheme.eq_ignore_ascii_case("https")
-                    && host_lower.ends_with(":443"))
-                    || (scheme.eq_ignore_ascii_case("http") && host_lower.ends_with(":80"))
-                {
-                    host_lower
-                        .rsplit_once(':')
-                        .map(|(h, _)| h)
-                        .unwrap_or(&host_lower)
-                } else {
-                    host_lower.as_str()
-                };
-                let full_canonical = format!("{ep_path}{canonical_uri}");
+                let (norm_host, full_canonical) =
+                    normalize_gcs_hmac_endpoint(&cfg.endpoint, &canonical_uri);
                 let sig_headers = crate::s3::sign_s3_get(
                     ak,
                     sk,
                     None,
                     "auto",
-                    norm_host,
+                    &norm_host,
                     &full_canonical,
                     range_hdr.as_deref(),
                     false,
@@ -1330,26 +1293,21 @@ pub async fn fetch_azure_suffix_with_size_with_cache(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<(Bytes, Option<u64>), IoError> {
-    let range_hdr = format!("bytes=-{suffix_bytes}");
-    let resp = fetch_azure_inner_with_header(
-        client,
-        target,
-        cfg,
-        token_cache,
-        None,
-        Some(&range_hdr),
-        Some(usize::try_from(suffix_bytes).unwrap_or(usize::MAX)),
-        metrics,
-        limiter,
-    )
-    .await?;
-    let bytes = if resp.bytes.len() as u64 > suffix_bytes {
-        resp.bytes
-            .slice((resp.bytes.len() - suffix_bytes as usize)..)
-    } else {
-        resp.bytes
-    };
-    Ok((bytes, resp.total_size))
+    fetch_suffix_with_size(suffix_bytes, |range_hdr, max_bytes| async move {
+        fetch_azure_inner_with_header(
+            client,
+            target,
+            cfg,
+            token_cache,
+            None,
+            Some(&range_hdr),
+            max_bytes,
+            metrics,
+            limiter,
+        )
+        .await
+    })
+    .await
 }
 
 /// Fetch `[0, 1)` from Azure Blob Storage to obtain total blob size from `Content-Range`.
@@ -1372,24 +1330,20 @@ pub async fn fetch_azure_size_with_cache(
     metrics: &IoMetrics,
     limiter: &AimdLimiter,
 ) -> Result<Option<u64>, IoError> {
-    match fetch_azure_inner_with_header(
-        client,
-        target,
-        cfg,
-        token_cache,
-        Some((0, 1)),
-        None,
-        Some(1),
-        metrics,
-        limiter,
+    map_size_probe(
+        fetch_azure_inner_with_header(
+            client,
+            target,
+            cfg,
+            token_cache,
+            Some((0, 1)),
+            None,
+            Some(1),
+            metrics,
+            limiter,
+        )
+        .await,
     )
-    .await
-    {
-        Ok(resp) => Ok(resp.total_size),
-        Err(IoError::HttpStatus { status: 404, .. }) => Ok(None),
-        Err(IoError::HttpStatus { status: 416, .. }) => Ok(Some(0)),
-        Err(e) => Err(e),
-    }
 }
 
 /// Fetch a full object from Azure Blob Storage with AIMD concurrency control, retry, and a hard byte cap.

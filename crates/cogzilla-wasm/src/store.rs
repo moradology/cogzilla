@@ -23,6 +23,44 @@ pub struct StoreTelemetrySnapshot {
     pub remote_bytes_fetched: u64,
 }
 
+fn slice_local_range(local: &Bytes, offset: u64, len: u64) -> RangeResponse {
+    let total = local.len() as u64;
+    let s = usize::try_from(offset).unwrap_or(usize::MAX).min(local.len());
+    let e = usize::try_from(offset.saturating_add(len))
+        .unwrap_or(usize::MAX)
+        .min(local.len());
+    let slice = if s < e { local.slice(s..e) } else { Bytes::new() };
+    RangeResponse {
+        bytes: slice,
+        etag: None,
+        last_modified: None,
+        total_size: Some(total),
+    }
+}
+
+fn slice_local_suffix(local: &Bytes, suffix_len: u64) -> RangeResponse {
+    let total = local.len() as u64;
+    let n = usize::try_from(suffix_len)
+        .unwrap_or(usize::MAX)
+        .min(local.len());
+    RangeResponse {
+        bytes: local.slice(local.len() - n..),
+        etag: None,
+        last_modified: None,
+        total_size: Some(total),
+    }
+}
+
+fn check_local_capped(local: Bytes, max_bytes: usize) -> Result<Bytes, IoError> {
+    if local.len() > max_bytes {
+        return Err(IoError::ResponseTooLarge {
+            limit: max_bytes,
+            actual: Some(local.len() as u64),
+        });
+    }
+    Ok(local)
+}
+
 #[cfg(target_arch = "wasm32")]
 mod imp {
     use super::*;
@@ -131,6 +169,62 @@ mod imp {
         fn lookup_local(&self, uri: &str) -> Option<Bytes> {
             self.local.borrow().get(uri).cloned()
         }
+
+        async fn singleflight<K, T, F, Fut, B>(
+            &self,
+            map_of: fn(&mut InFlight) -> &mut HashMap<K, FlightSlot<T>>,
+            key: K,
+            label: &'static str,
+            remote_bytes: B,
+            fetch: F,
+        ) -> Result<T, IoError>
+        where
+            K: Eq + std::hash::Hash + Clone + 'static,
+            T: Clone + 'static,
+            F: FnOnce() -> Fut + 'static,
+            Fut: Future<Output = Result<T, IoError>> + 'static,
+            B: FnOnce(&T) -> u64 + 'static,
+        {
+            let existing = map_of(&mut self.in_flight.borrow_mut()).get(&key).cloned();
+            let (promise, slot) = if let Some(hit) = existing {
+                self.telemetry.borrow_mut().cache_hits += 1;
+                hit
+            } else {
+                self.telemetry.borrow_mut().cache_misses += 1;
+                let slot: Rc<RefCell<Option<Result<T, ClonedIoError>>>> =
+                    Rc::new(RefCell::new(None));
+                let slot_w = Rc::clone(&slot);
+                let telemetry = Rc::clone(&self.telemetry);
+                let in_flight = Rc::clone(&self.in_flight);
+                let key_w = key.clone();
+                let p = future_to_promise(async move {
+                    let stored = match fetch().await {
+                        Ok(val) => {
+                            let n = remote_bytes(&val);
+                            if n > 0 {
+                                telemetry.borrow_mut().remote_bytes_fetched += n;
+                            }
+                            Ok(val)
+                        }
+                        Err(e) => Err(ClonedIoError::from_io(&e)),
+                    };
+                    *slot_w.borrow_mut() = Some(stored);
+                    map_of(&mut in_flight.borrow_mut()).remove(&key_w);
+                    Ok(JsValue::UNDEFINED)
+                });
+                map_of(&mut self.in_flight.borrow_mut())
+                    .insert(key, (p.clone(), Rc::clone(&slot)));
+                (p, slot)
+            };
+
+            let _ = JsFuture::from(promise).await;
+            let res = slot.borrow().clone().unwrap_or_else(|| {
+                Err(ClonedIoError::Transport(format!(
+                    "in-flight {label} promise resolved without outcome"
+                )))
+            });
+            res.map_err(ClonedIoError::into_io)
+        }
     }
 
     impl ByteStore for WasmByteStore {
@@ -163,65 +257,23 @@ mod imp {
                     });
                 }
                 if let Some(local) = store.lookup_local(&uri_owned) {
-                    let total = local.len() as u64;
-                    let s = usize::try_from(offset).unwrap_or(usize::MAX).min(local.len());
-                    let e = usize::try_from(offset.saturating_add(len))
-                        .unwrap_or(usize::MAX)
-                        .min(local.len());
-                    let slice = if s < e { local.slice(s..e) } else { Bytes::new() };
-                    return Ok(RangeResponse {
-                        bytes: slice,
-                        etag: None,
-                        last_modified: None,
-                        total_size: Some(total),
-                    });
+                    return Ok(slice_local_range(&local, offset, len));
                 }
-
+                let inner = store.inner.clone();
                 let key = (uri_owned.clone(), offset, len);
-                let existing = store.in_flight.borrow().ranges.get(&key).cloned();
-                let (promise, slot) = if let Some(hit) = existing {
-                    store.telemetry.borrow_mut().cache_hits += 1;
-                    hit
-                } else {
-                    store.telemetry.borrow_mut().cache_misses += 1;
-                    let slot: Rc<RefCell<Option<Result<RangeResponse, ClonedIoError>>>> =
-                        Rc::new(RefCell::new(None));
-                    let slot_w = Rc::clone(&slot);
-                    let inner = store.inner.clone();
-                    let telemetry = Rc::clone(&store.telemetry);
-                    let in_flight = Rc::clone(&store.in_flight);
-                    let key_w = key.clone();
-                    let uri_w = uri_owned.clone();
-                    let p = future_to_promise(async move {
-                        let res = inner
-                            .get_range_validated(&uri_w, offset, len, validator_owned.as_ref())
-                            .await;
-                        let stored = match res {
-                            Ok(rr) => {
-                                telemetry.borrow_mut().remote_bytes_fetched += rr.bytes.len() as u64;
-                                Ok(rr)
-                            }
-                            Err(e) => Err(ClonedIoError::from_io(&e)),
-                        };
-                        *slot_w.borrow_mut() = Some(stored);
-                        in_flight.borrow_mut().ranges.remove(&key_w);
-                        Ok(JsValue::UNDEFINED)
-                    });
-                    store
-                        .in_flight
-                        .borrow_mut()
-                        .ranges
-                        .insert(key, (p.clone(), Rc::clone(&slot)));
-                    (p, slot)
-                };
-
-                let _ = JsFuture::from(promise).await;
-                let res = slot.borrow().clone().unwrap_or_else(|| {
-                    Err(ClonedIoError::Transport(
-                        "in-flight range promise resolved without outcome".into(),
-                    ))
-                });
-                res.map_err(ClonedIoError::into_io)
+                store
+                    .singleflight(
+                        |f| &mut f.ranges,
+                        key,
+                        "range",
+                        |rr| rr.bytes.len() as u64,
+                        move || async move {
+                            inner
+                                .get_range_validated(&uri_owned, offset, len, validator_owned.as_ref())
+                                .await
+                        },
+                    )
+                    .await
             }
         }
 
@@ -234,62 +286,19 @@ mod imp {
             let uri_owned = uri.to_string();
             async move {
                 if let Some(local) = store.lookup_local(&uri_owned) {
-                    let total = local.len() as u64;
-                    let n = usize::try_from(suffix_len)
-                        .unwrap_or(usize::MAX)
-                        .min(local.len());
-                    return Ok(Some(RangeResponse {
-                        bytes: local.slice(local.len() - n..),
-                        etag: None,
-                        last_modified: None,
-                        total_size: Some(total),
-                    }));
+                    return Ok(Some(slice_local_suffix(&local, suffix_len)));
                 }
-
+                let inner = store.inner.clone();
                 let key = (uri_owned.clone(), suffix_len);
-                let existing = store.in_flight.borrow().suffixes.get(&key).cloned();
-                let (promise, slot) = if let Some(hit) = existing {
-                    store.telemetry.borrow_mut().cache_hits += 1;
-                    hit
-                } else {
-                    store.telemetry.borrow_mut().cache_misses += 1;
-                    let slot: Rc<RefCell<Option<Result<Option<RangeResponse>, ClonedIoError>>>> =
-                        Rc::new(RefCell::new(None));
-                    let slot_w = Rc::clone(&slot);
-                    let inner = store.inner.clone();
-                    let telemetry = Rc::clone(&store.telemetry);
-                    let in_flight = Rc::clone(&store.in_flight);
-                    let key_w = key.clone();
-                    let uri_w = uri_owned.clone();
-                    let p = future_to_promise(async move {
-                        let res = inner.get_suffix(&uri_w, suffix_len).await;
-                        let stored = match res {
-                            Ok(Some(rr)) => {
-                                telemetry.borrow_mut().remote_bytes_fetched += rr.bytes.len() as u64;
-                                Ok(Some(rr))
-                            }
-                            Ok(None) => Ok(None),
-                            Err(e) => Err(ClonedIoError::from_io(&e)),
-                        };
-                        *slot_w.borrow_mut() = Some(stored);
-                        in_flight.borrow_mut().suffixes.remove(&key_w);
-                        Ok(JsValue::UNDEFINED)
-                    });
-                    store
-                        .in_flight
-                        .borrow_mut()
-                        .suffixes
-                        .insert(key, (p.clone(), Rc::clone(&slot)));
-                    (p, slot)
-                };
-
-                let _ = JsFuture::from(promise).await;
-                let res = slot.borrow().clone().unwrap_or_else(|| {
-                    Err(ClonedIoError::Transport(
-                        "in-flight suffix promise resolved without outcome".into(),
-                    ))
-                });
-                res.map_err(ClonedIoError::into_io)
+                store
+                    .singleflight(
+                        |f| &mut f.suffixes,
+                        key,
+                        "suffix",
+                        |res| res.as_ref().map_or(0, |rr| rr.bytes.len() as u64),
+                        move || async move { inner.get_suffix(&uri_owned, suffix_len).await },
+                    )
+                    .await
             }
         }
 
@@ -303,43 +312,17 @@ mod imp {
                 if let Some(local) = store.lookup_local(&uri_owned) {
                     return Ok(Some(local.len() as u64));
                 }
-
-                let existing = store.in_flight.borrow().sizes.get(&uri_owned).cloned();
-                let (promise, slot) = if let Some(hit) = existing {
-                    store.telemetry.borrow_mut().cache_hits += 1;
-                    hit
-                } else {
-                    store.telemetry.borrow_mut().cache_misses += 1;
-                    let slot: Rc<RefCell<Option<Result<Option<u64>, ClonedIoError>>>> =
-                        Rc::new(RefCell::new(None));
-                    let slot_w = Rc::clone(&slot);
-                    let inner = store.inner.clone();
-                    let in_flight = Rc::clone(&store.in_flight);
-                    let uri_w = uri_owned.clone();
-                    let p = future_to_promise(async move {
-                        let stored = inner
-                            .get_size(&uri_w)
-                            .await
-                            .map_err(|e| ClonedIoError::from_io(&e));
-                        *slot_w.borrow_mut() = Some(stored);
-                        in_flight.borrow_mut().sizes.remove(&uri_w);
-                        Ok(JsValue::UNDEFINED)
-                    });
-                    store
-                        .in_flight
-                        .borrow_mut()
-                        .sizes
-                        .insert(uri_owned, (p.clone(), Rc::clone(&slot)));
-                    (p, slot)
-                };
-
-                let _ = JsFuture::from(promise).await;
-                let res = slot.borrow().clone().unwrap_or_else(|| {
-                    Err(ClonedIoError::Transport(
-                        "in-flight size promise resolved without outcome".into(),
-                    ))
-                });
-                res.map_err(ClonedIoError::into_io)
+                let inner = store.inner.clone();
+                let key = uri_owned.clone();
+                store
+                    .singleflight(
+                        |f| &mut f.sizes,
+                        key,
+                        "size",
+                        |_| 0,
+                        move || async move { inner.get_size(&uri_owned).await },
+                    )
+                    .await
             }
         }
 
@@ -352,58 +335,19 @@ mod imp {
             let uri_owned = uri.to_string();
             async move {
                 if let Some(local) = store.lookup_local(&uri_owned) {
-                    if local.len() > max_bytes {
-                        return Err(IoError::ResponseTooLarge {
-                            limit: max_bytes,
-                            actual: Some(local.len() as u64),
-                        });
-                    }
-                    return Ok(local);
+                    return check_local_capped(local, max_bytes);
                 }
-
+                let inner = store.inner.clone();
                 let key = (uri_owned.clone(), max_bytes);
-                let existing = store.in_flight.borrow().capped.get(&key).cloned();
-                let (promise, slot) = if let Some(hit) = existing {
-                    store.telemetry.borrow_mut().cache_hits += 1;
-                    hit
-                } else {
-                    store.telemetry.borrow_mut().cache_misses += 1;
-                    let slot: Rc<RefCell<Option<Result<Bytes, ClonedIoError>>>> =
-                        Rc::new(RefCell::new(None));
-                    let slot_w = Rc::clone(&slot);
-                    let inner = store.inner.clone();
-                    let telemetry = Rc::clone(&store.telemetry);
-                    let in_flight = Rc::clone(&store.in_flight);
-                    let key_w = key.clone();
-                    let uri_w = uri_owned.clone();
-                    let p = future_to_promise(async move {
-                        let res = inner.get_bytes_capped(&uri_w, max_bytes).await;
-                        let stored = match res {
-                            Ok(bytes) => {
-                                telemetry.borrow_mut().remote_bytes_fetched += bytes.len() as u64;
-                                Ok(bytes)
-                            }
-                            Err(e) => Err(ClonedIoError::from_io(&e)),
-                        };
-                        *slot_w.borrow_mut() = Some(stored);
-                        in_flight.borrow_mut().capped.remove(&key_w);
-                        Ok(JsValue::UNDEFINED)
-                    });
-                    store
-                        .in_flight
-                        .borrow_mut()
-                        .capped
-                        .insert(key, (p.clone(), Rc::clone(&slot)));
-                    (p, slot)
-                };
-
-                let _ = JsFuture::from(promise).await;
-                let res = slot.borrow().clone().unwrap_or_else(|| {
-                    Err(ClonedIoError::Transport(
-                        "in-flight capped-get promise resolved without outcome".into(),
-                    ))
-                });
-                res.map_err(ClonedIoError::into_io)
+                store
+                    .singleflight(
+                        |f| &mut f.capped,
+                        key,
+                        "capped-get",
+                        |bytes| bytes.len() as u64,
+                        move || async move { inner.get_bytes_capped(&uri_owned, max_bytes).await },
+                    )
+                    .await
             }
         }
     }
@@ -496,18 +440,7 @@ mod imp {
             let uri_owned = uri.to_string();
             async move {
                 if let Some(local) = store.lookup_local(&uri_owned) {
-                    let total = local.len() as u64;
-                    let s = usize::try_from(offset).unwrap_or(usize::MAX).min(local.len());
-                    let e = usize::try_from(offset.saturating_add(len))
-                        .unwrap_or(usize::MAX)
-                        .min(local.len());
-                    let slice = if s < e { local.slice(s..e) } else { Bytes::new() };
-                    return Ok(RangeResponse {
-                        bytes: slice,
-                        etag: None,
-                        last_modified: None,
-                        total_size: Some(total),
-                    });
+                    return Ok(slice_local_range(&local, offset, len));
                 }
                 store.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
                 let rr = store.inner.get_range(&uri_owned, offset, len).await?;
@@ -528,16 +461,7 @@ mod imp {
             let uri_owned = uri.to_string();
             async move {
                 if let Some(local) = store.lookup_local(&uri_owned) {
-                    let total = local.len() as u64;
-                    let n = usize::try_from(suffix_len)
-                        .unwrap_or(usize::MAX)
-                        .min(local.len());
-                    return Ok(Some(RangeResponse {
-                        bytes: local.slice(local.len() - n..),
-                        etag: None,
-                        last_modified: None,
-                        total_size: Some(total),
-                    }));
+                    return Ok(Some(slice_local_suffix(&local, suffix_len)));
                 }
                 store.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
                 let res = store.inner.get_suffix(&uri_owned, suffix_len).await?;
@@ -575,13 +499,7 @@ mod imp {
             let uri_owned = uri.to_string();
             async move {
                 if let Some(local) = store.lookup_local(&uri_owned) {
-                    if local.len() > max_bytes {
-                        return Err(IoError::ResponseTooLarge {
-                            limit: max_bytes,
-                            actual: Some(local.len() as u64),
-                        });
-                    }
-                    return Ok(local);
+                    return check_local_capped(local, max_bytes);
                 }
                 store.telemetry.cache_misses.fetch_add(1, Ordering::Relaxed);
                 let bytes = store.inner.get_bytes_capped(&uri_owned, max_bytes).await?;
