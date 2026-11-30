@@ -1,0 +1,315 @@
+//! Vector contour, isoband, and polygonize planning and extraction helpers shared across
+//! `/cog`, `/stac`, and `/zarr` vector endpoints.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use cogzilla_io::OpenedCog;
+use cogzilla_kernel::ResampleMode;
+use cogzilla_proj::{CrsModel, TileCoord};
+use cogzilla_raster::{ContourGrid, DEFAULT_MVT_BUFFER, DEFAULT_MVT_EXTENT};
+use cogzilla_tms::TmsDef;
+
+use crate::block_store::CogBlockStore;
+use crate::cog::{BandRequest, TilerContext};
+use crate::error::TilerError;
+use crate::geo::{
+    bbox_to_wgs84, normalize_render_bbox, reproject_wgs84_bounds, tile_intersects_cog_with_ortho,
+};
+use crate::ortho::OrthoOptions;
+use crate::vector::{
+    ContourExtractSpec, VectorExtractMode, VectorTileFormat, expanded_corner_bbox,
+    extract_vector_geojson, extract_vector_mvt, sample_cog_scalar_grid_with_ortho,
+};
+
+pub fn resolve_contours_route_format(
+    format_param: Option<&str>,
+) -> Result<VectorTileFormat, TilerError> {
+    match format_param.map(str::trim) {
+        None | Some("") => Ok(VectorTileFormat::GeoJson),
+        Some(ext) => VectorTileFormat::from_ext(ext).ok_or_else(|| {
+            TilerError::BadRequest(format!(
+                "unsupported /contours format '{ext}' (use geojson, mvt, or pbf)"
+            ))
+        }),
+    }
+}
+
+/// Shared tile-sampling geometry plan for `.mvt`, `.pbf`, and `.geojson` vector tiles.
+///
+/// For `.mvt`/`.pbf`, `unbuffered_tb` maps strictly to `[0, 4096] × [0, 4096]` while `sampled_tb`
+/// expands symmetrically by integer grid cells covering the requested clip buffer (`DEFAULT_MVT_BUFFER = 64`
+/// extent units when `?buffer=` is omitted) so adjacent tiles share identical boundary crossings.
+pub struct VectorTilePlan {
+    pub mode: VectorExtractMode,
+    pub spec: ContourExtractSpec,
+    pub resample: ResampleMode,
+    pub base_ts: u32,
+    pub intersection_buffer: f32,
+    pub unbuffered_tb: [f64; 4],
+    pub sampled_tb: [f64; 4],
+    pub render_bbox: [f64; 4],
+    pub sample_w: u32,
+    pub sample_h: u32,
+    pub mvt_buffer: i32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_vector_tile_plan(
+    tms_def: &TmsDef,
+    tms_name: &str,
+    coord: TileCoord,
+    base_ts: u32,
+    algorithm: Option<&str>,
+    spec: ContourExtractSpec,
+    resample: ResampleMode,
+    has_explicit_buffer: bool,
+    raw_buffer: f32,
+    fmt: VectorTileFormat,
+) -> Result<VectorTilePlan, TilerError> {
+    let mode = VectorExtractMode::from_tile_algorithm(algorithm)?;
+    let n_cells = base_ts.clamp(16, 256);
+    let Some(unbuffered_tb) = tms_def.tile_bounds(coord.z, coord.x, coord.y, 0.0, base_ts) else {
+        return Err(TilerError::NotFound(format!(
+            "tile {}/{}/{} out of range for {tms_name}",
+            coord.z, coord.x, coord.y
+        )));
+    };
+
+    let (sampled_tb, mvt_buffer, total_cells, intersection_buffer) = match fmt {
+        VectorTileFormat::Mvt => {
+            let mvt_buf = if has_explicit_buffer {
+                ((f64::from(raw_buffer)) * (f64::from(DEFAULT_MVT_EXTENT) / f64::from(base_ts)))
+                    .round() as i32
+            } else {
+                DEFAULT_MVT_BUFFER
+            }
+            .max(0);
+            let cell_mvt = f64::from(DEFAULT_MVT_EXTENT) / f64::from(n_cells);
+            let pad_cells = if mvt_buf > 0 {
+                (f64::from(mvt_buf) / cell_mvt).ceil() as u32
+            } else {
+                0
+            };
+            let actual_px_buf =
+                (f64::from(pad_cells) * f64::from(base_ts) / f64::from(n_cells)) as f32;
+            let stb = tms_def
+                .tile_bounds(coord.z, coord.x, coord.y, actual_px_buf, base_ts)
+                .unwrap_or(unbuffered_tb);
+            (stb, mvt_buf, n_cells.saturating_add(2 * pad_cells), actual_px_buf)
+        }
+        VectorTileFormat::GeoJson => {
+            let stb = tms_def
+                .tile_bounds(coord.z, coord.x, coord.y, raw_buffer, base_ts)
+                .unwrap_or(unbuffered_tb);
+            (stb, 0, n_cells, raw_buffer)
+        }
+    };
+
+    let (render_bbox, sample_w, sample_h) = match mode {
+        VectorExtractMode::Contours | VectorExtractMode::Isobands => {
+            let (expanded, n_plus_1) = expanded_corner_bbox(sampled_tb, total_cells);
+            (expanded, n_plus_1, n_plus_1)
+        }
+        VectorExtractMode::Polygonize => (sampled_tb, total_cells, total_cells),
+    };
+
+    Ok(VectorTilePlan {
+        mode,
+        spec,
+        resample,
+        base_ts,
+        intersection_buffer,
+        unbuffered_tb,
+        sampled_tb,
+        render_bbox,
+        sample_w,
+        sample_h,
+        mvt_buffer,
+    })
+}
+
+pub fn encode_vector_tile_bytes(
+    plan: &VectorTilePlan,
+    values: Vec<f64>,
+    grid_crs: &CrsModel,
+    dst_crs: &CrsModel,
+    fmt: VectorTileFormat,
+) -> Result<(Bytes, &'static str), TilerError> {
+    let grid = match plan.mode {
+        VectorExtractMode::Contours | VectorExtractMode::Isobands => {
+            ContourGrid::from_vertex_corners(
+                plan.sampled_tb,
+                plan.sample_w as usize,
+                plan.sample_h as usize,
+                values,
+            )
+        }
+        VectorExtractMode::Polygonize => ContourGrid::from_pixel_centers(
+            plan.sampled_tb,
+            plan.sample_w as usize,
+            plan.sample_h as usize,
+            values,
+        ),
+    }
+    .map_err(TilerError::BadRequest)?;
+
+    let bytes = match fmt {
+        VectorTileFormat::GeoJson => {
+            extract_vector_geojson(&grid, grid_crs, dst_crs, plan.mode, &plan.spec)?
+        }
+        VectorTileFormat::Mvt => extract_vector_mvt(
+            &grid,
+            plan.unbuffered_tb,
+            plan.mode,
+            &plan.spec,
+            plan.mvt_buffer,
+        )?,
+    };
+    Ok((Bytes::from(bytes), fmt.content_type()))
+}
+
+pub fn encode_pixel_center_contours(
+    dst_bbox: [f64; 4],
+    dst_crs: &CrsModel,
+    out_w: u32,
+    out_h: u32,
+    values: Vec<f64>,
+    mode: VectorExtractMode,
+    spec: &ContourExtractSpec,
+    fmt: VectorTileFormat,
+) -> Result<(Bytes, &'static str), TilerError> {
+    let grid = ContourGrid::from_pixel_centers(dst_bbox, out_w as usize, out_h as usize, values)
+        .map_err(TilerError::BadRequest)?;
+    let bytes = match fmt {
+        VectorTileFormat::GeoJson => extract_vector_geojson(&grid, dst_crs, dst_crs, mode, spec)?,
+        VectorTileFormat::Mvt => extract_vector_mvt(&grid, dst_bbox, mode, spec, 0)?,
+    };
+    Ok((Bytes::from(bytes), fmt.content_type()))
+}
+
+pub fn decode_scalar_f32_bytes(
+    raw: &[u8],
+    out_w: u32,
+    out_h: u32,
+    label: &str,
+) -> Result<Vec<f64>, TilerError> {
+    let expected = (out_w as usize) * (out_h as usize);
+    if raw.len() != expected * 4 {
+        return Err(TilerError::BadRequest(format!(
+            "unexpected {label} byte length {}",
+            raw.len()
+        )));
+    }
+    Ok(raw
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()) as f64)
+        .collect())
+}
+
+pub fn resolve_contour_wgs_and_dst_bbox(
+    ds_wgs: [f64; 4],
+    raw_bbox: Option<[f64; 4]>,
+    in_crs_pair: Option<(&CrsModel, u16)>,
+    dst_crs: &CrsModel,
+    dst_epsg: u16,
+) -> Result<([f64; 4], [f64; 4]), TilerError> {
+    if let Some(raw_bbox) = raw_bbox {
+        let (in_crs, in_epsg) = match in_crs_pair {
+            Some((c, e)) => (c, e),
+            None => (&CrsModel::Geographic, 4326),
+        };
+        let wgs = if in_epsg == 4326 {
+            raw_bbox
+        } else {
+            bbox_to_wgs84(raw_bbox, Some(in_crs))?
+        };
+        let dst_b = if in_epsg == dst_epsg {
+            normalize_render_bbox(raw_bbox, dst_crs)?
+        } else {
+            reproject_wgs84_bounds(wgs, dst_crs)?
+        };
+        Ok((wgs, dst_b))
+    } else {
+        let dst_b = if dst_epsg == 4326 {
+            normalize_render_bbox(ds_wgs, dst_crs)?
+        } else {
+            reproject_wgs84_bounds(ds_wgs, dst_crs)?
+        };
+        Ok((ds_wgs, dst_b))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn extract_cog_contours<S: CogBlockStore>(
+    tiler: &Arc<TilerContext<S>>,
+    cogs: &[Arc<OpenedCog>],
+    dst_bbox: [f64; 4],
+    dst_crs: &CrsModel,
+    out_w: u32,
+    out_h: u32,
+    bands: &BandRequest,
+    resample: ResampleMode,
+    nodata: Option<f32>,
+    unscale: bool,
+    ortho: &OrthoOptions,
+    mode: VectorExtractMode,
+    spec: &ContourExtractSpec,
+    fmt: VectorTileFormat,
+) -> Result<(Bytes, &'static str), TilerError> {
+    let values = sample_cog_scalar_grid_with_ortho(
+        tiler, cogs, dst_bbox, dst_crs, out_w, out_h, bands, resample, nodata, unscale, ortho,
+    )
+    .await?;
+    encode_pixel_center_contours(dst_bbox, dst_crs, out_w, out_h, values, mode, spec, fmt)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn extract_cog_vector_tile<S: CogBlockStore>(
+    tiler: &Arc<TilerContext<S>>,
+    cogs: &[Arc<OpenedCog>],
+    tms: &str,
+    coord: TileCoord,
+    plan: &VectorTilePlan,
+    tms_crs: &CrsModel,
+    dst_crs: &CrsModel,
+    bands: &BandRequest,
+    nodata: Option<f32>,
+    unscale: bool,
+    ortho: &OrthoOptions,
+    fmt: VectorTileFormat,
+) -> Result<(Bytes, &'static str), TilerError> {
+    let mut any_intersects = false;
+    for c in cogs {
+        if tile_intersects_cog_with_ortho(
+            tiler,
+            c,
+            tms,
+            coord,
+            plan.intersection_buffer,
+            plan.base_ts,
+            ortho,
+        )? {
+            any_intersects = true;
+            break;
+        }
+    }
+    if !any_intersects {
+        return Err(TilerError::NotFound("tile is outside COG bounds".into()));
+    }
+    let values = sample_cog_scalar_grid_with_ortho(
+        tiler,
+        cogs,
+        plan.render_bbox,
+        tms_crs,
+        plan.sample_w,
+        plan.sample_h,
+        bands,
+        plan.resample,
+        nodata,
+        unscale,
+        ortho,
+    )
+    .await?;
+    encode_vector_tile_bytes(plan, values, tms_crs, dst_crs, fmt)
+}

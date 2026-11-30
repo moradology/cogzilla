@@ -9,6 +9,8 @@
 
 pub mod algorithm_math;
 pub mod algorithms;
+pub mod analytics;
+pub mod array_type;
 pub mod auto_rescale;
 pub mod band_stats;
 pub mod bbox;
@@ -16,8 +18,10 @@ pub mod block_store;
 pub mod buffer;
 pub mod cog;
 pub mod cog_reader;
+pub mod contours;
 pub mod encode;
 pub mod error;
+pub mod geo;
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 #[path = "gpu_backend/mod.rs"]
 pub mod gpu_impl;
@@ -41,6 +45,7 @@ pub mod vector;
 pub mod zarr;
 pub mod zarr_seam;
 pub mod zonal_ext;
+pub mod zonal_grid;
 pub mod zonal_native;
 
 /// Unified GPU backend module re-exporting `GpuBackend` (hardware or CPU stub) plus
