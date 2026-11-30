@@ -4,6 +4,8 @@ use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, OnceLock};
 
 struct SendF32Ptr(*mut f32);
+// SAFETY: `SendF32Ptr` exclusively owns a heap-allocated, aligned `f32` buffer stored inside a
+// `Mutex`-guarded free list; transferring ownership of that allocation across threads is safe.
 unsafe impl Send for SendF32Ptr {}
 
 struct SlabPools {
@@ -50,11 +52,16 @@ fn slab_layout(len: usize) -> Layout {
     Layout::from_size_align(bytes, align).expect("invariant: valid aligned f32 layout")
 }
 
+/// Advise the Linux kernel to back large page-aligned allocations with Transparent Huge Pages.
+///
+/// # Safety
+/// `ptr` must be a valid page-aligned pointer to at least `bytes` allocated bytes.
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline]
 unsafe fn advise_hugepage(ptr: *mut f32, bytes: usize) {
     // MADV_HUGEPAGE = 14 on Linux x86_64 and aarch64.
     const MADV_HUGEPAGE: std::ffi::c_int = 14;
+    // SAFETY: Standard POSIX/Linux libc `madvise(void*, size_t, int) -> int` symbol.
     unsafe extern "C" {
         fn madvise(
             addr: *mut std::ffi::c_void,
@@ -63,6 +70,7 @@ unsafe fn advise_hugepage(ptr: *mut f32, bytes: usize) {
         ) -> std::ffi::c_int;
     }
     if bytes >= HUGE_SLAB_BYTES {
+        // SAFETY: Caller guarantees `ptr` is page-aligned and valid for `bytes` bytes; `MADV_HUGEPAGE` is advisory.
         let _ = unsafe { madvise(ptr as *mut std::ffi::c_void, bytes, MADV_HUGEPAGE) };
     }
 }
@@ -83,7 +91,9 @@ impl std::fmt::Debug for AlignedF32Slab {
     }
 }
 
+// SAFETY: `AlignedF32Slab` uniquely owns its heap allocation of plain `f32` values (like `Box<[f32]>`).
 unsafe impl Send for AlignedF32Slab {}
+// SAFETY: Shared references `&AlignedF32Slab` only permit immutable `&[f32]` reads with no interior mutability.
 unsafe impl Sync for AlignedF32Slab {}
 
 impl AlignedF32Slab {
@@ -105,28 +115,31 @@ impl AlignedF32Slab {
             && let Ok(mut guard) = pool.lock()
                 && let Some(SendF32Ptr(raw)) = guard.pop() {
                     return Self {
+                        // SAFETY: Only non-null `NonNull<f32>` pointers from live `AlignedF32Slab`s are pushed into the pool.
                         ptr: unsafe { NonNull::new_unchecked(raw) },
                         len,
                     };
                 }
         let layout = slab_layout(len);
-        // SAFETY: layout size > 0 and align is power of two; zero-initializing ensures
-        // subsequent `&[f32]`/`&mut [f32]` slice views are always valid initialized memory.
         // On Linux (x86_64/aarch64) for >= 2 MiB slabs, allocate uninitialized first and call
         // `madvise(MADV_HUGEPAGE)` *before* zeroing so the first-touch page faults allocate
         // 2 MiB transparent huge pages under `madvise` mode instead of 4 KiB pages.
         #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
         let ptr = if layout.size() >= HUGE_SLAB_BYTES {
+            // SAFETY: `len > 0` so `layout.size() > 0` and `slab_layout` guarantees valid alignment.
             let raw = unsafe { std::alloc::alloc(layout) as *mut f32 };
             let Some(ptr) = NonNull::new(raw) else {
                 std::alloc::handle_alloc_error(layout);
             };
+            // SAFETY: `raw` is non-null, 4096-byte aligned (since `layout.size() >= HUGE_SLAB_BYTES`),
+            // and valid for `len` `f32` elements (`layout.size()` bytes); zeroing initializes all elements.
             unsafe {
                 advise_hugepage(raw, layout.size());
                 std::ptr::write_bytes(raw, 0, len);
             }
             ptr
         } else {
+            // SAFETY: `len > 0` so `layout.size() > 0` and `slab_layout` guarantees valid 64-byte alignment.
             let raw = unsafe { alloc_zeroed(layout) as *mut f32 };
             let Some(ptr) = NonNull::new(raw) else {
                 std::alloc::handle_alloc_error(layout);
@@ -135,6 +148,7 @@ impl AlignedF32Slab {
         };
         #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
         let ptr = {
+            // SAFETY: `len > 0` so `layout.size() > 0` and `slab_layout` guarantees valid alignment.
             let raw = unsafe { alloc_zeroed(layout) as *mut f32 };
             let Some(ptr) = NonNull::new(raw) else {
                 std::alloc::handle_alloc_error(layout);
@@ -165,6 +179,7 @@ impl AlignedF32Slab {
         if self.len == 0 {
             &[]
         } else {
+            // SAFETY: `self.ptr` is properly aligned (64 or 4096 bytes) and points to `self.len` initialized `f32`s.
             unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
         }
     }
@@ -174,6 +189,7 @@ impl AlignedF32Slab {
         if self.len == 0 {
             &mut []
         } else {
+            // SAFETY: `self.ptr` is uniquely owned, properly aligned, and points to `self.len` initialized `f32`s.
             unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
         }
     }
@@ -204,6 +220,7 @@ impl Drop for AlignedF32Slab {
                         return;
                     }
             let layout = slab_layout(self.len);
+            // SAFETY: `self.ptr` was allocated via the global allocator with `slab_layout(self.len)` and `self.len > 0`.
             unsafe { dealloc(self.ptr.as_ptr() as *mut u8, layout) };
         }
     }
@@ -384,19 +401,24 @@ impl BandData {
     #[inline(always)]
     pub unsafe fn get_f32_unchecked(&self, idx: usize) -> f32 {
         match self {
+            // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
             Self::F32(s) => unsafe { *s.as_slice().get_unchecked(idx) },
+            // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
             Self::F64(s) => unsafe { *s.get_unchecked(idx) as f32 },
+            // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
             Self::ComplexF32 { re, im } => unsafe {
                 let r = *re.as_slice().get_unchecked(idx);
                 let i = *im.as_slice().get_unchecked(idx);
                 if r.is_finite() && i.is_finite() { r.hypot(i) } else { f32::NAN }
             },
+            // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
             Self::ComplexF64 { re, im } => unsafe {
                 let r = *re.get_unchecked(idx);
                 let i = *im.get_unchecked(idx);
                 if r.is_finite() && i.is_finite() { r.hypot(i) as f32 } else { f32::NAN }
             },
             Self::U16 { data, nodata } => {
+                // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
                 let v = unsafe { *data.get_unchecked(idx) };
                 if *nodata == Some(v) {
                     f32::NAN
@@ -405,6 +427,7 @@ impl BandData {
                 }
             }
             Self::U8 { data, nodata } => {
+                // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
                 let v = unsafe { *data.get_unchecked(idx) };
                 if *nodata == Some(v) {
                     f32::NAN
@@ -417,6 +440,7 @@ impl BandData {
                 channel,
                 nodata,
             } => {
+                // SAFETY: Caller guarantees `idx < self.len() == rgb.len() / 3` and `*channel < 3`.
                 let v = unsafe { *rgb.get_unchecked(idx * 3 + (*channel as usize)) };
                 if *nodata == Some(v) {
                     f32::NAN
@@ -531,19 +555,24 @@ impl BandData {
     #[inline(always)]
     pub unsafe fn get_f64_unchecked(&self, idx: usize) -> f64 {
         match self {
+            // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
             Self::F64(s) => unsafe { *s.get_unchecked(idx) },
+            // SAFETY: Caller guarantees `idx < self.len() == s.len()`.
             Self::F32(s) => unsafe { *s.as_slice().get_unchecked(idx) as f64 },
+            // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
             Self::ComplexF64 { re, im } => unsafe {
                 let r = *re.get_unchecked(idx);
                 let i = *im.get_unchecked(idx);
                 if r.is_finite() && i.is_finite() { r.hypot(i) } else { f64::NAN }
             },
+            // SAFETY: Caller guarantees `idx < self.len() == re.len() == im.len()`.
             Self::ComplexF32 { re, im } => unsafe {
                 let r = f64::from(*re.as_slice().get_unchecked(idx));
                 let i = f64::from(*im.as_slice().get_unchecked(idx));
                 if r.is_finite() && i.is_finite() { r.hypot(i) } else { f64::NAN }
             },
             Self::U16 { data, nodata } => {
+                // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
                 let v = unsafe { *data.get_unchecked(idx) };
                 if *nodata == Some(v) {
                     f64::NAN
@@ -552,6 +581,7 @@ impl BandData {
                 }
             }
             Self::U8 { data, nodata } => {
+                // SAFETY: Caller guarantees `idx < self.len() == data.len()`.
                 let v = unsafe { *data.get_unchecked(idx) };
                 if *nodata == Some(v) {
                     f64::NAN
@@ -564,6 +594,7 @@ impl BandData {
                 channel,
                 nodata,
             } => {
+                // SAFETY: Caller guarantees `idx < self.len() == rgb.len() / 3` and `*channel < 3`.
                 let v = unsafe { *rgb.get_unchecked(idx * 3 + (*channel as usize)) };
                 if *nodata == Some(v) {
                     f64::NAN
@@ -582,6 +613,7 @@ impl BandData {
             let mut slab = AlignedF32Slab::new_uninit(n);
             let dst = slab.as_mut_slice();
             for (i, d) in dst.iter_mut().enumerate() {
+                // SAFETY: `dst.len() == n == self.len()`, so `i < self.len()`.
                 *d = unsafe { self.get_f32_unchecked(i) };
             }
             *self = Self::F32(slab);
