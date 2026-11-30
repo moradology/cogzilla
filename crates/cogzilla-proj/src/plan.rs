@@ -6,6 +6,429 @@ use crate::crs::CrsModel;
 use crate::mercator::{TileCoord, mercator_to_lonlat_deg, mercator_to_lonlat_rad, tile_bounds_3857};
 use crate::rpc::{ElevationSampler, RpcModel};
 
+/// Configuration for adaptive quadtree coordinate-grid filling ([`fill_cell`] / [`fill_adaptive_grid`]).
+#[derive(Debug, Clone, Copy)]
+pub struct AdaptiveGridConfig {
+    /// Total buffer width in pixels (`out_w + 2 * halo`).
+    pub grid_w: usize,
+    /// Total buffer height in pixels (`out_h + 2 * halo`).
+    pub grid_h: usize,
+    /// Border halo pixels on each side (excluded from `any_in`, included in `(u, v)` bounds).
+    pub halo: usize,
+    /// Interior output width (`grid_w - 2 * halo`).
+    pub out_w: usize,
+    /// Interior output height (`grid_h - 2 * halo`).
+    pub out_h: usize,
+    /// Source raster width (`ifd_w as f32`).
+    pub src_w: f32,
+    /// Source raster height (`ifd_h as f32`).
+    pub src_h: f32,
+    /// Probe `(1/4, 1/4)` and `(3/4, 3/4)` quarter-points on cells `>= 8×8` (for steep DEM relief).
+    pub check_subcell: bool,
+    /// Refuse bilinear fill when corner span exceeds `0.35 * max(src_dim, 4.0)` (branch-cut guard).
+    pub jump_guard: bool,
+}
+
+/// Accumulated source-pixel bounds and interior-intersection flag produced by [`fill_cell`].
+#[derive(Debug, Clone, Copy)]
+pub struct AdaptiveGridBounds {
+    pub min_u: f32,
+    pub max_u: f32,
+    pub min_v: f32,
+    pub max_v: f32,
+    pub any_in: bool,
+}
+
+impl Default for AdaptiveGridBounds {
+    fn default() -> Self {
+        Self {
+            min_u: f32::INFINITY,
+            max_u: f32::NEG_INFINITY,
+            min_v: f32::INFINITY,
+            max_v: f32::NEG_INFINITY,
+            any_in: false,
+        }
+    }
+}
+
+/// Inclusive cell rectangle `[x0..=x1, y0..=y1]` and its 4 pre-projected corners `(c00, c10, c01, c11)`.
+#[derive(Debug, Clone, Copy)]
+pub struct AdaptiveCell {
+    pub x0: usize,
+    pub y0: usize,
+    pub x1: usize,
+    pub y1: usize,
+    pub c00: (f32, f32),
+    pub c10: (f32, f32),
+    pub c01: (f32, f32),
+    pub c11: (f32, f32),
+}
+
+/// Recursively fill `(u, v)` source-pixel coordinates for `cell` using adaptive error-bounded
+/// quadtree subdivision.
+///
+/// Subdivides wherever projection or terrain curvature exceeds `0.05` source pixels, crosses a
+/// domain boundary, or trips `cfg.jump_guard` across a branch cut; skips provably empty cells in
+/// `O(1)`; and linearly interpolates smooth cells.
+#[inline]
+pub fn fill_cell<F, G>(
+    cell: AdaptiveCell,
+    cfg: &AdaptiveGridConfig,
+    project_px: &F,
+    skip_all_nan_cell: &G,
+    u: &mut [f32],
+    v: &mut [f32],
+    bounds: &mut AdaptiveGridBounds,
+) where
+    F: Fn(usize, usize) -> (f32, f32),
+    G: Fn(usize, usize, usize, usize) -> bool,
+{
+    let AdaptiveCell {
+        x0,
+        y0,
+        x1,
+        y1,
+        c00,
+        c10,
+        c01,
+        c11,
+    } = cell;
+    let fw = cfg.src_w;
+    let fh = cfg.src_h;
+    let interior_x0 = cfg.halo;
+    let interior_x1 = cfg.halo + cfg.out_w;
+    let interior_y0 = cfg.halo;
+    let interior_y1 = cfg.halo + cfg.out_h;
+
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w <= 2 || h <= 2 {
+        for py in y0..=y1 {
+            let row_off = py * cfg.grid_w;
+            let row_in_interior = py >= interior_y0 && py < interior_y1;
+            let u_row = &mut u[row_off + x0..=row_off + x1];
+            let v_row = &mut v[row_off + x0..=row_off + x1];
+            for (dx, (u_slot, v_slot)) in u_row.iter_mut().zip(v_row.iter_mut()).enumerate() {
+                let px = x0 + dx;
+                let (uu, vv) = project_px(px, py);
+                *u_slot = uu;
+                *v_slot = vv;
+                if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
+                    if row_in_interior && px >= interior_x0 && px < interior_x1 {
+                        bounds.any_in = true;
+                    }
+                    bounds.min_u = bounds.min_u.min(uu);
+                    bounds.max_u = bounds.max_u.max(uu);
+                    bounds.min_v = bounds.min_v.min(vv);
+                    bounds.max_v = bounds.max_v.max(vv);
+                }
+            }
+        }
+        return;
+    }
+
+    let all_finite = c00.0.is_finite()
+        && c00.1.is_finite()
+        && c10.0.is_finite()
+        && c10.1.is_finite()
+        && c01.0.is_finite()
+        && c01.1.is_finite()
+        && c11.0.is_finite()
+        && c11.1.is_finite();
+
+    let xm = (x0 + x1) / 2;
+    let ym = (y0 + y1) / 2;
+
+    if all_finite {
+        let tx = (xm - x0) as f32 / (w as f32);
+        let ty = (ym - y0) as f32 / (h as f32);
+        let interp = |fx: f32, fy: f32| -> (f32, f32) {
+            let top_u = c00.0 + (c10.0 - c00.0) * fx;
+            let bot_u = c01.0 + (c11.0 - c01.0) * fx;
+            let top_v = c00.1 + (c10.1 - c00.1) * fx;
+            let bot_v = c01.1 + (c11.1 - c01.1) * fx;
+            (top_u + (bot_u - top_u) * fy, top_v + (bot_v - top_v) * fy)
+        };
+
+        let cm = project_px(xm, ym);
+        if cm.0.is_finite() && cm.1.is_finite() {
+            let est_m = interp(tx, ty);
+            let err_m = (cm.0 - est_m.0).abs().max((cm.1 - est_m.1).abs());
+
+            // Fast empty-cell reject when all 5 sample points lie strictly outside on
+            // the same side and curvature is bounded.
+            let margin = 2.0 + err_m * 2.0;
+            let all_left = c00.0 < -margin
+                && c10.0 < -margin
+                && c01.0 < -margin
+                && c11.0 < -margin
+                && cm.0 < -margin;
+            let all_right = c00.0 > fw + margin
+                && c10.0 > fw + margin
+                && c01.0 > fw + margin
+                && c11.0 > fw + margin
+                && cm.0 > fw + margin;
+            let all_above = c00.1 < -margin
+                && c10.1 < -margin
+                && c01.1 < -margin
+                && c11.1 < -margin
+                && cm.1 < -margin;
+            let all_below = c00.1 > fh + margin
+                && c10.1 > fh + margin
+                && c01.1 > fh + margin
+                && c11.1 > fh + margin
+                && cm.1 > fh + margin;
+            if (all_left || all_right || all_above || all_below) && err_m < 4.0 {
+                return;
+            }
+
+            // Branch-cut / antimeridian jump guard: refuse to bilinearly fill across a
+            // discontinuity spanning > 35% of the source raster.
+            let jump_ok = !cfg.jump_guard || {
+                let max_span_u = (c10.0 - c00.0)
+                    .abs()
+                    .max((c11.0 - c01.0).abs())
+                    .max((c01.0 - c00.0).abs());
+                let max_span_v = (c01.1 - c00.1)
+                    .abs()
+                    .max((c11.1 - c10.1).abs())
+                    .max((c10.1 - c00.1).abs());
+                max_span_u <= 0.35 * fw.max(4.0) && max_span_v <= 0.35 * fh.max(4.0)
+            };
+
+            // Smooth-cell fast fill when center + 2 edge midpoints (+ sub-cell probes for DEMs) agree within 0.05 px
+            if jump_ok && err_m <= 0.05 {
+                let ct = project_px(xm, y0);
+                let cl = project_px(x0, ym);
+                let est_t = interp(tx, 0.0);
+                let est_l = interp(0.0, ty);
+                let err_t = (ct.0 - est_t.0).abs().max((ct.1 - est_t.1).abs());
+                let err_l = (cl.0 - est_l.0).abs().max((cl.1 - est_l.1).abs());
+                let sub_ok = if cfg.check_subcell && w >= 8 && h >= 8 {
+                    let xq1 = x0 + w / 4;
+                    let yq1 = y0 + h / 4;
+                    let xq3 = x0 + (3 * w) / 4;
+                    let yq3 = y0 + (3 * h) / 4;
+                    let q1 = project_px(xq1, yq1);
+                    let q3 = project_px(xq3, yq3);
+                    let eq1 = interp((xq1 - x0) as f32 / w as f32, (yq1 - y0) as f32 / h as f32);
+                    let eq3 = interp((xq3 - x0) as f32 / w as f32, (yq3 - y0) as f32 / h as f32);
+                    q1.0.is_finite()
+                        && q1.1.is_finite()
+                        && q3.0.is_finite()
+                        && q3.1.is_finite()
+                        && (q1.0 - eq1.0).abs().max((q1.1 - eq1.1).abs()) <= 0.05
+                        && (q3.0 - eq3.0).abs().max((q3.1 - eq3.1).abs()) <= 0.05
+                } else {
+                    true
+                };
+                if ct.0.is_finite()
+                    && ct.1.is_finite()
+                    && cl.0.is_finite()
+                    && cl.1.is_finite()
+                    && err_t <= 0.05
+                    && err_l <= 0.05
+                    && sub_ok
+                {
+                    let inv_w = 1.0f32 / (w as f32);
+                    let inv_h = 1.0f32 / (h as f32);
+                    for py in y0..=y1 {
+                        let fy = (py - y0) as f32 * inv_h;
+                        let lu = c00.0 + (c01.0 - c00.0) * fy;
+                        let ru = c10.0 + (c11.0 - c10.0) * fy;
+                        let lv = c00.1 + (c01.1 - c00.1) * fy;
+                        let rv = c10.1 + (c11.1 - c10.1) * fy;
+                        let du = (ru - lu) * inv_w;
+                        let dv = (rv - lv) * inv_w;
+                        let row_off = py * cfg.grid_w;
+                        let row_in_interior = py >= interior_y0 && py < interior_y1;
+                        let u_row = &mut u[row_off + x0..=row_off + x1];
+                        let v_row = &mut v[row_off + x0..=row_off + x1];
+                        let mut uu = lu;
+                        let mut vv = lv;
+                        for (dx, (u_slot, v_slot)) in
+                            u_row.iter_mut().zip(v_row.iter_mut()).enumerate()
+                        {
+                            *u_slot = uu;
+                            *v_slot = vv;
+                            if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
+                                let px = x0 + dx;
+                                if row_in_interior && px >= interior_x0 && px < interior_x1 {
+                                    bounds.any_in = true;
+                                }
+                                bounds.min_u = bounds.min_u.min(uu);
+                                bounds.max_u = bounds.max_u.max(uu);
+                                bounds.min_v = bounds.min_v.min(vv);
+                                bounds.max_v = bounds.max_v.max(vv);
+                            }
+                            uu += du;
+                            vv += dv;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    } else if !c00.0.is_finite()
+        && !c10.0.is_finite()
+        && !c01.0.is_finite()
+        && !c11.0.is_finite()
+        && skip_all_nan_cell(x0, y0, x1, y1)
+    {
+        return;
+    }
+
+    // Subdivide into 4 non-overlapping quadrants
+    let q00_10 = project_px(xm, y0);
+    let q00_01 = project_px(x0, ym);
+    let q00_11 = project_px(xm, ym);
+    fill_cell(
+        AdaptiveCell {
+            x0,
+            y0,
+            x1: xm,
+            y1: ym,
+            c00,
+            c10: q00_10,
+            c01: q00_01,
+            c11: q00_11,
+        },
+        cfg,
+        project_px,
+        skip_all_nan_cell,
+        u,
+        v,
+        bounds,
+    );
+
+    if xm < x1 {
+        let q10_00 = project_px(xm + 1, y0);
+        let q10_01 = project_px(xm + 1, ym);
+        let q10_11 = project_px(x1, ym);
+        fill_cell(
+            AdaptiveCell {
+                x0: xm + 1,
+                y0,
+                x1,
+                y1: ym,
+                c00: q10_00,
+                c10,
+                c01: q10_01,
+                c11: q10_11,
+            },
+            cfg,
+            project_px,
+            skip_all_nan_cell,
+            u,
+            v,
+            bounds,
+        );
+    }
+
+    if ym < y1 {
+        let q01_00 = project_px(x0, ym + 1);
+        let q01_10 = project_px(xm, ym + 1);
+        let q01_11 = project_px(xm, y1);
+        fill_cell(
+            AdaptiveCell {
+                x0,
+                y0: ym + 1,
+                x1: xm,
+                y1,
+                c00: q01_00,
+                c10: q01_10,
+                c01,
+                c11: q01_11,
+            },
+            cfg,
+            project_px,
+            skip_all_nan_cell,
+            u,
+            v,
+            bounds,
+        );
+    }
+
+    if xm < x1 && ym < y1 {
+        let q11_00 = project_px(xm + 1, ym + 1);
+        let q11_10 = project_px(x1, ym + 1);
+        let q11_01 = project_px(xm + 1, y1);
+        fill_cell(
+            AdaptiveCell {
+                x0: xm + 1,
+                y0: ym + 1,
+                x1,
+                y1,
+                c00: q11_00,
+                c10: q11_10,
+                c01: q11_01,
+                c11,
+            },
+            cfg,
+            project_px,
+            skip_all_nan_cell,
+            u,
+            v,
+            bounds,
+        );
+    }
+}
+
+/// Tile a `cfg.grid_w × cfg.grid_h` output buffer into `16×16` top-level cells and fill each via
+/// [`fill_cell`]. `u` and `v` must be pre-initialized (typically to `f32::NAN`) with length
+/// `>= cfg.grid_w * cfg.grid_h`.
+#[inline]
+pub fn fill_adaptive_grid<F, G>(
+    cfg: &AdaptiveGridConfig,
+    project_px: F,
+    skip_all_nan_cell: G,
+    u: &mut [f32],
+    v: &mut [f32],
+) -> AdaptiveGridBounds
+where
+    F: Fn(usize, usize) -> (f32, f32),
+    G: Fn(usize, usize, usize, usize) -> bool,
+{
+    let mut bounds = AdaptiveGridBounds::default();
+    if cfg.grid_w == 0 || cfg.grid_h == 0 {
+        return bounds;
+    }
+    let step = 16usize;
+    let mut y0 = 0usize;
+    while y0 < cfg.grid_h {
+        let y1 = (y0 + step - 1).min(cfg.grid_h - 1);
+        let mut x0 = 0usize;
+        while x0 < cfg.grid_w {
+            let x1 = (x0 + step - 1).min(cfg.grid_w - 1);
+            let c00 = project_px(x0, y0);
+            let c10 = project_px(x1, y0);
+            let c01 = project_px(x0, y1);
+            let c11 = project_px(x1, y1);
+            fill_cell(
+                AdaptiveCell {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    c00,
+                    c10,
+                    c01,
+                    c11,
+                },
+                cfg,
+                &project_px,
+                &skip_all_nan_cell,
+                u,
+                v,
+                &mut bounds,
+            );
+            x0 += step;
+        }
+        y0 += step;
+    }
+    bounds
+}
+
 /// Control grid dimension: `17x17` points = `16x16` bilinear cells across any tile.
 pub const GRID_DIM: usize = 17;
 
@@ -698,272 +1121,44 @@ impl<const N: usize> CoordPlan<N> {
         project_px: F,
         cell_outside_geos: G,
     ) -> Option<Self> {
-            // Adaptive error-bounded quadtree subdivision:
-            // Subdivides wherever projection or terrain curvature exceeds 0.05 source pixels or
-            // hits a domain boundary, skips empty out-of-bounds cells in O(1), and linearly
-            // interpolates smooth cells.
-            let mut u = vec![f32::NAN; N * N].into_boxed_slice();
-            let mut v = vec![f32::NAN; N * N].into_boxed_slice();
-            let mut min_u = f32::INFINITY;
-            let mut max_u = f32::NEG_INFINITY;
-            let mut min_v = f32::INFINITY;
-            let mut max_v = f32::NEG_INFINITY;
-            let mut any_in = false;
-            let fw = ifd_w as f32;
-            let fh = ifd_h as f32;
+        let mut u = vec![f32::NAN; N * N].into_boxed_slice();
+        let mut v = vec![f32::NAN; N * N].into_boxed_slice();
+        let cfg = AdaptiveGridConfig {
+            grid_w: N,
+            grid_h: N,
+            halo: 0,
+            out_w: N,
+            out_h: N,
+            src_w: ifd_w as f32,
+            src_h: ifd_h as f32,
+            check_subcell,
+            jump_guard: true,
+        };
+        let bounds = fill_adaptive_grid(&cfg, project_px, cell_outside_geos, &mut u, &mut v);
+        if !bounds.any_in {
+            return None;
+        }
+        let src_min_col = (bounds.min_u.floor() as i32).max(0);
+        let src_max_col = (bounds.max_u.floor() as i32)
+            .saturating_add(1)
+            .min(ifd_w as i32 - 1);
+        let src_min_row = (bounds.min_v.floor() as i32).max(0);
+        let src_max_row = (bounds.max_v.floor() as i32)
+            .saturating_add(1)
+            .min(ifd_h as i32 - 1);
+        if src_min_col > src_max_col || src_min_row > src_max_row {
+            return None;
+        }
 
-            #[allow(clippy::too_many_arguments)]
-            fn fill_cell<const N: usize, F: Fn(usize, usize) -> (f32, f32), G: Fn(usize, usize, usize, usize) -> bool>(
-                x0: usize,
-                y0: usize,
-                x1: usize,
-                y1: usize,
-                c00: (f32, f32),
-                c10: (f32, f32),
-                c01: (f32, f32),
-                c11: (f32, f32),
-                fw: f32,
-                fh: f32,
-                check_subcell: bool,
-                project_px: &F,
-                cell_outside_geos: &G,
-                u: &mut [f32],
-                v: &mut [f32],
-                any_in: &mut bool,
-                min_u: &mut f32,
-                max_u: &mut f32,
-                min_v: &mut f32,
-                max_v: &mut f32,
-            ) {
-                let all_nan = !c00.0.is_finite()
-                    && !c10.0.is_finite()
-                    && !c01.0.is_finite()
-                    && !c11.0.is_finite();
-                if all_nan && cell_outside_geos(x0, y0, x1, y1) {
-                    return;
-                }
-                let w = x1 - x0;
-                let h = y1 - y0;
-                if w <= 2 || h <= 2 {
-                    for py in y0..=y1 {
-                        let row_off = py * N;
-                        for px in x0..=x1 {
-                            let (uu, vv) = project_px(px, py);
-                            u[row_off + px] = uu;
-                            v[row_off + px] = vv;
-                            if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                                *any_in = true;
-                                *min_u = (*min_u).min(uu);
-                                *max_u = (*max_u).max(uu);
-                                *min_v = (*min_v).min(vv);
-                                *max_v = (*max_v).max(vv);
-                            }
-                        }
-                    }
-                    return;
-                }
-
-                let all_finite = c00.0.is_finite()
-                    && c00.1.is_finite()
-                    && c10.0.is_finite()
-                    && c10.1.is_finite()
-                    && c01.0.is_finite()
-                    && c01.1.is_finite()
-                    && c11.0.is_finite()
-                    && c11.1.is_finite();
-
-                let xm = (x0 + x1) / 2;
-                let ym = (y0 + y1) / 2;
-
-                if all_finite {
-                    let tx = (xm - x0) as f32 / (w as f32);
-                    let ty = (ym - y0) as f32 / (h as f32);
-                    let interp = |fx: f32, fy: f32| -> (f32, f32) {
-                        let top_u = c00.0 + (c10.0 - c00.0) * fx;
-                        let bot_u = c01.0 + (c11.0 - c01.0) * fx;
-                        let top_v = c00.1 + (c10.1 - c00.1) * fx;
-                        let bot_v = c01.1 + (c11.1 - c01.1) * fx;
-                        (top_u + (bot_u - top_u) * fy, top_v + (bot_v - top_v) * fy)
-                    };
-
-                    let cm = project_px(xm, ym);
-                    if cm.0.is_finite() && cm.1.is_finite() {
-                        let est_m = interp(tx, ty);
-                        let err_m = (cm.0 - est_m.0).abs().max((cm.1 - est_m.1).abs());
-
-                        // Fast empty-cell reject when all 5 sample points lie strictly outside on
-                        // the same side and curvature is bounded.
-                        let margin = 2.0 + err_m * 2.0;
-                        let all_left = c00.0 < -margin
-                            && c10.0 < -margin
-                            && c01.0 < -margin
-                            && c11.0 < -margin
-                            && cm.0 < -margin;
-                        let all_right = c00.0 > fw + margin
-                            && c10.0 > fw + margin
-                            && c01.0 > fw + margin
-                            && c11.0 > fw + margin
-                            && cm.0 > fw + margin;
-                        let all_above = c00.1 < -margin
-                            && c10.1 < -margin
-                            && c01.1 < -margin
-                            && c11.1 < -margin
-                            && cm.1 < -margin;
-                        let all_below = c00.1 > fh + margin
-                            && c10.1 > fh + margin
-                            && c01.1 > fh + margin
-                            && c11.1 > fh + margin
-                            && cm.1 > fh + margin;
-                        if (all_left || all_right || all_above || all_below) && err_m < 4.0 {
-                            return;
-                        }
-
-                        // Smooth-cell fast fill when center + 2 edge midpoints (+ sub-cell probes for DEMs) agree within 0.05 px
-                        if err_m <= 0.05 {
-                            let ct = project_px(xm, y0);
-                            let cl = project_px(x0, ym);
-                            let est_t = interp(tx, 0.0);
-                            let est_l = interp(0.0, ty);
-                            let err_t = (ct.0 - est_t.0).abs().max((ct.1 - est_t.1).abs());
-                            let err_l = (cl.0 - est_l.0).abs().max((cl.1 - est_l.1).abs());
-                            let sub_ok = if check_subcell && w >= 8 && h >= 8 {
-                                let xq1 = x0 + w / 4;
-                                let yq1 = y0 + h / 4;
-                                let xq3 = x0 + (3 * w) / 4;
-                                let yq3 = y0 + (3 * h) / 4;
-                                let q1 = project_px(xq1, yq1);
-                                let q3 = project_px(xq3, yq3);
-                                let eq1 = interp((xq1 - x0) as f32 / w as f32, (yq1 - y0) as f32 / h as f32);
-                                let eq3 = interp((xq3 - x0) as f32 / w as f32, (yq3 - y0) as f32 / h as f32);
-                                q1.0.is_finite()
-                                    && q1.1.is_finite()
-                                    && q3.0.is_finite()
-                                    && q3.1.is_finite()
-                                    && (q1.0 - eq1.0).abs().max((q1.1 - eq1.1).abs()) <= 0.05
-                                    && (q3.0 - eq3.0).abs().max((q3.1 - eq3.1).abs()) <= 0.05
-                            } else {
-                                true
-                            };
-                            if ct.0.is_finite()
-                                && cl.0.is_finite()
-                                && err_t <= 0.05
-                                && err_l <= 0.05
-                                && sub_ok
-                            {
-                                let inv_w = 1.0f32 / (w as f32);
-                                let inv_h = 1.0f32 / (h as f32);
-                                for py in y0..=y1 {
-                                    let fy = (py - y0) as f32 * inv_h;
-                                    let lu = c00.0 + (c01.0 - c00.0) * fy;
-                                    let ru = c10.0 + (c11.0 - c10.0) * fy;
-                                    let lv = c00.1 + (c01.1 - c00.1) * fy;
-                                    let rv = c10.1 + (c11.1 - c10.1) * fy;
-                                    let du = (ru - lu) * inv_w;
-                                    let dv = (rv - lv) * inv_w;
-                                    let row_off = py * N;
-                                    let mut uu = lu;
-                                    let mut vv = lv;
-                                    for px in x0..=x1 {
-                                        u[row_off + px] = uu;
-                                        v[row_off + px] = vv;
-                                        if uu >= -1.0 && uu <= fw && vv >= -1.0 && vv <= fh {
-                                            *any_in = true;
-                                            *min_u = (*min_u).min(uu);
-                                            *max_u = (*max_u).max(uu);
-                                            *min_v = (*min_v).min(vv);
-                                            *max_v = (*max_v).max(vv);
-                                        }
-                                        uu += du;
-                                        vv += dv;
-                                    }
-                                }
-                                return;
-                            }
-                        }
-                    }
-                }
-
-                // Subdivide into 4 non-overlapping quadrants
-                let q00_10 = project_px(xm, y0);
-                let q00_01 = project_px(x0, ym);
-                let q00_11 = project_px(xm, ym);
-                fill_cell::<N, F, G>(
-                    x0, y0, xm, ym, c00, q00_10, q00_01, q00_11, fw, fh, check_subcell, project_px, cell_outside_geos, u, v, any_in,
-                    min_u, max_u, min_v, max_v,
-                );
-
-                if xm < x1 {
-                    let q10_00 = project_px(xm + 1, y0);
-                    let q10_01 = project_px(xm + 1, ym);
-                    let q10_11 = project_px(x1, ym);
-                    fill_cell::<N, F, G>(
-                        xm + 1, y0, x1, ym, q10_00, c10, q10_01, q10_11, fw, fh, check_subcell, project_px, cell_outside_geos, u, v,
-                        any_in, min_u, max_u, min_v, max_v,
-                    );
-                }
-
-                if ym < y1 {
-                    let q01_00 = project_px(x0, ym + 1);
-                    let q01_10 = project_px(xm, ym + 1);
-                    let q01_11 = project_px(xm, y1);
-                    fill_cell::<N, F, G>(
-                        x0, ym + 1, xm, y1, q01_00, q01_10, c01, q01_11, fw, fh, check_subcell, project_px, cell_outside_geos, u, v,
-                        any_in, min_u, max_u, min_v, max_v,
-                    );
-                }
-
-                if xm < x1 && ym < y1 {
-                    let q11_00 = project_px(xm + 1, ym + 1);
-                    let q11_10 = project_px(x1, ym + 1);
-                    let q11_01 = project_px(xm + 1, y1);
-                    fill_cell::<N, F, G>(
-                        xm + 1, ym + 1, x1, y1, q11_00, q11_10, q11_01, c11, fw, fh, check_subcell, project_px, cell_outside_geos, u,
-                        v, any_in, min_u, max_u, min_v, max_v,
-                    );
-                }
-            }
-
-            // Tile the N×N output into 16×16 top-level cells so even global z=0 tiles start small
-            let step = 16usize.min(N);
-            let mut y0 = 0usize;
-            while y0 < N {
-                let y1 = (y0 + step - 1).min(N - 1);
-                let mut x0 = 0usize;
-                while x0 < N {
-                    let x1 = (x0 + step - 1).min(N - 1);
-                    let c00 = project_px(x0, y0);
-                    let c10 = project_px(x1, y0);
-                    let c01 = project_px(x0, y1);
-                    let c11 = project_px(x1, y1);
-                    fill_cell::<N, _, _>(
-                        x0, y0, x1, y1, c00, c10, c01, c11, fw, fh, check_subcell, &project_px, &cell_outside_geos, &mut u, &mut v,
-                        &mut any_in, &mut min_u, &mut max_u, &mut min_v, &mut max_v,
-                    );
-                    x0 += step;
-                }
-                y0 += step;
-            }
-
-            if !any_in {
-                return None;
-            }
-            let src_min_col = (min_u.floor() as i32).max(0);
-            let src_max_col = (max_u.floor() as i32).saturating_add(1).min(ifd_w as i32 - 1);
-            let src_min_row = (min_v.floor() as i32).max(0);
-            let src_max_row = (max_v.floor() as i32).saturating_add(1).min(ifd_h as i32 - 1);
-            if src_min_col > src_max_col || src_min_row > src_max_row {
-                return None;
-            }
-
-            Some(Self::Exact2D {
-                u,
-                v,
-                src_min_col,
-                src_max_col,
-                src_min_row,
-                src_max_row,
-                all_in_bounds: false,
-            })
+        Some(Self::Exact2D {
+            u,
+            v,
+            src_min_col,
+            src_max_col,
+            src_min_row,
+            src_max_row,
+            all_in_bounds: false,
+        })
     }
 
     /// True iff EVERY output pixel's bilinear footprint lies strictly inside `[0..ifd_w, 0..ifd_h]`.
@@ -1148,6 +1343,139 @@ mod rpc_plan_tests {
         );
         // Must NOT wrap src_min_col back to 0 (which would fetch every chunk around the globe)
         assert!(src_min_col > 1300 && src_max_col == 1439, "bounds={src_min_col}..={src_max_col}");
+    }
+
+    #[test]
+    fn fill_adaptive_grid_jump_guard_subdivides_branch_cut() {
+        // Synthetic antimeridian wrap on a 16x16 cell over a 100x100 source raster:
+        // left half maps near u=95, right half wraps to u=5, and the exact midpoint (xm=7)
+        // happens to return u=50 so err_m would be small without jump_guard.
+        let project = |px: usize, py: usize| -> (f32, f32) {
+            let u = if px < 7 {
+                95.0
+            } else if px == 7 {
+                50.0
+            } else {
+                5.0
+            };
+            (u, py as f32)
+        };
+        let cfg = AdaptiveGridConfig {
+            grid_w: 16,
+            grid_h: 16,
+            halo: 0,
+            out_w: 16,
+            out_h: 16,
+            src_w: 100.0,
+            src_h: 100.0,
+            check_subcell: false,
+            jump_guard: true,
+        };
+        let mut u = vec![f32::NAN; 16 * 16];
+        let mut v = vec![f32::NAN; 16 * 16];
+        let bounds = fill_adaptive_grid(&cfg, project, |_, _, _, _| false, &mut u, &mut v);
+        assert!(bounds.any_in);
+        // Every pixel must match the true step function rather than being smeared linearly.
+        for py in 0..16 {
+            for px in 0..16 {
+                let (eu, ev) = project(px, py);
+                let idx = py * 16 + px;
+                assert!(
+                    (u[idx] - eu).abs() < 1e-3 && (v[idx] - ev).abs() < 1e-3,
+                    "pixel ({px},{py}) smeared across branch cut: got ({}, {}), expected ({eu}, {ev})",
+                    u[idx],
+                    v[idx]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fill_adaptive_grid_halo_excludes_border_from_any_in() {
+        // 8x8 interior + 2px halo => 12x12 grid. Only px == 0 (halo) lands inside [0..100].
+        let cfg = AdaptiveGridConfig {
+            grid_w: 12,
+            grid_h: 12,
+            halo: 2,
+            out_w: 8,
+            out_h: 8,
+            src_w: 100.0,
+            src_h: 100.0,
+            check_subcell: false,
+            jump_guard: true,
+        };
+        let mut u = vec![f32::NAN; 12 * 12];
+        let mut v = vec![f32::NAN; 12 * 12];
+        let bounds = fill_adaptive_grid(
+            &cfg,
+            |px, py| (5.0 - (px as f32) * 4.0, py as f32),
+            |_, _, _, _| false,
+            &mut u,
+            &mut v,
+        );
+        // px=0 -> u=5 (in halo), px=1 -> u=1 (in halo), px>=2 (interior) -> u <= -3 (out of bounds)
+        assert!(!bounds.any_in, "halo-only intersection must not set any_in");
+        assert!((bounds.min_u - 1.0).abs() < 1e-3 && (bounds.max_u - 5.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn fill_adaptive_grid_check_subcell_catches_quarter_point_bump() {
+        // Bump localized around (px=4, py=4) = (1/4, 1/4) of a 16x16 cell; corners, center,
+        // and edge midpoints are exact linear (px, py) so only check_subcell detects it.
+        let project = |px: usize, py: usize| -> (f32, f32) {
+            let bump = if px == 3 && py == 3 { 2.0 } else { 0.0 };
+            (px as f32 + bump, py as f32)
+        };
+        let cfg = AdaptiveGridConfig {
+            grid_w: 16,
+            grid_h: 16,
+            halo: 0,
+            out_w: 16,
+            out_h: 16,
+            src_w: 100.0,
+            src_h: 100.0,
+            check_subcell: true,
+            jump_guard: true,
+        };
+        let mut u = vec![f32::NAN; 16 * 16];
+        let mut v = vec![f32::NAN; 16 * 16];
+        fill_adaptive_grid(&cfg, project, |_, _, _, _| false, &mut u, &mut v);
+        assert!(
+            (u[3 * 16 + 3] - 5.0).abs() < 1e-3,
+            "check_subcell must detect quarter-point bump at (3,3), got {}",
+            u[3 * 16 + 3]
+        );
+    }
+
+    #[test]
+    fn fill_adaptive_grid_skips_all_nan_cell() {
+        let calls = std::cell::Cell::new(0usize);
+        let cfg = AdaptiveGridConfig {
+            grid_w: 16,
+            grid_h: 16,
+            halo: 0,
+            out_w: 16,
+            out_h: 16,
+            src_w: 100.0,
+            src_h: 100.0,
+            check_subcell: false,
+            jump_guard: true,
+        };
+        let mut u = vec![f32::NAN; 16 * 16];
+        let mut v = vec![f32::NAN; 16 * 16];
+        let bounds = fill_adaptive_grid(
+            &cfg,
+            |_px, _py| {
+                calls.set(calls.get() + 1);
+                (f32::NAN, f32::NAN)
+            },
+            |_, _, _, _| true,
+            &mut u,
+            &mut v,
+        );
+        assert!(!bounds.any_in);
+        // Only the 4 top-level corners should be evaluated before skip_all_nan_cell returns.
+        assert_eq!(calls.get(), 4);
     }
 }
 
