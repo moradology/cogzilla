@@ -118,11 +118,23 @@ pub fn encode_manifest_geoparquet(patches: &[ManifestPatch]) -> Result<Vec<u8>, 
     let mut global_bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
 
     for p in patches {
+        let w = i32::try_from(p.width).map_err(|_| {
+            MlError::InvalidArgument(format!(
+                "manifest patch {:?} width {} exceeds i32::MAX",
+                p.patch_id, p.width
+            ))
+        })?;
+        let h = i32::try_from(p.height).map_err(|_| {
+            MlError::InvalidArgument(format!(
+                "manifest patch {:?} height {} exceeds i32::MAX",
+                p.patch_id, p.height
+            ))
+        })?;
         patch_ids.push(Some(p.patch_id.clone()));
         epsgs.push(Some(i32::from(p.epsg)));
         affines.push(Some(serde_json::to_string(&p.affine)?));
-        widths.push(Some(p.width as i32));
-        heights.push(Some(p.height as i32));
+        widths.push(Some(w));
+        heights.push(Some(h));
         bboxes.push(p.bbox);
         geoms.push(Some(encode_wkb_bbox_polygon(p.bbox)));
         scene_ids.push(Some(serde_json::to_string(&p.scene_ids)?));
@@ -174,11 +186,48 @@ pub fn load_manifest(path: &Path) -> Result<Vec<ManifestPatch>, MlError> {
             let p: ManifestPatch = serde_json::from_str(trimmed).map_err(|e| {
                 MlError::InvalidArgument(format!("invalid JSONL manifest line {}: {e}", line_no + 1))
             })?;
+            validate_manifest_patch(&p, line_no)?;
             patches.push(p);
         }
         Ok(patches)
     }
 }
+
+fn validate_manifest_patch(p: &ManifestPatch, row_idx: usize) -> Result<(), MlError> {
+    if p.patch_id.is_empty() {
+        return Err(MlError::InvalidArgument(format!(
+            "manifest row {row_idx} has empty patch_id"
+        )));
+    }
+    if p.epsg == 0 {
+        return Err(MlError::InvalidArgument(format!(
+            "manifest row {row_idx} ({:?}) has invalid epsg 0",
+            p.patch_id
+        )));
+    }
+    if p.width == 0 || p.height == 0 {
+        return Err(MlError::InvalidArgument(format!(
+            "manifest row {row_idx} ({:?}) has zero width/height ({}x{})",
+            p.patch_id, p.width, p.height
+        )));
+    }
+    if !p.affine.iter().all(|v| v.is_finite()) {
+        return Err(MlError::InvalidArgument(format!(
+            "manifest row {row_idx} ({:?}) has non-finite affine transform",
+            p.patch_id
+        )));
+    }
+    if !p.bbox.iter().all(|v| v.is_finite()) {
+        return Err(MlError::InvalidArgument(format!(
+            "manifest row {row_idx} ({:?}) has non-finite bbox",
+            p.patch_id
+        )));
+    }
+    Ok(())
+}
+
+/// Cap initial pre-allocation from untrusted Parquet footer `num_rows`.
+const MAX_INITIAL_MANIFEST_RESERVE: usize = 1_000_000;
 
 /// Decode a GeoParquet v1.1 manifest produced by [`encode_manifest_geoparquet`].
 pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, MlError> {
@@ -189,7 +238,21 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
         ));
     };
 
-    let mut out = Vec::with_capacity(meta.num_rows.max(0) as usize);
+    if meta.num_rows < 0 {
+        return Err(MlError::InvalidArgument(format!(
+            "manifest parquet has negative num_rows ({})",
+            meta.num_rows
+        )));
+    }
+    let initial_cap = usize::try_from(meta.num_rows)
+        .unwrap_or(MAX_INITIAL_MANIFEST_RESERVE)
+        .min(MAX_INITIAL_MANIFEST_RESERVE);
+    let mut out = Vec::new();
+    out.try_reserve(initial_cap).map_err(|_| {
+        MlError::InvalidArgument(format!(
+            "manifest parquet requests {initial_cap} rows which exceeds available memory"
+        ))
+    })?;
     let leaf_pid = meta
         .leaf_by_path(&["patch_id"])
         .ok_or_else(|| MlError::InvalidArgument("manifest parquet missing 'patch_id'".into()))?
@@ -231,7 +294,15 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
         .flatten(),
     );
 
-    for rg_idx in 0..meta.row_groups.len() {
+    for (rg_idx, rg) in meta.row_groups.iter().enumerate() {
+        for &li in &want_leaves {
+            if li >= rg.columns.len() {
+                return Err(MlError::InvalidArgument(format!(
+                    "manifest parquet row group {rg_idx} missing column {li} (only {} columns)",
+                    rg.columns.len()
+                )));
+            }
+        }
         let mut cols = decode_row_group_leaves_from_slice(&meta, rg_idx, bytes, &want_leaves)?;
         let take_req = |li: usize,
                         map: &mut std::collections::HashMap<usize, cogzilla_parquet::DecodedColumn>|
@@ -245,39 +316,113 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
         let affines = take_req(leaf_affine, &mut cols)?.into_flat_strings()?;
         let widths = take_req(leaf_w, &mut cols)?.into_flat_i64()?;
         let heights = take_req(leaf_h, &mut cols)?.into_flat_i64()?;
+        let n_rows = pids.len();
 
         let xmins = match leaf_xmin.and_then(|li| cols.remove(&li)) {
             Some(dc) => dc.into_flat_f64()?,
-            None => vec![Some(0.0); pids.len()],
+            None => vec![Some(0.0); n_rows],
         };
         let ymins = match leaf_ymin.and_then(|li| cols.remove(&li)) {
             Some(dc) => dc.into_flat_f64()?,
-            None => vec![Some(0.0); pids.len()],
+            None => vec![Some(0.0); n_rows],
         };
         let xmaxs = match leaf_xmax.and_then(|li| cols.remove(&li)) {
             Some(dc) => dc.into_flat_f64()?,
-            None => vec![Some(0.0); pids.len()],
+            None => vec![Some(0.0); n_rows],
         };
         let ymaxs = match leaf_ymax.and_then(|li| cols.remove(&li)) {
             Some(dc) => dc.into_flat_f64()?,
-            None => vec![Some(0.0); pids.len()],
+            None => vec![Some(0.0); n_rows],
         };
         let scenes = match leaf_scenes.and_then(|li| cols.remove(&li)) {
             Some(dc) => dc.into_flat_strings()?,
-            None => vec![None; pids.len()],
+            None => vec![None; n_rows],
         };
         let timestamps = match leaf_ts.and_then(|li| cols.remove(&li)) {
             Some(dc) => dc.into_flat_strings()?,
-            None => vec![None; pids.len()],
+            None => vec![None; n_rows],
         };
 
-        for i in 0..pids.len() {
-            let patch_id = pids[i].clone().unwrap_or_else(|| format!("patch_{i:06}"));
-            let epsg = epsgs[i].unwrap_or(4326) as u16;
-            let affine_str = affines[i].as_deref().unwrap_or("[1,0,0,0,-1,0]");
-            let affine: [f64; 6] = serde_json::from_str(affine_str)?;
-            let width = widths[i].unwrap_or(0) as u32;
-            let height = heights[i].unwrap_or(0) as u32;
+        for (col_name, len) in [
+            ("epsg", epsgs.len()),
+            ("affine", affines.len()),
+            ("width", widths.len()),
+            ("height", heights.len()),
+            ("bbox.xmin", xmins.len()),
+            ("bbox.ymin", ymins.len()),
+            ("bbox.xmax", xmaxs.len()),
+            ("bbox.ymax", ymaxs.len()),
+            ("scene_ids", scenes.len()),
+            ("timestamp", timestamps.len()),
+        ] {
+            if len != n_rows {
+                return Err(MlError::InvalidArgument(format!(
+                    "manifest parquet row group {rg_idx} column {col_name:?} length {len} != {n_rows}"
+                )));
+            }
+        }
+
+        out.try_reserve(n_rows).map_err(|_| {
+            MlError::InvalidArgument(format!(
+                "manifest parquet row group {rg_idx} ({n_rows} rows) exceeds available memory"
+            ))
+        })?;
+
+        for i in 0..n_rows {
+            let patch_id = pids[i].clone().ok_or_else(|| {
+                MlError::InvalidArgument(format!(
+                    "manifest parquet row group {rg_idx} row {i} missing 'patch_id'"
+                ))
+            })?;
+            let epsg_raw = epsgs[i].ok_or_else(|| {
+                MlError::InvalidArgument(format!(
+                    "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) missing 'epsg'"
+                ))
+            })?;
+            let epsg = u16::try_from(epsg_raw)
+                .ok()
+                .filter(|&e| e > 0)
+                .ok_or_else(|| {
+                    MlError::InvalidArgument(format!(
+                        "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) has invalid epsg {epsg_raw}"
+                    ))
+                })?;
+            let affine_str = affines[i].as_deref().ok_or_else(|| {
+                MlError::InvalidArgument(format!(
+                    "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) missing 'affine'"
+                ))
+            })?;
+            let affine: [f64; 6] = serde_json::from_str(affine_str).map_err(|e| {
+                MlError::InvalidArgument(format!(
+                    "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) invalid 'affine': {e}"
+                ))
+            })?;
+            let width_raw = widths[i].ok_or_else(|| {
+                MlError::InvalidArgument(format!(
+                    "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) missing 'width'"
+                ))
+            })?;
+            let width = u32::try_from(width_raw)
+                .ok()
+                .filter(|&w| w > 0)
+                .ok_or_else(|| {
+                    MlError::InvalidArgument(format!(
+                        "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) has invalid width {width_raw}"
+                    ))
+                })?;
+            let height_raw = heights[i].ok_or_else(|| {
+                MlError::InvalidArgument(format!(
+                    "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) missing 'height'"
+                ))
+            })?;
+            let height = u32::try_from(height_raw)
+                .ok()
+                .filter(|&h| h > 0)
+                .ok_or_else(|| {
+                    MlError::InvalidArgument(format!(
+                        "manifest parquet row group {rg_idx} row {i} ({patch_id:?}) has invalid height {height_raw}"
+                    ))
+                })?;
             let bbox = [
                 xmins[i].unwrap_or(0.0),
                 ymins[i].unwrap_or(0.0),
@@ -288,7 +433,7 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
                 .as_deref()
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
-            out.push(ManifestPatch {
+            let patch = ManifestPatch {
                 patch_id,
                 epsg,
                 affine,
@@ -297,7 +442,9 @@ pub fn decode_manifest_geoparquet(bytes: &[u8]) -> Result<Vec<ManifestPatch>, Ml
                 bbox,
                 scene_ids,
                 timestamp: timestamps[i].clone(),
-            });
+            };
+            validate_manifest_patch(&patch, i)?;
+            out.push(patch);
         }
     }
 
@@ -318,4 +465,42 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), MlError> {
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_manifest_rejects_invalid_epsg_width_or_height() {
+        let bb = [-122.5, 37.7, -122.4, 37.8];
+        let cols = vec![
+            WriteColumn::required("patch_id", WriteColumnData::Utf8(vec![Some("p0".into())])),
+            WriteColumn::optional("epsg", WriteColumnData::Int32(vec![None])),
+            WriteColumn::required(
+                "affine",
+                WriteColumnData::Utf8(vec![Some("[10,0,500000,0,-10,4200000]".into())]),
+            ),
+            WriteColumn::required("width", WriteColumnData::Int32(vec![Some(64)])),
+            WriteColumn::required("height", WriteColumnData::Int32(vec![Some(64)])),
+            WriteColumn::required("bbox", WriteColumnData::BboxStruct(vec![bb])),
+            WriteColumn::required(
+                "geometry",
+                WriteColumnData::Binary(vec![Some(encode_wkb_bbox_polygon(bb))]),
+            ),
+        ];
+        let geo = GeoParquetV11Spec {
+            primary_column: "geometry".into(),
+            geometry_types: vec!["Polygon".into()],
+            bbox: Some(bb),
+            bbox_column: Some("bbox".into()),
+            crs: None,
+        };
+        let bytes = write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap();
+        let err = decode_manifest_geoparquet(&bytes).unwrap_err();
+        assert!(
+            err.to_string().contains("epsg"),
+            "expected missing epsg error, got: {err}"
+        );
+    }
 }

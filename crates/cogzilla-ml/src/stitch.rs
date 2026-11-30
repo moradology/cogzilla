@@ -256,8 +256,24 @@ fn decode_patch_safetensors(
     };
 
     let (channels, height, width) = match shape.as_slice() {
-        [c, h, w] => (*c, *h as u32, *w as u32),
-        [h, w] => (1usize, *h as u32, *w as u32),
+        [c, h, w] => {
+            let h_u32 = u32::try_from(*h).map_err(|_| {
+                MlError::InvalidArgument(format!("patch {patch_id} height {h} exceeds u32::MAX"))
+            })?;
+            let w_u32 = u32::try_from(*w).map_err(|_| {
+                MlError::InvalidArgument(format!("patch {patch_id} width {w} exceeds u32::MAX"))
+            })?;
+            (*c, h_u32, w_u32)
+        }
+        [h, w] => {
+            let h_u32 = u32::try_from(*h).map_err(|_| {
+                MlError::InvalidArgument(format!("patch {patch_id} height {h} exceeds u32::MAX"))
+            })?;
+            let w_u32 = u32::try_from(*w).map_err(|_| {
+                MlError::InvalidArgument(format!("patch {patch_id} width {w} exceeds u32::MAX"))
+            })?;
+            (1usize, h_u32, w_u32)
+        }
         other => {
             return Err(MlError::InvalidArgument(format!(
                 "unsupported tensor shape {other:?} in {patch_id} (expected [C,H,W] or [H,W])"
@@ -266,15 +282,33 @@ fn decode_patch_safetensors(
     };
 
     let data = decode_bytes_to_f32(*dtype, bytes)?;
-    let valid_mask = dec
-        .tensors
-        .get("valid_mask")
-        .map(|(_, _, mb)| mb.to_vec());
+    let valid_mask = if let Some((mdtype, mshape, mb)) = dec.tensors.get("valid_mask") {
+        if !matches!(mdtype, SafeTensorDtype::U8 | SafeTensorDtype::Bool) {
+            return Err(MlError::InvalidArgument(format!(
+                "patch {patch_id} valid_mask has unsupported dtype {mdtype:?} (expected U8 or Bool)"
+            )));
+        }
+        let expected_hw = [height as usize, width as usize];
+        let expected_1hw = [1usize, height as usize, width as usize];
+        if mshape.as_slice() != expected_hw && mshape.as_slice() != expected_1hw {
+            return Err(MlError::InvalidArgument(format!(
+                "patch {patch_id} valid_mask shape {mshape:?} does not match [{height}, {width}]"
+            )));
+        }
+        Some(mb.to_vec())
+    } else {
+        None
+    };
 
     // Extract EPSG and affine from sidecar JSON or SafeTensors __metadata__.
     let epsg = sidecar
         .and_then(|v| v.get("epsg").and_then(Value::as_u64))
-        .map(|v| v as u16)
+        .map(|v| {
+            u16::try_from(v).ok().filter(|&e| e > 0).ok_or_else(|| {
+                MlError::InvalidArgument(format!("invalid EPSG {v} for patch {patch_id}"))
+            })
+        })
+        .transpose()?
         .or_else(|| {
             dec.metadata.get("crs").and_then(|s| {
                 s.strip_prefix("EPSG:")
@@ -282,6 +316,7 @@ fn decode_patch_safetensors(
                     .unwrap_or(s)
                     .parse::<u16>()
                     .ok()
+                    .filter(|&e| e > 0)
             })
         })
         .ok_or_else(|| {
@@ -298,7 +333,7 @@ fn decode_patch_safetensors(
         )));
     };
 
-    Ok(StitchPatch {
+    let patch = StitchPatch {
         patch_id: patch_id.to_string(),
         epsg,
         affine,
@@ -307,11 +342,19 @@ fn decode_patch_safetensors(
         channels,
         data,
         valid_mask,
-    })
+    };
+    validate_stitch_patch(&patch)?;
+    Ok(patch)
 }
 
 fn decode_bytes_to_f32(dtype: SafeTensorDtype, bytes: &[u8]) -> Result<Vec<f32>, MlError> {
     let w = dtype.byte_width();
+    if w == 0 || !bytes.len().is_multiple_of(w) {
+        return Err(MlError::InvalidArgument(format!(
+            "tensor byte length {} is not a multiple of element width {w} for {dtype:?}",
+            bytes.len()
+        )));
+    }
     let n = bytes.len() / w;
     let mut out = Vec::with_capacity(n);
     match dtype {
@@ -388,21 +431,86 @@ struct MosaicLayout {
     offsets: Vec<(usize, usize)>,
 }
 
+fn validate_stitch_patch(p: &StitchPatch) -> Result<(), MlError> {
+    if p.epsg == 0 {
+        return Err(MlError::InvalidArgument(format!(
+            "patch {:?} has invalid EPSG:0",
+            p.patch_id
+        )));
+    }
+    if p.width == 0 || p.height == 0 || p.channels == 0 {
+        return Err(MlError::InvalidArgument(format!(
+            "patch {:?} has zero dimension ({}x{}x{})",
+            p.patch_id, p.channels, p.height, p.width
+        )));
+    }
+    if !p.affine.iter().all(|v| v.is_finite()) {
+        return Err(MlError::InvalidArgument(format!(
+            "patch {:?} has non-finite affine transform",
+            p.patch_id
+        )));
+    }
+    if p.affine[1].abs() > 1e-9 || p.affine[3].abs() > 1e-9 {
+        return Err(MlError::InvalidArgument(format!(
+            "patch {:?} has rotated/sheared affine (b={}, d={}); stitching requires north-up axis-aligned patches",
+            p.patch_id, p.affine[1], p.affine[3]
+        )));
+    }
+    if p.affine[0] <= 0.0 || p.affine[4] >= 0.0 {
+        return Err(MlError::InvalidArgument(format!(
+            "patch {:?} is not north-up/east-right (a={}, e={}); stitching requires positive x scale and negative y scale",
+            p.patch_id, p.affine[0], p.affine[4]
+        )));
+    }
+    let pw = p.width as usize;
+    let ph = p.height as usize;
+    let pixels = pw.checked_mul(ph).ok_or_else(|| {
+        MlError::InvalidArgument(format!(
+            "patch {:?} pixel count overflows usize ({}x{})",
+            p.patch_id, p.width, p.height
+        ))
+    })?;
+    let expected_data = p.channels.checked_mul(pixels).ok_or_else(|| {
+        MlError::InvalidArgument(format!(
+            "patch {:?} data element count overflows usize ({}x{}x{})",
+            p.patch_id, p.channels, p.height, p.width
+        ))
+    })?;
+    if p.data.len() != expected_data {
+        return Err(MlError::InvalidArgument(format!(
+            "patch {:?} data length {} does not match channels*height*width ({}*{}*{} = {expected_data})",
+            p.patch_id,
+            p.data.len(),
+            p.channels,
+            p.height,
+            p.width
+        )));
+    }
+    if let Some(ref mask) = p.valid_mask
+        && mask.len() != pixels
+    {
+        return Err(MlError::InvalidArgument(format!(
+            "patch {:?} valid_mask length {} does not match height*width ({}*{} = {pixels})",
+            p.patch_id,
+            mask.len(),
+            p.height,
+            p.width
+        )));
+    }
+    Ok(())
+}
+
 fn compute_mosaic_layout(patches: &[StitchPatch]) -> Result<MosaicLayout, MlError> {
     if patches.is_empty() {
         return Err(MlError::InvalidArgument(
             "cannot stitch zero prediction patches".into(),
         ));
     }
+    validate_stitch_patch(&patches[0])?;
     let epsg = patches[0].epsg;
     let channels = patches[0].channels;
-    let res_x = patches[0].affine[0].abs();
-    let res_y = patches[0].affine[4].abs();
-    if res_x <= 0.0 || res_y <= 0.0 {
-        return Err(MlError::InvalidArgument(
-            "invalid non-positive pixel resolution in patch affine".into(),
-        ));
-    }
+    let res_x = patches[0].affine[0];
+    let res_y = -patches[0].affine[4];
 
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -410,6 +518,7 @@ fn compute_mosaic_layout(patches: &[StitchPatch]) -> Result<MosaicLayout, MlErro
     let mut max_y = f64::NEG_INFINITY;
 
     for p in patches {
+        validate_stitch_patch(p)?;
         if p.epsg != epsg {
             return Err(MlError::InvalidArgument(format!(
                 "mixed CRS in stitch inputs: EPSG:{} vs EPSG:{epsg}",
@@ -422,6 +531,16 @@ fn compute_mosaic_layout(patches: &[StitchPatch]) -> Result<MosaicLayout, MlErro
                 p.channels
             )));
         }
+        let p_res_x = p.affine[0];
+        let p_res_y = -p.affine[4];
+        if (p_res_x - res_x).abs() > 1e-6 * res_x.max(1.0)
+            || (p_res_y - res_y).abs() > 1e-6 * res_y.max(1.0)
+        {
+            return Err(MlError::InvalidArgument(format!(
+                "mixed pixel resolution in stitch inputs: patch {:?} has ({p_res_x}, {p_res_y}) vs ({res_x}, {res_y})",
+                p.patch_id
+            )));
+        }
         let x0 = p.affine[2];
         let y1 = p.affine[5];
         let x1 = x0 + f64::from(p.width) * res_x;
@@ -432,13 +551,34 @@ fn compute_mosaic_layout(patches: &[StitchPatch]) -> Result<MosaicLayout, MlErro
         max_y = max_y.max(y1);
     }
 
-    let width = ((max_x - min_x) / res_x).round().max(1.0) as u32;
-    let height = ((max_y - min_y) / res_y).round().max(1.0) as u32;
+    let width_f = ((max_x - min_x) / res_x).round().max(1.0);
+    let height_f = ((max_y - min_y) / res_y).round().max(1.0);
+    if !width_f.is_finite()
+        || !height_f.is_finite()
+        || width_f > f64::from(u32::MAX)
+        || height_f > f64::from(u32::MAX)
+    {
+        return Err(MlError::InvalidArgument(format!(
+            "stitched mosaic dimensions ({width_f}x{height_f}) exceed u32 bounds"
+        )));
+    }
+    let width = width_f as u32;
+    let height = height_f as u32;
     let mut offsets = Vec::with_capacity(patches.len());
     for p in patches {
-        let ox = ((p.affine[2] - min_x) / res_x).round().max(0.0) as usize;
-        let oy = ((max_y - p.affine[5]) / res_y).round().max(0.0) as usize;
-        offsets.push((ox, oy));
+        let ox_f = ((p.affine[2] - min_x) / res_x).round().max(0.0);
+        let oy_f = ((max_y - p.affine[5]) / res_y).round().max(0.0);
+        if !ox_f.is_finite()
+            || !oy_f.is_finite()
+            || ox_f > f64::from(width)
+            || oy_f > f64::from(height)
+        {
+            return Err(MlError::InvalidArgument(format!(
+                "patch {:?} offset ({ox_f}, {oy_f}) out of mosaic bounds ({width}x{height})",
+                p.patch_id
+            )));
+        }
+        offsets.push((ox_f as usize, oy_f as usize));
     }
 
     Ok(MosaicLayout {
@@ -624,10 +764,16 @@ pub fn stitch_patches(
             let ts = cfg.tile_size.max(16);
             let nodata_str = cfg.nodata.map(|v| v.to_string()).unwrap_or_else(|| "nan".to_string());
             let extra_samples = vec![0u16; layout.channels.saturating_sub(1)];
+            let bands = u16::try_from(layout.channels).map_err(|_| {
+                MlError::InvalidArgument(format!(
+                    "channel count {} exceeds GeoTIFF u16 band limit",
+                    layout.channels
+                ))
+            })?;
             let spec = GeoTiffSpec {
                 width: layout.width,
                 height: layout.height,
-                bands: layout.channels as u16,
+                bands,
                 sample: GeoTiffSample::F32,
                 sample_format_tag: true,
                 layout: GeoTiffLayout::Planar,
@@ -1031,5 +1177,45 @@ mod tests {
         for &v in &grid {
             assert!(v == 1.0 || v == 2.0 || v == 3.0, "unexpected fractional class {v}");
         }
+    }
+
+    #[test]
+    fn stitch_rejects_malformed_patch_shapes_and_orientations() {
+        let valid = StitchPatch {
+            patch_id: "ok".into(),
+            epsg: 32610,
+            affine: [10.0, 0.0, 500_000.0, 0.0, -10.0, 4_200_000.0],
+            width: 4,
+            height: 4,
+            channels: 1,
+            data: vec![1.0; 16],
+            valid_mask: Some(vec![1; 16]),
+        };
+
+        // Truncated data buffer
+        let mut bad_data = valid.clone();
+        bad_data.data.pop();
+        assert!(stitch_to_f32_grid(&[bad_data], BlendMode::Hann, f32::NAN).is_err());
+
+        // Mismatched valid_mask length
+        let mut bad_mask = valid.clone();
+        bad_mask.valid_mask = Some(vec![1; 10]);
+        assert!(stitch_to_f32_grid(&[bad_mask], BlendMode::Hann, f32::NAN).is_err());
+
+        // Rotated / sheared affine
+        let mut rotated = valid.clone();
+        rotated.affine[1] = 0.5;
+        assert!(stitch_to_f32_grid(&[rotated], BlendMode::Hann, f32::NAN).is_err());
+
+        // South-up affine (positive e)
+        let mut south_up = valid.clone();
+        south_up.affine[4] = 10.0;
+        assert!(stitch_to_f32_grid(&[south_up], BlendMode::Hann, f32::NAN).is_err());
+
+        // Mixed pixel resolutions
+        let mut different_res = valid.clone();
+        different_res.patch_id = "res20".into();
+        different_res.affine = [20.0, 0.0, 500_040.0, 0.0, -20.0, 4_200_000.0];
+        assert!(stitch_to_f32_grid(&[valid, different_res], BlendMode::Hann, f32::NAN).is_err());
     }
 }

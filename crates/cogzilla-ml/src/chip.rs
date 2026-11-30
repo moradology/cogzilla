@@ -14,7 +14,9 @@ use cogzilla_catalog::{
 use cogzilla_io::zones::ZoneFeature;
 use cogzilla_io::{ByteStore, CogStore};
 use cogzilla_kernel::geotiff::{
-    GeoTiffCompression, GeoTiffWriteOptions, write_geotiff_typed_f32_chw_with_options,
+    BigTiffMode, GeoTiffCompression, GeoTiffLayout, GeoTiffPhotometric, GeoTiffPredictor,
+    GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions, write_geotiff_tiled_with_options,
+    write_geotiff_typed_f32_chw_with_options,
 };
 use cogzilla_kernel::render::tensor::{
     SafeTensorDtype, TarWriter, TensorEntry, encode_safetensors, f32_slice_to_le_bytes,
@@ -626,13 +628,36 @@ pub fn patch_sidecar_json(ep: &EvaluatedPatch) -> Result<Vec<u8>, MlError> {
     Ok(serde_json::to_vec_pretty(&val)?)
 }
 
+/// Validate that a `patch_id` (or modality name) is a safe single filename component
+/// that cannot traverse outside the output directory.
+pub fn validate_patch_id(patch_id: &str) -> Result<(), MlError> {
+    validate_filename_component("patch_id", patch_id)
+}
+
+fn validate_filename_component(field: &str, value: &str) -> Result<(), MlError> {
+    if value.is_empty()
+        || value == "."
+        || value.contains("..")
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('\0')
+    {
+        return Err(MlError::InvalidArgument(format!(
+            "invalid {field} {value:?}: must be a non-empty single filename component without '..', '/', '\\', or NUL"
+        )));
+    }
+    Ok(())
+}
+
 /// Write a single [`EvaluatedPatch`] into a [`TarWriter`] as WebDataset entries.
 pub fn write_patch_to_tar<W: Write>(
     tw: &mut TarWriter<W>,
     ep: &EvaluatedPatch,
 ) -> Result<(), MlError> {
     let pid = &ep.patch.patch_id;
+    validate_patch_id(pid)?;
     for m in &ep.modalities {
+        validate_filename_component("modality name", &m.name)?;
         let st = encode_modality_safetensors(&ep.patch, m)?;
         let entry_name = format!("{pid}.{}.safetensors", m.name);
         tw.write_entry(&entry_name, &st)?;
@@ -836,13 +861,22 @@ pub async fn run_chip_with_store<S>(
 where
     S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
 {
+    for m in &cfg.recipe.modalities {
+        validate_filename_component("modality name", &m.name)?;
+    }
     let ordered = select_and_order_patches(patches, cfg.seed, cfg.shuffle, cfg.shard.as_deref())?;
+    for p in &ordered {
+        validate_patch_id(&p.patch_id)?;
+    }
     std::fs::create_dir_all(&cfg.out_dir)?;
     validate_or_write_resume_fingerprint(&ordered, cfg)?;
 
     let ctx = Arc::new(TilerContext::new(store.clone(), 64 * 1024 * 1024));
     let zarr_caches = Arc::new(ZarrCaches::default());
     let loaded_labels = preload_labels(store, &cfg.recipe).await?;
+    let recipe = Arc::new(cfg.recipe.clone());
+    let concurrency = cfg.concurrency.max(1);
+    let min_valid = cfg.min_valid;
     let mut summary = ChipSummary::default();
 
     match cfg.format {
@@ -855,35 +889,59 @@ where
                     continue;
                 }
                 let part_path = cfg.out_dir.join(format!("shard-{shard_idx:05}.tar.part"));
-                let evaluated = eval_chunk_bounded(
-                    ctx.clone(),
-                    zarr_caches.clone(),
-                    chunk,
-                    &cfg.recipe,
-                    loaded_labels.as_ref(),
-                    cfg.min_valid,
-                    cfg.concurrency,
-                    cfg.continue_on_error,
-                )
-                .await?;
-
                 let file = std::fs::File::create(&part_path)?;
                 let mut tw = TarWriter::new(std::io::BufWriter::new(file));
                 let mut emitted_in_shard = 0usize;
-                for item in evaluated {
+
+                let ctx_s = ctx.clone();
+                let zc_s = zarr_caches.clone();
+                let rec_s = recipe.clone();
+                let lbl_s = loaded_labels.clone();
+                let mut st = stream::iter(chunk.iter().cloned().map(move |patch| {
+                    let ctx_c = ctx_s.clone();
+                    let zc = zc_s.clone();
+                    let rec_c = rec_s.clone();
+                    let lbl_c = lbl_s.clone();
+                    let pid = patch.patch_id.clone();
+                    async move {
+                        let res = evaluate_patch(
+                            ctx_c,
+                            zc,
+                            &patch,
+                            &rec_c,
+                            lbl_c.as_ref(),
+                            min_valid,
+                        )
+                        .await;
+                        (pid, res)
+                    }
+                }))
+                .buffered(concurrency);
+
+                while let Some((patch_id, res)) = st.next().await {
                     summary.patches_processed += 1;
-                    match item {
-                        PatchEvalOutcome::Emitted(ep) => {
+                    match res {
+                        Ok(Some(ep)) => {
                             write_patch_to_tar(&mut tw, &ep)?;
                             emitted_in_shard += 1;
                             summary.patches_emitted += 1;
                         }
-                        PatchEvalOutcome::SkippedValid => {
+                        Ok(None) => {
                             summary.patches_skipped_valid += 1;
                         }
-                        PatchEvalOutcome::Failed(fp) => {
-                            summary.patches_failed += 1;
-                            summary.failed_patches.push(fp);
+                        Err(e) => {
+                            if cfg.continue_on_error {
+                                tracing::warn!(patch_id = %patch_id, error = %e, "skipping failed patch");
+                                summary.patches_failed += 1;
+                                summary.failed_patches.push(FailedPatch {
+                                    patch_id,
+                                    error: e.to_string(),
+                                });
+                            } else {
+                                drop(tw);
+                                let _ = std::fs::remove_file(&part_path);
+                                return Err(e);
+                            }
                         }
                     }
                 }
@@ -914,31 +972,43 @@ where
                 todo.push(p.clone());
             }
 
-            let evaluated = eval_chunk_bounded(
-                ctx,
-                zarr_caches,
-                &todo,
-                &cfg.recipe,
-                loaded_labels.as_ref(),
-                cfg.min_valid,
-                cfg.concurrency,
-                cfg.continue_on_error,
-            )
-            .await?;
+            // Stream directory outputs incrementally so peak RAM stays O(concurrency) instead of
+            // buffering every pending patch in memory.
+            let mut st = stream::iter(todo.into_iter().map(move |patch| {
+                let ctx_c = ctx.clone();
+                let zc = zarr_caches.clone();
+                let rec_c = recipe.clone();
+                let lbl_c = loaded_labels.clone();
+                let pid = patch.patch_id.clone();
+                async move {
+                    let res =
+                        evaluate_patch(ctx_c, zc, &patch, &rec_c, lbl_c.as_ref(), min_valid).await;
+                    (pid, res)
+                }
+            }))
+            .buffered(concurrency);
 
-            for item in evaluated {
+            while let Some((patch_id, res)) = st.next().await {
                 summary.patches_processed += 1;
-                match item {
-                    PatchEvalOutcome::Emitted(ep) => {
+                match res {
+                    Ok(Some(ep)) => {
                         write_dir_patch(&cfg.out_dir, &ep, cfg.format)?;
                         summary.patches_emitted += 1;
                     }
-                    PatchEvalOutcome::SkippedValid => {
+                    Ok(None) => {
                         summary.patches_skipped_valid += 1;
                     }
-                    PatchEvalOutcome::Failed(fp) => {
-                        summary.patches_failed += 1;
-                        summary.failed_patches.push(fp);
+                    Err(e) => {
+                        if cfg.continue_on_error {
+                            tracing::warn!(patch_id = %patch_id, error = %e, "skipping failed patch");
+                            summary.patches_failed += 1;
+                            summary.failed_patches.push(FailedPatch {
+                                patch_id,
+                                error: e.to_string(),
+                            });
+                        } else {
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -948,8 +1018,146 @@ where
     Ok(summary)
 }
 
+fn encode_modality_geotiff(
+    patch: &ManifestPatch,
+    m: &EvaluatedModality,
+) -> Result<bytes::Bytes, MlError> {
+    let width = u32::try_from(m.width).map_err(|_| {
+        MlError::InvalidArgument(format!("modality {:?} width {} exceeds u32::MAX", m.name, m.width))
+    })?;
+    let height = u32::try_from(m.height).map_err(|_| {
+        MlError::InvalidArgument(format!(
+            "modality {:?} height {} exceeds u32::MAX",
+            m.name, m.height
+        ))
+    })?;
+    let bounds = patch.native_bounds();
+    let opts = GeoTiffWriteOptions {
+        compression: GeoTiffCompression::Deflate,
+        tile_size: Some(256),
+        overviews: false,
+        ..Default::default()
+    };
+    let raw_bytes = f32_slice_to_le_bytes(&m.data_f32);
+    let alpha_f32: Vec<f32> = m
+        .valid_mask
+        .iter()
+        .map(|&v| if v != 0 { 1.0 } else { 0.0 })
+        .collect();
+    Ok(write_geotiff_typed_f32_chw_with_options(
+        &raw_bytes,
+        width,
+        height,
+        SampleType::Float32,
+        Some(&alpha_f32),
+        bounds,
+        patch.epsg,
+        false,
+        m.nodata,
+        |v| v,
+        opts,
+    ))
+}
+
+fn encode_label_geotiff(
+    patch: &ManifestPatch,
+    lbl: &BurnedLabels,
+) -> Result<bytes::Bytes, MlError> {
+    let bounds = patch.native_bounds();
+    let ts: u32 = 256;
+    let opts = GeoTiffWriteOptions {
+        compression: GeoTiffCompression::Deflate,
+        predictor: GeoTiffPredictor::Auto,
+        tile_size: Some(ts),
+        overviews: false,
+        zstd_level: 3,
+        bigtiff: BigTiffMode::Auto,
+    };
+
+    let (sample, bands, width, height, raw_bytes): (GeoTiffSample, usize, u32, u32, Vec<u8>) =
+        match lbl {
+            BurnedLabels::I32 {
+                data,
+                width,
+                height,
+            } => (
+                GeoTiffSample::I32,
+                1,
+                *width,
+                *height,
+                i32_slice_to_le_bytes(data),
+            ),
+            BurnedLabels::U32 {
+                data,
+                width,
+                height,
+            } => (
+                GeoTiffSample::U32,
+                1,
+                *width,
+                *height,
+                u32_slice_to_le_bytes(data),
+            ),
+            BurnedLabels::FractionalF32 {
+                data,
+                classes,
+                width,
+                height,
+            } => (
+                GeoTiffSample::F32,
+                *classes,
+                *width,
+                *height,
+                f32_slice_to_le_bytes(data),
+            ),
+        };
+
+    let bands_u16 = u16::try_from(bands).map_err(|_| {
+        MlError::InvalidArgument(format!("label band count {bands} exceeds GeoTIFF u16 limit"))
+    })?;
+    let extra_samples = vec![0u16; bands.saturating_sub(1)];
+    let spec = GeoTiffSpec {
+        width,
+        height,
+        bands: bands_u16,
+        sample,
+        sample_format_tag: true,
+        layout: GeoTiffLayout::Planar,
+        photometric: GeoTiffPhotometric::MinIsBlack,
+        extra_samples: &extra_samples,
+        nodata: None,
+        bbox: bounds,
+        epsg: patch.epsg,
+    };
+
+    let elem_bytes = 4usize;
+    let w_usize = width as usize;
+    let h_usize = height as usize;
+    let plane_bytes = w_usize * h_usize * elem_bytes;
+    let tile_w = ts as usize;
+    let tile_h = ts as usize;
+
+    let bytes = write_geotiff_tiled_with_options(&spec, opts, |tx, ty, band, dst| {
+        dst.fill(0);
+        let col_start = (tx * ts) as usize;
+        let row_start = (ty * ts) as usize;
+        let valid_w = tile_w.min(w_usize.saturating_sub(col_start));
+        let valid_h = tile_h.min(h_usize.saturating_sub(row_start));
+        let band_base = (band as usize) * plane_bytes;
+        for ly in 0..valid_h {
+            let src_off = band_base + ((row_start + ly) * w_usize + col_start) * elem_bytes;
+            let dst_off = ly * tile_w * elem_bytes;
+            let copy_len = valid_w * elem_bytes;
+            dst[dst_off..dst_off + copy_len]
+                .copy_from_slice(&raw_bytes[src_off..src_off + copy_len]);
+        }
+    });
+    Ok(bytes)
+}
+
 fn write_dir_patch(out_dir: &Path, ep: &EvaluatedPatch, format: ChipFormat) -> Result<(), MlError> {
     let pid = &ep.patch.patch_id;
+    validate_patch_id(pid)?;
     match format {
         ChipFormat::SafeTensorsDir => {
             if let Some(primary) = ep.modalities.first() {
@@ -957,8 +1165,12 @@ fn write_dir_patch(out_dir: &Path, ep: &EvaluatedPatch, format: ChipFormat) -> R
                 write_atomic(&out_dir.join(format!("{pid}.safetensors")), &bytes)?;
             }
             for extra in ep.modalities.iter().skip(1) {
+                validate_filename_component("modality name", &extra.name)?;
                 let bytes = encode_modality_safetensors(&ep.patch, extra)?;
-                write_atomic(&out_dir.join(format!("{pid}.{}.safetensors", extra.name)), &bytes)?;
+                write_atomic(
+                    &out_dir.join(format!("{pid}.{}.safetensors", extra.name)),
+                    &bytes,
+                )?;
             }
             if let Some(ref lbl) = ep.label {
                 let bytes = encode_label_safetensors(&ep.patch, lbl)?;
@@ -967,33 +1179,17 @@ fn write_dir_patch(out_dir: &Path, ep: &EvaluatedPatch, format: ChipFormat) -> R
         }
         ChipFormat::GeoTiffDir => {
             if let Some(primary) = ep.modalities.first() {
-                let bounds = ep.patch.native_bounds();
-                let opts = GeoTiffWriteOptions {
-                    compression: GeoTiffCompression::Deflate,
-                    tile_size: Some(256),
-                    overviews: false,
-                    ..Default::default()
-                };
-                let raw_bytes = f32_slice_to_le_bytes(&primary.data_f32);
-                let alpha_f32: Vec<f32> = primary
-                    .valid_mask
-                    .iter()
-                    .map(|&v| if v != 0 { 1.0 } else { 0.0 })
-                    .collect();
-                let tif = write_geotiff_typed_f32_chw_with_options(
-                    &raw_bytes,
-                    primary.width as u32,
-                    primary.height as u32,
-                    SampleType::Float32,
-                    Some(&alpha_f32),
-                    bounds,
-                    ep.patch.epsg,
-                    false,
-                    primary.nodata,
-                    |v| v,
-                    opts,
-                );
+                let tif = encode_modality_geotiff(&ep.patch, primary)?;
                 write_atomic(&out_dir.join(format!("{pid}.tif")), &tif)?;
+            }
+            for extra in ep.modalities.iter().skip(1) {
+                validate_filename_component("modality name", &extra.name)?;
+                let tif = encode_modality_geotiff(&ep.patch, extra)?;
+                write_atomic(&out_dir.join(format!("{pid}.{}.tif", extra.name)), &tif)?;
+            }
+            if let Some(ref lbl) = ep.label {
+                let tif = encode_label_geotiff(&ep.patch, lbl)?;
+                write_atomic(&out_dir.join(format!("{pid}.mask.tif")), &tif)?;
             }
         }
         ChipFormat::WebDatasetTar => unreachable!(),
@@ -1015,7 +1211,13 @@ where
     S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
     W: Write,
 {
+    for m in &cfg.recipe.modalities {
+        validate_filename_component("modality name", &m.name)?;
+    }
     let ordered = select_and_order_patches(patches, cfg.seed, cfg.shuffle, cfg.shard.as_deref())?;
+    for p in &ordered {
+        validate_patch_id(&p.patch_id)?;
+    }
     let ctx = Arc::new(TilerContext::new(store.clone(), 64 * 1024 * 1024));
     let zarr_caches = Arc::new(ZarrCaches::default());
     let loaded_labels = preload_labels(store, &cfg.recipe).await?;
@@ -1054,61 +1256,29 @@ where
     Ok(summary)
 }
 
-enum PatchEvalOutcome {
-    Emitted(EvaluatedPatch),
-    SkippedValid,
-    Failed(FailedPatch),
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-async fn eval_chunk_bounded<S>(
-    ctx: Arc<TilerContext<S>>,
-    zarr_caches: Arc<ZarrCaches>,
-    patches: &[ManifestPatch],
-    recipe: &DatasetRecipe,
-    loaded_labels: Option<&LoadedLabels>,
-    min_valid: f64,
-    concurrency: usize,
-    continue_on_error: bool,
-) -> Result<Vec<PatchEvalOutcome>, MlError>
-where
-    S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
-{
-    let rec = Arc::new(recipe.clone());
-    let lbl = loaded_labels.cloned();
-    let results: Vec<(String, Result<Option<EvaluatedPatch>, MlError>)> =
-        stream::iter(patches.iter().cloned().map(move |patch| {
-            let ctx_c = ctx.clone();
-            let zc = zarr_caches.clone();
-            let rec_c = rec.clone();
-            let lbl_c = lbl.clone();
-            let pid = patch.patch_id.clone();
-            async move {
-                let res =
-                    evaluate_patch(ctx_c, zc, &patch, &rec_c, lbl_c.as_ref(), min_valid).await;
-                (pid, res)
-            }
-        }))
-        .buffered(concurrency.max(1))
-        .collect()
-        .await;
-
-    let mut out = Vec::with_capacity(results.len());
-    for (patch_id, r) in results {
-        match r {
-            Ok(Some(ep)) => out.push(PatchEvalOutcome::Emitted(ep)),
-            Ok(None) => out.push(PatchEvalOutcome::SkippedValid),
-            Err(e) => {
-                if continue_on_error {
-                    tracing::warn!(patch_id = %patch_id, error = %e, "skipping failed patch");
-                    out.push(PatchEvalOutcome::Failed(FailedPatch {
-                        patch_id,
-                        error: e.to_string(),
-                    }));
-                } else {
-                    return Err(e);
-                }
-            }
+    #[test]
+    fn validate_patch_id_rejects_traversal_and_unsafe_characters() {
+        assert!(validate_patch_id("patch_000001").is_ok());
+        assert!(validate_patch_id("tile-1.a").is_ok());
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/../b",
+            "sub/patch",
+            "sub\\patch",
+            "bad\0id",
+        ] {
+            let err = validate_patch_id(bad).unwrap_err();
+            assert!(
+                matches!(err, MlError::InvalidArgument(_)),
+                "expected InvalidArgument for {bad:?}, got {err:?}"
+            );
         }
     }
-    Ok(out)
 }
