@@ -19,7 +19,7 @@ use crate::http::ogc::{apply_point_filters, build_ogc_tileset_json, build_ogc_ti
 use crate::http::parsing::{apply_tilejson_overrides, filter_tile_template_query, parse_bbox4, parse_ext_format, parse_point_coord, parse_u32_like, parse_u8_like, parse_wxh_ext, parse_y_scale_ext, percent_decode, query_key, resolve_input_bbox, resolve_query_dims, resolve_query_dims_f64, resolve_zoom_range};
 use crate::http::query::ParsedQuery;
 use crate::http::request_helpers::{open_query_urls, parse_feature_mask_or_null, plain_resp, read_limited_body, resolve_custom_lut, run_feature_collection_stats};
-use crate::http::responses::{attach_geo_headers, attach_tile_geo_headers, error_to_http_response, to_http_response, to_http_response_cached};
+use crate::http::responses::{TileGeoOpts, attach_geo_headers, attach_tile_geo_headers_opts, error_to_http_response, to_http_response, to_http_response_cached};
 use crate::http::stac_helpers::resolve_bbox_dst_crs;
 use crate::http::wms::handle_cog_wms;
 use crate::stats::{PolygonMask, build_map_html, build_wmts_capabilities, build_wmts_capabilities_multi, compute_f32_band_stats};
@@ -154,7 +154,6 @@ where
     let mut geo_meta: Option<([f64; 4], Option<u16>, bool)> = None;
     let cog_array = array_asked(&pq, sub.last());
     let cog_has_typed_retype = matches!(cog_array, Some(ArrayAsked::Typed(..)));
-    let cog_urls = pq.urls.clone();
     if (method == Method::GET || method == Method::POST) && sub == ["statistics"] {
         return match handle_cog_statistics(&engine, &method, pq, req).await {
             Ok(r) => r,
@@ -187,7 +186,7 @@ where
         (Method::GET, ["tiles", tms]) => handle_cog_tileset(&engine, &pq, host, forwarded_prefix, tms, raw_query).await,
         (Method::GET, ["tiles", _, zs, xs, ys]) | (Method::GET, ["tiles", zs, xs, ys]) => {
             let tms = if sub.len() == 5 { sub[1] } else { "WebMercatorQuad" };
-            return handle_cog_tile(&engine, &pq, tms, zs, xs, ys, path, raw_query, if_none_match, cog_array, cog_has_typed_retype, &cog_urls).await;
+            return handle_cog_tile(&engine, pq, tms, zs, xs, ys, path, raw_query, if_none_match, cog_array, cog_has_typed_retype).await;
         }
         (Method::GET, [_, "tilejson.json"]) | (Method::GET, ["tilejson.json"]) => async {
             let tms = if sub.len() == 2 { sub[0] } else { "WebMercatorQuad" };
@@ -246,7 +245,7 @@ where
         _ => Err(EngineError::NotFound(path.to_string())),
     };
     let res = match res {
-        Ok((data, ct)) => Ok((cog_array_in_its_type(&engine, cog_array, &cog_urls, data).await, ct)),
+        Ok((data, ct)) => Ok((cog_array_in_its_type(&engine, cog_array, &pq.urls, data).await, ct)),
         Err(e) => Err(e),
     };
     let mut resp = to_http_response(&engine, res, if_none_match);
@@ -298,44 +297,53 @@ async fn handle_cog_tileset(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_cog_tile(
-    engine: &Arc<TileEngine>, pq: &ParsedQuery, tms: &str, zs: &str, xs: &str, ys: &str,
+    engine: &Arc<TileEngine>, pq: ParsedQuery, tms: &str, zs: &str, xs: &str, ys: &str,
     path: &str, raw_query: &str, if_none_match: Option<&str>, cog_array: Option<ArrayAsked>,
-    cog_has_typed_retype: bool, cog_urls: &[String],
+    cog_has_typed_retype: bool,
 ) -> Resp {
     let cache_key = format!("{path}?{raw_query}");
-    if let Err(e) = engine.store.ensure_uris_fresh(&pq.urls).await {
+    // When the encoded tile cache is enabled, validate freshness before looking up a warm entry
+    // so overwritten/deleted local files and TTL-expired remote sources invalidate cached tiles.
+    // When tile caching is disabled (max_bytes == 0), every request renders via `open_query_urls`,
+    // which already checks freshness on `open_uri` — skipping `ensure_uris_fresh` avoids a
+    // duplicate stat/freshness check per tile request.
+    if engine.tile_cache.max_bytes() > 0 {
+        if let Err(e) = engine.store.ensure_uris_fresh(&pq.urls).await {
+            engine.sync_tile_cache_epoch();
+            return error_to_http_response(&EngineError::Io(e));
+        }
         engine.sync_tile_cache_epoch();
-        return error_to_http_response(&EngineError::Io(e));
     }
-    engine.sync_tile_cache_epoch();
     let parsed_xyz = parse_u8_like(zs).zip(parse_u32_like(xs)).zip(parse_y_scale_ext(ys));
     if let Some(((z, x), (y, sc, Some(ext)))) = parsed_xyz
         && let Some(vfmt) = cogzilla_tiler::vector::VectorTileFormat::from_ext(ext)
     {
         let cached = engine.tile_cache.get_or_render(cache_key, || {
-            contours::handle_cog_vector_tile(engine, pq, tms, TileCoord { z, x, y }, sc, vfmt)
+            contours::handle_cog_vector_tile(engine, &pq, tms, TileCoord { z, x, y }, sc, vfmt)
         }).await;
         return to_http_response_cached(engine, cached, if_none_match);
     }
+    let geo_opts = TileGeoOpts::from_pq(&pq);
+    let array_urls = if cog_array.is_some() { pq.urls.clone() } else { Vec::new() };
     let cached = engine.tile_cache.get_or_render_with_etag(cache_key, || {
-        cog_tile_in_its_type(engine, cog_array.clone(), cog_urls, async {
-            render_cog_raster_tile(engine, pq, tms, zs, xs, ys, cog_has_typed_retype).await
+        cog_tile_in_its_type(engine, cog_array, &array_urls, async {
+            render_cog_raster_tile(engine, pq, tms, parsed_xyz, cog_has_typed_retype).await
         })
     }).await;
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
     if let Some(((z, x), (y, sc, _))) = parsed_xyz {
-        attach_tile_geo_headers(&mut resp, tms, z, x, y, sc, pq);
+        attach_tile_geo_headers_opts(&mut resp, tms, z, x, y, sc, geo_opts);
     }
     resp
 }
 
 async fn render_cog_raster_tile(
-    engine: &Arc<TileEngine>, pq_orig: &ParsedQuery, tms: &str, zs: &str, xs: &str, ys: &str,
+    engine: &Arc<TileEngine>, mut pq: ParsedQuery, tms: &str,
+    parsed_xyz: Option<((u8, u32), (u32, Option<u32>, Option<&str>))>,
     cog_has_typed_retype: bool,
 ) -> Result<(Bytes, &'static str, Option<String>), EngineError> {
-    let mut pq = pq_orig.clone();
     let cogs = open_query_urls(engine, &pq.urls, pq.nodata).await?;
-    let (Some(z), Some(x), Some((y, sc, ext))) = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys)) else {
+    let Some(((z, x), (y, sc, ext))) = parsed_xyz else {
         return Err(EngineError::BadRequest("invalid z/x/y tile coord".into()));
     };
     let db = if cogs.len() > 1 { cogs.len() as u16 } else { cogs[0].index.full_res().samples_per_pixel };

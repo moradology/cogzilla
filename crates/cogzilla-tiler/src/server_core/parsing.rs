@@ -375,18 +375,16 @@ pub fn validate_query(segs: &[&str], pq: &ValidateQueryInput<'_>) -> Result<(), 
         }
     }
 
-    let has = |names: &[&str]| pq.keys.iter().find(|k| names.contains(&k.as_str())).cloned();
+    let has = |names: &[&str]| pq.keys.iter().find(|k| names.contains(&k.as_str())).map(String::as_str);
+    let is_dataset_family = matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic");
     let route = |name: &str| {
-        matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic")
+        is_dataset_family
             && segs
                 .get(1)
-                .is_some_and(|s| *s == name || s.starts_with(&format!("{name}.")))
+                .is_some_and(|s| *s == name || s.strip_prefix(name).is_some_and(|rest| rest.starts_with('.')))
     };
-    let is_ogc_map =
-        matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic") && segs.get(1) == Some(&"map");
-    let is_tileset_meta = matches!(segs[0], "cog" | "stac" | "mosaicjson" | "mosaic")
-        && segs.get(1) == Some(&"tiles")
-        && segs.len() <= 3;
+    let is_ogc_map = is_dataset_family && segs.get(1) == Some(&"map");
+    let is_tileset_meta = is_dataset_family && segs.get(1) == Some(&"tiles") && segs.len() <= 3;
     let is_vector_tile = route("tiles")
         && segs
             .last()

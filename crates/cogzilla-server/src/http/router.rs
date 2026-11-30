@@ -92,6 +92,15 @@ fn is_compressible_content_type(ct: &str) -> bool {
 
 pub(super) const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
+const RETRY_HEADER_NAMES: [HeaderName; 6] = [
+    IF_NONE_MATCH,
+    hyper::header::ACCEPT,
+    hyper::header::HOST,
+    HeaderName::from_static("x-forwarded-host"),
+    HeaderName::from_static("x-forwarded-proto"),
+    HeaderName::from_static("x-forwarded-prefix"),
+];
+
 fn resolve_request_id(headers: &hyper::HeaderMap) -> HeaderValue {
     if let Some(hv) = headers.get(&X_REQUEST_ID) {
         let bytes = hv.as_bytes();
@@ -185,30 +194,41 @@ where
         req.headers().get_all(hyper::header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()),
     );
     engine.sync_tile_cache_epoch();
-    let retry_head = is_get_or_head.then(|| (req.method().clone(), req.uri().clone(), req.headers().clone()));
     let offers_page = is_get_or_head && html::offers_html(req.uri().path());
-    let accept_hdr = req.headers().get(hyper::header::ACCEPT).and_then(|v| v.to_str().ok());
-    let raw_q = req.uri().query().unwrap_or("");
-    let colormap_prefers_image = {
-        let mut parts = req.uri().path().trim_matches('/').split('/').filter(|s| !s.is_empty());
-        matches!((parts.next(), parts.next(), parts.next()), (Some("colorMaps"), Some(_), None))
-            && html::explicit_format(raw_q).is_none()
-            && accept_hdr.and_then(html::negotiate_colormap_accept).is_some()
+    let as_page = if offers_page {
+        let accept_hdr = req.headers().get(hyper::header::ACCEPT).and_then(|v| v.to_str().ok());
+        let raw_q = req.uri().query().unwrap_or("");
+        let colormap_prefers_image = {
+            let mut parts = req.uri().path().trim_matches('/').split('/').filter(|s| !s.is_empty());
+            matches!((parts.next(), parts.next(), parts.next()), (Some("colorMaps"), Some(_), None))
+                && html::explicit_format(raw_q).is_none()
+                && accept_hdr.and_then(html::negotiate_colormap_accept).is_some()
+        };
+        (!colormap_prefers_image && html::wants_html(raw_q, accept_hdr))
+            .then(|| (req.uri().path().to_string(), raw_q.to_string()))
+    } else {
+        None
     };
-    let as_page = (offers_page && !colormap_prefers_image && html::wants_html(raw_q, accept_hdr))
-        .then(|| (req.uri().path().to_string(), raw_q.to_string()));
     if as_page.is_some() {
         req.headers_mut().remove(IF_NONE_MATCH);
     }
+    let retry_headers = (is_get_or_head && !is_control_plane).then(|| {
+        let hdrs = req.headers();
+        std::array::from_fn::<Option<HeaderValue>, 6, _>(|i| hdrs.get(&RETRY_HEADER_NAMES[i]).cloned())
+    });
     let mut resp = Box::pin(handle_request_inner(engine.clone(), req, is_head)).await?;
     if resp.headers_mut().remove("x-cogzilla-retry").is_some()
-        && let Some((m, u, h)) = retry_head
+        && let Some(saved_headers) = retry_headers
     {
         engine.sync_tile_cache_epoch();
         let mut retry_req = Request::new(Full::new(Bytes::new()));
-        *retry_req.method_mut() = m;
-        *retry_req.uri_mut() = u;
-        *retry_req.headers_mut() = h;
+        *retry_req.method_mut() = req_method.clone();
+        *retry_req.uri_mut() = req_uri.clone();
+        for (name, val) in RETRY_HEADER_NAMES.into_iter().zip(saved_headers) {
+            if let Some(v) = val {
+                retry_req.headers_mut().insert(name, v);
+            }
+        }
         resp = Box::pin(handle_request_inner(engine.clone(), retry_req, is_head)).await?;
         resp.headers_mut().remove("x-cogzilla-retry");
     }
@@ -249,8 +269,15 @@ where
         html::append_vary_accept(resp.headers_mut());
     }
     let dur_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    if let Ok(hv) = HeaderValue::from_str(&format!("total;dur={dur_ms:.2}")) {
-        resp.headers_mut().insert(HeaderName::from_static("server-timing"), hv);
+    {
+        let mut st_buf = [0u8; 40];
+        let mut cur = std::io::Cursor::new(&mut st_buf[..]);
+        if std::io::Write::write_fmt(&mut cur, format_args!("total;dur={dur_ms:.2}")).is_ok() {
+            let n = cur.position() as usize;
+            if let Ok(hv) = HeaderValue::from_bytes(&st_buf[..n]) {
+                resp.headers_mut().insert(HeaderName::from_static("server-timing"), hv);
+            }
+        }
     }
     log_request(&req_id, &req_method, req_uri.path(), resp.status(), dur_ms);
     resp.headers_mut().insert(X_REQUEST_ID, req_id);
