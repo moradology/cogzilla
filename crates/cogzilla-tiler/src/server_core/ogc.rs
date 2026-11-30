@@ -36,16 +36,7 @@ pub fn build_ogc_tileset_json(
     minzoom: Option<u8>,
     maxzoom: Option<u8>,
 ) -> serde_json::Value {
-    let suffix = if !forwarded_prefix.is_empty() && !host.ends_with(forwarded_prefix) {
-        forwarded_prefix
-    } else {
-        ""
-    };
-    let origin = if host.starts_with("http://") || host.starts_with("https://") {
-        format!("{host}{suffix}")
-    } else {
-        format!("http://{host}{suffix}")
-    };
+    let origin = cogzilla_tms::normalize_http_origin_with_prefix(host, forwarded_prefix);
     let q_suffix = if raw_query.is_empty() {
         String::new()
     } else {
@@ -188,16 +179,7 @@ pub fn build_stac_render_entry(
     render_id: &str,
     render: &serde_json::Value,
 ) -> serde_json::Value {
-    let suffix = if !forwarded_prefix.is_empty() && !host.ends_with(forwarded_prefix) {
-        forwarded_prefix
-    } else {
-        ""
-    };
-    let origin = if host.starts_with("http://") || host.starts_with("https://") {
-        format!("{host}{suffix}")
-    } else {
-        format!("http://{host}{suffix}")
-    };
+    let origin = cogzilla_tms::normalize_http_origin_with_prefix(host, forwarded_prefix);
     let enc_url = percent_encode_component(stac_url);
     let enc_rid = percent_encode_component(render_id);
     let mut qs_parts = vec![format!("url={enc_url}")];

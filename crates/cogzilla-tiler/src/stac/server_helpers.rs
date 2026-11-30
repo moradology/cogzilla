@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use cogzilla_kernel::expr_vm::ExprProgram;
-use cogzilla_zonal::{StatsOptions, compute_f32_band_stats};
+use cogzilla_zonal::StatsOptions;
 use serde_json::{Map, Value, json};
 
 use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
@@ -18,17 +18,9 @@ use crate::stac::item::{
 };
 use crate::stac::multi_asset::le_bytes_to_f32_vec;
 
-pub(crate) fn normalize_http_origin(host: &str) -> String {
-    if host.starts_with("http://") || host.starts_with("https://") {
-        host.to_string()
-    } else {
-        format!("http://{host}")
-    }
-}
+pub(crate) use cogzilla_tms::normalize_http_origin;
 
-pub fn wgs84_boxes_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
-    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
-}
+pub use crate::geo::wgs84_bboxes_intersect as wgs84_boxes_intersect;
 
 pub fn aspect_preserving_dims(bbox: [f64; 4], max_size: u32) -> (u32, u32) {
     let dx = (bbox[2] - bbox[0]).abs();
@@ -196,16 +188,13 @@ pub fn build_zarr_tilejson(
 ) -> Value {
     let origin = normalize_http_origin(host);
     let qs = if raw_query.is_empty() { String::new() } else { format!("?{raw_query}") };
-    json!({
-        "tilejson": "3.0.0",
-        "name": item_id,
-        "version": "1.0.0",
-        "scheme": "xyz",
-        "tiles": [format!("{origin}/{stac_prefix}/tiles/{tms}/{{z}}/{{x}}/{{y}}{qs}")],
-        "minzoom": minz,
-        "maxzoom": maxz,
-        "bounds": wgs,
-        "center": [0.5 * (wgs[0] + wgs[2]), 0.5 * (wgs[1] + wgs[3]), minz],
+    cogzilla_tms::build_tilejson_3(&cogzilla_tms::TileJsonSpec {
+        name: Some(item_id),
+        version: "1.0.0",
+        tiles: vec![format!("{origin}/{stac_prefix}/tiles/{tms}/{{z}}/{{x}}/{{y}}{qs}")],
+        minzoom: i64::from(minz),
+        maxzoom: i64::from(maxz),
+        bounds: wgs,
     })
 }
 
@@ -258,11 +247,7 @@ pub fn raw_f32_planes_to_stats_map<S: CogBlockStore>(
 }
 
 fn empty_band_stats_entry(desc: &str, stats_opts: &StatsOptions) -> Value {
-    let mut empty = compute_f32_band_stats(&[], desc, stats_opts);
-    if let Some(o) = empty.as_object_mut() {
-        o.insert("area".into(), Value::Null);
-    }
-    empty
+    crate::zonal_native::empty_band_stats_json(desc, None, stats_opts)
 }
 
 pub fn empty_alg_stats_map(alg_name: &str, stats_opts: &StatsOptions) -> Value {

@@ -12,9 +12,9 @@ use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_raster::coverage::SampleGrid;
 use cogzilla_zonal::{
-    PolygonMask, StatsOptions, compute_exact_grid_polygon_stats_in_crs, compute_f32_band_stats,
+    PolygonMask, StatsOptions, compute_exact_grid_polygon_stats_in_crs,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::band_stats::compute_f32_band_stats_with_context;
 use crate::bbox::render_crs_bbox_style_with_ortho;
@@ -383,11 +383,10 @@ pub async fn compute_temporal_mask_stats_native(
     apply_unscale_for_cog: impl Fn(&mut RenderStyle, &[Arc<OpenedCog>]),
 ) -> Result<(Value, Vec<String>), TilerError> {
     if mask.is_empty() {
-        let mut empty = compute_f32_band_stats(&[], "b1", stats_opts);
-        if let Some(o) = empty.as_object_mut() {
-            o.insert("area".into(), Value::Null);
-        }
-        return Ok((json!({"b1": empty}), Vec::new()));
+        return Ok((
+            crate::zonal_native::empty_single_band_stats_json("b1", stats_opts),
+            Vec::new(),
+        ));
     }
     if bbox[2] <= bbox[0] {
         bbox[0] -= 1e-4;

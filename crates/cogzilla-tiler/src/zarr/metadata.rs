@@ -449,6 +449,7 @@ pub async fn build_zarr_coordinate_json<Z: ZarrStore>(
 
 /// Build the OGC Tilesets list JSON for `/zarr/tiles`.
 pub fn build_zarr_tileset_list_json(geo: &ZarrGeo, host: &str, raw_query: &str) -> Value {
+    let origin = cogzilla_tms::normalize_http_origin(host);
     let wgs84 = geo.wgs84_bounds();
     let qs = if raw_query.is_empty() {
         String::new()
@@ -470,12 +471,12 @@ pub fn build_zarr_tileset_list_json(geo: &ZarrGeo, host: &str, raw_query: &str) 
                 },
                 "links": [
                     {
-                        "href": format!("{host}/zarr/tiles/{}{qs}", tms.id),
+                        "href": format!("{origin}/zarr/tiles/{}{qs}", tms.id),
                         "rel": "self",
                         "type": "application/json",
                     },
                     {
-                        "href": format!("{host}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id),
+                        "href": format!("{origin}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id),
                         "rel": "item",
                         "templated": true,
                     },
@@ -493,6 +494,7 @@ pub fn build_zarr_tileset_json(
     host: &str,
     raw_query: &str,
 ) -> Value {
+    let origin = cogzilla_tms::normalize_http_origin(host);
     let wgs84 = geo.wgs84_bounds();
     let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);
     let limits: Vec<Value> = (minz..=maxz)
@@ -526,12 +528,12 @@ pub fn build_zarr_tileset_json(
         },
         "links": [
             {
-                "href": format!("{host}/zarr/tiles/{}{qs}", tms.id),
+                "href": format!("{origin}/zarr/tiles/{}{qs}", tms.id),
                 "rel": "self",
                 "type": "application/json",
             },
             {
-                "href": format!("{host}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id),
+                "href": format!("{origin}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id),
                 "rel": "item",
                 "templated": true,
             },
@@ -547,6 +549,7 @@ pub fn build_zarr_tilejson(
     host: &str,
     raw_query: &str,
 ) -> Value {
+    let origin = cogzilla_tms::normalize_http_origin(host);
     let wgs84 = geo.wgs84_bounds();
     let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);
     let qs = if raw_query.is_empty() {
@@ -554,63 +557,78 @@ pub fn build_zarr_tilejson(
     } else {
         format!("?{raw_query}")
     };
-    let tile_url = format!("{host}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id);
-    json!({
-        "tilejson": "3.0.0",
-        "name": var_name,
-        "version": "1.0.0",
-        "scheme": "xyz",
-        "tiles": [tile_url],
-        "minzoom": minz,
-        "maxzoom": maxz,
-        "bounds": wgs84,
-        "center": [0.5 * (wgs84[0] + wgs84[2]), 0.5 * (wgs84[1] + wgs84[3]), minz],
+    let tile_url = format!("{origin}/zarr/tiles/{}/{{z}}/{{x}}/{{y}}{qs}", tms.id);
+    cogzilla_tms::build_tilejson_3(&cogzilla_tms::TileJsonSpec {
+        name: Some(var_name),
+        version: "1.0.0",
+        tiles: vec![tile_url],
+        minzoom: i64::from(minz),
+        maxzoom: i64::from(maxz),
+        bounds: wgs84,
     })
 }
 
 /// Build a WMTS 1.0.0 Capabilities XML document for `/zarr/{tms}/WMTSCapabilities.xml`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_zarr_wmts_xml(
     tms: &TmsDef,
     geo: &ZarrGeo,
     var_name: &str,
     host: &str,
     raw_query: &str,
+    tile_format: &str,
+    tile_scale: u32,
+    use_epsg: bool,
 ) -> String {
+    let origin = cogzilla_tms::normalize_http_origin(host);
     let wgs84 = geo.wgs84_bounds();
     let (minz, maxz) = zoom_range_for_zarr_geo(tms, geo);
-    let qs_esc = raw_query.replace('&', "&amp;");
-    let tile_href = format!(
-        "{host}/zarr/tiles/{}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}.png?{qs_esc}",
+    let eff_fmt = if tile_format.is_empty() {
+        "png"
+    } else {
+        tile_format
+    };
+    let scale = tile_scale.clamp(1, 4);
+    let scale_str = if scale > 1 {
+        format!("@{scale}x")
+    } else {
+        String::new()
+    };
+    let tile_q = crate::server_core::parsing::filter_tile_template_query(raw_query);
+    let q_tile = if tile_q.is_empty() {
+        String::new()
+    } else {
+        format!("?{tile_q}")
+    };
+    let q_cap = if raw_query.is_empty() {
+        String::new()
+    } else {
+        format!("?{raw_query}")
+    };
+    let capabilities_url = format!("{origin}/zarr/{}/WMTSCapabilities.xml{q_cap}", tms.id);
+    let tile_base_url = format!("{origin}/zarr/tiles/{}", tms.id);
+    let tile_template = format!(
+        "{origin}/zarr/tiles/{}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}{scale_str}.{eff_fmt}{q_tile}",
         tms.id
     );
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<Capabilities xmlns="http://www.opengis.net/wmts/1.0" xmlns:ows="http://www.opengis.net/ows/1.1" version="1.0.0">
-  <Contents>
-    <Layer>
-      <ows:Title>{title}</ows:Title>
-      <ows:Identifier>{title}</ows:Identifier>
-      <ows:WGS84BoundingBox>
-        <ows:LowerCorner>{minx} {miny}</ows:LowerCorner>
-        <ows:UpperCorner>{maxx} {maxy}</ows:UpperCorner>
-      </ows:WGS84BoundingBox>
-      <Format>image/png</Format>
-      <TileMatrixSetLink><TileMatrixSet>{tms_id}</TileMatrixSet></TileMatrixSetLink>
-      <ResourceURL format="image/png" resourceType="tile" template="{tile_href}"/>
-    </Layer>
-    <TileMatrixSet>
-      <ows:Identifier>{tms_id}</ows:Identifier>
-      <ows:SupportedCRS>{crs_uri}</ows:SupportedCRS>
-      <!-- minzoom={minz} maxzoom={maxz} -->
-    </TileMatrixSet>
-  </Contents>
-</Capabilities>"#,
-        title = var_name,
-        minx = wgs84[0],
-        miny = wgs84[1],
-        maxx = wgs84[2],
-        maxy = wgs84[3],
-        tms_id = tms.id,
-        crs_uri = tms.crs_uri,
-    )
+    let layer = cogzilla_tms::WmtsLayerSpec {
+        title: var_name,
+        identifier: var_name,
+        style_id: "default",
+        style_title: None,
+        bounds: wgs84,
+        tms_id: tms.id,
+        minzoom: minz,
+        maxzoom: maxz,
+        media_type: cogzilla_tms::wmts_media_type(eff_fmt),
+        tile_template,
+    };
+    cogzilla_tms::build_wmts_capabilities_xml(&cogzilla_tms::WmtsCapabilitiesSpec {
+        service_title: var_name,
+        capabilities_url: &capabilities_url,
+        tile_base_url: &tile_base_url,
+        tile_scale: scale,
+        use_epsg,
+        layers: &[layer],
+    })
 }

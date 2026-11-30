@@ -34,12 +34,9 @@ pub fn build_wmts_xml(
     }
     let tile_format = query_value(pairs, "tile_format").unwrap_or("png");
     let media_type = match tile_format {
-        "png" | "pngraw" => "image/png",
-        "jpeg" => "image/jpeg",
-        "jpg" => "image/jpg",
-        "webp" => "image/webp",
-        "npy" => "application/x-binary",
-        "tif" | "tiff" => "image/tiff; application=geotiff",
+        "png" | "pngraw" | "jpeg" | "jpg" | "webp" | "npy" | "tif" | "tiff" => {
+            cogzilla_tms::wmts_media_type(tile_format)
+        }
         "jp2" => {
             return Err(ParamError::BadRequest(format!(
                 "tile_format={tile_format} is not supported on pgSTAC routes (use png, pngraw, jpg, jpeg, webp, tif, tiff or npy)"
@@ -210,21 +207,20 @@ pub fn build_tilejson_doc(
         Some(f) if !f.is_empty() => format!(".{f}"),
         _ => String::new(),
     };
-    let tiles = format!("{host}{base}/tiles/{tms}/{{z}}/{{x}}/{{y}}{ext}?{}", qs.join("&"));
-    let mut out = serde_json::Map::new();
-    out.insert("tilejson".into(), json!("3.0.0"));
-    out.insert("version".into(), json!("1.0.0"));
-    out.insert("scheme".into(), json!("xyz"));
-    out.insert("tiles".into(), json!([tiles]));
-    out.insert("minzoom".into(), json!(minzoom));
-    out.insert("maxzoom".into(), json!(maxzoom));
-    out.insert("bounds".into(), json!(bounds));
-    out.insert(
-        "center".into(),
-        json!([(bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0, minzoom]),
-    );
-    out.insert("raster_layers".into(), json!({}));
-    Value::Object(out)
+    let origin = cogzilla_tms::normalize_http_origin(host);
+    let tiles = format!("{origin}{base}/tiles/{tms}/{{z}}/{{x}}/{{y}}{ext}?{}", qs.join("&"));
+    let mut out = cogzilla_tms::build_tilejson_3(&cogzilla_tms::TileJsonSpec {
+        name: None,
+        version: "1.0.0",
+        tiles: vec![tiles],
+        minzoom,
+        maxzoom,
+        bounds,
+    });
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("raster_layers".into(), json!({}));
+    }
+    out
 }
 
 /// Build the JSON body for `GET {base}/info`.

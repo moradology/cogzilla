@@ -577,11 +577,7 @@ pub fn apply_tilejson_overrides(
     tms: &str,
     raw_query: &str,
 ) {
-    let origin = if host.starts_with("http://") || host.starts_with("https://") {
-        host.to_string()
-    } else {
-        format!("http://{host}")
-    };
+    let origin = cogzilla_tms::normalize_http_origin(host);
     let filtered_query: String = raw_query
         .split('&')
         .filter(|pair| {

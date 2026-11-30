@@ -273,21 +273,22 @@ fn assert_closed_ring(poly: &Value) -> &Vec<Value> { let r = poly["coordinates"]
     let xml = body(resp);
     for needle in [
         "<ows:Identifier>abc_WebMercatorQuad_rgb</ows:Identifier>",
-        r#"template="http://example.test/searches/abc/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.jpg?assets=visual" />"#,
+        r#"template="http://example.test/searches/abc/tiles/WebMercatorQuad/{TileMatrix}/{TileCol}/{TileRow}.jpg?assets=visual"/>"#,
         "<TileMatrix>7</TileMatrix>",
         "<ows:Identifier>abc_WebMercatorQuad_default</ows:Identifier>",
-        r#"{TileRow}.jpg?assets=visual&amp;rescale=0%2C255" />"#,
+        r#"{TileRow}.jpg?assets=visual&amp;rescale=0%2C255"/>"#,
         "<TileMatrix>9</TileMatrix>",
         "<MinTileRow>177</MinTileRow>",
         "<ows:LowerCorner>5.0 43.5</ows:LowerCorner>",
         "<ows:SupportedCRS>http://www.opengis.net/def/crs/EPSG/0/3857</ows:SupportedCRS>",
-        "<ScaleDenominator>559082264.0287178</ScaleDenominator>",
-        "<ScaleDenominator>33.323899747652874</ScaleDenominator>",
+        "<ows:Identifier>7</ows:Identifier>",
+        "<ows:Identifier>9</ows:Identifier>",
         "WMTSCapabilities.xml?assets=visual&amp;rescale=0,255&amp;tilesize=512",
     ] {
         assert!(xml.contains(needle), "missing {needle}");
     }
-    assert_eq!((xml.matches("<Layer>").count(), xml.matches("<Format>image/jpg</Format>").count()), (2, 2));
+    assert!(!xml.contains("<ows:Identifier>0</ows:Identifier>"), "TileMatrix zoom range should align with TileMatrixSetLimits (7..=9)");
+    assert_eq!((xml.matches("<Layer>").count(), xml.matches("<Format>image/jpeg</Format>").count()), (2, 2));
     assert_eq!(wmts(&ctx, "/searches/abc", WmtsSource { default_layers: Vec::new(), ..source() }, &[]).status(), StatusCode::BAD_REQUEST);
     for (q, want) in [
         ("tile_format=nope", StatusCode::UNPROCESSABLE_ENTITY),

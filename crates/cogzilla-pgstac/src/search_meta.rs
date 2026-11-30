@@ -310,24 +310,44 @@ pub fn collection_metadata(id: &str, collection: &Value, bbox: Option<Vec<f64>>)
     Value::Object(metadata)
 }
 
-/// Rows and columns of Web Mercator tiles that touch `bounds` at zoom `z`.
+/// Rows and columns of Web Mercator tiles that touch `bounds` at zoom `z`,
+/// handling antimeridian-crossing bounds via `cogzilla-tms`.
 pub fn tile_limits(z: i64, bounds: [f64; 4]) -> Value {
+    if let Ok(zu8) = u8::try_from(z)
+        && let Some(tms) = cogzilla_tms::lookup_tms("WebMercatorQuad")
+        && let Some(m) = tms.matrix(zu8)
+    {
+        let (min_col, max_col, min_row, max_row) = tms.tile_limits_for_wgs84_bounds(m, bounds);
+        return json!({
+            "tileMatrix": m.id,
+            "minTileRow": min_row,
+            "maxTileRow": max_row,
+            "minTileCol": min_col,
+            "maxTileCol": max_col,
+        });
+    }
     const EPS: f64 = 1e-11;
     const MAX_LAT: f64 = cogzilla_proj::WEB_MERCATOR_MAX_LAT;
-    let n = (1u64 << z) as f64;
-    let last = (1u64 << z) - 1;
+    let z_clamped = z.clamp(0, 30) as u32;
+    let n = (1u64 << z_clamped) as f64;
+    let last = (1u64 << z_clamped) - 1;
     let col = |lon: f64| (((lon + 180.0) / 360.0 * n).floor().max(0.0) as u64).min(last);
     let row = |lat: f64| {
         let lat = lat.clamp(-MAX_LAT, MAX_LAT).to_radians();
         let y = (1.0 - lat.tan().asinh() / std::f64::consts::PI) / 2.0 * n;
         (y.floor().max(0.0) as u64).min(last)
     };
+    let (min_col, max_col) = if bounds[0] > bounds[2] {
+        (0, last)
+    } else {
+        (col(bounds[0]), col(bounds[2] - EPS))
+    };
     json!({
         "tileMatrix": z.to_string(),
         "minTileRow": row(bounds[3]),
         "maxTileRow": row(bounds[1] + EPS),
-        "minTileCol": col(bounds[0]),
-        "maxTileCol": col(bounds[2] - EPS),
+        "minTileCol": min_col,
+        "maxTileCol": max_col,
     })
 }
 
@@ -353,99 +373,53 @@ pub fn render_wmts_xml(
     layers: &[(String, String, (i64, i64))],
 ) -> String {
     const TMS: &str = "WebMercatorQuad";
-    let this_url = xml_escape(&if raw_query.is_empty() {
-        format!("{host}{base}/WMTSCapabilities.xml")
+    let origin = cogzilla_tms::normalize_http_origin(host);
+    let this_url = if raw_query.is_empty() {
+        format!("{origin}{base}/WMTSCapabilities.xml")
     } else {
-        format!("{host}{base}/WMTSCapabilities.xml?{raw_query}")
-    });
-    let operation = |name: &str| {
-        format!(
-            r#"        <ows:Operation name="{name}">
-            <ows:DCP>
-                <ows:HTTP>
-                    <ows:Get xlink:href="{this_url}">
-                        <ows:Constraint name="GetEncoding">
-                            <ows:AllowedValues>
-                                <ows:Value>RESTful</ows:Value>
-                            </ows:AllowedValues>
-                        </ows:Constraint>
-                    </ows:Get>
-                </ows:HTTP>
-            </ows:DCP>
-        </ows:Operation>
-"#
-        )
+        format!("{origin}{base}/WMTSCapabilities.xml?{raw_query}")
     };
-    let mut xml = String::with_capacity(16 * 1024);
-    xml.push_str(r#"<Capabilities xmlns="http://www.opengis.net/wmts/1.0" xmlns:ows="http://www.opengis.net/ows/1.1" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:gml="http://www.opengis.net/gml" xsi:schemaLocation="http://www.opengis.net/wmts/1.0 http://schemas.opengis.net/wmts/1.0/wmtsGetCapabilities_response.xsd" version="1.0.0">
-    <ows:ServiceIdentification>
-        <ows:Title>Web Map Tile Service by TiTiler</ows:Title>
-        <ows:ServiceType>OGC WMTS</ows:ServiceType>
-        <ows:ServiceTypeVersion>1.0.0</ows:ServiceTypeVersion>
-    </ows:ServiceIdentification>
-    <ows:ServiceProvider>
-        <ows:ProviderName>TiTiler</ows:ProviderName>
-        <ows:ProviderSite xlink:href="https://developmentseed.org/titiler/"/>
-        <ows:ServiceContact/>
-    </ows:ServiceProvider>
-    <ows:OperationsMetadata>
-"#);
-    xml.push_str(&operation("GetCapabilities"));
-    xml.push_str(&operation("GetTile"));
-    xml.push_str("    </ows:OperationsMetadata>\n    <Contents>\n");
-    let [w, s, e, n] = bounds;
-    for (name, qs, (minzoom, maxzoom)) in layers {
-        let id = xml_escape(&format!("{title}_{TMS}_{name}"));
-        let template = xml_escape(&if qs.is_empty() {
-            format!("{host}{base}/tiles/{TMS}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}.{tile_format}")
-        } else {
-            format!("{host}{base}/tiles/{TMS}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}.{tile_format}?{qs}")
-        });
-        xml.push_str(&format!(
-            r#"        <Layer>
-            <ows:Title>{id}</ows:Title>
-            <ows:Identifier>{id}</ows:Identifier>
-            <ows:WGS84BoundingBox crs="urn:ogc:def:crs:OGC:2:84">
-                <ows:LowerCorner>{} {}</ows:LowerCorner>
-                <ows:UpperCorner>{} {}</ows:UpperCorner>
-            </ows:WGS84BoundingBox>
-            <Style isDefault="true">
-                <ows:Title>{id}</ows:Title>
-                <ows:Identifier>{id}</ows:Identifier>
-            </Style>
-            <Format>{media_type}</Format>
-            <TileMatrixSetLink>
-                <TileMatrixSet>{TMS}</TileMatrixSet>
-                <TileMatrixSetLimits>
-"#,
-            python_float(w), python_float(s), python_float(e), python_float(n)
-        ));
-        for z in (*minzoom).clamp(0, 30)..=(*maxzoom).clamp(0, 30) {
-            let l = tile_limits(z, bounds);
-            xml.push_str(&format!(
-                "                    <TileMatrixLimits>\n                        <TileMatrix>{z}</TileMatrix>\n                        <MinTileRow>{}</MinTileRow>\n                        <MaxTileRow>{}</MaxTileRow>\n                        <MinTileCol>{}</MinTileCol>\n                        <MaxTileCol>{}</MaxTileCol>\n                    </TileMatrixLimits>\n",
-                l["minTileRow"], l["maxTileRow"], l["minTileCol"], l["maxTileCol"]
-            ));
-        }
-        xml.push_str(&format!(
-            "                </TileMatrixSetLimits>\n            </TileMatrixSetLink>\n            <ResourceURL format=\"{media_type}\" resourceType=\"tile\" template=\"{template}\" />\n        </Layer>\n"
-        ));
-    }
-    let crs = if use_epsg { "EPSG:3857" } else { "http://www.opengis.net/def/crs/EPSG/0/3857" };
-    xml.push_str(&format!(
-        "        <TileMatrixSet>\n            <ows:Identifier>{TMS}</ows:Identifier>\n            <ows:SupportedCRS>{crs}</ows:SupportedCRS>\n"
-    ));
-    for z in 0..=24u32 {
-        let side = 1u64 << z;
-        xml.push_str(&format!(
-            "            <TileMatrix>\n                <ows:Identifier>{z}</ows:Identifier>\n                <ScaleDenominator>{}</ScaleDenominator>\n                <TopLeftCorner>-20037508.342789244 20037508.342789244</TopLeftCorner>\n                <TileWidth>256</TileWidth>\n                <TileHeight>256</TileHeight>\n                <MatrixWidth>{side}</MatrixWidth>\n                <MatrixHeight>{side}</MatrixHeight>\n            </TileMatrix>\n",
-            python_float(559_082_264.028_717_8 / side as f64)
-        ));
-    }
-    xml.push_str(&format!(
-        "        </TileMatrixSet>\n    </Contents>\n    <ServiceMetadataURL xlink:href=\"{this_url}\" />\n</Capabilities>"
-    ));
-    xml
+    let eff_media = if media_type == "image/jpg" {
+        "image/jpeg"
+    } else {
+        media_type
+    };
+    let layer_ids: Vec<String> = layers
+        .iter()
+        .map(|(name, _, _)| format!("{title}_{TMS}_{name}"))
+        .collect();
+    let layer_specs: Vec<cogzilla_tms::WmtsLayerSpec<'_>> = layers
+        .iter()
+        .zip(&layer_ids)
+        .map(|((_, qs, (minzoom, maxzoom)), id)| {
+            let tile_template = if qs.is_empty() {
+                format!("{origin}{base}/tiles/{TMS}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}.{tile_format}")
+            } else {
+                format!("{origin}{base}/tiles/{TMS}/{{TileMatrix}}/{{TileCol}}/{{TileRow}}.{tile_format}?{qs}")
+            };
+            cogzilla_tms::WmtsLayerSpec {
+                title: id.as_str(),
+                identifier: id.as_str(),
+                style_id: id.as_str(),
+                style_title: Some(id.as_str()),
+                bounds,
+                tms_id: TMS,
+                minzoom: (*minzoom).clamp(0, 24) as u8,
+                maxzoom: (*maxzoom).clamp(0, 24) as u8,
+                media_type: eff_media,
+                tile_template,
+            }
+        })
+        .collect();
+
+    cogzilla_tms::build_wmts_capabilities_xml(&cogzilla_tms::WmtsCapabilitiesSpec {
+        service_title: "Web Map Tile Service by TiTiler",
+        capabilities_url: &this_url,
+        tile_base_url: &this_url,
+        tile_scale: 1,
+        use_epsg,
+        layers: &layer_specs,
+    })
 }
 
 /// Build the pgSTAC search and metadata objects for `/collections/{id}`, matching titiler-pgstac.

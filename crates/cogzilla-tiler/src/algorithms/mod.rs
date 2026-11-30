@@ -414,11 +414,7 @@ pub fn supported_algorithms_display() -> String {
 
 /// TiTiler 2.4 `AlgorithmFactory` `GET /algorithms` response.
 pub fn list_algorithms_json(host: &str) -> Value {
-    let origin = if host.starts_with("http://") || host.starts_with("https://") {
-        host.trim_end_matches('/').to_string()
-    } else {
-        format!("http://{}", host.trim_end_matches('/'))
-    };
+    let origin = cogzilla_tms::normalize_http_origin(host);
     let algorithms: Vec<Value> = ALGORITHMS
         .iter()
         .map(|def| {
