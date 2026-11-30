@@ -42,11 +42,8 @@ where
     if is_zarr_uri(&lower) {
         return inspect_zarr(&store, uri, opts).await;
     }
-    if lower.ends_with(".json")
-        && !lower.ends_with("zarr.json")
-        && let Ok(stac) = inspect_stac_item(&store, uri).await
-    {
-        return Ok(stac);
+    if lower.ends_with(".json") && !lower.ends_with("zarr.json") {
+        return inspect_stac_item(&store, uri).await;
     }
     inspect_cog(store, uri).await
 }
@@ -153,13 +150,35 @@ where
     let info = build_zarr_asset_info_value(&opened);
     let width = info.get("width").and_then(Value::as_u64).unwrap_or(0);
     let height = info.get("height").and_then(Value::as_u64).unwrap_or(0);
+    let time_steps = extract_zarr_time_steps(&info);
     Ok(json!({
         "kind": "zarr",
         "uri": uri,
         "width": width,
         "height": height,
+        "time_steps": time_steps,
         "info": info,
     }))
+}
+
+fn extract_zarr_time_steps(info: &Value) -> u64 {
+    info.get("time_steps")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            info.get("non_spatial_dimensions")
+                .and_then(Value::as_array)
+                .and_then(|dims| {
+                    dims.iter().find(|d| {
+                        d.get("name").and_then(Value::as_str).is_some_and(|n| {
+                            let lc = n.to_ascii_lowercase();
+                            lc == "time" || lc == "t"
+                        })
+                    })
+                })
+                .and_then(|d| d.get("size"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        })
 }
 
 async fn inspect_stac_item<S: ByteStore>(store: &S, uri: &str) -> Result<Value, MlError> {
@@ -249,6 +268,8 @@ async fn inspect_parquet<S: ByteStore>(store: &S, uri: &str) -> Result<Value, Ml
     let temporal_span = meta.leaf_by_path(&["datetime"]).and_then(|dt_leaf| {
         let mut min_s: Option<String> = None;
         let mut max_s: Option<String> = None;
+        let mut min_i: Option<i64> = None;
+        let mut max_i: Option<i64> = None;
         let order = meta.column_order(dt_leaf.leaf_index);
         for rg in &meta.row_groups {
             let st = rg
@@ -267,15 +288,14 @@ async fn inspect_parquet<S: ByteStore>(store: &S, uri: &str) -> Result<Value, Ml
                         _ => hi.to_string(),
                     });
                 } else if let Some((lo, hi)) = st.min_max_i64(dt_leaf, order) {
-                    let lo_s = lo.to_string();
-                    let hi_s = hi.to_string();
-                    min_s = Some(min_s.map_or(lo_s.clone(), |c| c.min(lo_s)));
-                    max_s = Some(max_s.map_or(hi_s.clone(), |c| c.max(hi_s)));
+                    min_i = Some(min_i.map_or(lo, |c| c.min(lo)));
+                    max_i = Some(max_i.map_or(hi, |c| c.max(hi)));
                 }
             }
         }
-        match (min_s, max_s) {
-            (Some(a), Some(b)) => Some(json!([a, b])),
+        match (min_s, max_s, min_i, max_i) {
+            (Some(a), Some(b), _, _) => Some(json!([a, b])),
+            (_, _, Some(a), Some(b)) => Some(json!([a.to_string(), b.to_string()])),
             _ => None,
         }
     });
@@ -337,7 +357,14 @@ pub fn format_inspect_human(val: &Value) -> String {
         "zarr" => {
             let w = val.get("width").and_then(Value::as_u64).unwrap_or(0);
             let h = val.get("height").and_then(Value::as_u64).unwrap_or(0);
-            let t = val.get("time_steps").and_then(Value::as_u64).unwrap_or(0);
+            let t = val
+                .get("time_steps")
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| {
+                    val.get("info")
+                        .map(extract_zarr_time_steps)
+                        .unwrap_or(0)
+                });
             out.push_str(&format!("Grid:    {w} x {h} (time_steps={t})\n"));
         }
         _ => {
@@ -346,4 +373,93 @@ pub fn format_inspect_human(val: &Value) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_parquet::writer::{
+        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+        encode_wkb_bbox_polygon, write_geoparquet,
+    };
+
+    #[test]
+    fn format_inspect_human_reads_zarr_time_steps_from_nested_info() {
+        let v_nested = json!({
+            "kind": "zarr",
+            "uri": "mem://cube.zarr",
+            "width": 128,
+            "height": 64,
+            "info": {
+                "time_steps": 12
+            }
+        });
+        let s1 = format_inspect_human(&v_nested);
+        assert!(s1.contains("time_steps=12"), "unexpected output: {s1}");
+
+        let v_dims = json!({
+            "kind": "zarr",
+            "uri": "mem://cube.zarr",
+            "width": 128,
+            "height": 64,
+            "info": {
+                "non_spatial_dimensions": [
+                    { "axis": 0, "name": "time", "size": 24 }
+                ]
+            }
+        });
+        let s2 = format_inspect_human(&v_dims);
+        assert!(s2.contains("time_steps=24"), "unexpected output: {s2}");
+    }
+
+    #[tokio::test]
+    async fn inspect_parquet_temporal_span_compares_i64_numerically() {
+        let bb = [-122.5, 37.7, -122.4, 37.8];
+        // Two row groups (max_row_group_rows = 1) with values 9 and 100:
+        // lexicographic string comparison would wrongly say min="100", max="9".
+        let cols = vec![
+            WriteColumn::required("datetime", WriteColumnData::Int64(vec![Some(9), Some(100)])),
+            WriteColumn::required("bbox", WriteColumnData::BboxStruct(vec![bb, bb])),
+            WriteColumn::required(
+                "geometry",
+                WriteColumnData::Binary(vec![
+                    Some(encode_wkb_bbox_polygon(bb)),
+                    Some(encode_wkb_bbox_polygon(bb)),
+                ]),
+            ),
+        ];
+        let geo = GeoParquetV11Spec {
+            primary_column: "geometry".into(),
+            geometry_types: vec!["Polygon".into()],
+            bbox: Some(bb),
+            bbox_column: Some("bbox".into()),
+            crs: None,
+        };
+        let opts = ParquetWriterOptions {
+            row_group_size: 1,
+            ..Default::default()
+        };
+        let parquet_bytes = write_geoparquet(&cols, &geo, opts).unwrap();
+
+        let store = MemoryByteStore::new();
+        store.insert("mem://ts.parquet", parquet_bytes);
+        let val = inspect_uri_with_store(store, "mem://ts.parquet", &InspectOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(val["temporal_span"], json!(["9", "100"]));
+    }
+
+    #[tokio::test]
+    async fn inspect_surfaces_stac_item_errors_instead_of_falling_through_to_cog() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://broken_item.json", b"{not valid json".to_vec());
+        let err = inspect_uri_with_store(store, "mem://broken_item.json", &InspectOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MlError::Json(_)),
+            "expected JSON error from inspect_stac_item, got: {err:?}"
+        );
+    }
 }

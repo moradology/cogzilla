@@ -1,16 +1,18 @@
 //! `cogzilla-ml sample` — stratified, deterministic, 64-bit Morton-ordered `GeoBox` patch
 //! manifest generator (`GeoParquet v1.1` or `JSONL`).
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cogzilla_catalog::cql2::Cql2Filter;
+use cogzilla_catalog::cql2::{
+    Cql2Filter, PruneDecision, RowValue, parse_rfc3339_to_utc_ns, scale_ts_to_ns,
+};
 use cogzilla_io::{ByteStore, TileByteReq};
 use cogzilla_parquet::{
-    SPECULATIVE_FOOTER_BYTES, decode_row_group_leaves, find_bbox_cols, footer_tail_range,
-    is_geoparquet_path, parse_footer_with_fetch, parse_geo_metadata, plan_row_group_leaves,
+    DecodedColumn, LeafColumn, SPECULATIVE_FOOTER_BYTES, TypedValues, decode_row_group_leaves,
+    find_bbox_cols, footer_tail_range, is_geoparquet_path, parse_footer_with_fetch,
+    parse_geo_metadata, plan_row_group_leaves,
 };
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
@@ -136,11 +138,29 @@ where
         let ctx = Arc::new(TilerContext::new(store.clone(), 16 * 1024 * 1024));
         let reader = CogReader::open(ctx, &cfg.catalog).await?;
         let info = reader.info();
-        vec![SampleScene {
+        let scene = SampleScene {
             id: cfg.catalog.clone(),
             bbox: info.bounds_wgs84,
             timestamp: None,
-        }]
+        };
+        if let Some(ref cql2) = parsed_cql2 {
+            for prop in cql2.referenced_properties() {
+                if !matches!(prop.as_str(), "id" | "bbox" | "geometry") {
+                    return Err(MlError::InvalidArgument(format!(
+                        "--filter references property {prop:?} which is unavailable for direct COG input {:?}",
+                        cfg.catalog
+                    )));
+                }
+            }
+            let matched = cql2.eval_row(&|prop| match prop {
+                "id" => Some(RowValue::Str(scene.id.clone())),
+                "bbox" | "geometry" => Some(RowValue::Bbox(scene.bbox)),
+                _ => None,
+            });
+            if matched { vec![scene] } else { Vec::new() }
+        } else {
+            vec![scene]
+        }
     };
 
     if scenes.is_empty() {
@@ -266,9 +286,7 @@ where
                 }
             }
 
-            let mut hasher = DefaultHasher::new();
-            matching_scenes[0].hash(&mut hasher);
-            let scene_cluster = hasher.finish();
+            let scene_cluster = stable_scene_hash(&matching_scenes[0]);
             let sort_key = patch_morton_key(epsg, scene_cluster, g_col, g_row_top);
 
             candidates.push((
@@ -308,7 +326,7 @@ where
     // 6. Sort along 64-bit Morton Z-order curve for downstream L1/L2 cache hit rates.
     candidates.sort_by_key(|(k, _)| *k);
 
-    let mut patches: Vec<ManifestPatch> = candidates
+    let patches: Vec<ManifestPatch> = candidates
         .into_iter()
         .enumerate()
         .map(|(i, (_, mut p))| {
@@ -320,9 +338,19 @@ where
     if let Some(ref out_path) = cfg.out {
         write_manifest(out_path, &patches)?;
     }
-    // Keep clippy happy on mutable binding
-    let _ = &mut patches;
     Ok(patches)
+}
+
+/// Deterministic, toolchain-independent 64-bit FNV-1a hash for scene-id clustering
+/// in the Morton sort key.
+#[inline]
+pub fn stable_scene_hash(scene_id: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in scene_id.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn resolve_target_epsg(crs_spec: &str, lon: f64, lat: f64) -> Result<u16, MlError> {
@@ -343,7 +371,7 @@ async fn read_catalog_scenes<S: ByteStore>(
     store: &S,
     uri: &str,
     query_bbox: Option<[f64; 4]>,
-    _cql2: Option<&Cql2Filter>,
+    cql2: Option<&Cql2Filter>,
 ) -> Result<Vec<SampleScene>, MlError> {
     let total_size = store
         .get_size(uri)
@@ -378,6 +406,42 @@ async fn read_catalog_scenes<S: ByteStore>(
         .leaf_by_path(&["datetime"])
         .or_else(|| meta.leaf_by_path(&["timestamp"]));
 
+    // Map CQL2 property names to Parquet leaf indices.
+    let mut prop_leaves: HashMap<String, usize> = HashMap::new();
+    for leaf in &meta.leaves {
+        if leaf.path.len() == 1 {
+            prop_leaves.insert(leaf.path[0].clone(), leaf.leaf_index);
+            prop_leaves.insert(format!("properties.{}", leaf.path[0]), leaf.leaf_index);
+        } else if leaf.path.len() == 2 && leaf.path[0] == "properties" {
+            prop_leaves.insert(leaf.path[1].clone(), leaf.leaf_index);
+            prop_leaves.insert(format!("properties.{}", leaf.path[1]), leaf.leaf_index);
+        }
+        prop_leaves.insert(leaf.path.join("."), leaf.leaf_index);
+    }
+    if let Some(dt) = dt_leaf {
+        prop_leaves.entry("datetime".into()).or_insert(dt.leaf_index);
+        prop_leaves.entry("timestamp".into()).or_insert(dt.leaf_index);
+    }
+    if let Some(idl) = id_leaf {
+        prop_leaves.entry("id".into()).or_insert(idl.leaf_index);
+    }
+
+    // Validate that every CQL2-referenced property can be evaluated against this catalog.
+    let mut cql_prop_leaves: Vec<(String, usize)> = Vec::new();
+    if let Some(filter) = cql2 {
+        for prop in filter.referenced_properties() {
+            if matches!(prop.as_str(), "bbox" | "geometry") {
+                continue;
+            }
+            let Some(&li) = prop_leaves.get(prop) else {
+                return Err(MlError::InvalidArgument(format!(
+                    "--filter references property {prop:?} which is not present in catalog {uri:?}"
+                )));
+            };
+            cql_prop_leaves.push((prop.clone(), li));
+        }
+    }
+
     let mut scenes = Vec::new();
     for (rg_idx, rg) in meta.row_groups.iter().enumerate() {
         // Row-group bbox pruning!
@@ -388,18 +452,48 @@ async fn read_catalog_scenes<S: ByteStore>(
         {
             continue;
         }
+        // Row-group CQL2 statistics pruning!
+        if let Some(filter) = cql2
+            && filter.prune_row_group(&meta, rg, &|prop| prop_leaves.get(prop).copied())
+                == PruneDecision::DefiniteSkip
+        {
+            continue;
+        }
 
-        let mut leaves = vec![
+        let mut leaf_set = HashSet::new();
+        let mut leaves = Vec::new();
+        for li in [
             bbox_cols.xmin,
             bbox_cols.ymin,
             bbox_cols.xmax,
             bbox_cols.ymax,
-        ];
-        if let Some(l) = id_leaf {
+        ] {
+            if leaf_set.insert(li) {
+                leaves.push(li);
+            }
+        }
+        if let Some(l) = id_leaf
+            && leaf_set.insert(l.leaf_index)
+        {
             leaves.push(l.leaf_index);
         }
-        if let Some(l) = dt_leaf {
+        if let Some(l) = dt_leaf
+            && leaf_set.insert(l.leaf_index)
+        {
             leaves.push(l.leaf_index);
+        }
+        for &(_, li) in &cql_prop_leaves {
+            if leaf_set.insert(li) {
+                leaves.push(li);
+            }
+        }
+        for &li in &leaves {
+            if li >= rg.columns.len() {
+                return Err(MlError::InvalidArgument(format!(
+                    "catalog {uri:?} row group {rg_idx} missing column {li} (only {} columns)",
+                    rg.columns.len()
+                )));
+            }
         }
         let planned = plan_row_group_leaves(&meta, rg_idx, total_size, &leaves)?;
         let reqs: Vec<TileByteReq> = planned
@@ -419,8 +513,23 @@ async fn read_catalog_scenes<S: ByteStore>(
         let fetched = store.get_ranges(uri, &reqs, 4).await?;
         let mut cols = decode_row_group_leaves(&meta, rg_idx, &planned, &fetched)?;
 
+        // Pre-decode CQL2 columns before consuming id/dt leaves from `cols`.
+        let mut cql_cols: HashMap<String, Vec<RowValue>> = HashMap::new();
+        for (prop, li) in &cql_prop_leaves {
+            let dc = cols.get(li).ok_or_else(|| {
+                MlError::InvalidArgument(format!(
+                    "missing decoded column for --filter property {prop:?}"
+                ))
+            })?;
+            let leaf = meta.leaves.get(*li).ok_or_else(|| {
+                MlError::InvalidArgument(format!("missing leaf metadata for column {li}"))
+            })?;
+            let vals = decoded_column_to_row_values(dc, leaf)?;
+            cql_cols.insert(prop.clone(), vals);
+        }
+
         let take_f64 = |li: usize,
-                        map: &mut std::collections::HashMap<usize, cogzilla_parquet::DecodedColumn>|
+                        map: &mut HashMap<usize, DecodedColumn>|
          -> Result<Vec<Option<f64>>, MlError> {
             let dc = map
                 .remove(&li)
@@ -431,16 +540,42 @@ async fn read_catalog_scenes<S: ByteStore>(
         let ymins = take_f64(bbox_cols.ymin, &mut cols)?;
         let xmaxs = take_f64(bbox_cols.xmax, &mut cols)?;
         let ymaxs = take_f64(bbox_cols.ymax, &mut cols)?;
+        let n_rows = xmins.len();
+        if ymins.len() != n_rows || xmaxs.len() != n_rows || ymaxs.len() != n_rows {
+            return Err(MlError::InvalidArgument(format!(
+                "catalog {uri:?} row group {rg_idx} has mismatched bbox column lengths"
+            )));
+        }
         let ids = match id_leaf.and_then(|l| cols.remove(&l.leaf_index)) {
             Some(dc) => dc.into_flat_strings()?,
-            None => vec![None; xmins.len()],
+            None => vec![None; n_rows],
         };
+        if ids.len() != n_rows {
+            return Err(MlError::InvalidArgument(format!(
+                "catalog {uri:?} row group {rg_idx} id column length {} != {n_rows}",
+                ids.len()
+            )));
+        }
         let dts = match dt_leaf.and_then(|l| cols.remove(&l.leaf_index)) {
-            Some(dc) => dc.into_flat_strings().unwrap_or_else(|_| vec![None; xmins.len()]),
-            None => vec![None; xmins.len()],
+            Some(dc) => dc.into_flat_strings().unwrap_or_else(|_| vec![None; n_rows]),
+            None => vec![None; n_rows],
         };
+        if dts.len() != n_rows {
+            return Err(MlError::InvalidArgument(format!(
+                "catalog {uri:?} row group {rg_idx} datetime column length {} != {n_rows}",
+                dts.len()
+            )));
+        }
+        for (prop, vals) in &cql_cols {
+            if vals.len() != n_rows {
+                return Err(MlError::InvalidArgument(format!(
+                    "catalog {uri:?} row group {rg_idx} property {prop:?} length {} != {n_rows}",
+                    vals.len()
+                )));
+            }
+        }
 
-        for i in 0..xmins.len() {
+        for i in 0..n_rows {
             let (Some(x0), Some(y0), Some(x1), Some(y1)) = (xmins[i], ymins[i], xmaxs[i], ymaxs[i])
             else {
                 continue;
@@ -450,6 +585,17 @@ async fn read_catalog_scenes<S: ByteStore>(
                 && !bboxes_intersect(bb, qb)
             {
                 continue;
+            }
+            if let Some(filter) = cql2 {
+                let matched = filter.eval_row(&|prop| {
+                    if matches!(prop, "bbox" | "geometry") {
+                        return Some(RowValue::Bbox(bb));
+                    }
+                    cql_cols.get(prop).and_then(|col| col.get(i)).cloned()
+                });
+                if !matched {
+                    continue;
+                }
             }
             let id = ids[i]
                 .clone()
@@ -462,6 +608,123 @@ async fn read_catalog_scenes<S: ByteStore>(
         }
     }
     Ok(scenes)
+}
+
+fn decoded_column_to_row_values(
+    dc: &DecodedColumn,
+    leaf: &LeafColumn,
+) -> Result<Vec<RowValue>, MlError> {
+    const NS_PER_DAY: i128 = 86_400_000_000_000;
+    let n_rows = dc.def_levels.len();
+    let mut out = Vec::new();
+    out.try_reserve_exact(n_rows).map_err(|_| {
+        MlError::InvalidArgument(format!(
+            "cannot allocate {n_rows} row values for column {:?}",
+            leaf.path.join(".")
+        ))
+    })?;
+    let mut vi = 0usize;
+    let next_val = |vi: &mut usize, len: usize| -> Result<usize, MlError> {
+        if *vi >= len {
+            return Err(MlError::InvalidArgument(format!(
+                "corrupt Parquet column {:?}: fewer non-null values than definition levels",
+                leaf.path.join(".")
+            )));
+        }
+        let idx = *vi;
+        *vi += 1;
+        Ok(idx)
+    };
+    match &dc.values {
+        TypedValues::Boolean(vals) => {
+            for &d in &dc.def_levels {
+                if d == dc.max_def_level {
+                    let idx = next_val(&mut vi, vals.len())?;
+                    out.push(RowValue::Bool(vals[idx]));
+                } else {
+                    out.push(RowValue::Null);
+                }
+            }
+        }
+        TypedValues::Int32(vals) => {
+            let is_date = leaf.is_date();
+            let is_unsigned = leaf.is_unsigned_int();
+            for &d in &dc.def_levels {
+                if d == dc.max_def_level {
+                    let idx = next_val(&mut vi, vals.len())?;
+                    let raw = vals[idx];
+                    let v = if is_unsigned {
+                        i64::from(raw as u32)
+                    } else {
+                        i64::from(raw)
+                    };
+                    if is_date {
+                        out.push(RowValue::TimestampNs(i128::from(v) * NS_PER_DAY));
+                    } else {
+                        out.push(RowValue::Int(v));
+                    }
+                } else {
+                    out.push(RowValue::Null);
+                }
+            }
+        }
+        TypedValues::Int64(vals) => {
+            let ts_unit = leaf.timestamp_unit();
+            for &d in &dc.def_levels {
+                if d == dc.max_def_level {
+                    let idx = next_val(&mut vi, vals.len())?;
+                    let v = vals[idx];
+                    if let Some((unit, _)) = ts_unit {
+                        out.push(RowValue::TimestampNs(scale_ts_to_ns(v, unit)));
+                    } else {
+                        out.push(RowValue::Int(v));
+                    }
+                } else {
+                    out.push(RowValue::Null);
+                }
+            }
+        }
+        TypedValues::Float(vals) => {
+            for &d in &dc.def_levels {
+                if d == dc.max_def_level {
+                    let idx = next_val(&mut vi, vals.len())?;
+                    out.push(RowValue::Float(f64::from(vals[idx])));
+                } else {
+                    out.push(RowValue::Null);
+                }
+            }
+        }
+        TypedValues::Double(vals) => {
+            for &d in &dc.def_levels {
+                if d == dc.max_def_level {
+                    let idx = next_val(&mut vi, vals.len())?;
+                    out.push(RowValue::Float(vals[idx]));
+                } else {
+                    out.push(RowValue::Null);
+                }
+            }
+        }
+        TypedValues::ByteArray(vals) => {
+            let is_dt_col = leaf
+                .path
+                .last()
+                .is_some_and(|name| name == "datetime" || name == "timestamp");
+            for &d in &dc.def_levels {
+                if d == dc.max_def_level {
+                    let idx = next_val(&mut vi, vals.len())?;
+                    let s = String::from_utf8_lossy(&vals[idx]).into_owned();
+                    if is_dt_col && let Some((ns, _)) = parse_rfc3339_to_utc_ns(&s) {
+                        out.push(RowValue::TimestampNs(ns));
+                    } else {
+                        out.push(RowValue::Str(s));
+                    }
+                } else {
+                    out.push(RowValue::Null);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn wgs84_bbox_to_crs(crs: &CrsModel, wgs: [f64; 4]) -> Result<[f64; 4], MlError> {
@@ -494,22 +757,127 @@ fn bbox_to_wgs84(crs: &CrsModel, bb: [f64; 4]) -> Result<[f64; 4], MlError> {
     if crs.is_geographic() {
         return Ok(bb);
     }
-    let pts = [
-        (bb[0], bb[1]),
-        (bb[2], bb[1]),
-        (bb[2], bb[3]),
-        (bb[0], bb[3]),
-    ];
-    let mut xmin = f64::INFINITY;
-    let mut ymin = f64::INFINITY;
-    let mut xmax = f64::NEG_INFINITY;
-    let mut ymax = f64::NEG_INFINITY;
-    for (x, y) in pts {
-        let (lon, lat) = crs.to_lonlat_deg(x, y);
-        xmin = xmin.min(lon);
-        ymin = ymin.min(lat);
-        xmax = xmax.max(lon);
-        ymax = ymax.max(lat);
+    if bb[2] > bb[0] && bb[3] > bb[1] {
+        return Ok(GeoBox::from_bbox(bb, crs.clone(), 16, 16)?.bounds_wgs84());
     }
-    Ok([xmin, ymin, xmax, ymax])
+    // Degenerate point or zero-area line segment: project endpoints directly.
+    let (lon0, lat0) = crs.to_lonlat_deg(bb[0], bb[1]);
+    let (lon1, lat1) = crs.to_lonlat_deg(bb[2], bb[3]);
+    Ok([
+        lon0.min(lon1),
+        lat0.min(lat1),
+        lon0.max(lon1),
+        lat0.max(lat1),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_parquet::writer::{
+        GeoParquetV11Spec, ParquetWriterOptions, WriteColumn, WriteColumnData,
+        encode_wkb_bbox_polygon, write_geoparquet,
+    };
+
+    #[test]
+    fn stable_scene_hash_is_deterministic_fnv1a() {
+        // Standard IETF FNV-1a 64-bit test vectors: "" and "foobar".
+        assert_eq!(stable_scene_hash(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(stable_scene_hash("foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(stable_scene_hash("scene-a"), stable_scene_hash("scene-a"));
+        assert_ne!(stable_scene_hash("scene-a"), stable_scene_hash("scene-b"));
+    }
+
+    fn build_test_catalog_geoparquet() -> Vec<u8> {
+        let bb_clear = [-122.50, 37.70, -122.49, 37.71];
+        let bb_cloudy = [-122.48, 37.70, -122.47, 37.71];
+        let cols = vec![
+            WriteColumn::required(
+                "id",
+                WriteColumnData::Utf8(vec![
+                    Some("scene-clear".into()),
+                    Some("scene-cloudy".into()),
+                ]),
+            ),
+            WriteColumn::required(
+                "cloud_cover",
+                WriteColumnData::Float64(vec![Some(5.0), Some(85.0)]),
+            ),
+            WriteColumn::required(
+                "datetime",
+                WriteColumnData::Utf8(vec![
+                    Some("2024-06-01T00:00:00Z".into()),
+                    Some("2024-06-02T00:00:00Z".into()),
+                ]),
+            ),
+            WriteColumn::required("bbox", WriteColumnData::BboxStruct(vec![bb_clear, bb_cloudy])),
+            WriteColumn::required(
+                "geometry",
+                WriteColumnData::Binary(vec![
+                    Some(encode_wkb_bbox_polygon(bb_clear)),
+                    Some(encode_wkb_bbox_polygon(bb_cloudy)),
+                ]),
+            ),
+        ];
+        let geo = GeoParquetV11Spec {
+            primary_column: "geometry".into(),
+            geometry_types: vec!["Polygon".into()],
+            bbox: Some([-122.50, 37.70, -122.47, 37.71]),
+            bbox_column: Some("bbox".into()),
+            crs: None,
+        };
+        write_geoparquet(&cols, &geo, ParquetWriterOptions::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn filter_actually_filters_catalog_scenes_and_rejects_unknown_property() {
+        let store = MemoryByteStore::new();
+        store.insert("mem://catalog.parquet", build_test_catalog_geoparquet());
+
+        let base_cfg = SampleConfig {
+            catalog: "mem://catalog.parquet".into(),
+            patch_size: 64,
+            resolution: 100.0,
+            stride: 64,
+            crs: "EPSG:32610".into(),
+            ..Default::default()
+        };
+
+        let all_patches = sample_patches_with_store(store.clone(), &base_cfg)
+            .await
+            .unwrap();
+        assert!(
+            all_patches
+                .iter()
+                .any(|p| p.scene_ids.iter().any(|s| s == "scene-cloudy")),
+            "unfiltered catalog must include scene-cloudy"
+        );
+
+        let filtered_cfg = SampleConfig {
+            filter: Some("cloud_cover < 20".into()),
+            ..base_cfg.clone()
+        };
+        let filtered = sample_patches_with_store(store.clone(), &filtered_cfg)
+            .await
+            .unwrap();
+        assert!(!filtered.is_empty(), "filtered catalog must keep scene-clear");
+        for p in &filtered {
+            assert!(
+                p.scene_ids.iter().all(|s| s == "scene-clear"),
+                "filtered patches must only contain scene-clear, got {:?}",
+                p.scene_ids
+            );
+        }
+
+        let bad_cfg = SampleConfig {
+            filter: Some("nonexistent_prop = 'foo'".into()),
+            ..base_cfg
+        };
+        let err = sample_patches_with_store(store, &bad_cfg).await.unwrap_err();
+        assert!(
+            err.to_string().contains("nonexistent_prop"),
+            "expected clear error for unknown property, got: {err}"
+        );
+    }
 }

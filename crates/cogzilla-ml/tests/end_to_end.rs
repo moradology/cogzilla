@@ -931,3 +931,98 @@ async fn resume_detects_changed_recipe_or_shard_size_and_allows_legacy_dir_witho
 
     let _ = std::fs::remove_dir_all(&work);
 }
+
+#[tokio::test]
+async fn geotiff_dir_writes_all_modalities_and_labels_and_rejects_traversal_patch_id() {
+    let origin_x = 551_000.0;
+    let origin_y = 4_182_000.0;
+    let store = MemoryByteStore::new();
+    store.insert("mem://s2.tif", build_synthetic_utm_cog(32, 32, origin_x, origin_y));
+    store.insert("mem://dem.tif", build_synthetic_dem_cog(32, 32, origin_x, origin_y));
+    store.insert(
+        "mem://labels.parquet",
+        build_synthetic_labels_geoparquet(origin_x, origin_y),
+    );
+
+    let recipe = DatasetRecipe {
+        version: Some(1),
+        modalities: vec![
+            ModalitySpec {
+                name: "s2".into(),
+                kind: ModalityKind::Cog,
+                uri: "mem://s2.tif".into(),
+                bands: vec![],
+                assets: vec![],
+                variable: None,
+                expression: None,
+                sar_filter: None,
+                resample: "nearest".into(),
+                nodata: None,
+                unscale: false,
+            },
+            ModalitySpec {
+                name: "dem".into(),
+                kind: ModalityKind::Cog,
+                uri: "mem://dem.tif".into(),
+                bands: vec![],
+                assets: vec![],
+                variable: None,
+                expression: None,
+                sar_filter: None,
+                resample: "nearest".into(),
+                nodata: None,
+                unscale: false,
+            },
+        ],
+        labels: Some(cogzilla_ml::recipe::LabelSpec {
+            uri: "mem://labels.parquet".into(),
+            mode: "constant".into(),
+            attribute: None,
+            class_map: None,
+            num_classes: 1,
+            background: 0,
+            fill_value: 1,
+            all_touched: false,
+        }),
+    };
+
+    let patch = ManifestPatch {
+        patch_id: "patch_000000".into(),
+        epsg: 32610,
+        affine: [10.0, 0.0, origin_x, 0.0, -10.0, origin_y],
+        width: 16,
+        height: 16,
+        bbox: [-122.43, 37.77, -122.41, 37.79],
+        scene_ids: vec!["mem://s2.tif".into()],
+        timestamp: None,
+    };
+
+    let work = temp_dir("tif_dir_multimodal");
+    let cfg = ChipConfig {
+        recipe: recipe.clone(),
+        format: ChipFormat::GeoTiffDir,
+        out_dir: work.clone(),
+        ..Default::default()
+    };
+    let summary = run_chip_with_store(store.clone(), std::slice::from_ref(&patch), &cfg)
+        .await
+        .unwrap();
+    assert_eq!(summary.patches_emitted, 1);
+    assert!(work.join("patch_000000.tif").exists(), "missing primary tif");
+    assert!(work.join("patch_000000.dem.tif").exists(), "missing extra modality tif");
+    assert!(work.join("patch_000000.mask.tif").exists(), "missing label mask tif");
+    assert!(work.join("patch_000000.json").exists(), "missing sidecar json");
+
+    // Verify traversal patch_id is rejected before touching disk.
+    let mut bad_patch = patch;
+    bad_patch.patch_id = "../escape".into();
+    let err = run_chip_with_store(store, &[bad_patch], &cfg)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("patch_id"),
+        "expected invalid patch_id error, got: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
+}
