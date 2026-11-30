@@ -602,7 +602,10 @@ pub fn sutherland_hodgman_clip_ring(
             return Vec::new();
         }
         let input = std::mem::take(&mut output);
-        let mut prev = *input.last().unwrap();
+        let Some(&last) = input.last() else {
+            return Vec::new();
+        };
+        let mut prev = last;
         let mut prev_in = edge.inside(prev);
         for &curr in &input {
             let curr_in = edge.inside(curr);

@@ -570,7 +570,7 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
                 prev_mid = mid;
                 prev_v = v;
             }
-            T::sort_key_to_f64(cov_vals.last().unwrap().0)
+            prev_v
         } else {
             if weighted_vals.len() == 1 {
                 return T::sort_key_to_f64(weighted_vals[0].0);
@@ -592,7 +592,7 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
                 prev_mid = mid;
                 prev_v = v;
             }
-            T::sort_key_to_f64(weighted_vals.last().unwrap().0)
+            prev_v
         }
     };
 

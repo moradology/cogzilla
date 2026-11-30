@@ -604,7 +604,12 @@ impl GeoparquetCatalog {
             sort_by_datetime: eff_sort_by_datetime,
             epoch,
         };
-        if let Some(hit) = self.query_cache.lock().unwrap().get(&cache_key) {
+        if let Some(hit) = self
+            .query_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+        {
             return Ok(hit);
         }
 
@@ -626,7 +631,7 @@ impl GeoparquetCatalog {
         if surviving_parts.is_empty() {
             self.query_cache
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(cache_key, Vec::new());
             return Ok(Vec::new());
         }
@@ -703,7 +708,7 @@ impl GeoparquetCatalog {
             }
             self.query_cache
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(cache_key, scenes_fast.clone());
             return Ok(scenes_fast);
         }
@@ -770,7 +775,7 @@ impl GeoparquetCatalog {
         }
         self.query_cache
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert(cache_key, out.clone());
         Ok(out)
     }
@@ -930,9 +935,12 @@ impl GeoparquetCatalog {
         };
 
         let datetimes_ns: Vec<Option<i128>> = if project_datetime {
-            match part.datetime_leaf.and_then(|li| col_map.remove(&li)) {
-                Some(dc) => {
-                    let leaf = &part.meta.leaves[part.datetime_leaf.unwrap()];
+            match part
+                .datetime_leaf
+                .and_then(|li| col_map.remove(&li).map(|dc| (li, dc)))
+            {
+                Some((li, dc)) => {
+                    let leaf = &part.meta.leaves[li];
                     decode_datetime_ns_column(dc, leaf, n_rows).map_err(parse_err)?
                 }
                 None => vec![None; n_rows],

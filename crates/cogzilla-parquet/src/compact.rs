@@ -132,7 +132,10 @@ impl<'a> CompactReader<'a> {
     #[inline]
     pub fn read_f64(&mut self) -> Result<f64, ParquetError> {
         let raw = self.read_bytes(8)?;
-        Ok(f64::from_le_bytes(raw.try_into().unwrap()))
+        let arr: [u8; 8] = raw
+            .try_into()
+            .map_err(|_| ParquetError::Thrift("unexpected EOF reading f64".into()))?;
+        Ok(f64::from_le_bytes(arr))
     }
 
     pub fn read_binary(&mut self) -> Result<&'a [u8], ParquetError> {
