@@ -2,6 +2,15 @@
 
 use crate::ZonalError;
 
+/// Maximum total vertices permitted across a single parsed polygon/zone geometry.
+pub const MAX_POLYGON_VERTICES: usize = 65_536;
+/// Maximum total rings or polylines permitted across a single parsed polygon/zone geometry.
+pub const MAX_POLYGON_RINGS: usize = 4_096;
+/// Maximum nesting depth permitted for `GeometryCollection` containers.
+pub const MAX_GEOM_COLLECTION_DEPTH: usize = 8;
+/// Maximum flattened leaf geometries permitted in a single parsed polygon/zone geometry.
+pub const MAX_LEAF_GEOMETRIES: usize = 64;
+
 /// Simple ray-casting / ALL_TOUCHED rasterizer for GeoJSON Feature masking
 /// (`POST /*/feature`, `POST /*/statistics`), supporting Polygon, MultiPolygon,
 /// LineString, MultiLineString, Point, MultiPoint, and GeometryCollection.
@@ -161,11 +170,6 @@ impl PolygonMask {
             }
         }
 
-        const MAX_GEOJSON_VERTICES: usize = 65_536;
-        const MAX_GEOJSON_RINGS: usize = 4_096;
-        const MAX_GEOM_COLLECTION_DEPTH: usize = 8;
-        const MAX_LEAF_GEOMETRIES: usize = 64;
-
         // Iteratively flatten any GeometryCollection nodes with bounded depth and leaf count.
         let mut flat_geoms: Vec<&serde_json::Value> = Vec::with_capacity(geometries.len());
         let mut stack: Vec<(&serde_json::Value, usize)> =
@@ -270,15 +274,15 @@ impl PolygonMask {
                 )));
             }
             *total_rings += 1;
-            if *total_rings > MAX_GEOJSON_RINGS {
+            if *total_rings > MAX_POLYGON_RINGS {
                 return Err(ZonalError::BadRequest(format!(
-                    "GeoJSON geometry exceeds max {MAX_GEOJSON_RINGS} rings/lines"
+                    "GeoJSON geometry exceeds max {MAX_POLYGON_RINGS} rings/lines"
                 )));
             }
             *total_vertices = total_vertices.saturating_add(list.len());
-            if *total_vertices > MAX_GEOJSON_VERTICES {
+            if *total_vertices > MAX_POLYGON_VERTICES {
                 return Err(ZonalError::BadRequest(format!(
-                    "GeoJSON geometry exceeds max {MAX_GEOJSON_VERTICES} vertices"
+                    "GeoJSON geometry exceeds max {MAX_POLYGON_VERTICES} vertices"
                 )));
             }
             let mut ring = Vec::with_capacity(list.len());
@@ -338,9 +342,9 @@ impl PolygonMask {
                 }
                 "Point" => {
                     total_vertices = total_vertices.saturating_add(1);
-                    if total_vertices > MAX_GEOJSON_VERTICES {
+                    if total_vertices > MAX_POLYGON_VERTICES {
                         return Err(ZonalError::BadRequest(format!(
-                            "GeoJSON geometry exceeds max {MAX_GEOJSON_VERTICES} vertices"
+                            "GeoJSON geometry exceeds max {MAX_POLYGON_VERTICES} vertices"
                         )));
                     }
                     points.push(parse_coord(coords)?);
@@ -350,9 +354,9 @@ impl PolygonMask {
                         ZonalError::BadRequest("invalid MultiPoint coords".into())
                     })?;
                     total_vertices = total_vertices.saturating_add(pts.len());
-                    if total_vertices > MAX_GEOJSON_VERTICES {
+                    if total_vertices > MAX_POLYGON_VERTICES {
                         return Err(ZonalError::BadRequest(format!(
-                            "GeoJSON geometry exceeds max {MAX_GEOJSON_VERTICES} vertices"
+                            "GeoJSON geometry exceeds max {MAX_POLYGON_VERTICES} vertices"
                         )));
                     }
                     for pt in pts {
@@ -441,10 +445,6 @@ impl PolygonMask {
         if matches!(geom, ZoneGeometry::Null) {
             return Ok((Self::empty(), [0.0, 0.0, 0.0, 0.0]));
         }
-        const MAX_VERTICES: usize = 65_536;
-        const MAX_RINGS: usize = 4_096;
-        const MAX_DEPTH: usize = 8;
-        const MAX_LEAVES: usize = 64;
 
         let mut flat: Vec<&ZoneGeometry> = Vec::new();
         let mut stack: Vec<(&ZoneGeometry, usize)> = vec![(geom, 0)];
@@ -452,16 +452,16 @@ impl PolygonMask {
             match g {
                 ZoneGeometry::Null => {}
                 ZoneGeometry::GeometryCollection(children) => {
-                    if depth >= MAX_DEPTH {
+                    if depth >= MAX_GEOM_COLLECTION_DEPTH {
                         return Err(ZonalError::BadRequest(format!(
-                            "zone GeometryCollection exceeds max nesting depth {MAX_DEPTH}"
+                            "zone GeometryCollection exceeds max nesting depth {MAX_GEOM_COLLECTION_DEPTH}"
                         )));
                     }
                     if children.len().saturating_add(stack.len()).saturating_add(flat.len())
-                        > MAX_LEAVES
+                        > MAX_LEAF_GEOMETRIES
                     {
                         return Err(ZonalError::BadRequest(format!(
-                            "zone geometry exceeds max {MAX_LEAVES} components"
+                            "zone geometry exceeds max {MAX_LEAF_GEOMETRIES} components"
                         )));
                     }
                     for c in children.iter().rev() {
@@ -470,9 +470,9 @@ impl PolygonMask {
                 }
                 other => {
                     flat.push(other);
-                    if flat.len() > MAX_LEAVES {
+                    if flat.len() > MAX_LEAF_GEOMETRIES {
                         return Err(ZonalError::BadRequest(format!(
-                            "zone geometry exceeds max {MAX_LEAVES} components"
+                            "zone geometry exceeds max {MAX_LEAF_GEOMETRIES} components"
                         )));
                     }
                 }
@@ -531,15 +531,15 @@ impl PolygonMask {
                 )));
             }
             *total_rings += 1;
-            if *total_rings > MAX_RINGS {
+            if *total_rings > MAX_POLYGON_RINGS {
                 return Err(ZonalError::BadRequest(format!(
-                    "zone geometry exceeds max {MAX_RINGS} rings/lines"
+                    "zone geometry exceeds max {MAX_POLYGON_RINGS} rings/lines"
                 )));
             }
             *total_vertices = total_vertices.saturating_add(pts.len());
-            if *total_vertices > MAX_VERTICES {
+            if *total_vertices > MAX_POLYGON_VERTICES {
                 return Err(ZonalError::BadRequest(format!(
-                    "zone geometry exceeds max {MAX_VERTICES} vertices"
+                    "zone geometry exceeds max {MAX_POLYGON_VERTICES} vertices"
                 )));
             }
             let mut out = Vec::with_capacity(pts.len());
@@ -580,18 +580,18 @@ impl PolygonMask {
                 }
                 ZoneGeometry::Point(pt) => {
                     total_vertices = total_vertices.saturating_add(1);
-                    if total_vertices > MAX_VERTICES {
+                    if total_vertices > MAX_POLYGON_VERTICES {
                         return Err(ZonalError::BadRequest(format!(
-                            "zone geometry exceeds max {MAX_VERTICES} vertices"
+                            "zone geometry exceeds max {MAX_POLYGON_VERTICES} vertices"
                         )));
                     }
                     points.push(map_pt(*pt)?);
                 }
                 ZoneGeometry::MultiPoint(pts) => {
                     total_vertices = total_vertices.saturating_add(pts.len());
-                    if total_vertices > MAX_VERTICES {
+                    if total_vertices > MAX_POLYGON_VERTICES {
                         return Err(ZonalError::BadRequest(format!(
-                            "zone geometry exceeds max {MAX_VERTICES} vertices"
+                            "zone geometry exceeds max {MAX_POLYGON_VERTICES} vertices"
                         )));
                     }
                     for &pt in pts {

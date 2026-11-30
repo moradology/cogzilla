@@ -98,6 +98,7 @@ impl ZarrQuery {
             cube_vars_hint: None,
             require_pinned,
             default_multiscale,
+            caps: None,
         })
     }
 }
