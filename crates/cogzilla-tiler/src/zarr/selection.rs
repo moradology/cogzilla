@@ -112,10 +112,14 @@ impl ZarrAlg {
             AlgorithmId::Floor => Ok(Self::Floor),
             AlgorithmId::Bitonal => Ok(Self::Bitonal { threshold }),
             AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
-                Ok(Self::Speckle(
+                let Some(alg) =
                     id.to_speckle_algorithm(speckle_window, speckle_looks, speckle_to_db)
-                        .expect("speckle AlgorithmId"),
-                ))
+                else {
+                    return Err(ZarrError::InvalidSelection {
+                        detail: format!("invalid speckle algorithm '{raw_name}'"),
+                    });
+                };
+                Ok(Self::Speckle(alg))
             }
             AlgorithmId::Isobands => Ok(Self::Vector("isobands")),
             AlgorithmId::Polygonize => Ok(Self::Vector("polygonize")),
@@ -258,12 +262,10 @@ pub async fn coord_range_hint<Z: ZarrStore>(
         && let Ok(vals) = read_coord_1d_values(store, &group.child_prefix(dim), meta).await
     {
         match vals {
-            CoordValues::String(strs) if !strs.is_empty() => {
-                return format!(
-                    "[{:?}..{:?}] (len={len})",
-                    strs.first().unwrap(),
-                    strs.last().unwrap()
-                );
+            CoordValues::String(strs) => {
+                if let (Some(first), Some(last)) = (strs.first(), strs.last()) {
+                    return format!("[{first:?}..{last:?}] (len={len})");
+                }
             }
             CoordValues::Numeric(nums) if !nums.is_empty() => {
                 let min = nums.iter().copied().fold(f64::INFINITY, f64::min);
@@ -506,12 +508,16 @@ pub async fn resolve_temporal_axis_and_slices<Z: ZarrStore>(
         }
     };
 
-    let time_ns = sel_var
+    let Some(time_ns) = sel_var
         .dims
         .non_spatial
         .iter()
         .find(|ns| ns.axis == time_axis)
-        .expect("resolved time_axis in non_spatial");
+    else {
+        return Err(ZarrError::InvalidSelection {
+            detail: format!("resolved temporal axis {time_axis} not found in non-spatial dims"),
+        });
+    };
     let time_dim_name = time_ns
         .name
         .clone()

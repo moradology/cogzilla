@@ -238,7 +238,11 @@ impl BandAlgorithm {
                 let window = num("window", 7.0).clamp(3.0, 15.0) as u8;
                 let looks = num("looks", 1.0).max(0.25) as f32;
                 let to_db = lax_bool(params, "to_db").unwrap_or(false);
-                Self::Speckle(def.id.to_speckle_algorithm(window, looks, to_db).expect("speckle AlgorithmId"))
+                let alg = def
+                    .id
+                    .to_speckle_algorithm(window, looks, to_db)
+                    .ok_or_else(|| format!("invalid speckle algorithm '{}'", def.name))?;
+                Self::Speckle(alg)
             }
             AlgorithmId::Isobands | AlgorithmId::Polygonize => {
                 return Err(format!(

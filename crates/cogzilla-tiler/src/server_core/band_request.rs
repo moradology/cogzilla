@@ -271,10 +271,15 @@ pub fn build_render_style(
                 )));
             }
             AlgorithmId::Lee | AlgorithmId::GammaMap | AlgorithmId::RefinedLee => {
-                let algorithm = def
+                let Some(algorithm) = def
                     .id
                     .to_speckle_algorithm(pq.speckle_window, pq.speckle_looks, pq.speckle_to_db)
-                    .expect("speckle AlgorithmId");
+                else {
+                    return Err(TilerError::BadRequest(format!(
+                        "invalid speckle algorithm '{}'",
+                        def.name
+                    )));
+                };
                 let post = match pq.expr_raw.as_deref() {
                     Some(raw) => {
                         let Some(preset) = SpectralExpr::from_str_opt(raw) else {
@@ -654,8 +659,13 @@ pub fn build_render_style(
                     rescale_max: rmax,
                 });
             }
+            let Some(progs) = progs else {
+                return Err(TilerError::BadRequest(
+                    "internal error: expression programs missing for non-trivial RGB".into(),
+                ));
+            };
             return Ok(RenderStyle::ExprRgb {
-                progs: progs.expect("compiled when trivial_rgb is None"),
+                progs,
                 rescale_min: rmin,
                 rescale_max: rmax,
             });

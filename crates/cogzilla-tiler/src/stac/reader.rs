@@ -138,11 +138,13 @@ fn apply_rewritten_expr_selection(
     if matches!(bands, BandSelection::All)
         && let Some(expr_str) = rewritten_expr
     {
-        let parts: Vec<ExprProgram> = expression_parts(expr_str)
+        let mut parts: Vec<ExprProgram> = expression_parts(expr_str)
             .map(|p| ExprProgram::compile(p).map_err(TilerError::BadRequest))
             .collect::<Result<Vec<_>, _>>()?;
-        if parts.len() == 1 {
-            *bands = BandSelection::Expr(parts.into_iter().next().unwrap());
+        if parts.len() == 1
+            && let Some(only) = parts.pop()
+        {
+            *bands = BandSelection::Expr(only);
         } else if !parts.is_empty() {
             *bands = BandSelection::ExprMulti(parts);
         }

@@ -288,7 +288,9 @@ pub fn rewrite_stac_expr_with(
             i = j;
             continue;
         }
-        let ch = expr[i..].chars().next().unwrap();
+        let Some(ch) = expr[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -333,7 +335,9 @@ fn scan_epoch_expr(
             i = j;
             continue;
         }
-        let ch = expr[i..].chars().next().unwrap();
+        let Some(ch) = expr[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

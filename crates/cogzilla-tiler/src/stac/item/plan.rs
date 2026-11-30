@@ -162,8 +162,9 @@ pub fn plan_multi_epoch_stac(
                         epoch_assets.push(asset.clone());
                     }
                     EpochToken::Positional { epoch: te, .. } if *te == epoch => {
-                        if item.assets.len() == 1 {
-                            let sole = item.assets.keys().next().unwrap().clone();
+                        if item.assets.len() == 1
+                            && let Some(sole) = item.assets.keys().next().cloned()
+                        {
                             if !epoch_assets.contains(&sole) {
                                 epoch_assets.push(sole);
                             }

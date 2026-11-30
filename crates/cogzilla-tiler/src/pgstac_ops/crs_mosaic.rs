@@ -125,7 +125,11 @@ where
             None
         };
         if n == 0 && p.fixed_dims.is_none() {
-            let crs_ref = crs.as_ref().expect("crs built when fixed_dims is None");
+            let Some(crs_ref) = crs.as_ref() else {
+                return Err(TilerError::BadRequest(
+                    "cannot place the first item in the requested CRS".into(),
+                ));
+            };
             let res = warped_resolution_crs(crs_ref, &cogs[0], p.dst_crs).ok_or_else(|| {
                 TilerError::BadRequest("cannot place the first item in the requested CRS".into())
             })?;

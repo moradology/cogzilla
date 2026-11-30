@@ -165,13 +165,11 @@ pub fn coord_to_lonlat(
     y: f64,
     coord_crs: Option<&CrsModel>,
 ) -> Result<(f64, f64), TilerError> {
-    let (lon, lat) = if coord_crs.is_none_or(|c| c.is_wgs84_degrees()) {
-        (x, y)
-    } else {
-        match coord_crs.unwrap() {
-            CrsModel::Epsg3857 => mercator_to_lonlat_deg(x, y),
-            crs => crs.to_lonlat_deg(x, y),
-        }
+    let (lon, lat) = match coord_crs {
+        None => (x, y),
+        Some(crs) if crs.is_wgs84_degrees() => (x, y),
+        Some(CrsModel::Epsg3857) => mercator_to_lonlat_deg(x, y),
+        Some(crs) => crs.to_lonlat_deg(x, y),
     };
     if !lon.is_finite() || !lat.is_finite() {
         return Err(TilerError::BadRequest(

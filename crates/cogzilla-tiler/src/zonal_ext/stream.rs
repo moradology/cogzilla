@@ -400,7 +400,11 @@ where
     let mut out = Vec::with_capacity(n);
     let mut x_assets = Vec::new();
     for (idx, (_, _, id, properties, geometry)) in prepped.into_iter().enumerate() {
-        let (statistics, used) = stats_slots[idx].take().expect("all batch slots populated");
+        let Some((statistics, used)) = stats_slots[idx].take() else {
+            return Err(TilerError::BadRequest(
+                "internal error: zone batch slot missing after worker completion".into(),
+            ));
+        };
         if x_assets.is_empty() && !used.is_empty() {
             x_assets = used;
         }

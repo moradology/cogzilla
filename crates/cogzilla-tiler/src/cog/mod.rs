@@ -350,16 +350,12 @@ pub fn block_in_place_if_multithread<R>(should_offload: bool, f: impl FnOnce() -
                 .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
         {
             let mut f = Some(f);
-            let mut out = None;
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let val = tokio::task::block_in_place(|| {
-                    let func = f.take().expect("closure taken once");
-                    func()
-                });
-                out = Some(val);
+                tokio::task::block_in_place(|| f.take().map(|func| func()))
             }));
             match res {
-                Ok(()) => return out.expect("block_in_place completed normally"),
+                Ok(Some(val)) => return val,
+                Ok(None) => unreachable!("closure taken once inside block_in_place"),
                 Err(payload) => {
                     if let Some(func) = f.take() {
                         // `tokio::task::block_in_place` panicked before invoking `f`

@@ -512,15 +512,14 @@ impl<S: CogBlockStore> TilerContext<S> {
                 if src.len() != f32_bands * total_pixels * 8 {
                     continue;
                 }
+                let src_chunks = src.as_chunks::<8>().0;
                 for i in 0..total_pixels {
                     if !canvas[i].is_nan() {
                         continue;
                     }
                     let mut any_valid = false;
                     for b in 0..f32_bands {
-                        let byte_off = (b * total_pixels + i) * 8;
-                        let v =
-                            f64::from_le_bytes(src[byte_off..byte_off + 8].try_into().unwrap());
+                        let v = f64::from_le_bytes(src_chunks[b * total_pixels + i]);
                         if !v.is_nan() {
                             any_valid = true;
                             break;
@@ -528,10 +527,8 @@ impl<S: CogBlockStore> TilerContext<S> {
                     }
                     if any_valid {
                         for b in 0..f32_bands {
-                            let byte_off = (b * total_pixels + i) * 8;
-                            canvas[b * total_pixels + i] = f64::from_le_bytes(
-                                src[byte_off..byte_off + 8].try_into().unwrap(),
-                            );
+                            canvas[b * total_pixels + i] =
+                                f64::from_le_bytes(src_chunks[b * total_pixels + i]);
                         }
                         filled += 1;
                     }

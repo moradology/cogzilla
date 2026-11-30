@@ -335,9 +335,22 @@ impl BandAlgorithm {
                     let (out_w, out_h) = (width.saturating_sub(2 * halo), height.saturating_sub(2 * halo));
                     let crop_f32 = |band: Vec<f64>| crop(band, width, height, halo).into_iter().map(|v| v as f32).collect::<Vec<_>>();
                     let mut it = bands.into_iter();
-                    let (r_ms, g_ms, b_ms) = (crop_f32(it.next().unwrap()), crop_f32(it.next().unwrap()), crop_f32(it.next().unwrap()));
-                    let nir_ms = has_nir.then(|| crop_f32(it.next().unwrap()));
-                    let pan_pad: Vec<f32> = it.next().unwrap().into_iter().map(|v| v as f32).collect();
+                    let (Some(r), Some(g), Some(b)) = (it.next(), it.next(), it.next()) else {
+                        return Err(format!("pansharpen requires 4 or 5 bands (got {n})"));
+                    };
+                    let (r_ms, g_ms, b_ms) = (crop_f32(r), crop_f32(g), crop_f32(b));
+                    let nir_ms = if has_nir {
+                        let Some(nir) = it.next() else {
+                            return Err(format!("pansharpen requires 5 bands (got {n})"));
+                        };
+                        Some(crop_f32(nir))
+                    } else {
+                        None
+                    };
+                    let Some(pan) = it.next() else {
+                        return Err(format!("pansharpen requires 4 or 5 bands (got {n})"));
+                    };
+                    let pan_pad: Vec<f32> = pan.into_iter().map(|v| v as f32).collect();
                     let (mut ro, mut go, mut bo) = (vec![f32::NAN; out_w * out_h], vec![f32::NAN; out_w * out_h], vec![f32::NAN; out_w * out_h]);
                     cogzilla_kernel::pansharpen_hpm_strip(&r_ms, &g_ms, &b_ms, nir_ms.as_deref(), &pan_pad, out_w, out_h, halo, &params, &mut ro, &mut go, &mut bo);
                     return Ok((vec![f32_plane_to_f64(ro), f32_plane_to_f64(go), f32_plane_to_f64(bo)], names));

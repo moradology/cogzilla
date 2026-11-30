@@ -274,7 +274,7 @@ fn to_owned_plan(coords: BboxCoordSource<'_>, bc: f32, br: f32) -> OwnedCoordPla
                 std::thread::scope(|s| {
                     let hu = s.spawn(|| shift_slice(&u_map[..n], bc));
                     let v = shift_slice(&v_map[..n], br);
-                    (hu.join().unwrap(), v)
+                    (hu.join().unwrap_or_else(|_| shift_slice(&u_map[..n], bc)), v)
                 })
             } else {
                 (shift_slice(&u_map[..n], bc), shift_slice(&v_map[..n], br))

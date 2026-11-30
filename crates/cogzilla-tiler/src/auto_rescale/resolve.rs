@@ -410,8 +410,12 @@ pub async fn resolve_cog_rescale_core<S: CogBlockStore>(
                 let sketch = if let Some(hit) = cached_sketches[i].take() {
                     hit
                 } else {
-                    let key = keys[i].take().expect("key set for percentile channel");
-                    let pre = Arc::clone(preloaded.as_ref().expect("preloaded for miss"));
+                    let (Some(key), Some(pre_arc)) = (keys[i].take(), preloaded.as_ref()) else {
+                        return Err(TilerError::BadRequest(
+                            "internal error: missing auto-rescale key or preloaded sample".into(),
+                        ));
+                    };
+                    let pre = Arc::clone(pre_arc);
                     let ch_clone = ch.clone();
                     let cogs_vec = cogs.to_vec();
                     let slot_vec = slot_bands.map(|s| s.to_vec());

@@ -334,37 +334,39 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> MosaicReader<S, C> {
             for item in batch_results.into_iter().flatten() {
                 let (flat, nb, st) = item;
                 scenes_evaluated += 1;
-                if fold.is_none() {
-                    sample_type = st;
-                    let integer = !opts.unscale
-                        && matches!(
-                            st,
-                            SampleType::Uint1
-                                | SampleType::Uint4
-                                | SampleType::Uint8
-                                | SampleType::Uint12
-                                | SampleType::Uint16
-                                | SampleType::Uint32
-                                | SampleType::Uint64
-                                | SampleType::Int8
-                                | SampleType::Int16
-                                | SampleType::Int32
-                                | SampleType::Int64
-                        );
-                    Fold::<f32>::check_working_limit(
-                        method,
-                        nb,
-                        n_px,
-                        max_bytes,
-                        "mosaic width/height or band count",
-                    )
-                    .map_err(catalog_err_to_tiler)?;
-                    let f = Fold::<f32>::new(method, nb, n_px, integer)
-                        .with_quality_expr(self.query.quality_expr.as_deref())
+                let f = match fold.as_mut() {
+                    Some(f) => f,
+                    None => {
+                        sample_type = st;
+                        let integer = !opts.unscale
+                            && matches!(
+                                st,
+                                SampleType::Uint1
+                                    | SampleType::Uint4
+                                    | SampleType::Uint8
+                                    | SampleType::Uint12
+                                    | SampleType::Uint16
+                                    | SampleType::Uint32
+                                    | SampleType::Uint64
+                                    | SampleType::Int8
+                                    | SampleType::Int16
+                                    | SampleType::Int32
+                                    | SampleType::Int64
+                            );
+                        Fold::<f32>::check_working_limit(
+                            method,
+                            nb,
+                            n_px,
+                            max_bytes,
+                            "mosaic width/height or band count",
+                        )
                         .map_err(catalog_err_to_tiler)?;
-                    fold = Some(f);
-                }
-                let f = fold.as_mut().unwrap();
+                        let f = Fold::<f32>::new(method, nb, n_px, integer)
+                            .with_quality_expr(self.query.quality_expr.as_deref())
+                            .map_err(catalog_err_to_tiler)?;
+                        fold.insert(f)
+                    }
+                };
                 if flat.len() != f.bands() * n_px {
                     continue;
                 }

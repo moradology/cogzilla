@@ -79,7 +79,7 @@ impl NativeStacAsset {
                 let crs = ctx.get_or_build_crs(cog)?;
                 let full = cog.index.full_res();
                 let wgs84 = cog_wgs84_bounds_with_ortho(ctx, cog, ortho)?;
-                let coarsest = cog.index.ifds.last().unwrap();
+                let coarsest = cog.index.ifds.last().unwrap_or(full);
                 let ov_factor = (full.width as f64 / coarsest.width.max(1) as f64)
                     .max(full.height as f64 / coarsest.height.max(1) as f64);
                 let (x0, y0) = full.pixel_to_crs.forward(0.0, 0.0);

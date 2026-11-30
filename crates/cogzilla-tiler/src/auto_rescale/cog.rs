@@ -447,10 +447,18 @@ pub fn sample_channel_from_preloaded(
                     let g_col = (tx * ref_ifd.tile_width) as f64 + (lx as f64) + 0.5;
                     let g_row = (ty * ref_ifd.tile_height) as f64 + (ly as f64) + 0.5;
                     let (rx, ry) = ref_ifd.pixel_to_crs.forward(g_col, g_row);
-                    let ref_crs = &slot_crs_models[ref_slot].as_ref().unwrap().0;
+                    let Some((ref_crs, _)) = slot_crs_models[ref_slot].as_ref() else {
+                        continue;
+                    };
                     let mut lonlat_cached: Option<(f64, f64)> = None;
                     for &(sb, slot, actual_b) in &band_map {
-                        let (slot_crs, same_crs) = slot_crs_models[slot].as_ref().unwrap();
+                        let Some((slot_crs, same_crs)) = slot_crs_models[slot].as_ref() else {
+                            if allow_missing {
+                                continue;
+                            }
+                            ok = false;
+                            break;
+                        };
                         let (sx, sy) = if *same_crs {
                             (rx, ry)
                         } else {

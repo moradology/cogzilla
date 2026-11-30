@@ -284,8 +284,10 @@ pub fn wrap_geotiff_fmt(
             let n_px = (w as usize).saturating_mul(h as usize).max(1);
             let n_bands = (data.len() / (n_px * 8)).max(1);
             let vals: Vec<f64> = data
-                .chunks_exact(8)
-                .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c))
                 .collect();
             cogzilla_kernel::geotiff::write_geotiff_typed_f64_with_options(
                 &vals,
@@ -324,8 +326,10 @@ pub fn wrap_geotiff_fmt(
                 && (n_bands + usize::from(return_mask)) <= 4
             {
                 let vals: Vec<f32> = data
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| f32::from_le_bytes(c))
                     .collect();
                 return png_of_16_bits(&vals, n_bands, w as usize, h as usize, return_mask);
             }

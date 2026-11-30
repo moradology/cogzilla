@@ -234,10 +234,11 @@ fn attach_feature_timeseries(
     if !obj.get("properties").is_some_and(Value::is_object) {
         obj.insert("properties".into(), json!({}));
     }
-    let props = obj.get_mut("properties").unwrap().as_object_mut().unwrap();
-    props.insert("variable".into(), json!(var_name));
-    props.insert("dimension".into(), json!(time_dim_name));
-    props.insert("timeseries".into(), Value::Array(series));
+    if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+        props.insert("variable".into(), json!(var_name));
+        props.insert("dimension".into(), json!(time_dim_name));
+        props.insert("timeseries".into(), Value::Array(series));
+    }
 }
 
 /// Execute `POST /zarr/timeseries` for polygon / feature / FeatureCollection zones as either

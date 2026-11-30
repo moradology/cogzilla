@@ -87,9 +87,11 @@ where
     };
 
     if params.use_terrain_decode {
-        let encoding = params
-            .terrain_encoding
-            .expect("terrain encoding checked before decode");
+        let Some(encoding) = params.terrain_encoding else {
+            return Err(TilerError::BadRequest(
+                "missing terrain encoding for PMTiles terrain decode".into(),
+            ));
+        };
         let Some(center_band) = fetch_and_decode_elevation(archive, z, x, y, encoding).await?
         else {
             PMTILES_METRICS.tile_holes.fetch_add(1, Ordering::Relaxed);

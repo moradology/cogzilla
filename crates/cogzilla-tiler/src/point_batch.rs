@@ -92,19 +92,19 @@ pub fn normalize_batch_coords(
                 "coordinate[{idx}] [{x}, {y}] must be finite"
             )));
         }
-        let (lon, lat) = if coord_crs.is_none_or(|c| c.is_wgs84_degrees()) {
-            if coord_crs.is_none() && (x.abs() > 360.0 || y.abs() > 90.0) {
-                return Err(TilerError::BadRequest(format!(
-                    "coordinate[{idx}] [{x}, {y}] is outside WGS84 lon/lat bounds ([-360, 360] x [-90, 90]); \
-                     if coordinates are in a projected CRS, pass ?coord_crs=EPSG:<code>"
-                )));
+        let (lon, lat) = match coord_crs {
+            None => {
+                if x.abs() > 360.0 || y.abs() > 90.0 {
+                    return Err(TilerError::BadRequest(format!(
+                        "coordinate[{idx}] [{x}, {y}] is outside WGS84 lon/lat bounds ([-360, 360] x [-90, 90]); \
+                         if coordinates are in a projected CRS, pass ?coord_crs=EPSG:<code>"
+                    )));
+                }
+                (x, y)
             }
-            (x, y)
-        } else {
-            match coord_crs.unwrap() {
-                CrsModel::Epsg3857 => cogzilla_proj::mercator_to_lonlat_deg(x, y),
-                crs => crs.to_lonlat_deg(x, y),
-            }
+            Some(crs) if crs.is_wgs84_degrees() => (x, y),
+            Some(CrsModel::Epsg3857) => cogzilla_proj::mercator_to_lonlat_deg(x, y),
+            Some(crs) => crs.to_lonlat_deg(x, y),
         };
         if !lon.is_finite() || !lat.is_finite() {
             return Err(TilerError::BadRequest(format!(

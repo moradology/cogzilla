@@ -357,8 +357,9 @@ impl<S: ZarrByteStore> ZarrReader<S> {
     }
 
     fn dataset_info(&self) -> DatasetInfo {
-        let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").expect("builtin WebMercatorQuad");
-        let (minzoom, maxzoom) = zoom_range_for_zarr_geo(tms, &self.asset.geo);
+        let (minzoom, maxzoom) = cogzilla_tms::lookup_tms("WebMercatorQuad")
+            .map(|tms| zoom_range_for_zarr_geo(tms, &self.asset.geo))
+            .unwrap_or((0, 24));
         DatasetInfo {
             bounds_wgs84: self.asset.wgs84_bounds,
             minzoom,
