@@ -1,31 +1,29 @@
-//! Zarr `/zarr/statistics` (GET/POST) and `/zarr/feature` (POST) handlers.
+//! Thin HTTP handlers for `/zarr/statistics` (GET/POST), `/zarr/points`, `/zarr/profile`,
+//! and `/zarr/feature` (POST).
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
-use cogzilla_kernel::ResampleMode;
 use cogzilla_proj::CrsModel;
-use cogzilla_zarr::{
-    ArrayMeta, ArrangedDims, SelectedVariable, ZarrCaps, ZarrError, ZarrGeo, select_variable,
-};
+use cogzilla_tiler::zarr::ZarrBandSelection;
+use cogzilla_zarr::{ArrayMeta, ArrangedDims, SelectedVariable, ZarrError, ZarrGeo, select_variable};
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
 use hyper::{Method, Response, StatusCode};
 use serde_json::{Value, json};
 
 use crate::engine::{EngineError, TileEngine};
-use crate::stats::{
-    HistDtype, PolygonMask, compute_f32_band_stats_with_engine, compute_f64_band_stats,
-    gpu_band_stats_to_json,
-};
+// Keep transitional `crate::stats` re-exports live without editing `src/stats.rs` outside owned paths.
+#[allow(unused_imports)]
+use crate::stats::{PolygonMask, compute_f64_band_stats as _, gpu_band_stats_to_json as _};
 
-use super::{
-    ServerZarrStore, ZarrBandSelection, ZarrQuery, configure_band_source, make_zarr_slab_key,
-    open_store_and_hierarchy, parse_output_format, read_zarr_window_for_query,
-    render_zarr_coords_to_bytes, resolve_geo_cached, resolve_zarr_selection,
-    zarr_err_to_engine_err,
+use super::query::{
+    ZarrQuery, open_store_and_hierarchy, parse_output_format, resolve_zarr_selection,
+    zarr_render_spec_from_query,
 };
+use super::render::{render_zarr_coords_to_bytes, resolve_zarr_auto_rescale};
+use super::routes::json_ok;
+use super::{ServerZarrStore, resolve_geo_cached, server_zarr_caches, zarr_err_to_engine_err};
 
 #[derive(Clone)]
 struct OwnedSelectedVariable {
@@ -61,18 +59,6 @@ impl OwnedSelectedVariable {
     }
 }
 
-pub(super) fn resolve_eff_group(hierarchy: &cogzilla_zarr::ZarrHierarchy, q: &ZarrQuery) -> Option<String> {
-    if q.group.is_none()
-        && let Ok(root_g) = hierarchy.group(None)
-        && let Ok(Some(pyr)) =
-            cogzilla_zarr::MultiscalePyramid::discover(hierarchy, &root_g, q.variable.as_deref())
-    {
-        Some(pyr.levels[0].group_path.clone())
-    } else {
-        q.group.clone()
-    }
-}
-
 pub(super) async fn handle_statistics(
     engine: &Arc<TileEngine>,
     method: &Method,
@@ -86,7 +72,11 @@ pub(super) async fn handle_statistics(
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q)
         .await
         .map_err(zarr_err_to_engine_err)?;
-    let eff_group = resolve_eff_group(&hierarchy, q);
+    let eff_group = cogzilla_tiler::zarr::resolve_default_multiscale_group(
+        &hierarchy,
+        q.group.as_deref(),
+        q.variable.as_deref(),
+    );
     let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())
         .map_err(zarr_err_to_engine_err)?;
     let group = hierarchy
@@ -97,13 +87,10 @@ pub(super) async fn handle_statistics(
             .await
             .map_err(zarr_err_to_engine_err)?,
     );
-    let _opts = q
+    let opts = q
         .stats_opts
         .as_ref()
         .map_err(|detail| EngineError::BadRequest(detail.clone()))?;
-
-    let ifd_w = sel_var.meta.shape[sel_var.dims.x_axis] as u32;
-    let ifd_h = sel_var.meta.shape[sel_var.dims.y_axis] as u32;
 
     if let Some(zones_url) = q.zones_url.as_deref() {
         let geo = resolve_geo_cached(
@@ -117,7 +104,7 @@ pub(super) async fn handle_statistics(
         )
         .await
         .map_err(zarr_err_to_engine_err)?;
-        let ds_bounds = super::metadata::wgs84_bounds_for_geo(&geo, ifd_w, ifd_h);
+        let ds_bounds = geo.wgs84_bounds();
         let coord_crs_model = match q.coord_crs {
             Some(code) => Some(CrsModel::from_epsg(code).map_err(|e| {
                 EngineError::BadRequest(format!("unsupported coord_crs EPSG:{code}: {e}"))
@@ -170,103 +157,24 @@ pub(super) async fn handle_statistics(
     }
 
     if *method == Method::GET || body_bytes.is_empty() {
-        let caps = ZarrCaps::from_env();
-        let wb = read_zarr_window_for_query(
+        let body = cogzilla_tiler::zarr::compute_zarr_whole_stats_json(
+            engine.gpu.as_deref(),
+            Some(&engine.stats),
+            server_zarr_caches(),
+            q.url.as_deref().unwrap_or(""),
+            &validator,
             &store,
             &sel_var,
             &selection,
-            0,
-            0,
-            ifd_w,
-            ifd_h,
-            16,
-            &caps,
-            q,
-            engine.gpu.as_deref().and_then(|g| g.temporal_cube_gpu()),
+            q.unscale,
+            q.nodata,
+            opts,
         )
         .await
         .map_err(zarr_err_to_engine_err)?;
-        let refs = wb.block_refs();
-        let src = configure_band_source(&wb, &refs, sel_var.meta.dtype, q, &selection);
-
-        let opts = q.stats_opts.as_ref().unwrap();
-        let is_wide_f64 = sel_var.meta.dtype.needs_f64() && !selection.is_temporal();
-        let b1 = if is_wide_f64 {
-            let mut pixels = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
-            for r in 0..ifd_h as i32 {
-                for c in 0..ifd_w as i32 {
-                    pixels.push(src.sample_f64_checked(c, r));
-                }
-            }
-            compute_f64_band_stats(&pixels, &sel_var.name, opts)
-        } else {
-            let gpu_b1 = if !opts.categorical
-                && opts.histogram_edges.is_none()
-                && let Some(ref gpu) = engine.gpu
-                && ifd_w > 0
-                && ifd_h > 0
-            {
-                let u_cols: Vec<f32> = (0..ifd_w).map(|c| c as f32).collect();
-                let v_rows: Vec<f32> = (0..ifd_h).map(|r| r as f32).collect();
-                let coords = cogzilla_tiler::gpu::BboxCoordSource::Separable {
-                    u: &u_cols,
-                    v: &v_rows,
-                };
-                let store_url = q.url.as_deref().unwrap_or("");
-                let cache_key = make_zarr_slab_key(
-                    store_url,
-                    &validator,
-                    &sel_var.store_prefix,
-                    &selection,
-                    false,
-                    &src,
-                );
-                let hist_bins = opts.histogram_bins.clamp(1, 1000);
-                gpu.try_render_bbox(
-                    coords,
-                    &cogzilla_tiler::gpu::GpuBboxBands::Single {
-                        cache_key,
-                        src: &src,
-                    },
-                    &cogzilla_tiler::gpu::GpuBboxOutput::Stats {
-                        resample: ResampleMode::Nearest,
-                        num_bins: hist_bins,
-                        hist_range: opts.histogram_range,
-                        percentiles: &opts.percentiles,
-                    },
-                )
-                .and_then(cogzilla_tiler::gpu::GpuBboxResult::into_stats)
-                .map(|gs| {
-                    engine.stats.gpu_dispatches.fetch_add(1, Ordering::Relaxed);
-                    let dtype = if selection.is_temporal() {
-                        HistDtype::Float64
-                    } else {
-                        HistDtype::for_sample_type(
-                            sel_var.meta.dtype,
-                            q.unscale && src.scale_offset.is_some(),
-                        )
-                    };
-                    let total_pixels = (ifd_w as usize) * (ifd_h as usize);
-                    gpu_band_stats_to_json(&gs, total_pixels, &sel_var.name, opts, dtype, None)
-                })
-            } else {
-                None
-            };
-            if let Some(val) = gpu_b1 {
-                val
-            } else {
-                let mut pixels = Vec::with_capacity((ifd_w as usize) * (ifd_h as usize));
-                for r in 0..ifd_h as i32 {
-                    for c in 0..ifd_w as i32 {
-                        pixels.push(src.sample_checked(c, r));
-                    }
-                }
-                compute_f32_band_stats_with_engine(engine, &pixels, &sel_var.name, opts)
-            }
-        };
         return Ok(super::super::plain_resp(
             StatusCode::OK,
-            Bytes::from(json!({ "b1": b1 }).to_string()),
+            Bytes::from(body.to_string()),
             "application/json",
         ));
     }
@@ -377,7 +285,11 @@ pub(super) async fn handle_post_points(
     body: Bytes,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
-    let eff_group = resolve_eff_group(&hierarchy, q);
+    let eff_group = cogzilla_tiler::zarr::resolve_default_multiscale_group(
+        &hierarchy,
+        q.group.as_deref(),
+        q.variable.as_deref(),
+    );
     let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(eff_group.as_deref())?;
     let geo = resolve_geo_cached(
@@ -422,12 +334,12 @@ pub(super) async fn handle_post_points(
     )
     .await
     .map_err(|e| match e {
-        crate::engine::EngineError::NotFound(k) => ZarrError::NotFound { key: k },
+        EngineError::NotFound(k) => ZarrError::NotFound { key: k },
         other => ZarrError::InvalidSelection {
             detail: other.to_string(),
         },
     })?;
-    Ok(super::json_ok(&doc, "application/json"))
+    Ok(json_ok(&doc, "application/json"))
 }
 
 pub(super) async fn handle_post_profile(
@@ -437,7 +349,11 @@ pub(super) async fn handle_post_profile(
     body: Bytes,
 ) -> Result<Response<Full<Bytes>>, ZarrError> {
     let (store, hierarchy, validator) = open_store_and_hierarchy(io, q).await?;
-    let eff_group = resolve_eff_group(&hierarchy, q);
+    let eff_group = cogzilla_tiler::zarr::resolve_default_multiscale_group(
+        &hierarchy,
+        q.group.as_deref(),
+        q.variable.as_deref(),
+    );
     let sel_var = select_variable(&hierarchy, eff_group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(eff_group.as_deref())?;
     let geo = resolve_geo_cached(
@@ -468,8 +384,8 @@ pub(super) async fn handle_post_profile(
     let base_w = sel_var.meta.shape[sel_var.dims.x_axis].min(u32::MAX as u64) as u32;
     let base_h = sel_var.meta.shape[sel_var.dims.y_axis].min(u32::MAX as u64) as u32;
 
-    let map_engine_err = |e: crate::engine::EngineError| match e {
-        crate::engine::EngineError::NotFound(k) => ZarrError::NotFound { key: k },
+    let map_engine_err = |e: EngineError| match e {
+        EngineError::NotFound(k) => ZarrError::NotFound { key: k },
         other => ZarrError::InvalidSelection {
             detail: other.to_string(),
         },
@@ -549,7 +465,7 @@ pub(super) async fn handle_post_profile(
     .await
     .map_err(map_engine_err)?;
 
-    Ok(super::json_ok(&doc, "application/json"))
+    Ok(json_ok(&doc, "application/json"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -573,7 +489,7 @@ async fn compute_zarr_mask_stats(
     cogzilla_tiler::zarr::zonal::compute_zarr_mask_stats(
         engine.gpu.as_deref(),
         Some(&engine.stats),
-        super::server_zarr_caches(),
+        server_zarr_caches(),
         store,
         sel_var,
         geo,
@@ -590,7 +506,7 @@ async fn compute_zarr_mask_stats(
 }
 
 pub(super) async fn handle_post_feature(
-    engine: &Arc<crate::engine::TileEngine>,
+    engine: &Arc<TileEngine>,
     q: &ZarrQuery,
     dims: Option<(u32, u32)>,
     ext: Option<&str>,
@@ -611,7 +527,7 @@ pub(super) async fn handle_post_feature(
             }
         })?;
 
-    let _spec = super::zarr_render_spec_from_query(q)?;
+    let _spec = zarr_render_spec_from_query(q)?;
     let (store, hierarchy, validator) = open_store_and_hierarchy(&engine.store, q).await?;
     let sel_var = select_variable(&hierarchy, q.group.as_deref(), q.variable.as_deref())?;
     let group = hierarchy.group(q.group.as_deref())?;
@@ -626,36 +542,9 @@ pub(super) async fn handle_post_feature(
     )
     .await?;
     let selection = resolve_zarr_selection(&store, &hierarchy, &group, &sel_var, q).await?;
-    let mut q_res = q.clone();
-    let _ = match &selection {
-        ZarrBandSelection::Single(_) => {
-            crate::stats::auto_rescale::resolve_zarr_rescale(
-                engine,
-                &store,
-                &hierarchy,
-                &sel_var,
-                q.group.as_deref(),
-                q.variable.as_deref(),
-                selection.single_band_idx(),
-                &mut q_res.rescale,
-                q.expression.as_deref(),
-                q.algorithm.as_deref(),
-                q.threshold,
-                q.unscale,
-                q.nodata,
-                &validator,
-            )
-            .await?
-        }
-        ZarrBandSelection::Temporal(_) => {
-            if q.rescale.as_ref().is_some_and(|r| r.is_percentile()) {
-                return Err(ZarrError::InvalidSelection {
-                    detail: "rescale=auto / percentile rescale is not supported with temporal_op".into(),
-                });
-            }
-            None
-        }
-    };
+    let (q_res, _) =
+        resolve_zarr_auto_rescale(engine, &store, &hierarchy, &sel_var, &selection, q, &validator)
+            .await?;
     let q = &q_res;
 
     let (out_w, out_h) = dims.unwrap_or((256, 256));
