@@ -1,17 +1,29 @@
 //! [`PyGeoBox`] and [`PyTms`] wrappers over `cogzilla-tms` (zero `unsafe`).
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::Affine2D;
 use cogzilla_tiler::parse_crs_identifier;
 use cogzilla_tms::{ALL_TMS, GeoBox, TmsDef, lookup_tms};
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::error::tms_err;
+use crate::error::{BadRequestError, tms_err};
+
+fn canonical_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else if v.is_nan() {
+        f64::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
 
 /// Parse a CRS string (e.g. `"EPSG:4326"`, `"EPSG:3857"`, `"EPSG:32632"`, `"OGC:CRS84"`) into a [`CrsModel`].
 pub fn parse_crs(raw: &str) -> PyResult<CrsModel> {
-    parse_crs_identifier(raw).map_err(|e| PyValueError::new_err(e.to_string()))
+    parse_crs_identifier(raw).map_err(|e| BadRequestError::new_err(e.to_string()))
 }
 
 /// Parse a CRS string into `(CrsModel, epsg_code)` when an EPSG code can be extracted.
@@ -22,7 +34,7 @@ fn parse_crs_with_epsg(raw: &str) -> PyResult<(CrsModel, Option<u16>)> {
     }
     if let Ok(code) = s.parse::<u16>() {
         let model = CrsModel::from_epsg(code)
-            .map_err(|e| PyValueError::new_err(format!("unsupported CRS '{s}': {e}")))?;
+            .map_err(|e| BadRequestError::new_err(format!("unsupported CRS '{s}': {e}")))?;
         return Ok((model, Some(code)));
     }
     let model = parse_crs(raw)?;
@@ -124,14 +136,14 @@ impl PyGeoBox {
         snap_origin: bool,
     ) -> PyResult<Self> {
         let res_obj = resolution.ok_or_else(|| {
-            PyValueError::new_err("resolution must be a positive float or (res_x, res_y) tuple")
+            BadRequestError::new_err("resolution must be a positive float or (res_x, res_y) tuple")
         })?;
         let (res_x, res_y) = if let Ok(v) = res_obj.extract::<f64>() {
             (v, v)
         } else if let Ok((rx, ry)) = res_obj.extract::<(f64, f64)>() {
             (rx, ry)
         } else {
-            return Err(PyValueError::new_err(
+            return Err(BadRequestError::new_err(
                 "resolution must be a float or (res_x, res_y) tuple",
             ));
         };
@@ -232,6 +244,28 @@ impl PyGeoBox {
         (b[0], b[1], b[2], b[3])
     }
 
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Ok(other) = other.cast::<Self>() else {
+            return Ok(py.NotImplemented());
+        };
+        let other = other.borrow();
+        let eq = self.inner == other.inner;
+        Ok(eq.into_pyobject(py)?.to_owned().into_any().unbind())
+    }
+
+    fn __hash__(&self) -> isize {
+        let mut h = DefaultHasher::new();
+        self.inner.epsg.hash(&mut h);
+        format_crs(&self.inner.crs).hash(&mut h);
+        let t = self.inner.affine;
+        for v in [t.a, t.b, t.c, t.d, t.e, t.f] {
+            canonical_f64_bits(v).hash(&mut h);
+        }
+        self.inner.width.hash(&mut h);
+        self.inner.height.hash(&mut h);
+        h.finish() as isize
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "GeoBox(crs={:?}, shape=({}, {}), bounds={:?})",
@@ -256,7 +290,7 @@ impl PyTms {
     #[pyo3(signature = (id="WebMercatorQuad"))]
     fn new(id: &str) -> PyResult<Self> {
         let def = lookup_tms(id)
-            .ok_or_else(|| PyValueError::new_err(format!("unknown TileMatrixSet '{id}'")))?;
+            .ok_or_else(|| BadRequestError::new_err(format!("unknown TileMatrixSet '{id}'")))?;
         Ok(Self { def })
     }
 
@@ -303,7 +337,76 @@ impl PyTms {
         ALL_TMS.iter().map(|t| t.id).collect()
     }
 
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let Ok(other) = other.cast::<Self>() else {
+            return Ok(py.NotImplemented());
+        };
+        let other = other.borrow();
+        let eq = self.def.id == other.def.id && self.def.epsg == other.def.epsg;
+        Ok(eq.into_pyobject(py)?.to_owned().into_any().unbind())
+    }
+
+    fn __hash__(&self) -> isize {
+        let mut h = DefaultHasher::new();
+        self.def.id.hash(&mut h);
+        self.def.epsg.hash(&mut h);
+        h.finish() as isize
+    }
+
     fn __repr__(&self) -> String {
         format!("TMS({:?}, crs='EPSG:{}')", self.def.id, self.def.epsg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pyo3::types::PyDict;
+
+    use super::*;
+
+    #[test]
+    fn geobox_and_tms_equality_and_hashing() {
+        Python::initialize();
+        Python::attach(|py| {
+            let g1 = Py::new(
+                py,
+                PyGeoBox::from_bbox([0.0, 0.0, 10.0, 10.0], "EPSG:4326", 10, 10).unwrap(),
+            )
+            .unwrap();
+            let g2 = Py::new(
+                py,
+                PyGeoBox::from_bbox([0.0, 0.0, 10.0, 10.0], "epsg:4326", 10, 10).unwrap(),
+            )
+            .unwrap();
+            let g3 = Py::new(
+                py,
+                PyGeoBox::from_bbox([0.0, 0.0, 10.0, 10.0], "EPSG:4326", 20, 10).unwrap(),
+            )
+            .unwrap();
+
+            assert!(g1.bind(py).eq(g2.bind(py)).unwrap());
+            assert!(!g1.bind(py).eq(g3.bind(py)).unwrap());
+            assert!(!g1.bind(py).eq("not a geobox").unwrap());
+            assert_eq!(g1.bind(py).hash().unwrap(), g2.bind(py).hash().unwrap());
+
+            // Usable as Python dict keys
+            let d = PyDict::new(py);
+            d.set_item(g1.bind(py), "tile-a").unwrap();
+            let got: String = d.get_item(g2.bind(py)).unwrap().unwrap().extract().unwrap();
+            assert_eq!(got, "tile-a");
+
+            let t1 = Py::new(py, PyTms::new("WebMercatorQuad").unwrap()).unwrap();
+            let t2 = Py::new(py, PyTms::new("WebMercatorQuad").unwrap()).unwrap();
+            let t3 = Py::new(py, PyTms::new("WorldCRS84Quad").unwrap()).unwrap();
+
+            assert!(t1.bind(py).eq(t2.bind(py)).unwrap());
+            assert!(!t1.bind(py).eq(t3.bind(py)).unwrap());
+            assert!(!t1.bind(py).eq(42).unwrap());
+            assert_eq!(t1.bind(py).hash().unwrap(), t2.bind(py).hash().unwrap());
+
+            d.set_item(t1.bind(py), "web-mercator").unwrap();
+            let got_tms: String = d.get_item(t2.bind(py)).unwrap().unwrap().extract().unwrap();
+            assert_eq!(got_tms, "web-mercator");
+        });
     }
 }

@@ -27,12 +27,79 @@ pub mod readers;
 pub mod store;
 pub mod zonal;
 
+use cogzilla_kernel::ResampleMode;
+use cogzilla_kernel::colormap_catalog::COLORMAP_CATALOG_NAMES;
 use pyo3::prelude::*;
+
+const ALL_RESAMPLE_MODES: &[ResampleMode] = &[
+    ResampleMode::Nearest,
+    ResampleMode::Bilinear,
+    ResampleMode::Cubic,
+    ResampleMode::CubicSpline,
+    ResampleMode::Lanczos,
+    ResampleMode::Average,
+    ResampleMode::Mode,
+    ResampleMode::Gauss,
+    ResampleMode::Rms,
+    ResampleMode::Min,
+    ResampleMode::Max,
+    ResampleMode::Med,
+    ResampleMode::Q1,
+    ResampleMode::Q3,
+    ResampleMode::Sum,
+];
+
+const fn resample_mode_name(mode: ResampleMode) -> &'static str {
+    match mode {
+        ResampleMode::Nearest => "nearest",
+        ResampleMode::Bilinear => "bilinear",
+        ResampleMode::Cubic => "cubic",
+        ResampleMode::CubicSpline => "cubic_spline",
+        ResampleMode::Lanczos => "lanczos",
+        ResampleMode::Average => "average",
+        ResampleMode::Mode => "mode",
+        ResampleMode::Gauss => "gauss",
+        ResampleMode::Rms => "rms",
+        ResampleMode::Min => "min",
+        ResampleMode::Max => "max",
+        ResampleMode::Med => "med",
+        ResampleMode::Q1 => "q1",
+        ResampleMode::Q3 => "q3",
+        ResampleMode::Sum => "sum",
+    }
+}
+
+/// Return all built-in colormap names supported by `render()` / `render_tile()`.
+#[pyfunction]
+pub fn colormaps() -> Vec<&'static str> {
+    COLORMAP_CATALOG_NAMES.to_vec()
+}
+
+/// Return all canonical resampling mode names supported by `read()` / `render()` / `statistics()`.
+#[pyfunction]
+pub fn resampling_modes() -> Vec<&'static str> {
+    ALL_RESAMPLE_MODES
+        .iter()
+        .copied()
+        .map(resample_mode_name)
+        .collect()
+}
 
 /// Python extension module `cogzilla._cogzilla`.
 #[pymodule]
 fn _cogzilla(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    let py = m.py();
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+
+    // Exception hierarchy
+    m.add("CogzillaError", py.get_type::<error::CogzillaError>())?;
+    m.add("OutOfBoundsError", py.get_type::<error::OutOfBoundsError>())?;
+    m.add("NotFoundError", py.get_type::<error::NotFoundError>())?;
+    m.add("BadRequestError", py.get_type::<error::BadRequestError>())?;
+    m.add("UnsupportedError", py.get_type::<error::UnsupportedError>())?;
+    m.add("IoError", py.get_type::<error::IoError>())?;
+    m.add("TimeoutError", py.get_type::<error::TimeoutError>())?;
+    m.add("LimitError", py.get_type::<error::LimitError>())?;
 
     // Core classes
     m.add_class::<context::PyContext>()?;
@@ -55,6 +122,8 @@ fn _cogzilla(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(readers::read_batch, m)?)?;
     m.add_function(wrap_pyfunction!(zonal::burn_zones, m)?)?;
     m.add_function(wrap_pyfunction!(zonal::zonal_stats, m)?)?;
+    m.add_function(wrap_pyfunction!(colormaps, m)?)?;
+    m.add_function(wrap_pyfunction!(resampling_modes, m)?)?;
 
     Ok(())
 }
@@ -134,7 +203,7 @@ for name in dir(mod):
         missing_top.append(name)
         continue
     obj = getattr(mod, name)
-    if inspect.isclass(obj):
+    if inspect.isclass(obj) and not issubclass(obj, BaseException):
         allowed = all_stub_members(name)
         for attr in dir(obj):
             if attr.startswith("_"):
@@ -150,6 +219,74 @@ assert "from_numpy" in stub_classes["RasterArray"], "RasterArray.from_numpy miss
 
             py.run(check_code, Some(&locals), None)
                 .expect("stub completeness check failed");
+        });
+    }
+
+    #[test]
+    fn colormaps_and_resampling_modes_roundtrip() {
+        let cmaps = colormaps();
+        assert_eq!(cmaps.len(), COLORMAP_CATALOG_NAMES.len());
+        assert!(cmaps.contains(&"viridis"));
+        for name in &cmaps {
+            cogzilla_tiler::parse_colormap(name)
+                .unwrap_or_else(|e| panic!("colormap '{name}' failed to parse: {e}"));
+        }
+
+        let modes = resampling_modes();
+        assert_eq!(modes.len(), ALL_RESAMPLE_MODES.len());
+        assert!(modes.contains(&"nearest"));
+        assert!(modes.contains(&"bilinear"));
+        assert!(modes.contains(&"lanczos"));
+        for name in &modes {
+            cogzilla_tiler::parse_resample_mode(name)
+                .unwrap_or_else(|e| panic!("resampling mode '{name}' failed to parse: {e}"));
+        }
+    }
+
+    #[test]
+    fn context_manager_protocol_works_in_python_with_statement() {
+        Python::initialize();
+        Python::attach(|py| {
+            let m = PyModule::new(py, "_cogzilla").expect("create _cogzilla module");
+            _cogzilla(&m).expect("populate _cogzilla module");
+
+            let locals = PyDict::new(py);
+            locals.set_item("cz", &m).unwrap();
+
+            let code = c_str!(
+                r#"
+with cz.Context(cache_mb=16) as ctx:
+    assert ctx.cache_mb == 16
+    assert ctx.gpu is False
+
+# Exceptions are not suppressed by __exit__
+caught = False
+try:
+    with cz.Context(cache_mb=16):
+        raise RuntimeError("boom")
+except RuntimeError:
+    caught = True
+assert caught
+
+# Exception hierarchy exposed on module
+assert issubclass(cz.CogzillaError, Exception)
+assert issubclass(cz.OutOfBoundsError, cz.CogzillaError)
+assert not issubclass(cz.OutOfBoundsError, FileNotFoundError)
+assert issubclass(cz.NotFoundError, cz.CogzillaError)
+assert issubclass(cz.BadRequestError, cz.CogzillaError)
+assert issubclass(cz.UnsupportedError, cz.CogzillaError)
+assert issubclass(cz.IoError, cz.CogzillaError)
+assert issubclass(cz.TimeoutError, cz.CogzillaError)
+assert issubclass(cz.LimitError, cz.CogzillaError)
+
+# Discovery helpers callable from Python
+assert "viridis" in cz.colormaps()
+assert "bilinear" in cz.resampling_modes()
+"#
+            );
+
+            py.run(code, Some(&locals), None)
+                .expect("context manager & exception hierarchy test failed");
         });
     }
 }

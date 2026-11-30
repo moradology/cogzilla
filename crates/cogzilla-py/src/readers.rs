@@ -26,7 +26,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
 use crate::context::{ContextInner, PyContext, resolve_context};
-use crate::error::{catalog_err, io_err, tiler_err, tms_err};
+use crate::error::{BadRequestError, CogzillaError, catalog_err, io_err, tiler_err, tms_err};
 use crate::ffi_buffer::py_buffer_to_bytes;
 use crate::geobox::PyGeoBox;
 use crate::raster::PyRasterArray;
@@ -94,12 +94,12 @@ fn build_render_plan(
         ..Default::default()
     }
     .into_render_plan(band_count)
-    .map_err(|e| PyValueError::new_err(e.to_string()))
+    .map_err(|e| BadRequestError::new_err(e.to_string()))
 }
 
 fn tile_geobox_for(tms: &str, z: u8, x: u32, y: u32, tile_size: Option<u32>) -> PyResult<GeoBox> {
     let def = lookup_tms(tms)
-        .ok_or_else(|| PyValueError::new_err(format!("unknown TileMatrixSet '{tms}'")))?;
+        .ok_or_else(|| BadRequestError::new_err(format!("unknown TileMatrixSet '{tms}'")))?;
     GeoBox::from_tms_tile(def, z, x, y, tile_size).map_err(tms_err)
 }
 
@@ -552,12 +552,12 @@ impl PyDatasetReader {
         lon: f64,
         lat: f64,
         unscale: bool,
-        nodata: Option<f32>,
+        nodata: Option<f64>,
         ortho_dem: Option<String>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let opts = PointOpts {
             unscale,
-            nodata_override: nodata,
+            nodata_override: nodata.map(|v| v as f32),
             ortho: build_ortho_opts(ortho_dem),
         };
         let reader = self.reader.clone();
@@ -593,7 +593,7 @@ impl PyDatasetReader {
         categorical: bool,
         resample: &str,
         unscale: bool,
-        nodata: Option<f32>,
+        nodata: Option<f64>,
         ortho_dem: Option<String>,
     ) -> PyResult<Py<PyAny>> {
         let mut stats_opts = StatsOptions::default();
@@ -611,7 +611,7 @@ impl PyDatasetReader {
         let opts = DatasetStatsOpts {
             max_size,
             unscale,
-            nodata_override: nodata,
+            nodata_override: nodata.map(|v| v as f32),
             stats: stats_opts,
             ortho: build_ortho_opts(ortho_dem),
         };
@@ -620,6 +620,24 @@ impl PyDatasetReader {
             .ctx
             .run_gil_free(py, async move { reader.statistics(&opts).await }, tiler_err)?;
         json_to_py(py, &res.to_json())
+    }
+
+    /// Explicit idempotent close hook for context-manager lifecycle parity.
+    fn close(&self) {}
+
+    fn __enter__<'py>(slf: Bound<'py, Self>) -> Bound<'py, Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
+    fn __exit__(
+        &self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_value: Option<&Bound<'_, PyAny>>,
+        _traceback: Option<&Bound<'_, PyAny>>,
+    ) -> bool {
+        self.close();
+        false
     }
 }
 
@@ -810,13 +828,13 @@ impl PyMosaicReader {
         ctx: Option<&PyContext>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let sel = Selection::parse(&pixel_selection.to_ascii_lowercase()).ok_or_else(|| {
-            PyValueError::new_err(format!("unknown pixel_selection '{pixel_selection}'"))
+            BadRequestError::new_err(format!("unknown pixel_selection '{pixel_selection}'"))
         })?;
         let context = match ctx {
             Some(c) => c.inner.clone(),
             None => catalog.ctx.clone(),
         };
-        let tiler = context.tiler().map_err(PyValueError::new_err)?;
+        let tiler = context.tiler().map_err(CogzillaError::new_err)?;
         let query = MosaicQuery {
             cql2_filter: filter,
             datetime,
@@ -867,7 +885,7 @@ pub fn open_cog(
 ) -> PyResult<Py<PyCogReader>> {
     let context = resolve_context(ctx)?;
     let reader = if let Ok(uri) = url_or_bytes.extract::<String>() {
-        let tiler = context.tiler().map_err(PyValueError::new_err)?;
+        let tiler = context.tiler().map_err(CogzillaError::new_err)?;
         context.run_gil_free(
             py,
             async move { CogReader::open(tiler, &uri).await },
@@ -881,7 +899,7 @@ pub fn open_cog(
         let py_store = PyByteStore::from_memory_bytes(mem_uri, bytes);
         let mut mem_tiler = TilerContext::new(py_store, context.cache_bytes);
         mem_tiler.gpu = if context.gpu {
-            context.tiler().map_err(PyValueError::new_err)?.gpu.clone()
+            context.tiler().map_err(CogzillaError::new_err)?.gpu.clone()
         } else {
             None
         };
@@ -914,7 +932,7 @@ pub fn open_zarr(
     ctx: Option<&PyContext>,
 ) -> PyResult<Py<PyZarrReader>> {
     let context = resolve_context(ctx)?;
-    let tiler = context.tiler().map_err(PyValueError::new_err)?;
+    let tiler = context.tiler().map_err(CogzillaError::new_err)?;
     let reader = context.run_gil_free(
         py,
         async move {
@@ -959,18 +977,19 @@ pub fn open_stac(
     item_url_or_dict: &Bound<'_, PyAny>,
     assets: Option<Vec<String>>,
     expression: Option<String>,
-    nodata: Option<f32>,
+    nodata: Option<f64>,
     ctx: Option<&PyContext>,
 ) -> PyResult<Py<PyStacReader>> {
     let context = resolve_context(ctx)?;
-    let tiler = context.tiler().map_err(PyValueError::new_err)?;
+    let tiler = context.tiler().map_err(CogzillaError::new_err)?;
     let req_assets = assets.unwrap_or_default();
+    let nodata_f32 = nodata.map(|v| v as f32);
 
     let reader = if let Ok(uri) = item_url_or_dict.extract::<String>() {
         context.run_gil_free(
             py,
             async move {
-                StacReader::open(tiler, &uri, &req_assets, expression.as_deref(), nodata).await
+                StacReader::open(tiler, &uri, &req_assets, expression.as_deref(), nodata_f32).await
             },
             tiler_err,
         )?
@@ -980,7 +999,8 @@ pub fn open_stac(
         context.run_gil_free(
             py,
             async move {
-                StacReader::from_item(tiler, item, &req_assets, expression.as_deref(), nodata).await
+                StacReader::from_item(tiler, item, &req_assets, expression.as_deref(), nodata_f32)
+                    .await
             },
             tiler_err,
         )?
@@ -991,7 +1011,7 @@ pub fn open_stac(
             ctx: context,
             reader: AnyReader::Stac {
                 reader: Arc::new(reader),
-                default_nodata: nodata.map(f64::from),
+                default_nodata: nodata,
             },
         })
         .add_subclass(PyStacReader),
@@ -1007,7 +1027,7 @@ pub fn open_catalog(
     ctx: Option<&PyContext>,
 ) -> PyResult<PyCatalog> {
     let context = resolve_context(ctx)?;
-    let (cog_store, tiler) = context.current_tiler().map_err(PyValueError::new_err)?;
+    let (cog_store, tiler) = context.current_tiler().map_err(CogzillaError::new_err)?;
     let uri_clone = url.clone();
 
     let catalog: Arc<dyn SceneCatalog> = if is_geoparquet_catalog_uri(&url) {
@@ -1451,6 +1471,34 @@ mod tests {
                 .search(py, None, None, None, None, None, Some(1))
                 .unwrap();
             assert_eq!(lim_tbl.rows.len(), 1);
+
+            // 8. Context manager protocol on all 4 DatasetReader subclasses & OutOfBoundsError on point().
+            let all_readers: [Bound<'_, PyAny>; 4] = [
+                cog_buf.bind(py).clone().into_any(),
+                zarr.bind(py).clone().into_any(),
+                stac.bind(py).clone().into_any(),
+                mosaic.bind(py).clone().into_any(),
+            ];
+            for r in &all_readers {
+                let entered = r.call_method0("__enter__").unwrap();
+                assert!(entered.is(r));
+                let suppressed: bool = r
+                    .call_method1("__exit__", (py.None(), py.None(), py.None()))
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                assert!(!suppressed);
+                r.call_method0("close").unwrap();
+            }
+
+            // Querying a point outside the [0, 0, 16, 16] dataset raises OutOfBoundsError (not FileNotFoundError).
+            let oob_err = cog_buf
+                .bind(py)
+                .call_method1("point", (120.0f64, 60.0f64))
+                .expect_err("out-of-bounds point must fail");
+            assert!(oob_err.is_instance_of::<crate::error::OutOfBoundsError>(py));
+            assert!(oob_err.is_instance_of::<crate::error::CogzillaError>(py));
+            assert!(!oob_err.is_instance_of::<pyo3::exceptions::PyFileNotFoundError>(py));
         });
 
         let _ = std::fs::remove_dir_all(&tmp);

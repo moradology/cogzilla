@@ -26,7 +26,7 @@ use crate::arrow_ffi::{
     read_arrow_c_stream_wkb,
 };
 use crate::context::{PyContext, resolve_context};
-use crate::error::{io_err, tiler_err};
+use crate::error::{CogzillaError, io_err, tiler_err};
 use crate::ffi_buffer::burned_labels_to_numpy;
 use crate::geobox::{PyGeoBox, parse_crs};
 use crate::readers::{PyDatasetReader, build_read_opts};
@@ -303,7 +303,7 @@ pub fn burn_zones(
                 geojson_value_to_zone_features_with_crs(&val).map_err(PyValueError::new_err)?
             } else {
                 let context = resolve_context(ctx)?;
-                let tiler = context.tiler().map_err(PyValueError::new_err)?;
+                let tiler = context.tiler().map_err(CogzillaError::new_err)?;
                 let store = tiler.store.clone();
                 let lower = trimmed.to_ascii_lowercase();
                 if lower.ends_with(".geojson") || lower.ends_with(".json") {
@@ -750,7 +750,7 @@ pub fn zonal_stats(
     };
 
     let context = resolve_context(ctx)?;
-    let tiler = context.tiler().map_err(PyValueError::new_err)?;
+    let tiler = context.tiler().map_err(CogzillaError::new_err)?;
     let store = tiler.store.clone();
 
     let reader_ref = ds.extract::<PyRef<'_, PyDatasetReader>>().map_err(|_| {

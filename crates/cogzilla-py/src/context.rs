@@ -13,9 +13,10 @@ use std::sync::{Arc, OnceLock};
 use cogzilla_io::{CogStore, DiskBlockCache};
 use cogzilla_tiler::TilerContext;
 use parking_lot::Mutex;
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use crate::error::CogzillaError;
 use crate::store::PyByteStore;
 
 struct RuntimeState {
@@ -204,7 +205,7 @@ impl ContextInner {
         match res {
             Ok(Ok(val)) => Ok(val),
             Ok(Err(e)) => Err(map_err(e)),
-            Err(rt_err) => Err(PyRuntimeError::new_err(rt_err)),
+            Err(rt_err) => Err(CogzillaError::new_err(rt_err)),
         }
     }
 }
@@ -216,7 +217,7 @@ pub fn default_context() -> PyResult<ContextInner> {
     if let Some(ctx) = DEFAULT_CONTEXT.get() {
         return Ok(ctx.clone());
     }
-    let built = ContextInner::new(512, None, 0, false).map_err(PyRuntimeError::new_err)?;
+    let built = ContextInner::new(512, None, 0, false).map_err(CogzillaError::new_err)?;
     let _ = DEFAULT_CONTEXT.set(built.clone());
     Ok(DEFAULT_CONTEXT.get().cloned().unwrap_or(built))
 }
@@ -254,7 +255,7 @@ impl PyContext {
         }
         let dir = disk_cache_dir.map(PathBuf::from);
         let inner =
-            ContextInner::new(cache_mb, dir, disk_cache_mb, gpu).map_err(PyRuntimeError::new_err)?;
+            ContextInner::new(cache_mb, dir, disk_cache_mb, gpu).map_err(CogzillaError::new_err)?;
         Ok(Self { inner })
     }
 
@@ -266,6 +267,24 @@ impl PyContext {
     #[getter]
     fn gpu(&self) -> bool {
         self.inner.gpu
+    }
+
+    /// Explicit idempotent close hook for lifecycle parity with context managers.
+    fn close(&self) {}
+
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    #[pyo3(signature = (_exc_type=None, _exc_value=None, _traceback=None))]
+    fn __exit__(
+        &self,
+        _exc_type: Option<&Bound<'_, PyAny>>,
+        _exc_value: Option<&Bound<'_, PyAny>>,
+        _traceback: Option<&Bound<'_, PyAny>>,
+    ) -> bool {
+        self.close();
+        false
     }
 
     fn __repr__(&self) -> String {
