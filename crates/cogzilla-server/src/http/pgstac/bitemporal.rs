@@ -111,7 +111,9 @@ async fn resolve_pg_windows(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn query_window_items(
+    ctx: &Ctx<'_>,
     pg: &PgStac,
     plans: &[WindowPlan],
     geometry: &Value,
@@ -124,25 +126,40 @@ async fn query_window_items(
 ) -> Result<Vec<Arc<Vec<MosaicItem>>>, Resp> {
     let mut per_win = Vec::with_capacity(plans.len());
     for plan in plans {
-        let mut lim = base_limits;
-        let win_grid = if plan.selection == Selection::First {
-            grid
-        } else {
-            lim.exitwhenfull = false;
-            lim.skipcovered = false;
-            None
-        };
-        let items = pg
-            .items_for_pixels(
-                geometry,
+        let items = match ctx.engine.pgstac() {
+            Some(pg_arc) => super::PgStacCatalog::new(
+                Arc::clone(pg_arc),
                 &plan.search_hash,
-                lim,
-                asset_names,
-                win_grid,
+                base_limits,
                 lookup,
             )
+            .with_geometry_wgs84(geometry.clone())
+            .with_assets_hint(asset_names.to_vec())
+            .with_compositing_constraints(plan.selection, false)
+            .query_items_pg([0.0; 4], asset_names, grid)
             .await
-            .map_err(|e| db_error(&e))?;
+            .map_err(|e| db_error(&e))?,
+            None => {
+                let mut lim = base_limits;
+                let win_grid = if plan.selection == Selection::First {
+                    grid
+                } else {
+                    lim.exitwhenfull = false;
+                    lim.skipcovered = false;
+                    None
+                };
+                pg.items_for_pixels(
+                    geometry,
+                    &plan.search_hash,
+                    lim,
+                    asset_names,
+                    win_grid,
+                    lookup,
+                )
+                .await
+                .map_err(|e| db_error(&e))?
+            }
+        };
         per_win.push(items);
     }
 
@@ -527,6 +544,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
             };
         let point = json!({ "type": "Point", "coordinates": [lon, lat] });
         let per_win_items = match query_window_items(
+            ctx,
             pg,
             &plans,
             &point,
@@ -775,6 +793,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
             };
         let grid = tile_grid(scale, &pq);
         let per_win_items = match query_window_items(
+            ctx,
             pg,
             &plans,
             &geom,
@@ -981,6 +1000,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
         };
         let grid = part_grid(size, raw_bbox);
         let per_win_items = match query_window_items(
+            ctx,
             pg,
             &plans,
             &geom,
@@ -1132,6 +1152,7 @@ pub(super) async fn handle_pgstac_temporal_mosaic(
             }
             let grid = part_grid(size, wgs_b);
             let per_win_items = match query_window_items(
+                ctx,
                 pg,
                 &plans,
                 &feature["geometry"],
