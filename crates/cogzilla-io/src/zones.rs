@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Pure-Rust, zero-`unsafe`, ranged FlatGeobuf (`.fgb`) & GeoParquet (`.parquet`/`.geoparquet`)
-//! zone readers over [`CogSource`] (#731, #784).
+//! zone readers over `CogSource` (#731, #784).
 //!
 //! Fetches only the header/footer + intersecting spatial index nodes / RowGroups + projected
 //! columns using [`coalesce_ranges`], enforcing `COGZILLA_MAX_ZONES_BYTES` across every read.

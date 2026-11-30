@@ -2394,10 +2394,6 @@ impl CogStore {
     ) -> Result<Vec<Option<Arc<DecodedTile>>>, IoError> {
         let ifd = &cog.index.ifds[ifd_idx];
         validate_block_request_caps(ifd, tile_indices.iter().flatten().copied())?;
-        let bands_per_block = match ifd.planar_config {
-            PlanarConfig::Chunky => ifd.samples_per_pixel as usize,
-            PlanarConfig::Planar => 1,
-        };
 
         // Fast path: if local or already warm in cache, zero async overhead!
         if APPLY_MASK
@@ -2406,12 +2402,61 @@ impl CogStore {
             return Ok(fast);
         }
 
-        let mut results: Vec<Option<Arc<DecodedTile>>> = vec![None; tile_indices.len()];
-        // Each owned slot holds an Option<InFlightGuard> so cancellation/panic auto-aborts!
-        let mut owned: Vec<(usize, Option<InFlightGuard>, u64, u32)> = Vec::new();
-        let mut waiters: Vec<(usize, BlockKey, Arc<crate::cache::InFlightBlock>)> = Vec::new();
+        let BlockProbeOutcome {
+            mut results,
+            mut owned,
+            waiters,
+            seen_owned,
+        } = self.probe_block_cache::<APPLY_MASK>(cog, ifd_idx, tile_indices)?;
 
-        // Deduplicate identical tile_indices within the same call (e.g. chunky multi-band requests)
+        if !owned.is_empty() {
+            let cog_source = self.resolve_cog_source(cog)?;
+            let ctx = BlockFetchContext::new::<APPLY_MASK>(
+                cog,
+                &cog_source,
+                ifd,
+                ifd_idx,
+                tile_indices,
+            );
+            if matches!(cog_source, CogSource::LocalMmap { .. }) {
+                self.fetch_local_owned_blocks::<APPLY_MASK>(&ctx, &mut owned, &mut results)
+                    .await?;
+            } else {
+                self.fetch_remote_owned_blocks::<APPLY_MASK>(&ctx, &mut owned, &mut results)
+                    .await?;
+            }
+        }
+
+        if !waiters.is_empty() {
+            self.resolve_block_waiters::<APPLY_MASK>(cog, ifd_idx, waiters, &mut results)
+                .await?;
+        }
+
+        // Fill any duplicate slots that shared a tile_idx with an owned slot.
+        for (slot, &opt_idx) in tile_indices.iter().enumerate() {
+            if results[slot].is_none()
+                && let Some(tile_idx) = opt_idx
+                && let Some(&first_slot) = seen_owned.get(&tile_idx)
+            {
+                results[slot] = results[first_slot].clone();
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// Phase 1: probe the L1 singleflight block cache, resolve sparse blocks,
+    /// deduplicate repeated tile indices, and partition misses into owned vs waiter slots.
+    fn probe_block_cache<const APPLY_MASK: bool>(
+        &self,
+        cog: &OpenedCog,
+        ifd_idx: usize,
+        tile_indices: &[Option<u32>],
+    ) -> Result<BlockProbeOutcome, IoError> {
+        let ifd = &cog.index.ifds[ifd_idx];
+        let mut results: Vec<Option<Arc<DecodedTile>>> = vec![None; tile_indices.len()];
+        let mut owned: Vec<OwnedBlockSlot> = Vec::new();
+        let mut waiters: Vec<BlockWaiter> = Vec::new();
         let mut seen_owned: HashMap<u32, usize> = HashMap::new();
 
         for (slot, &opt_idx) in tile_indices.iter().enumerate() {
@@ -2450,1088 +2495,1074 @@ impl CogStore {
                             IoError::Tiff(TiffError::Corrupt("tile index out of bounds"))
                         })?;
                     seen_owned.insert(tile_idx, slot);
-                    owned.push((slot, Some(self.cache.guard(key)), offset, count));
+                    owned.push(OwnedBlockSlot {
+                        slot,
+                        guard: Some(self.cache.guard(key)),
+                        offset,
+                        count,
+                    });
                 }
-                LookupResult::Wait(notify) => {
-                    waiters.push((slot, key, notify));
+                LookupResult::Wait(flight) => {
+                    waiters.push(BlockWaiter { slot, key, flight });
                 }
             }
         }
 
-        // Fetch & decode all owned misses (bounded multi-core decode when beneficial)
-        if !owned.is_empty() {
-            let cog_source = self.resolve_cog_source(cog)?;
-            let is_local = matches!(cog_source, CogSource::LocalMmap { .. });
-            let num_workers = tokio::runtime::Handle::current()
-                .metrics()
-                .num_workers()
-                .max(1);
-            let expected_bytes = (ifd.tile_width as usize)
-                .saturating_mul(ifd.tile_height as usize)
-                .saturating_mul(bands_per_block)
-                .saturating_mul(ifd.sample_type.bytes_per_sample());
-            const HEAVY_DECODE_BYTES: usize = 2 * 1024 * 1024;
-            let heavy_block = expected_bytes > HEAVY_DECODE_BYTES;
-            let trivial_block = ifd.compression == cogzilla_tiff::Compression::None
-                && ifd.predictor == cogzilla_tiff::Predictor::None
-                && expected_bytes <= 256 * 1024;
+        Ok(BlockProbeOutcome {
+            results,
+            owned,
+            waiters,
+            seen_owned,
+        })
+    }
 
-            let alpha_plane = if APPLY_MASK { planar_alpha_plane(ifd) } else { None };
-            let no_sidecar_mask = !APPLY_MASK || (ifd.mask_ifd.is_none() && alpha_plane.is_none());
+    /// Phase 2 (local): decode owned misses from a memory-mapped local file.
+    async fn fetch_local_owned_blocks<const APPLY_MASK: bool>(
+        &self,
+        ctx: &BlockFetchContext<'_>,
+        owned: &mut Vec<OwnedBlockSlot>,
+        results: &mut [Option<Arc<DecodedTile>>],
+    ) -> Result<(), IoError> {
+        // Walk local mmap page faults in ascending file byte-offset order rather than
+        // caller order (e.g. Morton-sorted sparse point batches or non-row-major TIFFs)
+        // so OS kernel readahead and cold disk/NFS/FUSE mounts see forward-only access.
+        // `slot` preserves the caller's output slot order; `owned.len() <= 512`.
+        if owned.len() > 1 {
+            owned.sort_unstable_by_key(|item| item.offset);
+        }
+        if ctx.heavy_block && ctx.no_sidecar_mask {
+            self.decode_local_heavy_blocks::<APPLY_MASK>(ctx, owned, results)
+                .await
+        } else if ctx.num_workers >= 2
+            && owned.len() >= 2
+            && !ctx.trivial_block
+            && ctx.no_sidecar_mask
+        {
+            self.decode_local_parallel_blocks::<APPLY_MASK>(ctx, owned, results)
+                .await
+        } else {
+            self.decode_local_inline_blocks::<APPLY_MASK>(ctx, owned, results)
+        }
+    }
 
-            if is_local {
-                // Walk local mmap page faults in ascending file byte-offset order rather than
-                // caller order (e.g. Morton-sorted sparse point batches or non-row-major TIFFs)
-                // so OS kernel readahead and cold disk/NFS/FUSE mounts see forward-only access.
-                // `orig_slot` preserves the caller's output slot order; `owned.len() <= 512`.
-                if owned.len() > 1 {
-                    owned.sort_unstable_by_key(|&(_, _, offset, _)| offset);
-                }
-                if heavy_block && no_sidecar_mask {
-                    let decode_meta = Arc::new(clone_for_decode(ifd));
-                    let byte_order = cog.index.byte_order;
-                    let nodata = cog.index.nodata_f64;
-                    let mut decode_set = tokio::task::JoinSet::new();
-                    let mut decode_err: Option<IoError> = None;
+    async fn decode_local_heavy_blocks<const APPLY_MASK: bool>(
+        &self,
+        ctx: &BlockFetchContext<'_>,
+        owned: &mut Vec<OwnedBlockSlot>,
+        results: &mut [Option<Arc<DecodedTile>>],
+    ) -> Result<(), IoError> {
+        let decode_meta = Arc::new(clone_for_decode(ctx.ifd));
+        let byte_order = ctx.cog.index.byte_order;
+        let nodata = ctx.cog.index.nodata_f64;
+        let mut decode_set = tokio::task::JoinSet::new();
+        let mut decode_err: Option<IoError> = None;
 
-                    for (orig_slot, guard_opt, offset, count) in owned.drain(..) {
-                        let rows = tile_indices[orig_slot]
-                            .map(|tidx| ifd.block_height(tidx))
-                            .unwrap_or(ifd.tile_height);
-                        let sem = self.heavy_cpu_sem.clone();
-                        let src = cog_source.clone();
-                        let meta = decode_meta.clone();
-                        decode_set.spawn(async move {
-                            let res: Result<DecodedTile, IoError> = async {
-                                let _permit = sem.acquire_owned().await.map_err(|e| {
-                                    IoError::Fs(std::io::Error::other(format!(
-                                        "heavy CPU semaphore closed: {e}"
-                                    )))
-                                })?;
-                                tokio::task::spawn_blocking(move || {
-                                    let Some(slice) = src.local_slice(offset, count) else {
-                                        return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                                            required: offset.saturating_add(count as u64),
-                                            available: 0,
-                                        }));
-                                    };
-                                    Ok::<_, IoError>(decode_tile_rows_for_mode::<APPLY_MASK>(
-                                        slice, &meta, byte_order, nodata, rows,
-                                    )?)
-                                })
-                                .await
-                                .map_err(|e| {
-                                    IoError::Fs(std::io::Error::other(format!(
-                                        "heavy local decode task failed: {e}"
-                                    )))
-                                })?
-                            }
-                            .await;
-                            match res {
-                                Ok(decoded) => {
-                                    let arc = Arc::new(decoded);
-                                    if let Some(guard) = guard_opt {
-                                        guard.complete(arc.clone());
-                                    }
-                                    Ok::<_, IoError>((orig_slot, arc))
-                                }
-                                Err(e) => {
-                                    let shared = Arc::new(e);
-                                    if let Some(guard) = guard_opt {
-                                        guard.fail(shared.clone());
-                                    }
-                                    Err(IoError::Shared(shared))
-                                }
-                            }
-                        });
-                    }
-
-                    while let Some(res) = decode_set.join_next().await {
-                        match res {
-                            Ok(Ok((orig_slot, arc))) => results[orig_slot] = Some(arc),
-                            Ok(Err(e)) => decode_err = Some(e),
-                            Err(e) => {
-                                decode_err = Some(IoError::Fs(std::io::Error::other(format!(
-                                    "heavy local decode task failed: {e}"
-                                ))));
-                            }
-                        }
-                    }
-                    if let Some(e) = decode_err {
-                        return Err(e);
-                    }
-                } else if num_workers >= 2
-                    && owned.len() >= 2
-                    && !trivial_block
-                    && no_sidecar_mask
-                {
-                    let decode_meta = Arc::new(clone_for_decode(ifd));
-                    let byte_order = cog.index.byte_order;
-                    let nodata = cog.index.nodata_f64;
-                    let mut decode_set = tokio::task::JoinSet::new();
-                    let mut decode_err: Option<IoError> = None;
-
-                    for (orig_slot, guard_opt, offset, count) in owned.drain(..) {
-                        if decode_set.len() >= num_workers
-                            && let Some(res) = decode_set.join_next().await {
-                                match res {
-                                    Ok(Ok((s, arc))) => results[s] = Some(arc),
-                                    Ok(Err(e)) => decode_err = Some(e),
-                                    Err(e) => {
-                                        decode_err = Some(IoError::Fs(std::io::Error::other(
-                                            format!("local decode task failed: {e}"),
-                                        )));
-                                    }
-                                }
-                            }
-                        let rows = tile_indices[orig_slot]
-                            .map(|tidx| ifd.block_height(tidx))
-                            .unwrap_or(ifd.tile_height);
-                        let src = cog_source.clone();
-                        let meta = decode_meta.clone();
-                        decode_set.spawn(async move {
-                            let res: Result<DecodedTile, IoError> = (|| {
-                                let Some(slice) = src.local_slice(offset, count) else {
-                                    return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                                        required: offset.saturating_add(count as u64),
-                                        available: 0,
-                                    }));
-                                };
-                                Ok(decode_tile_rows_for_mode::<APPLY_MASK>(
-                                    slice, &meta, byte_order, nodata, rows,
-                                )?)
-                            })();
-                            match res {
-                                Ok(decoded) => {
-                                    let arc = Arc::new(decoded);
-                                    if let Some(guard) = guard_opt {
-                                        guard.complete(arc.clone());
-                                    }
-                                    Ok::<_, IoError>((orig_slot, arc))
-                                }
-                                Err(e) => {
-                                    let shared = Arc::new(e);
-                                    if let Some(guard) = guard_opt {
-                                        guard.fail(shared.clone());
-                                    }
-                                    Err(IoError::Shared(shared))
-                                }
-                            }
-                        });
-                    }
-
-                    while let Some(res) = decode_set.join_next().await {
-                        match res {
-                            Ok(Ok((orig_slot, arc))) => {
-                                results[orig_slot] = Some(arc);
-                            }
-                            Ok(Err(e)) => decode_err = Some(e),
-                            Err(e) => {
-                                decode_err = Some(IoError::Fs(std::io::Error::other(format!(
-                                    "local decode task failed: {e}"
-                                ))));
-                            }
-                        }
-                    }
-                    if let Some(e) = decode_err {
-                        return Err(e);
-                    }
-                } else {
-                    // Zero-copy inline mmap decode (covers single-block, 1-vCPU, trivial
-                    // uncompressed blocks, and local COGs with an internal mask_ifd).
-                    let byte_order = cog.index.byte_order;
-                    let nodata = cog.index.nodata_f64;
-                    for (orig_slot, guard_opt, offset, count) in owned.drain(..) {
-                        let decode_res: Result<DecodedTile, IoError> = (|| {
-                            let Some(slice) = cog_source.local_slice(offset, count) else {
-                                return Err(IoError::Tiff(TiffError::NeedMoreBytes {
-                                    required: offset.saturating_add(count as u64),
-                                    available: 0,
-                                }));
-                            };
-                            let rows = tile_indices[orig_slot]
-                                .map(|tidx| ifd.block_height(tidx))
-                                .unwrap_or(ifd.tile_height);
-                            let mut decoded = decode_tile_rows_for_mode::<APPLY_MASK>(
-                                slice, ifd, byte_order, nodata, rows,
-                            )?;
-                            if APPLY_MASK
-                                && let Some(Some(tidx)) = tile_indices.get(orig_slot)
-                            {
-                                apply_local_sidecar_to_tile(
-                                    &mut decoded,
-                                    &cog_source,
-                                    ifd,
-                                    byte_order,
-                                    *tidx,
-                                    rows,
-                                    alpha_plane,
-                                )?;
-                            }
-                            Ok(decoded)
-                        })();
-                        let decoded = match decode_res {
-                            Ok(d) => d,
-                            Err(e) => {
-                                let shared = Arc::new(e);
-                                if let Some(guard) = guard_opt {
-                                    guard.fail(shared.clone());
-                                }
-                                return Err(IoError::Shared(shared));
-                            }
+        for item in owned.drain(..) {
+            let rows = ctx.block_rows(item.slot);
+            let sem = self.heavy_cpu_sem.clone();
+            let src = ctx.cog_source.clone();
+            let meta = decode_meta.clone();
+            decode_set.spawn(async move {
+                let res: Result<DecodedTile, IoError> = async {
+                    let _permit = sem.acquire_owned().await.map_err(|e| {
+                        IoError::Fs(std::io::Error::other(format!(
+                            "heavy CPU semaphore closed: {e}"
+                        )))
+                    })?;
+                    tokio::task::spawn_blocking(move || {
+                        let Some(slice) = src.local_slice(item.offset, item.count) else {
+                            return Err(IoError::Tiff(TiffError::NeedMoreBytes {
+                                required: item.offset.saturating_add(item.count as u64),
+                                available: 0,
+                            }));
                         };
+                        Ok::<_, IoError>(decode_tile_rows_for_mode::<APPLY_MASK>(
+                            slice, &meta, byte_order, nodata, rows,
+                        )?)
+                    })
+                    .await
+                    .map_err(|e| {
+                        IoError::Fs(std::io::Error::other(format!(
+                            "heavy local decode task failed: {e}"
+                        )))
+                    })?
+                }
+                .await;
+                match res {
+                    Ok(decoded) => {
                         let arc = Arc::new(decoded);
-                        if let Some(guard) = guard_opt {
+                        if let Some(guard) = item.guard {
                             guard.complete(arc.clone());
                         }
-                        results[orig_slot] = Some(arc);
+                        Ok::<_, IoError>((item.slot, arc))
                     }
-                }
-            } else {
-                // Tier-1.5 compressed-in-RAM block cache lookup for remote sources (L1 decoded miss -> L2 compressed hit).
-                // Decodes locally in ~0.2ms with zero network or disk I/O and promotes back into L1.
-                if no_sidecar_mask && !owned.is_empty() {
-                    let prev_owned = std::mem::take(&mut owned);
-                    for item in prev_owned {
-                        let (orig_slot, guard_opt, _offset, count) = item;
-                        if let Some(Some(tidx)) = tile_indices.get(orig_slot) {
-                            let bkey = BlockKey {
-                                dataset_id: cog.id,
-                                ifd_idx: ifd_idx as u16,
-                                tile_idx: *tidx,
-                            };
-                            if let Some(compressed) = self.raw_cache.get(&bkey)
-                                && compressed.len() == count as usize
-                            {
-                                let rows = ifd.block_height(*tidx);
-                                if let Ok(decoded) = decode_tile_rows_for_mode::<APPLY_MASK>(
-                                    &compressed,
-                                    ifd,
-                                    cog.index.byte_order,
-                                    cog.index.nodata_f64,
-                                    rows,
-                                ) {
-                                    let arc = Arc::new(decoded);
-                                    if let Some(guard) = guard_opt {
-                                        guard.complete(arc.clone());
-                                    }
-                                    results[orig_slot] = Some(arc);
-                                    continue;
-                                }
-                            }
+                    Err(e) => {
+                        let shared = Arc::new(e);
+                        if let Some(guard) = item.guard {
+                            guard.fail(shared.clone());
                         }
-                        owned.push((orig_slot, guard_opt, _offset, count));
+                        Err(IoError::Shared(shared))
                     }
                 }
-                // Tier-2 compressed-block disk cache lookup for remote sources (RAM miss -> disk hit).
-                // Synchronously probe the in-memory index first so 100% cold misses do 0 JoinSet/spawn_blocking hops!
-                if no_sidecar_mask
-                    && let Some(dc) = &self.disk_cache
-                    && let Some(dc_uri) = cog.disk_cache_uri()
+            });
+        }
+
+        while let Some(res) = decode_set.join_next().await {
+            match res {
+                Ok(Ok((orig_slot, arc))) => results[orig_slot] = Some(arc),
+                Ok(Err(e)) => decode_err = Some(e),
+                Err(e) => {
+                    decode_err = Some(IoError::Fs(std::io::Error::other(format!(
+                        "heavy local decode task failed: {e}"
+                    ))));
+                }
+            }
+        }
+        if let Some(e) = decode_err {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    async fn decode_local_parallel_blocks<const APPLY_MASK: bool>(
+        &self,
+        ctx: &BlockFetchContext<'_>,
+        owned: &mut Vec<OwnedBlockSlot>,
+        results: &mut [Option<Arc<DecodedTile>>],
+    ) -> Result<(), IoError> {
+        let decode_meta = Arc::new(clone_for_decode(ctx.ifd));
+        let byte_order = ctx.cog.index.byte_order;
+        let nodata = ctx.cog.index.nodata_f64;
+        let mut decode_set = tokio::task::JoinSet::new();
+        let mut decode_err: Option<IoError> = None;
+
+        for item in owned.drain(..) {
+            if decode_set.len() >= ctx.num_workers
+                && let Some(res) = decode_set.join_next().await
+            {
+                match res {
+                    Ok(Ok((s, arc))) => results[s] = Some(arc),
+                    Ok(Err(e)) => decode_err = Some(e),
+                    Err(e) => {
+                        decode_err = Some(IoError::Fs(std::io::Error::other(format!(
+                            "local decode task failed: {e}"
+                        ))));
+                    }
+                }
+            }
+            let rows = ctx.block_rows(item.slot);
+            let src = ctx.cog_source.clone();
+            let meta = decode_meta.clone();
+            decode_set.spawn(async move {
+                let res: Result<DecodedTile, IoError> = (|| {
+                    let Some(slice) = src.local_slice(item.offset, item.count) else {
+                        return Err(IoError::Tiff(TiffError::NeedMoreBytes {
+                            required: item.offset.saturating_add(item.count as u64),
+                            available: 0,
+                        }));
+                    };
+                    Ok(decode_tile_rows_for_mode::<APPLY_MASK>(
+                        slice, &meta, byte_order, nodata, rows,
+                    )?)
+                })();
+                match res {
+                    Ok(decoded) => {
+                        let arc = Arc::new(decoded);
+                        if let Some(guard) = item.guard {
+                            guard.complete(arc.clone());
+                        }
+                        Ok::<_, IoError>((item.slot, arc))
+                    }
+                    Err(e) => {
+                        let shared = Arc::new(e);
+                        if let Some(guard) = item.guard {
+                            guard.fail(shared.clone());
+                        }
+                        Err(IoError::Shared(shared))
+                    }
+                }
+            });
+        }
+
+        while let Some(res) = decode_set.join_next().await {
+            match res {
+                Ok(Ok((orig_slot, arc))) => {
+                    results[orig_slot] = Some(arc);
+                }
+                Ok(Err(e)) => decode_err = Some(e),
+                Err(e) => {
+                    decode_err = Some(IoError::Fs(std::io::Error::other(format!(
+                        "local decode task failed: {e}"
+                    ))));
+                }
+            }
+        }
+        if let Some(e) = decode_err {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn decode_local_inline_blocks<const APPLY_MASK: bool>(
+        &self,
+        ctx: &BlockFetchContext<'_>,
+        owned: &mut Vec<OwnedBlockSlot>,
+        results: &mut [Option<Arc<DecodedTile>>],
+    ) -> Result<(), IoError> {
+        // Zero-copy inline mmap decode (covers single-block, 1-vCPU, trivial
+        // uncompressed blocks, and local COGs with an internal mask_ifd).
+        let byte_order = ctx.cog.index.byte_order;
+        let nodata = ctx.cog.index.nodata_f64;
+        for item in owned.drain(..) {
+            let decode_res: Result<DecodedTile, IoError> = (|| {
+                let Some(slice) = ctx.cog_source.local_slice(item.offset, item.count) else {
+                    return Err(IoError::Tiff(TiffError::NeedMoreBytes {
+                        required: item.offset.saturating_add(item.count as u64),
+                        available: 0,
+                    }));
+                };
+                let rows = ctx.block_rows(item.slot);
+                let mut decoded = decode_tile_rows_for_mode::<APPLY_MASK>(
+                    slice, ctx.ifd, byte_order, nodata, rows,
+                )?;
+                if APPLY_MASK && let Some(Some(tidx)) = ctx.tile_indices.get(item.slot) {
+                    apply_local_sidecar_to_tile(
+                        &mut decoded,
+                        ctx.cog_source,
+                        ctx.ifd,
+                        byte_order,
+                        *tidx,
+                        rows,
+                        ctx.alpha_plane,
+                    )?;
+                }
+                Ok(decoded)
+            })();
+            let decoded = match decode_res {
+                Ok(d) => d,
+                Err(e) => {
+                    let shared = Arc::new(e);
+                    if let Some(guard) = item.guard {
+                        guard.fail(shared.clone());
+                    }
+                    return Err(IoError::Shared(shared));
+                }
+            };
+            let arc = Arc::new(decoded);
+            if let Some(guard) = item.guard {
+                guard.complete(arc.clone());
+            }
+            results[item.slot] = Some(arc);
+        }
+        Ok(())
+    }
+
+    /// Phase 2 (remote): probe L2 compressed RAM cache, tier-2 disk cache, then fetch
+    /// remaining misses via the range coalescer or direct coalesced span fetches.
+    async fn fetch_remote_owned_blocks<const APPLY_MASK: bool>(
+        &self,
+        ctx: &BlockFetchContext<'_>,
+        owned: &mut Vec<OwnedBlockSlot>,
+        results: &mut [Option<Arc<DecodedTile>>],
+    ) -> Result<(), IoError> {
+        self.probe_remote_raw_cache::<APPLY_MASK>(ctx, owned, results);
+        self.probe_remote_disk_cache::<APPLY_MASK>(ctx, owned, results)
+            .await?;
+        if owned.is_empty() {
+            return Ok(());
+        }
+        if ctx.no_sidecar_mask && self.range_coalescer.is_enabled() {
+            self.fetch_remote_via_coalescer::<APPLY_MASK>(ctx, owned, results)
+                .await
+        } else {
+            self.fetch_remote_coalesced_spans::<APPLY_MASK>(ctx, owned, results)
+                .await
+        }
+    }
+
+    /// Tier-1.5 compressed-in-RAM block cache lookup for remote sources (L1 decoded miss -> L2 compressed hit).
+    /// Decodes locally in ~0.2ms with zero network or disk I/O and promotes back into L1.
+    fn probe_remote_raw_cache<const APPLY_MASK: bool>(
+        &self,
+        ctx: &BlockFetchContext<'_>,
+        owned: &mut Vec<OwnedBlockSlot>,
+        results: &mut [Option<Arc<DecodedTile>>],
+    ) {
+        if !ctx.no_sidecar_mask || owned.is_empty() {
+            return;
+        }
+        let prev_owned = std::mem::take(owned);
+        for item in prev_owned {
+            if let Some(Some(tidx)) = ctx.tile_indices.get(item.slot) {
+                let bkey = BlockKey {
+                    dataset_id: ctx.cog.id,
+                    ifd_idx: ctx.ifd_idx as u16,
+                    tile_idx: *tidx,
+                };
+                if let Some(compressed) = self.raw_cache.get(&bkey)
+                    && compressed.len() == item.count as usize
                 {
-                    let prev_owned = std::mem::take(&mut owned);
-                    let mut disk_candidates = Vec::new();
-                    for item in prev_owned {
-                        if let Some(tidx) = tile_indices[item.0]
-                            && let Some((key, path)) =
-                                dc.lookup_path(&dc_uri, ifd_idx as u16, tidx)
-                        {
-                            disk_candidates.push((item, key, path));
-                        } else {
-                            owned.push(item);
+                    let rows = ctx.ifd.block_height(*tidx);
+                    if let Ok(decoded) = decode_tile_rows_for_mode::<APPLY_MASK>(
+                        &compressed,
+                        ctx.ifd,
+                        ctx.cog.index.byte_order,
+                        ctx.cog.index.nodata_f64,
+                        rows,
+                    ) {
+                        let arc = Arc::new(decoded);
+                        if let Some(guard) = item.guard {
+                            guard.complete(arc.clone());
+                        }
+                        results[item.slot] = Some(arc);
+                        continue;
+                    }
+                }
+            }
+            owned.push(item);
+        }
+    }
+
+    /// Tier-2 compressed-block disk cache lookup for remote sources (RAM miss -> disk hit).
+    /// Synchronously probes the in-memory index first so 100% cold misses do 0 JoinSet/spawn_blocking hops.
+    async fn probe_remote_disk_cache<const APPLY_MASK: bool>(
+        &self,
+        ctx: &BlockFetchContext<'_>,
+        owned: &mut Vec<OwnedBlockSlot>,
+        results: &mut [Option<Arc<DecodedTile>>],
+    ) -> Result<(), IoError> {
+        if !ctx.no_sidecar_mask || owned.is_empty() {
+            return Ok(());
+        }
+        let (Some(dc), Some(dc_uri)) = (&self.disk_cache, ctx.cog.disk_cache_uri()) else {
+            return Ok(());
+        };
+
+        let prev_owned = std::mem::take(owned);
+        let mut disk_candidates = Vec::new();
+        for item in prev_owned {
+            if let Some(tidx) = ctx.tile_indices[item.slot]
+                && let Some((key, path)) = dc.lookup_path(&dc_uri, ctx.ifd_idx as u16, tidx)
+            {
+                disk_candidates.push((item, key, path));
+            } else {
+                owned.push(item);
+            }
+        }
+
+        if disk_candidates.is_empty() {
+            return Ok(());
+        }
+
+        let meta = Arc::new(clone_for_decode(ctx.ifd));
+        let byte_order = ctx.cog.index.byte_order;
+        let nodata = ctx.cog.index.nodata_f64;
+        let max_disk_conc = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 16);
+        let mut disk_set = tokio::task::JoinSet::new();
+        let mut iter = disk_candidates.into_iter();
+        let spawn_one = |disk_set: &mut tokio::task::JoinSet<_>,
+                         (item, key, path): (OwnedBlockSlot, [u8; 16], std::path::PathBuf)| {
+            let rows = ctx.block_rows(item.slot);
+            let dc_c = dc.clone();
+            let m = meta.clone();
+            let sem = if ctx.heavy_block {
+                Some(self.heavy_cpu_sem.clone())
+            } else {
+                None
+            };
+            disk_set.spawn(async move {
+                let _permit = match &sem {
+                    Some(s) => s.acquire().await.ok(),
+                    None => None,
+                };
+                let count = item.count;
+                let decoded_opt = tokio::task::spawn_blocking(move || {
+                    let compressed = dc_c.read_verified_sync(key, &path)?;
+                    if compressed.len() == count as usize
+                        && let Ok(decoded) = decode_tile_rows_for_mode::<APPLY_MASK>(
+                            &compressed,
+                            &m,
+                            byte_order,
+                            nodata,
+                            rows,
+                        )
+                    {
+                        return Some(Arc::new(decoded));
+                    }
+                    // Stale length or undecodable payload: evict from disk cache
+                    // so the remote refetch can persist the fresh block.
+                    dc_c.invalidate(key);
+                    None
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(arc) = decoded_opt {
+                    if let Some(guard) = item.guard {
+                        guard.complete(arc.clone());
+                    }
+                    return Ok::<_, OwnedBlockSlot>((item.slot, arc));
+                }
+                // Corrupt/evicted disk entry: fail-open and refetch from remote!
+                Err(item)
+            });
+        };
+        for cand in iter.by_ref().take(max_disk_conc) {
+            spawn_one(&mut disk_set, cand);
+        }
+        while let Some(res) = disk_set.join_next().await {
+            match res {
+                Ok(Ok((orig_slot, arc))) => {
+                    results[orig_slot] = Some(arc);
+                }
+                Ok(Err(miss)) => {
+                    owned.push(miss);
+                }
+                Err(e) => {
+                    return Err(IoError::Fs(std::io::Error::other(format!(
+                        "disk cache decode task failed: {e}"
+                    ))));
+                }
+            }
+            if let Some(next_cand) = iter.next() {
+                spawn_one(&mut disk_set, next_cand);
+            }
+        }
+        Ok(())
+    }
+
+    fn cache_remote_compressed_block(
+        &self,
+        cog: &OpenedCog,
+        ifd_idx: usize,
+        tile_idx: u32,
+        compressed: bytes::Bytes,
+        decoded: &DecodedTile,
+    ) {
+        let decoded_bytes: usize = decoded.bands.iter().map(|b| b.data.byte_len()).sum();
+        self.raw_cache.put(
+            BlockKey {
+                dataset_id: cog.id,
+                ifd_idx: ifd_idx as u16,
+                tile_idx,
+            },
+            compressed.clone(),
+            decoded_bytes,
+        );
+        if let Some(dc) = &self.disk_cache
+            && let Some(dc_uri) = cog.disk_cache_uri()
+        {
+            dc.put_async(&dc_uri, ifd_idx as u16, tile_idx, compressed);
+        }
+    }
+
+    /// Fetch remaining remote misses through the cross-request `range_coalescer`.
+    async fn fetch_remote_via_coalescer<const APPLY_MASK: bool>(
+        &self,
+        ctx: &BlockFetchContext<'_>,
+        owned: &mut Vec<OwnedBlockSlot>,
+        results: &mut [Option<Arc<DecodedTile>>],
+    ) -> Result<(), IoError> {
+        let remote_val = ctx.cog.remote_validator().cloned();
+        let ranges: Vec<(u64, u32)> = owned
+            .iter()
+            .map(|item| (item.offset, item.count))
+            .collect();
+        let gap_stash = (ctx.ifd.tile_offsets.len() <= 16_384).then(|| {
+            crate::coalescer::GapStashTarget {
+                raw_cache: self.raw_cache.clone(),
+                dataset_id: ctx.cog.id,
+                ifd_idx: ctx.ifd_idx as u16,
+                decoded_block_bytes: (ctx.ifd.tile_width as usize)
+                    .saturating_mul(ctx.ifd.tile_height as usize)
+                    .saturating_mul(ctx.ifd.samples_per_pixel.max(1) as usize)
+                    .saturating_mul(ctx.ifd.sample_type.bytes_per_sample().max(1)),
+                tile_offsets: Arc::from(&ctx.ifd.tile_offsets[..]),
+                tile_byte_counts: Arc::from(&ctx.ifd.tile_byte_counts[..]),
+            }
+        });
+        let fetched = self
+            .range_coalescer
+            .fetch_ranges(
+                ctx.cog.id,
+                ctx.cog_source.clone(),
+                remote_val,
+                &ranges,
+                gap_stash,
+            )
+            .await;
+
+        let byte_order = ctx.cog.index.byte_order;
+        let nodata = ctx.cog.index.nodata_f64;
+        let mut fetch_err: Option<IoError> = None;
+        for (item, slice_res) in owned.drain(..).zip(fetched) {
+            match slice_res {
+                Ok(slice) => {
+                    let rows = ctx.block_rows(item.slot);
+                    let decode_res: Result<DecodedTile, IoError> = if ctx.heavy_block {
+                        let _permit = self.heavy_cpu_sem.acquire().await.map_err(|e| {
+                            IoError::Fs(std::io::Error::other(format!(
+                                "heavy CPU semaphore closed: {e}"
+                            )))
+                        })?;
+                        let m = clone_for_decode(ctx.ifd);
+                        let s_clone = slice.clone();
+                        tokio::task::spawn_blocking(move || {
+                            decode_tile_rows_for_mode::<APPLY_MASK>(
+                                &s_clone, &m, byte_order, nodata, rows,
+                            )
+                        })
+                        .await
+                        .map_err(|e| {
+                            IoError::Fs(std::io::Error::other(format!(
+                                "heavy remote decode task failed: {e}"
+                            )))
+                        })?
+                        .map_err(IoError::from)
+                    } else {
+                        decode_tile_rows_for_mode::<APPLY_MASK>(
+                            &slice, ctx.ifd, byte_order, nodata, rows,
+                        )
+                        .map_err(IoError::from)
+                    };
+                    match decode_res {
+                        Ok(decoded) => {
+                            if let Some(Some(tidx)) = ctx.tile_indices.get(item.slot) {
+                                self.cache_remote_compressed_block(
+                                    ctx.cog,
+                                    ctx.ifd_idx,
+                                    *tidx,
+                                    slice,
+                                    &decoded,
+                                );
+                            }
+                            let arc = Arc::new(decoded);
+                            if let Some(g) = item.guard {
+                                g.complete(arc.clone());
+                            }
+                            results[item.slot] = Some(arc);
+                        }
+                        Err(e) => {
+                            let shared = Arc::new(e);
+                            if let Some(g) = item.guard {
+                                g.fail(shared.clone());
+                            }
+                            if fetch_err.is_none() {
+                                fetch_err = Some(IoError::Shared(shared));
+                            }
                         }
                     }
-
-                        if !disk_candidates.is_empty() {
-                            let meta = Arc::new(clone_for_decode(ifd));
-                            let byte_order = cog.index.byte_order;
-                            let nodata = cog.index.nodata_f64;
-                            let max_disk_conc = std::thread::available_parallelism()
-                                .map(|n| n.get())
-                                .unwrap_or(4)
-                                .clamp(1, 16);
-                            let mut disk_set = tokio::task::JoinSet::new();
-                            let mut iter = disk_candidates.into_iter();
-                            let spawn_one = |disk_set: &mut tokio::task::JoinSet<_>,
-                                             (item, key, path): (
-                                                 (usize, Option<InFlightGuard>, u64, u32),
-                                                 [u8; 16],
-                                                 std::path::PathBuf,
-                                             )| {
-                                let (orig_slot, guard_opt, offset, count) = item;
-                                let rows = tile_indices[orig_slot]
-                                    .map(|tidx| ifd.block_height(tidx))
-                                    .unwrap_or(ifd.tile_height);
-                                let dc_c = dc.clone();
-                                let m = meta.clone();
-                                let sem = if heavy_block {
-                                    Some(self.heavy_cpu_sem.clone())
-                                } else {
-                                    None
-                                };
-                                disk_set.spawn(async move {
-                                    let _permit = match &sem {
-                                        Some(s) => s.acquire().await.ok(),
-                                        None => None,
-                                    };
-                                    let decoded_opt = tokio::task::spawn_blocking(move || {
-                                        let compressed = dc_c.read_verified_sync(key, &path)?;
-                                        if compressed.len() == count as usize
-                                            && let Ok(decoded) =
-                                                decode_tile_rows_for_mode::<APPLY_MASK>(
-                                                    &compressed,
-                                                    &m,
-                                                    byte_order,
-                                                    nodata,
-                                                    rows,
-                                                ) {
-                                                return Some(Arc::new(decoded));
-                                            }
-                                        // Stale length or undecodable payload: evict from disk cache
-                                        // so the remote refetch can persist the fresh block.
-                                        dc_c.invalidate(key);
-                                        None
-                                    })
-                                    .await
-                                    .ok()
-                                    .flatten();
-                                    if let Some(arc) = decoded_opt {
-                                        if let Some(guard) = guard_opt {
-                                            guard.complete(arc.clone());
-                                        }
-                                        return Ok::<
-                                            _,
-                                            (usize, Option<InFlightGuard>, u64, u32),
-                                        >((orig_slot, arc));
-                                    }
-                                    // Corrupt/evicted disk entry: fail-open and refetch from remote!
-                                    Err((orig_slot, guard_opt, offset, count))
-                                });
-                            };
-                            for cand in iter.by_ref().take(max_disk_conc) {
-                                spawn_one(&mut disk_set, cand);
-                            }
-                            while let Some(res) = disk_set.join_next().await {
-                                match res {
-                                    Ok(Ok((orig_slot, arc))) => {
-                                        results[orig_slot] = Some(arc);
-                                    }
-                                    Ok(Err(miss)) => {
-                                        owned.push(miss);
-                                    }
-                                    Err(e) => {
-                                        return Err(IoError::Fs(std::io::Error::other(format!(
-                                            "disk cache decode task failed: {e}"
-                                        ))));
-                                    }
-                                }
-                                if let Some(next_cand) = iter.next() {
-                                    spawn_one(&mut disk_set, next_cand);
-                                }
-                            }
-                        }
                 }
+                Err(shared) => {
+                    if matches!(shared.root(), IoError::SourceChanged { .. }) {
+                        self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
+                    }
+                    if let Some(g) = item.guard {
+                        g.fail(shared.clone());
+                    }
+                    if fetch_err.is_none() {
+                        fetch_err = Some(IoError::Shared(shared));
+                    }
+                }
+            }
+        }
+        if let Some(e) = fetch_err {
+            return Err(e);
+        }
+        Ok(())
+    }
 
-                if !owned.is_empty() && no_sidecar_mask && self.range_coalescer.is_enabled() {
-                    let remote_val = cog.remote_validator().cloned();
-                    let ranges: Vec<(u64, u32)> =
-                        owned.iter().map(|&(_, _, off, len)| (off, len)).collect();
-                    let gap_stash = (ifd.tile_offsets.len() <= 16_384).then(|| {
-                        crate::coalescer::GapStashTarget {
-                            raw_cache: self.raw_cache.clone(),
-                            dataset_id: cog.id,
-                            ifd_idx: ifd_idx as u16,
-                            decoded_block_bytes: (ifd.tile_width as usize)
-                                .saturating_mul(ifd.tile_height as usize)
-                                .saturating_mul(ifd.samples_per_pixel.max(1) as usize)
-                                .saturating_mul(ifd.sample_type.bytes_per_sample().max(1)),
-                            tile_offsets: Arc::from(&ifd.tile_offsets[..]),
-                            tile_byte_counts: Arc::from(&ifd.tile_byte_counts[..]),
-                        }
-                    });
-                    let fetched = self
-                        .range_coalescer
-                        .fetch_ranges(
-                            cog.id,
-                            cog_source.clone(),
-                            remote_val,
-                            &ranges,
-                            gap_stash,
+    /// Fetch remaining remote misses by coalescing spans directly (used when sidecar masks
+    /// are present or the cross-request coalescer is disabled).
+    async fn fetch_remote_coalesced_spans<const APPLY_MASK: bool>(
+        &self,
+        ctx: &BlockFetchContext<'_>,
+        owned: &mut Vec<OwnedBlockSlot>,
+        results: &mut [Option<Arc<DecodedTile>>],
+    ) -> Result<(), IoError> {
+        let reqs: Vec<TileByteReq> = owned
+            .iter()
+            .enumerate()
+            .map(|(i, item)| TileByteReq {
+                slot: i,
+                offset: item.offset,
+                len: item.count,
+            })
+            .collect();
+        let mut spans = coalesce_ranges(reqs, range_gap_threshold_bytes(), MAX_COALESCED_SPAN);
+
+        // Parallel decode set capped at `num_workers` in-flight so wide requests
+        // overlap download+decode without flooding Tokio's async workers.
+        let mut decode_set: tokio::task::JoinSet<Result<(usize, Arc<DecodedTile>), IoError>> =
+            tokio::task::JoinSet::new();
+        let mut decode_meta_opt: Option<Arc<IfdMeta>> = None;
+        let mut fetch_err: Option<IoError> = None;
+
+        let remote_val = ctx.cog.remote_validator().cloned();
+        // Fast path: 1 coalesced span -> await fetch_range_with_meta directly (no JoinSet spawn).
+        // Capture Err into `fetch_err` (instead of early `?`) so `guard.fail(...)`
+        // broadcasts the error to all parked singleflight waiters in 1 RTT.
+        let mut single_span = if spans.len() == 1
+            && let Some(span) = spans.pop()
+        {
+            match ctx
+                .cog_source
+                .fetch_range_with_meta(span.start, span.end, remote_val.as_ref())
+                .await
+            {
+                Ok(resp) => Some((span, resp.bytes)),
+                Err(e) => {
+                    if matches!(e.root(), IoError::SourceChanged { .. }) {
+                        self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
+                    }
+                    fetch_err = Some(e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut join_set = tokio::task::JoinSet::new();
+        if single_span.is_none() && fetch_err.is_none() {
+            for span in spans {
+                let src = ctx.cog_source.clone();
+                let rv = remote_val.clone();
+                join_set.spawn(async move {
+                    let resp = src
+                        .fetch_range_with_meta(span.start, span.end, rv.as_ref())
+                        .await?;
+                    Ok::<_, IoError>((span, resp.bytes))
+                });
+            }
+        }
+
+        loop {
+            let next_span = if let Some(pair) = single_span.take() {
+                Some(Ok(pair))
+            } else {
+                match join_set.join_next().await {
+                    Some(Ok(r)) => Some(r),
+                    Some(Err(e)) => {
+                        fetch_err = Some(IoError::Fs(std::io::Error::other(format!(
+                            "remote fetch task failed: {e}"
+                        ))));
+                        continue;
+                    }
+                    None => None,
+                }
+            };
+            let Some(span_res) = next_span else {
+                break;
+            };
+            match span_res {
+                Ok((span, data)) => {
+                    if ctx.no_sidecar_mask && span.items.len() >= 2 {
+                        let req_offs: Vec<u64> = span.items.iter().map(|i| i.offset).collect();
+                        stash_gap_blocks_in_span(
+                            &self.raw_cache,
+                            ctx.cog.id,
+                            ctx.ifd_idx as u16,
+                            ctx.ifd,
+                            &span,
+                            &data,
+                            &req_offs,
+                        );
+                    }
+                    let has_more_fetches = !join_set.is_empty();
+                    let can_parallel = ctx.no_sidecar_mask
+                        && (ctx.heavy_block
+                            || (!ctx.trivial_block
+                                && ((ctx.num_workers >= 2 && span.items.len() >= 2)
+                                    || has_more_fetches)));
+                    if can_parallel {
+                        let meta = decode_meta_opt
+                            .get_or_insert_with(|| Arc::new(clone_for_decode(ctx.ifd)))
+                            .clone();
+                        self.enqueue_parallel_remote_span_decodes::<APPLY_MASK>(
+                            ctx,
+                            span,
+                            data,
+                            &meta,
+                            owned,
+                            &mut decode_set,
+                            results,
+                            &mut fetch_err,
                         )
                         .await;
-
-                    let byte_order = cog.index.byte_order;
-                    let nodata = cog.index.nodata_f64;
-                    let mut fetch_err: Option<IoError> = None;
-                    for ((orig_slot, guard_opt, _, _), slice_res) in
-                        owned.into_iter().zip(fetched)
-                    {
-                        match slice_res {
-                            Ok(slice) => {
-                                let rows = tile_indices
-                                    .get(orig_slot)
-                                    .and_then(|o| *o)
-                                    .map(|tidx| ifd.block_height(tidx))
-                                    .unwrap_or(ifd.tile_height);
-                                let decode_res: Result<DecodedTile, IoError> = if heavy_block {
-                                    let _permit = self.heavy_cpu_sem.acquire().await.map_err(|e| {
-                                        IoError::Fs(std::io::Error::other(format!(
-                                            "heavy CPU semaphore closed: {e}"
-                                        )))
-                                    })?;
-                                    let m = clone_for_decode(ifd);
-                                    let s_clone = slice.clone();
-                                    tokio::task::spawn_blocking(move || {
-                                        decode_tile_rows_for_mode::<APPLY_MASK>(
-                                            &s_clone, &m, byte_order, nodata, rows,
-                                        )
-                                    })
-                                    .await
-                                    .map_err(|e| {
-                                        IoError::Fs(std::io::Error::other(format!(
-                                            "heavy remote decode task failed: {e}"
-                                        )))
-                                    })?
-                                    .map_err(IoError::from)
-                                } else {
-                                    decode_tile_rows_for_mode::<APPLY_MASK>(
-                                        &slice, ifd, byte_order, nodata, rows,
-                                    )
-                                    .map_err(IoError::from)
-                                };
-                                match decode_res {
-                                    Ok(decoded) => {
-                                        if let Some(Some(tidx)) = tile_indices.get(orig_slot) {
-                                            let decoded_bytes: usize = decoded
-                                                .bands
-                                                .iter()
-                                                .map(|b| b.data.byte_len())
-                                                .sum();
-                                            self.raw_cache.put(
-                                                BlockKey {
-                                                    dataset_id: cog.id,
-                                                    ifd_idx: ifd_idx as u16,
-                                                    tile_idx: *tidx,
-                                                },
-                                                slice.clone(),
-                                                decoded_bytes,
-                                            );
-                                            if let Some(dc) = &self.disk_cache
-                                                && let Some(dc_uri) = cog.disk_cache_uri()
-                                            {
-                                                dc.put_async(
-                                                    &dc_uri,
-                                                    ifd_idx as u16,
-                                                    *tidx,
-                                                    slice,
-                                                );
-                                            }
-                                        }
-                                        let arc = Arc::new(decoded);
-                                        if let Some(g) = guard_opt {
-                                            g.complete(arc.clone());
-                                        }
-                                        results[orig_slot] = Some(arc);
-                                    }
-                                    Err(e) => {
-                                        let shared = Arc::new(e);
-                                        if let Some(g) = guard_opt {
-                                            g.fail(shared.clone());
-                                        }
-                                        if fetch_err.is_none() {
-                                            fetch_err = Some(IoError::Shared(shared));
-                                        }
-                                    }
-                                }
-                            }
-                            Err(shared) => {
-                                if matches!(shared.root(), IoError::SourceChanged { .. }) {
-                                    self.invalidate_uri(&cog.uri, Some(cog.source_id));
-                                }
-                                if let Some(g) = guard_opt {
-                                    g.fail(shared.clone());
-                                }
-                                if fetch_err.is_none() {
-                                    fetch_err = Some(IoError::Shared(shared));
-                                }
-                            }
-                        }
-                    }
-                    if let Some(e) = fetch_err {
-                        return Err(e);
-                    }
-                } else if !owned.is_empty() {
-                    let reqs: Vec<TileByteReq> = owned
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &(_, _, offset, len))| TileByteReq {
-                            slot: i,
-                            offset,
-                            len,
-                        })
-                        .collect();
-                    let mut spans = coalesce_ranges(
-                        reqs,
-                        range_gap_threshold_bytes(),
-                        MAX_COALESCED_SPAN,
-                    );
-
-                    // Parallel decode set capped at `num_workers` in-flight so wide requests
-                    // overlap download+decode without flooding Tokio's async workers.
-                    let mut decode_set: tokio::task::JoinSet<
-                        Result<(usize, Arc<DecodedTile>), IoError>,
-                    > = tokio::task::JoinSet::new();
-                    let mut decode_meta_opt: Option<Arc<IfdMeta>> = None;
-                    let byte_order = cog.index.byte_order;
-                    let nodata = cog.index.nodata_f64;
-                    let mut fetch_err: Option<IoError> = None;
-
-                    let remote_val = cog.remote_validator().cloned();
-                    // Fast path: 1 coalesced span -> await fetch_range_with_meta directly (no JoinSet spawn).
-                    // Capture Err into `fetch_err` (instead of early `?`) so `guard.fail(...)`
-                    // broadcasts the error to all parked singleflight waiters in 1 RTT.
-                    let mut single_span = if spans.len() == 1
-                        && let Some(span) = spans.pop()
-                    {
-                        match cog_source
-                            .fetch_range_with_meta(span.start, span.end, remote_val.as_ref())
-                            .await
-                        {
-                            Ok(resp) => Some((span, resp.bytes)),
-                            Err(e) => {
-                                if matches!(e.root(), IoError::SourceChanged { .. }) {
-                                    self.invalidate_uri(&cog.uri, Some(cog.source_id));
-                                }
-                                fetch_err = Some(e);
-                                None
-                            }
-                        }
                     } else {
-                        None
-                    };
-
-                    let mut join_set = tokio::task::JoinSet::new();
-                    if single_span.is_none() && fetch_err.is_none() {
-                        for span in spans {
-                            let src = cog_source.clone();
-                            let rv = remote_val.clone();
-                            join_set.spawn(async move {
-                                let resp = src
-                                    .fetch_range_with_meta(span.start, span.end, rv.as_ref())
-                                    .await?;
-                                Ok::<_, IoError>((span, resp.bytes))
-                            });
-                        }
+                        self.decode_remote_span_inline::<APPLY_MASK>(
+                            ctx,
+                            span,
+                            data,
+                            remote_val.as_ref(),
+                            owned,
+                            results,
+                            &mut fetch_err,
+                        )
+                        .await;
                     }
+                }
+                Err(e) => fetch_err = Some(e),
+            }
+        }
 
-                    loop {
-                        let next_span = if let Some(pair) = single_span.take() {
-                            Some(Ok(pair))
-                        } else {
-                            match join_set.join_next().await {
-                                Some(Ok(r)) => Some(r),
-                                Some(Err(e)) => {
-                                    fetch_err = Some(IoError::Fs(std::io::Error::other(format!(
-                                        "remote fetch task failed: {e}"
-                                    ))));
-                                    continue;
-                                }
-                                None => None,
-                            }
-                        };
-                        let Some(span_res) = next_span else {
-                            break;
-                        };
-                        match span_res {
-                            Ok((span, data)) => {
-                                if no_sidecar_mask && span.items.len() >= 2 {
-                                    let req_offs: Vec<u64> =
-                                        span.items.iter().map(|i| i.offset).collect();
-                                    stash_gap_blocks_in_span(
-                                        &self.raw_cache,
-                                        cog.id,
-                                        ifd_idx as u16,
-                                        ifd,
-                                        &span,
-                                        &data,
-                                        &req_offs,
-                                    );
-                                }
-                                let has_more_fetches = !join_set.is_empty();
-                                let can_parallel = no_sidecar_mask
-                                    && (heavy_block
-                                        || (!trivial_block
-                                            && ((num_workers >= 2 && span.items.len() >= 2)
-                                                || has_more_fetches)));
-                                if can_parallel {
-                                    let meta = decode_meta_opt
-                                        .get_or_insert_with(|| Arc::new(clone_for_decode(ifd)))
-                                        .clone();
-                                    for item in span.items {
-                                        if decode_set.len() >= num_workers
-                                            && let Some(res) = decode_set.join_next().await {
-                                                match res {
-                                                    Ok(Ok((s, arc))) => results[s] = Some(arc),
-                                                    Ok(Err(e)) => fetch_err = Some(e),
-                                                    Err(e) => {
-                                                        fetch_err = Some(IoError::Fs(
-                                                            std::io::Error::other(format!(
-                                                                "remote decode task failed: {e}"
-                                                            )),
-                                                        ));
-                                                    }
-                                                }
-                                            }
-                                        let (orig_slot, guard_opt, _, _) = &mut owned[item.slot];
-                                        let orig_slot = *orig_slot;
-                                        let rel_start = (item.offset - span.start) as usize;
-                                        let rel_end = rel_start + item.len as usize;
-                                        if rel_end > data.len() {
-                                            fetch_err =
-                                                Some(IoError::Tiff(TiffError::NeedMoreBytes {
-                                                    required: item
-                                                        .offset
-                                                        .saturating_add(item.len as u64),
-                                                    available: span
-                                                        .start
-                                                        .saturating_add(data.len() as u64),
-                                                }));
-                                            continue;
-                                        }
-                                        let slice = data.slice(rel_start..rel_end);
-                                        let raw_put = if no_sidecar_mask {
-                                            tile_indices.get(orig_slot).and_then(|o| *o).map(
-                                                |tidx| {
-                                                    (
-                                                        self.raw_cache.clone(),
-                                                        BlockKey {
-                                                            dataset_id: cog.id,
-                                                            ifd_idx: ifd_idx as u16,
-                                                            tile_idx: tidx,
-                                                        },
-                                                    )
-                                                },
-                                            )
-                                        } else {
-                                            None
-                                        };
-                                        let disk_put = self.disk_cache.as_ref().and_then(|dc| {
-                                            let dc_uri = cog.disk_cache_uri()?.into_owned();
-                                            tile_indices
-                                                .get(orig_slot)
-                                                .and_then(|o| *o)
-                                                .map(|tidx| {
-                                                    (dc.clone(), dc_uri, ifd_idx as u16, tidx)
-                                                })
-                                        });
-                                        let rows = tile_indices[orig_slot]
-                                            .map(|tidx| ifd.block_height(tidx))
-                                            .unwrap_or(ifd.tile_height);
-                                        let guard = guard_opt.take();
-                                        let m = meta.clone();
-                                        let sem = if heavy_block {
-                                            Some(self.heavy_cpu_sem.clone())
-                                        } else {
-                                            None
-                                        };
-                                        decode_set.spawn(async move {
-                                            let slice_for_cache =
-                                                if disk_put.is_some() || raw_put.is_some() {
-                                                    Some(slice.clone())
-                                                } else {
-                                                    None
-                                                };
-                                            let decode_res: Result<DecodedTile, IoError> = async {
-                                                if let Some(sem) = sem {
-                                                    let _permit =
-                                                        sem.acquire_owned().await.map_err(|e| {
-                                                            IoError::Fs(std::io::Error::other(
-                                                                format!(
-                                                                    "heavy CPU semaphore closed: {e}"
-                                                                ),
-                                                            ))
-                                                        })?;
-                                                    let tile = tokio::task::spawn_blocking(
-                                                        move || {
-                                                            decode_tile_rows_for_mode::<APPLY_MASK>(
-                                                                &slice, &m, byte_order, nodata,
-                                                                rows,
-                                                            )
-                                                        },
-                                                    )
-                                                    .await
-                                                    .map_err(|e| {
-                                                        IoError::Fs(std::io::Error::other(format!(
-                                                            "heavy remote decode task failed: {e}"
-                                                        )))
-                                                    })??;
-                                                    Ok(tile)
-                                                } else {
-                                                    Ok(decode_tile_rows_for_mode::<APPLY_MASK>(
-                                                        &slice, &m, byte_order, nodata, rows,
-                                                    )?)
-                                                }
-                                            }
-                                            .await;
-                                            let decoded = match decode_res {
-                                                Ok(d) => d,
-                                                Err(e) => {
-                                                    let shared = Arc::new(e);
-                                                    if let Some(g) = guard {
-                                                        g.fail(shared.clone());
-                                                    }
-                                                    return Err(IoError::Shared(shared));
-                                                }
-                                            };
-                                            // Persist to L2 compressed RAM & tier-2 disk cache only AFTER decode succeeds
-                                            // so corrupt upstream payloads never poison caches.
-                                            if let Some(bytes) = slice_for_cache {
-                                                if let Some((rc, bkey)) = raw_put {
-                                                    let decoded_bytes: usize = decoded
-                                                        .bands
-                                                        .iter()
-                                                        .map(|b| b.data.byte_len())
-                                                        .sum();
-                                                    rc.put(bkey, bytes.clone(), decoded_bytes);
-                                                }
-                                                if let Some((dc, uri, ifd_u16, tidx)) = disk_put {
-                                                    dc.put_async(&uri, ifd_u16, tidx, bytes);
-                                                }
-                                            }
-                                            let arc = Arc::new(decoded);
-                                            if let Some(g) = guard {
-                                                g.complete(arc.clone());
-                                            }
-                                            Ok((orig_slot, arc))
-                                        });
-                                    }
-                                } else {
-                                    // If this IFD has a separate 1-bit transparency mask_ifd, coalesce
-                                    // and fetch all needed mask ranges for this span concurrently first.
-                                    let mut mask_bytes_by_slot: Vec<Option<bytes::Bytes>> =
-                                        vec![None; span.items.len()];
-                                    let mut sparse_transparent_by_slot: Vec<bool> =
-                                        vec![false; span.items.len()];
-                                    if APPLY_MASK
-                                        && let Some(mask_ifd) = ifd.mask_ifd.as_deref()
-                                        && mask_ifd.tile_width == ifd.tile_width
-                                            && mask_ifd.tile_height == ifd.tile_height
-                                        {
-                                            let per_plane = (ifd.tiles_across as usize)
-                                                * (ifd.tiles_down as usize);
-                                            let mut mreqs = Vec::new();
-                                            for (idx_in_span, item) in span.items.iter().enumerate()
-                                            {
-                                                let orig_slot = owned[item.slot].0;
-                                                if let Some(Some(tidx)) =
-                                                    tile_indices.get(orig_slot)
-                                                {
-                                                    let mask_idx =
-                                                        (*tidx as usize) % per_plane.max(1);
-                                                    match mask_tile_range(mask_ifd, mask_idx) {
-                                                        SidecarTileRange::Present(moff, mlen) => {
-                                                            mreqs.push(TileByteReq {
-                                                                slot: idx_in_span,
-                                                                offset: moff,
-                                                                len: mlen,
-                                                            });
-                                                        }
-                                                        SidecarTileRange::SparseTransparent => {
-                                                            sparse_transparent_by_slot[idx_in_span] =
-                                                                true;
-                                                        }
-                                                        SidecarTileRange::NotApplicable => {}
-                                                    }
-                                                }
-                                            }
-                                            if !mreqs.is_empty() {
-                                                let mspans = coalesce_ranges(
-                                                    mreqs,
-                                                    range_gap_threshold_bytes(),
-                                                    MAX_COALESCED_SPAN,
-                                                );
-                                                let mut mset = tokio::task::JoinSet::new();
-                                                for ms in mspans {
-                                                    let src = cog_source.clone();
-                                                    let rv = remote_val.clone();
-                                                    mset.spawn(async move {
-                                                        let b = src
-                                                            .fetch_range_with_meta(
-                                                                ms.start,
-                                                                ms.end,
-                                                                rv.as_ref(),
-                                                            )
-                                                            .await?
-                                                            .bytes;
-                                                        Ok::<_, IoError>((ms, b))
-                                                    });
-                                                }
-                                                while let Some(mres) = mset.join_next().await {
-                                                    match mres {
-                                                        Ok(Ok((ms, mb))) => {
-                                                            for mi in ms.items {
-                                                                let rs =
-                                                                    (mi.offset - ms.start) as usize;
-                                                                let re = rs + mi.len as usize;
-                                                                if re <= mb.len() {
-                                                                    mask_bytes_by_slot[mi.slot] =
-                                                                        Some(mb.slice(rs..re));
-                                                                } else {
-                                                                    fetch_err = Some(IoError::Tiff(
-                                                                        TiffError::NeedMoreBytes {
-                                                                            required: mi
-                                                                                .offset
-                                                                                .saturating_add(
-                                                                                    mi.len as u64,
-                                                                                ),
-                                                                            available: ms
-                                                                                .start
-                                                                                .saturating_add(
-                                                                                    mb.len() as u64,
-                                                                                ),
-                                                                        },
-                                                                    ));
-                                                                }
-                                                            }
-                                                        }
-                                                        Ok(Err(e)) => fetch_err = Some(e),
-                                                        Err(e) => {
-                                                            fetch_err = Some(IoError::Fs(
-                                                                std::io::Error::other(format!(
-                                                                    "mask fetch task failed: {e}"
-                                                                )),
-                                                            ));
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
+        while let Some(res) = decode_set.join_next().await {
+            match res {
+                Ok(Ok((orig_slot, arc))) => {
+                    results[orig_slot] = Some(arc);
+                }
+                Ok(Err(e)) => fetch_err = Some(e),
+                Err(e) => {
+                    fetch_err = Some(IoError::Fs(std::io::Error::other(format!(
+                        "remote decode task failed: {e}"
+                    ))));
+                }
+            }
+        }
 
-                                    // If this IFD is a planar RGBA COG, coalesce and fetch paired
-                                    // alpha-plane tiles for this span concurrently too.
-                                    let mut alpha_bytes_by_slot: Vec<Option<bytes::Bytes>> =
-                                        vec![None; span.items.len()];
-                                    if let Some(ap) = alpha_plane {
-                                        let mut areqs = Vec::new();
-                                        for (idx_in_span, item) in span.items.iter().enumerate() {
-                                            let orig_slot = owned[item.slot].0;
-                                            if let Some(Some(tidx)) = tile_indices.get(orig_slot) {
-                                                match planar_alpha_tile_range(ifd, *tidx, ap) {
-                                                    SidecarTileRange::Present(aoff, alen) => {
-                                                        areqs.push(TileByteReq {
-                                                            slot: idx_in_span,
-                                                            offset: aoff,
-                                                            len: alen,
-                                                        });
-                                                    }
-                                                    SidecarTileRange::SparseTransparent => {
-                                                        sparse_transparent_by_slot[idx_in_span] =
-                                                            true;
-                                                    }
-                                                    SidecarTileRange::NotApplicable => {}
-                                                }
-                                            }
-                                        }
-                                        if !areqs.is_empty() {
-                                            let aspans = coalesce_ranges(
-                                                areqs,
-                                                range_gap_threshold_bytes(),
-                                                MAX_COALESCED_SPAN,
-                                            );
-                                            let mut aset = tokio::task::JoinSet::new();
-                                            for aspan in aspans {
-                                                let src = cog_source.clone();
-                                                let rv = remote_val.clone();
-                                                aset.spawn(async move {
-                                                    let b = src
-                                                        .fetch_range_with_meta(
-                                                            aspan.start,
-                                                            aspan.end,
-                                                            rv.as_ref(),
-                                                        )
-                                                        .await?
-                                                        .bytes;
-                                                    Ok::<_, IoError>((aspan, b))
-                                                });
-                                            }
-                                            while let Some(ares) = aset.join_next().await {
-                                                match ares {
-                                                    Ok(Ok((aspan, ab))) => {
-                                                        for ai in aspan.items {
-                                                            let rs = (ai.offset - aspan.start)
-                                                                as usize;
-                                                            let re = rs + ai.len as usize;
-                                                            if re <= ab.len() {
-                                                                alpha_bytes_by_slot[ai.slot] =
-                                                                    Some(ab.slice(rs..re));
-                                                            } else {
-                                                                fetch_err = Some(IoError::Tiff(
-                                                                    TiffError::NeedMoreBytes {
-                                                                        required: ai
-                                                                            .offset
-                                                                            .saturating_add(
-                                                                                ai.len as u64,
-                                                                            ),
-                                                                        available: aspan
-                                                                            .start
-                                                                            .saturating_add(
-                                                                                ab.len() as u64,
-                                                                            ),
-                                                                    },
-                                                                ));
-                                                            }
-                                                        }
-                                                    }
-                                                    Ok(Err(e)) => fetch_err = Some(e),
-                                                    Err(e) => {
-                                                        fetch_err = Some(IoError::Fs(
-                                                            std::io::Error::other(format!(
-                                                                "planar alpha fetch task failed: {e}"
-                                                            )),
-                                                        ));
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
+        if let Some(e) = fetch_err {
+            if matches!(e.root(), IoError::SourceChanged { .. }) {
+                self.invalidate_uri(&ctx.cog.uri, Some(ctx.cog.source_id));
+            }
+            let shared = Arc::new(e);
+            // Broadcast the explicit upstream/decode error to all parked waiters for
+            // any still-owned guards so they fail in 1 RTT instead of retrying serially.
+            for item in owned.drain(..) {
+                if let Some(guard) = item.guard {
+                    guard.fail(shared.clone());
+                }
+            }
+            return Err(IoError::Shared(shared));
+        }
 
-                                    if fetch_err.is_some() {
-                                        continue;
-                                    }
+        Ok(())
+    }
 
-                                    for (idx_in_span, item) in span.items.into_iter().enumerate() {
-                                        let (orig_slot, guard_opt, _, _) = &mut owned[item.slot];
-                                        let rel_start = (item.offset - span.start) as usize;
-                                        let rel_end = rel_start + item.len as usize;
-                                        if rel_end > data.len() {
-                                            fetch_err =
-                                                Some(IoError::Tiff(TiffError::NeedMoreBytes {
-                                                    required: item
-                                                        .offset
-                                                        .saturating_add(item.len as u64),
-                                                    available: span
-                                                        .start
-                                                        .saturating_add(data.len() as u64),
-                                                }));
-                                            continue;
-                                        }
-                                        let rows = tile_indices
-                                            .get(*orig_slot)
-                                            .and_then(|o| *o)
-                                            .map(|tidx| ifd.block_height(tidx))
-                                            .unwrap_or(ifd.tile_height);
-                                        match decode_tile_rows_for_mode::<APPLY_MASK>(
-                                            &data[rel_start..rel_end],
-                                            ifd,
-                                            byte_order,
-                                            nodata,
-                                            rows,
-                                        ) {
-                                            Ok(mut decoded) => {
-                                                if no_sidecar_mask
-                                                    && let Some(Some(tidx)) =
-                                                        tile_indices.get(*orig_slot)
-                                                {
-                                                    let slice_bytes =
-                                                        data.slice(rel_start..rel_end);
-                                                    let decoded_bytes: usize = decoded
-                                                        .bands
-                                                        .iter()
-                                                        .map(|b| b.data.byte_len())
-                                                        .sum();
-                                                    self.raw_cache.put(
-                                                        BlockKey {
-                                                            dataset_id: cog.id,
-                                                            ifd_idx: ifd_idx as u16,
-                                                            tile_idx: *tidx,
-                                                        },
-                                                        slice_bytes.clone(),
-                                                        decoded_bytes,
-                                                    );
-                                                    if let Some(dc) = &self.disk_cache
-                                                        && let Some(dc_uri) = cog.disk_cache_uri()
-                                                    {
-                                                        dc.put_async(
-                                                            &dc_uri,
-                                                            ifd_idx as u16,
-                                                            *tidx,
-                                                            slice_bytes,
-                                                        );
-                                                    }
-                                                }
-                                                if let Err(e) = apply_sidecar_bytes_to_tile(
-                                                    &mut decoded,
-                                                    ifd,
-                                                    byte_order,
-                                                    tile_indices.get(*orig_slot).and_then(|o| *o),
-                                                    rows,
-                                                    SidecarBytes {
-                                                        sparse_transparent:
-                                                            sparse_transparent_by_slot[idx_in_span],
-                                                        mask: mask_bytes_by_slot[idx_in_span]
-                                                            .as_deref(),
-                                                        alpha: alpha_bytes_by_slot[idx_in_span]
-                                                            .as_deref(),
-                                                    },
-                                                ) {
-                                                    fetch_err = Some(e);
-                                                    continue;
-                                                }
-                                                let arc = Arc::new(decoded);
-                                                if let Some(guard) = guard_opt.take() {
-                                                    guard.complete(arc.clone());
-                                                }
-                                                results[*orig_slot] = Some(arc);
-                                            }
-                                            Err(e) => {
-                                                fetch_err = Some(IoError::Codec(e));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => fetch_err = Some(e),
-                        }
+    #[allow(clippy::too_many_arguments)]
+    async fn enqueue_parallel_remote_span_decodes<const APPLY_MASK: bool>(
+        &self,
+        ctx: &BlockFetchContext<'_>,
+        span: crate::backend::CoalescedSpan,
+        data: bytes::Bytes,
+        meta: &Arc<IfdMeta>,
+        owned: &mut [OwnedBlockSlot],
+        decode_set: &mut tokio::task::JoinSet<Result<(usize, Arc<DecodedTile>), IoError>>,
+        results: &mut [Option<Arc<DecodedTile>>],
+        fetch_err: &mut Option<IoError>,
+    ) {
+        let byte_order = ctx.cog.index.byte_order;
+        let nodata = ctx.cog.index.nodata_f64;
+        for item in span.items {
+            if decode_set.len() >= ctx.num_workers
+                && let Some(res) = decode_set.join_next().await
+            {
+                match res {
+                    Ok(Ok((s, arc))) => results[s] = Some(arc),
+                    Ok(Err(e)) => *fetch_err = Some(e),
+                    Err(e) => {
+                        *fetch_err = Some(IoError::Fs(std::io::Error::other(format!(
+                            "remote decode task failed: {e}"
+                        ))));
                     }
-
-                    while let Some(res) = decode_set.join_next().await {
-                        match res {
-                            Ok(Ok((orig_slot, arc))) => {
-                                results[orig_slot] = Some(arc);
-                            }
-                            Ok(Err(e)) => fetch_err = Some(e),
-                            Err(e) => {
-                                fetch_err = Some(IoError::Fs(std::io::Error::other(format!(
-                                    "remote decode task failed: {e}"
-                                ))));
-                            }
-                        }
+                }
+            }
+            let owned_slot = &mut owned[item.slot];
+            let orig_slot = owned_slot.slot;
+            let rel_start = (item.offset - span.start) as usize;
+            let rel_end = rel_start + item.len as usize;
+            if rel_end > data.len() {
+                *fetch_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
+                    required: item.offset.saturating_add(item.len as u64),
+                    available: span.start.saturating_add(data.len() as u64),
+                }));
+                continue;
+            }
+            let slice = data.slice(rel_start..rel_end);
+            let raw_put = if ctx.no_sidecar_mask {
+                ctx.tile_indices
+                    .get(orig_slot)
+                    .and_then(|o| *o)
+                    .map(|tidx| {
+                        (
+                            self.raw_cache.clone(),
+                            BlockKey {
+                                dataset_id: ctx.cog.id,
+                                ifd_idx: ctx.ifd_idx as u16,
+                                tile_idx: tidx,
+                            },
+                        )
+                    })
+            } else {
+                None
+            };
+            let disk_put = self.disk_cache.as_ref().and_then(|dc| {
+                let dc_uri = ctx.cog.disk_cache_uri()?.into_owned();
+                ctx.tile_indices
+                    .get(orig_slot)
+                    .and_then(|o| *o)
+                    .map(|tidx| (dc.clone(), dc_uri, ctx.ifd_idx as u16, tidx))
+            });
+            let rows = ctx.block_rows(orig_slot);
+            let guard = owned_slot.guard.take();
+            let m = meta.clone();
+            let sem = if ctx.heavy_block {
+                Some(self.heavy_cpu_sem.clone())
+            } else {
+                None
+            };
+            decode_set.spawn(async move {
+                let slice_for_cache = if disk_put.is_some() || raw_put.is_some() {
+                    Some(slice.clone())
+                } else {
+                    None
+                };
+                let decode_res: Result<DecodedTile, IoError> = async {
+                    if let Some(sem) = sem {
+                        let _permit = sem.acquire_owned().await.map_err(|e| {
+                            IoError::Fs(std::io::Error::other(format!(
+                                "heavy CPU semaphore closed: {e}"
+                            )))
+                        })?;
+                        let tile = tokio::task::spawn_blocking(move || {
+                            decode_tile_rows_for_mode::<APPLY_MASK>(
+                                &slice, &m, byte_order, nodata, rows,
+                            )
+                        })
+                        .await
+                        .map_err(|e| {
+                            IoError::Fs(std::io::Error::other(format!(
+                                "heavy remote decode task failed: {e}"
+                            )))
+                        })??;
+                        Ok(tile)
+                    } else {
+                        Ok(decode_tile_rows_for_mode::<APPLY_MASK>(
+                            &slice, &m, byte_order, nodata, rows,
+                        )?)
                     }
-
-                    if let Some(e) = fetch_err {
-                        if matches!(e.root(), IoError::SourceChanged { .. }) {
-                            self.invalidate_uri(&cog.uri, Some(cog.source_id));
-                        }
+                }
+                .await;
+                let decoded = match decode_res {
+                    Ok(d) => d,
+                    Err(e) => {
                         let shared = Arc::new(e);
-                        // Broadcast the explicit upstream/decode error to all parked waiters for
-                        // any still-owned guards so they fail in 1 RTT instead of retrying serially.
-                        for (_, guard_opt, _, _) in owned.drain(..) {
-                            if let Some(guard) = guard_opt {
-                                guard.fail(shared.clone());
-                            }
+                        if let Some(g) = guard {
+                            g.fail(shared.clone());
                         }
                         return Err(IoError::Shared(shared));
                     }
+                };
+                // Persist to L2 compressed RAM & tier-2 disk cache only AFTER decode succeeds
+                // so corrupt upstream payloads never poison caches.
+                if let Some(bytes) = slice_for_cache {
+                    if let Some((rc, bkey)) = raw_put {
+                        let decoded_bytes: usize =
+                            decoded.bands.iter().map(|b| b.data.byte_len()).sum();
+                        rc.put(bkey, bytes.clone(), decoded_bytes);
+                    }
+                    if let Some((dc, uri, ifd_u16, tidx)) = disk_put {
+                        dc.put_async(&uri, ifd_u16, tidx, bytes);
+                    }
+                }
+                let arc = Arc::new(decoded);
+                if let Some(g) = guard {
+                    g.complete(arc.clone());
+                }
+                Ok((orig_slot, arc))
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn decode_remote_span_inline<const APPLY_MASK: bool>(
+        &self,
+        ctx: &BlockFetchContext<'_>,
+        span: crate::backend::CoalescedSpan,
+        data: bytes::Bytes,
+        remote_val: Option<&crate::backend::RemoteValidator>,
+        owned: &mut [OwnedBlockSlot],
+        results: &mut [Option<Arc<DecodedTile>>],
+        fetch_err: &mut Option<IoError>,
+    ) {
+        let byte_order = ctx.cog.index.byte_order;
+        let nodata = ctx.cog.index.nodata_f64;
+        let mut mask_bytes_by_slot: Vec<Option<bytes::Bytes>> = vec![None; span.items.len()];
+        let mut sparse_transparent_by_slot: Vec<bool> = vec![false; span.items.len()];
+
+        // If this IFD has a separate 1-bit transparency mask_ifd, coalesce
+        // and fetch all needed mask ranges for this span concurrently first.
+        if APPLY_MASK
+            && let Some(mask_ifd) = ctx.ifd.mask_ifd.as_deref()
+            && mask_ifd.tile_width == ctx.ifd.tile_width
+            && mask_ifd.tile_height == ctx.ifd.tile_height
+        {
+            let per_plane = (ctx.ifd.tiles_across as usize) * (ctx.ifd.tiles_down as usize);
+            let mut mreqs = Vec::new();
+            for (idx_in_span, item) in span.items.iter().enumerate() {
+                let orig_slot = owned[item.slot].slot;
+                if let Some(Some(tidx)) = ctx.tile_indices.get(orig_slot) {
+                    let mask_idx = (*tidx as usize) % per_plane.max(1);
+                    match mask_tile_range(mask_ifd, mask_idx) {
+                        SidecarTileRange::Present(moff, mlen) => {
+                            mreqs.push(TileByteReq {
+                                slot: idx_in_span,
+                                offset: moff,
+                                len: mlen,
+                            });
+                        }
+                        SidecarTileRange::SparseTransparent => {
+                            sparse_transparent_by_slot[idx_in_span] = true;
+                        }
+                        SidecarTileRange::NotApplicable => {}
+                    }
+                }
+            }
+            if !mreqs.is_empty() {
+                match fetch_sidecar_span_bytes(
+                    ctx.cog_source,
+                    remote_val,
+                    mreqs,
+                    span.items.len(),
+                    "mask fetch task failed",
+                )
+                .await
+                {
+                    Ok(bytes) => mask_bytes_by_slot = bytes,
+                    Err(e) => {
+                        *fetch_err = Some(e);
+                        return;
+                    }
                 }
             }
         }
 
-        // Resolve any singleflight waiters; read the leader's shared outcome directly so:
-        // - `Some(Ok(tile))` succeeds even if the cache evicted the block before wakeup,
-        // - `Some(Err(err))` fails immediately in 1 RTT (preventing K× retry storms & AIMD collapse),
-        // - `None` (true leader cancellation) seamlessly takes over via `retry_slots`.
+        // If this IFD is a planar RGBA COG, coalesce and fetch paired
+        // alpha-plane tiles for this span concurrently too.
+        let mut alpha_bytes_by_slot: Vec<Option<bytes::Bytes>> = vec![None; span.items.len()];
+        if let Some(ap) = ctx.alpha_plane {
+            let mut areqs = Vec::new();
+            for (idx_in_span, item) in span.items.iter().enumerate() {
+                let orig_slot = owned[item.slot].slot;
+                if let Some(Some(tidx)) = ctx.tile_indices.get(orig_slot) {
+                    match planar_alpha_tile_range(ctx.ifd, *tidx, ap) {
+                        SidecarTileRange::Present(aoff, alen) => {
+                            areqs.push(TileByteReq {
+                                slot: idx_in_span,
+                                offset: aoff,
+                                len: alen,
+                            });
+                        }
+                        SidecarTileRange::SparseTransparent => {
+                            sparse_transparent_by_slot[idx_in_span] = true;
+                        }
+                        SidecarTileRange::NotApplicable => {}
+                    }
+                }
+            }
+            if !areqs.is_empty() {
+                match fetch_sidecar_span_bytes(
+                    ctx.cog_source,
+                    remote_val,
+                    areqs,
+                    span.items.len(),
+                    "planar alpha fetch task failed",
+                )
+                .await
+                {
+                    Ok(bytes) => alpha_bytes_by_slot = bytes,
+                    Err(e) => {
+                        *fetch_err = Some(e);
+                        return;
+                    }
+                }
+            }
+        }
+
+        if fetch_err.is_some() {
+            return;
+        }
+
+        for (idx_in_span, item) in span.items.into_iter().enumerate() {
+            let owned_slot = &mut owned[item.slot];
+            let orig_slot = owned_slot.slot;
+            let rel_start = (item.offset - span.start) as usize;
+            let rel_end = rel_start + item.len as usize;
+            if rel_end > data.len() {
+                *fetch_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
+                    required: item.offset.saturating_add(item.len as u64),
+                    available: span.start.saturating_add(data.len() as u64),
+                }));
+                continue;
+            }
+            let rows = ctx.block_rows(orig_slot);
+            match decode_tile_rows_for_mode::<APPLY_MASK>(
+                &data[rel_start..rel_end],
+                ctx.ifd,
+                byte_order,
+                nodata,
+                rows,
+            ) {
+                Ok(mut decoded) => {
+                    if ctx.no_sidecar_mask
+                        && let Some(Some(tidx)) = ctx.tile_indices.get(orig_slot)
+                    {
+                        self.cache_remote_compressed_block(
+                            ctx.cog,
+                            ctx.ifd_idx,
+                            *tidx,
+                            data.slice(rel_start..rel_end),
+                            &decoded,
+                        );
+                    }
+                    if let Err(e) = apply_sidecar_bytes_to_tile(
+                        &mut decoded,
+                        ctx.ifd,
+                        byte_order,
+                        ctx.tile_indices.get(orig_slot).and_then(|o| *o),
+                        rows,
+                        SidecarBytes {
+                            sparse_transparent: sparse_transparent_by_slot[idx_in_span],
+                            mask: mask_bytes_by_slot[idx_in_span].as_deref(),
+                            alpha: alpha_bytes_by_slot[idx_in_span].as_deref(),
+                        },
+                    ) {
+                        *fetch_err = Some(e);
+                        continue;
+                    }
+                    let arc = Arc::new(decoded);
+                    if let Some(guard) = owned_slot.guard.take() {
+                        guard.complete(arc.clone());
+                    }
+                    results[orig_slot] = Some(arc);
+                }
+                Err(e) => {
+                    *fetch_err = Some(IoError::Codec(e));
+                }
+            }
+        }
+    }
+
+    /// Phase 3: resolve singleflight waiters; reads the leader's shared outcome directly so
+    /// hits survive immediate eviction, errors propagate in 1 RTT, and true leader cancellations
+    /// seamlessly retry via `get_blocks_inner`.
+    async fn resolve_block_waiters<const APPLY_MASK: bool>(
+        &self,
+        cog: &OpenedCog,
+        ifd_idx: usize,
+        waiters: Vec<BlockWaiter>,
+        results: &mut [Option<Arc<DecodedTile>>],
+    ) -> Result<(), IoError> {
         let mut retry_slots: Vec<(usize, u32)> = Vec::new();
-        for (slot, key, mut flight) in waiters {
+        for BlockWaiter {
+            slot,
+            key,
+            mut flight,
+        } in waiters
+        {
             loop {
                 if let Some(outcome) = flight.take_outcome() {
                     match outcome {
@@ -3592,22 +3623,14 @@ impl CogStore {
         if !retry_slots.is_empty() {
             let retry_indices: Vec<Option<u32>> =
                 retry_slots.iter().map(|&(_, tidx)| Some(tidx)).collect();
-            let recovered = Box::pin(self.get_blocks(cog, ifd_idx, &retry_indices)).await?;
+            let recovered =
+                Box::pin(self.get_blocks_inner::<APPLY_MASK>(cog, ifd_idx, &retry_indices)).await?;
             for ((slot, _), tile) in retry_slots.into_iter().zip(recovered) {
                 results[slot] = tile;
             }
         }
 
-        // Fill any duplicate slots that shared a tile_idx with an owned slot
-        for (slot, &opt_idx) in tile_indices.iter().enumerate() {
-            if results[slot].is_none()
-                && let Some(tile_idx) = opt_idx
-                    && let Some(&first_slot) = seen_owned.get(&tile_idx) {
-                        results[slot] = results[first_slot].clone();
-                    }
-        }
-
-        Ok(results)
+        Ok(())
     }
 
     /// Fetch raw compressed bytes for a single COG internal tile, bypassing decoding.
@@ -4218,6 +4241,156 @@ impl CogStore {
         names.truncate(capped);
         Ok(names)
     }
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct OwnedBlockSlot {
+    slot: usize,
+    /// Holds `Option<InFlightGuard>` so cancellation or panic auto-aborts the singleflight slot.
+    guard: Option<InFlightGuard>,
+    offset: u64,
+    count: u32,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct BlockWaiter {
+    slot: usize,
+    key: BlockKey,
+    flight: Arc<crate::cache::InFlightBlock>,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct BlockProbeOutcome {
+    results: Vec<Option<Arc<DecodedTile>>>,
+    owned: Vec<OwnedBlockSlot>,
+    waiters: Vec<BlockWaiter>,
+    /// Deduplicates identical `tile_indices` within a single `get_blocks_inner` call.
+    seen_owned: HashMap<u32, usize>,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+struct BlockFetchContext<'a> {
+    cog: &'a OpenedCog,
+    cog_source: &'a CogSource,
+    ifd: &'a IfdMeta,
+    ifd_idx: usize,
+    tile_indices: &'a [Option<u32>],
+    num_workers: usize,
+    heavy_block: bool,
+    trivial_block: bool,
+    alpha_plane: Option<usize>,
+    no_sidecar_mask: bool,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl<'a> BlockFetchContext<'a> {
+    fn new<const APPLY_MASK: bool>(
+        cog: &'a OpenedCog,
+        cog_source: &'a CogSource,
+        ifd: &'a IfdMeta,
+        ifd_idx: usize,
+        tile_indices: &'a [Option<u32>],
+    ) -> Self {
+        let bands_per_block = match ifd.planar_config {
+            PlanarConfig::Chunky => ifd.samples_per_pixel as usize,
+            PlanarConfig::Planar => 1,
+        };
+        let num_workers = tokio::runtime::Handle::current()
+            .metrics()
+            .num_workers()
+            .max(1);
+        let expected_bytes = (ifd.tile_width as usize)
+            .saturating_mul(ifd.tile_height as usize)
+            .saturating_mul(bands_per_block)
+            .saturating_mul(ifd.sample_type.bytes_per_sample());
+        const HEAVY_DECODE_BYTES: usize = 2 * 1024 * 1024;
+        let heavy_block = expected_bytes > HEAVY_DECODE_BYTES;
+        let trivial_block = ifd.compression == cogzilla_tiff::Compression::None
+            && ifd.predictor == cogzilla_tiff::Predictor::None
+            && expected_bytes <= 256 * 1024;
+        let alpha_plane = if APPLY_MASK {
+            planar_alpha_plane(ifd)
+        } else {
+            None
+        };
+        let no_sidecar_mask = !APPLY_MASK || (ifd.mask_ifd.is_none() && alpha_plane.is_none());
+        Self {
+            cog,
+            cog_source,
+            ifd,
+            ifd_idx,
+            tile_indices,
+            num_workers,
+            heavy_block,
+            trivial_block,
+            alpha_plane,
+            no_sidecar_mask,
+        }
+    }
+
+    #[inline]
+    fn block_rows(&self, orig_slot: usize) -> u32 {
+        self.tile_indices
+            .get(orig_slot)
+            .and_then(|o| *o)
+            .map(|tidx| self.ifd.block_height(tidx))
+            .unwrap_or(self.ifd.tile_height)
+    }
+}
+
+/// Coalesce and concurrently fetch remote sidecar (1-bit mask IFD or planar alpha) tile ranges
+/// for a span, returning the sliced bytes indexed by position within the span.
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+async fn fetch_sidecar_span_bytes(
+    cog_source: &CogSource,
+    remote_val: Option<&crate::backend::RemoteValidator>,
+    reqs: Vec<TileByteReq>,
+    slot_count: usize,
+    task_error_prefix: &'static str,
+) -> Result<Vec<Option<bytes::Bytes>>, IoError> {
+    let mut bytes_by_slot: Vec<Option<bytes::Bytes>> = vec![None; slot_count];
+    let spans = coalesce_ranges(reqs, range_gap_threshold_bytes(), MAX_COALESCED_SPAN);
+    let mut set = tokio::task::JoinSet::new();
+    for span in spans {
+        let src = cog_source.clone();
+        let rv = remote_val.cloned();
+        set.spawn(async move {
+            let b = src
+                .fetch_range_with_meta(span.start, span.end, rv.as_ref())
+                .await?
+                .bytes;
+            Ok::<_, IoError>((span, b))
+        });
+    }
+    let mut fetch_err: Option<IoError> = None;
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok((span, buf))) => {
+                for item in span.items {
+                    let rs = (item.offset - span.start) as usize;
+                    let re = rs + item.len as usize;
+                    if re <= buf.len() {
+                        bytes_by_slot[item.slot] = Some(buf.slice(rs..re));
+                    } else {
+                        fetch_err = Some(IoError::Tiff(TiffError::NeedMoreBytes {
+                            required: item.offset.saturating_add(item.len as u64),
+                            available: span.start.saturating_add(buf.len() as u64),
+                        }));
+                    }
+                }
+            }
+            Ok(Err(e)) => fetch_err = Some(e),
+            Err(e) => {
+                fetch_err = Some(IoError::Fs(std::io::Error::other(format!(
+                    "{task_error_prefix}: {e}"
+                ))));
+            }
+        }
+    }
+    if let Some(e) = fetch_err {
+        return Err(e);
+    }
+    Ok(bytes_by_slot)
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]

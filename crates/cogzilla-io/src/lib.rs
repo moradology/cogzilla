@@ -4,6 +4,21 @@
 //! `cogzilla-io`: async range-read storage backends (HTTP, S3, GCS, Azure, local),
 //! request coalescing, adaptive concurrency limiting, and multi-tier byte/disk caching.
 //!
+//! ## Entry Points
+//!
+//! Most callers only need a small surface of this crate:
+//!
+//! - [`ByteStore`] — target-portable async range-read trait implemented by [`MemoryByteStore`]
+//!   everywhere, `FetchByteStore` on `wasm32`, and `CogStore` on native targets.
+//! - `CogStore` *(native `native-io` feature)* — high-level COG/object store with URI allowlist
+//!   enforcement, HTTP/S3/GCS/Azure + local `mmap` backends, adaptive AIMD concurrency limiting,
+//!   cross-request range coalescing, and L1/L2/disk caching.
+//! - [`open_cog_with_store`] and [`fetch_cog_blocks_with_store`] — target-portable COG header
+//!   parsing and block fetching over any [`ByteStore`].
+//! - [`ZoneSource`] — streaming vector zone reader trait for FlatGeobuf (`FgbZoneSource`) and
+//!   GeoParquet (`GeoparquetZoneSource`) zonal-statistics inputs.
+//! - [`SingleflightBlockCache`] — concurrent singleflight LRU cache for decoded raster blocks.
+//!
 //! ## Runtime
 //!
 //! With the default `native-io` feature enabled, async storage backends (`CogStore`, HTTP/S3/GCS/Azure

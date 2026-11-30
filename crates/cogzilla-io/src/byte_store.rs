@@ -2,8 +2,8 @@
 //!
 //! Implementations:
 //! - [`MemoryByteStore`]: deterministic in-memory store with atomic request/byte counters (all targets).
-//! - [`FetchByteStore`] (`wasm32` only): browser `fetch()` range client with local drag-and-drop overlay.
-//! - [`crate::CogStore`] and [`crate::CogSource`] (`native-io` only): zero-copy mmap + HTTP/S3/GCS/Azure.
+//! - `FetchByteStore` (`wasm32` only): browser `fetch()` range client with local drag-and-drop overlay.
+//! - `CogStore` and `CogSource` (`native-io` only): zero-copy mmap + HTTP/S3/GCS/Azure.
 
 use std::future::Future;
 use std::sync::Arc;
