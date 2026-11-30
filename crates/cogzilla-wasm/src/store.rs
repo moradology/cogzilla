@@ -115,6 +115,10 @@ mod imp {
             self.local.borrow_mut().remove(uri)
         }
 
+        pub fn clear_local(&self) {
+            self.local.borrow_mut().clear();
+        }
+
         pub fn snapshot_telemetry(&self) -> StoreTelemetrySnapshot {
             let t = self.telemetry.borrow();
             StoreTelemetrySnapshot {
@@ -455,6 +459,13 @@ mod imp {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(uri)
+        }
+
+        pub fn clear_local(&self) {
+            self.local
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
         }
 
         pub fn snapshot_telemetry(&self) -> StoreTelemetrySnapshot {

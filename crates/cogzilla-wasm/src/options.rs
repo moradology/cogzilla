@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 /// Per-tile rendering options serialized from JS as JSON.
 #[derive(Debug, Default, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RenderOptions {
     /// Additional COG URLs for multi-COG band math (e.g. `[B08, B04]` for NDVI,
     /// `[VV, VH]` for `sar_rgb`, or multi-scene mosaics).
@@ -27,12 +27,14 @@ pub struct RenderOptions {
     /// Multi-scene mosaic pixel selection (`first`, `lowest`, `highest`, `mean`, `median`, `p25`, `medoid`).
     pub pixel_selection: Option<String>,
     /// Colormap name (`viridis`, `inferno`, `magma`, `terrain`, `rdylgn`, `rdbu_r`, `gray`, ...).
+    #[serde(alias = "colormap")]
     pub colormap_name: Option<String>,
     /// Rescale `[min, max]`.
     pub rescale: Option<[f32; 2]>,
     /// Per-channel RGB rescale `[[r_min, r_max], [g_min, g_max], [b_min, b_max]]`.
     pub rescale_rgb: Option<[[f32; 2]; 3]>,
     /// Resampling filter (`nearest`, `bilinear`, `cubic`, `lanczos`).
+    #[serde(alias = "resample")]
     pub reproject: Option<String>,
     /// 1-based band index for single-band rendering (defaults to 1).
     pub bidx: Option<u16>,
@@ -88,7 +90,7 @@ pub struct WasmCacheStats {
 
 /// Per-tile Zarr rendering options serialized from JS as JSON.
 #[derive(Debug, Default, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ZarrRenderOptions {
     /// Variable name inside the Zarr group (e.g. `temperature_2m`).
     pub variable: String,
@@ -96,10 +98,12 @@ pub struct ZarrRenderOptions {
     /// or `["time=nearest::2026-01-01"]`).
     pub sel: Vec<String>,
     /// Colormap name (`viridis`, `inferno`, `magma`, `rdbu_r`, `coolwarm`, ...).
+    #[serde(alias = "colormap")]
     pub colormap_name: Option<String>,
     /// Rescale `[min, max]`.
     pub rescale: Option<[f32; 2]>,
     /// Resampling filter (`nearest`, `bilinear`, `cubic`, `lanczos`).
+    #[serde(alias = "resample")]
     pub reproject: Option<String>,
     /// Optional TileMatrixSet identifier (defaults to `WebMercatorQuad`).
     pub tms: Option<String>,
@@ -120,20 +124,37 @@ pub struct ZarrMetadata {
 }
 
 /// Parse a resampling mode string via [`cogzilla_tiler::parse_resample_mode`]
-/// (defaulting to [`DEFAULT_RESAMPLE_MODE`] when omitted).
-pub fn parse_resample(s: Option<&str>) -> ResampleMode {
-    s.and_then(|raw| parse_resample_mode(raw).ok())
-        .unwrap_or(DEFAULT_RESAMPLE_MODE)
+/// (defaulting to [`DEFAULT_RESAMPLE_MODE`] when omitted or blank).
+///
+/// Returns an error on unrecognized resampling mode names instead of silently falling back.
+pub fn parse_resample(s: Option<&str>) -> Result<ResampleMode, String> {
+    match s.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None => Ok(DEFAULT_RESAMPLE_MODE),
+        Some(raw) => parse_resample_mode(raw).map_err(|e| e.to_string()),
+    }
 }
 
-/// Parse a colormap name with an explicit fallback.
-pub fn parse_colormap(s: Option<&str>, fallback: ColormapName) -> ColormapName {
-    s.and_then(ColormapName::from_str_opt).unwrap_or(fallback)
+/// Parse a colormap name with an explicit fallback when omitted or blank.
+///
+/// Returns an error on unrecognized colormap names instead of silently falling back.
+pub fn parse_colormap(s: Option<&str>, fallback: ColormapName) -> Result<ColormapName, String> {
+    match s.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None => Ok(fallback),
+        Some(raw) => cogzilla_tiler::parse_colormap(raw).map_err(|e| e.to_string()),
+    }
 }
 
 /// Parse a mosaic pixel-selection string via [`cogzilla_kernel::pixel_selection::Selection::parse`].
-pub fn parse_pixel_selection(s: Option<&str>) -> Option<Selection> {
-    s.and_then(|raw| Selection::parse(&raw.trim().to_ascii_lowercase()))
+///
+/// Returns `Ok(None)` when omitted or blank, and an error on unrecognized values instead of
+/// silently ignoring them.
+pub fn parse_pixel_selection(s: Option<&str>) -> Result<Option<Selection>, String> {
+    match s.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None => Ok(None),
+        Some(raw) => Selection::parse(&raw.to_ascii_lowercase())
+            .map(Some)
+            .ok_or_else(|| format!("unknown pixel_selection '{raw}'")),
+    }
 }
 
 /// Build canonical [`DemParams`] by overlaying only explicitly supplied [`RenderOptions`] fields
@@ -227,8 +248,13 @@ fn non_empty_trimmed(opt: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn to_tiler_options(opts: &RenderOptions) -> TilerRenderOptions {
-    TilerRenderOptions {
+fn to_tiler_options(opts: &RenderOptions) -> Result<TilerRenderOptions, String> {
+    if let Some(raw) = non_empty_trimmed(opts.curvature_kind.as_deref())
+        && CurvatureKind::from_str_opt(&raw).is_none()
+    {
+        return Err(format!("unknown curvature_kind '{raw}'"));
+    }
+    Ok(TilerRenderOptions {
         bands: opts.bidx.map(|b| vec![b]),
         expression: non_empty_trimmed(opts.expression.as_deref()),
         algorithm: non_empty_trimmed(opts.algorithm.as_deref()),
@@ -244,7 +270,7 @@ fn to_tiler_options(opts: &RenderOptions) -> TilerRenderOptions {
         resample: non_empty_trimmed(opts.reproject.as_deref()),
         format: Some("png".to_string()),
         ..Default::default()
-    }
+    })
 }
 
 /// Resolve [`RenderOptions`] into a canonical [`RenderStyle`] via [`cogzilla_tiler::RenderOptions`].
@@ -258,7 +284,7 @@ pub fn resolve_render_style(
     } else {
         band_count
     };
-    to_tiler_options(opts)
+    to_tiler_options(opts)?
         .resolve_style(|| total_bands)
         .map_err(|e| e.to_string())
 }
@@ -274,7 +300,7 @@ pub fn build_render_plan(
     } else {
         band_count
     };
-    to_tiler_options(opts)
+    to_tiler_options(opts)?
         .into_render_plan(|| total_bands)
         .map_err(|e| e.to_string())
 }
@@ -310,4 +336,95 @@ pub fn split_zarr_sel_shorthands(sel: &[String]) -> ParsedWasmZarrSel {
 /// Check whether `id` is a DEM algorithm supported by [`resolve_dem_spec`].
 pub fn is_dem_algorithm_id(id: AlgorithmId) -> bool {
     resolve_dem_spec(id, &DemParams::default()).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn denies_unknown_option_keys() {
+        let err = serde_json::from_str::<RenderOptions>(r#"{"bogus_key": 1}"#).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field"),
+            "expected unknown field error, got: {err}"
+        );
+
+        let zerr = serde_json::from_str::<ZarrRenderOptions>(
+            r#"{"variable":"t2m","unknown_flag":true}"#,
+        )
+        .unwrap_err();
+        assert!(
+            zerr.to_string().contains("unknown field"),
+            "expected unknown field error, got: {zerr}"
+        );
+    }
+
+    #[test]
+    fn supports_canonical_aliases_and_existing_keys() {
+        let legacy: RenderOptions = serde_json::from_str(
+            r#"{"colormap_name":"viridis","reproject":"cubic"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.colormap_name.as_deref(), Some("viridis"));
+        assert_eq!(legacy.reproject.as_deref(), Some("cubic"));
+
+        let canonical: RenderOptions = serde_json::from_str(
+            r#"{"colormap":"inferno","resample":"lanczos"}"#,
+        )
+        .unwrap();
+        assert_eq!(canonical.colormap_name.as_deref(), Some("inferno"));
+        assert_eq!(canonical.reproject.as_deref(), Some("lanczos"));
+
+        let z_legacy: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","colormap_name":"rdbu_r","reproject":"bilinear"}"#,
+        )
+        .unwrap();
+        assert_eq!(z_legacy.colormap_name.as_deref(), Some("rdbu_r"));
+        assert_eq!(z_legacy.reproject.as_deref(), Some("bilinear"));
+
+        let z_canonical: ZarrRenderOptions = serde_json::from_str(
+            r#"{"variable":"t2m","colormap":"coolwarm","resample":"nearest"}"#,
+        )
+        .unwrap();
+        assert_eq!(z_canonical.colormap_name.as_deref(), Some("coolwarm"));
+        assert_eq!(z_canonical.reproject.as_deref(), Some("nearest"));
+    }
+
+    #[test]
+    fn rejects_unknown_enum_strings_instead_of_silent_fallback() {
+        assert_eq!(parse_resample(None).unwrap(), DEFAULT_RESAMPLE_MODE);
+        assert_eq!(parse_resample(Some("  ")).unwrap(), DEFAULT_RESAMPLE_MODE);
+        assert_eq!(parse_resample(Some("lanczos")).unwrap(), ResampleMode::Lanczos);
+        assert!(parse_resample(Some("biliner")).is_err());
+
+        assert_eq!(
+            parse_colormap(None, ColormapName::Viridis).unwrap(),
+            ColormapName::Viridis
+        );
+        assert_eq!(
+            parse_colormap(Some(""), ColormapName::Viridis).unwrap(),
+            ColormapName::Viridis
+        );
+        assert_eq!(
+            parse_colormap(Some("inferno"), ColormapName::Viridis).unwrap(),
+            ColormapName::from_str_opt("inferno").unwrap()
+        );
+        assert!(parse_colormap(Some("not_a_real_colormap"), ColormapName::Viridis).is_err());
+
+        assert_eq!(parse_pixel_selection(None).unwrap(), None);
+        assert_eq!(parse_pixel_selection(Some("   ")).unwrap(), None);
+        assert_eq!(
+            parse_pixel_selection(Some("medoid")).unwrap(),
+            Some(Selection::Medoid)
+        );
+        assert!(parse_pixel_selection(Some("bogus_selection")).is_err());
+
+        let bad_curv = RenderOptions {
+            algorithm: Some("curvature".into()),
+            curvature_kind: Some("bogus_kind".into()),
+            ..Default::default()
+        };
+        assert!(build_render_plan(&bad_curv, 1, 1).is_err());
+    }
 }
