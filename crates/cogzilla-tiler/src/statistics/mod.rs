@@ -4,6 +4,7 @@ mod cpu;
 mod expr;
 mod polygon_mask;
 mod resampled;
+mod tiles;
 
 use std::sync::Arc;
 
@@ -20,11 +21,12 @@ use crate::cog::{BandRequest, TilerContext};
 use crate::error::TilerError;
 use crate::helpers::native_bbox_dims_in_crs;
 
-use self::cpu::{StatsTiles, compute_statistics_cpu};
+use self::cpu::compute_statistics_cpu;
 use self::polygon_mask::{
     build_tile_polygon_mask, build_tile_polygon_mask_strided, tile_probe_outside_polygon,
 };
 use self::resampled::{compute_resampled_statistics, polygon_window_dims};
+use self::tiles::StatsTiles;
 
 /// TiTiler-compatible `/cog/statistics` computed from the finest overview whose target window
 /// fits within `max_size` (for `POST /statistics` with a polygon, sized to the polygon's pixel

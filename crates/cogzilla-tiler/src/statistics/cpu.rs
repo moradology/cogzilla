@@ -1,7 +1,5 @@
 //! CPU per-band statistics aggregation over decoded COG tiles.
 
-use std::sync::Arc;
-
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{BandSource, ResampleMode};
 use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
@@ -9,19 +7,7 @@ use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
 use crate::band_stats::{BandStatsAcc, BandStatsFinalize, gpu_band_stats_to_json};
 
 use super::expr::{build_stats_separable_coords, compute_expression_statistics_cpu, stats_band_blocks};
-
-pub(super) enum StatsTiles {
-    Chunky {
-        tiles: Vec<Option<Arc<cogzilla_codec::DecodedTile>>>,
-        tile_masks: Option<Vec<Option<Vec<u8>>>>,
-        mask_total_pixels: usize,
-    },
-    Planar {
-        band_tiles: Vec<Vec<Option<Arc<cogzilla_codec::DecodedTile>>>>,
-        tile_masks: Option<Vec<Option<Vec<u8>>>>,
-        mask_total_pixels: usize,
-    },
-}
+use super::tiles::StatsTiles;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compute_statistics_cpu(

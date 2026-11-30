@@ -10,20 +10,21 @@ use cogzilla_proj::CrsModel;
 use cogzilla_zonal::PolygonMask;
 use futures_util::future::try_join;
 
-use crate::bbox::{render_bbox_style_impl_with_ortho, resolve_cog_grid_for_bbox};
+use crate::bbox::core::render_same_grid_bbox_with_ortho;
+use crate::bbox::grid::cogs_share_base_grid;
+use crate::bbox::resolved_grid::{ResolvedCogGrid, resolve_cog_grid_for_bbox};
 use crate::block_store::CogBlockStore;
 use crate::cog::TilerContext;
 use crate::plan::RenderStyle;
 use crate::encode::encode_rgba_output;
 use crate::error::TilerError;
 use crate::gpu::GpuBackend;
-use crate::multi_cog::cogs_share_base_grid;
 use crate::ortho::OrthoOptions;
 
 use super::{inv3, le_bytes_to_f32_vec, pad_bbox_for_halo, slot_band_at, wrap_raw_or_npy};
 
 fn build_band_source<'a>(
-    grid: &'a crate::bbox::ResolvedCogGrid,
+    grid: &'a ResolvedCogGrid,
     refs: &'a [Option<&'a cogzilla_codec::DecodedBand>],
     sc: f32,
     off: f32,
@@ -266,7 +267,7 @@ pub(super) async fn render_pansharpen_strips<S: CogBlockStore>(
             } else {
                 (sub_bbox, w, sh, poly_mask)
             };
-            let raw = Box::pin(render_bbox_style_impl_with_ortho(
+            let raw = Box::pin(render_same_grid_bbox_with_ortho(
                 ctx, &single_cog, slot_bbox, eff_crs, false, slot_w as u32, slot_h as u32,
                 slot_poly, &single_band, slot_resample, OutputFormat::RawF32, nodata_override,
                 None, None, return_mask, unscale, &OrthoOptions::default(),

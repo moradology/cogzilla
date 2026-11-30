@@ -12,9 +12,9 @@ use crate::cog::TilerContext;
 use crate::error::TilerError;
 
 use super::coord_map::BboxCoordMap;
-use super::core::select_ifd_for_bbox;
 use super::exact_f64::fetch_blocks_for_mask_mode;
-use super::geom::build_bbox_grid_geom;
+use super::geom::{build_bbox_grid_geom, select_ifd_for_bbox};
+use super::grid::validate_multi_cog_grid;
 
 #[derive(Debug)]
 pub struct ResolvedCogGrid {
@@ -114,7 +114,7 @@ pub async fn resolve_cog_grid_for_bbox<S: CogBlockStore>(
     let primary = &cogs[0];
     let (crs, ifd_idx, dlx, dly, target_rx, target_ry) =
         select_ifd_for_bbox(engine, primary, bbox, dst_crs, false, w, h)?;
-    if cogs.len() > 1 && crate::multi_cog::validate_multi_cog_grid(cogs, ifd_idx).is_err() {
+    if cogs.len() > 1 && validate_multi_cog_grid(cogs, ifd_idx).is_err() {
         return Ok(None);
     }
     let geom = build_bbox_grid_geom(

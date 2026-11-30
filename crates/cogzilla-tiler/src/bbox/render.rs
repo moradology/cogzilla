@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use bytes::Bytes;
 use cogzilla_io::OpenedCog;
 use cogzilla_kernel::{ColorFormula, CustomColormap, OutputFormat, ResampleMode};
 use cogzilla_zonal::{HistDtype, PolygonMask, StatsOptions};
@@ -13,12 +14,16 @@ use crate::plan::RenderStyle;
 use crate::error::TilerError;
 
 use super::coord_map::BboxCoordMap;
-use super::core::BboxGridGeom;
 use super::cpu_render::{render_cpu_raw_f32, render_cpu_rgba};
 use super::exact_f64::fetch_blocks_for_mask_mode;
+use super::geom::BboxGridGeom;
 use super::gpu_dispatch::GpuBboxDispatcher;
 use super::sampler::BboxSampler;
-use super::BboxRenderOutput;
+
+pub(super) enum BboxRenderOutput {
+    Bytes(Bytes, crate::plan::RenderPath),
+    Stats(serde_json::Value),
+}
 
 fn validate_and_collect_planar_bands(
     bands: &RenderStyle,

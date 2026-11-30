@@ -18,7 +18,7 @@ use crate::cog::{
 };
 use crate::plan::RenderStyle;
 use crate::error::{TilerError, asset_fetch_error};
-use crate::multi_cog::validate_multi_cog_grid;
+use crate::bbox::grid::validate_multi_cog_grid;
 
 /// Maximum scenes read ahead in parallel during front-to-back mosaic compositing.
 pub const MOSAIC_SCENES_AHEAD: usize = 8;
