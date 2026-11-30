@@ -1,3 +1,6 @@
+#![warn(missing_debug_implementations)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
+
 //! `cogzilla-io`: async range-read storage backends (HTTP, S3, GCS, Azure, local),
 //! request coalescing, adaptive concurrency limiting, and multi-tier byte/disk caching.
 //!

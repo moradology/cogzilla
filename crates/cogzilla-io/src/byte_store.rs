@@ -580,6 +580,21 @@ struct FetchTelemetry {
 }
 
 #[cfg(target_arch = "wasm32")]
+impl std::fmt::Debug for FetchByteStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("FetchByteStore");
+        if let Ok(local) = self.local.try_borrow() {
+            s.field("local_entries", &local.len());
+        }
+        if let Ok(t) = self.telemetry.try_borrow() {
+            s.field("requests", &t.requests)
+                .field("bytes_read", &t.bytes_read);
+        }
+        s.finish()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
 impl FetchByteStore {
     pub fn new() -> Self {
         Self::default()

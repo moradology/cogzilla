@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+#![warn(missing_debug_implementations)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 //! Zarr v2 and v3 array metadata, for serving Zarr the way cogzilla already serves COGs.
 //!
 //! # Architecture

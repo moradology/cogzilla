@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+#![warn(missing_debug_implementations)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
 //! Pure-Rust, IO-free PMTiles v3 parser, Hilbert curve mapper, directory decoder, and writer.
 //!

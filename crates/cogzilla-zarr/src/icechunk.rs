@@ -922,13 +922,15 @@ impl IcechunkStore {
             }
             None => Vec::new(),
         };
-        Ok(Arc::new(Self {
+        #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+        let store = Arc::new(Self {
             backing,
             snapshot,
             hierarchy,
             allowed_vcc_prefixes,
             manifests: Mutex::new(BoundedManifestCache::new()),
-        }))
+        });
+        Ok(store)
     }
 
     /// Resolve `ref_spec` and open the resulting snapshot in one call.
@@ -1277,6 +1279,7 @@ pub mod tests {
 
     // Minimal back-to-front spec FlatBuffers builder for Icechunk test fixtures.
     // Every `FbOff` stores byte distance from the buffer end (`buf.len() - pos`).
+    #[derive(Debug)]
     pub struct FbBuilder {
         buf: Vec<u8>,
         head: usize,
@@ -1443,6 +1446,7 @@ pub mod tests {
         out
     }
 
+    #[derive(Debug)]
     pub enum TestChunk {
         Inline(Vec<u32>, Vec<u8>),
         Native(Vec<u32>, [u8; 12], u64, u64),
@@ -1494,6 +1498,7 @@ pub mod tests {
         wrap_icechunk_binary(FILE_TYPE_MANIFEST, true, &fb.finish(root))
     }
 
+    #[derive(Debug)]
     pub struct TestArraySpec {
         pub node_id: [u8; 8],
         pub path: String,

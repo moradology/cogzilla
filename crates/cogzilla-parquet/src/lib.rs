@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+#![warn(missing_debug_implementations)]
+#![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 //! Minimal, pure-Rust Apache Parquet reader shared by `#713` (Kerchunk Parquet reference stores)
 //! and `#716` (serverless STAC-GeoParquet catalog).
 //!
