@@ -31,13 +31,17 @@ use cogzilla_tiler::{
 use cogzilla_zonal::{BurnMerge, BurnMode, BurnedLabels, burn_zones_to_grid};
 use futures_util::future::try_join_all;
 use futures_util::stream::{self, StreamExt};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::MlError;
 use crate::manifest::{ManifestPatch, write_atomic};
 use crate::morton::{SplitMix64, belongs_to_shard, parse_shard_spec};
-use crate::recipe::{DatasetRecipe, LabelSpec, ModalitySpec};
+use crate::recipe::{DatasetRecipe, LabelSpec, ModalityKind, ModalitySpec};
 use crate::zones_loader::load_zone_features;
+
+/// Sidecar filename written to `out_dir` to detect changed inputs on `--resume`.
+pub const RESUME_FINGERPRINT_FILE: &str = ".cogzilla-ml-resume.json";
 
 /// Output format for `cogzilla-ml chip`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,6 +53,16 @@ pub enum ChipFormat {
     SafeTensorsDir,
     /// Directory of compressed tiled `{patch_id}.tif` + `{patch_id}.json` files.
     GeoTiffDir,
+}
+
+impl ChipFormat {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::WebDatasetTar => "tar",
+            Self::SafeTensorsDir => "safetensors",
+            Self::GeoTiffDir => "tif",
+        }
+    }
 }
 
 /// Configuration for `chip` and `pipe`.
@@ -63,6 +77,7 @@ pub struct ChipConfig {
     pub shuffle: bool,
     pub shard: Option<String>,
     pub resume: bool,
+    pub continue_on_error: bool,
     pub concurrency: usize,
     pub prefetch: usize,
 }
@@ -79,10 +94,18 @@ impl Default for ChipConfig {
             shuffle: false,
             shard: None,
             resume: false,
+            continue_on_error: false,
             concurrency: 16,
             prefetch: 32,
         }
     }
+}
+
+/// Record of a patch that failed evaluation when `continue_on_error` is enabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedPatch {
+    pub patch_id: String,
+    pub error: String,
 }
 
 /// Summary returned by [`run_chip_with_store`] / [`run_pipe_with_store`].
@@ -92,6 +115,8 @@ pub struct ChipSummary {
     pub patches_emitted: usize,
     pub patches_skipped_valid: usize,
     pub patches_skipped_resume: usize,
+    pub patches_failed: usize,
+    pub failed_patches: Vec<FailedPatch>,
     pub shards_written: usize,
 }
 
@@ -169,7 +194,10 @@ pub async fn evaluate_patch<S>(
 where
     S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
 {
-    let gbox = patch.to_geobox()?;
+    let gbox = patch.to_geobox().map_err(|e| MlError::PatchFailed {
+        patch_id: patch.patch_id.clone(),
+        source: Box::new(e),
+    })?;
     let w = gbox.width as usize;
     let h = gbox.height as usize;
 
@@ -180,8 +208,18 @@ where
         let gb = gbox.clone();
         let patch_scenes = patch.scene_ids.clone();
         let patch_ts = patch.timestamp.clone();
+        let pid = patch.patch_id.clone();
         let m_cloned = m.clone();
-        async move { fetch_modality(ctx_c, zc, &m_cloned, &gb, &patch_scenes, patch_ts.as_deref()).await }
+        async move {
+            fetch_modality(ctx_c, zc, &m_cloned, &gb, &patch_scenes, patch_ts.as_deref())
+                .await
+                .map_err(|e| MlError::ModalityFailed {
+                    patch_id: pid,
+                    modality: m_cloned.name.clone(),
+                    uri: m_cloned.uri.clone(),
+                    source: Box::new(e),
+                })
+        }
     });
     let modalities = try_join_all(futs).await?;
 
@@ -198,7 +236,14 @@ where
     // Burn optional vector labels onto exact GeoBox.
     let label = if let Some(lbl) = loaded_labels {
         let (feats, src_crs, spec) = lbl.as_ref();
-        Some(burn_labels_for_geobox(&gbox, feats, src_crs, spec)?)
+        Some(
+            burn_labels_for_geobox(&gbox, feats, src_crs, spec).map_err(|e| {
+                MlError::PatchFailed {
+                    patch_id: patch.patch_id.clone(),
+                    source: Box::new(e),
+                }
+            })?,
+        )
     } else {
         None
     };
@@ -221,69 +266,67 @@ async fn fetch_modality<S>(
 where
     S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
 {
-    let kind = spec.kind.trim().to_ascii_lowercase();
-
-    if kind == "zarr" {
-        let mut zopts = ZarrOpenOpts::default_pinned();
-        if let Some(ts) = patch_timestamp {
-            zopts.sel.push(format!("time={ts}"));
+    match spec.kind {
+        ModalityKind::Zarr => {
+            let mut zopts = ZarrOpenOpts::default_pinned();
+            if let Some(ts) = patch_timestamp {
+                zopts.sel.push(format!("time={ts}"));
+            }
+            let reader = ZarrReader::open(
+                &ctx.store,
+                &zarr_caches,
+                None,
+                None,
+                &spec.uri,
+                spec.variable.as_deref(),
+                None,
+                &zopts,
+            )
+            .await?;
+            let opts = build_modality_read_opts(spec, false, false)?;
+            let buf = reader.read(gbox, &opts).await?;
+            raster_buffer_to_evaluated(&spec.name, &buf)
         }
-        let reader = ZarrReader::open(
-            &ctx.store,
-            &zarr_caches,
-            None,
-            None,
-            &spec.uri,
-            spec.variable.as_deref(),
-            None,
-            &zopts,
-        )
-        .await?;
-        let opts = build_modality_read_opts(spec, false, false)?;
-        let buf = reader.read(gbox, &opts).await?;
-        return raster_buffer_to_evaluated(&spec.name, &buf);
+        ModalityKind::Stac => {
+            let item_uri = if !spec.uri.trim().is_empty() {
+                spec.uri.as_str()
+            } else if !patch_scenes.is_empty() {
+                patch_scenes[0].as_str()
+            } else {
+                return Err(MlError::InvalidArgument(
+                    "stac modality requires a non-empty uri or patch scene_ids".into(),
+                ));
+            };
+            let reader = StacReader::open(
+                ctx,
+                item_uri,
+                &spec.assets,
+                spec.expression.as_deref(),
+                spec.nodata.map(|v| v as f32),
+            )
+            .await?;
+            let opts = build_modality_read_opts(spec, false, true)?;
+            let buf = reader.read(gbox, &opts).await?;
+            raster_buffer_to_evaluated(&spec.name, &buf)
+        }
+        ModalityKind::Mosaic => {
+            let catalog = open_mosaic_catalog(&ctx.store, spec, gbox, patch_scenes).await?;
+            let query = MosaicQuery {
+                assets: spec.assets.clone(),
+                ..MosaicQuery::default()
+            };
+            let reader = MosaicReader::new(ctx, catalog, query);
+            let opts = build_modality_read_opts(spec, true, true)?;
+            let buf = reader.read(gbox, &opts).await?;
+            raster_buffer_to_evaluated(&spec.name, &buf)
+        }
+        ModalityKind::Cog => {
+            let reader = CogReader::open(ctx, &spec.uri).await?;
+            let opts = build_modality_read_opts(spec, true, true)?;
+            let buf = reader.read(gbox, &opts).await?;
+            raster_buffer_to_evaluated(&spec.name, &buf)
+        }
     }
-
-    if kind == "stac" {
-        let item_uri = if !spec.uri.trim().is_empty() {
-            spec.uri.as_str()
-        } else if !patch_scenes.is_empty() {
-            patch_scenes[0].as_str()
-        } else {
-            return Err(MlError::InvalidArgument(
-                "stac modality requires a non-empty uri or patch scene_ids".into(),
-            ));
-        };
-        let reader = StacReader::open(
-            ctx,
-            item_uri,
-            &spec.assets,
-            spec.expression.as_deref(),
-            spec.nodata.map(|v| v as f32),
-        )
-        .await?;
-        let opts = build_modality_read_opts(spec, false, true)?;
-        let buf = reader.read(gbox, &opts).await?;
-        return raster_buffer_to_evaluated(&spec.name, &buf);
-    }
-
-    if kind == "mosaic" {
-        let catalog = open_mosaic_catalog(&ctx.store, spec, gbox, patch_scenes).await?;
-        let query = MosaicQuery {
-            assets: spec.assets.clone(),
-            ..MosaicQuery::default()
-        };
-        let reader = MosaicReader::new(ctx, catalog, query);
-        let opts = build_modality_read_opts(spec, true, true)?;
-        let buf = reader.read(gbox, &opts).await?;
-        return raster_buffer_to_evaluated(&spec.name, &buf);
-    }
-
-    // COG / DEM / SAR / Expr
-    let reader = CogReader::open(ctx, &spec.uri).await?;
-    let opts = build_modality_read_opts(spec, true, true)?;
-    let buf = reader.read(gbox, &opts).await?;
-    raster_buffer_to_evaluated(&spec.name, &buf)
 }
 
 fn build_modality_read_opts(
@@ -604,6 +647,185 @@ pub fn write_patch_to_tar<W: Write>(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ResumeFingerprint {
+    version: u32,
+    format: String,
+    shard_size: usize,
+    min_valid_bits: u64,
+    seed: u64,
+    shuffle: bool,
+    shard: Option<String>,
+    recipe_hash: String,
+    manifest_patch_count: usize,
+    manifest_hash: String,
+}
+
+fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn hash_canonical_json_value(val: &serde_json::Value, hash: &mut u64) {
+    match val {
+        serde_json::Value::Null => *hash = fnv1a_64_update(*hash, b"null;"),
+        serde_json::Value::Bool(b) => {
+            *hash = fnv1a_64_update(*hash, if *b { b"true;" } else { b"false;" });
+        }
+        serde_json::Value::Number(n) => {
+            *hash = fnv1a_64_update(*hash, n.to_string().as_bytes());
+            *hash = fnv1a_64_update(*hash, b";");
+        }
+        serde_json::Value::String(s) => {
+            *hash = fnv1a_64_update(*hash, &(s.len() as u64).to_le_bytes());
+            *hash = fnv1a_64_update(*hash, s.as_bytes());
+            *hash = fnv1a_64_update(*hash, b";");
+        }
+        serde_json::Value::Array(arr) => {
+            *hash = fnv1a_64_update(*hash, b"[");
+            for item in arr {
+                hash_canonical_json_value(item, hash);
+            }
+            *hash = fnv1a_64_update(*hash, b"]");
+        }
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            *hash = fnv1a_64_update(*hash, b"{");
+            for k in keys {
+                *hash = fnv1a_64_update(*hash, &(k.len() as u64).to_le_bytes());
+                *hash = fnv1a_64_update(*hash, k.as_bytes());
+                *hash = fnv1a_64_update(*hash, b":");
+                hash_canonical_json_value(&map[k], hash);
+            }
+            *hash = fnv1a_64_update(*hash, b"}");
+        }
+    }
+}
+
+fn build_resume_fingerprint(
+    ordered: &[ManifestPatch],
+    cfg: &ChipConfig,
+) -> Result<ResumeFingerprint, MlError> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    let recipe_val = serde_json::to_value(&cfg.recipe)?;
+    let mut recipe_h = FNV_OFFSET;
+    hash_canonical_json_value(&recipe_val, &mut recipe_h);
+
+    let mut manifest_h = FNV_OFFSET;
+    for p in ordered {
+        manifest_h = fnv1a_64_update(manifest_h, &(p.patch_id.len() as u64).to_le_bytes());
+        manifest_h = fnv1a_64_update(manifest_h, p.patch_id.as_bytes());
+        manifest_h = fnv1a_64_update(manifest_h, &p.epsg.to_le_bytes());
+        manifest_h = fnv1a_64_update(manifest_h, &p.width.to_le_bytes());
+        manifest_h = fnv1a_64_update(manifest_h, &p.height.to_le_bytes());
+        for a in p.affine {
+            manifest_h = fnv1a_64_update(manifest_h, &a.to_bits().to_le_bytes());
+        }
+        for s in &p.scene_ids {
+            manifest_h = fnv1a_64_update(manifest_h, &(s.len() as u64).to_le_bytes());
+            manifest_h = fnv1a_64_update(manifest_h, s.as_bytes());
+        }
+        if let Some(ref ts) = p.timestamp {
+            manifest_h = fnv1a_64_update(manifest_h, ts.as_bytes());
+        }
+        manifest_h = fnv1a_64_update(manifest_h, b"\n");
+    }
+
+    Ok(ResumeFingerprint {
+        version: 1,
+        format: cfg.format.as_str().to_string(),
+        shard_size: cfg.shard_size.max(1),
+        min_valid_bits: cfg.min_valid.to_bits(),
+        seed: cfg.seed,
+        shuffle: cfg.shuffle,
+        shard: cfg.shard.clone(),
+        recipe_hash: format!("{recipe_h:016x}"),
+        manifest_patch_count: ordered.len(),
+        manifest_hash: format!("{manifest_h:016x}"),
+    })
+}
+
+fn validate_or_write_resume_fingerprint(
+    ordered: &[ManifestPatch],
+    cfg: &ChipConfig,
+) -> Result<(), MlError> {
+    let current = build_resume_fingerprint(ordered, cfg)?;
+    let fp_path = cfg.out_dir.join(RESUME_FINGERPRINT_FILE);
+
+    if cfg.resume && fp_path.exists() {
+        let raw = std::fs::read_to_string(&fp_path)?;
+        let existing: ResumeFingerprint = serde_json::from_str(&raw).map_err(|e| {
+            MlError::InvalidArgument(format!(
+                "corrupt resume fingerprint {}: {e}",
+                fp_path.display()
+            ))
+        })?;
+        let mut diffs = Vec::new();
+        if existing.format != current.format {
+            diffs.push(format!(
+                "format changed ({} -> {})",
+                existing.format, current.format
+            ));
+        }
+        if existing.shard_size != current.shard_size {
+            diffs.push(format!(
+                "shard_size changed ({} -> {})",
+                existing.shard_size, current.shard_size
+            ));
+        }
+        if existing.recipe_hash != current.recipe_hash {
+            diffs.push("recipe changed".to_string());
+        }
+        if existing.min_valid_bits != current.min_valid_bits {
+            diffs.push(format!(
+                "min_valid changed ({} -> {})",
+                f64::from_bits(existing.min_valid_bits),
+                f64::from_bits(current.min_valid_bits)
+            ));
+        }
+        if existing.seed != current.seed {
+            diffs.push(format!("seed changed ({} -> {})", existing.seed, current.seed));
+        }
+        if existing.shuffle != current.shuffle {
+            diffs.push(format!(
+                "shuffle changed ({} -> {})",
+                existing.shuffle, current.shuffle
+            ));
+        }
+        if existing.shard != current.shard {
+            diffs.push(format!(
+                "shard changed ({:?} -> {:?})",
+                existing.shard, current.shard
+            ));
+        }
+        if existing.manifest_patch_count != current.manifest_patch_count
+            || existing.manifest_hash != current.manifest_hash
+        {
+            diffs.push(format!(
+                "manifest changed ({} -> {} patches)",
+                existing.manifest_patch_count, current.manifest_patch_count
+            ));
+        }
+        if !diffs.is_empty() {
+            return Err(MlError::InvalidArgument(format!(
+                "cannot --resume in {}: input configuration changed since existing outputs were written ({}); use a fresh --out directory or remove {} to override",
+                cfg.out_dir.display(),
+                diffs.join(", "),
+                RESUME_FINGERPRINT_FILE
+            )));
+        }
+    } else {
+        let bytes = serde_json::to_vec_pretty(&current)?;
+        write_atomic(&fp_path, &bytes)?;
+    }
+
+    Ok(())
+}
+
 /// Execute `cogzilla-ml chip` writing sharded WebDataset `.tar` archives or per-patch
 /// `.safetensors` / `.tif` files with atomic `--resume` checkpointing.
 pub async fn run_chip_with_store<S>(
@@ -616,6 +838,7 @@ where
 {
     let ordered = select_and_order_patches(patches, cfg.seed, cfg.shuffle, cfg.shard.as_deref())?;
     std::fs::create_dir_all(&cfg.out_dir)?;
+    validate_or_write_resume_fingerprint(&ordered, cfg)?;
 
     let ctx = Arc::new(TilerContext::new(store.clone(), 64 * 1024 * 1024));
     let zarr_caches = Arc::new(ZarrCaches::default());
@@ -640,6 +863,7 @@ where
                     loaded_labels.as_ref(),
                     cfg.min_valid,
                     cfg.concurrency,
+                    cfg.continue_on_error,
                 )
                 .await?;
 
@@ -649,13 +873,17 @@ where
                 for item in evaluated {
                     summary.patches_processed += 1;
                     match item {
-                        Some(ep) => {
+                        PatchEvalOutcome::Emitted(ep) => {
                             write_patch_to_tar(&mut tw, &ep)?;
                             emitted_in_shard += 1;
                             summary.patches_emitted += 1;
                         }
-                        None => {
+                        PatchEvalOutcome::SkippedValid => {
                             summary.patches_skipped_valid += 1;
+                        }
+                        PatchEvalOutcome::Failed(fp) => {
+                            summary.patches_failed += 1;
+                            summary.failed_patches.push(fp);
                         }
                     }
                 }
@@ -694,17 +922,25 @@ where
                 loaded_labels.as_ref(),
                 cfg.min_valid,
                 cfg.concurrency,
+                cfg.continue_on_error,
             )
             .await?;
 
             for item in evaluated {
                 summary.patches_processed += 1;
-                let Some(ep) = item else {
-                    summary.patches_skipped_valid += 1;
-                    continue;
-                };
-                write_dir_patch(&cfg.out_dir, &ep, cfg.format)?;
-                summary.patches_emitted += 1;
+                match item {
+                    PatchEvalOutcome::Emitted(ep) => {
+                        write_dir_patch(&cfg.out_dir, &ep, cfg.format)?;
+                        summary.patches_emitted += 1;
+                    }
+                    PatchEvalOutcome::SkippedValid => {
+                        summary.patches_skipped_valid += 1;
+                    }
+                    PatchEvalOutcome::Failed(fp) => {
+                        summary.patches_failed += 1;
+                        summary.failed_patches.push(fp);
+                    }
+                }
             }
         }
     }
@@ -818,6 +1054,12 @@ where
     Ok(summary)
 }
 
+enum PatchEvalOutcome {
+    Emitted(EvaluatedPatch),
+    SkippedValid,
+    Failed(FailedPatch),
+}
+
 async fn eval_chunk_bounded<S>(
     ctx: Arc<TilerContext<S>>,
     zarr_caches: Arc<ZarrCaches>,
@@ -826,27 +1068,47 @@ async fn eval_chunk_bounded<S>(
     loaded_labels: Option<&LoadedLabels>,
     min_valid: f64,
     concurrency: usize,
-) -> Result<Vec<Option<EvaluatedPatch>>, MlError>
+    continue_on_error: bool,
+) -> Result<Vec<PatchEvalOutcome>, MlError>
 where
     S: CogBlockStore + ByteStore + ZarrByteStore + Clone + 'static,
 {
     let rec = Arc::new(recipe.clone());
     let lbl = loaded_labels.cloned();
-    let results: Vec<Result<Option<EvaluatedPatch>, MlError>> =
+    let results: Vec<(String, Result<Option<EvaluatedPatch>, MlError>)> =
         stream::iter(patches.iter().cloned().map(move |patch| {
             let ctx_c = ctx.clone();
             let zc = zarr_caches.clone();
             let rec_c = rec.clone();
             let lbl_c = lbl.clone();
-            async move { evaluate_patch(ctx_c, zc, &patch, &rec_c, lbl_c.as_ref(), min_valid).await }
+            let pid = patch.patch_id.clone();
+            async move {
+                let res =
+                    evaluate_patch(ctx_c, zc, &patch, &rec_c, lbl_c.as_ref(), min_valid).await;
+                (pid, res)
+            }
         }))
         .buffered(concurrency.max(1))
         .collect()
         .await;
 
     let mut out = Vec::with_capacity(results.len());
-    for r in results {
-        out.push(r?);
+    for (patch_id, r) in results {
+        match r {
+            Ok(Some(ep)) => out.push(PatchEvalOutcome::Emitted(ep)),
+            Ok(None) => out.push(PatchEvalOutcome::SkippedValid),
+            Err(e) => {
+                if continue_on_error {
+                    tracing::warn!(patch_id = %patch_id, error = %e, "skipping failed patch");
+                    out.push(PatchEvalOutcome::Failed(FailedPatch {
+                        patch_id,
+                        error: e.to_string(),
+                    }));
+                } else {
+                    return Err(e);
+                }
+            }
+        }
     }
     Ok(out)
 }

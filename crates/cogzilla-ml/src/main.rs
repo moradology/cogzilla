@@ -10,7 +10,7 @@ use cogzilla_ml::MlError;
 use cogzilla_ml::chip::{ChipConfig, ChipFormat, run_chip_with_store, run_pipe_with_store};
 use cogzilla_ml::inspect::{InspectOptions, format_inspect_human, inspect_uri_with_store};
 use cogzilla_ml::manifest::load_manifest;
-use cogzilla_ml::recipe::{DatasetRecipe, LabelSpec, ModalitySpec, load_recipe};
+use cogzilla_ml::recipe::{DatasetRecipe, LabelSpec, ModalityKind, ModalitySpec, load_recipe};
 use cogzilla_ml::sample::{SampleConfig, sample_patches_with_store};
 use cogzilla_ml::stats::{StatsConfig, run_stats_with_store};
 use cogzilla_ml::stitch::{
@@ -124,6 +124,9 @@ enum Commands {
         /// Skip already-completed shards/patches atomically
         #[arg(long)]
         resume: bool,
+        /// Continue chipping remaining patches if a patch fails, reporting failures at the end
+        #[arg(long)]
+        continue_on_error: bool,
         /// Concurrent patch evaluations
         #[arg(long, default_value_t = 16)]
         concurrency: usize,
@@ -315,6 +318,7 @@ async fn run(cli: Cli) -> Result<(), MlError> {
             shuffle,
             shard,
             resume,
+            continue_on_error,
             concurrency,
         } => {
             let patches = load_manifest(&manifest)?;
@@ -333,17 +337,32 @@ async fn run(cli: Cli) -> Result<(), MlError> {
                 shuffle,
                 shard,
                 resume,
+                continue_on_error,
                 concurrency,
                 prefetch: concurrency.saturating_mul(2),
             };
             let summary = run_chip_with_store(store, &patches, &cfg).await?;
-            eprintln!(
-                "chipped {} emitted ({} skipped valid, {} skipped resume, {} shards)",
-                summary.patches_emitted,
-                summary.patches_skipped_valid,
-                summary.patches_skipped_resume,
-                summary.shards_written
-            );
+            if summary.patches_failed > 0 {
+                eprintln!(
+                    "chipped {} emitted ({} skipped valid, {} skipped resume, {} failed, {} shards)",
+                    summary.patches_emitted,
+                    summary.patches_skipped_valid,
+                    summary.patches_skipped_resume,
+                    summary.patches_failed,
+                    summary.shards_written
+                );
+                for fp in &summary.failed_patches {
+                    eprintln!("  failed patch {}: {}", fp.patch_id, fp.error);
+                }
+            } else {
+                eprintln!(
+                    "chipped {} emitted ({} skipped valid, {} skipped resume, {} shards)",
+                    summary.patches_emitted,
+                    summary.patches_skipped_valid,
+                    summary.patches_skipped_resume,
+                    summary.shards_written
+                );
+            }
         }
         Commands::Pipe {
             manifest,
@@ -455,15 +474,15 @@ fn resolve_recipe(
         ));
     };
     Ok(DatasetRecipe {
+        version: Some(1),
         modalities: vec![ModalitySpec {
             name: "image".into(),
-            kind: "cog".into(),
+            kind: ModalityKind::Cog,
             uri: uri.to_string(),
             bands: Vec::new(),
             assets: Vec::new(),
             variable: None,
             expression: None,
-            dem_algorithm: None,
             sar_filter: None,
             resample: "bilinear".into(),
             nodata: None,
