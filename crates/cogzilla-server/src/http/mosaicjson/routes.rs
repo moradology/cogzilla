@@ -11,8 +11,8 @@ use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_proj::mercator::lonlat_deg_to_mercator;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
-use crate::http::array_resolve::{array_asked, attach_x_assets, attach_x_failed_assets, mosaic_array_in_its_type};
-use crate::http::format::{geotiff_render_format, wrap_geotiff_fmt};
+use crate::http::array_resolve::{array_asked, attach_x_assets, attach_x_failed_assets, finalize_image_output, mosaic_array_in_its_type};
+use crate::http::format::{data_band_count, geotiff_render_format, wants_u16_png};
 use crate::http::geo::{bbox_to_wgs84, coord_to_lonlat};
 use crate::http::mosaic_composite::render_mosaic_scenes_bbox_composite;
 use crate::http::mosaic_render::{prepare_mosaic_pq, render_mosaic_tile_styled, validate_mosaic_tile_params};
@@ -80,19 +80,25 @@ pub(super) async fn handle_dynamic_mosaic_tiles(
     let failed_inner = Arc::clone(&failed_assets);
     let cached = engine.tile_cache.get_or_render(format!("{path}?{raw_query}"), || async {
         let first_cog = open_first_mosaic_cog(engine, &pq.urls).await?;
-        let (db, st) = (first_cog.index.full_res().samples_per_pixel, first_cog.index.full_res().sample_type);
+        let (db, st) = (data_band_count(first_cog.index.full_res()), first_cog.index.full_res().sample_type);
         let (mut treq, ct) = build_tile_request(Some(engine), TileCoord { z, x, y }, sc, ext, pq, db, st, false, Some(&first_cog))?;
         validate_mosaic_tile_params(pq, treq.tile_size)?;
         if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
             treq.format = geotiff_render_format(treq.format, ct, pq, Some(&first_cog), &treq.style, st, pq.return_mask && pq.pixel_selection == Selection::First);
+        }
+        let auto_fmt = ext.is_none() && pq.format_param.is_none();
+        if auto_fmt {
+            treq.format = OutputFormat::RawRgba;
+        } else if wants_u16_png(treq.format, ct, pq, Some(&first_cog), &treq.style, st) {
+            treq.format = OutputFormat::RawF32;
         }
         let (ts, fmt) = (treq.tile_size, treq.format);
         let (out_dim, buf_bbox) = ((ts as f32 + 2.0 * pq.buffer).round() as u32, web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, ts));
         let mut failed = Vec::new();
         let b = render_mosaic_tile_styled(engine, &pq.urls, treq, pq, first_cog.index.color_map.is_some(), &mut failed).await?;
         if !failed.is_empty() { *failed_inner.lock().unwrap_or_else(|e| e.into_inner()) = failed; }
-        let b = wrap_geotiff_fmt(b, ct, fmt, out_dim, out_dim, buf_bbox, 3857, pq.return_mask, pq.geotiff_write_options());
-        Ok((mosaic_array_in_its_type(engine, array_asked(pq, segs.last()), &pq.urls, pq.pixel_selection, b).await, ct))
+        let (data, out_ct) = finalize_image_output(b, ct, fmt, auto_fmt, out_dim, out_dim, buf_bbox, 3857, pq.jpeg_quality, pq.return_mask, pq.geotiff_write_options());
+        Ok((mosaic_array_in_its_type(engine, array_asked(pq, segs.last()), &pq.urls, pq.pixel_selection, data).await, out_ct))
     }).await;
 
     let mut resp = to_http_response_cached(engine, cached, if_none_match);

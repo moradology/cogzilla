@@ -530,30 +530,20 @@ pub async fn render_mosaic_scenes_styled(
         )
         .await;
     }
-    let mut needs_bbox_mosaic = !first_on_one_grid
-        || opts.nodata.is_some()
-        || opts.has_custom_colormap
-        || opts.buffer > 0.0
-        || matches!(treq.format, OutputFormat::Npy)
-        || (opts.color_formula.is_some()
-            && !matches!(
-                treq.style,
-                RenderStyle::Rgb { .. }
-                    | RenderStyle::SarRgb { .. }
-                    | RenderStyle::LuptonRgb { .. }
-                    | RenderStyle::ExprRgb { .. }
-                    | RenderStyle::Terrain { .. }
-                    | RenderStyle::Pansharpen { .. }
-            ))
-        || (matches!(
-            treq.style,
-            RenderStyle::ExprRgb { .. }
-                | RenderStyle::ExprMulti { .. }
-                | RenderStyle::MultiBand { .. }
-                | RenderStyle::Pansharpen { .. }
-        ) && !matches!(treq.format, OutputFormat::RawF64 | OutputFormat::NpyF64))
-        || matches!(treq.style, RenderStyle::Speckle { .. })
-        || (treq.tile_size != 256 && treq.tile_size != 512);
+    let fast_check = crate::plan::XyzFastPathCheck {
+        style: &treq.style,
+        format: treq.format,
+        resample: treq.resample,
+        unscale: treq.unscale,
+        tile_size: treq.tile_size,
+        has_buffer: opts.buffer > 0.0,
+        has_nodata_override: opts.nodata.is_some(),
+        has_custom_colormap: opts.has_custom_colormap,
+        has_color_formula: opts.color_formula.is_some(),
+        return_mask: opts.return_mask,
+        mosaic_mode: true,
+    };
+    let mut needs_bbox_mosaic = !first_on_one_grid || !fast_check.can_use_fast_path();
     if !needs_bbox_mosaic
         && !opts.colormap_explicit
         && !opts.has_custom_colormap
@@ -720,7 +710,7 @@ pub async fn render_mosaic_scenes_styled(
                     None,
                     scene_lut.as_ref(),
                     opts.color_formula,
-                    true,
+                    opts.return_mask,
                     opts.unscale,
                 )
                 .await,

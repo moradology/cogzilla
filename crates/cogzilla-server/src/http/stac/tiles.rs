@@ -12,7 +12,7 @@ use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_resolve::{ArrayAsked, finalize_image_output, geotiff_stage_options, stac_tile_in_its_type};
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
-use crate::http::format::{geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type};
+use crate::http::format::{data_band_count, geotiff_render_format, target_grid_cog, wants_u16_png, widest_sample_type};
 use crate::http::ogc::{build_resolved_tile_request_for_tms, build_tile_request_for_tms};
 use crate::http::parsing::{parse_u32_like, parse_u8_like, parse_y_scale_ext};
 use crate::http::query::ParsedQuery;
@@ -78,7 +78,7 @@ pub(super) async fn handle_tile(
 
             let (mut treq, ct, auto_etag) = if all_cog {
                 let cogs: Vec<_> = r.assets.iter().filter_map(|a| a.as_cog().cloned()).collect();
-                let db_cog = if cogs.len() > 1 { cogs.len() as u16 } else { cogs[0].index.full_res().samples_per_pixel };
+                let db_cog = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
                 let (mut tr, ct, etag) = build_resolved_tile_request_for_tms(
                     engine, coord, sc, ext, &mut pq_stac, &cogs, slot_bands.as_deref(), db_cog, st, tms, true,
                 ).await?;

@@ -538,6 +538,91 @@ impl RenderStyle {
     }
 }
 
+/// Inputs to [`XyzFastPathCheck::can_use_fast_path`], the single shared eligibility
+/// predicate deciding whether a WebMercator XYZ tile request can take the fused XYZ
+/// tile fast path (zero-decode passthrough / SIMD+GPU tile kernels) rather than the
+/// general CRS bbox renderer.
+///
+/// Centralizing this check across `CogReader`, `MultiCogReader`, `MosaicReader`, and
+/// `render_mosaic_scenes_styled` keeps all routes aligned on `return_mask == false`
+/// (including files with alpha/internal masks), `RenderStyle::Speckle`, `RawF64`, and
+/// `NpyF64` (#930).
+#[derive(Debug, Clone, Copy)]
+pub struct XyzFastPathCheck<'a> {
+    pub style: &'a RenderStyle,
+    pub format: OutputFormat,
+    pub resample: ResampleMode,
+    pub unscale: bool,
+    pub tile_size: u32,
+    pub has_buffer: bool,
+    pub has_nodata_override: bool,
+    pub has_custom_colormap: bool,
+    pub has_color_formula: bool,
+    pub return_mask: bool,
+    /// `true` for mosaic routes (which support RGB-family `color_formula` RGBA
+    /// post-processing and multi-scene `RawF64`/`NpyF64` folding, while routing
+    /// `OutputFormat::Npy` through the general bbox mosaic path).
+    pub mosaic_mode: bool,
+}
+
+impl XyzFastPathCheck<'_> {
+    /// Returns `true` when the fused WebMercator XYZ tile fast path can render this
+    /// request with bit-for-bit parity against the general CRS bbox path.
+    pub fn can_use_fast_path(&self) -> bool {
+        if (self.tile_size != 256 && self.tile_size != 512)
+            || self.has_buffer
+            || self.has_nodata_override
+            || self.has_custom_colormap
+            || !self.return_mask
+            || matches!(self.style, RenderStyle::Vector { .. })
+        {
+            return false;
+        }
+        if self.has_color_formula {
+            if !self.mosaic_mode {
+                return false;
+            }
+            if !matches!(
+                self.style,
+                RenderStyle::Rgb { .. }
+                    | RenderStyle::SarRgb { .. }
+                    | RenderStyle::LuptonRgb { .. }
+                    | RenderStyle::ExprRgb { .. }
+                    | RenderStyle::Terrain { .. }
+                    | RenderStyle::Pansharpen { .. }
+            ) {
+                return false;
+            }
+        }
+        if matches!(self.format, OutputFormat::RawF64 | OutputFormat::NpyF64) {
+            if !self.mosaic_mode {
+                // Single/multi-COG exact f64 rendering lives in the CRS bbox renderer,
+                // which handles all sample types, resampling modes, unscale, and styles.
+                return false;
+            }
+            return !self.unscale
+                && matches!(self.resample, ResampleMode::Nearest | ResampleMode::Bilinear)
+                && matches!(
+                    self.style,
+                    RenderStyle::SingleBand { .. }
+                        | RenderStyle::Rgb { .. }
+                        | RenderStyle::MultiBand { .. }
+                );
+        }
+        if self.mosaic_mode && matches!(self.format, OutputFormat::Npy) {
+            return false;
+        }
+        !matches!(
+            self.style,
+            RenderStyle::ExprRgb { .. }
+                | RenderStyle::ExprMulti { .. }
+                | RenderStyle::Pansharpen { .. }
+                | RenderStyle::MultiBand { .. }
+                | RenderStyle::Vector { .. }
+        )
+    }
+}
+
 /// Output encoding requested by [`RenderPlan`].
 #[derive(Debug, Clone, Default)]
 pub enum TilerOutputFormat {

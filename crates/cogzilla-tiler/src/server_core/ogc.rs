@@ -21,7 +21,7 @@ use super::algorithm_math;
 use super::band_request::{BandQuery, band_math_output_type, build_render_style};
 use super::dims::resolve_resample;
 use super::format::{
-    FormatQueryView, GEOTIFF_CONTENT_TYPE, StacAssetLike, data_band_count, geotiff_render_format,
+    FormatQueryView, GEOTIFF_CONTENT_TYPE, StacAssetLike, geotiff_render_format,
     wrap_geotiff_fmt,
 };
 use super::parsing::{filter_tile_template_query, parse_ext_format, query_key};
@@ -415,12 +415,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
     }
     let eff_ext = ext_opt.or(q.format_param).unwrap_or("png");
     let (format, content_type) = parse_ext_format(eff_ext, q.webp_quality, q.jpeg_quality)?;
-    let eff_default_bands = match source_cog {
-        Some(c) if default_bands == c.index.full_res().samples_per_pixel => {
-            data_band_count(c.index.full_res())
-        }
-        _ => default_bands,
-    };
+    let eff_default_bands = default_bands;
     let bq = &q.band_query;
     let style = build_render_style(bq, eff_default_bands, sample_type)?;
     let style = maybe_upgrade_multiband_default(

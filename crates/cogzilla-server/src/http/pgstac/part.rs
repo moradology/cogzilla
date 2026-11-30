@@ -28,15 +28,13 @@ pub(super) async fn run_crs_mosaic(
     engine: &TileEngine, params: &CrsMosaicParams<'_>, pq: &ParsedQuery,
     selection: Option<Selection>, expr_override: Option<&str>,
 ) -> Result<(Bytes, &'static str), EngineError> {
-    let mut pq_bands = pq.clone();
     let cb = CrsMosaicCallbacks {
         build_bands: |cog: &cogzilla_io::OpenedCog, n_cogs: usize| {
             let full = cog.index.full_res();
-            let default_bands = if n_cogs > 1 { n_cogs as u16 } else { full.samples_per_pixel };
-            if pq_bands.rescale.len() > 1 && pq_bands.rescale.len() != 3 { pq_bands.rescale.truncate(1); }
-            let style = build_render_style(&pq_bands, default_bands, full.sample_type)?;
+            let default_bands = if n_cogs > 1 { n_cogs as u16 } else { crate::http::format::data_band_count(full) };
+            let style = build_render_style(pq, default_bands, full.sample_type)?;
             let bands = crate::http::band_request::build_band_request_from_style(&style)?;
-            Ok((bands, crate::http::request_helpers::has_embedded_palette(&pq_bands, cog, &style), crate::http::parsing::reads_whole_numbers(pq_bands.unscale, &style, full.sample_type)))
+            Ok((bands, crate::http::request_helpers::has_embedded_palette(pq, cog, &style), crate::http::parsing::reads_whole_numbers(pq.unscale, &style, full.sample_type)))
         },
         apply_unscale: |bands: &mut BandRequest, cogs: &[Arc<cogzilla_io::OpenedCog>]| {
             let mut style = RenderStyle::from(&*bands);

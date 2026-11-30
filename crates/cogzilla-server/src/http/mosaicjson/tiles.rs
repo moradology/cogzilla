@@ -12,7 +12,7 @@ use cogzilla_proj::TileCoord;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::Resp;
 use crate::http::array_resolve::{array_asked, attach_x_assets, attach_x_failed_assets, finalize_image_output, mosaic_array_in_its_type};
-use crate::http::format::{geotiff_render_format, wrap_geotiff_fmt};
+use crate::http::format::{geotiff_render_format, wants_u16_png, wrap_geotiff_fmt};
 use crate::http::geo::bbox_to_wgs84;
 use crate::http::mosaic_composite::{compute_mosaic_scenes_statistics_with_fold, render_mosaic_scenes_bbox_composite};
 use crate::http::mosaic_render::{default_raw_band_count, open_first_mosaic_scene_cogs, prepare_mosaic_pq, render_mosaic_scenes_styled, scene_data_bands_and_dtype, validate_mosaic_tile_params};
@@ -132,7 +132,11 @@ pub(super) async fn render_mosaic_endpoint_tile(
             treq.format = geotiff_render_format(treq.format, ct, pq, Some(&first_cogs[0]), &treq.style, st, pq.return_mask && pq.pixel_selection == Selection::First);
         }
         let ts = treq.tile_size;
-        if auto_fmt { treq.format = OutputFormat::RawRgba; }
+        if auto_fmt {
+            treq.format = OutputFormat::RawRgba;
+        } else if wants_u16_png(treq.format, ct, pq, Some(&first_cogs[0]), &treq.style, st) {
+            treq.format = OutputFormat::RawF32;
+        }
         let (fmt, out_dim) = (treq.format, (ts as f32 + 2.0 * pq.buffer).round() as u32);
         let (buf_bbox, flat_used) = (web_mercator_buffered_3857_bbox(z, x, y, pq.buffer, ts), flatten_grouped_hrefs(&scenes));
         *served_inner.lock().unwrap_or_else(|e| e.into_inner()) = flat_used.clone();

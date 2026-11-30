@@ -238,7 +238,11 @@ where
         if p.asset_as_band && full.samples_per_pixel > 1 {
             return Err(TilerError::BadRequest("Can't use `asset_as_band` for multibands asset".into()));
         }
-        let default_bands = if p.scenes[0].len() > 1 { p.scenes[0].len() as u16 } else { full.samples_per_pixel };
+        let default_bands = if p.scenes[0].len() > 1 {
+            p.scenes[0].len() as u16
+        } else {
+            crate::server_core::format::data_band_count(full)
+        };
         let (mut treq, content_type) = (cb.build_tile_request)(default_bands, full.sample_type, &first)?;
         treq.resample = if matches!(first_crs, CrsModel::Epsg3857) { p.resampling } else { p.reproject };
         if engine_gathers_too_little(&first_crs, &first, treq.resample, treq.tile.z) {

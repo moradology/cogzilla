@@ -13,8 +13,9 @@ use cogzilla_kernel::OutputFormat;
 use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_tiler::TilerOutputFormat;
 use crate::engine::{EngineError, TileEngine};
+use crate::http::array_resolve::finalize_image_output;
 use crate::http::band_request::apply_unscale_cogs;
-use crate::http::format::{data_band_count, widest_sample_type, wrap_geotiff_fmt};
+use crate::http::format::{data_band_count, geotiff_render_format, wants_u16_png, widest_sample_type};
 use crate::http::ogc::{build_tile_request, method_not_allowed_resp};
 use crate::http::parsing::{normalize_mosaic_segs, parse_ext_format, parse_u32_like, parse_u8_like, parse_y_scale_ext, route_applies_algorithm, route_supports_pixel_selection, validate_query};
 use crate::http::query::ParsedQuery;
@@ -258,6 +259,15 @@ async fn handle_registered_tile(
         if pq.unscale {
             apply_unscale_cogs(&mut treq.style, &cogs, None);
         }
+        if matches!(treq.format, OutputFormat::RawF32 | OutputFormat::Npy) {
+            treq.format = geotiff_render_format(treq.format, ct, pq, Some(&cogs[0]), &treq.style, st, cogs.len() == 1);
+        }
+        let auto_fmt = ext.is_none() && pq.format_param.is_none();
+        if auto_fmt {
+            treq.format = OutputFormat::RawRgba;
+        } else if wants_u16_png(treq.format, ct, pq, Some(&cogs[0]), &treq.style, st) {
+            treq.format = OutputFormat::RawF32;
+        }
         let custom_lut = resolve_custom_lut(pq, &cogs[0], &treq.style)?;
         let cf = pq.parse_color_formula()?;
         let tms_def = cogzilla_tms::lookup_tms("WebMercatorQuad")
@@ -279,9 +289,9 @@ async fn handle_registered_tile(
             (cogzilla_tms::GeoBox::from_bbox(bbox_3857, cogzilla_proj::CrsModel::Epsg3857, out_dim, out_dim)?, 0, out_dim, bbox_3857)
         };
         let out_fmt = treq.format;
-        let plan = RenderPlan {
+        let mut plan = RenderPlan {
             style: treq.style,
-            format: TilerOutputFormat::Raster(out_fmt),
+            format: if auto_fmt { TilerOutputFormat::Auto } else { TilerOutputFormat::Raster(out_fmt) },
             resample: treq.resample,
             unscale: pq.unscale,
             nodata_override: pq.nodata.map(|v| v as f32),
@@ -291,6 +301,17 @@ async fn handle_registered_tile(
             color_formula: cf,
             ortho: cogzilla_tiler::ortho::OrthoOptions::default(),
         };
+        if auto_fmt
+            && cogs.len() == 1
+            && let Some(out) = cogzilla_tiler::CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(&cogs[0]))
+                .try_auto_jpeg_passthrough(&geobox, &plan)
+                .await?
+        {
+            return Ok((out.bytes, out.content_type, auto_etag));
+        }
+        if auto_fmt {
+            plan.format = TilerOutputFormat::Raster(out_fmt);
+        }
         let raw_data = if cogs.len() == 1 {
             use cogzilla_tiler::DatasetReader;
             cogzilla_tiler::CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(&cogs[0]))
@@ -305,8 +326,11 @@ async fn handle_registered_tile(
                 .await?
                 .bytes
         };
-        let data = wrap_geotiff_fmt(raw_data, ct, out_fmt, out_dim, out_dim, out_bbox, 3857, pq.return_mask, pq.geotiff_write_options());
-        Ok((data, ct, auto_etag))
+        let (data, out_ct) = finalize_image_output(
+            raw_data, ct, out_fmt, auto_fmt, out_dim, out_dim, out_bbox, 3857,
+            pq.jpeg_quality, pq.return_mask, pq.geotiff_write_options(),
+        );
+        Ok((data, out_ct, auto_etag))
     }).await;
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
     attach_tile_geo_headers(&mut resp, "WebMercatorQuad", z, x, y, sc, pq);
