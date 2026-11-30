@@ -21,6 +21,47 @@ pub struct TileMatrixDef {
     pub matrix_height: u64,
 }
 
+/// Maximum integer zoom level pre-indexed for O(1) lookup in [`TmsDef::matrix`].
+const MAX_INDEXED_ZOOM: usize = 32;
+
+/// Parse a canonical base-10 non-negative integer (`"0"`, `"1"`, ..., `"255"`) without leading
+/// zeros, matching `z.to_string()` exactly in `const` contexts and without heap allocation.
+const fn parse_ascii_u8(s: &str) -> Option<u8> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    let mut val: u16 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        val = val * 10 + (b - b'0') as u16;
+        if val > u8::MAX as u16 {
+            return None;
+        }
+        i += 1;
+    }
+    Some(val as u8)
+}
+
+const fn build_zoom_index(matrices: &[TileMatrixDef]) -> [Option<usize>; MAX_INDEXED_ZOOM + 1] {
+    let mut index = [None; MAX_INDEXED_ZOOM + 1];
+    let mut i = 0;
+    while i < matrices.len() {
+        if let Some(z) = parse_ascii_u8(matrices[i].id) {
+            let zi = z as usize;
+            if zi <= MAX_INDEXED_ZOOM && index[zi].is_none() {
+                index[zi] = Some(i);
+            }
+        }
+        i += 1;
+    }
+    index
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TmsDef {
     pub id: &'static str,
@@ -30,6 +71,7 @@ pub struct TmsDef {
     pub ordered_axes: [&'static str; 2],
     pub invert_axis: bool,
     pub matrices: &'static [TileMatrixDef],
+    zoom_index: [Option<usize>; MAX_INDEXED_ZOOM + 1],
 }
 
 const MATRICES_CDB1GLOBALGRID: &[TileMatrixDef] = &[
@@ -383,19 +425,19 @@ const MATRICES_WORLDMERCATORWGS84QUAD: &[TileMatrixDef] = &[
 ];
 
 pub const ALL_TMS: &[TmsDef] = &[
-    TmsDef { id: "CDB1GlobalGrid", title: "CDB 1 Global Grid", crs_uri: "http://www.opengis.net/def/crs/EPSG/0/4326", epsg: 4326, ordered_axes: ["Lat", "Lon"], invert_axis: true, matrices: MATRICES_CDB1GLOBALGRID },
-    TmsDef { id: "CanadianNAD83_LCC", title: "Lambert conformal conic NAD83 for Canada", crs_uri: "http://www.opengis.net/def/crs/EPSG/0/3978", epsg: 3978, ordered_axes: ["E", "N"], invert_axis: false, matrices: MATRICES_CANADIANNAD83_LCC },
-    TmsDef { id: "EuropeanETRS89_LAEAQuad", title: "Lambert Azimuthal Equal Area ETRS89 for Europe", crs_uri: "http://www.opengis.net/def/crs/EPSG/0/3035", epsg: 3035, ordered_axes: ["Y", "X"], invert_axis: true, matrices: MATRICES_EUROPEANETRS89_LAEAQUAD },
-    TmsDef { id: "GNOSISGlobalGrid", title: "GNOSIS Global Grid", crs_uri: "http://www.opengis.net/def/crs/EPSG/0/4326", epsg: 4326, ordered_axes: ["Lat", "Lon"], invert_axis: true, matrices: MATRICES_GNOSISGLOBALGRID },
-    TmsDef { id: "LINZAntarticaMapTilegrid", title: "LINZ Antarctic Map Tile Grid (Ross Sea Region)", crs_uri: "urn:ogc:def:crs:EPSG::5482", epsg: 5482, ordered_axes: ["Y", "X"], invert_axis: true, matrices: MATRICES_LINZANTARTICAMAPTILEGRID },
-    TmsDef { id: "NZTM2000Quad", title: "LINZ NZTM2000Quad Map Tile Grid", crs_uri: "urn:ogc:def:crs:EPSG::2193", epsg: 2193, ordered_axes: ["Y", "X"], invert_axis: true, matrices: MATRICES_NZTM2000QUAD },
-    TmsDef { id: "UPSAntarcticWGS84Quad", title: "Universal Polar Stereographic WGS 84 Quad for Antarctic", crs_uri: "http://www.opengis.net/def/crs/EPSG/0/5042", epsg: 5042, ordered_axes: ["E", "N"], invert_axis: false, matrices: MATRICES_UPSANTARCTICWGS84QUAD },
-    TmsDef { id: "UPSArcticWGS84Quad", title: "Universal Polar Stereographic WGS 84 Quad for Arctic", crs_uri: "http://www.opengis.net/def/crs/EPSG/0/5041", epsg: 5041, ordered_axes: ["E", "N"], invert_axis: false, matrices: MATRICES_UPSARCTICWGS84QUAD },
-    TmsDef { id: "UTM31WGS84Quad", title: "Universal Transverse Mercator Zone 31 WGS84 Quad", crs_uri: "http://www.opengis.net/def/crs/EPSG/0/32631", epsg: 32631, ordered_axes: ["E", "N"], invert_axis: false, matrices: MATRICES_UTM31WGS84QUAD },
-    TmsDef { id: "WGS1984Quad", title: "EPSG:4326 for the World", crs_uri: "http://www.opengis.net/def/crs/EPSG/0/4326", epsg: 4326, ordered_axes: ["Lat", "Lon"], invert_axis: true, matrices: MATRICES_WGS1984QUAD },
-    TmsDef { id: "WebMercatorQuad", title: "Google Maps Compatible for the World", crs_uri: "http://www.opengis.net/def/crs/EPSG/0/3857", epsg: 3857, ordered_axes: ["X", "Y"], invert_axis: false, matrices: MATRICES_WEBMERCATORQUAD },
-    TmsDef { id: "WorldCRS84Quad", title: "CRS84 for the World", crs_uri: "http://www.opengis.net/def/crs/OGC/1.3/CRS84", epsg: 4326, ordered_axes: ["Lon", "Lat"], invert_axis: false, matrices: MATRICES_WORLDCRS84QUAD },
-    TmsDef { id: "WorldMercatorWGS84Quad", title: "World Mercator WGS84 (ellipsoid)", crs_uri: "http://www.opengis.net/def/crs/EPSG/0/3395", epsg: 3395, ordered_axes: ["E", "N"], invert_axis: false, matrices: MATRICES_WORLDMERCATORWGS84QUAD },
+    TmsDef::new("CDB1GlobalGrid", "CDB 1 Global Grid", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_CDB1GLOBALGRID),
+    TmsDef::new("CanadianNAD83_LCC", "Lambert conformal conic NAD83 for Canada", "http://www.opengis.net/def/crs/EPSG/0/3978", 3978, ["E", "N"], false, MATRICES_CANADIANNAD83_LCC),
+    TmsDef::new("EuropeanETRS89_LAEAQuad", "Lambert Azimuthal Equal Area ETRS89 for Europe", "http://www.opengis.net/def/crs/EPSG/0/3035", 3035, ["Y", "X"], true, MATRICES_EUROPEANETRS89_LAEAQUAD),
+    TmsDef::new("GNOSISGlobalGrid", "GNOSIS Global Grid", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_GNOSISGLOBALGRID),
+    TmsDef::new("LINZAntarticaMapTilegrid", "LINZ Antarctic Map Tile Grid (Ross Sea Region)", "urn:ogc:def:crs:EPSG::5482", 5482, ["Y", "X"], true, MATRICES_LINZANTARTICAMAPTILEGRID),
+    TmsDef::new("NZTM2000Quad", "LINZ NZTM2000Quad Map Tile Grid", "urn:ogc:def:crs:EPSG::2193", 2193, ["Y", "X"], true, MATRICES_NZTM2000QUAD),
+    TmsDef::new("UPSAntarcticWGS84Quad", "Universal Polar Stereographic WGS 84 Quad for Antarctic", "http://www.opengis.net/def/crs/EPSG/0/5042", 5042, ["E", "N"], false, MATRICES_UPSANTARCTICWGS84QUAD),
+    TmsDef::new("UPSArcticWGS84Quad", "Universal Polar Stereographic WGS 84 Quad for Arctic", "http://www.opengis.net/def/crs/EPSG/0/5041", 5041, ["E", "N"], false, MATRICES_UPSARCTICWGS84QUAD),
+    TmsDef::new("UTM31WGS84Quad", "Universal Transverse Mercator Zone 31 WGS84 Quad", "http://www.opengis.net/def/crs/EPSG/0/32631", 32631, ["E", "N"], false, MATRICES_UTM31WGS84QUAD),
+    TmsDef::new("WGS1984Quad", "EPSG:4326 for the World", "http://www.opengis.net/def/crs/EPSG/0/4326", 4326, ["Lat", "Lon"], true, MATRICES_WGS1984QUAD),
+    TmsDef::new("WebMercatorQuad", "Google Maps Compatible for the World", "http://www.opengis.net/def/crs/EPSG/0/3857", 3857, ["X", "Y"], false, MATRICES_WEBMERCATORQUAD),
+    TmsDef::new("WorldCRS84Quad", "CRS84 for the World", "http://www.opengis.net/def/crs/OGC/1.3/CRS84", 4326, ["Lon", "Lat"], false, MATRICES_WORLDCRS84QUAD),
+    TmsDef::new("WorldMercatorWGS84Quad", "World Mercator WGS84 (ellipsoid)", "http://www.opengis.net/def/crs/EPSG/0/3395", 3395, ["E", "N"], false, MATRICES_WORLDMERCATORWGS84QUAD),
 ];
 
 pub fn lookup_tms(id: &str) -> Option<&'static TmsDef> {
@@ -408,7 +450,45 @@ pub fn lookup_tms_or_err(id: &str) -> Result<&'static TmsDef, TmsError> {
     lookup_tms(id).ok_or_else(|| TmsError::UnknownTileMatrixSet(id.to_string()))
 }
 
+/// Compute the upper-left corner and spatial span `(origin_x, origin_y, span_x, span_y)` of
+/// tile `(x, y)` in `m` in the TMS's native `(easting/lon, northing/lat)` CRS.
+///
+/// Returns `None` if `(x, y)` lies outside `0..m.matrix_width × 0..m.matrix_height`.
+#[inline]
+pub fn tile_origin_span(m: &TileMatrixDef, x: u32, y: u32) -> Option<(f64, f64, f64, f64)> {
+    if (x as u64) >= m.matrix_width || (y as u64) >= m.matrix_height {
+        return None;
+    }
+    let span_x = m.cell_size * (m.tile_width as f64);
+    let span_y = m.cell_size * (m.tile_height as f64);
+    let origin_x = m.origin_x + (x as f64) * span_x;
+    let origin_y = m.origin_y - (y as f64) * span_y;
+    Some((origin_x, origin_y, span_x, span_y))
+}
+
 impl TmsDef {
+    /// Construct a [`TmsDef`] and pre-index its integer zoom levels (`0..=32`) for O(1) lookup.
+    pub const fn new(
+        id: &'static str,
+        title: &'static str,
+        crs_uri: &'static str,
+        epsg: u16,
+        ordered_axes: [&'static str; 2],
+        invert_axis: bool,
+        matrices: &'static [TileMatrixDef],
+    ) -> Self {
+        Self {
+            id,
+            title,
+            crs_uri,
+            epsg,
+            ordered_axes,
+            invert_axis,
+            matrices,
+            zoom_index: build_zoom_index(matrices),
+        }
+    }
+
     pub fn crs_model(&self) -> Result<CrsModel, TmsError> {
         CrsModel::from_epsg(self.epsg).map_err(|source| TmsError::UnsupportedCrs {
             epsg: self.epsg,
@@ -416,12 +496,21 @@ impl TmsDef {
         })
     }
 
+    /// Look up a tile matrix by integer zoom level in O(1) time without allocation for `z <= 32`,
+    /// falling back to a zero-allocation scan for higher zoom levels.
+    #[inline]
     pub fn matrix(&self, z: u8) -> Option<&'static TileMatrixDef> {
-        let zs = z.to_string();
-        self.matrix_by_id(&zs)
+        if let Some(&slot) = self.zoom_index.get(z as usize) {
+            return slot.and_then(|idx| self.matrices.get(idx));
+        }
+        self.matrices.iter().find(|m| parse_ascii_u8(m.id) == Some(z))
     }
 
+    #[inline]
     pub fn matrix_by_id(&self, id: &str) -> Option<&'static TileMatrixDef> {
+        if let Some(z) = parse_ascii_u8(id) {
+            return self.matrix(z);
+        }
         self.matrices.iter().find(|m| m.id == id)
     }
 
@@ -440,20 +529,15 @@ impl TmsDef {
         buffer: f32,
         tile_size: u32,
     ) -> Option<[f64; 4]> {
-        if tile_size == 0
-            || !buffer.is_finite()
-            || (x as u64) >= m.matrix_width
-            || (y as u64) >= m.matrix_height
-        {
+        if tile_size == 0 || !buffer.is_finite() {
             return None;
         }
-        let span_x = m.cell_size * (m.tile_width as f64);
-        let span_y = m.cell_size * (m.tile_height as f64);
+        let (tile_min_x, tile_max_y, span_x, span_y) = tile_origin_span(m, x, y)?;
         let pad_x = span_x * (buffer as f64 / tile_size as f64);
         let pad_y = span_y * (buffer as f64 / tile_size as f64);
-        let min_x = m.origin_x + (x as f64) * span_x - pad_x;
+        let min_x = tile_min_x - pad_x;
         let max_x = min_x + span_x + 2.0 * pad_x;
-        let max_y = m.origin_y - (y as f64) * span_y + pad_y;
+        let max_y = tile_max_y + pad_y;
         let min_y = max_y - span_y - 2.0 * pad_y;
         Some([min_x, min_y, max_x, max_y])
     }
@@ -730,6 +814,97 @@ mod tests {
             lookup_tms_or_err("DoesNotExist"),
             Err(TmsError::UnknownTileMatrixSet(ref id)) if id == "DoesNotExist"
         ));
+    }
+
+    #[test]
+    fn matrix_lookup_matches_string_scan_across_all_tms_and_out_of_range_zooms() {
+        for tms in ALL_TMS {
+            for z in 0u8..=30 {
+                let expected = tms.matrices.iter().find(|m| m.id == z.to_string());
+                let got = tms.matrix(z);
+                assert_eq!(
+                    got.map(|m| m.id),
+                    expected.map(|m| m.id),
+                    "TMS {} zoom {z} mismatch",
+                    tms.id
+                );
+                assert_eq!(
+                    tms.matrix_by_id(&z.to_string()).map(|m| m.id),
+                    expected.map(|m| m.id),
+                    "TMS {} matrix_by_id({z}) mismatch",
+                    tms.id
+                );
+            }
+            for z in [31u8, 32, 33, 64, 255] {
+                assert!(
+                    tms.matrix(z).is_none(),
+                    "TMS {} expected None for out-of-range zoom {z}",
+                    tms.id
+                );
+            }
+        }
+        // Negative IDs in CDB1GlobalGrid still resolve via matrix_by_id.
+        let cdb = lookup_tms("CDB1GlobalGrid").unwrap();
+        assert_eq!(cdb.matrix_by_id("-10").map(|m| m.id), Some("-10"));
+        assert_eq!(cdb.matrix_by_id("01").map(|m| m.id), None);
+        // UTM31WGS84Quad starts at zoom 1 (no zoom 0).
+        let utm31 = lookup_tms("UTM31WGS84Quad").unwrap();
+        assert!(utm31.matrix(0).is_none());
+        assert_eq!(utm31.matrix(1).map(|m| m.id), Some("1"));
+
+        // Custom TMS with zoom > 32 and non-numeric ID exercises fallback paths.
+        const CUSTOM_MATRICES: &[TileMatrixDef] = &[
+            TileMatrixDef {
+                id: "custom-a",
+                scale_denominator: 1.0,
+                cell_size: 1.0,
+                origin_x: 0.0,
+                origin_y: 100.0,
+                tile_width: 256,
+                tile_height: 256,
+                matrix_width: 1,
+                matrix_height: 1,
+            },
+            TileMatrixDef {
+                id: "35",
+                scale_denominator: 0.5,
+                cell_size: 0.5,
+                origin_x: 0.0,
+                origin_y: 100.0,
+                tile_width: 256,
+                tile_height: 256,
+                matrix_width: 2,
+                matrix_height: 2,
+            },
+        ];
+        const CUSTOM_TMS: TmsDef = TmsDef::new(
+            "Custom",
+            "Custom",
+            "http://www.opengis.net/def/crs/EPSG/0/3857",
+            3857,
+            ["X", "Y"],
+            false,
+            CUSTOM_MATRICES,
+        );
+        assert_eq!(CUSTOM_TMS.matrix(35).map(|m| m.id), Some("35"));
+        assert!(CUSTOM_TMS.matrix(34).is_none());
+        assert_eq!(CUSTOM_TMS.matrix_by_id("custom-a").map(|m| m.id), Some("custom-a"));
+    }
+
+    #[test]
+    fn tile_origin_span_computes_unbuffered_bounds_and_rejects_oob() {
+        let wm = lookup_tms("WebMercatorQuad").unwrap();
+        let m4 = wm.matrix(4).unwrap();
+        let (ox, oy, sx, sy) = tile_origin_span(m4, 3, 5).unwrap();
+        let [min_x, min_y, max_x, max_y] = wm.tile_bounds_for_matrix(m4, 3, 5, 0.0, 256).unwrap();
+        assert!((ox - min_x).abs() < 1e-9);
+        assert!((oy - max_y).abs() < 1e-9);
+        assert!(((ox + sx) - max_x).abs() < 1e-9);
+        assert!(((oy - sy) - min_y).abs() < 1e-9);
+
+        // Out-of-bounds coordinates rejected
+        assert_eq!(tile_origin_span(m4, 16, 0), None);
+        assert_eq!(tile_origin_span(m4, 0, 16), None);
     }
 }
 

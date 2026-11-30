@@ -45,16 +45,14 @@ pub use directory::{
     DirEntry, DirLookup, MAX_DECOMPRESSED_DIR_BYTES, MAX_DIR_ENTRIES, MAX_LEAF_DEPTH,
     TileLookupStep, compress_pmtiles_bytes, decompress_pmtiles_bytes, encode_directory,
     encode_uncompressed_directory, lookup_entry, lookup_entry_byte_range, lookup_tile_step,
-    parse_directory, parse_uncompressed_directory, resolve_dir_lookup,
+    parse_directory, parse_uncompressed_directory, resolve_dir_lookup, resolve_tile,
 };
 pub use header::{
     Compression, PMTILES_HEADER_LEN, PmTilesHeader, SPECULATIVE_OPEN_BYTES, TileType,
     xyz_wgs84_bounds,
 };
 pub use hilbert::{tile_id_to_zxy, zoom_base_tile_id, zxy_to_tile_id};
-pub use metadata::{
-    MAX_METADATA_BYTES, PmTilesMetadata, parse_terrain_encoding_str, terrain_encoding_name,
-};
+pub use metadata::{MAX_METADATA_BYTES, PmTilesMetadata};
 pub use writer::PmTilesBuilder;
 
 /// Errors produced when parsing, validating, or building a PMTiles v3 archive.
@@ -287,5 +285,106 @@ mod tests {
             lookup_entry_byte_range(&hdr, &empty_tile).unwrap(),
             TileLookupStep::Missing
         );
+    }
+
+    #[test]
+    fn resolve_tile_checks_overflow_bounds_and_leaf_entries() {
+        let mut hdr = PmTilesHeader {
+            root_dir_offset: 127,
+            root_dir_bytes: 16,
+            json_metadata_offset: 0,
+            json_metadata_bytes: 0,
+            leaf_dirs_offset: 0,
+            leaf_dirs_bytes: 0,
+            tile_data_offset: 1000,
+            tile_data_bytes: 500,
+            addressed_tiles_count: 1,
+            tile_entries_count: 1,
+            tile_contents_count: 1,
+            clustered: true,
+            internal_compression: Compression::None,
+            tile_compression: Compression::None,
+            tile_type: TileType::Png,
+            min_zoom: 0,
+            max_zoom: 0,
+            min_lon_e7: -180_0000000,
+            min_lat_e7: -85_0000000,
+            max_lon_e7: 180_0000000,
+            max_lat_e7: 85_0000000,
+            center_zoom: 0,
+            center_lon_e7: 0,
+            center_lat_e7: 0,
+        };
+
+        // Valid tile entry resolves to (tile_data_offset + offset, length).
+        let ok_entry = DirEntry {
+            tile_id: 0,
+            offset: 20,
+            length: 80,
+            run_length: 1,
+        };
+        assert_eq!(resolve_tile(&hdr, &ok_entry).unwrap(), (1020, 80));
+
+        // Leaf pointer (run_length == 0) is rejected.
+        let leaf_entry = DirEntry {
+            tile_id: 0,
+            offset: 0,
+            length: 16,
+            run_length: 0,
+        };
+        assert!(matches!(
+            resolve_tile(&hdr, &leaf_entry),
+            Err(PmTilesError::InvalidDirectory(_))
+        ));
+
+        // Entry extending past header.tile_data_bytes is rejected.
+        let past_section = DirEntry {
+            tile_id: 0,
+            offset: 450,
+            length: 100,
+            run_length: 1,
+        };
+        assert!(matches!(
+            resolve_tile(&hdr, &past_section),
+            Err(PmTilesError::InvalidDirectory(_))
+        ));
+
+        // Relative offset + length overflow is rejected.
+        let rel_overflow = DirEntry {
+            tile_id: 0,
+            offset: u64::MAX - 10,
+            length: 20,
+            run_length: 1,
+        };
+        assert!(matches!(
+            resolve_tile(&hdr, &rel_overflow),
+            Err(PmTilesError::InvalidDirectory(_))
+        ));
+
+        // Absolute tile_data_offset + entry.offset overflow is rejected (even when tile_data_bytes == 0).
+        hdr.tile_data_offset = u64::MAX - 5;
+        hdr.tile_data_bytes = 0;
+        let abs_off_overflow = DirEntry {
+            tile_id: 0,
+            offset: 10,
+            length: 4,
+            run_length: 1,
+        };
+        assert!(matches!(
+            resolve_tile(&hdr, &abs_off_overflow),
+            Err(PmTilesError::InvalidDirectory(_))
+        ));
+
+        // Absolute start + length overflow is rejected.
+        let abs_end_overflow = DirEntry {
+            tile_id: 0,
+            offset: 2,
+            length: 10,
+            run_length: 1,
+        };
+        assert!(matches!(
+            resolve_tile(&hdr, &abs_end_overflow),
+            Err(PmTilesError::InvalidDirectory(_))
+        ));
     }
 }

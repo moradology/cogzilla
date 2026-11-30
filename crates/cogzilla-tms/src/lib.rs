@@ -33,6 +33,6 @@ pub use metadata::{
 };
 pub use tms::{
     ALL_TMS, TileMatrixDef, TmsDef, get_tms_def_json, list_all_tms_json, lookup_tms,
-    lookup_tms_or_err,
+    lookup_tms_or_err, tile_origin_span,
 };
 pub use utm::auto_utm_epsg;

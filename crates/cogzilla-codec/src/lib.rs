@@ -806,6 +806,48 @@ pub enum TerrainEncoding {
     TerrainRgb,
 }
 
+impl TerrainEncoding {
+    /// Canonical lowercase string label (`"terrarium"` or `"terrainrgb"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Terrarium => "terrarium",
+            Self::TerrainRgb => "terrainrgb",
+        }
+    }
+
+    /// Parse a terrain encoding identifier (`"terrarium"`, `"terrainrgb"`, `"terrain-rgb"`,
+    /// `"mapbox"`), trimming whitespace and matching ASCII case-insensitively.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("terrarium") {
+            Some(Self::Terrarium)
+        } else if trimmed.eq_ignore_ascii_case("mapbox")
+            || trimmed.eq_ignore_ascii_case("terrainrgb")
+            || trimmed.eq_ignore_ascii_case("terrain-rgb")
+        {
+            Some(Self::TerrainRgb)
+        } else {
+            None
+        }
+    }
+}
+
+impl std::fmt::Display for TerrainEncoding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TerrainEncoding {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or_else(|| {
+            format!("unsupported terrain encoding '{s}' (expected 'terrarium' or 'terrainrgb')")
+        })
+    }
+}
+
 /// Decode a standalone JPEG tile payload into [`DecodedImage`] (`1` Gray, `3` RGB, or `4` RGBA).
 pub fn decode_jpeg_image(src: &[u8]) -> Result<DecodedImage, CodecError> {
     use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -3187,6 +3229,32 @@ mod tests {
                     Err(CodecError::Unsupported(_))
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn terrain_encoding_parse_display_and_from_str() {
+        assert_eq!(TerrainEncoding::Terrarium.as_str(), "terrarium");
+        assert_eq!(TerrainEncoding::TerrainRgb.as_str(), "terrainrgb");
+        assert_eq!(TerrainEncoding::Terrarium.to_string(), "terrarium");
+        assert_eq!(TerrainEncoding::TerrainRgb.to_string(), "terrainrgb");
+
+        for (raw, expected) in [
+            ("terrarium", TerrainEncoding::Terrarium),
+            ("  TERRARIUM ", TerrainEncoding::Terrarium),
+            ("terrainrgb", TerrainEncoding::TerrainRgb),
+            ("terrain-rgb", TerrainEncoding::TerrainRgb),
+            ("Terrain-RGB", TerrainEncoding::TerrainRgb),
+            ("mapbox", TerrainEncoding::TerrainRgb),
+            (" MapBox\t", TerrainEncoding::TerrainRgb),
+        ] {
+            assert_eq!(TerrainEncoding::parse(raw), Some(expected), "raw={raw:?}");
+            assert_eq!(raw.parse::<TerrainEncoding>().unwrap(), expected, "raw={raw:?}");
+        }
+
+        for bad in ["", "   ", "png", "dem", "terrain_rgb"] {
+            assert_eq!(TerrainEncoding::parse(bad), None, "bad={bad:?}");
+            assert!(bad.parse::<TerrainEncoding>().is_err(), "bad={bad:?}");
         }
     }
 }

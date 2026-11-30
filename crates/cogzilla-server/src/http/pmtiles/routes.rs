@@ -1,9 +1,8 @@
 
-use cogzilla_pmtiles::terrain_encoding_name;
 use bytes::Bytes;
 use cogzilla_io::IoError;
 use cogzilla_kernel::{CustomColormap, OutputFormat, ResampleMode};
-use cogzilla_pmtiles::TileType;
+use cogzilla_pmtiles::{TerrainEncoding, TileType};
 use cogzilla_tiler::TilerError;
 use cogzilla_tiler::pmtiles::{OpenedPmTiles, PmTilesRenderParams, ext_matches_tile_type, fetch_passthrough_tile_with_retry, open_pmtiles, pmtiles_archive_cache, render_pmtiles_decoded, sample_pmtiles_point_elevation, tile_type_image_hint};
 use crate::engine::{EngineError, TileEngine};
@@ -116,7 +115,7 @@ async fn handle_info(
         "tile_type": archive.header.tile_type.as_str(),
         "tile_compression": archive.header.tile_compression.as_str(),
         "internal_compression": archive.header.internal_compression.as_str(),
-        "terrain_encoding": pp.terrain_encoding.or(meta.terrain_encoding).map(terrain_encoding_name),
+        "terrain_encoding": pp.terrain_encoding.or(meta.terrain_encoding).map(TerrainEncoding::as_str),
         "clustered": archive.header.clustered,
         "addressed_tiles_count": archive.header.addressed_tiles_count,
         "tile_entries_count": archive.header.tile_entries_count,
