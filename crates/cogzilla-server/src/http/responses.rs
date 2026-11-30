@@ -110,9 +110,8 @@ pub(super) fn to_http_response(
 ) -> Resp {
     match res {
         Ok((bytes, content_type)) => {
-            let is_binary_tile = content_type.starts_with("image/")
-                || matches!(content_type, "application/octet-stream" | "application/x-binary");
-            let etag = is_binary_tile.then(|| crate::tile_cache::compute_tile_etag(None, &bytes));
+            let etag = crate::is_binary_content_type(content_type)
+                .then(|| crate::tile_cache::compute_tile_etag(None, &bytes));
             binary_or_plain_response(engine, bytes, content_type, etag, if_none_match)
         }
         Err(EngineError::Shared(inner)) => error_to_http_response(&inner),
@@ -297,4 +296,30 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
 
 pub(super) fn error_to_http_response(err: &EngineError) -> Resp {
     error_to_full_http_response(err).map(RespBody::Full)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uncached_npy_response_receives_etag_and_304() {
+        let engine = TileEngine::new(1024 * 1024);
+        let payload = Bytes::from_static(b"\x93NUMPY\x01\x00test");
+        let resp = to_http_response(&engine, Ok((payload.clone(), "application/x-npy")), None);
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp
+            .headers()
+            .get(ETAG)
+            .expect("uncached NPY response must include an ETag")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(etag.starts_with("W/\"cgz-"));
+        assert!(resp.headers().contains_key(CACHE_CONTROL));
+
+        let resp_304 = to_http_response(&engine, Ok((payload, "application/x-npy")), Some(&etag));
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(resp_304.headers().get(ETAG).unwrap(), etag.as_str());
+    }
 }

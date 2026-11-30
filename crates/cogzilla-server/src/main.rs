@@ -5,11 +5,9 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use clap::Parser;
-use cogzilla_catalog::geoparquet::{GeoparquetCatalog, GeoparquetOptions, is_geoparquet_path};
-use cogzilla_server::{EngineBootConfig, SceneCatalog, TileEngine, load_catalog_json_file, serve};
+use cogzilla_server::{EngineBootConfig, boot_engine, serve};
 
 #[derive(Parser, Debug)]
 #[command(name = "cogzilla-server", about = "Ultra-fast COG & STAC tile server")]
@@ -84,23 +82,24 @@ async fn async_main() {
         }
         return;
     }
-    // Parse and validate environment configuration once at startup so invalid values log early.
-    let _ = cogzilla_server::Config::global();
-    let engine = TileEngine::boot(EngineBootConfig {
-        cache_mb: args.cache_mb,
-        tile_cache_mb: args.tile_cache_mb,
-        disk_cache_mb: args.disk_cache_mb,
-        disk_cache_dir: args.disk_cache_dir.clone(),
-    });
-
-    match engine.attach_pgstac_from_env() {
-        Ok(true) => tracing::info!("pgSTAC database configured; serving /searches"),
-        Ok(false) => {}
+    let engine = match boot_engine(
+        Some(EngineBootConfig {
+            cache_mb: args.cache_mb,
+            tile_cache_mb: args.tile_cache_mb,
+            disk_cache_mb: args.disk_cache_mb,
+            disk_cache_dir: args.disk_cache_dir.clone(),
+        }),
+        &args.mosaics,
+        true,
+    )
+    .await
+    {
+        Ok(engine) => engine,
         Err(e) => {
-            eprintln!("Invalid pgSTAC database settings: {e}");
+            eprintln!("{e}");
             std::process::exit(1);
         }
-    }
+    };
 
     for spec in &args.datasets {
         let Some((name, path)) = spec.split_once('=') else {
@@ -139,38 +138,6 @@ async fn async_main() {
             Err(e) => {
                 eprintln!("Failed to open scene '{name}': {e}");
                 std::process::exit(1);
-            }
-        }
-    }
-
-    for spec in &args.mosaics {
-        let Some((name, path)) = spec.split_once('=') else {
-            eprintln!("Invalid --mosaic '{spec}', expected name=/path/to/catalog.json");
-            std::process::exit(1);
-        };
-        if is_geoparquet_path(path) {
-            match GeoparquetCatalog::open(Arc::clone(&engine.store), path, GeoparquetOptions::default()).await {
-                Ok(cat) => {
-                    let count = cat.len();
-                    engine.register_catalog(name, cat);
-                    tracing::info!(mosaic = name, scenes = count, "registered STAC-GeoParquet mosaic catalog");
-                }
-                Err(e) => {
-                    eprintln!("Failed to load GeoParquet mosaic catalog '{name}' ({path}): {e}");
-                    std::process::exit(1);
-                }
-            }
-        } else {
-            match load_catalog_json_file(path) {
-                Ok(cat) => {
-                    let count = cat.len();
-                    engine.register_catalog(name, cat);
-                    tracing::info!(mosaic = name, scenes = count, "registered spatial mosaic catalog");
-                }
-                Err(e) => {
-                    eprintln!("Failed to load mosaic catalog '{name}' ({path}): {e}");
-                    std::process::exit(1);
-                }
             }
         }
     }

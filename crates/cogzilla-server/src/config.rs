@@ -21,6 +21,14 @@ pub const AIMD_TARGET_MS_ENV: &str = "COGZILLA_AIMD_TARGET_MS";
 pub const AIMD_MIN_LIMIT_ENV: &str = "COGZILLA_AIMD_MIN_LIMIT";
 pub const AIMD_MAX_LIMIT_ENV: &str = "COGZILLA_AIMD_MAX_LIMIT";
 pub const MAX_TILESIZE_ENV: &str = "COGZILLA_MAX_TILESIZE";
+pub const CACHE_MB_ENV: &str = "COGZILLA_CACHE_MB";
+pub const TILE_CACHE_MB_ENV: &str = "COGZILLA_TILE_CACHE_MB";
+pub const DISK_CACHE_MB_ENV: &str = "COGZILLA_DISK_CACHE_MB";
+pub const DISK_CACHE_DIR_ENV: &str = "COGZILLA_DISK_CACHE_DIR";
+pub const MOSAIC_ENV: &str = "COGZILLA_MOSAIC";
+
+/// Default decoded block cache size in MiB when booting from environment variables.
+pub const DEFAULT_CACHE_MB: usize = 256;
 
 /// Default `Cache-Control: public, max-age=<N>` seconds on raster & pgSTAC responses.
 pub const DEFAULT_CACHE_CONTROL_MAX_AGE_SECS: u64 = 3600;
@@ -76,6 +84,11 @@ pub struct Config {
     pub aimd_min_limit: Option<usize>,
     pub aimd_max_limit: usize,
     pub max_tilesize: u32,
+    pub cache_mb: usize,
+    pub tile_cache_mb: usize,
+    pub disk_cache_mb: u64,
+    pub disk_cache_dir: Option<std::path::PathBuf>,
+    pub mosaics: Vec<String>,
     cache_control: HeaderValue,
     zarr_cache_control: HeaderValue,
 }
@@ -315,6 +328,23 @@ impl Config {
             clamped
         };
 
+        let cache_mb = parse_usize(get, CACHE_MB_ENV, DEFAULT_CACHE_MB, &mut warnings);
+        let tile_cache_mb = parse_usize(get, TILE_CACHE_MB_ENV, 0, &mut warnings);
+        let disk_cache_mb = parse_u64(get, DISK_CACHE_MB_ENV, 0, &mut warnings);
+        let disk_cache_dir = get(DISK_CACHE_DIR_ENV)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let mosaics = get(MOSAIC_ENV)
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let cfg = Self {
             cache_control_max_age_secs,
             zarr_cache_control_max_age_secs,
@@ -329,6 +359,11 @@ impl Config {
             aimd_min_limit,
             aimd_max_limit,
             max_tilesize,
+            cache_mb,
+            tile_cache_mb,
+            disk_cache_mb,
+            disk_cache_dir,
+            mosaics,
             cache_control: format_cache_control(cache_control_max_age_secs),
             zarr_cache_control: format_cache_control(zarr_cache_control_max_age_secs),
         };
@@ -357,6 +392,16 @@ impl Config {
         &self.zarr_cache_control
     }
 
+    /// Build an [`crate::EngineBootConfig`] from this configuration's cache settings.
+    pub fn engine_boot_config(&self) -> crate::EngineBootConfig {
+        crate::EngineBootConfig {
+            cache_mb: self.cache_mb,
+            tile_cache_mb: self.tile_cache_mb,
+            disk_cache_mb: self.disk_cache_mb,
+            disk_cache_dir: self.disk_cache_dir.clone(),
+        }
+    }
+
     /// Enumerable list of `(ENV_VAR, effective_value)` pairs for `--print-config` and diagnostics.
     pub fn effective_entries(&self) -> Vec<(&'static str, String)> {
         vec![
@@ -378,6 +423,24 @@ impl Config {
             ),
             (AIMD_MAX_LIMIT_ENV, self.aimd_max_limit.to_string()),
             (MAX_TILESIZE_ENV, self.max_tilesize.to_string()),
+            (CACHE_MB_ENV, self.cache_mb.to_string()),
+            (TILE_CACHE_MB_ENV, self.tile_cache_mb.to_string()),
+            (DISK_CACHE_MB_ENV, self.disk_cache_mb.to_string()),
+            (
+                DISK_CACHE_DIR_ENV,
+                self.disk_cache_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "none".into()),
+            ),
+            (
+                MOSAIC_ENV,
+                if self.mosaics.is_empty() {
+                    "none".into()
+                } else {
+                    self.mosaics.join(",")
+                },
+            ),
         ]
     }
 }
@@ -414,7 +477,12 @@ mod tests {
         assert_eq!(cfg.aimd_target_ms, DEFAULT_AIMD_TARGET_MS);
         assert_eq!(cfg.aimd_min_limit, None);
         assert_eq!(cfg.aimd_max_limit, DEFAULT_AIMD_MAX_LIMIT);
-        assert_eq!(cfg.effective_entries().len(), 13);
+        assert_eq!(cfg.cache_mb, DEFAULT_CACHE_MB);
+        assert_eq!(cfg.tile_cache_mb, 0);
+        assert_eq!(cfg.disk_cache_mb, 0);
+        assert_eq!(cfg.disk_cache_dir, None);
+        assert!(cfg.mosaics.is_empty());
+        assert_eq!(cfg.effective_entries().len(), 18);
     }
 
     #[test]
@@ -559,12 +627,10 @@ mod tests {
             }
         }
 
-        // `cogzilla-lambda` is a separate binary entrypoint that reads `COGZILLA_CACHE_MB`
-        // once for boot and once for its startup log; every other COGZILLA_* var must have
-        // at most one production reader across all workspace crates.
+        // Every COGZILLA_* var must have at most one production reader across all workspace crates.
         let mut duplicates: Vec<String> = readers
             .into_iter()
-            .filter(|(var, locs)| locs.len() > 1 && var != "COGZILLA_CACHE_MB")
+            .filter(|(_, locs)| locs.len() > 1)
             .map(|(var, locs)| format!("{var}: {}", locs.join(", ")))
             .collect();
         duplicates.sort();
