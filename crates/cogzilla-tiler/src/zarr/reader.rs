@@ -370,6 +370,7 @@ impl<S: ZarrByteStore> ZarrReader<S> {
             sample_type: self.asset.dtype,
             nodata: self.asset.meta.effective_nodata(),
             band_descriptions: vec![self.asset.variable.clone()],
+            crs: Some(self.asset.geo.crs.model.clone()),
         }
     }
 

@@ -806,6 +806,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
                 sample_type: cogzilla_raster::SampleType::Float32,
                 nodata: None,
                 band_descriptions: Vec::new(),
+                crs: None,
             };
         };
         let full = primary.index.full_res();
@@ -839,6 +840,7 @@ impl<S: CogBlockStore> crate::reader::DatasetReader for MultiCogReader<S> {
             sample_type: full.sample_type,
             nodata: primary.index.nodata.map(f64::from),
             band_descriptions,
+            crs: self.ctx.get_or_build_crs(primary).ok(),
         }
     }
 

@@ -6,6 +6,7 @@ use cogzilla_kernel::{
     ColorFormula, ColormapName, ComplexMode, CustomColormap, DemAlgorithm, ExprProgram,
     LuptonParams, OutputFormat, PansharpenParams, ResampleMode, SpeckleAlgorithm, SpectralExpr,
 };
+use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_zonal::StatsOptions;
 use serde::{Deserialize, Serialize};
@@ -799,6 +800,25 @@ pub struct DatasetInfo {
     pub nodata: Option<f64>,
     /// Per-band description strings in 1-based band order (may be empty if unavailable).
     pub band_descriptions: Vec<String>,
+    /// Coordinate reference system of the dataset, when known.
+    pub crs: Option<CrsModel>,
+}
+
+impl Default for DatasetInfo {
+    fn default() -> Self {
+        Self {
+            bounds_wgs84: [-180.0, -90.0, 180.0, 90.0],
+            minzoom: 0,
+            maxzoom: 0,
+            width: 0,
+            height: 0,
+            band_count: 0,
+            sample_type: SampleType::Float32,
+            nodata: None,
+            band_descriptions: Vec::new(),
+            crs: None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -937,5 +957,7 @@ mod tests {
         assert!(ar_dbg.contains("AutoRescaleCache"));
         let es_dbg = format!("{:?}", EngineStats::default());
         assert!(es_dbg.contains("EngineStats"));
+        let info = DatasetInfo::default();
+        assert!(info.crs.is_none());
     }
 }

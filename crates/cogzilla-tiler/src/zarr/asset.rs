@@ -207,6 +207,7 @@ impl<S: ByteStore> OpenedZarrAsset<S> {
             sample_type: self.dtype,
             nodata: self.meta.fill_value,
             band_descriptions: vec![self.variable.clone()],
+            crs: Some(self.geo.crs.model.clone()),
         }
     }
 
