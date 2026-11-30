@@ -1714,6 +1714,201 @@ impl<S: ByteStore> FgbFeatureStream<S> {
     }
 }
 
+// ============================================================================
+// Canonical GeoJSON / GeoJSONSeq -> ZoneFeature / ZoneGeometry / ZoneValue
+// ============================================================================
+
+const MAX_GEOJSON_GEOM_DEPTH: usize = 8;
+
+/// Convert a [`serde_json::Value`] into a typed [`ZoneValue`].
+///
+/// Non-finite or out-of-range numeric values map to [`ZoneValue::Null`].
+pub fn json_to_zone_value(val: &serde_json::Value) -> ZoneValue {
+    match val {
+        serde_json::Value::Null => ZoneValue::Null,
+        serde_json::Value::Bool(b) => ZoneValue::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                ZoneValue::Int(i)
+            } else if let Some(u) = n.as_u64() {
+                ZoneValue::UInt(u)
+            } else if let Some(f) = n.as_f64().filter(|f| f.is_finite()) {
+                ZoneValue::Float(f)
+            } else {
+                ZoneValue::Null
+            }
+        }
+        serde_json::Value::String(s) => ZoneValue::String(s.clone()),
+        other => ZoneValue::String(other.to_string()),
+    }
+}
+
+fn parse_json_xy_pair(v: &serde_json::Value) -> Option<[f64; 2]> {
+    let arr = v.as_array()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let x = arr[0].as_f64()?;
+    let y = arr[1].as_f64()?;
+    (x.is_finite() && y.is_finite()).then_some([x, y])
+}
+
+fn parse_json_xy_ring(v: &serde_json::Value) -> Vec<[f64; 2]> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(parse_json_xy_pair).collect())
+        .unwrap_or_default()
+}
+
+fn parse_json_xy_rings(v: &serde_json::Value) -> Vec<Vec<[f64; 2]>> {
+    v.as_array()
+        .map(|a| a.iter().map(parse_json_xy_ring).collect())
+        .unwrap_or_default()
+}
+
+fn json_to_zone_geometry_depth(geom: &serde_json::Value, depth: usize) -> ZoneGeometry {
+    if depth > MAX_GEOJSON_GEOM_DEPTH {
+        return ZoneGeometry::Null;
+    }
+    let Some(obj) = geom.as_object() else {
+        return ZoneGeometry::Null;
+    };
+    let gtype = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let coords = obj.get("coordinates");
+    match gtype {
+        "Point" => coords
+            .and_then(parse_json_xy_pair)
+            .map(ZoneGeometry::Point)
+            .unwrap_or(ZoneGeometry::Null),
+        "MultiPoint" => coords
+            .map(|c| ZoneGeometry::MultiPoint(parse_json_xy_ring(c)))
+            .unwrap_or(ZoneGeometry::Null),
+        "LineString" => coords
+            .map(|c| ZoneGeometry::LineString(parse_json_xy_ring(c)))
+            .unwrap_or(ZoneGeometry::Null),
+        "MultiLineString" => coords
+            .map(|c| ZoneGeometry::MultiLineString(parse_json_xy_rings(c)))
+            .unwrap_or(ZoneGeometry::Null),
+        "Polygon" => coords
+            .map(|c| ZoneGeometry::Polygon(parse_json_xy_rings(c)))
+            .unwrap_or(ZoneGeometry::Null),
+        "MultiPolygon" => coords
+            .and_then(|c| c.as_array())
+            .map(|polys| {
+                ZoneGeometry::MultiPolygon(polys.iter().map(parse_json_xy_rings).collect())
+            })
+            .unwrap_or(ZoneGeometry::Null),
+        "GeometryCollection" => obj
+            .get("geometries")
+            .and_then(|g| g.as_array())
+            .map(|geoms| {
+                ZoneGeometry::GeometryCollection(
+                    geoms
+                        .iter()
+                        .map(|g| json_to_zone_geometry_depth(g, depth + 1))
+                        .collect(),
+                )
+            })
+            .unwrap_or(ZoneGeometry::Null),
+        _ => ZoneGeometry::Null,
+    }
+}
+
+/// Convert a GeoJSON geometry object (all 7 RFC 7946 geometry types) into a [`ZoneGeometry`].
+pub fn json_to_zone_geometry(geom: &serde_json::Value) -> ZoneGeometry {
+    json_to_zone_geometry_depth(geom, 0)
+}
+
+fn parse_geojson_feature(val: &serde_json::Value, fallback_id: Option<ZoneValue>) -> ZoneFeature {
+    let geometry = val
+        .get("geometry")
+        .map(json_to_zone_geometry)
+        .unwrap_or(ZoneGeometry::Null);
+    let mut properties = BTreeMap::new();
+    if let Some(map) = val.get("properties").and_then(|p| p.as_object()) {
+        for (k, v) in map {
+            properties.insert(k.clone(), json_to_zone_value(v));
+        }
+    }
+    let id = val.get("id").map(json_to_zone_value).or(fallback_id);
+    ZoneFeature {
+        id,
+        properties,
+        geometry,
+        srid: None,
+    }
+}
+
+/// Convert a parsed GeoJSON value (`FeatureCollection`, `Feature`, or bare `Geometry`) into
+/// [`ZoneFeature`]s.
+pub fn geojson_value_to_zone_features(
+    val: &serde_json::Value,
+) -> Result<Vec<ZoneFeature>, IoError> {
+    let mut out = Vec::new();
+    match val.get("type").and_then(|v| v.as_str()) {
+        Some("FeatureCollection") => {
+            let feats = val
+                .get("features")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    IoError::InvalidZone("FeatureCollection missing 'features' array".into())
+                })?;
+            out.reserve(feats.len());
+            for (idx, f) in feats.iter().enumerate() {
+                out.push(parse_geojson_feature(f, Some(ZoneValue::UInt(idx as u64))));
+            }
+        }
+        Some("Feature") => {
+            out.push(parse_geojson_feature(val, None));
+        }
+        Some(_) => {
+            out.push(ZoneFeature {
+                id: None,
+                properties: BTreeMap::new(),
+                geometry: json_to_zone_geometry(val),
+                srid: None,
+            });
+        }
+        None => {
+            return Err(IoError::InvalidZone(
+                "GeoJSON object missing 'type' field".into(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Parse GeoJSON (`FeatureCollection`, `Feature`, or bare `Geometry`) or GeoJSONSeq / NDJSON
+/// (RFC 8142, optional `\u{001e}` record separator) into [`ZoneFeature`]s, optionally filtering
+/// by `query_bbox`.
+pub fn geojson_str_to_zone_features(
+    text: &str,
+    query_bbox: Option<[f64; 4]>,
+) -> Result<Vec<ZoneFeature>, IoError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        geojson_value_to_zone_features(&val)?
+    } else {
+        let mut seq = Vec::new();
+        for line in trimmed.lines() {
+            let l = line.trim().trim_start_matches('\u{001e}');
+            if l.is_empty() {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(l)
+                .map_err(|e| IoError::InvalidZone(format!("invalid GeoJSONSeq line: {e}")))?;
+            seq.extend(geojson_value_to_zone_features(&val)?);
+        }
+        seq
+    };
+    if let Some(qb) = query_bbox {
+        out.retain(|f| f.geometry.bbox().is_some_and(|gb| bboxes_intersect(gb, qb)));
+    }
+    Ok(out)
+}
+
 /// Minimal in-memory FlatGeobuf v3 + packed Hilbert R-tree writer helper for tests (available to
 /// downstream integration tests via `cogzilla_io::zones::test_fgb_builder` when the `test-util`
 /// feature is enabled).
@@ -2502,5 +2697,158 @@ mod tests {
         let batch = s_pq.next_batch().await.unwrap().unwrap();
         assert_eq!(batch.len(), 1);
         assert_eq!(batch[0].id, Some(ZoneValue::Int(42)));
+    }
+}
+
+#[cfg(test)]
+mod geojson_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_to_zone_geometry_parses_all_seven_types() {
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "Point", "coordinates": [1.0, 2.0, 3.0]})),
+            ZoneGeometry::Point([1.0, 2.0])
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({
+                "type": "MultiPoint",
+                "coordinates": [[1.0, 2.0], [3.0, 4.0]]
+            })),
+            ZoneGeometry::MultiPoint(vec![[1.0, 2.0], [3.0, 4.0]])
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({
+                "type": "LineString",
+                "coordinates": [[0.0, 0.0], [5.0, 5.0]]
+            })),
+            ZoneGeometry::LineString(vec![[0.0, 0.0], [5.0, 5.0]])
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({
+                "type": "MultiLineString",
+                "coordinates": [[[0.0, 0.0], [1.0, 1.0]], [[2.0, 2.0], [3.0, 3.0]]]
+            })),
+            ZoneGeometry::MultiLineString(vec![
+                vec![[0.0, 0.0], [1.0, 1.0]],
+                vec![[2.0, 2.0], [3.0, 3.0]],
+            ])
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({
+                "type": "Polygon",
+                "coordinates": [[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 0.0]]]
+            })),
+            ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 0.0]]])
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({
+                "type": "MultiPolygon",
+                "coordinates": [
+                    [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]],
+                    [[[2.0, 2.0], [3.0, 2.0], [3.0, 3.0], [2.0, 2.0]]]
+                ]
+            })),
+            ZoneGeometry::MultiPolygon(vec![
+                vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]],
+                vec![vec![[2.0, 2.0], [3.0, 2.0], [3.0, 3.0], [2.0, 2.0]]],
+            ])
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({
+                "type": "GeometryCollection",
+                "geometries": [
+                    {"type": "Point", "coordinates": [1.0, 2.0]},
+                    {"type": "LineString", "coordinates": [[0.0, 0.0], [1.0, 1.0]]}
+                ]
+            })),
+            ZoneGeometry::GeometryCollection(vec![
+                ZoneGeometry::Point([1.0, 2.0]),
+                ZoneGeometry::LineString(vec![[0.0, 0.0], [1.0, 1.0]]),
+            ])
+        );
+        assert_eq!(json_to_zone_geometry(&json!(null)), ZoneGeometry::Null);
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "Unknown", "coordinates": [0.0, 0.0]})),
+            ZoneGeometry::Null
+        );
+        assert_eq!(
+            json_to_zone_geometry(&json!({"type": "Point", "coordinates": [1.0]})),
+            ZoneGeometry::Null
+        );
+    }
+
+    #[test]
+    fn json_to_zone_value_handles_all_scalars_and_non_finite() {
+        assert_eq!(json_to_zone_value(&json!(null)), ZoneValue::Null);
+        assert_eq!(json_to_zone_value(&json!(true)), ZoneValue::Bool(true));
+        assert_eq!(json_to_zone_value(&json!(-42)), ZoneValue::Int(-42));
+        assert_eq!(
+            json_to_zone_value(&json!(u64::MAX)),
+            ZoneValue::UInt(u64::MAX)
+        );
+        assert_eq!(json_to_zone_value(&json!(3.25)), ZoneValue::Float(3.25));
+        assert_eq!(
+            json_to_zone_value(&json!("forest")),
+            ZoneValue::String("forest".into())
+        );
+        assert_eq!(
+            json_to_zone_value(&json!([1, 2])),
+            ZoneValue::String("[1,2]".into())
+        );
+        // Non-finite floats cannot be constructed as valid JSON numbers in serde_json;
+        // verify our guard maps null/non-finite placeholders to Null rather than 0.0.
+        assert!(serde_json::Number::from_f64(f64::NAN).is_none());
+        assert!(serde_json::Number::from_f64(f64::INFINITY).is_none());
+        assert_eq!(
+            json_to_zone_value(&serde_json::Value::from(f64::NAN)),
+            ZoneValue::Null
+        );
+        assert_eq!(
+            json_to_zone_value(&serde_json::Value::from(f64::INFINITY)),
+            ZoneValue::Null
+        );
+    }
+
+    #[test]
+    fn geojson_value_and_seq_parsing_and_bbox_filter() {
+        let fc = json!({
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "id": "a",
+                    "properties": {"class": 1},
+                    "geometry": {"type": "Point", "coordinates": [0.5, 0.5]}
+                },
+                {
+                    "type": "Feature",
+                    "properties": {"class": 2},
+                    "geometry": {"type": "Point", "coordinates": [10.0, 10.0]}
+                }
+            ]
+        });
+        let feats = geojson_value_to_zone_features(&fc).unwrap();
+        assert_eq!(feats.len(), 2);
+        assert_eq!(feats[0].id, Some(ZoneValue::String("a".into())));
+        assert_eq!(feats[1].id, Some(ZoneValue::UInt(1)));
+
+        // GeoJSONSeq (RFC 8142 with RS \u{001e}) + query_bbox filter
+        let seq = "\u{001e}{\"type\":\"Feature\",\"id\":1,\"properties\":{},\"geometry\":{\"type\":\"Point\",\"coordinates\":[0.5,0.5]}}\n\
+                   \u{001e}{\"type\":\"Feature\",\"id\":2,\"properties\":{},\"geometry\":{\"type\":\"Point\",\"coordinates\":[20.0,20.0]}}\n";
+        let filtered = geojson_str_to_zone_features(seq, Some([0.0, 0.0, 1.0, 1.0])).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, Some(ZoneValue::Int(1)));
+
+        // Malformed GeoJSON returns InvalidZone
+        assert!(matches!(
+            geojson_value_to_zone_features(&json!({})),
+            Err(IoError::InvalidZone(_))
+        ));
+        assert!(matches!(
+            geojson_value_to_zone_features(&json!({"type": "FeatureCollection"})),
+            Err(IoError::InvalidZone(_))
+        ));
     }
 }

@@ -1,11 +1,13 @@
 //! Unified vector feature loader supporting GeoParquet, FlatGeobuf, and GeoJSON / GeoJSONSeq
 //! for `--aoi` intersection and on-the-fly `burn_zones_to_grid` label rasterization.
 
-use std::collections::BTreeMap;
-
-use cogzilla_io::zones::{ZoneCrsInfo, ZoneFeature, ZoneGeometry, ZoneSource, ZoneValue};
+use cogzilla_io::zones::{
+    ZoneCrsInfo, ZoneFeature, ZoneGeometry, ZoneSource, geojson_str_to_zone_features,
+    geojson_value_to_zone_features,
+};
 use cogzilla_io::ByteStore;
 use cogzilla_proj::CrsModel;
+use cogzilla_zonal::extract_geojson_crs;
 use serde_json::Value;
 
 use crate::MlError;
@@ -79,145 +81,28 @@ pub fn parse_geojson_features(
     text: &str,
     query_bbox: Option<[f64; 4]>,
 ) -> Result<(Vec<ZoneFeature>, CrsModel), MlError> {
-    let crs = CrsModel::from_epsg(4326).expect("EPSG:4326");
+    let default_crs = CrsModel::from_epsg(4326).expect("EPSG:4326");
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Ok((Vec::new(), crs));
+        return Ok((Vec::new(), default_crs));
     }
 
-    let mut out = Vec::new();
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        collect_geojson_value(&val, &mut out, query_bbox)?;
+    let (mut out, crs) = if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let crs = extract_geojson_crs(&val)
+            .map_err(|e| MlError::InvalidArgument(e.to_string()))?
+            .unwrap_or(default_crs);
+        (geojson_value_to_zone_features(&val)?, crs)
     } else {
-        // GeoJSONSeq / NDJSON
-        for line in trimmed.lines() {
-            let l = line.trim().trim_start_matches('\u{001e}');
-            if l.is_empty() {
-                continue;
+        (geojson_str_to_zone_features(trimmed, None)?, default_crs)
+    };
+    out.retain(|f| {
+        !matches!(f.geometry, ZoneGeometry::Null)
+            && match (query_bbox, f.geometry.bbox()) {
+                (Some(qb), Some(gb)) => bboxes_intersect(gb, qb),
+                _ => true,
             }
-            let val: Value = serde_json::from_str(l)?;
-            collect_geojson_value(&val, &mut out, query_bbox)?;
-        }
-    }
+    });
     Ok((out, crs))
-}
-
-fn collect_geojson_value(
-    val: &Value,
-    out: &mut Vec<ZoneFeature>,
-    query_bbox: Option<[f64; 4]>,
-) -> Result<(), MlError> {
-    let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
-    match kind {
-        "FeatureCollection" => {
-            if let Some(arr) = val.get("features").and_then(Value::as_array) {
-                for f in arr {
-                    collect_geojson_value(f, out, query_bbox)?;
-                }
-            }
-        }
-        "Feature" => {
-            let Some(geom_val) = val.get("geometry") else {
-                return Ok(());
-            };
-            if geom_val.is_null() {
-                return Ok(());
-            }
-            let Some(geom) = parse_geojson_geometry(geom_val) else {
-                return Ok(());
-            };
-            if let Some(qb) = query_bbox
-                && let Some(gb) = geom.bbox()
-                && !bboxes_intersect(gb, qb)
-            {
-                return Ok(());
-            }
-            let mut props = BTreeMap::new();
-            if let Some(obj) = val.get("properties").and_then(Value::as_object) {
-                for (k, v) in obj {
-                    props.insert(k.clone(), json_to_zone_value(v));
-                }
-            }
-            let id = val.get("id").map(json_to_zone_value);
-            out.push(ZoneFeature {
-                id,
-                properties: props,
-                geometry: geom,
-                srid: Some(4326),
-            });
-        }
-        _ => {
-            if let Some(geom) = parse_geojson_geometry(val) {
-                if let Some(qb) = query_bbox
-                    && let Some(gb) = geom.bbox()
-                    && !bboxes_intersect(gb, qb)
-                {
-                    return Ok(());
-                }
-                out.push(ZoneFeature {
-                    id: Some(ZoneValue::UInt(out.len() as u64)),
-                    properties: BTreeMap::new(),
-                    geometry: geom,
-                    srid: Some(4326),
-                });
-            }
-        }
-    }
-    Ok(())
-}
-
-fn parse_geojson_geometry(v: &Value) -> Option<ZoneGeometry> {
-    let ty = v.get("type")?.as_str()?;
-    let coords = v.get("coordinates")?;
-    match ty {
-        "Point" => {
-            let a = coords.as_array()?;
-            Some(ZoneGeometry::Point([a.first()?.as_f64()?, a.get(1)?.as_f64()?]))
-        }
-        "Polygon" => Some(ZoneGeometry::Polygon(parse_rings(coords)?)),
-        "MultiPolygon" => {
-            let arr = coords.as_array()?;
-            let mut polys = Vec::with_capacity(arr.len());
-            for p in arr {
-                polys.push(parse_rings(p)?);
-            }
-            Some(ZoneGeometry::MultiPolygon(polys))
-        }
-        _ => None,
-    }
-}
-
-fn parse_rings(v: &Value) -> Option<Vec<Vec<[f64; 2]>>> {
-    let arr = v.as_array()?;
-    let mut rings = Vec::with_capacity(arr.len());
-    for r in arr {
-        let pts_arr = r.as_array()?;
-        let mut ring = Vec::with_capacity(pts_arr.len());
-        for pt in pts_arr {
-            let p = pt.as_array()?;
-            ring.push([p.first()?.as_f64()?, p.get(1)?.as_f64()?]);
-        }
-        rings.push(ring);
-    }
-    Some(rings)
-}
-
-fn json_to_zone_value(v: &Value) -> ZoneValue {
-    match v {
-        Value::Null => ZoneValue::Null,
-        Value::Bool(b) => ZoneValue::Bool(*b),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                ZoneValue::Int(i)
-            } else if let Some(u) = n.as_u64() {
-                ZoneValue::UInt(u)
-            } else {
-                ZoneValue::Float(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        Value::String(s) => ZoneValue::String(s.clone()),
-        other => ZoneValue::String(other.to_string()),
-    }
 }
 
 pub use cogzilla_raster::bboxes_intersect;
