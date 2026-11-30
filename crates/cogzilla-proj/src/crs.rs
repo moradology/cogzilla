@@ -19,6 +19,7 @@ use crate::zoom::{
 };
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ProjError {
     #[error("unsupported CRS: {reason} (GeoKeys: projected={projected:?}, geographic={geographic:?}, coord_trans={coord_trans:?})")]
     UnsupportedCrs {

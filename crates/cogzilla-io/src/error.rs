@@ -7,6 +7,7 @@ use bytes::Bytes;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum IoError {
     #[error("filesystem error: {0}")]
     Fs(#[from] std::io::Error),

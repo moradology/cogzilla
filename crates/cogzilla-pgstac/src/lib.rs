@@ -44,6 +44,7 @@ pub enum Lookup {
 }
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum PgStacError {
     #[error("database configuration: {0}")]
     Config(String),

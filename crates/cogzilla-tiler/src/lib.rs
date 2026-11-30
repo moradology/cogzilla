@@ -131,6 +131,8 @@ pub(crate) mod gpu {
     pub use crate::gpu_zonal::{try_gpu_weighted_polygon_bands, try_gpu_weighted_polygon_exprs};
 }
 
+pub use bytes::Bytes;
+
 pub use crate::algorithms::{
     ALGORITHMS, AlgorithmDef, AlgorithmId, AlgorithmKind, DemDefaults, DemParams,
     SUPPORTED_ALGORITHMS, dem_defaults, get_algorithm_json, is_supported_algorithm,

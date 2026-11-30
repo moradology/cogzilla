@@ -335,6 +335,10 @@ pub(super) fn error_to_full_http_response(err: &EngineError) -> Response<Full<By
                 }
             }
         }
+        other => {
+            tracing::warn!(error = %other, "request failed with 500");
+            json_error_full_resp(HttpErrorClass::Internal.status(), &other.to_string())
+        }
     }
 }
 

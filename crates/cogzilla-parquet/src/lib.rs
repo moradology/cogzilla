@@ -32,6 +32,7 @@ pub use metadata::{
 };
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ParquetError {
     #[error("invalid Parquet format: {0}")]
     Format(String),

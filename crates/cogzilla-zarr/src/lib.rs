@@ -103,6 +103,7 @@ pub use temporal::{
 
 /// Anything that can go wrong reading Zarr metadata, navigating a store, or decoding chunks.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ZarrError {
     #[error("metadata is not valid JSON: {0}")]
     Json(#[from] serde_json::Error),

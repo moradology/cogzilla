@@ -94,6 +94,7 @@ pub(crate) fn classify_zarr_error(err: &ZarrError) -> super::HttpErrorClass {
         | ZarrError::Codec { .. }
         | ZarrError::UpstreamError { .. }
         | ZarrError::Io { .. } => super::HttpErrorClass::UpstreamFault,
+        _ => super::HttpErrorClass::Internal,
     }
 }
 

@@ -1,6 +1,7 @@
 //! Typed error model for `cogzilla-zonal`.
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ZonalError {
     #[error("invalid zonal input: {0}")]
     BadRequest(String),

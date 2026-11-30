@@ -300,6 +300,7 @@ pub fn encode_mvt_tile(layers: &[MvtLayer]) -> Vec<u8> {
 
 /// Error returned when decoding an unsigned LEB128 varint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum VarintError {
     /// Input ended before the terminating byte (MSB == 0).
     UnexpectedEof,

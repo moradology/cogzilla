@@ -8,6 +8,7 @@ use thiserror::Error;
 
 /// Unified error type for `cogzilla-tiler` dataset reads, tile renders, and analytics.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TilerError {
     #[error("I/O error: {0}")]
     Io(#[from] IoError),
@@ -47,6 +48,7 @@ impl From<cogzilla_catalog::CatalogError> for TilerError {
             | cogzilla_catalog::CatalogError::InvalidCql2(msg) => Self::BadRequest(msg),
             cogzilla_catalog::CatalogError::Parquet(e) => Self::BadRequest(e.to_string()),
             cogzilla_catalog::CatalogError::Codec(e) => Self::BadRequest(e.to_string()),
+            other => Self::BadRequest(other.to_string()),
         }
     }
 }

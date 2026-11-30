@@ -3,6 +3,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum GpuError {
     #[error("no suitable hardware GPU adapter found (index={requested_index:?})")]
     NoAdapter { requested_index: Option<usize> },
