@@ -236,13 +236,13 @@ impl TagEntry {
                 }
             }
             (TYPE_LONG8 | TYPE_IFD8, ByteOrder::Little) => {
-                for ch in bytes.chunks_exact(8) {
-                    out.push(u64::from_le_bytes(ch.try_into().unwrap()));
+                for &ch in bytes.as_chunks::<8>().0 {
+                    out.push(u64::from_le_bytes(ch));
                 }
             }
             (TYPE_LONG8 | TYPE_IFD8, ByteOrder::Big) => {
-                for ch in bytes.chunks_exact(8) {
-                    out.push(u64::from_be_bytes(ch.try_into().unwrap()));
+                for &ch in bytes.as_chunks::<8>().0 {
+                    out.push(u64::from_be_bytes(ch));
                 }
             }
             _ => unreachable!(),
@@ -293,8 +293,7 @@ impl TagEntry {
                 }
             }
             (TYPE_LONG8 | TYPE_IFD8, bo) => {
-                for ch in bytes.chunks_exact(8) {
-                    let arr: [u8; 8] = ch.try_into().unwrap();
+                for &arr in bytes.as_chunks::<8>().0 {
                     let v = match bo {
                         ByteOrder::Little => u64::from_le_bytes(arr),
                         ByteOrder::Big => u64::from_be_bytes(arr),
@@ -324,13 +323,13 @@ impl TagEntry {
         let mut out = Vec::with_capacity(n);
         match r.bo {
             ByteOrder::Little => {
-                for ch in bytes.chunks_exact(8) {
-                    out.push(f64::from_le_bytes(ch.try_into().unwrap()));
+                for &ch in bytes.as_chunks::<8>().0 {
+                    out.push(f64::from_le_bytes(ch));
                 }
             }
             ByteOrder::Big => {
-                for ch in bytes.chunks_exact(8) {
-                    out.push(f64::from_be_bytes(ch.try_into().unwrap()));
+                for &ch in bytes.as_chunks::<8>().0 {
+                    out.push(f64::from_be_bytes(ch));
                 }
             }
         }
@@ -1205,7 +1204,7 @@ fn parse_cog_with_backing(backing: Backing<'_>) -> Result<CogIndex, TiffError> {
             (aff, poly.map(Box::new))
         } else {
             let base = base_affine.ok_or(TiffError::MissingGeoTransform)?;
-            let (bw, bh) = base_dims.unwrap();
+            let (bw, bh) = base_dims.ok_or(TiffError::MissingGeoTransform)?;
             let scale_x = (bw as f64) / (width as f64);
             let scale_y = (bh as f64) / (height as f64);
             let aff = Affine2D {

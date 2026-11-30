@@ -469,11 +469,10 @@ pub fn parse_footer_from_tail(tail: &[u8], file_size: u64) -> Result<FooterParse
             "missing trailing PAR1 magic bytes".into(),
         ));
     }
-    let meta_len = u32::from_le_bytes(
-        tail[tail.len() - 8..tail.len() - 4]
-            .try_into()
-            .unwrap(),
-    ) as usize;
+    let len_bytes: [u8; 4] = tail[tail.len() - 8..tail.len() - 4]
+        .try_into()
+        .map_err(|_| ParquetError::Format("Parquet tail buffer < 8 bytes".into()))?;
+    let meta_len = u32::from_le_bytes(len_bytes) as usize;
     if meta_len == 0 || meta_len > MAX_FOOTER_METADATA_BYTES {
         return Err(ParquetError::Format(format!(
             "invalid Parquet footer length {meta_len} bytes"

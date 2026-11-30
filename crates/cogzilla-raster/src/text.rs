@@ -124,8 +124,8 @@ pub fn normalize_path_segments(base_dir: &str, rel_path: &str, clamp_at_root: bo
         match seg {
             "" | "." => {}
             ".." => {
-                if !stack.is_empty() {
-                    if *stack.last().unwrap() == ".." {
+                if let Some(&last) = stack.last() {
+                    if last == ".." {
                         stack.push("..");
                     } else {
                         stack.pop();
