@@ -349,7 +349,7 @@ pub fn keep_algorithm_bands(
 /// Borrowed query view for [`build_tile_request_for_tms`].
 #[derive(Debug)]
 pub struct TileQueryView<'a> {
-    pub band_query: BandQuery,
+    pub band_query: BandQuery<'a>,
     pub format_param: Option<&'a str>,
     pub webp_quality: Option<f32>,
     pub jpeg_quality: u8,
@@ -436,8 +436,8 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
             style,
             format,
             content_type,
-            &bq.bidx,
-            bq.algorithm.as_deref(),
+            bq.bidx,
+            bq.algorithm,
             bq.expr_raw.is_some(),
             q.is_shown,
             q.has_asset_exprs,
@@ -453,7 +453,7 @@ pub fn build_tile_request_for_tms<S: CogBlockStore>(
         has_custom_colormap: bq.has_custom_colormap,
         has_color_formula: q.has_color_formula,
         is_shown: q.is_shown,
-        algorithm: bq.algorithm.as_deref(),
+        algorithm: bq.algorithm,
         has_expr_raw: bq.expr_raw.is_some(),
         buffer: q.buffer,
         resample: bq.resample,

@@ -48,7 +48,9 @@ where
     let RequestCtx { engine, path, raw_query, host, forwarded_prefix, if_none_match } = ctx;
     let engine = Arc::clone(engine);
     let StacContext { prefix: stac_prefix, mut pgstac_item, #[cfg(feature = "pgstac")] pgstac_item_extent } = stac;
-    let (stac_x_assets, stac_urls_hdr, stac_item_hdr) = (pq.assets.clone(), pq.urls.clone(), pgstac_item.clone());
+    #[cfg(feature = "pgstac")]
+    let stac_x_assets = pq.assets.clone();
+    let (stac_urls_hdr, stac_item_hdr) = (pq.urls.clone(), pgstac_item.clone());
     let stac_specs: Vec<AssetSpec> = pq.asset_entries.iter().map(|e| AssetSpec {
         name: e.name.clone(), bands: e.bands.clone(), expression: e.expression.clone(),
         variable: e.variable.clone(), group: e.group.clone(), sel: e.sel.clone(),
@@ -168,8 +170,6 @@ where
             },
         };
     }
-    #[cfg(not(feature = "pgstac"))]
-    let _ = (&stac_prefix, &stac_x_assets, &geo_meta);
 
     let mut resp = to_http_response(&engine, res, if_none_match);
     if !matches!(sub, ["assets"] | ["tiles"] | ["tiles", _] | [_, "map.html"] | ["map.html"] | ["viewer"] | ["renders"] | ["renders", _]) {
