@@ -1,7 +1,12 @@
+#![forbid(unsafe_code)]
+
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
 use std::future::Future;
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -57,9 +62,7 @@ impl SingleflightNotify {
     pub fn notified(&self) -> SingleflightNotified<'_> {
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         {
-            SingleflightNotified {
-                inner: self.inner.notified(),
-            }
+            self.inner.notified()
         }
         #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
@@ -78,56 +81,41 @@ impl Default for SingleflightNotify {
     }
 }
 
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub type SingleflightNotified<'a> = tokio::sync::futures::Notified<'a>;
+
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
 pub struct SingleflightNotified<'a> {
-    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    inner: tokio::sync::futures::Notified<'a>,
-    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
     notify: &'a SingleflightNotify,
-    #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
     start_gen: u64,
 }
 
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
 impl std::fmt::Debug for SingleflightNotified<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SingleflightNotified").finish_non_exhaustive()
     }
 }
 
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
 impl SingleflightNotified<'_> {
     pub fn enable(self: Pin<&mut Self>) -> bool {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            // SAFETY: structural projection to pinned `inner` field.
-            let inner = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
-            inner.enable()
-        }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            // `start_gen` is captured eagerly in `notified()`.
-            false
-        }
+        // `start_gen` is captured eagerly in `notified()`.
+        false
     }
 }
 
+#[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
 impl Future for SingleflightNotified<'_> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-        {
-            // SAFETY: structural projection to pinned `inner` field.
-            let inner = unsafe { self.map_unchecked_mut(|s| &mut s.inner) };
-            inner.poll(cx)
-        }
-        #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
-        {
-            let mut guard = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.0 != self.start_gen {
-                Poll::Ready(())
-            } else {
-                guard.1.push(cx.waker().clone());
-                Poll::Pending
-            }
+        let mut guard = self.notify.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 != self.start_gen {
+            Poll::Ready(())
+        } else {
+            guard.1.push(cx.waker().clone());
+            Poll::Pending
         }
     }
 }
