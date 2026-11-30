@@ -14,7 +14,7 @@ use cogzilla_kernel::pixel_selection::Selection;
 use cogzilla_tiler::TilerOutputFormat;
 use crate::engine::{EngineError, TileEngine};
 use crate::http::band_request::apply_unscale_cogs;
-use crate::http::format::{widest_sample_type, wrap_geotiff_fmt};
+use crate::http::format::{data_band_count, widest_sample_type, wrap_geotiff_fmt};
 use crate::http::ogc::{build_tile_request, method_not_allowed_resp};
 use crate::http::parsing::{normalize_mosaic_segs, parse_ext_format, parse_u32_like, parse_u8_like, parse_y_scale_ext, route_applies_algorithm, route_supports_pixel_selection, validate_query};
 use crate::http::query::ParsedQuery;
@@ -90,6 +90,70 @@ fn no_store_text(status: StatusCode, body: &'static [u8]) -> Resp {
     let mut resp = plain_resp(status, Bytes::from_static(body), "text/plain");
     resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
+}
+
+/// Constant-time byte slice equality to prevent timing side-channels when validating
+/// `COGZILLA_ADMIN_TOKEN`.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u64;
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ab = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= u64::from(ab ^ bb);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Authorize `POST /admin/clear-cache` against an optional configured `COGZILLA_ADMIN_TOKEN`.
+///
+/// Security model:
+/// - When `expected_token` is `Some(token)` (non-empty), callers must supply either
+///   `Authorization: Bearer <token>` or `X-Admin-Token: <token>`, compared in constant time.
+/// - When `expected_token` is `None` (unset), the endpoint remains open for local development
+///   and differential oracle testing (`W103`).
+fn is_admin_authorized(headers: &hyper::HeaderMap, expected_token: Option<&str>) -> bool {
+    let Some(expected) = expected_token.filter(|t| !t.is_empty()) else {
+        return true;
+    };
+    if let Some(auth) = headers.get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        let trimmed = auth.trim();
+        if trimmed.len() >= 7
+            && trimmed[..7].eq_ignore_ascii_case("bearer ")
+            && constant_time_eq(trimmed[7..].trim().as_bytes(), expected.as_bytes())
+        {
+            return true;
+        }
+    }
+    if let Some(tok) = headers.get("x-admin-token").and_then(|v| v.to_str().ok())
+        && constant_time_eq(tok.trim().as_bytes(), expected.as_bytes())
+    {
+        return true;
+    }
+    false
+}
+
+fn admin_clear_cache_response(engine: &TileEngine, headers: &hyper::HeaderMap, expected_token: Option<&str>) -> Resp {
+    if !is_admin_authorized(headers, expected_token) {
+        let mut resp = json_error_resp(StatusCode::UNAUTHORIZED, "unauthorized");
+        resp.headers_mut().insert(hyper::header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        resp.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
+    }
+    engine.store.clear_open_uris();
+    engine.store.cache.clear();
+    engine.store.raw_cache.clear();
+    engine.tile_cache.clear();
+    engine.auto_rescale_cache.clear();
+    engine.clear_gpu_caches();
+    engine.stac_cache.clear();
+    engine.mosaicjson_cache.clear();
+    crate::http::request_helpers::clear_mosaicjson_cache_meta();
+    zarr::clear_zarr_cache();
+    pmtiles::clear_pmtiles_cache();
+    #[cfg(feature = "pgstac")]
+    if let Some(pg) = engine.pgstac() { pg.clear_caches(); }
+    plain_resp(StatusCode::OK, Bytes::from_static(b"cleared"), "text/plain")
 }
 
 fn js_str_literal(s: &str) -> String {
@@ -179,7 +243,7 @@ async fn handle_registered_tile(
         } else {
             return Err(EngineError::NotFound(ds.to_string()));
         };
-        let db = if cogs.len() > 1 { cogs.len() as u16 } else { cogs[0].index.full_res().samples_per_pixel };
+        let db = if cogs.len() > 1 { cogs.len() as u16 } else { data_band_count(cogs[0].index.full_res()) };
         let st = widest_sample_type(&cogs);
         let mut pq_tile = pq.clone();
         let auto_etag = if pq_tile.has_percentile_rescale() {
@@ -259,7 +323,7 @@ async fn handle_control_plane<B>(
     if *method == Method::OPTIONS {
         let mut resp = plain_resp(StatusCode::NO_CONTENT, Bytes::new(), "text/plain");
         resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, HEAD, OPTIONS"));
-        resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Content-Type, If-None-Match, Authorization, X-Request-Id"));
+        resp.headers_mut().insert(hyper::header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Content-Type, If-None-Match, Authorization, X-Admin-Token, X-Request-Id"));
         return Some(resp);
     }
 
@@ -324,19 +388,11 @@ async fn handle_control_plane<B>(
     }
 
     if *method == Method::POST && path == "/admin/clear-cache" {
-        engine.store.clear_open_uris();
-        engine.store.cache.clear();
-        engine.store.raw_cache.clear();
-        engine.tile_cache.clear();
-        engine.auto_rescale_cache.clear();
-        engine.clear_gpu_caches();
-        engine.stac_cache.clear();
-        engine.mosaicjson_cache.clear();
-        zarr::clear_zarr_cache();
-        pmtiles::clear_pmtiles_cache();
-        #[cfg(feature = "pgstac")]
-        if let Some(pg) = engine.pgstac() { pg.clear_caches(); }
-        return Some(plain_resp(StatusCode::OK, Bytes::from_static(b"cleared"), "text/plain"));
+        return Some(admin_clear_cache_response(
+            engine,
+            req.headers(),
+            crate::config::Config::global().admin_token.as_deref(),
+        ));
     }
 
     None
@@ -704,4 +760,61 @@ where
         pgstac_item_extent,
     };
     Ok(dispatch_family_route(req_ctx, method, &segs, pq, req_family, stac_ctx, req).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper::header::{AUTHORIZATION, HeaderMap, WWW_AUTHENTICATE};
+
+    #[test]
+    fn admin_clear_cache_auth_enforces_token_and_stays_open_when_unset() {
+        let engine = TileEngine::new(1024 * 1024);
+        let dummy_item = Arc::new(cogzilla_tiler::stac_item_from_json(
+            &serde_json::json!({"type": "Feature", "id": "sentinel", "assets": {}}),
+            "/tmp/sentinel.json",
+        ));
+
+        // 1. Token configured: missing / wrong headers return 401 and leave caches intact.
+        engine.stac_cache.insert("k".into(), Arc::clone(&dummy_item));
+        let resp_missing = admin_clear_cache_response(&engine, &HeaderMap::new(), Some("s3cr3t"));
+        assert_eq!(resp_missing.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(resp_missing.headers().get(WWW_AUTHENTICATE).unwrap(), "Bearer");
+        assert_eq!(resp_missing.headers().get(CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(engine.stac_cache.len(), 1, "unauthorized request must not clear caches");
+
+        let mut wrong_hdrs = HeaderMap::new();
+        wrong_hdrs.insert(AUTHORIZATION, HeaderValue::from_static("Bearer wrong"));
+        let resp_wrong = admin_clear_cache_response(&engine, &wrong_hdrs, Some("s3cr3t"));
+        assert_eq!(resp_wrong.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(engine.stac_cache.len(), 1);
+
+        let mut prefix_hdrs = HeaderMap::new();
+        prefix_hdrs.insert(AUTHORIZATION, HeaderValue::from_static("Bearer s3cr3"));
+        assert_eq!(
+            admin_clear_cache_response(&engine, &prefix_hdrs, Some("s3cr3t")).status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 2. Valid Authorization: Bearer <token> returns 200 and clears caches.
+        let mut bearer_hdrs = HeaderMap::new();
+        bearer_hdrs.insert(AUTHORIZATION, HeaderValue::from_static("Bearer s3cr3t"));
+        let resp_bearer = admin_clear_cache_response(&engine, &bearer_hdrs, Some("s3cr3t"));
+        assert_eq!(resp_bearer.status(), StatusCode::OK);
+        assert!(engine.stac_cache.is_empty());
+
+        // 3. Valid X-Admin-Token: <token> also returns 200 and clears caches.
+        engine.stac_cache.insert("k".into(), Arc::clone(&dummy_item));
+        let mut xtok_hdrs = HeaderMap::new();
+        xtok_hdrs.insert("x-admin-token", HeaderValue::from_static("s3cr3t"));
+        let resp_xtok = admin_clear_cache_response(&engine, &xtok_hdrs, Some("s3cr3t"));
+        assert_eq!(resp_xtok.status(), StatusCode::OK);
+        assert!(engine.stac_cache.is_empty());
+
+        // 4. Unset token keeps endpoint open for local dev / differential oracle.
+        engine.stac_cache.insert("k".into(), dummy_item);
+        let resp_open = admin_clear_cache_response(&engine, &HeaderMap::new(), None);
+        assert_eq!(resp_open.status(), StatusCode::OK);
+        assert!(engine.stac_cache.is_empty());
+    }
 }

@@ -26,6 +26,17 @@ pub const TILE_CACHE_MB_ENV: &str = "COGZILLA_TILE_CACHE_MB";
 pub const DISK_CACHE_MB_ENV: &str = "COGZILLA_DISK_CACHE_MB";
 pub const DISK_CACHE_DIR_ENV: &str = "COGZILLA_DISK_CACHE_DIR";
 pub const MOSAIC_ENV: &str = "COGZILLA_MOSAIC";
+/// Optional bearer / `X-Admin-Token` secret protecting `POST /admin/clear-cache`.
+///
+/// Security model:
+/// - When set (non-empty after trimming), `POST /admin/clear-cache` requires either
+///   `Authorization: Bearer <token>` or `X-Admin-Token: <token>` (compared in constant time)
+///   and returns `401 Unauthorized` otherwise.
+/// - When unset or empty, `POST /admin/clear-cache` stays open so local development and
+///   differential oracle suites (`W103`) work without extra setup; production deployments
+///   exposed to untrusted networks should set `COGZILLA_ADMIN_TOKEN` or restrict `/admin/*`
+///   at the reverse proxy.
+pub const ADMIN_TOKEN_ENV: &str = "COGZILLA_ADMIN_TOKEN";
 
 /// Default decoded block cache size in MiB (tier 1, RAM).
 pub const DEFAULT_CACHE_MB: usize = 256;
@@ -128,10 +139,11 @@ struct ConfigSources {
     disk_cache_mb: ConfigSource,
     disk_cache_dir: ConfigSource,
     mosaics: ConfigSource,
+    admin_token: ConfigSource,
 }
 
 /// Effective server configuration, parsed once at startup.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Config {
     pub cache_control_max_age_secs: u64,
     pub zarr_cache_control_max_age_secs: u64,
@@ -151,9 +163,40 @@ pub struct Config {
     pub disk_cache_mb: u64,
     pub disk_cache_dir: Option<std::path::PathBuf>,
     pub mosaics: Vec<String>,
+    /// Optional secret token protecting `POST /admin/clear-cache` (from `COGZILLA_ADMIN_TOKEN`).
+    pub admin_token: Option<String>,
     cache_control: HeaderValue,
     zarr_cache_control: HeaderValue,
     sources: ConfigSources,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("cache_control_max_age_secs", &self.cache_control_max_age_secs)
+            .field("zarr_cache_control_max_age_secs", &self.zarr_cache_control_max_age_secs)
+            .field("max_statistics_features", &self.max_statistics_features)
+            .field("max_zones_bytes", &self.max_zones_bytes)
+            .field("max_batch_points", &self.max_batch_points)
+            .field("max_batch_blocks", &self.max_batch_blocks)
+            .field("body_timeout_secs", &self.body_timeout_secs)
+            .field("shutdown_timeout_secs", &self.shutdown_timeout_secs)
+            .field("aimd_enabled", &self.aimd_enabled)
+            .field("aimd_target_ms", &self.aimd_target_ms)
+            .field("aimd_min_limit", &self.aimd_min_limit)
+            .field("aimd_max_limit", &self.aimd_max_limit)
+            .field("max_tilesize", &self.max_tilesize)
+            .field("cache_mb", &self.cache_mb)
+            .field("tile_cache_mb", &self.tile_cache_mb)
+            .field("disk_cache_mb", &self.disk_cache_mb)
+            .field("disk_cache_dir", &self.disk_cache_dir)
+            .field("mosaics", &self.mosaics)
+            .field("admin_token", &self.admin_token.as_ref().map(|_| "<redacted>"))
+            .field("cache_control", &self.cache_control)
+            .field("zarr_cache_control", &self.zarr_cache_control)
+            .field("sources", &self.sources)
+            .finish()
+    }
 }
 
 fn format_cache_control(secs: u64) -> HeaderValue {
@@ -422,6 +465,14 @@ impl Config {
         } else {
             ConfigSource::Env
         };
+        let admin_token = get(ADMIN_TOKEN_ENV)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let admin_token_src = if admin_token.is_some() {
+            ConfigSource::Env
+        } else {
+            ConfigSource::Default
+        };
 
         let cfg = Self {
             cache_control_max_age_secs,
@@ -442,6 +493,7 @@ impl Config {
             disk_cache_mb,
             disk_cache_dir,
             mosaics,
+            admin_token,
             cache_control: format_cache_control(cache_control_max_age_secs),
             zarr_cache_control: format_cache_control(zarr_cache_control_max_age_secs),
             sources: ConfigSources {
@@ -463,6 +515,7 @@ impl Config {
                 disk_cache_mb: disk_cache_mb_src,
                 disk_cache_dir: disk_cache_dir_src,
                 mosaics: mosaics_src,
+                admin_token: admin_token_src,
             },
         };
         (cfg, warnings)
@@ -646,6 +699,15 @@ impl Config {
                 },
                 self.sources.mosaics,
             ),
+            (
+                ADMIN_TOKEN_ENV,
+                if self.admin_token.is_some() {
+                    "<redacted>".into()
+                } else {
+                    "none".into()
+                },
+                self.sources.admin_token,
+            ),
         ]
     }
 }
@@ -687,7 +749,28 @@ mod tests {
         assert_eq!(cfg.disk_cache_mb, 0);
         assert_eq!(cfg.disk_cache_dir, None);
         assert!(cfg.mosaics.is_empty());
-        assert_eq!(cfg.effective_entries().len(), 18);
+        assert_eq!(cfg.admin_token, None);
+        assert_eq!(cfg.effective_entries().len(), 19);
+    }
+
+    #[test]
+    fn admin_token_is_trimmed_and_redacted_in_diagnostics() {
+        let (cfg, warnings) = lookup(&[(ADMIN_TOKEN_ENV, "  super-secret-token  ")]);
+        assert!(warnings.is_empty());
+        assert_eq!(cfg.admin_token.as_deref(), Some("super-secret-token"));
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-token"), "Debug output must redact admin_token");
+        let entry = cfg
+            .effective_entries_with_sources()
+            .into_iter()
+            .find(|(k, _, _)| *k == ADMIN_TOKEN_ENV)
+            .unwrap();
+        assert_eq!(entry.1, "<redacted>");
+        assert_eq!(entry.2, ConfigSource::Env);
+
+        let (blank, w2) = lookup(&[(ADMIN_TOKEN_ENV, "   ")]);
+        assert!(w2.is_empty());
+        assert_eq!(blank.admin_token, None);
     }
 
     #[test]

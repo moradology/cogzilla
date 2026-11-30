@@ -13,8 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ortho::OrthoOptions;
 
-/// Maximum number of contour/isoband levels allowed per extraction request.
-pub const MAX_CONTOUR_LEVELS: usize = 256;
+pub use crate::vector::MAX_CONTOUR_LEVELS;
 
 /// Band or derived-band selection for [`crate::reader::DatasetReader::read`].
 #[derive(Debug, Clone, Default)]

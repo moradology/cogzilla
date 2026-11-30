@@ -79,14 +79,91 @@ pub(super) fn plain_resp(
     plain_full_resp(status, body, content_type).map(RespBody::Full)
 }
 
+/// TTL for remote MosaicJSON documents before re-fetching to pick up upstream updates.
+const REMOTE_MOSAICJSON_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalFileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DocCacheValidator {
+    Local(LocalFileStamp),
+    Remote { fetched_at: std::time::Instant },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MosaicJsonCacheMeta {
+    validator: DocCacheValidator,
+    content_hash: u64,
+}
+
+fn mosaicjson_cache_meta() -> &'static dashmap::DashMap<String, MosaicJsonCacheMeta, ahash::RandomState> {
+    static META: std::sync::OnceLock<dashmap::DashMap<String, MosaicJsonCacheMeta, ahash::RandomState>> =
+        std::sync::OnceLock::new();
+    META.get_or_init(|| dashmap::DashMap::with_hasher(ahash::RandomState::new()))
+}
+
+fn local_file_stamp(uri: &str) -> Option<LocalFileStamp> {
+    if cogzilla_io::is_remote_uri(uri) {
+        return None;
+    }
+    let path = match cogzilla_io::strip_file_uri_prefix(uri) {
+        Ok(Some(p)) => p,
+        Ok(None) => uri,
+        Err(()) => return None,
+    };
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    Some(LocalFileStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+pub(super) fn mosaicjson_source_hash(uri: &str) -> Option<u64> {
+    mosaicjson_cache_meta().get(uri).map(|m| m.content_hash)
+}
+
+pub(super) fn clear_mosaicjson_cache_meta() {
+    mosaicjson_cache_meta().clear();
+}
+
 pub(super) async fn load_mosaicjson(
     engine: &TileEngine,
     uri: &str,
 ) -> Result<Arc<MosaicJsonCatalog>, EngineError> {
     cogzilla_io::check_uri_allowed(uri)?;
+    let meta_map = mosaicjson_cache_meta();
     if let Some(cached) = engine.mosaicjson_cache.get(uri) {
-        return Ok(cached.clone());
+        let fresh = meta_map.get(uri).is_some_and(|meta| match meta.validator {
+            DocCacheValidator::Local(prev) => local_file_stamp(uri).is_some_and(|cur| cur == prev),
+            DocCacheValidator::Remote { fetched_at } => fetched_at.elapsed() < REMOTE_MOSAICJSON_TTL,
+        });
+        if fresh {
+            return Ok(cached.clone());
+        }
+        drop(cached);
+        engine.mosaicjson_cache.remove(uri);
+        meta_map.remove(uri);
     }
+    let pre_stamp = local_file_stamp(uri);
     let bytes = engine.store.fetch_uri_bytes(uri, MAX_POST_BODY_BYTES).await?;
     let decoded_buf: Vec<u8>;
     let json_bytes: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
@@ -96,6 +173,7 @@ pub(super) async fn load_mosaicjson(
     } else {
         &bytes
     };
+    let content_hash = fnv1a64(json_bytes);
     let cat = MosaicJsonCatalog::from_json_str(&String::from_utf8_lossy(json_bytes))
         .map_err(EngineError::BadRequest)?;
     cat.validate_for_parent_uri(uri).map_err(|e| match e {
@@ -105,7 +183,13 @@ pub(super) async fn load_mosaicjson(
     let cat = Arc::new(cat);
     if engine.mosaicjson_cache.len() >= 256 {
         engine.mosaicjson_cache.clear();
+        meta_map.clear();
     }
+    let validator = match pre_stamp {
+        Some(stamp) => DocCacheValidator::Local(stamp),
+        None => DocCacheValidator::Remote { fetched_at: std::time::Instant::now() },
+    };
+    meta_map.insert(uri.to_string(), MosaicJsonCacheMeta { validator, content_hash });
     engine.mosaicjson_cache.insert(uri.to_string(), cat.clone());
     Ok(cat)
 }
@@ -321,4 +405,55 @@ pub(super) async fn open_query_urls(
         slots[idx] = Some(cog);
     }
     Ok(slots.into_iter().map(|s| engine.store.with_nodata(&s.unwrap(), nodata)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn load_mosaicjson_revalidates_local_file_on_inplace_modification() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("cogzilla-mj-reval-{}-{nanos}.json", std::process::id()));
+        let uri = path.to_str().unwrap();
+
+        let v1 = serde_json::json!({
+            "mosaicjson": "0.0.2",
+            "version": "1.0.0",
+            "minzoom": 0,
+            "maxzoom": 4,
+            "quadkey_zoom": 0,
+            "bounds": [-180.0, -85.0, 180.0, 85.0],
+            "tiles": { "0": ["scene_a.tif"] }
+        });
+        std::fs::write(&path, v1.to_string()).unwrap();
+
+        let engine = TileEngine::new(1024 * 1024);
+        let cat1 = load_mosaicjson(&engine, uri).await.unwrap();
+        assert_eq!(cat1.maxzoom, 4);
+        let hash1 = mosaicjson_source_hash(uri).expect("hash recorded on load");
+
+        // Modify the local MosaicJSON in-place with updated maxzoom and tile list.
+        let v2 = serde_json::json!({
+            "mosaicjson": "0.0.2",
+            "version": "2.0.0-updated",
+            "minzoom": 0,
+            "maxzoom": 8,
+            "quadkey_zoom": 0,
+            "bounds": [-180.0, -85.0, 180.0, 85.0],
+            "tiles": { "0": ["scene_b_updated.tif", "scene_c_updated.tif"] }
+        });
+        std::fs::write(&path, v2.to_string()).unwrap();
+
+        // Reload without clearing mosaicjson_cache; revalidation must pick up v2.
+        let cat2 = load_mosaicjson(&engine, uri).await.unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(cat2.maxzoom, 8);
+        assert_eq!(cat2.doc_version, "2.0.0-updated");
+        let hash2 = mosaicjson_source_hash(uri).expect("hash updated on reload");
+        assert_ne!(hash1, hash2, "content hash must change when MosaicJSON changes");
+    }
 }

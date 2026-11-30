@@ -471,6 +471,53 @@ pub fn validate_stac_item_hrefs(item: &StacItem, item_uri: &str) -> Result<(), T
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const REMOTE_STAC_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalStacStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy)]
+enum StacCacheValidator {
+    Local(LocalStacStamp),
+    Remote { fetched_at: std::time::Instant },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stac_cache_validators() -> &'static cogzilla_io::SyncMap<String, StacCacheValidator> {
+    static VALIDATORS: std::sync::OnceLock<cogzilla_io::SyncMap<String, StacCacheValidator>> =
+        std::sync::OnceLock::new();
+    VALIDATORS.get_or_init(cogzilla_io::SyncMap::new)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn local_stac_stamp(uri: &str) -> Option<LocalStacStamp> {
+    if cogzilla_io::is_remote_uri(uri) {
+        return None;
+    }
+    let path = match cogzilla_io::strip_file_uri_prefix(uri) {
+        Ok(Some(p)) => p,
+        Ok(None) => uri,
+        Err(()) => return None,
+    };
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    Some(LocalStacStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
 /// Load (or hit the [`TilerContext::catalog_caches`] STAC cache for) a STAC Item JSON via `ByteStore::get_bytes_capped`.
 pub async fn load_stac_item<S: CogBlockStore>(
     ctx: &TilerContext<S>,
@@ -478,8 +525,24 @@ pub async fn load_stac_item<S: CogBlockStore>(
 ) -> Result<Arc<StacItem>, TilerError> {
     cogzilla_io::check_uri_allowed(uri)?;
     if let Some(hit) = ctx.catalog_caches.stac_cache.get_cloned(uri) {
-        return Ok(hit);
+        #[cfg(not(target_arch = "wasm32"))]
+        let fresh = stac_cache_validators()
+            .get_cloned(uri)
+            .is_some_and(|v| match v {
+                StacCacheValidator::Local(prev) => local_stac_stamp(uri).is_some_and(|cur| cur == prev),
+                StacCacheValidator::Remote { fetched_at } => fetched_at.elapsed() < REMOTE_STAC_CACHE_TTL,
+            });
+        #[cfg(target_arch = "wasm32")]
+        let fresh = true;
+        if fresh {
+            return Ok(hit);
+        }
+        ctx.catalog_caches.stac_cache.remove(uri);
+        #[cfg(not(target_arch = "wasm32"))]
+        stac_cache_validators().remove(uri);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let pre_stamp = local_stac_stamp(uri);
     let raw_bytes = ctx
         .store
         .get_bytes_capped(uri, MAX_STAC_JSON_BYTES)
@@ -491,6 +554,18 @@ pub async fn load_stac_item<S: CogBlockStore>(
     let item = Arc::new(item);
     if ctx.catalog_caches.stac_cache.len() >= 1024 {
         ctx.catalog_caches.stac_cache.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        stac_cache_validators().clear();
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let validator = match pre_stamp {
+            Some(stamp) => StacCacheValidator::Local(stamp),
+            None => StacCacheValidator::Remote {
+                fetched_at: std::time::Instant::now(),
+            },
+        };
+        stac_cache_validators().insert(uri.to_string(), validator);
     }
     ctx.catalog_caches
         .stac_cache
@@ -564,5 +639,44 @@ mod tests {
         let good_item = stac_item_from_json(&rel_doc, "https://cdn.example/items/1.json");
         assert_eq!(good_item.asset_href("visual"), Some("https://cdn.example/items/band.tif"));
         validate_stac_item_hrefs(&good_item, "https://cdn.example/items/1.json").unwrap();
+    }
+
+    #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn load_stac_item_revalidates_local_file_on_inplace_modification() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("cogzilla-stac-reval-{}-{nanos}.json", std::process::id()));
+        let uri = path.to_str().unwrap();
+
+        let v1 = serde_json::json!({
+            "type": "Feature",
+            "id": "stac-v1",
+            "assets": {
+                "visual": { "href": "a.tif", "type": "image/tiff; application=geotiff" }
+            }
+        });
+        std::fs::write(&path, v1.to_string()).unwrap();
+
+        let ctx = TilerContext::from_cog_store(cogzilla_io::CogStore::new(1024 * 1024));
+        let item1 = load_stac_item(&ctx, uri).await.unwrap();
+        assert_eq!(item1.id, "stac-v1");
+        assert!(item1.asset_href("visual").unwrap().ends_with("a.tif"));
+
+        let v2 = serde_json::json!({
+            "type": "Feature",
+            "id": "stac-v2-modified",
+            "assets": {
+                "visual": { "href": "b_updated.tif", "type": "image/tiff; application=geotiff" }
+            }
+        });
+        std::fs::write(&path, v2.to_string()).unwrap();
+
+        let item2 = load_stac_item(&ctx, uri).await.unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(item2.id, "stac-v2-modified");
+        assert!(item2.asset_href("visual").unwrap().ends_with("b_updated.tif"));
     }
 }

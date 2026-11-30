@@ -264,6 +264,50 @@ pub fn geoparquet_opts_from_json(spec: &Value) -> GeoparquetOptions {
     opts
 }
 
+const REMOTE_GEOPARQUET_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LocalCatalogStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GeoparquetCacheValidator {
+    Local(LocalCatalogStamp),
+    Remote { fetched_at: std::time::Instant },
+}
+
+fn geoparquet_cache_validators()
+-> &'static DashMap<String, GeoparquetCacheValidator, ahash::RandomState> {
+    static VALIDATORS: std::sync::OnceLock<
+        DashMap<String, GeoparquetCacheValidator, ahash::RandomState>,
+    > = std::sync::OnceLock::new();
+    VALIDATORS.get_or_init(|| DashMap::with_hasher(ahash::RandomState::new()))
+}
+
+fn local_catalog_stamp(uri: &str) -> Option<LocalCatalogStamp> {
+    if cogzilla_io::is_remote_uri(uri) {
+        return None;
+    }
+    let path = match cogzilla_io::strip_file_uri_prefix(uri) {
+        Ok(Some(p)) => p,
+        Ok(None) => uri,
+        Err(()) => return None,
+    };
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+    Some(LocalCatalogStamp {
+        modified: meta.modified().ok(),
+        len: meta.len(),
+        #[cfg(unix)]
+        ino,
+    })
+}
+
 pub async fn resolve_geoparquet_catalog_cached(
     cache: &DashMap<String, Arc<GeoparquetCatalog>, ahash::RandomState>,
     store: &Arc<CogStore>,
@@ -285,15 +329,38 @@ pub async fn resolve_geoparquet_catalog_cached(
             opts.sort_by_datetime
         )
     };
+    let validators = geoparquet_cache_validators();
     if let Some(cached) = cache.get(&key) {
-        return Ok(cached.value().clone());
+        let fresh = validators.get(&key).is_some_and(|v| match *v {
+            GeoparquetCacheValidator::Local(prev) => {
+                local_catalog_stamp(url).is_some_and(|cur| cur == prev)
+            }
+            GeoparquetCacheValidator::Remote { fetched_at } => {
+                fetched_at.elapsed() < REMOTE_GEOPARQUET_CACHE_TTL
+            }
+        });
+        if fresh {
+            return Ok(cached.value().clone());
+        }
+        drop(cached);
+        cache.remove(&key);
+        validators.remove(&key);
     }
+    let pre_stamp = local_catalog_stamp(url);
     let cat = GeoparquetCatalog::open(Arc::clone(store), url, opts)
         .await
         .map_err(crate::mosaic::engine::catalog_err_to_tiler)?;
     if cache.len() >= 64 {
         cache.clear();
+        validators.clear();
     }
+    let validator = match pre_stamp {
+        Some(stamp) => GeoparquetCacheValidator::Local(stamp),
+        None => GeoparquetCacheValidator::Remote {
+            fetched_at: std::time::Instant::now(),
+        },
+    };
+    validators.insert(key.clone(), validator);
     cache.insert(key, Arc::clone(&cat));
     Ok(cat)
 }

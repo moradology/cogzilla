@@ -61,19 +61,31 @@ pub(super) async fn render_mosaic_endpoint_tile(
     let (pq, empty_as_200) = (&eff_pq, endpoint.empty_tile_as_200());
     let parsed_coords = (parse_u8_like(zs), parse_u32_like(xs), parse_y_scale_ext(ys));
 
-    if let (Some(z), Some(x), Some((y, _, _))) = parsed_coords
-        && let Ok(mosaic) = endpoint.resolve(engine).await
-        && freshen_mosaic_tile_urls(&engine.store, &mosaic, tms, z, x, y, pq.buffer, &filter_params_from_pq(pq)).await
-    {
-        engine.sync_tile_cache_epoch();
-    }
+    let pre_resolved = if let (Some(z), Some(x), Some((y, _, _))) = parsed_coords {
+        match endpoint.resolve(engine).await {
+            Ok(mosaic) => {
+                if freshen_mosaic_tile_urls(&engine.store, &mosaic, tms, z, x, y, pq.buffer, &filter_params_from_pq(pq)).await {
+                    engine.sync_tile_cache_epoch();
+                }
+                Some(mosaic)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
 
     let failed_assets = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let served_assets = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let (failed_inner, served_inner) = (Arc::clone(&failed_assets), Arc::clone(&served_assets));
+    let source_id = endpoint.tile_cache_source_id(pre_resolved.as_ref());
+    let cache_key = format!("{path}?{raw_query}{source_id}");
 
-    let cached = engine.tile_cache.get_or_render(format!("{path}?{raw_query}"), || async {
-        let mosaic = endpoint.resolve(engine).await?;
+    let cached = engine.tile_cache.get_or_render(cache_key, || async {
+        let mosaic = match pre_resolved {
+            Some(m) => m,
+            None => endpoint.resolve(engine).await?,
+        };
         let (Some(z), Some(x), Some((y, sc, ext))) = parsed_coords else {
             return Err(EngineError::BadRequest(format!("invalid /{}/tiles coordinate path", endpoint.prefix())));
         };

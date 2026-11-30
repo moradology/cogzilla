@@ -85,6 +85,29 @@ const COMPRESSIBLE_TYPES: &[&str] = &[
     "image/svg+xml",
 ];
 
+/// Payloads at or above this byte size offload Brotli/gzip compression to Tokio's blocking pool
+/// so large JSON/GeoJSON/SVG/HTML/TIFF responses never stall async worker threads.
+const BLOCKING_COMPRESS_THRESHOLD: usize = 16 * 1024;
+
+fn compress_body_sync(raw: &[u8], enc: PreferredEncoding) -> Option<(Vec<u8>, &'static str)> {
+    match enc {
+        PreferredEncoding::Brotli => cogzilla_codec::compress_brotli(raw).ok().map(|b| (b, "br")),
+        PreferredEncoding::Gzip => cogzilla_codec::compress_gzip(raw).ok().map(|b| (b, "gzip")),
+        PreferredEncoding::None => None,
+    }
+}
+
+async fn compress_body(raw: Bytes, enc: PreferredEncoding) -> Option<(Vec<u8>, &'static str)> {
+    if raw.len() >= BLOCKING_COMPRESS_THRESHOLD {
+        tokio::task::spawn_blocking(move || compress_body_sync(&raw, enc))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        compress_body_sync(&raw, enc)
+    }
+}
+
 fn is_compressible_content_type(ct: &str) -> bool {
     let media = ct.split(';').next().unwrap_or("").trim();
     media.starts_with("text/") || COMPRESSIBLE_TYPES.iter().any(|t| media.eq_ignore_ascii_case(t))
@@ -299,7 +322,6 @@ where
     if resp.status() == StatusCode::OK && ct_str.is_some_and(is_compressible_content_type) {
         let is_tiff = ct_str.is_some_and(|ct| ct.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("image/tiff"));
         if preferred_enc != PreferredEncoding::None
-            && !is_head
             && resp.body().is_full()
             && !resp.headers().contains_key(hyper::header::CONTENT_ENCODING)
         {
@@ -307,11 +329,7 @@ where
             let raw = body.collect().await.map(|c| c.to_bytes()).unwrap_or_default();
             let already_compressed_tiff = is_tiff && cogzilla_kernel::geotiff::is_geotiff_compressed(&raw);
             let compressed = if !already_compressed_tiff && raw.len() >= 500 {
-                match preferred_enc {
-                    PreferredEncoding::Brotli => cogzilla_codec::compress_brotli(&raw).ok().map(|b| (b, "br")),
-                    PreferredEncoding::Gzip => cogzilla_codec::compress_gzip(&raw).ok().map(|b| (b, "gzip")),
-                    PreferredEncoding::None => None,
-                }
+                compress_body(raw.clone(), preferred_enc).await
             } else {
                 None
             };
@@ -336,6 +354,7 @@ where
     if is_head {
         let (mut parts, body) = resp.into_parts();
         if !matches!(parts.status, StatusCode::NOT_MODIFIED | StatusCode::NO_CONTENT)
+            && !parts.headers.contains_key(hyper::header::CONTENT_LENGTH)
             && let Some(len) = hyper::body::Body::size_hint(&body).exact()
             && let Ok(hv) = HeaderValue::from_str(&len.to_string())
         {
@@ -344,4 +363,98 @@ where
         return Ok(Response::from_parts(parts, RespBody::empty()));
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, VARY};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blocking_compression_and_head_content_length_consistency() {
+        let engine = Arc::new(TileEngine::new(1024 * 1024));
+
+        // Uncompressed baseline: /openapi.json is well over BLOCKING_COMPRESS_THRESHOLD (16 KiB).
+        let get_raw = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/openapi.json")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(get_raw.status(), StatusCode::OK);
+        assert!(
+            get_raw.body().len() >= BLOCKING_COMPRESS_THRESHOLD,
+            "expected /openapi.json ({} bytes) >= {BLOCKING_COMPRESS_THRESHOLD} to exercise spawn_blocking",
+            get_raw.body().len()
+        );
+        assert!(get_raw.headers().get(CONTENT_ENCODING).is_none());
+
+        let head_raw = handle_bytes_request(
+            Arc::clone(&engine),
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/openapi.json")
+                .body(Bytes::new())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(head_raw.status(), StatusCode::OK);
+        assert!(head_raw.body().is_empty());
+        assert!(head_raw.headers().get(CONTENT_ENCODING).is_none());
+        assert_eq!(
+            head_raw.headers().get(CONTENT_LENGTH).unwrap().to_str().unwrap(),
+            get_raw.body().len().to_string()
+        );
+
+        // Negotiated gzip and br: GET and HEAD must agree on Content-Encoding, Vary, and Content-Length.
+        for (accept_enc, expected_ce) in [("gzip", "gzip"), ("br", "br")] {
+            let get_enc = handle_bytes_request(
+                Arc::clone(&engine),
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/openapi.json")
+                    .header(ACCEPT_ENCODING, accept_enc)
+                    .body(Bytes::new())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(get_enc.status(), StatusCode::OK);
+            assert_eq!(get_enc.headers().get(CONTENT_ENCODING).unwrap(), expected_ce);
+            assert!(
+                get_enc
+                    .headers()
+                    .get(VARY)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .contains("accept-encoding")
+            );
+            let get_cl = get_enc.headers().get(CONTENT_LENGTH).unwrap().to_str().unwrap();
+            assert_eq!(get_cl, get_enc.body().len().to_string());
+            assert!(get_enc.body().len() < get_raw.body().len());
+
+            let head_enc = handle_bytes_request(
+                Arc::clone(&engine),
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/openapi.json")
+                    .header(ACCEPT_ENCODING, accept_enc)
+                    .body(Bytes::new())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(head_enc.status(), StatusCode::OK);
+            assert!(head_enc.body().is_empty());
+            assert_eq!(head_enc.headers().get(CONTENT_ENCODING).unwrap(), expected_ce);
+            assert_eq!(
+                head_enc.headers().get(CONTENT_LENGTH).unwrap().to_str().unwrap(),
+                get_cl,
+                "HEAD Content-Length must match GET Content-Length for {expected_ce}"
+            );
+        }
+    }
 }
