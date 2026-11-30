@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use cogzilla_kernel::ExprProgram;
+use cogzilla_kernel::geotiff::write_geotiff_typed_f32_chw_with_options;
 use cogzilla_proj::CrsModel;
 use cogzilla_raster::SampleType;
 use cogzilla_tms::GeoBox;
@@ -11,7 +12,9 @@ use futures_util::future::try_join_all;
 use crate::block_store::CogBlockStore;
 use crate::buffer::{BandMeta, RasterBuffer};
 use crate::cog::TilerContext;
-use crate::cog_reader::CogReader;
+use crate::cog_reader::{
+    CogReader, encode_vector_grid, raster_buffer_to_statistics, vector_sample_geobox,
+};
 use crate::error::TilerError;
 use crate::multi_cog::MultiCogReader;
 use crate::plan::{
@@ -393,13 +396,20 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
             };
 
             if let RenderStyle::Vector {
-                band_1based, ref math, mode, spec, mvt_buffer, ..
+                band_1based,
+                ref math,
+                mode,
+                spec,
+                mvt_buffer,
+                corner_lattice,
+                ..
             } = plan.style
             {
                 let bands = match math {
                     Some(prog) => BandSelection::Expr(prog.clone()),
                     None => BandSelection::Indices(vec![band_1based]),
                 };
+                let sample_geobox = vector_sample_geobox(&target_geobox, corner_lattice)?;
                 let read_opts = ReadOpts {
                     bands,
                     resample: plan.resample,
@@ -409,70 +419,31 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     ortho: plan.ortho.clone(),
                 };
                 let buf = read_mixed_raster_geobox(
-                    &ctx, &poly, slot_bands.as_deref(), &asset_names, &target_geobox, &read_opts,
+                    &ctx, &poly, slot_bands.as_deref(), &asset_names, &sample_geobox, &read_opts,
                 )
                 .await?;
                 let plane = buf
                     .band_to_f32(0)
                     .ok_or_else(|| TilerError::BadRequest("missing vector source band".into()))?;
-                let (w, h) = (target_geobox.width as usize, target_geobox.height as usize);
-                let bounds = target_geobox.bounds();
-                let step_x = (bounds[2] - bounds[0]) / (w.max(1) as f64);
-                let step_y = -(bounds[3] - bounds[1]) / (h.max(1) as f64);
-                let grid = cogzilla_raster::ContourGrid {
-                    width: w,
-                    height: h,
-                    origin_x: bounds[0] + 0.5 * step_x,
-                    origin_y: bounds[3] + 0.5 * step_y,
-                    step_x,
-                    step_y,
-                    values: plane.into_iter().map(f64::from).collect(),
-                };
-                let vmode = match mode {
-                    crate::plan::VectorExtractMode::Contours => crate::vector::VectorExtractMode::Contours,
-                    crate::plan::VectorExtractMode::Isobands => crate::vector::VectorExtractMode::Isobands,
-                    crate::plan::VectorExtractMode::Polygonize => crate::vector::VectorExtractMode::Polygonize,
-                };
-                let cspec = crate::vector::ContourExtractSpec {
-                    increment: f64::from(spec.increment),
-                    minz: spec.minz.map(f64::from),
-                    maxz: spec.maxz.map(f64::from),
-                };
-                return match plan.format {
-                    TilerOutputFormat::Mvt => {
-                        let bytes = crate::vector::extract_vector_mvt(&grid, geobox.bounds(), vmode, &cspec, mvt_buffer)?;
-                        Ok(EncodedOutput {
-                            bytes: bytes::Bytes::from(bytes),
-                            content_type: TilerOutputFormat::Mvt.content_type(),
-                            path: RenderPath::FusedCpu,
-                        })
-                    }
-                    _ => {
-                        let bytes = crate::vector::extract_vector_geojson(&grid, &target_geobox.crs, &CrsModel::Geographic, vmode, &cspec)?;
-                        Ok(EncodedOutput {
-                            bytes: bytes::Bytes::from(bytes),
-                            content_type: TilerOutputFormat::GeoJson.content_type(),
-                            path: RenderPath::FusedCpu,
-                        })
-                    }
-                };
+                let grid_vals: Vec<f64> = plane.into_iter().map(f64::from).collect();
+                return encode_vector_grid(
+                    grid_vals,
+                    &target_geobox,
+                    geobox.bounds(),
+                    sample_geobox.width,
+                    sample_geobox.height,
+                    mode,
+                    &spec,
+                    mvt_buffer,
+                    corner_lattice,
+                    &plan.format,
+                );
             }
 
-            // 2. Fused polymorphic multi-asset renderer for mixed COG+Zarr or per-slot band remapping.
-            let raster_fmt = match plan.format {
-                TilerOutputFormat::Raster(out_fmt) => Some(out_fmt),
-                TilerOutputFormat::Auto => Some(cogzilla_kernel::OutputFormat::Png),
-                TilerOutputFormat::GeoTiff(_) => None,
-                TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {
-                    return Err(TilerError::BadRequest(
-                        "vector output format requires RenderStyle::Vector".into(),
-                    ));
-                }
-            };
-            if let Some(out_fmt) = raster_fmt
-                && !matches!(plan.style, RenderStyle::Vector { .. })
-            {
-                let bytes = render_mixed_raster_bbox_with_ortho(
+            // 2. GeoTIFF output over mixed COG+Zarr or per-slot band remapping via full renderer.
+            if let TilerOutputFormat::GeoTiff(ref gt_opts) = plan.format {
+                let epsg = crate::reader::geobox_geotiff_epsg(&target_geobox)?;
+                let raw = render_mixed_raster_bbox_with_ortho(
                     &ctx,
                     &poly,
                     target_geobox.bounds(),
@@ -483,46 +454,77 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                     None,
                     &plan.style,
                     plan.resample,
-                    out_fmt,
+                    cogzilla_kernel::OutputFormat::RawF32,
                     plan.nodata_override,
-                    plan.custom_colormap.as_ref(),
-                    plan.color_formula.as_ref(),
+                    None,
+                    None,
                     plan.return_mask,
                     plan.unscale,
                     slot_bands.as_deref(),
                     &plan.ortho,
                 )
                 .await?;
+                let nodata = poly.first().and_then(|a| match a {
+                    StacRasterAsset::Cog(c) => c.index.nodata.map(f64::from),
+                    StacRasterAsset::Zarr(_) => None,
+                });
+                let tif_bytes = write_geotiff_typed_f32_chw_with_options(
+                    &raw,
+                    target_geobox.width,
+                    target_geobox.height,
+                    SampleType::Float32,
+                    None,
+                    target_geobox.bounds(),
+                    epsg,
+                    plan.return_mask,
+                    nodata,
+                    |v| v,
+                    *gt_opts,
+                );
                 return Ok(EncodedOutput {
-                    bytes,
-                    content_type: crate::encode::raster_content_type(out_fmt),
+                    bytes: tif_bytes,
+                    content_type: "image/tiff; application=geotiff",
                     path: RenderPath::FusedCpu,
                 });
             }
 
-            // 3. Fallback (e.g. GeoTIFF output over mixed COG+Zarr assets) via read + encode.
-            let bands = match &plan.style {
-                RenderStyle::SingleBand { band_1based, .. } => BandSelection::Indices(vec![*band_1based]),
-                RenderStyle::Rgb { bands_1based, .. } => BandSelection::Indices(bands_1based.to_vec()),
-                RenderStyle::MultiBand { bands_1based } => BandSelection::Indices(bands_1based.clone()),
-                RenderStyle::ExprVm { prog, .. } => BandSelection::Expr(prog.clone()),
-                RenderStyle::ExprRgb { progs, .. } => BandSelection::ExprMulti(progs.to_vec()),
-                RenderStyle::ExprMulti { progs } => BandSelection::ExprMulti(progs.clone()),
-                _ => BandSelection::All,
+            // 3. Fused polymorphic multi-asset renderer for mixed COG+Zarr or per-slot band remapping.
+            let out_fmt = match plan.format {
+                TilerOutputFormat::Raster(out_fmt) => out_fmt,
+                TilerOutputFormat::Auto => cogzilla_kernel::OutputFormat::Png,
+                TilerOutputFormat::GeoTiff(_) => unreachable!("handled above"),
+                TilerOutputFormat::GeoJson | TilerOutputFormat::Mvt => {
+                    return Err(TilerError::BadRequest(
+                        "vector output format requires RenderStyle::Vector".into(),
+                    ));
+                }
             };
-            let read_opts = ReadOpts {
-                bands,
-                resample: plan.resample,
-                unscale: plan.unscale,
-                nodata_override: plan.nodata_override.map(f64::from),
-                return_mask: plan.return_mask,
-                ortho: plan.ortho.clone(),
-            };
-            let buf = read_mixed_raster_geobox(
-                &ctx, &poly, slot_bands.as_deref(), &asset_names, &target_geobox, &read_opts,
+            let bytes = render_mixed_raster_bbox_with_ortho(
+                &ctx,
+                &poly,
+                target_geobox.bounds(),
+                &target_geobox.crs,
+                false,
+                target_geobox.width as usize,
+                target_geobox.height as usize,
+                None,
+                &plan.style,
+                plan.resample,
+                out_fmt,
+                plan.nodata_override,
+                plan.custom_colormap.as_ref(),
+                plan.color_formula.as_ref(),
+                plan.return_mask,
+                plan.unscale,
+                slot_bands.as_deref(),
+                &plan.ortho,
             )
             .await?;
-            crate::reader::encode_raster_buffer(&buf, &plan)
+            Ok(EncodedOutput {
+                bytes,
+                content_type: crate::encode::raster_content_type(out_fmt),
+                path: RenderPath::FusedCpu,
+            })
         }
     }
 
@@ -553,6 +555,7 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
         let ctx = Arc::clone(&self.ctx);
         let poly = self.assets.as_polymorphic();
         let names = self.asset_names.clone();
+        let slot_bands = self.slot_bands.clone();
         let opts = opts.clone();
         async move {
             let mut stats = DatasetStatistics::new();
@@ -572,8 +575,19 @@ impl<S: CogBlockStore, Z: ZarrByteStore> DatasetReader for StacReader<S, Z> {
                         .await?
                     }
                 };
-                if let Some((_, band_stat)) = sub.bands.into_iter().next() {
-                    stats.bands.insert(name, band_stat);
+                if let Some(b1) = slot_bands.as_ref().and_then(|sb| sb.get(idx).copied()) {
+                    let key = format!("b{b1}");
+                    if let Some(band_stat) = sub.bands.get(&key).cloned() {
+                        stats.bands.insert(name, band_stat);
+                    }
+                } else if sub.bands.len() == 1 {
+                    if let Some((_, band_stat)) = sub.bands.into_iter().next() {
+                        stats.bands.insert(name, band_stat);
+                    }
+                } else {
+                    for (band_key, band_stat) in sub.bands {
+                        stats.bands.insert(format!("{name}_{band_key}"), band_stat);
+                    }
                 }
             }
             Ok(stats)
@@ -768,64 +782,8 @@ impl<S: CogBlockStore + ZarrByteStore> DatasetReader for StacMultiEpochReader<S>
                 &ctx, &assets, slot_bands.as_deref(), &slot_descriptions, &geobox, &read_opts,
             )
             .await?;
-            let alpha = buf.mask.to_alpha_vec(buf.pixels());
-            let mut stats = DatasetStatistics::new();
-            for b in 0..buf.bands() {
-                let valid_vals: Vec<f32> = buf
-                    .band_to_f32(b)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .zip(alpha.iter())
-                    .filter_map(|(v, &a)| (a != 0 && v.is_finite()).then_some(v))
-                    .collect();
-                let name = buf
-                    .band_meta
-                    .get(b)
-                    .map(|m| m.name.clone())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("b{}", b + 1));
-                let jv = cogzilla_zonal::compute_f32_band_stats(&valid_vals, &name, &opts.stats);
-                stats.bands.insert(format!("b{}", b + 1), json_to_band_stats(&jv));
-            }
-            Ok(stats)
+            Ok(raster_buffer_to_statistics(&buf, &opts.stats))
         }
-    }
-}
-
-fn json_to_band_stats(v: &serde_json::Value) -> cogzilla_zonal::BandStats {
-    use cogzilla_zonal::{BandHistogram, BandStats, StatCount, StatScalar};
-    let f = |k: &str| v.get(k).and_then(|x| x.as_f64());
-    let u = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as usize;
-    let hist = v
-        .get("histogram")
-        .and_then(|h| h.as_array())
-        .and_then(|arr| {
-            let counts: Vec<u64> = arr.first()?.as_array()?.iter().filter_map(|x| x.as_u64()).collect();
-            let edges: Vec<f64> = arr.get(1)?.as_array()?.iter().filter_map(|x| x.as_f64()).collect();
-            Some(BandHistogram::NumericInt(counts, edges))
-        })
-        .unwrap_or_else(|| BandHistogram::NumericInt(Vec::new(), Vec::new()));
-    BandStats {
-        min: f("min").map(StatScalar::F64),
-        max: f("max").map(StatScalar::F64),
-        mean: f("mean"),
-        count: StatCount::Int(u("count")),
-        sum: f("sum").unwrap_or(0.0),
-        std: f("std"),
-        median: f("median").map(StatScalar::F64),
-        majority: f("majority").map(StatScalar::F64),
-        minority: f("minority").map(StatScalar::F64),
-        unique: StatCount::Int(u("unique")),
-        valid_percent: f("valid_percent").unwrap_or(0.0),
-        masked_pixels: StatCount::Int(u("masked_pixels")),
-        valid_pixels: StatCount::Int(u("valid_pixels")),
-        percentiles: Vec::new(),
-        histogram: hist,
-        categories: None,
-        category_areas: None,
-        area: None,
-        length: None,
-        description: v.get("description").and_then(|x| x.as_str()).map(str::to_string),
     }
 }
 

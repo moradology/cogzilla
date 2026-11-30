@@ -640,6 +640,7 @@ pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
             }
         }
     }
+    percentiles.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     BandStats {
         min: f("min").map(StatScalar::F64),
@@ -666,6 +667,115 @@ pub(crate) fn json_to_band_stats(v: &serde_json::Value) -> BandStats {
             .and_then(|d| d.as_str())
             .map(String::from),
     }
+}
+
+/// Compute per-band [`DatasetStatistics`] from a [`RasterBuffer`], passing all `H * W` pixels
+/// (with masked/invalid pixels encoded as `f32::NAN`) to `compute_f32_band_stats` so
+/// `valid_percent`, `masked_pixels`, `valid_pixels`, and `percentiles` are all accurate.
+pub(crate) fn raster_buffer_to_statistics(
+    buf: &RasterBuffer,
+    opts: &cogzilla_zonal::StatsOptions,
+) -> DatasetStatistics {
+    let n = buf.pixels();
+    let alpha = buf.mask.to_alpha_vec(n);
+    let mut stats = DatasetStatistics::new();
+    for b in 0..buf.bands() {
+        let pixels: Vec<f32> = buf
+            .band_to_f32(b)
+            .unwrap_or_else(|| vec![f32::NAN; n])
+            .into_iter()
+            .zip(alpha.iter())
+            .map(|(v, &a)| if a != 0 && v.is_finite() { v } else { f32::NAN })
+            .collect();
+        let name = buf
+            .band_meta
+            .get(b)
+            .map(|m| m.name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("b{}", b + 1));
+        let jv = cogzilla_zonal::compute_f32_band_stats(&pixels, &name, opts);
+        stats
+            .bands
+            .insert(format!("b{}", b + 1), json_to_band_stats(&jv));
+    }
+    stats
+}
+
+/// Convert a public [`VectorExtractMode`] into the internal vector extraction engine enum.
+#[inline]
+pub(crate) fn to_vector_extract_mode(mode: VectorExtractMode) -> VecMode {
+    match mode {
+        VectorExtractMode::Contours => VecMode::Contours,
+        VectorExtractMode::Isobands => VecMode::Isobands,
+        VectorExtractMode::Polygonize => VecMode::Polygonize,
+    }
+}
+
+/// Compute the sampling [`GeoBox`] for vector extraction, expanding to `(N + 1) x (N + 1)`
+/// exact tile-corner vertices when `corner_lattice` is enabled.
+pub(crate) fn vector_sample_geobox(
+    target_geobox: &GeoBox,
+    corner_lattice: bool,
+) -> Result<GeoBox, TilerError> {
+    if corner_lattice {
+        let n = target_geobox.width.max(target_geobox.height);
+        let (exp_bbox, n_verts) = expanded_corner_bbox(target_geobox.bounds(), n);
+        GeoBox::from_bbox(exp_bbox, target_geobox.crs.clone(), n_verts, n_verts)
+            .map_err(TilerError::from)
+    } else {
+        Ok(target_geobox.clone())
+    }
+}
+
+/// Build a [`ContourGrid`] from sampled scalar values and encode it as MVT or GeoJSON.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_vector_grid(
+    grid_vals: Vec<f64>,
+    target_geobox: &GeoBox,
+    clip_bbox: [f64; 4],
+    grid_w: u32,
+    grid_h: u32,
+    mode: VectorExtractMode,
+    spec: &crate::plan::ContourExtractSpec,
+    mvt_buffer: i32,
+    corner_lattice: bool,
+    format: &TilerOutputFormat,
+) -> Result<EncodedOutput, TilerError> {
+    let grid_bbox = target_geobox.bounds();
+    let grid = if corner_lattice {
+        ContourGrid::from_vertex_corners(grid_bbox, grid_w as usize, grid_h as usize, grid_vals)
+    } else {
+        ContourGrid::from_pixel_centers(grid_bbox, grid_w as usize, grid_h as usize, grid_vals)
+    }
+    .map_err(TilerError::BadRequest)?;
+    let vec_mode = to_vector_extract_mode(mode);
+    let vec_spec = VectorContourSpec::from_opts(
+        Some(f64::from(spec.increment)),
+        spec.minz.map(f64::from),
+        spec.maxz.map(f64::from),
+    )?;
+    let bytes = match format {
+        TilerOutputFormat::Mvt => {
+            extract_vector_mvt(&grid, clip_bbox, vec_mode, &vec_spec, mvt_buffer)?
+        }
+        TilerOutputFormat::GeoJson => extract_vector_geojson(
+            &grid,
+            &target_geobox.crs,
+            &CrsModel::Geographic,
+            vec_mode,
+            &vec_spec,
+        )?,
+        _ => {
+            return Err(TilerError::BadRequest(
+                "RenderStyle::Vector requires TilerOutputFormat::Mvt or GeoJson".into(),
+            ));
+        }
+    };
+    Ok(EncodedOutput {
+        bytes: Bytes::from(bytes),
+        content_type: format.content_type(),
+        path: RenderPath::FusedCpu,
+    })
 }
 
 impl<S: CogBlockStore> DatasetReader for CogReader<S> {
@@ -1018,11 +1128,6 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 ..
             } = &plan.style
             {
-                let vec_mode = match mode {
-                    VectorExtractMode::Contours => VecMode::Contours,
-                    VectorExtractMode::Isobands => VecMode::Isobands,
-                    VectorExtractMode::Polygonize => VecMode::Polygonize,
-                };
                 let band_req = match math {
                     Some(prog) => BandRequest::CustomExpr {
                         prog: prog.clone(),
@@ -1057,49 +1162,18 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     &plan.ortho,
                 )
                 .await?;
-                let grid = if *corner_lattice {
-                    ContourGrid::from_vertex_corners(
-                        tile_bbox,
-                        grid_w as usize,
-                        grid_h as usize,
-                        grid_vals,
-                    )
-                } else {
-                    ContourGrid::from_pixel_centers(
-                        tile_bbox,
-                        grid_w as usize,
-                        grid_h as usize,
-                        grid_vals,
-                    )
-                }
-                .map_err(TilerError::BadRequest)?;
-                let vec_spec = VectorContourSpec::from_opts(
-                    Some(f64::from(spec.increment)),
-                    spec.minz.map(f64::from),
-                    spec.maxz.map(f64::from),
-                )?;
-                let bytes = match plan.format {
-                    TilerOutputFormat::Mvt => {
-                        extract_vector_mvt(&grid, tile_bbox, vec_mode, &vec_spec, *mvt_buffer)?
-                    }
-                    TilerOutputFormat::GeoJson => extract_vector_geojson(
-                        &grid,
-                        &geobox.crs,
-                        &CrsModel::Geographic,
-                        vec_mode,
-                        &vec_spec,
-                    )?,
-                    _ => {
-                        return Err(TilerError::BadRequest(
-                            "RenderStyle::Vector requires TilerOutputFormat::Mvt or GeoJson".into(),
-                        ));
-                    }
-                };
-                return Ok(EncodedOutput {
-                    bytes: Bytes::from(bytes),
-                    content_type: plan.format.content_type(),
-                    path: RenderPath::FusedCpu,
-                });
+                return encode_vector_grid(
+                    grid_vals,
+                    &geobox,
+                    tile_bbox,
+                    grid_w,
+                    grid_h,
+                    *mode,
+                    spec,
+                    *mvt_buffer,
+                    *corner_lattice,
+                    &plan.format,
+                );
             }
 
             // 2. GeoTIFF / COG output via cogzilla-kernel::geotiff (#850)
