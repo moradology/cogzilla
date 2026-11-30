@@ -2,13 +2,24 @@
 //! readers with format-polymorphic COG + Zarr (`zarr_seam`) asset composition (#856).
 
 pub mod assets;
+pub mod colormaps;
 pub mod item;
 pub mod multi_asset;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub mod native_assets;
 pub mod reader;
+pub mod server_helpers;
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+pub mod server_ops;
+pub mod server_render;
 
 pub use assets::{
     ResolvedAssets, StacRasterAsset, finalize_multi_epoch_expr, multi_epoch_slot_epochs,
     open_multi_epoch_assets, open_stac_assets,
+};
+pub use colormaps::{
+    AVAILABLE_COLORMAPS, get_colormap_image, get_colormap_json, get_colormap_png,
+    list_colormaps_json,
 };
 pub use item::{
     AssetFormat, AssetSpec, EpochAssetSelection, EpochFootprintMode, MAX_STAC_EPOCHS,
