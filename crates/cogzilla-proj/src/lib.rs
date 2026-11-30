@@ -6,10 +6,12 @@ pub mod epsg;
 pub mod epsg_table;
 pub mod geodesic;
 pub mod mercator;
+pub mod parse;
 pub mod plan;
 pub mod rpc;
 
 pub use crs::{CrsModel, LonDomain, ProjError};
+pub use parse::{extract_epsg_from_wkt, parse_coord_crs_with_epsg};
 pub use geodesic::{
     GeodesicDirect, GeodesicInverse, WGS84_A, WGS84_B, WGS84_E2, WGS84_F, geodesic_direct,
     geodesic_inverse, unwrap_lon_near,

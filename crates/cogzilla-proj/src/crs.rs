@@ -23,6 +23,8 @@ pub enum ProjError {
         geographic: Option<u16>,
         coord_trans: Option<u16>,
     },
+    #[error("unsupported CRS '{input}': {reason}")]
+    InvalidCrsString { input: String, reason: String },
 }
 
 /// Canonical longitude wrapping and global half-cell antimeridian clamp parameters for a
