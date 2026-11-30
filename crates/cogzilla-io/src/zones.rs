@@ -146,6 +146,16 @@ use cogzilla_raster::bboxes_intersect;
 // Pure-Rust, zero-`unsafe`, bounds-checked FlatBuffers reader helpers
 // ============================================================================
 
+#[inline]
+fn read_array_at<const N: usize>(buf: &[u8], offset: usize, err: &str) -> Result<[u8; N], IoError> {
+    let end = offset
+        .checked_add(N)
+        .ok_or_else(|| IoError::InvalidZone(err.into()))?;
+    buf.get(offset..end)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| IoError::InvalidZone(err.into()))
+}
+
 #[derive(Clone, Copy)]
 struct FbTable<'a> {
     buf: &'a [u8],
@@ -161,18 +171,26 @@ impl<'a> FbTable<'a> {
                 "FlatBuffers payload truncated before root offset".into(),
             ));
         }
-        let root_off = u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize;
+        let root_off = u32::from_le_bytes(read_array_at::<4>(
+            buf,
+            0,
+            "FlatBuffers payload truncated before root offset",
+        )?) as usize;
         Self::at(buf, root_off)
     }
 
     fn at(buf: &'a [u8], pos: usize) -> Result<Self, IoError> {
-        if pos.checked_add(4).is_none_or(|end| end > buf.len()) {
-            return Err(IoError::InvalidZone(format!(
-                "FlatBuffers table offset {pos} out of bounds ({})",
-                buf.len()
-            )));
-        }
-        let soff = i32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
+        let soff_bytes = pos
+            .checked_add(4)
+            .and_then(|end| buf.get(pos..end))
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .ok_or_else(|| {
+                IoError::InvalidZone(format!(
+                    "FlatBuffers table offset {pos} out of bounds ({})",
+                    buf.len()
+                ))
+            })?;
+        let soff = i32::from_le_bytes(soff_bytes);
         let vtable_isize = (pos as isize).checked_sub(soff as isize).ok_or_else(|| {
             IoError::InvalidZone("FlatBuffers vtable offset underflow".into())
         })?;
@@ -184,7 +202,11 @@ impl<'a> FbTable<'a> {
                 "FlatBuffers vtable header out of bounds".into(),
             ));
         }
-        let vtable_len = u16::from_le_bytes(buf[vtable..vtable + 2].try_into().unwrap()) as usize;
+        let vtable_len = u16::from_le_bytes(read_array_at::<2>(
+            buf,
+            vtable,
+            "FlatBuffers vtable header out of bounds",
+        )?) as usize;
         if vtable_len < 4 || vtable.checked_add(vtable_len).is_none_or(|end| end > buf.len()) {
             return Err(IoError::InvalidZone(
                 "FlatBuffers vtable length out of bounds".into(),
@@ -203,11 +225,11 @@ impl<'a> FbTable<'a> {
         if entry + 2 > self.vtable_len {
             return None;
         }
-        let voff = u16::from_le_bytes(
-            self.buf[self.vtable + entry..self.vtable + entry + 2]
-                .try_into()
-                .unwrap(),
-        ) as usize;
+        let voff = self
+            .buf
+            .get(self.vtable + entry..self.vtable + entry + 2)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .map(u16::from_le_bytes)? as usize;
         if voff == 0 {
             return None;
         }
@@ -233,44 +255,44 @@ impl<'a> FbTable<'a> {
         let Some(p) = self.field_pos(slot) else {
             return Ok(default);
         };
-        let s = self
-            .buf
-            .get(p..p + 2)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u16 out of bounds".into()))?;
-        Ok(u16::from_le_bytes(s.try_into().unwrap()))
+        Ok(u16::from_le_bytes(read_array_at::<2>(
+            self.buf,
+            p,
+            "FlatBuffers u16 out of bounds",
+        )?))
     }
 
     fn get_i32(&self, slot: usize, default: i32) -> Result<i32, IoError> {
         let Some(p) = self.field_pos(slot) else {
             return Ok(default);
         };
-        let s = self
-            .buf
-            .get(p..p + 4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers i32 out of bounds".into()))?;
-        Ok(i32::from_le_bytes(s.try_into().unwrap()))
+        Ok(i32::from_le_bytes(read_array_at::<4>(
+            self.buf,
+            p,
+            "FlatBuffers i32 out of bounds",
+        )?))
     }
 
     fn get_u64(&self, slot: usize, default: u64) -> Result<u64, IoError> {
         let Some(p) = self.field_pos(slot) else {
             return Ok(default);
         };
-        let s = self
-            .buf
-            .get(p..p + 8)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u64 out of bounds".into()))?;
-        Ok(u64::from_le_bytes(s.try_into().unwrap()))
+        Ok(u64::from_le_bytes(read_array_at::<8>(
+            self.buf,
+            p,
+            "FlatBuffers u64 out of bounds",
+        )?))
     }
 
     fn follow_uoffset(&self, slot: usize) -> Result<Option<usize>, IoError> {
         let Some(p) = self.field_pos(slot) else {
             return Ok(None);
         };
-        let s = self
-            .buf
-            .get(p..p + 4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers uoffset out of bounds".into()))?;
-        let off = u32::from_le_bytes(s.try_into().unwrap()) as usize;
+        let off = u32::from_le_bytes(read_array_at::<4>(
+            self.buf,
+            p,
+            "FlatBuffers uoffset out of bounds",
+        )?) as usize;
         let target = p
             .checked_add(off)
             .ok_or_else(|| IoError::InvalidZone("FlatBuffers uoffset overflow".into()))?;
@@ -286,11 +308,11 @@ impl<'a> FbTable<'a> {
         let Some(target) = self.follow_uoffset(slot)? else {
             return Ok(None);
         };
-        let len_s = self
-            .buf
-            .get(target..target + 4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers string length out of bounds".into()))?;
-        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(read_array_at::<4>(
+            self.buf,
+            target,
+            "FlatBuffers string length out of bounds",
+        )?) as usize;
         let bytes = self
             .buf
             .get(target + 4..target + 4 + len)
@@ -311,11 +333,11 @@ impl<'a> FbTable<'a> {
         let Some(target) = self.follow_uoffset(slot)? else {
             return Ok(None);
         };
-        let len_s = self
-            .buf
-            .get(target..target + 4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers byte vector length out of bounds".into()))?;
-        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(read_array_at::<4>(
+            self.buf,
+            target,
+            "FlatBuffers byte vector length out of bounds",
+        )?) as usize;
         let end = target + 4 + len;
         let slice = self
             .buf
@@ -328,11 +350,11 @@ impl<'a> FbTable<'a> {
         let Some(target) = self.follow_uoffset(slot)? else {
             return Ok(Vec::new());
         };
-        let len_s = self
-            .buf
-            .get(target..target + 4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers u32 vec len out of bounds".into()))?;
-        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(read_array_at::<4>(
+            self.buf,
+            target,
+            "FlatBuffers u32 vec len out of bounds",
+        )?) as usize;
         let byte_len = len
             .checked_mul(4)
             .ok_or_else(|| IoError::InvalidZone("FlatBuffers u32 vec overflow".into()))?;
@@ -341,8 +363,11 @@ impl<'a> FbTable<'a> {
             .get(target + 4..target + 4 + byte_len)
             .ok_or_else(|| IoError::InvalidZone("FlatBuffers u32 vec payload out of bounds".into()))?;
         Ok(slice
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
             .collect())
     }
 
@@ -350,11 +375,11 @@ impl<'a> FbTable<'a> {
         let Some(target) = self.follow_uoffset(slot)? else {
             return Ok(Vec::new());
         };
-        let len_s = self
-            .buf
-            .get(target..target + 4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers f64 vec len out of bounds".into()))?;
-        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(read_array_at::<4>(
+            self.buf,
+            target,
+            "FlatBuffers f64 vec len out of bounds",
+        )?) as usize;
         let byte_len = len
             .checked_mul(8)
             .ok_or_else(|| IoError::InvalidZone("FlatBuffers f64 vec overflow".into()))?;
@@ -363,8 +388,11 @@ impl<'a> FbTable<'a> {
             .get(target + 4..target + 4 + byte_len)
             .ok_or_else(|| IoError::InvalidZone("FlatBuffers f64 vec payload out of bounds".into()))?;
         Ok(slice
-            .chunks_exact(8)
-            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(f64::from_le_bytes)
             .collect())
     }
 
@@ -372,24 +400,25 @@ impl<'a> FbTable<'a> {
         let Some(target) = self.follow_uoffset(slot)? else {
             return Ok(Vec::new());
         };
-        let len_s = self
-            .buf
-            .get(target..target + 4)
-            .ok_or_else(|| IoError::InvalidZone("FlatBuffers table vec len out of bounds".into()))?;
-        let len = u32::from_le_bytes(len_s.try_into().unwrap()) as usize;
+        let len = u32::from_le_bytes(read_array_at::<4>(
+            self.buf,
+            target,
+            "FlatBuffers table vec len out of bounds",
+        )?) as usize;
         let elem_bytes = len
             .checked_mul(4)
             .ok_or_else(|| IoError::InvalidZone("FlatBuffers table vec overflow".into()))?;
         let base = target + 4;
-        if base.checked_add(elem_bytes).is_none_or(|e| e > self.buf.len()) {
-            return Err(IoError::InvalidZone(
-                "FlatBuffers table vector offsets out of bounds".into(),
-            ));
-        }
+        let elem_slice = base
+            .checked_add(elem_bytes)
+            .and_then(|end| self.buf.get(base..end))
+            .ok_or_else(|| {
+                IoError::InvalidZone("FlatBuffers table vector offsets out of bounds".into())
+            })?;
         let mut out = Vec::with_capacity(len);
-        for i in 0..len {
+        for (i, rel_bytes) in elem_slice.as_chunks::<4>().0.iter().copied().enumerate() {
             let elem_pos = base + i * 4;
-            let rel = u32::from_le_bytes(self.buf[elem_pos..elem_pos + 4].try_into().unwrap()) as usize;
+            let rel = u32::from_le_bytes(rel_bytes) as usize;
             let tbl_pos = elem_pos
                 .checked_add(rel)
                 .ok_or_else(|| IoError::InvalidZone("FlatBuffers element offset overflow".into()))?;
@@ -494,7 +523,8 @@ fn parse_properties(
     let mut map = BTreeMap::new();
     let mut pos = 0usize;
     while pos + 2 <= raw.len() {
-        let col_idx = u16::from_le_bytes(raw[pos..pos + 2].try_into().unwrap()) as usize;
+        let col_idx =
+            u16::from_le_bytes(read_array_at::<2>(raw, pos, "truncated property index")?) as usize;
         pos += 2;
         let col = columns.get(col_idx).ok_or_else(|| {
             IoError::InvalidZone(format!(
@@ -528,66 +558,49 @@ fn parse_properties(
                 ZoneValue::Bool(b != 0)
             }
             ColumnType::Short => {
-                let s = raw
-                    .get(pos..pos + 2)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Short property".into()))?;
+                let b = read_array_at::<2>(raw, pos, "truncated Short property")?;
                 pos += 2;
-                ZoneValue::Int(i64::from(i16::from_le_bytes(s.try_into().unwrap())))
+                ZoneValue::Int(i64::from(i16::from_le_bytes(b)))
             }
             ColumnType::UShort => {
-                let s = raw
-                    .get(pos..pos + 2)
-                    .ok_or_else(|| IoError::InvalidZone("truncated UShort property".into()))?;
+                let b = read_array_at::<2>(raw, pos, "truncated UShort property")?;
                 pos += 2;
-                ZoneValue::UInt(u64::from(u16::from_le_bytes(s.try_into().unwrap())))
+                ZoneValue::UInt(u64::from(u16::from_le_bytes(b)))
             }
             ColumnType::Int => {
-                let s = raw
-                    .get(pos..pos + 4)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Int property".into()))?;
+                let b = read_array_at::<4>(raw, pos, "truncated Int property")?;
                 pos += 4;
-                ZoneValue::Int(i64::from(i32::from_le_bytes(s.try_into().unwrap())))
+                ZoneValue::Int(i64::from(i32::from_le_bytes(b)))
             }
             ColumnType::UInt => {
-                let s = raw
-                    .get(pos..pos + 4)
-                    .ok_or_else(|| IoError::InvalidZone("truncated UInt property".into()))?;
+                let b = read_array_at::<4>(raw, pos, "truncated UInt property")?;
                 pos += 4;
-                ZoneValue::UInt(u64::from(u32::from_le_bytes(s.try_into().unwrap())))
+                ZoneValue::UInt(u64::from(u32::from_le_bytes(b)))
             }
             ColumnType::Long => {
-                let s = raw
-                    .get(pos..pos + 8)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Long property".into()))?;
+                let b = read_array_at::<8>(raw, pos, "truncated Long property")?;
                 pos += 8;
-                ZoneValue::Int(i64::from_le_bytes(s.try_into().unwrap()))
+                ZoneValue::Int(i64::from_le_bytes(b))
             }
             ColumnType::ULong => {
-                let s = raw
-                    .get(pos..pos + 8)
-                    .ok_or_else(|| IoError::InvalidZone("truncated ULong property".into()))?;
+                let b = read_array_at::<8>(raw, pos, "truncated ULong property")?;
                 pos += 8;
-                ZoneValue::UInt(u64::from_le_bytes(s.try_into().unwrap()))
+                ZoneValue::UInt(u64::from_le_bytes(b))
             }
             ColumnType::Float => {
-                let s = raw
-                    .get(pos..pos + 4)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Float property".into()))?;
+                let b = read_array_at::<4>(raw, pos, "truncated Float property")?;
                 pos += 4;
-                ZoneValue::Float(f64::from(f32::from_le_bytes(s.try_into().unwrap())))
+                ZoneValue::Float(f64::from(f32::from_le_bytes(b)))
             }
             ColumnType::Double => {
-                let s = raw
-                    .get(pos..pos + 8)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Double property".into()))?;
+                let b = read_array_at::<8>(raw, pos, "truncated Double property")?;
                 pos += 8;
-                ZoneValue::Float(f64::from_le_bytes(s.try_into().unwrap()))
+                ZoneValue::Float(f64::from_le_bytes(b))
             }
             ColumnType::String | ColumnType::DateTime => {
-                let ls = raw
-                    .get(pos..pos + 4)
-                    .ok_or_else(|| IoError::InvalidZone("truncated String len".into()))?;
-                let len = u32::from_le_bytes(ls.try_into().unwrap()) as usize;
+                let len =
+                    u32::from_le_bytes(read_array_at::<4>(raw, pos, "truncated String len")?)
+                        as usize;
                 pos += 4;
                 let sbytes = raw
                     .get(pos..pos + len)
@@ -598,10 +611,9 @@ fn parse_properties(
                 ZoneValue::String(s.to_string())
             }
             ColumnType::Json => {
-                let ls = raw
-                    .get(pos..pos + 4)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Json len".into()))?;
-                let len = u32::from_le_bytes(ls.try_into().unwrap()) as usize;
+                let len =
+                    u32::from_le_bytes(read_array_at::<4>(raw, pos, "truncated Json len")?)
+                        as usize;
                 pos += 4;
                 let sbytes = raw
                     .get(pos..pos + len)
@@ -612,10 +624,9 @@ fn parse_properties(
                 ZoneValue::Json(s.to_string())
             }
             ColumnType::Binary => {
-                let ls = raw
-                    .get(pos..pos + 4)
-                    .ok_or_else(|| IoError::InvalidZone("truncated Binary len".into()))?;
-                let len = u32::from_le_bytes(ls.try_into().unwrap()) as usize;
+                let len =
+                    u32::from_le_bytes(read_array_at::<4>(raw, pos, "truncated Binary len")?)
+                        as usize;
                 pos += 4;
                 if pos.checked_add(len).is_none_or(|e| e > raw.len()) {
                     return Err(IoError::InvalidZone("truncated Binary property".into()));
@@ -1057,7 +1068,11 @@ impl<S: ByteStore> FgbZoneSource<S> {
             ));
         }
 
-        let header_size = u32::from_le_bytes(prefix[8..12].try_into().unwrap()) as u64;
+        let header_size = u32::from_le_bytes(read_array_at::<4>(
+            &prefix,
+            8,
+            "zones_url does not start with FlatGeobuf v3 magic header",
+        )?) as u64;
         if !(4..=MAX_HEADER_BYTES).contains(&header_size) {
             return Err(IoError::InvalidZone(format!(
                 "invalid FlatGeobuf header size {header_size}"
@@ -1239,13 +1254,14 @@ impl<S: ByteStore> FgbZoneSource<S> {
                             IoError::InvalidZone("truncated FlatGeobuf R-tree node range".into())
                         })?;
                         let first_node = (item.offset - self.header.index_offset) / (NODE_BYTES as u64);
-                        for (k, chunk) in slice.chunks_exact(NODE_BYTES).enumerate() {
+                        for (k, chunk) in slice.as_chunks::<NODE_BYTES>().0.iter().enumerate() {
                             let idx = first_node + (k as u64);
-                            let minx = f64::from_le_bytes(chunk[0..8].try_into().unwrap());
-                            let miny = f64::from_le_bytes(chunk[8..16].try_into().unwrap());
-                            let maxx = f64::from_le_bytes(chunk[16..24].try_into().unwrap());
-                            let maxy = f64::from_le_bytes(chunk[24..32].try_into().unwrap());
-                            let off = u64::from_le_bytes(chunk[32..40].try_into().unwrap());
+                            let (words, _) = chunk.as_chunks::<8>();
+                            let minx = f64::from_le_bytes(words[0]);
+                            let miny = f64::from_le_bytes(words[1]);
+                            let maxx = f64::from_le_bytes(words[2]);
+                            let maxy = f64::from_le_bytes(words[3]);
+                            let off = u64::from_le_bytes(words[4]);
                             loaded_nodes.insert(idx, ([minx, miny, maxx, maxy], off));
                         }
                     }
@@ -1513,7 +1529,11 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                             "truncated trailing FlatGeobuf feature".into(),
                         ));
                     }
-                    let flen = u32::from_le_bytes(head[0..4].try_into().unwrap()) as u64;
+                    let flen = u32::from_le_bytes(read_array_at::<4>(
+                        &head,
+                        0,
+                        "truncated trailing FlatGeobuf feature",
+                    )?) as u64;
                     let need = 4 + flen;
                     if (head.len() as u64) >= need {
                         raw_feats[i] = Some(head.slice(..need as usize));
@@ -1537,7 +1557,11 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                             "FlatGeobuf feature shorter than 4-byte length prefix".into(),
                         ));
                     }
-                    let flen = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+                    let flen = u32::from_le_bytes(read_array_at::<4>(
+                        &raw,
+                        0,
+                        "FlatGeobuf feature shorter than 4-byte length prefix",
+                    )?) as usize;
                     if 4 + flen > raw.len() {
                         return Err(IoError::InvalidZone(
                             "FlatGeobuf feature payload truncated".into(),
@@ -1575,8 +1599,11 @@ impl<S: ByteStore> FgbFeatureStream<S> {
                     let mut pos = 0usize;
                     let mut advanced_any = false;
                     while pos + 4 <= buf.len() {
-                        let flen =
-                            u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+                        let flen = u32::from_le_bytes(read_array_at::<4>(
+                            &buf,
+                            pos,
+                            "truncated FlatGeobuf sequential feature length",
+                        )?) as usize;
                         if flen < 4 {
                             return Err(IoError::InvalidZone(
                                 "invalid FlatGeobuf sequential feature length".into(),

@@ -77,7 +77,7 @@ impl<K: Eq + Hash + Copy, V> LruByteCache<K, V> {
     }
 
     fn stats(&self) -> GpuCacheStats {
-        let g = self.inner.lock().expect("gpu LRU cache mutex poisoned");
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         GpuCacheStats {
             entries: g.map.len(),
             used_bytes: g.used_bytes,
@@ -89,7 +89,7 @@ impl<K: Eq + Hash + Copy, V> LruByteCache<K, V> {
     }
 
     fn get(&self, key: &K) -> Option<Arc<V>> {
-        let mut g = self.inner.lock().expect("gpu LRU cache mutex poisoned");
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let next_tick = g.tick.wrapping_add(1);
         g.tick = next_tick;
         if let Some(entry) = g.map.get_mut(key) {
@@ -104,7 +104,7 @@ impl<K: Eq + Hash + Copy, V> LruByteCache<K, V> {
     }
 
     fn insert(&self, key: K, value: Arc<V>, bytes: usize) {
-        let mut g = self.inner.lock().expect("gpu LRU cache mutex poisoned");
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if bytes > g.max_bytes {
             return;
         }
@@ -140,7 +140,7 @@ impl<K: Eq + Hash + Copy, V> LruByteCache<K, V> {
     }
 
     fn clear(&self) {
-        let mut g = self.inner.lock().expect("gpu LRU cache mutex poisoned");
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.map.clear();
         g.used_bytes = 0;
     }

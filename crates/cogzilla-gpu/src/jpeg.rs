@@ -381,7 +381,10 @@ pub fn huffman_encode_coeffs(coeffs_bytes: &[u8], width: u32, height: u32, quali
             }
             handles
                 .into_iter()
-                .map(|h| h.join().expect("jpeg huffman worker"))
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+                })
                 .collect()
         });
         for c in chunks.drain(..) {
@@ -809,18 +812,13 @@ fn encode_mcu_slice(
     let mut prev_y = 0i32;
     let mut prev_cb = 0i32;
     let mut prev_cr = 0i32;
-    for mcu in 0..mcu_count {
-        let base = mcu * 384;
-        for b in 0..4 {
-            let blk: &[i16; 64] = coeffs[base + b * 64..base + (b + 1) * 64]
-                .try_into()
-                .unwrap();
+    for mcu_coeffs in coeffs.chunks_exact(384).take(mcu_count) {
+        let (blocks, _) = mcu_coeffs.as_chunks::<64>();
+        for blk in &blocks[..4] {
             encode_block(&mut bw, blk, &mut prev_y, dc_luma, ac_luma);
         }
-        let cb_blk: &[i16; 64] = coeffs[base + 4 * 64..base + 5 * 64].try_into().unwrap();
-        encode_block(&mut bw, cb_blk, &mut prev_cb, dc_chroma, ac_chroma);
-        let cr_blk: &[i16; 64] = coeffs[base + 5 * 64..base + 6 * 64].try_into().unwrap();
-        encode_block(&mut bw, cr_blk, &mut prev_cr, dc_chroma, ac_chroma);
+        encode_block(&mut bw, &blocks[4], &mut prev_cb, dc_chroma, ac_chroma);
+        encode_block(&mut bw, &blocks[5], &mut prev_cr, dc_chroma, ac_chroma);
     }
     bw.flush_align();
 }

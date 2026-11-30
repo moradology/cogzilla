@@ -1883,7 +1883,12 @@ impl WorkerState {
                                 0,
                                 bytemuck::cast_slice(instrs),
                             );
-                            let scratch_buf = slot.scratch_slab_buf.as_ref().unwrap();
+                            let Some(scratch_buf) = slot.scratch_slab_buf.as_ref() else {
+                                reply(Err(GpuError::BufferMap(
+                                    "scratch slab buffer not allocated".into(),
+                                )));
+                                continue;
+                            };
                             let expr_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                                 label: Some("cogzilla-coal-expr-slab-bg"),
                                 layout: &self.expr_bgl,
@@ -1925,7 +1930,7 @@ impl WorkerState {
                                 PipeKind::ExprSlabF32,
                                 expr_bg,
                             ));
-                            slot.scratch_slab_buf.as_ref().unwrap()
+                            scratch_buf
                         }
                     };
 
@@ -2965,7 +2970,12 @@ impl WorkerState {
                     } else {
                         let scratch_words = dst_w * dst_h * nb;
                         slot.ensure_scratch_slab(&self.device, scratch_words);
-                        let scratch_buf = slot.scratch_slab_buf.as_ref().unwrap();
+                        let Some(scratch_buf) = slot.scratch_slab_buf.as_ref() else {
+                            reply(Err(GpuError::BufferMap(
+                                "scratch slab buffer not allocated".into(),
+                            )));
+                            continue;
+                        };
                         let sp_pre_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                             label: Some("coal-speckle-pre-bg"),
                             layout: &self.bgl,
@@ -3356,105 +3366,118 @@ impl WorkerState {
                 }
             }
             if let Some(quality) = jpeg_quality
-                && prepared.len() > prev_len {
-                    if prepared.last().unwrap().output != CoalescedOutput::Rgba8 {
-                        let bad = prepared.pop().unwrap();
+                && prepared.len() > prev_len
+                && let Some(pj) = prepared.last_mut()
+            {
+                if pj.output != CoalescedOutput::Rgba8 {
+                    if let Some(bad) = prepared.pop() {
                         total_staging_words -= bad.out_words;
                         (bad.reply)(Err(GpuError::InvalidDimensions(
                             "WithJpeg requires an inner Rgba8 job".into(),
                         )));
-                        continue;
                     }
-                    let pj = prepared.last_mut().unwrap();
-                    total_staging_words -= pj.out_words;
-                    let mcu_w = (pj.dst_w as u32).div_ceil(16);
-                    let mcu_h = (pj.dst_h as u32).div_ceil(16);
-                    let jpeg_words = (mcu_w as usize) * (mcu_h as usize) * 192;
-                    let slot = &mut frame.slots[pj.slot_idx];
-                    slot.ensure_jpeg_caps(&self.device, jpeg_words);
-                    let (_q_y, _q_c, inv_q) = crate::jpeg::build_inv_qtables(quality);
-                    let params = crate::jpeg::JpegParams {
-                        width: pj.dst_w as u32,
-                        height: pj.dst_h as u32,
-                        mcu_w,
-                        mcu_h,
-                    };
-                    self.queue.write_buffer(
-                        &slot.jpeg_params_buf,
-                        0,
-                        bytemuck::bytes_of(&params),
-                    );
-                    self.queue.write_buffer(
-                        &slot.jpeg_inv_q_buf,
-                        0,
-                        bytemuck::cast_slice(&inv_q),
-                    );
-                    let jpeg_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("cogzilla-coal-jpeg-bg"),
-                        layout: &self.jpeg_bgl,
-                        entries: &[
-                            wgpu::BindGroupEntry {
-                                binding: 0,
-                                resource: slot.jpeg_params_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 1,
-                                resource: slot.out_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 2,
-                                resource: slot.jpeg_inv_q_buf.as_entire_binding(),
-                            },
-                            wgpu::BindGroupEntry {
-                                binding: 3,
-                                resource: slot
-                                    .jpeg_out_buf
-                                    .as_ref()
-                                    .unwrap()
-                                    .as_entire_binding(),
-                            },
-                        ],
-                    });
-                    pj.out_words = jpeg_words;
-                    pj.output = CoalescedOutput::RawF32;
-                    pj.jpeg_pass = Some((mcu_w, mcu_h, jpeg_bg));
-                    total_staging_words += jpeg_words;
+                    continue;
                 }
+                total_staging_words -= pj.out_words;
+                let mcu_w = (pj.dst_w as u32).div_ceil(16);
+                let mcu_h = (pj.dst_h as u32).div_ceil(16);
+                let jpeg_words = (mcu_w as usize) * (mcu_h as usize) * 192;
+                let slot = &mut frame.slots[pj.slot_idx];
+                slot.ensure_jpeg_caps(&self.device, jpeg_words);
+                let Some(jpeg_out_buf) = slot.jpeg_out_buf.as_ref() else {
+                    if let Some(bad) = prepared.pop() {
+                        (bad.reply)(Err(GpuError::BufferMap(
+                            "jpeg output buffer not allocated".into(),
+                        )));
+                    }
+                    continue;
+                };
+                let (_q_y, _q_c, inv_q) = crate::jpeg::build_inv_qtables(quality);
+                let params = crate::jpeg::JpegParams {
+                    width: pj.dst_w as u32,
+                    height: pj.dst_h as u32,
+                    mcu_w,
+                    mcu_h,
+                };
+                self.queue.write_buffer(
+                    &slot.jpeg_params_buf,
+                    0,
+                    bytemuck::bytes_of(&params),
+                );
+                self.queue.write_buffer(
+                    &slot.jpeg_inv_q_buf,
+                    0,
+                    bytemuck::cast_slice(&inv_q),
+                );
+                let jpeg_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("cogzilla-coal-jpeg-bg"),
+                    layout: &self.jpeg_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: slot.jpeg_params_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: slot.out_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: slot.jpeg_inv_q_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: jpeg_out_buf.as_entire_binding(),
+                        },
+                    ],
+                });
+                pj.out_words = jpeg_words;
+                pj.output = CoalescedOutput::RawF32;
+                pj.jpeg_pass = Some((mcu_w, mcu_h, jpeg_bg));
+                total_staging_words += jpeg_words;
+            }
             if let Some((nodata, num_bins, hist_range)) = stats_cfg
-                && prepared.len() > prev_len {
-                    let valid_inner = {
-                        let last = prepared.last().unwrap();
-                        last.output == CoalescedOutput::RawF32
-                            && last.wg_z == 1
-                            && last.out_words == last.dst_w.saturating_mul(last.dst_h)
-                    };
-                    if !valid_inner {
-                        let bad = prepared.pop().unwrap();
+                && prepared.len() > prev_len
+                && let Some(pj) = prepared.last_mut()
+            {
+                let valid_inner = pj.output == CoalescedOutput::RawF32
+                    && pj.wg_z == 1
+                    && pj.out_words == pj.dst_w.saturating_mul(pj.dst_h);
+                if !valid_inner {
+                    if let Some(bad) = prepared.pop() {
                         total_staging_words -= bad.out_words;
                         (bad.reply)(Err(GpuError::InvalidDimensions(
                             "WithStats requires an inner single-band RawF32 job".into(),
                         )));
-                        continue;
                     }
-                    let pj = prepared.last_mut().unwrap();
-                    let len = pj.dst_w * pj.dst_h;
-                    let len_u32 = len as u32;
-                    let num_wg = len_u32.div_ceil(256 * 16).clamp(1, crate::stats::MAX_WG);
-                    let n_bins = num_bins.clamp(1, crate::stats::CDF_BINS) as u32;
-                    let (hr_min, hr_max) = hist_range.unwrap_or((0.0, 0.0));
-                    let params = crate::stats::StatsParams {
-                        len: len_u32,
-                        num_wg,
-                        has_nodata: u32::from(nodata.is_some()),
-                        num_bins: n_bins,
-                        has_hist_range: u32::from(hist_range.is_some()),
-                        nodata_val: nodata.unwrap_or(0.0),
-                        h_min: hr_min as f32,
-                        h_max: hr_max as f32,
-                    };
-                    let slot = &mut frame.slots[pj.slot_idx];
-                    slot.ensure_stats_slot(&self.device);
-                    let sb = slot.stats_slot.as_ref().unwrap();
+                    continue;
+                }
+                let len = pj.dst_w * pj.dst_h;
+                let len_u32 = len as u32;
+                let num_wg = len_u32.div_ceil(256 * 16).clamp(1, crate::stats::MAX_WG);
+                let n_bins = num_bins.clamp(1, crate::stats::CDF_BINS) as u32;
+                let (hr_min, hr_max) = hist_range.unwrap_or((0.0, 0.0));
+                let params = crate::stats::StatsParams {
+                    len: len_u32,
+                    num_wg,
+                    has_nodata: u32::from(nodata.is_some()),
+                    num_bins: n_bins,
+                    has_hist_range: u32::from(hist_range.is_some()),
+                    nodata_val: nodata.unwrap_or(0.0),
+                    h_min: hr_min as f32,
+                    h_max: hr_max as f32,
+                };
+                let slot = &mut frame.slots[pj.slot_idx];
+                slot.ensure_stats_slot(&self.device);
+                let Some(sb) = slot.stats_slot.as_ref() else {
+                    if let Some(bad) = prepared.pop() {
+                        total_staging_words -= bad.out_words;
+                        (bad.reply)(Err(GpuError::BufferMap(
+                            "stats slot buffers not allocated".into(),
+                        )));
+                    }
+                    continue;
+                };
                     self.queue
                         .write_buffer(&sb.params_buf, 0, bytemuck::bytes_of(&params));
                     let stats_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3600,11 +3623,9 @@ impl WorkerState {
         // Pass 2b (fused VRAM-only): chain 3-stage stats.wgsl directly onto slot.out_buf
         if prepared.iter().any(|j| j.stats_pass.is_some()) {
             for job in &prepared {
-                if job.stats_pass.is_some() {
-                    let sb = frame.slots[job.slot_idx]
-                        .stats_slot
-                        .as_ref()
-                        .expect("stats_slot allocated");
+                if job.stats_pass.is_some()
+                    && let Some(sb) = frame.slots[job.slot_idx].stats_slot.as_ref()
+                {
                     encoder.clear_buffer(&sb.hist_buf, 0, None);
                 }
             }
@@ -3650,42 +3671,39 @@ impl WorkerState {
         }
         for job in &prepared {
             if let Some((num_wg, _)) = job.stats_pass {
-                let sb = frame.slots[job.slot_idx]
-                    .stats_slot
-                    .as_ref()
-                    .expect("stats_slot allocated");
-                let rb = std::mem::size_of::<crate::stats::ResolvedStats>() as u64;
-                let hb = (2 * crate::stats::CDF_BINS * std::mem::size_of::<u32>()) as u64;
-                let vb = (num_wg as usize * std::mem::size_of::<f32>()) as u64;
-                encoder.copy_buffer_to_buffer(
-                    &sb.resolved_buf,
-                    0,
-                    &frame.staging_buf,
-                    job.staging_byte_off,
-                    rb,
-                );
-                encoder.copy_buffer_to_buffer(
-                    &sb.hist_buf,
-                    0,
-                    &frame.staging_buf,
-                    job.staging_byte_off + rb,
-                    hb,
-                );
-                encoder.copy_buffer_to_buffer(
-                    &sb.var_buf,
-                    0,
-                    &frame.staging_buf,
-                    job.staging_byte_off + rb + hb,
-                    vb,
-                );
+                if let Some(sb) = frame.slots[job.slot_idx].stats_slot.as_ref() {
+                    let rb = std::mem::size_of::<crate::stats::ResolvedStats>() as u64;
+                    let hb = (2 * crate::stats::CDF_BINS * std::mem::size_of::<u32>()) as u64;
+                    let vb = (num_wg as usize * std::mem::size_of::<f32>()) as u64;
+                    encoder.copy_buffer_to_buffer(
+                        &sb.resolved_buf,
+                        0,
+                        &frame.staging_buf,
+                        job.staging_byte_off,
+                        rb,
+                    );
+                    encoder.copy_buffer_to_buffer(
+                        &sb.hist_buf,
+                        0,
+                        &frame.staging_buf,
+                        job.staging_byte_off + rb,
+                        hb,
+                    );
+                    encoder.copy_buffer_to_buffer(
+                        &sb.var_buf,
+                        0,
+                        &frame.staging_buf,
+                        job.staging_byte_off + rb + hb,
+                        vb,
+                    );
+                }
                 continue;
             }
             let bytes = (job.out_words * 4) as u64;
-            let src_buf = if job.jpeg_pass.is_some() {
-                frame.slots[job.slot_idx]
-                    .jpeg_out_buf
-                    .as_ref()
-                    .expect("jpeg_out_buf allocated")
+            let src_buf = if job.jpeg_pass.is_some()
+                && let Some(jpeg_buf) = frame.slots[job.slot_idx].jpeg_out_buf.as_ref()
+            {
+                jpeg_buf
             } else {
                 &frame.slots[job.slot_idx].out_buf
             };
@@ -3873,6 +3891,7 @@ impl GpuCoalescer {
         let p_stat = Arc::clone(&pending_count);
 
         let mut state = WorkerState::new(ctx, ring_depth);
+        #[allow(clippy::expect_used)]
         let worker = std::thread::Builder::new()
             .name("cogzilla-gpu-coalescer".into())
             .spawn(move || {
@@ -4041,7 +4060,12 @@ impl GpuCoalescer {
                     j_stat.fetch_add(k as u64, Ordering::Relaxed);
                     m_stat.fetch_max(k, Ordering::Relaxed);
 
-                    let frame_idx = state.free_frames.pop_front().expect("free frame checked");
+                    let frame_idx = loop {
+                        if let Some(idx) = state.free_frames.pop_front() {
+                            break idx;
+                        }
+                        state.drain_completed(true);
+                    };
                     let to_run = std::mem::take(&mut batch);
                     if state.submit_batch(frame_idx, to_run) {
                         state.in_flight_order.push_back(frame_idx);
@@ -4057,7 +4081,7 @@ impl GpuCoalescer {
                     state.drain_completed(true);
                 }
             })
-            .expect("failed to spawn cogzilla-gpu-coalescer thread");
+            .expect("invariant: OS can spawn cogzilla-gpu-coalescer worker thread");
 
         Self {
             tx: Some(tx),

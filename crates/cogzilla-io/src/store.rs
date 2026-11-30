@@ -1526,7 +1526,11 @@ impl CogStore {
         if !gdal_headers.is_empty() {
             client_builder = client_builder.default_headers(gdal_headers);
         }
-        let client = client_builder.build().expect("reqwest client");
+        #[allow(clippy::expect_used)]
+        let client = client_builder
+            .build()
+            .expect("invariant: reqwest HTTP client builder with static TLS config");
+        #[allow(clippy::expect_used)]
         let cloud_client = reqwest::Client::builder()
             .pool_max_idle_per_host(64)
             .tcp_nodelay(true)
@@ -1534,7 +1538,7 @@ impl CogStore {
             .read_timeout(read_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .expect("reqwest cloud client");
+            .expect("invariant: reqwest cloud HTTP client builder with static TLS config");
         // Two-lane fairness: cap slow-lane heavy offloads (>512^2 crops, large stats, >2 MiB
         // block decodes) to half of available cores so fast interactive map tiles always retain
         // at least 50% CPU capacity under mixed-load bursts.
@@ -2024,7 +2028,9 @@ impl CogStore {
                         }
                 }
             }
-            let my_flight = own_flight.expect("owner branch always allocates OpenFlight");
+            let Some(my_flight) = own_flight else {
+                continue;
+            };
             let mut open_guard = OpenAbortGuard {
                 map: &self.inner.datasets_by_uri,
                 uri: uri.to_string(),
@@ -2760,9 +2766,9 @@ impl CogStore {
                     let prev_owned = std::mem::take(&mut owned);
                     let mut disk_candidates = Vec::new();
                     for item in prev_owned {
-                        let tidx = tile_indices[item.0].unwrap();
-                        if let Some((key, path)) =
-                            dc.lookup_path(&dc_uri, ifd_idx as u16, tidx)
+                        if let Some(tidx) = tile_indices[item.0]
+                            && let Some((key, path)) =
+                                dc.lookup_path(&dc_uri, ifd_idx as u16, tidx)
                         {
                             disk_candidates.push((item, key, path));
                         } else {
@@ -3018,8 +3024,9 @@ impl CogStore {
                     // Fast path: 1 coalesced span -> await fetch_range_with_meta directly (no JoinSet spawn).
                     // Capture Err into `fetch_err` (instead of early `?`) so `guard.fail(...)`
                     // broadcasts the error to all parked singleflight waiters in 1 RTT.
-                    let mut single_span = if spans.len() == 1 {
-                        let span = spans.pop().unwrap();
+                    let mut single_span = if spans.len() == 1
+                        && let Some(span) = spans.pop()
+                    {
                         match cog_source
                             .fetch_range_with_meta(span.start, span.end, remote_val.as_ref())
                             .await
