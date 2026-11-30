@@ -2,8 +2,8 @@
 
 use cogzilla_kernel::OutputFormat;
 
-use crate::error::TilerError;
-use crate::output::select::parse_ext_format;
+use cogzilla_tiler::TilerError;
+use cogzilla_tiler::output::select::parse_ext_format;
 use super::parsing::query_key;
 
 /// Strip WMS protocol parameters (case-insensitively) from a query string so `OnlineResource`
@@ -45,7 +45,7 @@ pub fn build_wms_capabilities(
         [-180.0, -90.0, 180.0, 90.0]
     };
     let online_href = wms_online_resource(host, raw_query);
-    let href_esc = crate::metadata::xml_escape(&online_href);
+    let href_esc = cogzilla_tiler::metadata::xml_escape(&online_href);
     let [w, s, e, n] = bounds;
     let [mw, ms, me, mn] = cogzilla_catalog::catalog::wgs84_bbox_to_3857(bounds);
     let extra_crs = match native_epsg {

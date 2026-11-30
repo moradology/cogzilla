@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aimd;
+pub mod api;
 pub mod config;
 pub mod engine;
 pub mod http;

@@ -1,8 +1,8 @@
-//! Thin HTTP adapter over [`cogzilla_tiler::server_core::parsing`], [`cogzilla_tiler::plan::dims`],
+//! Thin HTTP adapter over [`crate::api::parsing`], [`cogzilla_tiler::plan::dims`],
 //! and [`cogzilla_tiler::output::select`].
 
+use crate::api::parsing as core_parsing;
 use crate::http::query::ParsedQuery;
-use cogzilla_tiler::server_core::parsing as core_parsing;
 
 pub(crate) use core_parsing::query_key;
 #[cfg(any(feature = "pgstac", test))]

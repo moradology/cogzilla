@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 
-use crate::error::TilerError;
+use cogzilla_tiler::TilerError;
 
 /// Return `true` when the client requested Newline-Delimited JSON via `Accept` header
 /// (`application/x-ndjson` or `application/ndjson`) or `?format=ndjson` / `?f=ndjson`.

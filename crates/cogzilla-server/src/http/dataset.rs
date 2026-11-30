@@ -1,3 +1,3 @@
-//! Thin re-export over [`cogzilla_tiler::server_core::dataset`].
+//! Thin re-export over [`crate::api::dataset`].
 
-pub use cogzilla_tiler::server_core::dataset::serve_dataset_wmts_with_zooms;
+pub use crate::api::dataset::serve_dataset_wmts_with_zooms;

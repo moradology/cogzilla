@@ -1,5 +1,4 @@
-//! Server-oriented HTTP/OGC/HTML/WMS/parsing glue extracted from `cogzilla-server`
-//! (enabled via the `server-compat` feature).
+//! Transport-agnostic HTTP/OGC/HTML/WMS/parsing API helpers for `cogzilla-server`.
 
 pub mod dataset;
 pub mod html;
