@@ -13,6 +13,23 @@
 //!
 //! When using `DiskBlockCache`, call `DiskBlockCache::flush()` during graceful shutdown to drain
 //! all queued background `DiskBlockCache::put_async` writes to disk before process exit.
+//!
+//! # Example
+//!
+//! ```
+//! use cogzilla_io::{ByteStore, MemoryByteStore, strip_file_uri_prefix};
+//!
+//! assert_eq!(strip_file_uri_prefix("file:///data/scene.tif"), Ok(Some("/data/scene.tif")));
+//!
+//! let store = MemoryByteStore::new();
+//! store.insert("mem://scene.tif", b"II*\0hello".as_slice());
+//! # #[cfg(feature = "native-io")]
+//! # {
+//! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+//! let resp = rt.block_on(store.get_range("mem://scene.tif", 4, 5)).unwrap();
+//! assert_eq!(&resp.bytes[..], b"hello");
+//! # }
+//! ```
 
 // Every module except `backend` (which contains the single `Mmap::map` call) forbids `unsafe_code`,
 // either via `#[forbid(unsafe_code)]` here or `#![forbid(unsafe_code)]` inside the module file.

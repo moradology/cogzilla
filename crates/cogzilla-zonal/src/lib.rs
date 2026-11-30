@@ -1,5 +1,18 @@
 //! Exact analytical (`exactextract`-style) scanline zonal statistics, band statistics,
 //! histogram builders, and `GeoBox` vector label burning (`burn_zones_to_grid`).
+//!
+//! # Example
+//!
+//! ```
+//! use cogzilla_zonal::{StatsOptions, compute_f64_band_stats, quantile_linear_type7};
+//!
+//! let sorted = [10.0, 20.0, 30.0, 40.0];
+//! assert_eq!(quantile_linear_type7(&sorted, 0.5), 25.0);
+//!
+//! let stats = compute_f64_band_stats(&[10.0, 20.0, f64::NAN, 30.0], "b1", &StatsOptions::default());
+//! assert_eq!(stats["mean"], 20.0);
+//! assert_eq!(stats["valid_pixels"], 3);
+//! ```
 
 #![forbid(unsafe_code)]
 

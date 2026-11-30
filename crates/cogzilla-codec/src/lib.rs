@@ -1,3 +1,24 @@
+//! Tile/chunk decompression and compression codecs (Deflate, Zstd, Brotli, LZW, JPEG, PNG, WebP,
+//! LERC, JPEG-XL), TIFF predictor decoding, and protobuf varint helpers.
+//!
+//! # Example
+//!
+//! ```
+//! use cogzilla_codec::{
+//!     DeflateWrapper, compress_zlib, decode_varint_u64, encode_varint_u64, inflate_to_vec,
+//! };
+//!
+//! let mut buf = Vec::new();
+//! encode_varint_u64(300, &mut buf);
+//! let mut pos = 0;
+//! assert_eq!(decode_varint_u64(&buf, &mut pos), Ok(300));
+//!
+//! let compressed = compress_zlib(b"cogzilla-tile-payload")?;
+//! let restored = inflate_to_vec(&compressed, 64, DeflateWrapper::Zlib)?;
+//! assert_eq!(restored, b"cogzilla-tile-payload");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
 pub mod jxl;
 pub mod lzw;
 pub mod png;

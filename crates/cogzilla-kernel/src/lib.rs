@@ -1,3 +1,21 @@
+//! Raster resampling, band-math expression VM, colormaps, DEM shading, and tile encoders.
+//!
+//! # Example
+//!
+//! ```
+//! use std::str::FromStr;
+//! use cogzilla_kernel::{ColormapName, ExprProgram};
+//!
+//! let ndvi = ExprProgram::compile("(b1 - b2) / (b1 + b2)")?;
+//! let val = ndvi.eval(&[0.6, 0.2]);
+//! assert!((val - 0.5).abs() < 1e-6);
+//!
+//! let cmap = ColormapName::from_str("viridis")?;
+//! let rgb = cmap.lut().rgb[128];
+//! assert_ne!(rgb, [0, 0, 0]);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+
 pub mod bandmath;
 pub mod color_formula;
 pub mod colormap;

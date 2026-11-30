@@ -1,5 +1,22 @@
 #![forbid(unsafe_code)]
 
+//! Pure-Rust closed-form coordinate reference system (CRS) projections, EPSG lookups,
+//! geodesic math, and adaptive reprojection grids.
+//!
+//! # Example
+//!
+//! ```
+//! use cogzilla_proj::CrsModel;
+//!
+//! let crs = CrsModel::from_epsg(3857)?;
+//! assert!(crs.is_web_mercator());
+//! let (x, y) = crs.from_lonlat_deg(-122.4194, 37.7749);
+//! let (lon, lat) = crs.to_lonlat_deg(x, y);
+//! assert!((lon - (-122.4194)).abs() < 1e-6);
+//! assert!((lat - 37.7749).abs() < 1e-6);
+//! # Ok::<(), cogzilla_proj::ProjError>(())
+//! ```
+
 pub mod crs;
 pub mod ellipsoid;
 pub mod epsg;

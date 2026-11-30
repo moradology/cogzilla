@@ -8,6 +8,26 @@
 //! - `UNCOMPRESSED`, `SNAPPY`, `GZIP`, `BROTLI`, `ZSTD` pages (`DataPage` v1, `DataPageV2`, `DictionaryPage`)
 //! - `PLAIN`, `RLE_DICTIONARY` / `PLAIN_DICTIONARY`, `RLE`, and `DELTA_*` encodings
 //! - Flat scalar columns, nested `STRUCT`s (`bbox.{xmin,ymin,xmax,ymax}`), and `MAP<K, V>` (`assets`)
+//!
+//! # Example
+//!
+//! ```
+//! use cogzilla_parquet::writer::{
+//!     ParquetWriterOptions, WriteColumn, WriteColumnData, write_parquet,
+//! };
+//! use cogzilla_parquet::{FooterParse, parse_footer_from_tail};
+//!
+//! let cols = [WriteColumn::required(
+//!     "id",
+//!     WriteColumnData::Int64(vec![Some(1), Some(2)]),
+//! )];
+//! let bytes = write_parquet(&cols, &ParquetWriterOptions::default())?;
+//! let FooterParse::Complete(meta) = parse_footer_from_tail(&bytes, bytes.len() as u64)? else {
+//!     unreachable!("full buffer contains footer");
+//! };
+//! assert_eq!(meta.num_rows, 2);
+//! # Ok::<(), cogzilla_parquet::ParquetError>(())
+//! ```
 
 use std::collections::HashMap;
 use std::future::Future;
