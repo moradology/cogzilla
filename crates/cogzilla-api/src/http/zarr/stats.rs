@@ -223,12 +223,9 @@ pub(super) async fn handle_post_feature(
         &q_res, fmt, content_type,
     )
     .await?;
-    let mut resp = Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, HeaderValue::from_static(content_type))
-        .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-        .body(Full::new(encoded))
-        .unwrap();
+    let mut resp = Response::new(Full::new(encoded));
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     crate::http::responses::attach_geo_headers(&mut resp, dst_bounds, Some(dst_epsg), false);
     Ok(resp)
 }

@@ -959,12 +959,12 @@ mod tests {
             readers
                 .entry(var.to_string())
                 .or_default()
-                .push("cogzilla-server/src/config.rs".to_string());
+                .push("cogzilla-api/src/config.rs".to_string());
         }
         readers
             .entry("COGZILLA_ZARR_CACHE_CONTROL_MAX_AGE".to_string())
             .or_default()
-            .push("cogzilla-server/src/config.rs".to_string());
+            .push("cogzilla-api/src/config.rs".to_string());
         for file in files {
             let content = std::fs::read_to_string(&file).unwrap();
             // Stop before `#[cfg(test)]` modules so test fixtures don't count as production readers.

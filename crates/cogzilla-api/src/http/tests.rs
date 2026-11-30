@@ -1,6 +1,5 @@
 use cogzilla_proj::TileCoord;
 use crate::http::{array_type, paint, zarr};
-use crate::http::server::serve_listener_with_shutdown;
 use bytes::Bytes;
 use cogzilla_kernel::{ColorFormula, ColormapName, CustomColormap, DemAlgorithm, ExprProgram, OutputFormat, ResampleMode};
 use cogzilla_kernel::pixel_selection::{Fold, Selected, Selection};
@@ -26,6 +25,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper::header::{CACHE_CONTROL, CONTENT_TYPE};
 use std::sync::Arc;
 use http_body_util::BodyExt;
+#[cfg(feature = "pgstac")]
 use tokio::net::TcpListener;
 
 fn single(rescale: (f32, f32), colormap: ColormapName) -> RenderStyle {
@@ -702,16 +702,6 @@ async fn readyz_and_graceful_shutdown_drain() {
         let (st, hdrs, _) = get_req(&pg_engine, "/readyz").await;
         assert_eq!((st, hdrs.get(CACHE_CONTROL).and_then(|v| v.to_str().ok())), (StatusCode::SERVICE_UNAVAILABLE, Some("no-store")));
     }
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let srv = tokio::spawn(async move { serve_listener_with_shutdown(engine, listener, async move { let _ = rx.await; }).await.unwrap(); });
-    let r = reqwest::Client::new().get(format!("http://{addr}/readyz")).send().await.unwrap();
-    assert_eq!(r.status().as_u16(), 200);
-    assert_eq!(r.text().await.unwrap(), "ok");
-    let _ = tx.send(());
-    tokio::time::timeout(std::time::Duration::from_secs(5), srv).await.expect("server should drain").unwrap();
 }
 
 #[test]

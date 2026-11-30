@@ -353,18 +353,19 @@ fn cached_resp_with_etag(
     let cc = cache_control_header().clone();
     if let Some(inm) = if_none_match && etag_hv.to_str().is_ok_and(|s| etag_matches(inm, s)) {
         engine.stats.http_304_not_modified.fetch_add(1, Ordering::Relaxed);
-        return Response::builder()
-            .status(StatusCode::NOT_MODIFIED)
-            .header(ETAG, etag_hv).header(CACHE_CONTROL, cc)
-            .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-            .body(super::super::RespBody::empty()).unwrap();
+        let mut resp = Response::new(super::super::RespBody::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        resp.headers_mut().insert(ETAG, etag_hv);
+        resp.headers_mut().insert(CACHE_CONTROL, cc);
+        resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+        return resp;
     }
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, HeaderValue::from_static(content_type))
-        .header(ETAG, etag_hv).header(CACHE_CONTROL, cc)
-        .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-        .body(super::super::RespBody::Full(Full::new(bytes))).unwrap()
+    let mut resp = Response::new(super::super::RespBody::Full(Full::new(bytes)));
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(ETAG, etag_hv);
+    resp.headers_mut().insert(CACHE_CONTROL, cc);
+    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp
 }
 
 #[allow(clippy::too_many_arguments)]

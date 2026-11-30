@@ -50,13 +50,14 @@ URL_VOCAB_PATTERNS = (
 )
 
 FRONTEND_CRATES = (
+    "cogzilla-api",
     "cogzilla-server",
     "cogzilla-lambda",
     "cogzilla-py",
     "cogzilla-wasm",
     "cogzilla-ml",
 )
-ALLOWED_FRONTEND_DEPS = frozenset({"cogzilla-tiler", "cogzilla-pgstac"})
+ALLOWED_FRONTEND_DEPS = frozenset({"cogzilla-api", "cogzilla-tiler", "cogzilla-pgstac"})
 
 FN_HEAD_RE = re.compile(
     r"(?m)^[ \t]*(?P<vis>pub(?:\s*\([^)]*\))?\s+)?"

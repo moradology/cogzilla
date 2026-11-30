@@ -1,0 +1,47 @@
+[package]
+name = "cogzilla-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "TiTiler-compatible HTTP API library for Cogzilla, shared by cogzilla-server, cogzilla-lambda, and embedders"
+
+[features]
+default = ["gpu", "pgstac"]
+gpu = ["dep:cogzilla-gpu", "cogzilla-tiler/gpu"]
+pgstac = ["dep:cogzilla-pgstac"]
+
+[dependencies]
+cogzilla-tiler = { path = "../cogzilla-tiler", default-features = false, features = ["native", "server-compat"] }
+cogzilla-raster = { path = "../cogzilla-raster" }
+cogzilla-tiff = { path = "../cogzilla-tiff" }
+cogzilla-codec = { path = "../cogzilla-codec" }
+cogzilla-proj = { path = "../cogzilla-proj" }
+cogzilla-tms = { path = "../cogzilla-tms" }
+cogzilla-kernel = { path = "../cogzilla-kernel" }
+cogzilla-io = { path = "../cogzilla-io" }
+cogzilla-zarr = { path = "../cogzilla-zarr" }
+cogzilla-zonal = { path = "../cogzilla-zonal" }
+cogzilla-pmtiles = { path = "../cogzilla-pmtiles" }
+cogzilla-catalog = { path = "../cogzilla-catalog" }
+cogzilla-pgstac = { path = "../cogzilla-pgstac", optional = true }
+cogzilla-gpu = { path = "../cogzilla-gpu", optional = true }
+thiserror.workspace = true
+bytes.workspace = true
+dashmap.workspace = true
+ahash.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+http-body-util.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+cogzilla-parquet = { path = "../cogzilla-parquet" }
+libdeflater.workspace = true
+
+[lints]
+workspace = true

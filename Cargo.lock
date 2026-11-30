@@ -442,6 +442,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "cogzilla-api"
+version = "0.14.0"
+dependencies = [
+ "ahash",
+ "bytes",
+ "cogzilla-catalog",
+ "cogzilla-codec",
+ "cogzilla-gpu",
+ "cogzilla-io",
+ "cogzilla-kernel",
+ "cogzilla-parquet",
+ "cogzilla-pgstac",
+ "cogzilla-pmtiles",
+ "cogzilla-proj",
+ "cogzilla-raster",
+ "cogzilla-tiff",
+ "cogzilla-tiler",
+ "cogzilla-tms",
+ "cogzilla-zarr",
+ "cogzilla-zonal",
+ "dashmap",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "libdeflater",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "cogzilla-catalog"
 version = "0.14.0"
 dependencies = [
@@ -551,7 +583,7 @@ name = "cogzilla-lambda"
 version = "0.14.0"
 dependencies = [
  "bytes",
- "cogzilla-server",
+ "cogzilla-api",
  "lambda_http",
  "tokio",
  "tracing",
@@ -661,9 +693,9 @@ version = "0.14.0"
 name = "cogzilla-server"
 version = "0.14.0"
 dependencies = [
- "ahash",
  "bytes",
  "clap",
+ "cogzilla-api",
  "cogzilla-catalog",
  "cogzilla-codec",
  "cogzilla-gpu",
@@ -676,11 +708,6 @@ dependencies = [
  "cogzilla-raster",
  "cogzilla-tiff",
  "cogzilla-tiler",
- "cogzilla-tms",
- "cogzilla-zarr",
- "cogzilla-zonal",
- "dashmap",
- "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -688,7 +715,6 @@ dependencies = [
  "mimalloc",
  "reqwest",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",
  "tracing",

@@ -146,7 +146,7 @@ fn resolve_request_id(headers: &hyper::HeaderMap) -> HeaderValue {
     for i in 0..8 { buf[7 - i] = HEX[((seed >> (i * 4)) & 0xF) as usize]; }
     buf[8] = b'-';
     for i in 0..12 { buf[20 - i] = HEX[((seq >> (i * 4)) & 0xF) as usize]; }
-    HeaderValue::from_bytes(&buf).expect("ASCII hex request id")
+    HeaderValue::from_bytes(&buf).unwrap_or_else(|_| HeaderValue::from_static("00000000-000000000000"))
 }
 
 fn append_vary_accept_encoding(headers: &mut hyper::HeaderMap) {

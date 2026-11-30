@@ -404,7 +404,15 @@ pub(super) async fn open_query_urls(
         })??;
         slots[idx] = Some(cog);
     }
-    Ok(slots.into_iter().map(|s| engine.store.with_nodata(&s.unwrap(), nodata)).collect())
+    slots
+        .into_iter()
+        .map(|s| {
+            let cog = s.ok_or_else(|| {
+                EngineError::Io(cogzilla_io::IoError::Fs(std::io::Error::other("missing opened COG slot")))
+            })?;
+            Ok(engine.store.with_nodata(&cog, nodata))
+        })
+        .collect()
 }
 
 #[cfg(test)]

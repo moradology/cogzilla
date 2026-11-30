@@ -8,7 +8,7 @@ use crate::api::statistics as core_stats;
 use cogzilla_tiler::zonal_ext::ZoneStreamOptions;
 use cogzilla_tiler::zonal_ext::zones as core_zones;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
-use hyper::{Response, StatusCode};
+use hyper::Response;
 
 use crate::engine::{EngineError, TileEngine};
 use crate::stats::PolygonMask;
@@ -26,12 +26,9 @@ pub(super) fn format_statistics_response(
     x_assets: Option<&[String]>,
 ) -> Resp {
     let (body, ct) = core_stats::format_statistics_payload(geojson, return_geometry, ndjson);
-    let mut resp = Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, HeaderValue::from_static(ct))
-        .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-        .body(RespBody::Full(http_body_util::Full::new(body)))
-        .unwrap();
+    let mut resp = Response::new(RespBody::Full(http_body_util::Full::new(body)));
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(ct));
+    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     if let Some(assets) = x_assets {
         crate::http::array_resolve::attach_x_assets(&mut resp, assets);
     }
@@ -117,22 +114,20 @@ where
     .await?
     {
         core_zones::ZonesStatsOutput::NdjsonStream { stream, x_assets } => {
-            let mut resp = Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson"))
-                .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-                .body(RespBody::Stream(StreamBody::new(stream)))
-                .unwrap();
+            let mut resp = Response::new(RespBody::Stream(StreamBody::new(stream)));
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/x-ndjson"));
+            resp.headers_mut()
+                .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             crate::http::array_resolve::attach_x_assets(&mut resp, &x_assets);
             Ok(resp)
         }
         core_zones::ZonesStatsOutput::GeoJson { body, x_assets } => {
-            let mut resp = Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, HeaderValue::from_static("application/geo+json"))
-                .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-                .body(RespBody::Full(http_body_util::Full::new(body)))
-                .unwrap();
+            let mut resp = Response::new(RespBody::Full(http_body_util::Full::new(body)));
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/geo+json"));
+            resp.headers_mut()
+                .insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
             crate::http::array_resolve::attach_x_assets(&mut resp, &x_assets);
             Ok(resp)
         }

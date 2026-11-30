@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use cogzilla_server::{Config, TileEngine, boot_engine, handle_bytes_request, is_binary_content_type};
+use cogzilla_api::{Config, TileEngine, boot_engine, handle_bytes_request, is_binary_content_type};
 use lambda_http::{
     Body, Error, Request, RequestExt, Response, request::RequestContext, run, service_fn,
 };
@@ -46,7 +46,7 @@ fn strip_stage_prefix(
     (uri.clone(), None)
 }
 
-/// Core AWS Lambda HTTP handler: translates `lambda_http::Request` into `cogzilla-server`'s
+/// Core AWS Lambda HTTP handler: translates `lambda_http::Request` into `cogzilla-api`'s
 /// shared `handle_bytes_request` and encodes binary image/raster payloads as `Body::Binary`
 /// (automatic `isBase64Encoded: true` for Function URLs, API Gateway v1/v2, and ALB).
 async fn lambda_handler(engine: Arc<TileEngine>, event: Request) -> Result<Response<Body>, Error> {

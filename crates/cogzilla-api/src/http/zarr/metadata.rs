@@ -8,7 +8,7 @@ use cogzilla_tiler::DatasetReader;
 use cogzilla_zarr::{ZarrError, select_variable};
 use http_body_util::Full;
 use hyper::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE, HeaderValue};
-use hyper::{Response, StatusCode};
+use hyper::Response;
 use serde_json::json;
 
 use crate::stats::build_map_html;
@@ -25,12 +25,10 @@ pub(super) fn require_tms(tms_id: &str) -> Result<&'static TmsDef, ZarrError> {
 }
 
 fn text_ok(body: String, content_type: &'static str) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, HeaderValue::from_static(content_type))
-        .header(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))
-        .body(Full::new(Bytes::from(body)))
-        .unwrap()
+    let mut resp = Response::new(Full::new(Bytes::from(body)));
+    resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp
 }
 
 pub(super) async fn handle_info(
