@@ -1,145 +1,52 @@
-# Two-tier block cache: behavior
+# Cache Architecture & Freshness
 
-> **Status: Implemented.** The two-tier block cache (`--disk-cache-dir`, `--disk-cache-mb`), LRU RAM eviction, compact `u8`/`u16` slabs, and remote source revalidation (`COGZILLA_CACHE_TTL_SECS`) are implemented on `main` (see [configuration.md](configuration.md)). The original v0.1.2 design proposal is preserved below for historical context.
+`cogzilla` runs a single shared process with explicit, bounded in-process caches across every storage and compute layer. This document describes the caches that actually exist on `main`, their tier names (matching [configuration.md](configuration.md) and [benchmarks.md](benchmarks.md)), sizing knobs, eviction rules, freshness semantics, and invalidation hooks.
 
-## Summary
+## Raster block & tile cache tiers
 
-Remote blocks would live in two places: decoded pixels in RAM (as now) and the original compressed
-bytes on local disk (new). A block evicted from RAM is still on disk, so the next request decodes it
-again locally instead of going back to S3. A block is only fully gone when the disk tier evicts it
-too.
+A tile or analytics request flows through four tiers before reaching upstream cloud storage:
 
-The disk tier is filled when a block is fetched, not when it is evicted from RAM. Eviction from RAM
-writes nothing.
+| Tier | Name / Struct | Holds | Default cap | Config knob(s) | Scope & persistence |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Tier 0** | Encoded-tile micro-cache (`TileCache`) | Final encoded HTTP tile payloads (`.png`, `.jpg`, `.webp`, `.tif`, `.npy`, `.f32`) + in-flight singleflight deduplication | `0 MiB` *(singleflight only, no retention)* | `--tile-cache-mb`, `COGZILLA_TILE_CACHE_MB` | Process RAM, LRU, cleared on restart |
+| **Tier 1** | Decoded block cache (`SingleflightBlockCache`) | Decoded COG blocks (`u8`/`u16` native compact slabs, `f32`/`f64` slabs) + singleflight deduplication | `256 MiB` | `--cache-mb`, `COGZILLA_CACHE_MB` | Process RAM, LRU, remote & local COGs |
+| **Tier 1.5** | Compressed-in-RAM block cache (`RawBlockCache`) | Raw compressed remote COG block bytes (`>= 2×` compression ratio) & unrequested IFD blocks bridged inside coalesced spans (`COGZILLA_RANGE_GAP_KB`) | `cache_mb / 2` in `CogStore` (`128 MiB` at default `256 MiB`; `32 MiB` in standalone `TilerContext::new`) | Derived from `--cache-mb` / `COGZILLA_CACHE_MB` | Process RAM, LRU, remote COGs only |
+| **Tier 2** | Persistent compressed-block disk cache (`DiskBlockCache`) | Raw compressed remote COG blocks as CRC32-checked `*.cgz` files keyed by `SHA-256(uri, ifd_idx, tile_idx)` | `0 MiB` *(disabled)* | `--disk-cache-dir` / `COGZILLA_DISK_CACHE_DIR`, `--disk-cache-mb` / `COGZILLA_DISK_CACHE_MB` | Local NVMe/disk, LRU, survives restarts, remote COGs only |
 
-## Today
+### Lookup flow on a remote COG block miss
 
-- One cache, in process memory, shared by all threads. `--cache-mb` caps it (default 512).
-- It holds decoded blocks. Every band is stored as `float32` whatever the source type, so a 1024 px
-  block costs 4 MiB per band.
-- Concurrent requests for the same missing block collapse into one fetch; the others wait for it.
-- When an insert pushes the cache over its cap, one thread removes entries until a quarter of the cap
-  has been freed. In v0.1.2 entries are removed in hash-map iteration order, with no recency
-  tracking, so a block used a millisecond ago is as likely to go as one untouched for an hour. On
-  `main` this is now least-recently-used: each insert and hit stamps the entry, and eviction removes
-  the oldest stamps first.
-- A remote miss fetches compressed bytes by range request (adjacent ranges within 32 KiB are merged,
-  up to 4 MiB per request), decodes them, and discards the compressed bytes.
-- Local files are memory-mapped. Their compressed bytes come from the OS page cache and are never
-  fetched over the network.
-- Nothing checks whether a remote file has changed. An opened file's header and blocks are served
-  from cache until evicted or the process restarts.
-- The cache is lost on restart.
+1. **Tier 0 (`TileCache`):** If `--tile-cache-mb > 0` and an exact parameter + validator key hits, return the encoded response bytes immediately. Even at `0 MiB`, concurrent identical tile requests collapse via singleflight so only one render runs.
+2. **Tier 1 (`SingleflightBlockCache`):** Look up the decoded block. Concurrent misses for the same `(cog_id, ifd_idx, tile_idx)` collapse into one leader; waiters receive the decoded slab directly.
+3. **Tier 1.5 (`RawBlockCache`):** On a Tier 1 miss, check compressed bytes in RAM. A hit decodes locally with zero network I/O and promotes into Tier 1.
+4. **Tier 2 (`DiskBlockCache`):** On a Tier 1.5 miss (when `--disk-cache-mb > 0`), check the in-memory disk index (zero syscalls on a miss) and read+verify the CRC32-checked `*.cgz` file on the blocking pool. On checksum/read error, the file is deleted and treated as a miss (fail-open).
+5. **Origin Range GET (`CogStore`):** Fetch the compressed bytes from HTTP/S3/GCS/Azure (coalescing nearby blocks within `COGZILLA_RANGE_GAP_KB`, default `32 KiB`, and optionally across concurrent requests via `COGZILLA_RANGE_COALESCE_MS`). Bridged unrequested blocks are stashed into Tier 1.5; fetched blocks are decoded into Tier 1, stashed into Tier 1.5 if compressible (`>= 2×`), and asynchronously queued to Tier 2 (never blocking the response).
 
-## Proposed
+Local COGs are memory-mapped (`mmap`) directly from the OS page cache, so they populate Tier 1 (decoded blocks) and skip Tier 1.5 and Tier 2.
 
-### Tiers
+## Complete inventory of process caches
 
-| | Tier 1: RAM | Tier 2: disk |
-|---|---|---|
-| Holds | Decoded blocks | Compressed byte ranges, exactly as fetched |
-| Size per 1024 px block | 4 MiB per band today | Under 1 MiB typically |
-| Cap | `--cache-mb` | `--disk-cache-mb` (0 or unset disables the tier) |
-| Shared across threads | Yes | Yes |
-| Survives restart | No | Yes |
-| Applies to | Remote and local sources | Remote sources only |
+Beyond the four COG block/tile tiers above, `cogzilla` maintains dedicated bounded caches for metadata, catalogs, Zarr, PMTiles, expressions, GPU VRAM, and pgSTAC:
 
-### What happens on a request
+| Subsystem | Cache(s) | Bound / TTL | Notes |
+| :--- | :--- | :--- | :--- |
+| **Open COG headers** | `CogStore` open-URI map (`cog_cache`) | `COGZILLA_MAX_OPEN_URIS` (default `4,096` LRU); `COGZILLA_CACHE_TTL_SECS` (default `5 s`) | Local files validate `stat(len, mtime, inode)` on every open; remote files revalidate conditionally (`If-None-Match` / `If-Modified-Since`) after TTL. |
+| **Auto-rescale sketches** | `AutoRescaleCache` | `4,096` cached sketches (singleflight) | Caches overview-backed `rescale=auto` / `p<lo>,p<hi>` percentile bounds per dataset + validator so tiles pay zero repeated overview reads. |
+| **STAC items** | `TileEngine::stac_cache` & `CatalogCaches` | `60 s` remote TTL; local `stat` check | Caches parsed STAC Item JSON documents by URI. |
+| **MosaicJSON** | `TileEngine::mosaicjson_cache` & `CatalogCaches` | Bounded in-process map with validator metadata | Caches parsed MosaicJSON documents and quadkey spatial indexes. |
+| **STAC-GeoParquet** | `TileEngine::geoparquet_cache` & `CatalogCaches` | `60 s` remote TTL; local `stat` check | Caches opened GeoParquet footers, RowGroup bounding boxes, and partition indexes. |
+| **Zarr** | `ZarrCaches` (`ZarrHierarchyCache`, `ZarrRefCache`, `ZarrRemoteChunkCache`, `ZarrShardIndexCache`) + `KerchunkParquetStore` caches | `ZarrHierarchyCache` (`COGZILLA_MAX_OPEN_URIS`, one slot per store + cached `ZarrGeo`/BVH tables); `ZarrRemoteChunkCache` `128 MiB`; `ZarrShardIndexCache` `16 MiB`; `ZarrRefCache` (immutable tags + TTL-bounded Icechunk branches); Kerchunk Parquet `256` footers / `32` RowGroups | Local Zarr stores validate root metadata `stat(len, mtime)` on open; remote stores revalidate via `HEAD` after `COGZILLA_CACHE_TTL_SECS`. |
+| **PMTiles (×3)** | `PmTilesArchiveCache`, `PmTilesLeafDirCache`, `PmTilesDecodedTileCache` | Archive header/root dir cache; `16 MiB` leaf-directory LRU + singleflight; `64 MiB` decoded-tile LRU + singleflight | Stores header/root dir, decompressed leaf directories, and decoded raster/terrain tiles with validator-folded ETags. |
+| **GPU VRAM slabs** | `GpuSlabCache` & `GpuMultiBandCache` (`cogzilla-tiler/src/gpu_backend`) | `256 MiB` default per cache (when `gpu` feature & hardware adapter active) | Keeps decoded single-band and multi-band `f32` slabs resident in GPU VRAM across tile requests to avoid repeated CPU→GPU uploads. |
+| **pgSTAC** | `cogzilla-pgstac` search & item-list TTL caches | `TITILER_PGSTAC_CACHE_TTL` (default `300 s`), `TITILER_PGSTAC_CACHE_MAXSIZE` (default `512`), `TITILER_PGSTAC_CACHE_DISABLE` | Caches compiled search queries and tile item lists per process. |
+| **Compiled expressions** | `band_request.rs` expression cache | `512` compiled bytecode programs | Avoids re-parsing/re-compiling repeated `expression=` query strings. |
 
-For each block a tile needs:
+## Freshness, ETags & HTTP `Cache-Control`
 
-1. **RAM hit.** Use the decoded block. No I/O, no decode.
-2. **RAM miss, disk hit.** Read the compressed bytes from disk, decode, insert into RAM.
-3. **RAM miss, disk miss.** Fetch from the source by range request, write the compressed bytes to
-   disk, decode, insert into RAM.
+- **Local files** (COGs, Zarr stores, STAC, GeoParquet) are checked via `stat(len, mtime[, inode])` on open; overwrites and appends take effect immediately, and deleted files return `404`.
+- **Remote HTTP/S3/GCS/Azure sources** remain warm with zero upstream metadata requests for `COGZILLA_CACHE_TTL_SECS` (default `5 s`; `0` revalidates every request). Once expired, origins with `ETag`/`Last-Modified` are conditionally revalidated (`304 Not Modified` renews the TTL without re-reading), and validator-less origins expire. Remote COG range GETs also check validators (`If-Match`) and invalidate+retry once on mid-read version change so a tile never mixes two file versions.
+- **Response headers:** Raster responses emit strong validator-folded `ETag` headers, honor `If-None-Match` (`304 Not Modified`), and send `Cache-Control: public, max-age=<N>` from `COGZILLA_CACHE_CONTROL_MAX_AGE` (default `3600`; `0` emits `no-cache`), with an optional `/zarr/*`-specific override `COGZILLA_CACHE_CONTROL_MAX_AGE_ZARR`.
 
-Singleflight covers steps 2 and 3 as it covers fetches today: one request does the work and the rest
-wait for its result.
+## Manual invalidation & observability
 
-The response does not wait for the disk write in step 3. The write is queued; if it fails or is
-dropped, the only consequence is a disk miss later.
-
-### Eviction
-
-- **From RAM:** drop the decoded block. No write, because the compressed copy is already on disk (or
-  was never eligible, for local files).
-- **From disk:** delete the bytes. The next request for that block goes to the source.
-- A block can be on disk without being in RAM. The reverse also happens: in RAM while its disk copy
-  has been evicted or its write was dropped.
-
-Both tiers evict by recency. RAM already does on `main` (see "Today").
-
-### Restart
-
-RAM starts empty. The disk tier is reused, so the first request for a previously seen block is a
-disk hit. Entries that fail validation on first use are deleted and refetched.
-
-### Source changes
-
-A disk entry records the source's `ETag` (or `Last-Modified` and length) from the response that
-produced it. When a file is opened after a restart, its header is fetched as usual and the validator
-compared; on a mismatch every disk entry for that file is discarded. This is stricter than today's
-in-memory behavior, which never revalidates, because a persistent cache can outlive a change by days.
-
-### Failures
-
-| Event | Behavior |
-|---|---|
-| Disk full or write error | Skip the write, count it, serve the request normally |
-| Read error or checksum mismatch | Delete the entry, treat as a disk miss, fetch from source |
-| Disk tier directory missing or unwritable at start | Log once, run with the tier disabled |
-| Source fetch fails | Unchanged: retry per `GDAL_HTTP_MAX_RETRY`, then return an error |
-
-The disk tier never makes a request fail that would have succeeded without it.
-
-### Observability
-
-`/stats` gains, alongside the existing counters: disk hits, disk misses, disk bytes used, disk
-evictions, and write and read errors. Existing `cache_hits` and `cache_misses` keep meaning tier 1.
-
-## Expected effect
-
-Estimates from the v0.1.2 S3 benchmark, not measurements.
-
-| Request | CPU per 1,000 tiles | Latency driver |
-|---|---|---|
-| RAM hit | 1.7 CPU-s (measured) | Resample and encode |
-| Disk hit | Between 1.7 and 13.2 CPU-s | Local read and decompression |
-| Source fetch | 13.2 CPU-s (measured) | Network round trips and transfer |
-
-- Workloads larger than RAM stop falling back to S3 on every eviction. In the benchmark that
-  fallback cut two workloads from about 3,000 requests per second to 47 and 13.5.
-- Restarts and deploys no longer start cold.
-- Repeat reads stop incurring S3 request charges.
-- No change for tiles never requested before, or for peak throughput when everything is in RAM.
-
-## Not in this proposal
-
-- **Storing decoded blocks on disk.** They are several times larger than the compressed bytes and
-  would have to be written at eviction time, when the server is already under memory pressure.
-- **Sharing the disk tier between processes or hosts.** One process owns its directory.
-
-## Zarr metadata caching & freshness (#387)
-
-Unlike COGs (which are effectively immutable), Zarr stores are routinely appended to or rewritten in place:
-
-- **One open-URI slot per store:** `COGZILLA_MAX_OPEN_URIS` (default `4,096`) bounds cached Zarr hierarchies by store prefix, not by chunk count (a 50,000-chunk store occupies one slot).
-- **Local stores:** Validated on every open via `stat(len, mtime)` of the root metadata file (`zarr.json`, `.zmetadata`, `.zgroup`, or `.zarray`), so overwrites and appends are visible immediately and deleted stores return `404`.
-- **Remote HTTP stores:** Cached under `COGZILLA_CACHE_TTL_SECS` (default `5` s). Within the TTL, warm reads issue zero metadata GETs; once elapsed, the server revalidates via `HEAD` (`ETag` / `Last-Modified` / `Content-Length`) and refreshes the hierarchy only when the validator changes.
-- **Validator-backed ETags & `Cache-Control`:** `/zarr/*` raster ETags fold in the store's current metadata validator, so a client revalidating with `If-None-Match` after an append receives `200 OK` with fresh bytes rather than a stale `304`. `/zarr/*` inherits `COGZILLA_CACHE_CONTROL_MAX_AGE` (default `3600` s) unless overridden via `COGZILLA_CACHE_CONTROL_MAX_AGE_ZARR` (e.g. `60` s for actively appended stores).
-- **Manual flush:** `POST /admin/clear-cache` synchronously clears the Zarr hierarchy cache alongside the COG, STAC, MosaicJSON, and pgSTAC caches.
-- **Caching rendered tiles.** That is a CDN's job.
-
-## Related, separate change
-
-Caching RAM blocks in their source type instead of `float32` would hold about four times as much
-`uint8` imagery and twice as much `uint16` in the same memory. It is independent of the disk tier
-and smaller in scope.
-
-## Open questions
-
-- Read path: plain positioned reads on a blocking thread pool, or `mmap`. Reads are simpler to bound
-  and to handle errors for; `mmap` faults would stall async worker threads.
-- Granularity: one disk entry per block, or per merged range as fetched.
-- How much of the measured 13.2 CPU-s is decompression. That decides how close a disk hit gets to a
-  RAM hit, and should be measured before building this.
+- **`POST /admin/clear-cache`**: Synchronously flushes open-URI headers, Tier 1 (`SingleflightBlockCache`), Tier 1.5 (`RawBlockCache`), Tier 0 (`TileCache`), `AutoRescaleCache`, GPU VRAM slab caches, STAC, MosaicJSON, Zarr caches, PMTiles caches, and pgSTAC TTL caches. Protect this endpoint in production by setting `COGZILLA_ADMIN_TOKEN` (enforces `Authorization: Bearer <token>` or `X-Admin-Token: <token>` in constant time).
+- **`GET /stats` & `GET /metrics`**: Expose live JSON and Prometheus hit/miss/byte/eviction counters for Tier 0, Tier 1, Tier 1.5, Tier 2 disk cache, Zarr, PMTiles, GPU slabs, and pgSTAC caches.
