@@ -9,7 +9,7 @@ mod common;
 use std::path::Path;
 
 use common::{
-    TempDir, fixture, get, get_ok_json, post_json, test_engine, write_tiled_f32_cog,
+    TempDir, get, get_ok_json, post_json, test_engine, write_stac_item_json, write_tiled_f32_cog,
     write_zarr_v3_array_raw, write_zarr_v3_coord_f64, write_zarr_v3_group,
 };
 
@@ -43,12 +43,22 @@ fn write_multiscale_zarr_v3(dir: &Path, origin_lon: f64, origin_lat: f64, px_deg
 
 #[tokio::test]
 async fn cog_profile_matches_geodesic_truth_bilinear_parity_and_semicolon_expr() {
-    let b4_path = fixture("landsat_c2_B4.tif");
-    if !b4_path.exists() {
-        eprintln!("skipping: landsat_c2_B4.tif missing");
-        return;
-    }
-    let url = b4_path.canonicalize().unwrap().to_string_lossy().to_string();
+    let tmp = TempDir::new("732_cog_profile");
+    let b4_path = tmp.join("synth_b4.tif");
+    write_tiled_f32_cog(
+        &b4_path,
+        256,
+        256,
+        64,
+        64,
+        -122.6,
+        37.9,
+        0.0003,
+        0.0003,
+        |x, y| 7000.0 + (x as f32) * 20.0 + (y as f32) * 15.0,
+        None,
+    );
+    let url = b4_path.to_string_lossy().to_string();
     let engine = test_engine();
     let bounds_json = get_ok_json(&engine, &format!("/cog/bounds?url={url}")).await;
     let b = bounds_json["bounds"].as_array().unwrap();
@@ -243,29 +253,31 @@ async fn stac_mosaicjson_zarr_multilinestring_404_and_405_contracts() {
     );
 
     // 3. STAC MultiLineString with part_breaks + band expression + 404 OOB
-    let stac_path = fixture("landsat_c2_stac.json");
-    if stac_path.exists() {
-        let s_url = stac_path.canonicalize().unwrap().to_string_lossy().to_string();
-        let sb = get_ok_json(&engine, &format!("/stac/bounds?url={s_url}")).await;
-        let sb = sb["bounds"].as_array().unwrap();
-        let cx = 0.5 * (sb[0].as_f64().unwrap() + sb[2].as_f64().unwrap());
-        let cy = 0.5 * (sb[1].as_f64().unwrap() + sb[3].as_f64().unwrap());
+    let (stac_green, stac_red) = (tmp.join("stac_green.tif"), tmp.join("stac_red.tif"));
+    write_tiled_f32_cog(&stac_green, 128, 128, 32, 32, -122.5, 47.5, 0.5 / 128.0, 0.5 / 128.0, |x, y| 12_000.0 + (x + y) as f32 * 10.0, None);
+    write_tiled_f32_cog(&stac_red, 128, 128, 32, 32, -122.5, 47.5, 0.5 / 128.0, 0.5 / 128.0, |x, y| 8_000.0 + (x + y) as f32 * 5.0, None);
+    let stac_path = tmp.join("synth_stac.json");
+    write_stac_item_json(&stac_path, "synth-732", [-122.5, 47.0, -122.0, 47.5], &[("green", &stac_green), ("red", &stac_red)]);
+    let s_url = stac_path.to_string_lossy().to_string();
+    let sb = get_ok_json(&engine, &format!("/stac/bounds?url={s_url}")).await;
+    let sb = sb["bounds"].as_array().unwrap();
+    let cx = 0.5 * (sb[0].as_f64().unwrap() + sb[2].as_f64().unwrap());
+    let cy = 0.5 * (sb[1].as_f64().unwrap() + sb[3].as_f64().unwrap());
 
-        let (st_stac, r_stac) = post_json(
-            &engine, &format!("/stac/profile?url={s_url}&assets=green&assets=red&expression=(green-red)/(green%2Bred)&samples=32"),
-            &json!({ "type": "MultiLineString", "coordinates": [[[cx - 0.05, cy], [cx, cy]], [[cx, cy + 0.03], [cx + 0.05, cy + 0.03]]] }),
-        ).await;
-        assert_eq!(st_stac, StatusCode::OK, "stac MultiLineString failed: {r_stac}");
-        assert_eq!(r_stac["part_breaks"].as_array().unwrap().len(), 2);
-        assert_eq!(r_stac["part_breaks"][0].as_u64(), Some(0));
-        assert!(r_stac["part_breaks"][1].as_u64().unwrap() > 1);
-        assert_eq!(r_stac["values"].as_array().unwrap().len(), 32);
+    let (st_stac, r_stac) = post_json(
+        &engine, &format!("/stac/profile?url={s_url}&assets=green&assets=red&expression=(green-red)/(green%2Bred)&samples=32"),
+        &json!({ "type": "MultiLineString", "coordinates": [[[cx - 0.05, cy], [cx, cy]], [[cx, cy + 0.03], [cx + 0.05, cy + 0.03]]] }),
+    ).await;
+    assert_eq!(st_stac, StatusCode::OK, "stac MultiLineString failed: {r_stac}");
+    assert_eq!(r_stac["part_breaks"].as_array().unwrap().len(), 2);
+    assert_eq!(r_stac["part_breaks"][0].as_u64(), Some(0));
+    assert!(r_stac["part_breaks"][1].as_u64().unwrap() > 1);
+    assert_eq!(r_stac["values"].as_array().unwrap().len(), 32);
 
-        assert_eq!(
-            post_json(&engine, &format!("/stac/profile?url={s_url}&assets=red"), &json!({ "type": "LineString", "coordinates": [[0.0, 0.0], [1.0, 0.0]] })).await.0,
-            StatusCode::NOT_FOUND
-        );
-    }
+    assert_eq!(
+        post_json(&engine, &format!("/stac/profile?url={s_url}&assets=red"), &json!({ "type": "LineString", "coordinates": [[0.0, 0.0], [1.0, 0.0]] })).await.0,
+        StatusCode::NOT_FOUND
+    );
 
     // 4. 405 Method Not Allowed + Allow: POST on GET /*/profile across all 4 families
     let a_url = tif_a.to_string_lossy().to_string();

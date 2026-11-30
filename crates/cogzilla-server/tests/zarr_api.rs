@@ -11,9 +11,9 @@ use std::sync::atomic::Ordering;
 use bytes::Bytes;
 use cogzilla_server::engine::TileEngine;
 use common::{
-    MockHttpRangeServer, TempDir, decode_npy_f32, decode_png_rgba, get, get_hdrs, get_json,
-    get_ok_json, post_json, post_json_raw, send, test_engine, write_zarr_v3_array_raw,
-    write_zarr_v3_group, zarr_fixtures_dir,
+    GeoTiffBuilder, MockHttpRangeServer, TempDir, decode_npy_f32, decode_png_rgba, get, get_hdrs,
+    get_json, get_ok_json, post_json, post_json_raw, send, test_engine, write_zarr_v3_array_raw,
+    write_zarr_v3_coord_f64, write_zarr_v3_f32_4326, write_zarr_v3_group,
 };
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -252,12 +252,138 @@ fn write_v3_raster_store(
     }
 }
 
+/// Build a consolidated Zarr v3 2D float32 store (optionally declaring `sharding_indexed`).
+fn write_synth_v3_consolidated(root: &Path, var_name: &str, sharded: bool) {
+    let (w, h) = (128usize, 128usize);
+    let (lon0, lat0, lon1, lat1) = (-122.5f64, 37.5f64, -122.0f64, 38.0f64);
+    let dx = (lon1 - lon0) / w as f64;
+    let dy = (lat1 - lat0) / h as f64;
+    let xs: Vec<f64> = (0..w).map(|i| lon0 + (i as f64 + 0.5) * dx).collect();
+    let ys: Vec<f64> = (0..h).map(|i| lat1 - (i as f64 + 0.5) * dy).collect();
+
+    std::fs::create_dir_all(root).unwrap();
+    write_v3_array_f64(root, "x", &[w], &["x"], json!({"axis": "X", "units": "degrees_east"}), &xs);
+    write_v3_array_f64(root, "y", &[h], &["y"], json!({"axis": "Y", "units": "degrees_north"}), &ys);
+
+    let codecs = if sharded {
+        json!([{
+            "name": "sharding_indexed",
+            "configuration": {
+                "chunk_shape": [32, 32],
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "index_codecs": [
+                    {"name": "bytes", "configuration": {"endian": "little"}},
+                    {"name": "crc32c"}
+                ],
+                "index_location": "end"
+            }
+        }])
+    } else {
+        json!([{"name": "bytes", "configuration": {"endian": "little"}}])
+    };
+    let var_meta = json!({
+        "zarr_format": 3,
+        "node_type": "array",
+        "shape": [h, w],
+        "data_type": "float32",
+        "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [h, w]}},
+        "chunk_key_encoding": {"name": "default", "configuration": {"separator": "/"}},
+        "fill_value": "NaN",
+        "codecs": codecs,
+        "dimension_names": ["y", "x"],
+        "attributes": {
+            "_ARRAY_DIMENSIONS": ["y", "x"],
+            "crs": "EPSG:4326",
+            "transform": [dx, 0.0, lon0, 0.0, -dy, lat1]
+        }
+    });
+    let var_dir = root.join(var_name);
+    std::fs::create_dir_all(var_dir.join("c/0")).unwrap();
+    std::fs::write(var_dir.join("zarr.json"), serde_json::to_vec(&var_meta).unwrap()).unwrap();
+    if !sharded {
+        let vals: Vec<f32> = (0..h)
+            .flat_map(|r| (0..w).map(move |c| 100.0 + (r as f32) * 3.0 + (c as f32) * 3.0))
+            .collect();
+        std::fs::write(var_dir.join("c/0/0"), f32_le(&vals)).unwrap();
+    }
+
+    let mut cons = serde_json::Map::new();
+    for name in ["x", "y"] {
+        let m: Value = serde_json::from_slice(&std::fs::read(root.join(name).join("zarr.json")).unwrap()).unwrap();
+        cons.insert(name.into(), m);
+    }
+    cons.insert(var_name.into(), var_meta);
+    let root_meta = json!({
+        "zarr_format": 3,
+        "node_type": "group",
+        "attributes": {"Conventions": "CF-1.8"},
+        "consolidated_metadata": {"kind": "inline", "must_understand": false, "metadata": cons}
+    });
+    std::fs::write(root.join("zarr.json"), serde_json::to_vec(&root_meta).unwrap()).unwrap();
+}
+
 #[tokio::test]
 async fn zarr_metadata_routes_answer_for_v2_v3_sharded_and_3d_time() {
-    let Some(dir) = zarr_fixtures_dir() else {
-        eprintln!("skipping: benches/fixtures/zarr not generated");
-        return;
-    };
+    let tmp = TempDir::new("zarr_meta_routes");
+    let dir = tmp.path();
+
+    // 1. v2_consolidated.zarr
+    {
+        let (w, h) = (128usize, 128usize);
+        let xs: Vec<f64> = (0..w).map(|i| -122.5 + (i as f64 + 0.5) * (0.5 / w as f64)).collect();
+        let ys: Vec<f64> = (0..h).map(|i| 38.0 - (i as f64 + 0.5) * (0.5 / h as f64)).collect();
+        let vals: Vec<f32> = (0..h * w).map(|i| 100.0 + (i % 128) as f32 * 5.0).collect();
+        write_v2_zarr(
+            &dir.join("v2_consolidated.zarr"),
+            json!({
+                ".zgroup": {"zarr_format": 2},
+                ".zattrs": {"Conventions": "CF-1.8"},
+                "x/.zarray": v2_arr(&[w], &[w], "<f8", json!("NaN")),
+                "x/.zattrs": {"_ARRAY_DIMENSIONS": ["x"], "units": "degrees_east"},
+                "y/.zarray": v2_arr(&[h], &[h], "<f8", json!("NaN")),
+                "y/.zattrs": {"_ARRAY_DIMENSIONS": ["y"], "units": "degrees_north"},
+                "temp/.zarray": v2_arr(&[h, w], &[h, w], "<f4", json!("NaN")),
+                "temp/.zattrs": {"_ARRAY_DIMENSIONS": ["y", "x"]}
+            }),
+            &[("x/0", f64_le(&xs)), ("y/0", f64_le(&ys)), ("temp/0.0", f32_le(&vals))],
+        );
+    }
+    // 2. v3_consolidated.zarr & v3_sharded.zarr
+    write_synth_v3_consolidated(&dir.join("v3_consolidated.zarr"), "temp", false);
+    write_synth_v3_consolidated(&dir.join("v3_sharded.zarr"), "data", true);
+
+    // 3. time_3d_noleap.zarr
+    {
+        let root = dir.join("time_3d_noleap.zarr");
+        write_zarr_v3_group(&root, json!({"Conventions": "CF-1.8"}));
+        let xs = [-122.4, -122.3, -122.2, -122.1];
+        let ys = [37.9, 37.8, 37.7, 37.6];
+        let times = [0.0f64, 31.0, 59.0];
+        write_v3_array_f64(&root, "x", &[4], &["x"], json!({"units": "degrees_east"}), &xs);
+        write_v3_array_f64(&root, "y", &[4], &["y"], json!({"units": "degrees_north"}), &ys);
+        write_v3_array_f64(
+            &root,
+            "time",
+            &[3],
+            &["time"],
+            json!({"units": "days since 2000-01-01", "calendar": "noleap"}),
+            &times,
+        );
+        let data = vec![10.0f32; 3 * 4 * 4];
+        write_v3_array_f32(&root, "temp", &[3, 4, 4], &["time", "y", "x"], json!({}), &data);
+    }
+
+    // 4. irregular_coords.zarr
+    {
+        let root = dir.join("irregular_coords.zarr");
+        write_zarr_v3_group(&root, json!({"Conventions": "CF-1.8"}));
+        let xs = [-122.5, -122.4, -122.2, -121.8];
+        let ys = [38.0, 37.9, 37.7, 37.3];
+        write_v3_array_f64(&root, "x", &[4], &["x"], json!({"units": "degrees_east"}), &xs);
+        write_v3_array_f64(&root, "y", &[4], &["y"], json!({"units": "degrees_north"}), &ys);
+        write_v3_array_f32(&root, "temp", &[4, 4], &["y", "x"], json!({}), &[1.0f32; 16]);
+    }
+
     let engine = test_engine();
 
     for (store_name, var_name, expected_ver, expected_sharded) in [
@@ -299,10 +425,90 @@ async fn zarr_metadata_routes_answer_for_v2_v3_sharded_and_3d_time() {
 
 #[tokio::test]
 async fn zarr_raster_routes_and_geotiff_twin_http_tile_parity() {
-    let Some(dir) = zarr_fixtures_dir() else {
-        eprintln!("skipping: benches/fixtures/zarr not generated");
-        return;
-    };
+    let fixtures_tmp = TempDir::new("zarr_raster_twin");
+    let dir = fixtures_tmp.path();
+
+    // Synthesize byte-identical EPSG:3857 GeoTIFF + Zarr v3 twin covering SF Bay (tile 10/163/395, WorldCRS84Quad/8/81/74, etc.).
+    let (w, h) = (128u32, 128u32);
+    let merc_bounds = [-13_700_000.0f64, 4_430_000.0, -13_550_000.0, 4_620_000.0];
+    let (mx0, my0, mx1, my1) = (merc_bounds[0], merc_bounds[1], merc_bounds[2], merc_bounds[3]);
+    let dx = (mx1 - mx0) / f64::from(w);
+    let dy = (my1 - my0) / f64::from(h);
+    let val_fn = |gx: u32, gy: u32| 100.0 + (gy as f32) * 3.0 + (gx as f32) * 3.0;
+    let tif_vals: Vec<f32> = (0..h).flat_map(|gy| (0..w).map(move |gx| val_fn(gx, gy))).collect();
+    GeoTiffBuilder::new(w, h)
+        .geo_bbox(3857, merc_bounds)
+        .nodata("NaN")
+        .pixels_f32(&tif_vals)
+        .write(&dir.join("geotiff_twin.tif"));
+    {
+        let zdir = dir.join("geotiff_twin.zarr");
+        write_zarr_v3_group(&zdir, json!({"Conventions": "CF-1.8"}));
+        let sdir = zdir.join("spatial_ref");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(
+            sdir.join("zarr.json"),
+            json!({
+                "zarr_format": 3, "node_type": "array", "shape": [], "data_type": "int64",
+                "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": []}},
+                "chunk_key_encoding": {"name": "default"},
+                "codecs": [{"name": "bytes", "configuration": {"endian": "little"}}],
+                "fill_value": 0,
+                "attributes": {
+                    "crs_wkt": "PROJCS[\"WGS 84 / Pseudo-Mercator\",AUTHORITY[\"EPSG\",\"3857\"]]",
+                    "spatial_ref": "PROJCS[\"WGS 84 / Pseudo-Mercator\",AUTHORITY[\"EPSG\",\"3857\"]]"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let xs: Vec<f64> = (0..w).map(|i| mx0 + (i as f64 + 0.5) * dx).collect();
+        let ys: Vec<f64> = (0..h).map(|i| my1 - (i as f64 + 0.5) * dy).collect();
+        write_zarr_v3_coord_f64(&zdir, "x", "x", &xs, Some("m"));
+        write_zarr_v3_coord_f64(&zdir, "y", "y", &ys, Some("m"));
+        write_zarr_v3_array_raw(
+            &zdir,
+            "data",
+            &[h as usize, w as usize],
+            "float32",
+            &["y", "x"],
+            json!("NaN"),
+            Some(json!({"grid_mapping": "spatial_ref"})),
+            &f32_le(&tif_vals),
+        );
+    }
+
+    // Synthesize 2-level OME-Zarr multiscale store over SF Bay.
+    let (lon0, lon1, lat1) = (-123.0f64, -122.0f64, 38.0f64);
+    let px_w = (lon1 - lon0) / f64::from(w);
+    let ms_dir = dir.join("multiscale.zarr");
+    write_zarr_v3_group(
+        &ms_dir,
+        json!({"multiscales": [{"name": "temp", "datasets": [{"path": "0"}, {"path": "1"}]}]}),
+    );
+    for (lvl, dim, scale) in [("0", 128u32, px_w), ("1", 32u32, px_w * 4.0)] {
+        let g = ms_dir.join(lvl);
+        write_zarr_v3_group(&g, json!({}));
+        let vals: Vec<f32> = (0..dim).flat_map(|r| (0..dim).map(move |c| 100.0 + (r + c) as f32 * 4.0)).collect();
+        write_zarr_v3_array_raw(
+            &g,
+            "temp",
+            &[dim as usize, dim as usize],
+            "float32",
+            &["y", "x"],
+            json!("NaN"),
+            Some(json!({"crs": "EPSG:4326", "transform": [scale, 0.0, lon0, 0.0, -scale, lat1]})),
+            &f32_le(&vals),
+        );
+        let xs: Vec<f64> = (0..dim).map(|i| lon0 + (i as f64 + 0.5) * scale).collect();
+        let ys: Vec<f64> = (0..dim).map(|i| lat1 - (i as f64 + 0.5) * scale).collect();
+        write_zarr_v3_coord_f64(&g, "x", "x", &xs, Some("degrees_east"));
+        write_zarr_v3_coord_f64(&g, "y", "y", &ys, Some("degrees_north"));
+    }
+
+    // Synthesize v3_consolidated.zarr for freshness / ETag invalidation checks.
+    write_synth_v3_consolidated(&dir.join("v3_consolidated.zarr"), "temp", false);
+
     let engine = test_engine();
     let zarr_url = dir.join("geotiff_twin.zarr").to_string_lossy().to_string();
     let tif_url = dir.join("geotiff_twin.tif").to_string_lossy().to_string();
@@ -427,12 +633,16 @@ async fn zarr_raster_routes_and_geotiff_twin_http_tile_parity() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn zarr_tile_cache_coalesces_concurrent_requests() {
-    let Some(dir) = zarr_fixtures_dir() else { return };
+    let tmp = TempDir::new("zarr_coalesce");
+    let zarr_dir = tmp.join("geotiff_twin.zarr");
+    write_zarr_v3_f32_4326(&zarr_dir, "temp", 128, 128, 64, 64, -122.5, 38.0, 0.5 / 128.0, 0.5 / 128.0, |gx, gy| {
+        100.0 + (gy as f32) * 3.0 + (gx as f32) * 3.0
+    });
     let engine = Arc::new(
         TileEngine::new(64 * 1024 * 1024)
             .with_aimd(cogzilla_server::aimd::AimdLimiter::new(false, 64, 1, 64, 1000)),
     );
-    let zarr_url = dir.join("geotiff_twin.zarr").to_string_lossy().to_string();
+    let zarr_url = zarr_dir.to_string_lossy().to_string();
     let uri = format!("/zarr/tiles/WebMercatorQuad/10/163/395.png?url={zarr_url}&rescale=100,900&colormap_name=viridis&resampling=bilinear");
 
     let barrier = Arc::new(tokio::sync::Barrier::new(32));

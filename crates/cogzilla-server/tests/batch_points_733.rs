@@ -6,8 +6,8 @@
 mod common;
 
 use common::{
-    TempDir, fixture, get, get_ok_json, post_json, test_engine, write_tiled_f32_cog,
-    write_zarr_v3_f32_4326,
+    GeoTiffBuilder, TempDir, get, get_ok_json, post_json, test_engine, write_stac_item_json,
+    write_tiled_f32_cog, write_zarr_v3_f32_4326,
 };
 
 use cogzilla_kernel::ResampleMode;
@@ -30,12 +30,31 @@ fn morton2d_interleaves_bits_and_preserves_2d_locality() {
 
 #[tokio::test]
 async fn cog_batch_points_matches_single_point_across_blocks_and_geojson_schemas() {
-    let b4_path = fixture("landsat_c2_B4.tif");
-    if !b4_path.exists() {
-        eprintln!("skipping: landsat_c2_B4.tif missing");
-        return;
+    let tmp = TempDir::new("733_cog_batch");
+    let b4_path = tmp.join("synth_b4.tif");
+    let mut tiles = Vec::with_capacity(64);
+    for ty in 0..8u32 {
+        for tx in 0..8u32 {
+            let mut tile = Vec::with_capacity(32 * 32 * 2);
+            for py in 0..32u32 {
+                for px in 0..32u32 {
+                    let gx = tx * 32 + px;
+                    let gy = ty * 32 + py;
+                    let v = (7000 + gx * 40 + gy * 30) as u16;
+                    tile.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            tiles.push(tile);
+        }
     }
-    let url = b4_path.canonicalize().unwrap().to_string_lossy().to_string();
+    GeoTiffBuilder::new(256, 256)
+        .bps(16)
+        .tiled(32, 32)
+        .geo_4326_bbox([-122.8, 37.5, -122.4, 37.9])
+        .gdal_metadata(r#"<GDALMetadata><Item name="SCALE" sample="0" role="scale">0.0001</Item><Item name="OFFSET" sample="0" role="offset">-0.1</Item></GDALMetadata>"#)
+        .tiles_bytes(tiles)
+        .write(&b4_path);
+    let url = b4_path.to_string_lossy().to_string();
     let engine = test_engine();
 
     let bounds_json = get_ok_json(&engine, &format!("/cog/bounds?url={url}")).await;
@@ -99,16 +118,57 @@ async fn cog_batch_points_matches_single_point_across_blocks_and_geojson_schemas
 
 #[tokio::test]
 async fn planar_rgb_dedups_band_blocks_and_wide_dtypes_preserve_f64_precision() {
-    let planar_path = fixture("parity_corpus/layout_rgb_planar_f32.tif");
-    let f64_path = fixture("parity_corpus/dtype_float64.tif");
-    let i32_path = fixture("parity_corpus/dtype_int32.tif");
-    if !planar_path.exists() || !f64_path.exists() || !i32_path.exists() {
-        eprintln!("skipping: parity_corpus planar/wide-dtype fixtures missing");
-        return;
+    let tmp = TempDir::new("733_planar_wide");
+    let bbox = [-122.5, 37.5, -122.1, 37.9];
+
+    let planar_path = tmp.join("layout_rgb_planar_f32.tif");
+    let mut planar_tiles = Vec::with_capacity(48);
+    for band in 0..3u32 {
+        let base = (band + 1) as f32 * 100.0;
+        for ty in 0..4u32 {
+            for tx in 0..4u32 {
+                let mut tile = Vec::with_capacity(16 * 16 * 4);
+                for py in 0..16u32 {
+                    for px in 0..16u32 {
+                        let gx = tx * 16 + px;
+                        let gy = ty * 16 + py;
+                        let v = base + gx as f32 + gy as f32 * 0.1;
+                        tile.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                planar_tiles.push(tile);
+            }
+        }
     }
+    GeoTiffBuilder::new(64, 64)
+        .bands(3)
+        .bps(32)
+        .sample_format(3)
+        .photometric(2)
+        .planar(2)
+        .tiled(16, 16)
+        .geo_4326_bbox(bbox)
+        .tiles_bytes(planar_tiles)
+        .write(&planar_path);
+
+    let f64_path = tmp.join("dtype_float64.tif");
+    let f64_vals: Vec<f64> = (0..32 * 32)
+        .map(|i| 12_345_678_901.234_568 + (i as f64) * 0.125)
+        .collect();
+    GeoTiffBuilder::new(32, 32)
+        .geo_4326_bbox(bbox)
+        .pixels_f64(&f64_vals)
+        .write(&f64_path);
+
+    let i32_path = tmp.join("dtype_int32.tif");
+    let i32_vals: Vec<i32> = (0..32 * 32).map(|i| 16_777_217 + i).collect();
+    GeoTiffBuilder::new(32, 32)
+        .geo_4326_bbox(bbox)
+        .pixels_i32(&i32_vals)
+        .write(&i32_path);
 
     let engine = test_engine();
-    let p_url = planar_path.canonicalize().unwrap().to_string_lossy().to_string();
+    let p_url = planar_path.to_string_lossy().to_string();
     let cog = engine.store.open_uri(&p_url).await.unwrap();
     let pb = get_ok_json(&engine, &format!("/cog/bounds?url={p_url}")).await;
     let b: Vec<f64> = pb["bounds"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
@@ -228,23 +288,26 @@ async fn stac_mosaicjson_zarr_and_coord_crs_work_end_to_end() {
     assert!((r_gj_crs["values"][0][0].as_f64().unwrap() - z0).abs() < 1e-6);
 
     // 3. STAC multi-asset NDVI batch points
-    let stac_path = fixture("landsat_c2_stac.json");
-    if stac_path.exists() {
-        let s_url = stac_path.canonicalize().unwrap().to_string_lossy().to_string();
-        let sb = get_ok_json(&engine, &format!("/stac/bounds?url={s_url}")).await;
-        let sb = sb["bounds"].as_array().unwrap();
-        let cx = 0.5 * (sb[0].as_f64().unwrap() + sb[2].as_f64().unwrap());
-        let cy = 0.5 * (sb[1].as_f64().unwrap() + sb[3].as_f64().unwrap());
-        let (st_stac, r_stac) = post_json(
-            &engine,
-            &format!("/stac/points?url={s_url}&assets=green&assets=red&expression=(green-red)/(green%2Bred)&resampling=nearest"),
-            &json!({ "coordinates": [[cx, cy], [cx + 0.01, cy + 0.01]] }),
-        ).await;
-        assert_eq!(st_stac, StatusCode::OK, "stac points failed: {r_stac}");
-        assert_eq!(r_stac["band_names"], json!(["b1"]));
-        let nd = r_stac["values"][0][0].as_f64().unwrap();
-        assert!((-1.0..=1.0).contains(&nd), "unexpected normalized difference {nd}");
-    }
+    let stac_green = tmp.join("stac_green.tif");
+    let stac_red = tmp.join("stac_red.tif");
+    write_tiled_f32_cog(&stac_green, 64, 64, 16, 16, -122.5, 38.0, 0.005, 0.005, |x, y| 12_000.0 + (x + y) as f32 * 10.0, None);
+    write_tiled_f32_cog(&stac_red, 64, 64, 16, 16, -122.5, 38.0, 0.005, 0.005, |x, y| 8_000.0 + (x + y) as f32 * 5.0, None);
+    let stac_path = tmp.join("synth_stac.json");
+    write_stac_item_json(&stac_path, "synth-stac", [-122.5, 37.68, -122.18, 38.0], &[("green", &stac_green), ("red", &stac_red)]);
+    let s_url = stac_path.to_string_lossy().to_string();
+    let sb = get_ok_json(&engine, &format!("/stac/bounds?url={s_url}")).await;
+    let sb = sb["bounds"].as_array().unwrap();
+    let cx = 0.5 * (sb[0].as_f64().unwrap() + sb[2].as_f64().unwrap());
+    let cy = 0.5 * (sb[1].as_f64().unwrap() + sb[3].as_f64().unwrap());
+    let (st_stac, r_stac) = post_json(
+        &engine,
+        &format!("/stac/points?url={s_url}&assets=green&assets=red&expression=(green-red)/(green%2Bred)&resampling=nearest"),
+        &json!({ "coordinates": [[cx, cy], [cx + 0.01, cy + 0.01]] }),
+    ).await;
+    assert_eq!(st_stac, StatusCode::OK, "stac points failed: {r_stac}");
+    assert_eq!(r_stac["band_names"], json!(["b1"]));
+    let nd = r_stac["values"][0][0].as_f64().unwrap();
+    assert!((-1.0..=1.0).contains(&nd), "unexpected normalized difference {nd}");
 }
 
 #[tokio::test]

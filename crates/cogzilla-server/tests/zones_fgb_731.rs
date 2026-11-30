@@ -5,14 +5,13 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use common::{
-    TempDir, fixture, fixture_str, get_json, get_ok_json, post_json, send, spawn_range_server,
-    test_engine,
+    GeoTiffBuilder, TempDir, get_json, get_ok_json, post_json, send, spawn_range_server,
+    test_engine, write_stac_item_json, write_tiled_f32_cog, write_zarr_v3_f32_4326,
 };
 use cogzilla_io::zones::{ColumnType, ZoneValue, test_fgb_builder::build_polygon_fgb};
 use cogzilla_server::http::{handle_request, serve_listener_with_shutdown};
@@ -27,13 +26,23 @@ fn rect_ring(b: [f64; 4]) -> Vec<[f64; 2]> {
 
 #[tokio::test]
 async fn fgb_rtree_prunes_10k_zones_matches_post_stats_and_streams_ndjson() {
-    let b4 = fixture_str("landsat_c2_B4.tif");
-    if !Path::new(&b4).exists() {
-        eprintln!("skipping: landsat_c2_B4.tif missing");
-        return;
-    }
-
     let tmp = TempDir::new("731_fgb");
+    let b4_path = tmp.join("synth_b4.tif");
+    write_tiled_f32_cog(
+        &b4_path,
+        128,
+        128,
+        32,
+        32,
+        -122.8,
+        37.9,
+        0.4 / 128.0,
+        0.4 / 128.0,
+        |x, y| 7000.0 + (x as f32) * 30.0 + (y as f32) * 20.0,
+        None,
+    );
+    let b4 = b4_path.to_string_lossy().to_string();
+
     let engine = test_engine();
     let bjson = get_ok_json(&engine, &format!("/cog/bounds?url={b4}")).await;
     let b = bjson["bounds"].as_array().unwrap();
@@ -140,11 +149,11 @@ async fn fgb_rtree_prunes_10k_zones_matches_post_stats_and_streams_ndjson() {
     // 4. Cross-route parity: POST /cog/statistics?zones_url= (empty body), STAC, MosaicJSON
     assert_eq!(send(&engine, "POST", &format!("/cog/statistics?url={b4}&zones_url={zones_url}&id_field=parcel_id&return_geometry=false"), &[], None).await.status, StatusCode::OK);
 
-    let stac_item = fixture_str("landsat_c2_stac.json");
-    if Path::new(&stac_item).exists() {
-        let sjson = get_ok_json(&engine, &format!("/stac/statistics?url={stac_item}&assets=red&zones_url={zones_url}&id_field=parcel_id&return_geometry=false")).await;
-        assert_eq!(sjson["features"].as_array().unwrap().len(), 50);
-    }
+    let stac_path = tmp.join("synth_stac.json");
+    write_stac_item_json(&stac_path, "synth-731", [lon0, lat0, lon1, lat1], &[("red", &b4_path)]);
+    let stac_item = stac_path.to_string_lossy().to_string();
+    let sjson = get_ok_json(&engine, &format!("/stac/statistics?url={stac_item}&assets=red&zones_url={zones_url}&id_field=parcel_id&return_geometry=false")).await;
+    assert_eq!(sjson["features"].as_array().unwrap().len(), 50);
 
     let mj_path = tmp.join("mj_zones.json");
     let n_tiles = 256.0f64;
@@ -196,72 +205,75 @@ async fn fgb_projected_crs_zarr_and_max_features_cap() {
     let tmp = TempDir::new("731_proj_cap");
     let engine = test_engine();
 
-    let zarr_dir = fixture("zarr/v2_consolidated.zarr");
-    if zarr_dir.is_dir() {
-        let zurl = zarr_dir.to_string_lossy().to_string();
-        let bjson = get_ok_json(&engine, &format!("/zarr/bounds?url={zurl}")).await;
-        let b = bjson["bounds"].as_array().unwrap();
-        let (x0, y0, x1, y1) = (b[0].as_f64().unwrap(), b[1].as_f64().unwrap(), b[2].as_f64().unwrap(), b[3].as_f64().unwrap());
-        let (cx, cy, dx, dy) = (0.5 * (x0 + x1), 0.5 * (y0 + y1), (x1 - x0) * 0.2, (y1 - y0) * 0.2);
-        let bbox = [cx - dx, cy - dy, cx + dx, cy + dy];
-        let props = BTreeMap::from([("zone_id".into(), ZoneValue::String("Z-01".into()))]);
-        let z_tmp = tmp.join("zarr_zones.fgb");
-        std::fs::write(&z_tmp, build_polygon_fgb(&[(bbox, vec![rect_ring(bbox)], props)], &[("zone_id", ColumnType::String)], Some(4326), None, 16)).unwrap();
-        let zfc = get_ok_json(&engine, &format!("/zarr/statistics?url={zurl}&zones_url={}&id_field=zone_id&return_geometry=false", z_tmp.display())).await;
-        assert_eq!(zfc["features"].as_array().unwrap().len(), 1);
-        assert_eq!(zfc["features"][0]["id"], "Z-01");
-        assert!(zfc["features"][0]["properties"]["statistics"]["b1"]["mean"].is_number());
-    }
+    let zarr_dir = tmp.join("synth_zarr");
+    write_zarr_v3_f32_4326(&zarr_dir, "temp", 64, 64, 32, 32, -122.5, 38.0, 0.01, 0.01, |x, y| 200.0 + (x + y) as f32);
+    let zurl = zarr_dir.to_string_lossy().to_string();
+    let bjson = get_ok_json(&engine, &format!("/zarr/bounds?url={zurl}")).await;
+    let b = bjson["bounds"].as_array().unwrap();
+    let (x0, y0, x1, y1) = (b[0].as_f64().unwrap(), b[1].as_f64().unwrap(), b[2].as_f64().unwrap(), b[3].as_f64().unwrap());
+    let (cx, cy, dx, dy) = (0.5 * (x0 + x1), 0.5 * (y0 + y1), (x1 - x0) * 0.2, (y1 - y0) * 0.2);
+    let bbox = [cx - dx, cy - dy, cx + dx, cy + dy];
+    let props = BTreeMap::from([("zone_id".into(), ZoneValue::String("Z-01".into()))]);
+    let z_tmp = tmp.join("zarr_zones.fgb");
+    std::fs::write(&z_tmp, build_polygon_fgb(&[(bbox, vec![rect_ring(bbox)], props)], &[("zone_id", ColumnType::String)], Some(4326), None, 16)).unwrap();
+    let zfc = get_ok_json(&engine, &format!("/zarr/statistics?url={zurl}&zones_url={}&id_field=zone_id&return_geometry=false", z_tmp.display())).await;
+    assert_eq!(zfc["features"].as_array().unwrap().len(), 1);
+    assert_eq!(zfc["features"][0]["id"], "Z-01");
+    assert!(zfc["features"][0]["properties"]["statistics"]["b1"]["mean"].is_number());
 
     // Projected UTM 10N EPSG:32610 FlatGeobuf auto-detected from header CRS without ?coord_crs=!
-    let utm_tif = fixture_str("utm10n_2k_lzw_p3.tif");
-    if Path::new(&utm_tif).exists() {
-        let info = get_ok_json(&engine, &format!("/cog/bounds?url={utm_tif}")).await;
-        let wgs_b = info["bounds"].as_array().unwrap();
-        let lon = 0.5 * (wgs_b[0].as_f64().unwrap() + wgs_b[2].as_f64().unwrap());
-        let lat = 0.5 * (wgs_b[1].as_f64().unwrap() + wgs_b[3].as_f64().unwrap());
-        let (ux, uy) = cogzilla_proj::CrsModel::from_epsg(32610).unwrap().from_lonlat_deg(lon, lat);
-        let utm_bbox = [ux - 500.0, uy - 500.0, ux + 500.0, uy + 500.0];
-        let props = BTreeMap::from([("utm_id".into(), ZoneValue::Int(42))]);
-        let utm_tmp = tmp.join("utm_zones.fgb");
-        std::fs::write(&utm_tmp, build_polygon_fgb(&[(utm_bbox, vec![rect_ring(utm_bbox)], props)], &[("utm_id", ColumnType::Int)], Some(32610), None, 16)).unwrap();
-        let ufc = get_ok_json(&engine, &format!("/cog/statistics?url={utm_tif}&zones_url={}&id_field=utm_id", utm_tmp.display())).await;
-        assert_eq!(ufc["features"][0]["id"], 42);
-        assert!(ufc["features"][0]["properties"]["statistics"]["b1"]["count"].as_f64().unwrap() > 0.0);
-    }
+    let utm_path = tmp.join("synth_utm10n.tif");
+    let utm_px: Vec<f32> = (0..128 * 128).map(|i| 100.0 + (i % 128) as f32).collect();
+    GeoTiffBuilder::new(128, 128)
+        .geo_projected(32610, 500_000.0, 4_200_000.0, 30.0)
+        .pixels_f32(&utm_px)
+        .write(&utm_path);
+    let utm_tif = utm_path.to_string_lossy().to_string();
+    let info = get_ok_json(&engine, &format!("/cog/bounds?url={utm_tif}")).await;
+    let wgs_b = info["bounds"].as_array().unwrap();
+    let lon = 0.5 * (wgs_b[0].as_f64().unwrap() + wgs_b[2].as_f64().unwrap());
+    let lat = 0.5 * (wgs_b[1].as_f64().unwrap() + wgs_b[3].as_f64().unwrap());
+    let (ux, uy) = cogzilla_proj::CrsModel::from_epsg(32610).unwrap().from_lonlat_deg(lon, lat);
+    let utm_bbox = [ux - 500.0, uy - 500.0, ux + 500.0, uy + 500.0];
+    let props = BTreeMap::from([("utm_id".into(), ZoneValue::Int(42))]);
+    let utm_tmp = tmp.join("utm_zones.fgb");
+    std::fs::write(&utm_tmp, build_polygon_fgb(&[(utm_bbox, vec![rect_ring(utm_bbox)], props)], &[("utm_id", ColumnType::Int)], Some(32610), None, 16)).unwrap();
+    let ufc = get_ok_json(&engine, &format!("/cog/statistics?url={utm_tif}&zones_url={}&id_field=utm_id", utm_tmp.display())).await;
+    assert_eq!(ufc["features"][0]["id"], 42);
+    assert!(ufc["features"][0]["properties"]["statistics"]["b1"]["count"].as_f64().unwrap() > 0.0);
 
     // Matching features > default COGZILLA_MAX_STATISTICS_FEATURES (10,000) -> 400 Bad Request
-    let b4 = fixture_str("landsat_c2_B4.tif");
-    if Path::new(&b4).exists() {
-        let bjson = get_ok_json(&engine, &format!("/cog/bounds?url={b4}")).await;
-        let b = bjson["bounds"].as_array().unwrap();
-        let (cx, cy) = (0.5 * (b[0].as_f64().unwrap() + b[2].as_f64().unwrap()), 0.5 * (b[1].as_f64().unwrap() + b[3].as_f64().unwrap()));
-        let tiny_box = [cx - 0.001, cy - 0.001, cx + 0.001, cy + 0.001];
-        let ring = rect_ring(tiny_box);
-        let too_many: Vec<_> = (0..10_005).map(|_| (tiny_box, vec![ring.clone()], BTreeMap::new())).collect();
-        let big_tmp = tmp.join("too_many.fgb");
-        std::fs::write(&big_tmp, build_polygon_fgb(&too_many, &[], Some(4326), None, 16)).unwrap();
-        assert_eq!(get_json(&engine, &format!("/cog/statistics?url={b4}&zones_url={}", big_tmp.display())).await.0, StatusCode::BAD_REQUEST);
+    let b4_path = tmp.join("synth_b4_cap.tif");
+    write_tiled_f32_cog(&b4_path, 64, 64, 32, 32, -122.5, 38.0, 0.005, 0.005, |x, y| 100.0 + (x + y) as f32, None);
+    let b4 = b4_path.to_string_lossy().to_string();
+    let bjson = get_ok_json(&engine, &format!("/cog/bounds?url={b4}")).await;
+    let b = bjson["bounds"].as_array().unwrap();
+    let (cx, cy) = (0.5 * (b[0].as_f64().unwrap() + b[2].as_f64().unwrap()), 0.5 * (b[1].as_f64().unwrap() + b[3].as_f64().unwrap()));
+    let tiny_box = [cx - 0.001, cy - 0.001, cx + 0.001, cy + 0.001];
+    let ring = rect_ring(tiny_box);
+    let too_many: Vec<_> = (0..10_005).map(|_| (tiny_box, vec![ring.clone()], BTreeMap::new())).collect();
+    let big_tmp = tmp.join("too_many.fgb");
+    std::fs::write(&big_tmp, build_polygon_fgb(&too_many, &[], Some(4326), None, 16)).unwrap();
+    assert_eq!(get_json(&engine, &format!("/cog/statistics?url={b4}&zones_url={}", big_tmp.display())).await.0, StatusCode::BAD_REQUEST);
 
-        // 6. Mid-stream upstream Range failure during batch 2 aborts chunked NDJSON cleanly & frees AIMD permit.
-        let pad = "P".repeat(400);
-        let multi_batch: Vec<_> = (0..400usize).map(|k| {
-            let props = BTreeMap::from([("parcel_id".into(), ZoneValue::String(format!("M-{k:03}-{pad}")))]);
-            (tiny_box, vec![ring.clone()], props)
-        }).collect();
-        let mb_fgb = build_polygon_fgb(&multi_batch, &[("parcel_id", ColumnType::String)], Some(4326), None, 16);
-        let (mb_base, mb_stats) = spawn_range_server(mb_fgb, "\"fgb-test-v1\"").await;
-        mb_stats.fail_after_nth_range.store(2, Ordering::Relaxed);
-        let req = Request::builder()
-            .method("GET")
-            .uri(format!("/cog/statistics?url={b4}&zones_url={mb_base}/mb.fgb&id_field=parcel_id&return_geometry=false"))
-            .header("accept", "application/x-ndjson")
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        let resp = handle_request(Arc::clone(&engine), req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "batch 1 should succeed before batch 2 fails");
-        assert!(resp.into_body().collect().await.is_err(), "expected mid-stream HTTP error to abort stream cleanly");
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        assert_eq!(engine.aimd.snapshot().in_flight, 0);
-    }
+    // 6. Mid-stream upstream Range failure during batch 2 aborts chunked NDJSON cleanly & frees AIMD permit.
+    let pad = "P".repeat(400);
+    let multi_batch: Vec<_> = (0..400usize).map(|k| {
+        let props = BTreeMap::from([("parcel_id".into(), ZoneValue::String(format!("M-{k:03}-{pad}")))]);
+        (tiny_box, vec![ring.clone()], props)
+    }).collect();
+    let mb_fgb = build_polygon_fgb(&multi_batch, &[("parcel_id", ColumnType::String)], Some(4326), None, 16);
+    let (mb_base, mb_stats) = spawn_range_server(mb_fgb, "\"fgb-test-v1\"").await;
+    mb_stats.fail_after_nth_range.store(2, Ordering::Relaxed);
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/cog/statistics?url={b4}&zones_url={mb_base}/mb.fgb&id_field=parcel_id&return_geometry=false"))
+        .header("accept", "application/x-ndjson")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = handle_request(Arc::clone(&engine), req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "batch 1 should succeed before batch 2 fails");
+    assert!(resp.into_body().collect().await.is_err(), "expected mid-stream HTTP error to abort stream cleanly");
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    assert_eq!(engine.aimd.snapshot().in_flight, 0);
 }

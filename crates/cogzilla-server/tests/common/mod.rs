@@ -398,3 +398,37 @@ pub fn write_zarr_v3_f32_4326(
         }
     }
 }
+
+/// Write a minimal valid STAC Item JSON file referencing local GeoTIFF assets.
+pub fn write_stac_item_json(path: &Path, id: &str, bbox: [f64; 4], assets: &[(&str, &Path)]) {
+    let mut assets_map = serde_json::Map::new();
+    for (name, asset_path) in assets {
+        assets_map.insert(
+            (*name).to_string(),
+            json!({
+                "href": asset_path.to_string_lossy(),
+                "type": "image/tiff; application=geotiff",
+                "roles": ["data"]
+            }),
+        );
+    }
+    let item = json!({
+        "type": "Feature",
+        "stac_version": "1.0.0",
+        "id": id,
+        "bbox": bbox,
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[
+                [bbox[0], bbox[1]],
+                [bbox[2], bbox[1]],
+                [bbox[2], bbox[3]],
+                [bbox[0], bbox[3]],
+                [bbox[0], bbox[1]]
+            ]]
+        },
+        "properties": { "datetime": "2024-01-01T00:00:00Z" },
+        "assets": assets_map
+    });
+    fs::write(path, serde_json::to_vec(&item).unwrap()).unwrap();
+}
