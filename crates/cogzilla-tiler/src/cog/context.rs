@@ -17,7 +17,7 @@ use cogzilla_tiff::PlanarConfig;
 
 use crate::block_store::CogBlockStore;
 use crate::error::TilerError;
-use crate::sync_map::ConcurrentMap;
+use cogzilla_io::SyncMap;
 
 use super::{
     BandRequest, CatalogCaches, EngineStats, TileRequest, TilerContext,
@@ -149,8 +149,8 @@ impl<S: CogBlockStore> TilerContext<S> {
             store,
             block_cache,
             raw_block_cache,
-            cog_cache: ConcurrentMap::new(),
-            crs_cache: ConcurrentMap::new(),
+            cog_cache: SyncMap::new(),
+            crs_cache: SyncMap::new(),
             next_cog_id: AtomicU64::new(1),
             auto_rescale_cache: Arc::new(crate::auto_rescale::AutoRescaleCache::new()),
             zarr_caches: Arc::new(crate::zarr::ZarrCaches::new()),

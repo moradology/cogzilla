@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use cogzilla_codec::{DecodedBand, DecodedTile};
-use cogzilla_io::{ByteBudget, CogSource, EvictTarget, IoError, RemoteValidator};
+use cogzilla_io::{
+    ByteBudget, CogSource, EvictTarget, IoError, RemoteValidator, SingleflightLruCache,
+};
 use cogzilla_pmtiles::{DirEntry, MAX_METADATA_BYTES, PmTilesHeader, PmTilesMetadata};
 use dashmap::DashMap;
 
@@ -193,57 +195,28 @@ pub fn pmtiles_archive_cache() -> &'static PmTilesArchiveCache {
     CACHE.get_or_init(PmTilesArchiveCache::new)
 }
 
-struct LeafDirEntry {
-    entries: Arc<Vec<DirEntry>>,
-    bytes: usize,
-    last_used: AtomicU64,
-}
-
 pub struct PmTilesLeafDirCache {
-    map: DashMap<Arc<str>, LeafDirEntry, ahash::RandomState>,
-    inflight: DashMap<Arc<str>, Arc<tokio::sync::Mutex<()>>, ahash::RandomState>,
-    budget: ByteBudget,
+    inner: SingleflightLruCache<Arc<Vec<DirEntry>>>,
 }
 
 impl PmTilesLeafDirCache {
     pub fn new(max_bytes: u64) -> Self {
         Self {
-            map: DashMap::with_hasher(ahash::RandomState::new()),
-            inflight: DashMap::with_hasher(ahash::RandomState::new()),
-            budget: ByteBudget::new(max_bytes),
+            inner: SingleflightLruCache::new(max_bytes),
         }
     }
 
     pub fn current_bytes(&self) -> u64 {
-        self.budget.current_bytes_acquire()
+        self.inner.current_bytes()
     }
 
     pub fn get(&self, key: &str) -> Option<Arc<Vec<DirEntry>>> {
-        let entry = self.map.get(key)?;
-        self.budget.touch_hit(&entry.last_used);
-        Some(Arc::clone(&entry.entries))
+        self.inner.get(key)
     }
 
     pub fn put(&self, key: Arc<str>, entries: Arc<Vec<DirEntry>>) {
-        let bytes = entries.len() * std::mem::size_of::<DirEntry>() + key.len() + 64;
-        if (bytes as u64) > self.budget.max_bytes() {
-            return;
-        }
-        let mut now = self.budget.add(bytes as u64);
-        let stamp = self.budget.touch();
-        if let Some(old) = self.map.insert(
-            key,
-            LeafDirEntry {
-                entries,
-                bytes,
-                last_used: AtomicU64::new(stamp),
-            },
-        ) {
-            now = self.budget.sub(old.bytes as u64);
-        }
-        if now > self.budget.max_bytes() {
-            self.budget.evict_to_budget(self);
-        }
+        let bytes = (entries.len() * std::mem::size_of::<DirEntry>() + key.len() + 64) as u64;
+        self.inner.put(key, entries, bytes);
     }
 
     pub async fn get_or_fetch<F, Fut>(
@@ -255,65 +228,19 @@ impl PmTilesLeafDirCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Arc<Vec<DirEntry>>, TilerError>>,
     {
-        if let Some(hit) = self.get(key) {
-            return Ok(hit);
-        }
-        let key_arc: Arc<str> = Arc::from(key);
-        let lock = self
-            .inflight
-            .entry(key_arc.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-        let _guard = lock.lock().await;
-        if let Some(hit) = self.get(key) {
-            drop(_guard);
-            self.inflight
-                .remove_if(&key_arc, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
-            return Ok(hit);
-        }
-        let res = fetch().await;
-        if let Ok(ref entries) = res {
-            self.put(key_arc.clone(), Arc::clone(entries));
-        }
-        drop(_guard);
-        self.inflight
-            .remove_if(&key_arc, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
-        res
+        self.inner
+            .get_or_try_fetch(
+                key,
+                |k, entries| {
+                    (entries.len() * std::mem::size_of::<DirEntry>() + k.len() + 64) as u64
+                },
+                fetch,
+            )
+            .await
     }
 
     pub fn clear(&self) {
-        let mut removed = 0u64;
-        self.map.retain(|_, entry| {
-            removed = removed.saturating_add(entry.bytes as u64);
-            false
-        });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
-        self.inflight.clear();
-    }
-}
-
-impl EvictTarget for PmTilesLeafDirCache {
-    type Key = Arc<str>;
-
-    fn candidates(&self) -> Vec<(u64, Arc<str>)> {
-        self.map
-            .iter()
-            .map(|e| (e.value().last_used.load(Ordering::Relaxed), e.key().clone()))
-            .collect()
-    }
-
-    fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
-        self.map
-            .remove_if(key, |_, v| {
-                v.last_used.load(Ordering::Relaxed) == expected_stamp
-            })
-            .map(|(_, v)| v.bytes as u64)
-    }
-
-    fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
-        self.map.remove(key).map(|(_, v)| v.bytes as u64)
+        self.inner.clear();
     }
 }
 
@@ -337,57 +264,28 @@ impl CachedDecodedTile {
     }
 }
 
-struct DecodedTileEntry {
-    tile: Option<CachedDecodedTile>,
-    bytes: usize,
-    last_used: AtomicU64,
-}
-
 pub struct PmTilesDecodedTileCache {
-    map: DashMap<Arc<str>, DecodedTileEntry, ahash::RandomState>,
-    inflight: DashMap<Arc<str>, Arc<tokio::sync::Mutex<()>>, ahash::RandomState>,
-    budget: ByteBudget,
+    inner: SingleflightLruCache<Option<CachedDecodedTile>>,
 }
 
 impl PmTilesDecodedTileCache {
     pub fn new(max_bytes: u64) -> Self {
         Self {
-            map: DashMap::with_hasher(ahash::RandomState::new()),
-            inflight: DashMap::with_hasher(ahash::RandomState::new()),
-            budget: ByteBudget::new(max_bytes),
+            inner: SingleflightLruCache::new(max_bytes),
         }
     }
 
     pub fn current_bytes(&self) -> u64 {
-        self.budget.current_bytes_acquire()
+        self.inner.current_bytes()
     }
 
     pub fn get(&self, key: &str) -> Option<Option<CachedDecodedTile>> {
-        let entry = self.map.get(key)?;
-        self.budget.touch_hit(&entry.last_used);
-        Some(entry.tile.clone())
+        self.inner.get(key)
     }
 
     pub fn put(&self, key: Arc<str>, tile: Option<CachedDecodedTile>) {
-        let bytes = tile.as_ref().map_or(0, CachedDecodedTile::byte_len) + key.len() + 64;
-        if (bytes as u64) > self.budget.max_bytes() {
-            return;
-        }
-        let mut now = self.budget.add(bytes as u64);
-        let stamp = self.budget.touch();
-        if let Some(old) = self.map.insert(
-            key,
-            DecodedTileEntry {
-                tile,
-                bytes,
-                last_used: AtomicU64::new(stamp),
-            },
-        ) {
-            now = self.budget.sub(old.bytes as u64);
-        }
-        if now > self.budget.max_bytes() {
-            self.budget.evict_to_budget(self);
-        }
+        let bytes = (tile.as_ref().map_or(0, CachedDecodedTile::byte_len) + key.len() + 64) as u64;
+        self.inner.put(key, tile, bytes);
     }
 
     pub async fn get_or_decode<F, Fut>(
@@ -399,65 +297,19 @@ impl PmTilesDecodedTileCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Option<CachedDecodedTile>, TilerError>>,
     {
-        if let Some(hit) = self.get(key) {
-            return Ok(hit);
-        }
-        let key_arc: Arc<str> = Arc::from(key);
-        let lock = self
-            .inflight
-            .entry(key_arc.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
-        let _guard = lock.lock().await;
-        if let Some(hit) = self.get(key) {
-            drop(_guard);
-            self.inflight
-                .remove_if(&key_arc, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
-            return Ok(hit);
-        }
-        let res = decode().await;
-        if let Ok(ref val) = res {
-            self.put(key_arc.clone(), val.clone());
-        }
-        drop(_guard);
-        self.inflight
-            .remove_if(&key_arc, |_, v| Arc::ptr_eq(v, &lock) && Arc::strong_count(v) <= 2);
-        res
+        self.inner
+            .get_or_try_fetch(
+                key,
+                |k, tile| {
+                    (tile.as_ref().map_or(0, CachedDecodedTile::byte_len) + k.len() + 64) as u64
+                },
+                decode,
+            )
+            .await
     }
 
     pub fn clear(&self) {
-        let mut removed = 0u64;
-        self.map.retain(|_, entry| {
-            removed = removed.saturating_add(entry.bytes as u64);
-            false
-        });
-        if removed > 0 {
-            self.budget.sub(removed);
-        }
-        self.inflight.clear();
-    }
-}
-
-impl EvictTarget for PmTilesDecodedTileCache {
-    type Key = Arc<str>;
-
-    fn candidates(&self) -> Vec<(u64, Arc<str>)> {
-        self.map
-            .iter()
-            .map(|e| (e.value().last_used.load(Ordering::Relaxed), e.key().clone()))
-            .collect()
-    }
-
-    fn remove_if_cold(&self, key: &Arc<str>, expected_stamp: u64) -> Option<u64> {
-        self.map
-            .remove_if(key, |_, v| {
-                v.last_used.load(Ordering::Relaxed) == expected_stamp
-            })
-            .map(|(_, v)| v.bytes as u64)
-    }
-
-    fn remove_now(&self, key: &Arc<str>) -> Option<u64> {
-        self.map.remove(key).map(|(_, v)| v.bytes as u64)
+        self.inner.clear();
     }
 }
 

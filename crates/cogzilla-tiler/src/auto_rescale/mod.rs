@@ -15,7 +15,7 @@ use cogzilla_kernel::ExprProgram;
 
 use crate::algorithms::{AlgorithmId, AlgorithmKind, lookup_algorithm};
 use crate::error::TilerError;
-use crate::sync_map::ConcurrentMap;
+use cogzilla_io::SyncMap;
 
 /// Maximum number of finite values retained per sorted quantile sketch (`65,536 * 8 B = 512 KiB`).
 pub const MAX_SKETCH_SAMPLES: usize = 65_536;
@@ -34,7 +34,7 @@ type InflightCell = Arc<tokio::sync::OnceCell<Result<Arc<Vec<f64>>, String>>>;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 struct InflightGuard<'a> {
-    map: &'a ConcurrentMap<String, InflightCell>,
+    map: &'a SyncMap<String, InflightCell>,
     key: String,
     cell: InflightCell,
 }
@@ -50,9 +50,9 @@ impl Drop for InflightGuard<'_> {
 /// Process-wide singleflight cache mapping `(dataset_validator, band_or_expr, unscale, nodata)`
 /// to a sorted finite `f64` sketch (`<= 65,536` values).
 pub struct AutoRescaleCache {
-    sketches: ConcurrentMap<String, CachedSketch>,
+    sketches: SyncMap<String, CachedSketch>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-    inflight: ConcurrentMap<String, InflightCell>,
+    inflight: SyncMap<String, InflightCell>,
     clock: AtomicU64,
 }
 
@@ -65,9 +65,9 @@ impl Default for AutoRescaleCache {
 impl AutoRescaleCache {
     pub fn new() -> Self {
         Self {
-            sketches: ConcurrentMap::new(),
+            sketches: SyncMap::new(),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-            inflight: ConcurrentMap::new(),
+            inflight: SyncMap::new(),
             clock: AtomicU64::new(0),
         }
     }

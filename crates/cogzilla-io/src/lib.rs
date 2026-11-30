@@ -16,6 +16,7 @@ pub mod retry;
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 pub mod s3;
 pub mod store;
+pub mod sync_map;
 pub mod zones;
 pub mod zones_parquet;
 
@@ -30,7 +31,7 @@ pub use backend::{
     coalesce_ranges, parse_content_range_total_str, redact_http_url,
     resolve_local_or_reject_scheme, validate_content_range_headers,
 };
-pub use budget::{ByteBudget, EvictTarget};
+pub use budget::{ByteBudget, EvictTarget, FlightLock, SingleflightLruCache, new_flight_lock};
 #[cfg(target_arch = "wasm32")]
 pub use byte_store::FetchByteStore;
 pub use byte_store::{ByteStore, MaybeSend, MaybeSync, MemoryByteStore};
@@ -56,6 +57,7 @@ pub use store::{
     CoarseBlockSample, OpenedCog, fetch_cog_blocks_with_store, ifd_has_alpha_or_mask,
     open_cog_with_store, pick_strided_coords,
 };
+pub use sync_map::SyncMap;
 pub use zones::{
     ColumnType, DefaultZoneStore, FgbFeatureStream, FgbZoneSource, GeometryType, ZoneColumn,
     ZoneCrsInfo, ZoneCrsMeta, ZoneFeature, ZoneFeatureStream, ZoneGeometry, ZoneHeader,
