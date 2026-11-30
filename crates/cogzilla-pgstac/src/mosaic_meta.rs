@@ -522,7 +522,9 @@ pub fn validate_item_path_errors(
     };
     of_path.or_else(|| {
         pq_errors.iter().find_map(|e| {
-            let name = crate::query_params::error_parameter(e)
+            let parsed = crate::query_params::SharedParseError::parse(e);
+            let name = parsed
+                .parameter()
                 .filter(|name| crate::item_meta::item_route_reads(is_post, rest, name))?;
             if matches!(name, "max_size" | "width" | "height") {
                 let unread = pairs
@@ -537,7 +539,7 @@ pub fn validate_item_path_errors(
                 };
                 return unread.then(|| ParamError::invalid("query", static_name, "Input should be a valid value"));
             }
-            e.starts_with("invalid ").then(|| crate::query_params::classify_parse_error(e))
+            parsed.is_invalid_value().then(|| parsed.into_param_error(e))
         })
     })
 }

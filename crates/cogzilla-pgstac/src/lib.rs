@@ -2,14 +2,25 @@
 #![warn(missing_debug_implementations)]
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
-//! A small client for a pgSTAC database.
+//! A client for a pgSTAC database, plus TiTiler-pgSTAC HTTP compatibility helpers.
 //!
-//! The compatibility path runs the same SQL titiler-pgstac runs (`search_query` to
-//! register a search, `geojsonsearch` to list the items that cover a geometry), so the
-//! items are pgSTAC's own answer. The lean path ([`PgStac::items_for_pixels`]) lists the
-//! items a picture needs with plain queries and falls back to the compatibility path for
-//! anything it cannot answer. Both need read access to the `pgstac` schema and install
-//! nothing in the database.
+//! # Architecture
+//!
+//! This crate is organized into two clearly separated layers:
+//!
+//! 1. **Core database client** (exported at the crate root: [`PgStac`], [`PgStacConfig`],
+//!    [`PgStacError`], [`SearchRecord`], [`SearchLimits`], [`MosaicItem`], [`Lookup`],
+//!    [`LeanMode`], [`SampleGrid`], [`PgStacStats`]):
+//!    - The compatibility path runs the same SQL titiler-pgstac runs (`search_query` to
+//!      register a search, `geojsonsearch` to list the items that cover a geometry), so the
+//!      items are pgSTAC's own answer.
+//!    - The lean path ([`PgStac::items_for_pixels`]) lists the items a picture needs with
+//!      plain queries and falls back to the compatibility path for anything it cannot answer.
+//!    - Both need read access to the `pgstac` schema and install nothing in the database.
+//! 2. **TiTiler HTTP compatibility layer** ([`compat`], also available at the legacy
+//!    top-level paths [`search_meta`], [`mosaic_meta`], [`item_meta`], and [`query_params`]):
+//!    - Pure, database-free HTTP query parameter parsing/validation and TiTiler JSON
+//!      response shaping (plus thin mosaic orchestration helpers in [`mosaic_meta`]).
 
 mod config;
 mod coverage;
@@ -19,6 +30,19 @@ pub mod mosaic_meta;
 pub mod query_params;
 pub mod search_meta;
 mod tls;
+
+/// TiTiler-pgSTAC HTTP compatibility helpers (query parsing, validation, and JSON shaping).
+///
+/// Most of these modules are pure and require no database connection; [`mosaic_meta`] also
+/// holds a few thin orchestration helpers that call into [`PgStac`]. Re-exported here to
+/// separate the HTTP compatibility layer from the core database client at the crate root,
+/// while the original top-level module paths remain available for backwards compatibility.
+pub mod compat {
+    pub use crate::item_meta;
+    pub use crate::mosaic_meta;
+    pub use crate::query_params;
+    pub use crate::search_meta;
+}
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -291,24 +315,19 @@ struct TtlCache<V> {
 }
 
 impl<V: Clone> TtlCache<V> {
-    fn from_env() -> Option<Self> {
-        let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string());
-        let disabled = env("TITILER_PGSTAC_CACHE_DISABLE")
-            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
-        if disabled {
-            return None;
-        }
-        let ttl = env("TITILER_PGSTAC_CACHE_TTL")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(300);
-        let max_entries = env("TITILER_PGSTAC_CACHE_MAXSIZE")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(512);
-        (ttl > 0 && max_entries > 0).then(|| Self {
-            ttl: Duration::from_secs(ttl),
+    fn new(ttl: Duration, max_entries: usize) -> Option<Self> {
+        (!ttl.is_zero() && max_entries > 0).then(|| Self {
+            ttl,
             max_entries,
             entries: Mutex::new(Default::default()),
         })
+    }
+
+    fn from_config(config: &PgStacConfig) -> Option<Self> {
+        if config.cache_disabled {
+            return None;
+        }
+        Self::new(Duration::from_secs(config.cache_ttl_secs), config.cache_max_entries)
     }
 
     fn get(&self, key: &str) -> Option<V> {
@@ -412,11 +431,11 @@ impl PgStac {
             .map_err(|e| PgStacError::Config(e.to_string()))?;
         Ok(Self {
             pool,
-            items: TtlCache::from_env(),
-            searches: TtlCache::from_env(),
-            collections: TtlCache::from_env(),
-            item_docs: TtlCache::from_env(),
-            plans: TtlCache::from_env(),
+            items: TtlCache::from_config(&config),
+            searches: TtlCache::from_config(&config),
+            collections: TtlCache::from_config(&config),
+            item_docs: TtlCache::from_config(&config),
+            plans: TtlCache::from_config(&config),
             lean_mode: config.lean,
             lean_checked: tokio::sync::OnceCell::new(),
             lean_warned: std::sync::atomic::AtomicBool::new(false),
@@ -977,5 +996,68 @@ mod tests {
             crate::mosaic_meta::resolve_asset_hrefs(&remote_ok, ["visual"]).unwrap(),
             vec!["https://cdn.example/ok.tif"]
         );
+    }
+
+    #[test]
+    fn ttl_cache_from_config_honors_ttl_capacity_and_disable() {
+        let lookup = |pairs: &[(&str, &str)]| {
+            let map: std::collections::HashMap<String, String> =
+                pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            move |k: &str| map.get(k).cloned()
+        };
+
+        let cfg = PgStacConfig::from_lookup(&lookup(&[
+            ("PGHOST", "127.0.0.1"),
+            ("TITILER_PGSTAC_CACHE_TTL", "12"),
+            ("TITILER_PGSTAC_CACHE_MAXSIZE", "3"),
+        ]))
+        .unwrap()
+        .unwrap();
+        let cache = TtlCache::<usize>::from_config(&cfg).expect("cache should be enabled");
+        assert_eq!(cache.ttl, Duration::from_secs(12));
+        assert_eq!(cache.max_entries, 3);
+        cache.put("k1".into(), 1);
+        cache.put("k2".into(), 2);
+        cache.put("k3".into(), 3);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get("k1"), Some(1));
+        // Inserting past capacity evicts/clears and stays bounded.
+        cache.put("k4".into(), 4);
+        assert!(cache.len() <= 3);
+        assert_eq!(cache.get("k4"), Some(4));
+
+        // Disabled via flag, zero TTL, or zero capacity produces None.
+        let mut disabled = cfg.clone();
+        disabled.cache_disabled = true;
+        assert!(TtlCache::<usize>::from_config(&disabled).is_none());
+
+        let mut zero_ttl = cfg.clone();
+        zero_ttl.cache_ttl_secs = 0;
+        assert!(TtlCache::<usize>::from_config(&zero_ttl).is_none());
+
+        let mut zero_cap = cfg.clone();
+        zero_cap.cache_max_entries = 0;
+        assert!(TtlCache::<usize>::from_config(&zero_cap).is_none());
+
+        // PgStac::new wires cache settings from PgStacConfig directly.
+        let pg_enabled = PgStac::new(cfg).unwrap();
+        assert!(pg_enabled.items.is_some());
+        assert_eq!(pg_enabled.items.as_ref().unwrap().ttl, Duration::from_secs(12));
+        assert_eq!(pg_enabled.items.as_ref().unwrap().max_entries, 3);
+
+        let pg_disabled = PgStac::new(disabled).unwrap();
+        assert!(pg_disabled.items.is_none());
+        assert!(pg_disabled.searches.is_none());
+        assert!(pg_disabled.collections.is_none());
+        assert!(pg_disabled.item_docs.is_none());
+        assert!(pg_disabled.plans.is_none());
+    }
+
+    #[test]
+    fn compat_namespace_reexports_http_compat_modules() {
+        assert!(crate::compat::query_params::is_known_format("png"));
+        assert!(!crate::compat::item_meta::CHECKED_PARAMS.is_empty());
+        assert_eq!(crate::compat::search_meta::quote_plus("a b"), "a+b");
+        let _ = crate::compat::mosaic_meta::collect_window_hrefs(&[], &[], 0);
     }
 }
