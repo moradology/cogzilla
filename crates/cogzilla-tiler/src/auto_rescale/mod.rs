@@ -1,6 +1,6 @@
 //! Zero-extra-RTT overview-backed quantile resolver for `rescale=auto` / `rescale=p<lo>,p<hi>` (#730).
 //!
-//! Store-generic and `wasm32`-clean: singleflight coalescing uses `tokio::sync::OnceCell` on
+//! Store-generic and `wasm32`-clean: singleflight coalescing uses `tokio::sync::Notify` on
 //! `native-io` and runs inline on `wasm32` / `!native-io`.
 
 use std::future::Future;
@@ -30,20 +30,44 @@ struct CachedSketch {
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
-type InflightCell = Arc<tokio::sync::OnceCell<Result<Arc<Vec<f64>>, String>>>;
+struct InFlightSlot {
+    notify: tokio::sync::Notify,
+    result: std::sync::Mutex<Option<Result<Arc<Vec<f64>>, Arc<TilerError>>>>,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+type InflightCell = Arc<InFlightSlot>;
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 struct InflightGuard<'a> {
     map: &'a SyncMap<String, InflightCell>,
     key: String,
     cell: InflightCell,
+    completed: bool,
+}
+
+#[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
+impl InflightGuard<'_> {
+    fn complete(mut self, res: Result<Arc<Vec<f64>>, Arc<TilerError>>) {
+        self.completed = true;
+        {
+            let mut lock = self.cell.result.lock().unwrap_or_else(|e| e.into_inner());
+            *lock = Some(res);
+        }
+        self.map
+            .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.cell));
+        self.cell.notify.notify_waiters();
+    }
 }
 
 #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
 impl Drop for InflightGuard<'_> {
     fn drop(&mut self) {
-        self.map
-            .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.cell));
+        if !self.completed {
+            self.map
+                .remove_if(&self.key, |_, v| Arc::ptr_eq(v, &self.cell));
+            self.cell.notify.notify_waiters();
+        }
     }
 }
 
@@ -53,6 +77,7 @@ pub struct AutoRescaleCache {
     sketches: SyncMap<String, CachedSketch>,
     #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
     inflight: SyncMap<String, InflightCell>,
+    clear_epoch: AtomicU64,
     clock: AtomicU64,
 }
 
@@ -76,11 +101,13 @@ impl AutoRescaleCache {
             sketches: SyncMap::new(),
             #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
             inflight: SyncMap::new(),
+            clear_epoch: AtomicU64::new(0),
             clock: AtomicU64::new(0),
         }
     }
 
     pub fn clear(&self) {
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         self.sketches.clear();
         #[cfg(all(feature = "native-io", not(target_arch = "wasm32")))]
         self.inflight.clear();
@@ -136,15 +163,22 @@ impl AutoRescaleCache {
                 }
                 let (cell, is_owner) = self.inflight.entry_or_insert_with(
                     key.clone(),
-                    || Arc::new(tokio::sync::OnceCell::new()),
+                    || {
+                        Arc::new(InFlightSlot {
+                            notify: tokio::sync::Notify::new(),
+                            result: std::sync::Mutex::new(None),
+                        })
+                    },
                     |cell, inserted| (Arc::clone(cell), inserted),
                 );
                 if is_owner {
-                    let _guard = InflightGuard {
+                    let guard = InflightGuard {
                         map: &self.inflight,
                         key: key.clone(),
                         cell: Arc::clone(&cell),
+                        completed: false,
                     };
+                    let start_epoch = self.clear_epoch.load(Ordering::Acquire);
                     let Some(f) = sample_fn.take() else {
                         return Err(TilerError::BadRequest(
                             "internal error: singleflight owner executed more than once".into(),
@@ -156,49 +190,53 @@ impl AutoRescaleCache {
                             vals.retain(|v| v.is_finite());
                             vals.sort_by(f64::total_cmp);
                             let arc = Arc::new(vals);
-                            self.insert_bounded(key, Arc::clone(&arc));
-                            let _ = cell.set(Ok(Arc::clone(&arc)));
+                            if self.clear_epoch.load(Ordering::Acquire) == start_epoch {
+                                self.insert_bounded(key, Arc::clone(&arc));
+                            }
+                            guard.complete(Ok(Arc::clone(&arc)));
                             Ok(arc)
                         }
                         Err(e) => {
-                            let msg = e.to_string();
-                            let _ = cell.set(Err(msg));
-                            Err(e)
+                            let shared = Arc::new(e);
+                            guard.complete(Err(Arc::clone(&shared)));
+                            Err(TilerError::Shared(shared))
                         }
                     };
                 } else {
-                    let mut backoff_ms = 1u64;
-                    loop {
-                        if let Some(res) = cell.get() {
-                            return match res {
-                                Ok(arc) => Ok(Arc::clone(arc)),
-                                Err(msg) => Err(TilerError::BadGateway(msg.clone())),
-                            };
-                        }
-                        if let Some(hit) = self.get_cached(&key) {
-                            return Ok(hit);
-                        }
-                        let still_same = self
-                            .inflight
-                            .with_value(&key, |c| Arc::ptr_eq(c, &cell))
-                            .unwrap_or(false);
-                        if !still_same {
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                        backoff_ms = (backoff_ms * 2).min(16);
+                    let notified = cell.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+
+                    if let Some(res) = cell.result.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    {
+                        return res.map_err(TilerError::Shared);
                     }
+                    let still_same = self
+                        .inflight
+                        .with_value(&key, |c| Arc::ptr_eq(c, &cell))
+                        .unwrap_or(false);
+                    if still_same {
+                        notified.await;
+                    }
+                    if let Some(res) = cell.result.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    {
+                        return res.map_err(TilerError::Shared);
+                    }
+                    // Owner cancelled or cache cleared before result: retry.
                 }
             }
         }
 
         #[cfg(not(all(feature = "native-io", not(target_arch = "wasm32"))))]
         {
+            let start_epoch = self.clear_epoch.load(Ordering::Acquire);
             let mut vals = sample_fn().await?;
             vals.retain(|v| v.is_finite());
             vals.sort_by(f64::total_cmp);
             let arc = Arc::new(vals);
-            self.insert_bounded(key, Arc::clone(&arc));
+            if self.clear_epoch.load(Ordering::Acquire) == start_epoch {
+                self.insert_bounded(key, Arc::clone(&arc));
+            }
             Ok(arc)
         }
     }
@@ -431,24 +469,7 @@ pub async fn resolve_zarr_rescale(
             Ok(out)
         })
         .await
-        .map_err(|e| match e {
-            TilerError::NotFound(k) => ZarrError::NotFound { key: k },
-            TilerError::RequestTimeout(detail) => ZarrError::UpstreamTimeout {
-                key: String::new(),
-                detail,
-            },
-            TilerError::BadGateway(detail) => ZarrError::UpstreamError {
-                key: String::new(),
-                detail,
-            },
-            TilerError::Io(cogzilla_io::IoError::Forbidden(_)) => ZarrError::UpstreamRefused {
-                key: String::new(),
-                status: 403,
-            },
-            other => ZarrError::InvalidSelection {
-                detail: other.to_string(),
-            },
-        })?;
+        .map_err(|e| tiler_err_to_zarr(&e))?;
 
     let fallback = (0.0f32, 1000.0f32);
     let (lo, hi) = range_from_sketch(&sketch, p_lo, p_hi, fallback);
@@ -458,6 +479,28 @@ pub async fn resolve_zarr_rescale(
         hi.to_bits()
     );
     Ok((lo, hi, etag_salt))
+}
+
+fn tiler_err_to_zarr(e: &TilerError) -> ZarrError {
+    match e {
+        TilerError::Shared(inner) => tiler_err_to_zarr(inner),
+        TilerError::NotFound(k) => ZarrError::NotFound { key: k.clone() },
+        TilerError::RequestTimeout(detail) => ZarrError::UpstreamTimeout {
+            key: String::new(),
+            detail: detail.clone(),
+        },
+        TilerError::BadGateway(detail) => ZarrError::UpstreamError {
+            key: String::new(),
+            detail: detail.clone(),
+        },
+        TilerError::Io(cogzilla_io::IoError::Forbidden(_)) => ZarrError::UpstreamRefused {
+            key: String::new(),
+            status: 403,
+        },
+        other => ZarrError::InvalidSelection {
+            detail: other.to_string(),
+        },
+    }
 }
 
 pub mod cog;
@@ -470,3 +513,77 @@ pub use self::cog::{
 pub use self::resolve::{
     AutoChannelQuery, RescaleInput, build_auto_channels, resolve_cog_rescale_core,
 };
+
+#[cfg(all(test, feature = "native-io", not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn singleflight_waiters_preserve_leader_error_class_not_bad_gateway() {
+        let cache = Arc::new(AutoRescaleCache::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let c = Arc::clone(&cache);
+            let n = Arc::clone(&calls);
+            handles.push(tokio::spawn(async move {
+                c.get_or_sample("bad_band_key".into(), || async move {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    Err(TilerError::BadRequest("band index out of range".into()))
+                })
+                .await
+            }));
+        }
+
+        for h in handles {
+            let err = h.await.unwrap().expect_err("expected BadRequest error");
+            match err {
+                TilerError::Shared(inner) => match inner.as_ref() {
+                    TilerError::BadRequest(msg) => assert_eq!(msg, "band index out of range"),
+                    other => panic!("expected BadRequest inside Shared, got {other:?}"),
+                },
+                other => panic!("expected Shared(BadRequest), got {other:?}"),
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn clear_during_inflight_sample_does_not_poison_cache() {
+        let cache = Arc::new(AutoRescaleCache::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let proceed = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&cache);
+        let s1 = Arc::clone(&started);
+        let p1 = Arc::clone(&proceed);
+        let h1 = tokio::spawn(async move {
+            c1.get_or_sample("epoch_key".into(), || async move {
+                s1.notify_one();
+                p1.notified().await;
+                Ok(vec![1.0, 2.0, 3.0])
+            })
+            .await
+            .unwrap()
+        });
+
+        started.notified().await;
+        cache.clear();
+        proceed.notify_one();
+
+        let v1 = h1.await.unwrap();
+        assert_eq!(v1.as_slice(), &[1.0, 2.0, 3.0]);
+
+        // Subsequent call must NOT observe the pre-clear stale sketch.
+        let v2 = cache
+            .get_or_sample("epoch_key".into(), || async move {
+                Ok(vec![10.0, 20.0, 30.0])
+            })
+            .await
+            .unwrap();
+        assert_eq!(v2.as_slice(), &[10.0, 20.0, 30.0]);
+    }
+}

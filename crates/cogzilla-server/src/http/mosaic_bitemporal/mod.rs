@@ -19,14 +19,15 @@ use cogzilla_tiler::mosaic::bitemporal::{
 use cogzilla_tiler::mosaic::catalog_ops::{
     resolve_catalog_from_uri, resolve_mosaic_bbox_grid, resolve_mosaic_feature_grid,
 };
-use hyper::{Method, StatusCode};
+use hyper::Method;
 
 use cogzilla_tiler::RenderStyle;
 use crate::engine::{EngineError, TileEngine};
 use crate::stats::PolygonMask;
+use crate::tile_cache::{attach_cached_headers, push_redacted_asset_header};
 
 use super::Resp;
-use crate::http::array_resolve::{attach_x_assets, finalize_image_output};
+use crate::http::array_resolve::finalize_image_output;
 use crate::http::band_request::{apply_unscale_cogs, resolve_resample};
 use crate::http::format::wrap_geotiff_fmt;
 use crate::http::geo::bbox_to_wgs84;
@@ -98,13 +99,11 @@ pub(super) async fn render_temporal_mosaic_tile(
     engine.sync_tile_cache_epoch();
 
     let cache_key = cache_key_for_windows(path, raw_query, &windows, &plan.window_urls);
-    let used_assets_out = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let used_assets_inner = Arc::clone(&used_assets_out);
     let auto_fmt = ext.is_none() && pq.format_param.is_none();
     let (pq_owned, windows_owned, urls_owned) = (pq.clone(), windows, plan.window_urls.clone());
     let (buf_bbox, dst_crs, dst_epsg, out_dim) = (plan.buf_bbox, plan.dst_crs, plan.dst_epsg, plan.out_dim);
 
-    let cached = engine.tile_cache.get_or_render(cache_key, || async move {
+    let cached = engine.tile_cache.get_or_render_with_headers(cache_key, || async move {
         let mut pq_fmt = pq_owned.clone();
         pq_fmt.expr_raw = None;
         pq_fmt.algorithm = None;
@@ -116,18 +115,24 @@ pub(super) async fn render_temporal_mosaic_tile(
             |cog| resolve_resample(Some(engine), &pq_owned, Some(cog), dst_epsg),
             |b, cogs| apply_unscale_cogs(b, cogs, None),
         ).await?;
-        if let Ok(mut guard) = used_assets_inner.lock() { *guard = comp.used_assets; }
+        let used = if comp.used_assets.is_empty() {
+            cogzilla_tiler::mosaic::bitemporal::format_window_asset_labels(&urls_owned)
+        } else {
+            comp.used_assets
+        };
+        let mut extra_headers = Vec::new();
+        push_redacted_asset_header(&mut extra_headers, "x-assets", &used);
         let fmt = if ct == crate::http::format::GEOTIFF_CONTENT_TYPE { OutputFormat::RawF32 } else { treq.format };
-        encode_temporal_selected_output(comp.selected, out_dim, out_dim, buf_bbox, dst_epsg, fmt, ct, auto_fmt, &pq_owned)
+        let (bytes, out_ct) = encode_temporal_selected_output(comp.selected, out_dim, out_dim, buf_bbox, dst_epsg, fmt, ct, auto_fmt, &pq_owned)?;
+        Ok((bytes, out_ct, extra_headers))
     }).await;
 
+    let extra_headers = cached.as_ref().ok().map(|t| Arc::clone(&t.extra_headers));
     let mut resp = to_http_response_cached(engine, cached, if_none_match);
-    attach_tile_geo_headers(&mut resp, tms, z, x, y, sc, pq);
-    if resp.status() == StatusCode::OK {
-        let mut used = used_assets_out.lock().map(|g| g.clone()).unwrap_or_default();
-        if used.is_empty() { used = cogzilla_tiler::mosaic::bitemporal::format_window_asset_labels(&plan.window_urls); }
-        attach_x_assets(&mut resp, &used);
+    if let Some(extra) = extra_headers {
+        attach_cached_headers(&mut resp, &extra);
     }
+    attach_tile_geo_headers(&mut resp, tms, z, x, y, sc, pq);
     resp
 }
 
