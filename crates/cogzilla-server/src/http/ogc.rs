@@ -19,8 +19,6 @@ use std::sync::Arc;
 use cogzilla_tiler::server_core::format::data_band_count;
 use cogzilla_tiler::server_core::ogc as core_ogc;
 
-#[allow(unused_imports)]
-pub(crate) use cogzilla_tiler::array_type::array_type_range;
 pub(super) use core_ogc::{
     build_ogc_tileset_json, build_ogc_tilesets_list, build_stac_render_entry,
     percent_encode_component, reads_type, strip_null_object_fields, utc_now_rfc3339,
@@ -160,6 +158,113 @@ pub(super) async fn build_resolved_tile_request_for_tms(
         typed_arrays,
     )?;
     Ok((treq, ct, etag_extra))
+}
+
+/// Resolved render style, output format, custom colormap, and color formula shared by
+/// `/cog/*` and `/stac/*` raster endpoints (`/map`, `/preview`, `/bbox`, `/feature`).
+pub(super) struct PreparedRenderStyle {
+    pub(super) style: RenderStyle,
+    pub(super) fmt: OutputFormat,
+    pub(super) ct: &'static str,
+    pub(super) auto_fmt: bool,
+    pub(super) custom_lut: Option<cogzilla_kernel::CustomColormap>,
+    pub(super) cf: Option<cogzilla_kernel::ColorFormula>,
+}
+
+impl PreparedRenderStyle {
+    pub(super) fn to_render_plan(
+        &self,
+        pq: &ParsedQuery,
+        resample: cogzilla_kernel::ResampleMode,
+        nodata_override: Option<f32>,
+        ortho: cogzilla_tiler::ortho::OrthoOptions,
+    ) -> cogzilla_tiler::RenderPlan {
+        cogzilla_tiler::RenderPlan {
+            style: self.style.clone(),
+            format: cogzilla_tiler::TilerOutputFormat::Raster(self.fmt),
+            resample,
+            unscale: pq.unscale,
+            nodata_override,
+            return_mask: pq.return_mask,
+            buffer_px: 0,
+            custom_colormap: self.custom_lut.clone(),
+            color_formula: self.cf.clone(),
+            ortho,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finalize_output(
+        &self,
+        pq: &ParsedQuery,
+        data: Bytes,
+        out_w: u32,
+        out_h: u32,
+        out_bbox: [f64; 4],
+        out_epsg: u16,
+        has_typed_retype: bool,
+        set_geo_meta: bool,
+        geo_meta: &mut Option<([f64; 4], Option<u16>, bool)>,
+    ) -> (Bytes, &'static str) {
+        let out = crate::http::array_resolve::finalize_image_output(
+            data,
+            self.ct,
+            self.fmt,
+            self.auto_fmt,
+            out_w,
+            out_h,
+            out_bbox,
+            out_epsg,
+            pq.jpeg_quality,
+            pq.return_mask,
+            crate::http::array_resolve::geotiff_stage_options(pq, self.fmt, self.ct, has_typed_retype),
+        );
+        if set_geo_meta {
+            *geo_meta = Some((out_bbox, Some(out_epsg), false));
+        }
+        out
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_prepared_render_style<A: crate::http::format::StacAssetLike>(
+    pq: &ParsedQuery,
+    assets: &[A],
+    slot_bands: Option<&[u16]>,
+    mut style: RenderStyle,
+    raw_fmt: OutputFormat,
+    ct: &'static str,
+    auto_fmt: bool,
+    sample_type: cogzilla_raster::SampleType,
+    primary_cog: Option<&cogzilla_io::OpenedCog>,
+    single_source: bool,
+) -> Result<PreparedRenderStyle, EngineError> {
+    let fmt = if auto_fmt {
+        OutputFormat::RawRgba
+    } else {
+        crate::http::format::render_output_format(
+            raw_fmt,
+            ct,
+            pq,
+            primary_cog,
+            &style,
+            sample_type,
+            single_source,
+        )
+    };
+    if pq.unscale {
+        crate::http::band_request::apply_unscale_cogs(&mut style, assets, slot_bands);
+    }
+    let custom_lut = crate::http::request_helpers::resolve_custom_lut_opt(pq, primary_cog, &style)?;
+    let cf = pq.parse_color_formula()?;
+    Ok(PreparedRenderStyle {
+        style,
+        fmt,
+        ct,
+        auto_fmt,
+        custom_lut,
+        cf,
+    })
 }
 
 pub(super) fn build_style_for_output(

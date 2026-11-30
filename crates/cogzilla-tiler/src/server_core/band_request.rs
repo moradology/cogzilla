@@ -1,5 +1,6 @@
 //! Pure [`RenderStyle`] builder and algorithm-over-expression composition.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use cogzilla_io::SyncMap;
@@ -85,25 +86,90 @@ fn compile_expr_cached(expr: &str, max_ops: usize) -> Result<ExprProgram, TilerE
     Ok(prog)
 }
 
-/// Query parameters consumed by [`build_band_request`] and [`compose_algorithm_over_expression`].
+/// Stack-buffered rescale range list (up to 4 pairs inline, spilling to `Vec` only for >4).
+/// Avoids per-tile heap allocations for the common 0-, 1-, and 3-band rescale cases.
 #[derive(Debug, Clone)]
-pub struct BandQuery {
-    pub bidx: Vec<u16>,
-    pub expr_raw: Option<String>,
+pub enum RescalePairs {
+    Inline { buf: [(f32, f32); 4], len: u8 },
+    Heap(Vec<(f32, f32)>),
+}
+
+impl RescalePairs {
+    pub const fn empty() -> Self {
+        Self::Inline {
+            buf: [(0.0, 0.0); 4],
+            len: 0,
+        }
+    }
+
+    pub const fn one(pair: (f32, f32)) -> Self {
+        Self::Inline {
+            buf: [pair, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+            len: 1,
+        }
+    }
+
+    pub fn push(&mut self, pair: (f32, f32)) {
+        match self {
+            Self::Inline { buf, len } if (*len as usize) < buf.len() => {
+                buf[*len as usize] = pair;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut v = Vec::with_capacity(*len as usize + 1);
+                v.extend_from_slice(&buf[..*len as usize]);
+                v.push(pair);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(pair),
+        }
+    }
+
+    pub fn try_from_iter<E>(
+        iter: impl IntoIterator<Item = Result<(f32, f32), E>>,
+    ) -> Result<Self, E> {
+        let mut out = Self::empty();
+        for item in iter {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn as_slice(&self) -> &[(f32, f32)] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len as usize],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl std::ops::Deref for RescalePairs {
+    type Target = [(f32, f32)];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+/// Borrowed query parameters consumed by [`build_render_style`] and [`compose_algorithm_over_expression`].
+#[derive(Debug, Clone)]
+pub struct BandQuery<'a> {
+    pub bidx: &'a [u16],
+    pub expr_raw: Option<&'a str>,
     pub expr_op_budget: usize,
-    pub algorithm: Option<String>,
-    pub algorithm_params: Option<serde_json::Map<String, serde_json::Value>>,
-    pub cast_dtype: Option<String>,
+    pub algorithm: Option<&'a str>,
+    pub algorithm_params: Option<&'a serde_json::Map<String, serde_json::Value>>,
+    pub cast_dtype: Option<&'a str>,
     pub threshold: f32,
     pub unscale: bool,
     pub band_math_type: Option<SampleType>,
     pub complex_mode: Option<ComplexMode>,
-    pub complex_mode_error: Option<String>,
+    pub complex_mode_error: Option<&'a str>,
     pub colormap: ColormapName,
     pub colormap_explicit: bool,
     pub colormap_name_set: bool,
     pub has_custom_colormap: bool,
-    pub rescale_vals: Result<Vec<(f32, f32)>, String>,
+    pub rescale_vals: Result<RescalePairs, Cow<'a, str>>,
     pub has_any_rescale: bool,
     pub dem_params: DemParams,
     pub speckle_window: u8,
@@ -187,43 +253,42 @@ pub fn compose_algorithm_over_expression(
 }
 
 pub fn build_render_style(
-    pq: &BandQuery,
+    pq: &BandQuery<'_>,
     default_bands: u16,
     sample_type: SampleType,
 ) -> Result<RenderStyle, TilerError> {
-    if let Some(ref err) = pq.complex_mode_error {
-        return Err(TilerError::BadRequest(err.clone()));
+    if let Some(err) = pq.complex_mode_error {
+        return Err(TilerError::BadRequest(err.to_owned()));
     }
     if let Some(composed) = compose_algorithm_over_expression(
-        pq.algorithm.as_deref(),
-        pq.expr_raw.as_deref(),
+        pq.algorithm,
+        pq.expr_raw,
         pq.band_math_type,
         pq.unscale,
-        pq.cast_dtype.as_deref(),
+        pq.cast_dtype,
         pq.threshold,
         Some(sample_type),
     )? {
         let mut next = pq.clone();
-        next.expr_raw = Some(composed.expr_raw);
+        next.expr_raw = Some(composed.expr_raw.as_str());
         next.expr_op_budget = composed.expr_op_budget;
         next.algorithm = None;
         if !next.has_any_rescale
             && let Some(range) = composed.default_rescale
         {
-            next.rescale_vals = Ok(vec![range]);
+            next.rescale_vals = Ok(RescalePairs::one(range));
             next.has_any_rescale = true;
         }
         return build_render_style(&next, default_bands, sample_type);
     }
     let rescale_vals = pq
         .rescale_vals
-        .as_ref()
-        .map_err(|e| TilerError::BadRequest(e.clone()))?;
-    if let Some(def) = pq.algorithm.as_deref().and_then(lookup_algorithm) {
+        .as_deref()
+        .map_err(|e| TilerError::BadRequest(e.as_ref().to_owned()))?;
+    if let Some(def) = pq.algorithm.and_then(lookup_algorithm) {
         let band_1based = pq.bidx.first().copied().unwrap_or(1);
         let dem_math = match pq
             .expr_raw
-            .as_deref()
             .filter(|_| def.kind == AlgorithmKind::Dem)
             .filter(|expr| resolve_expression_preset(expr).is_none())
             .and_then(|expr| expression_parts(expr).next())
@@ -309,7 +374,7 @@ pub fn build_render_style(
                         def.name
                     )));
                 };
-                let post = match pq.expr_raw.as_deref() {
+                let post = match pq.expr_raw {
                     Some(raw) => {
                         let Some(preset) = resolve_expression_preset(raw) else {
                             return Err(TilerError::BadRequest(format!(
@@ -340,7 +405,7 @@ pub fn build_render_style(
                     }
                     None => {
                         if !pq.bidx.is_empty() {
-                            pq.bidx.clone()
+                            pq.bidx.to_vec()
                         } else {
                             vec![1]
                         }
@@ -410,7 +475,7 @@ pub fn build_render_style(
                     [pq.bidx[0], pq.bidx[1], pq.bidx[2]]
                 };
                 let empty_map = serde_json::Map::new();
-                let params_map = pq.algorithm_params.as_ref().unwrap_or(&empty_map);
+                let params_map = pq.algorithm_params.unwrap_or(&empty_map);
                 let q = algorithm_params::number(params_map, "q")
                     .or_else(|| algorithm_params::number(params_map, "Q"))
                     .unwrap_or(8.0) as f32;
@@ -429,7 +494,7 @@ pub fn build_render_style(
             }
             AlgorithmId::Pansharpen => {
                 let bands: Vec<u16> = if !pq.bidx.is_empty() {
-                    pq.bidx.clone()
+                    pq.bidx.to_vec()
                 } else {
                     (1..=default_bands).collect()
                 };
@@ -443,7 +508,7 @@ pub fn build_render_style(
                 let mut bands_1based = [0u16; 5];
                 bands_1based[..bands.len()].copy_from_slice(&bands);
                 let empty_params = serde_json::Map::new();
-                let params_map = pq.algorithm_params.as_ref().unwrap_or(&empty_params);
+                let params_map = pq.algorithm_params.unwrap_or(&empty_params);
                 let method_str = algorithm_params::string(params_map, "method").unwrap_or("brovey");
                 let method = cogzilla_kernel::PansharpenMethod::from_str_opt(method_str)
                     .ok_or_else(|| {
@@ -509,7 +574,7 @@ pub fn build_render_style(
                 let alg_lower = def.name.to_ascii_lowercase();
                 let alg = alg_lower.as_str();
                 let bands: Vec<u16> = if !pq.bidx.is_empty() {
-                    pq.bidx.clone()
+                    pq.bidx.to_vec()
                 } else {
                     (1..=default_bands.clamp(1, 16)).collect()
                 };
@@ -522,7 +587,7 @@ pub fn build_render_style(
                 {
                     let one = |b: u16| -> Result<(ExprProgram, (f32, f32)), TilerError> {
                         let (expr, range) =
-                            algorithm_math::integer_band(alg, b, whole, pq.cast_dtype.as_deref());
+                            algorithm_math::integer_band(alg, b, whole, pq.cast_dtype);
                         Ok((
                             compile_expr_cached(&expr, ExprProgram::MAX_OPS)?,
                             range.unwrap_or(source_range),
@@ -543,14 +608,14 @@ pub fn build_render_style(
                     alg,
                     &bands,
                     whole,
-                    pq.cast_dtype.as_deref(),
+                    pq.cast_dtype,
                     pq.threshold,
                 )
                 .map_err(TilerError::BadRequest)?;
                 let default_rescale = match def.id {
                     AlgorithmId::NormalizedIndex => (-1.0, 1.0),
                     AlgorithmId::Cast | AlgorithmId::Ceil | AlgorithmId::Floor => {
-                        algorithm_math::integer_band(alg, bands[0], whole, pq.cast_dtype.as_deref())
+                        algorithm_math::integer_band(alg, bands[0], whole, pq.cast_dtype)
                             .1
                             .unwrap_or(source_range)
                     }
@@ -568,7 +633,7 @@ pub fn build_render_style(
             }
         }
     }
-    if let Some(raw_expr) = &pq.expr_raw {
+    if let Some(raw_expr) = pq.expr_raw {
         if let Some(preset) = resolve_expression_preset(raw_expr) {
             if preset == SpectralExpr::SarRgb {
                 let bs = if pq.bidx.len() >= 2 {
@@ -811,7 +876,7 @@ pub fn build_render_style(
             )));
         }
         return Ok(RenderStyle::MultiBand {
-            bands_1based: pq.bidx.clone(),
+            bands_1based: pq.bidx.to_vec(),
         });
     }
 
@@ -891,9 +956,9 @@ mod tests {
         assert!(compile_expr_cached("((b1 +", ExprProgram::MAX_OPS).is_err());
     }
 
-    fn base_query() -> BandQuery {
+    fn base_query() -> BandQuery<'static> {
         BandQuery {
-            bidx: Vec::new(),
+            bidx: &[],
             expr_raw: None,
             expr_op_budget: ExprProgram::MAX_OPS,
             algorithm: None,
@@ -908,7 +973,7 @@ mod tests {
             colormap_explicit: false,
             colormap_name_set: false,
             has_custom_colormap: false,
-            rescale_vals: Ok(Vec::new()),
+            rescale_vals: Ok(RescalePairs::empty()),
             has_any_rescale: false,
             dem_params: DemParams {
                 azimuth: 315.0,
@@ -980,7 +1045,7 @@ mod tests {
     fn build_render_style_routes_trivial_exprs_and_preserves_semantics() {
         // 1. Single trivial `b1` on Float32 -> SingleBand with ExprVm default rescale (-1, 1).
         let mut q = base_query();
-        q.expr_raw = Some(" b2 ".into());
+        q.expr_raw = Some(" b2 ");
         match build_render_style(&q, 4, SampleType::Float32).unwrap() {
             RenderStyle::SingleBand {
                 band_1based,
@@ -996,8 +1061,8 @@ mod tests {
 
         // 2. Single trivial `b1` on Uint8 with explicit rescale -> SingleBand.
         let mut q_u8_rescaled = base_query();
-        q_u8_rescaled.expr_raw = Some("b1".into());
-        q_u8_rescaled.rescale_vals = Ok(vec![(0.0, 255.0)]);
+        q_u8_rescaled.expr_raw = Some("b1");
+        q_u8_rescaled.rescale_vals = Ok(RescalePairs::one((0.0, 255.0)));
         q_u8_rescaled.has_any_rescale = true;
         q_u8_rescaled.colormap = ColormapName::Viridis;
         q_u8_rescaled.colormap_explicit = true;
@@ -1017,7 +1082,7 @@ mod tests {
         // 3. Unrescaled, unstyled, unscaled Uint8 `b1` stays ExprVm so GeoTIFF dtype & embedded
         //    palette semantics remain 100% exact.
         let mut q_u8_raw = base_query();
-        q_u8_raw.expr_raw = Some("b1".into());
+        q_u8_raw.expr_raw = Some("b1");
         assert!(matches!(
             build_render_style(&q_u8_raw, 3, SampleType::Uint8).unwrap(),
             RenderStyle::ExprVm { .. }
@@ -1025,7 +1090,7 @@ mod tests {
 
         // 4. Trivial RGB `b4;b3;b2` on Uint16 -> Rgb.
         let mut q_rgb = base_query();
-        q_rgb.expr_raw = Some("b4; b3 ;b2".into());
+        q_rgb.expr_raw = Some("b4; b3 ;b2");
         match build_render_style(&q_rgb, 4, SampleType::Uint16).unwrap() {
             RenderStyle::Rgb {
                 bands_1based,
@@ -1041,8 +1106,12 @@ mod tests {
 
         // 5. Trivial RGB `b3;b2;b1` on Uint8 with rescale -> Rgb.
         let mut q_rgb_u8 = base_query();
-        q_rgb_u8.expr_raw = Some("b3;b2;b1".into());
-        q_rgb_u8.rescale_vals = Ok(vec![(0.0, 100.0), (10.0, 200.0), (20.0, 255.0)]);
+        q_rgb_u8.expr_raw = Some("b3;b2;b1");
+        let mut rgb_rescales = RescalePairs::empty();
+        rgb_rescales.push((0.0, 100.0));
+        rgb_rescales.push((10.0, 200.0));
+        rgb_rescales.push((20.0, 255.0));
+        q_rgb_u8.rescale_vals = Ok(rgb_rescales);
         q_rgb_u8.has_any_rescale = true;
         match build_render_style(&q_rgb_u8, 3, SampleType::Uint8).unwrap() {
             RenderStyle::Rgb {
@@ -1059,7 +1128,7 @@ mod tests {
 
         // 6. Out-of-range band ref falls back to ExprVm / ExprRgb.
         let mut q_oob = base_query();
-        q_oob.expr_raw = Some("b5".into());
+        q_oob.expr_raw = Some("b5");
         assert!(matches!(
             build_render_style(&q_oob, 3, SampleType::Float32).unwrap(),
             RenderStyle::ExprVm { .. }
@@ -1067,14 +1136,14 @@ mod tests {
 
         // 7. Real math expressions stay on ExprVm / ExprRgb.
         let mut q_ndvi = base_query();
-        q_ndvi.expr_raw = Some("(b2-b1)/(b2+b1)".into());
+        q_ndvi.expr_raw = Some("(b2-b1)/(b2+b1)");
         assert!(matches!(
             build_render_style(&q_ndvi, 4, SampleType::Uint16).unwrap(),
             RenderStyle::ExprVm { .. }
         ));
 
         let mut q_rgb_math = base_query();
-        q_rgb_math.expr_raw = Some("b4*1.0;b3;b2".into());
+        q_rgb_math.expr_raw = Some("b4*1.0;b3;b2");
         assert!(matches!(
             build_render_style(&q_rgb_math, 4, SampleType::Uint16).unwrap(),
             RenderStyle::ExprRgb { .. }
