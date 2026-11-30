@@ -42,6 +42,24 @@ fn cog_reader(engine: &TileEngine, cog: &Arc<cogzilla_io::OpenedCog>) -> CogRead
     CogReader::from_opened(Arc::clone(&engine.tiler), Arc::clone(cog))
 }
 
+/// Normalize `?nodata=` to `None` when it already matches every opened COG's own nodata
+/// (including `NaN` on a COG with no declared nodata), keeping downstream fused/passthrough
+/// fast paths active.
+fn effective_nodata_override(
+    cogs: &[Arc<cogzilla_io::OpenedCog>],
+    nodata: Option<f32>,
+) -> Option<f32> {
+    let nd = nodata?;
+    let all_match = !cogs.is_empty()
+        && cogs.iter().all(|c| {
+            match c.index.nodata_f64.or(c.index.nodata.map(f64::from)) {
+                Some(own) => own == f64::from(nd) || (own.is_nan() && nd.is_nan()),
+                None => nd.is_nan(),
+            }
+        });
+    if all_match { None } else { Some(nd) }
+}
+
 fn cog_bounds(engine: &TileEngine, cog: &Arc<cogzilla_io::OpenedCog>, ortho: &cogzilla_tiler::OrthoOptions) -> Result<[f64; 4], EngineError> {
     Ok(cog_reader(engine, cog).info_with_ortho(ortho)?.bounds_wgs84)
 }
@@ -78,7 +96,7 @@ impl PreparedCogRender {
         let geobox = GeoBox::from_bbox(bbox, crs, w, h)?;
         let plan = RenderPlan {
             style: self.style.clone(), format: TilerOutputFormat::Raster(self.fmt),
-            resample, unscale: pq.unscale, nodata_override: pq.nodata, return_mask: pq.return_mask,
+            resample, unscale: pq.unscale, nodata_override: effective_nodata_override(&self.cogs, pq.nodata), return_mask: pq.return_mask,
             buffer_px: 0, custom_colormap: self.custom_lut.clone(), color_formula: self.cf.clone(),
             ortho: self.ortho.clone(),
         };
@@ -374,7 +392,7 @@ async fn render_cog_raster_tile(
 
     let plan = RenderPlan {
         style: treq.style, format: TilerOutputFormat::Raster(treq.format),
-        resample: treq.resample, unscale: pq.unscale, nodata_override: pq.nodata,
+        resample: treq.resample, unscale: pq.unscale, nodata_override: effective_nodata_override(&cogs, pq.nodata),
         return_mask: pq.return_mask, buffer_px, custom_colormap: custom_lut, color_formula: cf, ortho,
     };
     let data = render_cogs_with_plan(engine, &cogs, &geobox, &plan).await?;
@@ -488,7 +506,7 @@ async fn handle_cog_point(engine: &Arc<TileEngine>, pq: &ParsedQuery, coord: &st
         return Err(EngineError::BadRequest("expected /cog/point/{lon},{lat}".into()));
     };
     let (lon, lat) = coord_to_lonlat(x, y, pq.coord_crs.as_ref())?;
-    let opts = PointOpts { unscale: pq.unscale, nodata_override: pq.nodata, ortho: pq.ortho_options() };
+    let opts = PointOpts { unscale: pq.unscale, nodata_override: effective_nodata_override(&cogs, pq.nodata), ortho: pq.ortho_options() };
     let pt = if cogs.len() == 1 {
         cog_reader(engine, &cogs[0]).point(lon, lat, &opts).await?
     } else {
@@ -541,7 +559,7 @@ async fn handle_cog_preview(
             if r.ct == GEOTIFF_CONTENT_TYPE {
                 return Err(EngineError::BadRequest("GeoTIFF output requires a georeferenced dataset; use .png, .jpg, .webp, or .npy".into()));
             }
-            let d = cogzilla_tiler::bbox::render_native_preview_style(&engine.tiler, &r.cogs, bbox, out_w, out_h, &r.style, pq.resample, r.fmt, pq.nodata, r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale).await?;
+            let d = cogzilla_tiler::bbox::render_native_preview_style(&engine.tiler, &r.cogs, bbox, out_w, out_h, &r.style, pq.resample, r.fmt, effective_nodata_override(&r.cogs, pq.nodata), r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale).await?;
             (d, bbox, out_w, out_h, 4326)
         } else if (r.ct == GEOTIFF_CONTENT_TYPE && (nat_epsg.is_none() || rpc_active)) || (rpc_active && r.ortho.is_explicitly_requested()) {
             let rs = resolve_resample(Some(engine), pq, Some(grid_cog), 4326);
@@ -551,7 +569,7 @@ async fn handle_cog_preview(
             let d = r.render_bbox(engine, pq, nat_bbox, crs_opt.unwrap(), out_w, out_h, pq.resample).await?;
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         } else {
-            let d = cogzilla_tiler::bbox::render_native_preview_style(&engine.tiler, &r.cogs, bbox, out_w, out_h, &r.style, pq.resample, r.fmt, pq.nodata, r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale).await?;
+            let d = cogzilla_tiler::bbox::render_native_preview_style(&engine.tiler, &r.cogs, bbox, out_w, out_h, &r.style, pq.resample, r.fmt, effective_nodata_override(&r.cogs, pq.nodata), r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale).await?;
             (d, nat_bbox, out_w, out_h, nat_epsg.unwrap_or(4326))
         }
     };
@@ -618,10 +636,11 @@ where
     let (out_w, out_h) = explicit_dims.unwrap_or_else(|| {
         resolve_bbox_query_dims_with_ortho(engine, grid_cog, &dst_crs, bbox, out_bbox, effective_bbox_max_size(pq), pq.width, pq.height, &r.ortho)
     });
+    let eff_nodata = effective_nodata_override(&r.cogs, pq.nodata);
     let data = if pq.shape_mask && matches!(dst_crs, cogzilla_proj::CrsModel::Geographic) {
-        cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &cogzilla_proj::CrsModel::Geographic, out_w, out_h, Some(&mask), &r.style, resample, r.fmt, pq.nodata, r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
+        cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &cogzilla_proj::CrsModel::Geographic, out_w, out_h, Some(&mask), &r.style, resample, r.fmt, eff_nodata, r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
     } else if pq.shape_mask {
-        cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &dst_crs, out_w, out_h, Some(&mask), &r.style, resample, r.fmt, pq.nodata, r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
+        cogzilla_tiler::bbox::render_crs_bbox_style_with_ortho(&engine.tiler, &r.cogs, out_bbox, &dst_crs, out_w, out_h, Some(&mask), &r.style, resample, r.fmt, eff_nodata, r.custom_lut.as_ref(), r.cf.as_ref(), pq.return_mask, pq.unscale, &r.ortho).await?
     } else {
         r.render_bbox(engine, pq, out_bbox, dst_crs, out_w, out_h, resample).await?
     };

@@ -1,5 +1,8 @@
 //! Pure [`RenderStyle`] builder and algorithm-over-expression composition.
 
+use std::sync::OnceLock;
+
+use cogzilla_io::SyncMap;
 use cogzilla_kernel::{ColormapName, ExprProgram, ResampleMode, SpectralExpr};
 use cogzilla_raster::{ComplexMode, SampleType};
 
@@ -11,6 +14,42 @@ use crate::plan::RenderStyle;
 use crate::stac::server_helpers::expression_parts;
 
 use super::{algorithm_math, algorithm_params};
+
+/// Maximum number of cached compiled [`ExprProgram`] entries per budget tier.
+const MAX_EXPR_CACHE_ENTRIES: usize = 512;
+
+static EXPR_DEFAULT_CACHE: OnceLock<SyncMap<String, ExprProgram>> = OnceLock::new();
+static EXPR_BUDGET_CACHE: OnceLock<SyncMap<(usize, String), ExprProgram>> = OnceLock::new();
+
+/// Compile `expr` with `max_ops`, reusing a bounded process-wide cache of compiled
+/// [`ExprProgram`]s so repeated tile requests skip lexing, parsing, and VM lowering.
+fn compile_expr_cached(expr: &str, max_ops: usize) -> Result<ExprProgram, TilerError> {
+    let effective_max_ops = max_ops.max(ExprProgram::MAX_OPS);
+    if effective_max_ops == ExprProgram::MAX_OPS {
+        let cache = EXPR_DEFAULT_CACHE.get_or_init(SyncMap::new);
+        if let Some(prog) = cache.get_cloned(expr) {
+            return Ok(prog);
+        }
+        let prog = ExprProgram::compile(expr).map_err(TilerError::BadRequest)?;
+        if cache.len() >= MAX_EXPR_CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(expr.to_owned(), prog.clone());
+        return Ok(prog);
+    }
+    let cache = EXPR_BUDGET_CACHE.get_or_init(SyncMap::new);
+    let key = (effective_max_ops, expr.to_owned());
+    if let Some(prog) = cache.get_cloned(&key) {
+        return Ok(prog);
+    }
+    let prog = ExprProgram::compile_with_limit(expr, effective_max_ops)
+        .map_err(TilerError::BadRequest)?;
+    if cache.len() >= MAX_EXPR_CACHE_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(key, prog.clone());
+    Ok(prog)
+}
 
 /// Query parameters consumed by [`build_band_request`] and [`compose_algorithm_over_expression`].
 #[derive(Debug, Clone)]
@@ -156,7 +195,7 @@ pub fn build_render_style(
             .and_then(|expr| expression_parts(expr).next())
         {
             Some(first) => {
-                let prog = ExprProgram::compile(first).map_err(TilerError::BadRequest)?;
+                let prog = compile_expr_cached(first, ExprProgram::MAX_OPS)?;
                 if prog.used_bands.is_empty() {
                     return Err(TilerError::BadRequest(format!(
                         "a terrain algorithm's expression must read a band: '{first}'"
@@ -439,7 +478,7 @@ pub fn build_render_style(
                         let (expr, range) =
                             algorithm_math::integer_band(alg, b, whole, pq.cast_dtype.as_deref());
                         Ok((
-                            ExprProgram::compile(&expr).map_err(TilerError::BadRequest)?,
+                            compile_expr_cached(&expr, ExprProgram::MAX_OPS)?,
                             range.unwrap_or(source_range),
                         ))
                     };
@@ -473,7 +512,7 @@ pub fn build_render_style(
                     AlgorithmId::Sum => (source_range.0, source_range.1 * bands.len() as f32),
                     _ => source_range,
                 };
-                let prog = ExprProgram::compile(&expr_str).map_err(TilerError::BadRequest)?;
+                let prog = compile_expr_cached(&expr_str, ExprProgram::MAX_OPS)?;
                 let rescale = rescale_vals.first().copied().unwrap_or(default_rescale);
                 return Ok(RenderStyle::ExprVm {
                     prog,
@@ -552,10 +591,7 @@ pub fn build_render_style(
                     "colormap cannot be applied to 3-band RGB output".into(),
                 ));
             }
-            let compile = |p: &str| {
-                ExprProgram::compile_with_limit(p, pq.expr_op_budget)
-                    .map_err(TilerError::BadRequest)
-            };
+            let compile = |p: &str| compile_expr_cached(p, pq.expr_op_budget);
             let (p0, p1, p2) = (compile(parts[0])?, compile(parts[1])?, compile(parts[2])?);
             let (rmin, rmax) = match rescale_vals.len() {
                 0 => {
@@ -592,10 +628,7 @@ pub fn build_render_style(
             }
             let mut progs = Vec::with_capacity(parts.len());
             for p in &parts {
-                progs.push(
-                    ExprProgram::compile_with_limit(p, pq.expr_op_budget)
-                        .map_err(TilerError::BadRequest)?,
-                );
+                progs.push(compile_expr_cached(p, pq.expr_op_budget)?);
             }
             return Ok(RenderStyle::ExprMulti { progs });
         }
@@ -605,8 +638,7 @@ pub fn build_render_style(
                 rescale_vals.len()
             )));
         }
-        let prog = ExprProgram::compile_with_limit(parts[0], pq.expr_op_budget)
-            .map_err(TilerError::BadRequest)?;
+        let prog = compile_expr_cached(parts[0], pq.expr_op_budget)?;
         let rescale = rescale_vals.first().copied().unwrap_or((-1.0, 1.0));
         return Ok(RenderStyle::ExprVm {
             prog,
@@ -747,4 +779,24 @@ pub fn render_style_to_band_request(
     style: &RenderStyle,
 ) -> Result<crate::cog::BandRequest, TilerError> {
     crate::cog_reader::render_style_to_band_request(style)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expr_cache_returns_identical_program_and_respects_budget() {
+        let expr = "(b1 - b2) / (b1 + b2)";
+        let first = compile_expr_cached(expr, ExprProgram::MAX_OPS).unwrap();
+        let second = compile_expr_cached(expr, ExprProgram::MAX_OPS).unwrap();
+        assert_eq!(first.ops, second.ops);
+        assert_eq!(first.used_bands, second.used_bands);
+        assert_eq!(first.max_depth, second.max_depth);
+
+        let high_budget = compile_expr_cached(expr, ExprProgram::MAX_OPS * 2).unwrap();
+        assert_eq!(first.ops, high_budget.ops);
+
+        assert!(compile_expr_cached("((b1 +", ExprProgram::MAX_OPS).is_err());
+    }
 }

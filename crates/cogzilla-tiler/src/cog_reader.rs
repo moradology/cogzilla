@@ -115,6 +115,25 @@ impl<S: CogBlockStore> CogReader<S> {
     }
 }
 
+/// Normalize a caller-supplied `nodata_override` against the COG's own nodata metadata.
+///
+/// When `override_nd` matches `cog.index.nodata` (full-precision `f64` equality or both `NaN`,
+/// or `NaN` on a COG with no declared nodata since `NaN` is already treated as invalid), the
+/// override is redundant and normalized to `None` so fused/passthrough/single-block fast paths
+/// remain enabled.
+#[inline]
+pub(crate) fn normalize_nodata_override(
+    cog: &OpenedCog,
+    override_nd: Option<f32>,
+) -> Option<f32> {
+    let nd = override_nd?;
+    let same = match cog.index.nodata_f64.or(cog.index.nodata.map(f64::from)) {
+        Some(own) => own == f64::from(nd) || (own.is_nan() && nd.is_nan()),
+        None => nd.is_nan(),
+    };
+    if same { None } else { Some(nd) }
+}
+
 /// Detect whether `geobox` exactly matches a WebMercator (`EPSG:3857`) XYZ tile of size `256` or `512`
 /// so [`CogReader::render`] can take the zero-decode JPEG/WebP passthrough + fused XYZ tile fast path.
 pub(crate) fn match_webmercator_xyz_tile(geobox: &GeoBox) -> Option<TileCoord> {
@@ -627,7 +646,8 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
             let w = geobox.width;
             let h = geobox.height;
             let pixels = (w as usize).saturating_mul(h as usize);
-            let nodata_f32 = opts.nodata_override.map(|v| v as f32);
+            let nodata_f32 =
+                normalize_nodata_override(&cog, opts.nodata_override.map(|v| v as f32));
 
             // Handle raw Complex SAR (re, im) read -> contiguous interleaved `RasterPlanes::ComplexF32`.
             if let BandSelection::Complex {
@@ -861,25 +881,43 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 ),
             };
 
-            let raw = render_crs_bbox_style_with_ortho(
-                &ctx,
-                std::slice::from_ref(&cog),
-                bbox,
-                &geobox.crs,
-                w,
-                h,
-                None,
-                &style,
-                opts.resample,
-                OutputFormat::RawF32,
-                nodata_f32,
-                None,
-                None,
-                opts.return_mask,
-                opts.unscale,
-                &opts.ortho,
-            )
-            .await?;
+            let raw = if matches!(style, RenderStyle::SingleBand { .. })
+                && nodata_f32.is_none()
+                && opts.ortho == OrthoOptions::default()
+                && let Some(tile) = match_webmercator_xyz_tile(&geobox)
+            {
+                let dispatch = TileDispatch {
+                    tile,
+                    tile_size: w,
+                    style: &style,
+                    resample: opts.resample,
+                    format: OutputFormat::RawF32,
+                    unscale: opts.unscale,
+                };
+                ctx.render_tile_style_with_ortho_and_path(&cog, dispatch, &opts.ortho)
+                    .await?
+                    .0
+            } else {
+                render_crs_bbox_style_with_ortho(
+                    &ctx,
+                    std::slice::from_ref(&cog),
+                    bbox,
+                    &geobox.crs,
+                    w,
+                    h,
+                    None,
+                    &style,
+                    opts.resample,
+                    OutputFormat::RawF32,
+                    nodata_f32,
+                    None,
+                    None,
+                    opts.return_mask,
+                    opts.unscale,
+                    &opts.ortho,
+                )
+                .await?
+            };
 
             let (slab, mask) =
                 raw_f32_bytes_to_contiguous_slab(&raw, out_bands, pixels, opts.return_mask)?;
@@ -909,6 +947,8 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
         };
         let plan = plan.clone();
         async move {
+            let effective_nodata = normalize_nodata_override(&cog, plan.nodata_override);
+
             // 1. Vector extraction path (MVT 2.1 / GeoJSON contours, isobands, polygonize; #813)
             if let RenderStyle::Vector {
                 band_1based,
@@ -954,7 +994,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     grid_h,
                     &band_req,
                     plan.resample,
-                    plan.nodata_override,
+                    effective_nodata,
                     plan.unscale,
                     &plan.ortho,
                 )
@@ -1018,7 +1058,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     &plan.style,
                     plan.resample,
                     OutputFormat::RawF32,
-                    plan.nodata_override,
+                    effective_nodata,
                     None,
                     None,
                     plan.return_mask,
@@ -1065,7 +1105,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     | RenderStyle::Vector { .. }
             );
             if plan.buffer_px == 0
-                && plan.nodata_override.is_none()
+                && effective_nodata.is_none()
                 && plan.custom_colormap.is_none()
                 && plan.color_formula.is_none()
                 && plan.return_mask
@@ -1102,7 +1142,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 &plan.style,
                 plan.resample,
                 raster_fmt,
-                plan.nodata_override,
+                effective_nodata,
                 plan.custom_colormap.as_ref(),
                 plan.color_formula.as_ref(),
                 plan.return_mask,
@@ -1141,7 +1181,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 None,
                 ResampleMode::Nearest,
                 opts.unscale,
-                opts.nodata_override,
+                normalize_nodata_override(&cog, opts.nodata_override),
                 0,
                 &opts.ortho,
             )
@@ -1181,7 +1221,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 opts.max_size,
                 None,
                 opts.unscale,
-                opts.nodata_override,
+                normalize_nodata_override(&cog, opts.nodata_override),
                 &opts.stats,
                 &opts.ortho,
             )
@@ -1193,6 +1233,213 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                 }
             }
             Ok(DatasetStatistics { bands })
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    use cogzilla_io::MemoryByteStore;
+    use cogzilla_kernel::geotiff::{
+        GeoTiffLayout, GeoTiffPhotometric, GeoTiffSample, GeoTiffSpec, write_geotiff,
+    };
+
+    fn make_3857_tile_cog_bytes(tc: TileCoord, nodata: Option<f64>) -> Vec<u8> {
+        let (min_x, min_y, max_x, max_y) = tile_bounds_3857(tc);
+        let w = 64u32;
+        let h = 64u32;
+        let nodata_str = nodata.map(|nd| format!("{nd}"));
+        let spec = GeoTiffSpec {
+            width: w,
+            height: h,
+            bands: 1,
+            sample: GeoTiffSample::F32,
+            sample_format_tag: true,
+            layout: GeoTiffLayout::Chunky,
+            photometric: GeoTiffPhotometric::MinIsBlack,
+            extra_samples: &[],
+            nodata: nodata_str.as_deref(),
+            bbox: [min_x, min_y, max_x, max_y],
+            epsg: 3857,
+        };
+        write_geotiff(&spec, |buf| {
+            for y in 0..h {
+                for x in 0..w {
+                    let v = if x < 16 && y < 16 {
+                        nodata.map(|nd| nd as f32).unwrap_or(0.0)
+                    } else {
+                        (x as f32) * 3.25 + (y as f32) * 1.75 + 12.5
+                    };
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        })
+        .to_vec()
+    }
+
+    #[tokio::test]
+    async fn nodata_matching_file_stays_on_xyz_fast_path_and_matches_none() {
+        let tc = TileCoord { z: 6, x: 33, y: 24 };
+        let store = MemoryByteStore::new();
+        store.insert("mem://nd.tif", make_3857_tile_cog_bytes(tc, Some(-9999.0)));
+        store.insert("mem://plain.tif", make_3857_tile_cog_bytes(tc, None));
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let reader_nd = CogReader::open(Arc::clone(&ctx), "mem://nd.tif")
+            .await
+            .unwrap();
+        let reader_plain = CogReader::open(Arc::clone(&ctx), "mem://plain.tif")
+            .await
+            .unwrap();
+
+        assert_eq!(normalize_nodata_override(&reader_nd.cog, Some(-9999.0)), None);
+        assert_eq!(
+            normalize_nodata_override(&reader_nd.cog, Some(0.0)),
+            Some(0.0)
+        );
+        assert_eq!(
+            normalize_nodata_override(&reader_plain.cog, Some(f32::NAN)),
+            None
+        );
+        assert_eq!(
+            normalize_nodata_override(&reader_plain.cog, Some(0.0)),
+            Some(0.0)
+        );
+
+        let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
+        let geobox = GeoBox::from_tms_tile(tms, tc.z, tc.x, tc.y, Some(256)).unwrap();
+        assert_eq!(match_webmercator_xyz_tile(&geobox), Some(tc));
+
+        let base_plan = RenderPlan {
+            style: RenderStyle::SingleBand {
+                band_1based: 1,
+                rescale: (0.0, 400.0),
+                colormap: ColormapName::Viridis,
+            },
+            format: TilerOutputFormat::Raster(OutputFormat::Png),
+            resample: ResampleMode::Bilinear,
+            unscale: false,
+            nodata_override: None,
+            return_mask: true,
+            buffer_px: 0,
+            custom_colormap: None,
+            color_formula: None,
+            ortho: OrthoOptions::default(),
+        };
+
+        let served_0 = ctx.stats.tiles_served.load(Ordering::Relaxed);
+        let out_none = reader_nd.render(&geobox, &base_plan).await.unwrap();
+        let served_1 = ctx.stats.tiles_served.load(Ordering::Relaxed);
+        assert_eq!(served_1, served_0 + 1, "nodata=None must hit XYZ fast path");
+
+        let mut same_plan = base_plan.clone();
+        same_plan.nodata_override = Some(-9999.0);
+        let out_same = reader_nd.render(&geobox, &same_plan).await.unwrap();
+        let served_2 = ctx.stats.tiles_served.load(Ordering::Relaxed);
+        assert_eq!(
+            served_2,
+            served_1 + 1,
+            "nodata=<file's nodata> must stay on XYZ fast path"
+        );
+        assert_eq!(out_same.path, out_none.path);
+        assert!(matches!(
+            out_same.path,
+            RenderPath::FusedCpu | RenderPath::Gpu | RenderPath::Passthrough
+        ));
+        assert_eq!(out_same.bytes, out_none.bytes);
+    }
+
+    #[tokio::test]
+    async fn read_xyz_fused_fast_path_bit_identical_to_crs_bbox() {
+        let tc = TileCoord { z: 6, x: 33, y: 24 };
+        let store = MemoryByteStore::new();
+        store.insert("mem://xyz_read.tif", make_3857_tile_cog_bytes(tc, Some(-9999.0)));
+        let ctx = Arc::new(TilerContext::new(store, 16 * 1024 * 1024));
+        let reader = CogReader::open(Arc::clone(&ctx), "mem://xyz_read.tif")
+            .await
+            .unwrap();
+
+        let tms = cogzilla_tms::lookup_tms("WebMercatorQuad").unwrap();
+        let geobox = GeoBox::from_tms_tile(tms, tc.z, tc.x, tc.y, Some(256)).unwrap();
+        let bbox = geobox.bounds();
+        let pixels = (geobox.width as usize) * (geobox.height as usize);
+
+        for resample in [ResampleMode::Nearest, ResampleMode::Bilinear] {
+            for (bands, nodata_override) in [
+                (BandSelection::All, None),
+                (BandSelection::Indices(vec![1]), None),
+                (BandSelection::Indices(vec![1]), Some(-9999.0)),
+            ] {
+                let opts = ReadOpts {
+                    bands,
+                    resample,
+                    unscale: false,
+                    nodata_override,
+                    return_mask: true,
+                    ortho: OrthoOptions::default(),
+                };
+                let served_before = ctx.stats.tiles_served.load(Ordering::Relaxed);
+                let fast_buf = reader.read(&geobox, &opts).await.unwrap();
+                let served_after = ctx.stats.tiles_served.load(Ordering::Relaxed);
+                assert_eq!(
+                    served_after,
+                    served_before + 1,
+                    "CogReader::read on XYZ tile must take fused tile fast path ({resample:?})"
+                );
+
+                let style = RenderStyle::SingleBand {
+                    band_1based: 1,
+                    rescale: (0.0, 1.0),
+                    colormap: ColormapName::Grayscale,
+                };
+                let bbox_raw = render_crs_bbox_style_with_ortho(
+                    &ctx,
+                    std::slice::from_ref(&reader.cog),
+                    bbox,
+                    &geobox.crs,
+                    geobox.width,
+                    geobox.height,
+                    None,
+                    &style,
+                    resample,
+                    OutputFormat::RawF32,
+                    None,
+                    None,
+                    None,
+                    true,
+                    false,
+                    &OrthoOptions::default(),
+                )
+                .await
+                .unwrap();
+                let (expected_slab, expected_mask) =
+                    raw_f32_bytes_to_contiguous_slab(&bbox_raw, 1, pixels, true).unwrap();
+
+                let RasterStorage::ContiguousChw {
+                    bands: got_bands,
+                    data: RasterPlanes::F32(ref got_slab),
+                } = fast_buf.storage
+                else {
+                    panic!("expected ContiguousChw F32 storage");
+                };
+                assert_eq!(got_bands, 1);
+                assert_eq!(fast_buf.mask, expected_mask);
+                let got_vals = got_slab.as_slice();
+                let exp_vals = expected_slab.as_slice();
+                assert_eq!(got_vals.len(), exp_vals.len());
+                for (i, (&g, &e)) in got_vals.iter().zip(exp_vals.iter()).enumerate() {
+                    if g.is_nan() && e.is_nan() {
+                        continue;
+                    }
+                    assert_eq!(
+                        g.to_bits(),
+                        e.to_bits(),
+                        "pixel {i} mismatch for {resample:?}: got {g} vs expected {e}"
+                    );
+                }
+            }
         }
     }
 }
