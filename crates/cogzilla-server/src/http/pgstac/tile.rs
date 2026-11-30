@@ -29,15 +29,26 @@ fn collect_scenes(items: &[MosaicItem], names: &[String]) -> Result<Vec<Vec<Stri
         .collect()
 }
 
+/// Validate request-derived `@scale` (`1..=8`) and compute the tile side in pixels without
+/// overflow or wraparound.
+fn checked_tile_side(scale: Option<u32>, default_tile_size: u32) -> Result<u32, Resp> {
+    match scale {
+        None => Ok(default_tile_size),
+        Some(s) if (1..=8).contains(&s) => s
+            .checked_mul(256)
+            .ok_or_else(|| detail(StatusCode::BAD_REQUEST, "a tile's scale is from @1x to @8x")),
+        Some(_) => Err(detail(StatusCode::BAD_REQUEST, "a tile's scale is from @1x to @8x")),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn render_non_mercator_tms_tile(
     ctx: &Ctx<'_>, pg: &PgStac, id: &str, tms_def: &'static cogzilla_tms::TmsDef,
     addr: TmsTileAddr, scale: Option<u32>, ext: &str, mut pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Resp {
     let res: Result<Resp, Resp> = async {
-        if scale.is_some_and(|s| !(1..=8).contains(&s)) { return Err(detail(StatusCode::BAD_REQUEST, "a tile's scale is from @1x to @8x")); }
+        let side = checked_tile_side(scale, pq.tile_size)?;
         if (pq.buffer * 2.0).fract() != 0.0 { return Err(detail(StatusCode::BAD_REQUEST, "`buffer` must be a multiple of `0.5`")); }
-        let side = scale.map_or(pq.tile_size, |s| s * 256);
         let grown = (side as f32 + 2.0 * pq.buffer).round() as u32;
         let Some(bbox) = tms_def.tile_bounds_for_matrix(addr.matrix, addr.x, addr.y, pq.buffer, side) else { return Ok(no_content()); };
         let Some(under) = tms_tile_polygon(tms_def, addr) else { return Ok(no_content()); };
@@ -89,17 +100,16 @@ pub(super) async fn tile(
     ext: &str, mut pq: ParsedQuery, pairs: &[(String, String)],
 ) -> Resp {
     let res: Result<Resp, Resp> = async {
-        let odd_for_renderer = !matches!(scale.map_or(pq.tile_size, |s| s * 256), 256 | 512)
+        let side = checked_tile_side(scale, pq.tile_size)?;
+        let odd_for_renderer = !matches!(side, 256 | 512)
             && (pq.algorithm.is_some() || check_mosaic_query(&pq, pairs).is_ok_and(|q| !planes_read_all(&pq, &q)));
         if pq.buffer > 0.0 || odd_for_renderer {
             let buffer = pq.buffer;
-            if scale.is_some_and(|s| !(1..=8).contains(&s)) { return Err(detail(StatusCode::BAD_REQUEST, "a tile's scale is from @1x to @8x")); }
             pq.buffer = 0.0;
             let raw = matches!(ext, "bin" | "raw" | "f32") || matches!(query_value(pairs, "format"), Some("bin" | "raw" | "f32"));
             check_mosaic_query(&pq, pairs)?;
             if raw { return Err(detail(StatusCode::BAD_REQUEST, "a tile with a `buffer`, or of a size other than 256 and 512 drawn by the renderer, is drawn as a picture, `.npy` or `.tif`")); }
             if (buffer * 2.0).fract() != 0.0 { return Err(detail(StatusCode::BAD_REQUEST, "`buffer` must be a multiple of `0.5`")); }
-            let side = scale.map_or(pq.tile_size, |s| s * 256);
             let grown = (side as f32 + 2.0 * buffer).round() as u32;
             let bbox = crate::http::request_helpers::web_mercator_buffered_3857_bbox(tile.z, tile.x, tile.y, buffer, side);
             pq.coord_crs_3857 = true;
@@ -117,7 +127,6 @@ pub(super) async fn tile(
         let planes_preferred = planes_can && query.resampling == ResampleMode::Nearest && query.reproject == ResampleMode::Nearest;
         let expression = pq.expr_raw.clone();
         let names = if planes_wanted { expression_names(&pq, &query)? } else { renderer_assets(&mut pq, &query)? };
-        if scale.is_some_and(|s| !(1..=8).contains(&s)) { return Err(detail(StatusCode::BAD_REQUEST, "a tile's scale is from @1x to @8x")); }
         let grid = if pq.nodata.is_some() { None } else { tile_grid(scale, &pq) };
         let items = pixel_items(ctx, pg, &tile_polygon(tile), id, query.limits, &names, grid, query.lookup).await.map_err(|e| db_error(&e))?;
         if items.is_empty() { return Ok(no_content()); }
@@ -128,7 +137,7 @@ pub(super) async fn tile(
         let explicit = if tiff { "npy".to_string() } else { explicit };
         let auto_format = explicit.is_empty();
         let engine = ctx.engine;
-        let dim = scale.map_or(pq.tile_size, |s| s.saturating_mul(256));
+        let dim = side;
         let cache_key = format!("{}?{}#{:x}", ctx.path, ctx.raw_query, source_identity(&scenes));
         let made = engine.tile_cache.get_or_render(cache_key, || async {
             let pq_tile = if pq.rescale.len() > 1 && pq.rescale.len() != 3 {
@@ -173,4 +182,22 @@ pub(super) async fn tile(
         Ok(placed(to_http_response_cached(engine, Ok(made), ctx.if_none_match), [west, south, east, north], 3857))
     }.await;
     match res { Ok(r) | Err(r) => r }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_tile_side_rejects_out_of_range_and_overflowing_scale() {
+        assert_eq!(checked_tile_side(None, 256).unwrap(), 256);
+        assert_eq!(checked_tile_side(Some(1), 256).unwrap(), 256);
+        assert_eq!(checked_tile_side(Some(8), 256).unwrap(), 2048);
+
+        // Zero, >8, huge @999999999x, and wraparound-to-256 (2^24 + 1) must all return 400.
+        for bad in [0u32, 9, 16_777_217, 999_999_999, u32::MAX] {
+            let resp = checked_tile_side(Some(bad), 256).unwrap_err();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "scale={bad}");
+        }
+    }
 }

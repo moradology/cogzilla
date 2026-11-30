@@ -225,6 +225,13 @@ pub fn build_render_style(
             None => None,
         };
         if let Some((algorithm, defaults)) = resolve_dem_spec(def.id, &pq.dem_params) {
+            if let cogzilla_raster::DemAlgorithm::Contours { minz, maxz, .. } = algorithm
+                && (!minz.is_finite() || !maxz.is_finite() || minz >= maxz)
+            {
+                return Err(TilerError::BadRequest(format!(
+                    "invalid contour bounds: minz ({minz}) must be finite and < maxz ({maxz})"
+                )));
+            }
             if defaults.is_direct_terrain {
                 return Ok(RenderStyle::Terrain {
                     band_1based,

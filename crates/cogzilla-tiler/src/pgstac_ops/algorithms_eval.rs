@@ -271,6 +271,11 @@ impl BandAlgorithm {
                 if n != 1 {
                     return Err("Source data must be 1 band".into());
                 }
+                if !minz.is_finite() || !maxz.is_finite() || minz >= maxz {
+                    return Err(format!(
+                        "invalid contour bounds: minz ({minz}) must be finite and < maxz ({maxz})"
+                    ));
+                }
                 let lut = &ColormapName::from_str_opt("terrain").ok_or("no terrain colour map")?.lut().rgb;
                 let mut out: Vec<Vec<f64>> = (0..3).map(|_| Vec::with_capacity(len)).collect();
                 for v in &bands[0] {
@@ -441,4 +446,38 @@ fn eval_dem_3x3_f64(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contours_rejects_invalid_minz_maxz_without_panicking() {
+        for (minz, maxz) in [
+            (500.0, 500.0),
+            (1000.0, 500.0),
+            (f64::NAN, 100.0),
+            (0.0, f64::NAN),
+            (f64::NEG_INFINITY, 100.0),
+            (0.0, f64::INFINITY),
+        ] {
+            let alg = BandAlgorithm::Contours {
+                increment: 35.0,
+                thickness: 1.0,
+                minz,
+                maxz,
+            };
+            let err = alg.apply(vec![vec![100.0, 200.0]], false, 2, (1.0, 1.0)).unwrap_err();
+            assert!(err.contains("invalid contour bounds"), "unexpected err: {err}");
+        }
+
+        let def = crate::algorithms::lookup_algorithm("contours").unwrap();
+        let bad = serde_json::json!({"minz": 500, "maxz": 500});
+        assert!(BandAlgorithm::from_checked_params(def, bad.as_object().unwrap()).is_err());
+        let inv = serde_json::json!({"minz": 800, "maxz": 100});
+        assert!(BandAlgorithm::from_checked_params(def, inv.as_object().unwrap()).is_err());
+        let nan = serde_json::json!({"minz": "NaN", "maxz": 100});
+        assert!(BandAlgorithm::from_checked_params(def, nan.as_object().unwrap()).is_err());
+    }
 }

@@ -4424,25 +4424,21 @@ pub fn encode_predictor2_le(
     tile_h: u32,
     bands_in_tile: usize,
     bytes_per_sample: usize,
-) {
-    assert!(
-        matches!(bytes_per_sample, 1 | 2 | 4 | 8),
-        "encode_predictor2_le: unsupported sample width {bytes_per_sample}"
-    );
-    assert!(bands_in_tile >= 1, "encode_predictor2_le: bands_in_tile must be >= 1");
-    #[allow(clippy::expect_used)] // invariant: caller allocates `buf` for tile_w * tile_h * bands_in_tile * bytes_per_sample
-    let (row_bytes, expected) = (tile_w as usize)
-        .checked_mul(bands_in_tile)
-        .and_then(|s| s.checked_mul(bytes_per_sample))
-        .and_then(|r| r.checked_mul(tile_h as usize).map(|e| (r, e)))
-        .expect("invariant: predictor2 dimensions fit in usize");
-    assert!(
-        buf.len() >= expected,
-        "encode_predictor2_le: buffer too short ({} < {expected})",
-        buf.len()
-    );
+) -> Result<(), CodecError> {
+    if !matches!(bytes_per_sample, 1 | 2 | 4 | 8) {
+        return Err(CodecError::Unsupported(format!(
+            "encode_predictor2_le: unsupported sample width {bytes_per_sample}"
+        )));
+    }
+    if bands_in_tile < 1 {
+        return Err(CodecError::Unsupported(
+            "encode_predictor2_le: bands_in_tile must be >= 1".into(),
+        ));
+    }
+    let (_, _, row_bytes) =
+        validate_tile_buf(buf.len(), tile_w, tile_h, bands_in_tile, bytes_per_sample)?;
     if row_bytes == 0 || tile_h == 0 {
-        return;
+        return Ok(());
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -4538,6 +4534,7 @@ pub fn encode_predictor2_le(
             _ => unreachable!(),
         }
     }
+    Ok(())
 }
 
 #[inline(always)]
@@ -4653,21 +4650,16 @@ fn encode_predictor3_le_impl<const B: usize>(
     tile_w: u32,
     tile_h: u32,
     bands_in_tile: usize,
-) {
-    assert!(bands_in_tile >= 1, "encode_predictor3: bands_in_tile must be >= 1");
-    #[allow(clippy::expect_used)] // invariant: caller allocates `buf` for tile_w * tile_h * bands_in_tile * B
-    let (samples_per_row, row_bytes, expected) = (tile_w as usize)
-        .checked_mul(bands_in_tile)
-        .and_then(|s| s.checked_mul(B).map(|r| (s, r)))
-        .and_then(|(s, r)| r.checked_mul(tile_h as usize).map(|e| (s, r, e)))
-        .expect("invariant: predictor3 dimensions fit in usize");
-    assert!(
-        buf.len() >= expected,
-        "encode_predictor3: buffer too short ({} < {expected})",
-        buf.len()
-    );
+) -> Result<(), CodecError> {
+    if bands_in_tile < 1 {
+        return Err(CodecError::Unsupported(
+            "encode_predictor3: bands_in_tile must be >= 1".into(),
+        ));
+    }
+    let (_, samples_per_row, row_bytes) =
+        validate_tile_buf(buf.len(), tile_w, tile_h, bands_in_tile, B)?;
     if row_bytes == 0 || tile_h == 0 {
-        return;
+        return Ok(());
     }
 
     let mut stack_buf = [0u8; 16384];
@@ -4743,6 +4735,7 @@ fn encode_predictor3_le_impl<const B: usize>(
         }
         diff_bytes_from(shuffled, row, bands_in_tile);
     }
+    Ok(())
 }
 
 /// Apply TIFF Technical Note 3 floating-point Predictor 3 (MSB-first 4-plane byte shuffle +
@@ -4752,8 +4745,8 @@ pub fn encode_predictor3_f32(
     tile_w: u32,
     tile_h: u32,
     bands_in_tile: usize,
-) {
-    encode_predictor3_le_impl::<4>(buf, tile_w, tile_h, bands_in_tile);
+) -> Result<(), CodecError> {
+    encode_predictor3_le_impl::<4>(buf, tile_w, tile_h, bands_in_tile)
 }
 
 /// Apply TIFF Technical Note 3 floating-point Predictor 3 (MSB-first 8-plane byte shuffle +
@@ -4763,8 +4756,8 @@ pub fn encode_predictor3_f64(
     tile_w: u32,
     tile_h: u32,
     bands_in_tile: usize,
-) {
-    encode_predictor3_le_impl::<8>(buf, tile_w, tile_h, bands_in_tile);
+) -> Result<(), CodecError> {
+    encode_predictor3_le_impl::<8>(buf, tile_w, tile_h, bands_in_tile)
 }
 
 /// Apply TIFF Technical Note 3 floating-point Predictor 3 (MSB-first 2-plane byte shuffle +
@@ -4774,8 +4767,8 @@ pub fn encode_predictor3_f16(
     tile_w: u32,
     tile_h: u32,
     bands_in_tile: usize,
-) {
-    encode_predictor3_le_impl::<2>(buf, tile_w, tile_h, bands_in_tile);
+) -> Result<(), CodecError> {
+    encode_predictor3_le_impl::<2>(buf, tile_w, tile_h, bands_in_tile)
 }
 
 #[cfg(test)]
@@ -5118,7 +5111,7 @@ mod tests {
                     .map(|i| ((i.wrapping_mul(73) ^ (i >> 2)) & 0xFF) as u8)
                     .collect();
                 let mut enc_u8 = raw_u8.clone();
-                encode_predictor2_le(&mut enc_u8, w, h, bands, 1);
+                encode_predictor2_le(&mut enc_u8, w, h, bands, 1).unwrap();
                 let dec_u8 = reconstruct_u8(&enc_u8, w, h, bands, true, None).unwrap();
                 assert_eq!(dec_u8.len(), bands);
                 for b in 0..bands {
@@ -5133,7 +5126,7 @@ mod tests {
                     .map(|i| (i.wrapping_mul(997) ^ (i << 5)) as u16)
                     .collect();
                 let mut enc_u16: Vec<u8> = raw_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
-                encode_predictor2_le(&mut enc_u16, w, h, bands, 2);
+                encode_predictor2_le(&mut enc_u16, w, h, bands, 2).unwrap();
                 let dec_u16 = reconstruct_u16(&enc_u16, w, h, bands, ByteOrder::Little, true, None).unwrap();
                 for b in 0..bands {
                     let BandData::U16 { ref data, .. } = dec_u16[b].data else {
@@ -5149,7 +5142,7 @@ mod tests {
                     .map(|i| (i.wrapping_mul(1231) as i16).wrapping_sub(15000))
                     .collect();
                 let mut enc_i16: Vec<u8> = raw_i16.iter().flat_map(|v| v.to_le_bytes()).collect();
-                encode_predictor2_le(&mut enc_i16, w, h, bands, 2);
+                encode_predictor2_le(&mut enc_i16, w, h, bands, 2).unwrap();
                 let dec_i16 = reconstruct_i16(&enc_i16, w, h, bands, ByteOrder::Little, true, None).unwrap();
                 for b in 0..bands {
                     for p in 0..pixels {
@@ -5166,7 +5159,7 @@ mod tests {
                     .map(|i| (i as i32).wrapping_mul(100_003).wrapping_sub(50_000_000))
                     .collect();
                 let mut enc_i32: Vec<u8> = raw_i32.iter().flat_map(|v| v.to_le_bytes()).collect();
-                encode_predictor2_le(&mut enc_i32, w, h, bands, 4);
+                encode_predictor2_le(&mut enc_i32, w, h, bands, 4).unwrap();
                 let dec_i32 = reconstruct_int32(&enc_i32, w, h, bands, ByteOrder::Little, true, true, None).unwrap();
                 for b in 0..bands {
                     for p in 0..pixels {
@@ -5183,7 +5176,7 @@ mod tests {
                     .map(|i| (i as i64).wrapping_mul(1_000_000_007).wrapping_sub(1_000_000_000_000))
                     .collect();
                 let mut enc_i64: Vec<u8> = raw_i64.iter().flat_map(|v| v.to_le_bytes()).collect();
-                encode_predictor2_le(&mut enc_i64, w, h, bands, 8);
+                encode_predictor2_le(&mut enc_i64, w, h, bands, 8).unwrap();
                 let dec_i64 = reconstruct_int64(&enc_i64, w, h, bands, ByteOrder::Little, true, true, None).unwrap();
                 for b in 0..bands {
                     for p in 0..pixels {
@@ -5216,7 +5209,7 @@ mod tests {
                     })
                     .collect();
                 let mut enc_f32: Vec<u8> = raw_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
-                encode_predictor3_f32(&mut enc_f32, w, h, bands);
+                encode_predictor3_f32(&mut enc_f32, w, h, bands).unwrap();
                 let dec_f32 = reconstruct_predictor3(&mut enc_f32, w, h, bands, None).unwrap();
                 assert_eq!(dec_f32.len(), bands);
                 for b in 0..bands {
@@ -5242,7 +5235,7 @@ mod tests {
                     })
                     .collect();
                 let mut enc_f64: Vec<u8> = raw_f64.iter().flat_map(|v| v.to_le_bytes()).collect();
-                encode_predictor3_f64(&mut enc_f64, w, h, bands);
+                encode_predictor3_f64(&mut enc_f64, w, h, bands).unwrap();
                 let dec_f64 = reconstruct_f64(
                     &mut enc_f64,
                     w,
@@ -5279,7 +5272,7 @@ mod tests {
                     })
                     .collect();
                 let mut enc_f16: Vec<u8> = raw_f16.iter().flat_map(|v| v.to_le_bytes()).collect();
-                encode_predictor3_f16(&mut enc_f16, w, h, bands);
+                encode_predictor3_f16(&mut enc_f16, w, h, bands).unwrap();
                 let dec_f16 = reconstruct_f16(
                     &mut enc_f16,
                     w,
@@ -5563,6 +5556,48 @@ mod tests {
         ));
         assert!(matches!(
             reconstruct_complex_int(&buf, big_w, big_h, big_b, true, ByteOrder::Little, false, None),
+            Err(CodecError::SizeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn encode_predictor_functions_reject_malformed_inputs_without_panicking() {
+        let mut short = [0u8; 3];
+        assert!(matches!(
+            encode_predictor2_le(&mut short, 4, 4, 1, 3),
+            Err(CodecError::Unsupported(_))
+        ));
+        assert!(matches!(
+            encode_predictor2_le(&mut short, 4, 4, 0, 1),
+            Err(CodecError::Unsupported(_))
+        ));
+        assert!(matches!(
+            encode_predictor2_le(&mut short, 4, 4, 1, 1),
+            Err(CodecError::SizeMismatch { expected: 16, got: 3 })
+        ));
+        assert!(matches!(
+            encode_predictor2_le(&mut short, u32::MAX, u32::MAX, usize::MAX / 2, 8),
+            Err(CodecError::SizeMismatch { .. })
+        ));
+
+        assert!(matches!(
+            encode_predictor3_f32(&mut short, 4, 4, 0),
+            Err(CodecError::Unsupported(_))
+        ));
+        assert!(matches!(
+            encode_predictor3_f32(&mut short, 4, 4, 1),
+            Err(CodecError::SizeMismatch { expected: 64, got: 3 })
+        ));
+        assert!(matches!(
+            encode_predictor3_f64(&mut short, 4, 4, 1),
+            Err(CodecError::SizeMismatch { expected: 128, got: 3 })
+        ));
+        assert!(matches!(
+            encode_predictor3_f16(&mut short, 4, 4, 1),
+            Err(CodecError::SizeMismatch { expected: 32, got: 3 })
+        ));
+        assert!(matches!(
+            encode_predictor3_f32(&mut short, u32::MAX, u32::MAX, usize::MAX / 2),
             Err(CodecError::SizeMismatch { .. })
         ));
     }

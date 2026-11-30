@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use cogzilla_kernel::geotiff::{
     BigTiffMode, GeoTiffCompression, GeoTiffLayout, GeoTiffPhotometric, GeoTiffPredictor,
-    GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions, write_geotiff_tiled_with_options,
+    GeoTiffSample, GeoTiffSpec, GeoTiffWriteOptions, try_write_geotiff_tiled_with_options,
 };
 use cogzilla_kernel::render::tensor::{SafeTensorDtype, decode_safetensors, parse_tar_entries};
 use cogzilla_parquet::writer::{
@@ -651,7 +651,7 @@ pub fn stitch_patches(
             let mut cached_strip: Vec<f32> = Vec::new();
             let mut cached_strip_h: usize = 0;
 
-            let cog_bytes = write_geotiff_tiled_with_options(&spec, opts, |tx, ty, band, dst| {
+            let cog_bytes = try_write_geotiff_tiled_with_options(&spec, opts, |tx, ty, band, dst| {
                 if cached_ty != Some(ty) {
                     let row_start = (ty * ts) as usize;
                     let strip_h = (ts as usize).min((layout.height as usize).saturating_sub(row_start));
@@ -687,7 +687,8 @@ pub fn stitch_patches(
                         dst[off..off + 4].copy_from_slice(&v);
                     }
                 }
-            });
+            })
+            .map_err(|e| MlError::Raster(format!("failed to encode stitched COG: {e}")))?;
 
             write_atomic(&cfg.out, &cog_bytes)?;
             Ok(StitchSummary {

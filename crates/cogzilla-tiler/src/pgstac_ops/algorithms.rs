@@ -209,12 +209,24 @@ impl BandAlgorithm {
                 z: z(),
                 penumbra_deg: num("penumbra_deg", 0.53).clamp(0.0, 10.0),
             },
-            AlgorithmId::Contours => Self::Contours {
-                increment: num("increment", 35.0),
-                thickness: num("thickness", 1.0),
-                minz: num("minz", -12000.0),
-                maxz: num("maxz", 8000.0),
-            },
+            AlgorithmId::Contours => {
+                let increment = num("increment", 35.0);
+                let thickness = num("thickness", 1.0);
+                let minz = num("minz", -12000.0);
+                let maxz = num("maxz", 8000.0);
+                if !increment.is_finite() || increment < 0.0 {
+                    return Err(format!("invalid contour increment '{increment}': must be finite and >= 0"));
+                }
+                if !thickness.is_finite() || thickness < 0.0 {
+                    return Err(format!("invalid contour thickness '{thickness}': must be finite and >= 0"));
+                }
+                if !minz.is_finite() || !maxz.is_finite() || minz >= maxz {
+                    return Err(format!(
+                        "invalid contour bounds: minz ({minz}) must be finite and < maxz ({maxz})"
+                    ));
+                }
+                Self::Contours { increment, thickness, minz, maxz }
+            }
             AlgorithmId::LuptonRgb => Self::LuptonRgb {
                 q: lax_number(params, "q").or_else(|| lax_number(params, "Q")).unwrap_or(8.0) as f32,
                 stretch: num("stretch", 0.5) as f32,
