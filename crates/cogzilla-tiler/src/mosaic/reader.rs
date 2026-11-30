@@ -751,6 +751,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicReader<
             sample_type: SampleType::Float32,
             nodata: None,
             band_descriptions: Vec::new(),
+            crs: None,
         }
     }
 
@@ -1191,6 +1192,7 @@ impl<S: CogBlockStore, C: SceneCatalog + ?Sized> DatasetReader for MosaicDiffRea
             sample_type: SampleType::Float32,
             nodata: None,
             band_descriptions: Vec::new(),
+            crs: None,
         }
     }
 

@@ -127,6 +127,7 @@ fn combine_asset_infos(
             sample_type: SampleType::Float32,
             nodata: None,
             band_descriptions: names.to_vec(),
+            crs: None,
         },
     }
 }

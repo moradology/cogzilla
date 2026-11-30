@@ -101,6 +101,7 @@ impl<S: CogBlockStore> CogReader<S> {
             sample_type: full.sample_type,
             nodata: self.cog.index.nodata.map(f64::from),
             band_descriptions: self.cog.index.band_descriptions.clone(),
+            crs: self.ctx.get_or_build_crs(&self.cog).ok(),
         })
     }
 
@@ -682,6 +683,7 @@ impl<S: CogBlockStore> DatasetReader for CogReader<S> {
                     sample_type: full.sample_type,
                     nodata: self.cog.index.nodata.map(f64::from),
                     band_descriptions: self.cog.index.band_descriptions.clone(),
+                    crs: self.ctx.get_or_build_crs(&self.cog).ok(),
                 }
             })
     }
@@ -1701,5 +1703,118 @@ mod tests {
                 .is_none(),
             "rescaled RGB must disable Auto JPEG passthrough"
         );
+    }
+
+    #[test]
+    fn cog_reader_info_populates_crs_for_projected_geographic_utm_and_ungeoreferenced() {
+        use cogzilla_io::MemoryByteStore;
+        use cogzilla_proj::CrsModel;
+        use cogzilla_raster::{Affine2D, SampleType};
+        use cogzilla_tiff::{
+            ByteOrder, CogIndex, Compression, GeoKeys, IfdMeta, PlanarConfig, Predictor,
+        };
+
+        let make_reader = |id: u64, is_georeferenced: bool, geo_keys: GeoKeys| {
+            let pixel_to_crs = Affine2D {
+                a: 10.0,
+                b: 0.0,
+                c: 500_000.0,
+                d: 0.0,
+                e: -10.0,
+                f: 4_500_000.0,
+            };
+            let ifd = IfdMeta {
+                width: 64,
+                height: 64,
+                tile_width: 64,
+                tile_height: 64,
+                tiles_across: 1,
+                tiles_down: 1,
+                samples_per_pixel: 1,
+                sample_type: SampleType::Float32,
+                compression: Compression::None,
+                predictor: Predictor::None,
+                planar_config: PlanarConfig::Chunky,
+                photometric: 1,
+                extra_samples: Vec::new(),
+                jpeg_tables: None,
+                mask_ifd: None,
+                is_stripped: false,
+                pixel_to_crs,
+                crs_to_pixel: pixel_to_crs.invert().unwrap(),
+                gcp_poly: None,
+                tile_offsets: vec![0].into_boxed_slice(),
+                tile_byte_counts: vec![0].into_boxed_slice(),
+            };
+            let index = CogIndex {
+                byte_order: ByteOrder::Little,
+                is_bigtiff: false,
+                is_georeferenced,
+                has_geo_transform: is_georeferenced,
+                has_rpc: false,
+                rpc: None,
+                main_ifd_offset: 8,
+                ifd_offsets: vec![8],
+                gcp_residual_px: None,
+                geo_keys,
+                nodata: None,
+                nodata_f64: None,
+                scales: vec![1.0],
+                offsets: vec![0.0],
+                scales_f64: vec![1.0],
+                offsets_f64: vec![0.0],
+                band_metadata: vec![Vec::new()],
+                band_descriptions: vec![String::new()],
+                color_map: None,
+                ifds: vec![ifd].into(),
+            };
+            let ctx = Arc::new(TilerContext::new(MemoryByteStore::new(), 1024 * 1024));
+            let cog = Arc::new(OpenedCog::from_index(id, "mem://crs_test.tif", index));
+            CogReader::from_opened(ctx, cog)
+        };
+
+        // EPSG:3857 (Web Mercator)
+        let r_3857 = make_reader(
+            2001,
+            true,
+            GeoKeys {
+                model_type: Some(1),
+                projected_cs_type: Some(3857),
+                ..GeoKeys::default()
+            },
+        );
+        assert_eq!(r_3857.info().crs, Some(CrsModel::Epsg3857));
+
+        // EPSG:4326 (WGS84 Geographic)
+        let r_4326 = make_reader(
+            2002,
+            true,
+            GeoKeys {
+                model_type: Some(2),
+                geographic_type: Some(4326),
+                ..GeoKeys::default()
+            },
+        );
+        assert_eq!(r_4326.info().crs, Some(CrsModel::Geographic));
+
+        // EPSG:32632 (WGS84 / UTM zone 32N)
+        let r_utm = make_reader(
+            2003,
+            true,
+            GeoKeys {
+                model_type: Some(1),
+                projected_cs_type: Some(32632),
+                ..GeoKeys::default()
+            },
+        );
+        assert!(
+            matches!(r_utm.info().crs, Some(CrsModel::TransverseMercator(_))),
+            "expected TransverseMercator for EPSG:32632, got {:?}",
+            r_utm.info().crs
+        );
+
+        // Ungeoreferenced COG -> crs is None
+        let r_none = make_reader(2004, false, GeoKeys::default());
+        assert_eq!(r_none.info().crs, None);
     }
 }

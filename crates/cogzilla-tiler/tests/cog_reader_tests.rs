@@ -64,6 +64,7 @@ async fn cog_reader_memory_store_contiguous_chw_pin_and_arc_reader() {
     assert_eq!(info.height, 32);
     assert_eq!(info.band_count, 3);
     assert_eq!(info.sample_type, SampleType::Float32);
+    assert_eq!(info.crs, Some(CrsModel::Geographic));
 
     let geobox = GeoBox::from_bbox([-10.0, 40.0, -9.0, 41.0], CrsModel::Geographic, 16, 16).unwrap();
     let buf = reader.read(&geobox, &ReadOpts::default()).await.unwrap();
