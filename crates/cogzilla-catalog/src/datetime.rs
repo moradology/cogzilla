@@ -186,6 +186,212 @@ pub fn parse_iso_datetime_bounds_ns(s: &str) -> Result<(i128, i128), String> {
     }
 }
 
+/// Format UTC nanoseconds since `1970-01-01T00:00:00Z` as canonical RFC 3339
+/// (`YYYY-MM-DDTHH:MM:SS[.fff]Z`), preserving nanosecond precision and trimming
+/// trailing fractional zeros. Returns `None` if the year falls outside `0000..=9999`.
+pub fn format_utc_ns_rfc3339(ns: i128) -> Option<String> {
+    let total_secs = ns.div_euclid(NS_PER_SEC);
+    let frac_ns = ns.rem_euclid(NS_PER_SEC) as u32;
+    let days = i64::try_from(total_secs.div_euclid(86_400)).ok()?;
+    let of_day = total_secs.rem_euclid(86_400) as u32;
+    let (y, mo, d) = civil_from_days(days);
+    if !(0..=9999).contains(&y) {
+        return None;
+    }
+    let hh = of_day / 3600;
+    let mm = (of_day % 3600) / 60;
+    let ss = of_day % 60;
+    if frac_ns == 0 {
+        Some(format!("{y:04}-{mo:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z"))
+    } else {
+        let frac_buf = format!("{frac_ns:09}");
+        let frac = frac_buf.trim_end_matches('0');
+        Some(format!("{y:04}-{mo:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{frac}Z"))
+    }
+}
+
+/// Normalize an RFC 3339 date-time (rejecting date-only strings and leading/trailing
+/// whitespace) to canonical UTC `YYYY-MM-DDTHH:MM:SS[.fff]Z` with trailing fractional
+/// zeros stripped.
+pub fn normalize_rfc3339_timestamp(text: &str) -> Option<String> {
+    if text != text.trim() {
+        return None;
+    }
+    let (ns, date_only) = parse_rfc3339_to_utc_ns(text)?;
+    if date_only {
+        return None;
+    }
+    format_utc_ns_rfc3339(ns)
+}
+
+/// Normalize a raw integer epoch timestamp (seconds, ms, us, or ns) to UTC nanoseconds.
+pub fn epoch_int_to_ns(v: i64) -> i128 {
+    let a = v.abs() as i128;
+    let v = v as i128;
+    if a < 100_000_000_000 {
+        v * 1_000_000_000
+    } else if a < 100_000_000_000_000 {
+        v * 1_000_000
+    } else if a < 100_000_000_000_000_000 {
+        v * 1_000
+    } else {
+        v
+    }
+}
+
+/// Inclusive nanosecond interval in UTC nanoseconds since `1970-01-01T00:00:00Z`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DatetimeRange {
+    pub start_ns: Option<i128>,
+    pub end_ns: Option<i128>,
+}
+
+impl DatetimeRange {
+    /// Parse an RFC 3339 / ISO-8601 instant or interval (`start/end`, `../end`, `start/..`,
+    /// `YYYY-MM-DD`, `YYYY-MM`, or `YYYY`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty datetime filter".into());
+        }
+        let range = if let Some((a, b)) = trimmed.split_once('/') {
+            if b.contains('/') {
+                return Err(format!("invalid datetime interval '{raw}'"));
+            }
+            let is_open = |s: &str| matches!(s.trim(), "" | "..");
+            if is_open(a) && is_open(b) {
+                return Err(format!("datetime interval '{raw}' cannot be open on both ends"));
+            }
+            let start_ns = if is_open(a) {
+                None
+            } else {
+                Some(parse_iso_datetime_bounds_ns(a.trim())?.0)
+            };
+            let end_ns = if is_open(b) {
+                None
+            } else {
+                Some(parse_iso_datetime_bounds_ns(b.trim())?.1)
+            };
+            Self { start_ns, end_ns }
+        } else {
+            if trimmed == ".." {
+                return Err("unbounded '..' datetime is invalid without the other endpoint".into());
+            }
+            let (s, e) = parse_iso_datetime_bounds_ns(trimmed)?;
+            Self {
+                start_ns: Some(s),
+                end_ns: Some(e),
+            }
+        };
+        if let (Some(s), Some(e)) = (range.start_ns, range.end_ns)
+            && s > e
+        {
+            return Err(format!("datetime interval '{raw}' has start after end"));
+        }
+        Ok(range)
+    }
+
+    #[inline]
+    pub fn intersects(&self, item: (i128, i128)) -> bool {
+        let (item_start, item_end) = item;
+        if let Some(s) = self.start_ns
+            && item_end < s
+        {
+            return false;
+        }
+        if let Some(e) = self.end_ns
+            && item_start > e
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub fn contains_instant(&self, ns: i128) -> bool {
+        self.intersects((ns, ns))
+    }
+
+    #[inline]
+    pub fn as_tuple(&self) -> (Option<i128>, Option<i128>) {
+        (self.start_ns, self.end_ns)
+    }
+
+    pub fn normalized_key(&self) -> String {
+        let s = self.start_ns.map_or_else(|| "..".to_string(), |v| v.to_string());
+        let e = self.end_ns.map_or_else(|| "..".to_string(), |v| v.to_string());
+        format!("{s}/{e}")
+    }
+}
+
+/// Extract an optional [`DatetimeRange`] from a JSON object containing STAC/partition
+/// datetime metadata (`datetime` string or `{min|start, max|end}` object, or
+/// `start_datetime`/`datetime_min` and `end_datetime`/`datetime_max` fields).
+pub fn extract_json_datetime_range(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<DatetimeRange> {
+    if let Some(dt_val) = obj.get("datetime") {
+        if let Some(s) = dt_val.as_str()
+            && let Ok(range) = DatetimeRange::parse(s)
+        {
+            return Some(range);
+        }
+        if let Some(dt_obj) = dt_val.as_object() {
+            let lo_s = dt_obj
+                .get("min")
+                .or_else(|| dt_obj.get("start"))
+                .and_then(serde_json::Value::as_str);
+            let hi_s = dt_obj
+                .get("max")
+                .or_else(|| dt_obj.get("end"))
+                .and_then(serde_json::Value::as_str);
+            if lo_s.is_some() || hi_s.is_some() {
+                let start_ns = lo_s.and_then(|s| parse_iso_datetime_bounds_ns(s).ok()).map(|b| b.0);
+                let end_ns = hi_s.and_then(|s| parse_iso_datetime_bounds_ns(s).ok()).map(|b| b.1);
+                return Some(DatetimeRange { start_ns, end_ns });
+            }
+        }
+    }
+    let lo_s = obj
+        .get("start_datetime")
+        .or_else(|| obj.get("datetime_min"))
+        .and_then(serde_json::Value::as_str);
+    let hi_s = obj
+        .get("end_datetime")
+        .or_else(|| obj.get("datetime_max"))
+        .and_then(serde_json::Value::as_str);
+    if lo_s.is_some() || hi_s.is_some() {
+        let start_ns = lo_s.and_then(|s| parse_iso_datetime_bounds_ns(s).ok()).map(|b| b.0);
+        let end_ns = hi_s.and_then(|s| parse_iso_datetime_bounds_ns(s).ok()).map(|b| b.1);
+        if start_ns.is_some() || end_ns.is_some() {
+            return Some(DatetimeRange { start_ns, end_ns });
+        }
+    }
+    None
+}
+
+/// Extract inclusive `(min_ns, max_ns)` bounds for partition/summary metadata pruning,
+/// mapping open ends to `(i128::MIN, i128::MAX)`.
+pub fn extract_json_datetime_bounds(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Option<(i128, i128)> {
+    let r = extract_json_datetime_range(obj)?;
+    Some((r.start_ns.unwrap_or(i128::MIN), r.end_ns.unwrap_or(i128::MAX)))
+}
+
+/// Extract an item's inclusive `(start_ns, end_ns)` interval from a STAC Feature or
+/// plain catalog item JSON value (unwrapping `properties` if present).
+pub fn extract_json_datetime_interval(v: &serde_json::Value) -> Option<(i128, i128)> {
+    let props = v.get("properties").unwrap_or(v).as_object()?;
+    let r = extract_json_datetime_range(props)?;
+    match (r.start_ns, r.end_ns) {
+        (Some(s), Some(e)) => Some((s, e.max(s))),
+        (Some(s), None) => Some((s, s)),
+        (None, Some(e)) => Some((e, e)),
+        (None, None) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +497,123 @@ mod tests {
 
         assert!(parse_iso_datetime_bounds_ns("2024-00").is_err());
         assert!(parse_iso_datetime_bounds_ns("2024-13").is_err());
+    }
+
+    #[test]
+    fn format_and_normalize_preserve_subsecond_precision_and_roundtrip() {
+        let cases = [
+            ("2024-06-30T23:59:59.999999999Z", "2024-06-30T23:59:59.999999999Z"),
+            ("2024-06-30T23:59:59.000000001Z", "2024-06-30T23:59:59.000000001Z"),
+            ("2024-06-30T23:59:59.500000000Z", "2024-06-30T23:59:59.5Z"),
+            ("2024-06-30T23:59:59.000Z", "2024-06-30T23:59:59Z"),
+            ("2024-01-01T00:00:00.123456+01:00", "2023-12-31T23:00:00.123456Z"),
+            ("1969-12-31T23:59:59.250Z", "1969-12-31T23:59:59.25Z"),
+        ];
+        for (input, expected) in cases {
+            let (ns, date_only) = parse_rfc3339_to_utc_ns(input).expect(input);
+            assert!(!date_only, "{input}");
+            let formatted = format_utc_ns_rfc3339(ns).expect(input);
+            assert_eq!(formatted, expected, "format_utc_ns_rfc3339({input})");
+            assert_eq!(
+                normalize_rfc3339_timestamp(input).as_deref(),
+                Some(expected),
+                "normalize_rfc3339_timestamp({input})"
+            );
+            let (rt_ns, rt_date_only) = parse_rfc3339_to_utc_ns(&formatted).expect(&formatted);
+            assert!(!rt_date_only);
+            assert_eq!(rt_ns, ns, "roundtrip mismatch for {input}");
+        }
+        // Date-only and padded inputs are not normalized as timestamps.
+        assert_eq!(normalize_rfc3339_timestamp("2024-06-30"), None);
+        assert_eq!(normalize_rfc3339_timestamp(" 2024-06-30T00:00:00Z "), None);
+    }
+
+    #[test]
+    fn all_catalog_datetime_parsers_agree() {
+        let cases: &[(&str, bool)] = &[
+            ("2024-02-29", true),
+            ("2024-06-30T23:59:59.999999999Z", true),
+            ("2024-06-30t12:30:00+0200", true),
+            ("2024-06-30 12:30:00-05:30", true),
+            ("2023-02-29", false),
+            ("2024-02-30", false),
+            ("1900-02-29", false),
+            ("2024-13-01", false),
+            ("2024-06-30T24:00:00Z", false),
+            ("2024-06-30T12:60:00Z", false),
+            ("2024-06-30T12:00:60Z", false),
+            ("2024-06-30T12:00:00+24:00", false),
+            ("not-a-date", false),
+        ];
+        for &(s, expect_ok) in cases {
+            assert_eq!(
+                crate::cql2::looks_like_rfc3339_datetime(s),
+                expect_ok,
+                "looks_like_rfc3339_datetime({s:?})"
+            );
+            assert_eq!(
+                parse_rfc3339_to_utc_ns(s).is_some(),
+                expect_ok,
+                "parse_rfc3339_to_utc_ns({s:?})"
+            );
+            assert_eq!(
+                parse_iso_datetime_bounds_ns(s).is_ok(),
+                expect_ok,
+                "parse_iso_datetime_bounds_ns({s:?})"
+            );
+            assert_eq!(
+                DatetimeRange::parse(s).is_ok(),
+                expect_ok,
+                "DatetimeRange::parse({s:?})"
+            );
+            assert_eq!(
+                crate::cql2::parse_datetime_param(s).is_ok(),
+                expect_ok,
+                "parse_datetime_param({s:?})"
+            );
+            if expect_ok {
+                let r = DatetimeRange::parse(s).unwrap();
+                let p = crate::cql2::parse_datetime_param(s).unwrap();
+                assert_eq!(r.as_tuple(), p, "range vs param mismatch for {s:?}");
+            }
+        }
+        // Intervals and year/year-month forms agree between DatetimeRange::parse and parse_datetime_param.
+        for interval in [
+            "2024",
+            "2024-06",
+            "2024-06-01/2024-06-30",
+            "2024-06-01/..",
+            "../2024-06-30T23:59:59.5Z",
+        ] {
+            let r = DatetimeRange::parse(interval).expect(interval);
+            let p = crate::cql2::parse_datetime_param(interval).expect(interval);
+            assert_eq!(r.as_tuple(), p, "interval mismatch for {interval:?}");
+        }
+    }
+
+    #[test]
+    fn json_datetime_extraction_handles_stac_and_partition_forms() {
+        let stac_item = serde_json::json!({
+            "properties": { "datetime": "2024-06-30T23:59:59.500Z" }
+        });
+        let (ns, _) = parse_rfc3339_to_utc_ns("2024-06-30T23:59:59.500Z").unwrap();
+        assert_eq!(extract_json_datetime_interval(&stac_item), Some((ns, ns)));
+
+        let part_meta = serde_json::json!({
+            "datetime": { "min": "2024-06-01", "max": "2024-06-30" }
+        });
+        let expected_range = DatetimeRange::parse("2024-06-01/2024-06-30").unwrap();
+        assert_eq!(
+            extract_json_datetime_bounds(part_meta.as_object().unwrap()),
+            Some((expected_range.start_ns.unwrap(), expected_range.end_ns.unwrap()))
+        );
+
+        let open_start = serde_json::json!({ "start_datetime": "2024-06-01T00:00:00Z" });
+        let (s0, _) = parse_rfc3339_to_utc_ns("2024-06-01T00:00:00Z").unwrap();
+        assert_eq!(
+            extract_json_datetime_bounds(open_start.as_object().unwrap()),
+            Some((s0, i128::MAX))
+        );
+        assert_eq!(extract_json_datetime_interval(&open_start), Some((s0, s0)));
     }
 }

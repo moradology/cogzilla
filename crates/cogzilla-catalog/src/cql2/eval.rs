@@ -7,10 +7,8 @@ use cogzilla_parquet::{ColumnOrder, ColumnStats, FileMetaData, LeafColumn, Physi
 use serde_json::Value;
 
 use crate::CatalogError;
-use crate::datetime::NS_PER_DAY;
+use crate::datetime::{DatetimeRange, NS_PER_DAY};
 pub use crate::datetime::parse_rfc3339_to_utc_ns;
-
-use super::looks_like_rfc3339_datetime;
 use super::text as cql2_text;
 
 /// Three-valued Kleene logic used for conservative interval pruning and SQL/CQL2 row evaluation.
@@ -262,62 +260,8 @@ fn collect_properties(v: &Value, out: &mut BTreeSet<String>) {
 /// Parse an OGC/STAC `datetime=` parameter (instant or `start/end` interval with `..` open bounds)
 /// into inclusive UTC nanosecond bounds `(Option<start_ns>, Option<end_ns>)`.
 pub fn parse_datetime_param(dt: &str) -> Result<(Option<i128>, Option<i128>), CatalogError> {
-    let trimmed = dt.trim();
-    if trimmed.is_empty() {
-        return Err(CatalogError::BadRequest("empty datetime parameter".into()));
-    }
-    let parts: Vec<&str> = trimmed.split('/').collect();
-    if parts.len() > 2 {
-        return Err(CatalogError::BadRequest(format!(
-            "invalid datetime '{dt}': expected instant or start/end interval"
-        )));
-    }
-    let parse_end = |raw: &str, is_upper: bool| -> Result<Option<i128>, CatalogError> {
-        let s = raw.trim();
-        if s.is_empty() || s == ".." {
-            return Ok(None);
-        }
-        if !looks_like_rfc3339_datetime(s) {
-            return Err(CatalogError::BadRequest(format!(
-                "invalid RFC3339 datetime '{s}'"
-            )));
-        }
-        let (ns, date_only) = parse_rfc3339_to_utc_ns(s).ok_or_else(|| {
-            CatalogError::BadRequest(format!("invalid RFC3339 datetime '{s}'"))
-        })?;
-        Ok(Some(if is_upper && date_only {
-            ns + NS_PER_DAY - 1
-        } else {
-            ns
-        }))
-    };
-
-    if parts.len() == 1 {
-        let lo = parse_end(parts[0], false)?;
-        let hi = parse_end(parts[0], true)?;
-        if lo.is_none() {
-            return Err(CatalogError::BadRequest(format!(
-                "invalid datetime '{dt}': open bound '..' requires an interval"
-            )));
-        }
-        Ok((lo, hi))
-    } else {
-        let lo = parse_end(parts[0], false)?;
-        let hi = parse_end(parts[1], true)?;
-        if lo.is_none() && hi.is_none() {
-            return Err(CatalogError::BadRequest(format!(
-                "invalid datetime '{dt}': interval cannot be open on both ends"
-            )));
-        }
-        if let (Some(a), Some(b)) = (lo, hi)
-            && a > b
-        {
-            return Err(CatalogError::BadRequest(format!(
-                "invalid datetime '{dt}': start is after end"
-            )));
-        }
-        Ok((lo, hi))
-    }
+    let range = DatetimeRange::parse(dt).map_err(CatalogError::BadRequest)?;
+    Ok(range.as_tuple())
 }
 
 #[inline]
@@ -325,22 +269,20 @@ pub fn datetime_interval_intersects(
     query: (Option<i128>, Option<i128>),
     range: (i128, i128),
 ) -> bool {
-    if let Some(q0) = query.0
-        && range.1 < q0
-    {
-        return false;
+    DatetimeRange {
+        start_ns: query.0,
+        end_ns: query.1,
     }
-    if let Some(q1) = query.1
-        && range.0 > q1
-    {
-        return false;
-    }
-    true
+    .intersects(range)
 }
 
 #[inline]
 pub fn datetime_contains_instant(query: (Option<i128>, Option<i128>), ns: i128) -> bool {
-    datetime_interval_intersects(query, (ns, ns))
+    DatetimeRange {
+        start_ns: query.0,
+        end_ns: query.1,
+    }
+    .contains_instant(ns)
 }
 
 #[derive(Debug, Clone)]
@@ -618,7 +560,7 @@ where
 
 fn is_canonical_utc_str(s: &str) -> bool {
     let t = s.trim();
-    t.ends_with('Z') || (t.len() == 10 && looks_like_rfc3339_datetime(t))
+    t.ends_with('Z') || (t.len() == 10 && parse_rfc3339_to_utc_ns(t).is_some())
 }
 
 fn eval_str_values_cmp(op: &str, vals: &[String], c: &str, no_nulls: bool) -> TriBool {

@@ -14,7 +14,7 @@
 
 use serde_json::{Value, json};
 
-use crate::datetime::{checked_civil_date, civil_from_days, days_from_civil};
+use crate::datetime::normalize_rfc3339_timestamp;
 
 /// The CQL2 JSON for a CQL2 text filter.
 pub fn to_json(text: &str) -> Result<Value, String> {
@@ -700,71 +700,11 @@ enum Measure {
 /// no trailing zeros in the fraction. A value that is not a real date and time is left as
 /// it is, for the check that follows to judge.
 fn normalize_timestamp(text: &str) -> String {
-    let parsed = (|| {
-        let b = text.as_bytes();
-        let num = |from: usize, len: usize| -> Option<i64> {
-            let part = b.get(from..from + len)?;
-            part.iter().all(u8::is_ascii_digit).then(|| part.iter().fold(0i64, |n, d| n * 10 + i64::from(d - b'0')))
-        };
-        let (year, month, day) = (num(0, 4)?, u32::try_from(num(5, 2)?).ok()?, u32::try_from(num(8, 2)?).ok()?);
-        if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') || !matches!(b.get(10), Some(b'T' | b' ')) {
-            return None;
-        }
-        let (hour, minute) = (num(11, 2)?, num(14, 2)?);
-        if b.get(13) != Some(&b':') {
-            return None;
-        }
-        let mut at = 16;
-        let mut second = 0;
-        let mut fraction = "";
-        if b.get(at) == Some(&b':') {
-            second = num(at + 1, 2)?;
-            at += 3;
-            if b.get(at) == Some(&b'.') {
-                let len = b[at + 1..].iter().take_while(|d| d.is_ascii_digit()).count();
-                if len == 0 || len > 9 {
-                    return None;
-                }
-                fraction = text[at + 1..at + 1 + len].trim_end_matches('0');
-                at += 1 + len;
-            }
-        }
-        let offset_minutes = match &text[at..] {
-            "" | "Z" | "z" => 0,
-            zone => {
-                let z = zone.as_bytes();
-                let sign = match z.first()? {
-                    b'+' => 1,
-                    b'-' => -1,
-                    _ => return None,
-                };
-                if z.len() != 6 || z[3] != b':' {
-                    return None;
-                }
-                let (h, m) = (num(at + 1, 2)?, num(at + 4, 2)?);
-                if h > 23 || m > 59 {
-                    return None;
-                }
-                sign * (h * 60 + m)
-            }
-        };
-        if checked_civil_date(year, month, day).is_none() || hour >= 24 || minute >= 60 || second >= 60 {
-            return None;
-        }
-        let minutes = days_from_civil(year, month, day) * 1440 + hour * 60 + minute - offset_minutes;
-        let (y, mo, d) = civil_from_days(minutes.div_euclid(1440));
-        let of_day = minutes.rem_euclid(1440);
-        if !(0..=9999).contains(&y) {
-            return None;
-        }
-        let dot = if fraction.is_empty() { "" } else { "." };
-        Some(format!(
-            "{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{second:02}{dot}{fraction}Z",
-            of_day / 60,
-            of_day % 60
-        ))
-    })();
-    parsed.unwrap_or_else(|| text.to_string())
+    // OGC CQL2-Text TIMESTAMP() accepts only uppercase `T` or space as the separator.
+    if !matches!(text.as_bytes().get(10), Some(b'T' | b' ')) {
+        return text.to_string();
+    }
+    normalize_rfc3339_timestamp(text).unwrap_or_else(|| text.to_string())
 }
 
 fn all_digits(text: &str, lengths: &[usize], separators: &[u8]) -> bool {
@@ -1038,8 +978,8 @@ mod tests {
         ] {
             assert_eq!(normalize_timestamp(given), expected, "{given}");
         }
-        assert_eq!(civil_from_days(days_from_civil(2000, 2, 29)), (2000, 2, 29));
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(crate::datetime::civil_from_days(crate::datetime::days_from_civil(2000, 2, 29)), (2000, 2, 29));
+        assert_eq!(crate::datetime::days_from_civil(1970, 1, 1), 0);
     }
 
     #[test]
