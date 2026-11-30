@@ -357,21 +357,10 @@ pub async fn read_chunk_window_for_band(
     .await
 }
 
-/// Read all covering chunks for pixel window `[x0..x1, y0..y1]` of a 2-D or 3-D array, enforcing
-/// `caps` on metadata before issuing any upstream GET (#386).
-#[allow(clippy::too_many_arguments)]
-pub async fn read_chunk_window_for_band_with_caps(
-    store: &dyn ZarrStore,
-    array_prefix: &str,
+fn pin_band_dims(
     meta: &ArrayMeta,
     band_idx: Option<u64>,
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-    max_concurrency: usize,
-    caps: &ZarrCaps,
-) -> Result<ZarrWindowBlocks, ZarrError> {
+) -> Result<(ArrangedDims, Vec<(usize, u64)>), ZarrError> {
     let dims = arrange_dims(meta)?;
     let pinned: Vec<(usize, u64)> = match meta.rank() {
         2 => {
@@ -398,6 +387,25 @@ pub async fn read_chunk_window_for_band_with_caps(
             });
         }
     };
+    Ok((dims, pinned))
+}
+
+/// Read all covering chunks for pixel window `[x0..x1, y0..y1]` of a 2-D or 3-D array, enforcing
+/// `caps` on metadata before issuing any upstream GET (#386).
+#[allow(clippy::too_many_arguments)]
+pub async fn read_chunk_window_for_band_with_caps(
+    store: &dyn ZarrStore,
+    array_prefix: &str,
+    meta: &ArrayMeta,
+    band_idx: Option<u64>,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    max_concurrency: usize,
+    caps: &ZarrCaps,
+) -> Result<ZarrWindowBlocks, ZarrError> {
+    let (dims, pinned) = pin_band_dims(meta, band_idx)?;
     read_chunk_window_with_slices_and_caps(
         store,
         array_prefix,
@@ -654,32 +662,7 @@ async fn read_chunk_coords_for_band_with_caps(
     max_concurrency: usize,
     caps: &ZarrCaps,
 ) -> Result<Vec<Option<DecodedBand>>, ZarrError> {
-    let dims = arrange_dims(meta)?;
-    let pinned: Vec<(usize, u64)> = match meta.rank() {
-        2 => {
-            if let Some(b) = band_idx
-                && b != 0
-            {
-                return Err(ZarrError::InvalidSelection {
-                    detail: format!("band index {b} invalid for 2D array"),
-                });
-            }
-            Vec::new()
-        }
-        3 => {
-            let ax = dims.extra_axis().ok_or_else(|| ZarrError::InvalidSelection {
-                detail: "3D array has no non-spatial axis".into(),
-            })?;
-            vec![(ax, band_idx.unwrap_or(0))]
-        }
-        r => {
-            return Err(ZarrError::InvalidSelection {
-                detail: format!(
-                    "{r}D array requires explicit ?sel= pinning for all non-spatial dimensions"
-                ),
-            });
-        }
-    };
+    let (dims, pinned) = pin_band_dims(meta, band_idx)?;
     read_chunk_coords_with_slices_and_caps(
         store,
         array_prefix,

@@ -373,9 +373,9 @@ fn summary_no_nulls(s: &ColumnStatSummary) -> bool {
     matches!(s.null_count, Some(0))
 }
 
-fn eval_node_bounds<F>(node: &Value, lookup: &F) -> TriBool
+fn eval_cql2_node<F>(node: &Value, eval_leaf: &F) -> TriBool
 where
-    F: Fn(&str) -> Option<ColumnStatSummary>,
+    F: Fn(&str, &[Value]) -> TriBool,
 {
     if let Some(b) = node.as_bool() {
         return if b { TriBool::True } else { TriBool::False };
@@ -394,7 +394,7 @@ where
         "and" => {
             let mut acc = TriBool::True;
             for a in args {
-                acc = acc.and(eval_node_bounds(a, lookup));
+                acc = acc.and(eval_cql2_node(a, eval_leaf));
                 if acc == TriBool::False {
                     return TriBool::False;
                 }
@@ -404,14 +404,23 @@ where
         "or" => {
             let mut acc = TriBool::False;
             for a in args {
-                acc = acc.or(eval_node_bounds(a, lookup));
+                acc = acc.or(eval_cql2_node(a, eval_leaf));
                 if acc == TriBool::True {
                     return TriBool::True;
                 }
             }
             acc
         }
-        "not" if args.len() == 1 => eval_node_bounds(&args[0], lookup).negate(),
+        "not" if args.len() == 1 => eval_cql2_node(&args[0], eval_leaf).negate(),
+        _ => eval_leaf(op, args),
+    }
+}
+
+fn eval_node_bounds<F>(node: &Value, lookup: &F) -> TriBool
+where
+    F: Fn(&str) -> Option<ColumnStatSummary>,
+{
+    eval_cql2_node(node, &|op, args| match op {
         "isNull" if args.len() == 1 => {
             let Some(prop) = args[0].get("property").and_then(Value::as_str) else {
                 return TriBool::Unknown;
@@ -463,7 +472,7 @@ where
         "t_after" | "t_before" | "t_during" | "t_intersects" | "t_equals" | "t_contains"
         | "t_disjoint" if args.len() == 2 => eval_temporal_bounds(op, &args[0], &args[1], lookup),
         _ => TriBool::Unknown,
-    }
+    })
 }
 
 fn flip_cmp_op(op: &str) -> &'static str {
@@ -783,41 +792,7 @@ fn eval_node_row<F>(node: &Value, lookup: &F) -> TriBool
 where
     F: Fn(&str) -> Option<RowValue>,
 {
-    if let Some(b) = node.as_bool() {
-        return if b { TriBool::True } else { TriBool::False };
-    }
-    let Some(obj) = node.as_object() else {
-        return TriBool::Unknown;
-    };
-    let Some(op) = obj.get("op").and_then(Value::as_str) else {
-        return TriBool::Unknown;
-    };
-    let Some(args) = obj.get("args").and_then(Value::as_array) else {
-        return TriBool::Unknown;
-    };
-
-    match op {
-        "and" => {
-            let mut acc = TriBool::True;
-            for a in args {
-                acc = acc.and(eval_node_row(a, lookup));
-                if acc == TriBool::False {
-                    return TriBool::False;
-                }
-            }
-            acc
-        }
-        "or" => {
-            let mut acc = TriBool::False;
-            for a in args {
-                acc = acc.or(eval_node_row(a, lookup));
-                if acc == TriBool::True {
-                    return TriBool::True;
-                }
-            }
-            acc
-        }
-        "not" if args.len() == 1 => eval_node_row(&args[0], lookup).negate(),
+    eval_cql2_node(node, &|op, args| match op {
         "isNull" if args.len() == 1 => match eval_expr_row(&args[0], lookup) {
             Some(RowValue::Null) | None => TriBool::True,
             Some(_) => TriBool::False,
@@ -902,7 +877,7 @@ where
             eval_temporal_row(op, &args[0], &args[1], lookup)
         }
         _ => TriBool::Unknown,
-    }
+    })
 }
 
 fn eval_char_row<F>(node: &Value, lookup: &F) -> Option<(String, bool)>
